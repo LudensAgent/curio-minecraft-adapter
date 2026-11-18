@@ -1,0 +1,284 @@
+/**
+ * B05 action requests and receipts.
+ *
+ * These types are Adapter-private: they describe one bounded Minecraft
+ * operation and its short-lived evidence. They are not the L4 operation
+ * contract, do not carry an `operationId`, and are never persisted. B06 may
+ * map an action receipt to a durable operation; B15 may register them as Base
+ * implementations.
+ */
+
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+
+export type MinecraftActionType =
+  | "look"
+  | "press_keys"
+  | "move_step"
+  | "mine_cell"
+  | "place_cell"
+  | "interact"
+  | "use_item"
+  | "hit_entity"
+  | "equip"
+  | "dismount";
+
+export type MinecraftActionStatus =
+  | "completed"
+  | "partial"
+  | "rejected"
+  | "failed"
+  | "cancelled"
+  | "unknown";
+
+/** What the SDK call itself reported. Never a world-effect claim. */
+export type MinecraftActionSdkOutcome = "not_invoked" | "returned" | "threw" | "unknown";
+
+/** What the adapter could observe about the requested target effect. */
+export type MinecraftActionObservedOutcome = "confirmed" | "not_observed" | "unknown";
+
+/**
+ * `exact_target_effect` means the SDK call was bound to the exact requested
+ * target and the target was read back before and after while no other action
+ * was in flight. It is an evidence chain, not a server-side causality proof.
+ */
+export type MinecraftActionAttribution =
+  | "exact_target_effect"
+  | "observed_but_unattributed"
+  | "not_observed"
+  | "unknown";
+
+export type MinecraftControlKey =
+  | "forward"
+  | "back"
+  | "left"
+  | "right"
+  | "jump"
+  | "sprint"
+  | "sneak";
+
+export type MinecraftControlKeys = Partial<Record<MinecraftControlKey, boolean>>;
+
+export type MinecraftMoveDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
+
+export type MinecraftBlockFace = "up" | "down" | "north" | "south" | "east" | "west";
+
+export type MinecraftEquipmentDestination =
+  | "hand"
+  | "off-hand"
+  | "head"
+  | "torso"
+  | "legs"
+  | "feet";
+
+export interface MinecraftActionRequestBase {
+  /**
+   * Bound on the whole operation. Each action validates its own upper bound.
+   * Absent means the action's default bound.
+   */
+  readonly timeoutMs?: number;
+  /** Request cancellation. It does not prove that the game action stopped. */
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftLookActionRequest extends MinecraftActionRequestBase {
+  /** Yaw in radians; finite. Normalized to [-PI, PI) for the receipt. */
+  readonly yaw: number;
+  /** Pitch in radians within [-PI/2, PI/2]. */
+  readonly pitch: number;
+}
+
+export interface MinecraftPressKeysActionRequest extends MinecraftActionRequestBase {
+  /** Only the fixed control allowlist. At least one key must be true. */
+  readonly keys: MinecraftControlKeys;
+  /** Hold duration in milliseconds, 50-10000. */
+  readonly durationMs: number;
+}
+
+export interface MinecraftMoveStepActionRequest extends MinecraftActionRequestBase {
+  readonly direction: MinecraftMoveDirection;
+  /** Horizontal distance in blocks, 0.25-8. */
+  readonly distance: number;
+  /** Maximum control time, 100-5000 ms. Defaults to 3000. */
+  readonly maxDurationMs?: number;
+}
+
+export interface MinecraftToolSelection {
+  readonly item: string;
+  /** Exact inventory slot; when present the slot must contain the item. */
+  readonly inventorySlot?: number;
+}
+
+export interface MinecraftMineCellActionRequest extends MinecraftActionRequestBase {
+  /** Exact integer block position. */
+  readonly position: MinecraftBlockPosition;
+  /** When present the observed block must match this name before digging. */
+  readonly expectedBlock?: string;
+  /** When present the observed state id must match before digging. */
+  readonly expectedStateId?: number;
+  /**
+   * Optional explicit tool. The adapter equips exactly this item; it never
+   * chooses a tool. Without it the currently held item is used as-is.
+   */
+  readonly tool?: MinecraftToolSelection;
+}
+
+export interface MinecraftPlaceCellActionRequest extends MinecraftActionRequestBase {
+  /** Exact destination cell (integer coordinates). */
+  readonly position: MinecraftBlockPosition;
+  readonly item: string;
+  /** Exact inventory slot containing `item`; required to disambiguate stacks. */
+  readonly inventorySlot?: number;
+  /** Exact reference block the placed block is attached to. */
+  readonly support: MinecraftBlockPosition;
+  /** Face of `support` that touches `position`. */
+  readonly face: MinecraftBlockFace;
+  /** When present the readback must match this block name. */
+  readonly expectedPlacedBlock?: string;
+}
+
+export type MinecraftInteractTarget =
+  | {
+      readonly kind: "block";
+      readonly position: MinecraftBlockPosition;
+      readonly expectedBlock?: string;
+    }
+  | {
+      readonly kind: "entity";
+      readonly entityId: number;
+      readonly expectedName?: string;
+    };
+
+export interface MinecraftInteractActionRequest extends MinecraftActionRequestBase {
+  readonly target: MinecraftInteractTarget;
+  /**
+   * Explicit held item for the interaction. `null` requests an empty hand;
+   * no implicit unequip or hotbar choice is performed outside this contract.
+   */
+  readonly item: string | null;
+  /** Exact inventory slot containing `item`; required when `item` is set. */
+  readonly inventorySlot?: number;
+}
+
+export type MinecraftUseItemTarget =
+  | { readonly kind: "self" }
+  | {
+      readonly kind: "block";
+      readonly position: MinecraftBlockPosition;
+      readonly expectedBlock?: string;
+    };
+
+export interface MinecraftUseItemActionRequest extends MinecraftActionRequestBase {
+  readonly item: string;
+  /** Exact inventory slot containing `item`; required to disambiguate stacks. */
+  readonly inventorySlot?: number;
+  readonly target: MinecraftUseItemTarget;
+}
+
+export interface MinecraftHitEntityActionRequest extends MinecraftActionRequestBase {
+  readonly entityId: number;
+  readonly expectedName?: string;
+}
+
+export interface MinecraftEquipActionRequest extends MinecraftActionRequestBase {
+  readonly item: string;
+  readonly destination: MinecraftEquipmentDestination;
+  readonly inventorySlot?: number;
+}
+
+export interface MinecraftDismountActionRequest extends MinecraftActionRequestBase {}
+
+export interface MinecraftExpectedEffect {
+  readonly kind: string;
+  readonly target: string;
+  readonly expected: unknown;
+}
+
+export interface MinecraftObservedEffect {
+  readonly kind: string;
+  readonly target: string;
+  readonly observed: unknown;
+  readonly source: "sdk" | "readback" | "snapshot" | "event" | "control_state";
+  readonly observedAt: number;
+}
+
+export interface MinecraftActionResourceChange {
+  readonly item: string;
+  readonly before: number | null;
+  readonly after: number | null;
+  readonly delta: number | null;
+}
+
+export interface MinecraftControlLeaseReport {
+  readonly keys: readonly MinecraftControlKey[];
+  readonly released: boolean;
+  readonly releaseConfirmed: boolean;
+  readonly unconfirmedKeys: readonly MinecraftControlKey[];
+}
+
+/**
+ * Short-lived receipt for one B05 call. `actionId` is unique only inside this
+ * adapter runtime; it is not an L4 operationId and promises no persistence.
+ */
+export interface MinecraftActionResult {
+  readonly actionId: string;
+  readonly actionType: MinecraftActionType;
+  readonly status: MinecraftActionStatus;
+  /** Set when admission accepted the request. */
+  readonly acceptedAt: number | null;
+  /** Set immediately before the first side-effecting SDK call. */
+  readonly startedAt: number | null;
+  readonly returnedAt: number;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+  readonly dimension: string;
+  readonly target: Readonly<Record<string, unknown>> | null;
+  /** Safe, validated input summary without signals or SDK objects. */
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly sdkOutcome: MinecraftActionSdkOutcome;
+  readonly observedOutcome: MinecraftActionObservedOutcome;
+  readonly stopReason: string | null;
+  readonly expectedEffects: readonly MinecraftExpectedEffect[];
+  readonly observedEffects: readonly MinecraftObservedEffect[];
+  /** False when a side effect may have happened but could not be read back. */
+  readonly effectsKnown: boolean;
+  readonly attribution: MinecraftActionAttribution;
+  readonly beforeCaptureId: string | null;
+  readonly afterCaptureId: string | null;
+  readonly sourceEventIds: readonly string[];
+  readonly eventSequences: readonly number[];
+  readonly evidenceRefs: readonly string[];
+  readonly resourceChanges: readonly MinecraftActionResourceChange[];
+  readonly controlState: MinecraftControlLeaseReport | null;
+  readonly diagnostics: readonly string[];
+  readonly summary: string;
+}
+
+export type MinecraftActionDiagnosticKind =
+  | "write_blocked_not_ready"
+  | "write_blocked_stale_connection"
+  | "implicit_respawn_blocked"
+  | "control_release_unconfirmed"
+  | "concurrent_action_rejected"
+  | "environment_changed_during_action";
+
+export interface MinecraftActionDiagnostic {
+  readonly at: number;
+  readonly kind: MinecraftActionDiagnosticKind;
+  readonly detail: string;
+  readonly packet?: string;
+  readonly actionId?: string;
+  readonly actionType?: MinecraftActionType;
+}
+
+export interface MinecraftActionPort {
+  look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
+  pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
+  moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;
+  mineCell(request: MinecraftMineCellActionRequest): Promise<MinecraftActionResult>;
+  placeCell(request: MinecraftPlaceCellActionRequest): Promise<MinecraftActionResult>;
+  interact(request: MinecraftInteractActionRequest): Promise<MinecraftActionResult>;
+  useItem(request: MinecraftUseItemActionRequest): Promise<MinecraftActionResult>;
+  hitEntity(request: MinecraftHitEntityActionRequest): Promise<MinecraftActionResult>;
+  equip(request: MinecraftEquipActionRequest): Promise<MinecraftActionResult>;
+  dismount(request: MinecraftDismountActionRequest): Promise<MinecraftActionResult>;
+}

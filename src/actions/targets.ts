@@ -1,0 +1,277 @@
+/**
+ * Read-only target helpers for B05 actions.
+ *
+ * Every helper returns a bounded fact or a sentinel (`null`, `"unknown"`).
+ * A missing chunk is not air; an unreadable inventory is not empty.
+ */
+
+import { Vec3 } from "vec3";
+
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import type {
+  MinecraftActionBotBlock,
+  MinecraftActionBotEntity,
+  MinecraftActionBotInventory,
+  MinecraftActionBotItem,
+  MinecraftActionBotView,
+  MinecraftActionVec3,
+} from "./bot.ts";
+
+export const AIR_BLOCKS: ReadonlySet<string> = new Set([
+  "air",
+  "cave_air",
+  "void_air",
+]);
+
+/** Blocks treated as replaceable for the exact-target placement precheck. */
+export const REPLACEABLE_BLOCKS: ReadonlySet<string> = new Set([
+  ...AIR_BLOCKS,
+  "water",
+  "lava",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "snow",
+  "fire",
+  "soul_fire",
+]);
+
+/** Blocks a melee swing can pass through for a simple occlusion precheck. */
+export const PASSABLE_HIT_BLOCKS: ReadonlySet<string> = new Set([
+  ...AIR_BLOCKS,
+  "water",
+  "bubble_column",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "vine",
+  "torch",
+  "wall_torch",
+]);
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function vec3Of(value: unknown): MinecraftActionVec3 | null {
+  const record = isRecord(value) ? value : null;
+  if (!record) return null;
+  const x = finiteNumber(record.x);
+  const y = finiteNumber(record.y);
+  const z = finiteNumber(record.z);
+  return x === null || y === null || z === null ? null : { x, y, z };
+}
+
+export function isIntegerCell(position: unknown): position is MinecraftBlockPosition {
+  if (!isRecord(position)) return false;
+  return (
+    Number.isInteger(position.x) &&
+    Number.isInteger(position.y) &&
+    Number.isInteger(position.z)
+  );
+}
+
+export function cellKey(position: MinecraftBlockPosition): string {
+  return `${position.x},${position.y},${position.z}`;
+}
+
+export function blockNameOf(block: unknown): string | null {
+  const record = isRecord(block) ? (block as MinecraftActionBotBlock) : null;
+  return record && typeof record.name === "string" && record.name.length > 0
+    ? record.name
+    : null;
+}
+
+export function blockStateIdOf(block: unknown): number | null {
+  const record = isRecord(block) ? (block as MinecraftActionBotBlock) : null;
+  return record ? finiteNumber(record.stateId) : null;
+}
+
+export function blockPropertiesOf(block: unknown): Record<string, unknown> | null {
+  if (!isRecord(block) || typeof block.getProperties !== "function") return null;
+  try {
+    const value = block.getProperties();
+    return isRecord(value) ? { ...value } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function blockIsDiggable(block: unknown): boolean {
+  const record = isRecord(block) ? (block as MinecraftActionBotBlock) : null;
+  return record?.diggable !== false;
+}
+
+export function readBlock(
+  bot: MinecraftActionBotView,
+  position: MinecraftBlockPosition
+): { status: "observed"; block: unknown } | { status: "not_loaded" } | { status: "unknown"; diagnostic: string } {
+  if (typeof bot.blockAt !== "function") {
+    return { status: "unknown", diagnostic: "bot.blockAt is unavailable" };
+  }
+  try {
+    const block = bot.blockAt(new Vec3(position.x, position.y, position.z));
+    if (block === null || block === undefined) return { status: "not_loaded" };
+    return { status: "observed", block };
+  } catch (error) {
+    return { status: "unknown", diagnostic: describeError(error) };
+  }
+}
+
+export function readEquipmentSlot(
+  bot: MinecraftActionBotView,
+  destination: "off-hand" | "head" | "torso" | "legs" | "feet"
+): unknown {
+  const slots = isRecord(bot.inventory) ? (bot.inventory as MinecraftActionBotInventory).slots : null;
+  if (!Array.isArray(slots)) return null;
+  const index = { head: 5, torso: 6, legs: 7, feet: 8, "off-hand": 45 }[destination];
+  return slots[index];
+}
+
+export function inventoryItems(bot: MinecraftActionBotView): readonly MinecraftActionBotItem[] | null {
+  if (!isRecord(bot.inventory) || typeof (bot.inventory as MinecraftActionBotInventory).items !== "function") {
+    return null;
+  }
+  try {
+    const items = (bot.inventory as { items(): unknown }).items();
+    if (!Array.isArray(items)) return null;
+    return items.filter(isRecord) as MinecraftActionBotItem[];
+  } catch {
+    return null;
+  }
+}
+
+export function findInventoryItem(
+  bot: MinecraftActionBotView,
+  itemName: string,
+  inventorySlot?: number
+): { item: MinecraftActionBotItem } | { reason: string } {
+  const items = inventoryItems(bot);
+  if (items === null) return { reason: "inventory_unreadable" };
+  if (inventorySlot !== undefined) {
+    const inSlot = items.find((item) => finiteNumber(item.slot) === inventorySlot);
+    if (!inSlot) return { reason: "inventory_slot_empty" };
+    if (inSlot.name !== itemName) return { reason: "inventory_slot_mismatch" };
+    return { item: inSlot };
+  }
+  const matching = items.filter((item) => item.name === itemName);
+  if (matching.length === 0) return { reason: "missing_item" };
+  return { item: matching[0] };
+}
+
+export function countSignature(bot: MinecraftActionBotView): Map<string, number> | null {
+  const items = inventoryItems(bot);
+  if (items === null) return null;
+  const result = new Map<string, number>();
+  for (const item of items) {
+    if (typeof item.name !== "string") return null;
+    const count = finiteNumber(item.count);
+    if (count === null) return null;
+    result.set(item.name, (result.get(item.name) ?? 0) + count);
+  }
+  return result;
+}
+
+export function inventorySignature(map: Map<string, number> | null): string | null {
+  return map === null ? null : JSON.stringify([...map.entries()]);
+}
+
+export function countDelta(
+  before: Map<string, number> | null,
+  after: Map<string, number> | null
+): readonly { item: string; before: number | null; after: number | null; delta: number | null }[] {
+  if (before === null || after === null) return [];
+  const names = new Set([...before.keys(), ...after.keys()]);
+  const changes: { item: string; before: number | null; after: number | null; delta: number | null }[] = [];
+  for (const name of [...names].sort()) {
+    const a = before.get(name) ?? 0;
+    const b = after.get(name) ?? 0;
+    if (a !== b) changes.push({ item: name, before: a, after: b, delta: b - a });
+  }
+  return changes;
+}
+
+export function entityNameOf(entity: unknown): string | null {
+  const record = isRecord(entity) ? (entity as MinecraftActionBotEntity) : null;
+  return record && typeof record.name === "string" && record.name.length > 0
+    ? record.name
+    : null;
+}
+
+export function findEntity(
+  bot: MinecraftActionBotView,
+  entityId: number
+): MinecraftActionBotEntity | null {
+  const entities = isRecord(bot.entities) ? bot.entities : null;
+  if (!entities) return null;
+  const candidate = entities[String(entityId)];
+  if (!isRecord(candidate)) return null;
+  return candidate as MinecraftActionBotEntity;
+}
+
+export function selfPosition(bot: MinecraftActionBotView): MinecraftActionVec3 | null {
+  const entity = isRecord(bot.entity) ? bot.entity : null;
+  return entity ? vec3Of(entity.position) : null;
+}
+
+export function selfEyePosition(bot: MinecraftActionBotView): MinecraftActionVec3 | null {
+  const entity = isRecord(bot.entity) ? bot.entity : null;
+  if (!entity) return null;
+  const position = vec3Of(entity.position);
+  const eyeHeight = finiteNumber(entity.eyeHeight);
+  if (position === null || eyeHeight === null) return null;
+  return { x: position.x, y: position.y + eyeHeight, z: position.z };
+}
+
+export function selfRotation(
+  bot: MinecraftActionBotView
+): { yaw: number; pitch: number } | null {
+  const entity = isRecord(bot.entity) ? bot.entity : null;
+  if (!entity) return null;
+  const yaw = finiteNumber(entity.yaw);
+  const pitch = finiteNumber(entity.pitch);
+  return yaw === null || pitch === null ? null : { yaw, pitch };
+}
+
+export function distance(a: MinecraftActionVec3, b: MinecraftActionVec3): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+export function horizontalDistance(a: MinecraftActionVec3, b: MinecraftActionVec3): number {
+  return Math.hypot(a.x - b.x, a.z - b.z);
+}
+
+export function describeError(error: unknown): string {
+  if (error instanceof Error) return `${error.name}: ${error.message}`.slice(0, 256);
+  try {
+    return String(error).slice(0, 256);
+  } catch {
+    return "unknown error";
+  }
+}
+
+export function blockReadback(block: unknown): Record<string, unknown> | null {
+  if (!isRecord(block)) return null;
+  const name = blockNameOf(block);
+  if (name === null) return null;
+  const stateId = blockStateIdOf(block);
+  const properties = blockPropertiesOf(block);
+  return {
+    name,
+    ...(stateId === null ? {} : { stateId }),
+    ...(properties === null ? {} : { properties }),
+  };
+}
+
+export function normalizeYaw(yaw: number): number {
+  const twoPi = Math.PI * 2;
+  return ((yaw + Math.PI) % twoPi + twoPi) % twoPi - Math.PI;
+}

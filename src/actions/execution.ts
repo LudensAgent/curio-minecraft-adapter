@@ -1,0 +1,87 @@
+/**
+ * The execution contract shared by the action runtime and its primitives.
+ *
+ * This module deliberately has no dependency on the runtime or on any
+ * primitive implementation. The runtime owns admission and receipt assembly;
+ * primitives only receive the bounded execution view defined here.
+ */
+
+import type { MinecraftActionBotView } from "./bot.ts";
+import type {
+  MinecraftActionAttribution,
+  MinecraftActionObservedOutcome,
+  MinecraftActionResourceChange,
+  MinecraftActionSdkOutcome,
+  MinecraftActionStatus,
+  MinecraftActionType,
+  MinecraftControlKey,
+  MinecraftControlLeaseReport,
+  MinecraftExpectedEffect,
+  MinecraftObservedEffect,
+} from "./types.ts";
+
+export type MinecraftActionAbortCause =
+  | "aborted"
+  | "timeout"
+  | "shutdown"
+  | "connection_lost"
+  | "environment_changed";
+
+export class MinecraftActionRejection extends Error {
+  readonly stopReason: string;
+
+  constructor(stopReason: string, message: string) {
+    super(message);
+    this.name = "MinecraftActionRejection";
+    this.stopReason = stopReason;
+  }
+}
+
+export class MinecraftActionInterruption extends Error {
+  readonly cause: MinecraftActionAbortCause;
+
+  constructor(cause: MinecraftActionAbortCause, message: string) {
+    super(message);
+    this.name = "MinecraftActionInterruption";
+    this.cause = cause;
+  }
+}
+
+export interface MinecraftControlLease {
+  readonly keys: readonly MinecraftControlKey[];
+  release(): MinecraftControlLeaseReport;
+}
+
+export interface MinecraftActionExecution {
+  readonly actionId: string;
+  readonly actionType: MinecraftActionType;
+  readonly bot: MinecraftActionBotView;
+  readonly signal: AbortSignal;
+  readonly deadline: number;
+  now(): number;
+  markStarted(): void;
+  abortCause(): MinecraftActionAbortCause | null;
+  checkContext(): void;
+  sleep(ms: number): Promise<void>;
+  acquireControls(keys: readonly MinecraftControlKey[]): MinecraftControlLease;
+}
+
+export interface MinecraftActionOutcome {
+  readonly status: Exclude<MinecraftActionStatus, "rejected">;
+  readonly sdkOutcome: MinecraftActionSdkOutcome;
+  readonly observedOutcome: MinecraftActionObservedOutcome;
+  readonly stopReason: string | null;
+  readonly expectedEffects: readonly MinecraftExpectedEffect[];
+  readonly observedEffects: readonly MinecraftObservedEffect[];
+  readonly effectsKnown: boolean;
+  readonly attribution: MinecraftActionAttribution;
+  readonly evidenceRefs: readonly string[];
+  readonly resourceChanges?: readonly MinecraftActionResourceChange[];
+  readonly controlState?: MinecraftControlLeaseReport | null;
+  readonly diagnostics?: readonly string[];
+  readonly summary: string;
+}
+
+export type MinecraftActionExecutor = (
+  execution: MinecraftActionExecution
+) => Promise<MinecraftActionOutcome>;

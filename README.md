@@ -6,7 +6,8 @@ Mineflayer 4.39.0.
 ## Scope
 
 The committed runtime exposes the B03 single-owner connection lifecycle and
-environment identity plus the B04 observation surface:
+environment identity, the B04 observation surface, and the B05 bounded action
+surface:
 
 - `createMinecraftAdapter(config, options)` constructs one owner without I/O.
 - `initialize()` opens one connection, waits for the first `spawn`, and
@@ -40,12 +41,47 @@ environment identity plus the B04 observation surface:
   stays `unknown`.
 - `respawn: false` is explicit and the adapter also drops the SDK's
   creative `win_game` respawn write; no automatic respawn, reconnect,
-  Viewer, periodic repair, tools, Base Skills, or gameplay actions exist.
-  A terminal connection cannot be re-initialized; the composition must
-  create a new owner for a new source.
-- The manifest declares `observation.snapshot`, `observation.event_source`
-  and `observation.game_clock`, plus the normalized event types. It remains
-  a declaration, not a grant.
+  Viewer, periodic repair, tools, or Base Skills exist. A terminal connection
+  cannot be re-initialized; the composition must create a new owner for a new
+  source.
+- `actions` exposes exactly ten bounded, one-at-a-time primitives:
+  `look`, `pressKeys`, `moveStep`, `mineCell`, `placeCell`, `interact`,
+  `useItem`, `hitEntity`, `equip` and `dismount`. Every call takes an exact
+  target and bounded parameters, returns a short-lived receipt, and is never
+  queued or replayed. The adapter does not choose a target, tool, item,
+  route, tool upgrade, material, mount or attack follow-up.
+- Each receipt separates request admission (`acceptedAt`), the first SDK
+  side effect (`startedAt`), the SDK outcome (`returned`/`threw`/`unknown`),
+  the observed target effect and `effectsKnown`. `status` is `completed`
+  only when the target effect was read back; otherwise it stays `partial`,
+  `cancelled`, `failed`, `rejected` or `unknown`. Receipts carry the
+  action id, source epoch, environment revision, exact target, expected and
+  observed effects, before/after B04 capture ids, window event ids and
+  bounded diagnostics. `actionId` is not an L4 `operationId` and is never
+  persisted.
+- The same owner serializes actions. A concurrent request is rejected with
+  `action_in_progress`; it is never queued. Control keys are released on
+  every completion, cancellation, timeout, error, disconnect and shutdown
+  path. An unconfirmed release is reported as `unknown`, not success.
+- Gameplay client packets are admitted only when the connection is `ready`
+  and its owner token is current. The login-physics writes needed by the
+  locked SDK (`position`, `position_look`, `flying`) pass during `starting`;
+  application packets are dropped with a diagnostic. `closing`/`ended`
+  drops all gameplay writes, and B03's implicit respawn guard remains.
+  Latent action callbacks cannot write on a retired connection.
+- `readActionDiagnostics()` returns the bounded ring of dropped writes,
+  rejected concurrent actions, unconfirmed control releases and environment
+  changes during an action. It never exposes the SDK bot or client.
+- `look` only turns the body. `pressKeys` uses a fixed control allowlist and
+  a 50–10000 ms bound. `moveStep` is one horizontal segment (0.25–8 blocks,
+  ≤5 s) with a hazard/edge stop; it is not navigation. `mineCell` and
+  `placeCell` use exact integer cells and read the target back before and
+  after. `interact` uses an exact block position or entity id. `useItem`
+  requires the exact item and an explicit target. `hitEntity` sends one
+  attack and reports the attack without claiming its causal effect.
+- The manifest declares `observation.snapshot`, `observation.event_source`,
+  `observation.game_clock` and the ten `action.*` capabilities, plus the
+  normalized event types. It remains a declaration, not a grant.
 
 Mineflayer 4.39.0 returns `null` from `blockAtCursor`/`entityAtCursor` when
 pitch or yaw is exactly zero or the entity height is missing. The snapshot
@@ -89,6 +125,22 @@ const identity = adapter.readEnvironmentIdentity();
 
 const snapshot = adapter.captureSnapshot();
 const clock = adapter.sampleGameClock();
+
+// Exact, bounded operations. The caller supplies every target.
+const looked = await adapter.actions.look({ yaw: Math.PI / 2, pitch: 0.2 });
+const mined = await adapter.actions.mineCell({
+  position: { x: 12, y: 64, z: -3 },
+  expectedBlock: "dirt",
+});
+const placed = await adapter.actions.placeCell({
+  position: { x: 14, y: 64, z: -3 },
+  item: "dirt",
+  support: { x: 13, y: 64, z: -3 },
+  face: "east",
+});
+// `mined.status`/`placed.status` are completed only after a readback.
+// Unknown, partial and cancelled outcomes stay distinct.
+const diagnostics = adapter.readActionDiagnostics();
 
 const unsubscribe = await adapter.eventSource.subscribe((raw) => {
   // Raw Minecraft facts; normalize with a trusted Session id.
@@ -194,16 +246,22 @@ npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-Coverage: `src/index.ts` line 100%, branch 95.17%, function 98.46% (the
-`defaultCreateBot` exception recorded in the migration ledger still applies);
-`src/perception/snapshot.ts` 100/98.33/100; `src/events/source.ts`
-100/98.92/100; `src/time/clock.ts` 100/100/100; the preflight sample line
-100%, function 100%, branch 95.90%; the L5 intake sample 100/98.44/100.
+Coverage (B05 final): `src/index.ts` 100/95.71/98.67 (the `defaultCreateBot`
+exception recorded in the migration ledger still applies);
+`src/actions/execution.ts` 100/100/100; `src/actions/primitives.ts`
+99.79/95.01/100; `src/actions/runtime.ts` 99.73/98.20/100;
+`src/actions/targets.ts` 100/95.33/100;
+`src/perception/snapshot.ts` 100/99.19/100; `src/events/source.ts`
+100/98.92/100; `src/time/clock.ts` 100/100/100; the preflight sample
+100/95.90/100; the L5 intake sample 100/98.44/100. The uncovered action lines
+are two defensive ranges (primitives 230-234, runtime 589-590) with no
+reachable caller in the current graph and are recorded in the migration
+ledger.
 
 The B04 L5 intake tests require the fixed `@ludens/cognitive-resources`
 artifact from commit `d433b7a`. When it is not installed, those tests skip
-with an explicit diagnostic; the adapter runtime still has only
-`mineflayer@4.39.0` as a dependency.
+with an explicit diagnostic; the adapter runtime depends on the locked
+`mineflayer@4.39.0` and its `vec3@0.1.10` vector type.
 
 ### Real Minecraft 1.20.1 check
 
@@ -217,8 +275,17 @@ observations across a replacement connection. B04 adds a real first snapshot
 and clock, occlusion/raycast and entity events, health/death events,
 dimension event/epoch handover, disconnect/new-source isolation (13 E4
 scenarios), and a real snapshot ingested through the controlled in-memory L5
-provider (E2). The unloaded chunk boundary is recorded as Not Run because the
-harness cannot force it deterministically.
+provider (E2). B05 adds thirteen real action scenarios: login write rejection, look, key
+hold/release, key cancellation, a bounded move step, exact-cell mining and
+placement, exact lever interaction, exact item use, exact equipment, a
+single entity hit, disconnect during control, and shutdown during control.
+All 27 scenarios pass. The unloaded chunk boundary and a real dismount (B05
+has no mount primitive) remain Not Run.
+
+B05 also fixes a B04 snapshot defect exposed by the real SDK:
+`bot.blockAt` expects a `vec3` instance with `floored()`, so the previous
+plain-object body/support block samples were reported `unknown`. The snapshot
+now passes `vec3`, and a regression test asserts the SDK receives it.
 
 The harness expects a server directory and a Java 17 runtime outside this
 repository. Defaults: `../_b03-runtime/server` and

@@ -221,7 +221,11 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
   }
 }
 
-function isRawEvent(value: unknown, sourceId: string): value is MinecraftRawEvent {
+/** Shared structural guard for a raw event from one trusted source. */
+export function isMinecraftRawEvent(
+  value: unknown,
+  sourceId: string
+): value is MinecraftRawEvent {
   if (!isRecord(value)) return false;
   if (value.sourceId !== sourceId) return false;
   if (!isNonEmptyString(value.sourceEpoch)) return false;
@@ -483,7 +487,7 @@ export function createMinecraftEventNormalizer(
 
   return {
     normalize(raw: unknown): GameSignal | null {
-      if (!isRawEvent(raw, options.sourceId)) return null;
+      if (!isMinecraftRawEvent(raw, options.sourceId)) return null;
       const facts = raw.facts;
       const signal: GameSignal = {
         id: raw.sourceEventId,

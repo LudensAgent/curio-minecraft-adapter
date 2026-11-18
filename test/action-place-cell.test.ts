@@ -1,0 +1,346 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  block,
+  createActionAdapter,
+  createActionTransport,
+  methods,
+  startActionAdapter,
+} from "./fixtures/action-owner.ts";
+
+const SUPPORT = { x: 0, y: 64, z: 0 };
+const TARGET = { x: 1, y: 64, z: 0 };
+
+function placeTransport(
+  options: Parameters<typeof createActionTransport>[0] = {}
+) {
+  const base = createActionTransport({
+    blocks: [
+      block("stone", SUPPORT),
+      block("air", TARGET, { boundingBox: "empty", diggable: false }),
+    ],
+    items: [{ name: "stone", count: 4, slot: 36 }],
+    ...options,
+  });
+  return base;
+}
+
+test("place_cell rejects an inexact support face and malformed inputs", async (t) => {
+  const cases = [
+    {
+      label: "face does not touch target",
+      request: {
+        position: { x: 2, y: 64, z: 0 },
+        item: "stone",
+        support: SUPPORT,
+        face: "east",
+      },
+      reason: "support_face_mismatch",
+    },
+    {
+      label: "fractional target",
+      request: {
+        position: { x: 1.5, y: 64, z: 0 },
+        item: "stone",
+        support: SUPPORT,
+        face: "east",
+      },
+      reason: "invalid_input",
+    },
+    {
+      label: "bad face",
+      request: { position: TARGET, item: "stone", support: SUPPORT, face: "sideways" },
+      reason: "invalid_input",
+    },
+    {
+      label: "empty item",
+      request: { position: TARGET, item: "", support: SUPPORT, face: "east" },
+      reason: "invalid_input",
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = placeTransport();
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.placeCell(item.request as never);
+      assert.equal(result.status, "rejected");
+      assert.equal(result.stopReason, item.reason);
+      assert.equal(methods(bot).includes("placeBlock"), false);
+      await adapter.shutdown();
+    });
+  }
+});
+
+test("place_cell fails closed on occupied, unsupported, unreachable or overlapping targets", async (t) => {
+  const cases = [
+    {
+      label: "target loaded but occupied",
+      blocks: [block("stone", SUPPORT), block("dirt", TARGET)],
+      reason: "target_not_replaceable",
+    },
+    {
+      label: "target not loaded",
+      blocks: [block("stone", SUPPORT)],
+      reason: "target_not_loaded",
+    },
+    {
+      label: "support not loaded",
+      blocks: [block("air", TARGET, { boundingBox: "empty", diggable: false })],
+      reason: "support_not_loaded",
+    },
+    {
+      label: "support not solid",
+      blocks: [
+        block("air", SUPPORT, { boundingBox: "empty", diggable: false }),
+        block("air", TARGET, { boundingBox: "empty", diggable: false }),
+      ],
+      reason: "support_not_solid",
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = placeTransport({ blocks: [...item.blocks] });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.placeCell({
+        position: TARGET,
+        item: "stone",
+        support: SUPPORT,
+        face: "east",
+      });
+      assert.equal(result.status, "rejected");
+      assert.equal(result.stopReason, item.reason);
+      assert.equal(methods(bot).includes("placeBlock"), false);
+      await adapter.shutdown();
+    });
+  }
+
+  await t.test("body overlaps the target", async () => {
+    const transport = placeTransport({
+      position: { x: 1.5, y: 64, z: 0.5 },
+      blocks: [
+        block("stone", SUPPORT),
+        block("air", TARGET, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "body_in_target");
+    await adapter.shutdown();
+  });
+
+  await t.test("out of reach", async () => {
+    const transport = placeTransport({
+      position: { x: 8.5, y: 64, z: 8.5 },
+      blocks: [
+        block("stone", SUPPORT),
+        block("air", TARGET, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "out_of_reach");
+    await adapter.shutdown();
+  });
+});
+
+test("place_cell requires the exact item and never chooses an alternative", async (t) => {
+  await t.test("missing item", async () => {
+    const transport = placeTransport({
+      items: [{ name: "dirt", count: 4, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "missing_item");
+    assert.equal(methods(bot).includes("placeBlock"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("slot mismatch", async () => {
+    const transport = placeTransport({
+      items: [{ name: "dirt", count: 4, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+      inventorySlot: 36,
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "inventory_slot_mismatch");
+    await adapter.shutdown();
+  });
+
+  await t.test("ambiguous stacks require a slot", async () => {
+    const transport = placeTransport({
+      items: [
+        { name: "stone", count: 4, slot: 36 },
+        { name: "stone", count: 4, slot: 37 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "inventory_slot_required");
+    await adapter.shutdown();
+  });
+});
+
+test("place_cell uses only the exact support face and verifies the target and inventory", async () => {
+  const transport = placeTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+
+  const result = await adapter.actions.placeCell({
+    position: TARGET,
+    item: "stone",
+    support: SUPPORT,
+    face: "east",
+    inventorySlot: 36,
+    expectedPlacedBlock: "stone",
+  });
+
+  assert.equal(result.status, "completed");
+  assert.equal(result.stopReason, null);
+  assert.equal(result.observedOutcome, "confirmed");
+  assert.equal(result.effectsKnown, true);
+  assert.equal(result.attribution, "exact_target_effect");
+  assert.equal(bot.getBlock(TARGET)?.name, "stone");
+  assert.equal(bot.heldItem?.name, "stone");
+  assert.deepEqual(result.resourceChanges, [
+    { item: "stone", before: 4, after: 3, delta: -1 },
+  ]);
+  const placeCalls = bot.calls.filter((call) => call.method === "placeBlock");
+  assert.equal(placeCalls.length, 1);
+  assert.deepEqual(
+    (placeCalls[0].args[0] as { position: unknown }).position,
+    SUPPORT
+  );
+  assert.deepEqual({ ...(placeCalls[0].args[1] as { x: number; y: number; z: number }) }, { x: 1, y: 0, z: 0 });
+  await adapter.shutdown();
+});
+
+test("place_cell does not complete on a returned call without an observed placement", async () => {
+  const transport = placeTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.placeChangesBlock = false;
+
+  const result = await adapter.actions.placeCell({
+    position: TARGET,
+    item: "stone",
+    support: SUPPORT,
+    face: "east",
+    inventorySlot: 36,
+  });
+
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "place_unconfirmed");
+  assert.equal(result.sdkOutcome, "returned");
+  assert.equal(result.observedOutcome, "not_observed");
+  assert.equal(result.effectsKnown, true);
+  await adapter.shutdown();
+});
+
+test("place_cell reports a different placed block without calling it success", async () => {
+  const transport = placeTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+
+  const result = await adapter.actions.placeCell({
+    position: TARGET,
+    item: "stone",
+    support: SUPPORT,
+    face: "east",
+    inventorySlot: 36,
+    expectedPlacedBlock: "cobblestone",
+  });
+
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "unexpected_block");
+  assert.equal(result.observedOutcome, "confirmed");
+  assert.equal(bot.getBlock(TARGET)?.name, "stone");
+  await adapter.shutdown();
+});
+
+test("a cancelled placement reports the observed target and does not retry", async () => {
+  const transport = placeTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.hangPlace = true;
+  const controller = new AbortController();
+
+  const pending = adapter.actions.placeCell({
+    position: TARGET,
+    item: "stone",
+    support: SUPPORT,
+    face: "east",
+    inventorySlot: 36,
+    signal: controller.signal,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  controller.abort();
+  const result = await pending;
+
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.stopReason, "aborted");
+  assert.equal(result.effectsKnown, true);
+  assert.equal(bot.calls.filter((call) => call.method === "placeBlock").length, 1);
+  await adapter.shutdown();
+});
+
+
+test("place_cell waits briefly for the server inventory update before reporting consumption", async () => {
+  const transport = placeTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.placeInventoryDelayMs = 150;
+
+  const result = await adapter.actions.placeCell({
+    position: TARGET,
+    item: "stone",
+    support: SUPPORT,
+    face: "east",
+    inventorySlot: 36,
+  });
+
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.resourceChanges, [
+    { item: "stone", before: 4, after: 3, delta: -1 },
+  ]);
+  await adapter.shutdown();
+});

@@ -1,0 +1,294 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  block,
+  createActionAdapter,
+  createActionTransport,
+  methods,
+  startActionAdapter,
+} from "./fixtures/action-owner.ts";
+
+const TARGET = { x: 2, y: 63, z: 0 };
+
+function mineTransport(options: Parameters<typeof createActionTransport>[0] = {}) {
+  return createActionTransport({
+    blocks: [block("stone", TARGET), block("stone", { x: 0, y: 63, z: 0 })],
+    ...options,
+  });
+}
+
+test("mine_cell rejects malformed and stale targets without invoking dig", async (t) => {
+  const cases = [
+    {
+      label: "non-integer position",
+      request: { position: { x: 1.5, y: 63, z: 0 } },
+      reason: "invalid_input",
+      blocks: [block("stone", TARGET)],
+    },
+    {
+      label: "unloaded chunk",
+      request: { position: { x: 40, y: 63, z: 40 } },
+      reason: "target_not_loaded",
+      blocks: [block("stone", TARGET)],
+    },
+    {
+      label: "air target",
+      request: { position: { x: 1, y: 63, z: 0 } },
+      reason: "target_not_mineable",
+      blocks: [block("air", { x: 1, y: 63, z: 0 })],
+    },
+    {
+      label: "wrong expected block",
+      request: { position: TARGET, expectedBlock: "dirt" },
+      reason: "target_mismatch",
+      blocks: [block("stone", TARGET)],
+    },
+    {
+      label: "wrong expected state",
+      request: { position: TARGET, expectedStateId: 99 },
+      reason: "target_mismatch",
+      blocks: [block("stone", TARGET, { stateId: 5 })],
+    },
+    {
+      label: "unbreakable",
+      request: { position: TARGET },
+      reason: "unbreakable",
+      blocks: [block("bedrock", TARGET, { diggable: false })],
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createActionTransport({ blocks: [...item.blocks] });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+
+      const result = await adapter.actions.mineCell(item.request as never);
+      assert.equal(result.status, "rejected");
+      assert.equal(result.stopReason, item.reason);
+      assert.equal(result.sdkOutcome, "not_invoked");
+      assert.equal(methods(bot).includes("dig"), false);
+      assert.equal(methods(bot).includes("equip"), false);
+      await adapter.shutdown();
+    });
+  }
+});
+
+test("mine_cell rejects an unreachable target and never searches for another cell", async () => {
+  const transport = mineTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  const canDig = bot.canDigBlock.bind(bot);
+  bot.canDigBlock = (target: unknown) => {
+    canDig(target);
+    return false;
+  };
+
+  const result = await adapter.actions.mineCell({ position: TARGET });
+  assert.equal(result.status, "rejected");
+  assert.equal(result.stopReason, "out_of_reach");
+  assert.equal(methods(bot).includes("dig"), false);
+  assert.deepEqual(bot.getBlock(TARGET)?.name, "stone");
+  await adapter.shutdown();
+});
+
+test("mine_cell digs only the exact requested cell and verifies the readback", async () => {
+  const transport = mineTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  const untouched = { ...bot.getBlock({ x: 0, y: 63, z: 0 })! };
+
+  const result = await adapter.actions.mineCell({ position: TARGET });
+
+  assert.equal(result.status, "completed");
+  assert.equal(result.stopReason, null);
+  assert.equal(result.sdkOutcome, "returned");
+  assert.equal(result.observedOutcome, "confirmed");
+  assert.equal(result.effectsKnown, true);
+  assert.equal(result.attribution, "exact_target_effect");
+  assert.equal(bot.getBlock(TARGET)?.name, "air");
+  assert.deepEqual(bot.getBlock({ x: 0, y: 63, z: 0 }), untouched);
+  assert.deepEqual(
+    result.expectedEffects.map((effect) => effect.kind),
+    ["block.identity"]
+  );
+  assert.ok(result.observedEffects.some((effect) => effect.kind === "block.identity"));
+  assert.ok(result.beforeCaptureId);
+  assert.ok(result.afterCaptureId);
+  assert.equal(result.resourceChanges.length, 0);
+  assert.equal(methods(bot).includes("equip"), false);
+  await adapter.shutdown();
+});
+
+test("mine_cell uses only an explicitly requested tool and never auto-selects one", async (t) => {
+  await t.test("explicit tool is equipped exactly", async () => {
+    const transport = mineTransport({
+      items: [
+        { name: "iron_pickaxe", count: 1, slot: 38 },
+        { name: "diamond_pickaxe", count: 1, slot: 39 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+
+    const result = await adapter.actions.mineCell({
+      position: TARGET,
+      tool: { item: "iron_pickaxe", inventorySlot: 38 },
+    });
+
+    assert.equal(result.status, "completed");
+    assert.equal(bot.heldItem?.name, "iron_pickaxe");
+    const equipCalls = bot.calls.filter((call) => call.method === "equip");
+    assert.equal(equipCalls.length, 1);
+    assert.equal((equipCalls[0].args[0] as { name: string }).name, "iron_pickaxe");
+    await adapter.shutdown();
+  });
+
+  await t.test("missing explicit tool is rejected before digging", async () => {
+    const transport = mineTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+
+    const result = await adapter.actions.mineCell({
+      position: TARGET,
+      tool: { item: "iron_pickaxe" },
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "missing_item");
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("slot mismatch is rejected", async () => {
+    const transport = mineTransport({
+      items: [{ name: "stone", count: 4, slot: 38 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+
+    const result = await adapter.actions.mineCell({
+      position: TARGET,
+      tool: { item: "iron_pickaxe", inventorySlot: 38 },
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "inventory_slot_mismatch");
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("an equip that does not take effect prevents the dig", async () => {
+    const transport = mineTransport({
+      items: [{ name: "iron_pickaxe", count: 1, slot: 38 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.failEquip = true;
+
+    const result = await adapter.actions.mineCell({
+      position: TARGET,
+      tool: { item: "iron_pickaxe", inventorySlot: 38 },
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "tool_equip_unconfirmed");
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  });
+});
+
+test("a returned dig that leaves the target unchanged is not completed", async () => {
+  const transport = mineTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.digChangesBlock = false;
+
+  const result = await adapter.actions.mineCell({ position: TARGET });
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "target_unchanged");
+  assert.equal(result.observedOutcome, "not_observed");
+  assert.equal(result.sdkOutcome, "returned");
+  assert.equal(result.effectsKnown, true);
+  assert.equal(bot.getBlock(TARGET)?.name, "stone");
+  await adapter.shutdown();
+});
+
+test("cancelling a dig stops the SDK dig and reports the observed state", async () => {
+  const transport = mineTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.hangDig = true;
+  const controller = new AbortController();
+
+  const pending = adapter.actions.mineCell({ position: TARGET, signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  controller.abort();
+  const result = await pending;
+
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.stopReason, "aborted");
+  assert.equal(methods(bot).includes("stopDigging"), true);
+  assert.equal(result.effectsKnown, true);
+  assert.equal(bot.getBlock(TARGET)?.name, "stone");
+  await adapter.shutdown();
+});
+
+test("a dig timeout stops digging and never repeats the action", async () => {
+  const transport = mineTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.hangDig = true;
+
+  const result = await adapter.actions.mineCell({ position: TARGET, timeoutMs: 120 });
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.stopReason, "timeout");
+  assert.equal(methods(bot).includes("stopDigging"), true);
+  assert.equal(bot.calls.filter((call) => call.method === "dig").length, 1);
+  await adapter.shutdown();
+});
+
+test("a connection end during a dig is reported as unknown when the target cannot be re-read", async () => {
+  const transport = mineTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.hangDig = true;
+  const originalBlockAt = bot.blockAt.bind(bot);
+  let worldUnavailable = false;
+  bot.blockAt = (position: { x: number; y: number; z: number }) => {
+    if (worldUnavailable) throw new Error("world unavailable");
+    return originalBlockAt(position);
+  };
+
+  const pending = adapter.actions.mineCell({ position: TARGET });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  worldUnavailable = true;
+  bot.emit("end", "server closed");
+  const result = await pending;
+
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "connection_lost");
+  assert.equal(result.effectsKnown, false);
+  assert.equal(result.attribution, "unknown");
+  await adapter.shutdown();
+});
+
+
+test("mine_cell reports not_invoked when the connection ends after the tool equip", async () => {
+  const transport = mineTransport({
+    items: [{ name: "iron_pickaxe", count: 1, slot: 38 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.afterEquip = () => bot.emit("end", "drop");
+
+  const result = await adapter.actions.mineCell({
+    position: TARGET,
+    tool: { item: "iron_pickaxe", inventorySlot: 38 },
+  });
+
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.stopReason, "connection_lost");
+  assert.equal(result.sdkOutcome, "not_invoked");
+  assert.equal(methods(bot).includes("dig"), false);
+  assert.equal(bot.getBlock(TARGET)?.name, "stone");
+  await adapter.shutdown();
+});

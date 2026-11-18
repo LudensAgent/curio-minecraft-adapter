@@ -32,7 +32,8 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "mineflayer": "4.39.0"
+    "mineflayer": "4.39.0",
+    "vec3": "0.1.10"
   },
   "peerDependencies": {
     "@ludens/core": "0.1.0",

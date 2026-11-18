@@ -338,3 +338,48 @@ test("capture ids include an owner instance token and do not collide across owne
   assert.notEqual(firstCapture.captureId, secondCapture.captureId);
   assert.equal(firstCapture.captureId.split(":")[1]?.length, 36);
 });
+
+
+test("block sampling passes the locked SDK a Vec3 with floored()", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  const seen: unknown[] = [];
+  Object.assign(bot, {
+    entity: {
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+      height: 1.8,
+    },
+    inventory: { slots: inventorySlots() },
+    entities: {},
+    blockAt: (position: { x: number; y: number; z: number; floored?: unknown }) => {
+      seen.push(position);
+      if (typeof position.floored !== "function") {
+        throw new TypeError("pos.floored is not a function");
+      }
+      return block("stone", position.x, position.y, position.z);
+    },
+    blockAtCursor: () => null,
+    entityAtCursor: () => null,
+  });
+
+  const snapshot = adapter.captureSnapshot();
+  const support = byKey(snapshot).get("world.support_block");
+  const body = byKey(snapshot).get("world.body_cell_block");
+  assert.equal(support?.status, "observed");
+  assert.equal(body?.status, "observed");
+  assert.ok(seen.length >= 2);
+  assert.ok(
+    seen.every((position) => typeof (position as { floored?: unknown }).floored === "function"),
+    "every sampled block position must be a Vec3"
+  );
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});

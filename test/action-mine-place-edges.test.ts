@@ -1,0 +1,288 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  block,
+  createActionAdapter,
+  createActionTransport,
+  methods,
+  startActionAdapter,
+} from "./fixtures/action-owner.ts";
+
+const TARGET = { x: 2, y: 63, z: 0 };
+const SUPPORT = { x: 0, y: 64, z: 0 };
+const PLACE_TARGET = { x: 1, y: 64, z: 0 };
+
+function mineTransport() {
+  return createActionTransport({
+    blocks: [block("stone", TARGET), block("stone", { x: 0, y: 63, z: 0 })],
+    items: [{ name: "iron_pickaxe", count: 1, slot: 38 }],
+  });
+}
+
+test("mine_cell rejects every out-of-bound input before touching the world", async () => {
+  const cases = [
+    { request: { position: TARGET, timeoutMs: 31_000 }, reason: "invalid_input" },
+    { request: { position: TARGET, expectedBlock: "" }, reason: "invalid_input" },
+    { request: { position: TARGET, expectedStateId: -1 }, reason: "invalid_input" },
+    { request: { position: TARGET, tool: { item: "" } }, reason: "invalid_input" },
+    { request: { position: TARGET, tool: { item: "iron_pickaxe", inventorySlot: 99 } }, reason: "invalid_input" },
+  ] as const;
+
+  for (const item of cases) {
+    const transport = mineTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.mineCell(item.request as never);
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, item.reason);
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  }
+});
+
+test("mine_cell treats an unreadable world or reach check as a rejection, not a retry", async (t) => {
+  await t.test("block read throws", async () => {
+    const transport = mineTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.blockAt = () => {
+      throw new Error("world broken");
+    };
+    const result = await adapter.actions.mineCell({ position: TARGET });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "target_unreadable");
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("reach check throws", async () => {
+    const transport = mineTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.canDigBlock = () => {
+      throw new Error("reach broken");
+    };
+    const result = await adapter.actions.mineCell({ position: TARGET });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "reach_unverified");
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("matching expected state proceeds", async () => {
+    const transport = createActionTransport({
+      blocks: [block("stone", TARGET, { stateId: 5 }), block("stone", { x: 0, y: 63, z: 0 })],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.mineCell({
+      position: TARGET,
+      expectedBlock: "stone",
+      expectedStateId: 5,
+    });
+    assert.equal(result.status, "completed");
+    await adapter.shutdown();
+  });
+});
+
+test("mine_cell reports SDK errors and unreadable aftermath without claiming success", async (t) => {
+  await t.test("dig throws with no observed change", async () => {
+    const transport = mineTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.digThrows = true;
+    const result = await adapter.actions.mineCell({ position: TARGET });
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "sdk_error");
+    assert.equal(result.sdkOutcome, "threw");
+    assert.equal(bot.getBlock(TARGET)?.name, "stone");
+    await adapter.shutdown();
+  });
+
+  await t.test("readback becomes unavailable after the dig", async () => {
+    const transport = mineTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const original = bot.blockAt.bind(bot);
+    let targetReads = 0;
+    bot.blockAt = (position: { x: number; y: number; z: number }) => {
+      if (position.x === TARGET.x && position.y === TARGET.y && position.z === TARGET.z) {
+        targetReads += 1;
+        if (targetReads > 2) throw new Error("world gone");
+      }
+      return original(position);
+    };
+    const result = await adapter.actions.mineCell({ position: TARGET });
+    assert.equal(result.status, "unknown");
+    assert.equal(result.effectsKnown, false);
+    assert.equal(result.attribution, "unknown");
+    await adapter.shutdown();
+  });
+});
+
+function placeTransport() {
+  return createActionTransport({
+    blocks: [block("stone", SUPPORT), block("air", PLACE_TARGET, { boundingBox: "empty", diggable: false })],
+    items: [{ name: "stone", count: 4, slot: 36 }],
+  });
+}
+
+test("place_cell rejects malformed slots and unreadable target/support/inventory", async (t) => {
+  await t.test("slot bound", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+      inventorySlot: 99,
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "invalid_input");
+    await adapter.shutdown();
+  });
+
+  await t.test("empty expected block", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+      expectedPlacedBlock: "",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "invalid_input");
+    await adapter.shutdown();
+  });
+
+  await t.test("target read throws", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.blockAt = () => {
+      throw new Error("world broken");
+    };
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "target_unreadable");
+    await adapter.shutdown();
+  });
+
+  await t.test("support read throws", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const original = bot.blockAt.bind(bot);
+    bot.blockAt = (position: { x: number; y: number; z: number }) => {
+      if (position.x === SUPPORT.x && position.y === SUPPORT.y && position.z === SUPPORT.z) {
+        throw new Error("support broken");
+      }
+      return original(position);
+    };
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "support_unreadable");
+    await adapter.shutdown();
+  });
+
+  await t.test("inventory unreadable", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.inventory.items = () => {
+      throw new Error("inventory broken");
+    };
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "inventory_unreadable");
+    await adapter.shutdown();
+  });
+});
+
+test("place_cell reports equip and placement failures as failures, not success", async (t) => {
+  await t.test("equip not confirmed", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.heldItem = null;
+    bot.failEquip = true;
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "item_equip_unconfirmed");
+    assert.equal(methods(bot).includes("placeBlock"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("place throws", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.placeThrows = true;
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+      inventorySlot: 36,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "sdk_error");
+    assert.equal(bot.getBlock(PLACE_TARGET)?.name, "air");
+    await adapter.shutdown();
+  });
+
+  await t.test("readback unavailable after placement", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const original = bot.blockAt.bind(bot);
+    let targetReads = 0;
+    bot.blockAt = (position: { x: number; y: number; z: number }) => {
+      if (
+        position.x === PLACE_TARGET.x &&
+        position.y === PLACE_TARGET.y &&
+        position.z === PLACE_TARGET.z
+      ) {
+        targetReads += 1;
+        if (targetReads > 2) throw new Error("world gone");
+      }
+      return original(position);
+    };
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+      inventorySlot: 36,
+    });
+    assert.equal(result.status, "unknown");
+    assert.equal(result.effectsKnown, false);
+    await adapter.shutdown();
+  });
+});

@@ -1,0 +1,279 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  block,
+  createActionAdapter,
+  createActionTransport,
+  methods,
+  startActionAdapter,
+} from "./fixtures/action-owner.ts";
+
+const COW = {
+  id: 7,
+  name: "cow",
+  type: "animal",
+  isValid: true,
+  position: { x: 1, y: 64, z: 0 },
+  height: 1.4,
+};
+
+test("hit_entity refuses missing, mistyped, distant or occluded targets", async (t) => {
+  const cases = [
+    {
+      label: "missing entity",
+      request: { entityId: 42 },
+      reason: "entity_gone",
+      entities: [] as (typeof COW)[],
+      blocks: [] as ReturnType<typeof block>[],
+    },
+    {
+      label: "wrong entity name",
+      request: { entityId: 7, expectedName: "pig" },
+      reason: "target_mismatch",
+      entities: [{ ...COW }],
+      blocks: [],
+    },
+    {
+      label: "out of reach",
+      request: { entityId: 7 },
+      reason: "out_of_reach",
+      entities: [{ ...COW, position: { x: 10, y: 64, z: 0 } }],
+      blocks: [],
+    },
+    {
+      label: "occluded",
+      request: { entityId: 7 },
+      reason: "occluded",
+      entities: [{ ...COW }],
+      blocks: [block("stone", { x: 0, y: 65, z: 0 })],
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createActionTransport({
+        entities: item.entities.map((entity) => ({ ...entity })),
+        blocks: [...item.blocks],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.hitEntity(item.request as never);
+      assert.equal(result.status, "rejected");
+      assert.equal(result.stopReason, item.reason);
+      assert.equal(methods(bot).includes("attack"), false);
+      assert.equal(methods(bot).includes("mount"), false);
+      await adapter.shutdown();
+    });
+  }
+});
+
+test("hit_entity sends exactly one attack and does not claim the disappearance as its cause", async () => {
+  const transport = createActionTransport({
+    entities: [{ ...COW }],
+    blocks: [block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false })],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+
+  const result = await adapter.actions.hitEntity({ entityId: 7, expectedName: "cow" });
+
+  assert.equal(result.status, "unknown");
+  assert.equal(result.sdkOutcome, "returned");
+  assert.equal(result.observedOutcome, "confirmed");
+  assert.equal(result.attribution, "observed_but_unattributed");
+  assert.equal(result.stopReason, "effect_unattributed");
+  assert.equal(bot.calls.filter((call) => call.method === "attack").length, 1);
+  assert.equal(methods(bot).includes("mount"), false);
+  assert.equal(methods(bot).includes("setControlState"), false);
+  assert.equal(methods(bot).includes("clearControlStates"), false);
+  assert.deepEqual(result.target, { entityId: 7 });
+  await adapter.shutdown();
+});
+
+test("hit_entity reports an unconfirmed effect when the target stays tracked", async () => {
+  const transport = createActionTransport({
+    entities: [{ ...COW }],
+    blocks: [block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false })],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.attackHasNoEffect = true;
+
+  const result = await adapter.actions.hitEntity({ entityId: 7 });
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "effect_unconfirmed");
+  assert.equal(result.observedOutcome, "not_observed");
+  assert.equal(result.attribution, "not_observed");
+  await adapter.shutdown();
+});
+
+test("hit_entity reports an SDK error without inventing a hit", async () => {
+  const transport = createActionTransport({
+    entities: [{ ...COW }],
+    blocks: [block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false })],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.attackThrows = true;
+
+  const result = await adapter.actions.hitEntity({ entityId: 7 });
+  assert.equal(result.status, "failed");
+  assert.equal(result.stopReason, "sdk_error");
+  assert.equal(result.sdkOutcome, "threw");
+  assert.equal(bot.calls.filter((call) => call.method === "attack").length, 1);
+  await adapter.shutdown();
+});
+
+test("equip places only the requested item in the exact destination", async (t) => {
+  await t.test("hand", async () => {
+    const transport = createActionTransport({
+      items: [
+        { name: "stone", count: 4, slot: 36 },
+        { name: "iron_pickaxe", count: 1, slot: 37 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+
+    const result = await adapter.actions.equip({
+      item: "iron_pickaxe",
+      destination: "hand",
+      inventorySlot: 37,
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(bot.heldItem?.name, "iron_pickaxe");
+    const equipCalls = bot.calls.filter((call) => call.method === "equip");
+    assert.equal(equipCalls.length, 1);
+    assert.equal((equipCalls[0].args[0] as { name: string }).name, "iron_pickaxe");
+    assert.equal(equipCalls[0].args[1], "hand");
+    await adapter.shutdown();
+  });
+
+  await t.test("off-hand", async () => {
+    const transport = createActionTransport({
+      items: [{ name: "shield", count: 1, slot: 38 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+
+    const result = await adapter.actions.equip({
+      item: "shield",
+      destination: "off-hand",
+      inventorySlot: 38,
+    });
+    assert.equal(result.status, "completed");
+    assert.equal((bot.inventory.slots[45] as { name?: string } | null)?.name, "shield");
+    await adapter.shutdown();
+  });
+});
+
+test("equip rejects missing, mismatched and unconfirmed items", async (t) => {
+  await t.test("missing item", async () => {
+    const transport = createActionTransport({
+      items: [{ name: "stone", count: 4, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.equip({ item: "shield", destination: "off-hand" });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "missing_item");
+    assert.equal(methods(bot).includes("equip"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("slot mismatch", async () => {
+    const transport = createActionTransport({
+      items: [{ name: "stone", count: 4, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.equip({
+      item: "shield",
+      destination: "off-hand",
+      inventorySlot: 36,
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "inventory_slot_mismatch");
+    await adapter.shutdown();
+  });
+
+  await t.test("equip not confirmed", async () => {
+    const transport = createActionTransport({
+      items: [{ name: "shield", count: 1, slot: 38 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.failEquip = true;
+    const result = await adapter.actions.equip({
+      item: "shield",
+      destination: "off-hand",
+      inventorySlot: 38,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "equip_unconfirmed");
+    assert.equal(result.observedOutcome, "not_observed");
+    await adapter.shutdown();
+  });
+});
+
+test("dismount refuses when not riding and confirms the actual riding state", async (t) => {
+  await t.test("not mounted", async () => {
+    const transport = createActionTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.dismount({});
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "not_mounted");
+    assert.equal(methods(bot).includes("dismount"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("success", async () => {
+    const transport = createActionTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.vehicle = { ...COW };
+    const result = await adapter.actions.dismount({});
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(bot.vehicle, null);
+    assert.equal(methods(bot).includes("dismount"), true);
+    assert.equal(methods(bot).includes("mount"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("unconfirmed", async () => {
+    const transport = createActionTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.vehicle = { ...COW };
+    bot.failDismount = true;
+    const result = await adapter.actions.dismount({ timeoutMs: 5000 });
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "dismount_unconfirmed");
+    assert.notEqual(bot.vehicle, null);
+    await adapter.shutdown();
+  });
+});
+
+
+test("equip waits briefly for the destination slot to catch up", async () => {
+  const transport = createActionTransport({
+    items: [{ name: "shield", count: 1, slot: 38 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.equipUpdateDelayMs = 150;
+
+  const result = await adapter.actions.equip({
+    item: "shield",
+    destination: "off-hand",
+    inventorySlot: 38,
+  });
+
+  assert.equal(result.status, "completed");
+  assert.equal((bot.inventory.slots[45] as { name?: string } | null)?.name, "shield");
+  await adapter.shutdown();
+});

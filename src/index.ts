@@ -41,12 +41,52 @@ import {
   createMinecraftEventNormalizer,
   createMinecraftEventSource,
   createMinecraftEventSourceView,
+  isMinecraftRawEvent,
   minecraftEntityFact,
   MAX_CHAT_CHARS,
   MINECRAFT_EVENT_TYPES,
   type MinecraftEntityFact,
   type MinecraftEventSourceView,
 } from "./events/source.ts";
+import {
+  createMinecraftActionRuntime,
+  type MinecraftActionContext,
+  type MinecraftActionRuntime,
+} from "./actions/runtime.ts";
+import type { MinecraftActionBotView } from "./actions/bot.ts";
+import type {
+  MinecraftActionDiagnostic,
+  MinecraftActionDiagnosticKind,
+  MinecraftActionPort,
+} from "./actions/types.ts";
+
+export type {
+  MinecraftActionDiagnostic,
+  MinecraftActionDiagnosticKind,
+  MinecraftActionPort,
+  MinecraftActionResult,
+  MinecraftActionStatus,
+  MinecraftActionType,
+  MinecraftBlockFace,
+  MinecraftControlKey,
+  MinecraftControlKeys,
+  MinecraftDismountActionRequest,
+  MinecraftEquipActionRequest,
+  MinecraftEquipmentDestination,
+  MinecraftExpectedEffect,
+  MinecraftHitEntityActionRequest,
+  MinecraftInteractActionRequest,
+  MinecraftInteractTarget,
+  MinecraftLookActionRequest,
+  MinecraftMoveDirection,
+  MinecraftMoveStepActionRequest,
+  MinecraftMineCellActionRequest,
+  MinecraftObservedEffect,
+  MinecraftPlaceCellActionRequest,
+  MinecraftPressKeysActionRequest,
+  MinecraftUseItemActionRequest,
+  MinecraftUseItemTarget,
+} from "./actions/types.ts";
 
 export type {
   MinecraftEventFacts,
@@ -84,6 +124,39 @@ const ENTITY_EVENT_RADIUS = 16;
 const EMPTY_CAPABILITIES: readonly string[] = Object.freeze([]);
 
 /**
+ * Client packet names that carry application gameplay writes. Protocol
+ * handshake, keep-alive and lifecycle packets are deliberately absent.
+ */
+const GAMEPLAY_WRITE_PACKETS: ReadonlySet<string> = new Set([
+  "position",
+  "look",
+  "position_look",
+  "flying",
+  "block_dig",
+  "block_place",
+  "use_item",
+  "use_entity",
+  "arm_animation",
+  "entity_action",
+  "held_item_slot",
+  "steer_vehicle",
+  "player_input",
+  "window_click",
+  "set_creative_slot",
+]);
+
+/**
+ * The locked SDK answers the clientbound login `position` packet with
+ * `position_look`, and may emit `position`/`flying` while the login world is
+ * being established. These are handshake writes, not application actions.
+ */
+const LOGIN_PHYSICS_WRITES: ReadonlySet<string> = new Set([
+  "position",
+  "position_look",
+  "flying",
+]);
+
+/**
  * Core view of this adapter. Capabilities and event types describe the B04
  * observation surface actually implemented by this package.
  */
@@ -95,6 +168,16 @@ export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
     "observation.snapshot",
     "observation.event_source",
     "observation.game_clock",
+    "action.look",
+    "action.press_keys",
+    "action.move_step",
+    "action.mine_cell",
+    "action.place_cell",
+    "action.interact",
+    "action.use_item",
+    "action.hit_entity",
+    "action.equip",
+    "action.dismount",
   ],
   eventTypes: [...MINECRAFT_EVENT_TYPES],
 });
@@ -129,7 +212,9 @@ export interface MinecraftBot {
 
 export type MinecraftBotFactory = (options: MinecraftCreateBotOptions) => MinecraftBot;
 
-type MinecraftOwnedBot = MinecraftBot & MinecraftSnapshotBotView & { readonly time?: unknown };
+type MinecraftOwnedBot = MinecraftBot &
+  MinecraftSnapshotBotView &
+  MinecraftActionBotView & { readonly time?: unknown };
 
 interface MinecraftClientWrite {
   write?: (name: string, params?: unknown) => unknown;
@@ -229,6 +314,16 @@ export interface MinecraftAdapter extends GameAdapterPort {
    * It never converts wall-clock duration or a pause into game ticks.
    */
   sampleGameClock(): MinecraftGameClockSample;
+  /**
+   * Bounded single operations. Each call supplies an exact target and
+   * parameters; the adapter never chooses a target, tool, item or route.
+   */
+  readonly actions: MinecraftActionPort;
+  /**
+   * Bounded diagnostics for dropped writes, rejected concurrent actions,
+   * unconfirmed control releases and environment changes during an action.
+   */
+  readActionDiagnostics(): readonly MinecraftActionDiagnostic[];
   /**
    * Builds the L4 view for composition-supplied `portId`/`scopeId`. The view
    * reads the same connection and environment state as the Core view.
@@ -367,22 +462,52 @@ function isImplicitRespawnWrite(name: string, params: unknown): boolean {
   return (record.actionId ?? record.payload) === 0;
 }
 
+type WriteGuardDecision =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false;
+      readonly detail: string;
+      readonly kind: MinecraftActionDiagnosticKind;
+    };
+
 /**
- * Mineflayer's `respawn` option covers its health plugin, but the locked
- * 4.39.0 game plugin still writes a respawn client command for the creative
- * win_game notification. The adapter owns the connection and never exposes
- * the bot, so it drops that SDK-originated packet at the per-bot write seam.
- * The bot's public API is unchanged.
+ * Installs the per-connection write seam.
+ *
+ * B03 drops the SDK's creative win_game respawn command. B05 additionally
+ * fails closed for application gameplay packets unless the connection is
+ * current and ready (login physics writes are the narrow handshake
+ * exception). Every drop is recorded with a diagnostic reason.
  */
-function suppressImplicitRespawn(bot: MinecraftBot): void {
+function installConnectionWriteGuard(
+  bot: MinecraftBot,
+  decide: (packet: string) => WriteGuardDecision,
+  onDrop: (
+    packet: string,
+    decision: Extract<WriteGuardDecision, { readonly allowed: false }>
+  ) => void
+): void {
   const client = (bot as MinecraftBotWithClient)._client;
   if (!client || typeof client.write !== "function") return;
   const write = client.write.bind(client);
   client.write = (name: string, params?: unknown) => {
-    if (isImplicitRespawnWrite(name, params)) return false;
+    if (isImplicitRespawnWrite(name, params)) {
+      onDrop(name, {
+        allowed: false,
+        kind: "implicit_respawn_blocked",
+        detail: "dropped implicit client_command respawn",
+      });
+      return false;
+    }
+    if (!GAMEPLAY_WRITE_PACKETS.has(name)) return write(name, params);
+    const decision = decide(name);
+    if (!decision.allowed) {
+      onDrop(name, decision);
+      return false;
+    }
     return write(name, params);
   };
 }
+
 
 /**
  * Mineflayer's protocol client schedules its own 30s socket destroy after
@@ -426,6 +551,40 @@ export function createMinecraftAdapter(
     now,
   });
   const eventSource = createMinecraftEventSourceView(ownerEventSource);
+  const actionRuntime: MinecraftActionRuntime = createMinecraftActionRuntime({
+    adapterId: ADAPTER_ID,
+    ownerId: ownerToken,
+    now,
+    readContext: () => actionContext(),
+    isCurrent: (context) => actionContextIsCurrent(context),
+    captureSnapshot: () => captureSnapshot(),
+    subscribeEvents: (listener) =>
+      ownerEventSource.subscribe((raw) => {
+        if (isMinecraftRawEvent(raw, ADAPTER_ID)) listener(raw);
+      }),
+  });
+
+  function actionContext(): MinecraftActionContext {
+    return {
+      state,
+      connectionToken: active?.token ?? null,
+      bot: state === "ready" && active !== null ? active.bot : null,
+      sourceEpoch,
+      environmentRevision: environmentRevision(),
+      dimension: environmentDimension(),
+    };
+  }
+
+  function actionContextIsCurrent(context: MinecraftActionContext): boolean {
+    return (
+      state === "ready" &&
+      active !== null &&
+      active.token === context.connectionToken &&
+      sourceEpoch === context.sourceEpoch &&
+      environmentDimension() === context.dimension &&
+      environmentRevision() === context.environmentRevision
+    );
+  }
 
   let state: ConnectionState = "idle";
   let active: Connection | null = null;
@@ -515,6 +674,7 @@ export function createMinecraftAdapter(
     connectionEnded = true;
 
     if (wasActive) {
+      actionRuntime.abortActive("connection_lost", "the connection ended during an action");
       lastTerminationReason ??= describeReason(reason);
       ownerEventSource.record({
         type: "connection.ended",
@@ -571,6 +731,10 @@ export function createMinecraftAdapter(
             previous !== UNKNOWN_DIMENSION &&
             observedDimension !== previous
           ) {
+            actionRuntime.abortActive(
+              "environment_changed",
+              "the dimension changed during an action"
+            );
             ownerEventSource.record({
               type: "connection.dimension_changed",
               from: previous,
@@ -580,6 +744,7 @@ export function createMinecraftAdapter(
         },
         kicked: (reason?: unknown) => {
           if (!isActive(connection)) return;
+          actionRuntime.abortActive("connection_lost", "the connection was kicked during an action");
           const reasonText = describeReason(reason);
           const message = `connection was kicked: ${reasonText}`;
           ownerEventSource.record({ type: "connection.kicked", reason: reasonText });
@@ -854,7 +1019,6 @@ export function createMinecraftAdapter(
         return;
       }
 
-      suppressImplicitRespawn(created);
       sourceEpoch += 1;
       observedDimension = UNKNOWN_DIMENSION;
       observedVersion = null;
@@ -863,6 +1027,36 @@ export function createMinecraftAdapter(
       ownedBot = created;
       const connection = createConnection(created);
       active = connection;
+      installConnectionWriteGuard(
+        created,
+        (packet) => {
+          if (isActive(connection) && state === "ready") {
+            return { allowed: true };
+          }
+          if (isActive(connection) && state === "starting" && LOGIN_PHYSICS_WRITES.has(packet)) {
+            return { allowed: true };
+          }
+          if (!isActive(connection)) {
+            return {
+              allowed: false,
+              kind: "write_blocked_stale_connection",
+              detail: `dropped ${packet} from a retired connection`,
+            };
+          }
+          return {
+            allowed: false,
+            kind: "write_blocked_not_ready",
+            detail: `dropped ${packet} while the connection is ${state}`,
+          };
+        },
+        (packet, decision) => {
+          actionRuntime.recordDiagnostic({
+            kind: decision.kind,
+            packet,
+            detail: decision.detail,
+          });
+        }
+      );
       attach(connection);
 
       // A transport that spawns synchronously during attach may have settled
@@ -887,6 +1081,7 @@ export function createMinecraftAdapter(
   function shutdown(): Promise<void> {
     if (shutdownAttempt) return shutdownAttempt;
     eventsClosing = true;
+    actionRuntime.stop("the adapter owner is shutting down");
     if (closedBy === null) closedBy = "owner";
     if (state === "idle") {
       state = "ended";
@@ -965,6 +1160,8 @@ export function createMinecraftAdapter(
     readEnvironmentIdentity,
     captureSnapshot,
     sampleGameClock,
+    actions: actionRuntime.port,
+    readActionDiagnostics: () => actionRuntime.diagnostics(),
     eventSource,
     createEventNormalizer,
     getSkillAdapterPort,

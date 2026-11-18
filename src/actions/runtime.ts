@@ -1,0 +1,740 @@
+/**
+ * B05 action runtime: admission, one-at-a-time ownership, bounded
+ * cancellation, control leases, evidence assembly and diagnostics.
+ *
+ * The runtime never exposes the SDK bot. It is the single place that decides
+ * whether a requested operation may start, and the single place that turns a
+ * primitive's observations into a short-lived action receipt.
+ */
+
+import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type { MinecraftRawEvent } from "../events/source.ts";
+import type { MinecraftActionBotView } from "./bot.ts";
+import {
+  executeDismount,
+  executeEquip,
+  executeHitEntity,
+  executeInteract,
+  executeLook,
+  executeMineCell,
+  executeMoveStep,
+  executePlaceCell,
+  executePressKeys,
+  executeUseItem,
+} from "./primitives.ts";
+import { describeError } from "./targets.ts";
+import {
+  MinecraftActionInterruption,
+  MinecraftActionRejection,
+  type MinecraftActionAbortCause,
+  type MinecraftActionExecution,
+  type MinecraftActionExecutor,
+  type MinecraftActionOutcome,
+  type MinecraftControlLease,
+} from "./execution.ts";
+import type {
+  MinecraftActionDiagnostic,
+  MinecraftActionPort,
+  MinecraftActionResult,
+  MinecraftActionStatus,
+  MinecraftActionType,
+  MinecraftControlKey,
+  MinecraftControlLeaseReport,
+} from "./types.ts";
+
+export type MinecraftOwnerState = "idle" | "starting" | "ready" | "closing" | "ended";
+
+export interface MinecraftActionContext {
+  readonly state: MinecraftOwnerState;
+  readonly connectionToken: object | null;
+  readonly bot: MinecraftActionBotView | null;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+  readonly dimension: string;
+}
+
+export interface MinecraftActionRunRequest {
+  readonly actionType: MinecraftActionType;
+  readonly target: Readonly<Record<string, unknown>> | null;
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftActionRuntimeOptions {
+  readonly adapterId: string;
+  readonly ownerId: string;
+  readonly now: () => number;
+  readonly readContext: () => MinecraftActionContext;
+  readonly isCurrent: (context: MinecraftActionContext) => boolean;
+  readonly captureSnapshot: () => MinecraftObservationSnapshot;
+  readonly subscribeEvents: (
+    listener: (event: MinecraftRawEvent) => void
+  ) => Promise<() => void>;
+}
+
+export interface MinecraftActionRuntime {
+  readonly port: MinecraftActionPort;
+  run(
+    request: MinecraftActionRunRequest,
+    execute: MinecraftActionExecutor
+  ): Promise<MinecraftActionResult>;
+  /** Stops an in-flight action and releases its controls synchronously. */
+  abortActive(cause: MinecraftActionAbortCause, detail: string): void;
+  /** Rejects new actions and stops the current one. */
+  stop(detail: string): void;
+  diagnostics(): readonly MinecraftActionDiagnostic[];
+  recordDiagnostic(diagnostic: Omit<MinecraftActionDiagnostic, "at">): void;
+}
+
+const MAX_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_DIAGNOSTICS = 32;
+const MAX_EVENT_REFS = 32;
+const MAX_DIAGNOSTIC_TEXT = 512;
+
+function truncateText(value: string, max = MAX_DIAGNOSTIC_TEXT): string {
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+function resolveTimeout(requested: number | undefined): number | null {
+  if (requested === undefined) return DEFAULT_TIMEOUT_MS;
+  if (
+    typeof requested !== "number" ||
+    !Number.isFinite(requested) ||
+    requested < 1 ||
+    requested > MAX_TIMEOUT_MS
+  ) {
+    return null;
+  }
+  return Math.round(requested);
+}
+
+interface ActiveAction {
+  readonly actionId: string;
+  readonly actionType: MinecraftActionType;
+  readonly controller: AbortController;
+  cause: MinecraftActionAbortCause | null;
+  lease: MinecraftControlLease | null;
+  environmentDiagnosticRecorded: boolean;
+}
+
+function createControlLease(
+  bot: MinecraftActionBotView,
+  keys: readonly MinecraftControlKey[],
+  onDiagnostic: (key: MinecraftControlKey, error: unknown) => void
+): MinecraftControlLease {
+  let report: MinecraftControlLeaseReport | null = null;
+  return Object.freeze({
+    keys: Object.freeze([...keys]),
+    release(): MinecraftControlLeaseReport {
+      if (report !== null) return report;
+      const unconfirmedKeys: MinecraftControlKey[] = [];
+      for (const key of keys) {
+        try {
+          bot.setControlState?.(key, false);
+          if (typeof bot.getControlState !== "function") {
+            unconfirmedKeys.push(key);
+            onDiagnostic(key, "control state has no readback");
+          } else if (bot.getControlState(key) !== false) {
+            unconfirmedKeys.push(key);
+            onDiagnostic(key, "control state is still true after release");
+          }
+        } catch (error) {
+          unconfirmedKeys.push(key);
+          onDiagnostic(key, error);
+        }
+      }
+      report = Object.freeze({
+        keys: Object.freeze([...keys]),
+        released: true,
+        releaseConfirmed: unconfirmedKeys.length === 0,
+        unconfirmedKeys: Object.freeze([...unconfirmedKeys]),
+      });
+      return report;
+    },
+  });
+}
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new MinecraftActionInterruption("aborted", "the action was interrupted"));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new MinecraftActionInterruption("aborted", "the action was interrupted"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+type RawOutcome =
+  | { readonly kind: "rejected"; readonly error: MinecraftActionRejection }
+  | { readonly kind: "interrupted"; readonly error: MinecraftActionInterruption }
+  | { readonly kind: "failed"; readonly error: unknown }
+  | { readonly kind: "outcome"; readonly outcome: MinecraftActionOutcome };
+
+export function createMinecraftActionRuntime(
+  options: MinecraftActionRuntimeOptions
+): MinecraftActionRuntime {
+  const diagnostics: MinecraftActionDiagnostic[] = [];
+  const abortListeners = new Set<(cause: MinecraftActionAbortCause, detail: string) => void>();
+  let active: ActiveAction | null = null;
+  let stopping = false;
+  let sequence = 0;
+
+  function recordDiagnostic(entry: Omit<MinecraftActionDiagnostic, "at">): void {
+    diagnostics.push(Object.freeze({ at: options.now(), ...entry }));
+    if (diagnostics.length > MAX_DIAGNOSTICS) {
+      diagnostics.splice(0, diagnostics.length - MAX_DIAGNOSTICS);
+    }
+  }
+
+  function nextActionId(context: MinecraftActionContext): string {
+    sequence += 1;
+    return `${options.adapterId}:${options.ownerId}:${context.sourceEpoch}:action:${sequence}`;
+  }
+
+  function baseReceipt(
+    actionId: string,
+    request: MinecraftActionRunRequest,
+    context: MinecraftActionContext,
+    status: MinecraftActionStatus,
+    stopReason: string | null,
+    summary: string
+  ): MinecraftActionResult {
+    return Object.freeze({
+      actionId,
+      actionType: request.actionType,
+      status,
+      acceptedAt: null,
+      startedAt: null,
+      returnedAt: options.now(),
+      sourceEpoch: context.sourceEpoch,
+      environmentRevision: context.environmentRevision,
+      dimension: context.dimension,
+      target: request.target === null ? null : Object.freeze({ ...request.target }),
+      inputs: Object.freeze({ ...request.inputs }),
+      sdkOutcome: "not_invoked",
+      observedOutcome: "not_observed",
+      stopReason,
+      expectedEffects: Object.freeze([]),
+      observedEffects: Object.freeze([]),
+      effectsKnown: true,
+      attribution: "not_observed",
+      beforeCaptureId: null,
+      afterCaptureId: null,
+      sourceEventIds: Object.freeze([]),
+      eventSequences: Object.freeze([]),
+      evidenceRefs: Object.freeze([]),
+      resourceChanges: Object.freeze([]),
+      controlState: null,
+      diagnostics: Object.freeze([]),
+      summary,
+    });
+  }
+
+  async function run(
+    request: MinecraftActionRunRequest,
+    execute: MinecraftActionExecutor
+  ): Promise<MinecraftActionResult> {
+    const contextAtCall = options.readContext();
+    const actionId = nextActionId(contextAtCall);
+
+    if (request.signal?.aborted) {
+      return baseReceipt(
+        actionId,
+        request,
+        contextAtCall,
+        "cancelled",
+        "aborted",
+        `${request.actionType} was not started: the request was already aborted`
+      );
+    }
+
+    const timeoutMs = resolveTimeout(request.timeoutMs);
+    if (timeoutMs === null) {
+      return baseReceipt(
+        actionId,
+        request,
+        contextAtCall,
+        "rejected",
+        "invalid_input",
+        `${request.actionType} rejected: timeoutMs must be between 1 and ${MAX_TIMEOUT_MS}`
+      );
+    }
+
+    if (stopping) {
+      return baseReceipt(
+        actionId,
+        request,
+        contextAtCall,
+        "rejected",
+        "not_ready",
+        `${request.actionType} rejected: the adapter is shutting down`
+      );
+    }
+
+    const context = contextAtCall;
+    const bot = context.bot;
+    if (
+      context.state !== "ready" ||
+      bot === null ||
+      context.connectionToken === null
+    ) {
+      return baseReceipt(
+        actionId,
+        request,
+        contextAtCall,
+        "rejected",
+        "not_ready",
+        `${request.actionType} rejected: the adapter is not ready`
+      );
+    }
+
+    if (active !== null) {
+      recordDiagnostic({
+        kind: "concurrent_action_rejected",
+        detail: truncateText(
+          `${request.actionType} rejected while ${active.actionType} (${active.actionId}) was in flight`
+        ),
+        actionId,
+        actionType: request.actionType,
+      });
+      return baseReceipt(
+        actionId,
+        request,
+        contextAtCall,
+        "rejected",
+        "action_in_progress",
+        `${request.actionType} rejected: another action is in progress`
+      );
+    }
+
+    const acceptedAt = options.now();
+    const controller = new AbortController();
+    const action: ActiveAction = {
+      actionId,
+      actionType: request.actionType,
+      controller,
+      cause: null,
+      lease: null,
+      environmentDiagnosticRecorded: false,
+    };
+    active = action;
+
+    let startedAt: number | null = null;
+    let beforeCapture: MinecraftObservationSnapshot | null = null;
+    let afterCapture: MinecraftObservationSnapshot | null = null;
+    let eventUnsubscribe: (() => void) | null = null;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    const events: MinecraftRawEvent[] = [];
+    let raw: RawOutcome;
+
+    function abort(cause: MinecraftActionAbortCause, detail: string): void {
+      if (controller.signal.aborted) return;
+      action.cause = cause;
+      action.lease?.release();
+      controller.abort(new Error(detail));
+    }
+
+    const requestAbort = (): void => abort("aborted", "request signal aborted");
+    const ownerAbort = (cause: MinecraftActionAbortCause, detail: string): void =>
+      abort(cause, detail);
+    abortListeners.add(ownerAbort);
+
+    try {
+      beforeCapture = options.captureSnapshot();
+      eventUnsubscribe = await options.subscribeEvents((event) => {
+        if (events.length < MAX_EVENT_REFS) events.push(event);
+      });
+      if (request.signal?.aborted) requestAbort();
+      request.signal?.addEventListener("abort", requestAbort, { once: true });
+      timeoutTimer = setTimeout(() => abort("timeout", "action timeout"), timeoutMs);
+
+      const deadline = options.now() + timeoutMs;
+      const execution: MinecraftActionExecution = Object.freeze({
+        actionId,
+        actionType: request.actionType,
+        bot,
+        signal: controller.signal,
+        deadline,
+        now: options.now,
+        markStarted(): void {
+          if (startedAt === null) startedAt = options.now();
+        },
+        abortCause: () => action.cause,
+        checkContext(): void {
+          if (!options.isCurrent(context)) {
+            if (!action.environmentDiagnosticRecorded) {
+              action.environmentDiagnosticRecorded = true;
+              recordDiagnostic({
+                kind: "environment_changed_during_action",
+                detail: truncateText(
+                  "connection or environment changed during the action"
+                ),
+                actionId,
+                actionType: request.actionType,
+              });
+            }
+            abort("environment_changed", "connection or environment changed during the action");
+            throw new MinecraftActionInterruption(
+              "environment_changed",
+              "the connection or environment changed during the action"
+            );
+          }
+        },
+        sleep(ms: number): Promise<void> {
+          return sleepWithSignal(ms, controller.signal);
+        },
+        acquireControls(keys: readonly MinecraftControlKey[]): MinecraftControlLease {
+          const lease = createControlLease(bot, keys, (key, error) => {
+            recordDiagnostic({
+              kind: "control_release_unconfirmed",
+              detail: truncateText(`failed to release control ${key}: ${describeError(error)}`),
+              actionId,
+              actionType: request.actionType,
+            });
+          });
+          if (typeof bot.setControlState !== "function") {
+            throw new MinecraftActionRejection(
+              "unsupported",
+              "the transport does not support control states"
+            );
+          }
+          // Assign the lease before pressing so a failure part-way through the
+          // key list still releases the keys already pressed.
+          action.lease = lease;
+          try {
+            for (const key of keys) bot.setControlState(key, true);
+          } catch (error) {
+            lease.release();
+            throw error;
+          }
+          return lease;
+        },
+      });
+
+      try {
+        raw = { kind: "outcome", outcome: await execute(execution) };
+      } catch (error) {
+        raw =
+          error instanceof MinecraftActionRejection
+            ? { kind: "rejected", error }
+            : error instanceof MinecraftActionInterruption
+              ? { kind: "interrupted", error }
+              : { kind: "failed", error };
+      }
+    } catch (error) {
+      raw =
+        error instanceof MinecraftActionRejection
+          ? { kind: "rejected", error }
+          : error instanceof MinecraftActionInterruption
+            ? { kind: "interrupted", error }
+            : { kind: "failed", error };
+    } finally {
+      abortListeners.delete(ownerAbort);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      request.signal?.removeEventListener("abort", requestAbort);
+      try {
+        afterCapture = options.captureSnapshot();
+      } catch {
+        afterCapture = null;
+      }
+      try {
+        eventUnsubscribe?.();
+      } catch {
+        // Unsubscribe is idempotent and diagnostic-only here.
+      }
+      action.lease?.release();
+      active = null;
+    }
+
+    const evidenceRefs = (extra: readonly string[] = []): string[] => {
+      const refs: string[] = [];
+      if (beforeCapture) refs.push(`capture:${beforeCapture.captureId}`);
+      if (afterCapture) refs.push(`capture:${afterCapture.captureId}`);
+      for (const event of events) refs.push(`event:${event.sourceEventId}`);
+      for (const ref of extra) refs.push(ref);
+      return refs;
+    };
+
+    const captureIds = {
+      beforeCaptureId: beforeCapture?.captureId ?? null,
+      afterCaptureId: afterCapture?.captureId ?? null,
+    };
+
+    switch (raw.kind) {
+      case "rejected":
+        return Object.freeze({
+          ...baseReceipt(
+            actionId,
+            request,
+            context,
+            "rejected",
+            raw.error.stopReason,
+            truncateText(raw.error.message)
+          ),
+          acceptedAt,
+          ...captureIds,
+          sourceEventIds: Object.freeze(events.map((event) => event.sourceEventId)),
+          eventSequences: Object.freeze(events.map((event) => event.sequence)),
+          evidenceRefs: Object.freeze(evidenceRefs()),
+        });
+      case "interrupted": {
+        const started = startedAt !== null;
+        return Object.freeze({
+          ...baseReceipt(
+            actionId,
+            request,
+            context,
+            started ? "unknown" : "cancelled",
+            raw.error.cause,
+            `${request.actionType} was interrupted (${raw.error.cause}); the game effect can be unconfirmed`
+          ),
+          acceptedAt,
+          startedAt,
+          observedOutcome: "unknown",
+          sdkOutcome: started ? "unknown" : "not_invoked",
+          effectsKnown: !started,
+          attribution: "unknown",
+          ...captureIds,
+          sourceEventIds: Object.freeze(events.map((event) => event.sourceEventId)),
+          eventSequences: Object.freeze(events.map((event) => event.sequence)),
+          evidenceRefs: Object.freeze(evidenceRefs()),
+          controlState: action.lease?.release() ?? null,
+        });
+      }
+      case "failed": {
+        const started = startedAt !== null;
+        return Object.freeze({
+          ...baseReceipt(
+            actionId,
+            request,
+            context,
+            started ? "unknown" : "failed",
+            "sdk_error",
+            truncateText(`${request.actionType} failed: ${describeError(raw.error)}`)
+          ),
+          acceptedAt,
+          startedAt,
+          sdkOutcome: started ? "threw" : "not_invoked",
+          observedOutcome: "unknown",
+          effectsKnown: !started,
+          attribution: "unknown",
+          ...captureIds,
+          sourceEventIds: Object.freeze(events.map((event) => event.sourceEventId)),
+          eventSequences: Object.freeze(events.map((event) => event.sequence)),
+          evidenceRefs: Object.freeze(evidenceRefs()),
+          controlState: action.lease?.release() ?? null,
+        });
+      }
+      case "outcome": {
+        const outcome = raw.outcome;
+        const release = outcome.controlState ?? action.lease?.release() ?? null;
+        const releaseUnconfirmed = release !== null && !release.releaseConfirmed;
+        const status: MinecraftActionStatus = releaseUnconfirmed ? "unknown" : outcome.status;
+        const stopReason = releaseUnconfirmed
+          ? "control_release_unconfirmed"
+          : outcome.stopReason;
+        const receiptDiagnostics = [...(outcome.diagnostics ?? [])];
+        if (releaseUnconfirmed && release) {
+          receiptDiagnostics.push(
+            `control release unconfirmed: ${release.unconfirmedKeys.join(", ")}`
+          );
+        }
+        return Object.freeze({
+          ...baseReceipt(actionId, request, context, status, stopReason, outcome.summary),
+          acceptedAt,
+          startedAt,
+          sdkOutcome: outcome.sdkOutcome,
+          observedOutcome: outcome.observedOutcome,
+          expectedEffects: outcome.expectedEffects,
+          observedEffects: outcome.observedEffects,
+          effectsKnown: releaseUnconfirmed ? false : outcome.effectsKnown,
+          attribution: outcome.attribution,
+          ...captureIds,
+          sourceEventIds: Object.freeze(events.map((event) => event.sourceEventId)),
+          eventSequences: Object.freeze(events.map((event) => event.sequence)),
+          evidenceRefs: Object.freeze(evidenceRefs(outcome.evidenceRefs)),
+          resourceChanges: Object.freeze([...(outcome.resourceChanges ?? [])]),
+          controlState: release,
+          diagnostics: Object.freeze(receiptDiagnostics),
+        });
+      }
+    }
+  }
+
+  function abortActive(cause: MinecraftActionAbortCause, detail: string): void {
+    if (active === null) return;
+    if (cause === "environment_changed" && !active.environmentDiagnosticRecorded) {
+      active.environmentDiagnosticRecorded = true;
+      recordDiagnostic({
+        kind: "environment_changed_during_action",
+        detail: truncateText(detail),
+        actionId: active.actionId,
+        actionType: active.actionType,
+      });
+    }
+    for (const listener of [...abortListeners]) {
+      try {
+        listener(cause, detail);
+      } catch {
+        // A diagnostic observer must not break shutdown.
+      }
+    }
+  }
+
+  function stop(detail: string): void {
+    stopping = true;
+    abortActive("shutdown", detail);
+  }
+
+  function requestFor(
+    actionType: MinecraftActionType,
+    target: Readonly<Record<string, unknown>> | null,
+    inputs: Readonly<Record<string, unknown>>,
+    request: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ): MinecraftActionRunRequest {
+    return {
+      actionType,
+      target,
+      inputs,
+      ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+    };
+  }
+
+  const portShape: MinecraftActionPort = {
+    look: (request) =>
+      run(
+        requestFor("look", null, { yaw: request.yaw, pitch: request.pitch }, request),
+        (execution) => executeLook(execution, request)
+      ),
+    pressKeys: (request) =>
+      run(
+        requestFor(
+          "press_keys",
+          null,
+          { keys: request.keys, durationMs: request.durationMs },
+          request
+        ),
+        (execution) => executePressKeys(execution, request)
+      ),
+    moveStep: (request) =>
+      run(
+        requestFor(
+          "move_step",
+          null,
+          {
+            direction: request.direction,
+            distance: request.distance,
+            maxDurationMs: request.maxDurationMs,
+          },
+          request
+        ),
+        (execution) => executeMoveStep(execution, request)
+      ),
+    mineCell: (request) =>
+      run(
+        requestFor(
+          "mine_cell",
+          { position: request.position },
+          {
+            position: request.position,
+            expectedBlock: request.expectedBlock,
+            expectedStateId: request.expectedStateId,
+            tool: request.tool,
+          },
+          request
+        ),
+        (execution) => executeMineCell(execution, request)
+      ),
+    placeCell: (request) =>
+      run(
+        requestFor(
+          "place_cell",
+          { position: request.position, support: request.support, face: request.face },
+          {
+            position: request.position,
+            support: request.support,
+            face: request.face,
+            item: request.item,
+            inventorySlot: request.inventorySlot,
+            expectedPlacedBlock: request.expectedPlacedBlock,
+          },
+          request
+        ),
+        (execution) => executePlaceCell(execution, request)
+      ),
+    interact: (request) =>
+      run(
+        requestFor(
+          "interact",
+          request.target.kind === "block"
+            ? { kind: "block", position: request.target.position }
+            : { kind: "entity", entityId: request.target.entityId },
+          { target: request.target, item: request.item, inventorySlot: request.inventorySlot },
+          request
+        ),
+        (execution) => executeInteract(execution, request)
+      ),
+    useItem: (request) =>
+      run(
+        requestFor(
+          "use_item",
+          request.target.kind === "block"
+            ? { kind: "block", position: request.target.position }
+            : { kind: "self" },
+          { item: request.item, inventorySlot: request.inventorySlot, target: request.target },
+          request
+        ),
+        (execution) => executeUseItem(execution, request)
+      ),
+    hitEntity: (request) =>
+      run(
+        requestFor(
+          "hit_entity",
+          { entityId: request.entityId },
+          { entityId: request.entityId, expectedName: request.expectedName },
+          request
+        ),
+        (execution) => executeHitEntity(execution, request)
+      ),
+    equip: (request) =>
+      run(
+        requestFor(
+          "equip",
+          { destination: request.destination },
+          {
+            item: request.item,
+            destination: request.destination,
+            inventorySlot: request.inventorySlot,
+          },
+          request
+        ),
+        (execution) => executeEquip(execution, request)
+      ),
+    dismount: (request) =>
+      run(
+        requestFor("dismount", null, {}, request),
+        (execution) => executeDismount(execution)
+      ),
+  };
+  const port = Object.freeze(portShape);
+
+  return Object.freeze({
+    port,
+    run,
+    abortActive,
+    stop,
+    diagnostics: () => Object.freeze([...diagnostics]),
+    recordDiagnostic,
+  });
+}

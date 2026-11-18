@@ -11,6 +11,8 @@
  * its client and its private caches never leave the package.
  */
 
+import { Vec3 } from "vec3";
+
 export interface MinecraftVec3 {
   readonly x: number;
   readonly y: number;
@@ -453,7 +455,7 @@ function nearbyBlockObservation(
   }
   let block: unknown;
   try {
-    block = bot.blockAt(position);
+    block = bot.blockAt(new Vec3(position.x, position.y, position.z));
   } catch (error) {
     return observation(
       {

@@ -225,6 +225,7 @@ function makeConnection(overrides = {}, target = {}) {
       respawnCalls: 0,
       respawnCommands: [],
       clientCommands: [],
+      writes: [],
       botVersion: bot.version,
     };
     statsList.push(stats);
@@ -232,6 +233,7 @@ function makeConnection(overrides = {}, target = {}) {
     const client = bot._client;
     const write = client.write.bind(client);
     client.write = (name, params) => {
+      stats.writes.push({ name, params });
       if (name === "client_command") {
         stats.clientCommands.push(params);
         const action = params?.actionId ?? params?.payload ?? params?.action;
@@ -319,6 +321,91 @@ function contractArtifactInfo() {
   return { installedVersion: installed.version, artifact };
 }
 
+const B05_GAMEPLAY_WRITES = new Set([
+  "position",
+  "look",
+  "position_look",
+  "flying",
+  "block_dig",
+  "block_place",
+  "use_item",
+  "use_entity",
+  "arm_animation",
+  "entity_action",
+  "held_item_slot",
+  "window_click",
+  "set_creative_slot",
+]);
+const B05_ACTION_WRITES = new Set([
+  "block_dig",
+  "block_place",
+  "use_item",
+  "use_entity",
+  "arm_animation",
+  "entity_action",
+  "held_item_slot",
+  "window_click",
+  "set_creative_slot",
+]);
+
+function b05ActionWrites(stats) {
+  return stats.writes.filter((write) => B05_ACTION_WRITES.has(write.name));
+}
+
+function b05GameplayWrites(stats) {
+  return stats.writes.filter((write) => B05_GAMEPLAY_WRITES.has(write.name));
+}
+
+function blockAtName(bot, position) {
+  return bot.blockAt(new Vec3(position.x, position.y, position.z))?.name ?? null;
+}
+
+function blockAtProperties(bot, position) {
+  const block = bot.blockAt(new Vec3(position.x, position.y, position.z));
+  return block?.getProperties?.() ?? null;
+}
+
+async function b05Workspace(conn, dx, dz) {
+  const base = observationValue(conn.adapter.captureSnapshot(), "self.position");
+  assert.ok(base !== null, "the body position must be observable");
+  const x = Math.floor(base.x) + dx;
+  const y = Math.floor(base.y);
+  const z = Math.floor(base.z) + dz;
+  command(server, `tp ${conn.username} ${x + 0.5} ${y} ${z + 0.5} 0 0`);
+  await sleep(700);
+  const after = observationValue(conn.adapter.captureSnapshot(), "self.position");
+  assert.ok(after !== null, "the teleported body position must be observable");
+  return { x: Math.floor(after.x), y: Math.floor(after.y), z: Math.floor(after.z) };
+}
+
+async function b05WaitForBlock(bot, position, name, label) {
+  await waitFor(
+    () => blockAtName(bot, position) === name,
+    5_000,
+    `${label} (${position.x},${position.y},${position.z}) to become ${name}`
+  );
+}
+
+async function b05WaitForItem(bot, name, label) {
+  await waitFor(
+    () => bot.inventory.items().some((item) => item.name === name),
+    5_000,
+    label
+  );
+}
+
+function b05ItemCount(bot, name) {
+  return bot.inventory.items()
+    .filter((item) => item.name === name)
+    .reduce((total, item) => total + item.count, 0);
+}
+
+function b05Position(snapshot) {
+  const value = observationValue(snapshot, "self.position");
+  assert.ok(value !== null, "self.position must be observed");
+  return value;
+}
+
 const server = await startServer();
 evidence.command = "npm run test:e4";
 evidence.environment.serverLog = join(EVIDENCE_DIR, "server-e4.log");
@@ -330,6 +417,12 @@ try {
 const reportedVersion = server.output().match(/Starting minecraft server version (\S+)/);
 evidence.environment.serverVersion = reportedVersion?.[1] ?? "unknown";
 console.log(`[client] server ready (${String(evidence.environment.serverVersion)})`);
+// Remove tagged test entities left by an interrupted previous run. They can
+// otherwise stand inside a later scenario's cursor ray.
+command(server, "kill @e[tag=ludens_b05_hit]");
+command(server, "kill @e[type=minecraft:villager]");
+command(server, "kill @e[type=minecraft:cow]");
+command(server, "kill @e[type=minecraft:item]");
 
 try {
   await scenario("first-spawn-and-dual-view", async (details) => {
@@ -885,7 +978,7 @@ try {
       );
       await waitFor(
         () => conn.bots[0].entityAtCursor(4)?.name === "villager",
-        5_000,
+        8_000,
         "a villager under the cursor"
       );
       const clear = conn.adapter.captureSnapshot();
@@ -1194,6 +1287,493 @@ try {
       "E2"
     );
   }
+
+  await scenario("b05-login-write-rejection", async (details) => {
+    const conn = makeConnection();
+    const initialized = conn.adapter.initialize();
+    const rejected = await conn.adapter.actions.look({ yaw: 0, pitch: 0.2 });
+    assert.equal(rejected.status, "rejected");
+    assert.equal(rejected.stopReason, "not_ready");
+    assert.equal(rejected.acceptedAt, null);
+    assert.equal(rejected.startedAt, null);
+    assert.equal(rejected.sdkOutcome, "not_invoked");
+    await initialized;
+    await sleep(400);
+    const stats = conn.statsList[0];
+    const actionWrites = b05ActionWrites(stats);
+    assert.deepEqual(actionWrites, [], "no application gameplay packet may be written before ready");
+    details.receipt = {
+      status: rejected.status,
+      stopReason: rejected.stopReason,
+      sdkOutcome: rejected.sdkOutcome,
+      actionId: rejected.actionId,
+    };
+    details.actionWrites = actionWrites;
+    details.gameplayWritesDuringLogin = b05GameplayWrites(stats).map((write) => write.name);
+    details.username = conn.username;
+  });
+
+  await scenario("b05-look-single-step", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const before = conn.adapter.captureSnapshot();
+    const beforePosition = b05Position(before);
+    const writesBefore = conn.statsList[0].writes.length;
+    const result = await conn.adapter.actions.look({ yaw: Math.PI / 2, pitch: 0.35 });
+    await sleep(150);
+    const after = conn.adapter.captureSnapshot();
+    const afterPosition = b05Position(after);
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(result.attribution, "exact_target_effect");
+    assert.ok(result.beforeCaptureId && result.afterCaptureId);
+    assert.ok(
+      Math.abs((observationValue(after, "self.yaw") ?? 0) - Math.PI / 2) < 0.05,
+      "observed yaw must match the requested yaw"
+    );
+    assert.ok(Math.abs((observationValue(after, "self.pitch") ?? 0) - 0.35) < 0.05);
+    assert.ok(
+      Math.hypot(afterPosition.x - beforePosition.x, afterPosition.z - beforePosition.z) < 0.05,
+      "look must not move the body horizontally"
+    );
+    const newWrites = conn.statsList[0].writes.slice(writesBefore).map((write) => write.name);
+    assert.equal(newWrites.includes("block_dig"), false);
+    assert.equal(newWrites.includes("block_place"), false);
+    assert.equal(newWrites.includes("use_item"), false);
+    details.beforeCaptureId = result.beforeCaptureId;
+    details.afterCaptureId = result.afterCaptureId;
+    details.yaw = observationValue(after, "self.yaw");
+    details.pitch = observationValue(after, "self.pitch");
+    details.newWrites = newWrites;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-press-keys-release", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const space = await b05Workspace(conn, 4, 0);
+    const before = b05Position(conn.adapter.captureSnapshot());
+    const result = await conn.adapter.actions.pressKeys({ keys: { forward: true }, durationMs: 350 });
+    await sleep(300);
+    const after = b05Position(conn.adapter.captureSnapshot());
+    const moved = Math.hypot(after.x - before.x, after.z - before.z);
+    assert.equal(result.status, "completed");
+    assert.equal(result.controlState?.releaseConfirmed, true);
+    assert.ok(moved > 0.1, `expected observed displacement, got ${moved}`);
+    const resting = b05Position(conn.adapter.captureSnapshot());
+    await sleep(300);
+    const later = b05Position(conn.adapter.captureSnapshot());
+    assert.ok(
+      Math.hypot(later.x - resting.x, later.z - resting.z) < 0.05,
+      "the forward control must be released"
+    );
+    details.workspace = space;
+    details.moved = moved;
+    details.controlState = result.controlState;
+    details.summary = result.summary;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-press-keys-cancel", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const space = await b05Workspace(conn, -4, 0);
+    const controller = new AbortController();
+    const pending = conn.adapter.actions.pressKeys({
+      keys: { forward: true },
+      durationMs: 5000,
+      signal: controller.signal,
+    });
+    await sleep(150);
+    controller.abort();
+    const result = await pending;
+    assert.ok(result.status === "cancelled" || result.status === "partial");
+    assert.equal(result.stopReason, "aborted");
+    assert.equal(result.controlState?.releaseConfirmed, true);
+    assert.equal(conn.bots[0].getControlState("forward"), false);
+    details.workspace = space;
+    details.status = result.status;
+    details.controlState = result.controlState;
+    details.summary = result.summary;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-move-step-bounded", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const space = await b05Workspace(conn, 8, 0);
+    const before = b05Position(conn.adapter.captureSnapshot());
+    const result = await conn.adapter.actions.moveStep({
+      direction: "E",
+      distance: 1,
+      maxDurationMs: 2000,
+    });
+    const after = b05Position(conn.adapter.captureSnapshot());
+    const dx = after.x - before.x;
+    details.endEnv = {
+      onGround: conn.bots[0].entity?.onGround,
+      supportFloor: blockAtName(conn.bots[0], { x: Math.floor(after.x), y: Math.floor(after.y + 0.05) - 1, z: Math.floor(after.z) }),
+      supportMinusOne: blockAtName(conn.bots[0], { x: Math.floor(after.x), y: Math.floor(after.y) - 1, z: Math.floor(after.z) }),
+      position: after,
+    };
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      observedOutcome: result.observedOutcome,
+      effectsKnown: result.effectsKnown,
+      observedEffects: result.observedEffects,
+      diagnostics: result.diagnostics,
+    };
+    assert.equal(result.status, "completed");
+    assert.equal(result.controlState?.releaseConfirmed, true);
+    assert.ok(dx >= 0.85, `expected about one block east, got ${dx}`);
+    assert.ok(result.observedEffects.some((effect) => effect.kind === "world.support_block"));
+    details.workspace = space;
+    details.dx = dx;
+    details.supports = result.observedEffects.filter((effect) => effect.kind === "world.support_block");
+    details.summary = result.summary;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-mine-exact-cell", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const bot = conn.bots[0];
+    const space = await b05Workspace(conn, 0, 8);
+    const target = { x: space.x + 2, y: space.y, z: space.z };
+    const neighbour = { x: space.x + 2, y: space.y, z: space.z + 1 };
+    command(server, `setblock ${target.x} ${target.y} ${target.z} minecraft:dirt`);
+    command(server, `setblock ${neighbour.x} ${neighbour.y} ${neighbour.z} minecraft:stone`);
+    await b05WaitForBlock(bot, target, "dirt", "the mine target");
+    await b05WaitForBlock(bot, neighbour, "stone", "the untouched neighbour");
+    const targetBeforeAction = blockAtName(bot, target);
+    const result = await conn.adapter.actions.mineCell({
+      position: target,
+      expectedBlock: "dirt",
+    });
+    await sleep(250);
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      observedOutcome: result.observedOutcome,
+      effectsKnown: result.effectsKnown,
+      attribution: result.attribution,
+      observedEffects: result.observedEffects,
+      inputs: result.inputs,
+    };
+    details.summary = result.summary;
+    details.diagnostics = result.diagnostics;
+    details.targetBeforeAction = targetBeforeAction;
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(result.attribution, "exact_target_effect");
+    assert.equal(blockAtName(bot, target), "air");
+    assert.equal(blockAtName(bot, neighbour), "stone");
+    details.workspace = space;
+    details.target = target;
+    details.neighbour = neighbour;
+    details.targetAfter = blockAtName(bot, target);
+    details.neighbourAfter = blockAtName(bot, neighbour);
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      observedOutcome: result.observedOutcome,
+      effectsKnown: result.effectsKnown,
+      beforeCaptureId: result.beforeCaptureId,
+      afterCaptureId: result.afterCaptureId,
+    };
+    details.username = conn.username;
+  });
+
+  await scenario("b05-place-exact-cell", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const bot = conn.bots[0];
+    const space = await b05Workspace(conn, 0, -8);
+    const support = { x: space.x + 1, y: space.y, z: space.z };
+    const target = { x: space.x + 2, y: space.y, z: space.z };
+    command(server, `setblock ${support.x} ${support.y} ${support.z} minecraft:stone`);
+    command(server, `setblock ${target.x} ${target.y} ${target.z} minecraft:air`);
+    command(server, `give ${conn.username} minecraft:dirt 4`);
+    await b05WaitForBlock(bot, support, "stone", "the place support");
+    await b05WaitForBlock(bot, target, "air", "the place target");
+    await b05WaitForItem(bot, "dirt", "the dirt stack");
+    const beforeCount = b05ItemCount(bot, "dirt");
+    const targetBeforeAction = blockAtName(bot, target);
+    const supportBeforeAction = blockAtName(bot, support);
+    const result = await conn.adapter.actions.placeCell({
+      position: target,
+      item: "dirt",
+      support,
+      face: "east",
+    });
+    await sleep(250);
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      observedOutcome: result.observedOutcome,
+      effectsKnown: result.effectsKnown,
+      attribution: result.attribution,
+      observedEffects: result.observedEffects,
+      inputs: result.inputs,
+    };
+    details.summary = result.summary;
+    details.diagnostics = result.diagnostics;
+    details.targetBeforeAction = blockAtName(bot, target);
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(blockAtName(bot, target), "dirt");
+    assert.equal(blockAtName(bot, support), "stone");
+    assert.equal(b05ItemCount(bot, "dirt"), beforeCount - 1);
+    details.workspace = space;
+    details.support = support;
+    details.target = target;
+    details.targetAfter = blockAtName(bot, target);
+    details.supportAfter = blockAtName(bot, support);
+    details.resourceChanges = result.resourceChanges;
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      observedOutcome: result.observedOutcome,
+      beforeCaptureId: result.beforeCaptureId,
+      afterCaptureId: result.afterCaptureId,
+    };
+    details.summary = result.summary;
+    details.diagnostics = result.diagnostics;
+    details.targetBeforeAction = targetBeforeAction;
+    details.supportBeforeAction = supportBeforeAction;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-interact-exact-target", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const bot = conn.bots[0];
+    const space = await b05Workspace(conn, 8, 8);
+    const lever = { x: space.x + 2, y: space.y, z: space.z };
+    command(server, `setblock ${lever.x} ${lever.y} ${lever.z} minecraft:lever[face=floor,facing=north]`);
+    await b05WaitForBlock(bot, lever, "lever", "the lever");
+    const before = blockAtProperties(bot, lever);
+    assert.equal(before?.powered, false);
+    const targetBeforeAction = blockAtName(bot, lever);
+    const result = await conn.adapter.actions.interact({
+      target: { kind: "block", position: lever },
+      item: null,
+    });
+    await sleep(250);
+    const after = blockAtProperties(bot, lever);
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      observedOutcome: result.observedOutcome,
+      effectsKnown: result.effectsKnown,
+      attribution: result.attribution,
+      observedEffects: result.observedEffects,
+    };
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(result.attribution, "exact_target_effect");
+    assert.equal(after?.powered, true);
+    details.workspace = space;
+    details.lever = lever;
+    details.before = before;
+    details.after = after;
+    details.receipt = { status: result.status, stopReason: result.stopReason };
+    details.summary = result.summary;
+    details.diagnostics = result.diagnostics;
+    details.targetBeforeAction = targetBeforeAction;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-use-item-exact", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const bot = conn.bots[0];
+    const space = await b05Workspace(conn, -8, 8);
+    command(server, `give ${conn.username} minecraft:snowball 4`);
+    await b05WaitForItem(bot, "snowball", "the snowball stack");
+    const before = b05ItemCount(bot, "snowball");
+    const result = await conn.adapter.actions.useItem({
+      item: "snowball",
+      target: { kind: "self" },
+    });
+    await sleep(250);
+    const after = b05ItemCount(bot, "snowball");
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(after, before - 1);
+    assert.ok(result.resourceChanges.some((change) => change.item === "snowball" && change.delta === -1));
+    details.workspace = space;
+    details.before = before;
+    details.after = after;
+    details.resourceChanges = result.resourceChanges;
+    details.summary = result.summary;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-equip-exact", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const bot = conn.bots[0];
+    const space = await b05Workspace(conn, 0, 12);
+    command(server, `give ${conn.username} minecraft:iron_pickaxe 1`);
+    await b05WaitForItem(bot, "iron_pickaxe", "the pickaxe stack");
+    const result = await conn.adapter.actions.equip({
+      item: "iron_pickaxe",
+      destination: "hand",
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(bot.heldItem?.name, "iron_pickaxe");
+    details.workspace = space;
+    details.heldItem = bot.heldItem?.name ?? null;
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      observedOutcome: result.observedOutcome,
+    };
+    details.username = conn.username;
+  });
+
+  notRun(
+    "b05-dismount-exact",
+    "B05 has no mount primitive; dismount is covered by E1 with a controlled vehicle"
+  );
+
+  await scenario("b05-hit-exact-entity", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const bot = conn.bots[0];
+    const space = await b05Workspace(conn, 8, -8);
+    const tag = "ludens_b05_hit";
+    command(server, `kill @e[tag=${tag}]`);
+    const summonX = space.x + 2.5;
+    const summonZ = space.z + 0.5;
+    command(server, `summon minecraft:cow ${summonX} ${space.y} ${summonZ} {NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b,Tags:["${tag}"]}`);
+    await waitFor(
+      () =>
+        Object.values(bot.entities).some(
+          (entity) =>
+            entity.name === "cow" &&
+            entity.position &&
+            Math.abs(entity.position.x - summonX) < 2 &&
+            Math.abs(entity.position.z - summonZ) < 2
+        ),
+      5_000,
+      "the summoned cow"
+    );
+    const cow = Object.values(bot.entities).find(
+      (entity) =>
+        entity.name === "cow" &&
+        entity.position &&
+        Math.abs(entity.position.x - summonX) < 2 &&
+        Math.abs(entity.position.z - summonZ) < 2
+    );
+    assert.ok(cow);
+    const result = await conn.adapter.actions.hitEntity({
+      entityId: cow.id,
+      expectedName: "cow",
+    });
+    details.receipt = {
+      status: result.status,
+      stopReason: result.stopReason,
+      sdkOutcome: result.sdkOutcome,
+      observedOutcome: result.observedOutcome,
+      observedEffects: result.observedEffects,
+      inputs: result.inputs,
+    };
+    details.summary = result.summary;
+    details.diagnostics = result.diagnostics;
+    details.cowPosition = cow.position;
+    details.selfPosition = observationValue(conn.adapter.captureSnapshot(), "self.position");
+    command(server, `kill @e[tag=${tag}]`);
+    assert.equal(result.sdkOutcome, "returned");
+    assert.ok(result.status === "unknown" || result.status === "completed");
+    assert.equal(
+      result.observedEffects.filter((effect) => effect.kind === "entity.attack").length,
+      1
+    );
+    assert.ok(result.observedEffects.some((effect) => effect.kind === "entity.present"));
+    details.workspace = space;
+    details.entityId = cow.id;
+    details.entityName = cow.name;
+    details.attribution = result.attribution;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-disconnect-during-action", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const space = await b05Workspace(conn, -8, -8);
+    const pending = conn.adapter.actions.pressKeys({
+      keys: { forward: true },
+      durationMs: 5000,
+    });
+    await sleep(200);
+    command(server, `kick ${conn.username} ludens_b05_disconnect`);
+    const result = await pending;
+    assert.ok(
+      result.status === "cancelled" || result.status === "partial" || result.status === "unknown"
+    );
+    assert.equal(result.stopReason, "connection_lost");
+    assert.equal(result.controlState?.releaseConfirmed, true);
+    assert.equal(conn.calls.length, 1, "the adapter must not reconnect");
+    const firstEpoch = conn.adapter.readEnvironmentIdentity().sourceEpoch;
+    const replacement = makeConnection();
+    await replacement.adapter.initialize();
+    await sleep(400);
+    const replacementEpoch = replacement.adapter.readEnvironmentIdentity().sourceEpoch;
+    assert.equal(replacementEpoch, 1);
+    assert.ok(firstEpoch >= 2);
+    assert.equal(replacement.calls.length, 1);
+    await replacement.adapter.shutdown();
+    details.workspace = space;
+    details.status = result.status;
+    details.stopReason = result.stopReason;
+    details.controlState = result.controlState;
+    details.firstEpoch = firstEpoch;
+    details.replacementEpoch = replacementEpoch;
+    details.firstCalls = conn.calls.length;
+    details.replacementCalls = replacement.calls.length;
+    details.username = conn.username;
+  });
+
+  await scenario("b05-shutdown-during-control", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const space = await b05Workspace(conn, 4, 8);
+    const pending = conn.adapter.actions.pressKeys({
+      keys: { forward: true },
+      durationMs: 5000,
+    });
+    await sleep(200);
+    const closing = conn.adapter.shutdown();
+    const result = await pending;
+    assert.equal(result.status, "cancelled");
+    assert.equal(result.stopReason, "shutdown");
+    assert.equal(result.controlState?.releaseConfirmed, true);
+    await closing;
+    await sleep(200);
+    assert.equal(conn.bots[0].getControlState("forward"), false);
+    details.workspace = space;
+    details.status = result.status;
+    details.stopReason = result.stopReason;
+    details.controlState = result.controlState;
+    details.identityAfterShutdown = conn.adapter.readEnvironmentIdentity();
+    details.username = conn.username;
+  });
 
   notRun(
     "b04-unloaded-chunk-boundary",

@@ -42,8 +42,8 @@ test("the package manifest declares compiled runtime, declarations, and assets",
   ]);
 });
 
-test("only the locked SDK is a runtime dependency and contract types stay optional peers", () => {
-  assert.deepEqual(packageJson.dependencies, { mineflayer: "4.39.0" });
+test("only the locked SDK and its vector type are runtime dependencies", () => {
+  assert.deepEqual(packageJson.dependencies, { mineflayer: "4.39.0", vec3: "0.1.10" });
   assert.deepEqual(packageJson.peerDependencies, {
     "@ludens/core": "0.1.0",
     "@ludens/execution": "0.1.0",
