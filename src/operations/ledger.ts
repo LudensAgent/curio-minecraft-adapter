@@ -67,7 +67,10 @@ export interface MinecraftOperationLedgerOptions {
   /**
    * Trusted composition context. `null` means the composition did not supply
    * a verifiable cross-process world identity and generation; persistent L4
-   * dispatch then fails closed while local B05 actions keep working.
+   * dispatch then fails closed while local B05 actions keep working. A reader
+   * that throws is treated as unavailable: dispatch/lookup calls propagate a
+   * failure, while a progress report converts it into the same unverifiable
+   * rejection and records a diagnostic.
    */
   readonly readWorld: () => MinecraftOperationWorld | null;
   readonly now: () => number;
@@ -189,6 +192,25 @@ function sameBinding(
   right: ExecutionBindingRef
 ): boolean {
   return left.portId === right.portId && left.scopeId === right.scopeId;
+}
+
+/**
+ * The full environment snapshot a progress event may be attributed to. A
+ * progress report is accepted only while the process still observes exactly
+ * the world the operation was admitted into; a world identity, generation,
+ * character, dimension, epoch, revision or owner change closes the stream.
+ */
+function sameProgressEnvironment(
+  admitted: MinecraftOperationWorld,
+  current: MinecraftOperationWorld
+): boolean {
+  return (
+    sameWorld(admitted, current) &&
+    admitted.dimension === current.dimension &&
+    admitted.sourceEpoch === current.sourceEpoch &&
+    admitted.environmentRevision === current.environmentRevision &&
+    admitted.ownerId === current.ownerId
+  );
 }
 
 function deepFreezeJson<T>(value: T): T {
@@ -445,19 +467,31 @@ export function createMinecraftOperationLedger(
   }
 
   /**
-   * Terminal/throw paths close the stream. The in-memory fence also rejects a
-   * reporter captured by an implementation that has already returned, even
-   * when the persisted phase stays `dispatching` (an unconfirmed throw).
+   * The only reporter allowed to append progress for an operation. A retry
+   * installs a fresh token, so a reporter captured by an implementation that
+   * already returned (including after a throw whose persisted phase stays
+   * `dispatching`) can never write into the retry.
    */
-  const closedProgress = new Set<string>();
+  const activeInvocations = new Map<string, symbol>();
 
   function closeProgress(operationId: string): void {
+    activeInvocations.delete(operationId);
     progressListeners.delete(operationId);
-    closedProgress.add(operationId);
-    while (closedProgress.size > MAX_KNOWN_OPERATIONS) {
-      const oldest = closedProgress.values().next().value;
-      if (oldest === undefined) break;
-      closedProgress.delete(oldest);
+  }
+
+  /**
+   * Record a progress rejection on the operation's bounded diagnostics. This
+   * is best effort: a concurrent writer may win the CAS, and that must never
+   * change the rejection itself.
+   */
+  async function rejectProgressWithDiagnostic(
+    record: MinecraftOperationRecord,
+    line: string
+  ): Promise<void> {
+    try {
+      await options.store.update(withDiagnostic(record, line), record.version);
+    } catch {
+      // A diagnostic write failure cannot change the rejection.
     }
   }
 
@@ -468,6 +502,7 @@ export function createMinecraftOperationLedger(
    */
   async function reportProgress(
     operationId: string,
+    invocation: symbol,
     input: MinecraftOperationReportProgressInput
   ): Promise<MinecraftOperationProgressEvent> {
     if (
@@ -490,20 +525,17 @@ export function createMinecraftOperationLedger(
     ) {
       throw new Error("progress fraction must be within [0, 1]");
     }
-    if (closedProgress.has(operationId)) {
+    if (activeInvocations.get(operationId) !== invocation) {
       try {
         const record = await readOwned(operationId, false);
         if (record !== null) {
-          await options.store.update(
-            withDiagnostic(
-              record,
-              "late progress rejected after the invocation ended"
-            ),
-            record.version
+          await rejectProgressWithDiagnostic(
+            record,
+            "late progress rejected after the invocation ended"
           );
         }
       } catch {
-        // A diagnostic write failure cannot change the rejection.
+        // A diagnostic read failure cannot change the rejection.
       }
       throw new Error("the operation is not accepting progress");
     }
@@ -520,18 +552,42 @@ export function createMinecraftOperationLedger(
     if (record.phase !== "dispatching") {
       // The report is rejected, but the fact that an implementation tried to
       // report after the terminal boundary stays diagnosable.
-      try {
-        await options.store.update(
-          withDiagnostic(
-            record,
-            `late progress rejected after the operation became ${record.phase}`
-          ),
-          record.version
-        );
-      } catch {
-        // A diagnostic write failure cannot change the rejection.
-      }
+      await rejectProgressWithDiagnostic(
+        record,
+        `late progress rejected after the operation became ${record.phase}`
+      );
       throw new Error("the operation is not accepting progress");
+    }
+    // Environment fence: the record's world is the admission snapshot (from
+    // reserve or the first invoke), and progress may only describe work in
+    // the world this process still observes. A drift between reserve and
+    // invoke therefore still dispatches under B06's identity check but every
+    // report here is fenced. The read is repeated immediately before the CAS so a
+    // reconnect, dimension change, generation change or owner takeover between
+    // dispatch and this report is caught. It cannot be atomic with the game's
+    // own environment change; the strongest guarantee is that every accepted
+    // event carries the revision observed at this fence, and the next report
+    // re-checks it. A reader that throws is treated like an unverifiable
+    // environment, never like an accepted report.
+    let currentWorld: MinecraftOperationWorld | null;
+    try {
+      currentWorld = options.readWorld();
+    } catch {
+      currentWorld = null;
+    }
+    if (
+      currentWorld === null ||
+      !sameProgressEnvironment(record.world, currentWorld)
+    ) {
+      await rejectProgressWithDiagnostic(
+        record,
+        currentWorld === null
+          ? "progress rejected because the current environment is unverifiable"
+          : "progress rejected because the operation environment changed"
+      );
+      throw new Error(
+        "the operation environment does not match the current environment"
+      );
     }
     const current = progressOf(record);
     const sequence = current.lastSequence + 1;
@@ -1030,10 +1086,9 @@ export function createMinecraftOperationLedger(
           closeProgress(input.operationId);
           return claim.result;
         case "conflict":
-          closeProgress(input.operationId);
+          // Another invocation may own the live operation; keep its stream.
           return conflictResult(input.operationId, claim.message);
         case "world_changed":
-          closeProgress(input.operationId);
           return unknownResult(
             input.operationId,
             "world_changed",
@@ -1047,7 +1102,6 @@ export function createMinecraftOperationLedger(
             "the operation may already be dispatched and has no persisted result"
           );
         case "lost_ownership":
-          closeProgress(input.operationId);
           return unknownResult(
             input.operationId,
             "dispatch_ownership_lost",
@@ -1116,13 +1170,15 @@ export function createMinecraftOperationLedger(
     // The persisted, normalized record is the only input the real
     // implementation may execute. Freeze it so a late mutation of the caller's
     // original objects cannot change what was fingerprinted and reserved.
+    const invocation = Symbol(input.operationId);
+    activeInvocations.set(input.operationId, invocation);
     const snapshot: MinecraftOperationRunSnapshot = Object.freeze({
       inputs: deepFreezeJson(
         record.inputs ?? ({} as Readonly<Record<string, MinecraftOperationJson>>)
       ),
       reservedEffects: deepFreezeJson([...record.reservedEffects]),
       reportProgress: (progress: MinecraftOperationReportProgressInput) =>
-        reportProgress(input.operationId, progress),
+        reportProgress(input.operationId, invocation, progress),
     });
     let receipt: MinecraftActionResult;
     try {

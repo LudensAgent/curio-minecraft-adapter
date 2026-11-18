@@ -552,6 +552,7 @@ async function createCustomHarness(
     readonly now?: () => number;
     readonly progressHistoryLimit?: number;
     readonly maxProgressSummaryBytes?: number;
+    readonly effectLimits?: readonly { effectKey: string; amount: number }[];
   } = {},
 ): Promise<Harness> {
   const directory =
@@ -569,6 +570,9 @@ async function createCustomHarness(
       ...(options.maxProgressSummaryBytes === undefined
         ? {}
         : { maxProgressSummaryBytes: options.maxProgressSummaryBytes }),
+      ...(options.effectLimits === undefined
+        ? {}
+        : { effectLimits: options.effectLimits }),
     },
     baseImplementations: [base],
   });
@@ -958,6 +962,112 @@ test("a configured history limit above the reader cap is clamped and readable", 
     assert.equal(record?.progress?.events[0]?.sequence, 2);
     const lookup = await harness.port.getOperationStatus?.("op-clampped");
     assert.equal(lookup?.status, "known");
+  } finally {
+    await harness.adapter.shutdown();
+    await rm(harness.directory, { recursive: true, force: true });
+  }
+});
+
+test("a retry after a budget rejection accepts progress again", async () => {
+  let harness: Harness;
+  const base: MinecraftBaseActionImplementation = {
+    identity: IDENTITY,
+    declareEffects: () => [{ effectKey: "block:edit", amount: 1 }],
+    async invoke(request) {
+      await request.reportProgress!({ summary: `ran ${request.operationId}` });
+      return harness.adapter.actions.look({ yaw: 0, pitch: 0 });
+    },
+  };
+  const effects = [{ effectKey: "block:edit", amount: 1 }];
+  harness = await createCustomHarness(base, {
+    effectLimits: [{ effectKey: "block:edit", amount: 1 }],
+  });
+  try {
+    const implementation = await harness.port.getBaseImplementation(IDENTITY);
+    assert.ok(implementation);
+    const first = await implementation.invoke({
+      operationId: "op-budget-a",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: effects,
+    });
+    assert.equal(first.status, "completed");
+    const rejected = await implementation.invoke({
+      operationId: "op-budget-b",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: effects,
+    });
+    assert.notEqual(rejected.status, "completed");
+    // Release A's reservation without consuming it, then retry B.
+    await harness.port.settleEffect?.({
+      operationId: "op-budget-a",
+      reserved: effects,
+      consumed: [],
+      outcome: "completed",
+    });
+    const retried = await implementation.invoke({
+      operationId: "op-budget-b",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: effects,
+    });
+    assert.equal(retried.status, "completed");
+    const record = (await records(harness.directory)).find(
+      (item) => item.operationId === "op-budget-b",
+    );
+    assert.equal(record?.progress?.events.length, 1);
+  } finally {
+    await harness.adapter.shutdown();
+    await rm(harness.directory, { recursive: true, force: true });
+  }
+});
+
+test("a reporter from a previous invocation cannot write into a later one", async () => {
+  let harness: Harness;
+  const reporters = new Map<
+    string,
+    (input: { readonly summary: string }) => Promise<unknown>
+  >();
+  const base: MinecraftBaseActionImplementation = {
+    identity: IDENTITY,
+    async invoke(request) {
+      reporters.set(request.operationId, request.reportProgress!);
+      if (request.operationId === "op-later") {
+        const first = reporters.get("op-earlier");
+        assert.ok(first);
+        await assert.rejects(
+          () => first!({ summary: "forged into a later invocation" }),
+          /not accepting progress/,
+        );
+      }
+      await request.reportProgress!({ summary: `ran ${request.operationId}` });
+      return harness.adapter.actions.look({ yaw: 0, pitch: 0 });
+    },
+  };
+  harness = await createCustomHarness(base);
+  try {
+    const implementation = await harness.port.getBaseImplementation(IDENTITY);
+    assert.ok(implementation);
+    await implementation.invoke({
+      operationId: "op-earlier",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: [],
+    });
+    await implementation.invoke({
+      operationId: "op-later",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: [],
+    });
+    const all = await records(harness.directory);
+    const later = all.find((item) => item.operationId === "op-later");
+    assert.equal(later?.progress?.events.length, 1);
+    const earlier = all.find((item) => item.operationId === "op-earlier");
+    assert.ok(
+      earlier?.diagnostics.some((line) => /invocation ended/.test(line)),
+    );
   } finally {
     await harness.adapter.shutdown();
     await rm(harness.directory, { recursive: true, force: true });
