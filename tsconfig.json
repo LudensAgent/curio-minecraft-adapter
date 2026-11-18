@@ -20,9 +20,7 @@
       "@ludens/execution/contracts": ["../Ludens/packages/execution/src/contracts.ts"],
       "@ludens/execution/*": ["../Ludens/packages/execution/src/*"],
       "@ludens/capabilities": ["../Ludens/packages/capabilities/src/index.ts"],
-      "@ludens/capabilities/*": ["../Ludens/packages/capabilities/src/*"],
-      "@ludens/cognitive-resources": ["../Ludens/packages/cognitive-resources/src/index.ts"],
-      "@ludens/cognitive-resources/*": ["../Ludens/packages/cognitive-resources/src/*"]
+      "@ludens/capabilities/*": ["../Ludens/packages/capabilities/src/*"]
     }
   },
   "include": ["src", "test"]

@@ -10,6 +10,11 @@
  *
  * Usage:
  *   node scripts/build-contract-artifacts.mjs [--out <dir>] [--ludens <dir>]
+ *     [--sha <commit>] [--packages <csv>]
+ *
+ * `--sha` and `--packages` exist so a later batch can emit a single package
+ * from another fixed Ludens commit (B08 needs the L5.4 spatial contracts) while
+ * the default invocation still reproduces the B02 artifact set.
  */
 
 import { spawnSync } from "node:child_process";
@@ -18,8 +23,24 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const LUDENS_SHA = "d433b7a897c2e4852b0c23f63ea94856a3e9e6c5";
-const PACKAGES = ["capabilities", "cognitive-resources", "execution", "core"];
+function rawArgValue(name, fallback) {
+  const index = process.argv.indexOf(name);
+  return index === -1 ? fallback : process.argv[index + 1];
+}
+
+const LUDENS_SHA = rawArgValue("--sha", "d433b7a897c2e4852b0c23f63ea94856a3e9e6c5");
+const DEFAULT_PACKAGES = ["capabilities", "cognitive-resources", "execution", "core"];
+const requestedPackages = (() => {
+  const raw = process.argv.indexOf("--packages");
+  if (raw === -1) return DEFAULT_PACKAGES;
+  const names = process.argv[raw + 1]?.split(",").map((name) => name.trim()).filter(Boolean) ?? [];
+  if (names.length === 0) throw new Error("--packages requires a non-empty comma-separated list");
+  for (const name of names) {
+    if (!DEFAULT_PACKAGES.includes(name)) throw new Error(`unknown package ${name}`);
+  }
+  return names;
+})();
+const PACKAGES = DEFAULT_PACKAGES.filter((name) => requestedPackages.includes(name));
 const scriptRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 function argValue(name, fallback) {

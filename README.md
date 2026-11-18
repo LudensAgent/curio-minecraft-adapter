@@ -156,6 +156,42 @@ surface, and the B06 durable operation ledger:
   consumption, and an unreadable inventory never becomes zero consumption.
   `moveStep` measures signed progress along the requested heading and reads
   the final position, support and grounded state after the landing wait.
+- B08 adds an opt-in `@ludens/minecraft-adapter/spatial` entry that owns a
+  real `curio-minecraft-3d-memory` session and implements the frozen L5.4
+  `SpatialFactsPort`. Construction performs no I/O; `initialize()` opens the
+  configured SQLite path, `checkpoint()` is the only save boundary, and
+  `close()` reports dirty or unconfirmed persistence instead of claiming a
+  save. `worldId`, generation, dimension and source epoch stay distinct; the
+  backend world id is a deterministic generation-scoped encoding of the
+  composition-supplied `worldId`.
+- Spatial ingestion accepts only direct B04 `current_view`/`local_sensor`
+  block samples and B05 target readbacks. `unknown`, `not_loaded`, reported,
+  inferred, historical and unconfirmed action samples never become observed
+  cells. One cell sampled twice is reduced deterministically. A confirmed B05
+  effect may carry the durable B06 `operationId` for correlation; an
+  unconfirmed effect never does, and no `operation.status` alone writes a
+  cell. B07 container facts persist only the shell anchor (dimension,
+  position, observation time, stable external ref); slot contents and
+  `confirmedEmpty` are deliberately dropped because inventory remains
+  host-led, and a shell already marked stale by the caller's freshness bound
+  is rejected rather than re-asserted as current.
+- The spatial port's `readWindow` returns bounded immutable snapshots for a
+  3D metric window or a seed/hop neighbourhood. Each read is limited by
+  partitions, elements, snapshot bytes, result bytes and wall time; never
+  recorded sections count as `unknown` with an `unobserved` gap, while only a
+  budget cut returns `truncated`/`unscanned`. A read never returns a positive
+  result for an unread range. `describe` reports the real voxel frame, capabilities and
+  limitations; `validateRefs` returns `unchanged`, `changed`, `unavailable`
+  or `unverifiable` and never compares a latest value against an old ref.
+  `subscribeChanges` queues only accepted partition/element changes and does
+  not run analysis in the backend callback.
+- Restored evidence is reported STALE until the same cell is observed in the
+  current source epoch, even though the backend persisted its FRESH bit; each
+  owner adds an instance token to the observer session, so a reused configured
+  session prefix and epoch still cannot make restored evidence look current.
+  This backend contract gap is recorded in the migration ledger. No room, cave,
+  fortress or building interpretation is performed here, and no spatial
+  query is registered as an L6 Skill or LLM Tool.
 
 Mineflayer 4.39.0 returns `null` from `blockAtCursor`/`entityAtCursor` when
 pitch or yaw is exactly zero or the entity height is missing. The snapshot
@@ -242,6 +278,90 @@ unsubscribe();
 await adapter.shutdown();
 ```
 
+### Spatial facts and L5.4 integration
+
+The spatial entry is separate so consumers that do not opt in never load the
+SQLite backend or the L5.4 contract artifact. `curio-minecraft-3d-memory`
+(`0.11.8`, fixed commit `2fab1c7`) and `better-sqlite3@^12` are optional peers;
+composition installs the reproducible backend tarball and supplies the trusted
+world scope.
+
+```ts
+import { createMinecraftSpatialMemory } from "@ludens/minecraft-adapter/spatial";
+import {
+  createSpatialFactsBridge,
+  createSpatialCognitionProvider,
+} from "@ludens/cognitive-resources/spatial";
+
+const spatial = createMinecraftSpatialMemory({
+  databasePath: "/var/lib/ludens/world-alpha-generation-3.sqlite",
+  sourceEpoch: adapter.readEnvironmentIdentity().sourceEpoch,
+  sessionId: "session-alpha",
+  world: {
+    worldId: "composition:world-alpha", // trusted save identity, not host:port
+    generation: "generation-3",
+    adapterWorldIdentity: "ludens:world-alpha", // must equal adapter option
+  },
+});
+
+await spatial.initialize(); // explicit; construction performs no I/O
+const ingested = await spatial.ingestSnapshot(adapter.captureSnapshot());
+if (!ingested.ok) {
+  // Rejections carry a code and real detail; unknown cells are gaps, not air.
+}
+for (const fact of adapter.readContainerFacts()) {
+  spatial.ingestContainerFact(fact); // shell anchor only
+}
+const result = await adapter.actions.mineCell({ position: { x: 12, y: 64, z: -3 } });
+await spatial.ingestActionResult(result); // only a readback can become a cell
+
+await spatial.checkpoint(); // the only explicit save boundary
+
+// L5.4 consumes the frozen port; it never sees a live Section or the SDK.
+const bridge = createSpatialFactsBridge({
+  port: spatial,
+  binding: spatial.createWorldBinding(),
+});
+const provider = createSpatialCognitionProvider({ facts: bridge });
+const scope = spatial.createScope("overworld");
+const context = {
+  scope: { type: "world", worldId: "composition:world-alpha" },
+  spatialScope: scope,
+};
+const overview = await provider.query(
+  {
+    operation: "overview",
+    scope,
+    limits: { /* bounded SpatialWorkLimits from composition */ },
+    evidenceUse: "current-assessment",
+    detail: "summary",
+    target: {
+      kind: "metric-window",
+      bounds: {
+        kind: "bounds-3d",
+        frameRef: scope.frameRef,
+        min: [0, 60, 0],
+        max: [31, 79, 31],
+      },
+    },
+    views: ["geometry", "topology"],
+  },
+  context
+);
+// overview.projection / assessments are L5 cognition, never written back to
+// the voxel backend. Validate dependency refs before reusing a projection.
+
+await spatial.close(); // returns dirty/unconfirmed instead of a false success
+```
+
+Create the spatial owner after the adapter has reached its first source epoch
+(or call `bindSourceEpoch` with the current epoch). `spatial.createScope()` and
+`createWorldBinding()` are composition helpers, not a second spatial contract.
+A reconnect on the same physical map calls `bindSourceEpoch(newEpoch)`;
+old-epoch observations and call sites are rejected, while the persistent cells
+remain. A new world generation must use a
+new database path or backend world id and must not reuse the old facts.
+
 ### Durable L4 operations
 
 ```ts
@@ -311,6 +431,8 @@ identity rather than inventing a server UUID.
 The package builds ESM JavaScript and declarations into `dist/`:
 
 - `.`: `dist/index.js` (`types`: `dist/index.d.ts`)
+- `./spatial`: `dist/spatial/index.js` (`types`: `dist/spatial/index.d.ts`);
+  the L5.4 `SpatialFactsPort` implementation and spatial ingestion surface
 - `./assets/ludens.game.json`: the declaration asset, usable with
   `import.meta.resolve` and `fs.readFile`
 - `./schema/ludens-game-manifest.schema.json`: the frozen draft 2020-12
@@ -329,29 +451,37 @@ authorize execution.
 
 ### Building from fixed contract artifacts
 
-Ludens is not published yet. `@ludens/core` and `@ludens/execution` supply
-public TypeScript types only and remain optional peer dependencies. To build
-the package without a Ludens workspace alias:
+Ludens and the spatial backend are not published. `@ludens/core`,
+`@ludens/execution`, `@ludens/cognitive-resources`,
+`curio-minecraft-3d-memory` and `better-sqlite3` are optional peers; only a
+consumer that imports the corresponding entry needs them. To build the
+package from fixed artifacts:
 
 ```bash
-# 1. Build installable @ludens/* contract artifacts from the fixed commit.
+# 1. B02 contracts (capabilities/core/cognitive-resources/execution) at d433b7a.
 node scripts/build-contract-artifacts.mjs
 
-# 2. Compile the adapter against the generated artifacts.
+# 2. L5.4 spatial contracts at 8e45ea7 (a single-package artifact).
+node scripts/build-contract-artifacts.mjs   --sha 8e45ea7c939c0a580b54a61117029f6c1883e817   --packages cognitive-resources --out ../_b08-spatial-contracts
+
+# 3. Combine: copy the B02 packages and the new cognitive-resources package
+#    into ../_b08-contracts, then install the backend tarball with npm.
 npm run build
 ```
 
-`scripts/build-contract-artifacts.mjs` reads a `git archive` of the fixed
-Ludens commit, never modifies the Ludens checkout, and writes the artifact
-directory outside either repository (default `../_b02-contracts-build`). The
-build script installs those artifacts into `node_modules/@ludens/` so module
-resolution is the same as a consumer's. Set `LUDENS_CONTRACTS_DIR` to use a
-different artifact directory. The generated `tsconfig.build.generated.json` is
-ignored.
+`scripts/build-contract-artifacts.mjs` reads a `git archive` of a fixed Ludens
+commit, never modifies the Ludens checkout, and writes outside either
+repository. `scripts/build-package.mjs` prefers `../_b08-contracts` and falls
+back to `../_b02-contracts-build`; set `LUDENS_CONTRACTS_DIR` to override. It
+installs the artifacts into `node_modules/@ludens/` so module resolution is the
+same as a consumer's. The generated `tsconfig.build.generated.json` is ignored.
 
-`npm run typecheck` still maps the public `@ludens/*` types to a sibling
-Ludens checkout (`../Ludens/packages/*/src`) through `tsconfig.json` `paths`.
-That bridge is development-only. `npm test` does not need it.
+`npm run typecheck` maps `@ludens/core`, `@ludens/execution` and
+`@ludens/capabilities` to a sibling Ludens checkout through `tsconfig.json`
+`paths`; that bridge is development-only. `@ludens/cognitive-resources` is
+resolved from the installed fixed artifact because the spatial contracts must
+be the same declarations the runtime consumes. `npm test` uses installed
+packages and does not need the sibling path bridge.
 
 ## Consumer-side preflight
 
@@ -393,25 +523,32 @@ npm install
 npm run typecheck
 npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
+node scripts/benchmark-b08-spatial.mjs   # offline replay, after npm run build
 ```
 
-Coverage after B07 (536+13 tests, one sampled run — async branch counts vary
-slightly): total 94.64/87.36/95.18. The B07 window layer is still below the
-repository target: `src/inventory/operations.ts` 75.95/43.92/81.63 and
-`src/inventory/window.ts` 80.38/62.43/82.22. The uncovered ranges are the
-defensive and not-yet-exercised error branches (unavailable SDK seams,
-interrupted transactions, alternative-item capacity paths, anvil/enchant
-failure paths, merge and read-uncertainty branches). This is recorded as a
-B07 coverage gap in the migration ledger, not as a closed target. The
-existing modules regressed only where new defensive branches were added:
-`primitives.ts` 98.22/94.27/98.00, `runtime.ts` 97.51/97.89/97.40,
-`file-store.ts` 91.32/90.76/96.30, `ledger.ts` 96.42/96.54/97.78,
-`targets.ts` 96.47/91.38/97.14.
+Coverage after B08 (`npm test`: 605/605; one sampled spatial-only run):
+`src/spatial/read.ts` 100.00/97.08/100.00, `validate.ts`
+100.00/98.39/100.00, `ingest.ts` 100.00/95.88/100.00, `scope.ts`
+98.03/96.30/100.00, `types.ts` 100.00/100.00/100.00, `index.ts`
+100.00/100.00/100.00, and `memory.ts` 97.39/90.50/92.73. The B08 memory gap
+is confined to defensive persistence/race paths: a session disappearing
+between admission and execution, an unexpected backend observe rejection, a
+failing `markModified`, a container-store exception, change-queue overflow,
+the map subscriber's error hook, and a throwing unsubscribe release. They
+require a backend fault or a private-session fault injection that the real
+session does not expose. The remaining `scope.ts` gap is the Node<20 runtime
+guard, which cannot be exercised on the supported test runtime. This is recorded as a B08
+coverage exception, not a closed target. The B07 window layer remains below
+the repository target: `src/inventory/operations.ts` 75.95/43.92/81.63 and
+`src/inventory/window.ts` 80.38/62.43/82.22; B08 did not modify those files.
 
-The B04 L5 intake tests require the fixed `@ludens/cognitive-resources`
-artifact from commit `d433b7a`. When it is not installed, those tests skip
-with an explicit diagnostic; the adapter runtime depends on the locked
-`mineflayer@4.39.0` and its `vec3@0.1.10` vector type.
+The B04 L5 intake and B08 spatial tests require the fixed
+`@ludens/cognitive-resources` artifact. B04 uses the `d433b7a` world contracts;
+B08 additionally needs the L5.4 spatial contracts from `8e45ea7` and the
+`curio-minecraft-3d-memory@0.11.8` backend tarball. When an artifact is not
+installed, the affected tests fail with an explicit module error rather than a
+silent skip; the adapter runtime depends on the locked `mineflayer@4.39.0` and
+its `vec3@0.1.10` vector type.
 
 ### Real Minecraft 1.20.1 check
 
@@ -439,6 +576,11 @@ and villager trade) are **Not Run**: the controlled E1 window transport and
 the real L4 port test cover the adapter logic, but this batch did not add a
 real-server GUI scenario. The E4 harness has no B07 window scenario yet, so
 none of those window families should be read as real-game verified.
+B08 real-server observation/restart/query acceptance is also **Not Run**: the
+offline E1/E2/E3 evidence covers synthetic B04-shaped snapshots, the real
+backend SQLite session and a separate-process restore, but no B08 scenario was
+added to the live-server harness. The same limitation applies to B08 online
+performance; `scripts/benchmark-b08-spatial.mjs` reports offline replay only.
 
 B05 also fixes a B04 snapshot defect exposed by the real SDK:
 `bot.blockAt` expects a `vec3` instance with `floored()`, so the previous

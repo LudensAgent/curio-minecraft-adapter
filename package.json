@@ -12,6 +12,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./spatial": {
+      "types": "./dist/spatial/index.d.ts",
+      "import": "./dist/spatial/index.js"
+    },
     "./assets/ludens.game.json": "./assets/ludens.game.json",
     "./schema/ludens-game-manifest.schema.json": "./schema/ludens-game-manifest.schema.json",
     "./package.json": "./package.json"
@@ -37,13 +41,25 @@
   },
   "peerDependencies": {
     "@ludens/core": "0.1.0",
-    "@ludens/execution": "0.1.0"
+    "@ludens/execution": "0.1.0",
+    "@ludens/cognitive-resources": "0.1.0",
+    "curio-minecraft-3d-memory": "0.11.8",
+    "better-sqlite3": "^12.0.0"
   },
   "peerDependenciesMeta": {
     "@ludens/core": {
       "optional": true
     },
     "@ludens/execution": {
+      "optional": true
+    },
+    "@ludens/cognitive-resources": {
+      "optional": true
+    },
+    "curio-minecraft-3d-memory": {
+      "optional": true
+    },
+    "better-sqlite3": {
       "optional": true
     }
   },

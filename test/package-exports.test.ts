@@ -28,6 +28,10 @@ test("the package manifest declares compiled runtime, declarations, and assets",
     types: "./dist/index.d.ts",
     import: "./dist/index.js",
   });
+  assert.deepEqual(packageJson.exports["./spatial"], {
+    types: "./dist/spatial/index.d.ts",
+    import: "./dist/spatial/index.js",
+  });
   assert.equal(packageJson.exports["./assets/ludens.game.json"], "./assets/ludens.game.json");
   assert.equal(
     packageJson.exports["./schema/ludens-game-manifest.schema.json"],
@@ -47,9 +51,19 @@ test("only the locked SDK and its vector type are runtime dependencies", () => {
   assert.deepEqual(packageJson.peerDependencies, {
     "@ludens/core": "0.1.0",
     "@ludens/execution": "0.1.0",
+    "@ludens/cognitive-resources": "0.1.0",
+    "curio-minecraft-3d-memory": "0.11.8",
+    "better-sqlite3": "^12.0.0",
   });
-  assert.equal(packageJson.peerDependenciesMeta?.["@ludens/core"]?.optional, true);
-  assert.equal(packageJson.peerDependenciesMeta?.["@ludens/execution"]?.optional, true);
+  for (const name of [
+    "@ludens/core",
+    "@ludens/execution",
+    "@ludens/cognitive-resources",
+    "curio-minecraft-3d-memory",
+    "better-sqlite3",
+  ]) {
+    assert.equal(packageJson.peerDependenciesMeta?.[name]?.optional, true, name);
+  }
   assert.equal(packageJson.files.some((entry) => entry.includes("test")), false);
   assert.equal(packageJson.files.some((entry) => entry.includes("fixtures")), false);
   assert.equal(packageJson.scripts.build, "node scripts/build-package.mjs");

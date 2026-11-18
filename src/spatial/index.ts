@@ -1,0 +1,54 @@
+/**
+ * B08 spatial facts entry.
+ *
+ * This subpath is separate from the core adapter entry so consumers that do
+ * not opt into spatial memory do not load the SQLite backend or the L5.4
+ * contract artifacts. The exported port is the frozen L5.4 `SpatialFactsPort`.
+ */
+
+export {
+  createMinecraftSpatialMemory,
+  type MinecraftSpatialActionIngestOptions,
+  type MinecraftSpatialMemory,
+} from "./memory.ts";
+export {
+  MINECRAFT_SPATIAL_BACKEND,
+  MINECRAFT_SPATIAL_FRAME_ID,
+  MINECRAFT_SPATIAL_FRAME_REVISION,
+  MINECRAFT_SPATIAL_GAME_ID,
+  MINECRAFT_SPATIAL_PACKAGE_ID,
+  MINECRAFT_SPATIAL_PROVIDER_ID,
+  MINECRAFT_SPATIAL_SOURCE_ID,
+  MinecraftSpatialError,
+  type MinecraftSpatialContainerAnchorPage,
+  type MinecraftSpatialContainerAnchorView,
+  type MinecraftSpatialContainerIngestReport,
+  type MinecraftSpatialDiagnostics,
+  type MinecraftSpatialErrorCode,
+  type MinecraftSpatialIngestRejection,
+  type MinecraftSpatialIngestRejectionCode,
+  type MinecraftSpatialIngestReport,
+  type MinecraftSpatialMemoryConfig,
+  type MinecraftSpatialResidencyConfig,
+  type MinecraftSpatialWorldConfig,
+} from "./types.ts";
+
+// Contract types consumers need to call the port. They are re-exported rather
+// than redefined so the adapter cannot drift from the frozen L5.4 surface.
+export type {
+  SpatialChangeBatch,
+  SpatialChangeListener,
+  SpatialDescribeQuery,
+  SpatialDescribeResult,
+  SpatialFactsContext,
+  SpatialFactsPort,
+  SpatialReadLimits,
+  SpatialReadWindowQuery,
+  SpatialReadWindowResult,
+  SpatialRefValidation,
+  SpatialScope,
+  SpatialSubscription,
+  SpatialValidateRefsQuery,
+  SpatialValidateRefsResult,
+  SpatialWorldBinding,
+} from "@ludens/cognitive-resources/spatial/contracts";

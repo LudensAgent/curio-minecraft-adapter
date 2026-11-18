@@ -1,0 +1,373 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type {
+  SpatialChangeBatch,
+  SpatialReadWindowQuery,
+  SpatialScope,
+} from "@ludens/cognitive-resources/spatial/contracts";
+
+import { MinecraftSpatialError } from "../src/spatial/index.ts";
+import {
+  actionResult,
+  blockObservation,
+  containerFact,
+  contextFor,
+  createSpatialHarness,
+  EPOCH,
+  snapshotOf,
+} from "./fixtures/spatial-fixtures.ts";
+
+const BASE_TIME = 1_700_000_000_000;
+
+function query(scope: SpatialScope): SpatialReadWindowQuery {
+  return {
+    scope,
+    target: {
+      kind: "metric-window",
+      bounds: {
+        kind: "bounds-3d",
+        frameRef: scope.frameRef,
+        min: [0, 63, 0],
+        max: [1, 64, 0],
+      },
+    },
+    fields: ["occupancy"],
+    limits: {
+      maxElements: 100,
+      maxPartitions: 10,
+      maxSnapshotBytes: 1_000_000,
+      maxResultBytes: 1_000_000,
+      timeoutMs: 5_000,
+    },
+  };
+}
+
+function errorCode(expected: string) {
+  return (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: string }).code === expected;
+}
+
+test("scope mismatches and post-close calls fail closed", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    const context = contextFor(harness.memory);
+    await assert.rejects(
+      harness.memory.describe(
+        {
+          scope: {
+            ...context.spatialScope,
+            worldId: "another-world",
+          },
+        },
+        context
+      ),
+      errorCode("permission_denied")
+    );
+    await assert.rejects(
+      harness.memory.describe(
+        {
+          scope: {
+            ...context.spatialScope,
+            sourceEpoch: String(EPOCH + 1),
+          },
+        },
+        context
+      ),
+      errorCode("permission_denied")
+    );
+    const netherContext = contextFor(harness.memory, "nether");
+    await assert.rejects(
+      harness.memory.readWindow(
+        query(context.spatialScope),
+        netherContext
+      ),
+      errorCode("permission_denied")
+    );
+    await assert.rejects(
+      harness.memory.validateRefs(
+        {
+          scope: {
+            ...context.spatialScope,
+            generation: "other-generation",
+          },
+          dependencies: [
+            {
+              kind: "space",
+              id: "overworld",
+              version: String(EPOCH),
+            },
+          ],
+        },
+        context
+      ),
+      errorCode("permission_denied")
+    );
+
+    await harness.memory.close();
+    await assert.rejects(
+      harness.memory.readWindow(query(context.spatialScope), context),
+      errorCode("provider_unavailable")
+    );
+    await assert.rejects(
+      harness.memory.checkpoint(),
+      (error: unknown) =>
+        error instanceof MinecraftSpatialError &&
+        error.code === "not_initialized"
+    );
+    assert.equal(harness.memory.readDiagnostics().closed, true);
+    assert.equal(harness.memory.readContainerAnchors().items.length, 0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("subscription validation, delivery errors and epoch replacement are observable", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    await harness.memory.ingestSnapshot(
+      snapshotOf([blockObservation({ x: 0, y: 64, z: 0 }, "air")])
+    );
+    const context = contextFor(harness.memory);
+    const subscribe = harness.memory.subscribeChanges;
+    if (subscribe === undefined) throw new Error("subscribeChanges is required");
+    await assert.rejects(
+      subscribe(null as never, context),
+      errorCode("invalid_input")
+    );
+
+    const batches: SpatialChangeBatch[] = [];
+    const subscription = await subscribe((batch) => {
+      batches.push(batch);
+      throw new Error("listener failed");
+    }, context);
+    const rejecting = await subscribe(async () => {
+      throw new Error("async listener failed");
+    }, context);
+    await harness.memory.ingestSnapshot(
+      snapshotOf([
+        blockObservation({ x: 0, y: 64, z: 0 }, "stone", {
+          observedAt: BASE_TIME + 10_000,
+        }),
+      ])
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(batches.length, 1);
+    assert.ok(harness.memory.readDiagnostics().changeDeliveryErrors >= 1);
+    await subscription.close();
+    await rejecting.close();
+
+    const replaced = await subscribe(() => undefined, context);
+    harness.memory.bindSourceEpoch(EPOCH + 1);
+    assert.equal(harness.memory.readDiagnostics().changeSubscriptions, 0);
+    await replaced.close();
+    await harness.memory.ingestSnapshot(
+      snapshotOf(
+        [
+          blockObservation({ x: 0, y: 64, z: 0 }, "air", {
+            observedAt: BASE_TIME + 20_000,
+          }),
+        ],
+        { sourceEpoch: EPOCH + 1 }
+      )
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(batches.length, 1);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("container anchors page in stable id order and filter by dimension", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    assert.equal(
+      harness.memory.ingestContainerFact(
+        containerFact({ position: { x: 1, y: 64, z: 1 } })
+      ).outcome,
+      "inserted"
+    );
+    assert.equal(
+      harness.memory.ingestContainerFact(
+        containerFact({ position: { x: 2, y: 64, z: 2 } })
+      ).outcome,
+      "inserted"
+    );
+    const first = harness.memory.readContainerAnchors({ limit: 1 });
+    assert.equal(first.items.length, 1);
+    assert.ok(first.nextAfter !== undefined);
+    const second = harness.memory.readContainerAnchors({
+      limit: 1,
+      after: first.nextAfter,
+    });
+    assert.equal(second.items.length, 1);
+    assert.notEqual(second.items[0]?.id, first.items[0]?.id);
+    assert.equal(
+      harness.memory.readContainerAnchors({ dim: "nether" }).items.length,
+      0
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("a newer container epoch is bound explicitly and an older one is refused", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    assert.equal(
+      harness.memory.ingestContainerFact(
+        containerFact({ sourceEpoch: EPOCH + 2 })
+      ).outcome,
+      "inserted"
+    );
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH + 2);
+    const old = harness.memory.ingestContainerFact(containerFact());
+    assert.equal(old.outcome, "rejected");
+    assert.match(old.detail ?? "", /epoch/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("a confirmed action is ingested as a cell and a rejected action is not a fact", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    const ingested = await harness.memory.ingestActionResult(actionResult());
+    assert.equal(ingested.ok, true, JSON.stringify(ingested));
+    assert.equal(ingested.accepted, 1);
+    const context = contextFor(harness.memory);
+    const read = await harness.memory.readWindow(
+      {
+        ...query(context.spatialScope),
+        fields: ["occupancy", "material"],
+        target: {
+          kind: "metric-window",
+          bounds: {
+            kind: "bounds-3d",
+            frameRef: context.spatialScope.frameRef,
+            min: [1, 64, 0],
+            max: [1, 64, 0],
+          },
+        },
+      },
+      context
+    );
+    assert.equal(read.snapshot.elements.length, 1);
+    assert.equal(read.snapshot.elements[0]?.material, "air");
+    assert.equal(read.snapshot.elements[0]?.state, "empty");
+
+    const rejected = await harness.memory.ingestActionResult(
+      actionResult({
+        status: "rejected",
+        sdkOutcome: "not_invoked",
+        observedOutcome: "not_observed",
+        attribution: "not_observed",
+        effectsKnown: true,
+        observedEffects: [],
+      })
+    );
+    assert.equal(rejected.attempted, 0);
+    assert.equal(rejected.ok, true);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("close before initialize is terminal and reports itself honestly", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    const closed = await harness.memory.close();
+    assert.equal(closed.completed, true);
+    assert.equal(closed.dirty, false);
+    assert.equal(harness.memory.readDiagnostics().closed, true);
+    await assert.rejects(
+      harness.memory.initialize(),
+      (error: unknown) =>
+        error instanceof MinecraftSpatialError && error.code === "closed"
+    );
+    const report = await harness.memory.ingestSnapshot(snapshotOf([]));
+    assert.equal(report.rejections[0]?.code, "closed");
+    const report2 = await harness.memory.ingestActionResult(
+      actionResult({ sourceEpoch: EPOCH })
+    );
+    assert.equal(report2.rejections[0]?.code, "closed");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("a rejected foreign-world or foreign-generation input cannot advance the epoch", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    const foreign = await harness.memory.ingestSnapshot(
+      snapshotOf(
+        [blockObservation({ x: 0, y: 64, z: 0 }, "stone")],
+        { worldIdentity: "another-adapter-world", sourceEpoch: EPOCH + 9 }
+      )
+    );
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.rejections[0]?.code, "world_mismatch");
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+
+    const container = harness.memory.ingestContainerFact(
+      containerFact({ sourceEpoch: EPOCH + 9, worldGeneration: "gen-2" })
+    );
+    assert.equal(container.outcome, "rejected");
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("envelope validation runs before epoch advance and rejects empty operation ids", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    const offline = await harness.memory.ingestSnapshot(
+      snapshotOf([], { onlineState: "offline", sourceEpoch: EPOCH + 7 })
+    );
+    assert.equal(offline.rejections[0]?.code, "offline");
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+
+    const unknownDimension = await harness.memory.ingestSnapshot(
+      snapshotOf([], { dimension: "unknown", sourceEpoch: EPOCH + 7 })
+    );
+    assert.equal(unknownDimension.rejections[0]?.code, "dimension_unknown");
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+
+    const actionDimension = await harness.memory.ingestActionResult(
+      actionResult({ dimension: "unknown", sourceEpoch: EPOCH + 7 })
+    );
+    assert.equal(actionDimension.rejections[0]?.code, "dimension_unknown");
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+
+    const containerDimension = harness.memory.ingestContainerFact(
+      containerFact({ dimension: "unknown", sourceEpoch: EPOCH + 7 })
+    );
+    assert.equal(containerDimension.outcome, "rejected");
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+
+    const badOperation = await harness.memory.ingestActionResult(
+      actionResult(),
+      { operationId: "" }
+    );
+    assert.equal(badOperation.rejections[0]?.code, "malformed");
+
+    const fractionalEpoch = await harness.memory.ingestSnapshot(
+      snapshotOf([], { sourceEpoch: EPOCH + 0.5 })
+    );
+    assert.equal(fractionalEpoch.rejections[0]?.code, "stale_epoch");
+    assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+  } finally {
+    await harness.dispose();
+  }
+});

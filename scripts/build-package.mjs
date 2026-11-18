@@ -8,8 +8,9 @@
  *
  *   LUDENS_CONTRACTS_DIR=../_b02-contracts-build npm run build
  *
- * The default matches the sibling directory created by the artifact script.
- * No Ludens source path or workspace alias is used for the build.
+ * The default prefers the B08 overlay directory (the B02 packages plus the
+ * L5.4 spatial contracts) and falls back to the B02 directory. No Ludens
+ * source path or workspace alias is used for the build.
  */
 
 import { spawnSync } from "node:child_process";
@@ -18,8 +19,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scriptRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const defaultContractRoots = [
+  join(scriptRoot, "..", "_b08-contracts"),
+  join(scriptRoot, "..", "_b02-contracts-build"),
+];
 const contractsRoot = resolve(
-  process.env.LUDENS_CONTRACTS_DIR ?? join(scriptRoot, "..", "_b02-contracts-build")
+  process.env.LUDENS_CONTRACTS_DIR ??
+    defaultContractRoots.find((dir) => existsSync(join(dir, "contract-artifacts.json"))) ??
+    defaultContractRoots[defaultContractRoots.length - 1]
 );
 const manifestPath = join(contractsRoot, "contract-artifacts.json");
 
@@ -113,9 +120,14 @@ function rewriteDeclarationExtensions(directory) {
 
 rewriteDeclarationExtensions(join(scriptRoot, "dist"));
 
-for (const file of ["index.js", "index.d.ts"]) {
+for (const file of [
+  "index.js",
+  "index.d.ts",
+  "spatial/index.js",
+  "spatial/index.d.ts",
+]) {
   if (!existsSync(join(scriptRoot, "dist", file))) {
     throw new Error(`build did not produce dist/${file}`);
   }
 }
-console.log("built dist/index.js and dist/index.d.ts");
+console.log("built core and spatial entries");

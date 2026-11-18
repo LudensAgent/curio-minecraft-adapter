@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
+import test from "node:test";
+
+import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
+import {
+  ADAPTER_WORLD_IDENTITY,
+  contextFor,
+  createSpatialHarness,
+  WORLD_ID,
+} from "./fixtures/spatial-fixtures.ts";
+
+const NOW = 1_700_000_000_000;
+
+function block(name: string, x: number, y: number, z: number) {
+  return { name, position: { x, y, z } };
+}
+
+test("a real B04 snapshot is ingested without inventing cells or promoting unknown samples", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, {
+    now: () => NOW,
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    closeTimeoutMs: 50,
+  });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    entity: {
+      position: { x: 12.5, y: 64, z: -3.25 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0.5,
+      pitch: -0.2,
+      onGround: true,
+      eyeHeight: 1.62,
+      height: 1.8,
+    },
+    health: 20,
+    food: 20,
+    foodSaturation: 5,
+    oxygenLevel: 20,
+    isAlive: true,
+    inventory: { slots: Array.from({ length: 46 }, () => null) },
+    entities: {},
+    blockAt: (position: { x: number; y: number; z: number }) =>
+      block(position.y === 63 ? "stone" : "air", position.x, position.y, position.z),
+    blockAtCursor: () => block("oak_planks", 12, 65, -5),
+    entityAtCursor: () => null,
+  });
+
+  const snapshot = adapter.captureSnapshot();
+  const harness = await createSpatialHarness({
+    sourceEpoch: snapshot.sourceEpoch,
+    sessionId: "adapter-session",
+  });
+  try {
+    await harness.memory.initialize();
+    const report = await harness.memory.ingestSnapshot(snapshot);
+    assert.equal(report.ok, true, JSON.stringify(report));
+    assert.equal(report.accepted, 3);
+    assert.equal(report.rejected, 0);
+
+    const context = contextFor(harness.memory);
+    const read = await harness.memory.readWindow(
+      {
+        scope: context.spatialScope,
+        target: {
+          kind: "metric-window",
+          bounds: {
+            kind: "bounds-3d",
+            frameRef: context.spatialScope.frameRef,
+            min: [12, 63, -5],
+            max: [12, 65, -4],
+          },
+        },
+        fields: ["occupancy", "material"],
+        limits: {
+          maxElements: 100,
+          maxPartitions: 10,
+          maxSnapshotBytes: 1_000_000,
+          maxResultBytes: 1_000_000,
+          timeoutMs: 5_000,
+        },
+      },
+      context
+    );
+    assert.equal(read.snapshot.coverage.observedOccupied, 2);
+    assert.equal(read.snapshot.coverage.observedEmpty, 1);
+    assert.equal(read.snapshot.coverage.unknown, 3);
+    const materials = new Set(
+      read.snapshot.elements.map((element) => element.material)
+    );
+    assert.deepEqual([...materials].sort(), ["air", "oak_planks", "stone"]);
+  } finally {
+    try {
+      await adapter.shutdown();
+    } catch {
+      // The fake transport does not confirm every close; disposal still runs.
+    }
+    await harness.dispose();
+  }
+});
+
+test("a snapshot from another trusted adapter world is refused", async () => {
+  const harness = await createSpatialHarness({
+    world: {
+      worldId: WORLD_ID,
+      generation: "gen-1",
+      adapterWorldIdentity: "another-adapter-world",
+    },
+  });
+  const transport = createTransport();
+  const adapter = createAdapter(transport, {
+    now: () => NOW,
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    closeTimeoutMs: 50,
+  });
+  try {
+    await harness.memory.initialize();
+    await start(adapter, transport);
+    Object.assign(transport.bots[0], {
+      entity: {
+        position: { x: 0.5, y: 64, z: 0.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+        yaw: 0,
+        pitch: 0,
+        onGround: true,
+        eyeHeight: 1.62,
+        height: 1.8,
+      },
+      health: 20,
+      food: 20,
+      foodSaturation: 5,
+      oxygenLevel: 20,
+      isAlive: true,
+      inventory: { slots: Array.from({ length: 46 }, () => null) },
+      entities: {},
+      blockAt: (position: { x: number; y: number; z: number }) =>
+        block("stone", position.x, position.y, position.z),
+      blockAtCursor: () => null,
+      entityAtCursor: () => null,
+    });
+    const snapshot = adapter.captureSnapshot();
+    const report = await harness.memory.ingestSnapshot(snapshot);
+    assert.equal(report.ok, false);
+    assert.equal(report.rejections[0]?.code, "world_mismatch");
+    assert.equal(report.accepted, 0);
+  } finally {
+    try {
+      await adapter.shutdown();
+    } catch {
+      // The fake transport does not confirm every close; disposal still runs.
+    }
+    await harness.dispose();
+  }
+});
