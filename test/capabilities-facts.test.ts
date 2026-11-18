@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import {
+  createCapabilityBody,
+  stubNavigation,
+  type CapabilityBody,
+} from "./fixtures/capability-body.ts";
+
+function capabilities(body: CapabilityBody, navigation?: ReturnType<typeof stubNavigation>) {
+  return createMinecraftCapabilities({
+    body,
+    ...(navigation === undefined ? {} : { navigation }),
+    worldGeneration: "generation-1",
+  });
+}
+
+test("drop facts carry identity, position, time and current existence only", () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [
+      {
+        id: 11,
+        name: "item",
+        type: "object",
+        position: { x: 2.5, y: 64, z: 0.5 },
+        item: { name: "diamond", count: 2 },
+      },
+      { id: 12, name: "cow", type: "passive", position: { x: 3.5, y: 64, z: 0.5 } },
+    ],
+  });
+  const first = capabilities(body).readDropFacts({ maxDistance: 8 });
+  assert.equal(first.drops.length, 1);
+  assert.equal(first.drops[0]?.item, "diamond");
+  assert.equal(first.drops[0]?.count, 2);
+  assert.equal(first.drops[0]?.entityId, "11");
+  assert.equal(first.drops[0]?.captureId, first.captureId);
+  assert.equal(first.dimension, "overworld");
+  assert.equal(first.complete, false);
+  assert.equal(first.unidentifiedEntities, 1);
+
+  body.removeEntity(11);
+  const later = capabilities(body).readDropFacts({ maxDistance: 8 });
+  assert.equal(later.drops.length, 0, "a remembered drop is not current existence");
+  assert.equal(later.complete, false);
+});
+
+test("supply arithmetic reports shortfall and keeps an unknown inventory unknown", () => {
+  const body = createCapabilityBody({
+    slots: [{ slot: 36, name: "diamond", count: 2 }],
+  });
+  const known = capabilities(body).readSupplyFacts({
+    needs: [
+      { item: "diamond", count: 5 },
+      { item: "iron_ingot", count: 1 },
+    ],
+  });
+  assert.equal(known.inventoryKnown, true);
+  assert.deepEqual(known.facts[0], {
+    item: "diamond",
+    have: 2,
+    required: 5,
+    shortfall: 3,
+  });
+  assert.equal(known.facts[1]?.have, 0);
+  assert.equal(known.facts[1]?.shortfall, 1);
+
+  const unknown = createCapabilityBody({ inventoryKnown: false });
+  const unknownResult = capabilities(unknown).readSupplyFacts({
+    needs: [{ item: "diamond", count: 5 }],
+  });
+  assert.equal(unknownResult.inventoryKnown, false);
+  assert.equal(unknownResult.facts[0]?.have, null);
+  assert.equal(unknownResult.facts[0]?.shortfall, null);
+});
+
+test("vehicle facts separate riding identity, velocity and hull from an unknown view", () => {
+  const riding = createCapabilityBody({
+    vehicle: {
+      entityId: 5,
+      name: "oak_boat",
+      type: "object",
+      position: { x: 1.5, y: 64, z: 0.5 },
+      velocity: { x: 0.2, y: 0, z: -0.1 },
+    },
+    blockAt: (_x, y) => (y <= 63 ? "stone" : "air"),
+  });
+  const fact = capabilities(riding).readVehicleFacts();
+  assert.equal(fact.status, "completed");
+  assert.equal(fact.riding, true);
+  assert.equal(fact.vehicle?.name, "oak_boat");
+  assert.deepEqual(fact.vehicle?.velocity, { x: 0.2, y: 0, z: -0.1 });
+  assert.equal(fact.hull?.cells, 18);
+  assert.equal(fact.hull?.clear, true);
+
+  const blocked = createCapabilityBody({
+    vehicle: {
+      entityId: 5,
+      name: "oak_boat",
+      type: "object",
+      position: { x: 1.5, y: 64, z: 0.5 },
+    },
+    blockAt: (x, y, z) => (x === 0 && y === 64 && z === 1 ? "stone" : y <= 63 ? "stone" : "air"),
+  });
+  const blockedFact = capabilities(blocked).readVehicleFacts();
+  assert.equal(blockedFact.hull?.blocked, 1);
+  assert.equal(blockedFact.hull?.clear, false);
+
+  const unknownHull = createCapabilityBody({
+    vehicle: {
+      entityId: 5,
+      name: "oak_boat",
+      type: "object",
+      position: { x: 1.5, y: 64, z: 0.5 },
+    },
+    blockAt: (x, y, z) =>
+      x === 0 && y === 64 && z === 1 ? null : y <= 63 ? "stone" : "air",
+  });
+  const unknownFact = capabilities(unknownHull).readVehicleFacts();
+  assert.equal(unknownFact.hull?.unknown, 1);
+  assert.equal(unknownFact.hull?.clear, null);
+
+  const idle = createCapabilityBody();
+  const idleFact = capabilities(idle).readVehicleFacts();
+  assert.equal(idleFact.riding, false);
+  assert.equal(idleFact.vehicle, null);
+});
+
+test("holdItem performs one bounded use with the exact item and reports the hand readback", async () => {
+  const body = createCapabilityBody({
+    slots: [{ slot: 36, name: "shield", count: 1 }],
+  });
+  const result = await capabilities(body).holdItem({
+    item: "shield",
+    durationMs: 250,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.heldBefore, null);
+  assert.equal(result.heldAfter, "shield");
+  assert.equal(result.durationMs, 250);
+  assert.equal(body.calls.filter((call) => call.startsWith("hold:shield:250")).length, 1);
+
+  const missing = await capabilities(createCapabilityBody()).holdItem({
+    item: "shield",
+    durationMs: 250,
+  });
+  assert.equal(missing.status, "partial");
+  assert.equal(missing.stopReason, "missing_item");
+});
+
+test("fishOnce makes one bounded cast and never fabricates a bite or catch", async () => {
+  const body = createCapabilityBody({
+    slots: [{ slot: 36, name: "fishing_rod", count: 1 }],
+    blockAt: (x, y, z) =>
+      y === 62 && x >= 1 && x <= 3 && z === 0 ? "water" : y <= 61 ? "stone" : "air",
+  });
+  const result = await capabilities(body).fishOnce({
+    aim: { x: 2, y: 62, z: 0 },
+    maxWaitMs: 1000,
+  });
+  assert.equal(result.status, "partial");
+  assert.equal(result.stopReason, "bite_not_observable");
+  assert.equal(result.usePerformed, true);
+  assert.equal(result.biteObserved, null);
+  assert.equal(body.calls.filter((call) => call.startsWith("hold:fishing_rod")).length, 1);
+
+  const noRod = await capabilities(createCapabilityBody()).fishOnce({
+    aim: { x: 2, y: 62, z: 0 },
+    maxWaitMs: 1000,
+  });
+  assert.equal(noRod.status, "blocked");
+  assert.equal(noRod.stopReason, "missing_item");
+  assert.equal(noRod.usePerformed, false);
+
+  const dryAim = await capabilities(
+    createCapabilityBody({
+      slots: [{ slot: 36, name: "fishing_rod", count: 1 }],
+      blockAt: (_x, y) => (y <= 61 ? "stone" : "air"),
+    })
+  ).fishOnce({ aim: { x: 2, y: 62, z: 0 }, maxWaitMs: 1000 });
+  assert.equal(dryAim.status, "rejected");
+  assert.equal(dryAim.stopReason, "aim_not_water");
+});
+
+test("pickup completes only when the drop disappears and the inventory increases", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [
+      {
+        id: 11,
+        name: "item",
+        type: "object",
+        position: { x: 2.5, y: 64, z: 0.5 },
+        item: { name: "diamond", count: 2 },
+      },
+    ],
+  });
+  const navigation = stubNavigation(body, {
+    moveTo: { x: 2.5, y: 64, z: 0.5 },
+    after: () => {
+      body.removeEntity(11);
+      body.addItem("diamond", 2);
+    },
+  });
+  const result = await capabilities(body, navigation).pickup({
+    entityId: 11,
+    delegationId: "pickup-diamond",
+    confirmMs: 1000,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.item, "diamond");
+  assert.equal(result.collected, 2);
+  assert.equal(result.pickupObserved, true);
+  assert.equal(navigation.requests[0]?.delegationId, "pickup-diamond");
+});
+
+test("pickup without an observed disappearance stays partial", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [
+      {
+        id: 11,
+        name: "item",
+        type: "object",
+        position: { x: 2.5, y: 64, z: 0.5 },
+        item: { name: "diamond", count: 2 },
+      },
+    ],
+  });
+  const navigation = stubNavigation(body, { moveTo: { x: 2.5, y: 64, z: 0.5 } });
+  const result = await capabilities(body, navigation).pickup({
+    entityId: 11,
+    delegationId: "pickup-stays",
+    confirmMs: 500,
+  });
+  assert.equal(result.status, "partial");
+  assert.equal(result.stopReason, "pickup_not_observed");
+  assert.equal(result.pickupObserved, false);
+});
+
+test("pickup refuses an unobserved drop or one without item identity", async () => {
+  const missing = await capabilities(createCapabilityBody()).pickup({
+    entityId: 11,
+    delegationId: "pickup-missing",
+  });
+  assert.equal(missing.status, "blocked");
+  assert.equal(missing.stopReason, "drop_not_observed");
+
+  const plain = createCapabilityBody({
+    entities: [{ id: 11, name: "item", type: "object", position: { x: 1.5, y: 64, z: 0.5 } }],
+  });
+  const unknown = await capabilities(plain).pickup({
+    entityId: 11,
+    delegationId: "pickup-plain",
+  });
+  assert.equal(unknown.status, "blocked");
+  assert.equal(unknown.stopReason, "drop_identity_unknown");
+});

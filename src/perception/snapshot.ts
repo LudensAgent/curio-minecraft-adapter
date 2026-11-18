@@ -139,6 +139,12 @@ export interface MinecraftSnapshotOptions {
    * samples, not a current-view visibility claim.
    */
   readonly navigationSampleRadius?: 0 | 1 | 2;
+  /**
+   * B10: exact cells sampled in addition to the proximity neighbourhood
+   * (at most 16, integer coordinates). These are `local_sensor` facts used by
+   * edit/portal callers; they are not a visibility claim.
+   */
+  readonly sampleCells?: readonly MinecraftBlockPosition[];
 }
 
 /** The SDK surface needed to build a snapshot. */
@@ -152,6 +158,13 @@ export interface MinecraftSnapshotBotView {
   readonly inventory?: unknown;
   readonly entities?: unknown;
   readonly username?: unknown;
+  /**
+   * The vehicle entity while riding. Mineflayer uses `null` to mean "not
+   * riding"; `undefined` means the transport does not expose the fact.
+   */
+  readonly vehicle?: unknown;
+  /** The main-hand item stack, read directly from the SDK hand view. */
+  readonly heldItem?: unknown;
   blockAt?(position: MinecraftBlockPosition): unknown;
   blockAtCursor?(maxDistance?: number): unknown;
   entityAtCursor?(maxDistance?: number): unknown;
@@ -345,6 +358,142 @@ function selfVec3(
       origin: "local_sensor",
       method,
       value: { type: "json", schemaId: "minecraft.vec3.v1", value: vector },
+    },
+    observedAt
+  );
+}
+
+/**
+ * B10 vehicle fact. `null` is a confirmed "not riding"; `undefined` means the
+ * transport does not expose the vehicle view and must stay unknown. The
+ * identity is the SDK entity id plus its observed name/type/position; it is
+ * never inferred from a nearby entity.
+ */
+function vehicleObservation(
+  bot: MinecraftSnapshotBotView,
+  observedAt: number
+): MinecraftObservation {
+  const key = "self.vehicle";
+  if (!("vehicle" in bot)) {
+    return observation(
+      {
+        key,
+        subject: { kind: "self" },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.vehicle",
+        status: "unknown",
+        diagnostic: "the transport does not expose bot.vehicle",
+      },
+      observedAt
+    );
+  }
+  const vehicle = bot.vehicle;
+  if (vehicle === null) {
+    return observation(
+      {
+        key,
+        subject: { kind: "self" },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.vehicle",
+        value: { type: "json", schemaId: "minecraft.entity_ref.v1", value: null },
+      },
+      observedAt
+    );
+  }
+  const record = recordOf(vehicle);
+  const id = record === null ? null : finiteNumberOrNull(record.id);
+  if (record === null || id === null || !Number.isInteger(id)) {
+    return observation(
+      {
+        key,
+        subject: { kind: "self" },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.vehicle",
+        status: "unknown",
+        diagnostic: "bot.vehicle has no readable entity id",
+      },
+      observedAt
+    );
+  }
+  return observation(
+    {
+      key,
+      subject: { kind: "self" },
+      propertyName: key,
+      origin: "local_sensor",
+      method: "bot.vehicle",
+      value: {
+        type: "json",
+        schemaId: "minecraft.entity_ref.v1",
+        value: {
+          entityId: String(id),
+          name: nonEmptyStringOrNull(record.name),
+          type: nonEmptyStringOrNull(record.type),
+          position: vec3OrNull(record.position),
+          velocity: vec3OrNull(record.velocity),
+        },
+      },
+    },
+    observedAt
+  );
+}
+
+/**
+ * B10 main-hand fact. `null` is a confirmed empty hand; an absent `heldItem`
+ * field means the transport does not expose it and stays unknown.
+ */
+function heldItemObservation(
+  bot: MinecraftSnapshotBotView,
+  observedAt: number
+): MinecraftObservation {
+  const key = "self.held_item";
+  const base = {
+    key,
+    subject: { kind: "self" as const },
+    propertyName: key,
+    origin: "local_sensor" as const,
+    method: "bot.heldItem",
+  };
+  if (!("heldItem" in bot)) {
+    return observation(
+      { ...base, status: "unknown", diagnostic: "the transport does not expose bot.heldItem" },
+      observedAt
+    );
+  }
+  const held = bot.heldItem;
+  if (held === null) {
+    return observation(
+      { ...base, value: { type: "json", schemaId: "minecraft.inventory_slot.v1", value: null } },
+      observedAt
+    );
+  }
+  const record = recordOf(held);
+  const name = record === null ? null : nonEmptyStringOrNull(record.name);
+  const count = record === null ? null : finiteNumberOrNull(record.count);
+  if (name === null || count === null) {
+    return observation(
+      { ...base, status: "unknown", diagnostic: "bot.heldItem has no readable name/count" },
+      observedAt
+    );
+  }
+  const durabilityUsed = finiteNumberOrNull(record?.durabilityUsed);
+  const maxDurability = finiteNumberOrNull(record?.maxDurability);
+  return observation(
+    {
+      ...base,
+      value: {
+        type: "json",
+        schemaId: "minecraft.inventory_slot.v1",
+        value: {
+          name,
+          count,
+          ...(durabilityUsed === null ? {} : { durabilityUsed }),
+          ...(maxDurability === null ? {} : { maxDurability }),
+        },
+      },
     },
     observedAt
   );
@@ -767,7 +916,47 @@ function entityObservations(
       observedAt
     ),
   ];
+  const dropped = droppedItemOf(sample.entity);
+  if (dropped !== null) {
+    observations.push(
+      observation(
+        {
+          key: `${keyPrefix}.item`,
+          subject,
+          propertyName: "entity.item",
+          origin: "local_sensor",
+          method: "entity.getDroppedItem",
+          value: {
+            type: "json",
+            schemaId: "minecraft.inventory_slot.v1",
+            value: dropped,
+          },
+        },
+        observedAt
+      )
+    );
+  }
   return observations;
+}
+
+/**
+ * B10 drop identity. Only an SDK entity that reports a dropped item stack
+ * produces this fact; a plain entity name (`item`) is not enough.
+ */
+function droppedItemOf(
+  entity: Record<string, unknown>
+): { readonly name: string; readonly count: number } | null {
+  if (typeof entity.getDroppedItem !== "function") return null;
+  try {
+    const dropped: unknown = (entity.getDroppedItem as () => unknown)();
+    if (!isRecord(dropped)) return null;
+    const itemName = nonEmptyStringOrNull(dropped.name);
+    const count = finiteNumberOrNull(dropped.count);
+    if (itemName === null || count === null) return null;
+    return Object.freeze({ name: itemName, count });
+  } catch {
+    return null;
+  }
 }
 
 function inventoryObservations(
@@ -1173,10 +1362,28 @@ function unavailableSnapshot(
  * no I/O, starts no background work and never mutates the game. Options are
  * validated here because this module owns the bound.
  */
+function assertSampleCells(cells: unknown): void {
+  if (cells === undefined) return;
+  if (!Array.isArray(cells) || cells.length > 16) {
+    throw new TypeError("snapshot sampleCells must contain at most 16 cells");
+  }
+  for (const cell of cells) {
+    if (
+      !isRecord(cell) ||
+      !Number.isInteger(cell.x) ||
+      !Number.isInteger(cell.y) ||
+      !Number.isInteger(cell.z)
+    ) {
+      throw new TypeError("snapshot sampleCells must be integer block positions");
+    }
+  }
+}
+
 export function captureMinecraftSnapshot(
   input: CaptureMinecraftSnapshotInput
 ): MinecraftObservationSnapshot {
   const { radius, maxEntities } = resolveSnapshotBounds(input.options);
+  assertSampleCells(input.options?.sampleCells);
   if (!isFiniteNumber(input.capturedAt)) {
     throw new TypeError("capturedAt must be a finite Unix millisecond value");
   }
@@ -1290,6 +1497,44 @@ export function captureMinecraftSnapshot(
   observations.push(
     booleanObservation("self.alive", { kind: "self" }, "self.alive", "reported", "bot.isAlive", bot.isAlive, observedAt)
   );
+  // B10 movement facts. Each is read from the entity/vehicle view and stays
+  // `unknown` when the transport does not expose it; none is inferred from
+  // another field.
+  observations.push(
+    booleanObservation(
+      "self.in_water",
+      { kind: "self" },
+      "self.in_water",
+      "local_sensor",
+      "bot.entity.isInWater",
+      entity?.isInWater,
+      observedAt
+    )
+  );
+  observations.push(
+    booleanObservation(
+      "self.in_lava",
+      { kind: "self" },
+      "self.in_lava",
+      "local_sensor",
+      "bot.entity.isInLava",
+      entity?.isInLava,
+      observedAt
+    )
+  );
+  observations.push(
+    booleanObservation(
+      "self.elytra_flying",
+      { kind: "self" },
+      "self.elytra_flying",
+      "local_sensor",
+      "bot.entity.elytraFlying",
+      entity?.elytraFlying,
+      observedAt
+    )
+  );
+  observations.push(vehicleObservation(bot, observedAt));
+  observations.push(heldItemObservation(bot, observedAt));
 
   const inventory = inventoryObservations(bot.inventory, observedAt);
   observations.push(...inventory.observations);
@@ -1372,15 +1617,15 @@ export function captureMinecraftSnapshot(
       2,
       Math.max(0, Math.floor(input.options?.navigationSampleRadius ?? 0))
     );
-    if (sampleRadius > 0) {
-      const sampled = new Set<string>();
-      for (const item of observations) {
-        if (item.subject.kind === "block") {
-          sampled.add(
-            `${item.subject.position.x},${item.subject.position.y},${item.subject.position.z}`
-          );
-        }
+    const sampled = new Set<string>();
+    for (const item of observations) {
+      if (item.subject.kind === "block") {
+        sampled.add(
+          `${item.subject.position.x},${item.subject.position.y},${item.subject.position.z}`
+        );
       }
+    }
+    if (sampleRadius > 0) {
       const feetY = Math.floor(position.y + 0.05);
       const baseX = Math.floor(position.x);
       const baseZ = Math.floor(position.z);
@@ -1410,6 +1655,21 @@ export function captureMinecraftSnapshot(
           }
         }
       }
+    }
+    const exactCells = input.options?.sampleCells ?? [];
+    for (const cell of exactCells) {
+      const key = `${cell.x},${cell.y},${cell.z}`;
+      if (sampled.has(key)) continue;
+      if (observations.length >= MAX_OBSERVATIONS) break;
+      observations.push(
+        nearbyBlockObservation(
+          `world.sample_block.${key}`,
+          bot,
+          { x: cell.x as number, y: cell.y as number, z: cell.z as number },
+          observedAt
+        )
+      );
+      sampled.add(key);
     }
   } else {
     observations.push(

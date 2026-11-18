@@ -30,6 +30,17 @@ surface, and the B06 durable operation ledger:
   nearby entities, cursor/body blocks and explicit `unknown`/`not_loaded`
   states. `current_view`, `local_sensor`, `reported` and rule-derived
   origins stay separate; unavailable values never become `false`/`0`.
+  B10 adds self `in_water`/`in_lava`/`elytra_flying`/`vehicle`/`held_item`
+  facts and a dropped-item identity on item entities. A missing vehicle view
+  is `unknown`, `null` is a confirmed "not riding", and a dropped item is
+  reported only when the SDK exposes its stack. `sampleCells` (at most 16
+  exact cells) adds bounded `local_sensor` samples outside the proximity
+  radius for edit and portal evidence. The five fixed self facts reduce the
+  per-capture entity budget by five (the snapshot remains bounded).
+- `readBlocks(positions)` reads 1-32 exact integer cells as a bounded
+  `local_sensor` fact: block name, state id, properties and observation time.
+  An unloaded cell is `not_loaded`; an unreadable block or transport is
+  `unknown`. It performs no scan and never treats an unread cell as air.
 - `eventSource` is a Core `GameEventSource` with live
   `capabilities.sourceEpoch`; `createEventNormalizer(sessionId)` binds the
   trusted Session id chosen by composition. Events cover connection
@@ -45,12 +56,15 @@ surface, and the B06 durable operation ledger:
   Viewer, periodic repair, tools, or Base Skills exist. A terminal connection
   cannot be re-initialized; the composition must create a new owner for a new
   source.
-- `actions` exposes ten bounded B05 body primitives:
+- `actions` exposes eleven bounded B05 body primitives:
   `look`, `pressKeys`, `moveStep`, `mineCell`, `placeCell`, `interact`,
-  `useItem`, `hitEntity`, `equip` and `dismount`. Every call takes an exact
-  target and bounded parameters, returns a short-lived receipt, and is never
-  queued or replayed. The adapter does not choose a target, tool, item,
-  route, tool upgrade, material, mount or attack follow-up.
+  `useItem`, `useItemHold`, `hitEntity`, `equip` and `dismount`. Every call
+  takes an exact target and bounded parameters, returns a short-lived
+  receipt, and is never queued or replayed. `useItemHold` is one explicit
+  continuous use (shield block, bow draw, fishing cast) with a bounded
+  duration; it is not a combat or survival loop. The adapter does not choose a
+  target, tool, item, route, tool upgrade, material, mount or attack
+  follow-up.
 - Each receipt separates request admission (`acceptedAt`), the first SDK
   side effect (`startedAt`), the SDK outcome (`returned`/`threw`/`unknown`),
   the observed target effect and `effectsKnown`. `status` is `completed`
@@ -82,8 +96,10 @@ surface, and the B06 durable operation ledger:
   requires the exact item and an explicit target. `hitEntity` sends one
   attack and reports the attack without claiming its causal effect.
 - The manifest declares `observation.snapshot`, `observation.event_source`,
-  `observation.game_clock` and the ten `action.*` capabilities, plus the
-  normalized event types. It remains a declaration, not a grant.
+  `observation.game_clock`, `observation.blocks`, the B05 body actions
+  (including `action.use_item_hold`), the B07 window/inventory actions and
+  `observation.window_inventory`, plus the normalized event types. It remains
+  a declaration, not a grant.
 - With `operationLedger` configured, `getSkillAdapterPort(binding)` is the real
   B06 port: it resolves only exact five-field identities from
   `baseImplementations`, and the returned implementation's `invoke` is wrapped
@@ -488,6 +504,124 @@ Navigation is an opt-in subpath. It requires the initialized spatial owner and
 the same adapter world/epoch; without them every call reports `UNAVAILABLE`
 instead of falling back to another pathfinder.
 
+### Non-navigation capabilities (B10)
+
+```ts
+import { createMinecraftCapabilities } from "@ludens/minecraft-adapter/capabilities";
+
+const capabilities = createMinecraftCapabilities({
+  body: adapter,
+  navigation, // same B09 coordinator; land approach/pickup never use another pathfinder
+  spatial,    // optional: the same B08 owner receives the portal exit capture
+  worldGeneration: "gen-2026-11-18",
+});
+
+// The caller supplies the target. A remembered entity is never used.
+const near = await capabilities.approachVisible({
+  delegationId: "approach-cow",
+  target: { kind: "entity", entityId: 42, expectedName: "cow" },
+});
+
+// One bounded drop with landing evidence; never digs or climbs automatically.
+await capabilities.descend({ target: { x: 12, y: 62, z: -3 }, maxDrop: 3 });
+
+// Water movement uses a caller-supplied point or the bounded surface mode.
+// maxDistance/minOxygen are caller risk limits; surfaced, dry footing and
+// landing are separate measured facts.
+await capabilities.swim({
+  mode: "water_point",
+  target: { x: 8.5, y: 62, z: 0.5 },
+  maxDistance: 16,
+  minOxygen: 4,
+});
+await capabilities.swim({ mode: "surface", minOxygen: 4 });
+
+// Mount, drive and dismount are distinct operations. The route is frozen by the caller.
+await capabilities.mountVehicle({ entityId: 9, expectedName: "oak_boat" });
+await capabilities.driveVehicle({ route: [{ x: 20.5, y: 62, z: 3.5 }] });
+await adapter.actions.dismount({});
+
+// Elytra: explicit target and rocket budget; every rocket is one B05 receipt.
+await capabilities.glide({
+  target: { x: 120, y: 70, z: -40 },
+  rockets: { allow: true, max: 4 },
+});
+
+// Portal facts, an explicit activation and a separate traverse. An endpoint
+// is not a paired connection.
+const portals = capabilities.observePortal([{ x: 12, y: 64, z: -3 }]);
+await capabilities.activatePortal({
+  frame: { x: 12, y: 63, z: -3 },
+  expectedFrameBlock: "obsidian",
+  portalCell: { x: 12, y: 64, z: -3 },
+  expectedPortal: "nether_portal",
+  item: "flint_and_steel",
+  inventorySlot: 36,
+});
+await capabilities.traversePortal({
+  entrance: { x: 12, y: 64, z: -3 },
+  expectedBlock: "nether_portal",
+});
+
+// Edits are closed by default and require explicit authorization plus readback.
+await capabilities.excavate({
+  direction: "E",
+  mode: "tunnel",
+  length: 2,
+  authorization: { edit: true },
+});
+await capabilities.placeTorch({
+  position: { x: 13, y: 64, z: -3 },
+  support: { x: 12, y: 64, z: -3 },
+  face: "east",
+  inventorySlot: 36, // B05 needs the exact slot unless the item is already held
+  authorization: { edit: true },
+});
+
+// Single-step interaction, equipment hold and fact queries.
+await capabilities.holdItem({ item: "shield", durationMs: 500 });
+await capabilities.fishOnce({ aim: { x: 8, y: 62, z: 0 }, maxWaitMs: 10_000 });
+const drops = capabilities.readDropFacts({ maxDistance: 16 });
+const supply = capabilities.readSupplyFacts({ needs: [{ item: "torch", count: 4 }] });
+```
+
+Every result separates `completed`/`partial`/`blocked`/`rejected`/`cancelled`/
+`unknown`/`unavailable`, the frozen owner/world/dimension/epoch scope, the
+B05 action receipts, and measured facts. A scope change, cancelled signal or
+unconfirmed effect stops the operation; nothing is retried or extended from
+memory.
+
+The capability entry does not own a map, pathfinder, operation ledger or
+skill registry. It refuses land approach without B09, refuses water movement
+without an observed target, never chooses a drop/shore/portal/route, never
+digs or places without `authorization.edit === true`, and never dismounts
+after driving. `fishOnce` is one bounded fishing-rod use: it reports
+`partial/bite_not_observable` and `usePerformed`, because the adapter has no
+bite sensor and never fabricates a cast or catch. A multi-block support or
+pillar-up sequence is not an automatic helper: the caller composes exact
+`placeBlock`/`placeTorch` cells with B05 movement, and building design,
+blueprints, construction order and material budgets stay in L5.5/L4.
+
+Consumption and material checks use the exact B05 receipt readback
+(`resourceChanges`) plus the observed inventory; B10 does not open a second
+server-sync window transaction and does not bind a durable B06 `operationId`
+by itself. A formal L4 Base invoke with one operation id remains composition
+work. When `spatial` is supplied, only the portal exit capture is propagated
+to the same B08 owner; navigation already ingests its own movement snapshots,
+and other capabilities return their facts for composition rather than
+creating a second map. `activatePortal` is a separate explicit call; building
+or clearing a frame, gathering materials and choosing an entrance stay with
+the caller.
+
+The B10 facts and capability results were verified with controlled E1 tests,
+the real adapter/B05/B08/B09 composition (E2: approach through the real
+coordinator, and a placed block read back through the real spatial owner),
+and the packaged consumer. Real 1.20.1 physics for descending, swimming,
+boats, elytra, portal activation/traversal and edits is **Not Run** (no E4
+scenario in this batch); the results are state-machine evidence, not proof of
+real collision, landing, oxygen, vehicle hull/cadence or dimension transition
+timing. B10 online performance is also Not Run.
+
 ### Durable L4 operations
 
 ```ts
@@ -563,6 +697,10 @@ The package builds ESM JavaScript and declarations into `dist/`:
 - `./navigation`: `dist/navigation/index.js` (`types`:
   `dist/navigation/index.d.ts`); the B09 Navigation Coordinator, 1.20.1 land
   rules and task contracts
+- `./capabilities`: `dist/capabilities/index.js` (`types`:
+  `dist/capabilities/index.d.ts`); the B10 non-navigation coordinator
+  (approach, descend, swim, vehicles, elytra, portal, authorized editing,
+  single-step interaction and bounded facts)
 - `./assets/ludens.game.json`: the declaration asset, usable with
   `import.meta.resolve` and `fs.readFile`
 - `./schema/ludens-game-manifest.schema.json`: the frozen draft 2020-12
@@ -681,6 +819,25 @@ coverage exception, not a closed target. The B07 window layer remains below
 the repository target: `src/inventory/operations.ts` 75.95/43.92/81.63 and
 `src/inventory/window.ts` 80.38/62.43/82.22; B08 did not modify those files.
 
+B10 coverage after the capability batch (`npm test`: 802/802; one sampled run):
+`src/capabilities/common.ts` 100.00/96.34/100.00, `editing.ts`
+98.89/90.57/100.00, `facts.ts` 100.00/97.67/100.00, `interaction.ts`
+100.00/89.11/100.00, `index.ts` 100.00/97.92/100.00, `vehicle.ts`
+98.85/95.38/100.00, `movement.ts` 99.47/94.81/100.00, `portal.ts`
+98.15/88.82/100.00, `flight.ts` 98.26/95.54/100.00, `observe.ts`
+99.53/91.72/100.00 and `perception/blocks.ts` 100.00/97.14/100.00. The
+repository total is 95.99/88.85/96.65. The remaining uncovered lines are the
+loop-head abort checks in `swim`/`glide`/`driveVehicle` (a controlled signal
+aborts through the next bounded action or poll instead of between a completed
+action and the loop head), one held-item shape branch, activation precheck
+branches (not-alive/in-lava/unknown frame adjacency), edit support guards, and
+a few defensive status/JSON-shape branches in the capability error mappers. They are recorded
+as exceptions rather than padded with tests that only reproduce the
+implementation. The branch target (>=95%) is met by `common.ts`, `facts.ts`,
+`flight.ts`, `movement.ts` and `vehicle.ts`; `editing.ts`, `interaction.ts`,
+`observe.ts` and `portal.ts` remain below it on defensive/malformed shapes.
+The B07 window coverage gap is unchanged and not closed by B10.
+
 The B04 L5 intake and B08 spatial tests require the fixed
 `@ludens/cognitive-resources` artifact. B04 uses the `d433b7a` world contracts;
 B08 additionally needs the L5.4 spatial contracts from `8e45ea7` and the
@@ -720,6 +877,14 @@ offline E1/E2/E3 evidence covers synthetic B04-shaped snapshots, the real
 backend SQLite session and a separate-process restore, but no B08 scenario was
 added to the live-server harness. The same limitation applies to B08 online
 performance; `scripts/benchmark-b08-spatial.mjs` reports offline replay only.
+
+B10 non-navigation capability acceptance on a real server is **Not Run**. No
+descend, swim, boat/vehicle, elytra, portal traversal, excavation/torch or
+fishing scenario was added to the live harness. The E1/E2 tests use a
+controlled body, so real collision, landing, oxygen, hull/dismount cadence,
+glide physics and dimension-transition timing remain unverified. B10 also
+performs no online performance measurement; its result facts are produced by
+the same bounded snapshots and action receipts, not by an offline benchmark.
 
 B05 also fixes a B04 snapshot defect exposed by the real SDK:
 `bot.blockAt` expects a `vec3` instance with `floored()`, so the previous

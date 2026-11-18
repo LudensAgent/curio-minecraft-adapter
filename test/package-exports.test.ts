@@ -36,6 +36,10 @@ test("the package manifest declares compiled runtime, declarations, and assets",
     types: "./dist/navigation/index.d.ts",
     import: "./dist/navigation/index.js",
   });
+  assert.deepEqual(packageJson.exports["./capabilities"], {
+    types: "./dist/capabilities/index.d.ts",
+    import: "./dist/capabilities/index.js",
+  });
   assert.equal(packageJson.exports["./assets/ludens.game.json"], "./assets/ludens.game.json");
   assert.equal(
     packageJson.exports["./schema/ludens-game-manifest.schema.json"],

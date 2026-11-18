@@ -27,12 +27,17 @@ import type { MinecraftOperationWorld } from "./operations/types.ts";
 import {
   captureMinecraftSnapshot,
   type CaptureMinecraftSnapshotInput,
+  type MinecraftBlockPosition,
   type MinecraftObservationSnapshot,
   type MinecraftSnapshotBotView,
   type MinecraftSnapshotOnlineState,
   type MinecraftSnapshotOptions,
   type MinecraftVec3,
 } from "./perception/snapshot.ts";
+import {
+  readMinecraftBlocks,
+  type MinecraftBlockReadResult,
+} from "./perception/blocks.ts";
 import {
   createMinecraftGameClock,
   type MinecraftClockOnlineState,
@@ -122,6 +127,7 @@ export type {
   MinecraftPlaceCellActionRequest,
   MinecraftPressKeysActionRequest,
   MinecraftUseItemActionRequest,
+  MinecraftUseItemHoldActionRequest,
   MinecraftUseItemTarget,
 } from "./actions/types.ts";
 
@@ -143,6 +149,12 @@ export type {
   MinecraftRawEvent,
 } from "./events/source.ts";
 export { MINECRAFT_EVENT_TYPES } from "./events/source.ts";
+
+export type {
+  MinecraftBlockReadFact,
+  MinecraftBlockReadResult,
+  MinecraftBlockReadStatus,
+} from "./perception/blocks.ts";
 
 export type {
   MinecraftBlockPosition,
@@ -221,6 +233,7 @@ export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
     "observation.snapshot",
     "observation.event_source",
     "observation.game_clock",
+    "observation.blocks",
     "action.look",
     "action.press_keys",
     "action.move_step",
@@ -228,6 +241,7 @@ export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
     "action.place_cell",
     "action.interact",
     "action.use_item",
+    "action.use_item_hold",
     "action.hit_entity",
     "action.equip",
     "action.dismount",
@@ -413,6 +427,12 @@ export interface MinecraftAdapter extends GameAdapterPort {
    * connection. It performs no game action and does not write any store.
    */
   captureSnapshot(options?: MinecraftSnapshotOptions): MinecraftObservationSnapshot;
+  /**
+   * B10: bounded exact-position block readback for caller-supplied cells.
+   * At most 32 cells; unloaded cells are `not_loaded` and unreadable ones are
+   * `unknown`. This is a read-only local sensor sample, not visibility.
+   */
+  readBlocks(positions: readonly MinecraftBlockPosition[]): MinecraftBlockReadResult;
   /**
    * Samples wall time, world age, day time and online state as separate facts.
    * It never converts wall-clock duration or a pause into game ticks.
@@ -1096,6 +1116,21 @@ export function createMinecraftAdapter(
     return captureMinecraftSnapshot(input);
   }
 
+  function readBlocks(positions: readonly MinecraftBlockPosition[]): MinecraftBlockReadResult {
+    const onlineState = snapshotOnlineState();
+    const bot = onlineState === "online" && active !== null ? active.bot : null;
+    return readMinecraftBlocks({
+      bot,
+      positions,
+      onlineState,
+      capturedAt: now(),
+      sourceEpoch,
+      environmentRevision: environmentRevision(),
+      worldIdentity,
+      dimension: onlineState === "online" ? observedDimension : UNKNOWN_DIMENSION,
+    });
+  }
+
   function readWindow(): MinecraftWindowSnapshot {
     const context = actionContext();
     const windowContext: MinecraftWindowContext = {
@@ -1451,6 +1486,7 @@ export function createMinecraftAdapter(
     shutdown,
     readEnvironmentIdentity,
     captureSnapshot,
+    readBlocks,
     sampleGameClock,
     actions: actionRuntime.port,
     readWindow,

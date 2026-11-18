@@ -187,3 +187,62 @@ test("cancelling use_item deactivates the item and reports the observed effect",
   assert.equal(bot.calls.filter((call) => call.method === "activateItem").length, 1);
   await adapter.shutdown();
 });
+
+test("use_item_hold activates one exact item, holds for the bounded time and releases it", async () => {
+  const transport = useTransport({ items: [{ name: "shield", count: 1, slot: 36 }] });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.useItemConsumes = false;
+
+  const result = await adapter.actions.useItemHold({
+    item: "shield",
+    inventorySlot: 36,
+    durationMs: 120,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.actionType, "use_item_hold");
+  assert.equal(result.sdkOutcome, "returned");
+  assert.equal(result.observedOutcome, "confirmed");
+  assert.equal(bot.calls.filter((call) => call.method === "activateItem").length, 1);
+  assert.equal(bot.calls.filter((call) => call.method === "deactivateItem").length, 1);
+  await adapter.shutdown();
+});
+
+test("use_item_hold validates the duration and releases the item when cancelled", async () => {
+  const transport = useTransport({ items: [{ name: "bow", count: 1, slot: 36 }] });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.useItemConsumes = false;
+
+  const invalid = await adapter.actions.useItemHold({ item: "bow", durationMs: 10 });
+  assert.equal(invalid.status, "rejected");
+  assert.equal(invalid.stopReason, "invalid_input");
+  assert.equal(methods(bot).includes("activateItem"), false);
+
+  const preCancelled = new AbortController();
+  preCancelled.abort();
+  const preResult = await adapter.actions.useItemHold({
+    item: "bow",
+    inventorySlot: 36,
+    durationMs: 1000,
+    signal: preCancelled.signal,
+  });
+  assert.equal(preResult.status, "cancelled");
+  assert.equal(preResult.sdkOutcome, "not_invoked");
+  assert.equal(methods(bot).includes("activateItem"), false);
+
+  const controller = new AbortController();
+  const pending = adapter.actions.useItemHold({
+    item: "bow",
+    inventorySlot: 36,
+    durationMs: 10_000,
+    signal: controller.signal,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.effectsKnown, true);
+  assert.equal(methods(bot).includes("deactivateItem"), true);
+  await adapter.shutdown();
+});

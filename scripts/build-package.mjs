@@ -127,9 +127,11 @@ for (const file of [
   "spatial/index.d.ts",
   "navigation/index.js",
   "navigation/index.d.ts",
+  "capabilities/index.js",
+  "capabilities/index.d.ts",
 ]) {
   if (!existsSync(join(scriptRoot, "dist", file))) {
     throw new Error(`build did not produce dist/${file}`);
   }
 }
-console.log("built core, spatial and navigation entries");
+console.log("built core, spatial, navigation and capabilities entries");

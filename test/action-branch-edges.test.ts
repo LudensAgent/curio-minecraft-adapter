@@ -367,7 +367,10 @@ test("a non-SDK vehicle read failure after dismount is not swallowed", async () 
     configurable: true,
     get() {
       reads += 1;
-      if (reads > 1) throw new Error("vehicle read failed");
+      // The B10 snapshot samples the vehicle fact once before the action, so
+      // the failure is injected after the dismount SDK call, not on the
+      // snapshot read.
+      if (reads > 2) throw new Error("vehicle read failed");
       return entity;
     },
   });

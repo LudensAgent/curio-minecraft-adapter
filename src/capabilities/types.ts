@@ -1,0 +1,636 @@
+/**
+ * B10 non-navigation Minecraft capability contracts.
+ *
+ * These are Adapter-private task contracts: the caller supplies the exact
+ * target, method limits, budget and authorization. A result separates what was
+ * requested, what the SDK reported, what was measured in the world, and what
+ * could not be known. They are not L4 operation identities, not L6 skills and
+ * not a second navigation/operation system.
+ */
+
+import type {
+  MinecraftActionPort,
+  MinecraftActionResult,
+} from "../actions/types.ts";
+import type { MinecraftBlockReadResult } from "../perception/blocks.ts";
+import type {
+  MinecraftBlockPosition,
+  MinecraftObservationSnapshot,
+  MinecraftObservationSnapshot as Snapshot,
+  MinecraftSnapshotOptions,
+  MinecraftVec3,
+} from "../perception/snapshot.ts";
+import type {
+  MinecraftNavigationBudget,
+  MinecraftTravelArrival,
+  MinecraftTravelRequest,
+  MinecraftTravelResult,
+  MinecraftTravelStatus,
+} from "../navigation/types.ts";
+
+export type MinecraftCapabilityVec3 = MinecraftVec3;
+
+export type MinecraftCapabilityStatus =
+  /** The requested target effect was measured. */
+  | "completed"
+  /** Some progress or a partial measurement, but the target is not confirmed. */
+  | "partial"
+  /** Evidence, precondition or authorization prevents the action. */
+  | "blocked"
+  /** The request was invalid or unauthorized; no side effect started. */
+  | "rejected"
+  | "cancelled"
+  /** A side effect may have happened but its outcome could not be read back. */
+  | "unknown"
+  /** A required owner/seam (navigation, spatial) is not available. */
+  | "unavailable";
+
+export interface MinecraftCapabilityScope {
+  readonly worldIdentity: string;
+  readonly worldGeneration: string;
+  readonly dimension: string;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+  readonly ownerId: string | null;
+}
+
+export interface MinecraftCapabilityActionRef {
+  readonly actionId: string;
+  readonly actionType: MinecraftActionResult["actionType"];
+  readonly status: MinecraftActionResult["status"];
+  readonly stopReason: string | null;
+}
+
+export interface MinecraftCapabilityResultBase {
+  readonly status: MinecraftCapabilityStatus;
+  readonly stopReason: string | null;
+  readonly summary: string;
+  readonly startedAt: number;
+  readonly returnedAt: number;
+  readonly scope: MinecraftCapabilityScope;
+  readonly beforeCaptureId: string | null;
+  readonly afterCaptureId: string | null;
+  readonly actions: readonly MinecraftCapabilityActionRef[];
+  readonly diagnostics: readonly string[];
+}
+
+/** The B05 actions a B10 capability may call; the port stays the source of truth. */
+export type MinecraftCapabilityActions = Pick<
+  MinecraftActionPort,
+  | "look"
+  | "pressKeys"
+  | "mineCell"
+  | "placeCell"
+  | "interact"
+  | "useItem"
+  | "useItemHold"
+  | "hitEntity"
+  | "equip"
+  | "dismount"
+>;
+
+export interface MinecraftCapabilityIdentity {
+  readonly worldIdentity: string;
+  readonly ownerId?: string;
+  readonly dimension: string;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+}
+
+/** The narrow adapter surface a capability owns. */
+export interface MinecraftCapabilityBody {
+  readonly actions: MinecraftCapabilityActions;
+  captureSnapshot(options?: MinecraftSnapshotOptions): Snapshot;
+  readEnvironmentIdentity(): MinecraftCapabilityIdentity;
+  readBlocks(positions: readonly MinecraftBlockPosition[]): MinecraftBlockReadResult;
+}
+
+/**
+ * The narrow B08 surface capabilities may propagate evidence to. It is the
+ * same MinecraftSpatialMemory owner used by navigation/composition; the port
+ * never exposes a map, section or session.
+ */
+export interface MinecraftCapabilitySpatialPort {
+  ingestSnapshot(snapshot: MinecraftObservationSnapshot): Promise<{
+    readonly ok: boolean;
+    readonly accepted?: number;
+    readonly gaps?: number;
+  }>;
+}
+
+/** The narrow B09 surface approach may delegate to. */
+export interface MinecraftCapabilityNavigation {
+  travelTo(request: MinecraftTravelRequest): Promise<MinecraftTravelResult>;
+}
+
+export interface MinecraftCapabilityDependencies {
+  readonly body: MinecraftCapabilityBody;
+  /** Required by `approach`; land approach never gets a second pathfinder. */
+  readonly navigation?: MinecraftCapabilityNavigation;
+  /** The same B08 owner; portal exit captures are ingested when present. */
+  readonly spatial?: MinecraftCapabilitySpatialPort;
+  /** Trusted composition generation; informational and scope-frozen. */
+  readonly worldGeneration?: string;
+  /** Wall clock seam for tests; never fabricates game time. */
+  readonly now?: () => number;
+}
+
+/* ------------------------------------------------------------------ approach */
+
+export type MinecraftApproachTarget =
+  | { readonly kind: "cell"; readonly position: MinecraftBlockPosition }
+  | { readonly kind: "feet"; readonly position: MinecraftCapabilityVec3 }
+  | {
+      readonly kind: "entity";
+      readonly entityId: number;
+      readonly expectedName?: string;
+      /** When true only the current-view crosshair target satisfies the target. */
+      readonly requireCurrentView?: boolean;
+    };
+
+export type MinecraftApproachArrival =
+  | { readonly kind: "exact" }
+  | {
+      readonly kind: "near";
+      readonly radius: number;
+      readonly metric?: "horizontal" | "3d";
+    };
+
+export interface MinecraftApproachRequest {
+  readonly delegationId: string;
+  readonly target: MinecraftApproachTarget;
+  readonly arrival?: MinecraftApproachArrival;
+  readonly budget?: MinecraftNavigationBudget;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftApproachResult extends MinecraftCapabilityResultBase {
+  readonly delegationId: string;
+  readonly status: MinecraftCapabilityStatus;
+  readonly navigationStatus: MinecraftTravelStatus | null;
+  readonly targetEvidence: "current_view" | "local_sensor" | "caller" | null;
+  readonly target: MinecraftCapabilityVec3 | null;
+  readonly targetEntityId: number | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly distanceToTarget: number | null;
+  readonly onGround: boolean | null;
+}
+
+/* ------------------------------------------------------------------- descend */
+
+export interface MinecraftDescendRequest {
+  /** Exact landing feet cell. */
+  readonly target: MinecraftBlockPosition;
+  /** Maximum allowed vertical drop in blocks (1-16). */
+  readonly maxDrop: number;
+  readonly maxDurationMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftDescendResult extends MinecraftCapabilityResultBase {
+  readonly target: MinecraftBlockPosition;
+  readonly startPosition: MinecraftCapabilityVec3 | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly onGround: boolean | null;
+  readonly supportBlock: string | null;
+  readonly dropAchieved: number | null;
+  readonly landingCell: MinecraftBlockPosition | null;
+}
+
+/* ---------------------------------------------------------------------- swim */
+
+export type MinecraftSwimMode = "water_point" | "dry_shore" | "surface";
+
+export interface MinecraftSwimRequest {
+  readonly mode: MinecraftSwimMode;
+  /** Required for water_point/dry_shore; forbidden for surface. */
+  readonly target?: MinecraftCapabilityVec3;
+  readonly maxDurationMs?: number;
+  readonly maxActions?: number;
+  /** Horizontal distance from the start position (1-64, default 16). */
+  readonly maxDistance?: number;
+  /** Stop before measured oxygen falls below this value (0-19). */
+  readonly minOxygen?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftSwimResult extends MinecraftCapabilityResultBase {
+  readonly mode: MinecraftSwimMode;
+  readonly target: MinecraftCapabilityVec3 | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly onGround: boolean | null;
+  readonly inWater: boolean | null;
+  readonly surfaced: boolean | null;
+  /** The eye cell is a water/fluid block, not merely "not air". */
+  readonly submerged: boolean | null;
+  readonly dryFooting: boolean | null;
+  readonly oxygen: number | null;
+  readonly enteredWater: boolean;
+  readonly distanceToTarget: number | null;
+  /** Target-mode completion: the requested point/shore was measured. */
+  readonly arrived: boolean;
+  /** Dry-shore completion on an observed solid support; never true in water. */
+  readonly landed: boolean;
+}
+
+/* ------------------------------------------------------------------- vehicle */
+
+export interface MinecraftMountVehicleRequest {
+  readonly entityId: number;
+  readonly expectedName?: string;
+  /** Maximum distance from the body to the vehicle (1-6, default 4). */
+  readonly maxDistance?: number;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftVehicleFact {
+  readonly entityId: string;
+  readonly name: string | null;
+  readonly type: string | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly velocity: MinecraftCapabilityVec3 | null;
+  readonly observedAt: number;
+}
+
+export interface MinecraftVehicleHullFacts {
+  readonly cells: number;
+  readonly blocked: number;
+  readonly unknown: number;
+  /** Null when any hull cell is unreadable; never a guessed clearance. */
+  readonly clear: boolean | null;
+}
+
+export interface MinecraftVehicleResult extends MinecraftCapabilityResultBase {
+  readonly riding: boolean | null;
+  readonly vehicle: MinecraftVehicleFact | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly onGround: boolean | null;
+  /** Bounded 3x3x2 hull read around the ridden vehicle; null when not riding. */
+  readonly hull: MinecraftVehicleHullFacts | null;
+}
+
+export interface MinecraftDriveVehicleRequest {
+  /** Ordered caller-supplied waypoints; the adapter never chooses a route. */
+  readonly route: readonly MinecraftCapabilityVec3[];
+  /** Horizontal arrival tolerance per waypoint (0.5-4, default 1.5). */
+  readonly arrivalRadius?: number;
+  readonly maxDurationMs?: number;
+  readonly maxActions?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftDriveVehicleResult extends MinecraftCapabilityResultBase {
+  readonly riding: boolean | null;
+  readonly vehicleEntityId: string | null;
+  readonly startPosition: MinecraftCapabilityVec3 | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly waypointIndex: number;
+  readonly waypointsReached: number;
+  readonly waypointsTotal: number;
+  readonly distanceTravelled: number | null;
+}
+
+/* -------------------------------------------------------------------- flight */
+
+export interface MinecraftGlideRequest {
+  readonly target: MinecraftCapabilityVec3;
+  /** Horizontal/3D arrival tolerance at landing (1-16, default 4). */
+  readonly arrivalRadius?: number;
+  /** Rocket use requires explicit authorization and a hard maximum. */
+  readonly rockets?: { readonly allow: boolean; readonly max: number };
+  readonly maxDurationMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftGlideResult extends MinecraftCapabilityResultBase {
+  /** Null only when the request target was invalid. */
+  readonly target: MinecraftCapabilityVec3 | null;
+  readonly startPosition: MinecraftCapabilityVec3 | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly landed: boolean;
+  readonly crashed: boolean;
+  readonly rocketsUsed: number;
+  readonly distanceToTarget: number | null;
+  readonly flightDistance: number | null;
+  readonly velocity: MinecraftCapabilityVec3 | null;
+  readonly pitch: number | null;
+  readonly healthLost: number | null;
+}
+
+/* -------------------------------------------------------------------- portal */
+
+export type MinecraftPortalKind = "nether_portal" | "end_portal" | "end_gateway";
+
+export interface MinecraftPortalObservationFacts {
+  readonly position: MinecraftBlockPosition;
+  readonly status: "observed" | "not_loaded" | "unknown";
+  readonly block: string | null;
+  /** Block-state properties when the SDK exposes them (for example axis). */
+  readonly properties: Readonly<Record<string, unknown>> | null;
+  readonly kind: MinecraftPortalKind | null;
+  readonly dimension: string;
+  readonly sourceEpoch: number;
+  readonly observedAt: number;
+  readonly source: "local_sensor";
+  readonly diagnostic?: string;
+}
+
+export interface MinecraftPortalFactsResult {
+  readonly dimension: string;
+  readonly sourceEpoch: number;
+  readonly worldIdentity: string;
+  readonly capturedAt: number;
+  readonly observations: readonly MinecraftPortalObservationFacts[];
+}
+
+export interface MinecraftActivatePortalRequest {
+  /** Exact frame block observed before ignition. */
+  readonly frame: MinecraftBlockPosition;
+  readonly expectedFrameBlock: string;
+  /** Exact interior cell that must become the active portal block. */
+  readonly portalCell: MinecraftBlockPosition;
+  readonly expectedPortal: "nether_portal" | "end_portal";
+  /** Caller-supplied ignition item (for example flint_and_steel). */
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftActivatePortalResult extends MinecraftCapabilityResultBase {
+  readonly frame: MinecraftBlockPosition;
+  readonly frameBefore: string | null;
+  readonly portalCell: MinecraftBlockPosition;
+  readonly portalBefore: string | null;
+  readonly portalAfter: string | null;
+  readonly expectedPortal: "nether_portal" | "end_portal";
+  readonly activated: boolean;
+}
+
+export interface MinecraftTraversePortalRequest {
+  /** Exact entrance block; the caller has already chosen and observed it. */
+  readonly entrance: MinecraftBlockPosition;
+  readonly expectedBlock: MinecraftPortalKind;
+  /** Bound on entering and waiting for the dimension transition (1000-60000). */
+  readonly maxWaitMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftPortalTransition {
+  readonly fromDimension: string;
+  readonly toDimension: string;
+  readonly fromSourceEpoch: number;
+  readonly toSourceEpoch: number;
+  readonly observedAt: number;
+}
+
+export interface MinecraftTraversePortalResult extends MinecraftCapabilityResultBase {
+  readonly entrance: MinecraftBlockPosition;
+  readonly expectedBlock: MinecraftPortalKind;
+  readonly entered: boolean;
+  readonly transition: MinecraftPortalTransition | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly onGround: boolean | null;
+  readonly supportBlock: string | null;
+  readonly exitFeetBlock: string | null;
+  readonly bodyInPortal: boolean | null;
+  /** Result of propagating the exit capture to the optional B08 owner. */
+  readonly spatialIngest?: "accepted" | "rejected" | "unavailable";
+}
+
+/* ------------------------------------------------------------------- editing */
+
+export interface MinecraftEditAuthorization {
+  readonly edit: true;
+  /** Hard cap on side-effecting edit actions for one call (1-128). */
+  readonly maxActions?: number;
+}
+
+export type MinecraftExcavationDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
+
+export interface MinecraftExcavateRequest {
+  readonly direction: MinecraftExcavationDirection;
+  /** `tunnel` stays level; `stairs` descends one block per forward cell. */
+  readonly mode: "tunnel" | "stairs";
+  /** Number of cells along the frozen direction (1-16). */
+  readonly length: number;
+  readonly authorization: MinecraftEditAuthorization;
+  /** Exact tool; the adapter never selects a replacement. */
+  readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftExcavateResult extends MinecraftCapabilityResultBase {
+  readonly direction: MinecraftExcavationDirection;
+  readonly mode: "tunnel" | "stairs";
+  readonly startCell: MinecraftBlockPosition | null;
+  readonly cells: readonly MinecraftBlockPosition[];
+  readonly planned: number;
+  readonly residual: number;
+  readonly lastBlock: string | null;
+}
+
+export interface MinecraftPlaceBlockRequest {
+  readonly position: MinecraftBlockPosition;
+  readonly item: string;
+  /** Exact slot; required by B05 unless this item is already held. */
+  readonly inventorySlot?: number;
+  readonly support: MinecraftBlockPosition;
+  readonly face: "up" | "down" | "north" | "south" | "east" | "west";
+  readonly authorization: MinecraftEditAuthorization;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftPlaceBlockResult extends MinecraftCapabilityResultBase {
+  readonly position: MinecraftBlockPosition;
+  readonly beforeBlock: string | null;
+  readonly placedBlock: string | null;
+  readonly item: string;
+  readonly consumed: number | null;
+}
+
+export interface MinecraftPlaceTorchRequest {
+  readonly position: MinecraftBlockPosition;
+  readonly support: MinecraftBlockPosition;
+  readonly face: "up" | "down" | "north" | "south" | "east" | "west";
+  readonly authorization: MinecraftEditAuthorization;
+  /** Exact slot; required by B05 unless a torch is already held. */
+  readonly inventorySlot?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftPlaceTorchResult extends MinecraftCapabilityResultBase {
+  readonly position: MinecraftBlockPosition;
+  readonly alreadySatisfied: boolean;
+  readonly placed: boolean;
+  readonly consumed: number | null;
+}
+
+export type MinecraftToolClass = "pickaxe" | "axe" | "shovel" | "hoe" | "shears" | "none";
+
+export interface MinecraftToolRequirementRequest {
+  readonly position: MinecraftBlockPosition;
+}
+
+export interface MinecraftToolRequirementResult extends MinecraftCapabilityResultBase {
+  readonly position: MinecraftBlockPosition;
+  readonly block: string | null;
+  readonly required: {
+    readonly toolClass: MinecraftToolClass;
+    readonly minimumTier: "none" | "wooden" | "stone" | "iron" | "diamond" | "netherite";
+  } | null;
+  readonly heldItem: string | null;
+  readonly heldItemKnown: boolean;
+  /** `null` means the held tool state cannot satisfy or refute the requirement. */
+  readonly satisfied: boolean | null;
+}
+
+/* --------------------------------------------------------------- equipment */
+
+export interface MinecraftHoldItemRequest {
+  readonly item: string;
+  /** Exact slot; required by B05 unless this item is already held. */
+  readonly inventorySlot?: number;
+  /** Continuous-use time in milliseconds (50-30000). */
+  readonly durationMs: number;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftHoldItemResult extends MinecraftCapabilityResultBase {
+  readonly item: string | null;
+  readonly durationMs: number | null;
+  readonly heldBefore: string | null;
+  readonly heldAfter: string | null;
+  readonly resourceChanges: readonly {
+    readonly item: string;
+    readonly before: number | null;
+    readonly after: number | null;
+    readonly delta: number | null;
+  }[];
+}
+
+export interface MinecraftFishOnceRequest {
+  /** Exact water surface cell to aim at; optional when the caller already aimed. */
+  readonly aim?: MinecraftBlockPosition;
+  /** Maximum cast/hold time (1000-30000, default 10000). */
+  readonly maxWaitMs?: number;
+  /** Exact slot; required by B05 unless the rod is already held. */
+  readonly inventorySlot?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftFishOnceResult extends MinecraftCapabilityResultBase {
+  readonly aim: MinecraftBlockPosition | null;
+  /** True when one bounded fishing-rod use completed; this is not a bite. */
+  readonly usePerformed: boolean;
+  /** Always null: this adapter has no bite sensor and never fabricates a catch. */
+  readonly biteObserved: null;
+  readonly requestedWaitMs: number | null;
+  readonly heldBefore: string | null;
+  readonly heldAfter: string | null;
+}
+
+/* -------------------------------------------------------------------- facts */
+
+export interface MinecraftDropFact {
+  readonly entityId: string;
+  readonly item: string;
+  readonly count: number;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly distance: number | null;
+  readonly observedAt: number;
+  readonly captureId: string;
+}
+
+export interface MinecraftReadDropsRequest {
+  readonly maxDistance?: number;
+  /** Restrict facts to one observed item name. */
+  readonly item?: string;
+}
+
+export interface MinecraftDropFactsResult {
+  readonly capturedAt: number;
+  readonly captureId: string;
+  readonly dimension: string;
+  readonly sourceEpoch: number;
+  readonly drops: readonly MinecraftDropFact[];
+  /** False when the capture/entity budget cannot rule out unseen or unidentified drops. */
+  readonly complete: boolean;
+  /** Sampled entities that did not expose a dropped-item identity. */
+  readonly unidentifiedEntities: number;
+}
+
+export interface MinecraftPickupRequest {
+  readonly entityId: number;
+  readonly delegationId: string;
+  readonly budget?: MinecraftNavigationBudget;
+  readonly signal?: AbortSignal;
+  /** Bound on waiting for the inventory/entity readback after arrival (500-5000). */
+  readonly confirmMs?: number;
+}
+
+export interface MinecraftPickupResult extends MinecraftCapabilityResultBase {
+  readonly entityId: number;
+  readonly item: string | null;
+  readonly collected: number | null;
+  readonly pickupObserved: boolean | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+}
+
+export interface MinecraftSupplyFact {
+  readonly item: string;
+  readonly have: number | null;
+  readonly required: number;
+  readonly shortfall: number | null;
+}
+
+export interface MinecraftSupplyFactsResult {
+  readonly capturedAt: number;
+  readonly captureId: string;
+  readonly inventoryKnown: boolean;
+  readonly facts: readonly MinecraftSupplyFact[];
+}
+
+/* --------------------------------------------------------------- capability */
+
+export interface MinecraftCapabilities {
+  readonly approach: (request: MinecraftApproachRequest) => Promise<MinecraftApproachResult>;
+  /** Enforces the entity target's current-view crosshair evidence. */
+  readonly approachVisible: (
+    request: MinecraftApproachRequest
+  ) => Promise<MinecraftApproachResult>;
+  readonly descend: (request: MinecraftDescendRequest) => Promise<MinecraftDescendResult>;
+  readonly swim: (request: MinecraftSwimRequest) => Promise<MinecraftSwimResult>;
+  readonly mountVehicle: (request: MinecraftMountVehicleRequest) => Promise<MinecraftVehicleResult>;
+  readonly driveVehicle: (request: MinecraftDriveVehicleRequest) => Promise<MinecraftDriveVehicleResult>;
+  readonly glide: (request: MinecraftGlideRequest) => Promise<MinecraftGlideResult>;
+  readonly observePortal: (positions: readonly MinecraftBlockPosition[]) => MinecraftPortalFactsResult;
+  readonly activatePortal: (
+    request: MinecraftActivatePortalRequest
+  ) => Promise<MinecraftActivatePortalResult>;
+  readonly traversePortal: (
+    request: MinecraftTraversePortalRequest
+  ) => Promise<MinecraftTraversePortalResult>;
+  readonly excavate: (request: MinecraftExcavateRequest) => Promise<MinecraftExcavateResult>;
+  readonly placeBlock: (request: MinecraftPlaceBlockRequest) => Promise<MinecraftPlaceBlockResult>;
+  readonly placeTorch: (request: MinecraftPlaceTorchRequest) => Promise<MinecraftPlaceTorchResult>;
+  readonly toolRequirement: (
+    request: MinecraftToolRequirementRequest
+  ) => MinecraftToolRequirementResult;
+  readonly holdItem: (request: MinecraftHoldItemRequest) => Promise<MinecraftHoldItemResult>;
+  readonly fishOnce: (request: MinecraftFishOnceRequest) => Promise<MinecraftFishOnceResult>;
+  readonly readDropFacts: (request?: MinecraftReadDropsRequest) => MinecraftDropFactsResult;
+  readonly pickup: (request: MinecraftPickupRequest) => Promise<MinecraftPickupResult>;
+  readonly readSupplyFacts: (request: {
+    readonly needs: readonly { readonly item: string; readonly count: number }[];
+  }) => MinecraftSupplyFactsResult;
+  readonly readVehicleFacts: () => MinecraftVehicleResult;
+}
+
+export type {
+  MinecraftBlockReadResult,
+  MinecraftObservationSnapshot,
+  MinecraftTravelArrival,
+  MinecraftTravelResult,
+};

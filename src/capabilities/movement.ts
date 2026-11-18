@@ -1,0 +1,1132 @@
+/**
+ * B10 non-navigation movement: approach, descend and bounded water movement.
+ *
+ * Land approach delegates to the B09 Navigation Core; it never searches or
+ * moves on its own. Descend and swim drive only the bounded B05 look/pressKeys
+ * primitives and measure the result from fresh snapshots. None of them chooses
+ * a destination, a drop route, a shore or a rescue.
+ */
+
+import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
+import type { MinecraftTravelResult } from "../navigation/types.ts";
+import type {
+  MinecraftApproachRequest,
+  MinecraftApproachResult,
+  MinecraftCapabilityActionRef,
+  MinecraftCapabilityStatus,
+  MinecraftCapabilityVec3,
+  MinecraftDescendRequest,
+  MinecraftDescendResult,
+  MinecraftSwimRequest,
+  MinecraftSwimResult,
+} from "./types.ts";
+import {
+  actionIsUnknown,
+  actionRef,
+  mapNavigationStatus,
+  assertFiniteVec3,
+  boundedInteger,
+  capabilityResultBase,
+  capabilityScopeCurrent,
+  createCapabilityContext,
+  distance,
+  finiteVec3,
+  horizontalDistance,
+  nonEmptyString,
+  sleep,
+  yawToward,
+  type MinecraftCapabilityContext,
+} from "./common.ts";
+import type { MinecraftCapabilityDependencies } from "./types.ts";
+import {
+  AIR_BLOCKS,
+  booleanValue,
+  entityById,
+  entityMatchesName,
+  feetOf,
+  isPassableBlock,
+  isSupportBlock,
+  isWaterBlock,
+  numberValue,
+  onGroundOf,
+  oxygenOf,
+  supportBlockOf,
+  visibleEntityById,
+} from "./observe.ts";
+
+const DEFAULT_APPROACH_RADIUS = 1;
+const MAX_APPROACH_RADIUS = 8;
+const ENTITY_REACH_SLACK = 1;
+
+/**
+ * Approach with the current-view contract. It accepts only an entity target
+ * and forces `requireCurrentView`, so a local_sensor or remembered target is
+ * never promoted to visibility.
+ */
+export async function approachVisible(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftApproachRequest
+): Promise<MinecraftApproachResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  if (request?.target?.kind !== "entity") {
+    return rejectedApproach(
+      context,
+      null,
+      typeof request?.delegationId === "string" ? request.delegationId : "",
+      "visible_entity_required",
+      "approachVisible requires an entity target with current-view evidence"
+    );
+  }
+  return approach(deps, {
+    ...request,
+    target: { ...request.target, requireCurrentView: true },
+  });
+}
+
+function rejectedApproach(
+  context: MinecraftCapabilityContext,
+  beforeId: string | null,
+  delegationId: string,
+  stopReason: string,
+  summary: string
+): MinecraftApproachResult {
+  return Object.freeze({
+    ...capabilityResultBase(context, {
+      status: "rejected",
+      stopReason,
+      summary,
+      beforeCaptureId: beforeId,
+      afterCaptureId: beforeId,
+      actions: [],
+    }),
+    delegationId,
+    navigationStatus: null,
+    targetEvidence: null,
+    target: null,
+    targetEntityId: null,
+    position: null,
+    distanceToTarget: null,
+    onGround: null,
+  });
+}
+
+
+export async function approach(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftApproachRequest
+): Promise<MinecraftApproachResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  let before: MinecraftObservationSnapshot | null = null;
+  let beforeId: string | null = null;
+  let navigationCalled = false;
+  try {
+    before = deps.body.captureSnapshot();
+    beforeId = before.captureId;
+    const delegationId = nonEmptyString(request.delegationId, "delegationId");
+    const target = request.target;
+    if (target === null || typeof target !== "object") {
+      throw new TypeError("target is required");
+    }
+    let radius = DEFAULT_APPROACH_RADIUS;
+    let metric: "horizontal" | "3d" = "horizontal";
+    if (request.arrival?.kind === "near") {
+      radius = request.arrival.radius;
+      if (!Number.isFinite(radius) || radius <= 0 || radius > MAX_APPROACH_RADIUS) {
+        throw new TypeError(`arrival.radius must be between 0 and ${MAX_APPROACH_RADIUS}`);
+      }
+      metric = request.arrival.metric ?? "horizontal";
+      if (metric !== "horizontal" && metric !== "3d") {
+        throw new TypeError("arrival.metric must be horizontal or 3d");
+      }
+    } else if (request.arrival !== undefined && request.arrival.kind !== "exact") {
+      throw new TypeError("arrival must be exact or near");
+    }
+    if (target.kind === "cell" || target.kind === "feet") {
+      assertFiniteVec3(target.position, "target.position");
+    } else if (target.kind === "entity") {
+      if (!Number.isInteger(target.entityId)) throw new TypeError("target.entityId must be an integer");
+    } else {
+      throw new TypeError("target.kind must be cell, feet or entity");
+    }
+
+    const navigation = deps.navigation;
+    if (navigation === undefined) {
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "unavailable",
+          stopReason: "navigation_unavailable",
+          summary: "approach requires the B09 navigation coordinator; no second pathfinder is used",
+          beforeCaptureId: beforeId,
+          afterCaptureId: beforeId,
+          actions: [],
+        }),
+        delegationId,
+        navigationStatus: null,
+        targetEvidence: null,
+        target: null,
+        targetEntityId: target.kind === "entity" ? target.entityId : null,
+        position: null,
+        distanceToTarget: null,
+        onGround: null,
+      });
+    }
+
+    if (request.signal?.aborted) {
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "cancelled",
+          stopReason: "aborted",
+          summary: "approach was not started: the request was already aborted",
+          beforeCaptureId: beforeId,
+          afterCaptureId: beforeId,
+          actions: [],
+        }),
+        delegationId,
+        navigationStatus: null,
+        targetEvidence: null,
+        target: null,
+        targetEntityId: target.kind === "entity" ? target.entityId : null,
+        position: feetOf(before),
+        distanceToTarget: null,
+        onGround: onGroundOf(before),
+      });
+    }
+
+    const diagnostics: string[] = [];
+    let evidence: "current_view" | "local_sensor" | "caller" = "caller";
+    let frozenTarget: MinecraftCapabilityVec3;
+    let targetEntityId: number | null = null;
+    const expectedEntityName =
+      target.kind === "entity" ? target.expectedName : undefined;
+
+    if (target.kind === "entity") {
+      targetEntityId = target.entityId;
+      const entity = entityById(before, target.entityId);
+      if (entity === null || entity.position === null) {
+        return Object.freeze({
+          ...capabilityResultBase(context, {
+            status: "blocked",
+            stopReason: "target_not_observed",
+            summary: `entity ${target.entityId} is not observed in the current capture; a remembered target is not used`,
+            beforeCaptureId: beforeId,
+            afterCaptureId: beforeId,
+            actions: [],
+          }),
+          delegationId,
+          navigationStatus: null,
+          targetEvidence: null,
+          target: null,
+          targetEntityId,
+          position: feetOf(before),
+          distanceToTarget: null,
+          onGround: onGroundOf(before),
+        });
+      }
+      if (!entityMatchesName(entity, expectedEntityName)) {
+        return Object.freeze({
+          ...capabilityResultBase(context, {
+            status: "blocked",
+            stopReason: "target_identity_mismatch",
+            summary: `entity ${target.entityId} is ${entity.name ?? entity.type ?? "unknown"}, not ${target.expectedName}`,
+            beforeCaptureId: beforeId,
+            afterCaptureId: beforeId,
+            actions: [],
+          }),
+          delegationId,
+          navigationStatus: null,
+          targetEvidence: null,
+          target: entity.position,
+          targetEntityId,
+          position: feetOf(before),
+          distanceToTarget: null,
+          onGround: onGroundOf(before),
+        });
+      }
+      const visible = visibleEntityById(before, target.entityId);
+      if (target.requireCurrentView === true && visible === null) {
+        return Object.freeze({
+          ...capabilityResultBase(context, {
+            status: "blocked",
+            stopReason: "target_not_visible",
+            summary: `entity ${target.entityId} has no current-view crosshair evidence`,
+            beforeCaptureId: beforeId,
+            afterCaptureId: beforeId,
+            actions: [],
+          }),
+          delegationId,
+          navigationStatus: null,
+          targetEvidence: null,
+          target: entity.position,
+          targetEntityId,
+          position: feetOf(before),
+          distanceToTarget: null,
+          onGround: onGroundOf(before),
+        });
+      }
+      evidence = visible === null ? "local_sensor" : "current_view";
+      frozenTarget = visible?.position ?? entity.position;
+    } else {
+      frozenTarget = finiteVec3(target.position) as MinecraftCapabilityVec3;
+      evidence = "caller";
+    }
+
+    const navTarget =
+      target.kind === "feet"
+        ? { kind: "feet" as const, position: frozenTarget }
+        : {
+            kind: "cell" as const,
+            position: {
+              x: Math.floor(frozenTarget.x),
+              y: Math.floor(frozenTarget.y),
+              z: Math.floor(frozenTarget.z),
+            },
+          };
+
+    let navigationResult: MinecraftTravelResult;
+    navigationCalled = true;
+    try {
+      navigationResult = await navigation.travelTo({
+        delegationId,
+        target: navTarget,
+        arrival:
+          request.arrival?.kind === "exact"
+            ? { kind: "exact" }
+            : { kind: "near", radius, metric },
+        ...(request.budget === undefined ? {} : { budget: request.budget }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      diagnostics.push(`navigation threw: ${detail}`);
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "unknown",
+          stopReason: "navigation_error",
+          summary: `approach could not obtain a navigation result: ${detail}`,
+          beforeCaptureId: beforeId,
+          afterCaptureId: null,
+          actions: [],
+          diagnostics,
+        }),
+        delegationId,
+        navigationStatus: null,
+        targetEvidence: evidence,
+        target: frozenTarget,
+        targetEntityId,
+        position: null,
+        distanceToTarget: null,
+        onGround: null,
+      });
+    }
+
+    let after: MinecraftObservationSnapshot | null = null;
+    try {
+      after = deps.body.captureSnapshot();
+    } catch {
+      after = null;
+    }
+    const position = after === null ? null : feetOf(after);
+    const onGround = after === null ? null : onGroundOf(after);
+    let status = mapNavigationStatus(navigationResult.status);
+    let stopReason = navigationResult.stopReason;
+    let distanceToTarget: number | null = null;
+    let summary = `approach ${navigationResult.status}: ${navigationResult.stopReason}`;
+
+    if (targetEntityId !== null && navigationResult.status === "ARRIVED") {
+      const current = after === null ? null : entityById(after, targetEntityId);
+      if (current === null || current.position === null) {
+        status = "partial";
+        stopReason = "target_not_observed_after";
+        summary = "approach arrived at the frozen cell but the target entity is no longer observed";
+      } else if (!entityMatchesName(current, expectedEntityName)) {
+        status = "partial";
+        stopReason = "target_identity_changed";
+        summary = "approach arrived but the observed entity identity changed";
+      } else if (position !== null) {
+        distanceToTarget = distance(position, current.position);
+        if (distanceToTarget > radius + ENTITY_REACH_SLACK) {
+          status = "partial";
+          stopReason = "target_out_of_reach";
+          summary = `approach arrived at the frozen cell; the target is ${distanceToTarget.toFixed(2)} blocks away`;
+        }
+      }
+    }
+
+    if (after !== null && !capabilityScopeCurrent(context)) {
+      status = position === null ? "unknown" : "partial";
+      stopReason = "scope_changed";
+      summary = "the environment changed during approach; the last observed position is reported";
+    }
+
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary,
+        beforeCaptureId: beforeId,
+        afterCaptureId: after?.captureId ?? null,
+        actions: Object.freeze(
+          navigationResult.actions.map((action) =>
+            Object.freeze({
+              actionId: action.actionId,
+              actionType: action.actionType,
+              status: action.status,
+              stopReason: action.stopReason,
+            })
+          )
+        ),
+        diagnostics,
+      }),
+      delegationId,
+      navigationStatus: navigationResult.status,
+      targetEvidence: evidence,
+      target: frozenTarget,
+      targetEntityId,
+      position,
+      distanceToTarget,
+      onGround,
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const delegationId =
+      typeof request.delegationId === "string" ? request.delegationId : "";
+    if (navigationCalled) {
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "unknown",
+          stopReason: "internal_error",
+          summary: `approach failed after navigation returned: ${detail}`,
+          beforeCaptureId: beforeId,
+          afterCaptureId: null,
+          actions: [],
+          diagnostics: [detail],
+        }),
+        delegationId,
+        navigationStatus: null,
+        targetEvidence: null,
+        target: null,
+        targetEntityId: null,
+        position: null,
+        distanceToTarget: null,
+        onGround: null,
+      });
+    }
+    return rejectedApproach(
+      context,
+      beforeId,
+      delegationId,
+      "invalid_input",
+      detail
+    );
+  }
+}
+
+/* ------------------------------------------------------------------- descend */
+
+const MAX_DESCEND_DROP = 16;
+const MAX_DESCEND_HORIZONTAL = 3;
+
+function descendBlock(
+  deps: MinecraftCapabilityDependencies,
+  position: MinecraftBlockPosition
+): MinecraftBlockReadFact {
+  return deps.body.readBlocks([position]).facts[0];
+}
+
+export async function descend(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftDescendRequest
+): Promise<MinecraftDescendResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  let before: MinecraftObservationSnapshot | null = null;
+  const actions: MinecraftCapabilityActionRef[] = [];
+  const diagnostics: string[] = [];
+  const finish = (
+    status: MinecraftCapabilityStatus,
+    stopReason: string | null,
+    summary: string,
+    fields: {
+      startPosition: MinecraftCapabilityVec3 | null;
+      position: MinecraftCapabilityVec3 | null;
+      onGround: boolean | null;
+    },
+    after: MinecraftObservationSnapshot | null
+  ): MinecraftDescendResult =>
+    Object.freeze({
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary,
+        beforeCaptureId: before?.captureId ?? null,
+        afterCaptureId: after?.captureId ?? null,
+        actions,
+        diagnostics,
+      }),
+      target: request.target,
+      startPosition: fields.startPosition,
+      position: fields.position,
+      onGround: fields.onGround,
+      supportBlock: after === null ? null : supportBlockOf(after),
+      dropAchieved:
+        fields.startPosition !== null && fields.position !== null
+          ? fields.startPosition.y - fields.position.y
+          : null,
+      landingCell:
+        fields.position === null
+          ? null
+          : {
+              x: Math.floor(fields.position.x),
+              y: Math.floor(fields.position.y),
+              z: Math.floor(fields.position.z),
+            },
+    });
+
+  try {
+    const target = request.target;
+    if (
+      target === null ||
+      typeof target !== "object" ||
+      !Number.isInteger(target.x) ||
+      !Number.isInteger(target.y) ||
+      !Number.isInteger(target.z)
+    ) {
+      throw new TypeError("target must be an integer block position");
+    }
+    const maxDrop = boundedInteger(request.maxDrop, "maxDrop", 1, MAX_DESCEND_DROP, 4);
+    const maxDurationMs = boundedInteger(
+      request.maxDurationMs,
+      "maxDurationMs",
+      200,
+      30_000,
+      8_000
+    );
+    before = deps.body.captureSnapshot();
+    const start = feetOf(before);
+    if (start === null) {
+      return finish("blocked", "position_unreadable", "descend needs a measured start position", {
+        startPosition: null,
+        position: null,
+        onGround: onGroundOf(before),
+      }, before);
+    }
+    const targetCenter: MinecraftCapabilityVec3 = {
+      x: target.x + 0.5,
+      y: target.y,
+      z: target.z + 0.5,
+    };
+    const drop = start.y - target.y;
+    const horizontal = horizontalDistance(start, targetCenter);
+    if (drop <= 0.05) {
+      return finish("rejected", "target_not_below", "descend target must be below the measured feet", {
+        startPosition: start,
+        position: start,
+        onGround: onGroundOf(before),
+      }, before);
+    }
+    if (drop > maxDrop) {
+      return finish("rejected", "drop_exceeds_budget", `the requested drop ${drop.toFixed(2)} exceeds maxDrop ${maxDrop}`, {
+        startPosition: start,
+        position: start,
+        onGround: onGroundOf(before),
+      }, before);
+    }
+    if (horizontal > MAX_DESCEND_HORIZONTAL) {
+      return finish(
+        "blocked",
+        "target_not_horizontally_reachable",
+        `the landing cell is ${horizontal.toFixed(2)} blocks away; descend is a bounded step, not navigation`,
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
+    if (horizontal < 0.8) {
+      return finish(
+        "blocked",
+        "target_requires_dig_or_climb",
+        "the landing cell is directly below; descend does not dig or climb",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
+    const feet = descendBlock(deps, target);
+    const head = descendBlock(deps, { x: target.x, y: target.y + 1, z: target.z });
+    const support = descendBlock(deps, { x: target.x, y: target.y - 1, z: target.z });
+    if (feet.status !== "observed" || head.status !== "observed" || support.status !== "observed") {
+      diagnostics.push(
+        `landing evidence: feet=${feet.status} head=${head.status} support=${support.status}`
+      );
+      return finish(
+        "blocked",
+        "landing_not_observed",
+        "the landing cell, headroom or support is not currently loaded and observed",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
+    if (isWaterBlock(feet) || isWaterBlock(support)) {
+      return finish(
+        "blocked",
+        "landing_in_fluid",
+        "the landing cell or its support is water; use swim for water movement",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
+    if (!isPassableBlock(feet) || !isPassableBlock(head)) {
+      return finish(
+        "blocked",
+        "landing_body_blocked",
+        "the landing cell or headroom is occupied by a solid block",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
+    if (!isSupportBlock(support)) {
+      return finish(
+        "blocked",
+        "landing_support_missing",
+        "the landing cell has no observed solid support",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
+
+    const look = await deps.body.actions.look({
+      yaw: yawToward(start, targetCenter),
+      pitch: 0.35,
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+    });
+    actions.push(actionRef(look));
+    if (actionIsUnknown(look)) {
+      return finish("unknown", "look_unknown", "the look action outcome could not be read back", {
+        startPosition: start,
+        position: feetOf(deps.body.captureSnapshot()),
+        onGround: null,
+      }, null);
+    }
+    if (look.status !== "completed") {
+      return finish(
+        look.status === "cancelled" ? "cancelled" : "blocked",
+        look.stopReason ?? "look_failed",
+        `descend stopped before moving: look ${look.status}`,
+        { startPosition: start, position: feetOf(deps.body.captureSnapshot()), onGround: null },
+        null
+      );
+    }
+    const pressMs = Math.round(Math.min(2000, Math.max(250, (horizontal / 3.5) * 1000 * 1.4)));
+    const press = await deps.body.actions.pressKeys({
+      keys: { forward: true },
+      durationMs: pressMs,
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+    });
+    actions.push(actionRef(press));
+    if (press.status === "cancelled") {
+      const current = deps.body.captureSnapshot();
+      return finish("cancelled", press.stopReason ?? "aborted", "descend was cancelled while moving", {
+        startPosition: start,
+        position: feetOf(current),
+        onGround: onGroundOf(current),
+      }, current);
+    }
+    if (actionIsUnknown(press)) {
+      return finish("unknown", press.stopReason ?? "movement_unknown", "the movement result could not be confirmed", {
+        startPosition: start,
+        position: null,
+        onGround: null,
+      }, null);
+    }
+
+    const deadline = context.now() + maxDurationMs;
+    let last: MinecraftObservationSnapshot | null = null;
+    let lastPosition: MinecraftCapabilityVec3 | null = null;
+    let lastOnGround: boolean | null = null;
+    while (context.now() < deadline) {
+      if (request.signal?.aborted) {
+        last = deps.body.captureSnapshot();
+        return finish(
+          "cancelled",
+          "aborted",
+          "descend was cancelled while waiting for landing",
+          { startPosition: start, position: feetOf(last), onGround: onGroundOf(last) },
+          last
+        );
+      }
+      if (!capabilityScopeCurrent(context)) {
+        return finish(
+          "unknown",
+          "scope_changed",
+          "the environment changed during the descent; the landing is unknown",
+          { startPosition: start, position: lastPosition, onGround: lastOnGround },
+          last
+        );
+      }
+      await sleep(150, request.signal);
+      last = deps.body.captureSnapshot();
+      lastPosition = feetOf(last);
+      lastOnGround = onGroundOf(last);
+      if (lastPosition === null) continue;
+      const landed =
+        lastOnGround === true &&
+        Math.abs(lastPosition.y - target.y) <= 0.6 &&
+        horizontalDistance(lastPosition, targetCenter) <= 1.5;
+      if (landed) {
+        return finish("completed", null, "descend measured the requested landing cell", {
+          startPosition: start,
+          position: lastPosition,
+          onGround: lastOnGround,
+        }, last);
+      }
+      if (lastPosition.y < start.y - maxDrop - 1) {
+        return finish(
+          "partial",
+          "exceeded_max_drop",
+          "the body descended beyond the authorized drop budget",
+          { startPosition: start, position: lastPosition, onGround: lastOnGround },
+          last
+        );
+      }
+    }
+    return finish(
+      lastOnGround === true ? "partial" : "unknown",
+      "landing_not_confirmed",
+      "the descent ended without a measured landing on the target",
+      { startPosition: start, position: lastPosition, onGround: lastOnGround },
+      last
+    );
+  } catch (error) {
+    const dispatched = actions.length > 0;
+    return finish(
+      dispatched ? "unknown" : "rejected",
+      dispatched ? "internal_error" : "invalid_input",
+      error instanceof Error ? error.message : String(error),
+      { startPosition: before === null ? null : feetOf(before), position: null, onGround: null },
+      before
+    );
+  }
+}
+
+/* ---------------------------------------------------------------------- swim */
+
+const SWIM_BLOCK_MS = 300;
+const MAX_SWIM_DURATION = 20_000;
+
+function eyeCellOf(snapshot: MinecraftObservationSnapshot): MinecraftBlockPosition | null {
+  const eye = finiteVec3(
+    (() => {
+      const observation = snapshot.observations.find((entry) => entry.key === "self.eye_position");
+      return observation?.status === "observed" &&
+        observation.value?.type === "json" &&
+        observation.value.schemaId === "minecraft.vec3.v1"
+        ? observation.value.value
+        : null;
+    })()
+  );
+  if (eye === null) return null;
+  return { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) };
+}
+
+export async function swim(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftSwimRequest
+): Promise<MinecraftSwimResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  const actions: MinecraftCapabilityActionRef[] = [];
+  const diagnostics: string[] = [];
+  let before: MinecraftObservationSnapshot | null = null;
+  let lastSubmerged: boolean | null = null;
+
+  function finish(
+    status: MinecraftCapabilityStatus,
+    stopReason: string | null,
+    summary: string,
+    fields: {
+      position: MinecraftCapabilityVec3 | null;
+      onGround: boolean | null;
+      inWater: boolean | null;
+      surfaced: boolean | null;
+      dryFooting: boolean | null;
+      oxygen: number | null;
+      enteredWater: boolean;
+      distanceToTarget: number | null;
+    },
+    after: MinecraftObservationSnapshot | null
+  ): MinecraftSwimResult {
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary,
+        beforeCaptureId: before?.captureId ?? null,
+        afterCaptureId: after?.captureId ?? null,
+        actions,
+        diagnostics,
+      }),
+      mode: request.mode,
+      target: request.target === undefined ? null : finiteVec3(request.target),
+      position: fields.position,
+      onGround: fields.onGround,
+      inWater: fields.inWater,
+      surfaced: fields.surfaced,
+      submerged: lastSubmerged,
+      dryFooting: fields.dryFooting,
+      oxygen: fields.oxygen,
+      enteredWater: fields.enteredWater,
+      distanceToTarget: fields.distanceToTarget,
+      arrived: status === "completed" && request.mode !== "surface",
+      landed: status === "completed" && request.mode === "dry_shore",
+    });
+  }
+
+  try {
+    if (request.mode !== "surface" && request.mode !== "water_point" && request.mode !== "dry_shore") {
+      throw new TypeError("mode must be surface, water_point or dry_shore");
+    }
+    if (request.mode === "surface" && request.target !== undefined) {
+      throw new TypeError("surface mode does not accept a target");
+    }
+    if (request.mode !== "surface" && request.target === undefined) {
+      throw new TypeError(`${request.mode} requires a target`);
+    }
+    const target = request.target === undefined ? null : finiteVec3(request.target);
+    if (request.mode !== "surface" && target === null) {
+      throw new TypeError("target must be a finite {x,y,z} vector");
+    }
+    const maxDurationMs = boundedInteger(
+      request.maxDurationMs,
+      "maxDurationMs",
+      1000,
+      MAX_SWIM_DURATION,
+      10_000
+    );
+    const maxActions = boundedInteger(request.maxActions, "maxActions", 1, 64, 40);
+    const maxDistance = boundedInteger(request.maxDistance, "maxDistance", 1, 64, 16);
+    const minOxygen =
+      request.minOxygen === undefined
+        ? null
+        : boundedInteger(request.minOxygen, "minOxygen", 0, 19, 0);
+    before = deps.body.captureSnapshot();
+    const start = feetOf(before);
+    if (start === null) {
+      return finish("blocked", "position_unreadable", "swim needs a measured start position", {
+        position: null, onGround: onGroundOf(before), inWater: null, surfaced: null,
+        dryFooting: null, oxygen: oxygenOf(before), enteredWater: false, distanceToTarget: null,
+      }, before);
+    }
+    if (!capabilityScopeCurrent(context)) {
+      return finish("blocked", "scope_changed", "the environment changed before swim started", {
+        position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
+        dryFooting: null, oxygen: oxygenOf(before), enteredWater: false, distanceToTarget: null,
+      }, before);
+    }
+    if (request.mode === "surface") {
+      const feetCell = {
+        x: Math.floor(start.x),
+        y: Math.floor(start.y + 0.05),
+        z: Math.floor(start.z),
+      };
+      const feetFact = deps.body.readBlocks([feetCell]).facts[0];
+      const startedInWater = booleanValue(before, "self.in_water") === true || isWaterBlock(feetFact);
+      if (!startedInWater) {
+        return finish("blocked", "not_in_water", "surface requires the body to be in water; no breath is claimed", {
+          position: start, onGround: onGroundOf(before), inWater: false, surfaced: null,
+          dryFooting: null, oxygen: oxygenOf(before), enteredWater: false, distanceToTarget: null,
+        }, before);
+      }
+    }
+
+    if (target !== null) {
+      const targetCell: MinecraftBlockPosition = {
+        x: Math.floor(target.x),
+        y: Math.floor(target.y),
+        z: Math.floor(target.z),
+      };
+      const facts = deps.body.readBlocks([
+        targetCell,
+        { x: targetCell.x, y: targetCell.y + 1, z: targetCell.z },
+      ]).facts;
+      const feetFact = facts[0];
+      const headFact = facts[1];
+      if (feetFact.status !== "observed" || headFact.status !== "observed") {
+        return finish("blocked", "target_not_observed", "the water target cell is not currently loaded", {
+          position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
+          dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
+          distanceToTarget: horizontalDistance(start, target),
+        }, before);
+      }
+      if (request.mode === "water_point" && !isWaterBlock(feetFact)) {
+        return finish(
+          "rejected",
+          "target_not_water",
+          `the target cell is ${feetFact.block ?? "unknown"}, not water`,
+          { position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
+            dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
+            distanceToTarget: horizontalDistance(start, target) },
+          before
+        );
+      }
+      if (request.mode === "dry_shore") {
+        if (isWaterBlock(feetFact) || !isPassableBlock(feetFact) || !isPassableBlock(headFact)) {
+          return finish(
+            "rejected",
+            "target_not_dry_shore",
+            `the target cell is ${feetFact.block ?? "unknown"} and is not a dry standing cell`,
+            { position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
+              dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
+              distanceToTarget: horizontalDistance(start, target) },
+            before
+          );
+        }
+        const support = deps.body.readBlocks([
+          { x: targetCell.x, y: targetCell.y - 1, z: targetCell.z },
+        ]).facts[0];
+        if (support.status !== "observed" || !isSupportBlock(support)) {
+          return finish("blocked", "shore_support_missing", "the shore target has no observed solid support", {
+            position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
+            dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
+            distanceToTarget: horizontalDistance(start, target),
+          }, before);
+        }
+      }
+    }
+
+    const startOxygen = oxygenOf(before);
+    const breathTarget = Math.min(19, Math.max(12, (startOxygen ?? 8) + 4));
+    const deadline = context.now() + maxDurationMs;
+    let enteredWater = false;
+    let surfaced: boolean | null = null;
+    let dryFooting: boolean | null = null;
+    let inWater: boolean | null = false;
+    let stableSince: number | null = null;
+    let last = before;
+    let lastPosition: MinecraftCapabilityVec3 | null = start;
+    let lastOnGround: boolean | null = onGroundOf(before);
+    let lastOxygen: number | null = startOxygen;
+
+    while (actions.length < maxActions && context.now() < deadline) {
+      if (request.signal?.aborted) {
+        return finish("cancelled", "aborted", "swim was cancelled", {
+          position: lastPosition, onGround: lastOnGround, inWater, surfaced, dryFooting,
+          oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null || lastPosition === null ? null : horizontalDistance(lastPosition, target),
+        }, last);
+      }
+      if (!capabilityScopeCurrent(context)) {
+        return finish("unknown", "scope_changed", "the environment changed during swim", {
+          position: lastPosition, onGround: lastOnGround, inWater, surfaced, dryFooting,
+          oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null || lastPosition === null ? null : horizontalDistance(lastPosition, target),
+        }, last);
+      }
+      last = deps.body.captureSnapshot();
+      lastPosition = feetOf(last);
+      lastOnGround = onGroundOf(last);
+      lastOxygen = oxygenOf(last);
+      inWater = booleanValue(last, "self.in_water");
+      if (lastPosition === null) {
+        await sleep(SWIM_BLOCK_MS, request.signal);
+        continue;
+      }
+      const feetCell = {
+        x: Math.floor(lastPosition.x),
+        y: Math.floor(lastPosition.y + 0.05),
+        z: Math.floor(lastPosition.z),
+      };
+      const feetFact = deps.body.readBlocks([feetCell]).facts[0];
+      const waterFeet = inWater === true || isWaterBlock(feetFact);
+      if (waterFeet) enteredWater = true;
+      const eyeCell = eyeCellOf(last);
+      const headFact =
+        eyeCell === null ? null : deps.body.readBlocks([eyeCell]).facts[0];
+      const headOut =
+        headFact !== null && headFact.status === "observed" && headFact.block !== null
+          ? AIR_BLOCKS.has(headFact.block)
+          : null;
+      if (headOut !== null) surfaced = headOut;
+      if (headFact !== null && headFact.status === "observed" && headFact.block !== null) {
+        lastSubmerged = isWaterBlock(headFact);
+      } else {
+        lastSubmerged = null;
+      }
+      if (
+        (waterFeet || enteredWater) &&
+        minOxygen !== null &&
+        lastOxygen !== null &&
+        lastOxygen < minOxygen
+      ) {
+        return finish("partial", "oxygen_budget", `measured oxygen ${lastOxygen} is below the authorized minimum`, {
+          position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+          dryFooting, oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+        }, last);
+      }
+      if (lastPosition !== null && horizontalDistance(start, lastPosition) > maxDistance) {
+        return finish("partial", "distance_budget", "swim exceeded the authorized horizontal distance", {
+          position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+          dryFooting, oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+        }, last);
+      }
+      const supportFact = deps.body.readBlocks([
+        { x: feetCell.x, y: feetCell.y - 1, z: feetCell.z },
+      ]).facts[0];
+      dryFooting =
+        lastOnGround === true &&
+        waterFeet === false &&
+        headOut === true &&
+        isSupportBlock(supportFact);
+
+      const targetDistance =
+        target === null ? null : horizontalDistance(lastPosition, target);
+      const verticalGap = target === null ? 0 : Math.abs(target.y - lastPosition.y);
+      let reached = false;
+      if (request.mode === "surface") {
+        reached =
+          waterFeet === true &&
+          headOut === true &&
+          lastOxygen !== null &&
+          lastOxygen >= breathTarget;
+      } else if (request.mode === "water_point") {
+        reached =
+          waterFeet &&
+          targetDistance !== null &&
+          targetDistance <= 1 &&
+          verticalGap <= 1.5;
+      } else {
+        reached =
+          dryFooting === true &&
+          targetDistance !== null &&
+          targetDistance <= 1 &&
+          verticalGap <= 1.5;
+      }
+      if (reached) {
+        stableSince ??= context.now();
+        if (context.now() - stableSince < 600) {
+          // Stay in place for one more sample; the completed status requires
+          // a stable target state, not a single passing frame.
+          await sleep(SWIM_BLOCK_MS, request.signal);
+          continue;
+        }
+        if (context.now() - stableSince >= 600) {
+          return finish(
+            "completed",
+            null,
+            request.mode === "surface"
+              ? "swim surfaced with measured oxygen recovery"
+              : request.mode === "water_point"
+                ? "swim reached the requested water point"
+                : "swim reached the requested dry shore",
+            {
+              position: lastPosition, onGround: lastOnGround, inWater: waterFeet,
+              surfaced, dryFooting, oxygen: lastOxygen, enteredWater,
+              distanceToTarget: targetDistance,
+            },
+            last
+          );
+        }
+      } else {
+        stableSince = null;
+      }
+
+      if (target !== null) {
+        const yaw = yawToward(lastPosition, target);
+        const currentYaw = readYaw(last);
+        if (currentYaw === null || Math.abs(angleDelta(currentYaw, yaw)) > 0.18) {
+          const look = await deps.body.actions.look({
+            yaw,
+            pitch: target.y > lastPosition.y + 0.5 ? -0.5 : 0.2,
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          });
+          actions.push(actionRef(look));
+          if (look.status === "cancelled") {
+            return finish("cancelled", look.stopReason ?? "aborted", "swim was cancelled", {
+              position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+              dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+            }, last);
+          }
+          if (actionIsUnknown(look)) {
+            return finish("unknown", "look_unknown", "the swim look outcome is unknown", {
+              position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+              dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+            }, null);
+          }
+        }
+      }
+
+      const wantRise =
+        request.mode === "surface" || (target !== null && target.y > lastPosition.y + 0.5);
+      if (actions.length >= maxActions) break;
+      const press = await deps.body.actions.pressKeys({
+        keys:
+          target === null
+            ? { jump: true }
+            : { forward: true, ...(wantRise ? { jump: true } : {}) },
+        durationMs: SWIM_BLOCK_MS,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(press));
+      if (press.status === "cancelled") {
+        return finish("cancelled", press.stopReason ?? "aborted", "swim was cancelled while moving", {
+          position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+          dryFooting, oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+        }, null);
+      }
+      if (actionIsUnknown(press)) {
+        return finish("unknown", press.stopReason ?? "movement_unknown", "the swim movement result is unknown", {
+          position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+          dryFooting, oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+        }, null);
+      }
+    }
+
+    const exhausted = actions.length >= maxActions ? "action_budget" : "time_limit";
+    return finish(
+      "partial",
+      request.mode === "surface" ? `not_surfaced:${exhausted}` : `not_arrived:${exhausted}`,
+      `swim ended at ${exhausted} without confirming the target`,
+      {
+        position: lastPosition,
+        onGround: lastOnGround,
+        inWater,
+        surfaced,
+        dryFooting,
+        oxygen: lastOxygen,
+        enteredWater,
+        distanceToTarget:
+          target === null || lastPosition === null ? null : horizontalDistance(lastPosition, target),
+      },
+      last
+    );
+  } catch (error) {
+    const dispatched = actions.length > 0;
+    return finish(
+      dispatched ? "unknown" : "rejected",
+      dispatched ? "internal_error" : "invalid_input",
+      error instanceof Error ? error.message : String(error),
+      {
+        position: before === null ? null : feetOf(before),
+        onGround: null,
+        inWater: null,
+        surfaced: null,
+        dryFooting: null,
+        oxygen: null,
+        enteredWater: false,
+        distanceToTarget: null,
+      },
+      before
+    );
+  }
+}
+
+function readYaw(snapshot: MinecraftObservationSnapshot): number | null {
+  return numberValue(snapshot, "self.yaw");
+}
+
+function angleDelta(left: number, right: number): number {
+  let delta = right - left;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+  return delta;
+}

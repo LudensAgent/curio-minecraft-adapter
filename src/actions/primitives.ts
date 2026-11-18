@@ -65,6 +65,7 @@ import type {
   MinecraftPlaceCellActionRequest,
   MinecraftPressKeysActionRequest,
   MinecraftUseItemActionRequest,
+  MinecraftUseItemHoldActionRequest,
 } from "./types.ts";
 
 const CONTROL_KEYS: readonly MinecraftControlKey[] = Object.freeze([
@@ -2384,6 +2385,162 @@ export async function executeUseItem(
     summary: changed
       ? `use_item ${request.item} had an observed effect on ${targetKey}`
       : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
+  });
+}
+
+/**
+ * B10 one-shot continuous use (shield block, bow draw, fishing cast).
+ *
+ * The caller supplies the exact item and the bounded hold time. The adapter
+ * activates exactly that item, waits, and releases it; cancellation performs
+ * the same bounded release. A hold is not a combat/survival policy and never
+ * repeats or retargets itself.
+ */
+export async function executeUseItemHold(
+  execution: MinecraftActionExecution,
+  request: MinecraftUseItemHoldActionRequest
+): Promise<MinecraftActionOutcome> {
+  if (typeof request.item !== "string" || request.item.length === 0) {
+    reject("invalid_input", "item must be a non-empty item name");
+  }
+  validateInventorySlot(request.inventorySlot);
+  if (
+    !Number.isInteger(request.durationMs) ||
+    request.durationMs < 50 ||
+    request.durationMs > 30_000
+  ) {
+    reject("invalid_input", "durationMs must be an integer between 50 and 30000");
+  }
+  assertTimeoutBound(request.timeoutMs, 35_000, "timeoutMs");
+  const { bot } = execution;
+  const activateItem = bot.activateItem?.bind(bot);
+  const deactivateItem = bot.deactivateItem?.bind(bot);
+  if (typeof activateItem !== "function" || typeof deactivateItem !== "function") {
+    reject("unsupported", "the transport does not support continuous item use");
+  }
+
+  execution.markStarted();
+  execution.checkContext();
+  const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
+  if (prepared.kind === "outcome") return prepared.outcome;
+
+  const expectedEffects = Object.freeze([
+    Object.freeze({
+      kind: "self.use_item_hold",
+      target: "self",
+      expected: { item: request.item, durationMs: request.durationMs },
+    }),
+  ]);
+  let interrupted: string | null = null;
+  let sdkError: unknown = null;
+  let activated = false;
+  let useInvoked = false;
+  let releaseFailed = false;
+  const holdStartedAt = execution.now();
+  try {
+    ensureNotAborted(execution);
+    useInvoked = true;
+    execution.runSdk(activateItem);
+    activated = true;
+    await execution.sleep(request.durationMs);
+    execution.checkContext();
+    execution.runSdk(deactivateItem);
+    activated = false;
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) interrupted = interruptionCause(execution);
+    else sdkError = error;
+  } finally {
+    if (activated) {
+      try {
+        execution.runCleanup(["block_dig"], () => deactivateItem());
+        activated = false;
+      } catch {
+        releaseFailed = true;
+      }
+    }
+  }
+  const heldForMs = Math.max(0, execution.now() - holdStartedAt);
+  const heldAfter = heldItemName(bot);
+  const afterItems = countSignature(bot);
+  const inventoryKnown = prepared.resourceBefore !== null && afterItems !== null;
+  const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
+  const heldConfirmed = heldAfter === request.item;
+  const effectsKnown = inventoryKnown && !releaseFailed;
+  const observedEffects = Object.freeze([
+    Object.freeze({
+      kind: "self.held_item",
+      target: "hand",
+      observed: heldAfter,
+      source: "readback" as const,
+      observedAt: execution.now(),
+    }),
+    ...(resourceChanges.length > 0
+      ? [
+          Object.freeze({
+            kind: "inventory.delta",
+            target: request.item,
+            observed: resourceChanges,
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
+      : []),
+  ]);
+  const status: MinecraftActionOutcome["status"] = releaseFailed
+    ? "unknown"
+    : sdkError !== null
+      ? activated
+        ? "unknown"
+        : "failed"
+      : interrupted !== null
+        ? "cancelled"
+        : heldConfirmed
+          ? "completed"
+          : "unknown";
+  return Object.freeze({
+    status,
+    sdkOutcome: useInvoked
+      ? interrupted !== null || sdkError !== null
+        ? activated
+          ? "unknown"
+          : "threw"
+        : "returned"
+      : "not_invoked",
+    observedOutcome: releaseFailed
+      ? "unknown"
+      : heldConfirmed
+        ? "confirmed"
+        : "not_observed",
+    stopReason:
+      status === "completed"
+        ? null
+        : releaseFailed
+          ? "release_unconfirmed"
+          : (interrupted ??
+            (sdkError !== null ? "sdk_error" : "held_item_unconfirmed")),
+    expectedEffects,
+    observedEffects,
+    effectsKnown,
+    // A completed hold confirms the hand/control action, not an in-world
+    // effect of using the item; do not claim target-effect attribution.
+    attribution:
+      status === "completed"
+        ? "observed_but_unattributed"
+        : effectsKnown
+          ? "not_observed"
+          : "unknown",
+    evidenceRefs: Object.freeze([`readback:${execution.actionId}:hold_after`]),
+    resourceChanges,
+    diagnostics:
+      releaseFailed
+        ? Object.freeze(["the SDK item release could not be confirmed"])
+        : interrupted !== null
+          ? Object.freeze([`the hold was interrupted after ${heldForMs}ms`])
+          : undefined,
+    summary:
+      status === "completed"
+        ? `use_item_hold held ${request.item} for ${heldForMs}ms and released it`
+        : `use_item_hold ${request.item} ended as ${status}`,
   });
 }
 

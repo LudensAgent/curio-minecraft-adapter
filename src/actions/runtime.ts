@@ -21,6 +21,7 @@ import {
   executePlaceCell,
   executePressKeys,
   executeUseItem,
+  executeUseItemHold,
 } from "./primitives.ts";
 import { describeError } from "./targets.ts";
 import type { MinecraftWindowContext } from "../inventory/window.ts";
@@ -789,6 +790,20 @@ export function createMinecraftActionRuntime(
           request
         ),
         (execution) => executeUseItem(execution, request)
+      ),
+    useItemHold: (request) =>
+      run(
+        requestFor(
+          "use_item_hold",
+          null,
+          {
+            item: request.item,
+            inventorySlot: request.inventorySlot,
+            durationMs: request.durationMs,
+          },
+          request
+        ),
+        (execution) => executeUseItemHold(execution, request)
       ),
     hitEntity: (request) =>
       run(

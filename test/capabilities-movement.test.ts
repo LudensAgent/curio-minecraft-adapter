@@ -1,0 +1,416 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import {
+  createCapabilityBody,
+  stubNavigation,
+  type CapabilityBody,
+} from "./fixtures/capability-body.ts";
+
+function capabilities(
+  body: CapabilityBody,
+  options: {
+    readonly navigation?: ReturnType<typeof stubNavigation>;
+    readonly now?: () => number;
+  } = {}
+) {
+  return createMinecraftCapabilities({
+    body,
+    ...(options.navigation === undefined ? {} : { navigation: options.navigation }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    worldGeneration: "generation-1",
+  });
+}
+
+test("approach delegates land movement to B09 and distinguishes observation evidence", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [{ id: 42, name: "cow", type: "passive", position: { x: 2.5, y: 64, z: 0.5 } }],
+  });
+  const navigation = stubNavigation(body, { moveTo: { x: 2.5, y: 64, z: 0.5 } });
+  const capabilitiesUnderTest = capabilities(body, { navigation });
+  const result = await capabilitiesUnderTest.approach({
+    delegationId: "approach-cow",
+    target: { kind: "entity", entityId: 42, expectedName: "cow" },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.navigationStatus, "ARRIVED");
+  assert.equal(result.targetEvidence, "local_sensor");
+  assert.equal(result.targetEntityId, 42);
+  assert.equal(navigation.requests.length, 1);
+  assert.equal(navigation.requests[0]?.delegationId, "approach-cow");
+  assert.equal(result.onGround, true);
+});
+
+test("approach-visible rejects a target with only local_sensor evidence", async () => {
+  const body = createCapabilityBody({
+    entities: [{ id: 42, name: "cow", type: "passive", position: { x: 2.5, y: 64, z: 0.5 } }],
+  });
+  const navigation = stubNavigation(body);
+  const result = await capabilities(body, { navigation }).approach({
+    delegationId: "approach-visible",
+    target: { kind: "entity", entityId: 42, requireCurrentView: true },
+  });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.stopReason, "target_not_visible");
+  assert.equal(navigation.requests.length, 0);
+});
+
+test("approach uses current-view evidence when the crosshair targets the entity", async () => {
+  const body = createCapabilityBody({
+    entities: [{ id: 42, name: "cow", type: "passive", position: { x: 2.5, y: 64, z: 0.5 } }],
+    cursorEntityId: 42,
+  });
+  const navigation = stubNavigation(body, { moveTo: { x: 2.5, y: 64, z: 0.5 } });
+  const result = await capabilities(body, { navigation }).approach({
+    delegationId: "approach-visible-ok",
+    target: { kind: "entity", entityId: 42, requireCurrentView: true },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.targetEvidence, "current_view");
+});
+
+test("approachVisible enforces current-view evidence and an entity target", async () => {
+  const body = createCapabilityBody({
+    entities: [{ id: 42, name: "cow", type: "passive", position: { x: 2.5, y: 64, z: 0.5 } }],
+  });
+  const navigation = stubNavigation(body, { moveTo: { x: 2.5, y: 64, z: 0.5 } });
+  const hidden = await capabilities(body, { navigation }).approachVisible({
+    delegationId: "visible-hidden",
+    target: { kind: "entity", entityId: 42 },
+  });
+  assert.equal(hidden.status, "blocked");
+  assert.equal(hidden.stopReason, "target_not_visible");
+  assert.equal(navigation.requests.length, 0);
+
+  const visibleBody = createCapabilityBody({
+    entities: [{ id: 42, name: "cow", type: "passive", position: { x: 2.5, y: 64, z: 0.5 } }],
+    cursorEntityId: 42,
+  });
+  const visible = await capabilities(visibleBody, {
+    navigation: stubNavigation(visibleBody, { moveTo: { x: 2.5, y: 64, z: 0.5 } }),
+  }).approachVisible({
+    delegationId: "visible-ok",
+    target: { kind: "entity", entityId: 42 },
+  });
+  assert.equal(visible.status, "completed", visible.summary);
+  assert.equal(visible.targetEvidence, "current_view");
+
+  const wrongKind = await capabilities(body, { navigation }).approachVisible({
+    delegationId: "visible-cell",
+    target: { kind: "cell", position: { x: 1, y: 64, z: 0 } },
+  });
+  assert.equal(wrongKind.status, "rejected");
+  assert.equal(wrongKind.stopReason, "visible_entity_required");
+});
+
+test("approach never substitutes a remembered entity and never starts a pre-aborted request", async () => {
+  const missing = createCapabilityBody();
+  const navigation = stubNavigation(missing);
+  const remembered = await capabilities(missing, { navigation }).approach({
+    delegationId: "approach-missing",
+    target: { kind: "entity", entityId: 7 },
+  });
+  assert.equal(remembered.status, "blocked");
+  assert.equal(remembered.stopReason, "target_not_observed");
+  assert.equal(navigation.requests.length, 0);
+
+  const body = createCapabilityBody({
+    entities: [{ id: 7, name: "cow", type: "passive", position: { x: 1.5, y: 64, z: 0.5 } }],
+  });
+  const aborted = new AbortController();
+  aborted.abort();
+  const cancelled = await capabilities(body, { navigation: stubNavigation(body) }).approach({
+    delegationId: "approach-aborted",
+    target: { kind: "entity", entityId: 7 },
+    signal: aborted.signal,
+  });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.navigationStatus, null);
+});
+
+test("approach reports a target identity change after ARRIVED instead of success", async () => {
+  const body = createCapabilityBody({
+    entities: [{ id: 9, name: "cow", type: "passive", position: { x: 2.5, y: 64, z: 0.5 } }],
+  });
+  const navigation = stubNavigation(body, {
+    moveTo: { x: 2.5, y: 64, z: 0.5 },
+    after: () => body.removeEntity(9),
+  });
+  const result = await capabilities(body, { navigation }).approach({
+    delegationId: "approach-gone",
+    target: { kind: "entity", entityId: 9 },
+  });
+  assert.equal(result.status, "partial");
+  assert.equal(result.stopReason, "target_not_observed_after");
+});
+
+test("approach is unavailable without the B09 coordinator", async () => {
+  const body = createCapabilityBody();
+  const result = await capabilities(body).approach({
+    delegationId: "approach-no-nav",
+    target: { kind: "cell", position: { x: 3, y: 64, z: 0 } },
+  });
+  assert.equal(result.status, "unavailable");
+  assert.equal(result.stopReason, "navigation_unavailable");
+});
+
+test("descend lands only after measuring the requested support and feet cell", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) =>
+      y <= 61 || (x === 0 && y === 63 && z === 0) ? "stone" : "air",
+    press: (keys, _duration, state) => {
+      if (keys.forward !== true) return;
+      state.position = { x: 2.5, y: 62, z: 0.5 };
+      state.onGround = true;
+    },
+  });
+  const result = await capabilities(body).descend({
+    target: { x: 2, y: 62, z: 0 },
+    maxDrop: 3,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.dropAchieved, 2);
+  assert.equal(result.supportBlock, "stone");
+  assert.equal(result.landingCell?.y, 62);
+});
+
+test("descend rejects an over-budget drop and refuses a directly-below target", async () => {
+  const body = createCapabilityBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const overBudget = await capabilities(body).descend({
+    target: { x: 2, y: 60, z: 0 },
+    maxDrop: 2,
+  });
+  assert.equal(overBudget.status, "rejected");
+  assert.equal(overBudget.stopReason, "drop_exceeds_budget");
+
+  const below = await capabilities(body).descend({
+    target: { x: 0, y: 62, z: 0 },
+    maxDrop: 3,
+  });
+  assert.equal(below.status, "blocked");
+  assert.equal(below.stopReason, "target_requires_dig_or_climb");
+});
+
+test("descend blocks on unloaded landing evidence and on a cancelled movement", async () => {
+  const unloaded = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blockAt: (x, y) => (x === 2 && y === 62 ? null : y <= 63 ? "stone" : "air"),
+  });
+  const blocked = await capabilities(unloaded).descend({
+    target: { x: 2, y: 62, z: 0 },
+    maxDrop: 3,
+  });
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.stopReason, "landing_not_observed");
+
+  const cancelled = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    pressOutcome: "cancelled",
+    blockAt: (x, y) => (x === 2 && y <= 61 ? "stone" : "air"),
+  });
+  const refused = await capabilities(cancelled).descend({
+    target: { x: 2, y: 62, z: 0 },
+    maxDrop: 3,
+  });
+  assert.equal(refused.status, "cancelled");
+  assert.equal(refused.actions.length, 2);
+});
+
+test("swim reaches a caller-supplied water point without inventing a shore", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    blockAt: (x, y, z) => {
+      if (y < 62) return "stone";
+      if (y === 62 && x >= 0 && x <= 4 && z >= -1 && z <= 1) return "water";
+      return "air";
+    },
+    press: (keys, _duration, state) => {
+      if (keys.forward !== true) return;
+      state.position = { x: 3.4, y: 62, z: 0.5 };
+      state.inWater = true;
+    },
+  });
+  body.setBlock({ x: 3, y: 62, z: 0 }, "water");
+  const result = await capabilities(body).swim({
+    mode: "water_point",
+    target: { x: 3.5, y: 62, z: 0.5 },
+    maxActions: 8,
+    maxDurationMs: 5000,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.enteredWater, true);
+  assert.equal(result.inWater, true);
+  assert.equal(result.dryFooting, false);
+});
+
+test("surface never treats unknown oxygen as a successful breath", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    oxygen: null,
+    blockAt: (_x, y) => (y <= 61 ? "stone" : "air"),
+  });
+  const result = await capabilities(body).swim({
+    mode: "surface",
+    maxActions: 2,
+    maxDurationMs: 1500,
+  });
+  assert.equal(result.status, "partial");
+  assert.equal(result.surfaced, true);
+  assert.equal(result.oxygen, null);
+  assert.match(result.stopReason ?? "", /not_surfaced/);
+});
+
+test("dry_shore rejects a water target and unloaded targets stay blocked", async () => {
+  const body = createCapabilityBody({
+    blockAt: (x, y) => (y === 62 && x === 3 ? "water" : y <= 61 ? "stone" : "air"),
+  });
+  const rejected = await capabilities(body).swim({
+    mode: "dry_shore",
+    target: { x: 3.5, y: 62, z: 0.5 },
+  });
+  assert.equal(rejected.status, "rejected");
+  assert.equal(rejected.stopReason, "target_not_dry_shore");
+
+  const unloaded = createCapabilityBody({
+    blockAt: (x, y) => (x === 3 && y === 62 ? null : y <= 61 ? "stone" : "air"),
+  });
+  const blocked = await capabilities(unloaded).swim({
+    mode: "water_point",
+    target: { x: 3.5, y: 62, z: 0.5 },
+  });
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.stopReason, "target_not_observed");
+});
+
+test("swim refuses a dry surface request and reports submerged contact", async () => {
+  const dry = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blockAt: (_x, y) => (y <= 63 ? "stone" : "air"),
+  });
+  const notInWater = await capabilities(dry).swim({ mode: "surface" });
+  assert.equal(notInWater.status, "blocked");
+  assert.equal(notInWater.stopReason, "not_in_water");
+
+  const under = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    oxygen: 12,
+    blockAt: (_x, y) => {
+      if (y < 62) return "stone";
+      if (y === 62 || y === 63) return "water";
+      return "air";
+    },
+    press: (_keys, _duration, state) => {
+      state.position = { x: 3.5, y: 62, z: 0.5 };
+    },
+  });
+  const submerged = await capabilities(under).swim({
+    mode: "water_point",
+    target: { x: 3.5, y: 62, z: 0.5 },
+    maxActions: 6,
+    maxDurationMs: 3000,
+  });
+  assert.equal(submerged.status, "completed", submerged.summary);
+  assert.equal(submerged.submerged, true);
+  assert.equal(submerged.surfaced, false);
+});
+
+test("swim enforces oxygen and distance budgets", async () => {
+  const oxygen = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    oxygen: 10,
+    blockAt: (_x, y) => (y <= 61 ? "stone" : "air"),
+  });
+  const oxygenResult = await capabilities(oxygen).swim({
+    mode: "surface",
+    minOxygen: 15,
+    maxActions: 2,
+  });
+  assert.equal(oxygenResult.status, "partial");
+  assert.equal(oxygenResult.stopReason, "oxygen_budget");
+
+  const far = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    blockAt: (x, y) => (x >= 0 && y === 62 ? "water" : y <= 61 ? "stone" : "air"),
+    press: (_keys, _duration, state) => {
+      state.position = { x: 10.5, y: 62, z: 0.5 };
+      state.inWater = true;
+    },
+  });
+  const farResult = await capabilities(far).swim({
+    mode: "water_point",
+    target: { x: 20.5, y: 62, z: 0.5 },
+    maxDistance: 2,
+    maxActions: 3,
+    maxDurationMs: 2000,
+  });
+  assert.equal(farResult.status, "partial");
+  assert.equal(farResult.stopReason, "distance_budget");
+});
+
+test("swim reports an unreadable head cell as unknown submersion", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    oxygen: 10,
+    blockAt: (x, y, z) => {
+      if (x === 0 && y === 63 && z === 0) return null;
+      return y <= 61 ? "stone" : "air";
+    },
+  });
+  const result = await capabilities(body).swim({
+    mode: "surface",
+    maxActions: 1,
+    maxDurationMs: 1500,
+  });
+  assert.equal(result.status, "partial");
+  assert.equal(result.submerged, null);
+});
+
+test("surface never completes after leaving the water or drifting beyond the distance budget", async () => {
+  const ashore = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    oxygen: 20,
+    blockAt: (x, y) =>
+      x <= 1 && (y === 62 || y === 63) ? "water" : y <= 61 ? "stone" : "air",
+    press: (_keys, _duration, state) => {
+      state.position = { x: 10.5, y: 64, z: 0.5 };
+      state.inWater = false;
+      state.onGround = true;
+    },
+  });
+  const dry = await capabilities(ashore).swim({
+    mode: "surface",
+    maxActions: 3,
+    maxDurationMs: 2000,
+  });
+  assert.notEqual(dry.status, "completed");
+  assert.equal(dry.inWater, false);
+
+  const drifting = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    oxygen: 5,
+    blockAt: (_x, y) => (y <= 61 ? "stone" : "air"),
+    press: (_keys, _duration, state) => {
+      state.position = { x: 20.5, y: 62, z: 0.5 };
+      state.inWater = true;
+    },
+  });
+  const drifted = await capabilities(drifting).swim({
+    mode: "surface",
+    maxDistance: 4,
+    maxActions: 3,
+    maxDurationMs: 2000,
+  });
+  assert.equal(drifted.status, "partial");
+  assert.equal(drifted.stopReason, "distance_budget");
+});

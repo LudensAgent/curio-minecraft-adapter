@@ -24,6 +24,7 @@ export type MinecraftActionType =
   | "place_cell"
   | "interact"
   | "use_item"
+  | "use_item_hold"
   | "hit_entity"
   | "equip"
   | "dismount"
@@ -187,6 +188,14 @@ export interface MinecraftUseItemActionRequest extends MinecraftActionRequestBas
   /** Exact inventory slot containing `item`; required to disambiguate stacks. */
   readonly inventorySlot?: number;
   readonly target: MinecraftUseItemTarget;
+}
+
+export interface MinecraftUseItemHoldActionRequest extends MinecraftActionRequestBase {
+  readonly item: string;
+  /** Exact inventory slot containing `item`; required to disambiguate stacks. */
+  readonly inventorySlot?: number;
+  /** Continuous-use hold time in milliseconds, 50-30000. */
+  readonly durationMs: number;
 }
 
 export interface MinecraftHitEntityActionRequest extends MinecraftActionRequestBase {
@@ -439,6 +448,8 @@ export interface MinecraftActionPort {
   placeCell(request: MinecraftPlaceCellActionRequest): Promise<MinecraftActionResult>;
   interact(request: MinecraftInteractActionRequest): Promise<MinecraftActionResult>;
   useItem(request: MinecraftUseItemActionRequest): Promise<MinecraftActionResult>;
+  /** One bounded continuous use (shield/bow/fishing cast), never a policy loop. */
+  useItemHold(request: MinecraftUseItemHoldActionRequest): Promise<MinecraftActionResult>;
   hitEntity(request: MinecraftHitEntityActionRequest): Promise<MinecraftActionResult>;
   equip(request: MinecraftEquipActionRequest): Promise<MinecraftActionResult>;
   dismount(request: MinecraftDismountActionRequest): Promise<MinecraftActionResult>;

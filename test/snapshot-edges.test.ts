@@ -408,7 +408,9 @@ test("the observation budget bounds entity sampling before the L5 batch limit", 
         observation.subject.kind === "entity" ? observation.subject.entityId : ""
       )
   );
-  assert.equal(entityIds.size, 44);
+  // B10 adds five fixed self facts (water/lava/elytra/vehicle/held item) before
+  // the entity budget, so each capture can hold one fewer entity.
+  assert.equal(entityIds.size, 43);
   assert.equal(snapshot.scope.truncated, true);
   assert.equal(snapshot.completeness, "partial");
 });

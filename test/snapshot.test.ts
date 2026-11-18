@@ -42,7 +42,12 @@ test("a ready capture is bounded, source-labelled, and preserves exact values", 
       onGround: true,
       eyeHeight: 1.62,
       height: 1.8,
+      isInWater: false,
+      isInLava: false,
+      elytraFlying: false,
     },
+    vehicle: null,
+    heldItem: { name: "oak_log", count: 3 },
     health: 18,
     food: 17,
     foodSaturation: 4.2,
@@ -140,6 +145,22 @@ test("a ready capture is bounded, source-labelled, and preserves exact values", 
   assert.deepEqual(observations.get("self.food_saturation")?.value, { type: "number", value: 4.2 });
   assert.deepEqual(observations.get("self.oxygen")?.value, { type: "number", value: 20 });
   assert.deepEqual(observations.get("self.alive")?.value, { type: "boolean", value: true });
+  assert.deepEqual(observations.get("self.in_water")?.value, { type: "boolean", value: false });
+  assert.deepEqual(observations.get("self.in_lava")?.value, { type: "boolean", value: false });
+  assert.deepEqual(observations.get("self.elytra_flying")?.value, {
+    type: "boolean",
+    value: false,
+  });
+  assert.deepEqual(observations.get("self.vehicle")?.value, {
+    type: "json",
+    schemaId: "minecraft.entity_ref.v1",
+    value: null,
+  });
+  assert.deepEqual(observations.get("self.held_item")?.value, {
+    type: "json",
+    schemaId: "minecraft.inventory_slot.v1",
+    value: { name: "oak_log", count: 3 },
+  });
 
   assert.deepEqual(observations.get("inventory.slot.36")?.value, {
     type: "json",
@@ -379,6 +400,103 @@ test("block sampling passes the locked SDK a Vec3 with floored()", async () => {
     seen.every((position) => typeof (position as { floored?: unknown }).floored === "function"),
     "every sampled block position must be a Vec3"
   );
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
+
+test("readBlocks is bounded, exact-position and keeps not_loaded distinct from air", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    entity: {
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    blockAt: (position: { x: number; y: number; z: number }) =>
+      position.y === 200 ? null : block(position.y === 63 ? "stone" : "air", position.x, position.y, position.z),
+  });
+
+  const read = adapter.readBlocks([
+    { x: 0, y: 63, z: 0 },
+    { x: 0, y: 64, z: 0 },
+    { x: 0, y: 200, z: 0 },
+  ]);
+  assert.equal(read.onlineState, "online");
+  assert.equal(read.dimension, "overworld");
+  assert.equal(read.facts[0]?.status, "observed");
+  assert.equal(read.facts[0]?.block, "stone");
+  assert.equal(read.facts[0]?.origin, "local_sensor");
+  assert.equal(read.facts[1]?.block, "air");
+  assert.equal(read.facts[2]?.status, "not_loaded");
+  assert.equal(read.facts[2]?.block, null);
+  assert.equal(Object.isFrozen(read), true);
+
+  assert.throws(() => adapter.readBlocks([]), TypeError);
+  assert.throws(
+    () => adapter.readBlocks(Array.from({ length: 33 }, (_, index) => ({ x: index, y: 64, z: 0 }))),
+    TypeError
+  );
+  assert.throws(() => adapter.readBlocks([{ x: 0.5, y: 64, z: 0 }]), TypeError);
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
+
+test("readBlocks outside a ready connection reports unknown, never air", () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const read = adapter.readBlocks([{ x: 0, y: 63, z: 0 }]);
+  assert.equal(read.onlineState, "offline");
+  assert.equal(read.dimension, "unknown");
+  assert.equal(read.facts[0]?.status, "unknown");
+  assert.equal(read.facts[0]?.block, null);
+});
+
+test("exact sampleCells add bounded local_sensor facts outside the proximity radius", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  Object.assign(transport.bots[0], {
+    entity: {
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    blockAt: (position: { x: number; y: number; z: number }) =>
+      block("diamond_ore", position.x, position.y, position.z),
+  });
+  const snapshot = adapter.captureSnapshot({
+    sampleCells: [{ x: 40, y: 64, z: 40 }],
+  });
+  const fact = byKey(snapshot).get("world.sample_block.40,64,40");
+  assert.equal(fact?.status, "observed");
+  assert.equal(fact?.origin, "local_sensor");
+  assert.deepEqual(fact?.value, { type: "string", value: "diamond_ore" });
+  assert.equal(snapshot.scope.observations, snapshot.observations.length);
+
+  assert.throws(
+    () =>
+      adapter.captureSnapshot({
+        sampleCells: Array.from({ length: 17 }, (_, index) => ({ x: index, y: 64, z: 0 })),
+      }),
+    TypeError
+  );
+  assert.throws(
+    () => adapter.captureSnapshot({ sampleCells: [{ x: 0.5, y: 64, z: 0 }] }),
+    TypeError
+  );
+
   const closing = adapter.shutdown();
   transport.bots[0].emit("end", "client");
   await closing;
