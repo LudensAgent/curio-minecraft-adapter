@@ -24,6 +24,11 @@ import {
 } from "./primitives.ts";
 import { describeError } from "./targets.ts";
 import {
+  createActionWritePermitScope,
+  type MinecraftActionWriteContext,
+  type MinecraftActionWritePermit,
+} from "./permits.ts";
+import {
   MinecraftActionInterruption,
   MinecraftActionRejection,
   type MinecraftActionAbortCause,
@@ -85,6 +90,12 @@ export interface MinecraftActionRuntime {
   stop(detail: string): void;
   diagnostics(): readonly MinecraftActionDiagnostic[];
   recordDiagnostic(diagnostic: Omit<MinecraftActionDiagnostic, "at">): void;
+  /**
+   * The write-permit context of the SDK continuation currently running, if
+   * any. The connection write guard uses it to attribute a packet to the
+   * action that initiated it.
+   */
+  writeContext(): MinecraftActionWriteContext | null;
 }
 
 const MAX_TIMEOUT_MS = 60_000;
@@ -114,6 +125,7 @@ interface ActiveAction {
   readonly actionId: string;
   readonly actionType: MinecraftActionType;
   readonly controller: AbortController;
+  readonly permit: MinecraftActionWritePermit;
   cause: MinecraftActionAbortCause | null;
   lease: MinecraftControlLease | null;
   environmentDiagnosticRecorded: boolean;
@@ -185,6 +197,7 @@ export function createMinecraftActionRuntime(
 ): MinecraftActionRuntime {
   const diagnostics: MinecraftActionDiagnostic[] = [];
   const abortListeners = new Set<(cause: MinecraftActionAbortCause, detail: string) => void>();
+  const permitScope = createActionWritePermitScope();
   let active: ActiveAction | null = null;
   let stopping = false;
   let sequence = 0;
@@ -323,6 +336,7 @@ export function createMinecraftActionRuntime(
       actionId,
       actionType: request.actionType,
       controller,
+      permit: permitScope.create(actionId),
       cause: null,
       lease: null,
       environmentDiagnosticRecorded: false,
@@ -340,6 +354,9 @@ export function createMinecraftActionRuntime(
     function abort(cause: MinecraftActionAbortCause, detail: string): void {
       if (controller.signal.aborted) return;
       action.cause = cause;
+      // Revoke before releasing controls or resolving the caller's promise:
+      // an SDK continuation resumed after this point may no longer write.
+      action.permit.revoke();
       action.lease?.release();
       controller.abort(new Error(detail));
     }
@@ -392,6 +409,12 @@ export function createMinecraftActionRuntime(
         },
         sleep(ms: number): Promise<void> {
           return sleepWithSignal(ms, controller.signal);
+        },
+        runSdk<T>(task: () => T): T {
+          return action.permit.run(task);
+        },
+        runCleanup<T>(packets: readonly string[], task: () => T): T {
+          return action.permit.runCleanup(packets, task);
         },
         acquireControls(keys: readonly MinecraftControlKey[]): MinecraftControlLease {
           const lease = createControlLease(bot, keys, (key, error) => {
@@ -452,6 +475,9 @@ export function createMinecraftActionRuntime(
       } catch {
         // Unsubscribe is idempotent and diagnostic-only here.
       }
+      // Revoke before returning the receipt so a late SDK continuation can
+      // neither write nor borrow the next action's permission.
+      action.permit.revoke();
       action.lease?.release();
       active = null;
     }
@@ -736,5 +762,6 @@ export function createMinecraftActionRuntime(
     stop,
     diagnostics: () => Object.freeze([...diagnostics]),
     recordDiagnostic,
+    writeContext: () => permitScope.current(),
   });
 }

@@ -6,8 +6,8 @@ Mineflayer 4.39.0.
 ## Scope
 
 The committed runtime exposes the B03 single-owner connection lifecycle and
-environment identity, the B04 observation surface, and the B05 bounded action
-surface:
+environment identity, the B04 observation surface, the B05 bounded action
+surface, and the B06 durable operation ledger:
 
 - `createMinecraftAdapter(config, options)` constructs one owner without I/O.
 - `initialize()` opens one connection, waits for the first `spawn`, and
@@ -82,6 +82,54 @@ surface:
 - The manifest declares `observation.snapshot`, `observation.event_source`,
   `observation.game_clock` and the ten `action.*` capabilities, plus the
   normalized event types. It remains a declaration, not a grant.
+- With `operationLedger` configured, `getSkillAdapterPort(binding)` is the real
+  B06 port: it resolves only exact five-field identities from
+  `baseImplementations`, and the returned implementation's `invoke` is wrapped
+  by a durable ledger. An `operationId` is bound to one implementation,
+  normalized-input fingerprint, effect declaration and trusted world context.
+  Before any call that may write the game, the ledger persists `dispatching`;
+  a repeated request returns the stored result or an explicit `unknown` and
+  never enters a primitive again. `getOperationStatus` reads only persisted
+  state, so recovery queries issue no game command.
+- Every operation records the trusted `worldIdentity`, `worldGeneration`,
+  character (`username`), dimension, source epoch, environment revision and
+  owner as evidence context. Persistent dispatch requires an explicit
+  `worldIdentity` and `worldGeneration`; without them the L4 path fails closed
+  while local `actions.*` calls keep working. Another binding cannot read the
+  record, and a world/character change isolates the old evidence and blocks a
+  new dispatch for that id.
+- `reserveEffect`/`settleEffect` are idempotent per `operationId`. Strict
+  reservation is a binding-scoped dispatch budget configured with
+  `effectLimits`; it is not an inventory lock. Supported consumption keys are
+  `block:edit` and `item:<name>`; any other declaration returns
+  `unsupported` (L4 records `estimated`). Repeating a settlement does not
+  double-charge, a conflicting settlement keeps the original and leaves a
+  diagnostic, and an unknown effect boundary is never settled to zero.
+- The storage backend is a minimal file ledger under the composition-owned
+  `operationLedger.directory`: exclusive hard-link creation, conditional
+  versioned updates under a namespace lock, and no I/O during construction
+  or port lookup. Corrupt or unreadable records fail closed without
+  dispatching.
+- A cancelled action's write permission is revoked before its receipt is
+  returned. Every SDK call that can write a gameplay packet runs in a
+  per-action `AsyncLocalStorage` permit, so a late SDK continuation (for
+  example Mineflayer's `activateEntity` after `await lookAt`) cannot write
+  even after the next action started. Control-state presses and releases are
+  governed by the single control lease, not by the packet permit. Bounded
+  cancellation cleanup may write only its bound packet: `block_dig` for both
+  a dig stop and the locked SDK's `deactivateItem` release. Dropped late
+  writes are recorded as `write_blocked_revoked_action`.
+- Tool/item slot switching requires an explicit `inventorySlot`; an item
+  already held is used directly. Preparation and the main action report
+  separate evidence, and an invoked-but-interrupted preparation is never
+  reported as `not_invoked` with a known zero effect.
+- Mining completes only when the exact cell reads back as air or fluid (the
+  original block was removed); a change to another non-air block is preserved
+  as an unattributed world change, not a completion. Self-use completes only
+  when the requested item itself was consumed. Placement separates the visible target effect from measurable
+  consumption, and an unreadable inventory never becomes zero consumption.
+  `moveStep` measures signed progress along the requested heading and reads
+  the final position, support and grounded state after the landing wait.
 
 Mineflayer 4.39.0 returns `null` from `blockAtCursor`/`entityAtCursor` when
 pitch or yaw is exactly zero or the entity height is missing. The snapshot
@@ -151,6 +199,65 @@ const normalizer = adapter.createEventNormalizer("session-id");
 unsubscribe();
 await adapter.shutdown();
 ```
+
+### Durable L4 operations
+
+```ts
+import {
+  createMinecraftAdapter,
+  type MinecraftAdapter,
+} from "@ludens/minecraft-adapter";
+import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+
+const identity: BaseImplementationIdentity = {
+  registrationId: "reg.curio.gather",
+  providerRegistrationRevision: "rev-1",
+  bindingKey: "binding.gather",
+  implementationId: "impl.gather.dirt",
+  implementationVersion: "1.0.0",
+};
+
+let adapter: MinecraftAdapter;
+const mineBase = {
+  identity,
+  declareEffects: () => [{ effectKey: "block:edit", amount: 1 }],
+  invoke: (request: { inputs: Readonly<Record<string, unknown>> }) => {
+    const { position, expectedBlock } = request.inputs as {
+      position: { x: number; y: number; z: number };
+      expectedBlock?: string;
+    };
+    return adapter.actions.mineCell({ position, expectedBlock });
+  },
+};
+
+adapter = createMinecraftAdapter(config, {
+  // Trusted composition values for cross-process recovery.
+  worldIdentity: "ludens:world-alpha",
+  worldGeneration: "gen-2026-11-18",
+  operationLedger: {
+    directory: "C:/curio-data/operations",
+    effectLimits: [
+      { effectKey: "block:edit", amount: 64 },
+      { effectKey: "item:dirt", amount: 16 },
+    ],
+  },
+  // B06 accepts explicitly injected trusted bases. B15 owns the formal
+  // catalog; an unregistered identity still returns null.
+  baseImplementations: [mineBase],
+});
+
+await adapter.initialize();
+const l4 = adapter.getSkillAdapterPort({ portId: "ludens-port", scopeId: "ludens-scope" });
+const implementation = await l4.getBaseImplementation(identity);
+// L4 calls implementation.invoke with a stable operationId; the ledger binds
+// the dispatch boundary and persists the receipt before returning.
+const lookup = await l4.getOperationStatus?.("op-...");
+```
+
+The ledger directory is created lazily on first ledger use. Queries and
+recovery never send a game command. Persistent dispatch without both
+`worldIdentity` and `worldGeneration` is rejected with `identity_unverified`;
+local `adapter.actions.*` calls remain available.
 
 `options.createBot` is the transport seam used by tests. Production callers
 should omit it so the locked Mineflayer SDK is used. `options.worldIdentity`
@@ -246,17 +353,22 @@ npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-Coverage (B05 final): `src/index.ts` 100/95.71/98.67 (the `defaultCreateBot`
-exception recorded in the migration ledger still applies);
-`src/actions/execution.ts` 100/100/100; `src/actions/primitives.ts`
-99.79/95.01/100; `src/actions/runtime.ts` 99.73/98.20/100;
-`src/actions/targets.ts` 100/95.33/100;
-`src/perception/snapshot.ts` 100/99.19/100; `src/events/source.ts`
+Coverage (B06 final, 512 tests, one sampled run — async branch counts vary
+slightly): `src/index.ts` 100/95.07/98.72 (the `defaultCreateBot` exception
+recorded in the migration ledger); `src/actions/execution.ts` 100/100/100;
+`src/actions/permits.ts` 100/100/100; `src/actions/primitives.ts`
+99.81/95.07/100; `src/actions/runtime.ts` 99.74/98.24/100;
+`src/actions/targets.ts` 100/95.36/100; `src/operations/identity.ts`
+100/97.33/100; `src/operations/ledger.ts` 100/97.97/100;
+`src/operations/port.ts` 100/95.24/100; `src/operations/types.ts`
+100/100/100; `src/operations/file-store.ts` 96.44/95.95/100;
+`src/perception/snapshot.ts` 100/99.20/100; `src/events/source.ts`
 100/98.92/100; `src/time/clock.ts` 100/100/100; the preflight sample
-100/95.90/100; the L5 intake sample 100/98.44/100. The uncovered action lines
-are two defensive ranges (primitives 230-234, runtime 589-590) with no
-reachable caller in the current graph and are recorded in the migration
-ledger.
+100/95.90/100; the L5 intake sample 100/98.44/100. Total 99.84/96.45/99.80.
+Uncovered lines are the defensive ranges recorded in the migration ledger:
+two unreachable guards in `primitives.ts`/`runtime.ts` and the two OS-race
+failures in `file-store.ts:181-193` (a non-`EEXIST` hard-link failure and a
+record that disappears between `EEXIST` and the read).
 
 The B04 L5 intake tests require the fixed `@ludens/cognitive-resources`
 artifact from commit `d433b7a`. When it is not installed, those tests skip
@@ -279,8 +391,12 @@ provider (E2). B05 adds thirteen real action scenarios: login write rejection, l
 hold/release, key cancellation, a bounded move step, exact-cell mining and
 placement, exact lever interaction, exact item use, exact equipment, a
 single entity hit, disconnect during control, and shutdown during control.
-All 27 scenarios pass. The unloaded chunk boundary and a real dismount (B05
-has no mount primitive) remain Not Run.
+B06 adds a real `operationId` scenario: one snowball self-use through the
+persisted ledger and an injected Base, reserved strictly, invoked twice with
+the same id, consumed exactly once (4→3), the second call returning the same
+`observedAt`, and an offline lookup reporting `known`. All 28 scenarios pass.
+The unloaded chunk boundary and a real dismount (B05 has no mount primitive)
+remain Not Run.
 
 B05 also fixes a B04 snapshot defect exposed by the real SDK:
 `bot.blockAt` expects a `vec3` instance with `floored()`, so the previous

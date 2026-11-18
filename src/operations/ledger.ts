@@ -1,0 +1,923 @@
+/**
+ * B06 operation ledger.
+ *
+ * L4 supplies the stable `operationId`. The ledger binds it to exactly one
+ * implementation, normalized input fingerprint, trusted world context and
+ * dispatch boundary. Before any call that may change the game it persists
+ * `dispatching`; a repeated request for the same id therefore returns the
+ * recorded result or an explicit unknown and never enters a primitive again.
+ */
+
+import type {
+  AdapterEffectDeclaration,
+  AdapterEffectReserveReply,
+  AdapterEffectReserveRequest,
+  AdapterEffectSettleRequest,
+  AdapterOperationEvidence,
+  AdapterOperationLookup,
+  AdapterOperationResult,
+  AdapterOperationStatus,
+  BaseImplementationIdentity,
+  ExecutionBindingRef,
+} from "@ludens/execution/contracts";
+
+import type { MinecraftActionResult } from "../actions/types.ts";
+import {
+  normalizeOperationEffects,
+  normalizeOperationInputs,
+  operationEffectsFingerprint,
+  sameImplementationIdentity,
+  type NormalizedOperationInputs,
+} from "./identity.ts";
+import {
+  OPERATION_LEDGER_FORMAT,
+  OPERATION_LEDGER_SCHEMA_VERSION,
+  type MinecraftOperationConsumption,
+  type MinecraftOperationEvidenceRef,
+  type MinecraftOperationRecord,
+  type MinecraftOperationStore,
+  type MinecraftOperationWorld,
+} from "./types.ts";
+
+export const BLOCK_EDIT_EFFECT_KEY = "block:edit";
+
+const MAX_DIAGNOSTICS = 16;
+const MAX_SUMMARY_CHARS = 1_024;
+
+export interface MinecraftOperationLedgerOptions {
+  readonly store: MinecraftOperationStore;
+  /** Stable persistent namespace for this binding. */
+  readonly namespace: string;
+  readonly binding: ExecutionBindingRef;
+  /**
+   * Trusted composition context. `null` means the composition did not supply
+   * a verifiable cross-process world identity and generation; persistent L4
+   * dispatch then fails closed while local B05 actions keep working.
+   */
+  readonly readWorld: () => MinecraftOperationWorld | null;
+  readonly now: () => number;
+  /**
+   * Effect keys the Adapter can strictly reserve and settle. Each is a
+   * binding-scoped dispatch budget, not an inventory lock.
+   */
+  readonly effectLimits?: readonly AdapterEffectDeclaration[];
+}
+
+export interface MinecraftOperationInvokeInput {
+  readonly operationId: string;
+  readonly implementation: BaseImplementationIdentity;
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly reservedEffects: readonly AdapterEffectDeclaration[];
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftOperationLedger {
+  reserve(request: AdapterEffectReserveRequest): Promise<AdapterEffectReserveReply>;
+  invoke(
+    input: MinecraftOperationInvokeInput,
+    run: () => Promise<MinecraftActionResult>
+  ): Promise<AdapterOperationResult>;
+  lookup(operationId: string, signal?: AbortSignal): Promise<AdapterOperationLookup>;
+  settle(request: AdapterEffectSettleRequest): Promise<void>;
+}
+
+function truncate(text: string, max = MAX_SUMMARY_CHARS): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function sameWorld(
+  left: MinecraftOperationWorld,
+  right: MinecraftOperationWorld
+): boolean {
+  return (
+    left.worldIdentity === right.worldIdentity &&
+    left.worldGeneration === right.worldGeneration &&
+    left.characterId === right.characterId
+  );
+}
+
+function sameEffects(
+  left: readonly AdapterEffectDeclaration[],
+  right: readonly AdapterEffectDeclaration[]
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (entry, index) =>
+        entry.effectKey === right[index]?.effectKey &&
+        entry.amount === right[index]?.amount
+    )
+  );
+}
+
+function addEffects(
+  target: Map<string, number>,
+  effects: readonly AdapterEffectDeclaration[]
+): void {
+  for (const effect of effects) {
+    target.set(effect.effectKey, (target.get(effect.effectKey) ?? 0) + effect.amount);
+  }
+}
+
+function listEffects(amounts: Map<string, number>): AdapterEffectDeclaration[] {
+  return [...amounts.entries()]
+    .filter(([, amount]) => amount !== 0)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([effectKey, amount]) => ({ effectKey, amount }));
+}
+
+function mapReceiptStatus(receipt: MinecraftActionResult): AdapterOperationStatus {
+  switch (receipt.status) {
+    case "completed":
+      return "completed";
+    case "rejected":
+      return "rejected";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    case "partial":
+      // A known partial target effect is a definite failure with its
+      // consumption; an unknown boundary stays unknown.
+      return receipt.effectsKnown ? "failed" : "unknown";
+    case "unknown":
+      return "unknown";
+  }
+}
+
+function requestedItemOf(receipt: MinecraftActionResult): string | null {
+  // The receipt binds the exact item the primitive actually used. L4 inputs
+  // are implementation-shaped and need not repeat it.
+  const item = receipt.inputs.item;
+  return typeof item === "string" && item.length > 0 ? item : null;
+}
+
+function isBlockTarget(receipt: MinecraftActionResult): boolean {
+  // Mine and place operate on an exact cell and carry `{ position }` without
+  // a `kind` discriminator; interact and use_item carry an explicit kind.
+  if (
+    receipt.actionType === "mine_cell" ||
+    receipt.actionType === "place_cell"
+  ) {
+    return true;
+  }
+  const target = receipt.target;
+  return (
+    typeof target === "object" &&
+    target !== null &&
+    (target as { kind?: unknown }).kind === "block"
+  );
+}
+
+/**
+ * Effects the receipt itself proves. Unrelated inventory changes are never
+ * converted into consumption for this operation.
+ */
+function consumedEffectsOf(
+  receipt: MinecraftActionResult
+): readonly AdapterEffectDeclaration[] {
+  const amounts = new Map<string, number>();
+  const item = requestedItemOf(receipt);
+  if (item !== null) {
+    const change = receipt.resourceChanges.find((entry) => entry.item === item);
+    if (change !== undefined && change.delta !== null && change.delta < 0) {
+      amounts.set(`item:${item}`, -change.delta);
+    }
+  }
+  const blockAction =
+    receipt.actionType === "mine_cell" ||
+    receipt.actionType === "place_cell" ||
+    receipt.actionType === "interact" ||
+    receipt.actionType === "use_item";
+  if (
+    blockAction &&
+    isBlockTarget(receipt) &&
+    receipt.observedOutcome === "confirmed" &&
+    receipt.attribution === "exact_target_effect"
+  ) {
+    amounts.set(BLOCK_EDIT_EFFECT_KEY, 1);
+  }
+  return Object.freeze(listEffects(amounts));
+}
+
+function evidenceOf(receipt: MinecraftActionResult): readonly MinecraftOperationEvidenceRef[] {
+  const refs: string[] = [];
+  const add = (ref: string): void => {
+    if (!refs.includes(ref)) refs.push(ref);
+  };
+  for (const ref of receipt.evidenceRefs) add(ref);
+  if (receipt.beforeCaptureId !== null) add(`capture:${receipt.beforeCaptureId}`);
+  if (receipt.afterCaptureId !== null) add(`capture:${receipt.afterCaptureId}`);
+  for (const id of receipt.sourceEventIds) add(`event:${id}`);
+  add(`action:${receipt.actionId}`);
+  return Object.freeze(
+    refs.map((ref) =>
+      Object.freeze({
+        ref,
+        kind: ref.slice(0, Math.max(0, ref.indexOf(":"))) || "evidence",
+        observedAt: receipt.returnedAt,
+      })
+    )
+  );
+}
+
+function operationEvidence(
+  evidence: readonly MinecraftOperationEvidenceRef[]
+): readonly AdapterOperationEvidence[] {
+  return evidence.map((entry) =>
+    Object.freeze({
+      ref: entry.ref,
+      kind: entry.kind,
+      observedAt: entry.observedAt,
+    })
+  );
+}
+
+export function createMinecraftOperationLedger(
+  options: MinecraftOperationLedgerOptions
+): MinecraftOperationLedger {
+  const namespace = options.namespace;
+  const binding = Object.freeze({
+    portId: options.binding.portId,
+    scopeId: options.binding.scopeId,
+  });
+  const limits = (() => {
+    const declared = options.effectLimits ?? [];
+    if (declared.length === 0) return null;
+    const map = new Map<string, number>();
+    for (const effect of declared) {
+      if (
+        Number.isFinite(effect.amount) &&
+        effect.amount > 0 &&
+        typeof effect.effectKey === "string" &&
+        effect.effectKey.length > 0
+      ) {
+        map.set(effect.effectKey, effect.amount);
+      }
+    }
+    return map.size === 0 ? null : map;
+  })();
+
+  function newRecord(input: {
+    readonly operationId: string;
+    readonly implementation: BaseImplementationIdentity;
+    readonly inputs: NormalizedOperationInputs["value"] | null;
+    readonly inputsFingerprint: string | null;
+    readonly effects: readonly AdapterEffectDeclaration[];
+    readonly world: MinecraftOperationWorld;
+  }): MinecraftOperationRecord {
+    const now = options.now();
+    return {
+      format: OPERATION_LEDGER_FORMAT,
+      schemaVersion: OPERATION_LEDGER_SCHEMA_VERSION,
+      namespace,
+      binding,
+      operationId: input.operationId,
+      implementation: Object.freeze({ ...input.implementation }),
+      inputs: input.inputs,
+      inputsFingerprint: input.inputsFingerprint,
+      effectFingerprint: operationEffectsFingerprint(input.effects),
+      reservedEffects: Object.freeze([...input.effects]),
+      world: Object.freeze({ ...input.world }),
+      phase: "received",
+      actionId: null,
+      receivedAt: now,
+      dispatchingAt: null,
+      finishedAt: null,
+      result: null,
+      consumption: Object.freeze({
+        reserved: Object.freeze([...input.effects]),
+        consumed: Object.freeze([]),
+        unknown: false,
+        settled: false,
+        settlementOutcome: null,
+        conflict: false,
+      }),
+      evidence: Object.freeze([]),
+      diagnostics: Object.freeze([]),
+      version: 0,
+    };
+  }
+
+  function unknownResult(
+    operationId: string,
+    code: string,
+    message: string,
+    status: "unknown" | "rejected" = "unknown"
+  ): AdapterOperationResult {
+    return Object.freeze({
+      operationId,
+      status,
+      summary: truncate(message),
+      observedAt: options.now(),
+      evidence: Object.freeze([]),
+      consumedEffects: Object.freeze([]),
+      effectsKnown: status === "rejected",
+      error: Object.freeze({ code, message: truncate(message) }),
+    });
+  }
+
+  function conflictResult(
+    operationId: string,
+    message: string
+  ): AdapterOperationResult {
+    return unknownResult(operationId, "operation_conflict", message, "rejected");
+  }
+
+  function withDiagnostic(
+    record: MinecraftOperationRecord,
+    line: string
+  ): MinecraftOperationRecord {
+    const diagnostics = [...record.diagnostics, truncate(line)].slice(-MAX_DIAGNOSTICS);
+    return { ...record, diagnostics: Object.freeze(diagnostics) };
+  }
+
+  function recordForBudget(
+    counts: Map<string, number>,
+    record: MinecraftOperationRecord
+  ): void {
+    if (record.consumption.settled) {
+      addEffects(counts, record.consumption.consumed);
+      if (record.consumption.unknown) addEffects(counts, record.consumption.reserved);
+      return;
+    }
+    addEffects(counts, record.consumption.reserved);
+  }
+
+  /**
+   * The binding-scoped effect line. Unsupported keys do not participate (L4
+   * records them as estimated); supported keys are enforced even when the
+   * caller skipped `reserveEffect`, because invoke must not exceed a limit the
+   * adapter claims it controls.
+   */
+  function budgetReason(
+    records: readonly MinecraftOperationRecord[],
+    world: MinecraftOperationWorld,
+    excludeOperationId: string,
+    effects: readonly AdapterEffectDeclaration[]
+  ): string | null {
+    if (limits === null) return null;
+    const counts = new Map<string, number>();
+    for (const record of records) {
+      if (record.operationId === excludeOperationId) continue;
+      if (!sameWorld(record.world, world)) continue;
+      recordForBudget(counts, record);
+    }
+    for (const effect of effects) {
+      const limit = limits.get(effect.effectKey);
+      if (limit === undefined) continue;
+      if ((counts.get(effect.effectKey) ?? 0) + effect.amount > limit) {
+        return `effect budget for ${effect.effectKey} is exhausted`;
+      }
+    }
+    return null;
+  }
+
+  async function reserve(
+    request: AdapterEffectReserveRequest
+  ): Promise<AdapterEffectReserveReply> {
+    request.signal?.throwIfAborted();
+    const world = options.readWorld();
+    if (world === null) {
+      return {
+        kind: "unsupported",
+        reason:
+          "the composition did not provide a verifiable world identity and generation",
+      };
+    }
+    let effects: readonly AdapterEffectDeclaration[];
+    try {
+      effects = normalizeOperationEffects(request.effects);
+    } catch (error) {
+      return {
+        kind: "rejected",
+        reason: truncate(error instanceof Error ? error.message : "invalid effects"),
+      };
+    }
+    if (effects.length === 0) return { kind: "reserved" };
+    if (limits === null) {
+      return {
+        kind: "unsupported",
+        reason: "no adapter-controlled effect limits are configured",
+      };
+    }
+    const unsupported = effects.filter((effect) => !limits.has(effect.effectKey));
+    if (unsupported.length > 0) {
+      return {
+        kind: "unsupported",
+        reason: `no controlled reservation exists for ${unsupported
+          .map((effect) => effect.effectKey)
+          .join(", ")}`,
+      };
+    }
+    const fingerprint = operationEffectsFingerprint(effects);
+
+    try {
+      return await options.store.withNamespaceLock(namespace, async () => {
+        const existing = await options.store.read(namespace, request.operationId);
+        if (existing !== null) {
+          return existingReserveReply(existing, request, effects, fingerprint, world);
+        }
+        const records = await options.store.list(namespace);
+        const reason = budgetReason(records, world, request.operationId, effects);
+        if (reason !== null) {
+          return { kind: "rejected", reason } as const;
+        }
+        const record = newRecord({
+          operationId: request.operationId,
+          implementation: request.implementation,
+          inputs: null,
+          inputsFingerprint: null,
+          effects,
+          world,
+        });
+        const created = await options.store.create(record);
+        if (created.kind === "existing") {
+          return existingReserveReply(created.record, request, effects, fingerprint, world);
+        }
+        return { kind: "reserved" } as const;
+      });
+    } catch (error) {
+      return {
+        kind: "rejected",
+        reason: truncate(
+          `the operation ledger is unavailable: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        ),
+      };
+    }
+  }
+
+  function existingReserveReply(
+    record: MinecraftOperationRecord,
+    request: AdapterEffectReserveRequest,
+    effects: readonly AdapterEffectDeclaration[],
+    fingerprint: string,
+    world: MinecraftOperationWorld
+  ): AdapterEffectReserveReply {
+    if (!sameImplementationIdentity(record.implementation, request.implementation)) {
+      return {
+        kind: "rejected",
+        reason: "the operation id is already bound to a different implementation",
+      };
+    }
+    if (record.effectFingerprint !== fingerprint) {
+      return {
+        kind: "rejected",
+        reason: "the operation id is already bound to different declared effects",
+      };
+    }
+    if (!sameWorld(record.world, world)) {
+      return {
+        kind: "rejected",
+        reason: "the operation belongs to a different world generation or character",
+      };
+    }
+    // Same id and same declaration: idempotent, no additional occupancy.
+    return { kind: "reserved" };
+  }
+
+  async function invoke(
+    input: MinecraftOperationInvokeInput,
+    run: () => Promise<MinecraftActionResult>
+  ): Promise<AdapterOperationResult> {
+    if (input.signal?.aborted) {
+      return unknownResult(
+        input.operationId,
+        "aborted_before_dispatch",
+        "the request was aborted before the adapter could dispatch it"
+      );
+    }
+    const world = options.readWorld();
+    if (world === null) {
+      return unknownResult(
+        input.operationId,
+        "identity_unverified",
+        "persistent dispatch requires a composition-provided world identity and generation",
+        "rejected"
+      );
+    }
+    let normalized: NormalizedOperationInputs;
+    let effects: readonly AdapterEffectDeclaration[];
+    try {
+      normalized = normalizeOperationInputs(input.inputs);
+      effects = normalizeOperationEffects(input.reservedEffects);
+    } catch (error) {
+      return unknownResult(
+        input.operationId,
+        "invalid_input",
+        error instanceof Error ? error.message : "invalid operation inputs",
+        "rejected"
+      );
+    }
+    const fingerprint = operationEffectsFingerprint(effects);
+
+    try {
+      const initial = await options.store.read(namespace, input.operationId);
+      if (initial === null) {
+        const created = await options.store.create(
+          newRecord({
+            operationId: input.operationId,
+            implementation: input.implementation,
+            inputs: normalized.value,
+            inputsFingerprint: normalized.fingerprint,
+            effects,
+            world,
+          })
+        );
+        if (created.kind === "existing") {
+          const mismatch = identityMismatch(created.record, input, normalized, fingerprint);
+          if (mismatch !== null) return conflictResult(input.operationId, mismatch);
+        }
+      }
+
+      type Claim =
+        | { readonly kind: "claimed"; readonly record: MinecraftOperationRecord }
+        | { readonly kind: "result"; readonly result: AdapterOperationResult }
+        | { readonly kind: "conflict"; readonly message: string }
+        | { readonly kind: "inflight" }
+        | { readonly kind: "world_changed" }
+        | { readonly kind: "budget"; readonly reason: string }
+        | { readonly kind: "unavailable" };
+
+      const claim = await options.store.withNamespaceLock(
+        namespace,
+        async (): Promise<Claim> => {
+          const current = await options.store.read(namespace, input.operationId);
+          if (current === null) return { kind: "unavailable" };
+          const mismatch = identityMismatch(current, input, normalized, fingerprint);
+          if (mismatch !== null) return { kind: "conflict", message: mismatch };
+          if (!sameWorld(current.world, world)) return { kind: "world_changed" };
+          if (current.result !== null) return { kind: "result", result: current.result };
+          if (current.phase !== "received") return { kind: "inflight" };
+          if (effects.length > 0) {
+            const records = await options.store.list(namespace);
+            const reason = budgetReason(records, world, input.operationId, effects);
+            if (reason !== null) {
+              // The operation never dispatched. Release its reservation so a
+              // caller that does not settle the rejected result cannot leak
+              // budget capacity; the record remains retryable.
+              const released: MinecraftOperationRecord = {
+                ...current,
+                consumption: Object.freeze({
+                  ...current.consumption,
+                  consumed: Object.freeze([]),
+                  unknown: false,
+                  settled: true,
+                  settlementOutcome: "rejected",
+                }),
+              };
+              const releasedUpdate = await options.store.update(
+                released,
+                current.version
+              );
+              if (releasedUpdate.kind !== "updated") {
+                // The reservation stays occupied rather than risking a
+                // release that was never persisted.
+                return {
+                  kind: "budget",
+                  reason: `${reason}; the reservation release could not be persisted`,
+                };
+              }
+              return { kind: "budget", reason };
+            }
+          }
+          const next: MinecraftOperationRecord = {
+            ...current,
+            inputs: normalized.value,
+            inputsFingerprint: normalized.fingerprint,
+            effectFingerprint: fingerprint,
+            reservedEffects: Object.freeze([...effects]),
+            phase: "dispatching",
+            dispatchingAt: options.now(),
+            // A retry starts a fresh dispatch window. Do not carry a prior
+            // budget release or settlement into the in-flight record: it
+            // would make the reservation invisible to the budget line.
+            consumption: Object.freeze({
+              reserved: Object.freeze([...effects]),
+              consumed: Object.freeze([]),
+              unknown: false,
+              settled: false,
+              settlementOutcome: null,
+              conflict: false,
+            }),
+          };
+          const updated = await options.store.update(next, current.version);
+          if (updated.kind !== "updated") return { kind: "inflight" };
+          return { kind: "claimed", record: updated.record };
+        }
+      );
+
+      switch (claim.kind) {
+        case "result":
+          return claim.result;
+        case "conflict":
+          return conflictResult(input.operationId, claim.message);
+        case "world_changed":
+          return unknownResult(
+            input.operationId,
+            "world_changed",
+            "the operation belongs to a different world generation or character; its evidence is isolated"
+          );
+        case "inflight":
+          return unknownResult(
+            input.operationId,
+            "dispatch_result_unknown",
+            "the operation may already be dispatched and has no persisted result"
+          );
+        case "budget":
+          return unknownResult(
+            input.operationId,
+            "effect_budget_exhausted",
+            claim.reason,
+            "rejected"
+          );
+        case "unavailable":
+          return unknownResult(
+            input.operationId,
+            "ledger_unavailable",
+            "the operation record is unavailable"
+          );
+        case "claimed":
+          return await dispatch(claim.record, input, effects, run);
+      }
+    } catch (error) {
+      return unknownResult(
+        input.operationId,
+        "ledger_unavailable",
+        `the operation ledger is unavailable: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    }
+  }
+
+  function identityMismatch(
+    record: MinecraftOperationRecord,
+    input: MinecraftOperationInvokeInput,
+    normalized: NormalizedOperationInputs,
+    fingerprint: string
+  ): string | null {
+    if (!sameImplementationIdentity(record.implementation, input.implementation)) {
+      return "the operation id is already bound to a different implementation";
+    }
+    if (
+      record.inputsFingerprint !== null &&
+      record.inputsFingerprint !== normalized.fingerprint
+    ) {
+      return "the operation id is already bound to different inputs";
+    }
+    if (record.effectFingerprint !== fingerprint) {
+      return "the operation id is already bound to different declared effects";
+    }
+    return null;
+  }
+
+  async function dispatch(
+    record: MinecraftOperationRecord,
+    input: MinecraftOperationInvokeInput,
+    effects: readonly AdapterEffectDeclaration[],
+    run: () => Promise<MinecraftActionResult>
+  ): Promise<AdapterOperationResult> {
+    let receipt: MinecraftActionResult;
+    try {
+      receipt = await run();
+    } catch (error) {
+      // The dispatch mark is already durable. The operation must stay unknown
+      // and must never be replayed.
+      try {
+        await options.store.update(
+          withDiagnostic(
+            record,
+            `operation dispatch threw: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          ),
+          record.version
+        );
+      } catch {
+        // A diagnostic write failure cannot change the dispatch fact.
+      }
+      return unknownResult(
+        input.operationId,
+        "operation_unknown",
+        `the operation may have changed the game: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    }
+
+    const status = mapReceiptStatus(receipt);
+    const consumed = consumedEffectsOf(receipt);
+    const evidence = evidenceOf(receipt);
+    const result: AdapterOperationResult = Object.freeze({
+      operationId: input.operationId,
+      status,
+      summary: truncate(receipt.summary),
+      observedAt: receipt.returnedAt,
+      evidence: operationEvidence(evidence),
+      consumedEffects: consumed,
+      effectsKnown: receipt.effectsKnown,
+      output: receipt,
+      ...(status === "completed"
+        ? {}
+        : {
+            error: Object.freeze({
+              code: receipt.stopReason ?? receipt.status,
+              message: truncate(receipt.summary),
+            }),
+          }),
+    });
+    const noSideEffect =
+      receipt.sdkOutcome === "not_invoked" &&
+      receipt.effectsKnown &&
+      (status === "rejected" || status === "cancelled" || status === "failed");
+    const consumption: MinecraftOperationConsumption = Object.freeze({
+      reserved: Object.freeze([...effects]),
+      consumed,
+      unknown: !receipt.effectsKnown,
+      settled: noSideEffect,
+      settlementOutcome: noSideEffect ? status : null,
+      conflict: false,
+    });
+    const next: MinecraftOperationRecord = {
+      ...record,
+      phase: status,
+      actionId: receipt.actionId,
+      finishedAt: receipt.returnedAt,
+      result,
+      evidence,
+      consumption,
+    };
+    try {
+      const updated = await options.store.update(next, record.version);
+      if (updated.kind === "updated") return result;
+      const latest = await options.store.read(namespace, input.operationId);
+      if (latest?.result !== null && latest?.result !== undefined) return latest.result;
+      return unknownResult(
+        input.operationId,
+        "ledger_write_failed",
+        "the operation receipt could not be persisted"
+      );
+    } catch (error) {
+      return unknownResult(
+        input.operationId,
+        "ledger_write_failed",
+        `the operation receipt could not be persisted: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    }
+  }
+
+  async function lookup(
+    operationId: string,
+    signal?: AbortSignal
+  ): Promise<AdapterOperationLookup> {
+    signal?.throwIfAborted();
+    let record: MinecraftOperationRecord | null;
+    try {
+      record = await options.store.read(namespace, operationId);
+    } catch (error) {
+      return {
+        status: "unknown",
+        reason: `the operation ledger is unreadable: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      };
+    }
+    if (record === null) {
+      return { status: "unknown", reason: "operation_not_found" };
+    }
+    const world = options.readWorld();
+    if (world === null) {
+      return { status: "unknown", reason: "world_identity_unavailable" };
+    }
+    if (!sameWorld(record.world, world)) {
+      return { status: "unknown", reason: "world_or_character_changed" };
+    }
+    if (record.result !== null) {
+      return { status: "known", result: record.result };
+    }
+    return {
+      status: "unknown",
+      reason:
+        record.phase === "dispatching"
+          ? "dispatch_result_unknown"
+          : "operation_not_dispatched",
+    };
+  }
+
+  async function settle(request: AdapterEffectSettleRequest): Promise<void> {
+    try {
+      await options.store.withNamespaceLock(namespace, async () => {
+        const record = await options.store.read(namespace, request.operationId);
+        if (record === null) return;
+        let requestedConsumed: readonly AdapterEffectDeclaration[];
+        let requestedReserved: readonly AdapterEffectDeclaration[];
+        try {
+          requestedConsumed = normalizeOperationEffects(request.consumed);
+          requestedReserved = normalizeOperationEffects(request.reserved);
+        } catch {
+          const flagged = withDiagnostic(
+            record,
+            "settlement was rejected because its effect declarations are invalid"
+          );
+          await options.store.update({ ...flagged, consumption: {
+            ...flagged.consumption,
+            conflict: true,
+          } }, record.version);
+          return;
+        }
+        if (record.consumption.settled) {
+          const same =
+            record.consumption.settlementOutcome === request.outcome &&
+            sameEffects(record.consumption.consumed, requestedConsumed) &&
+            sameEffects(record.consumption.reserved, requestedReserved);
+          if (!same) {
+            const flagged = withDiagnostic(
+              record,
+              "a conflicting settlement was ignored; the original settlement is retained"
+            );
+            await options.store.update(
+              {
+                ...flagged,
+                consumption: { ...flagged.consumption, conflict: true },
+              },
+              record.version
+            );
+          }
+          return;
+        }
+        // The original ledger result is authoritative for evidence. A settle
+        // request that disagrees is recorded as a conflict, not applied.
+        // A dispatched operation with no persisted result may have changed the
+        // game; its boundary stays unknown and the reservation is not released.
+        const dispatchedWithoutResult =
+          record.result === null && record.phase === "dispatching";
+        const ledgerConsumed = dispatchedWithoutResult
+          ? []
+          : record.result === null
+            ? requestedConsumed
+            : normalizeOperationEffects(record.result.consumedEffects);
+        const reservedMismatch = !sameEffects(
+          record.consumption.reserved,
+          requestedReserved
+        );
+        const consumedMismatch = !sameEffects(ledgerConsumed, requestedConsumed);
+        const outcomeMismatch =
+          record.result !== null && record.result.status !== request.outcome;
+        const unknown =
+          record.consumption.unknown ||
+          record.result?.effectsKnown === false ||
+          dispatchedWithoutResult;
+        const diagnostics: string[] = [];
+        if (reservedMismatch) {
+          diagnostics.push("settlement reserved effects differ from the ledger record");
+        }
+        if (consumedMismatch) {
+          diagnostics.push("settlement consumed effects differ from the ledger result");
+        }
+        if (outcomeMismatch && record.result !== null) {
+          diagnostics.push(
+            `settlement outcome ${request.outcome} differs from the ledger result ${record.result.status}`
+          );
+        }
+        if (dispatchedWithoutResult) {
+          diagnostics.push(
+            "a settlement arrived for a dispatched operation with no persisted result; the effect boundary stays unknown"
+          );
+        }
+        const consumption: MinecraftOperationConsumption = Object.freeze({
+          reserved: record.consumption.reserved,
+          consumed: Object.freeze([...ledgerConsumed]),
+          unknown,
+          settled: true,
+          settlementOutcome: dispatchedWithoutResult
+            ? "unknown"
+            : (record.result?.status ?? request.outcome),
+          conflict:
+            record.consumption.conflict ||
+            reservedMismatch ||
+            consumedMismatch ||
+            outcomeMismatch ||
+            (dispatchedWithoutResult && request.outcome !== "unknown"),
+        });
+        const next: MinecraftOperationRecord = {
+          ...record,
+          consumption,
+          diagnostics: Object.freeze(
+            [...record.diagnostics, ...diagnostics].slice(-MAX_DIAGNOSTICS)
+          ),
+        };
+        await options.store.update(next, record.version);
+      });
+    } catch {
+      // L4 treats settlement as best-effort; the dispatch fact remains
+      // authoritative and the reservation stays outstanding.
+    }
+  }
+
+  return { reserve, invoke, lookup, settle };
+}

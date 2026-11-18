@@ -256,6 +256,7 @@ export interface MinecraftActionResult {
 export type MinecraftActionDiagnosticKind =
   | "write_blocked_not_ready"
   | "write_blocked_stale_connection"
+  | "write_blocked_revoked_action"
   | "implicit_respawn_blocked"
   | "control_release_unconfirmed"
   | "concurrent_action_rejected"

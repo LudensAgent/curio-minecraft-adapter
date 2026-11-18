@@ -230,11 +230,30 @@ test("place_cell reports equip and placement failures as failures, not success",
     const result = await adapter.actions.placeCell({
       position: PLACE_TARGET,
       item: "stone",
+      inventorySlot: 36,
       support: SUPPORT,
       face: "east",
     });
     assert.equal(result.status, "failed");
     assert.equal(result.stopReason, "item_equip_unconfirmed");
+    assert.equal(methods(bot).includes("placeBlock"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("a slot switch without an explicit slot is rejected", async () => {
+    const transport = placeTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.heldItem = null;
+    const result = await adapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "inventory_slot_required");
+    assert.equal(methods(bot).includes("equip"), false);
     assert.equal(methods(bot).includes("placeBlock"), false);
     await adapter.shutdown();
   });

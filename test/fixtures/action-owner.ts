@@ -158,10 +158,25 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   moveSpeed = 0.05;
   /** When false, control keys never move the body (simulates a wall). */
   autoMove = true;
+  /** Shift applied when movement stops, after the landing wait begins. */
+  landingDrift: { x: number; y: number; z: number } | null = null;
+  /** When set, the block left by a completed dig instead of air. */
+  digResultBlock = "air";
+  /** Unrelated inventory change applied by activateItem. */
+  unrelatedItemOnUse: { name: string; delta: number } | null = null;
+  /** When true, the inventory cannot be read at all. */
+  hideInventory = false;
+  /**
+   * When set, activateEntity on this entity id waits for
+   * `releaseActivateWrite()` and then writes use_entity, mirroring the locked
+   * SDK's await lookAt + write shape.
+   */
+  lateActivateEntityId: number | null = null;
 
   private digReject: ((error: Error) => void) | null = null;
   private digCompleted = false;
   private moveTimer: NodeJS.Timeout | null = null;
+  private activateWriteGate: (() => void) | null = null;
 
   constructor(options: ActionFakeBotOptions = {}) {
     super();
@@ -183,7 +198,10 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     for (const block of options.blocks ?? []) this.setBlock(block);
     for (const entity of options.entities ?? []) this.entities[entity.id] = { ...entity };
     this.inventory = {
-      items: () => this.items.map((item) => ({ ...item })),
+      items: () => {
+        if (this.hideInventory) throw new Error("inventory unavailable");
+        return this.items.map((item) => ({ ...item }));
+      },
       slots: Array.from({ length: 46 }, () => null),
     };
   }
@@ -262,6 +280,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
 
   private startMovement(): void {
     if (!this.autoMove || this.moveTimer !== null) return;
+    if (this.landingDrift !== null) this.entity.onGround = false;
     this.moveTimer = setInterval(() => {
       const position = vec3OrNull(this.entity.position);
       if (position === null) return;
@@ -286,6 +305,17 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     if (this.moveTimer !== null) {
       clearInterval(this.moveTimer);
       this.moveTimer = null;
+      if (this.landingDrift !== null) {
+        const drift = { ...this.landingDrift };
+        this.landingDrift = null;
+        setTimeout(() => {
+          const position = vec3OrNull(this.entity.position);
+          if (position !== null) {
+            this.setPosition(position.x + drift.x, position.y + drift.y, position.z + drift.z);
+          }
+          this.entity.onGround = true;
+        }, 10);
+      }
     }
   }
 
@@ -319,7 +349,12 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     if (this.digChangesBlock) {
       const position = (block as FakeBlock).position;
       this.removeBlock(position);
-      this.setBlock({ ...(block as FakeBlock), name: "air", boundingBox: "empty", diggable: false });
+      this.setBlock({
+        ...(block as FakeBlock),
+        name: this.digResultBlock,
+        boundingBox: this.digResultBlock === "air" ? "empty" : "block",
+        diggable: this.digResultBlock === "air" ? false : true,
+      });
     }
     this.digCompleted = true;
   }
@@ -327,11 +362,18 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   stopDiggingThrows = false;
   /** When true, cancelling a hanging dig still completes the target break. */
   digCompletesOnStop = false;
+  /** Packet a cancellation cleanup writes, if any. */
+  stopDiggingWritePacket: string | null = null;
+  /** Packet deactivateItem writes, if any. */
+  deactivateItemWritePacket: string | null = null;
   private digBlock: FakeBlock | null = null;
 
   stopDigging(): void {
     this.calls.push({ method: "stopDigging", args: [] });
     if (this.stopDiggingThrows) throw new Error("stopDigging failed");
+    if (this.stopDiggingWritePacket !== null) {
+      this._client.write(this.stopDiggingWritePacket, { status: 1 });
+    }
     if (this.digCompletesOnStop && this.digBlock) {
       const block = this.digBlock;
       this.removeBlock(block.position);
@@ -405,14 +447,30 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   async activateEntity(entity: FakeEntity): Promise<void> {
     this.calls.push({ method: "activateEntity", args: [entity] });
     if (this.activateThrows) throw new Error("activate failed");
+    if (this.lateActivateEntityId === entity.id) {
+      // Shape of Mineflayer 4.39.0 activateEntity: await lookAt, then write.
+      await new Promise<void>((resolve) => {
+        this.activateWriteGate = resolve;
+      });
+      this._client.write("use_entity", { target: entity.id, mouse: 0 });
+      return;
+    }
     if (this.hangActivate) {
       await new Promise<void>((_resolve, reject) => {
         this.activateReject = reject;
       });
       return;
     }
+    this._client.write("use_entity", { target: entity.id, mouse: 0 });
     if (this.removeEntityOnActivate) delete this.entities[entity.id];
     if (this.heldItem && this.useItemConsumes) this.heldItem.count -= 1;
+  }
+
+  /** Releases the deferred use_entity write of a late activateEntity call. */
+  releaseActivateWrite(): void {
+    const gate = this.activateWriteGate;
+    this.activateWriteGate = null;
+    gate?.();
   }
 
   abortActivate(): void {
@@ -423,10 +481,20 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   activateItem(): void {
     this.calls.push({ method: "activateItem", args: [] });
     if (this.heldItem && this.useItemConsumes) this.heldItem.count -= 1;
+    if (this.unrelatedItemOnUse !== null) {
+      const change = this.unrelatedItemOnUse;
+      const item = this.items.find((entry) => entry.name === change.name);
+      if (item) item.count += change.delta;
+      else this.items.push({ name: change.name, count: change.delta, slot: 40 });
+    }
   }
 
   deactivateItem(): void {
     this.calls.push({ method: "deactivateItem", args: [] });
+    // Locked Mineflayer 4.39.0 writes block_dig (status 5) here.
+    if (this.deactivateItemWritePacket !== null) {
+      this._client.write(this.deactivateItemWritePacket, { status: 5 });
+    }
   }
 
   attack(entity: FakeEntity): void {

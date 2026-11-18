@@ -1504,12 +1504,15 @@ try {
     await b05WaitForBlock(bot, support, "stone", "the place support");
     await b05WaitForBlock(bot, target, "air", "the place target");
     await b05WaitForItem(bot, "dirt", "the dirt stack");
+    const dirtSlot = bot.inventory.items().find((item) => item.name === "dirt")?.slot;
+    assert.equal(Number.isInteger(dirtSlot), true, "the dirt stack slot must be observable");
     const beforeCount = b05ItemCount(bot, "dirt");
     const targetBeforeAction = blockAtName(bot, target);
     const supportBeforeAction = blockAtName(bot, support);
     const result = await conn.adapter.actions.placeCell({
       position: target,
       item: "dirt",
+      inventorySlot: dirtSlot,
       support,
       face: "east",
     });
@@ -1558,8 +1561,16 @@ try {
     const bot = conn.bots[0];
     const space = await b05Workspace(conn, 8, 8);
     const lever = { x: space.x + 2, y: space.y, z: space.z };
-    command(server, `setblock ${lever.x} ${lever.y} ${lever.z} minecraft:lever[face=floor,facing=north]`);
+    command(
+      server,
+      `setblock ${lever.x} ${lever.y} ${lever.z} minecraft:lever[face=floor,facing=north,powered=false]`
+    );
     await b05WaitForBlock(bot, lever, "lever", "the lever");
+    await waitFor(
+      () => blockAtProperties(bot, lever)?.powered === false,
+      5_000,
+      "the lever to be observed unpowered"
+    );
     const before = blockAtProperties(bot, lever);
     assert.equal(before?.powered, false);
     const targetBeforeAction = blockAtName(bot, lever);
@@ -1600,9 +1611,12 @@ try {
     const space = await b05Workspace(conn, -8, 8);
     command(server, `give ${conn.username} minecraft:snowball 4`);
     await b05WaitForItem(bot, "snowball", "the snowball stack");
+    const snowballSlot = bot.inventory.items().find((item) => item.name === "snowball")?.slot;
+    assert.equal(Number.isInteger(snowballSlot), true, "the snowball slot must be observable");
     const before = b05ItemCount(bot, "snowball");
     const result = await conn.adapter.actions.useItem({
       item: "snowball",
+      inventorySlot: snowballSlot,
       target: { kind: "self" },
     });
     await sleep(250);
@@ -1772,6 +1786,118 @@ try {
     details.stopReason = result.stopReason;
     details.controlState = result.controlState;
     details.identityAfterShutdown = conn.adapter.readEnvironmentIdentity();
+    details.username = conn.username;
+  });
+
+  await scenario("b06-operation-id-once", async (details) => {
+    const ledgerDirectory = join(EVIDENCE_DIR, `b06-ledger-${Date.now()}`);
+    mkdirSync(ledgerDirectory, { recursive: true });
+    const identity = {
+      registrationId: "reg.e4.snowball",
+      providerRegistrationRevision: "rev.e4",
+      bindingKey: "binding.e4.snowball",
+      implementationId: "impl.minecraft.use_snowball",
+      implementationVersion: "1.0.0",
+    };
+    const operationId = `op-e4-${Date.now()}`;
+    const effects = [{ effectKey: "item:snowball", amount: 1 }];
+    let conn = null;
+    let observedSlot = null;
+    const base = {
+      identity,
+      declareEffects: () => effects,
+      async invoke() {
+        const bot = conn.bots[0];
+        const slot = bot.inventory.items().find((item) => item.name === "snowball")?.slot;
+        assert.equal(Number.isInteger(slot), true, "a snowball slot must be observable");
+        observedSlot = slot;
+        return conn.adapter.actions.useItem({
+          item: "snowball",
+          inventorySlot: slot,
+          target: { kind: "self" },
+        });
+      },
+    };
+    conn = makeConnection({
+      worldIdentity: "e4:b06:world",
+      worldGeneration: "e4-gen-1",
+      operationLedger: {
+        directory: ledgerDirectory,
+        effectLimits: [{ effectKey: "item:snowball", amount: 4 }],
+      },
+      baseImplementations: [base],
+    });
+    await conn.adapter.initialize();
+    await sleep(500);
+    const space = await b05Workspace(conn, -4, -8);
+    command(server, `give ${conn.username} minecraft:snowball 4`);
+    await b05WaitForItem(conn.bots[0], "snowball", "the snowball stack");
+
+    const port = conn.adapter.getSkillAdapterPort({
+      portId: "e4-port",
+      scopeId: "e4-scope",
+    });
+    const implementation = await port.getBaseImplementation(identity);
+    assert.ok(implementation, "the injected base implementation must resolve");
+    const reservation = await port.reserveEffect({
+      operationId,
+      implementation: identity,
+      effects,
+    });
+    assert.deepEqual(reservation, { kind: "reserved" });
+
+    const before = b05ItemCount(conn.bots[0], "snowball");
+    const first = await implementation.invoke({
+      operationId,
+      implementation: identity,
+      inputs: {},
+      reservedEffects: effects,
+    });
+    const afterFirst = b05ItemCount(conn.bots[0], "snowball");
+    const second = await implementation.invoke({
+      operationId,
+      implementation: identity,
+      inputs: {},
+      reservedEffects: effects,
+    });
+    const afterSecond = b05ItemCount(conn.bots[0], "snowball");
+    const lookup = await port.getOperationStatus(operationId);
+    await port.settleEffect({
+      operationId,
+      reserved: effects,
+      consumed: first.consumedEffects,
+      outcome: first.status,
+    });
+    await port.settleEffect({
+      operationId,
+      reserved: effects,
+      consumed: first.consumedEffects,
+      outcome: first.status,
+    });
+
+    assert.equal(first.status, "completed");
+    assert.equal(second.status, "completed");
+    assert.equal(second.observedAt, first.observedAt);
+    assert.equal(afterFirst, before - 1);
+    assert.equal(afterSecond, afterFirst);
+    assert.deepEqual(first.consumedEffects, effects);
+    assert.equal(lookup.status, "known");
+    assert.equal(lookup.result?.operationId, operationId);
+    details.workspace = space;
+    details.operationId = operationId;
+    details.ledgerDirectory = ledgerDirectory;
+    details.first = {
+      status: first.status,
+      effectsKnown: first.effectsKnown,
+      consumedEffects: first.consumedEffects,
+      observedAt: first.observedAt,
+    };
+    details.second = {
+      status: second.status,
+      observedAt: second.observedAt,
+    };
+    details.snowball = { slot: observedSlot, before, afterFirst, afterSecond };
+    details.lookup = { status: lookup.status, operationId: lookup.result?.operationId };
     details.username = conn.username;
   });
 

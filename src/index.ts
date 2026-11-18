@@ -8,12 +8,21 @@ import type {
 } from "@ludens/core/events";
 import type { GameAdapterManifest, GameAdapterPort } from "@ludens/core/extensions";
 import type {
+  AdapterEffectDeclaration,
   AdapterEnvironmentSnapshot,
   BaseImplementationIdentity,
   BaseSkillImplementation,
   ExecutionBindingRef,
   SkillAdapterPort,
 } from "@ludens/execution/contracts";
+
+import { createFileOperationStore } from "./operations/file-store.ts";
+import { createMinecraftOperationLedger } from "./operations/ledger.ts";
+import {
+  createMinecraftOperationPort,
+  type MinecraftBaseActionImplementation,
+} from "./operations/port.ts";
+import type { MinecraftOperationWorld } from "./operations/types.ts";
 
 import {
   captureMinecraftSnapshot,
@@ -59,6 +68,11 @@ import type {
   MinecraftActionDiagnosticKind,
   MinecraftActionPort,
 } from "./actions/types.ts";
+
+export type {
+  MinecraftBaseActionImplementation,
+  MinecraftBaseActionRequest,
+} from "./operations/port.ts";
 
 export type {
   MinecraftActionDiagnostic,
@@ -223,6 +237,22 @@ interface MinecraftClientWrite {
 
 type MinecraftBotWithClient = MinecraftBot & { readonly _client?: MinecraftClientWrite };
 
+export interface MinecraftOperationLedgerConfig {
+  /**
+   * Directory owned by the composition for the durable operation records.
+   * Nothing is created until the first ledger use.
+   */
+  readonly directory: string;
+  /** Stable persistent namespace prefix. Defaults to the adapter id. */
+  readonly namespace?: string;
+  /**
+   * Effect keys the adapter can strictly reserve and settle. Reservation is
+   * a binding-scoped dispatch budget, not an inventory lock. Omitting this
+   * makes every declared effect `unsupported` (L4 records `estimated`).
+   */
+  readonly effectLimits?: readonly AdapterEffectDeclaration[];
+}
+
 export interface MinecraftAdapterOptions {
   /**
    * Transport seam. Production uses the locked Mineflayer SDK; tests may
@@ -239,6 +269,24 @@ export interface MinecraftAdapterOptions {
    * `host:port` value rather than inventing a server UUID.
    */
   readonly worldIdentity?: string;
+  /**
+   * Trusted world generation from the composition layer. It distinguishes a
+   * reset or rollback from a reconnect; it is not the per-connection epoch.
+   * Persistent L4 dispatch requires both this and `worldIdentity`.
+   */
+  readonly worldGeneration?: string;
+  /**
+   * Durable operation ledger. Enables the real L4 recovery, reservation and
+   * settlement methods. Without it the L4 port keeps the B03 shape (environment
+   * and empty Base lookup only).
+   */
+  readonly operationLedger?: MinecraftOperationLedgerConfig;
+  /**
+   * Trusted B06 base implementations injected for verification and early
+   * composition. B15 owns the formal Base catalog. Unregistered identities
+   * still return `null`.
+   */
+  readonly baseImplementations?: readonly MinecraftBaseActionImplementation[];
   /**
    * Test/composition wall clock for observation capture time and game-clock
    * sampling. It never fabricates game ticks.
@@ -551,6 +599,11 @@ export function createMinecraftAdapter(
     now,
   });
   const eventSource = createMinecraftEventSourceView(ownerEventSource);
+  const operationStore =
+    options.operationLedger === undefined
+      ? null
+      : createFileOperationStore({ directory: options.operationLedger.directory });
+  const operationPorts = new Map<string, SkillAdapterPort>();
   const actionRuntime: MinecraftActionRuntime = createMinecraftActionRuntime({
     adapterId: ADAPTER_ID,
     ownerId: ownerToken,
@@ -960,6 +1013,31 @@ export function createMinecraftAdapter(
     });
   }
 
+  function operationWorld(): MinecraftOperationWorld | null {
+    if (
+      !isNonEmptyString(options.worldIdentity) ||
+      !isNonEmptyString(options.worldGeneration)
+    ) {
+      return null;
+    }
+    return {
+      worldIdentity,
+      worldGeneration: options.worldGeneration,
+      characterId: settings.username,
+      dimension: environmentDimension(),
+      sourceEpoch,
+      environmentRevision: environmentRevision(),
+      ownerId: ownerToken,
+    };
+  }
+
+  async function environmentForPort(
+    signal?: AbortSignal
+  ): Promise<AdapterEnvironmentSnapshot> {
+    signal?.throwIfAborted();
+    return environmentSnapshot();
+  }
+
   function getSkillAdapterPort(binding: ExecutionBindingRef): SkillAdapterPort {
     if (!isNonEmptyString(binding.portId) || !isNonEmptyString(binding.scopeId)) {
       throw new TypeError("binding.portId and binding.scopeId must be non-empty strings");
@@ -968,18 +1046,43 @@ export function createMinecraftAdapter(
       portId: binding.portId,
       scopeId: binding.scopeId,
     });
-    return Object.freeze({
-      binding: frozenBinding,
-      getEnvironment: async (signal?: AbortSignal): Promise<AdapterEnvironmentSnapshot> => {
-        signal?.throwIfAborted();
-        return environmentSnapshot();
-      },
-      // B03 has no production Base implementation. A missing entry returns
-      // null; the adapter never fabricates a Skill.
-      getBaseImplementation: async (
-        _identity: BaseImplementationIdentity
-      ): Promise<BaseSkillImplementation | null> => null,
-    });
+    const cacheKey = `${binding.portId}\u0000${binding.scopeId}`;
+    const cached = operationPorts.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    let port: SkillAdapterPort;
+    if (operationStore === null || options.operationLedger === undefined) {
+      // Without a durable ledger the port keeps the B03 shape: environment
+      // plus an empty Base lookup that never fabricates a Skill.
+      port = Object.freeze({
+        binding: frozenBinding,
+        getEnvironment: environmentForPort,
+        getBaseImplementation: async (
+          _identity: BaseImplementationIdentity
+        ): Promise<BaseSkillImplementation | null> => null,
+      });
+    } else {
+      const namespace = `${options.operationLedger.namespace ?? ADAPTER_ID}:${binding.portId}:${binding.scopeId}`;
+      const ledger = createMinecraftOperationLedger({
+        store: operationStore,
+        namespace,
+        binding: frozenBinding,
+        readWorld: operationWorld,
+        now,
+        ...(options.operationLedger.effectLimits === undefined
+          ? {}
+          : { effectLimits: options.operationLedger.effectLimits }),
+      });
+      port = createMinecraftOperationPort({
+        binding: frozenBinding,
+        ledger,
+        implementations: options.baseImplementations ?? [],
+        getEnvironment: environmentForPort,
+        now,
+      });
+    }
+    operationPorts.set(cacheKey, port);
+    return port;
   }
 
   function initialize(): Promise<void> {
@@ -1027,15 +1130,21 @@ export function createMinecraftAdapter(
       ownedBot = created;
       const connection = createConnection(created);
       active = connection;
+      const allowReadyOrLogin = (packet: string): WriteGuardDecision | null => {
+        if (state === "ready") return { allowed: true };
+        if (state === "starting" && LOGIN_PHYSICS_WRITES.has(packet)) {
+          return { allowed: true };
+        }
+        return null;
+      };
+      const notReady = (packet: string): WriteGuardDecision => ({
+        allowed: false,
+        kind: "write_blocked_not_ready",
+        detail: `dropped ${packet} while the connection is ${state}`,
+      });
       installConnectionWriteGuard(
         created,
         (packet) => {
-          if (isActive(connection) && state === "ready") {
-            return { allowed: true };
-          }
-          if (isActive(connection) && state === "starting" && LOGIN_PHYSICS_WRITES.has(packet)) {
-            return { allowed: true };
-          }
           if (!isActive(connection)) {
             return {
               allowed: false,
@@ -1043,11 +1152,35 @@ export function createMinecraftAdapter(
               detail: `dropped ${packet} from a retired connection`,
             };
           }
-          return {
-            allowed: false,
-            kind: "write_blocked_not_ready",
-            detail: `dropped ${packet} while the connection is ${state}`,
-          };
+          const writeContext = actionRuntime.writeContext();
+          if (writeContext !== null) {
+            if (writeContext.cleanupPackets !== null) {
+              if (!writeContext.cleanupPackets.has(packet)) {
+                return {
+                  allowed: false,
+                  kind: "write_blocked_revoked_action",
+                  detail: `dropped ${packet} from a cleanup outside its bound packets`,
+                };
+              }
+              if (state !== "ready") {
+                return {
+                  allowed: false,
+                  kind: "write_blocked_not_ready",
+                  detail: `dropped ${packet} cleanup while the connection is ${state}`,
+                };
+              }
+              return { allowed: true };
+            }
+            if (writeContext.isRevoked()) {
+              return {
+                allowed: false,
+                kind: "write_blocked_revoked_action",
+                detail: `dropped ${packet} from revoked action ${writeContext.actionId}`,
+              };
+            }
+            return allowReadyOrLogin(packet) ?? notReady(packet);
+          }
+          return allowReadyOrLogin(packet) ?? notReady(packet);
         },
         (packet, decision) => {
           actionRuntime.recordDiagnostic({

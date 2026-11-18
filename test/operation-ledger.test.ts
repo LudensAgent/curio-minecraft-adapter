@@ -1,0 +1,494 @@
+/**
+ * B06 durable operation ledger: identity, dispatch boundary, recovery lookup,
+ * idempotent effect settlement and cross-binding/world isolation.
+ *
+ * The adapter, action runtime and file store are the production
+ * implementations. Only the transport and the injected trusted Base are
+ * controlled.
+ */
+
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import type {
+  AdapterEffectDeclaration,
+  BaseImplementationIdentity,
+} from "@ludens/execution/contracts";
+
+import type {
+  MinecraftActionResult,
+  MinecraftAdapter,
+  MinecraftBaseActionImplementation,
+} from "../src/index.ts";
+import { createFileOperationStore } from "../src/operations/file-store.ts";
+import { createMinecraftOperationLedger } from "../src/operations/ledger.ts";
+import {
+  createActionAdapter,
+  createActionTransport,
+  startActionAdapter,
+} from "./fixtures/action-owner.ts";
+
+const IDENTITY: BaseImplementationIdentity = {
+  registrationId: "reg.b06",
+  providerRegistrationRevision: "rev.b06",
+  bindingKey: "binding.b06.test",
+  implementationId: "impl.minecraft.look",
+  implementationVersion: "1.0.0",
+};
+
+const BINDING = { portId: "port.b06", scopeId: "scope.b06" };
+const WORLD = { worldIdentity: "world.b06", worldGeneration: "gen-1" };
+
+interface Harness {
+  readonly adapter: MinecraftAdapter;
+  readonly directory: string;
+  readonly calls: string[];
+  readonly clock: () => number;
+  readonly port: ReturnType<MinecraftAdapter["getSkillAdapterPort"]>;
+  readonly base: MinecraftBaseActionImplementation;
+}
+
+async function createHarness(
+  options: {
+    readonly effectLimits?: readonly AdapterEffectDeclaration[];
+    readonly worldGeneration?: string;
+    readonly worldIdentity?: string;
+    readonly directory?: string;
+    readonly hook?: (operationId: string) => Promise<MinecraftActionResult> | null;
+  } = {}
+): Promise<Harness> {
+  const directory = options.directory ?? (await mkdtemp(join(tmpdir(), "b06-ledger-")));
+  const calls: string[] = [];
+  let ticks = 10_000;
+  const clock = () => (ticks += 1);
+  let adapter: MinecraftAdapter | null = null;
+  const base: MinecraftBaseActionImplementation = {
+    identity: IDENTITY,
+    async invoke(request): Promise<MinecraftActionResult> {
+      calls.push(request.operationId);
+      const hooked = options.hook?.(request.operationId) ?? null;
+      if (hooked !== null) return hooked;
+      return adapter!.actions.look({ yaw: 0.25, pitch: 0.125 });
+    },
+  };
+  const transport = createActionTransport();
+  adapter = createActionAdapter(transport, {
+    worldIdentity: options.worldIdentity ?? WORLD.worldIdentity,
+    worldGeneration: options.worldGeneration ?? WORLD.worldGeneration,
+    now: clock,
+    operationLedger: {
+      directory,
+      ...(options.effectLimits === undefined
+        ? {}
+        : { effectLimits: options.effectLimits }),
+    },
+    baseImplementations: [base],
+  });
+  await startActionAdapter(adapter, transport);
+  return {
+    adapter,
+    directory,
+    calls,
+    clock,
+    port: adapter.getSkillAdapterPort(BINDING),
+    base,
+  };
+}
+
+async function getImplementation(port: Harness["port"]) {
+  const implementation = await port.getBaseImplementation(IDENTITY);
+  assert.ok(implementation);
+  return implementation;
+}
+
+async function records(directory: string) {
+  // The namespace is private to the adapter; the tests inspect the only
+  // namespace directory the harness created.
+  const namespaces = (await readdir(directory)).filter((entry) => entry.startsWith("ns-"));
+  assert.equal(namespaces.length, 1);
+  const files = (await readdir(join(directory, namespaces[0]!))).filter((entry) =>
+    entry.endsWith(".json")
+  );
+  return Promise.all(
+    files.map(async (file) => JSON.parse(await readFile(join(directory, namespaces[0]!, file), "utf8")))
+  );
+}
+
+test("the same operationId reuses the stored result and never invokes twice", async () => {
+  const harness = await createHarness();
+  const implementation = await getImplementation(harness.port);
+  const request = {
+    operationId: "op-stable",
+    implementation: IDENTITY,
+    inputs: { yaw: 0.25, pitch: 0.125 },
+    reservedEffects: [],
+  };
+
+  const first = await implementation.invoke(request);
+  assert.equal(first.status, "completed");
+  assert.equal(first.operationId, "op-stable");
+  const second = await implementation.invoke(request);
+  assert.deepEqual(second, first);
+  assert.equal(harness.calls.length, 1);
+
+  const lookup = await harness.port.getOperationStatus?.("op-stable");
+  assert.equal(lookup?.status, "known");
+  assert.deepEqual(lookup?.result, first);
+  await harness.adapter.shutdown();
+});
+
+test("key order does not create a conflict, but changed inputs or implementation do", async () => {
+  const harness = await createHarness();
+  const implementation = await getImplementation(harness.port);
+
+  const first = await implementation.invoke({
+    operationId: "op-order",
+    implementation: IDENTITY,
+    inputs: { a: 1, b: { x: 2, y: 3 } },
+    reservedEffects: [],
+  });
+  assert.equal(first.status, "completed");
+
+  const reordered = await implementation.invoke({
+    operationId: "op-order",
+    implementation: IDENTITY,
+    inputs: { b: { y: 3, x: 2 }, a: 1 },
+    reservedEffects: [],
+  });
+  assert.deepEqual(reordered, first);
+  assert.equal(harness.calls.length, 1);
+
+  const changed = await implementation.invoke({
+    operationId: "op-order",
+    implementation: IDENTITY,
+    inputs: { a: 2, b: { x: 2, y: 3 } },
+    reservedEffects: [],
+  });
+  assert.equal(changed.status, "rejected");
+  assert.equal(changed.error?.code, "operation_conflict");
+
+  const otherIdentity = { ...IDENTITY, implementationVersion: "2.0.0" };
+  const unregistered = await harness.port.getBaseImplementation(otherIdentity);
+  assert.equal(unregistered, null);
+  const wrongIdentity = await implementation.invoke({
+    operationId: "op-order",
+    implementation: otherIdentity,
+    inputs: { a: 1, b: { x: 2, y: 3 } },
+    reservedEffects: [],
+  });
+  assert.equal(wrongIdentity.status, "rejected");
+  assert.equal(wrongIdentity.error?.code, "implementation_conflict");
+  await harness.adapter.shutdown();
+});
+
+test("concurrent invokes admit exactly one dispatch and report the other as unknown", async () => {
+  const harness = await createHarness({
+    hook: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return harness.adapter.actions.look({ yaw: 0.5, pitch: 0.25 });
+    },
+  });
+  const implementation = await getImplementation(harness.port);
+  const request = {
+    operationId: "op-concurrent",
+    implementation: IDENTITY,
+    inputs: {},
+    reservedEffects: [],
+  };
+
+  const [first, second] = await Promise.all([
+    implementation.invoke(request),
+    implementation.invoke(request),
+  ]);
+  assert.equal(harness.calls.length, 1);
+  const statuses = [first.status, second.status].sort();
+  assert.deepEqual(statuses, ["completed", "unknown"]);
+  await harness.adapter.shutdown();
+});
+
+test("reserve and settle are idempotent and the unknown boundary never settles to zero", async () => {
+  const harness = await createHarness({
+    effectLimits: [{ effectKey: "block:edit", amount: 5 }],
+  });
+  const reserved = await harness.port.reserveEffect?.({
+    operationId: "op-settle",
+    implementation: IDENTITY,
+    effects: [{ effectKey: "block:edit", amount: 1 }],
+  });
+  assert.deepEqual(reserved, { kind: "reserved" });
+  assert.deepEqual(
+    await harness.port.reserveEffect?.({
+      operationId: "op-settle",
+      implementation: IDENTITY,
+      effects: [{ effectKey: "block:edit", amount: 1 }],
+    }),
+    { kind: "reserved" }
+  );
+
+  // A receipt whose target moved but whose consumption could not be measured.
+  const implementationResult = await harness.adapter.actions.look({ yaw: 0.1, pitch: 0.1 });
+  const receipt = { ...implementationResult, effectsKnown: false };
+
+  const direct = createMinecraftOperationLedger({
+    store: createFileOperationStore({ directory: harness.directory }),
+    namespace: "minecraft-mineflayer:port.b06:scope.b06",
+    binding: BINDING,
+    readWorld: () => ({
+      worldIdentity: WORLD.worldIdentity,
+      worldGeneration: WORLD.worldGeneration,
+      characterId: "Ludens",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "env",
+      ownerId: "owner",
+    }),
+    now: harness.clock,
+    effectLimits: [{ effectKey: "block:edit", amount: 5 }],
+  });
+
+  const result = await direct.invoke(
+    {
+      operationId: "op-unknown-boundary",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: [{ effectKey: "block:edit", amount: 1 }],
+    },
+    async () => receipt
+  );
+  assert.equal(result.effectsKnown, false);
+
+  await direct.settle({
+    operationId: "op-unknown-boundary",
+    reserved: [{ effectKey: "block:edit", amount: 1 }],
+    consumed: [],
+    outcome: "unknown",
+  });
+  const stored = (await records(harness.directory)).find(
+    (entry) => entry.operationId === "op-unknown-boundary"
+  );
+  assert.equal(stored.consumption.settled, true);
+  assert.equal(stored.consumption.unknown, true);
+  assert.deepEqual(stored.consumption.consumed, []);
+  await harness.adapter.shutdown();
+});
+
+test("a single reservation line is enforced atomically across operation ids", async () => {
+  const harness = await createHarness({
+    effectLimits: [{ effectKey: "block:edit", amount: 1 }],
+  });
+
+  const first = await harness.port.reserveEffect?.({
+    operationId: "op-budget-a",
+    implementation: IDENTITY,
+    effects: [{ effectKey: "block:edit", amount: 1 }],
+  });
+  assert.deepEqual(first, { kind: "reserved" });
+  const second = await harness.port.reserveEffect?.({
+    operationId: "op-budget-b",
+    implementation: IDENTITY,
+    effects: [{ effectKey: "block:edit", amount: 1 }],
+  });
+  assert.equal(second?.kind, "rejected");
+  await harness.adapter.shutdown();
+});
+
+test("an unconfigured effect key is unsupported instead of a fake strict reservation", async () => {
+  const harness = await createHarness();
+  const reply = await harness.port.reserveEffect?.({
+    operationId: "op-unsupported",
+    implementation: IDENTITY,
+    effects: [{ effectKey: "item:snowball", amount: 1 }],
+  });
+  assert.equal(reply?.kind, "unsupported");
+  await harness.adapter.shutdown();
+});
+
+test("an operation from another binding is not disclosed and a world change blocks redispatch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "b06-ledger-world-"));
+  const first = await createHarness({ directory });
+  const implementation = await getImplementation(first.port);
+  const result = await implementation.invoke({
+    operationId: "op-world",
+    implementation: IDENTITY,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(result.status, "completed");
+  await first.adapter.shutdown();
+
+  const renamed = first.adapter.getSkillAdapterPort({
+    portId: "port.other",
+    scopeId: "scope.other",
+  });
+  assert.deepEqual(await renamed.getOperationStatus?.("op-world"), {
+    status: "unknown",
+    reason: "operation_not_found",
+  });
+
+  const second = await createHarness({ directory, worldGeneration: "gen-2" });
+  assert.deepEqual(await second.port.getOperationStatus?.("op-world"), {
+    status: "unknown",
+    reason: "world_or_character_changed",
+  });
+  const secondImplementation = await getImplementation(second.port);
+  const afterWorldChange = await secondImplementation.invoke({
+    operationId: "op-world",
+    implementation: IDENTITY,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(afterWorldChange.status, "unknown");
+  assert.equal(afterWorldChange.error?.code, "world_changed");
+  assert.equal(second.calls.length, 0);
+  await second.adapter.shutdown();
+});
+
+test("the real port rejects an empty operation id before the ledger", async () => {
+  const harness = await createHarness();
+  const implementation = await getImplementation(harness.port);
+  const result = await implementation.invoke({
+    operationId: "",
+    implementation: IDENTITY,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(result.status, "rejected");
+  assert.equal(result.error?.code, "invalid_operation_id");
+  assert.equal(harness.calls.length, 0);
+  await harness.adapter.shutdown();
+});
+
+test("missing trusted world identity rejects persistent dispatch but keeps local actions", async () => {
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport, {
+    operationLedger: { directory: await mkdtemp(join(tmpdir(), "b06-identity-")) },
+    baseImplementations: [
+      {
+        identity: IDENTITY,
+        invoke: () => adapter.actions.look({ yaw: 0, pitch: 0 }),
+      },
+    ],
+  });
+  await startActionAdapter(adapter, transport);
+  const port = adapter.getSkillAdapterPort(BINDING);
+  const implementation = await port.getBaseImplementation(IDENTITY);
+  assert.ok(implementation);
+  const result = await implementation.invoke({
+    operationId: "op-no-world",
+    implementation: IDENTITY,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(result.status, "rejected");
+  assert.equal(result.error?.code, "identity_unverified");
+
+  const local = await adapter.actions.look({ yaw: 0.2, pitch: 0.1 });
+  assert.equal(local.status, "completed");
+  await adapter.shutdown();
+});
+
+test("the ledger store survives a fresh in-process store instance", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "b06-restart-"));
+  const harness = await createHarness({ directory });
+  const implementation = await getImplementation(harness.port);
+  const original = await implementation.invoke({
+    operationId: "op-restart",
+    implementation: IDENTITY,
+    inputs: { value: 1 },
+    reservedEffects: [],
+  });
+  await harness.adapter.shutdown();
+
+  const reopened = createMinecraftOperationLedger({
+    store: createFileOperationStore({ directory }),
+    namespace: "minecraft-mineflayer:port.b06:scope.b06",
+    binding: BINDING,
+    readWorld: () => ({
+      worldIdentity: WORLD.worldIdentity,
+      worldGeneration: WORLD.worldGeneration,
+      characterId: "Ludens",
+      dimension: "overworld",
+      sourceEpoch: 7,
+      environmentRevision: "env",
+      ownerId: "another-owner",
+    }),
+    now: harness.clock,
+  });
+  const lookup = await reopened.lookup("op-restart");
+  assert.equal(lookup.status, "known");
+  assert.deepEqual(lookup.result, original);
+  const again = await reopened.invoke(
+    {
+      operationId: "op-restart",
+      implementation: IDENTITY,
+      inputs: { value: 1 },
+      reservedEffects: [],
+    },
+    async () => {
+      throw new Error("must not dispatch again");
+    }
+  );
+  assert.deepEqual(again, original);
+});
+
+test("corrupt ledger data fails closed without dispatching", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "b06-corrupt-"));
+  // Create a valid namespace directory and a corrupt record.
+  const namespace = "minecraft-mineflayer:port.b06:scope.b06";
+  const harness = await createHarness({ directory });
+  const implementation = await getImplementation(harness.port);
+  await implementation.invoke({
+    operationId: "op-seed",
+    implementation: IDENTITY,
+    inputs: {},
+    reservedEffects: [],
+  });
+  await harness.adapter.shutdown();
+  const namespaces = (await readdir(directory)).filter((entry) => entry.startsWith("ns-"));
+  const files = (await readdir(join(directory, namespaces[0]!))).filter((entry) =>
+    entry.endsWith(".json")
+  );
+  await (await import("node:fs/promises")).writeFile(
+    join(directory, namespaces[0]!, files[0]!),
+    "{ not json",
+    "utf8"
+  );
+
+  const reopened = createMinecraftOperationLedger({
+    store: createFileOperationStore({ directory }),
+    namespace,
+    binding: BINDING,
+    readWorld: () => ({
+      worldIdentity: WORLD.worldIdentity,
+      worldGeneration: WORLD.worldGeneration,
+      characterId: "Ludens",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "env",
+      ownerId: "owner",
+    }),
+    now: harness.clock,
+  });
+  const lookup = await reopened.lookup("op-seed");
+  assert.equal(lookup.status, "unknown");
+  assert.match(lookup.reason ?? "", /unreadable/);
+  let dispatched = false;
+  const result = await reopened.invoke(
+    {
+      operationId: "op-seed",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: [],
+    },
+    async () => {
+      dispatched = true;
+      throw new Error("must not run");
+    }
+  );
+  assert.equal(result.status, "unknown");
+  assert.equal(dispatched, false);
+  await rm(directory, { recursive: true, force: true });
+});
