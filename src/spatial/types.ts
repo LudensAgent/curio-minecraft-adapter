@@ -149,6 +149,10 @@ export interface MinecraftSpatialDiagnostics {
   readonly sourceEpoch: number;
   readonly sessionId: string;
   readonly backendWorldId: string;
+  /** Trusted adapter world identity this owner was constructed for. */
+  readonly adapterWorldIdentity: string;
+  /** World generation this owner was constructed for. */
+  readonly worldGeneration: string;
   readonly pendingChanges: boolean;
   readonly lastCheckpointId: string | null;
   readonly changeSubscriptions: number;
@@ -160,6 +164,7 @@ export interface MinecraftSpatialDiagnostics {
 
 export type MinecraftSpatialErrorCode =
   | "invalid_config"
+  | "invalid_request"
   | "unsupported_runtime"
   | "not_initialized"
   | "already_initialized"

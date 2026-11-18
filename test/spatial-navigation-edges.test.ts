@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { MinecraftSpatialError } from "../src/spatial/index.ts";
+import {
+  NAVIGATION_BODY,
+  NAVIGATION_DIM,
+  NAVIGATION_EPOCH,
+  NAVIGATION_NOW,
+  blockStateObservation,
+  createNavigationHarness,
+  flatWorldObservations,
+} from "./fixtures/navigation-fixtures.ts";
+
+const WORLD = {
+  minX: -1,
+  maxX: 6,
+  minZ: -1,
+  maxZ: 1,
+  floorY: 63,
+  airTop: 68,
+} as const;
+
+async function harness() {
+  const h = await createNavigationHarness();
+  await h.observe(flatWorldObservations(WORLD));
+  return h;
+}
+
+function searchRequest(h: Awaited<ReturnType<typeof harness>>) {
+  return {
+    dim: NAVIGATION_DIM,
+    target: { x: 2.5, y: 64, z: 0.5 },
+    body: NAVIGATION_BODY,
+    rules: h.rules,
+    allowed: ["walk", "step", "drop"] as const,
+    arrival: { kind: "exact" as const },
+    clock: () => NAVIGATION_NOW,
+  };
+}
+
+test("search rejects malformed requests at the owner boundary", async () => {
+  const h = await harness();
+  try {
+    const base = searchRequest(h);
+    const cases: readonly [string, Record<string, unknown>][] = [
+      ["dim", { ...base, dim: "" }],
+      ["target", { ...base, target: { x: Number.NaN, y: 64, z: 0 } }],
+      ["body width", { ...base, body: { ...NAVIGATION_BODY, width: Number.NaN } }],
+      ["body pose", { ...base, body: { ...NAVIGATION_BODY, pose: "crouching" } }],
+      [
+        "corridor bearing",
+        {
+          ...base,
+          corridor: { origin: { x: 0, y: 64, z: 0 }, bearing: { x: 0, z: 0 }, maxLateral: 1 },
+        },
+      ],
+      [
+        "corridor lateral",
+        {
+          ...base,
+          corridor: { origin: { x: 0, y: 64, z: 0 }, bearing: { x: 1, z: 0 }, maxLateral: -1 },
+        },
+      ],
+      ["near radius missing", { ...base, arrival: { kind: "near" } }],
+      ["near radius negative", { ...base, arrival: { kind: "near", radius: -1 } }],
+      ["prepare budget", { ...base, budget: { maxPrepareSections: -1 } }],
+    ];
+    for (const [label, request] of cases) {
+      await assert.rejects(
+        () => h.memory.searchRouteCandidate(request as never),
+        (error: unknown) =>
+          error instanceof MinecraftSpatialError &&
+          (error.code === "invalid_request" || error.code === "invalid_config"),
+        label
+      );
+    }
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("remembered search is reported as historical geometry", async () => {
+  const h = await harness();
+  try {
+    const result = await h.memory.searchRouteCandidate({
+      ...searchRequest(h),
+      evidenceMode: "remembered",
+    });
+    assert.equal(result.executable, false);
+    assert.equal(result.assurance, "historical_geometry");
+    assert.equal(result.evidenceMode, "remembered");
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("transition verification rejects malformed requests and supports drop and jump", async () => {
+  const h = await harness();
+  try {
+    const base = {
+      dim: NAVIGATION_DIM,
+      body: NAVIGATION_BODY,
+      rules: h.rules,
+      clock: () => NAVIGATION_NOW,
+    };
+    await assert.rejects(
+      () =>
+        h.memory.verifyRouteTransition({
+          ...base,
+          kind: "walk",
+          from: { x: Number.NaN, y: 64, z: 0.5 },
+          to: { x: 1.5, y: 64, z: 0.5 },
+        }),
+      MinecraftSpatialError
+    );
+    await assert.rejects(
+      () =>
+        h.memory.verifyRouteTransition({
+          ...base,
+          kind: "walk",
+          dim: "",
+          from: { x: 0.5, y: 64, z: 0.5 },
+          to: { x: 1.5, y: 64, z: 0.5 },
+        }),
+      MinecraftSpatialError
+    );
+    await assert.rejects(
+      () =>
+        h.memory.verifyRouteTransition({
+          ...base,
+          kind: "fly",
+          from: { x: 0.5, y: 64, z: 0.5 },
+          to: { x: 1.5, y: 64, z: 0.5 },
+        } as never),
+      MinecraftSpatialError
+    );
+
+    const drop = await h.memory.verifyRouteTransition({
+      ...base,
+      kind: "drop",
+      body: { ...NAVIGATION_BODY, feet: { x: 1.5, y: 64, z: 0.5 } },
+      from: { x: 1.5, y: 64, z: 0.5 },
+      to: { x: 2.5, y: 64, z: 0.5 },
+    });
+    assert.notEqual(drop.status, "OPEN");
+    const jump = await h.memory.verifyRouteTransition({
+      ...base,
+      kind: "jump",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 1.5, y: 64, z: 0.5 },
+    });
+    assert.equal(jump.status, "OPEN", JSON.stringify(jump.reasons));
+    const ladder = await h.memory.verifyRouteTransition({
+      ...base,
+      kind: "ladder",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 0.5, y: 65, z: 0.5 },
+    });
+    assert.notEqual(ladder.status, "OPEN");
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("frontier probing rejects malformed input and reports truncation and gaps", async () => {
+  const h = await harness();
+  try {
+    const base = {
+      dim: NAVIGATION_DIM,
+      origin: { x: 0.5, y: 64, z: 0.5 },
+      bearing: { x: 1, z: 0 },
+      maxLateral: 1,
+      maxAlong: 4,
+      anchorY: 64,
+      from: { x: 0.5, y: 64, z: 0.5 },
+      shapeProvider: h.rules.shapeProvider,
+      clock: () => NAVIGATION_NOW,
+    };
+    await assert.rejects(
+      () => h.memory.probeRouteFrontier({ ...base, bearing: { x: 0, z: 0 } }),
+      MinecraftSpatialError
+    );
+    await assert.rejects(
+      () => h.memory.probeRouteFrontier({ ...base, maxLateral: -1 }),
+      MinecraftSpatialError
+    );
+    await assert.rejects(
+      () => h.memory.probeRouteFrontier({ ...base, origin: { x: Number.NaN, y: 64, z: 0 } }),
+      MinecraftSpatialError
+    );
+    const truncated = await h.memory.probeRouteFrontier({
+      ...base,
+      maxColumns: 1,
+      maxCells: 1,
+    });
+    assert.equal(truncated.frontier, null);
+    assert.equal(truncated.truncated, true);
+    assert.ok(truncated.scan.unknown >= 0);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("frontier probing separates stale, unsupported and blocked columns", async () => {
+  const staleHarness = await harness();
+  try {
+    staleHarness.memory.bindSourceEpoch(NAVIGATION_EPOCH + 1);
+    const stale = await staleHarness.memory.probeRouteFrontier({
+      dim: NAVIGATION_DIM,
+      origin: { x: 0.5, y: 64, z: 0.5 },
+      bearing: { x: 1, z: 0 },
+      maxLateral: 1,
+      maxAlong: 4,
+      anchorY: 64,
+      from: { x: 0.5, y: 64, z: 0.5 },
+      shapeProvider: staleHarness.rules.shapeProvider,
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(stale.frontier, null);
+    assert.ok(stale.scan.stale > 0);
+  } finally {
+    await staleHarness.dispose();
+  }
+
+  const unsupportedHarness = await createNavigationHarness();
+  try {
+    await unsupportedHarness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 2,
+        minZ: 0,
+        maxZ: 0,
+        floorY: 63,
+        airTop: 66,
+      })
+    );
+    await unsupportedHarness.observe([
+      blockStateObservation({ x: 2, y: 64, z: 0 }, "nether_portal", { axis: "x" }, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+    ]);
+    const unsupported = await unsupportedHarness.memory.probeRouteFrontier({
+      dim: NAVIGATION_DIM,
+      origin: { x: 0.5, y: 64, z: 0.5 },
+      bearing: { x: 1, z: 0 },
+      maxLateral: 0,
+      maxAlong: 3,
+      anchorY: 64,
+      from: { x: 0.5, y: 64, z: 0.5 },
+      shapeProvider: unsupportedHarness.rules.shapeProvider,
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(unsupported.frontier, null);
+    assert.ok(unsupported.scan.unsupported > 0);
+  } finally {
+    await unsupportedHarness.dispose();
+  }
+});
+
+test("preparation accepts negative section coordinates and rejects an empty dimension", async () => {
+  const h = await harness();
+  try {
+    const empty = await h.memory.prepareRouteSections([]);
+    assert.equal(empty.requested, 0);
+    const negative = await h.memory.prepareRouteSections([
+      { dim: NAVIGATION_DIM, cx: -1, cz: -1, sy: 3 },
+    ]);
+    assert.equal(negative.requested, 1);
+    await assert.rejects(
+      () =>
+        h.memory.prepareRouteSections([{ dim: "", cx: 0, cz: 0, sy: 3 }]),
+      MinecraftSpatialError
+    );
+    assert.throws(
+      () =>
+        h.memory.recordMeasuredStance(
+          { x: 0.5, y: 64, z: 0.5 },
+          ""
+        ),
+      MinecraftSpatialError
+    );
+  } finally {
+    await h.dispose();
+  }
+});

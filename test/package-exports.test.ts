@@ -32,6 +32,10 @@ test("the package manifest declares compiled runtime, declarations, and assets",
     types: "./dist/spatial/index.d.ts",
     import: "./dist/spatial/index.js",
   });
+  assert.deepEqual(packageJson.exports["./navigation"], {
+    types: "./dist/navigation/index.d.ts",
+    import: "./dist/navigation/index.js",
+  });
   assert.equal(packageJson.exports["./assets/ludens.game.json"], "./assets/ludens.game.json");
   assert.equal(
     packageJson.exports["./schema/ludens-game-manifest.schema.json"],
@@ -46,8 +50,12 @@ test("the package manifest declares compiled runtime, declarations, and assets",
   ]);
 });
 
-test("only the locked SDK and its vector type are runtime dependencies", () => {
-  assert.deepEqual(packageJson.dependencies, { mineflayer: "4.39.0", vec3: "0.1.10" });
+test("only the locked SDK, its vector type and block-state data are runtime dependencies", () => {
+  assert.deepEqual(packageJson.dependencies, {
+    mineflayer: "4.39.0",
+    "prismarine-block": "1.23.0",
+    vec3: "0.1.10",
+  });
   assert.deepEqual(packageJson.peerDependencies, {
     "@ludens/core": "0.1.0",
     "@ludens/execution": "0.1.0",

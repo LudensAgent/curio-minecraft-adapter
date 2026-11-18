@@ -776,7 +776,7 @@ const TEST_ROLE_RULES = [
     topic: "test support asset",
     seam: "test seam support",
     fate: "adapt",
-    batch: "B03-B13 as referenced",
+    batch: "B03-B10 as referenced",
     assertions: "Supporting types/helpers/fixtures; assertions live in consuming test files.",
     notes: "Not a production asset; never bundled into the package manifest.",
     family: "tests-support",
@@ -1154,6 +1154,73 @@ const symbolRows = SYMBOL_ROWS.map(([path, symbol, line, owner, batch, behavior,
   open,
 ]);
 
+// --- B09 merge and later-batch renumbering ---------------------------------
+// Original B10 (shared navigation), B11 (travel_to) and B12 (explore_toward)
+// were merged into B09. Original B13 became B10, B14 -> B11, B15 -> B12 and
+// B16 -> B13. Completed B07/B08 records keep their historical numbers.
+const B09_NAV_FILES = new Set([
+  "advance.ts",
+  "body-navigation.ts",
+  "contract.ts",
+  "coordinates.ts",
+  "coordinator.ts",
+  "explore-toward.ts",
+  "facts.ts",
+  "frontier.ts",
+  "goal.ts",
+  "index.ts",
+  "intent.ts",
+  "live-edge.ts",
+  "manifest.ts",
+  "navigate.ts",
+  "observation.ts",
+  "receipt.ts",
+  "route.ts",
+  "segment.ts",
+  "session.ts",
+  "target.ts",
+  "travel-to.ts",
+]);
+
+const COMPOSITE_BATCHES = {
+  "B10/B11/B12": "B09",
+  "B10/B13": "B09/B10",
+  "B09/B13": "B09/B10",
+  "B05/B13": "B05/B10",
+  "B13/B16": "B10/B13",
+  "B14/B15": "B11/B12",
+  "B16/B17": "B13/TBD-B17",
+  "B08/B10": "B08/B09",
+  "B04/B10": "B04/B09",
+  "B01/B03/B04/B05/B07/B13": "B01/B03/B04/B05/B07/B09/B10",
+};
+
+function remapComponent(label) {
+  if (label === "B13") return "B10";
+  // Old B17 was not part of the B10-B12 merge. Keep a distinct historical
+  // label instead of silently folding it into a future batch.
+  if (label === "B17") return "TBD-B17";
+  if (label === "B14") return "B11";
+  if (label === "B15") return "B12";
+  if (label === "B16") return "B13";
+  return label;
+}
+
+function remapBatch(path, batch) {
+  const base = path.split("/").pop();
+  if (path.startsWith("src/skills/movement/") && B09_NAV_FILES.has(base)) {
+    return "B09";
+  }
+  if (path === "src/skills/overland.ts") return "B09";
+  if (path === "src/perception/movement.ts") return "B04/B09";
+  if (COMPOSITE_BATCHES[batch] !== undefined) return COMPOSITE_BATCHES[batch];
+  if (!batch.includes("/")) return remapComponent(batch);
+  return batch.split("/").map(remapComponent).join("/");
+}
+for (const row of rows) row[6] = remapBatch(row[1], row[6]);
+for (const row of testRows) row[6] = remapBatch(row[1], row[6]);
+for (const row of symbolRows) row[5] = remapBatch(row[1], row[5]);
+
 // --- write and verify ------------------------------------------------------
 
 for (const row of rows) {
@@ -1176,7 +1243,7 @@ const duplicates = inventoryPaths.filter((path, index) => inventoryPaths.indexOf
 const testPaths = paths.filter((path) => path.startsWith("tests/"));
 const testFiles = testPaths.filter((path) => path.endsWith(".test.ts"));
 const testSupport = testPaths.filter((path) => !path.endsWith(".test.ts"));
-const unclassifiedTests = testRows.filter((row) => row[2] === "test" && row[5] === "reference" && row[6] === "B16" && row[8].startsWith("Catch-all"));
+const unclassifiedTests = testRows.filter((row) => row[2] === "test" && row[5] === "reference" && row[6] === "B13" && row[8].startsWith("Catch-all"));
 
 const dispositionCounts = {};
 const familyCounts = {};

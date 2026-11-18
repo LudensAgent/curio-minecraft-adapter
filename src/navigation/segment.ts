@@ -1,0 +1,184 @@
+/**
+ * Segment planning over a bounded route candidate.
+ *
+ * A plan is at most one straight walk run of `maxSegmentDistance` blocks or one
+ * non-walk transition. Endpoints are derived from the actual measured feet, so
+ * a fractional start offset is preserved instead of snapped to a cell center.
+ */
+
+import { compassOfDelta, vec } from "./coordinates.ts";
+import type {
+  MinecraftCompassDirection,
+  MinecraftNavigationMode,
+  MinecraftNavigationVec3,
+} from "./types.ts";
+import type {
+  MinecraftRouteSearchResult,
+  MinecraftRouteTransition,
+} from "../spatial/navigation-types.ts";
+
+export interface SegmentPlan {
+  readonly kind: MinecraftNavigationMode;
+  readonly direction: MinecraftCompassDirection | null;
+  readonly cells: number;
+  readonly delta: MinecraftNavigationVec3;
+  readonly expectedTo: MinecraftNavigationVec3;
+  readonly transitions: readonly MinecraftRouteTransition[];
+}
+
+function transitionDelta(transition: MinecraftRouteTransition): {
+  readonly dx: number;
+  readonly dy: number;
+  readonly dz: number;
+} | null {
+  const dx = transition.to.x - transition.from.x;
+  const dy = transition.to.y - transition.from.y;
+  const dz = transition.to.z - transition.from.z;
+  if (!Number.isInteger(dx) || !Number.isInteger(dz)) return null;
+  return { dx, dy, dz };
+}
+
+/**
+ * A declared backend transition this body controller cannot consume yet.
+ * Returning a reason stops the delegation with a capability limit instead of
+ * re-searching the same unsupported candidate until the replan budget dies.
+ */
+export function segmentUnsupportedReason(
+  transition: MinecraftRouteTransition
+): string | null {
+  const delta = transitionDelta(transition);
+  if (delta === null) return "non_integer_horizontal";
+  const horizontal = Math.abs(delta.dx) + Math.abs(delta.dz);
+  const unitHorizontal =
+    Math.abs(delta.dx) <= 1 &&
+    Math.abs(delta.dz) <= 1 &&
+    !(delta.dx === 0 && delta.dz === 0);
+  switch (transition.kind) {
+    case "walk":
+      return Math.abs(delta.dy) < 1e-9 && unitHorizontal
+        ? null
+        : "walk_geometry";
+    case "step":
+      return delta.dy > 0 && delta.dy <= 1 && unitHorizontal
+        ? null
+        : "step_geometry";
+    case "drop":
+      return delta.dy < 0 && delta.dy >= -4 && unitHorizontal
+        ? null
+        : "drop_geometry";
+    case "jump":
+      return Math.abs(delta.dy) < 1e-9 && horizontal >= 1 && horizontal <= 2
+        ? null
+        : "jump_geometry";
+    case "ladder":
+      return "ladder_not_supported";
+    default:
+      return "unknown_kind";
+  }
+}
+
+function stepLength(dx: number, dz: number): number {
+  return Math.hypot(dx, dz);
+}
+
+/**
+ * Selects the next executable segment from a candidate. Returns null when the
+ * candidate's first transition is not a unit land transition.
+ */
+export function planSegment(
+  route: Pick<MinecraftRouteSearchResult, "transitions">,
+  actualFeet: MinecraftNavigationVec3,
+  maxSegmentDistance: number
+): SegmentPlan | null {
+  const first = route.transitions[0];
+  if (first === undefined) return null;
+  const firstDelta = transitionDelta(first);
+  if (firstDelta === null) return null;
+  if (first.kind === "ladder") return null;
+  if (segmentUnsupportedReason(first) !== null) return null;
+  if (first.kind !== "walk") {
+    return Object.freeze({
+      kind: first.kind,
+      direction: compassOfDelta(firstDelta.dx, firstDelta.dz),
+      cells: 1,
+      delta: vec(firstDelta.dx, firstDelta.dy, firstDelta.dz),
+      expectedTo: vec(
+        actualFeet.x + firstDelta.dx,
+        actualFeet.y + firstDelta.dy,
+        actualFeet.z + firstDelta.dz
+      ),
+      transitions: Object.freeze([first]),
+    });
+  }
+  const direction = compassOfDelta(firstDelta.dx, firstDelta.dz);
+  if (direction === null) return null;
+  const length = stepLength(firstDelta.dx, firstDelta.dz);
+  const maxCells = Math.max(1, Math.floor(maxSegmentDistance / length));
+  const transitions: MinecraftRouteTransition[] = [];
+  for (const transition of route.transitions) {
+    if (transitions.length >= maxCells) break;
+    if (transition.kind !== "walk") break;
+    const delta = transitionDelta(transition);
+    if (
+      delta === null ||
+      Math.abs(delta.dy) >= 1e-9 ||
+      delta.dx !== firstDelta.dx ||
+      delta.dz !== firstDelta.dz ||
+      segmentUnsupportedReason(transition) !== null
+    ) {
+      break;
+    }
+    // `planned` is relative to the actual measured feet, so the expected
+    // integer offset must be relative too.
+    const expectedX = delta.dx * (transitions.length + 1);
+    const expectedZ = delta.dz * (transitions.length + 1);
+    const plannedX = transition.to.x - actualFeet.x;
+    const plannedZ = transition.to.z - actualFeet.z;
+    if (
+      Math.abs(expectedX - plannedX) > 0.75 ||
+      Math.abs(expectedZ - plannedZ) > 0.75
+    ) {
+      break;
+    }
+    transitions.push(transition);
+  }
+  if (transitions.length === 0) return null;
+  const cells = transitions.length;
+  return Object.freeze({
+    kind: "walk",
+    direction,
+    cells,
+    delta: vec(firstDelta.dx, 0, firstDelta.dz),
+    expectedTo: vec(
+      actualFeet.x + firstDelta.dx * cells,
+      actualFeet.y,
+      actualFeet.z + firstDelta.dz * cells
+    ),
+    transitions: Object.freeze(transitions),
+  });
+}
+
+export function walkVerificationEndpoints(
+  plan: SegmentPlan,
+  actualFeet: MinecraftNavigationVec3
+): readonly {
+  readonly from: MinecraftNavigationVec3;
+  readonly to: MinecraftNavigationVec3;
+}[] {
+  const endpoints: { from: MinecraftNavigationVec3; to: MinecraftNavigationVec3 }[] = [];
+  for (let index = 1; index <= plan.cells; index += 1) {
+    endpoints.push({
+      from: vec(
+        actualFeet.x + plan.delta.x * (index - 1),
+        actualFeet.y,
+        actualFeet.z + plan.delta.z * (index - 1)
+      ),
+      to: vec(
+        actualFeet.x + plan.delta.x * index,
+        actualFeet.y,
+        actualFeet.z + plan.delta.z * index
+      ),
+    });
+  }
+  return Object.freeze(endpoints);
+}

@@ -1,0 +1,251 @@
+/**
+ * Minecraft 1.20.1 land geometry rules for B09 navigation.
+ *
+ * These are game-domain collision/support/climb/jump rules, not L5 spatial
+ * cognition. The collision shape provider resolves a recorded block state
+ * through the locked `prismarine-block` data; an unknown shape is reported as
+ * a capability gap and never guessed.
+ */
+
+import { createRequire } from "node:module";
+
+import type {
+  BlockState,
+  ClimbCellInput,
+  ClimbRegionProvider,
+  ClimbRegionResolution,
+  CollisionShape,
+  CollisionShapeProvider,
+  LandMotionInput,
+  LandMotionModel,
+  LandMotionResolution,
+  LandRules,
+  NeighborRead,
+  ShapeResolution,
+  Vec3Like,
+} from "curio-minecraft-3d-memory";
+
+const EMPTY: CollisionShape = Object.freeze({
+  boxes: Object.freeze([]),
+  supportFaces: Object.freeze([]),
+});
+const FULL_CUBE: CollisionShape = Object.freeze({
+  boxes: Object.freeze([
+    Object.freeze({
+      minX: 0,
+      minY: 0,
+      minZ: 0,
+      maxX: 1,
+      maxY: 1,
+      maxZ: 1,
+    }),
+  ]),
+  supportFaces: Object.freeze([
+    Object.freeze({ top: 1, minX: 0, minZ: 0, maxX: 1, maxZ: 1 }),
+  ]),
+});
+
+const AIR = new Set(["air", "cave_air", "void_air"]);
+const LIQUIDS = new Set(["water", "lava", "bubble_column"]);
+const PORTALS = new Set(["nether_portal", "end_portal", "end_gateway"]);
+const CLIMBABLE = new Set(["ladder", "vine", "scaffolding"]);
+
+interface BlockLike {
+  readonly shapes?: readonly (readonly number[])[];
+  readonly boundingBox?: string;
+}
+
+interface BlockFactory {
+  fromProperties(
+    name: string,
+    properties: Record<string, string>,
+    biome?: number
+  ): BlockLike;
+}
+
+const require = createRequire(import.meta.url);
+let blockFactory: BlockFactory | null = null;
+
+function blocks(): BlockFactory {
+  if (blockFactory === null) {
+    blockFactory = require("prismarine-block")("1.20.1") as BlockFactory;
+  }
+  return blockFactory;
+}
+
+function normalizedName(name: string): string {
+  return name.replace(/^minecraft:/, "");
+}
+
+function stateKey(name: string, properties: Record<string, string>): string {
+  const entries = Object.keys(properties)
+    .sort((a, b) => a.localeCompare(b))
+    .map((key) => `${key}=${String(properties[key])}`);
+  return `${name}|${entries.join(",")}`;
+}
+
+function shapeOf(name: string, properties: Record<string, string>): CollisionShape | null {
+  const normalized = normalizedName(name);
+  if (AIR.has(normalized) || LIQUIDS.has(normalized)) return EMPTY;
+  if (PORTALS.has(normalized)) return null;
+  const key = stateKey(normalized, properties);
+  const cached = shapeCache.get(key);
+  if (cached !== undefined) return cached;
+  let block: BlockLike;
+  try {
+    block = blocks().fromProperties(normalized, properties, 0);
+  } catch {
+    shapeCache.set(key, null);
+    return null;
+  }
+  const raw = Array.isArray(block.shapes) ? block.shapes : null;
+  if (raw === null) {
+    if (block.boundingBox === "empty") {
+      shapeCache.set(key, EMPTY);
+      return EMPTY;
+    }
+    shapeCache.set(key, null);
+    return null;
+  }
+  const boxes = raw.filter(
+    (shape): shape is readonly number[] =>
+      Array.isArray(shape) &&
+      shape.length === 6 &&
+      shape.every((value) => Number.isFinite(value))
+  );
+  if (boxes.length === 0) {
+    shapeCache.set(key, EMPTY);
+    return EMPTY;
+  }
+  const mapped = boxes.map((box) =>
+    Object.freeze({
+      minX: box[0] as number,
+      minY: box[1] as number,
+      minZ: box[2] as number,
+      maxX: box[3] as number,
+      maxY: box[4] as number,
+      maxZ: box[5] as number,
+    })
+  );
+  const shape: CollisionShape =
+    mapped.length === 1 &&
+    mapped[0]!.minX === 0 &&
+    mapped[0]!.minY === 0 &&
+    mapped[0]!.minZ === 0 &&
+    mapped[0]!.maxX === 1 &&
+    mapped[0]!.maxY === 1 &&
+    mapped[0]!.maxZ === 1
+      ? FULL_CUBE
+      : Object.freeze({
+          boxes: Object.freeze(mapped),
+          supportFaces: Object.freeze(
+            mapped.map((box) =>
+              Object.freeze({
+                top: box.maxY,
+                minX: box.minX,
+                minZ: box.minZ,
+                maxX: box.maxX,
+                maxZ: box.maxZ,
+              })
+            )
+          ),
+        });
+  shapeCache.set(key, shape);
+  return shape;
+}
+
+const shapeCache = new Map<string, CollisionShape | null>();
+
+/** Versioned 1.20.1 blockstate collision provider; unknown shapes are gaps. */
+export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.freeze({
+  version: "minecraft-1.20.1-blockstates/v1",
+  resolve(
+    state: BlockState,
+    _cell: Vec3Like,
+    _read: NeighborRead
+  ): ShapeResolution {
+    if (
+      state === null ||
+      typeof state !== "object" ||
+      typeof state.name !== "string" ||
+      state.properties === null ||
+      typeof state.properties !== "object"
+    ) {
+      return Object.freeze({
+        kind: "unsupported_shape" as const,
+        block: "malformed",
+        detail: "block state is malformed",
+      });
+    }
+    const shape = shapeOf(state.name, state.properties);
+    if (shape === null) {
+      return Object.freeze({
+        kind: "unsupported_shape" as const,
+        block: `${state.name}|${stateKey(state.name, state.properties)}`,
+        detail: `cannot resolve a 1.20.1 collision shape for ${state.name}`,
+      });
+    }
+    return Object.freeze({ kind: "shape" as const, shape });
+  },
+});
+
+/**
+ * Geometric standing jump model. It accepts only the 0.6 x 1.8 standing body
+ * and same-height horizontal moves; it is not a Minecraft physics simulation.
+ */
+export const minecraftWalkJumpModel: LandMotionModel = Object.freeze({
+  version: "minecraft-java-1.20.1-standing-jump/v1",
+  resolve({ from, to, body }: LandMotionInput): LandMotionResolution {
+    if (body.width !== 0.6 || body.height !== 1.8 || body.pose !== "standing") {
+      return Object.freeze({
+        kind: "unsupported" as const,
+        detail: "the jump model accepts only a 0.6 x 1.8 standing body",
+      });
+    }
+    if (Math.abs(from.y - to.y) > 1e-9) {
+      return Object.freeze({
+        kind: "unsupported" as const,
+        detail: "the jump model accepts only same-height horizontal moves",
+      });
+    }
+    return Object.freeze({
+      kind: "supported" as const,
+      trajectory: Object.freeze({ apexHeight: 1.25 }),
+    });
+  },
+});
+
+/** Explicit climbable set; never inferred from an empty collision box. */
+export const minecraftClimbProvider: ClimbRegionProvider = Object.freeze({
+  version: "minecraft-java-1.20.1-climbable/v1",
+  resolve(input: ClimbCellInput): ClimbRegionResolution {
+    if (
+      input.body.width !== 0.6 ||
+      input.body.height !== 1.8 ||
+      input.body.pose !== "standing"
+    ) {
+      return Object.freeze({
+        kind: "unsupported" as const,
+        detail: "climbing accepts only a 0.6 x 1.8 standing body",
+      });
+    }
+    if (!CLIMBABLE.has(normalizedName(input.state.name))) {
+      return Object.freeze({ kind: "regions" as const, regions: Object.freeze([]) });
+    }
+    return Object.freeze({
+      kind: "regions" as const,
+      regions: Object.freeze([
+        Object.freeze({ minFeetY: input.cell.y, maxFeetY: input.cell.y + 1 }),
+      ]),
+    });
+  },
+});
+
+/** The versioned rule set shared by search, live-edge verification and probing. */
+export function createMinecraftNavigationRules(): LandRules {
+  return Object.freeze({
+    shapeProvider: minecraftCollisionShapeProvider,
+    jumpModel: minecraftWalkJumpModel,
+    climbProvider: minecraftClimbProvider,
+  });
+}

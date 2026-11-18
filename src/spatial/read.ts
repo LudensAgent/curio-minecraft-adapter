@@ -52,7 +52,7 @@ export interface SpatialReadRuntime {
   readonly staleRestoredEvidence: boolean;
 }
 
-interface SectionKeyWithKey {
+export interface SectionKeyWithKey {
   readonly key: SectionKey;
   readonly id: string;
 }
@@ -158,12 +158,16 @@ function overlapVolume(key: SectionKey, bounds: Bounds3): number {
   return (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
 }
 
-interface ResidencyPreparation {
+export interface ResidencyPreparation {
   readonly resident: ReadonlySet<string>;
   readonly loading: ReadonlySet<string>;
   readonly unreadable: ReadonlySet<string>;
   readonly absent: ReadonlySet<string>;
   readonly leaseTokens: readonly string[];
+  /** Sections that were already resident before this preparation. */
+  readonly alreadyResident: number;
+  /** Sections actually evicted by the working-set prepare calls. */
+  readonly evicted: number;
 }
 
 function residencyOf(
@@ -173,7 +177,7 @@ function residencyOf(
   return map.sectionResidency(key).residency;
 }
 
-async function prepareSections(
+export async function prepareSections(
   runtime: SpatialReadRuntime,
   keys: readonly SectionKeyWithKey[],
   signal: AbortSignal | undefined
@@ -184,10 +188,12 @@ async function prepareSections(
   const unreadable = new Set<string>();
   const absent = new Set<string>();
   const toLoad: SectionKey[] = [];
+  let alreadyResident = 0;
   for (const entry of keys) {
     switch (residencyOf(runtime.map, entry.key)) {
       case "resident":
         resident.add(entry.id);
+        alreadyResident += 1;
         break;
       case "loading":
         loading.add(entry.id);
@@ -206,6 +212,7 @@ async function prepareSections(
     }
   }
   const leaseTokens: string[] = [];
+  let evicted = 0;
   if (toLoad.length > 0 && runtime.manager !== null) {
     try {
       const batchSize = Math.max(1, runtime.maxPrepareBatchSections);
@@ -219,6 +226,7 @@ async function prepareSections(
         for (const key of prepared.prepared) resident.add(partitionIdOf(key));
         for (const key of prepared.noRecord) absent.add(partitionIdOf(key));
         for (const key of prepared.notReady) loading.add(partitionIdOf(key));
+        evicted += prepared.evicted.length;
         if (prepared.status === "failed") {
           for (const key of batch) unreadable.add(partitionIdOf(key));
         }
@@ -234,10 +242,10 @@ async function prepareSections(
       unreadable.add(partitionIdOf(key));
     }
   }
-  return { resident, loading, unreadable, absent, leaseTokens };
+  return { resident, loading, unreadable, absent, leaseTokens, alreadyResident, evicted };
 }
 
-function releaseLeases(
+export function releaseLeases(
   runtime: SpatialReadRuntime,
   tokens: readonly string[]
 ): void {

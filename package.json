@@ -18,7 +18,11 @@
     },
     "./assets/ludens.game.json": "./assets/ludens.game.json",
     "./schema/ludens-game-manifest.schema.json": "./schema/ludens-game-manifest.schema.json",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./navigation": {
+      "types": "./dist/navigation/index.d.ts",
+      "import": "./dist/navigation/index.js"
+    }
   },
   "files": [
     "dist",
@@ -37,14 +41,15 @@
   },
   "dependencies": {
     "mineflayer": "4.39.0",
+    "prismarine-block": "1.23.0",
     "vec3": "0.1.10"
   },
   "peerDependencies": {
+    "@ludens/cognitive-resources": "0.1.0",
     "@ludens/core": "0.1.0",
     "@ludens/execution": "0.1.0",
-    "@ludens/cognitive-resources": "0.1.0",
-    "curio-minecraft-3d-memory": "0.11.8",
-    "better-sqlite3": "^12.0.0"
+    "better-sqlite3": "^12.0.0",
+    "curio-minecraft-3d-memory": "0.11.8"
   },
   "peerDependenciesMeta": {
     "@ludens/core": {
@@ -64,6 +69,7 @@
     }
   },
   "devDependencies": {
+    "@types/better-sqlite3": "9.6.0",
     "@types/node": "24.19.2",
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",

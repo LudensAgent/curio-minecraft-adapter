@@ -321,6 +321,15 @@ function blockStateOfSample(
       ? null
       : { state, stateComplete: isAirName(state.name) };
   }
+  if (value.type === "json" && value.schemaId === "minecraft.block_state.v1") {
+    if (!isRecord(value.value)) return null;
+    const name = value.value.name;
+    if (typeof name !== "string" || name.length === 0) return null;
+    const properties = normalizeProperties(value.value.properties ?? {});
+    return properties === null
+      ? null
+      : { state: { name, properties }, stateComplete: true };
+  }
   if (value.type === "json" && value.schemaId === "minecraft.block_hit.v1") {
     if (!isRecord(value.value)) return null;
     const name = value.value.name;

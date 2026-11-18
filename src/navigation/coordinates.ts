@@ -1,0 +1,154 @@
+/**
+ * Feet/cell coordinate helpers for B09.
+ *
+ * Feet positions stay continuous; block cells are floored only at the
+ * measurement boundary. Nothing here centers or snaps a requested target.
+ */
+
+import type {
+  MinecraftCompassDirection,
+  MinecraftNavigationVec3,
+} from "./types.ts";
+
+export const COMPASS_BEARINGS: Readonly<
+  Record<MinecraftCompassDirection, { readonly x: number; readonly z: number }>
+> = Object.freeze({
+  N: Object.freeze({ x: 0, z: -1 }),
+  NE: Object.freeze({ x: Math.SQRT1_2, z: -Math.SQRT1_2 }),
+  E: Object.freeze({ x: 1, z: 0 }),
+  SE: Object.freeze({ x: Math.SQRT1_2, z: Math.SQRT1_2 }),
+  S: Object.freeze({ x: 0, z: 1 }),
+  SW: Object.freeze({ x: -Math.SQRT1_2, z: Math.SQRT1_2 }),
+  W: Object.freeze({ x: -1, z: 0 }),
+  NW: Object.freeze({ x: -Math.SQRT1_2, z: -Math.SQRT1_2 }),
+});
+
+export function isFiniteVec3(value: unknown): value is MinecraftNavigationVec3 {
+  if (value === null || typeof value !== "object") return false;
+  const point = value as Record<string, unknown>;
+  return (
+    typeof point.x === "number" &&
+    Number.isFinite(point.x) &&
+    typeof point.y === "number" &&
+    Number.isFinite(point.y) &&
+    typeof point.z === "number" &&
+    Number.isFinite(point.z)
+  );
+}
+
+export function vec(
+  x: number,
+  y: number,
+  z: number
+): MinecraftNavigationVec3 {
+  return Object.freeze({ x, y, z });
+}
+
+export function copyVec(point: MinecraftNavigationVec3): MinecraftNavigationVec3 {
+  return vec(point.x, point.y, point.z);
+}
+
+export function addVec(
+  point: MinecraftNavigationVec3,
+  delta: MinecraftNavigationVec3
+): MinecraftNavigationVec3 {
+  return vec(point.x + delta.x, point.y + delta.y, point.z + delta.z);
+}
+
+export function horizontalDistance(
+  a: MinecraftNavigationVec3,
+  b: MinecraftNavigationVec3
+): number {
+  return Math.hypot(a.x - b.x, a.z - b.z);
+}
+
+export function distance3d(
+  a: MinecraftNavigationVec3,
+  b: MinecraftNavigationVec3
+): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+export function project(
+  origin: MinecraftNavigationVec3,
+  bearing: { readonly x: number; readonly z: number },
+  point: MinecraftNavigationVec3
+): { readonly along: number; readonly lateral: number } {
+  const dx = point.x - origin.x;
+  const dz = point.z - origin.z;
+  return Object.freeze({
+    along: dx * bearing.x + dz * bearing.z,
+    lateral: Math.abs(dx * bearing.z - dz * bearing.x),
+  });
+}
+
+/** Maps one integer step to the eight-value compass vocabulary. */
+export function compassOfDelta(
+  dx: number,
+  dz: number
+): MinecraftCompassDirection | null {
+  if (!Number.isInteger(dx) || !Number.isInteger(dz)) return null;
+  if (Math.abs(dx) > 1 || Math.abs(dz) > 1 || (dx === 0 && dz === 0)) {
+    return null;
+  }
+  if (dx === 0) return dz < 0 ? "N" : "S";
+  if (dz === 0) return dx > 0 ? "E" : "W";
+  if (dx > 0) return dz < 0 ? "NE" : "SE";
+  return dz < 0 ? "NW" : "SW";
+}
+
+export function yawToward(
+  from: MinecraftNavigationVec3,
+  to: MinecraftNavigationVec3
+): number {
+  const dx = to.x - from.x;
+  const dz = to.z - from.z;
+  return Math.atan2(-dx, -dz);
+}
+
+export function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function sameCell(
+  a: MinecraftNavigationVec3,
+  b: MinecraftNavigationVec3
+): boolean {
+  return (
+    Math.floor(a.x) === Math.floor(b.x) &&
+    Math.floor(a.y + 0.05) === Math.floor(b.y + 0.05) &&
+    Math.floor(a.z) === Math.floor(b.z)
+  );
+}
+
+/**
+ * Arrival distance in source semantics: coordinates are floored before the
+ * horizontal metric; `3d` also floors the vertical delta.
+ */
+export function arrivalDistance(
+  requested: MinecraftNavigationVec3,
+  metric: "horizontal" | "3d",
+  measured: MinecraftNavigationVec3
+): number {
+  const horizontal = Math.hypot(
+    Math.floor(measured.x) - Math.floor(requested.x),
+    Math.floor(measured.z) - Math.floor(requested.z)
+  );
+  return metric === "horizontal"
+    ? horizontal
+    : Math.hypot(
+        horizontal,
+        Math.floor(measured.y) - Math.floor(requested.y)
+      );
+}
+
+export function cellTargetStance(
+  cell: { readonly x: number; readonly z: number; readonly footY: number },
+  from: MinecraftNavigationVec3
+): MinecraftNavigationVec3 {
+  return vec(
+    from.x + (Math.floor(cell.x) - Math.floor(from.x)),
+    cell.footY,
+    from.z + (Math.floor(cell.z) - Math.floor(from.z))
+  );
+}

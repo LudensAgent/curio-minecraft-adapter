@@ -60,6 +60,24 @@ import {
   type SpatialMappingContext,
 } from "./ingest.ts";
 import {
+  probeRouteFrontier,
+  prepareRouteSections,
+  recordMeasuredStance,
+  searchRouteCandidate,
+  verifyRouteTransition,
+} from "./navigation.ts";
+import type {
+  MinecraftRouteFrontierRequest,
+  MinecraftRouteFrontierResult,
+  MinecraftRoutePreparation,
+  MinecraftRouteSearchRequest,
+  MinecraftRouteSearchResult,
+  MinecraftRouteSectionKey,
+  MinecraftRouteTransitionRequest,
+  MinecraftRouteTransitionVerdict,
+  MinecraftRouteVec3,
+} from "./navigation-types.ts";
+import {
   readMetricWindow,
   readTopologyNeighborhood,
   type SpatialReadRuntime,
@@ -133,6 +151,28 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
     readonly after?: string;
   }): MinecraftSpatialContainerAnchorPage;
   readDiagnostics(): MinecraftSpatialDiagnostics;
+  /** B09: bounded candidate search on this owner's map; never executable. */
+  searchRouteCandidate(
+    request: MinecraftRouteSearchRequest
+  ): Promise<MinecraftRouteSearchResult>;
+  /** B09: current-evidence verification for one declared transition. */
+  verifyRouteTransition(
+    request: MinecraftRouteTransitionRequest
+  ): Promise<MinecraftRouteTransitionVerdict>;
+  /** B09: bounded unknown-frontier probe inside a frozen corridor. */
+  probeRouteFrontier(
+    request: MinecraftRouteFrontierRequest
+  ): Promise<MinecraftRouteFrontierResult>;
+  /** B09: bounded section preparation with every lease released. */
+  prepareRouteSections(
+    sections: readonly MinecraftRouteSectionKey[],
+    signal?: AbortSignal
+  ): Promise<MinecraftRoutePreparation>;
+  /** B09: marks only a measured stance, never a route candidate. */
+  recordMeasuredStance(
+    position: MinecraftRouteVec3,
+    dim: string
+  ): { readonly recorded: boolean; readonly reason: string | null };
 }
 
 interface SubscriptionEntry {
@@ -971,6 +1011,8 @@ export function createMinecraftSpatialMemory(
       sourceEpoch: currentEpoch,
       sessionId,
       backendWorldId: resolved.backendWorldId,
+      adapterWorldIdentity: resolved.world.adapterWorldIdentity,
+      worldGeneration: resolved.world.generation,
       pendingChanges:
         session === null ? false : session.voxel.hasPendingChanges(),
       lastCheckpointId,
@@ -992,6 +1034,14 @@ export function createMinecraftSpatialMemory(
     ingestContainerFact,
     readContainerAnchors,
     readDiagnostics,
+    searchRouteCandidate: (request) => searchRouteCandidate(runtime(), request),
+    verifyRouteTransition: (request) =>
+      verifyRouteTransition(runtime(), request),
+    probeRouteFrontier: (request) => probeRouteFrontier(runtime(), request),
+    prepareRouteSections: (sections, signal) =>
+      prepareRouteSections(runtime(), sections, signal),
+    recordMeasuredStance: (position, dim) =>
+      recordMeasuredStance(runtime(), position, dim),
     createScope: scopeFor,
     createWorldBinding: () =>
       createSpatialWorldBinding(resolved, currentEpoch, sessionId),

@@ -133,6 +133,12 @@ export interface MinecraftSnapshotOptions {
   readonly radius?: number;
   /** Maximum nearby entities sampled. Defaults to 24 (max 64). */
   readonly maxEntities?: number;
+  /**
+   * B09: sample a bounded 3D block neighbourhood around the standing body
+   * (0 = none, 1 = one horizontal cell, 2 = two). These are `local_sensor`
+   * samples, not a current-view visibility claim.
+   */
+  readonly navigationSampleRadius?: 0 | 1 | 2;
 }
 
 /** The SDK surface needed to build a snapshot. */
@@ -176,6 +182,7 @@ const DEFAULT_MAX_ENTITIES = 24;
 const MAX_ENTITIES = 64;
 const MAX_INVENTORY_SLOTS = 46;
 const MAX_OBSERVATIONS = 200;
+const MAX_NAVIGATION_SAMPLES = 48;
 const CURSOR_DISTANCE = 4;
 const SNAPSHOT_DOMAINS: readonly MinecraftObservationDomain[] = Object.freeze([
   "environment",
@@ -498,6 +505,27 @@ function nearbyBlockObservation(
       observedAt
     );
   }
+  const properties = blockPropertiesOf(block);
+  if (properties !== null) {
+    // A complete state lets voxel geometry resolve stairs, slabs, doors and
+    // other property-dependent collision boxes. The name-only string form is
+    // retained for transports that do not expose block properties.
+    return observation(
+      {
+        key,
+        subject: { kind: "block", position: actual },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.blockAt",
+        value: {
+          type: "json",
+          schemaId: "minecraft.block_state.v1",
+          value: { name, properties },
+        },
+      },
+      observedAt
+    );
+  }
   return observation(
     {
       key,
@@ -509,6 +537,43 @@ function nearbyBlockObservation(
     },
     observedAt
   );
+}
+
+const MAX_BLOCK_PROPERTIES = 32;
+const MAX_BLOCK_PROPERTY_CHARS = 64;
+
+/**
+ * Reads the bounded block-state properties the SDK exposes. Returns `null`
+ * when the transport does not expose them, so the sample stays name-only
+ * rather than being asserted as a complete state.
+ */
+function blockPropertiesOf(block: unknown): Record<string, string> | null {
+  if (!isRecord(block) || typeof block.getProperties !== "function") {
+    return null;
+  }
+  let raw: unknown;
+  try {
+    raw = (block.getProperties as () => unknown)();
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw)) return null;
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_BLOCK_PROPERTIES) return null;
+  const properties: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    if (key.length === 0 || key.length > MAX_BLOCK_PROPERTY_CHARS) return null;
+    if (typeof value === "boolean" || typeof value === "number") {
+      properties[key] = String(value);
+      continue;
+    }
+    if (typeof value === "string" && value.length <= MAX_BLOCK_PROPERTY_CHARS) {
+      properties[key] = value;
+      continue;
+    }
+    return null;
+  }
+  return Object.freeze(properties);
 }
 
 function gameVersionObservations(
@@ -1303,6 +1368,49 @@ export function captureMinecraftSnapshot(
     observations.push(
       nearbyBlockObservation("world.body_cell_block", bot, bodyCellPosition, observedAt)
     );
+    const sampleRadius = Math.min(
+      2,
+      Math.max(0, Math.floor(input.options?.navigationSampleRadius ?? 0))
+    );
+    if (sampleRadius > 0) {
+      const sampled = new Set<string>();
+      for (const item of observations) {
+        if (item.subject.kind === "block") {
+          sampled.add(
+            `${item.subject.position.x},${item.subject.position.y},${item.subject.position.z}`
+          );
+        }
+      }
+      const feetY = Math.floor(position.y + 0.05);
+      const baseX = Math.floor(position.x);
+      const baseZ = Math.floor(position.z);
+      let added = 0;
+      outer: for (let dx = -sampleRadius; dx <= sampleRadius; dx += 1) {
+        for (let dz = -sampleRadius; dz <= sampleRadius; dz += 1) {
+          for (let dy = -1; dy <= 2; dy += 1) {
+            if (added >= MAX_NAVIGATION_SAMPLES) break outer;
+            if (observations.length >= MAX_OBSERVATIONS) break outer;
+            const cell = Object.freeze({
+              x: baseX + dx,
+              y: feetY + dy,
+              z: baseZ + dz,
+            });
+            const key = `${cell.x},${cell.y},${cell.z}`;
+            if (sampled.has(key)) continue;
+            observations.push(
+              nearbyBlockObservation(
+                `world.nav_block.${key}`,
+                bot,
+                cell,
+                observedAt
+              )
+            );
+            sampled.add(key);
+            added += 1;
+          }
+        }
+      }
+    }
   } else {
     observations.push(
       observation(

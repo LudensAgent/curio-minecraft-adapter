@@ -192,6 +192,69 @@ surface, and the B06 durable operation ledger:
   This backend contract gap is recorded in the migration ledger. No room, cave,
   fortress or building interpretation is performed here, and no spatial
   query is registered as an L6 Skill or LLM Tool.
+- B09 adds an opt-in `@ludens/minecraft-adapter/navigation` entry with one
+  owner-scoped Navigation Coordinator for `travelTo` and `exploreToward`. Both
+  freeze the delegation, scope, start pose, budget, allowed modes and
+  cancellation before searching; share bounded current-evidence route search,
+  live-edge verification, one B05 segment at a time, measured post-movement
+  state, spatial ingestion, cumulative budget and continuation; and keep
+  distinct task predicates. `travelTo` reports `ARRIVED` only from a measured
+  stance that satisfies the original exact/near/reach predicate. `exploreToward`
+  requires a caller-supplied bearing and lateral authorization, treats the
+  unknown frontier as a probe target rather than an open path, and never
+  changes direction on its own. Reaching the requested distance is reported as
+  a real `STOPPED/distance_met`, not as exploration success; `EXPLORED` is
+  reserved for `until-visible`, which currently requires the crosshair target
+  (`view.target_entity`, `current_view`). A nearby `local_sensor` entity alone
+  never satisfies visibility.
+- Cancellation, scope and budget are dispatch guards, not after-the-fact
+  classifications: a pre-cancelled signal performs no search or action; a
+  world/dimension/epoch/session/environment change during search, verification
+  or between `look` and `pressKeys` blocks the write; distance and action
+  budgets are checked before each dispatch. A dispatched movement is measured
+  on success, cancel, blocked and failure paths, so real partial displacement
+  is charged; an unmeasurable displacement is reported as unknown, never as
+  zero.
+- An action that returns `unknown`, an unconfirmed control release or an
+  unknown effect boundary locks body control for this owner. Further
+  delegations return `BLOCKED/unknown_recovery_required` and continuation is
+  ineligible until composition/L4 explicitly reconciles the exact action id
+  through `acknowledgeUnknownAction`, which clears only when its injected
+  `reconcileUnknownAction` returns the same action id and resolution. This is
+  an owner-scoped recovery gate, not a second ledger, and it does not survive a
+  new owner/process. Reusing a `delegationId`
+  without a valid continuation is rejected; only continuation may extend a
+  budget, never reset it.
+- Navigation search runs through a narrow seam on the same B08 spatial owner:
+  the owner executes `searchLandRouteAsync` on its existing `VoxelMap`, loads
+  at most a bounded set of committed Sections through its own
+  `WorkingSetManager`, releases every lease, and returns detached immutable
+  candidates with `executable: false` and `needsRevalidation: true`. A route
+  whose first transition rests on stale, expired, foreign-session or unobserved
+  evidence is downgraded from `FOUND`; every segment also re-verifies its live
+  edge, support, hazard and revision before a B05 action. The freshness gate
+  covers the full 0.6 x 1.8 body footprint and sweep; observed halo cells must
+  also be current, while unobserved halo cells are left to the geometry
+  evaluator's neighbour gaps.
+- The coordinator ingests its first measured snapshot into the same spatial
+  owner and requests a bounded `navigationSampleRadius` block sample
+  (`local_sensor`, at most 48 cells) so a cold library can obtain the current
+  head, support and next-step cells. It does not scan the world or treat
+  unread cells as air.
+- Supported segment geometry follows the backend's actual candidates: unit
+  walk/step/drop (including diagonal and half-block step), multi-block drops up
+  to four blocks, and same-height jumps of one or two blocks. Ladder candidates
+  stop with an explicit capability reason instead of re-searching. Step, jump
+  and drop execution still uses bounded `look`/`pressKeys` and measured
+  verification; physical reliability is unverified without E4.
+- Navigation never digs, places, changes tools or materials, chooses a
+  destination/bearing, or creates a second VoxelMap, path search, Operation
+  Ledger, Executor or SQLite session. Each segment uses the local B05
+  `look`/`moveStep`/`pressKeys` surface. A formal public navigation Base invoke
+  with one L4 `operationId` and B06 persistence is still composition work;
+  internal segments carry local action/segment ids and evidence, not a second
+  ledger. `editAuthorization` accepts only `false`/absent; authorized make-way
+  construction remains for a later batch.
 
 Mineflayer 4.39.0 returns `null` from `blockAtCursor`/`entityAtCursor` when
 pitch or yaw is exactly zero or the entity height is missing. The snapshot
@@ -362,6 +425,41 @@ old-epoch observations and call sites are rejected, while the persistent cells
 remain. A new world generation must use a
 new database path or backend world id and must not reuse the old facts.
 
+### Navigation
+
+```ts
+import { createMinecraftNavigation } from "@ludens/minecraft-adapter/navigation";
+
+// The same spatial owner built above; navigation never opens another session.
+const navigation = createMinecraftNavigation({ body: adapter, spatial });
+
+const travelled = await navigation.travelTo({
+  delegationId: "delegation:goto-base",
+  target: { kind: "cell", position: { x: 120, y: 68, z: -40 } },
+  arrival: { kind: "near", radius: 1, metric: "3d" },
+  budget: { maxWallTimeMs: 90_000, maxSegments: 64 },
+});
+// ARRIVED only from a measured stance. PARTIAL/BLOCKED/CANCELLED/... return the
+// real last position, trace, segments, B05 receipts and remaining budget.
+
+const explored = await navigation.exploreToward({
+  delegationId: "delegation:east",
+  direction: "E",
+  distance: 48,
+  maxLateral: 6,
+  stop: { kind: "until-visible", target: "village", maxDistance: 32 },
+});
+// The caller chooses the bearing; the corridor, distance and stop are frozen.
+// Unknown frontier probes never become OPEN segments.
+
+await spatial.checkpoint();
+await navigation.cancel(); // aborts the active delegation, not a new one
+```
+
+Navigation is an opt-in subpath. It requires the initialized spatial owner and
+the same adapter world/epoch; without them every call reports `UNAVAILABLE`
+instead of falling back to another pathfinder.
+
 ### Durable L4 operations
 
 ```ts
@@ -432,7 +530,11 @@ The package builds ESM JavaScript and declarations into `dist/`:
 
 - `.`: `dist/index.js` (`types`: `dist/index.d.ts`)
 - `./spatial`: `dist/spatial/index.js` (`types`: `dist/spatial/index.d.ts`);
-  the L5.4 `SpatialFactsPort` implementation and spatial ingestion surface
+  the L5.4 `SpatialFactsPort` implementation, spatial ingestion and the
+  bounded route-search/verification/frontier seam
+- `./navigation`: `dist/navigation/index.js` (`types`:
+  `dist/navigation/index.d.ts`); the B09 Navigation Coordinator, 1.20.1 land
+  rules and task contracts
 - `./assets/ludens.game.json`: the declaration asset, usable with
   `import.meta.resolve` and `fs.readFile`
 - `./schema/ludens-game-manifest.schema.json`: the frozen draft 2020-12
@@ -454,7 +556,9 @@ authorize execution.
 Ludens and the spatial backend are not published. `@ludens/core`,
 `@ludens/execution`, `@ludens/cognitive-resources`,
 `curio-minecraft-3d-memory` and `better-sqlite3` are optional peers; only a
-consumer that imports the corresponding entry needs them. To build the
+consumer that imports the corresponding entry needs them. `prismarine-block`
+(`1.23.0`, already locked under Mineflayer) is a direct runtime dependency for
+the 1.20.1 block-state collision shapes used by the navigation entry. To build the
 package from fixed artifacts:
 
 ```bash
@@ -526,11 +630,18 @@ node --test --experimental-test-coverage "test/**/*.test.ts"
 node scripts/benchmark-b08-spatial.mjs   # offline replay, after npm run build
 ```
 
-Coverage after B08 (`npm test`: 605/605; one sampled spatial-only run):
-`src/spatial/read.ts` 100.00/97.08/100.00, `validate.ts`
-100.00/98.39/100.00, `ingest.ts` 100.00/95.88/100.00, `scope.ts`
-98.03/96.30/100.00, `types.ts` 100.00/100.00/100.00, `index.ts`
-100.00/100.00/100.00, and `memory.ts` 97.39/90.50/92.73. The B08 memory gap
+Coverage after B09 repair (`npm test`: 679/679; one sampled run):
+`src/navigation/coordinates.ts` 100.00/100.00/100.00, `index.ts`
+100.00/100.00/100.00, `budget.ts` 100.00/91.94/100.00, `observation.ts`
+99.52/71.95/100.00, `rules.ts` 97.21/96.15/100.00, `segment.ts`
+98.37/86.67/100.00, `coordinator.ts` 93.85/85.52/92.98, the spatial
+route seam `navigation.ts` 92.36/87.50/95.65 and `perception/snapshot.ts`
+99.11/97.74/100.00. The B09 coordinator gap is
+concentrated in defensive request shapes, rarely used terminal-status branches,
+additional public-result fields, and the BUSY fallback result. The spatial
+seam gap is malformed-input and backend-failure branches that require fault
+injection beyond the real session. The repository total is 95.35/87.98/95.81.
+The B08 memory gap
 is confined to defensive persistence/race paths: a session disappearing
 between admission and execution, an unexpected backend observe rejection, a
 failing `markModified`, a container-store exception, change-queue overflow,

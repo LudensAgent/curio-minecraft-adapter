@@ -1,0 +1,1482 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type { MinecraftActionResult } from "../src/actions/types.ts";
+import { createMinecraftNavigation } from "../src/navigation/index.ts";
+import type {
+  MinecraftNavigationSpatialPort,
+  MinecraftNavigationVec3,
+} from "../src/navigation/index.ts";
+import type {
+  MinecraftRouteFrontierRequest,
+  MinecraftRouteFrontierResult,
+  MinecraftRouteSearchRequest,
+  MinecraftRouteSearchResult,
+  MinecraftRouteTransition,
+  MinecraftRouteTransitionRequest,
+  MinecraftRouteTransitionVerdict,
+} from "../src/spatial/navigation-types.ts";
+import {
+  ADAPTER_WORLD_IDENTITY,
+  EPOCH,
+} from "./fixtures/spatial-fixtures.ts";
+import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
+import { createFakeBody } from "./fixtures/navigation-body.ts";
+
+function transition(
+  kind: "walk" | "step" | "drop" | "jump" | "ladder",
+  from: MinecraftNavigationVec3,
+  to: MinecraftNavigationVec3
+): MinecraftRouteTransition {
+  return Object.freeze({ kind, from, to, cost: 1, hazards: Object.freeze([]) });
+}
+
+function walkRoute(
+  feet: MinecraftNavigationVec3,
+  cells: number,
+  target = feet
+): MinecraftRouteSearchResult {
+  const transitions: MinecraftRouteTransition[] = [];
+  const points: MinecraftNavigationVec3[] = [{ ...feet }];
+  for (let index = 1; index <= cells; index += 1) {
+    const from = { x: feet.x + index - 1, y: feet.y, z: feet.z };
+    const to = { x: feet.x + index, y: feet.y, z: feet.z };
+    transitions.push(transition("walk", from, to));
+    points.push(to);
+  }
+  return Object.freeze({
+    status: "FOUND",
+    assurance: "geometry_only",
+    evidenceMode: "current",
+    executable: false,
+    needsRevalidation: true,
+    from: { ...feet },
+    target: { ...target },
+    arrival: { kind: "near" as const, radius: 0.75 },
+    goalMetric: "3d",
+    points: Object.freeze(points),
+    transitions: Object.freeze(transitions),
+    cost: cells,
+    boundaries: Object.freeze([]),
+    prefix: null,
+    corridorLimited: false,
+    unavailableSections: Object.freeze([]),
+    reason: "found",
+    budget: null,
+    evaluatedAt: NAVIGATION_NOW,
+    stats: Object.freeze({
+      nodesReached: cells,
+      nodesExpanded: cells,
+      edgesEvaluated: cells,
+      surfaceReads: cells,
+      sectionsRead: 1,
+      staleReads: 0,
+      corridorSkipped: 0,
+      boundariesTruncated: false,
+      durationMs: 0,
+      yieldCount: 0,
+      maxSyncSliceMs: 0,
+    }),
+    preparation: null,
+    searches: 1,
+  });
+}
+
+function searchStatus(
+  status: MinecraftRouteSearchResult["status"],
+  reason = status
+): MinecraftRouteSearchResult {
+  return Object.freeze({
+    ...walkRoute({ x: 0.5, y: 64, z: 0.5 }, 0),
+    status,
+    reason,
+  });
+}
+
+function openVerdict(
+  status: MinecraftRouteTransitionVerdict["status"] = "OPEN"
+): MinecraftRouteTransitionVerdict {
+  return Object.freeze({
+    status,
+    assurance: "geometry_only",
+    executable: false,
+    kind: "walk",
+    from: { x: 0.5, y: 64, z: 0.5 },
+    to: { x: 1.5, y: 64, z: 0.5 },
+    reasons: Object.freeze(
+      status === "OPEN"
+        ? []
+        : [
+            Object.freeze({
+              kind: status.toLowerCase(),
+              detail: "scripted",
+              cells: Object.freeze([]),
+            }),
+          ]
+    ),
+    hazards: Object.freeze([]),
+    dependencies: Object.freeze([]),
+    validUntil: NAVIGATION_NOW,
+    evaluatedAt: NAVIGATION_NOW,
+    preparation: null,
+  });
+}
+
+function diagnostics(
+  overrides: Partial<{
+    initialized: boolean;
+    closed: boolean;
+    sourceEpoch: number;
+    sessionId: string;
+    backendWorldId: string;
+    adapterWorldIdentity: string;
+    worldGeneration: string;
+  }> = {}
+) {
+  return Object.freeze({
+    initialized: true,
+    closed: false,
+    sourceEpoch: EPOCH,
+    sessionId: "scripted-session",
+    backendWorldId: "scripted-backend",
+    adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+    worldGeneration: "gen-1",
+    pendingChanges: false,
+    lastCheckpointId: null,
+    changeSubscriptions: 0,
+    changeBatchesDelivered: 0,
+    changeBatchesDropped: 0,
+    changeDeliveryErrors: 0,
+    ingestionRejections: 0,
+    ...overrides,
+  });
+}
+
+interface ScriptedSpatial extends MinecraftNavigationSpatialPort {
+  readonly calls: {
+    search: number;
+    verify: number;
+    probe: number;
+    ingest: number;
+    stance: number;
+  };
+  setSearch(handler: (request: MinecraftRouteSearchRequest) => MinecraftRouteSearchResult): void;
+  setVerify(handler: (request: MinecraftRouteTransitionRequest) => MinecraftRouteTransitionVerdict): void;
+  setProbe(handler: (request: MinecraftRouteFrontierRequest) => Promise<MinecraftRouteFrontierResult>): void;
+  setDiagnostics(handler: () => ReturnType<typeof diagnostics>): void;
+}
+
+function createScriptedSpatial(): ScriptedSpatial {
+  const calls = { search: 0, verify: 0, probe: 0, ingest: 0, stance: 0 };
+  let searchHandler = (request: MinecraftRouteSearchRequest) => {
+    const distance = Math.abs(request.target.x - request.body.feet.x);
+    const cells = Math.max(1, Math.min(8, Math.round(distance)));
+    return walkRoute(request.body.feet, cells, request.target);
+  };
+  let verifyHandler = (_request: MinecraftRouteTransitionRequest) => openVerdict();
+  let probeHandler = async (_request: MinecraftRouteFrontierRequest): Promise<MinecraftRouteFrontierResult> => Object.freeze({
+    frontier: null,
+    scan: Object.freeze({
+      columns: 0,
+      cells: 0,
+      knownBlocked: 0,
+      unknown: 0,
+      stale: 0,
+      unsupported: 0,
+      notResident: 0,
+    }),
+    truncated: false,
+    reason: "none",
+    preparation: null,
+  });
+  let diagnosticsHandler = () => diagnostics();
+  return {
+    calls,
+    setSearch(handler) {
+      searchHandler = handler;
+    },
+    setVerify(handler) {
+      verifyHandler = handler;
+    },
+    setProbe(handler) {
+      probeHandler = handler;
+    },
+    setDiagnostics(handler) {
+      diagnosticsHandler = handler;
+    },
+    async searchRouteCandidate(request) {
+      calls.search += 1;
+      return searchHandler(request);
+    },
+    async verifyRouteTransition(request) {
+      calls.verify += 1;
+      return verifyHandler(request);
+    },
+    async probeRouteFrontier(request) {
+      calls.probe += 1;
+      return probeHandler(request);
+    },
+    recordMeasuredStance() {
+      calls.stance += 1;
+      return Object.freeze({ recorded: true, reason: null });
+    },
+    readDiagnostics: () => diagnosticsHandler(),
+    async ingestSnapshot() {
+      calls.ingest += 1;
+      return Object.freeze({
+        accepted: 1,
+        superseded: 0,
+        attempted: 1,
+        rejected: 0,
+        rejections: Object.freeze([]),
+        changedSections: 0,
+        changedCells: 1,
+        gaps: 0,
+        ok: true,
+      });
+    },
+  };
+}
+
+function receipt(
+  status: MinecraftActionResult["status"],
+  stopReason: string | null = null,
+  actionType: MinecraftActionResult["actionType"] = "move_step"
+): MinecraftActionResult {
+  return Object.freeze({
+    actionId: `scripted-${Math.random().toString(36).slice(2)}`,
+    actionType,
+    status,
+    acceptedAt: NAVIGATION_NOW,
+    startedAt: NAVIGATION_NOW,
+    returnedAt: NAVIGATION_NOW,
+    sourceEpoch: EPOCH,
+    environmentRevision: "fixture-env:overworld",
+    dimension: "overworld",
+    target: null,
+    inputs: {},
+    sdkOutcome: "returned",
+    observedOutcome: status === "completed" ? "confirmed" : "unknown",
+    stopReason,
+    expectedEffects: [],
+    observedEffects: [],
+    effectsKnown: status === "completed",
+    attribution: status === "completed" ? "exact_target_effect" : "unknown",
+    beforeCaptureId: null,
+    afterCaptureId: null,
+    sourceEventIds: [],
+    eventSequences: [],
+    evidenceRefs: [],
+    resourceChanges: [],
+    controlState: null,
+    diagnostics: [],
+    summary: status,
+  });
+}
+
+function navigationFor(
+  body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } }),
+  spatial: ScriptedSpatial = createScriptedSpatial(),
+  now = () => NAVIGATION_NOW
+) {
+  return createMinecraftNavigation({ body, spatial, now });
+}
+
+test("travel request validation returns structured failures", async () => {
+  const cases: readonly [string, Record<string, unknown>][] = [
+    ["empty delegation id", { delegationId: "" }],
+    ["missing target", { delegationId: "d" }],
+    [
+      "bad target kind",
+      {
+        delegationId: "d",
+        target: { kind: "somewhere", position: { x: 1, y: 64, z: 1 } },
+      },
+    ],
+    [
+      "non-finite position",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: Number.NaN, y: 64, z: 1 } },
+      },
+    ],
+    [
+      "non-integer cell",
+      {
+        delegationId: "d",
+        target: { kind: "cell", position: { x: 1.5, y: 64, z: 1 } },
+      },
+    ],
+    [
+      "empty expected block",
+      {
+        delegationId: "d",
+        target: { kind: "reach-block", position: { x: 1, y: 64, z: 1 }, expectedBlock: "" },
+      },
+    ],
+    [
+      "near without radius",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        arrival: { kind: "near" },
+      },
+    ],
+    [
+      "negative near radius",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        arrival: { kind: "near", radius: -1 },
+      },
+    ],
+    [
+      "bad arrival kind",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        arrival: { kind: "circle" },
+      },
+    ],
+    [
+      "reach target with exact arrival",
+      {
+        delegationId: "d",
+        target: { kind: "reach-block", position: { x: 1, y: 64, z: 1 } },
+        arrival: { kind: "exact" },
+      },
+    ],
+    [
+      "feet target with reach arrival",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        arrival: { kind: "reach-block" },
+      },
+    ],
+    [
+      "empty modes",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        allowedModes: [],
+      },
+    ],
+    [
+      "unsupported mode",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        allowedModes: ["ladder"],
+      },
+    ],
+    [
+      "dig authorization",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        editAuthorization: { dig: true },
+      },
+    ],
+    [
+      "invalid budget",
+      {
+        delegationId: "d",
+        target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+        budget: { maxSegments: 0 },
+      },
+    ],
+  ];
+  const spatial = createScriptedSpatial();
+  const navigation = navigationFor(undefined, spatial);
+  for (const [label, request] of cases) {
+    const result = await navigation.travelTo(request as never);
+    assert.equal(result.status, "FAILED", label);
+    assert.ok(
+      result.stopReason === "invalid_request" ||
+        result.stopReason.startsWith("invalid_budget"),
+      `${label}: ${result.stopReason}`
+    );
+    assert.equal(result.segments.length, 0, label);
+  }
+  assert.equal(spatial.calls.search, 0);
+});
+
+test("explore request validation returns structured failures", async () => {
+  const cases: readonly [string, Record<string, unknown>][] = [
+    ["empty delegation id", { delegationId: "" }],
+    ["missing direction", { delegationId: "d", distance: 4, maxLateral: 1 }],
+    ["bad direction", { delegationId: "d", direction: "UP", distance: 4, maxLateral: 1 }],
+    ["zero distance", { delegationId: "d", direction: "E", distance: 0, maxLateral: 1 }],
+    ["negative lateral", { delegationId: "d", direction: "E", distance: 4, maxLateral: -1 }],
+    [
+      "bad until-visible target",
+      {
+        delegationId: "d",
+        direction: "E",
+        distance: 4,
+        maxLateral: 1,
+        stop: { kind: "until-visible", target: "" },
+      },
+    ],
+    [
+      "bad stop kind",
+      {
+        delegationId: "d",
+        direction: "E",
+        distance: 4,
+        maxLateral: 1,
+        stop: { kind: "forever" },
+      },
+    ],
+    [
+      "bad frontier policy",
+      {
+        delegationId: "d",
+        direction: "E",
+        distance: 4,
+        maxLateral: 1,
+        unknownFrontierPolicy: "explore",
+      },
+    ],
+    [
+      "place authorization",
+      {
+        delegationId: "d",
+        direction: "E",
+        distance: 4,
+        maxLateral: 1,
+        editAuthorization: { place: true },
+      },
+    ],
+    [
+      "invalid budget",
+      {
+        delegationId: "d",
+        direction: "E",
+        distance: 4,
+        maxLateral: 1,
+        budget: { maxActions: 0 },
+      },
+    ],
+  ];
+  const spatial = createScriptedSpatial();
+  const navigation = navigationFor(undefined, spatial);
+  for (const [label, request] of cases) {
+    const result = await navigation.exploreToward(request as never);
+    assert.equal(result.status, "FAILED", label);
+    assert.ok(
+      result.stopReason === "invalid_request" ||
+        result.stopReason.startsWith("invalid_budget"),
+      `${label}: ${result.stopReason}`
+    );
+  }
+  assert.equal(spatial.calls.search, 0);
+});
+
+test("an unavailable or mismatched spatial owner is reported, not bypassed", async () => {
+  const cases = [
+    ["not initialized", { initialized: false }],
+    ["closed", { closed: true }],
+    ["world mismatch", { adapterWorldIdentity: "other-world" }],
+    ["epoch mismatch", { sourceEpoch: EPOCH + 1 }],
+  ] as const;
+  for (const [label, overrides] of cases) {
+    const spatial = createScriptedSpatial();
+    spatial.setDiagnostics(() => diagnostics(overrides));
+    const navigation = navigationFor(undefined, spatial);
+    const result = await navigation.travelTo({
+      delegationId: "d",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+    });
+    assert.equal(result.status, "UNAVAILABLE", label);
+    assert.equal(spatial.calls.search, 0, label);
+  }
+  const unknownDimension = navigationFor(
+    createFakeBody({ identity: { dimension: "unknown" } }),
+    createScriptedSpatial()
+  );
+  const result = await unknownDimension.travelTo({
+    delegationId: "d",
+    target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "UNAVAILABLE");
+});
+
+test("search terminal states map to explicit travel statuses", async () => {
+  const expectations: readonly [
+    MinecraftRouteSearchResult["status"],
+    string
+  ][] = [
+    ["INSUFFICIENT_EVIDENCE", "INSUFFICIENT_EVIDENCE"],
+    ["NO_PATH_IN_MEMORY", "NO_PATH"],
+    ["UNSUPPORTED", "BLOCKED"],
+    ["INVALIDATED", "BUDGET_EXHAUSTED"],
+    ["BUDGET_EXHAUSTED", "BUDGET_EXHAUSTED"],
+    ["CANCELLED", "CANCELLED"],
+  ];
+  for (const [status, expected] of expectations) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(() => searchStatus(status));
+    const navigation = navigationFor(undefined, spatial);
+    const result = await navigation.travelTo({
+      delegationId: "d",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+    });
+    assert.equal(result.status, expected, status);
+  }
+});
+
+test("a stale live edge causes bounded replanning before a budget stop", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setVerify(() => openVerdict("STALE"));
+  const navigation = navigationFor(undefined, spatial, () => NAVIGATION_NOW);
+  const result = await navigation.travelTo({
+    delegationId: "d",
+    target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+    budget: { maxReplans: 2 },
+  });
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxReplans");
+  assert.equal(result.segments.length, 0);
+  assert.equal(result.evidence.spatialSearchRuns.length, 2);
+});
+
+test("action outcomes are classified without dispatching a second segment", async () => {
+  const cases: readonly [
+    string,
+    (request: {
+      readonly signal?: AbortSignal;
+    }) => Promise<MinecraftActionResult>,
+    string
+  ][] = [
+    ["failed", async () => receipt("failed"), "BLOCKED"],
+    ["unknown", async () => receipt("unknown"), "BLOCKED"],
+    ["cancelled", async () => receipt("cancelled"), "CANCELLED"],
+    [
+      "blocked",
+      async () => receipt("partial", "blocked"),
+      "BLOCKED",
+    ],
+    [
+      "lateral",
+      async () => receipt("partial", "lateral_deviation"),
+      "BLOCKED",
+    ],
+  ];
+  for (const [label, move, expected] of cases) {
+    const spatial = createScriptedSpatial();
+    const navigation = navigationFor(
+      createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        move: move as never,
+      }),
+      spatial
+    );
+    const result = await navigation.travelTo({
+      delegationId: "d",
+      target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    });
+    assert.equal(result.status, expected, label);
+    assert.equal(result.segments.length, 1, label);
+    assert.equal(spatial.calls.search, 1, label);
+  }
+});
+
+test("verification budget, distance and wall time stop the delegation", async () => {
+  const verification = createScriptedSpatial();
+  const navVerify = navigationFor(undefined, verification);
+  const verifyResult = await navVerify.travelTo({
+    delegationId: "v",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    budget: { maxVerifications: 1 },
+  });
+  assert.equal(verifyResult.status, "BUDGET_EXHAUSTED");
+
+  const distance = createScriptedSpatial();
+  const navDistance = navigationFor(undefined, distance);
+  const distanceResult = await navDistance.travelTo({
+    delegationId: "d",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    budget: { maxDistance: 0.5 },
+  });
+  assert.equal(distanceResult.status, "BUDGET_EXHAUSTED");
+
+  let tick = 0;
+  const timed = navigationFor(undefined, createScriptedSpatial(), () => {
+    tick += 10_000;
+    return NAVIGATION_NOW + tick;
+  });
+  const timedResult = await timed.travelTo({
+    delegationId: "t",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    budget: { maxWallTimeMs: 1 },
+  });
+  assert.equal(timedResult.status, "TIMEOUT", timedResult.summary);
+});
+
+test("explore probes a bounded frontier after an evidence gap", async () => {
+  const spatial = createScriptedSpatial();
+  let searches = 0;
+  spatial.setSearch((request) => {
+    searches += 1;
+    if (searches === 1) return searchStatus("INSUFFICIENT_EVIDENCE");
+    return walkRoute(request.body.feet, 2, request.target);
+  });
+  let ingestAtProbe = 0;
+  spatial.setProbe(async () => {
+    ingestAtProbe = spatial.calls.ingest;
+    return Object.freeze({
+      frontier: Object.freeze({
+        feet: Object.freeze({ x: 2.5, y: 64, z: 0.5 }),
+        cell: Object.freeze({ x: 2, y: 64, z: 0 }),
+        along: 2,
+        lateral: 0,
+        unknownNeighbors: 1,
+      }),
+      scan: Object.freeze({
+        columns: 1,
+        cells: 1,
+        knownBlocked: 0,
+        unknown: 0,
+        stale: 0,
+        unsupported: 0,
+        notResident: 0,
+      }),
+      truncated: false,
+      reason: "frontier found",
+      preparation: null,
+    });
+  });
+  const navigation = navigationFor(undefined, spatial);
+  const result = await navigation.exploreToward({
+    delegationId: "e",
+    direction: "E",
+    distance: 4,
+    maxLateral: 1,
+  });
+  assert.ok(result.frontier.probes >= 1);
+  assert.ok(result.segments.length >= 1);
+  assert.ok(result.progress.along > 0);
+  assert.ok(spatial.calls.search >= 2);
+  assert.ok(ingestAtProbe >= 1, "the pre-probe snapshot must be ingested");
+  assert.ok(spatial.calls.ingest >= 2, "the next loop must ingest its fresh snapshot");
+});
+
+test("explore stops at a frontier when probing is disabled or exhausted", async () => {
+  const stopPolicy = createScriptedSpatial();
+  stopPolicy.setSearch(() => searchStatus("INSUFFICIENT_EVIDENCE"));
+  const navStop = navigationFor(undefined, stopPolicy);
+  const stopped = await navStop.exploreToward({
+    delegationId: "e",
+    direction: "E",
+    distance: 4,
+    maxLateral: 1,
+    unknownFrontierPolicy: "stop",
+  });
+  assert.equal(stopped.status, "INSUFFICIENT_EVIDENCE");
+  assert.equal(stopPolicy.calls.probe, 0);
+
+  const exhausted = createScriptedSpatial();
+  exhausted.setSearch(() => searchStatus("INSUFFICIENT_EVIDENCE"));
+  exhausted.setProbe(async () =>
+    Object.freeze({
+      frontier: Object.freeze({
+        feet: Object.freeze({ x: 2.5, y: 64, z: 0.5 }),
+        cell: Object.freeze({ x: 2, y: 64, z: 0 }),
+        along: 2,
+        lateral: 0,
+        unknownNeighbors: 1,
+      }),
+      scan: Object.freeze({
+        columns: 1,
+        cells: 1,
+        knownBlocked: 0,
+        unknown: 0,
+        stale: 0,
+        unsupported: 0,
+        notResident: 0,
+      }),
+      truncated: false,
+      reason: "frontier found",
+      preparation: null,
+    })
+  );
+  const navExhausted = navigationFor(undefined, exhausted);
+  const exhaustedResult = await navExhausted.exploreToward({
+    delegationId: "e",
+    direction: "E",
+    distance: 4,
+    maxLateral: 1,
+    budget: { maxFrontierProbes: 1 },
+  });
+  assert.equal(exhaustedResult.status, "BUDGET_EXHAUSTED");
+  assert.equal(exhausted.calls.probe, 1);
+});
+
+test("explore reports lateral drift and descent without correcting them", async () => {
+  let body: ReturnType<typeof createFakeBody>;
+  const drifting = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    move: async () => {
+      body.setPosition({ x: 4.5, y: 64, z: 1.0 });
+      return receipt("completed");
+    },
+  });
+  body = drifting;
+  const driftNav = navigationFor(drifting, createScriptedSpatial());
+  const drift = await driftNav.exploreToward({
+    delegationId: "e",
+    direction: "E",
+    distance: 4,
+    maxLateral: 0,
+  });
+  assert.equal(drift.status, "BLOCKED");
+  assert.equal(drift.stopReason, "lateral_drift");
+  assert.ok(drift.progress.lateral > 0);
+
+  let descending: ReturnType<typeof createFakeBody>;
+  const down = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    move: async () => {
+      descending.setPosition({ x: 4.5, y: 63, z: 0.5 });
+      return receipt("completed");
+    },
+  });
+  descending = down;
+  const descentNav = navigationFor(down, createScriptedSpatial());
+  const descent = await descentNav.exploreToward({
+    delegationId: "e",
+    direction: "E",
+    distance: 4,
+    maxLateral: 1,
+    maxDescent: 0,
+  });
+  assert.equal(descent.status, "BLOCKED");
+  assert.equal(descent.stopReason, "descent_limit");
+});
+
+test("continuation rejects unknown, completed, mismatched and reduced delegations", async () => {
+  const spatial = createScriptedSpatial();
+  const navigation = navigationFor(undefined, spatial);
+  const unknown = await navigation.travelTo({
+    delegationId: "missing",
+    target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+    continuation: { delegationId: "missing" },
+  });
+  assert.equal(unknown.status, "FAILED");
+  assert.equal(unknown.stopReason, "unknown_continuation");
+
+  const arrived = await navigation.travelTo({
+    delegationId: "done",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(arrived.status, "ARRIVED");
+  const completed = await navigation.travelTo({
+    delegationId: "done",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+    continuation: { delegationId: "done" },
+  });
+  assert.equal(completed.stopReason, "delegation_completed");
+
+  const mismatch = await navigation.travelTo({
+    delegationId: "done",
+    target: { kind: "feet", position: { x: 5.5, y: 64, z: 0.5 } },
+    continuation: { delegationId: "done" },
+  });
+  assert.equal(mismatch.status, "FAILED");
+
+  const kindMismatch = await navigation.exploreToward({
+    delegationId: "done",
+    direction: "E",
+    distance: 2,
+    maxLateral: 1,
+    continuation: { delegationId: "done" },
+  });
+  assert.equal(kindMismatch.status, "FAILED");
+
+  const budgetStop = await navigation.travelTo({
+    delegationId: "budget",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    budget: { maxSegments: 1 },
+  });
+  assert.equal(budgetStop.status, "BUDGET_EXHAUSTED");
+  const reduction = await navigation.travelTo({
+    delegationId: "budget",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    continuation: {
+      delegationId: "budget",
+      extendBudget: { maxSegments: 0.5 as unknown as number },
+    },
+  });
+  assert.equal(reduction.status, "FAILED");
+  assert.ok(reduction.stopReason.startsWith("invalid_budget_extension"));
+});
+
+test("a busy explore request keeps the caller's direction in its rejection", async () => {
+  const slow = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    slowMoveMs: 200,
+    halfMoveThenWait: true,
+  });
+  const navigation = navigationFor(slow, createScriptedSpatial());
+  const first = navigation.travelTo({
+    delegationId: "busy-travel",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+  });
+  const busy = await navigation.exploreToward({
+    delegationId: "busy-explore",
+    direction: "E",
+    distance: 4,
+    maxLateral: 2,
+  });
+  assert.equal(busy.status, "BUSY");
+  assert.equal(busy.direction, "E");
+  assert.equal(busy.distance, 4);
+  assert.equal(busy.maxLateral, 2);
+  assert.equal(busy.segments.length, 0);
+  await first;
+});
+
+test("a continuation is invalid after the source epoch or world changes", async () => {
+  const spatial = createScriptedSpatial();
+  const identity = {
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    dimension: "overworld",
+    sourceEpoch: EPOCH,
+    environmentRevision: "fixture-env:overworld",
+  };
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    identity,
+  });
+  const navigation = navigationFor(body, spatial);
+  const target = { kind: "feet" as const, position: { x: 20.5, y: 64, z: 0.5 } };
+  const stopped = await navigation.travelTo({
+    delegationId: "scope-cont",
+    target,
+    budget: { maxSegments: 1 },
+  });
+  assert.equal(stopped.status, "BUDGET_EXHAUSTED");
+  identity.sourceEpoch = EPOCH + 1;
+  spatial.setDiagnostics(() => diagnostics({ sourceEpoch: EPOCH + 1 }));
+  const rejected = await navigation.travelTo({
+    delegationId: "scope-cont",
+    target,
+    continuation: {
+      delegationId: "scope-cont",
+      extendBudget: { maxSegments: 16 },
+    },
+  });
+  assert.equal(rejected.status, "FAILED");
+  assert.equal(rejected.stopReason, "continuation_scope_changed");
+  // The failed continuation must not overwrite the original record with the
+  // new scope, so a second attempt is rejected for the same reason.
+  const again = await navigation.travelTo({
+    delegationId: "scope-cont",
+    target,
+    continuation: {
+      delegationId: "scope-cont",
+      extendBudget: { maxSegments: 16 },
+    },
+  });
+  assert.equal(again.status, "FAILED");
+  assert.equal(again.stopReason, "continuation_scope_changed");
+  // A spatial session change alone also invalidates the continuation.
+  identity.sourceEpoch = EPOCH;
+  spatial.setDiagnostics(() => diagnostics({ sessionId: "other-session" }));
+  const sessionChange = await navigation.travelTo({
+    delegationId: "scope-cont",
+    target,
+    continuation: {
+      delegationId: "scope-cont",
+      extendBudget: { maxSegments: 16 },
+    },
+  });
+  assert.equal(sessionChange.status, "FAILED");
+  assert.equal(sessionChange.stopReason, "continuation_scope_changed");
+});
+
+test("cancel without an active delegation is a no-op and diagnostics stay bounded", async () => {
+  const navigation = navigationFor();
+  navigation.cancel();
+  const diagnostics = navigation.readDiagnostics();
+  assert.equal(diagnostics.active, false);
+  assert.equal(diagnostics.cancelledDelegations, 0);
+});
+
+test("reach-block travel uses geometric reach and never claims the block itself", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "reach",
+    target: { kind: "reach-block", position: { x: 4, y: 64, z: 0 } },
+    arrival: { kind: "reach-block", radius: 4.5 },
+  });
+  assert.ok(
+    result.status === "ARRIVED" || result.status === "PARTIAL" || result.status === "BUDGET_EXHAUSTED",
+    result.summary
+  );
+  if (result.status === "ARRIVED") {
+    assert.ok(result.lastPosition !== null);
+  }
+});
+
+test("a scope change during the delegation stops it without replaying", async () => {
+  const spatial = createScriptedSpatial();
+  let reads = 0;
+  spatial.setDiagnostics(() => {
+    reads += 1;
+    return reads === 1 ? diagnostics() : diagnostics({ backendWorldId: "other" });
+  });
+  const navigation = navigationFor(undefined, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "scope",
+    target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "FAILED");
+  assert.equal(result.stopReason, "scope_changed");
+  assert.equal(result.segments.length, 0);
+});
+
+test("an unexpected search error is reported, not converted into a path", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() => {
+    throw new Error("backend exploded");
+  });
+  const navigation = navigationFor(undefined, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "error",
+    target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "FAILED");
+  assert.equal(result.stopReason, "unexpected_error");
+  assert.ok(result.diagnostics.some((line) => line.includes("backend exploded")));
+});
+
+test("ingestion and stance-recording failures stay diagnostics, not arrival claims", async () => {
+  const base = createScriptedSpatial();
+  const spatial = {
+    ...base,
+    async ingestSnapshot() {
+      throw new Error("ingest unavailable");
+    },
+    recordMeasuredStance() {
+      throw new Error("stance rejected");
+    },
+  } as unknown as ScriptedSpatial;
+  const navigation = navigationFor(undefined, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "ingest",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "ARRIVED");
+  assert.ok(result.diagnostics.some((line) => line.includes("spatial ingestion failed")));
+  assert.ok(result.diagnostics.some((line) => line.includes("measured stance")));
+});
+
+test("an unconfirmed landing is not treated as a reached step", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) =>
+    Object.freeze({
+      ...walkRoute(request.body.feet, 0),
+      transitions: Object.freeze([
+        transition(
+          "step",
+          { x: 0.5, y: 64, z: 0.5 },
+          { x: 1.5, y: 65, z: 0.5 }
+        ),
+      ]),
+      points: Object.freeze([
+        { x: 0.5, y: 64, z: 0.5 },
+        { x: 1.5, y: 65, z: 0.5 },
+      ]),
+    })
+  );
+  let virtualNow = NAVIGATION_NOW;
+  let landingBody: ReturnType<typeof createFakeBody>;
+  const navigation = createMinecraftNavigation({
+    body: (landingBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      grounded: false,
+      press: async () => {
+        landingBody.setPosition({ x: 1.5, y: 65, z: 0.5 });
+        return receipt("completed", null, "press_keys");
+      },
+      look: async () => receipt("completed", null, "look"),
+    })),
+    spatial,
+    now: () => virtualNow,
+    sleep: async (ms) => {
+      virtualNow += ms;
+    },
+  });
+  const result = await navigation.travelTo({
+    delegationId: "landing",
+    target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
+    budget: { perSegmentTimeoutMs: 500 },
+  });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.stopReason, "landing_unconfirmed");
+});
+
+test("a failed non-walk action is classified before another segment", async () => {
+  const cases: readonly [string, MinecraftActionResult["status"], string][] = [
+    ["failed", "failed", "BLOCKED"],
+    ["unknown", "unknown", "BLOCKED"],
+    ["cancelled", "cancelled", "CANCELLED"],
+  ];
+  for (const [label, status, expected] of cases) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch((request) =>
+      Object.freeze({
+        ...walkRoute(request.body.feet, 0),
+        transitions: Object.freeze([
+          transition(
+            "step",
+            { x: 0.5, y: 64, z: 0.5 },
+            { x: 1.5, y: 65, z: 0.5 }
+          ),
+        ]),
+      })
+    );
+    const navigation = navigationFor(
+      createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        press: async () => receipt(status, null, "press_keys"),
+        look: async () => receipt("completed", null, "look"),
+      }),
+      spatial
+    );
+    const result = await navigation.travelTo({
+      delegationId: "step-action",
+      target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
+    });
+    assert.equal(result.status, expected, label);
+    assert.equal(result.segments.length, 1, label);
+  }
+});
+
+test("explore origin and stop predicates are validated and frozen", async () => {
+  const spatial = createScriptedSpatial();
+  const navigation = navigationFor(undefined, spatial);
+  const mismatch = await navigation.exploreToward({
+    delegationId: "origin",
+    direction: "E",
+    distance: 4,
+    maxLateral: 1,
+    origin: { x: 5.5, y: 64, z: 0.5 },
+  });
+  assert.equal(mismatch.status, "FAILED");
+  assert.equal(mismatch.stopReason, "intent_mismatch");
+
+  const matching = await navigation.exploreToward({
+    delegationId: "origin-ok",
+    direction: "E",
+    distance: 2,
+    maxLateral: 1,
+    origin: { x: 0.5, y: 64, z: 0.5 },
+  });
+  assert.notEqual(matching.status, "FAILED", matching.summary);
+});
+
+test("until-visible outside its distance bound does not stop the delegation", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    visibleEntities: [
+      { entityId: "9", type: "cow", distance: 60, position: { x: 60.5, y: 64, z: 0.5 } },
+    ],
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.exploreToward({
+    delegationId: "far-cow",
+    direction: "E",
+    distance: 2,
+    maxLateral: 1,
+    stop: { kind: "until-visible", target: "cow", maxDistance: 8 },
+  });
+  assert.equal(result.status, "STOPPED");
+  assert.equal(result.stopReason, "distance_limit");
+  assert.equal(result.sighting, null);
+});
+
+test("additional explore validation branches fail closed", async () => {
+  const navigation = navigationFor();
+  const cases: readonly [string, Record<string, unknown>][] = [
+    ["distance cap", { delegationId: "d", direction: "E", distance: 3000, maxLateral: 1 }],
+    ["lateral cap", { delegationId: "d", direction: "E", distance: 4, maxLateral: 200 }],
+    ["negative descent", { delegationId: "d", direction: "E", distance: 4, maxLateral: 1, maxDescent: -1 }],
+    ["bad origin", { delegationId: "d", direction: "E", distance: 4, maxLateral: 1, origin: { x: Number.NaN, y: 64, z: 0 } }],
+    [
+      "bad visible bound",
+      {
+        delegationId: "d",
+        direction: "E",
+        distance: 4,
+        maxLateral: 1,
+        stop: { kind: "until-visible", target: "cow", maxDistance: 0 },
+      },
+    ],
+  ];
+  for (const [label, request] of cases) {
+    const result = await navigation.exploreToward(request as never);
+    assert.equal(result.status, "FAILED", label);
+    assert.equal(result.stopReason, "invalid_request", label);
+  }
+});
+
+test("reach-block travel can arrive at geometric reach of the exact block", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "reach-arrived",
+    target: { kind: "reach-block", position: { x: 3, y: 64, z: 0 } },
+    arrival: { kind: "reach-block", radius: 4.5 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(result.stopReason, "arrived");
+});
+
+test("a pre-cancelled signal dispatches no search or action", async () => {
+  for (const task of ["travel", "explore"] as const) {
+    const spatial = createScriptedSpatial();
+    const navigation = navigationFor(undefined, spatial);
+    const controller = new AbortController();
+    controller.abort();
+    const result =
+      task === "travel"
+        ? await navigation.travelTo({
+            delegationId: "pre-cancel",
+            target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+            signal: controller.signal,
+          })
+        : await navigation.exploreToward({
+            delegationId: "pre-cancel",
+            direction: "E",
+            distance: 8,
+            maxLateral: 2,
+            signal: controller.signal,
+          });
+    assert.equal(result.status, "CANCELLED", task);
+    assert.equal(spatial.calls.search, 0, task);
+    assert.equal(result.actions.length, 0, task);
+  }
+});
+
+test("a scope change during search or verification blocks the action dispatch", async () => {
+  for (const phase of ["search", "verify"] as const) {
+    const spatial = createScriptedSpatial();
+    const identity = {
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+      dimension: "overworld",
+      sourceEpoch: EPOCH,
+      environmentRevision: "fixture-env:overworld",
+    };
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      identity,
+    });
+    const change = () => {
+      identity.sourceEpoch = EPOCH + 1;
+      spatial.setDiagnostics(() => diagnostics({ sourceEpoch: EPOCH + 1 }));
+    };
+    if (phase === "search") {
+      spatial.setSearch((request) => {
+        change();
+        return walkRoute(request.body.feet, 1, request.target);
+      });
+    } else {
+      spatial.setVerify(() => {
+        change();
+        return openVerdict();
+      });
+    }
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.travelTo({
+      delegationId: `scope-${phase}`,
+      target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+    });
+    assert.equal(result.status, "FAILED", phase);
+    assert.equal(result.stopReason, "scope_changed", phase);
+    assert.equal(body.calls.moveStep, 0, phase);
+    assert.equal(body.calls.look, 0, phase);
+    assert.equal(body.calls.pressKeys, 0, phase);
+  }
+});
+
+test("distance and action limits are enforced before dispatch", async () => {
+  const distanceSpatial = createScriptedSpatial();
+  const distanceNavigation = navigationFor(undefined, distanceSpatial);
+  const distance = await distanceNavigation.travelTo({
+    delegationId: "hard-distance",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    budget: { maxDistance: 0.5 },
+  });
+  assert.equal(distance.status, "BUDGET_EXHAUSTED");
+  assert.equal(distance.stopReason, "maxDistance");
+  assert.equal(distance.actions.length, 0);
+
+  const stepSpatial = createScriptedSpatial();
+  stepSpatial.setSearch((request) =>
+    Object.freeze({
+      ...walkRoute(request.body.feet, 0),
+      transitions: Object.freeze([
+        transition("step", { x: 0.5, y: 64, z: 0.5 }, { x: 1.5, y: 65, z: 0.5 }),
+      ]),
+    })
+  );
+  const stepBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const stepNavigation = navigationFor(stepBody, stepSpatial);
+  const actions = await stepNavigation.travelTo({
+    delegationId: "hard-actions",
+    target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
+    budget: { maxActions: 1 },
+  });
+  assert.equal(actions.status, "BUDGET_EXHAUSTED");
+  assert.equal(actions.stopReason, "maxActions");
+  assert.equal(stepBody.calls.look, 0);
+  assert.equal(stepBody.calls.pressKeys, 0);
+});
+
+test("cancellation accounting keeps the measured partial displacement", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    slowMoveMs: 200,
+    halfMoveThenWait: true,
+  });
+  const navigation = navigationFor(body, spatial);
+  const running = navigation.travelTo({
+    delegationId: "cancel-accounting",
+    target: { kind: "feet", position: { x: 10.5, y: 64, z: 0.5 } },
+  });
+  setTimeout(() => navigation.cancel("audit-cancel"), 40);
+  const result = await running;
+  assert.equal(result.status, "CANCELLED", result.summary);
+  assert.ok(result.budget.used.distance > 0, "partial distance must be charged");
+  assert.ok(result.segments.length >= 1);
+  assert.ok(result.segments[0]?.measuredTo !== null);
+  assert.ok((result.segments[0]?.measuredTo?.x ?? 0) > 0.5);
+  assert.equal(result.displacementUnknown, false);
+});
+
+test("the last allowed segment can still complete with ARRIVED", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "last-segment",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    budget: { maxSegments: 1 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(result.stopReason, "arrived");
+  assert.equal(result.budget.used.segments, 1);
+});
+
+test("reusing a delegation id without continuation is rejected", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 }, slowMoveMs: 0 });
+  const navigation = navigationFor(body, spatial);
+  const first = await navigation.travelTo({
+    delegationId: "reused-id",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    budget: { maxSegments: 1 },
+  });
+  assert.equal(first.status, "BUDGET_EXHAUSTED");
+  const actions = body.calls.moveStep;
+  const reused = await navigation.travelTo({
+    delegationId: "reused-id",
+    target: { kind: "feet", position: { x: 24.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(reused.status, "FAILED");
+  assert.equal(reused.stopReason, "delegation_id_reused");
+  assert.equal(body.calls.moveStep, actions);
+});
+
+test("an unresolved unknown action locks body control until explicit reconciliation", async () => {
+  const spatial = createScriptedSpatial();
+  let firstMove = true;
+  let body: ReturnType<typeof createFakeBody>;
+  const unknown = Object.freeze({
+    ...receipt("unknown"),
+    effectsKnown: false,
+    controlState: Object.freeze({
+      keys: Object.freeze([]),
+      released: false,
+      releaseConfirmed: false,
+      unconfirmedKeys: Object.freeze(["forward"]),
+    }),
+  }) as MinecraftActionResult;
+  body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    move: async () => {
+      if (firstMove) {
+        firstMove = false;
+        return unknown;
+      }
+      body.setPosition({ x: 1.5, y: 64, z: 0.5 });
+      return receipt("completed");
+    },
+  });
+  const navigation = createMinecraftNavigation({
+    body,
+    spatial,
+    now: () => NAVIGATION_NOW,
+    reconcileUnknownAction: async ({ actionId }) =>
+      actionId === unknown.actionId
+        ? { actionId, resolution: "confirmed_stopped" as const }
+        : null,
+  });
+  const first = await navigation.travelTo({
+    delegationId: "unknown-1",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(first.status, "BLOCKED");
+  assert.equal(first.stopReason, "action_unknown");
+  assert.equal(first.continuation?.eligible, false);
+  assert.equal(navigation.readDiagnostics().unresolvedActionId, unknown.actionId);
+  const actions = body.calls.moveStep;
+
+  const blocked = await navigation.travelTo({
+    delegationId: "unknown-2",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(blocked.status, "BLOCKED");
+  assert.equal(blocked.stopReason, "unknown_recovery_required");
+  assert.equal(body.calls.moveStep, actions);
+
+  const missing = await navigation.acknowledgeUnknownAction(undefined as never);
+  assert.equal(missing.cleared, false);
+  assert.equal(missing.reason, "action_id_required");
+  const wrong = await navigation.acknowledgeUnknownAction({
+    actionId: "not-the-action",
+    resolution: "confirmed_stopped",
+  });
+  assert.equal(wrong.cleared, false);
+  const invalid = await navigation.acknowledgeUnknownAction({
+    actionId: unknown.actionId,
+    resolution: "maybe" as never,
+  });
+  assert.equal(invalid.cleared, false);
+  assert.equal(invalid.reason, "invalid_resolution");
+  const stopMissing = await navigation.acknowledgeUnknownAction({
+    actionId: unknown.actionId,
+    resolution: "effect_confirmed",
+  });
+  assert.equal(stopMissing.cleared, false);
+  assert.equal(stopMissing.reason, "stop_not_confirmed");
+  const cleared = await navigation.acknowledgeUnknownAction({
+    actionId: unknown.actionId,
+    resolution: "confirmed_stopped",
+  });
+  assert.equal(cleared.cleared, true);
+  assert.equal(navigation.readDiagnostics().unresolvedActionId, null);
+
+  const recovered = await navigation.travelTo({
+    delegationId: "unknown-3",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(recovered.status, "ARRIVED", recovered.summary);
+  assert.ok(body.calls.moveStep > actions);
+});
+
+test("unknown recovery requires a composition reconciler", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    move: async () => receipt("unknown"),
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "unknown-no-resolver",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "BLOCKED");
+  const actionId = navigation.readDiagnostics().unresolvedActionId;
+  assert.ok(actionId !== null);
+  const ack = await navigation.acknowledgeUnknownAction({
+    actionId: actionId!,
+    resolution: "confirmed_stopped",
+  });
+  assert.equal(ack.cleared, false);
+  assert.equal(ack.reason, "reconciliation_unavailable");
+  assert.equal(navigation.readDiagnostics().unresolvedActionId, actionId);
+});
+
+test("local_sensor entities alone do not satisfy until-visible", async () => {
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    cursorTarget: false,
+    visibleEntities: [
+      { entityId: "7", type: "cow", distance: 3, position: { x: 3.5, y: 64, z: 0.5 } },
+    ],
+  });
+  const navigation = navigationFor(body, createScriptedSpatial());
+  const result = await navigation.exploreToward({
+    delegationId: "wall-cow",
+    direction: "E",
+    distance: 2,
+    maxLateral: 1,
+    stop: { kind: "until-visible", target: "cow", maxDistance: 16 },
+  });
+  assert.notEqual(result.stopReason, "until_visible");
+  assert.equal(result.sighting, null);
+});
+
+test("unsupported ladder candidates stop with a capability reason, not a replan loop", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) =>
+    Object.freeze({
+      ...walkRoute(request.body.feet, 0),
+      transitions: Object.freeze([
+        transition("ladder", { x: 0.5, y: 64, z: 0.5 }, { x: 0.5, y: 65, z: 0.5 }),
+      ]),
+    })
+  );
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "ladder",
+    target: { kind: "feet", position: { x: 0.5, y: 65, z: 0.5 } },
+  });
+  assert.equal(result.status, "BLOCKED");
+  assert.ok(result.stopReason.includes("unsupported_segment"), result.stopReason);
+  assert.equal(body.calls.moveStep, 0);
+  assert.equal(body.calls.pressKeys, 0);
+});
+
+test("a two-block jump candidate is planned and executed", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) =>
+    Object.freeze({
+      ...walkRoute(request.body.feet, 0),
+      transitions: Object.freeze([
+        transition("jump", { x: 0.5, y: 64, z: 0.5 }, { x: 2.5, y: 64, z: 0.5 }),
+      ]),
+      points: Object.freeze([
+        { x: 0.5, y: 64, z: 0.5 },
+        { x: 2.5, y: 64, z: 0.5 },
+      ]),
+    })
+  );
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    look: async () => receipt("completed", null, "look"),
+    press: async () => {
+      body.setPosition({ x: 2.5, y: 64, z: 0.5 });
+      return receipt("completed", null, "press_keys");
+    },
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "jump-two",
+    target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(result.segments[0]?.kind, "jump");
+});
