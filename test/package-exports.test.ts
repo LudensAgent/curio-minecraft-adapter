@@ -42,10 +42,14 @@ test("the package manifest declares compiled runtime, declarations, and assets",
   ]);
 });
 
-test("only the locked SDK is a runtime dependency and Core stays a typed peer", () => {
+test("only the locked SDK is a runtime dependency and contract types stay optional peers", () => {
   assert.deepEqual(packageJson.dependencies, { mineflayer: "4.39.0" });
-  assert.deepEqual(packageJson.peerDependencies, { "@ludens/core": "0.1.0" });
+  assert.deepEqual(packageJson.peerDependencies, {
+    "@ludens/core": "0.1.0",
+    "@ludens/execution": "0.1.0",
+  });
   assert.equal(packageJson.peerDependenciesMeta?.["@ludens/core"]?.optional, true);
+  assert.equal(packageJson.peerDependenciesMeta?.["@ludens/execution"]?.optional, true);
   assert.equal(packageJson.files.some((entry) => entry.includes("test")), false);
   assert.equal(packageJson.files.some((entry) => entry.includes("fixtures")), false);
   assert.equal(packageJson.scripts.build, "node scripts/build-package.mjs");

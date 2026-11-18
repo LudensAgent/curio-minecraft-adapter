@@ -1,17 +1,27 @@
 import { createBot as createMineflayerBot } from "mineflayer";
 
 import type { GameAdapterManifest, GameAdapterPort } from "@ludens/core/extensions";
+import type {
+  AdapterEnvironmentSnapshot,
+  BaseImplementationIdentity,
+  BaseSkillImplementation,
+  ExecutionBindingRef,
+  SkillAdapterPort,
+} from "@ludens/execution/contracts";
 
 const ADAPTER_ID = "minecraft-mineflayer";
 const GAME_ID = "minecraft";
 const EXTENSION_VERSION = "0.1.0";
+const GAME_VERSION_SCHEME = "minecraft-java";
 const SUPPORTED_GAME_VERSION = "1.20.1";
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
+const UNKNOWN_DIMENSION = "unknown";
+const EMPTY_CAPABILITIES: readonly string[] = Object.freeze([]);
 
 /**
  * Core view of this adapter. It intentionally declares no capabilities and no
- * event types: B01 exposes only the connection lifecycle.
+ * event types: B03 exposes only the connection lifecycle and environment.
  */
 export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
   adapterId: ADAPTER_ID,
@@ -35,17 +45,28 @@ export interface MinecraftCreateBotOptions extends MinecraftAdapterConfig {
 }
 
 /**
- * The subset of the Mineflayer bot used by the lifecycle. The SDK client and
- * the full bot object are never exposed by this package.
+ * The subset of the Mineflayer bot used by the lifecycle and environment
+ * projection. The SDK client and the full bot object are never exposed by this
+ * package.
  */
 export interface MinecraftBot {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
-  removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
   end(reason?: string): void;
   quit?(reason?: string): void;
+  /** Observed by Mineflayer after the protocol handshake. */
+  readonly version?: string;
+  /** Mineflayer's login/respawn world view. */
+  readonly game?: { readonly dimension?: unknown };
 }
 
 export type MinecraftBotFactory = (options: MinecraftCreateBotOptions) => MinecraftBot;
+
+interface MinecraftClientWrite {
+  write?: (name: string, params?: unknown) => unknown;
+  readonly socket?: { destroy?: () => void };
+}
+
+type MinecraftBotWithClient = MinecraftBot & { readonly _client?: MinecraftClientWrite };
 
 export interface MinecraftAdapterOptions {
   /**
@@ -57,6 +78,12 @@ export interface MinecraftAdapterOptions {
   readonly initializeTimeoutMs?: number;
   /** Bound on waiting for the SDK to confirm disconnect. Defaults to 10 seconds. */
   readonly closeTimeoutMs?: number;
+  /**
+   * Trusted world identity from the composition layer. L3-D separates server,
+   * world and dimension identity; when absent this falls back to the legacy
+   * `host:port` value rather than inventing a server UUID.
+   */
+  readonly worldIdentity?: string;
 }
 
 export type MinecraftAdapterErrorCode =
@@ -85,10 +112,32 @@ export class MinecraftAdapterError extends Error {
   }
 }
 
+/** Minecraft-specific identity. It is not the game-agnostic L4 snapshot. */
+export interface MinecraftEnvironmentIdentity {
+  readonly gameVersion: {
+    readonly scheme: typeof GAME_VERSION_SCHEME;
+    readonly value: string;
+  };
+  readonly serverIdentity: string;
+  readonly worldIdentity: string;
+  readonly dimension: string;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+}
+
 export interface MinecraftAdapter extends GameAdapterPort {
   readonly manifest: GameAdapterManifest;
+  /** Narrow Core view backed by the same owner state. */
+  readonly coreView: GameAdapterPort;
   initialize(): Promise<void>;
   shutdown(): Promise<void>;
+  /** Adapter-specific environment facts; not an L4 public contract. */
+  readEnvironmentIdentity(): MinecraftEnvironmentIdentity;
+  /**
+   * Builds the L4 view for composition-supplied `portId`/`scopeId`. The view
+   * reads the same connection and environment state as the Core view.
+   */
+  getSkillAdapterPort(binding: ExecutionBindingRef): SkillAdapterPort;
 }
 
 const defaultCreateBot: MinecraftBotFactory = (options) =>
@@ -96,6 +145,20 @@ const defaultCreateBot: MinecraftBotFactory = (options) =>
 
 type ConnectionState = "idle" | "starting" | "ready" | "closing" | "ended";
 type ClosedBy = "owner" | "connection" | "initialize";
+
+interface ConnectionHandlers {
+  readonly spawn: () => void;
+  readonly game: () => void;
+  readonly kicked: (reason?: unknown) => void;
+  readonly error: (error?: unknown) => void;
+  readonly end: (reason?: unknown) => void;
+}
+
+interface Connection {
+  readonly token: object;
+  readonly bot: MinecraftBot;
+  readonly handlers: ConnectionHandlers;
+}
 
 function describeReason(reason: unknown): string {
   if (typeof reason === "string") return reason;
@@ -133,9 +196,62 @@ function configError(config: MinecraftAdapterConfig): MinecraftAdapterError | nu
   return null;
 }
 
+function observedDimensionOf(bot: MinecraftBot): string {
+  const raw = bot.game?.dimension;
+  if (typeof raw !== "string") return UNKNOWN_DIMENSION;
+  const value = raw.replace(/^minecraft:/, "").trim();
+  return value.length > 0 ? value : UNKNOWN_DIMENSION;
+}
+
+function isImplicitRespawnWrite(name: string, params: unknown): boolean {
+  if (name !== "client_command") return false;
+  if (typeof params !== "object" || params === null) return false;
+  const record = params as {
+    readonly actionId?: unknown;
+    readonly payload?: unknown;
+    readonly action?: unknown;
+  };
+  // Mineflayer 4.39.0 writes `{ action: 0 }` for the creative win_game
+  // notification. The 1.20.1 protocol serializer only reads `actionId`
+  // (or `payload` on older paths), so an unknown `action` field — or an
+  // empty object — still serializes as actionId 0, i.e. a respawn request.
+  if (record.actionId === undefined && record.payload === undefined) return true;
+  return (record.actionId ?? record.payload) === 0;
+}
+
+/**
+ * Mineflayer's `respawn` option covers its health plugin, but the locked
+ * 4.39.0 game plugin still writes a respawn client command for the creative
+ * win_game notification. The adapter owns the connection and never exposes
+ * the bot, so it drops that SDK-originated packet at the per-bot write seam.
+ * The bot's public API is unchanged.
+ */
+function suppressImplicitRespawn(bot: MinecraftBot): void {
+  const client = (bot as MinecraftBotWithClient)._client;
+  if (!client || typeof client.write !== "function") return;
+  const write = client.write.bind(client);
+  client.write = (name: string, params?: unknown) => {
+    if (isImplicitRespawnWrite(name, params)) return false;
+    return write(name, params);
+  };
+}
+
+/**
+ * Mineflayer's protocol client schedules its own 30s socket destroy after
+ * `end()`, which can exceed this adapter's close bound and leave a stalled
+ * login socket open. The adapter owns the connection, so a failed or
+ * unconfirmed close destroys the socket directly.
+ */
+function forceCloseTransport(bot: MinecraftBot | null): void {
+  const socket = (bot as MinecraftBotWithClient | null)?._client?.socket;
+  if (socket && typeof socket.destroy === "function") socket.destroy();
+}
+
 /**
  * Creates one owner with at most one live connection. Construction performs no
- * I/O: the connection is opened only by an explicit `initialize()` call.
+ * I/O: the connection is opened only by an explicit `initialize()` call. The
+ * same owner backs the Core and L4 views and owns the current environment
+ * identity and source epoch.
  */
 export function createMinecraftAdapter(
   config: MinecraftAdapterConfig,
@@ -150,9 +266,13 @@ export function createMinecraftAdapter(
   const createBot = options.createBot ?? defaultCreateBot;
   const initializeTimeoutMs = options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS;
   const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
+  const serverIdentity = `${settings.host}:${settings.port}`;
+  const worldIdentity = options.worldIdentity ?? serverIdentity;
 
   let state: ConnectionState = "idle";
-  let bot: MinecraftBot | null = null;
+  let active: Connection | null = null;
+  let retiredToken: object | null = null;
+  let ownedBot: MinecraftBot | null = null;
   let terminationRequested = false;
   let terminationError: unknown = null;
   let connectionEnded = false;
@@ -164,6 +284,9 @@ export function createMinecraftAdapter(
   let initializeTimer: NodeJS.Timeout | null = null;
   let settleInitialize: ((error: MinecraftAdapterError | null) => void) | null = null;
   let shutdownAttempt: Promise<void> | null = null;
+  let sourceEpoch = 0;
+  let observedDimension = UNKNOWN_DIMENSION;
+  let observedVersion: string | null = null;
   const endWaiters = new Set<() => void>();
 
   function clearInitializeTimer(): void {
@@ -171,15 +294,6 @@ export function createMinecraftAdapter(
       clearTimeout(initializeTimer);
       initializeTimer = null;
     }
-  }
-
-  function detach(): void {
-    // onEnd is the only caller, and the bot reference is cleared after detaching.
-    const target = bot as MinecraftBot;
-    target.removeListener("spawn", onSpawn);
-    target.removeListener("kicked", onKicked);
-    target.removeListener("error", onError);
-    target.removeListener("end", onEnd);
   }
 
   function settle(error: MinecraftAdapterError | null): void {
@@ -196,60 +310,127 @@ export function createMinecraftAdapter(
     settle(error);
   }
 
-  function onSpawn(): void {
-    if (state !== "starting") return;
-    state = "ready";
-    settle(null);
+  function retireConnection(connection: Connection): void {
+    active = null;
+    retiredToken = connection.token;
+    sourceEpoch += 1;
   }
 
-  function onKicked(reason?: unknown): void {
-    const message = `connection was kicked: ${describeReason(reason)}`;
-    if (state === "starting") {
-      failInitialize(new MinecraftAdapterError("kicked", message));
+  function isActive(connection: Connection): boolean {
+    return active === connection;
+  }
+
+  function markTerminalFromConnection(message?: string): void {
+    if (state !== "ready" && state !== "closing") return;
+    state = "ended";
+    if (closedBy === null) closedBy = "connection";
+    if (message !== undefined) lastTerminationReason ??= message;
+  }
+
+  function refreshObservedDimension(connection: Connection, rotateOnChange: boolean): void {
+    const dimension = observedDimensionOf(connection.bot);
+    if (dimension === UNKNOWN_DIMENSION) return;
+    if (observedDimension === UNKNOWN_DIMENSION) {
+      observedDimension = dimension;
       return;
     }
-    if (state === "ready") {
-      state = "ended";
-      closedBy = "connection";
-      lastTerminationReason = message;
+    if (dimension !== observedDimension) {
+      observedDimension = dimension;
+      if (rotateOnChange) sourceEpoch += 1;
     }
   }
 
-  function onError(error?: unknown): void {
-    lastError = error;
-  }
-
-  function onEnd(reason?: unknown): void {
-    connectionEnded = true;
-    lastTerminationReason ??= describeReason(reason);
-    if (state === "starting") {
-      const message = `connection ended before the first spawn: ${lastTerminationReason}`;
-      failInitialize(
-        new MinecraftAdapterError("ended_before_spawn", message, { cause: lastError })
-      );
-    } else if (state === "ready" || state === "closing") {
-      state = "ended";
-      if (closedBy === null) closedBy = "connection";
-    }
-    detach();
-    bot = null;
+  function resolveEndWaiters(): void {
     const waiters = [...endWaiters];
     endWaiters.clear();
     for (const waiter of waiters) waiter();
   }
 
-  function attach(target: MinecraftBot): void {
-    target.on("spawn", onSpawn);
-    target.on("kicked", onKicked);
-    target.on("error", onError);
-    target.on("end", onEnd);
+  function handleEnd(connection: Connection, reason?: unknown): void {
+    const wasActive = isActive(connection);
+    if (!wasActive && retiredToken !== connection.token) return;
+
+    connectionEnded = true;
+
+    if (wasActive) {
+      lastTerminationReason ??= describeReason(reason);
+      retireConnection(connection);
+      if (state === "starting") {
+        const message = `connection ended before the first spawn: ${lastTerminationReason}`;
+        failInitialize(
+          new MinecraftAdapterError("ended_before_spawn", message, { cause: lastError })
+        );
+      } else {
+        markTerminalFromConnection();
+      }
+    } else {
+      retiredToken = null;
+      // A late end confirms cleanup only. It never reclassifies the first
+      // termination fact or revives the owner.
+    }
+
+    // Listeners stay attached and are guarded by connection identity. A late
+    // error therefore cannot crash the host and a late spawn/kick/end cannot
+    // mutate the owner; removal alone would be a weaker proof.
+    if (ownedBot === connection.bot) ownedBot = null;
+    resolveEndWaiters();
+  }
+
+  function createConnection(bot: MinecraftBot): Connection {
+    const token = {};
+    const connection: Connection = {
+      token,
+      bot,
+      handlers: {
+        spawn: () => {
+          if (!isActive(connection) || state !== "starting") return;
+          refreshObservedDimension(connection, false);
+          if (isNonEmptyString(bot.version)) observedVersion = bot.version;
+          state = "ready";
+          settle(null);
+        },
+        game: () => {
+          if (!isActive(connection)) return;
+          if (state !== "starting" && state !== "ready") return;
+          refreshObservedDimension(connection, state === "ready");
+        },
+        kicked: (reason?: unknown) => {
+          if (!isActive(connection)) return;
+          const message = `connection was kicked: ${describeReason(reason)}`;
+          if (state === "starting") {
+            failInitialize(new MinecraftAdapterError("kicked", message));
+            retireConnection(connection);
+            requestTermination("ludens.kicked");
+            forceCloseTransport(connection.bot);
+            return;
+          }
+          markTerminalFromConnection(message);
+          retireConnection(connection);
+          forceCloseTransport(connection.bot);
+        },
+        error: (error?: unknown) => {
+          if (!isActive(connection)) return;
+          lastError = error;
+        },
+        end: (reason?: unknown) => handleEnd(connection, reason),
+      },
+    };
+    return connection;
+  }
+
+  function attach(connection: Connection): void {
+    connection.bot.on("spawn", connection.handlers.spawn);
+    connection.bot.on("game", connection.handlers.game);
+    connection.bot.on("kicked", connection.handlers.kicked);
+    connection.bot.on("error", connection.handlers.error);
+    connection.bot.on("end", connection.handlers.end);
   }
 
   function requestTermination(reason: string): void {
     if (terminationRequested) return;
+    const target = ownedBot;
+    if (!target) return;
     terminationRequested = true;
-    // Callers only request termination while a live bot is owned.
-    const target = bot as MinecraftBot;
     try {
       if (typeof target.quit === "function") target.quit(reason);
       else target.end(reason);
@@ -265,8 +446,11 @@ export function createMinecraftAdapter(
         if (timer) clearTimeout(timer);
         resolve();
       };
+      // Deliberately ref'd: the bounded failure must still be delivered when
+      // the SDK has no remaining handles.
       timer = setTimeout(() => {
         endWaiters.delete(waiter);
+        forceCloseTransport(ownedBot);
         reject(
           new MinecraftAdapterError(
             "close_unconfirmed",
@@ -275,7 +459,6 @@ export function createMinecraftAdapter(
           )
         );
       }, closeTimeoutMs);
-      timer.unref?.();
       endWaiters.add(waiter);
     });
   }
@@ -288,6 +471,62 @@ export function createMinecraftAdapter(
       return `the connection ended: ${lastTerminationReason as string}`;
     }
     return `initialization failed: ${terminalReason as string}`;
+  }
+
+  function environmentDimension(): string {
+    if (state === "starting" || state === "ready") return observedDimension;
+    return UNKNOWN_DIMENSION;
+  }
+
+  function environmentRevision(): string {
+    return `minecraft-env:${sourceEpoch}:${state}:${environmentDimension()}:${worldIdentity}`;
+  }
+
+  function readEnvironmentIdentity(): MinecraftEnvironmentIdentity {
+    return Object.freeze({
+      gameVersion: Object.freeze({
+        scheme: GAME_VERSION_SCHEME,
+        value: observedVersion ?? settings.version,
+      }),
+      serverIdentity,
+      worldIdentity,
+      dimension: environmentDimension(),
+      sourceEpoch,
+      environmentRevision: environmentRevision(),
+    });
+  }
+
+  function environmentSnapshot(): AdapterEnvironmentSnapshot {
+    const identity = readEnvironmentIdentity();
+    return Object.freeze({
+      adapterId: ADAPTER_ID,
+      gameId: GAME_ID,
+      gameVersion: identity.gameVersion,
+      environmentRevision: identity.environmentRevision,
+      capabilities: EMPTY_CAPABILITIES,
+    });
+  }
+
+  function getSkillAdapterPort(binding: ExecutionBindingRef): SkillAdapterPort {
+    if (!isNonEmptyString(binding.portId) || !isNonEmptyString(binding.scopeId)) {
+      throw new TypeError("binding.portId and binding.scopeId must be non-empty strings");
+    }
+    const frozenBinding = Object.freeze({
+      portId: binding.portId,
+      scopeId: binding.scopeId,
+    });
+    return Object.freeze({
+      binding: frozenBinding,
+      getEnvironment: async (signal?: AbortSignal): Promise<AdapterEnvironmentSnapshot> => {
+        signal?.throwIfAborted();
+        return environmentSnapshot();
+      },
+      // B03 has no production Base implementation. A missing entry returns
+      // null; the adapter never fabricates a Skill.
+      getBaseImplementation: async (
+        _identity: BaseImplementationIdentity
+      ): Promise<BaseSkillImplementation | null> => null,
+    });
   }
 
   function initialize(): Promise<void> {
@@ -310,8 +549,9 @@ export function createMinecraftAdapter(
         else resolve();
       };
 
+      let created: MinecraftBot;
       try {
-        bot = createBot({
+        created = createBot({
           host: settings.host,
           port: settings.port,
           username: settings.username,
@@ -326,16 +566,30 @@ export function createMinecraftAdapter(
         return;
       }
 
-      attach(bot);
-      initializeTimer = setTimeout(() => {
-        if (state !== "starting") return;
-        const message = `the first spawn was not observed within ${initializeTimeoutMs}ms`;
-        failInitialize(
-          new MinecraftAdapterError("initialize_timeout", message, { cause: lastError })
-        );
-        requestTermination("ludens.initialize_timeout");
-      }, initializeTimeoutMs);
-      initializeTimer.unref?.();
+      suppressImplicitRespawn(created);
+      sourceEpoch += 1;
+      observedDimension = UNKNOWN_DIMENSION;
+      observedVersion = isNonEmptyString(created.version) ? created.version : null;
+      ownedBot = created;
+      const connection = createConnection(created);
+      active = connection;
+      attach(connection);
+
+      // A transport that spawns synchronously during attach may have settled
+      // this attempt already; do not leave a ref'd timer behind in that case.
+      if (state === "starting" && active === connection) {
+        initializeTimer = setTimeout(() => {
+          initializeTimer = null;
+          if (state !== "starting" || active !== connection) return;
+          const message = `the first spawn was not observed within ${initializeTimeoutMs}ms`;
+          failInitialize(
+            new MinecraftAdapterError("initialize_timeout", message, { cause: lastError })
+          );
+          retireConnection(connection);
+          requestTermination("ludens.initialize_timeout");
+          forceCloseTransport(connection.bot);
+        }, initializeTimeoutMs);
+      }
     });
     return initializeAttempt;
   }
@@ -347,7 +601,7 @@ export function createMinecraftAdapter(
       state = "ended";
       return Promise.resolve();
     }
-    if (connectionEnded || !bot) {
+    if (connectionEnded || !ownedBot) {
       state = "ended";
       return Promise.resolve();
     }
@@ -372,9 +626,18 @@ export function createMinecraftAdapter(
     return shutdownAttempt;
   }
 
-  return {
+  const coreView: GameAdapterPort = Object.freeze({
     manifest: minecraftAdapterManifest,
     initialize,
     shutdown,
+  });
+
+  return {
+    manifest: minecraftAdapterManifest,
+    coreView,
+    initialize,
+    shutdown,
+    readEnvironmentIdentity,
+    getSkillAdapterPort,
   };
 }

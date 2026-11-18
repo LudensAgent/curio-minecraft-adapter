@@ -1,25 +1,18 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { MinecraftAdapterError, createMinecraftAdapter } from "../src/index.ts";
-import type {
-  MinecraftAdapter,
-  MinecraftAdapterConfig,
-  MinecraftAdapterErrorCode,
-  MinecraftAdapterOptions,
-  MinecraftBot,
-  MinecraftBotFactory,
-  MinecraftCreateBotOptions,
-} from "../src/index.ts";
-
-const CONFIG: MinecraftAdapterConfig = {
-  host: "127.0.0.1",
-  port: 25565,
-  username: "Ludens",
-  version: "1.20.1",
-};
+import type { MinecraftAdapterErrorCode, MinecraftCreateBotOptions } from "../src/index.ts";
+import {
+  CONFIG,
+  createAdapter,
+  createTransport,
+  InjectedFakeBot,
+  start,
+} from "./fixtures/fake-transport.ts";
 
 const EXPECTED_MANIFEST = {
   adapterId: "minecraft-mineflayer",
@@ -38,54 +31,6 @@ const EXPECTED_CREATE_OPTIONS: MinecraftCreateBotOptions = {
   viewDistance: 32,
   respawn: false,
 };
-
-class FakeBot extends EventEmitter implements MinecraftBot {
-  readonly terminations: string[] = [];
-
-  end(reason?: string): void {
-    this.terminations.push(`end:${reason ?? ""}`);
-  }
-}
-
-class InjectedFakeBot extends FakeBot {
-  quit(reason?: string): void {
-    this.terminations.push(`quit:${reason ?? ""}`);
-  }
-}
-
-interface Transport {
-  createBot: MinecraftBotFactory;
-  calls: MinecraftCreateBotOptions[];
-  bots: FakeBot[];
-}
-
-function createTransport(kind: "end-only" | "injected" = "injected"): Transport {
-  const calls: MinecraftCreateBotOptions[] = [];
-  const bots: FakeBot[] = [];
-  const createBot: MinecraftBotFactory = (options) => {
-    calls.push(options);
-    const bot = kind === "injected" ? new InjectedFakeBot() : new FakeBot();
-    bots.push(bot);
-    return bot;
-  };
-  return { createBot, calls, bots };
-}
-
-function createAdapter(
-  transport: Transport,
-  overrides: Partial<MinecraftAdapterOptions> = {}
-): MinecraftAdapter {
-  return createMinecraftAdapter(CONFIG, {
-    createBot: transport.createBot,
-    ...overrides,
-  });
-}
-
-async function start(adapter: MinecraftAdapter, transport: Transport): Promise<void> {
-  const initialized = adapter.initialize();
-  transport.bots[0].emit("spawn");
-  await initialized;
-}
 
 async function expectCode(
   promise: Promise<unknown>,
@@ -212,12 +157,14 @@ test("initialize failures are distinguishable and leave no hanging wait", async 
   });
 
   await t.test("initialize timeout closes the failed connection once", async () => {
-    const transport = createTransport("end-only");
+    let destroyed = 0;
+    const transport = createTransport("end-only", { onDestroy: () => { destroyed += 1; } });
     const adapter = createAdapter(transport, { initializeTimeoutMs: 25 });
 
     await expectCode(adapter.initialize(), "initialize_timeout");
     assert.equal(transport.bots[0].terminations.length, 1);
     assert.match(transport.bots[0].terminations[0], /^end:/);
+    assert.equal(destroyed, 1, "a timed-out connection must be closed at the socket");
 
     transport.bots[0].emit("end", "timeout");
     await adapter.shutdown();
@@ -281,6 +228,75 @@ test("initialize failures are distinguishable and leave no hanging wait", async 
     transport.bots[0].emit("end", "timeout");
     await adapter.shutdown();
   });
+});
+
+test("kicked before spawn requests one close and late events preserve the first cause", async () => {
+  let destroyed = 0;
+  const transport = createTransport("injected", { onDestroy: () => { destroyed += 1; } });
+  const adapter = createAdapter(transport);
+
+  const pending = adapter.initialize();
+  const bot = transport.bots[0];
+  bot.emit("kicked", "server is full");
+
+  await expectCode(pending, "kicked");
+  assert.deepEqual(bot.terminations, ["quit:ludens.kicked"]);
+  assert.equal(destroyed, 1, "a kicked connection must be closed, not merely asked to quit");
+
+  // The SDK may still deliver end after a kick. It confirms cleanup but must
+  // not change the first termination fact.
+  bot.emit("end", "kicked");
+  await settle();
+  assert.equal(bot.terminations.length, 1);
+
+  // A late spawn from the same connection must not revive the owner.
+  bot.emit("spawn");
+  await settle();
+  await assert.rejects(adapter.initialize(), (error: unknown) => {
+    assert.ok(error instanceof MinecraftAdapterError);
+    assert.equal(error.code, "closed");
+    assert.match(error.message, /server is full/);
+    return true;
+  });
+  assert.equal(transport.calls.length, 1);
+
+  await adapter.shutdown();
+  assert.equal(bot.terminations.length, 1);
+});
+
+test("kicked before spawn without end reports an unconfirmed close instead of hanging", async () => {
+  const transport = createTransport("injected");
+  const adapter = createAdapter(transport, { closeTimeoutMs: 25 });
+
+  const pending = adapter.initialize();
+  const bot = transport.bots[0];
+  bot.emit("kicked", "not whitelisted");
+  await expectCode(pending, "kicked");
+
+  await expectCode(adapter.shutdown(), "close_unconfirmed");
+  assert.equal(bot.terminations.length, 1);
+  await expectCode(adapter.shutdown(), "close_unconfirmed");
+  assert.equal(bot.terminations.length, 1);
+
+  bot.emit("end", "kicked");
+  await adapter.shutdown();
+  assert.equal(bot.terminations.length, 1);
+});
+
+test("bounded lifecycle timers keep the process alive until they settle", () => {
+  const child = fileURLToPath(new URL("./fixtures/timer-delivery-child.ts", import.meta.url));
+
+  for (const [mode, code] of [
+    ["initialize-timeout", "initialize_timeout"],
+    ["close-timeout", "close_unconfirmed"],
+  ] as const) {
+    const result = spawnSync(process.execPath, [child, mode], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    assert.equal(result.status, 0, `${mode} exited ${String(result.status)}: ${result.stderr}`);
+    assert.match(result.stdout, new RegExp(`REJECTED:${code}`), `${mode} must deliver its bounded result`);
+  }
 });
 
 test("unexpected end and owner shutdown are distinguishable after the fact", async (t) => {
@@ -360,13 +376,15 @@ test("repeated shutdown requests one termination and shares cleanup", async () =
 });
 
 test("unconfirmed close is reported and can be confirmed later without a second request", async () => {
-  const transport = createTransport("injected");
+  let destroyed = 0;
+  const transport = createTransport("injected", { onDestroy: () => { destroyed += 1; } });
   const adapter = createAdapter(transport, { closeTimeoutMs: 25 });
 
   await start(adapter, transport);
 
   await expectCode(adapter.shutdown(), "close_unconfirmed");
   assert.equal(transport.bots[0].terminations.length, 1);
+  assert.equal(destroyed, 1, "an unconfirmed close must release the socket");
 
   await expectCode(adapter.shutdown(), "close_unconfirmed");
   assert.equal(transport.bots[0].terminations.length, 1);
@@ -490,12 +508,73 @@ test("a throwing termination call is recorded and never reports success", async 
   await adapter.shutdown();
 });
 
+test("SDK-originated respawn commands are dropped while other writes pass through", async () => {
+  const writes: { name: string; params: unknown }[] = [];
+
+  class ClientFakeBot extends InjectedFakeBot {
+    readonly _client = {
+      write: (name: string, params?: unknown) => {
+        writes.push({ name, params });
+        return true;
+      },
+    };
+  }
+
+  // Keep the guard test tied to the locked SDK's actual win_game shape.
+  const gamePlugin = await readFile(
+    new URL("../node_modules/mineflayer/lib/plugins/game.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(gamePlugin, /write\('client_command',\s*\{\s*action:\s*0\s*\}\)/);
+
+  const bot = new ClientFakeBot();
+  const adapter = createMinecraftAdapter(CONFIG, { createBot: () => bot });
+  const initialized = adapter.initialize();
+  bot.emit("spawn");
+  await initialized;
+
+  bot._client.write("client_command", { actionId: 0 });
+  bot._client.write("client_command", { payload: 0 });
+  // Locked Mineflayer's win_game path uses `action`; the serializer ignores
+  // it and defaults actionId to 0. An empty object behaves the same way.
+  bot._client.write("client_command", { action: 0 });
+  bot._client.write("client_command", {});
+  bot._client.write("client_command", { action: 1 });
+  bot._client.write("client_command", { actionId: 1 });
+  bot._client.write("client_command", { payload: 1 });
+  bot._client.write("chat_message", { message: "hello" });
+  bot._client.write("client_command", null);
+
+  assert.deepEqual(writes, [
+    { name: "client_command", params: { actionId: 1 } },
+    { name: "client_command", params: { payload: 1 } },
+    { name: "chat_message", params: { message: "hello" } },
+    { name: "client_command", params: null },
+  ]);
+
+  const closing = adapter.shutdown();
+  bot.emit("end", "client");
+  await closing;
+});
+
 test("production dependency is the locked Mineflayer SDK", async () => {
   const packageJson = JSON.parse(
     await readFile(new URL("../package.json", import.meta.url), "utf8")
   ) as { dependencies: Record<string, string> };
 
   assert.equal(packageJson.dependencies.mineflayer, "4.39.0");
+  assert.equal(
+    Object.keys(packageJson.dependencies).some((name) => name.includes("viewer")),
+    false,
+    "the adapter must not carry a viewer dependency"
+  );
+
+  const source = await readFile(new URL("../src/index.ts", import.meta.url), "utf8");
+  assert.equal(
+    /scheduleReconnect|setInterval|prismarine-viewer/.test(source),
+    false,
+    "the adapter must not contain a reconnect scheduler or viewer startup"
+  );
 
   const mineflayer = (await import("mineflayer")) as {
     createBot?: unknown;

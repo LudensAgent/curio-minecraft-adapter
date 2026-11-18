@@ -4,11 +4,13 @@ import test from "node:test";
 import type { GameAdapterPort } from "@ludens/core/extensions";
 import type { BaseImplementationIdentity, SkillAdapterPort } from "@ludens/execution/contracts";
 
+import { createMinecraftAdapter } from "../src/index.ts";
 import {
   createControlledOwner,
   FIXTURE_IDENTITY,
   FIXTURE_MANIFEST,
 } from "./fixtures/controlled-owner.ts";
+import { CONFIG, createTransport } from "./fixtures/fake-transport.ts";
 
 test("the fixture satisfies the real Core and L4 public ports", async () => {
   const owner = createControlledOwner();
@@ -83,4 +85,36 @@ test("getEnvironment honors an aborted signal", async () => {
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(owner.l4View.getEnvironment(controller.signal));
+});
+
+test("the production owner backs the Core and L4 views with one connection state", async () => {
+  const transport = createTransport();
+  const owner = createMinecraftAdapter(CONFIG, { createBot: transport.createBot });
+  const coreView: GameAdapterPort = owner.coreView;
+  const l4View: SkillAdapterPort = owner.getSkillAdapterPort({
+    portId: "l4-port",
+    scopeId: "l4-scope",
+  });
+
+  assert.equal(coreView.manifest, owner.manifest);
+  assert.equal((await l4View.getEnvironment()).environmentRevision, "minecraft-env:0:idle:unknown:127.0.0.1:25565");
+
+  const initialized = coreView.initialize?.();
+  transport.bots[0].emit("spawn");
+  await initialized;
+
+  const online = await l4View.getEnvironment();
+  assert.equal(online.adapterId, owner.manifest.adapterId);
+  assert.equal(online.environmentRevision, owner.readEnvironmentIdentity().environmentRevision);
+  assert.equal(online.environmentRevision, "minecraft-env:1:ready:overworld:127.0.0.1:25565");
+  assert.equal(transport.calls.length, 1);
+
+  const closing = owner.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+
+  const offline = await l4View.getEnvironment();
+  assert.equal(offline.environmentRevision, owner.readEnvironmentIdentity().environmentRevision);
+  assert.equal(offline.environmentRevision, "minecraft-env:2:ended:unknown:127.0.0.1:25565");
+  assert.equal(transport.calls.length, 1);
 });

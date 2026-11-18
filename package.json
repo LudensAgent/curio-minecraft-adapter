@@ -28,16 +28,21 @@
     "build": "node scripts/build-package.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
+    "test:e4": "node scripts/e4-minecraft-1.20.1.mjs",
     "prepack": "npm run build"
   },
   "dependencies": {
     "mineflayer": "4.39.0"
   },
   "peerDependencies": {
-    "@ludens/core": "0.1.0"
+    "@ludens/core": "0.1.0",
+    "@ludens/execution": "0.1.0"
   },
   "peerDependenciesMeta": {
     "@ludens/core": {
+      "optional": true
+    },
+    "@ludens/execution": {
       "optional": true
     }
   },
