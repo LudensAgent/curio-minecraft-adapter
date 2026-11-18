@@ -382,6 +382,8 @@ export interface MinecraftEnvironmentIdentity {
   };
   readonly serverIdentity: string;
   readonly worldIdentity: string;
+  /** Per-owner instance token; composition may bind it to spatial evidence. */
+  readonly ownerId: string;
   readonly dimension: string;
   readonly sourceEpoch: number;
   readonly environmentRevision: string;
@@ -1054,6 +1056,7 @@ export function createMinecraftAdapter(
       }),
       serverIdentity,
       worldIdentity,
+      ownerId: ownerToken,
       dimension: environmentDimension(),
       sourceEpoch,
       environmentRevision: environmentRevision(),

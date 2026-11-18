@@ -454,3 +454,106 @@ test("a transfer through the normal L4 port records movement, not consumption", 
   await adapter.shutdown();
   await rm(directory, { recursive: true, force: true });
 });
+
+test("a transfer whose server sync throws is unknown, not completed", async () => {
+  const { adapter } = await setup({
+    items: [item("stone", 8, 36, 103)],
+    blocks: [block("chest", CHEST)],
+    containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(27).fill(null) },
+    failSync: true,
+  });
+  const result = await adapter.actions.transfer({
+    source: { namespace: "player", slot: 36 },
+    destination: { namespace: "window", slot: 0 },
+    count: 3,
+    item: { name: "stone" },
+    container: { position: CHEST, expectedBlock: "chest" },
+  });
+  assert.notEqual(result.status, "completed");
+  assert.equal(result.status, "unknown");
+  assert.equal(result.effectsKnown, false);
+  assert.equal(result.observedOutcome, "unknown");
+  assert.equal(result.stopReason, "transfer_sync_unconfirmed");
+  await adapter.shutdown();
+});
+
+test("a full-stack transfer accepts a confirmed empty source slot", async () => {
+  const { adapter } = await setup({
+    items: [item("stone", 4, 36, 103)],
+    blocks: [block("chest", CHEST)],
+    containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(27).fill(null) },
+  });
+  const result = await adapter.actions.transfer({
+    source: { namespace: "player", slot: 36 },
+    destination: { namespace: "window", slot: 0 },
+    count: 4,
+    item: { name: "stone" },
+    container: { position: CHEST, expectedBlock: "chest" },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.effectsKnown, true);
+  assert.equal(
+    result.window?.after.playerSlots.find((slot) => slot.slot === 36)?.item,
+    null
+  );
+  assert.equal(result.window?.after.slots.find((slot) => slot.slot === 0)?.item?.count, 4);
+  await adapter.shutdown();
+});
+
+test("a craft rollback in the server readback is not a confirmed consumption", async () => {
+  const { adapter } = await setup({
+    items: [item("oak_planks", 4, 36, 100)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+    beforeSync: (bot) => {
+      bot.inventory.slots[36] = item("oak_planks", 4, 36, 100);
+      bot.inventory.slots[37] = null;
+    },
+  });
+  const result = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 2,
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.notEqual(result.status, "completed");
+  assert.equal(result.status, "partial");
+  assert.equal(result.effectsKnown, false);
+  assert.equal(result.observedOutcome, "unknown");
+  assert.equal(result.stopReason, "craft_readback_mismatch");
+  assert.equal(result.effectAccounting?.consumed[0]?.delta, 0);
+  assert.equal(result.effectAccounting?.produced[0]?.delta, 0);
+  await adapter.shutdown();
+});
+
+test("a craft leaving grid residue reports residual, not consumption", async () => {
+  const { adapter } = await setup({
+    items: [item("oak_planks", 4, 36, 100)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+    beforeSync: (bot) => {
+      bot.inventory.slots[36] = item("oak_planks", 4, 36, 100);
+      bot.inventory.slots[37] = null;
+      bot.inventory.slots[1] = item("oak_planks", 2, 1, 100);
+    },
+  });
+  const result = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 2,
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.equal(result.status, "partial");
+  assert.equal(result.effectsKnown, false);
+  assert.equal(result.stopReason, "craft_grid_residue");
+  assert.equal(result.effectAccounting?.consumed[0]?.delta, 0);
+  assert.equal(result.effectAccounting?.residual[0]?.item, "oak_planks");
+  assert.equal(result.effectAccounting?.residual[0]?.delta, 2);
+  await adapter.shutdown();
+});

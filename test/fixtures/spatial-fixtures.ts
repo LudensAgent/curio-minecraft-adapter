@@ -27,6 +27,7 @@ export const WORLD_ID = "save-alpha";
 export const GENERATION = "gen-1";
 export const EPOCH = 3;
 export const SESSION_ID = "session-a";
+export const ADAPTER_OWNER_ID = "fixture-owner";
 
 export function blockObservation(
   position: MinecraftBlockPosition,
@@ -102,6 +103,9 @@ export function actionResult(
     returnedAt: 1_700_000_000_002,
     sourceEpoch: EPOCH,
     environmentRevision: "fixture-env:overworld",
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    worldGeneration: GENERATION,
+    ownerId: ADAPTER_OWNER_ID,
     dimension: "overworld",
     target: { position: { x: 1, y: 64, z: 0 } },
     inputs: {},
@@ -146,6 +150,7 @@ export function containerFact(
   return Object.freeze({
     worldIdentity: ADAPTER_WORLD_IDENTITY,
     worldGeneration: GENERATION,
+    ownerId: ADAPTER_OWNER_ID,
     dimension: "overworld",
     sourceEpoch: EPOCH,
     position: { x: 4, y: 64, z: 4 },

@@ -21,8 +21,9 @@ surface, and the B06 durable operation ledger:
   connection, environment identity, source epoch, and lifecycle state.
   `portId`/`scopeId` are supplied by the composition layer.
 - `readEnvironmentIdentity()` reports the Minecraft-specific identity:
-  `gameVersion`, `serverIdentity`, `worldIdentity`, `dimension`,
-  `sourceEpoch`, and `environmentRevision`. L4 reads the game-agnostic
+  `gameVersion`, `serverIdentity`, `worldIdentity`, `ownerId`, `dimension`,
+  `sourceEpoch`, and `environmentRevision`. `ownerId` is the per-instance owner
+  token composition can bind to spatial action evidence. L4 reads the game-agnostic
   `AdapterEnvironmentSnapshot` from `getEnvironment()`.
 - `captureSnapshot(options?)` returns a bounded, read-only Minecraft
   observation snapshot: environment, self pose/eye/vitals, inventory,
@@ -55,7 +56,8 @@ surface, and the B06 durable operation ledger:
   the observed target effect and `effectsKnown`. `status` is `completed`
   only when the target effect was read back; otherwise it stays `partial`,
   `cancelled`, `failed`, `rejected` or `unknown`. Receipts carry the
-  action id, source epoch, environment revision, exact target, expected and
+  action id, source epoch, environment revision, trusted world identity,
+  generation and owner id, exact target, expected and
   observed effects, before/after B04 capture ids, window event ids and
   bounded diagnostics. `actionId` is not an L4 `operationId` and is never
   persisted.
@@ -139,6 +141,14 @@ surface, and the B06 durable operation ledger:
   `readContainerFacts()` with the real world/generation, dimension,
   observation time, position, confirmed-empty state and a stale flag. They are
   not an operation ledger and not a WorldMemory replacement.
+- B07 window confirmation now requires the server sync and the final slot
+  readback. A transfer whose sync throws is `unknown`, not `completed`; a
+  fully moved stack is confirmed when the source reads back as a confirmed
+  empty slot. A craft is `completed` only after sync plus destination count and
+  used-material readback agree; a server rollback reports the observed restored
+  materials/empty output and stays `partial`/`unknown` instead of claiming the
+  planned consumption. Effect accounting follows the readback, not local click
+  counts.
 - B07 item effect accounting separates `consumed`, `produced`, `moved`,
   `transformed` and `residual` changes. The ledger maps only `consumed` to the
   existing `item:<name>` effect; a player→chest transfer is a move, not a
@@ -164,6 +174,15 @@ surface, and the B06 durable operation ledger:
   save. `worldId`, generation, dimension and source epoch stay distinct; the
   backend world id is a deterministic generation-scoped encoding of the
   composition-supplied `worldId`.
+- Action receipts now carry the trusted adapter `worldIdentity`, composition
+  `worldGeneration` and the adapter instance `ownerId`. `ingestActionResult` binds both (and the
+  dimension) to the spatial owner before writing any cell; a receipt from
+  another world, generation or (when configured) adapter owner instance is
+  rejected with `world_mismatch` / `generation_mismatch`. Actions without a
+  configured generation fail closed for spatial ingestion, so a consumer that
+  ingests action evidence must pass the same `worldGeneration` to
+  `createMinecraftAdapter` and to the spatial owner, and may bind
+  `adapterOwnerId` to `readEnvironmentIdentity().ownerId`.
 - Spatial ingestion accepts only direct B04 `current_view`/`local_sensor`
   block samples and B05 target readbacks. `unknown`, `not_loaded`, reported,
   inferred, historical and unconfirmed action samples never become observed
@@ -247,6 +266,15 @@ surface, and the B06 durable operation ledger:
   stop with an explicit capability reason instead of re-searching. Step, jump
   and drop execution still uses bounded `look`/`pressKeys` and measured
   verification; physical reliability is unverified without E4.
+- After the asynchronous start/per-loop spatial ingestion, navigation re-checks
+  cancellation and scope before evaluating arrival; a cancel or environment
+  change during ingest cannot produce `ARRIVED`. An explore continuation that
+  omits `origin` recovers the frozen origin from the prior delegation instead
+  of re-deriving it from the new position. Exact continuous `feet` targets are
+  supported only when their horizontal offset from the current measured feet is
+  integral; arbitrary fractional destinations are refused as
+  `unsupported_continuous_feet_target` before search/action and must use a
+  `cell` or `near` arrival.
 - Navigation never digs, places, changes tools or materials, chooses a
   destination/bearing, or creates a second VoxelMap, path search, Operation
   Ledger, Executor or SQLite session. Each segment uses the local B05
@@ -630,17 +658,17 @@ node --test --experimental-test-coverage "test/**/*.test.ts"
 node scripts/benchmark-b08-spatial.mjs   # offline replay, after npm run build
 ```
 
-Coverage after B09 repair (`npm test`: 679/679; one sampled run):
+Coverage after the B07/B08/B09 repair (`npm test`: 689/689; one sampled run):
 `src/navigation/coordinates.ts` 100.00/100.00/100.00, `index.ts`
 100.00/100.00/100.00, `budget.ts` 100.00/91.94/100.00, `observation.ts`
 99.52/71.95/100.00, `rules.ts` 97.21/96.15/100.00, `segment.ts`
-98.37/86.67/100.00, `coordinator.ts` 93.85/85.52/92.98, the spatial
-route seam `navigation.ts` 92.36/87.50/95.65 and `perception/snapshot.ts`
-99.11/97.74/100.00. The B09 coordinator gap is
+98.37/86.67/100.00, `coordinator.ts` 94.94/86.93/93.22, the spatial
+route seam `navigation.ts` 92.36/87.50/95.65, `perception/snapshot.ts`
+99.11/97.74/100.00 and `spatial/ingest.ts` 100.00/94.51/100.00. The B09 coordinator gap is
 concentrated in defensive request shapes, rarely used terminal-status branches,
 additional public-result fields, and the BUSY fallback result. The spatial
 seam gap is malformed-input and backend-failure branches that require fault
-injection beyond the real session. The repository total is 95.35/87.98/95.81.
+injection beyond the real session. The repository total is 95.43/88.07/96.05. The B07 window layer remains below the repository target (`inventory/operations.ts` 77.21/46.77/82.65 and `inventory/window.ts` 82.53/63.28/92.86); these are recorded B07 coverage gaps, not newly introduced.
 The B08 memory gap
 is confined to defensive persistence/race paths: a session disappearing
 between admission and execution, an unexpected backend observe rejection, a

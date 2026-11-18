@@ -386,6 +386,7 @@ export function createMinecraftSpatialMemory(
     return {
       backendWorldId: resolved.backendWorldId,
       adapterWorldIdentity: resolved.world.adapterWorldIdentity,
+      adapterOwnerId: resolved.adapterOwnerId,
       generation: resolved.world.generation,
       sourceEpoch: currentEpoch,
       sessionId,
@@ -646,7 +647,12 @@ export function createMinecraftSpatialMemory(
     }
     return enqueue(async () => {
       const rejections = new RejectionCollector();
-      const envelope = actionEnvelopeProblem(result);
+      const envelope = actionEnvelopeProblem(
+        result,
+        resolved.world.adapterWorldIdentity,
+        resolved.world.generation,
+        resolved.adapterOwnerId
+      );
       if (envelope !== null) {
         return rejectReport(envelope.code, envelope.detail);
       }
@@ -1012,6 +1018,7 @@ export function createMinecraftSpatialMemory(
       sessionId,
       backendWorldId: resolved.backendWorldId,
       adapterWorldIdentity: resolved.world.adapterWorldIdentity,
+      adapterOwnerId: resolved.adapterOwnerId ?? null,
       worldGeneration: resolved.world.generation,
       pendingChanges:
         session === null ? false : session.voxel.hasPendingChanges(),

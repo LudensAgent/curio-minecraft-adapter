@@ -208,6 +208,28 @@ test("stale-epoch action is rejected instead of writing an old cell", () => {
   assert.equal(rejections.list()[0]?.code, "stale_epoch");
 });
 
+test("action evidence from another world or generation is rejected", () => {
+  const worldRejections = new RejectionCollector();
+  const world = mapActionResult(
+    actionResult({ worldIdentity: "other-world" }),
+    context(),
+    worldRejections
+  );
+  assert.equal(world.ok, false);
+  assert.equal(world.observations.length, 0);
+  assert.equal(worldRejections.list()[0]?.code, "world_mismatch");
+
+  const generationRejections = new RejectionCollector();
+  const generation = mapActionResult(
+    actionResult({ worldGeneration: "other-generation" }),
+    context(),
+    generationRejections
+  );
+  assert.equal(generation.ok, false);
+  assert.equal(generation.observations.length, 0);
+  assert.equal(generationRejections.list()[0]?.code, "generation_mismatch");
+});
+
 test("container mapping keeps the shell anchor and drops every slot", () => {
   const rejections = new RejectionCollector();
   const anchor = mapContainerFact(containerFact(), context(), rejections);

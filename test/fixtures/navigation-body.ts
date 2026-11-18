@@ -22,8 +22,10 @@ import type {
   MinecraftNavigationVec3,
 } from "../../src/navigation/types.ts";
 import {
+  ADAPTER_OWNER_ID,
   ADAPTER_WORLD_IDENTITY,
   EPOCH,
+  GENERATION,
 } from "./spatial-fixtures.ts";
 import { NAVIGATION_NOW } from "./navigation-fixtures.ts";
 
@@ -126,6 +128,9 @@ function actionReceipt(
     returnedAt: NAVIGATION_NOW,
     sourceEpoch: EPOCH,
     environmentRevision: "fixture-env:overworld",
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    worldGeneration: GENERATION,
+    ownerId: ADAPTER_OWNER_ID,
     dimension: "overworld",
     target: { position: { ...position } },
     inputs: {},

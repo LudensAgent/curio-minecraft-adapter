@@ -16,13 +16,18 @@ test("the owner reports one environment identity across its lifecycle", async ()
   const transport = createTransport();
   const adapter = createAdapter(transport);
 
-  assert.deepEqual(adapter.readEnvironmentIdentity(), {
+  const initialIdentity = adapter.readEnvironmentIdentity();
+  const ownerId = initialIdentity.ownerId;
+  assert.equal(typeof ownerId, "string");
+  assert.ok(ownerId.length > 0);
+  assert.deepEqual(initialIdentity, {
     gameVersion: GAME_VERSION,
     serverIdentity: SERVER,
     worldIdentity: SERVER,
     dimension: "unknown",
     sourceEpoch: 0,
     environmentRevision: IDLE_REVISION,
+    ownerId,
   });
 
   const initialized = adapter.initialize();
@@ -33,6 +38,7 @@ test("the owner reports one environment identity across its lifecycle", async ()
     dimension: "unknown",
     sourceEpoch: 1,
     environmentRevision: STARTING_REVISION,
+    ownerId,
   });
 
   const bot = transport.bots[0];
@@ -47,6 +53,7 @@ test("the owner reports one environment identity across its lifecycle", async ()
     dimension: "overworld",
     sourceEpoch: 1,
     environmentRevision: READY_REVISION,
+    ownerId,
   });
 
   const l4 = adapter.getSkillAdapterPort({ portId: "l4-port", scopeId: "l4-scope" });
@@ -67,6 +74,7 @@ test("the owner reports one environment identity across its lifecycle", async ()
     dimension: "unknown",
     sourceEpoch: 1,
     environmentRevision: CLOSING_REVISION,
+    ownerId,
   });
 
   bot.emit("end", "client");
@@ -78,6 +86,7 @@ test("the owner reports one environment identity across its lifecycle", async ()
     dimension: "unknown",
     sourceEpoch: 2,
     environmentRevision: ENDED_REVISION,
+    ownerId,
   });
   assert.deepEqual(await l4.getEnvironment(), {
     adapterId: "minecraft-mineflayer",

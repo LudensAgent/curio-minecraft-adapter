@@ -126,6 +126,16 @@ export function resolveSpatialConfig(
       "environmentRevision must be a non-empty string when provided"
     );
   }
+  if (
+    config.adapterOwnerId !== undefined &&
+    (typeof config.adapterOwnerId !== "string" ||
+      config.adapterOwnerId.length === 0)
+  ) {
+    throw new MinecraftSpatialError(
+      "invalid_config",
+      "adapterOwnerId must be a non-empty string when provided"
+    );
+  }
   const timeoutMs = config.timeoutMs ?? 30_000;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new MinecraftSpatialError(
@@ -146,6 +156,9 @@ export function resolveSpatialConfig(
     ...(config.environmentRevision === undefined
       ? {}
       : { environmentRevision: config.environmentRevision }),
+    ...(config.adapterOwnerId === undefined
+      ? {}
+      : { adapterOwnerId: config.adapterOwnerId }),
     residency: config.residency,
     timeoutMs,
     staleRestoredEvidence: config.staleRestoredEvidence !== false,

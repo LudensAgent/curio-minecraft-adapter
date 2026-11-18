@@ -27,6 +27,7 @@ import type { MinecraftSpatialIngestRejectionCode } from "./types.ts";
 export interface SpatialMappingContext {
   readonly backendWorldId: string;
   readonly adapterWorldIdentity: string;
+  readonly adapterOwnerId?: string;
   readonly generation: string;
   readonly sourceEpoch: number;
   readonly sessionId: string;
@@ -178,11 +179,52 @@ export function snapshotEnvelopeProblem(
   return null;
 }
 
-export function actionEnvelopeProblem(
-  result: MinecraftActionResult
+function trustedWorldProblem(
+  worldIdentity: string,
+  worldGeneration: string,
+  dimension: string,
+  trustedWorldIdentity: string,
+  trustedGeneration: string,
+  subject: string
 ): EnvelopeProblem | null {
-  if (!isKnownDimension(result.dimension)) {
-    return { code: "dimension_unknown", detail: "action dimension is not known" };
+  if (worldIdentity !== trustedWorldIdentity) {
+    return {
+      code: "world_mismatch",
+      detail: `${subject} belongs to another adapter world`,
+    };
+  }
+  if (worldGeneration !== trustedGeneration) {
+    return {
+      code: "generation_mismatch",
+      detail: `${subject} belongs to another world generation`,
+    };
+  }
+  if (!isKnownDimension(dimension)) {
+    return { code: "dimension_unknown", detail: `${subject} dimension is not known` };
+  }
+  return null;
+}
+
+export function actionEnvelopeProblem(
+  result: MinecraftActionResult,
+  adapterWorldIdentity: string,
+  generation: string,
+  adapterOwnerId?: string
+): EnvelopeProblem | null {
+  const world = trustedWorldProblem(
+    result.worldIdentity,
+    result.worldGeneration,
+    result.dimension,
+    adapterWorldIdentity,
+    generation,
+    "action receipt"
+  );
+  if (world !== null) return world;
+  if (adapterOwnerId !== undefined && result.ownerId !== adapterOwnerId) {
+    return {
+      code: "world_mismatch",
+      detail: "action receipt belongs to another adapter owner instance",
+    };
   }
   return null;
 }
@@ -192,16 +234,14 @@ export function containerEnvelopeProblem(
   adapterWorldIdentity: string,
   generation: string
 ): EnvelopeProblem | null {
-  if (fact.worldIdentity !== adapterWorldIdentity) {
-    return { code: "world_mismatch", detail: "container fact belongs to another adapter world" };
-  }
-  if (fact.worldGeneration !== generation) {
-    return { code: "generation_mismatch", detail: "container fact belongs to another world generation" };
-  }
-  if (!isKnownDimension(fact.dimension)) {
-    return { code: "dimension_unknown", detail: "container fact dimension is not known" };
-  }
-  return null;
+  return trustedWorldProblem(
+    fact.worldIdentity,
+    fact.worldGeneration,
+    fact.dimension,
+    adapterWorldIdentity,
+    generation,
+    "container fact"
+  );
 }
 
 interface Candidate {
@@ -374,7 +414,12 @@ export function mapActionResult(
   rejections: RejectionCollector,
   operationId?: string
 ): MappedActionObservations {
-  const envelope = actionEnvelopeProblem(result);
+  const envelope = actionEnvelopeProblem(
+    result,
+    context.adapterWorldIdentity,
+    context.generation,
+    context.adapterOwnerId
+  );
   if (envelope !== null) {
     rejections.add(envelope.code, envelope.detail);
     return { observations: [], gaps: [], modified: [], ok: false };

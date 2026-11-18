@@ -17,8 +17,10 @@ import type {
   MinecraftRouteTransitionVerdict,
 } from "../src/spatial/navigation-types.ts";
 import {
+  ADAPTER_OWNER_ID,
   ADAPTER_WORLD_IDENTITY,
   EPOCH,
+  GENERATION,
 } from "./fixtures/spatial-fixtures.ts";
 import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody } from "./fixtures/navigation-body.ts";
@@ -140,6 +142,7 @@ function diagnostics(
     sessionId: "scripted-session",
     backendWorldId: "scripted-backend",
     adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+    adapterOwnerId: null,
     worldGeneration: "gen-1",
     pendingChanges: false,
     lastCheckpointId: null,
@@ -164,6 +167,7 @@ interface ScriptedSpatial extends MinecraftNavigationSpatialPort {
   setVerify(handler: (request: MinecraftRouteTransitionRequest) => MinecraftRouteTransitionVerdict): void;
   setProbe(handler: (request: MinecraftRouteFrontierRequest) => Promise<MinecraftRouteFrontierResult>): void;
   setDiagnostics(handler: () => ReturnType<typeof diagnostics>): void;
+  setIngest(handler: (snapshot: Parameters<MinecraftNavigationSpatialPort["ingestSnapshot"]>[0]) => Promise<Awaited<ReturnType<MinecraftNavigationSpatialPort["ingestSnapshot"]>>> | Awaited<ReturnType<MinecraftNavigationSpatialPort["ingestSnapshot"]>>): void;
 }
 
 function createScriptedSpatial(): ScriptedSpatial {
@@ -190,6 +194,22 @@ function createScriptedSpatial(): ScriptedSpatial {
     preparation: null,
   });
   let diagnosticsHandler = () => diagnostics();
+  let ingestHandler: (
+    snapshot: Parameters<MinecraftNavigationSpatialPort["ingestSnapshot"]>[0]
+  ) =>
+    | Promise<Awaited<ReturnType<MinecraftNavigationSpatialPort["ingestSnapshot"]>>>
+    | Awaited<ReturnType<MinecraftNavigationSpatialPort["ingestSnapshot"]>> = () =>
+    Object.freeze({
+      accepted: 1,
+      superseded: 0,
+      attempted: 1,
+      rejected: 0,
+      rejections: Object.freeze([]),
+      changedSections: 0,
+      changedCells: 1,
+      gaps: 0,
+      ok: true,
+    });
   return {
     calls,
     setSearch(handler) {
@@ -203,6 +223,9 @@ function createScriptedSpatial(): ScriptedSpatial {
     },
     setDiagnostics(handler) {
       diagnosticsHandler = handler;
+    },
+    setIngest(handler) {
+      ingestHandler = handler;
     },
     async searchRouteCandidate(request) {
       calls.search += 1;
@@ -221,19 +244,9 @@ function createScriptedSpatial(): ScriptedSpatial {
       return Object.freeze({ recorded: true, reason: null });
     },
     readDiagnostics: () => diagnosticsHandler(),
-    async ingestSnapshot() {
+    async ingestSnapshot(snapshot) {
       calls.ingest += 1;
-      return Object.freeze({
-        accepted: 1,
-        superseded: 0,
-        attempted: 1,
-        rejected: 0,
-        rejections: Object.freeze([]),
-        changedSections: 0,
-        changedCells: 1,
-        gaps: 0,
-        ok: true,
-      });
+      return ingestHandler(snapshot);
     },
   };
 }
@@ -252,6 +265,9 @@ function receipt(
     returnedAt: NAVIGATION_NOW,
     sourceEpoch: EPOCH,
     environmentRevision: "fixture-env:overworld",
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    worldGeneration: GENERATION,
+    ownerId: ADAPTER_OWNER_ID,
     dimension: "overworld",
     target: null,
     inputs: {},
@@ -1479,4 +1495,114 @@ test("a two-block jump candidate is planned and executed", async () => {
   });
   assert.equal(result.status, "ARRIVED", result.summary);
   assert.equal(result.segments[0]?.kind, "jump");
+});
+
+test("cancellation or epoch change during ingest is not reported as ARRIVED", async () => {
+  for (const phase of ["cancel", "epoch", "move"] as const) {
+    const spatial = createScriptedSpatial();
+    const identity = {
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+      dimension: "overworld",
+      sourceEpoch: EPOCH,
+      environmentRevision: "fixture-env:overworld",
+    };
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      identity,
+    });
+    if (phase === "move") {
+      spatial.setSearch(() => searchStatus("INSUFFICIENT_EVIDENCE"));
+    }
+    const navigation = navigationFor(body, spatial);
+    spatial.setIngest(async () => {
+      if (phase === "cancel") {
+        navigation.cancel("ingest-cancel");
+      } else if (phase === "epoch") {
+        identity.sourceEpoch = EPOCH + 1;
+        spatial.setDiagnostics(() => diagnostics({ sourceEpoch: EPOCH + 1 }));
+      } else {
+        body.setPosition({ x: 3.5, y: 64, z: 0.5 });
+      }
+      return Object.freeze({
+        accepted: 1,
+        superseded: 0,
+        attempted: 1,
+        rejected: 0,
+        rejections: Object.freeze([]),
+        changedSections: 0,
+        changedCells: 1,
+        gaps: 0,
+        ok: true,
+      });
+    });
+    const result = await navigation.travelTo({
+      delegationId: `ingest-${phase}`,
+      target: { kind: "feet", position: { x: 0.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.notEqual(result.status, "ARRIVED", phase);
+    assert.equal(
+      result.status,
+      phase === "cancel"
+        ? "CANCELLED"
+        : phase === "epoch"
+          ? "FAILED"
+          : "INSUFFICIENT_EVIDENCE",
+      phase
+    );
+    if (phase === "epoch") assert.equal(result.stopReason, "scope_changed");
+  }
+});
+
+test("an explore continuation recovers the frozen origin when omitted", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const first = await navigation.exploreToward({
+    delegationId: "explore-cont",
+    direction: "E",
+    distance: 16,
+    maxLateral: 1,
+    budget: { maxSegments: 1 },
+  });
+  assert.equal(first.status, "BUDGET_EXHAUSTED", first.summary);
+  assert.equal(first.continuation?.eligible, true);
+  assert.ok((first.lastPosition?.x ?? 0) > 8);
+  const second = await navigation.exploreToward({
+    delegationId: "explore-cont",
+    direction: "E",
+    distance: 16,
+    maxLateral: 1,
+    continuation: {
+      delegationId: "explore-cont",
+      extendBudget: { maxSegments: 8 },
+    },
+  });
+  assert.notEqual(second.stopReason, "intent_mismatch", second.summary);
+  assert.equal(second.status, "STOPPED", second.summary);
+  assert.equal(second.stopReason, "distance_met");
+  assert.ok(second.progress.along >= 15.5);
+});
+
+test("an exact continuous feet target without an integral offset is refused explicitly", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const exact = await navigation.travelTo({
+    delegationId: "feet-exact-float",
+    target: { kind: "feet", position: { x: 1.8, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(exact.status, "BLOCKED");
+  assert.equal(exact.stopReason, "unsupported_continuous_feet_target");
+  assert.equal(spatial.calls.search, 0);
+  assert.equal(body.calls.moveStep, 0);
+
+  const near = await navigation.travelTo({
+    delegationId: "feet-near-float",
+    target: { kind: "feet", position: { x: 1.8, y: 64, z: 0.5 } },
+    arrival: { kind: "near", radius: 0.5, metric: "3d" },
+  });
+  assert.equal(near.status, "ARRIVED", near.summary);
+  assert.ok(spatial.calls.search >= 1);
 });

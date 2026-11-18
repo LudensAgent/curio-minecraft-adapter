@@ -101,6 +101,10 @@ export interface ActionFakeBotOptions {
   readonly recipes?: readonly FakeRecipe[];
   readonly xpLevel?: number;
   readonly tradeOffers?: readonly Record<string, unknown>[];
+  /** Make every server sync throw. */
+  readonly failSync?: boolean;
+  /** Server rollback/readback hook run at the start of syncWindow. */
+  readonly beforeSync?: (bot: ActionFakeBot) => void;
 }
 
 export class ActionFakeBot extends EventEmitter implements MinecraftBot {
@@ -223,8 +227,11 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   private moveTimer: NodeJS.Timeout | null = null;
   private activateWriteGate: (() => void) | null = null;
 
+  readonly options: ActionFakeBotOptions;
+
   constructor(options: ActionFakeBotOptions = {}) {
     super();
+    this.options = options;
     this.version = options.version ?? "1.20.1";
     this.game = { dimension: options.dimension ?? "overworld" };
     this.username = options.username ?? "Ludens";
@@ -410,6 +417,10 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   }
 
   async syncWindow(_window: unknown): Promise<void> {
+    if (this.options.failSync === true) {
+      throw new Error("window sync failed");
+    }
+    this.options.beforeSync?.(this);
     this.syncCount += 1;
   }
 

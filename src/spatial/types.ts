@@ -62,6 +62,8 @@ export interface MinecraftSpatialMemoryConfig {
   readonly providerId?: string;
   /** Optional trusted environment revision retained in scope identity. */
   readonly environmentRevision?: string;
+  /** Trusted adapter owner instance token; action receipts must match it. */
+  readonly adapterOwnerId?: string;
   /** Manual residency bounds. The default uses the backend defaults. */
   readonly residency?: MinecraftSpatialResidencyConfig;
   /** Bound for open/checkpoint/close worker waits. */
@@ -151,6 +153,8 @@ export interface MinecraftSpatialDiagnostics {
   readonly backendWorldId: string;
   /** Trusted adapter world identity this owner was constructed for. */
   readonly adapterWorldIdentity: string;
+  /** Trusted adapter owner token when composition supplied one. */
+  readonly adapterOwnerId: string | null;
   /** World generation this owner was constructed for. */
   readonly worldGeneration: string;
   readonly pendingChanges: boolean;
@@ -196,6 +200,7 @@ export interface ResolvedSpatialConfig {
   readonly gameVersion: string;
   readonly providerId: string;
   readonly environmentRevision?: string;
+  readonly adapterOwnerId?: string;
   readonly residency: ResidencyLimits | undefined;
   readonly timeoutMs: number;
   readonly staleRestoredEvidence: boolean;

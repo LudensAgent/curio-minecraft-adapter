@@ -381,6 +381,12 @@ export interface MinecraftActionResult {
   readonly returnedAt: number;
   readonly sourceEpoch: number;
   readonly environmentRevision: string;
+  /** Trusted adapter world identity; evidence from another world is rejected. */
+  readonly worldIdentity: string;
+  /** Trusted composition generation; empty when not configured. */
+  readonly worldGeneration: string;
+  /** Adapter owner instance token; never a model-supplied value. */
+  readonly ownerId: string;
   readonly dimension: string;
   readonly target: Readonly<Record<string, unknown>> | null;
   /** Safe, validated input summary without signals or SDK objects. */

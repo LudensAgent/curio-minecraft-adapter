@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { snapshotOf } from "./fixtures/spatial-fixtures.ts";
+import {
+  actionResult,
+  createSpatialHarness,
+  snapshotOf,
+} from "./fixtures/spatial-fixtures.ts";
 import { createMinecraftNavigationRules } from "../src/navigation/rules.ts";
 import {
   NAVIGATION_BODY,
@@ -204,6 +208,43 @@ test("prepare releases its lease and records a measured stance separately from c
         ),
       /finite/
     );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("the spatial owner rejects a receipt from another adapter owner when bound", async () => {
+  const harness = await createSpatialHarness({ adapterOwnerId: "other-owner" });
+  try {
+    await harness.memory.initialize();
+    const report = await harness.memory.ingestActionResult(actionResult());
+    assert.equal(report.ok, false);
+    assert.equal(report.accepted, 0);
+    assert.equal(report.rejections[0]?.code, "world_mismatch");
+    assert.ok(
+      report.rejections[0]?.detail.includes("owner"),
+      report.rejections[0]?.detail
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("the spatial owner rejects action receipts from another world or generation", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    const world = await harness.memory.ingestActionResult(
+      actionResult({ worldIdentity: "other-world" })
+    );
+    assert.equal(world.ok, false);
+    assert.equal(world.accepted, 0);
+    assert.equal(world.rejections[0]?.code, "world_mismatch");
+    const generation = await harness.memory.ingestActionResult(
+      actionResult({ worldGeneration: "other-generation" })
+    );
+    assert.equal(generation.ok, false);
+    assert.equal(generation.accepted, 0);
+    assert.equal(generation.rejections[0]?.code, "generation_mismatch");
   } finally {
     await harness.dispose();
   }

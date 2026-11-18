@@ -143,6 +143,7 @@ interface DelegationRecord {
   readonly used: MinecraftNavigationUsage;
   readonly completed: boolean;
   readonly displacementUnknown: boolean;
+  readonly exploreOrigin: MinecraftNavigationVec3 | null;
 }
 
 interface RunState {
@@ -169,6 +170,8 @@ interface RunState {
   displacementUnknown: boolean;
   /** Most recent capture ingested into the owner, to avoid duplicates. */
   lastIngestedCaptureId: string | null;
+  /** The exact-feet horizontal offset was validated at the delegation start. */
+  feetTargetOffsetChecked: boolean;
 }
 
 type UnresolvedReason =
@@ -418,6 +421,11 @@ function normalizeExplore(
     allowedModes,
     frontierPolicy: request.unknownFrontierPolicy ?? "probe",
   });
+}
+
+function isIntegralOffset(a: number, b: number): boolean {
+  const delta = a - b;
+  return Math.abs(delta - Math.round(delta)) <= 1e-6;
 }
 
 function sameNavigationScope(
@@ -687,7 +695,7 @@ export function createMinecraftNavigation(
     return { snapshot, measure };
   }
 
-  function assertDispatchAllowed(state: RunState, signal: AbortSignal): void {
+  function assertScopeAndSignal(state: RunState, signal: AbortSignal): void {
     if (signal.aborted) {
       throw new NavigationStop("cancelled", active?.reason ?? "cancelled");
     }
@@ -697,6 +705,10 @@ export function createMinecraftNavigation(
     if (state.scope !== null && scopeChanged(state.scope)) {
       throw new NavigationStop("scope_changed", "scope_changed");
     }
+  }
+
+  function assertDispatchAllowed(state: RunState, signal: AbortSignal): void {
+    assertScopeAndSignal(state, signal);
     const projected =
       state.used.wallTimeMs + Math.max(0, now() - state.runStartedAt);
     if (projected > state.limits.maxWallTimeMs) {
@@ -1433,6 +1445,8 @@ export function createMinecraftNavigation(
       used: usageOf(state, now()),
       completed,
       displacementUnknown: state.displacementUnknown,
+      exploreOrigin:
+        intent.kind === "explore" ? intent.origin : null,
     });
   }
 
@@ -1561,6 +1575,7 @@ export function createMinecraftNavigation(
       pendingFrontier: null,
       displacementUnknown: false,
       lastIngestedCaptureId: null,
+      feetTargetOffsetChecked: false,
     };
   }
 
@@ -1608,17 +1623,26 @@ export function createMinecraftNavigation(
       if (unresolved !== null) {
         throw new NavigationStop("blocked", "unknown_recovery_required");
       }
-      const measured = measureNow();
+      let measured = measureNow();
       if (measured === null) {
         throw new NavigationStop("unavailable", "measure_unavailable");
+      }
+      if (state.lastIngestedCaptureId !== measured.snapshot.captureId) {
+        await ingest(state, measured.snapshot);
+        // Ingest is async: a cancellation, environment change or body movement
+        // during it must not let an older measurement report ARRIVED/EXPLORED.
+        // Re-check scope/signal and take a fresh measurement before completion.
+        assertScopeAndSignal(state, signal);
+        const refreshed = measureNow();
+        if (refreshed === null) {
+          throw new NavigationStop("unavailable", "measure_unavailable");
+        }
+        measured = refreshed;
       }
       state.lastMeasure = measured.measure;
       if (state.startPose === null) {
         state.startPose = measured.measure.feet;
         state.trace.push(copyVec(measured.measure.feet!));
-      }
-      if (state.lastIngestedCaptureId !== measured.snapshot.captureId) {
-        await ingest(state, measured.snapshot);
       }
       const feet = measured.measure.feet!;
 
@@ -1684,6 +1708,22 @@ export function createMinecraftNavigation(
           }
         | undefined;
       if (intent.kind === "travel") {
+        if (
+          !state.feetTargetOffsetChecked &&
+          intent.target.kind === "feet" &&
+          intent.arrival.kind === "exact"
+        ) {
+          state.feetTargetOffsetChecked = true;
+          if (
+            !isIntegralOffset(intent.target.position.x, feet.x) ||
+            !isIntegralOffset(intent.target.position.z, feet.z)
+          ) {
+            throw new NavigationStop(
+              "blocked",
+              "unsupported_continuous_feet_target"
+            );
+          }
+        }
         const planned = travelSearchTarget(intent, feet);
         searchTarget = planned.target;
         searchArrival = planned.arrival;
@@ -1924,6 +1964,7 @@ export function createMinecraftNavigation(
       reason: "cancelled",
     };
     const state = blankState(intentKey, null, prepared.limits, prepared.used);
+    state.feetTargetOffsetChecked = request.continuation !== undefined;
     let status: MinecraftTravelStatus = "FAILED";
     let stopReason = "failed";
     let continuationScopeMismatch = false;
@@ -2028,10 +2069,16 @@ export function createMinecraftNavigation(
   }
 
   async function runExplore(request: MinecraftExploreRequest): Promise<MinecraftExploreResult> {
+    const continuationRecord =
+      request.continuation === undefined
+        ? undefined
+        : records.get(request.continuation.delegationId);
     if (request.signal?.aborted) {
       const intent = normalizeExplore(
         request,
-        request.origin ?? vec(0, 0, 0)
+        request.origin ??
+          continuationRecord?.exploreOrigin ??
+          vec(0, 0, 0)
       );
       return offlineExplore(
         request,
@@ -2043,7 +2090,13 @@ export function createMinecraftNavigation(
       );
     }
     const start = measureNow();
-    const intent = normalizeExplore(request, start?.measure.feet ?? null);
+    const intent = normalizeExplore(
+      request,
+      request.origin ??
+        continuationRecord?.exploreOrigin ??
+        start?.measure.feet ??
+        null
+    );
     if (typeof intent === "string") {
       const fallback = fallbackExploreIntent(
         typeof request?.delegationId === "string" ? request.delegationId : ""

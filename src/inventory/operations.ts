@@ -170,6 +170,16 @@ function playerTotals(
   return totals;
 }
 
+function slotCountExact(
+  item: MinecraftObservedItem | null,
+  expected: number,
+  template: MinecraftObservedItem
+): boolean {
+  return expected === 0
+    ? item === null
+    : item !== null && sameItemState(item, template) && item.count === expected;
+}
+
 function totalDeltas(
   before: MinecraftWindowSnapshot,
   after: MinecraftWindowSnapshot
@@ -384,11 +394,12 @@ export async function executeWindowClick(
   const synced = await transaction.sync().catch(() => false);
   const after = transaction.itemAt(index);
   const cursor = transaction.cursor();
-  const known = after !== undefined && cursor !== undefined;
+  const known = synced && after !== undefined && cursor !== undefined;
   return outcome({
     status: known ? "completed" : "unknown",
     sdkOutcome: "returned",
     observedOutcome: known ? "confirmed" : "unknown",
+    stopReason: known ? null : synced ? "click_readback_unconfirmed" : "click_sync_unconfirmed",
     effectsKnown: known,
     attribution: known ? "exact_target_effect" : "unknown",
     expectedEffects: Object.freeze([expectedSlotEffect(request.slot, request.expectedItem ?? "click")]),
@@ -512,15 +523,19 @@ export async function executeTransfer(
   const afterSource = transaction.itemAt(sourceIndex);
   const afterDestination = transaction.itemAt(destinationIndex);
   const afterCursor = transaction.cursor();
-  const observedExact =
+  const expectedSourceCount = sourceItem.count - request.count;
+  const sourceExact =
     afterSource !== undefined &&
+    slotCountExact(afterSource, expectedSourceCount, sourceItem);
+  const observedExact =
+    synced &&
+    sourceExact &&
+    destinationBefore !== undefined &&
     afterDestination !== undefined &&
     afterCursor !== undefined &&
     afterCursor === null &&
-    afterSource !== null &&
-    sameItemState(afterSource, sourceItem) &&
-    afterSource.count === sourceItem.count - request.count &&
     afterDestination !== null &&
+    sameItemState(afterDestination, sourceItem) &&
     afterDestination.count === (destinationBefore?.count ?? 0) + request.count;
   const effectsKnown = observedExact && !interrupted;
   const deltas = totalDeltas(before, after);
@@ -550,13 +565,14 @@ export async function executeTransfer(
     diagnostics.push("the container was left open because the cursor still holds items");
   }
 
-  const status = interrupted
-    ? "unknown"
-    : observedExact
-      ? "completed"
-      : moved > 0
-        ? "partial"
-        : "failed";
+  const status =
+    interrupted || !synced
+      ? "unknown"
+      : observedExact
+        ? "completed"
+        : moved > 0
+          ? "partial"
+          : "failed";
   return outcome({
     status,
     sdkOutcome: interrupted ? "unknown" : "returned",
@@ -566,7 +582,9 @@ export async function executeTransfer(
         ? null
         : interrupted
           ? postWriteReason ?? execution.abortCause() ?? "aborted"
-          : "transfer_unconfirmed",
+          : !synced
+            ? "transfer_sync_unconfirmed"
+            : "transfer_unconfirmed",
     expectedEffects: Object.freeze([
       expectedSlotEffect(request.source, {
         item: sourceItem.name,
@@ -1110,6 +1128,8 @@ export async function executeCraft(
 
   execution.markStarted();
   const before = transaction.observe();
+  const destinationBefore = transaction.itemAt(destinationIndex);
+  const usedTotal = new Map<number, number>();
   let crafted = 0;
   let interrupted = false;
   const diagnostics: string[] = [];
@@ -1117,6 +1137,9 @@ export async function executeCraft(
     for (let executionIndex = 0; executionIndex < request.executions; executionIndex += 1) {
       const used = new Map<number, number>();
       await placeGrid(transaction, execution, shape, table, request, sources, used);
+      for (const [index, count] of used) {
+        usedTotal.set(index, (usedTotal.get(index) ?? 0) + count);
+      }
       const result = await waitForState(
         execution,
         () => {
@@ -1149,22 +1172,104 @@ export async function executeCraft(
   const synced = interrupted ? false : await transaction.sync().catch(() => false);
   const after = transaction.observe();
   const afterDestination = transaction.itemAt(destinationIndex);
-  const completed = crafted === request.executions && !interrupted;
-  // Attribute consumption to the recipe actually executed, not to unrelated
-  // inventory-wide changes (a pickup or a hopper move is not this craft).
-  const consumedByName = new Map<string, number>();
-  for (const ingredient of shape.required) {
-    const name = itemNameOfId(bot, ingredient.id) ?? `item:${ingredient.id}`;
-    consumedByName.set(
-      name,
-      (consumedByName.get(name) ?? 0) + ingredient.count * crafted
-    );
+  const destinationOk =
+    destinationBefore !== undefined &&
+    afterDestination !== undefined &&
+    afterDestination !== null &&
+    afterDestination.name === request.result.name &&
+    afterDestination.count === (destinationBefore?.count ?? 0) + resultCount;
+  const cursorOk = transaction.cursor() === null;
+  const gridWidth = table ? 3 : 2;
+  const gridResidualByName = new Map<string, number>();
+  let gridOk = true;
+  for (let index = 0; index < gridWidth * gridWidth; index += 1) {
+    const item = transaction.itemAt(1 + index);
+    if (item === undefined) {
+      gridOk = false;
+      continue;
+    }
+    if (item !== null) {
+      gridOk = false;
+      gridResidualByName.set(
+        item.name,
+        (gridResidualByName.get(item.name) ?? 0) + item.count
+      );
+    }
   }
-  const consumed = [...consumedByName.entries()].map(([name, count]) =>
-    Object.freeze(change(name, count, 0))
+
+  // Verify only the material slots actually used by this craft. A server
+  // readback that restored them is a mismatch, not a confirmed consumption.
+  let materialsOk = true;
+  for (const [index, usedCount] of usedTotal) {
+    const source = sources.find((entry) => entry.index === index);
+    if (source === undefined) {
+      materialsOk = false;
+      break;
+    }
+    const expected = source.item.count - usedCount;
+    const afterItem = transaction.itemAt(index);
+    if (afterItem === undefined) {
+      materialsOk = false;
+      break;
+    }
+    if (!slotCountExact(afterItem, expected, source.item)) {
+      materialsOk = false;
+      break;
+    }
+  }
+  const completed =
+    crafted === request.executions &&
+    !interrupted &&
+    synced &&
+    destinationOk &&
+    cursorOk &&
+    gridOk &&
+    materialsOk;
+
+  // Effect accounting follows the readback, not local click counts. A server
+  // rollback therefore reports the restored materials and empty output.
+  const ingredientNames = new Set(
+    shape.required.map(
+      (ingredient) =>
+        itemNameOfId(bot, ingredient.id) ?? `item:${ingredient.id}`
+    )
   );
+  const consumed = [...ingredientNames].map((name) => {
+    const matching = sources.filter((entry) => entry.item.name === name);
+    const before = matching.reduce((sum, entry) => sum + entry.item.count, 0);
+    let after: number | null = 0;
+    for (const entry of matching) {
+      const item = transaction.itemAt(entry.index);
+      if (item === undefined) {
+        after = null;
+        break;
+      }
+      after += item === null ? 0 : item.count;
+    }
+    if (after === null) return Object.freeze(change(name, before, null));
+    const net = Math.max(
+      0,
+      before - after - (gridResidualByName.get(name) ?? 0)
+    );
+    return Object.freeze(change(name, before, before - net));
+  });
+  const residual = [...gridResidualByName.entries()].map(([name, count]) =>
+    Object.freeze(change(name, 0, count))
+  );
+  const afterDestinationCount =
+    afterDestination === undefined
+      ? null
+      : afterDestination === null
+        ? 0
+        : afterDestination.count;
   const produced = Object.freeze([
-    Object.freeze(change(request.result.name, 0, shape.result.count * crafted)),
+    Object.freeze(
+      change(
+        request.result.name,
+        destinationBefore === undefined ? null : destinationBefore?.count ?? 0,
+        afterDestinationCount
+      )
+    ),
   ]);
   const windowEvidenceCraft = transaction.evidence(synced);
   if (opened !== null && request.closeContainer !== false && completed) {
@@ -1176,10 +1281,33 @@ export async function executeCraft(
     diagnostics.push("the crafting table was left open because the transaction has residue or did not complete");
   }
   return outcome({
-    status: interrupted ? "unknown" : completed ? "completed" : crafted > 0 ? "partial" : "failed",
+    status:
+      interrupted || !synced
+        ? "unknown"
+        : completed
+          ? "completed"
+          : crafted > 0
+            ? "partial"
+            : "failed",
     sdkOutcome: interrupted ? "unknown" : "returned",
     observedOutcome: completed ? "confirmed" : "unknown",
-    stopReason: completed ? null : interrupted ? execution.abortCause() ?? "aborted" : "craft_unconfirmed",
+    stopReason: completed
+      ? null
+      : interrupted
+        ? execution.abortCause() ?? "aborted"
+        : !synced
+          ? "craft_sync_unconfirmed"
+          : crafted === 0
+            ? "craft_result_unconfirmed"
+            : !gridOk
+              ? "craft_grid_residue"
+              : !destinationOk
+                ? "craft_readback_mismatch"
+                : !materialsOk
+                  ? "craft_materials_mismatch"
+                  : !cursorOk
+                    ? "craft_cursor_unconfirmed"
+                    : "craft_unconfirmed",
     expectedEffects: Object.freeze([
       expectedSlotEffect(request.destination, {
         item: request.result.name,
@@ -1198,7 +1326,7 @@ export async function executeCraft(
       produced: Object.freeze(produced),
       moved: Object.freeze([]),
       transformed: Object.freeze([]),
-      residual: Object.freeze([]),
+      residual: Object.freeze(residual),
     }),
     diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
     summary: `crafted ${crafted} of ${request.executions} ${request.result.name} recipe executions`,
