@@ -1,0 +1,21 @@
+Required Notice: Copyright (c) 2026 Solan (https://www.ludensagent.com)
+
+Scope of Dual License (@ludensagent/minecraft-adapter):
+- Covered software: The adapter runtime, navigation/pathfinding algorithms,
+  observation/spatial/action/window adaptation, Base Skill implementations, and
+  supporting TypeScript source and build tooling in this repository.
+- Noncommercial use: Licensed under the PolyForm Noncommercial License 1.0.0
+  (see LICENSE).
+- Commercial use: Requires a separate commercial license from Solan.
+  Contact: personal@decision01.com | https://www.ludensagent.com
+
+Exclusions & Third-Party Notices:
+- `assets/knowledge/` contains factual reference notes describing vanilla
+  Minecraft game mechanics and is excluded from the commercial license claim;
+  no ownership is claimed over Minecraft game mechanics, identifiers, or
+  Mojang AB / Microsoft intellectual property.
+- Third-party dependencies (including mineflayer, prismarine-block, vec3, and
+  @ludensagent/* packages) remain subject to their respective licenses.
+
+Not an official Minecraft product. Not approved by or associated with Mojang
+or Microsoft.

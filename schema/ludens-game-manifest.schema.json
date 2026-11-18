@@ -1,0 +1,335 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ludens.dev/schemas/ludens-game-manifest.schema.json",
+  "title": "Ludens Game Integration Package Manifest",
+  "description": "Draft schema for ludens.game.json (manifestSchemaVersion 1). No loader or validator is implemented in L3; this file records the frozen field shape. Normative semantics are in docs/architecture/l3-game-integration-package-spec.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "manifestSchemaVersion",
+    "packageId",
+    "packageVersion",
+    "game",
+    "skillNamespace",
+    "adapter",
+    "assets",
+    "integrity",
+    "provenance"
+  ],
+  "properties": {
+    "format": { "const": "ludens.game" },
+    "manifestSchemaVersion": { "const": 1 },
+    "packageId": { "$ref": "#/$defs/packageId" },
+    "packageVersion": { "$ref": "#/$defs/semver" },
+    "game": { "$ref": "#/$defs/game" },
+    "skillNamespace": { "$ref": "#/$defs/skillNamespace" },
+    "adapter": { "$ref": "#/$defs/adapter" },
+    "dependencies": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/dependency" }
+    },
+    "assets": { "$ref": "#/$defs/assets" },
+    "integrity": { "$ref": "#/$defs/integrity" },
+    "provenance": { "$ref": "#/$defs/provenance" },
+    "gameSpecific": {
+      "type": "object",
+      "maxProperties": 256,
+      "description": "Opaque game-specific data. The normative 64 KiB canonical-JSON limit is enforced by the future loader, not by JSON Schema (which only expresses maxProperties here). Generic L4/L5/L6/Core layers must ignore it. No executable code, credentials, absolute paths, or world state."
+    }
+  },
+  "$defs": {
+    "packageId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    },
+    "skillNamespace": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\\+([0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*))?$"
+    },
+    "exactVersion": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!latest$)[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\)[A-Za-z0-9._/-]+$",
+      "description": "Package-relative POSIX path using ASCII letters, digits, dot, underscore, slash, and hyphen. No absolute path, backslash, whitespace, non-ASCII characters, or '..' segment."
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "gameVersionRequirement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "scheme", "value"],
+          "properties": {
+            "type": { "const": "exact" },
+            "scheme": { "type": "string", "minLength": 1 },
+            "value": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "scheme", "values"],
+          "properties": {
+            "type": { "const": "one_of" },
+            "scheme": { "type": "string", "minLength": 1 },
+            "values": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      ]
+    },
+    "game": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gameId", "supportedVersions"],
+      "properties": {
+        "gameId": { "$ref": "#/$defs/identifier" },
+        "supportedVersions": { "$ref": "#/$defs/gameVersionRequirement" }
+      }
+    },
+    "adapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapterId", "runtimeVersion", "runtime"],
+      "properties": {
+        "adapterId": { "$ref": "#/$defs/identifier" },
+        "runtimeVersion": { "$ref": "#/$defs/semver" },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["language", "moduleId"],
+          "properties": {
+            "language": { "const": "typescript" },
+            "moduleId": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9@/._-]+$"
+            }
+          }
+        }
+      }
+    },
+    "dependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packageId", "version"],
+      "properties": {
+        "packageId": { "$ref": "#/$defs/packageId" },
+        "version": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "value"],
+              "properties": {
+                "type": { "const": "exact" },
+                "value": { "$ref": "#/$defs/semver" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "values"],
+              "properties": {
+                "type": { "const": "one_of" },
+                "values": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/semver" }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "knowledgeDomain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domainId", "authority"],
+      "properties": {
+        "domainId": { "$ref": "#/$defs/identifier" },
+        "title": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "authority": {
+          "enum": ["official", "community", "unknown"]
+        }
+      }
+    },
+    "knowledgeApplicability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gameVersion": { "type": "string", "minLength": 1 },
+        "edition": { "type": "string", "minLength": 1 },
+        "modVersion": { "type": "string", "minLength": 1 },
+        "loader": { "type": "string", "minLength": 1 },
+        "environmentRevision": { "type": "string", "minLength": 1 }
+      }
+    },
+    "knowledgeAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assetId", "domainId", "path", "mediaType", "authority"],
+      "properties": {
+        "assetId": { "$ref": "#/$defs/identifier" },
+        "domainId": { "$ref": "#/$defs/identifier" },
+        "path": { "$ref": "#/$defs/relativePath" },
+        "mediaType": { "enum": ["text/markdown", "text/plain"] },
+        "title": { "type": "string", "minLength": 1 },
+        "canonicalId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable L5 source identity; if present it must start with 'package:<packageId>/'. The loader enforces the prefix because JSON Schema cannot reference the sibling packageId."
+        },
+        "sourceRevision": { "type": "string", "minLength": 1 },
+        "authority": { "enum": ["official", "community", "unknown"] },
+        "verification": { "enum": ["verified", "unverified", "disputed"] },
+        "applicability": { "$ref": "#/$defs/knowledgeApplicability" }
+      }
+    },
+    "contractAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "path"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "version": { "$ref": "#/$defs/exactVersion" },
+        "path": { "$ref": "#/$defs/relativePath" }
+      }
+    },
+    "baseSkillAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "skillId",
+        "version",
+        "bindingKey",
+        "implementationId",
+        "implementationVersion"
+      ],
+      "properties": {
+        "path": { "$ref": "#/$defs/relativePath" },
+        "skillId": { "$ref": "#/$defs/identifier" },
+        "version": { "$ref": "#/$defs/exactVersion" },
+        "bindingKey": { "$ref": "#/$defs/identifier" },
+        "implementationId": { "$ref": "#/$defs/identifier" },
+        "implementationVersion": { "$ref": "#/$defs/exactVersion" }
+      }
+    },
+    "derivedSkillAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "skillId", "version"],
+      "properties": {
+        "path": { "$ref": "#/$defs/relativePath" },
+        "skillId": { "$ref": "#/$defs/identifier" },
+        "version": { "$ref": "#/$defs/exactVersion" }
+      }
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "knowledgeDomains",
+        "knowledge",
+        "contracts",
+        "skills",
+        "observationContracts",
+        "eventContracts"
+      ],
+      "properties": {
+        "knowledgeDomains": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/knowledgeDomain" }
+        },
+        "knowledge": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/knowledgeAsset" }
+        },
+        "contracts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contractAsset" }
+        },
+        "skills": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["base", "derived"],
+          "properties": {
+            "base": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/baseSkillAsset" }
+            },
+            "derived": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/derivedSkillAsset" }
+            }
+          }
+        },
+        "observationContracts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contractAsset" }
+        },
+        "eventContracts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contractAsset" }
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "files"],
+      "properties": {
+        "algorithm": { "const": "sha256" },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "sha256", "bytes"],
+            "properties": {
+              "path": { "$ref": "#/$defs/relativePath" },
+              "sha256": { "$ref": "#/$defs/digest" },
+              "bytes": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["publisher", "source", "builtAt"],
+      "properties": {
+        "publisher": { "type": "string", "minLength": 1 },
+        "source": { "type": "string", "minLength": 1 },
+        "builtAt": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

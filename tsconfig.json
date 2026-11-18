@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@ludens/core": ["../Ludens/packages/core/src/index.ts"],
+      "@ludens/core/extensions": ["../Ludens/packages/core/src/extensions/index.ts"],
+      "@ludens/core/*": ["../Ludens/packages/core/src/*"],
+      "@ludens/capabilities": ["../Ludens/packages/capabilities/src/index.ts"],
+      "@ludens/capabilities/*": ["../Ludens/packages/capabilities/src/*"],
+      "@ludens/cognitive-resources": ["../Ludens/packages/cognitive-resources/src/index.ts"],
+      "@ludens/cognitive-resources/*": ["../Ludens/packages/cognitive-resources/src/*"]
+    }
+  },
+  "include": ["src", "test"]
+}

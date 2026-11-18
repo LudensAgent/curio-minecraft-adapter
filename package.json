@@ -1,0 +1,32 @@
+{
+  "name": "@ludens/minecraft-adapter",
+  "version": "0.1.0",
+  "description": "Minecraft Java 1.20.1 game adapter (Mineflayer) for Ludens.",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "mineflayer": "4.39.0"
+  },
+  "peerDependencies": {
+    "@ludens/core": "0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@ludens/core": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "ajv": "8.17.1",
+    "ajv-formats": "3.0.1",
+    "typescript": "5.9.3"
+  }
+}

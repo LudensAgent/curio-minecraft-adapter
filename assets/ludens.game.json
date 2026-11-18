@@ -1,0 +1,45 @@
+{
+  "format": "ludens.game",
+  "manifestSchemaVersion": 1,
+  "packageId": "ludens.minecraft.java",
+  "packageVersion": "0.1.0",
+  "game": {
+    "gameId": "minecraft",
+    "supportedVersions": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    }
+  },
+  "skillNamespace": "minecraft.java",
+  "adapter": {
+    "adapterId": "minecraft-mineflayer",
+    "runtimeVersion": "0.1.0",
+    "runtime": {
+      "language": "typescript",
+      "moduleId": "@ludens/minecraft-adapter"
+    }
+  },
+  "dependencies": [],
+  "assets": {
+    "knowledgeDomains": [],
+    "knowledge": [],
+    "contracts": [],
+    "skills": {
+      "base": [],
+      "derived": []
+    },
+    "observationContracts": [],
+    "eventContracts": []
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "files": []
+  },
+  "provenance": {
+    "publisher": "LudensAgent",
+    "source": "https://github.com/LudensAgent/curio-minecraft-adapter",
+    "builtAt": "2026-11-18T05:07:57Z"
+  },
+  "gameSpecific": {}
+}
