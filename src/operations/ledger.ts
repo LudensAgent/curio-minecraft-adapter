@@ -27,6 +27,7 @@ import {
   normalizeOperationInputs,
   operationEffectsFingerprint,
   sameImplementationIdentity,
+  type MinecraftOperationJson,
   type NormalizedOperationInputs,
 } from "./identity.ts";
 import {
@@ -48,6 +49,13 @@ export interface MinecraftOperationLedgerOptions {
   readonly store: MinecraftOperationStore;
   /** Stable persistent namespace for this binding. */
   readonly namespace: string;
+  /**
+   * Namespaces written by B06 before binding identifiers were structurally
+   * encoded. Records are read only when their stored binding matches exactly;
+   * a collided legacy namespace can therefore never disclose another binding's
+   * operation.
+   */
+  readonly legacyNamespaces?: readonly string[];
   readonly binding: ExecutionBindingRef;
   /**
    * Trusted composition context. `null` means the composition did not supply
@@ -71,11 +79,17 @@ export interface MinecraftOperationInvokeInput {
   readonly signal?: AbortSignal;
 }
 
+/** The immutable inputs a real implementation executes. */
+export interface MinecraftOperationRunSnapshot {
+  readonly inputs: Readonly<Record<string, MinecraftOperationJson>>;
+  readonly reservedEffects: readonly AdapterEffectDeclaration[];
+}
+
 export interface MinecraftOperationLedger {
   reserve(request: AdapterEffectReserveRequest): Promise<AdapterEffectReserveReply>;
   invoke(
     input: MinecraftOperationInvokeInput,
-    run: () => Promise<MinecraftActionResult>
+    run: (snapshot: MinecraftOperationRunSnapshot) => Promise<MinecraftActionResult>
   ): Promise<AdapterOperationResult>;
   lookup(operationId: string, signal?: AbortSignal): Promise<AdapterOperationLookup>;
   settle(request: AdapterEffectSettleRequest): Promise<void>;
@@ -94,6 +108,32 @@ function sameWorld(
     left.worldGeneration === right.worldGeneration &&
     left.characterId === right.characterId
   );
+}
+
+function sameBinding(
+  left: ExecutionBindingRef,
+  right: ExecutionBindingRef
+): boolean {
+  return left.portId === right.portId && left.scopeId === right.scopeId;
+}
+
+function deepFreezeJson<T>(value: T): T {
+  if (Array.isArray(value)) {
+    for (const entry of value) deepFreezeJson(entry);
+    return Object.freeze(value) as T;
+  }
+  if (typeof value === "object" && value !== null) {
+    for (const entry of Object.values(value)) deepFreezeJson(entry);
+    return Object.freeze(value) as T;
+  }
+  return value;
+}
+
+class MinecraftOperationBindingError extends Error {
+  constructor() {
+    super("the stored operation belongs to a different binding");
+    this.name = "MinecraftOperationBindingError";
+  }
 }
 
 function sameEffects(
@@ -177,6 +217,21 @@ function consumedEffectsOf(
   receipt: MinecraftActionResult
 ): readonly AdapterEffectDeclaration[] {
   const amounts = new Map<string, number>();
+  const accounting = receipt.effectAccounting;
+  if (accounting !== undefined) {
+    // B07 transactions distinguish a transfer or workstation move from an
+    // item that actually left the player's control. Only `consumed` maps to
+    // the existing `item:<name>` count key.
+    for (const change of accounting.consumed) {
+      if (change.delta !== null && change.delta < 0) {
+        amounts.set(
+          `item:${change.item}`,
+          (amounts.get(`item:${change.item}`) ?? 0) - change.delta
+        );
+      }
+    }
+    return Object.freeze(listEffects(amounts));
+  }
   const item = requestedItemOf(receipt);
   if (item !== null) {
     const change = receipt.resourceChanges.find((entry) => entry.item === item);
@@ -241,6 +296,69 @@ export function createMinecraftOperationLedger(
     portId: options.binding.portId,
     scopeId: options.binding.scopeId,
   });
+  const legacyNamespaces = Object.freeze(
+    [...new Set(options.legacyNamespaces ?? [])].filter(
+      (candidate) => candidate !== namespace
+    )
+  );
+
+  /**
+   * Reads a record that belongs to this binding. `migrate` upgrades a B06
+   * legacy record into the structurally encoded namespace; a read-only lookup
+   * leaves it untouched. A record whose stored binding differs is never
+   * returned, even when an ambiguous legacy namespace placed it on this path.
+   */
+  async function readOwned(
+    operationId: string,
+    migrate: boolean
+  ): Promise<MinecraftOperationRecord | null> {
+    const current = await options.store.read(namespace, operationId);
+    if (current !== null) {
+      if (!sameBinding(current.binding, binding)) {
+        throw new MinecraftOperationBindingError();
+      }
+      return current;
+    }
+    for (const legacy of legacyNamespaces) {
+      const old = await options.store.read(legacy, operationId);
+      if (old === null) continue;
+      if (!sameBinding(old.binding, binding)) continue;
+      if (!migrate) return old;
+      const migrated: MinecraftOperationRecord = {
+        ...old,
+        namespace,
+        binding,
+      };
+      const created = await options.store.create(migrated);
+      if (created.kind === "created") return migrated;
+      if (!sameBinding(created.record.binding, binding)) {
+        throw new MinecraftOperationBindingError();
+      }
+      return created.record;
+    }
+    return null;
+  }
+
+  /**
+   * All records that count for this binding's budget. Legacy records remain
+   * part of the budget line after the namespace encoding change; a newer copy
+   * in the current namespace wins.
+   */
+  async function listOwned(): Promise<readonly MinecraftOperationRecord[]> {
+    const byId = new Map<string, MinecraftOperationRecord>();
+    for (const candidate of [namespace, ...legacyNamespaces]) {
+      const records = await options.store.list(candidate);
+      for (const record of records) {
+        if (!sameBinding(record.binding, binding)) continue;
+        const existing = byId.get(record.operationId);
+        if (existing === undefined || record.version > existing.version) {
+          byId.set(record.operationId, record);
+        }
+      }
+    }
+    return [...byId.values()];
+  }
+
   const limits = (() => {
     const declared = options.effectLimits ?? [];
     if (declared.length === 0) return null;
@@ -413,12 +531,12 @@ export function createMinecraftOperationLedger(
     const fingerprint = operationEffectsFingerprint(effects);
 
     try {
-      return await options.store.withNamespaceLock(namespace, async () => {
-        const existing = await options.store.read(namespace, request.operationId);
+      return await options.store.withNamespaceLock(namespace, async (guard) => {
+        const existing = await readOwned(request.operationId, true);
         if (existing !== null) {
           return existingReserveReply(existing, request, effects, fingerprint, world);
         }
-        const records = await options.store.list(namespace);
+        const records = await listOwned();
         const reason = budgetReason(records, world, request.operationId, effects);
         if (reason !== null) {
           return { kind: "rejected", reason } as const;
@@ -435,9 +553,22 @@ export function createMinecraftOperationLedger(
         if (created.kind === "existing") {
           return existingReserveReply(created.record, request, effects, fingerprint, world);
         }
+        if (!(await guard.held())) {
+          // The reservation was written after this caller lost the namespace
+          // lock. Undo our own version instead of consuming budget a newer
+          // holder may already have counted.
+          await options.store.remove(namespace, request.operationId, record.version);
+          return {
+            kind: "rejected",
+            reason: "the ledger namespace lock was reclaimed during reservation",
+          } as const;
+        }
         return { kind: "reserved" } as const;
       });
     } catch (error) {
+      if (error instanceof MinecraftOperationBindingError) {
+        return { kind: "rejected", reason: error.message };
+      }
       return {
         kind: "rejected",
         reason: truncate(
@@ -480,7 +611,7 @@ export function createMinecraftOperationLedger(
 
   async function invoke(
     input: MinecraftOperationInvokeInput,
-    run: () => Promise<MinecraftActionResult>
+    run: (snapshot: MinecraftOperationRunSnapshot) => Promise<MinecraftActionResult>
   ): Promise<AdapterOperationResult> {
     if (input.signal?.aborted) {
       return unknownResult(
@@ -514,7 +645,7 @@ export function createMinecraftOperationLedger(
     const fingerprint = operationEffectsFingerprint(effects);
 
     try {
-      const initial = await options.store.read(namespace, input.operationId);
+      const initial = await readOwned(input.operationId, true);
       if (initial === null) {
         const created = await options.store.create(
           newRecord({
@@ -539,12 +670,13 @@ export function createMinecraftOperationLedger(
         | { readonly kind: "inflight" }
         | { readonly kind: "world_changed" }
         | { readonly kind: "budget"; readonly reason: string }
+        | { readonly kind: "lost_ownership" }
         | { readonly kind: "unavailable" };
 
       const claim = await options.store.withNamespaceLock(
         namespace,
-        async (): Promise<Claim> => {
-          const current = await options.store.read(namespace, input.operationId);
+        async (guard): Promise<Claim> => {
+          const current = await readOwned(input.operationId, true);
           if (current === null) return { kind: "unavailable" };
           const mismatch = identityMismatch(current, input, normalized, fingerprint);
           if (mismatch !== null) return { kind: "conflict", message: mismatch };
@@ -552,7 +684,7 @@ export function createMinecraftOperationLedger(
           if (current.result !== null) return { kind: "result", result: current.result };
           if (current.phase !== "received") return { kind: "inflight" };
           if (effects.length > 0) {
-            const records = await options.store.list(namespace);
+            const records = await listOwned();
             const reason = budgetReason(records, world, input.operationId, effects);
             if (reason !== null) {
               // The operation never dispatched. Release its reservation so a
@@ -605,6 +737,17 @@ export function createMinecraftOperationLedger(
           };
           const updated = await options.store.update(next, current.version);
           if (updated.kind !== "updated") return { kind: "inflight" };
+          if (!(await guard.held())) {
+            // Our lock was stolen while the transition was being committed.
+            // The dispatch right must not survive that: undo our own version
+            // (a newer version, if any, is untouched) and stay unknown.
+            await options.store.remove(
+              namespace,
+              input.operationId,
+              updated.record.version
+            );
+            return { kind: "lost_ownership" };
+          }
           return { kind: "claimed", record: updated.record };
         }
       );
@@ -626,6 +769,12 @@ export function createMinecraftOperationLedger(
             "dispatch_result_unknown",
             "the operation may already be dispatched and has no persisted result"
           );
+        case "lost_ownership":
+          return unknownResult(
+            input.operationId,
+            "dispatch_ownership_lost",
+            "the ledger lock was reclaimed before this caller could dispatch"
+          );
         case "budget":
           return unknownResult(
             input.operationId,
@@ -643,6 +792,9 @@ export function createMinecraftOperationLedger(
           return await dispatch(claim.record, input, effects, run);
       }
     } catch (error) {
+      if (error instanceof MinecraftOperationBindingError) {
+        return conflictResult(input.operationId, error.message);
+      }
       return unknownResult(
         input.operationId,
         "ledger_unavailable",
@@ -678,11 +830,20 @@ export function createMinecraftOperationLedger(
     record: MinecraftOperationRecord,
     input: MinecraftOperationInvokeInput,
     effects: readonly AdapterEffectDeclaration[],
-    run: () => Promise<MinecraftActionResult>
+    run: (snapshot: MinecraftOperationRunSnapshot) => Promise<MinecraftActionResult>
   ): Promise<AdapterOperationResult> {
+    // The persisted, normalized record is the only input the real
+    // implementation may execute. Freeze it so a late mutation of the caller's
+    // original objects cannot change what was fingerprinted and reserved.
+    const snapshot: MinecraftOperationRunSnapshot = Object.freeze({
+      inputs: deepFreezeJson(
+        record.inputs ?? ({} as Readonly<Record<string, MinecraftOperationJson>>)
+      ),
+      reservedEffects: deepFreezeJson([...record.reservedEffects]),
+    });
     let receipt: MinecraftActionResult;
     try {
-      receipt = await run();
+      receipt = await run(snapshot);
     } catch (error) {
       // The dispatch mark is already durable. The operation must stay unknown
       // and must never be replayed.
@@ -778,13 +939,17 @@ export function createMinecraftOperationLedger(
     signal?.throwIfAborted();
     let record: MinecraftOperationRecord | null;
     try {
-      record = await options.store.read(namespace, operationId);
+      // A lookup is read-only: it never migrates a record or writes a file.
+      record = await readOwned(operationId, false);
     } catch (error) {
       return {
         status: "unknown",
-        reason: `the operation ledger is unreadable: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        reason:
+          error instanceof MinecraftOperationBindingError
+            ? "operation_binding_mismatch"
+            : `the operation ledger is unreadable: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
       };
     }
     if (record === null) {
@@ -812,7 +977,9 @@ export function createMinecraftOperationLedger(
   async function settle(request: AdapterEffectSettleRequest): Promise<void> {
     try {
       await options.store.withNamespaceLock(namespace, async () => {
-        const record = await options.store.read(namespace, request.operationId);
+        // Settlement is authoritative only for the binding that owns the
+        // record. A foreign or ambiguous record is left untouched.
+        const record = await readOwned(request.operationId, true);
         if (record === null) return;
         let requestedConsumed: readonly AdapterEffectDeclaration[];
         let requestedReserved: readonly AdapterEffectDeclaration[];

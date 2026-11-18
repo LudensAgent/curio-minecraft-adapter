@@ -170,8 +170,12 @@ test("use_item rejects an unreachable block and an equip that does not take effe
       inventorySlot: 36,
       target: { kind: "self" },
     });
-    assert.equal(result.status, "rejected");
+    // The equip call was invoked and may have written `held_item_slot`; it
+    // cannot be reported as a pure pre-dispatch rejection.
+    assert.equal(result.status, "failed");
+    assert.equal(result.sdkOutcome, "returned");
     assert.equal(result.stopReason, "item_equip_unconfirmed");
+    assert.equal(result.effectsKnown, true);
     assert.equal(methods(bot).includes("activateItem"), false);
     await adapter.shutdown();
   });

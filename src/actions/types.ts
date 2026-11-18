@@ -9,6 +9,12 @@
  */
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import type {
+  MinecraftContainerTarget,
+  MinecraftItemConstraint,
+  MinecraftWindowEvidence,
+  MinecraftWindowSlotRef,
+} from "../inventory/types.ts";
 
 export type MinecraftActionType =
   | "look"
@@ -20,7 +26,16 @@ export type MinecraftActionType =
   | "use_item"
   | "hit_entity"
   | "equip"
-  | "dismount";
+  | "dismount"
+  | "window_click"
+  | "inventory_transfer"
+  | "inventory_toss"
+  | "inventory_merge"
+  | "craft_recipe"
+  | "furnace_operate"
+  | "trade_offer"
+  | "anvil_operate"
+  | "enchant_operate";
 
 export type MinecraftActionStatus =
   | "completed"
@@ -187,6 +202,129 @@ export interface MinecraftEquipActionRequest extends MinecraftActionRequestBase 
 
 export interface MinecraftDismountActionRequest extends MinecraftActionRequestBase {}
 
+export interface MinecraftWindowClickActionRequest extends MinecraftActionRequestBase {
+  readonly slot: MinecraftWindowSlotRef;
+  readonly button: 0 | 1;
+  readonly mode: 0 | 1 | 2 | 3 | 4;
+  /** When present the slot must hold this identity before the click. */
+  readonly expectedItem?: MinecraftItemConstraint;
+}
+
+export interface MinecraftTransferActionRequest extends MinecraftActionRequestBase {
+  readonly source: MinecraftWindowSlotRef;
+  readonly destination: MinecraftWindowSlotRef;
+  /** Exact number of items to move; never "as many as possible". */
+  readonly count: number;
+  readonly item?: MinecraftItemConstraint;
+  /** Open this exact container first as part of the transaction. */
+  readonly container?: MinecraftContainerTarget;
+  /** Where to return an unfinished cursor; defaults to the source slot. */
+  readonly cursorReturnSlot?: MinecraftWindowSlotRef;
+  /** Request closing the container at the end; the residue is reported. */
+  readonly closeContainer?: boolean;
+}
+
+export interface MinecraftTossActionRequest extends MinecraftActionRequestBase {
+  readonly slot: MinecraftWindowSlotRef;
+  readonly count: number;
+  readonly item?: MinecraftItemConstraint;
+}
+
+export interface MinecraftMergeActionRequest extends MinecraftActionRequestBase {
+  /** Explicit source slots; the adapter never scans the whole inventory. */
+  readonly sources: readonly MinecraftWindowSlotRef[];
+  readonly destination: MinecraftWindowSlotRef;
+  readonly item: MinecraftItemConstraint;
+  readonly container?: MinecraftContainerTarget;
+  readonly closeContainer?: boolean;
+}
+
+export type MinecraftFurnaceStep =
+  | {
+      readonly kind: "put_input" | "put_fuel";
+      readonly source: MinecraftWindowSlotRef;
+      readonly count: number;
+      readonly item: MinecraftItemConstraint;
+    }
+  | {
+      readonly kind: "wait_output";
+      readonly item: MinecraftItemConstraint;
+      readonly count: number;
+      readonly timeoutMs: number;
+    }
+  | {
+      readonly kind: "take_output";
+      readonly destination: MinecraftWindowSlotRef;
+      readonly count: number;
+      readonly item?: MinecraftItemConstraint;
+    };
+
+export interface MinecraftFurnaceActionRequest extends MinecraftActionRequestBase {
+  readonly position: MinecraftBlockPosition;
+  readonly expectedBlock: "furnace" | "blast_furnace" | "smoker";
+  readonly steps: readonly MinecraftFurnaceStep[];
+  readonly closeContainer?: boolean;
+}
+
+export interface MinecraftTradeOfferExpectation {
+  readonly input: MinecraftItemConstraint;
+  readonly second?: MinecraftItemConstraint;
+  readonly output: MinecraftItemConstraint;
+  /** Count of the first input the server charges per trade. */
+  readonly price?: number;
+}
+
+export interface MinecraftTradeActionRequest extends MinecraftActionRequestBase {
+  readonly entityId: number;
+  readonly expectedName?: string;
+  readonly offerIndex: number;
+  readonly times: number;
+  /** The offer observed by the caller; the live offer must still match. */
+  readonly expectedOffer: MinecraftTradeOfferExpectation;
+  readonly timeoutMs?: number;
+}
+
+export interface MinecraftAnvilActionRequest extends MinecraftActionRequestBase {
+  readonly position: MinecraftBlockPosition;
+  readonly expectedBlock: "anvil" | "chipped_anvil" | "damaged_anvil";
+  readonly input: MinecraftWindowSlotRef;
+  /** Second input for a repair/combine; omitted for a pure rename. */
+  readonly second?: MinecraftWindowSlotRef;
+  readonly rename?: string;
+  readonly destination: MinecraftWindowSlotRef;
+  readonly expectedResult?: MinecraftItemConstraint;
+  /** Declared maximum XP levels the caller authorizes to spend. */
+  readonly maxXpLevels?: number;
+}
+
+export interface MinecraftEnchantActionRequest extends MinecraftActionRequestBase {
+  readonly position: MinecraftBlockPosition;
+  readonly expectedBlock: "enchanting_table";
+  readonly item: MinecraftWindowSlotRef;
+  readonly lapis: MinecraftWindowSlotRef;
+  readonly option: 0 | 1 | 2;
+  readonly destination: MinecraftWindowSlotRef;
+  readonly expectedEnchantment?: string;
+  /** Declared maximum XP levels the caller authorizes to spend. */
+  readonly maxXpLevels?: number;
+}
+
+export interface MinecraftCraftActionRequest extends MinecraftActionRequestBase {
+  readonly result: MinecraftItemConstraint;
+  /** Number of recipe executions, not the number of output items. */
+  readonly executions: number;
+  /** Exact crafting table block; omitted means the player 2x2 grid. */
+  readonly table?: MinecraftContainerTarget;
+  /** Explicitly allowed material identities; omitted means recipe-declared. */
+  readonly materials?: readonly MinecraftItemConstraint[];
+  /** Explicit source slots for materials; omitted means the player inventory. */
+  readonly sourceSlots?: readonly MinecraftWindowSlotRef[];
+  readonly destination: MinecraftWindowSlotRef;
+  /** Required when several recipes produce the same result identity. */
+  readonly recipeFingerprint?: string;
+  readonly closeContainer?: boolean;
+}
+
 export interface MinecraftExpectedEffect {
   readonly kind: string;
   readonly target: string;
@@ -206,6 +344,19 @@ export interface MinecraftActionResourceChange {
   readonly before: number | null;
   readonly after: number | null;
   readonly delta: number | null;
+}
+
+/**
+ * What kind of item change a B07 transaction observed. The ledger only maps
+ * `consumed` to `item:<name>` effects; a container transfer is `moved`, not a
+ * consumption, and a workstation input is `residual` until it is taken.
+ */
+export interface MinecraftActionEffectAccounting {
+  readonly consumed: readonly MinecraftActionResourceChange[];
+  readonly produced: readonly MinecraftActionResourceChange[];
+  readonly moved: readonly MinecraftActionResourceChange[];
+  readonly transformed: readonly MinecraftActionResourceChange[];
+  readonly residual: readonly MinecraftActionResourceChange[];
 }
 
 export interface MinecraftControlLeaseReport {
@@ -249,6 +400,9 @@ export interface MinecraftActionResult {
   readonly evidenceRefs: readonly string[];
   readonly resourceChanges: readonly MinecraftActionResourceChange[];
   readonly controlState: MinecraftControlLeaseReport | null;
+  /** Window/slot/cursor evidence for B07 transactions. */
+  readonly window?: MinecraftWindowEvidence | null;
+  readonly effectAccounting?: MinecraftActionEffectAccounting;
   readonly diagnostics: readonly string[];
   readonly summary: string;
 }
@@ -282,4 +436,13 @@ export interface MinecraftActionPort {
   hitEntity(request: MinecraftHitEntityActionRequest): Promise<MinecraftActionResult>;
   equip(request: MinecraftEquipActionRequest): Promise<MinecraftActionResult>;
   dismount(request: MinecraftDismountActionRequest): Promise<MinecraftActionResult>;
+  windowClick(request: MinecraftWindowClickActionRequest): Promise<MinecraftActionResult>;
+  transfer(request: MinecraftTransferActionRequest): Promise<MinecraftActionResult>;
+  toss(request: MinecraftTossActionRequest): Promise<MinecraftActionResult>;
+  merge(request: MinecraftMergeActionRequest): Promise<MinecraftActionResult>;
+  craft(request: MinecraftCraftActionRequest): Promise<MinecraftActionResult>;
+  furnace(request: MinecraftFurnaceActionRequest): Promise<MinecraftActionResult>;
+  trade(request: MinecraftTradeActionRequest): Promise<MinecraftActionResult>;
+  anvil(request: MinecraftAnvilActionRequest): Promise<MinecraftActionResult>;
+  enchant(request: MinecraftEnchantActionRequest): Promise<MinecraftActionResult>;
 }

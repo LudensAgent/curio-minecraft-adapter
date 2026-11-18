@@ -1,0 +1,456 @@
+/**
+ * B07 window transactions through the real action runtime and a controlled
+ * window transport. The transport simulates the locked SDK's slot/cursor
+ * model; the adapter's session, click, confirmation, evidence and cleanup
+ * decisions all run as production code.
+ */
+
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+
+import type {
+  MinecraftAdapter,
+  MinecraftBaseActionImplementation,
+} from "../src/index.ts";
+import {
+  block,
+  createActionAdapter,
+  createActionTransport,
+  startActionAdapter,
+  type ActionFakeBot,
+  type ActionTransport,
+  type FakeItem,
+} from "./fixtures/action-owner.ts";
+
+const CHEST = { x: 2, y: 64, z: 0 };
+const TABLE = { x: 2, y: 64, z: 0 };
+const FURNACE = { x: 2, y: 64, z: 0 };
+const ANVIL = { x: 2, y: 64, z: 0 };
+const ENCHANT = { x: 2, y: 64, z: 0 };
+const VILLAGER = {
+  id: 5,
+  name: "villager",
+  type: "mob",
+  isValid: true,
+  position: { x: 1.5, y: 64, z: 0.5 },
+};
+
+function item(
+  name: string,
+  count: number,
+  slot: number,
+  type: number,
+  extra: Partial<FakeItem> = {}
+): FakeItem {
+  return { name, count, slot, type, ...extra };
+}
+
+async function setup(
+  options: Parameters<typeof createActionTransport>[0],
+  adapterOptions: Parameters<typeof createActionAdapter>[1] = {}
+): Promise<{
+  readonly adapter: MinecraftAdapter;
+  readonly bot: ActionFakeBot;
+  readonly transport: ActionTransport;
+}> {
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    onGround: true,
+    ...options,
+  });
+  const adapter = createActionAdapter(transport, adapterOptions);
+  const bot = await startActionAdapter(adapter, transport);
+  return { adapter, bot, transport };
+}
+
+test("readWindow reports confirmed empty slots and cursor separately", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("stone", 4, 36, 103)],
+  });
+  const window = adapter.readWindow();
+  assert.equal(window.state, "inventory");
+  assert.equal(window.windowType, "minecraft:inventory");
+  assert.equal(window.cursorKnown, true);
+  assert.equal(window.cursor, null);
+  const slot36 = window.playerSlots.find((slot) => slot.slot === 36);
+  assert.equal(slot36?.item?.name, "stone");
+  assert.equal(slot36?.item?.count, 4);
+  assert.equal(window.playerSlots[0]?.item, null);
+  bot.currentWindow = null;
+  await adapter.shutdown();
+});
+
+test("an exact player→container transfer moves only the requested count", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("stone", 8, 36, 103)],
+    blocks: [block("chest", CHEST)],
+    containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(27).fill(null) },
+  });
+  const result = await adapter.actions.transfer({
+    source: { namespace: "player", slot: 36 },
+    destination: { namespace: "window", slot: 0 },
+    count: 3,
+    item: { name: "stone" },
+    container: { position: CHEST, expectedBlock: "chest" },
+    closeContainer: true,
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(result.effectsKnown, true);
+  assert.equal(result.window?.after.playerSlots.find((slot) => slot.slot === 36)?.item?.count, 5);
+  assert.equal(result.window?.after.slots.find((slot) => slot.slot === 0)?.item?.count, 3);
+  assert.deepEqual(result.effectAccounting?.consumed, []);
+  assert.equal(result.effectAccounting?.moved[0]?.item, "stone");
+  assert.equal(result.effectAccounting?.moved[0]?.delta, -3);
+  assert.equal(bot.currentWindow, null);
+  const facts = adapter.readContainerFacts();
+  assert.equal(facts.length, 1);
+  assert.equal(facts[0]?.position.x, CHEST.x);
+  assert.equal(facts[0]?.confirmedEmpty, false);
+  assert.equal(facts[0]?.slots[0]?.item?.count, 3);
+  await adapter.shutdown();
+});
+
+test("a transfer that exceeds destination capacity is rejected before any click", async () => {
+  const contents = Array(27).fill(null);
+  contents[0] = item("stone", 62, 0, 103);
+  const { adapter, bot } = await setup({
+    items: [item("stone", 8, 36, 103)],
+    blocks: [block("chest", CHEST)],
+    containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: contents },
+  });
+  const result = await adapter.actions.transfer({
+    source: { namespace: "player", slot: 36 },
+    destination: { namespace: "window", slot: 0 },
+    count: 3,
+    container: { position: CHEST, expectedBlock: "chest" },
+  });
+  // Opening the container is itself a write; the capacity refusal is not a
+  // zero-effect pre-dispatch rejection.
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "destination_capacity");
+  assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+  await adapter.shutdown();
+});
+
+test("a non-empty cursor blocks a transfer before any write", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("stone", 8, 36, 103)],
+    blocks: [block("chest", CHEST)],
+  });
+  (bot.inventory as { selectedItem: FakeItem | null }).selectedItem = item("dirt", 1, -1, 1);
+  const result = await adapter.actions.transfer({
+    source: { namespace: "player", slot: 36 },
+    destination: { namespace: "window", slot: 0 },
+    count: 1,
+    container: { position: CHEST, expectedBlock: "chest" },
+  });
+  assert.equal(result.status, "rejected");
+  assert.equal(result.stopReason, "cursor_occupied");
+  assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+  await adapter.shutdown();
+});
+
+test("toss drops exactly the requested count and reports the unobserved ground entity", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("stone", 8, 36, 103)],
+  });
+  const result = await adapter.actions.toss({
+    slot: { namespace: "player", slot: 36 },
+    count: 3,
+    item: { name: "stone" },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(result.window?.after.playerSlots.find((slot) => slot.slot === 36)?.item?.count, 5);
+  assert.equal(result.effectAccounting?.consumed[0]?.delta, -3);
+  assert.ok(result.diagnostics?.some((line) => /ground entity/.test(line)));
+  assert.ok(bot.calls.some((call) => call.method === "clickWindow" && call.args[0] === -999));
+  await adapter.shutdown();
+});
+
+test("craft executes a fixed recipe and consumes only the placed materials", async () => {
+  const { adapter } = await setup({
+    items: [item("oak_planks", 4, 36, 100)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+  });
+  const result = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 2,
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(result.window?.after.playerSlots.find((slot) => slot.slot === 37)?.item?.count, 8);
+  assert.equal(result.window?.after.playerSlots.find((slot) => slot.slot === 36)?.item?.count, 2);
+  assert.equal(result.effectAccounting?.consumed[0]?.item, "oak_planks");
+  assert.equal(result.effectAccounting?.consumed[0]?.delta, -2);
+  assert.equal(result.effectAccounting?.produced[0]?.delta, 8);
+  await adapter.shutdown();
+});
+
+test("craft rejects a recipe whose material is not authorized", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("oak_planks", 4, 36, 100)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+  });
+  const result = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+    materials: [{ name: "birch_planks" }],
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.equal(result.status, "rejected");
+  assert.equal(result.stopReason, "recipe_not_found");
+  assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+  await adapter.shutdown();
+});
+
+test("furnace puts exact input and fuel, then takes the observed output", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("iron_ore", 2, 36, 110), item("coal", 2, 37, 111)],
+    blocks: [block("furnace", FURNACE)],
+  });
+  const smelt = setTimeout(() => {
+    const window = bot.currentWindow;
+    if (window === null) return;
+    window.slots[0] = null;
+    window.slots[1] = { name: "coal", count: 1, slot: 1, type: 111 };
+    window.slots[2] = { name: "iron_ingot", count: 2, slot: 2, type: 112 };
+  }, 400);
+  const result = await adapter.actions.furnace({
+    position: FURNACE,
+    expectedBlock: "furnace",
+    steps: [
+      {
+        kind: "put_input",
+        source: { namespace: "player", slot: 36 },
+        count: 2,
+        item: { name: "iron_ore" },
+      },
+      {
+        kind: "put_fuel",
+        source: { namespace: "player", slot: 37 },
+        count: 1,
+        item: { name: "coal" },
+      },
+      { kind: "wait_output", item: { name: "iron_ingot" }, count: 2, timeoutMs: 3000 },
+      {
+        kind: "take_output",
+        destination: { namespace: "player", slot: 38 },
+        count: 2,
+      },
+    ],
+  });
+  clearTimeout(smelt);
+  assert.equal(
+    result.status,
+    "completed",
+    JSON.stringify({
+      stop: result.stopReason,
+      sdk: result.sdkOutcome,
+      diagnostics: result.diagnostics,
+      summary: result.summary,
+      before: result.window?.before.slots.slice(0, 4),
+      after: result.window?.after.slots.slice(0, 4),
+    })
+  );
+  assert.equal(result.window?.after.playerSlots.find((slot) => slot.slot === 38)?.item?.name, "iron_ingot");
+  assert.equal(result.window?.after.playerSlots.find((slot) => slot.slot === 38)?.item?.count, 2);
+  await adapter.shutdown();
+});
+
+test("trade binds the live offer, price and uses before selecting it", async () => {
+  const offer = {
+    inputItem1: item("snowball", 2, 0, 102),
+    outputItem: item("stick", 3, 2, 101),
+    hasItem2: false,
+    realPrice: 2,
+    nbTradeUses: 0,
+    maximumNbTradeUses: 12,
+    tradeDisabled: false,
+  };
+  const { adapter } = await setup({
+    items: [item("snowball", 4, 36, 102)],
+    entities: [VILLAGER],
+    tradeOffers: [offer],
+  });
+  const request = {
+    entityId: VILLAGER.id,
+    expectedName: "villager",
+    offerIndex: 0,
+    times: 2,
+    expectedOffer: {
+      input: { name: "snowball", count: 2 },
+      output: { name: "stick", count: 3 },
+      price: 2,
+    },
+  };
+  const result = await adapter.actions.trade(request);
+  assert.equal(result.status, "completed");
+  const after = result.window?.after.playerSlots ?? [];
+  assert.equal(after.find((slot) => slot.item?.name === "snowball")?.item, undefined);
+  assert.equal(after.find((slot) => slot.item?.name === "stick")?.item?.count, 6);
+  assert.equal(result.effectAccounting?.consumed[0]?.item, "snowball");
+  assert.equal(result.effectAccounting?.consumed[0]?.delta, -4);
+  await adapter.shutdown();
+
+  const second = await (async () => {
+    const next = await setup({
+      items: [item("snowball", 4, 36, 102)],
+      entities: [VILLAGER],
+      tradeOffers: [offer],
+    });
+    const changed = await next.adapter.actions.trade({
+      ...request,
+      expectedOffer: { ...request.expectedOffer, price: 1 },
+    });
+    await next.adapter.shutdown();
+    return changed;
+  })();
+  assert.equal(second.status, "unknown");
+  assert.equal(second.stopReason, "offer_changed");
+});
+
+test("anvil rename verifies the result identity and XP readback", async () => {
+  const { adapter } = await setup({
+    items: [item("stone", 1, 36, 103)],
+    blocks: [block("anvil", ANVIL)],
+  });
+  const result = await adapter.actions.anvil({
+    position: ANVIL,
+    expectedBlock: "anvil",
+    input: { namespace: "player", slot: 36 },
+    rename: "Renamed",
+    destination: { namespace: "player", slot: 37 },
+    expectedResult: { name: "stone", customName: "Renamed" },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(
+    result.window?.after.playerSlots.find((slot) => slot.slot === 37)?.item?.customName,
+    "Renamed"
+  );
+  await adapter.shutdown();
+});
+
+test("enchant applies the chosen option and consumes lapis and XP", async () => {
+  const { adapter } = await setup({
+    items: [
+      item("stone", 1, 36, 103),
+      item("lapis_lazuli", 3, 37, 104),
+    ],
+    blocks: [block("enchanting_table", ENCHANT)],
+  });
+  const result = await adapter.actions.enchant({
+    position: ENCHANT,
+    expectedBlock: "enchanting_table",
+    item: { namespace: "player", slot: 36 },
+    lapis: { namespace: "player", slot: 37 },
+    option: 1,
+    destination: { namespace: "player", slot: 38 },
+    expectedEnchantment: "sharpness",
+    maxXpLevels: 10,
+  });
+  assert.equal(result.status, "completed");
+  assert.ok(
+    result.window?.after.playerSlots
+      .find((slot) => slot.slot === 38)
+      ?.item?.enchants?.includes("sharpness")
+  );
+  await adapter.shutdown();
+});
+
+test("a window that closes after a click is not reported as a zero-effect rejection", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("stone", 8, 36, 103)],
+    blocks: [block("chest", CHEST)],
+    containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(27).fill(null) },
+  });
+  const original = bot.clickWindow.bind(bot);
+  let clicks = 0;
+  bot.clickWindow = async (slot, button, mode) => {
+    clicks += 1;
+    await original(slot, button, mode);
+    if (clicks === 1) {
+      // A second window replaces the transaction's window before the next click.
+      bot.currentWindow = null;
+    }
+  };
+  const result = await adapter.actions.transfer({
+    source: { namespace: "player", slot: 36 },
+    destination: { namespace: "window", slot: 0 },
+    count: 2,
+    container: { position: CHEST, expectedBlock: "chest" },
+  });
+  assert.equal(result.status, "unknown");
+  assert.equal(result.effectsKnown, false);
+  assert.notEqual(result.sdkOutcome, "not_invoked");
+  assert.ok(result.diagnostics?.some((line) => /interrupted|after a write/.test(line)));
+  await adapter.shutdown();
+});
+
+test("a transfer through the normal L4 port records movement, not consumption", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "b07-window-port-"));
+  const identity: BaseImplementationIdentity = {
+    registrationId: "reg.b07.window",
+    providerRegistrationRevision: "rev.b07",
+    bindingKey: "binding.b07.window",
+    implementationId: "impl.minecraft.transfer",
+    implementationVersion: "1.0.0",
+  };
+  let adapter: MinecraftAdapter | null = null;
+  const base: MinecraftBaseActionImplementation = {
+    identity,
+    declareEffects: () => [],
+    async invoke() {
+      return adapter!.actions.transfer({
+        source: { namespace: "player", slot: 36 },
+        destination: { namespace: "window", slot: 0 },
+        count: 1,
+        item: { name: "stone" },
+        container: { position: CHEST, expectedBlock: "chest" },
+        closeContainer: true,
+      });
+    },
+  };
+  const { adapter: created } = await setup(
+    {
+      items: [item("stone", 4, 36, 103)],
+      blocks: [block("chest", CHEST)],
+    },
+    {
+      worldIdentity: "world.b07",
+      worldGeneration: "gen-1",
+      operationLedger: { directory },
+      baseImplementations: [base],
+    }
+  );
+  adapter = created;
+  const port = adapter.getSkillAdapterPort({ portId: "p:b07", scopeId: "s" });
+  const implementation = await port.getBaseImplementation(identity);
+  assert.ok(implementation);
+  const result = await implementation.invoke({
+    operationId: "op-window-transfer",
+    implementation: identity,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.consumedEffects, []);
+  const lookup = await port.getOperationStatus?.("op-window-transfer");
+  assert.equal(lookup?.status, "known");
+  await adapter.shutdown();
+  await rm(directory, { recursive: true, force: true });
+});

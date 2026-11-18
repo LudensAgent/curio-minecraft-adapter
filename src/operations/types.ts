@@ -93,6 +93,14 @@ export interface MinecraftOperationRecord {
   readonly version: number;
 }
 
+/**
+ * Proof of namespace-lock ownership. A caller that lost the lock must undo
+ * its own reservation or transition instead of committing it.
+ */
+export interface MinecraftOperationLockGuard {
+  held(): Promise<boolean>;
+}
+
 export interface MinecraftOperationStore {
   create(
     record: MinecraftOperationRecord
@@ -109,9 +117,17 @@ export interface MinecraftOperationStore {
     | { readonly kind: "conflict" }
     | { readonly kind: "missing" }
   >;
+  /**
+   * Removes one committed version. Used only to undo a transition the caller
+   * just made after discovering that its namespace lock was reclaimed.
+   */
+  remove(namespace: string, operationId: string, version: number): Promise<void>;
   list(namespace: string): Promise<readonly MinecraftOperationRecord[]>;
   /** Serializes the read-check-write budget transitions of one namespace. */
-  withNamespaceLock<T>(namespace: string, task: () => Promise<T>): Promise<T>;
+  withNamespaceLock<T>(
+    namespace: string,
+    task: (guard: MinecraftOperationLockGuard) => Promise<T>
+  ): Promise<T>;
 }
 
 export class MinecraftOperationStoreError extends Error {

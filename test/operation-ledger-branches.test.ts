@@ -86,9 +86,18 @@ class MemoryStore implements MinecraftOperationStore {
       .map((record) => structuredClone(record));
   }
 
-  async withNamespaceLock<T>(_namespace: string, task: () => Promise<T>): Promise<T> {
+  async remove(namespace: string, operationId: string, version: number) {
+    const key = this.key(namespace, operationId);
+    const current = this.records.get(key);
+    if (current !== undefined && current.version === version) this.records.delete(key);
+  }
+
+  async withNamespaceLock<T>(
+    _namespace: string,
+    task: (guard: { held(): Promise<boolean> }) => Promise<T>
+  ): Promise<T> {
     if (this.faults.lock) throw new Error("lock failed");
-    return task();
+    return task({ held: async () => true });
   }
 }
 

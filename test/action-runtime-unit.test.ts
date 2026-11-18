@@ -22,6 +22,8 @@ const CONTEXT: MinecraftActionContext = {
   sourceEpoch: 1,
   environmentRevision: "rev-1",
   dimension: "overworld",
+  worldIdentity: "world",
+  worldGeneration: "gen",
 };
 
 const OUTCOME: MinecraftActionOutcome = {

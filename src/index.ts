@@ -68,6 +68,17 @@ import type {
   MinecraftActionDiagnosticKind,
   MinecraftActionPort,
 } from "./actions/types.ts";
+import {
+  captureWindow as captureWindowState,
+  containerFactOf,
+  type MinecraftWindowContext,
+} from "./inventory/window.ts";
+import type {
+  MinecraftContainerFact,
+  MinecraftContainerTarget,
+  MinecraftObservedItem,
+  MinecraftWindowSnapshot,
+} from "./inventory/types.ts";
 
 export type {
   MinecraftBaseActionImplementation,
@@ -77,11 +88,23 @@ export type {
 export type {
   MinecraftActionDiagnostic,
   MinecraftActionDiagnosticKind,
+  MinecraftActionEffectAccounting,
   MinecraftActionPort,
   MinecraftActionResult,
   MinecraftActionStatus,
   MinecraftActionType,
+  MinecraftAnvilActionRequest,
   MinecraftBlockFace,
+  MinecraftCraftActionRequest,
+  MinecraftEnchantActionRequest,
+  MinecraftFurnaceActionRequest,
+  MinecraftFurnaceStep,
+  MinecraftMergeActionRequest,
+  MinecraftTossActionRequest,
+  MinecraftTradeActionRequest,
+  MinecraftTradeOfferExpectation,
+  MinecraftTransferActionRequest,
+  MinecraftWindowClickActionRequest,
   MinecraftControlKey,
   MinecraftControlKeys,
   MinecraftDismountActionRequest,
@@ -101,6 +124,18 @@ export type {
   MinecraftUseItemActionRequest,
   MinecraftUseItemTarget,
 } from "./actions/types.ts";
+
+export type {
+  MinecraftContainerFact,
+  MinecraftContainerTarget,
+  MinecraftItemConstraint,
+  MinecraftObservedItem,
+  MinecraftWindowClickObservation,
+  MinecraftWindowEvidence,
+  MinecraftWindowSlotObservation,
+  MinecraftWindowSlotRef,
+  MinecraftWindowSnapshot,
+} from "./inventory/types.ts";
 
 export type {
   MinecraftEventFacts,
@@ -156,7 +191,11 @@ const GAMEPLAY_WRITE_PACKETS: ReadonlySet<string> = new Set([
   "steer_vehicle",
   "player_input",
   "window_click",
+  "close_window",
   "set_creative_slot",
+  "name_item",
+  "enchant_item",
+  "select_trade",
 ]);
 
 /**
@@ -192,6 +231,16 @@ export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.window_click",
+    "action.inventory_transfer",
+    "action.inventory_toss",
+    "action.inventory_merge",
+    "action.craft_recipe",
+    "action.furnace_operate",
+    "action.trade_offer",
+    "action.anvil_operate",
+    "action.enchant_operate",
+    "observation.window_inventory",
   ],
   eventTypes: [...MINECRAFT_EVENT_TYPES],
 });
@@ -288,6 +337,11 @@ export interface MinecraftAdapterOptions {
    */
   readonly baseImplementations?: readonly MinecraftBaseActionImplementation[];
   /**
+   * B07: age after which a container contents observation is reported stale.
+   * The fact keeps its real observation time; this only changes the flag.
+   */
+  readonly containerFactStaleMs?: number;
+  /**
    * Test/composition wall clock for observation capture time and game-clock
    * sampling. It never fabricates game ticks.
    */
@@ -367,6 +421,16 @@ export interface MinecraftAdapter extends GameAdapterPort {
    * parameters; the adapter never chooses a target, tool, item or route.
    */
   readonly actions: MinecraftActionPort;
+  /**
+   * B07: one read-only window/slot/cursor observation. A missing slot entry
+   * means unknown; `null` is a confirmed empty slot.
+   */
+  readWindow(): MinecraftWindowSnapshot;
+  /**
+   * B07 container contents facts observed by this owner. They carry the real
+   * world/dimension/observation time; no WorldMemory is written.
+   */
+  readContainerFacts(): readonly MinecraftContainerFact[];
   /**
    * Bounded diagnostics for dropped writes, rejected concurrent actions,
    * unconfirmed control releases and environment changes during an action.
@@ -604,6 +668,11 @@ export function createMinecraftAdapter(
       ? null
       : createFileOperationStore({ directory: options.operationLedger.directory });
   const operationPorts = new Map<string, SkillAdapterPort>();
+  const containerFacts = new Map<
+    string,
+    { readonly fact: MinecraftContainerFact; readonly staleAfterMs: number }
+  >();
+  const containerFactStaleMs = options.containerFactStaleMs ?? 300_000;
   const actionRuntime: MinecraftActionRuntime = createMinecraftActionRuntime({
     adapterId: ADAPTER_ID,
     ownerId: ownerToken,
@@ -615,6 +684,26 @@ export function createMinecraftAdapter(
       ownerEventSource.subscribe((raw) => {
         if (isMinecraftRawEvent(raw, ADAPTER_ID)) listener(raw);
       }),
+    recordContainerFact: (input) => {
+      const fact = containerFactOf(
+        input.snapshot,
+        input.target,
+        input.blockName,
+        input.context
+      );
+      containerFacts.set(
+        [
+          input.context.worldIdentity,
+          input.context.worldGeneration,
+          input.context.dimension,
+          input.context.sourceEpoch,
+          input.target.position.x,
+          input.target.position.y,
+          input.target.position.z,
+        ].join(":"),
+        { fact, staleAfterMs: containerFactStaleMs }
+      );
+    },
   });
 
   function actionContext(): MinecraftActionContext {
@@ -625,6 +714,8 @@ export function createMinecraftAdapter(
       sourceEpoch,
       environmentRevision: environmentRevision(),
       dimension: environmentDimension(),
+      worldIdentity,
+      worldGeneration: options.worldGeneration ?? "",
     };
   }
 
@@ -1002,6 +1093,35 @@ export function createMinecraftAdapter(
     return captureMinecraftSnapshot(input);
   }
 
+  function readWindow(): MinecraftWindowSnapshot {
+    const context = actionContext();
+    const windowContext: MinecraftWindowContext = {
+      ownerId: ownerToken,
+      sourceEpoch: context.sourceEpoch,
+      dimension: context.dimension,
+      environmentRevision: context.environmentRevision,
+      worldIdentity: context.worldIdentity,
+      worldGeneration: context.worldGeneration,
+    };
+    return captureWindowState(
+      context.bot ?? ({} as MinecraftActionBotView),
+      windowContext,
+      now()
+    );
+  }
+
+  function readContainerFacts(): readonly MinecraftContainerFact[] {
+    const at = now();
+    return Object.freeze(
+      [...containerFacts.values()].map(({ fact, staleAfterMs }) =>
+        Object.freeze({
+          ...fact,
+          stale: at - fact.observedAt > staleAfterMs,
+        })
+      )
+    );
+  }
+
   function environmentSnapshot(): AdapterEnvironmentSnapshot {
     const identity = readEnvironmentIdentity();
     return Object.freeze({
@@ -1062,10 +1182,23 @@ export function createMinecraftAdapter(
         ): Promise<BaseSkillImplementation | null> => null,
       });
     } else {
-      const namespace = `${options.operationLedger.namespace ?? ADAPTER_ID}:${binding.portId}:${binding.scopeId}`;
+      const namespacePrefix = options.operationLedger.namespace ?? ADAPTER_ID;
+      // Structured tuple encoding: `a:b` + `c` and `a` + `b:c` can never
+      // produce the same persistent namespace.
+      const namespace = JSON.stringify([
+        "ludens.minecraft-operation",
+        namespacePrefix,
+        binding.portId,
+        binding.scopeId,
+      ]);
+      // B06 concatenated the fields with `:`. It stays readable only through
+      // records whose stored binding verifies; the ledger never discloses a
+      // record that belonged to the collided binding.
+      const legacyNamespace = `${namespacePrefix}:${binding.portId}:${binding.scopeId}`;
       const ledger = createMinecraftOperationLedger({
         store: operationStore,
         namespace,
+        legacyNamespaces: [legacyNamespace],
         binding: frozenBinding,
         readWorld: operationWorld,
         now,
@@ -1127,6 +1260,29 @@ export function createMinecraftAdapter(
       observedVersion = null;
       lastHealth = null;
       lastFood = null;
+      // Mineflayer exposes `_syncWindow` and `_client.write`; the B07 window
+      // layer consumes the narrow `syncWindow`/`write` names. Attach adapters
+      // here so the rest of the package never reaches into SDK internals.
+      const sdkInternals = created as unknown as {
+        _syncWindow?: (window: unknown) => Promise<void>;
+        _client?: { write?: (name: string, params?: unknown) => unknown };
+        syncWindow?: (window: unknown) => Promise<void>;
+        write?: (name: string, params?: unknown) => unknown;
+      };
+      if (
+        sdkInternals.syncWindow === undefined &&
+        typeof sdkInternals._syncWindow === "function"
+      ) {
+        sdkInternals.syncWindow = (window) =>
+          sdkInternals._syncWindow?.(window) ?? Promise.resolve();
+      }
+      if (
+        sdkInternals.write === undefined &&
+        typeof sdkInternals._client?.write === "function"
+      ) {
+        sdkInternals.write = (name, params) =>
+          sdkInternals._client?.write?.(name, params);
+      }
       ownedBot = created;
       const connection = createConnection(created);
       active = connection;
@@ -1294,6 +1450,8 @@ export function createMinecraftAdapter(
     captureSnapshot,
     sampleGameClock,
     actions: actionRuntime.port,
+    readWindow,
+    readContainerFacts,
     readActionDiagnostics: () => actionRuntime.diagnostics(),
     eventSource,
     createEventNormalizer,

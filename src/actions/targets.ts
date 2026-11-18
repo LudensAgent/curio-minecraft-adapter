@@ -5,6 +5,8 @@
  * A missing chunk is not air; an unreadable inventory is not empty.
  */
 
+import { createHash } from "node:crypto";
+
 import { Vec3 } from "vec3";
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
@@ -165,6 +167,95 @@ export function findInventoryItem(
   const matching = items.filter((item) => item.name === itemName);
   if (matching.length === 0) return { reason: "missing_item" };
   return { item: matching[0] };
+}
+
+/**
+ * Item identity beyond the display name. Two stacks with the same name are
+ * not interchangeable when metadata, NBT or durability differ.
+ */
+export interface MinecraftItemIdentity {
+  readonly name: string;
+  readonly type: number | null;
+  readonly metadata: number | null;
+  readonly nbtHash: string | null;
+  readonly durabilityUsed: number | null;
+  readonly maxDurability: number | null;
+}
+
+function nbtText(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (Buffer.isBuffer(value)) return value.toString("base64");
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function itemIdentityOf(item: unknown): MinecraftItemIdentity | null {
+  if (!isRecord(item)) return null;
+  const name = typeof item.name === "string" && item.name.length > 0 ? item.name : null;
+  if (name === null) return null;
+  const nbt = nbtText(item.nbt);
+  return {
+    name,
+    type: finiteNumber(item.type),
+    metadata: finiteNumber(item.metadata),
+    nbtHash:
+      nbt === null
+        ? null
+        : createHash("sha256").update(nbt, "utf8").digest("hex"),
+    durabilityUsed: finiteNumber(item.durabilityUsed),
+    maxDurability: finiteNumber(item.maxDurability),
+  };
+}
+
+export function sameItemIdentity(
+  left: unknown,
+  right: unknown
+): boolean {
+  const a = itemIdentityOf(left);
+  const b = itemIdentityOf(right);
+  return (
+    a !== null &&
+    b !== null &&
+    a.name === b.name &&
+    a.type === b.type &&
+    a.metadata === b.metadata &&
+    a.nbtHash === b.nbtHash &&
+    a.durabilityUsed === b.durabilityUsed &&
+    a.maxDurability === b.maxDurability
+  );
+}
+
+export function itemSlotOf(item: unknown): number | null {
+  return isRecord(item) ? finiteNumber(item.slot) : null;
+}
+
+export function itemCountOf(item: unknown): number | null {
+  return isRecord(item) ? finiteNumber(item.count) : null;
+}
+
+export type MinecraftHandReadback =
+  | { readonly known: true; readonly item: MinecraftActionBotItem | null }
+  | { readonly known: false };
+
+/** Distinguishes an empty main hand from a transport without hand readback. */
+export function handReadback(bot: MinecraftActionBotView): MinecraftHandReadback {
+  const held = bot.heldItem;
+  if (held === undefined) return { known: false };
+  if (held === null) return { known: true, item: null };
+  if (!isRecord(held) || typeof held.name !== "string") return { known: false };
+  return { known: true, item: held as MinecraftActionBotItem };
+}
+
+export function findItemAtSlot(
+  bot: MinecraftActionBotView,
+  slot: number
+): MinecraftActionBotItem | null {
+  const items = inventoryItems(bot);
+  if (items === null) return null;
+  return items.find((item) => finiteNumber(item.slot) === slot) ?? null;
 }
 
 export function countSignature(bot: MinecraftActionBotView): Map<string, number> | null {

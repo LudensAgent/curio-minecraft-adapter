@@ -126,11 +126,11 @@ export function createMinecraftOperationPort(
             reservedEffects: request.reservedEffects,
             ...(request.signal === undefined ? {} : { signal: request.signal }),
           },
-          () =>
+          (snapshot) =>
             raw.invoke({
               operationId: request.operationId,
-              inputs: request.inputs,
-              reservedEffects: request.reservedEffects,
+              inputs: snapshot.inputs,
+              reservedEffects: snapshot.reservedEffects,
               ...(request.signal === undefined ? {} : { signal: request.signal }),
             })
         );

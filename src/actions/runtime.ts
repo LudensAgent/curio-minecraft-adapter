@@ -23,6 +23,19 @@ import {
   executeUseItem,
 } from "./primitives.ts";
 import { describeError } from "./targets.ts";
+import type { MinecraftWindowContext } from "../inventory/window.ts";
+import type { MinecraftContainerFactSink } from "../inventory/operations.ts";
+import {
+  executeAnvil,
+  executeCraft,
+  executeEnchant,
+  executeFurnace,
+  executeMerge,
+  executeToss,
+  executeTrade,
+  executeTransfer,
+  executeWindowClick,
+} from "../inventory/operations.ts";
 import {
   createActionWritePermitScope,
   type MinecraftActionWriteContext,
@@ -43,8 +56,17 @@ import type {
   MinecraftActionResult,
   MinecraftActionStatus,
   MinecraftActionType,
+  MinecraftAnvilActionRequest,
   MinecraftControlKey,
   MinecraftControlLeaseReport,
+  MinecraftCraftActionRequest,
+  MinecraftEnchantActionRequest,
+  MinecraftFurnaceActionRequest,
+  MinecraftMergeActionRequest,
+  MinecraftTossActionRequest,
+  MinecraftTradeActionRequest,
+  MinecraftTransferActionRequest,
+  MinecraftWindowClickActionRequest,
 } from "./types.ts";
 
 export type MinecraftOwnerState = "idle" | "starting" | "ready" | "closing" | "ended";
@@ -56,6 +78,8 @@ export interface MinecraftActionContext {
   readonly sourceEpoch: number;
   readonly environmentRevision: string;
   readonly dimension: string;
+  readonly worldIdentity: string;
+  readonly worldGeneration: string;
 }
 
 export interface MinecraftActionRunRequest {
@@ -76,6 +100,8 @@ export interface MinecraftActionRuntimeOptions {
   readonly subscribeEvents: (
     listener: (event: MinecraftRawEvent) => void
   ) => Promise<() => void>;
+  /** B07: records the container contents observed by a window transaction. */
+  readonly recordContainerFact?: MinecraftContainerFactSink;
 }
 
 export interface MinecraftActionRuntime {
@@ -344,6 +370,7 @@ export function createMinecraftActionRuntime(
     active = action;
 
     let startedAt: number | null = null;
+    let sdkInvoked = false;
     let beforeCapture: MinecraftObservationSnapshot | null = null;
     let afterCapture: MinecraftObservationSnapshot | null = null;
     let eventUnsubscribe: (() => void) | null = null;
@@ -411,6 +438,7 @@ export function createMinecraftActionRuntime(
           return sleepWithSignal(ms, controller.signal);
         },
         runSdk<T>(task: () => T): T {
+          sdkInvoked = true;
           return action.permit.run(task);
         },
         runCleanup<T>(packets: readonly string[], task: () => T): T {
@@ -497,22 +525,40 @@ export function createMinecraftActionRuntime(
     };
 
     switch (raw.kind) {
-      case "rejected":
+      case "rejected": {
+        // A rejection after an SDK call was actually invoked is not a pure
+        // pre-dispatch refusal: the call may already have written. A
+        // validation rejection before any runSdk call is still a definite
+        // zero-effect rejection even when markStarted() ran earlier.
+        const started = sdkInvoked;
         return Object.freeze({
           ...baseReceipt(
             actionId,
             request,
             context,
-            "rejected",
+            started ? "unknown" : "rejected",
             raw.error.stopReason,
             truncateText(raw.error.message)
           ),
           acceptedAt,
+          startedAt,
+          ...(started
+            ? {
+                sdkOutcome: "unknown" as const,
+                observedOutcome: "unknown" as const,
+                effectsKnown: false,
+                attribution: "unknown" as const,
+                diagnostics: Object.freeze([
+                  `the action stopped after a side effect had started (${raw.error.stopReason})`,
+                ]),
+              }
+            : {}),
           ...captureIds,
           sourceEventIds: Object.freeze(events.map((event) => event.sourceEventId)),
           eventSequences: Object.freeze(events.map((event) => event.sequence)),
           evidenceRefs: Object.freeze(evidenceRefs()),
         });
+      }
       case "interrupted": {
         const started = startedAt !== null;
         return Object.freeze({
@@ -591,6 +637,10 @@ export function createMinecraftActionRuntime(
           evidenceRefs: Object.freeze(evidenceRefs(outcome.evidenceRefs)),
           resourceChanges: Object.freeze([...(outcome.resourceChanges ?? [])]),
           controlState: release,
+          ...(outcome.window === undefined ? {} : { window: outcome.window }),
+          ...(outcome.effectAccounting === undefined
+            ? {}
+            : { effectAccounting: outcome.effectAccounting }),
           diagnostics: Object.freeze(receiptDiagnostics),
         });
       }
@@ -621,6 +671,20 @@ export function createMinecraftActionRuntime(
     stopping = true;
     abortActive("shutdown", detail);
   }
+
+  function windowContext(): MinecraftWindowContext {
+    const context = options.readContext();
+    return {
+      ownerId: options.ownerId,
+      sourceEpoch: context.sourceEpoch,
+      dimension: context.dimension,
+      environmentRevision: context.environmentRevision,
+      worldIdentity: context.worldIdentity,
+      worldGeneration: context.worldGeneration,
+    };
+  }
+
+  const recordFact = options.recordContainerFact;
 
   function requestFor(
     actionType: MinecraftActionType,
@@ -751,6 +815,140 @@ export function createMinecraftActionRuntime(
       run(
         requestFor("dismount", null, {}, request),
         (execution) => executeDismount(execution)
+      ),
+    windowClick: (request: MinecraftWindowClickActionRequest) =>
+      run(
+        requestFor(
+          "window_click",
+          { slot: request.slot, button: request.button, mode: request.mode },
+          { slot: request.slot, button: request.button, mode: request.mode },
+          request
+        ),
+        (execution) => executeWindowClick(execution, request, windowContext())
+      ),
+    transfer: (request: MinecraftTransferActionRequest) =>
+      run(
+        requestFor(
+          "inventory_transfer",
+          { source: request.source, destination: request.destination },
+          {
+            source: request.source,
+            destination: request.destination,
+            count: request.count,
+            item: request.item,
+            container: request.container,
+          },
+          request
+        ),
+        (execution) =>
+          executeTransfer(execution, request, windowContext(), recordFact)
+      ),
+    toss: (request: MinecraftTossActionRequest) =>
+      run(
+        requestFor(
+          "inventory_toss",
+          { slot: request.slot },
+          { slot: request.slot, count: request.count, item: request.item },
+          request
+        ),
+        (execution) => executeToss(execution, request, windowContext())
+      ),
+    merge: (request: MinecraftMergeActionRequest) =>
+      run(
+        requestFor(
+          "inventory_merge",
+          { destination: request.destination },
+          {
+            sources: request.sources,
+            destination: request.destination,
+            item: request.item,
+            container: request.container,
+          },
+          request
+        ),
+        (execution) =>
+          executeMerge(execution, request, windowContext(), recordFact)
+      ),
+    craft: (request: MinecraftCraftActionRequest) =>
+      run(
+        requestFor(
+          "craft_recipe",
+          request.table === undefined ? null : { position: request.table.position },
+          {
+            result: request.result,
+            executions: request.executions,
+            table: request.table,
+            materials: request.materials,
+            sourceSlots: request.sourceSlots,
+            destination: request.destination,
+          },
+          request
+        ),
+        (execution) => executeCraft(execution, request, windowContext())
+      ),
+    furnace: (request: MinecraftFurnaceActionRequest) =>
+      run(
+        requestFor(
+          "furnace_operate",
+          { position: request.position },
+          {
+            position: request.position,
+            expectedBlock: request.expectedBlock,
+            steps: request.steps,
+          },
+          request
+        ),
+        (execution) =>
+          executeFurnace(execution, request, windowContext(), recordFact)
+      ),
+    trade: (request: MinecraftTradeActionRequest) =>
+      run(
+        requestFor(
+          "trade_offer",
+          { entityId: request.entityId },
+          {
+            entityId: request.entityId,
+            offerIndex: request.offerIndex,
+            times: request.times,
+            expectedOffer: request.expectedOffer,
+          },
+          request
+        ),
+        (execution) => executeTrade(execution, request, windowContext())
+      ),
+    anvil: (request: MinecraftAnvilActionRequest) =>
+      run(
+        requestFor(
+          "anvil_operate",
+          { position: request.position },
+          {
+            position: request.position,
+            expectedBlock: request.expectedBlock,
+            input: request.input,
+            second: request.second,
+            rename: request.rename,
+            destination: request.destination,
+          },
+          request
+        ),
+        (execution) => executeAnvil(execution, request, windowContext())
+      ),
+    enchant: (request: MinecraftEnchantActionRequest) =>
+      run(
+        requestFor(
+          "enchant_operate",
+          { position: request.position },
+          {
+            position: request.position,
+            expectedBlock: request.expectedBlock,
+            item: request.item,
+            lapis: request.lapis,
+            option: request.option,
+            destination: request.destination,
+          },
+          request
+        ),
+        (execution) => executeEnchant(execution, request, windowContext())
       ),
   };
   const port = Object.freeze(portShape);

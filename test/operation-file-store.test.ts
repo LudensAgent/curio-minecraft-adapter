@@ -79,6 +79,26 @@ async function namespacePath(directory: string, namespace: string): Promise<stri
   return join(directory, `ns-${sha256Hex(namespace)}`);
 }
 
+async function operationPath(
+  directory: string,
+  namespace: string,
+  operationId: string
+): Promise<string> {
+  return join(
+    await namespacePath(directory, namespace),
+    `op-${sha256Hex(operationId)}`
+  );
+}
+
+async function versionPath(
+  directory: string,
+  namespace: string,
+  operationId: string,
+  version: number
+): Promise<string> {
+  return join(await operationPath(directory, namespace, operationId), `v${version}.json`);
+}
+
 test("create is atomic and reports the existing record for the same key", async () => {
   const directory = await root();
   const store = createFileOperationStore({ directory });
@@ -107,9 +127,59 @@ test("updates are conditional and versioned", async () => {
 
   const conflict = await store.update(next, 0);
   assert.deepEqual(conflict, { kind: "conflict" });
+  assert.deepEqual(await store.read("ns.a", "op-1"), updated.record);
 
-  await unlink(join(await namespacePath(directory, "ns.a"), `${sha256Hex("op-1")}.json`));
+  await rm(await operationPath(directory, "ns.a", "op-1"), {
+    recursive: true,
+    force: true,
+  });
   assert.deepEqual(await store.update(next, 1), { kind: "missing" });
+  await rm(directory, { recursive: true, force: true });
+});
+
+test("a stale writer cannot overwrite a newer committed version", async () => {
+  const directory = await root();
+  const store = createFileOperationStore({ directory });
+  await store.create(record("ns.a", "op-1"));
+  const first = await store.update(
+    record("ns.a", "op-1", { phase: "dispatching", dispatchingAt: 2 }),
+    0
+  );
+  assert.equal(first.kind, "updated");
+  const second = await store.update(
+    record("ns.a", "op-1", { phase: "completed", finishedAt: 3 }),
+    1
+  );
+  assert.equal(second.kind, "updated");
+
+  // The old writer still believes the current version is 0.
+  const stale = await store.update(
+    record("ns.a", "op-1", { phase: "dispatching", dispatchingAt: 99 }),
+    0
+  );
+  assert.deepEqual(stale, { kind: "conflict" });
+  const current = await store.read("ns.a", "op-1");
+  assert.equal(current?.phase, "completed");
+  assert.equal(current?.version, 2);
+  await rm(directory, { recursive: true, force: true });
+});
+
+test("a B06 legacy record is readable and wins over a fresh creation", async () => {
+  const directory = await root();
+  const namespace = "ns.legacy";
+  const store = createFileOperationStore({ directory });
+  const namespaceDir = await namespacePath(directory, namespace);
+  await mkdir(namespaceDir, { recursive: true });
+  const legacy = record(namespace, "op-old", { version: 3, phase: "completed" });
+  const legacyPath = join(namespaceDir, `${sha256Hex("op-old")}.json`);
+  await writeFile(legacyPath, JSON.stringify(legacy), "utf8");
+
+  const read = await store.read(namespace, "op-old");
+  assert.equal(read?.version, 3);
+  assert.equal(read?.phase, "completed");
+  const created = await store.create(record(namespace, "op-old", { receivedAt: 500 }));
+  assert.equal(created.kind, "existing");
+  if (created.kind === "existing") assert.equal(created.record.version, 3);
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -132,7 +202,7 @@ test("a corrupt, foreign or unsupported record fails closed", async () => {
   const store = createFileOperationStore({ directory });
   const namespace = "ns.corrupt";
   await store.create(record(namespace, "op-1"));
-  const path = join(await namespacePath(directory, namespace), `${sha256Hex("op-1")}.json`);
+  const path = await versionPath(directory, namespace, "op-1", 0);
 
   await writeFile(path, "{ not json", "utf8");
   await assert.rejects(() => store.read(namespace, "op-1"), MinecraftOperationStoreError);

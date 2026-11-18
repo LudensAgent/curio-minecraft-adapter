@@ -13,6 +13,12 @@ export interface MinecraftActionBotItem {
   readonly name?: unknown;
   readonly count?: unknown;
   readonly slot?: unknown;
+  readonly type?: unknown;
+  readonly metadata?: unknown;
+  readonly nbt?: unknown;
+  readonly durabilityUsed?: unknown;
+  readonly maxDurability?: unknown;
+  readonly stackSize?: unknown;
 }
 
 export interface MinecraftActionBotBlock {
@@ -47,11 +53,16 @@ export interface MinecraftActionBotView {
   readonly inventory?: unknown;
   readonly heldItem?: unknown;
   readonly vehicle?: unknown;
+  readonly currentWindow?: unknown;
+  readonly experience?: unknown;
+  /** Item registry seam used only to resolve a name to its numeric id. */
+  readonly registry?: unknown;
   blockAt?(position: MinecraftBlockPosition): unknown;
   look?(yaw: number, pitch: number, force?: boolean): Promise<void> | void;
   waitForTicks?(ticks: number): Promise<void>;
   setControlState?(key: MinecraftControlKey, state: boolean): void;
   getControlState?(key: MinecraftControlKey): boolean | undefined;
+  setQuickBarSlot?(slot: number): void;
   dig?(block: unknown, forceLook?: boolean): Promise<void> | void;
   stopDigging?(): void;
   placeBlock?(reference: unknown, face: MinecraftActionVec3): Promise<void> | void;
@@ -64,4 +75,31 @@ export interface MinecraftActionBotView {
   unequip?(destination: string): Promise<void> | void;
   dismount?(): void;
   canDigBlock?(block: unknown): boolean;
+  /** Window transaction seams. Only the bounded Adapter actions use them. */
+  clickWindow?(
+    slot: number,
+    mouseButton: number,
+    mode: number
+  ): Promise<void> | void;
+  closeWindow?(window?: unknown): Promise<void> | void;
+  syncWindow?(window: unknown): Promise<void>;
+  /** Opens an exact block or entity; the returned value is the SDK window. */
+  openBlock?(block: unknown): Promise<unknown>;
+  openEntity?(entity: unknown): Promise<unknown>;
+  openFurnace?(block: unknown): Promise<unknown>;
+  openAnvil?(block: unknown): Promise<unknown>;
+  openEnchantmentTable?(block: unknown): Promise<unknown>;
+  openVillager?(entity: unknown): Promise<unknown>;
+  recipesFor?(
+    itemType: number,
+    metadata: number | null,
+    minResultCount: number,
+    craftingTable?: unknown
+  ): readonly unknown[];
+  trade?(window: unknown, index: number, count: number): Promise<void>;
+  /** Protocol-level write seam for exact anvil/enchant packets. */
+  write?(name: string, params?: unknown): unknown;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
 }

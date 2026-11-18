@@ -116,6 +116,16 @@ test("manifest matches the frozen schema and the Core view", async () => {
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.window_click",
+    "action.inventory_transfer",
+    "action.inventory_toss",
+    "action.inventory_merge",
+    "action.craft_recipe",
+    "action.furnace_operate",
+    "action.trade_offer",
+    "action.anvil_operate",
+    "action.enchant_operate",
+    "observation.window_inventory",
   ]);
   assert.deepEqual(minecraftAdapterManifest.eventTypes, [
     "connection.spawned",

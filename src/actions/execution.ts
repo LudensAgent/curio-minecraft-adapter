@@ -6,9 +6,11 @@
  * primitives only receive the bounded execution view defined here.
  */
 
+import type { MinecraftWindowEvidence } from "../inventory/types.ts";
 import type { MinecraftActionBotView } from "./bot.ts";
 import type {
   MinecraftActionAttribution,
+  MinecraftActionEffectAccounting,
   MinecraftActionObservedOutcome,
   MinecraftActionResourceChange,
   MinecraftActionSdkOutcome,
@@ -88,6 +90,8 @@ export interface MinecraftActionOutcome {
   readonly evidenceRefs: readonly string[];
   readonly resourceChanges?: readonly MinecraftActionResourceChange[];
   readonly controlState?: MinecraftControlLeaseReport | null;
+  readonly window?: MinecraftWindowEvidence | null;
+  readonly effectAccounting?: MinecraftActionEffectAccounting;
   readonly diagnostics?: readonly string[];
   readonly summary: string;
 }

@@ -1,20 +1,34 @@
 /**
  * Minimal file-backed operation ledger store.
  *
- * One JSON file per operation, exclusive creation through a hard link, and
- * conditional updates under a directory lock. The store makes no decision
- * about dispatch; it only persists records atomically enough that a second
- * process cannot claim the same operation.
+ * Every committed operation state is an immutable version file. A state
+ * transition is a new file created exclusively (write a temp file, then
+ * hard-link it into place); an existing version therefore can never be
+ * overwritten by a late or stale writer. That gives conditional updates
+ * without trusting a lock that may have been reclaimed from a paused holder.
+ *
+ * The namespace lock is only used to serialize budget read-check-write
+ * transitions. Its owner file makes release ownership-safe and its
+ * verification lets a caller that lost the lock undo its own uncommitted
+ * reservation instead of consuming budget it no longer owns.
+ *
+ * Layout:
+ *   <root>/ns-<sha256(namespace)>/op-<sha256(operationId)>/v<version>.json
+ *
+ * A B06 record (one `<sha256(operationId)>.json` directly under the namespace)
+ * is still readable and is upgraded lazily on the next committed version.
  */
 
 import { randomUUID } from "node:crypto";
 import {
+  access,
   link,
   mkdir,
   readFile,
   readdir,
   rename,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -25,6 +39,7 @@ import {
   MinecraftOperationStoreError,
   OPERATION_LEDGER_FORMAT,
   OPERATION_LEDGER_SCHEMA_VERSION,
+  type MinecraftOperationLockGuard,
   type MinecraftOperationRecord,
   type MinecraftOperationStore,
 } from "./types.ts";
@@ -39,6 +54,7 @@ export interface FileOperationStoreOptions {
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_STALE_LOCK_MS = 10_000;
+const VERSION_FILE = /^v(\d+)\.json$/;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -56,7 +72,19 @@ function namespaceDirectory(root: string, namespace: string): string {
   return join(root, `ns-${sha256Hex(namespace)}`);
 }
 
-function recordPath(root: string, namespace: string, operationId: string): string {
+function operationDirectory(
+  root: string,
+  namespace: string,
+  operationId: string
+): string {
+  return join(namespaceDirectory(root, namespace), `op-${sha256Hex(operationId)}`);
+}
+
+function legacyRecordPath(
+  root: string,
+  namespace: string,
+  operationId: string
+): string {
   return join(namespaceDirectory(root, namespace), `${sha256Hex(operationId)}.json`);
 }
 
@@ -91,28 +119,114 @@ function validateRecord(
   return value as MinecraftOperationRecord;
 }
 
+async function readJson(path: string): Promise<unknown> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) throw error;
+    throw new MinecraftOperationStoreError("operation record could not be read", path, {
+      cause: error,
+    });
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new MinecraftOperationStoreError("operation record is not valid JSON", path, {
+      cause: error,
+    });
+  }
+}
+
+interface LockHandle {
+  readonly token: string;
+  release(): Promise<void>;
+  held(): Promise<boolean>;
+}
+
+async function lockIsStale(lockPath: string, staleLockMs: number): Promise<boolean> {
+  let entries: string[];
+  try {
+    entries = await readdir(lockPath);
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return false;
+    throw error;
+  }
+  const owners = entries.filter((entry) => entry.startsWith("owner-"));
+  const target =
+    owners.length === 1 ? join(lockPath, owners[0] as string) : lockPath;
+  try {
+    const info = await stat(target);
+    return Date.now() - info.mtimeMs > staleLockMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Moves a stale lock directory aside atomically. Only one contender can win
+ * the rename; the loser retries the acquisition loop and observes the new
+ * owner instead of deleting it.
+ */
+async function stealStaleLock(lockPath: string): Promise<void> {
+  const graveyard = `${lockPath}.stale-${randomUUID()}`;
+  try {
+    await rename(lockPath, graveyard);
+  } catch (error) {
+    if (isErrno(error, "ENOENT")) return;
+    throw error;
+  }
+  await rm(graveyard, { recursive: true, force: true });
+}
+
 async function acquireLock(
   lockPath: string,
   lockTimeoutMs: number,
   staleLockMs: number
-): Promise<() => Promise<void>> {
+): Promise<LockHandle> {
   const startedAt = Date.now();
+  const token = randomUUID();
+  const ownerPath = join(lockPath, `owner-${token}`);
   for (;;) {
     try {
       await mkdir(lockPath);
-      return async () => {
+      try {
+        await writeFile(ownerPath, `${process.pid}:${token}`, "utf8");
+      } catch (error) {
         await rm(lockPath, { recursive: true, force: true });
+        throw error;
+      }
+      return {
+        token,
+        async release() {
+          // Removing only our owner file is safe even when the directory now
+          // belongs to another holder; rmdir then leaves their lock intact.
+          await rm(ownerPath, { force: true });
+          try {
+            await rmdir(lockPath);
+          } catch (error) {
+            if (
+              !isErrno(error, "ENOENT") &&
+              !isErrno(error, "ENOTEMPTY") &&
+              !isErrno(error, "EEXIST")
+            ) {
+              throw error;
+            }
+          }
+        },
+        async held() {
+          try {
+            await access(ownerPath);
+            return true;
+          } catch {
+            return false;
+          }
+        },
       };
     } catch (error) {
       if (!isErrno(error, "EEXIST")) throw error;
-      try {
-        const info = await stat(lockPath);
-        if (Date.now() - info.mtimeMs > staleLockMs) {
-          await rm(lockPath, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        // The lock disappeared between attempts; retry immediately.
+      if (await lockIsStale(lockPath, staleLockMs)) {
+        await stealStaleLock(lockPath);
         continue;
       }
       if (Date.now() - startedAt > lockTimeoutMs) {
@@ -133,31 +247,99 @@ export function createFileOperationStore(
   const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const staleLockMs = options.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
 
+  async function versionsOf(
+    directory: string
+  ): Promise<{ readonly version: number; readonly path: string }[]> {
+    let entries: string[];
+    try {
+      entries = await readdir(directory);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return [];
+      throw new MinecraftOperationStoreError(
+        "operation record directory could not be listed",
+        directory,
+        { cause: error }
+      );
+    }
+    const versions: { version: number; path: string }[] = [];
+    for (const entry of entries) {
+      const match = VERSION_FILE.exec(entry);
+      if (match === null) continue;
+      versions.push({ version: Number(match[1]), path: join(directory, entry) });
+    }
+    versions.sort((left, right) => right.version - left.version);
+    return versions;
+  }
+
+  async function readVersionFile(
+    path: string,
+    namespace: string,
+    operationId: string,
+    expectedVersion: number
+  ): Promise<MinecraftOperationRecord> {
+    const record = validateRecord(
+      await readJson(path),
+      path,
+      namespace,
+      operationId
+    );
+    if (record.version !== expectedVersion) {
+      throw new MinecraftOperationStoreError(
+        "operation record version does not match its file name",
+        path
+      );
+    }
+    return record;
+  }
+
+  async function readLegacyRecord(
+    namespace: string,
+    operationId: string
+  ): Promise<MinecraftOperationRecord | null> {
+    const path = legacyRecordPath(root, namespace, operationId);
+    let parsed: unknown;
+    try {
+      parsed = await readJson(path);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return null;
+      throw error;
+    }
+    return validateRecord(parsed, path, namespace, operationId);
+  }
+
   async function readRecord(
     namespace: string,
     operationId: string
   ): Promise<MinecraftOperationRecord | null> {
-    const path = recordPath(root, namespace, operationId);
-    let text: string;
-    try {
-      text = await readFile(path, "utf8");
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return null;
-      throw new MinecraftOperationStoreError("operation record could not be read", path, {
-        cause: error,
-      });
+    const directory = operationDirectory(root, namespace, operationId);
+    const versions = await versionsOf(directory);
+    if (versions.length > 0) {
+      const latest = versions[0] as { version: number; path: string };
+      return readVersionFile(latest.path, namespace, operationId, latest.version);
     }
-    let parsed: unknown;
+    return readLegacyRecord(namespace, operationId);
+  }
+
+  async function writeVersion(
+    directory: string,
+    record: MinecraftOperationRecord
+  ): Promise<boolean> {
+    const path = join(directory, `v${record.version}.json`);
+    const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    await writeFile(temp, JSON.stringify(record), "utf8");
     try {
-      parsed = JSON.parse(text);
+      await link(temp, path);
+      return true;
     } catch (error) {
+      if (isErrno(error, "EEXIST")) return false;
       throw new MinecraftOperationStoreError(
-        "operation record is not valid JSON",
+        "operation record could not be created",
         path,
         { cause: error }
       );
+    } finally {
+      await rm(temp, { force: true });
     }
-    return validateRecord(parsed, path, namespace, operationId);
   }
 
   async function create(
@@ -166,35 +348,35 @@ export function createFileOperationStore(
     | { readonly kind: "created" }
     | { readonly kind: "existing"; readonly record: MinecraftOperationRecord }
   > {
-    const directory = namespaceDirectory(root, record.namespace);
+    const directory = operationDirectory(root, record.namespace, record.operationId);
     await mkdir(directory, { recursive: true });
-    const path = recordPath(root, record.namespace, record.operationId);
-    const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    await writeFile(temp, JSON.stringify(record), "utf8");
-    try {
-      // Hard-link creation is atomic and refuses an existing destination, so
-      // a concurrent creator can never observe a partially written record.
-      await link(temp, path);
-      return { kind: "created" };
-    } catch (error) {
-      if (!isErrno(error, "EEXIST")) {
-        throw new MinecraftOperationStoreError(
-          "operation record could not be created",
-          path,
-          { cause: error }
-        );
-      }
-      const existing = await readRecord(record.namespace, record.operationId);
-      if (existing === null) {
-        throw new MinecraftOperationStoreError(
-          "operation record disappeared during creation",
-          path
-        );
-      }
-      return { kind: "existing", record: existing };
-    } finally {
-      await rm(temp, { force: true });
+    // A historical layout record must win over a fresh creation. Without this
+    // check an upgraded process could dispatch an id that already exists.
+    const legacy = await readLegacyRecord(record.namespace, record.operationId);
+    if (legacy !== null) return { kind: "existing", record: legacy };
+    const versions = await versionsOf(directory);
+    const latest = versions[0];
+    if (latest !== undefined && latest.version >= record.version) {
+      return {
+        kind: "existing",
+        record: await readVersionFile(
+          latest.path,
+          record.namespace,
+          record.operationId,
+          latest.version
+        ),
+      };
     }
+    const created = await writeVersion(directory, record);
+    if (created) return { kind: "created" };
+    const existing = await readRecord(record.namespace, record.operationId);
+    if (existing === null) {
+      throw new MinecraftOperationStoreError(
+        "operation record disappeared during creation",
+        directory
+      );
+    }
+    return { kind: "existing", record: existing };
   }
 
   async function update(
@@ -205,26 +387,41 @@ export function createFileOperationStore(
     | { readonly kind: "conflict" }
     | { readonly kind: "missing" }
   > {
-    const path = recordPath(root, record.namespace, record.operationId);
-    const release = await acquireLock(`${path}.lock`, lockTimeoutMs, staleLockMs);
+    const directory = operationDirectory(root, record.namespace, record.operationId);
+    const current = await readRecord(record.namespace, record.operationId);
+    if (current === null) return { kind: "missing" };
+    if (current.version !== expectedVersion) return { kind: "conflict" };
+    const next: MinecraftOperationRecord = {
+      ...record,
+      version: current.version + 1,
+    };
+    await mkdir(directory, { recursive: true });
+    // Exclusive creation is the compare-and-set. A stale writer whose lock was
+    // reclaimed cannot overwrite a newer state because that version file
+    // already exists.
+    const written = await writeVersion(directory, next);
+    if (!written) return { kind: "conflict" };
+    return { kind: "updated", record: next };
+  }
+
+  async function remove(
+    namespace: string,
+    operationId: string,
+    version: number
+  ): Promise<void> {
+    const directory = operationDirectory(root, namespace, operationId);
+    const path = join(directory, `v${version}.json`);
+    await rm(path, { force: true });
     try {
-      const current = await readRecord(record.namespace, record.operationId);
-      if (current === null) return { kind: "missing" };
-      if (current.version !== expectedVersion) return { kind: "conflict" };
-      const next: MinecraftOperationRecord = {
-        ...record,
-        version: current.version + 1,
-      };
-      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-      await writeFile(temp, JSON.stringify(next), "utf8");
-      await rename(temp, path);
-      return { kind: "updated", record: next };
-    } finally {
-      await release();
+      await rmdir(directory);
+    } catch {
+      // Another committed version still exists; keep the directory.
     }
   }
 
-  async function list(namespace: string): Promise<readonly MinecraftOperationRecord[]> {
+  async function list(
+    namespace: string
+  ): Promise<readonly MinecraftOperationRecord[]> {
     const directory = namespaceDirectory(root, namespace);
     let entries: string[];
     try {
@@ -237,65 +434,65 @@ export function createFileOperationStore(
         { cause: error }
       );
     }
-    const records: MinecraftOperationRecord[] = [];
+    const records = new Map<string, MinecraftOperationRecord>();
     for (const entry of entries) {
+      if (entry.startsWith("op-")) {
+        const versions = await versionsOf(join(directory, entry));
+        const latest = versions[0];
+        if (latest === undefined) continue;
+        const parsed = await readJson(latest.path);
+        const operationId =
+          typeof (parsed as { operationId?: unknown }).operationId === "string"
+            ? (parsed as { operationId: string }).operationId
+            : "";
+        const record = validateRecord(parsed, latest.path, namespace, operationId);
+        records.set(record.operationId, record);
+        continue;
+      }
       if (!entry.endsWith(".json")) continue;
       const path = join(directory, entry);
-      let text: string;
-      try {
-        text = await readFile(path, "utf8");
-      } catch (error) {
-        throw new MinecraftOperationStoreError(
-          "operation record could not be read while listing",
-          path,
-          { cause: error }
-        );
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch (error) {
-        throw new MinecraftOperationStoreError(
-          "operation record is not valid JSON while listing",
-          path,
-          { cause: error }
-        );
-      }
+      const parsed = await readJson(path);
       if (typeof parsed !== "object" || parsed === null) {
         throw new MinecraftOperationStoreError("operation record is not an object", path);
       }
-      const record = parsed as Partial<MinecraftOperationRecord>;
+      const candidate = parsed as Partial<MinecraftOperationRecord>;
       if (
-        record.format !== OPERATION_LEDGER_FORMAT ||
-        record.schemaVersion !== OPERATION_LEDGER_SCHEMA_VERSION ||
-        typeof record.namespace !== "string"
+        candidate.format !== OPERATION_LEDGER_FORMAT ||
+        candidate.schemaVersion !== OPERATION_LEDGER_SCHEMA_VERSION ||
+        typeof candidate.namespace !== "string" ||
+        typeof candidate.operationId !== "string"
       ) {
         throw new MinecraftOperationStoreError(
           "operation record format or schema version is unsupported",
           path
         );
       }
-      if (record.namespace !== namespace) continue;
-      records.push(validateRecord(parsed, path, namespace, String(record.operationId)));
+      if (candidate.namespace !== namespace) continue;
+      const record = validateRecord(parsed, path, namespace, candidate.operationId);
+      // A migrated record in the immutable layout is newer and wins.
+      if (!records.has(record.operationId)) records.set(record.operationId, record);
     }
-    return records;
+    return [...records.values()];
   }
 
   async function withNamespaceLock<T>(
     namespace: string,
-    task: () => Promise<T>
+    task: (guard: MinecraftOperationLockGuard) => Promise<T>
   ): Promise<T> {
     const directory = namespaceDirectory(root, namespace);
     await mkdir(directory, { recursive: true });
-    const release = await acquireLock(
+    const lock = await acquireLock(
       join(directory, ".reserve.lock"),
       lockTimeoutMs,
       staleLockMs
     );
+    const guard: MinecraftOperationLockGuard = Object.freeze({
+      held: () => lock.held(),
+    });
     try {
-      return await task();
+      return await task(guard);
     } finally {
-      await release();
+      await lock.release();
     }
   }
 
@@ -303,6 +500,7 @@ export function createFileOperationStore(
     create,
     read: readRecord,
     update,
+    remove,
     list,
     withNamespaceLock,
   };

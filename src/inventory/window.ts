@@ -1,0 +1,727 @@
+/**
+ * B07 window observation and bounded click transactions.
+ *
+ * The SDK window object, its slots and its cursor never leave this package.
+ * A transaction captures the window/session identity before its first write,
+ * records every click, and reports the before/after slot state plus any
+ * residue. Server confirmation for 1.20.1 is the transaction packet the
+ * locked SDK awaits in `clickWindow`; when the SDK exposes `_syncWindow`, the
+ * final state is refreshed from the server before it is reported.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import type { MinecraftActionBotView } from "../actions/bot.ts";
+import {
+  MinecraftActionInterruption,
+  MinecraftActionRejection,
+  type MinecraftActionExecution,
+} from "../actions/execution.ts";
+import {
+  blockNameOf,
+  distance,
+  isRecord,
+  readBlock,
+  selfEyePosition,
+} from "../actions/targets.ts";
+import type {
+  MinecraftContainerFact,
+  MinecraftContainerTarget,
+  MinecraftItemConstraint,
+  MinecraftObservedItem,
+  MinecraftWindowClickObservation,
+  MinecraftWindowEvidence,
+  MinecraftWindowSlotObservation,
+  MinecraftWindowSlotRef,
+  MinecraftWindowSnapshot,
+} from "./types.ts";
+
+export interface MinecraftWindowContext {
+  readonly ownerId: string;
+  readonly sourceEpoch: number;
+  readonly dimension: string;
+  readonly environmentRevision: string;
+  readonly worldIdentity: string;
+  readonly worldGeneration: string;
+}
+
+interface RawWindow {
+  readonly id?: unknown;
+  readonly type?: unknown;
+  readonly title?: unknown;
+  readonly slots?: unknown;
+  readonly inventoryStart?: unknown;
+  readonly inventoryEnd?: unknown;
+  readonly hotbarStart?: unknown;
+  readonly craftingResultSlot?: unknown;
+  readonly selectedItem?: unknown;
+  readonly close?: unknown;
+}
+
+interface WindowSession {
+  readonly sessionId: string;
+  readonly window: object;
+  readonly context: MinecraftWindowContext;
+  revision: number;
+}
+
+const sessions = new WeakMap<object, WindowSession>();
+
+export const CONTAINER_WINDOW_TYPES: ReadonlySet<string> = new Set([
+  "minecraft:generic_9x1",
+  "minecraft:generic_9x2",
+  "minecraft:generic_9x3",
+  "minecraft:generic_9x4",
+  "minecraft:generic_9x5",
+  "minecraft:generic_9x6",
+  "minecraft:generic_3x3",
+  "minecraft:chest",
+  "minecraft:barrel",
+  "minecraft:ender_chest",
+  "minecraft:hopper",
+  "minecraft:dispenser",
+  "minecraft:dropper",
+  "minecraft:shulker_box",
+  "minecraft:trapped_chest",
+  "minecraft:container",
+]);
+
+export const CRAFTING_WINDOW_TYPES: ReadonlySet<string> = new Set([
+  "minecraft:crafting",
+  "minecraft:inventory",
+]);
+
+const MAX_CLICKS = 128;
+
+function rawWindowOf(value: unknown): RawWindow | null {
+  return isRecord(value) ? (value as RawWindow) : null;
+}
+
+function finite(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function activeWindowObject(bot: MinecraftActionBotView): object | null {
+  if (isRecord(bot.currentWindow)) return bot.currentWindow;
+  if (isRecord(bot.inventory)) return bot.inventory;
+  return null;
+}
+
+export function windowTypeOf(window: unknown): string | null {
+  const raw = rawWindowOf(window);
+  return raw && typeof raw.type === "string" ? raw.type : null;
+}
+
+function windowSlots(window: unknown): readonly unknown[] | null {
+  const raw = rawWindowOf(window);
+  if (!raw || !Array.isArray(raw.slots)) return null;
+  return raw.slots;
+}
+
+export function observedItemOf(value: unknown): MinecraftObservedItem | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.name !== "string" || value.name.length === 0) return null;
+  const count = finite(value.count);
+  if (count === null) return null;
+  const nbt = nbtHash(value.nbt);
+  const customName =
+    typeof value.customName === "string" && value.customName.length > 0
+      ? value.customName
+      : null;
+  const enchants = Array.isArray(value.enchants)
+    ? value.enchants
+        .map((entry) =>
+          typeof entry === "string"
+            ? entry
+            : isRecord(entry) && typeof entry.name === "string"
+              ? entry.name
+              : null
+        )
+        .filter((entry): entry is string => entry !== null)
+    : null;
+  return Object.freeze({
+    name: value.name,
+    count,
+    type: finite(value.type),
+    metadata: finite(value.metadata),
+    nbtHash: nbt,
+    durabilityUsed: finite(value.durabilityUsed),
+    maxDurability: finite(value.maxDurability),
+    customName,
+    enchants: enchants === null ? null : Object.freeze(enchants),
+    slot: finite(value.slot),
+  });
+}
+
+function nbtHash(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const text = Buffer.isBuffer(value)
+    ? value.toString("base64")
+    : JSON.stringify(value);
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function itemMatchesConstraint(
+  item: MinecraftObservedItem | null,
+  constraint: MinecraftItemConstraint
+): boolean {
+  if (item === null || item.name !== constraint.name) return false;
+  if (constraint.count !== undefined && item.count !== constraint.count) {
+    return false;
+  }
+  if (
+    constraint.metadata !== undefined &&
+    item.metadata !== constraint.metadata
+  ) {
+    return false;
+  }
+  if (
+    constraint.nbtHash !== undefined &&
+    item.nbtHash !== constraint.nbtHash
+  ) {
+    return false;
+  }
+  if (
+    constraint.durabilityUsed !== undefined &&
+    item.durabilityUsed !== constraint.durabilityUsed
+  ) {
+    return false;
+  }
+  if (
+    constraint.customName !== undefined &&
+    item.customName !== constraint.customName
+  ) {
+    return false;
+  }
+  if (constraint.enchants !== undefined) {
+    const observed = item.enchants ?? [];
+    if (constraint.enchants.some((id) => !observed.includes(id))) return false;
+  }
+  return true;
+}
+
+export function sameItemState(
+  left: MinecraftObservedItem | null,
+  right: MinecraftObservedItem | null
+): boolean {
+  if (left === null || right === null) return left === right;
+  return (
+    left.name === right.name &&
+    left.type === right.type &&
+    left.metadata === right.metadata &&
+    left.nbtHash === right.nbtHash &&
+    left.durabilityUsed === right.durabilityUsed &&
+    left.maxDurability === right.maxDurability
+  );
+}
+
+function sessionFor(
+  window: object,
+  context: MinecraftWindowContext
+): WindowSession {
+  const existing = sessions.get(window);
+  if (
+    existing !== undefined &&
+    existing.context.ownerId === context.ownerId &&
+    existing.context.sourceEpoch === context.sourceEpoch
+  ) {
+    return existing;
+  }
+  const created: WindowSession = {
+    sessionId: `minecraft-window:${context.ownerId}:${context.sourceEpoch}:${randomUUID()}`,
+    window,
+    context,
+    revision: 0,
+  };
+  sessions.set(window, created);
+  return created;
+}
+
+export function captureWindow(
+  bot: MinecraftActionBotView,
+  context: MinecraftWindowContext,
+  now: number
+): MinecraftWindowSnapshot {
+  const window = activeWindowObject(bot);
+  if (window === null) {
+    return Object.freeze({
+      ownerId: context.ownerId,
+      sessionId: `minecraft-window:${context.ownerId}:${context.sourceEpoch}:closed`,
+      windowId: -1,
+      windowType: "closed",
+      title: null,
+      state: "closed",
+      sourceEpoch: context.sourceEpoch,
+      dimension: context.dimension,
+      environmentRevision: context.environmentRevision,
+      observedAt: now,
+      revision: 0,
+      inventoryStart: 0,
+      inventoryEnd: 0,
+      hotbarStart: 0,
+      craftingResultSlot: -1,
+      slots: Object.freeze([]),
+      playerSlots: Object.freeze([]),
+      cursorKnown: false,
+      cursor: null,
+    });
+  }
+  const session = sessionFor(window, context);
+  session.revision += 1;
+  const raw = rawWindowOf(window) ?? {};
+  const slots = windowSlots(window);
+  const slotObservations: MinecraftWindowSlotObservation[] = [];
+  if (slots !== null) {
+    for (let index = 0; index < slots.length; index += 1) {
+      slotObservations.push(
+        Object.freeze({
+          namespace: "window" as const,
+          slot: index,
+          item: observedItemOf(slots[index]),
+        })
+      );
+    }
+  }
+  const playerSlots = playerSlotObservations(bot, window, slots);
+  const cursorKnown = raw !== null && "selectedItem" in raw;
+  return Object.freeze({
+    ownerId: context.ownerId,
+    sessionId: session.sessionId,
+    windowId: finite(raw.id) ?? -1,
+    windowType: typeof raw.type === "string" ? raw.type : "unknown",
+    title: typeof raw.title === "string" ? raw.title : null,
+    state: bot.currentWindow !== null && bot.currentWindow !== undefined ? "open" : "inventory",
+    sourceEpoch: context.sourceEpoch,
+    dimension: context.dimension,
+    environmentRevision: context.environmentRevision,
+    observedAt: now,
+    revision: session.revision,
+    inventoryStart: finite(raw.inventoryStart) ?? 0,
+    inventoryEnd: finite(raw.inventoryEnd) ?? 0,
+    hotbarStart: finite(raw.hotbarStart) ?? 0,
+    craftingResultSlot: finite(raw.craftingResultSlot) ?? -1,
+    slots: Object.freeze(slotObservations),
+    playerSlots: Object.freeze(playerSlots),
+    cursorKnown,
+    cursor: cursorKnown ? observedItemOf(raw.selectedItem) : null,
+  });
+}
+
+function playerSlotObservations(
+  bot: MinecraftActionBotView,
+  window: unknown,
+  slots: readonly unknown[] | null
+): MinecraftWindowSlotObservation[] {
+  if (slots === null) return [];
+  const raw = rawWindowOf(window) ?? {};
+  const open = rawWindowOf(bot.currentWindow);
+  const player = rawWindowOf(bot.inventory);
+  const observations: MinecraftWindowSlotObservation[] = [];
+  if (open === null) {
+    const limit = Math.min(slots.length, 46);
+    for (let index = 0; index < limit; index += 1) {
+      observations.push(
+        Object.freeze({
+          namespace: "player" as const,
+          slot: index,
+          item: observedItemOf(slots[index]),
+        })
+      );
+    }
+    return observations;
+  }
+  const openStart = finite(raw.inventoryStart);
+  const openEnd = finite(raw.inventoryEnd);
+  const playerStart = finite(player?.inventoryStart);
+  const playerEnd = finite(player?.inventoryEnd);
+  if (
+    openStart === null ||
+    openEnd === null ||
+    playerStart === null ||
+    playerEnd === null
+  ) {
+    return observations;
+  }
+  for (let playerSlot = playerStart; playerSlot < playerEnd; playerSlot += 1) {
+    const openSlot = openStart + (playerSlot - playerStart);
+    if (openSlot < 0 || openSlot >= slots.length || openSlot >= openEnd) continue;
+    observations.push(
+      Object.freeze({
+        namespace: "player" as const,
+        slot: playerSlot,
+        item: observedItemOf(slots[openSlot]),
+      })
+    );
+  }
+  return observations;
+}
+
+/**
+ * Translates a caller slot reference into the active window's own index.
+ * Armor/offhand slots are not part of a container window and stay
+ * unaddressable instead of being silently guessed.
+ */
+export function resolveWindowIndex(
+  bot: MinecraftActionBotView,
+  window: unknown,
+  ref: MinecraftWindowSlotRef
+): number | null {
+  const slots = windowSlots(window);
+  if (slots === null) return null;
+  if (ref.namespace === "window") {
+    return Number.isInteger(ref.slot) && ref.slot >= 0 && ref.slot < slots.length
+      ? ref.slot
+      : null;
+  }
+  const raw = rawWindowOf(window) ?? {};
+  const open = rawWindowOf(bot.currentWindow);
+  if (open === null) {
+    return Number.isInteger(ref.slot) && ref.slot >= 0 && ref.slot < slots.length
+      ? ref.slot
+      : null;
+  }
+  const openStart = finite(raw.inventoryStart);
+  const openEnd = finite(raw.inventoryEnd);
+  const player = rawWindowOf(bot.inventory);
+  const playerStart = finite(player?.inventoryStart);
+  const playerEnd = finite(player?.inventoryEnd);
+  if (
+    openStart === null ||
+    openEnd === null ||
+    playerStart === null ||
+    playerEnd === null
+  ) {
+    return null;
+  }
+  if (ref.slot < playerStart || ref.slot >= playerEnd) return null;
+  const index = openStart + (ref.slot - playerStart);
+  return index >= openStart && index < openEnd ? index : null;
+}
+
+export interface WindowTransaction {
+  readonly window: object;
+  readonly initial: MinecraftWindowSnapshot;
+  readonly clicks: MinecraftWindowClickObservation[];
+  click(index: number, button: 0 | 1, mode: 0 | 1 | 2 | 3 | 4): Promise<void>;
+  observe(): MinecraftWindowSnapshot;
+  itemAt(index: number): MinecraftObservedItem | null | undefined;
+  cursor(): MinecraftObservedItem | null | undefined;
+  resolve(ref: MinecraftWindowSlotRef): number | null;
+  playerSlot(index: number): MinecraftWindowSlotRef;
+  sync(): Promise<boolean>;
+  evidence(serverSynced: boolean): MinecraftWindowEvidence;
+  isActive(): boolean;
+}
+
+export function requireWindowTransaction(
+  execution: MinecraftActionExecution,
+  context: MinecraftWindowContext
+): WindowTransaction {
+  const bot = execution.bot;
+  const window = activeWindowObject(bot);
+  if (window === null) {
+    throw new MinecraftActionRejection(
+      "window_unavailable",
+      "no player inventory or open window is readable"
+    );
+  }
+  if (typeof bot.clickWindow !== "function") {
+    throw new MinecraftActionRejection(
+      "unsupported",
+      "the transport does not support window clicks"
+    );
+  }
+  const capture = () => captureWindow(bot, context, execution.now());
+  const initial = capture();
+  // Entries stay mutable until evidence is assembled: a click that was sent
+  // but interrupted before its confirmation must not disappear from the
+  // transaction record.
+  const clicks: {
+    namespace: "window" | "player";
+    slot: number;
+    button: 0 | 1;
+    mode: 0 | 1 | 2 | 3 | 4;
+    at: number;
+    confirmed: boolean;
+  }[] = [];
+  let serverSynced = false;
+
+  const transaction: WindowTransaction = {
+    window,
+    initial,
+    clicks,
+    isActive() {
+      const open = bot.currentWindow;
+      if (open === null || open === undefined) {
+        return window === bot.inventory;
+      }
+      return open === window;
+    },
+    resolve(ref) {
+      return resolveWindowIndex(bot, window, ref);
+    },
+    playerSlot(index) {
+      return { namespace: "player", slot: index };
+    },
+    observe() {
+      return captureWindow(bot, context, execution.now());
+    },
+    itemAt(index) {
+      const slots = windowSlots(window);
+      if (slots === null || index < 0 || index >= slots.length) return undefined;
+      return observedItemOf(slots[index]);
+    },
+    cursor() {
+      const raw = rawWindowOf(window);
+      if (raw === null || !("selectedItem" in raw)) return undefined;
+      return observedItemOf(raw.selectedItem);
+    },
+    async sync() {
+      if (typeof bot.syncWindow !== "function") return false;
+      execution.checkContext();
+      await wrapperWithSignal(
+        execution,
+        () => bot.syncWindow?.(window)
+      );
+      serverSynced = true;
+      return true;
+    },
+    async click(index, button, mode) {
+      if (!transaction.isActive()) {
+        if (clicks.length > 0) {
+          throw new MinecraftActionInterruption(
+            "environment_changed",
+            "the window changed after this transaction had already clicked"
+          );
+        }
+        throw new MinecraftActionRejection(
+          "window_changed",
+          "the window this transaction started in is no longer active"
+        );
+      }
+      if (clicks.length >= MAX_CLICKS) {
+        throw new MinecraftActionInterruption(
+          "timeout",
+          `the transaction exceeded its ${MAX_CLICKS} click budget`
+        );
+      }
+      execution.checkContext();
+      const observation = {
+        namespace: "window" as const,
+        slot: index,
+        button,
+        mode,
+        at: execution.now(),
+        confirmed: false,
+      };
+      // Record before the call: an interrupted in-flight click may already
+      // have reached the server.
+      clicks.push(observation);
+      await wrapperWithSignal(execution, () =>
+        bot.clickWindow?.(index, button, mode)
+      );
+      observation.confirmed = true;
+    },
+    evidence(afterSync) {
+      const after = captureWindow(bot, context, execution.now());
+      const residue: MinecraftWindowSlotObservation[] = [];
+      const raw = rawWindowOf(window) ?? {};
+      const inventoryStart = finite(raw.inventoryStart) ?? after.inventoryStart;
+      for (let index = 0; index < inventoryStart; index += 1) {
+        const item = observedItemOf(windowSlots(window)?.[index]);
+        if (item !== null) {
+          residue.push(
+            Object.freeze({ namespace: "window" as const, slot: index, item })
+          );
+        }
+      }
+      return Object.freeze({
+        sessionId: after.sessionId,
+        windowId: after.windowId,
+        windowType: after.windowType,
+        before: initial,
+        after,
+        clicks: Object.freeze(
+          clicks.map((click) => Object.freeze({ ...click }))
+        ),
+        serverSynced: afterSync ?? serverSynced,
+        cursorResidue: after.cursor,
+        residue: Object.freeze(residue),
+      });
+    },
+  };
+  return transaction;
+}
+
+async function wrapperWithSignal(
+  execution: MinecraftActionExecution,
+  start: () => Promise<unknown> | unknown
+): Promise<void> {
+  const signal = execution.signal;
+  if (signal.aborted) {
+    throw new MinecraftActionInterruption(
+      execution.abortCause() ?? "aborted",
+      "the action was interrupted"
+    );
+  }
+  const promise = Promise.resolve(execution.runSdk(start));
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(
+        new MinecraftActionInterruption(
+          execution.abortCause() ?? "aborted",
+          "the action was interrupted"
+        )
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+export interface OpenContainerResult {
+  readonly transaction: WindowTransaction;
+}
+
+export async function openContainer(
+  execution: MinecraftActionExecution,
+  context: MinecraftWindowContext,
+  target: MinecraftContainerTarget,
+  acceptsType: (type: string) => boolean,
+  opener?: (block: unknown) => Promise<unknown>
+): Promise<OpenContainerResult> {
+  const bot = execution.bot;
+  if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
+    throw new MinecraftActionRejection(
+      "window_already_open",
+      "a window is already open; close it or address it explicitly"
+    );
+  }
+  const open = opener ?? bot.openBlock?.bind(bot);
+  if (typeof open !== "function") {
+    throw new MinecraftActionRejection(
+      "unsupported",
+      "the transport does not support opening this window"
+    );
+  }
+  const current = activeWindowObject(bot);
+  if (isRecord(current) && "selectedItem" in current && current.selectedItem !== null) {
+    throw new MinecraftActionRejection(
+      "cursor_occupied",
+      "the window cursor holds items; opening another window could move them"
+    );
+  }
+  const read = readBlock(bot, target.position);
+  if (read.status === "not_loaded") {
+    throw new MinecraftActionRejection(
+      "target_not_loaded",
+      `block (${target.position.x},${target.position.y},${target.position.z}) is not loaded`
+    );
+  }
+  if (read.status === "unknown") {
+    throw new MinecraftActionRejection("target_unreadable", read.diagnostic);
+  }
+  const name = blockNameOf(read.block);
+  if (name !== target.expectedBlock) {
+    throw new MinecraftActionRejection(
+      "target_mismatch",
+      `block is ${name ?? "unknown"}, expected ${target.expectedBlock}`
+    );
+  }
+  const eye = selfEyePosition(bot);
+  const center = {
+    x: target.position.x + 0.5,
+    y: target.position.y + 0.5,
+    z: target.position.z + 0.5,
+  };
+  if (eye !== null && distance(eye, center) > 4.5) {
+    throw new MinecraftActionRejection(
+      "out_of_reach",
+      "the container is beyond the interaction reach"
+    );
+  }
+
+  await wrapperWithSignal(execution, () => open(read.block));
+  const opened = bot.currentWindow;
+  if (!isRecord(opened)) {
+    throw new MinecraftActionRejection(
+      "window_unavailable",
+      "the server did not open a window for the container"
+    );
+  }
+  const type = windowTypeOf(opened);
+  if (type === null || !acceptsType(type)) {
+    // Close only the window this action opened; a later holder is unaffected.
+    await closeIfActive(execution, opened);
+    throw new MinecraftActionRejection(
+      "unexpected_window",
+      `opened window type ${type ?? "unknown"} is not the requested container`
+    );
+  }
+  const transaction = requireWindowTransaction(execution, context);
+  return { transaction };
+}
+
+export function containerFactOf(
+  snapshot: MinecraftWindowSnapshot,
+  target: MinecraftContainerTarget,
+  blockName: string,
+  context: MinecraftWindowContext
+): MinecraftContainerFact {
+  const slots = snapshot.slots.filter((slot) => slot.slot < snapshot.inventoryStart);
+  return Object.freeze({
+    worldIdentity: context.worldIdentity,
+    worldGeneration: context.worldGeneration,
+    dimension: context.dimension,
+    sourceEpoch: context.sourceEpoch,
+    position: target.position,
+    blockName,
+    observedAt: snapshot.observedAt,
+    stale: false,
+    confirmedEmpty: slots.every((slot) => slot.item === null),
+    slots: Object.freeze(slots),
+  });
+}
+
+export async function closeIfActive(
+  execution: MinecraftActionExecution,
+  window: unknown
+): Promise<boolean> {
+  const bot = execution.bot;
+  if (bot.currentWindow !== window) return false;
+  const task = (): Promise<unknown> | unknown => {
+    if (typeof bot.closeWindow === "function") {
+      return bot.closeWindow(window);
+    }
+    if (isRecord(window) && typeof window.close === "function") {
+      return (window.close as () => unknown)();
+    }
+    throw new MinecraftActionRejection(
+      "unsupported",
+      "the transport cannot close a window"
+    );
+  };
+  try {
+    if (execution.signal.aborted) {
+      // The permit is already revoked; a bounded cleanup may still send the
+      // close packet for the window this action opened.
+      execution.runCleanup(["close_window", "window_click"], task);
+    } else {
+      await wrapperWithSignal(execution, task);
+    }
+  } catch {
+    return false;
+  }
+  return bot.currentWindow === null || bot.currentWindow === undefined;
+}
+

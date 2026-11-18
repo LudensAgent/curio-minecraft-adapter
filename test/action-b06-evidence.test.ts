@@ -317,8 +317,12 @@ test("F3: an interrupted inventory wait after placement keeps the observed targe
   });
   assert.equal(result.status, "completed");
   assert.equal(result.observedOutcome, "confirmed");
+  // The target block was confirmed, but the inventory had not reflected the
+  // consumption when the observation window ended: the boundary stays open.
+  assert.equal(result.effectsKnown, false);
+  assert.deepEqual(result.resourceChanges, []);
   assert.ok(
-    result.diagnostics.some((line) => /observed before the interruption/.test(line))
+    result.diagnostics.some((line) => /consumption is unknown/.test(line))
   );
   await adapter.shutdown();
 });
@@ -348,6 +352,99 @@ test("F3: an unreadable inventory after placement does not become zero consumpti
   assert.equal(result.effectsKnown, false);
   assert.deepEqual(result.resourceChanges, []);
   assert.ok(result.diagnostics.some((line) => /consumption is unknown/.test(line)));
+  await adapter.shutdown();
+});
+
+test("R3: an invoked preparation with unreadable hand readback is not a zero-effect rejection", async () => {
+  const transport = createActionTransport({
+    items: [{ name: "snowball", count: 2, slot: 36 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.equip = async () => {
+    (bot as unknown as { heldItem: unknown }).heldItem = undefined;
+  };
+
+  const result = await adapter.actions.useItem({
+    item: "snowball",
+    inventorySlot: 36,
+    target: { kind: "self" },
+  });
+  assert.equal(result.status, "unknown");
+  assert.equal(result.sdkOutcome, "returned");
+  assert.equal(result.effectsKnown, false);
+  assert.equal(result.stopReason, "item_equip_unconfirmed");
+  assert.ok(result.observedEffects.some((effect) => effect.kind === "equipment.hand"));
+  assert.equal(methods(bot).includes("activateItem"), false);
+  await adapter.shutdown();
+});
+
+test("R4: an explicit slot selects that same-name stack, not another one", async () => {
+  const transport = createActionTransport({
+    items: [
+      { name: "snowball", count: 2, slot: 36 },
+      { name: "snowball", count: 3, slot: 37 },
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.heldItem = bot.items[0] ?? null;
+
+  const result = await adapter.actions.useItem({
+    item: "snowball",
+    inventorySlot: 37,
+    target: { kind: "self" },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(bot.items[0]?.count, 2, "the unrequested stack must not be consumed");
+  assert.equal(bot.items[1]?.count, 2);
+  assert.equal(bot.heldItem?.slot, 37);
+  await adapter.shutdown();
+});
+
+test("R4: same-name stacks with different durability are not interchangeable", async () => {
+  const transport = createActionTransport({
+    blocks: [block("dirt", TARGET), block("stone", { x: 0, y: 63, z: 0 })],
+    items: [
+      { name: "iron_pickaxe", count: 1, slot: 36, durabilityUsed: 0 },
+      { name: "iron_pickaxe", count: 1, slot: 37, durabilityUsed: 10 },
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.heldItem = bot.items[0] ?? null;
+
+  const result = await adapter.actions.mineCell({
+    position: TARGET,
+    tool: { item: "iron_pickaxe", inventorySlot: 37 },
+  });
+  assert.equal(result.status, "completed");
+  const equip = bot.calls.find((call) => call.method === "equip");
+  assert.equal((equip?.args[0] as { durabilityUsed?: number } | undefined)?.durabilityUsed, 10);
+  assert.equal(bot.heldItem?.slot, 37);
+  await adapter.shutdown();
+});
+
+test("R7: a grounded landing with severe lateral drift is not a completed step", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: -2, z: -4 }, { x: 22, z: 1 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.landingDrift = { x: 20, y: 0, z: -1 };
+
+  const result = await adapter.actions.moveStep({
+    direction: "N",
+    distance: 1,
+    maxDurationMs: 1500,
+  });
+  assert.notEqual(result.status, "completed");
+  assert.equal(result.stopReason, "lateral_deviation");
+  const observed = result.observedEffects.find(
+    (effect) => effect.kind === "self.position"
+  )?.observed as { lateral?: number; end?: { x: number; z: number } } | undefined;
+  assert.ok((observed?.lateral ?? 0) > 1);
+  assert.ok(observed?.end);
   await adapter.shutdown();
 });
 

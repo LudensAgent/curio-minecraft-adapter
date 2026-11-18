@@ -25,6 +25,7 @@ import type {
 } from "../src/index.ts";
 import { createFileOperationStore } from "../src/operations/file-store.ts";
 import { createMinecraftOperationLedger } from "../src/operations/ledger.ts";
+import type { MinecraftOperationRecord } from "../src/operations/types.ts";
 import {
   createActionAdapter,
   createActionTransport,
@@ -40,6 +41,12 @@ const IDENTITY: BaseImplementationIdentity = {
 };
 
 const BINDING = { portId: "port.b06", scopeId: "scope.b06" };
+const NAMESPACE = JSON.stringify([
+  "ludens.minecraft-operation",
+  "minecraft-mineflayer",
+  BINDING.portId,
+  BINDING.scopeId,
+]);
 const WORLD = { worldIdentity: "world.b06", worldGeneration: "gen-1" };
 
 interface Harness {
@@ -104,17 +111,30 @@ async function getImplementation(port: Harness["port"]) {
   return implementation;
 }
 
-async function records(directory: string) {
+async function records(directory: string): Promise<MinecraftOperationRecord[]> {
   // The namespace is private to the adapter; the tests inspect the only
-  // namespace directory the harness created.
+  // namespace directory the harness created. Each operation owns an
+  // immutable version directory; the highest version is the current state.
   const namespaces = (await readdir(directory)).filter((entry) => entry.startsWith("ns-"));
   assert.equal(namespaces.length, 1);
-  const files = (await readdir(join(directory, namespaces[0]!))).filter((entry) =>
-    entry.endsWith(".json")
-  );
-  return Promise.all(
-    files.map(async (file) => JSON.parse(await readFile(join(directory, namespaces[0]!, file), "utf8")))
-  );
+  const namespaceDirectory = join(directory, namespaces[0]!);
+  const records: MinecraftOperationRecord[] = [];
+  for (const entry of await readdir(namespaceDirectory)) {
+    if (entry.startsWith("op-")) {
+      const versions = (await readdir(join(namespaceDirectory, entry)))
+        .filter((file) => /^v\d+\.json$/.test(file))
+        .sort((left, right) => Number(right.slice(1, -5)) - Number(left.slice(1, -5)));
+      assert.ok(versions[0] !== undefined, "an operation directory must hold a version");
+      records.push(
+        JSON.parse(
+          await readFile(join(namespaceDirectory, entry, versions[0]!), "utf8")
+        )
+      );
+    } else if (entry.endsWith(".json")) {
+      records.push(JSON.parse(await readFile(join(namespaceDirectory, entry), "utf8")));
+    }
+  }
+  return records;
 }
 
 test("the same operationId reuses the stored result and never invokes twice", async () => {
@@ -234,7 +254,7 @@ test("reserve and settle are idempotent and the unknown boundary never settles t
 
   const direct = createMinecraftOperationLedger({
     store: createFileOperationStore({ directory: harness.directory }),
-    namespace: "minecraft-mineflayer:port.b06:scope.b06",
+    namespace: NAMESPACE,
     binding: BINDING,
     readWorld: () => ({
       worldIdentity: WORLD.worldIdentity,
@@ -269,6 +289,7 @@ test("reserve and settle are idempotent and the unknown boundary never settles t
   const stored = (await records(harness.directory)).find(
     (entry) => entry.operationId === "op-unknown-boundary"
   );
+  assert.ok(stored);
   assert.equal(stored.consumption.settled, true);
   assert.equal(stored.consumption.unknown, true);
   assert.deepEqual(stored.consumption.consumed, []);
@@ -404,7 +425,7 @@ test("the ledger store survives a fresh in-process store instance", async () => 
 
   const reopened = createMinecraftOperationLedger({
     store: createFileOperationStore({ directory }),
-    namespace: "minecraft-mineflayer:port.b06:scope.b06",
+    namespace: NAMESPACE,
     binding: BINDING,
     readWorld: () => ({
       worldIdentity: WORLD.worldIdentity,
@@ -437,7 +458,7 @@ test("the ledger store survives a fresh in-process store instance", async () => 
 test("corrupt ledger data fails closed without dispatching", async () => {
   const directory = await mkdtemp(join(tmpdir(), "b06-corrupt-"));
   // Create a valid namespace directory and a corrupt record.
-  const namespace = "minecraft-mineflayer:port.b06:scope.b06";
+  const namespace = NAMESPACE;
   const harness = await createHarness({ directory });
   const implementation = await getImplementation(harness.port);
   await implementation.invoke({
@@ -448,11 +469,17 @@ test("corrupt ledger data fails closed without dispatching", async () => {
   });
   await harness.adapter.shutdown();
   const namespaces = (await readdir(directory)).filter((entry) => entry.startsWith("ns-"));
-  const files = (await readdir(join(directory, namespaces[0]!))).filter((entry) =>
-    entry.endsWith(".json")
+  const namespaceDirectory = join(directory, namespaces[0]!);
+  const operationDirectory = (await readdir(namespaceDirectory)).find((entry) =>
+    entry.startsWith("op-")
   );
+  assert.ok(operationDirectory !== undefined);
+  const versionFiles = (await readdir(join(namespaceDirectory, operationDirectory)))
+    .filter((entry) => entry.endsWith(".json"))
+    .sort((left, right) => Number(right.slice(1, -5)) - Number(left.slice(1, -5)));
+  assert.ok(versionFiles[0] !== undefined);
   await (await import("node:fs/promises")).writeFile(
-    join(directory, namespaces[0]!, files[0]!),
+    join(namespaceDirectory, operationDirectory, versionFiles[0]!),
     "{ not json",
     "utf8"
   );

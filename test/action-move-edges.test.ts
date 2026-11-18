@@ -41,8 +41,10 @@ test("move_step rejects an over-long timeout, an unsupported transport and ridin
     const bot = await startActionAdapter(adapter, transport);
     Object.defineProperty(bot, "setControlState", { value: undefined, configurable: true });
     const result = await adapter.actions.moveStep({ direction: "N", distance: 1 });
-    assert.equal(result.status, "rejected");
+    // The look write precedes the missing-control check.
+    assert.equal(result.status, "unknown");
     assert.equal(result.stopReason, "unsupported");
+    assert.equal(result.effectsKnown, false);
     await adapter.shutdown();
   });
 

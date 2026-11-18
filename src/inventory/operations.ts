@@ -1,0 +1,2031 @@
+/**
+ * B07 bounded window transactions.
+ *
+ * Every operation fixes its window session, exact slots, item identity and
+ * click budget before its first write. Clicks are serialized through the
+ * action runtime's write permit, the transaction records before/after slot
+ * state and any residue, and a lost window or a spent deadline stops further
+ * clicks. Nothing here chooses an alternative container, recipe, trade or
+ * repair target.
+ */
+
+import { createHash } from "node:crypto";
+
+import type {
+  MinecraftActionExecution,
+  MinecraftActionOutcome,
+} from "../actions/execution.ts";
+import {
+  MinecraftActionInterruption,
+  MinecraftActionRejection,
+} from "../actions/execution.ts";
+import type { MinecraftActionBotView } from "../actions/bot.ts";
+import {
+  blockNameOf,
+  distance,
+  findEntity,
+  finiteNumber,
+  isRecord,
+  readBlock,
+  selfEyePosition,
+} from "../actions/targets.ts";
+import type {
+  MinecraftActionEffectAccounting,
+  MinecraftActionResourceChange,
+  MinecraftAnvilActionRequest,
+  MinecraftCraftActionRequest,
+  MinecraftEnchantActionRequest,
+  MinecraftExpectedEffect,
+  MinecraftFurnaceActionRequest,
+  MinecraftMergeActionRequest,
+  MinecraftObservedEffect,
+  MinecraftTossActionRequest,
+  MinecraftTradeActionRequest,
+  MinecraftTransferActionRequest,
+  MinecraftWindowClickActionRequest,
+} from "../actions/types.ts";
+import type {
+  MinecraftContainerTarget,
+  MinecraftItemConstraint,
+  MinecraftObservedItem,
+  MinecraftWindowSlotRef,
+  MinecraftWindowSnapshot,
+} from "./types.ts";
+import {
+  CRAFTING_WINDOW_TYPES,
+  closeIfActive,
+  CONTAINER_WINDOW_TYPES,
+  itemMatchesConstraint,
+  type MinecraftWindowContext,
+  observedItemOf,
+  openContainer,
+  requireWindowTransaction,
+  sameItemState,
+  type WindowTransaction,
+} from "./window.ts";
+
+export type MinecraftContainerFactSink = (
+  input: {
+    readonly snapshot: MinecraftWindowSnapshot;
+    readonly target: MinecraftContainerTarget;
+    readonly blockName: string;
+    readonly context: MinecraftWindowContext;
+  }
+) => void;
+
+const MAX_TRANSFER_COUNT = 64;
+const MAX_FURNACE_WAIT_MS = 60_000;
+const MAX_TRADE_TIMES = 64;
+const MAX_CRAFT_EXECUTIONS = 16;
+
+function reject(stopReason: string, message: string): never {
+  throw new MinecraftActionRejection(stopReason, message);
+}
+
+function outcome(
+  input: Partial<MinecraftActionOutcome> &
+    Pick<MinecraftActionOutcome, "status" | "summary">
+): MinecraftActionOutcome {
+  return Object.freeze({
+    sdkOutcome: input.sdkOutcome ?? "returned",
+    observedOutcome: input.observedOutcome ?? "unknown",
+    stopReason: input.stopReason ?? null,
+    expectedEffects: input.expectedEffects ?? Object.freeze([]),
+    observedEffects: input.observedEffects ?? Object.freeze([]),
+    effectsKnown: input.effectsKnown ?? false,
+    attribution: input.attribution ?? "unknown",
+    evidenceRefs: input.evidenceRefs ?? Object.freeze([]),
+    ...(input.resourceChanges === undefined
+      ? {}
+      : { resourceChanges: input.resourceChanges }),
+    ...(input.window === undefined ? {} : { window: input.window }),
+    ...(input.effectAccounting === undefined
+      ? {}
+      : { effectAccounting: input.effectAccounting }),
+    ...(input.diagnostics === undefined
+      ? {}
+      : { diagnostics: input.diagnostics }),
+    status: input.status,
+    summary: input.summary,
+  });
+}
+
+function slotRefKey(ref: MinecraftWindowSlotRef): string {
+  return `${ref.namespace}:${ref.slot}`;
+}
+
+function expectedSlotEffect(
+  ref: MinecraftWindowSlotRef,
+  expected: unknown
+): MinecraftExpectedEffect {
+  return Object.freeze({
+    kind: "window.slot",
+    target: slotRefKey(ref),
+    expected,
+  });
+}
+
+function observedSlotEffect(
+  ref: MinecraftWindowSlotRef,
+  item: MinecraftObservedItem | null | undefined,
+  at: number
+): MinecraftObservedEffect {
+  return Object.freeze({
+    kind: "window.slot",
+    target: slotRefKey(ref),
+    observed: item === undefined ? "unknown" : item,
+    source: "readback" as const,
+    observedAt: at,
+  });
+}
+
+function resourceDelta(
+  before: number | null,
+  after: number | null
+): number | null {
+  return before === null || after === null ? null : after - before;
+}
+
+function change(
+  item: string,
+  before: number | null,
+  after: number | null
+): MinecraftActionResourceChange {
+  return Object.freeze({
+    item,
+    before,
+    after,
+    delta: resourceDelta(before, after),
+  });
+}
+
+function playerTotals(
+  snapshot: MinecraftWindowSnapshot
+): Map<string, number> {
+  const totals = new Map<string, number>();
+  for (const slot of snapshot.playerSlots) {
+    if (slot.item === null) continue;
+    totals.set(slot.item.name, (totals.get(slot.item.name) ?? 0) + slot.item.count);
+  }
+  return totals;
+}
+
+function totalDeltas(
+  before: MinecraftWindowSnapshot,
+  after: MinecraftWindowSnapshot
+): MinecraftActionResourceChange[] {
+  const left = playerTotals(before);
+  const right = playerTotals(after);
+  const names = new Set([...left.keys(), ...right.keys()]);
+  const changes: MinecraftActionResourceChange[] = [];
+  for (const name of [...names].sort()) {
+    const a = left.get(name) ?? 0;
+    const b = right.get(name) ?? 0;
+    if (a !== b) changes.push(change(name, a, b));
+  }
+  return changes;
+}
+
+async function waitForState(
+  execution: MinecraftActionExecution,
+  predicate: () => boolean,
+  timeoutMs = 400
+): Promise<boolean> {
+  const until = execution.now() + timeoutMs;
+  while (execution.now() < until) {
+    if (predicate()) return true;
+    try {
+      await execution.sleep(20);
+    } catch (error) {
+      if (!(error instanceof MinecraftActionInterruption)) throw error;
+      return predicate();
+    }
+  }
+  return predicate();
+}
+
+interface CursorReturn {
+  readonly attempted: boolean;
+  readonly returned: boolean;
+}
+
+async function returnCursor(
+  transaction: WindowTransaction,
+  execution: MinecraftActionExecution,
+  returnIndex: number | null
+): Promise<CursorReturn> {
+  // Cleanup is bound to the original window session; another window is never
+  // touched even when the cursor slot index happens to be valid there.
+  if (!transaction.isActive()) return { attempted: false, returned: false };
+  const cursor = transaction.cursor();
+  if (cursor === null) return { attempted: false, returned: true };
+  if (cursor === undefined) return { attempted: false, returned: false };
+  if (returnIndex === null) return { attempted: false, returned: false };
+  if (execution.signal.aborted) {
+    try {
+      execution.runCleanup(["window_click"], () =>
+        execution.bot.clickWindow?.(returnIndex, 0, 0)
+      );
+    } catch {
+      return { attempted: true, returned: false };
+    }
+    return { attempted: true, returned: transaction.cursor() === null };
+  }
+  try {
+    await transaction.click(returnIndex, 0, 0);
+  } catch {
+    return { attempted: true, returned: false };
+  }
+  const returned = await waitForState(
+    execution,
+    () => transaction.cursor() === null,
+    300
+  );
+  return { attempted: true, returned };
+}
+
+interface MoveResult {
+  readonly moved: number;
+  readonly verified: boolean;
+  readonly interrupted: boolean;
+  readonly diagnostics: readonly string[];
+}
+
+/**
+ * Moves exactly `count` items from one slot to another with an empty cursor.
+ * The caller has already validated identity and capacity.
+ */
+async function moveExact(
+  transaction: WindowTransaction,
+  execution: MinecraftActionExecution,
+  sourceIndex: number,
+  destinationIndex: number,
+  count: number,
+  sourceItem: MinecraftObservedItem,
+  returnIndex: number | null
+): Promise<MoveResult> {
+  const diagnostics: string[] = [];
+  let interrupted = false;
+  try {
+    await transaction.click(sourceIndex, 0, 0);
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      return {
+        moved: 0,
+        verified: false,
+        interrupted: true,
+        diagnostics: Object.freeze(["the source pickup was interrupted"]),
+      };
+    }
+    throw error;
+  }
+  const picked = await waitForState(
+    execution,
+    () => {
+      const cursor = transaction.cursor();
+      return (
+        cursor !== undefined &&
+        cursor !== null &&
+        sameItemState(cursor, sourceItem) &&
+        cursor.count === sourceItem.count
+      );
+    },
+    400
+  );
+  if (!picked) {
+    const cleanup = await returnCursor(transaction, execution, returnIndex);
+    diagnostics.push(
+      cleanup.attempted
+        ? "the source pickup was not confirmed; the cursor was returned or its residue is reported"
+        : "the source pickup was not confirmed and no cursor return was authorized"
+    );
+    return { moved: 0, verified: false, interrupted: false, diagnostics };
+  }
+
+  if (count === sourceItem.count) {
+    await transaction.click(destinationIndex, 0, 0);
+  } else {
+    for (let placed = 0; placed < count; placed += 1) {
+      await transaction.click(destinationIndex, 1, 0);
+    }
+  }
+
+  const residue = transaction.cursor();
+  if (residue !== undefined && residue !== null) {
+    const returned = await returnCursor(transaction, execution, returnIndex);
+    if (!returned.returned) {
+      diagnostics.push(
+        "the cursor still holds items after the transfer; the residue is reported and was not dropped"
+      );
+    }
+  }
+
+  const sourceAfter = transaction.itemAt(sourceIndex);
+  const destinationAfter = transaction.itemAt(destinationIndex);
+  const cursorAfter = transaction.cursor();
+  const expectedDestination = sourceAfter;
+  const verified =
+    sourceAfter !== undefined &&
+    destinationAfter !== undefined &&
+    cursorAfter !== undefined &&
+    (sourceAfter === null ||
+      (sameItemState(sourceAfter, sourceItem) &&
+        sourceAfter.count === sourceItem.count - count)) &&
+    destinationAfter !== null &&
+    cursorAfter === null &&
+    (expectedDestination === null ||
+      sameItemState(destinationAfter, sourceItem));
+  if (!verified) {
+    diagnostics.push(
+      "the observed source/destination/cursor state does not match the requested exact transfer"
+    );
+  }
+  return { moved: count, verified, interrupted, diagnostics };
+}
+
+function containerAccepts(type: string): boolean {
+  return CONTAINER_WINDOW_TYPES.has(type);
+}
+
+// ------------------------------------------------------------------ transfer
+
+export async function executeWindowClick(
+  execution: MinecraftActionExecution,
+  request: MinecraftWindowClickActionRequest,
+  context: MinecraftWindowContext
+): Promise<MinecraftActionOutcome> {
+  const transaction = requireWindowTransaction(execution, context);
+  const index = transaction.resolve(request.slot);
+  if (index === null) reject("slot_unavailable", "the slot is not addressable in this window");
+  const before = transaction.itemAt(index);
+  if (before === undefined) reject("slot_unreadable", "the slot cannot be read");
+  if (request.expectedItem !== undefined && !itemMatchesConstraint(before, request.expectedItem)) {
+    reject("slot_item_mismatch", "the slot does not hold the expected item identity");
+  }
+  if (transaction.cursor() === undefined) {
+    reject("cursor_unreadable", "the window cursor cannot be read");
+  }
+  execution.markStarted();
+  try {
+    await transaction.click(index, request.button, request.mode);
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      return outcome({
+        status: "unknown",
+        sdkOutcome: "unknown",
+        stopReason: execution.abortCause() ?? "aborted",
+        effectsKnown: false,
+        window: transaction.evidence(false),
+        summary: "the window click was interrupted; the cursor and slot state are unconfirmed",
+      });
+    }
+    throw error;
+  }
+  const synced = await transaction.sync().catch(() => false);
+  const after = transaction.itemAt(index);
+  const cursor = transaction.cursor();
+  const known = after !== undefined && cursor !== undefined;
+  return outcome({
+    status: known ? "completed" : "unknown",
+    sdkOutcome: "returned",
+    observedOutcome: known ? "confirmed" : "unknown",
+    effectsKnown: known,
+    attribution: known ? "exact_target_effect" : "unknown",
+    expectedEffects: Object.freeze([expectedSlotEffect(request.slot, request.expectedItem ?? "click")]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(request.slot, after, execution.now()),
+    ]),
+    evidenceRefs: Object.freeze([`window:${transaction.initial.sessionId}:click`]),
+    window: transaction.evidence(synced),
+    summary: `clicked ${slotRefKey(request.slot)} with button ${request.button} mode ${request.mode}`,
+  });
+}
+
+export async function executeTransfer(
+  execution: MinecraftActionExecution,
+  request: MinecraftTransferActionRequest,
+  context: MinecraftWindowContext,
+  recordFact?: MinecraftContainerFactSink
+): Promise<MinecraftActionOutcome> {
+  if (
+    !Number.isInteger(request.count) ||
+    request.count < 1 ||
+    request.count > MAX_TRANSFER_COUNT
+  ) {
+    reject("invalid_input", `count must be an integer between 1 and ${MAX_TRANSFER_COUNT}`);
+  }
+  if (request.item !== undefined && (typeof request.item.name !== "string" || request.item.name.length === 0)) {
+    reject("invalid_input", "item.name must be a non-empty string");
+  }
+  let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
+  if (request.container !== undefined) {
+    opened = await openContainer(execution, context, request.container, containerAccepts);
+    recordFact?.({
+      snapshot: opened.transaction.observe(),
+      target: request.container,
+      blockName: request.container.expectedBlock,
+      context,
+    });
+  }
+  const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
+  const sourceIndex = transaction.resolve(request.source);
+  const destinationIndex = transaction.resolve(request.destination);
+  if (sourceIndex === null) reject("source_slot_unavailable", "the source slot is not addressable");
+  if (destinationIndex === null) {
+    reject("destination_slot_unavailable", "the destination slot is not addressable");
+  }
+  if (sourceIndex === destinationIndex) reject("invalid_input", "source and destination are the same slot");
+  const cursor = transaction.cursor();
+  if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
+  if (cursor !== null) reject("cursor_occupied", "the cursor must be empty before a transfer");
+  const sourceItem = transaction.itemAt(sourceIndex);
+  if (sourceItem === undefined) reject("source_slot_unreadable", "the source slot cannot be read");
+  if (sourceItem === null) reject("source_slot_empty", "the source slot is empty");
+  if (request.item !== undefined && !itemMatchesConstraint(sourceItem, request.item)) {
+    reject("source_item_mismatch", "the source slot does not hold the requested item identity");
+  }
+  if (request.count > sourceItem.count) {
+    reject("insufficient_item", `the source holds ${sourceItem.count}, not ${request.count}`);
+  }
+  const destinationBefore = transaction.itemAt(destinationIndex);
+  if (destinationBefore === undefined) {
+    reject("destination_slot_unreadable", "the destination slot cannot be read");
+  }
+  if (destinationBefore !== null && !sameItemState(destinationBefore, sourceItem)) {
+    reject("destination_mismatch", "the destination holds a different item identity");
+  }
+  const capacity = 64 - (destinationBefore?.count ?? 0);
+  if (request.count > capacity) {
+    reject("destination_capacity", `the destination can accept at most ${capacity} items`);
+  }
+  if (request.cursorReturnSlot !== undefined) {
+    if (transaction.resolve(request.cursorReturnSlot) === null) {
+      reject("cursor_return_slot_unavailable", "the cursor return slot is not addressable");
+    }
+  }
+
+  execution.markStarted();
+  const before = transaction.observe();
+  let moved = 0;
+  let verified = false;
+  let interrupted = false;
+  let postWriteReason: string | null = null;
+  const diagnostics: string[] = [];
+  try {
+    const result = await moveExact(
+      transaction,
+      execution,
+      sourceIndex,
+      destinationIndex,
+      request.count,
+      sourceItem,
+      transaction.resolve(request.cursorReturnSlot ?? request.source)
+    );
+    moved = result.moved;
+    verified = result.verified;
+    interrupted = result.interrupted;
+    diagnostics.push(...result.diagnostics);
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = true;
+      diagnostics.push("the transfer was interrupted; the cursor and slots are reported as observed");
+    } else if (
+      error instanceof MinecraftActionRejection &&
+      transaction.clicks.length > 0
+    ) {
+      // A click already reached the wire; a later refusal cannot be reported
+      // as a zero-effect pre-dispatch rejection.
+      interrupted = true;
+      postWriteReason = error.stopReason;
+      diagnostics.push(`the transfer stopped after a write: ${error.stopReason}`);
+      await returnCursor(
+        transaction,
+        execution,
+        transaction.resolve(request.cursorReturnSlot ?? request.source)
+      );
+    } else {
+      throw error;
+    }
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const afterSource = transaction.itemAt(sourceIndex);
+  const afterDestination = transaction.itemAt(destinationIndex);
+  const afterCursor = transaction.cursor();
+  const observedExact =
+    afterSource !== undefined &&
+    afterDestination !== undefined &&
+    afterCursor !== undefined &&
+    afterCursor === null &&
+    afterSource !== null &&
+    sameItemState(afterSource, sourceItem) &&
+    afterSource.count === sourceItem.count - request.count &&
+    afterDestination !== null &&
+    afterDestination.count === (destinationBefore?.count ?? 0) + request.count;
+  const effectsKnown = observedExact && !interrupted;
+  const deltas = totalDeltas(before, after);
+  const accounting: MinecraftActionEffectAccounting = Object.freeze({
+    consumed: Object.freeze([]),
+    produced: Object.freeze([]),
+    moved: Object.freeze(deltas),
+    transformed: Object.freeze([]),
+    residual: Object.freeze([]),
+  });
+  if (opened !== null && request.container !== undefined && recordFact !== undefined) {
+    recordFact({
+      snapshot: after,
+      target: request.container,
+      blockName: request.container.expectedBlock,
+      context,
+    });
+  }
+  // Capture the evidence before closing; closing replaces the active window
+  // and would otherwise turn the transaction evidence into the player window.
+  const windowEvidence = transaction.evidence(synced);
+
+  if (opened !== null && request.closeContainer === true && afterCursor === null) {
+    const closed = await closeIfActive(execution, transaction.window);
+    if (!closed) diagnostics.push("the container close was requested but not confirmed");
+  } else if (opened !== null && request.closeContainer === true) {
+    diagnostics.push("the container was left open because the cursor still holds items");
+  }
+
+  const status = interrupted
+    ? "unknown"
+    : observedExact
+      ? "completed"
+      : moved > 0
+        ? "partial"
+        : "failed";
+  return outcome({
+    status,
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: effectsKnown ? "confirmed" : "unknown",
+    stopReason:
+      status === "completed"
+        ? null
+        : interrupted
+          ? postWriteReason ?? execution.abortCause() ?? "aborted"
+          : "transfer_unconfirmed",
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(request.source, {
+        item: sourceItem.name,
+        delta: -request.count,
+      }),
+      expectedSlotEffect(request.destination, {
+        item: sourceItem.name,
+        delta: request.count,
+      }),
+    ]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(request.source, afterSource, execution.now()),
+      observedSlotEffect(request.destination, afterDestination, execution.now()),
+    ]),
+    effectsKnown,
+    attribution: effectsKnown ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:transfer`]),
+    window: windowEvidence,
+    effectAccounting: accounting,
+    diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
+    summary: `transfer ${request.count} x ${sourceItem.name} from ${slotRefKey(request.source)} to ${slotRefKey(request.destination)}`,
+  });
+}
+
+export async function executeToss(
+  execution: MinecraftActionExecution,
+  request: MinecraftTossActionRequest,
+  context: MinecraftWindowContext
+): Promise<MinecraftActionOutcome> {
+  if (!Number.isInteger(request.count) || request.count < 1 || request.count > MAX_TRANSFER_COUNT) {
+    reject("invalid_input", `count must be an integer between 1 and ${MAX_TRANSFER_COUNT}`);
+  }
+  const transaction = requireWindowTransaction(execution, context);
+  const index = transaction.resolve(request.slot);
+  if (index === null) reject("slot_unavailable", "the slot is not addressable");
+  const cursor = transaction.cursor();
+  if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
+  if (cursor !== null) reject("cursor_occupied", "the cursor must be empty before a toss");
+  const item = transaction.itemAt(index);
+  if (item === undefined) reject("slot_unreadable", "the slot cannot be read");
+  if (item === null) reject("slot_empty", "the slot is empty");
+  if (request.item !== undefined && !itemMatchesConstraint(item, request.item)) {
+    reject("item_mismatch", "the slot does not hold the requested item identity");
+  }
+  if (request.count > item.count) {
+    reject("insufficient_item", `the slot holds ${item.count}, not ${request.count}`);
+  }
+
+  execution.markStarted();
+  const before = transaction.observe();
+  let interrupted = false;
+  try {
+    await transaction.click(index, 0, 0);
+    const picked = await waitForState(
+      execution,
+      () => {
+        const held = transaction.cursor();
+        return held !== undefined && held !== null && sameItemState(held, item) && held.count === item.count;
+      },
+      400
+    );
+    if (!picked) {
+      await returnCursor(transaction, execution, index);
+      return outcome({
+        status: "unknown",
+        sdkOutcome: "returned",
+        stopReason: "toss_pickup_unconfirmed",
+        effectsKnown: false,
+        window: transaction.evidence(false),
+        summary: "toss did not confirm the source pickup",
+      });
+    }
+    if (request.count === item.count) {
+      await transaction.click(-999, 0, 0);
+    } else {
+      for (let dropped = 0; dropped < request.count; dropped += 1) {
+        await transaction.click(-999, 1, 0);
+      }
+    }
+    const residue = transaction.cursor();
+    if (residue !== undefined && residue !== null) {
+      await returnCursor(transaction, execution, index);
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = true;
+      await returnCursor(transaction, execution, index);
+    } else {
+      throw error;
+    }
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const afterItem = transaction.itemAt(index);
+  const afterCursor = transaction.cursor();
+  const confirmed =
+    afterItem !== undefined &&
+    afterCursor !== undefined &&
+    afterCursor === null &&
+    (afterItem === null
+      ? request.count === item.count
+      : sameItemState(afterItem, item) && afterItem.count === item.count - request.count);
+  const accounting: MinecraftActionEffectAccounting = Object.freeze({
+    consumed: Object.freeze([
+      change(item.name, item.count, item.count - request.count),
+    ]),
+    produced: Object.freeze([]),
+    moved: Object.freeze([]),
+    transformed: Object.freeze([]),
+    residual: Object.freeze(afterCursor === null ? [] : [change(item.name, item.count, afterCursor?.count ?? null)]),
+  });
+  return outcome({
+    status: interrupted ? "unknown" : confirmed ? "completed" : "unknown",
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: confirmed ? "confirmed" : "unknown",
+    stopReason: confirmed ? null : interrupted ? execution.abortCause() ?? "aborted" : "toss_unconfirmed",
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(request.slot, { item: item.name, delta: -request.count }),
+    ]),
+    observedEffects: Object.freeze([observedSlotEffect(request.slot, afterItem, execution.now())]),
+    effectsKnown: confirmed,
+    attribution: confirmed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:toss`]),
+    window: transaction.evidence(synced),
+    effectAccounting: accounting,
+    diagnostics: Object.freeze([
+      "the inventory decrease is confirmed; the dropped ground entity was not observed",
+    ]),
+    summary: `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)}`,
+  });
+}
+
+export async function executeMerge(
+  execution: MinecraftActionExecution,
+  request: MinecraftMergeActionRequest,
+  context: MinecraftWindowContext,
+  recordFact?: MinecraftContainerFactSink
+): Promise<MinecraftActionOutcome> {
+  if (request.sources.length === 0) reject("invalid_input", "at least one source slot is required");
+  let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
+  if (request.container !== undefined) {
+    opened = await openContainer(execution, context, request.container, containerAccepts);
+    recordFact?.({
+      snapshot: opened.transaction.observe(),
+      target: request.container,
+      blockName: request.container.expectedBlock,
+      context,
+    });
+  }
+  const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
+  const destinationIndex = transaction.resolve(request.destination);
+  if (destinationIndex === null) reject("destination_slot_unavailable", "the destination slot is not addressable");
+  const destination = transaction.itemAt(destinationIndex);
+  if (destination === undefined) reject("destination_slot_unreadable", "the destination cannot be read");
+  if (destination !== null && !itemMatchesConstraint(destination, request.item)) {
+    reject("destination_mismatch", "the destination does not hold the requested identity");
+  }
+  const cursor = transaction.cursor();
+  if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
+  if (cursor !== null) reject("cursor_occupied", "the cursor must be empty before merging");
+
+  execution.markStarted();
+  const before = transaction.observe();
+  const moves: { ref: MinecraftWindowSlotRef; moved: number }[] = [];
+  let capacity = 64 - (destination?.count ?? 0);
+  let interrupted = false;
+  try {
+    for (const sourceRef of request.sources) {
+      if (capacity <= 0) break;
+      const sourceIndex = transaction.resolve(sourceRef);
+      if (sourceIndex === null || sourceIndex === destinationIndex) continue;
+      const source = transaction.itemAt(sourceIndex);
+      if (source === undefined || source === null) continue;
+      if (!itemMatchesConstraint(source, request.item)) continue;
+      const count = Math.min(source.count, capacity);
+      const result = await moveExact(
+        transaction,
+        execution,
+        sourceIndex,
+        destinationIndex,
+        count,
+        source,
+        sourceIndex
+      );
+      if (result.interrupted) {
+        interrupted = true;
+        break;
+      }
+      if (result.moved > 0 && result.verified) {
+        moves.push({ ref: sourceRef, moved: count });
+        capacity -= count;
+      }
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) interrupted = true;
+    else throw error;
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const afterDestination = transaction.itemAt(destinationIndex);
+  const movedTotal = moves.reduce((sum, entry) => sum + entry.moved, 0);
+  const confirmed =
+    !interrupted &&
+    afterDestination !== undefined &&
+    afterDestination !== null &&
+    movedTotal > 0;
+  const deltas = totalDeltas(before, after);
+  const windowEvidence = transaction.evidence(synced);
+  if (opened !== null && request.closeContainer === true && transaction.cursor() === null) {
+    await closeIfActive(execution, transaction.window);
+  }
+  return outcome({
+    status: interrupted ? "unknown" : confirmed ? "completed" : "failed",
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: confirmed ? "confirmed" : "unknown",
+    stopReason: confirmed ? null : interrupted ? execution.abortCause() ?? "aborted" : "merge_unconfirmed",
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(request.destination, { item: request.item.name, merged: true }),
+    ]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(request.destination, afterDestination, execution.now()),
+    ]),
+    effectsKnown: confirmed,
+    attribution: confirmed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:merge`]),
+    window: windowEvidence,
+    effectAccounting: Object.freeze({
+      consumed: Object.freeze([]),
+      produced: Object.freeze([]),
+      moved: Object.freeze(deltas),
+      transformed: Object.freeze([]),
+      residual: Object.freeze([]),
+    }),
+    summary: `merged ${movedTotal} matching items into ${slotRefKey(request.destination)} (${request.item.name})`,
+  });
+}
+
+// ------------------------------------------------------------------ crafting
+
+interface RecipeItemShape {
+  readonly id: number;
+  readonly metadata: number | null;
+  readonly count: number;
+}
+
+interface RecipeShape {
+  readonly grid: readonly (RecipeItemShape | null)[];
+  readonly width: number;
+  readonly height: number;
+  readonly required: readonly RecipeItemShape[];
+  readonly result: RecipeItemShape;
+  readonly fingerprint: string;
+  readonly requiresTable: boolean;
+}
+
+function recipeShapeOf(recipe: unknown): RecipeShape | null {
+  if (!isRecord(recipe) || !isRecord(recipe.result)) return null;
+  const result = {
+    id: finiteNumber(recipe.result.id),
+    metadata: finiteNumber(recipe.result.metadata),
+    count: finiteNumber(recipe.result.count),
+  };
+  if (result.id === null || result.count === null) return null;
+  if (Array.isArray(recipe.inShape)) {
+    const rows = recipe.inShape;
+    const height = rows.length;
+    const width = Math.max(0, ...rows.map((row) => (Array.isArray(row) ? row.length : 0)));
+    const grid: (RecipeItemShape | null)[] = [];
+    const required: RecipeItemShape[] = [];
+    for (let y = 0; y < height; y += 1) {
+      const row = Array.isArray(rows[y]) ? rows[y] : [];
+      for (let x = 0; x < width; x += 1) {
+        const cell = isRecord(row[x]) ? row[x] : null;
+        const id = cell ? finiteNumber(cell.id) : null;
+        if (id === null || id === -1) {
+          grid.push(null);
+          continue;
+        }
+        const item = {
+          id,
+          metadata: finiteNumber(cell?.metadata),
+          count: finiteNumber(cell?.count) ?? 1,
+        };
+        grid.push(item);
+        required.push(item);
+      }
+    }
+    const shape = {
+      grid,
+      width,
+      height,
+      required,
+      result: { id: result.id, metadata: result.metadata, count: result.count },
+      fingerprint: fingerprintOf({ grid, result }),
+      requiresTable: recipe.requiresTable === true || width > 2 || height > 2,
+    };
+    return shape;
+  }
+  if (Array.isArray(recipe.ingredients)) {
+    const grid: (RecipeItemShape | null)[] = [];
+    const required: RecipeItemShape[] = [];
+    for (const ingredient of recipe.ingredients) {
+      if (!isRecord(ingredient)) return null;
+      const id = finiteNumber(ingredient.id);
+      if (id === null) return null;
+      const item = {
+        id,
+        metadata: finiteNumber(ingredient.metadata),
+        count: Math.max(1, -1 * (finiteNumber(ingredient.count) ?? -1)),
+      };
+      required.push(item);
+      for (let placeholder = 0; placeholder < item.count; placeholder += 1) {
+        grid.push(item);
+      }
+    }
+    return {
+      grid,
+      width: 3,
+      height: 3,
+      required,
+      result: { id: result.id, metadata: result.metadata, count: result.count },
+      fingerprint: fingerprintOf({ grid, result }),
+      requiresTable: recipe.requiresTable === true || grid.length > 4,
+    };
+  }
+  return null;
+}
+
+function fingerprintOf(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+}
+
+function itemIdsOf(bot: MinecraftActionBotView, name: string): { id: number; name: string } | null {
+  const registry = isRecord(bot.registry) ? bot.registry : null;
+  const named = registry && isRecord(registry.itemsByName) ? registry.itemsByName : null;
+  const entry = named && isRecord(named[name]) ? named[name] : null;
+  const id = entry ? finiteNumber(entry.id) : null;
+  return id === null ? null : { id, name };
+}
+
+function itemNameOfId(bot: MinecraftActionBotView, id: number): string | null {
+  const registry = isRecord(bot.registry) ? bot.registry : null;
+  const items = registry && isRecord(registry.items) ? registry.items : null;
+  const entry = items && isRecord(items[id]) ? items[id] : null;
+  return entry && typeof entry.name === "string" ? entry.name : null;
+}
+
+function candidateRecipes(
+  bot: MinecraftActionBotView,
+  request: MinecraftCraftActionRequest,
+  itemId: number,
+  tableBlock: unknown
+): RecipeShape[] {
+  if (typeof bot.recipesFor !== "function") {
+    reject("unsupported", "the transport cannot enumerate recipes");
+  }
+  const raw = bot.recipesFor(
+    itemId,
+    request.result.metadata ?? null,
+    1,
+    tableBlock
+  );
+  const shapes: RecipeShape[] = [];
+  for (const recipe of raw) {
+    const shape = recipeShapeOf(recipe);
+    if (shape === null || shape.result.id !== itemId) continue;
+    if (
+      request.result.metadata !== undefined &&
+      shape.result.metadata !== request.result.metadata
+    ) {
+      continue;
+    }
+    if (request.materials !== undefined) {
+      const allowed = new Set(request.materials.map((entry) => entry.name));
+      const recipeNames = shape.required.map((entry) => itemNameOfId(bot, entry.id));
+      if (recipeNames.some((name) => name === null || !allowed.has(name))) continue;
+    }
+    shapes.push(shape);
+  }
+  return shapes;
+}
+
+function chooseRecipe(
+  bot: MinecraftActionBotView,
+  request: MinecraftCraftActionRequest,
+  itemId: number,
+  tableBlock: unknown
+): RecipeShape {
+  const candidates = candidateRecipes(bot, request, itemId, tableBlock);
+  if (candidates.length === 0) reject("recipe_not_found", "no recipe matches the requested result and materials");
+  if (request.recipeFingerprint !== undefined) {
+    const selected = candidates.find((recipe) => recipe.fingerprint === request.recipeFingerprint);
+    if (selected === undefined) reject("recipe_mismatch", "the requested recipe fingerprint does not match any candidate");
+    return selected;
+  }
+  if (candidates.length > 1) {
+    reject("ambiguous_recipe", "multiple recipes match; supply recipeFingerprint");
+  }
+  return candidates[0] as RecipeShape;
+}
+
+interface CraftMaterialSource {
+  readonly index: number;
+  readonly ref: MinecraftWindowSlotRef;
+  readonly item: MinecraftObservedItem;
+}
+
+function materialSources(
+  transaction: WindowTransaction,
+  request: MinecraftCraftActionRequest,
+  snapshot: MinecraftWindowSnapshot
+): CraftMaterialSource[] {
+  const refs =
+    request.sourceSlots ??
+    snapshot.playerSlots
+      .filter((slot) => slot.item !== null)
+      .map((slot) => ({ namespace: "player" as const, slot: slot.slot }));
+  const sources: CraftMaterialSource[] = [];
+  for (const ref of refs) {
+    const index = transaction.resolve(ref);
+    if (index === null) continue;
+    const item = transaction.itemAt(index);
+    if (item === undefined || item === null) continue;
+    sources.push({ index, ref, item });
+  }
+  return sources;
+}
+
+function gridSlotFor(_shape: RecipeShape, index: number, table: boolean): number {
+  // The result slot is 0; the grid starts at 1. Row-major placement must use
+  // the active window's width (2x2 inventory or 3x3 table), not the shape's.
+  const width = table ? 3 : 2;
+  return 1 + (index % width) + width * Math.floor(index / width);
+}
+
+async function placeGrid(
+  transaction: WindowTransaction,
+  execution: MinecraftActionExecution,
+  shape: RecipeShape,
+  table: boolean,
+  request: MinecraftCraftActionRequest,
+  sources: CraftMaterialSource[],
+  used: Map<number, number>
+): Promise<void> {
+  for (let index = 0; index < shape.grid.length; index += 1) {
+    const cell = shape.grid[index];
+    if (cell === null) continue;
+    const targetSlot = gridSlotFor(shape, index, table);
+    for (let unit = 0; unit < cell.count; unit += 1) {
+      const source = sources.find(
+        (entry) =>
+          entry.item.type === cell.id &&
+          (cell.metadata === null || entry.item.metadata === cell.metadata) &&
+          (used.get(entry.index) ?? 0) < entry.item.count
+      );
+      if (source === undefined) reject("insufficient_material", "the authorized source slots cannot satisfy the recipe");
+      const already = used.get(source.index) ?? 0;
+      const remaining = source.item.count - already;
+      // Pick up the stack, place one unit, return the remainder.
+      await transaction.click(source.index, 0, 0);
+      const picked = await waitForState(
+        execution,
+        () => {
+          const cursor = transaction.cursor();
+          return cursor !== undefined && cursor !== null && sameItemState(cursor, source.item);
+        },
+        400
+      );
+      if (!picked) reject("material_pickup_unconfirmed", "the material stack could not be picked up");
+      await transaction.click(targetSlot, 1, 0);
+      used.set(source.index, already + 1);
+      if (remaining > 1) await transaction.click(source.index, 0, 0);
+    }
+  }
+}
+
+export async function executeCraft(
+  execution: MinecraftActionExecution,
+  request: MinecraftCraftActionRequest,
+  context: MinecraftWindowContext
+): Promise<MinecraftActionOutcome> {
+  if (
+    !Number.isInteger(request.executions) ||
+    request.executions < 1 ||
+    request.executions > MAX_CRAFT_EXECUTIONS
+  ) {
+    reject("invalid_input", `executions must be an integer between 1 and ${MAX_CRAFT_EXECUTIONS}`);
+  }
+  const bot = execution.bot;
+  const itemEntry = itemIdsOf(bot, request.result.name);
+  if (itemEntry === null) reject("unknown_item", `unknown item ${request.result.name}`);
+  let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
+  let tableBlock: unknown = null;
+  if (request.table !== undefined) {
+    const read = readBlock(bot, request.table.position);
+    if (read.status !== "observed" || blockNameOf(read.block) !== request.table.expectedBlock) {
+      reject("target_mismatch", "the crafting table block does not match the request");
+    }
+    tableBlock = read.block;
+    opened = await openContainer(
+      execution,
+      context,
+      request.table,
+      (type) => CRAFTING_WINDOW_TYPES.has(type) && type !== "minecraft:inventory"
+    );
+  } else if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
+    reject("window_already_open", "a 2x2 craft requires no open container window");
+  }
+  const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
+  const snapshot = transaction.observe();
+  const table = request.table !== undefined;
+  const resultSlot = snapshot.craftingResultSlot;
+  if (resultSlot < 0) reject("crafting_window_unavailable", "the active window has no crafting result slot");
+  const destinationIndex = transaction.resolve(request.destination);
+  if (destinationIndex === null) reject("destination_slot_unavailable", "the destination slot is not addressable");
+  const destination = transaction.itemAt(destinationIndex);
+  if (destination === undefined) reject("destination_slot_unreadable", "the destination cannot be read");
+  if (destination !== null && destination.name !== request.result.name) {
+    reject("destination_mismatch", "the destination holds a different item");
+  }
+  const shape = chooseRecipe(bot, request, itemEntry.id, tableBlock);
+  const resultCount = shape.result.count * request.executions;
+  const capacity = 64 - (destination?.count ?? 0);
+  if (resultCount > capacity) reject("destination_capacity", `the destination can accept at most ${capacity} items`);
+
+  // Every grid slot must start empty; the adapter does not silently clear a
+  // previous crafting attempt.
+  for (let index = 0; index < (table ? 9 : 4); index += 1) {
+    const occupant = transaction.itemAt(1 + index);
+    if (occupant === undefined) reject("grid_unreadable", "the crafting grid cannot be read");
+    if (occupant !== null) reject("grid_occupied", "the crafting grid is not empty");
+  }
+  const sources = materialSources(transaction, request, snapshot);
+  for (const ingredient of shape.required) {
+    const needed = ingredient.count * request.executions;
+    const available = sources
+      .filter((entry) => entry.item.type === ingredient.id)
+      .reduce((sum, entry) => sum + entry.item.count, 0);
+    if (available < needed) reject("insufficient_material", `missing ${needed - available} items for the recipe`);
+  }
+
+  execution.markStarted();
+  const before = transaction.observe();
+  let crafted = 0;
+  let interrupted = false;
+  const diagnostics: string[] = [];
+  try {
+    for (let executionIndex = 0; executionIndex < request.executions; executionIndex += 1) {
+      const used = new Map<number, number>();
+      await placeGrid(transaction, execution, shape, table, request, sources, used);
+      const result = await waitForState(
+        execution,
+        () => {
+          const item = transaction.itemAt(resultSlot);
+          return item !== undefined && item !== null && item.type === shape.result.id && item.count === shape.result.count;
+        },
+        1000
+      );
+      if (!result) {
+        diagnostics.push("the crafting result did not appear; the grid contents are reported as residue");
+        break;
+      }
+      await transaction.click(resultSlot, 0, 0);
+      await transaction.click(destinationIndex, 0, 0);
+      const cursor = transaction.cursor();
+      if (cursor !== undefined && cursor !== null) {
+        diagnostics.push("the crafted result did not fit the destination; the cursor residue is reported");
+        break;
+      }
+      crafted += 1;
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = true;
+      await returnCursor(transaction, execution, destinationIndex);
+    } else {
+      throw error;
+    }
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const afterDestination = transaction.itemAt(destinationIndex);
+  const completed = crafted === request.executions && !interrupted;
+  // Attribute consumption to the recipe actually executed, not to unrelated
+  // inventory-wide changes (a pickup or a hopper move is not this craft).
+  const consumedByName = new Map<string, number>();
+  for (const ingredient of shape.required) {
+    const name = itemNameOfId(bot, ingredient.id) ?? `item:${ingredient.id}`;
+    consumedByName.set(
+      name,
+      (consumedByName.get(name) ?? 0) + ingredient.count * crafted
+    );
+  }
+  const consumed = [...consumedByName.entries()].map(([name, count]) =>
+    Object.freeze(change(name, count, 0))
+  );
+  const produced = Object.freeze([
+    Object.freeze(change(request.result.name, 0, shape.result.count * crafted)),
+  ]);
+  const windowEvidenceCraft = transaction.evidence(synced);
+  if (opened !== null && request.closeContainer !== false && completed) {
+    if (transaction.cursor() === null) {
+      const closed = await closeIfActive(execution, transaction.window);
+      if (!closed) diagnostics.push("the crafting table close was requested but not confirmed");
+    }
+  } else if (opened !== null) {
+    diagnostics.push("the crafting table was left open because the transaction has residue or did not complete");
+  }
+  return outcome({
+    status: interrupted ? "unknown" : completed ? "completed" : crafted > 0 ? "partial" : "failed",
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: completed ? "confirmed" : "unknown",
+    stopReason: completed ? null : interrupted ? execution.abortCause() ?? "aborted" : "craft_unconfirmed",
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(request.destination, {
+        item: request.result.name,
+        count: resultCount,
+      }),
+    ]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(request.destination, afterDestination, execution.now()),
+    ]),
+    effectsKnown: completed,
+    attribution: completed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:craft`]),
+    window: windowEvidenceCraft,
+    effectAccounting: Object.freeze({
+      consumed: Object.freeze(consumed),
+      produced: Object.freeze(produced),
+      moved: Object.freeze([]),
+      transformed: Object.freeze([]),
+      residual: Object.freeze([]),
+    }),
+    diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
+    summary: `crafted ${crafted} of ${request.executions} ${request.result.name} recipe executions`,
+  });
+}
+
+// ------------------------------------------------------------------ furnace
+
+const FURNACE_TYPES: ReadonlySet<string> = new Set([
+  "minecraft:furnace",
+  "minecraft:blast_furnace",
+  "minecraft:smoker",
+]);
+
+export async function executeFurnace(
+  execution: MinecraftActionExecution,
+  request: MinecraftFurnaceActionRequest,
+  context: MinecraftWindowContext,
+  recordFact?: MinecraftContainerFactSink
+): Promise<MinecraftActionOutcome> {
+  if (
+    request.expectedBlock !== "furnace" &&
+    request.expectedBlock !== "blast_furnace" &&
+    request.expectedBlock !== "smoker"
+  ) {
+    reject("invalid_input", "expectedBlock must be furnace, blast_furnace or smoker");
+  }
+  if (request.steps.length === 0) reject("invalid_input", "at least one furnace step is required");
+  const bot = execution.bot;
+  const opened = await openContainer(
+    execution,
+    context,
+    { position: request.position, expectedBlock: request.expectedBlock },
+    (type) => FURNACE_TYPES.has(type),
+    typeof bot.openFurnace === "function"
+      ? (block) => bot.openFurnace?.(block) ?? Promise.reject(new Error("openFurnace unavailable"))
+      : undefined
+  );
+  const transaction = opened.transaction;
+  const initial = transaction.observe();
+  recordFact?.({
+    snapshot: initial,
+    target: { position: request.position, expectedBlock: request.expectedBlock },
+    blockName: request.expectedBlock,
+    context,
+  });
+  if (initial.inventoryStart < 3) {
+    reject("unexpected_window", "the opened window does not look like a furnace");
+  }
+  const inputRef: MinecraftWindowSlotRef = { namespace: "window", slot: 0 };
+  const fuelRef: MinecraftWindowSlotRef = { namespace: "window", slot: 1 };
+  const outputRef: MinecraftWindowSlotRef = { namespace: "window", slot: 2 };
+  execution.markStarted();
+  const before = transaction.observe();
+  const diagnostics: string[] = [];
+  let interrupted = false;
+  let failedStep: string | null = null;
+  const placed = new Map<string, number>();
+  try {
+    for (const step of request.steps) {
+      if (step.kind === "put_input" || step.kind === "put_fuel") {
+        const target = step.kind === "put_input" ? inputRef : fuelRef;
+        const sourceIndex = transaction.resolve(step.source);
+        if (sourceIndex === null) reject("source_slot_unavailable", "the furnace source slot is not addressable");
+        const item = transaction.itemAt(sourceIndex);
+        if (item === undefined || item === null) reject("source_slot_empty", "the furnace source is empty");
+        if (!itemMatchesConstraint(item, step.item)) reject("source_item_mismatch", "the furnace source item does not match");
+        if (step.count > item.count) reject("insufficient_item", "the furnace source does not hold the requested count");
+        const destinationIndex = transaction.resolve(target);
+        const destination =
+          destinationIndex === null ? undefined : transaction.itemAt(destinationIndex);
+        if (destination === undefined) {
+          reject("furnace_slot_unreadable", "the furnace input slot cannot be read");
+        }
+        if (destination !== null) {
+          reject("furnace_slot_occupied", "the furnace input slot is not empty");
+        }
+        const moved = await moveExact(
+          transaction,
+          execution,
+          sourceIndex,
+          destinationIndex as number,
+          step.count,
+          item,
+          sourceIndex
+        );
+        if (moved.interrupted) {
+          interrupted = true;
+          break;
+        }
+        if (!moved.verified || moved.moved !== step.count) {
+          failedStep = "furnace_transfer_unconfirmed";
+          break;
+        }
+        placed.set(item.name, (placed.get(item.name) ?? 0) + step.count);
+      } else if (step.kind === "wait_output") {
+        if (!Number.isInteger(step.timeoutMs) || step.timeoutMs < 1 || step.timeoutMs > MAX_FURNACE_WAIT_MS) {
+          reject("invalid_input", `wait_output timeoutMs must be between 1 and ${MAX_FURNACE_WAIT_MS}`);
+        }
+        const deadline = execution.now() + step.timeoutMs;
+        const ready = await waitForState(
+          execution,
+          () => {
+            const output = transaction.itemAt(2);
+            return (
+              output !== undefined &&
+              output !== null &&
+              itemMatchesConstraint(output, step.item) &&
+              output.count >= step.count
+            );
+          },
+          Math.min(step.timeoutMs, Math.max(1, deadline - execution.now()))
+        );
+        if (!ready) {
+          failedStep = "furnace_output_timeout";
+          break;
+        }
+      } else if (step.kind === "take_output") {
+        const sourceIndex = transaction.resolve(outputRef);
+        const destinationIndex = transaction.resolve(step.destination);
+        if (sourceIndex === null || destinationIndex === null) reject("slot_unavailable", "the output transfer slots are not addressable");
+        const output = transaction.itemAt(sourceIndex);
+        if (output === undefined || output === null) reject("furnace_output_empty", "the furnace output is empty");
+        if (step.item !== undefined && !itemMatchesConstraint(output, step.item)) reject("furnace_output_mismatch", "the furnace output does not match");
+        if (step.count > output.count) reject("insufficient_item", "the furnace output has fewer items than requested");
+        const destination = transaction.itemAt(destinationIndex);
+        if (destination !== undefined && destination !== null && !sameItemState(destination, output)) {
+          reject("destination_mismatch", "the furnace output destination holds a different item");
+        }
+        if (destination !== undefined && destination !== null && destination.count + step.count > 64) {
+          reject("destination_capacity", "the furnace output destination is full");
+        }
+        await moveExact(transaction, execution, sourceIndex, destinationIndex, step.count, output, sourceIndex);
+      }
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) interrupted = true;
+    else throw error;
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const inputAfter = transaction.itemAt(0);
+  const fuelAfter = transaction.itemAt(1);
+  const outputAfter = transaction.itemAt(2);
+  const deltas = totalDeltas(before, after);
+  const remaining = new Map<string, number>();
+  for (const item of [inputAfter, fuelAfter]) {
+    if (item !== null && item !== undefined) {
+      remaining.set(item.name, (remaining.get(item.name) ?? 0) + item.count);
+    }
+  }
+  // Only what was placed and then left the furnace slots is consumed; items
+  // still in the input/fuel slots are residual workstation contents.
+  const consumed = [...placed.entries()]
+    .map(([name, count]) => change(name, count, remaining.get(name) ?? 0))
+    .filter((entry) => (entry.delta ?? 0) < 0)
+    .map((entry) => Object.freeze({ ...entry }));
+  const produced = deltas
+    .filter((entry) => (entry.delta ?? 0) > 0)
+    .map((entry) => Object.freeze({ ...entry }));
+  const windowEvidenceFurnace = transaction.evidence(synced);
+  if (request.closeContainer !== false && transaction.cursor() === null) {
+    await closeIfActive(execution, transaction.window);
+  }
+  const progress =
+    isRecord(transaction.window) ? finiteNumber((transaction.window as { progress?: unknown }).progress) : null;
+  const completed =
+    !interrupted &&
+    failedStep === null &&
+    inputAfter !== undefined &&
+    fuelAfter !== undefined &&
+    outputAfter !== undefined;
+  return outcome({
+    status: interrupted ? "unknown" : completed ? "completed" : "partial",
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: completed ? "confirmed" : "unknown",
+    stopReason: interrupted
+      ? execution.abortCause() ?? "aborted"
+      : failedStep,
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(inputRef, "requested input"),
+      expectedSlotEffect(fuelRef, "requested fuel"),
+      expectedSlotEffect(outputRef, "requested output"),
+    ]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(inputRef, inputAfter, execution.now()),
+      observedSlotEffect(fuelRef, fuelAfter, execution.now()),
+      observedSlotEffect(outputRef, outputAfter, execution.now()),
+      ...(progress === null
+        ? []
+        : [
+            Object.freeze({
+              kind: "world.furnace_progress",
+              target: `${request.position.x},${request.position.y},${request.position.z}`,
+              observed: progress,
+              source: "readback" as const,
+              observedAt: execution.now(),
+            }),
+          ]),
+    ]),
+    effectsKnown: completed,
+    attribution: completed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:furnace`]),
+    window: windowEvidenceFurnace,
+    effectAccounting: Object.freeze({
+      consumed: Object.freeze(consumed),
+      produced: Object.freeze(produced),
+      moved: Object.freeze([]),
+      transformed: Object.freeze([]),
+      residual: Object.freeze(
+        transaction.cursor() === null ? [] : [change("cursor", null, transaction.cursor()?.count ?? null)]
+      ),
+    }),
+    diagnostics: Object.freeze([
+      ...diagnostics,
+      progress === null
+        ? "the locked SDK exposed no furnace progress bar; input, fuel and output were read directly"
+        : "furnace progress was read from the SDK progress bar",
+    ]),
+    summary: `furnace ${request.expectedBlock} steps: ${request.steps.map((step) => step.kind).join(", ")}`,
+  });
+}
+
+
+// ------------------------------------------------------------------ trade
+
+interface RawTradeOffer {
+  readonly inputItem1?: unknown;
+  readonly inputItem2?: unknown;
+  readonly outputItem?: unknown;
+  readonly hasItem2?: unknown;
+  readonly realPrice?: unknown;
+  readonly nbTradeUses?: unknown;
+  readonly maximumNbTradeUses?: unknown;
+  readonly tradeDisabled?: unknown;
+}
+
+function tradeOfferAt(window: unknown, index: number): RawTradeOffer | null {
+  if (!isRecord(window)) return null;
+  const trades = (window as { trades?: unknown }).trades;
+  if (!Array.isArray(trades)) return null;
+  const offer = trades[index];
+  return isRecord(offer) ? (offer as RawTradeOffer) : null;
+}
+
+function xpLevelOf(bot: MinecraftActionBotView): number | null {
+  const experience = isRecord(bot.experience) ? bot.experience : null;
+  return experience ? finiteNumber(experience.level) : null;
+}
+
+async function awaitWithSignal(
+  execution: MinecraftActionExecution,
+  promise: Promise<unknown>
+): Promise<void> {
+  const signal = execution.signal;
+  if (signal.aborted) {
+    throw new MinecraftActionInterruption(
+      execution.abortCause() ?? "aborted",
+      "the action was interrupted"
+    );
+  }
+  await new Promise<void>((resolve, rejectPromise) => {
+    const onAbort = (): void =>
+      rejectPromise(
+        new MinecraftActionInterruption(
+          execution.abortCause() ?? "aborted",
+          "the action was interrupted"
+        )
+      );
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        rejectPromise(error);
+      }
+    );
+  });
+}
+
+export async function executeTrade(
+  execution: MinecraftActionExecution,
+  request: MinecraftTradeActionRequest,
+  context: MinecraftWindowContext
+): Promise<MinecraftActionOutcome> {
+  if (!Number.isInteger(request.offerIndex) || request.offerIndex < 0) {
+    reject("invalid_input", "offerIndex must be a non-negative integer");
+  }
+  if (!Number.isInteger(request.times) || request.times < 1 || request.times > MAX_TRADE_TIMES) {
+    reject("invalid_input", `times must be an integer between 1 and ${MAX_TRADE_TIMES}`);
+  }
+  const bot = execution.bot;
+  const entity = findEntity(bot, request.entityId);
+  if (entity === null || entity.isValid === false) {
+    reject("entity_gone", `entity ${request.entityId} is not tracked`);
+  }
+  const name =
+    typeof (entity as { name?: unknown }).name === "string"
+      ? (entity as { name: string }).name
+      : null;
+  if (request.expectedName !== undefined && name !== request.expectedName) {
+    reject("target_mismatch", `entity ${request.entityId} is ${name ?? "unknown"}`);
+  }
+  const eye = selfEyePosition(bot);
+  const position = isRecord((entity as { position?: unknown }).position)
+    ? (entity as { position: { x: number; y: number; z: number } }).position
+    : null;
+  if (eye !== null && position !== null && distance(eye, position) > 4.5) {
+    reject("out_of_reach", `entity ${request.entityId} is out of interaction reach`);
+  }
+  if (typeof bot.openVillager !== "function") {
+    reject("unsupported", "the transport cannot open a merchant window");
+  }
+  if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
+    reject("window_already_open", "a window is already open");
+  }
+  await awaitWithSignal(
+    execution,
+    Promise.resolve(execution.runSdk(() => bot.openVillager?.(entity)))
+  );
+  const window = bot.currentWindow;
+  if (!isRecord(window)) reject("window_unavailable", "the merchant window did not open");
+  const type = (window as { type?: unknown }).type;
+  if (type !== "minecraft:merchant" && type !== "minecraft:villager") {
+    await closeIfActive(execution, window);
+    reject("unexpected_window", `merchant window type is ${String(type)}`);
+  }
+  const transaction = requireWindowTransaction(execution, context);
+  const fail = (reason: string, message: string): MinecraftActionRejection => {
+    // The close packet is sent synchronously; the rejection continues without
+    // waiting for a server acknowledgement.
+    void closeIfActive(execution, window);
+    return new MinecraftActionRejection(reason, message);
+  };
+  const offer = tradeOfferAt(window, request.offerIndex);
+  if (offer === null) throw fail("offer_missing", "the merchant does not expose that offer index");
+  const input1 = observedItemOf(offer.inputItem1);
+  const input2 = offer.hasItem2 === true ? observedItemOf(offer.inputItem2) : null;
+  const output = observedItemOf(offer.outputItem);
+  const price = finiteNumber(offer.realPrice) ?? input1?.count ?? null;
+  if (input1 === null || output === null) {
+    throw fail("offer_unreadable", "the merchant offer inputs or output are unreadable");
+  }
+  if (!itemMatchesConstraint(input1, request.expectedOffer.input)) {
+    throw fail("offer_changed", "the live first input no longer matches the expected offer");
+  }
+  if (!itemMatchesConstraint(output, request.expectedOffer.output)) {
+    throw fail("offer_changed", "the live output no longer matches the expected offer");
+  }
+  if (request.expectedOffer.second !== undefined) {
+    if (input2 === null || !itemMatchesConstraint(input2, request.expectedOffer.second)) {
+      throw fail("offer_changed", "the live second input no longer matches the expected offer");
+    }
+  }
+  if (offer.hasItem2 === true && input2 === null) {
+    throw fail("offer_unreadable", "the second offer input is required but unreadable");
+  }
+  if (price === null || (request.expectedOffer.price !== undefined && price !== request.expectedOffer.price)) {
+    throw fail("offer_changed", "the live price no longer matches the expected offer");
+  }
+  if (offer.tradeDisabled === true) throw fail("offer_disabled", "the offer is disabled");
+  const uses = finiteNumber(offer.nbTradeUses);
+  const maxUses = finiteNumber(offer.maximumNbTradeUses);
+  if (uses !== null && maxUses !== null && request.times > maxUses - uses) {
+    throw fail("offer_uses_exhausted", "the offer has fewer uses than requested");
+  }
+  const snapshot = transaction.observe();
+  const totals = playerTotals(snapshot);
+  const needed1 = price * request.times;
+  if ((totals.get(input1.name) ?? 0) < needed1) {
+    throw fail("insufficient_item", `the inventory has fewer than ${needed1} ${input1.name}`);
+  }
+  if (input2 !== null) {
+    const needed2 = input2.count * request.times;
+    if ((totals.get(input2.name) ?? 0) < needed2) {
+      throw fail("insufficient_item", `the inventory has fewer than ${needed2} ${input2.name}`);
+    }
+  }
+  const levelBefore = xpLevelOf(bot);
+  execution.markStarted();
+  const before = transaction.observe();
+  const diagnostics: string[] = [];
+  let interrupted = false;
+  try {
+    if (typeof bot.trade !== "function") {
+      reject("unsupported", "the transport cannot execute a trade");
+    }
+    await awaitWithSignal(
+      execution,
+      Promise.resolve(
+        execution.runSdk(() => bot.trade?.(window, request.offerIndex, request.times))
+      )
+    );
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) interrupted = true;
+    else throw error;
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const deltas = totalDeltas(before, after);
+  const outputDelta = deltas.find((entry) => entry.item === output.name)?.delta ?? 0;
+  const input1Delta = deltas.find((entry) => entry.item === input1.name)?.delta ?? 0;
+  const confirmed =
+    !interrupted &&
+    outputDelta === output.count * request.times &&
+    input1Delta === -needed1 &&
+    (input2 === null ||
+      (deltas.find((entry) => entry.item === input2.name)?.delta ?? 0) ===
+        -input2.count * request.times);
+  const levelAfter = xpLevelOf(bot);
+  if (levelBefore !== null && levelAfter !== null && levelAfter !== levelBefore) {
+    diagnostics.push(`XP level changed from ${levelBefore} to ${levelAfter} during the trade`);
+  }
+  const windowEvidenceTrade = transaction.evidence(synced);
+  if (transaction.cursor() === null) await closeIfActive(execution, window);
+  else diagnostics.push("the merchant window was left open because the cursor holds items");
+  return outcome({
+    status: interrupted ? "unknown" : confirmed ? "completed" : "partial",
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: confirmed ? "confirmed" : "unknown",
+    stopReason: confirmed ? null : interrupted ? execution.abortCause() ?? "aborted" : "trade_unconfirmed",
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(
+        { namespace: "player", slot: 0 },
+        {
+          offerIndex: request.offerIndex,
+          times: request.times,
+          output: output.name,
+        }
+      ),
+    ]),
+    observedEffects: Object.freeze([
+      Object.freeze({
+        kind: "inventory.delta",
+        target: output.name,
+        observed: deltas,
+        source: "readback" as const,
+        observedAt: execution.now(),
+      }),
+    ]),
+    effectsKnown: confirmed,
+    attribution: confirmed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:trade`]),
+    window: windowEvidenceTrade,
+    effectAccounting: Object.freeze({
+      consumed: Object.freeze(
+        confirmed
+          ? [
+              change(input1.name, needed1, 0),
+              ...(input2 === null
+                ? []
+                : [change(input2.name, input2.count * request.times, 0)]),
+            ]
+          : []
+      ),
+      produced: Object.freeze(
+        confirmed ? [change(output.name, 0, output.count * request.times)] : []
+      ),
+      moved: Object.freeze([]),
+      transformed: Object.freeze([]),
+      residual: Object.freeze([]),
+    }),
+    diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
+    summary: `trade offer ${request.offerIndex} x${request.times}: ${output.name}`,
+  });
+}
+
+// ------------------------------------------------------------------ anvil
+
+function anvilAccepts(type: string): boolean {
+  return /^minecraft:(?:chipped_|damaged_)?anvil$/.test(type);
+}
+
+export async function executeAnvil(
+  execution: MinecraftActionExecution,
+  request: MinecraftAnvilActionRequest,
+  context: MinecraftWindowContext
+): Promise<MinecraftActionOutcome> {
+  const bot = execution.bot;
+  if (request.rename !== undefined && request.rename.length > 35) {
+    reject("invalid_input", "the anvil name must not exceed 35 characters");
+  }
+  const opened = await openContainer(
+    execution,
+    context,
+    { position: request.position, expectedBlock: request.expectedBlock },
+    anvilAccepts,
+    typeof bot.openAnvil === "function"
+      ? (block) => bot.openAnvil?.(block) ?? Promise.reject(new Error("openAnvil unavailable"))
+      : undefined
+  );
+  const transaction = opened.transaction;
+  const initial = transaction.observe();
+  if (initial.inventoryStart < 3) reject("unexpected_window", "the opened window is not an anvil");
+  const inputIndex = transaction.resolve(request.input);
+  if (inputIndex === null) reject("input_slot_unavailable", "the anvil input slot is not addressable");
+  const input = transaction.itemAt(inputIndex);
+  if (input === undefined || input === null) reject("input_slot_empty", "the anvil input is empty");
+  const destinationIndex = transaction.resolve(request.destination);
+  if (destinationIndex === null) reject("destination_slot_unavailable", "the anvil destination is not addressable");
+  const destination = transaction.itemAt(destinationIndex);
+  if (destination !== undefined && destination !== null && !sameItemState(destination, input)) {
+    reject("destination_mismatch", "the anvil destination holds a different item");
+  }
+  if (destination !== undefined && destination !== null && destination.count + input.count > 64) {
+    reject("destination_capacity", "the anvil destination is full");
+  }
+  const levelBefore = xpLevelOf(bot);
+  execution.markStarted();
+  const before = transaction.observe();
+  const diagnostics: string[] = [];
+  let interrupted = false;
+  try {
+    await moveExact(transaction, execution, inputIndex, 0, input.count, input, inputIndex);
+    if (request.second !== undefined) {
+      const secondIndex = transaction.resolve(request.second);
+      if (secondIndex === null) reject("second_slot_unavailable", "the second anvil input is not addressable");
+      const second = transaction.itemAt(secondIndex);
+      if (second === undefined || second === null) reject("second_slot_empty", "the second anvil input is empty");
+      await moveExact(transaction, execution, secondIndex, 1, second.count, second, secondIndex);
+    }
+    if (request.rename !== undefined) {
+      if (typeof bot.write !== "function") reject("unsupported", "the transport cannot send the anvil name");
+      execution.runSdk(() => bot.write?.("name_item", { name: request.rename }));
+    }
+    const ready = await waitForState(
+      execution,
+      () => {
+        const result = transaction.itemAt(2);
+        return result !== undefined && result !== null;
+      },
+      2000
+    );
+    if (!ready) {
+      diagnostics.push("the anvil result did not appear; the inputs are reported as residue in the anvil slots");
+    } else {
+      const result = transaction.itemAt(2);
+      if (result !== undefined && result !== null && request.expectedResult !== undefined) {
+        if (!itemMatchesConstraint(result, request.expectedResult)) {
+          diagnostics.push("the anvil result does not match the expected identity");
+        }
+      }
+      await transaction.click(2, 0, 0);
+      await transaction.click(destinationIndex, 0, 0);
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = true;
+      await returnCursor(transaction, execution, destinationIndex);
+    } else {
+      throw error;
+    }
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const levelAfter = xpLevelOf(bot);
+  const deltas = totalDeltas(before, after);
+  const resultItem = transaction.itemAt(destinationIndex);
+  const inputAfter = transaction.itemAt(inputIndex);
+  const completed =
+    !interrupted &&
+    resultItem !== undefined &&
+    resultItem !== null &&
+    (inputAfter === null || inputAfter === undefined);
+  if (levelBefore !== null && levelAfter !== null && levelAfter !== levelBefore) {
+    const spent = levelBefore - levelAfter;
+    diagnostics.push(`anvil XP cost: ${spent} levels (${levelBefore} -> ${levelAfter})`);
+    if (request.maxXpLevels !== undefined && spent > request.maxXpLevels) {
+      diagnostics.push("the anvil spent more XP levels than the caller authorized");
+    }
+  }
+  const windowEvidenceAnvil = transaction.evidence(synced);
+  if (completed && transaction.cursor() === null) {
+    await closeIfActive(execution, transaction.window);
+  } else if (transaction.cursor() !== null) {
+    diagnostics.push("the anvil window was left open because the cursor holds items");
+  }
+  return outcome({
+    status: interrupted ? "unknown" : completed ? "completed" : "failed",
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: completed ? "confirmed" : "unknown",
+    stopReason: completed ? null : interrupted ? execution.abortCause() ?? "aborted" : "anvil_unconfirmed",
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(request.destination, {
+        rename: request.rename ?? null,
+        input: input.name,
+        expected: request.expectedResult ?? null,
+      }),
+    ]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(request.destination, resultItem, execution.now()),
+      ...(levelBefore !== null && levelAfter !== null
+        ? [
+            Object.freeze({
+              kind: "self.experience",
+              target: "self",
+              observed: { before: levelBefore, after: levelAfter },
+              source: "readback" as const,
+              observedAt: execution.now(),
+            }),
+          ]
+        : []),
+    ]),
+    effectsKnown: completed,
+    attribution: completed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:anvil`]),
+    window: windowEvidenceAnvil,
+    effectAccounting: Object.freeze({
+      // A rename transforms the input; a second repair material is consumed.
+      // Nothing is charged when the operation did not complete.
+      consumed: Object.freeze(
+        completed
+          ? deltas
+              .filter(
+                (entry) =>
+                  (entry.delta ?? 0) < 0 && entry.item !== request.expectedResult?.name
+              )
+              .filter((entry) =>
+                request.second === undefined ? entry.item !== input.name : true
+              )
+          : []
+      ),
+      produced: Object.freeze([]),
+      moved: Object.freeze([]),
+      transformed: Object.freeze(
+        completed
+          ? [change(input.name, input.count, input.count)]
+          : []
+      ),
+      residual: Object.freeze(
+        after.slots
+          .filter((slot) => slot.slot < after.inventoryStart && slot.item !== null)
+          .map((slot) =>
+            change(slot.item?.name ?? "unknown", null, slot.item?.count ?? null)
+          )
+      ),
+    }),
+    diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
+    summary: `anvil ${request.expectedBlock}: ${input.name}${request.rename === undefined ? "" : ` -> ${request.rename}`}`,
+  });
+}
+
+// ------------------------------------------------------------------ enchanting
+
+function enchantmentAccepts(type: string): boolean {
+  return type.startsWith("minecraft:enchant");
+}
+
+export async function executeEnchant(
+  execution: MinecraftActionExecution,
+  request: MinecraftEnchantActionRequest,
+  context: MinecraftWindowContext
+): Promise<MinecraftActionOutcome> {
+  const bot = execution.bot;
+  if (request.option !== 0 && request.option !== 1 && request.option !== 2) {
+    reject("invalid_input", "option must be 0, 1 or 2");
+  }
+  if (typeof bot.openEnchantmentTable !== "function") {
+    reject("unsupported", "the transport cannot open an enchanting table");
+  }
+  const opened = await openContainer(
+    execution,
+    context,
+    { position: request.position, expectedBlock: request.expectedBlock },
+    enchantmentAccepts,
+    (block) =>
+      bot.openEnchantmentTable?.(block) ??
+      Promise.reject(new Error("openEnchantmentTable unavailable"))
+  );
+  const transaction = opened.transaction;
+  const initial = transaction.observe();
+  if (initial.inventoryStart < 2) reject("unexpected_window", "the opened window is not an enchanting table");
+  const itemIndex = transaction.resolve(request.item);
+  const lapisIndex = transaction.resolve(request.lapis);
+  if (itemIndex === null || lapisIndex === null) reject("slot_unavailable", "the enchanting slots are not addressable");
+  const item = transaction.itemAt(itemIndex);
+  const lapis = transaction.itemAt(lapisIndex);
+  if (item === undefined || item === null) reject("item_slot_empty", "the enchanting target is empty");
+  if (lapis === undefined || lapis === null) reject("lapis_slot_empty", "the lapis slot is empty");
+  if (lapis.name !== "lapis_lazuli") reject("invalid_lapis", `expected lapis_lazuli, got ${lapis.name}`);
+  const lapisNeeded = request.option + 1;
+  if (lapis.count < lapisNeeded) reject("insufficient_lapis", `need ${lapisNeeded} lapis`);
+  const destinationIndex = transaction.resolve(request.destination);
+  if (destinationIndex === null) reject("destination_slot_unavailable", "the enchant destination is not addressable");
+  const levelBefore = xpLevelOf(bot);
+  execution.markStarted();
+  const before = transaction.observe();
+  const diagnostics: string[] = [];
+  let interrupted = false;
+  let enchantObserved = false;
+  let expectedEnchantMatched = request.expectedEnchantment === undefined;
+  try {
+    await moveExact(transaction, execution, itemIndex, 0, item.count, item, itemIndex);
+    await moveExact(transaction, execution, lapisIndex, 1, lapisNeeded, lapis, lapisIndex);
+    const ready = await waitForState(
+      execution,
+      () => {
+        if (!isRecord(transaction.window)) return false;
+        const enchantments = (transaction.window as { enchantments?: unknown }).enchantments;
+        if (!Array.isArray(enchantments)) return true;
+        const option = enchantments[request.option];
+        return isRecord(option) && finiteNumber(option.level) !== null && (finiteNumber(option.level) ?? -1) >= 0;
+      },
+      2000
+    );
+    if (!ready) diagnostics.push("the enchanting options were not observed; the requested option is still sent");
+    if (isRecord(transaction.window)) {
+      const enchantments = (transaction.window as { enchantments?: unknown }).enchantments;
+      if (Array.isArray(enchantments)) {
+        const option = enchantments[request.option];
+        if (isRecord(option)) {
+          const cost = finiteNumber(option.level);
+          if (cost !== null && request.maxXpLevels !== undefined && cost > request.maxXpLevels) {
+            reject("xp_cost_exceeds_authorization", `the option requires ${cost} levels`);
+          }
+          if (cost !== null && levelBefore !== null && levelBefore < cost) {
+            reject("insufficient_xp", `the option requires ${cost} levels and the player has ${levelBefore}`);
+          }
+        }
+      }
+    }
+    if (typeof bot.write !== "function") reject("unsupported", "the transport cannot send the enchant packet");
+    const windowId = initial.windowId;
+    execution.runSdk(() =>
+      bot.write?.("enchant_item", { windowId, enchant: request.option })
+    );
+    const changed = await waitForState(
+      execution,
+      () => {
+        const current = transaction.itemAt(0);
+        return (
+          current !== undefined &&
+          current !== null &&
+          (current.nbtHash !== null || (current.enchants?.length ?? 0) > 0)
+        );
+      },
+      3000
+    );
+    enchantObserved = changed;
+    if (!changed) diagnostics.push("the enchanted item did not expose a changed NBT/enchantment readback");
+    const enchanted = transaction.itemAt(0);
+    if (enchanted !== undefined && enchanted !== null) {
+      if (request.expectedEnchantment !== undefined) {
+        const enchants = enchanted.enchants ?? [];
+        expectedEnchantMatched = enchants.some((entry) => entry.includes(request.expectedEnchantment as string));
+        if (!expectedEnchantMatched) {
+          diagnostics.push("the expected enchantment id was not found in the item readback");
+        }
+      }
+      const destination = transaction.itemAt(destinationIndex);
+      if (destination !== undefined && destination !== null && !sameItemState(destination, enchanted)) {
+        reject("destination_mismatch", "the enchant destination holds a different item");
+      }
+      if (destination !== undefined && destination !== null && destination.count + enchanted.count > 64) {
+        reject("destination_capacity", "the enchant destination is full");
+      }
+      await transaction.click(0, 0, 0);
+      await transaction.click(destinationIndex, 0, 0);
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = true;
+      await returnCursor(transaction, execution, destinationIndex);
+    } else {
+      throw error;
+    }
+  }
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const levelAfter = xpLevelOf(bot);
+  const deltas = totalDeltas(before, after);
+  const destination = transaction.itemAt(destinationIndex);
+  const completed =
+    !interrupted &&
+    destination !== undefined &&
+    destination !== null &&
+    transaction.cursor() === null &&
+    enchantObserved &&
+    expectedEnchantMatched;
+  if (levelBefore !== null && levelAfter !== null && levelAfter !== levelBefore) {
+    diagnostics.push(`enchant XP cost: ${levelBefore - levelAfter} levels`);
+  }
+  const windowEvidenceEnchant = transaction.evidence(synced);
+  if (completed) await closeIfActive(execution, transaction.window);
+  else if (transaction.cursor() !== null) diagnostics.push("the enchanting window was left open because the cursor holds items");
+  return outcome({
+    status: interrupted ? "unknown" : completed ? "completed" : "failed",
+    sdkOutcome: interrupted ? "unknown" : "returned",
+    observedOutcome: completed ? "confirmed" : "unknown",
+    stopReason: completed ? null : interrupted ? execution.abortCause() ?? "aborted" : "enchant_unconfirmed",
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(request.destination, {
+        option: request.option,
+        enchantment: request.expectedEnchantment ?? null,
+      }),
+    ]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(request.destination, destination, execution.now()),
+    ]),
+    effectsKnown: completed,
+    attribution: completed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:enchant`]),
+    window: windowEvidenceEnchant,
+    effectAccounting: Object.freeze({
+      consumed: Object.freeze(
+        completed ? [change("lapis_lazuli", lapisNeeded, 0)] : []
+      ),
+      produced: Object.freeze([]),
+      moved: Object.freeze([]),
+      transformed: Object.freeze(
+        destination === undefined || destination === null
+          ? []
+          : [
+              Object.freeze({
+                item: destination.name,
+                before: item.count,
+                after: destination.count,
+                delta: 0,
+              }),
+            ]
+      ),
+      residual: Object.freeze([]),
+    }),
+    diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
+    summary: `enchant option ${request.option} on ${item.name}`,
+  });
+}

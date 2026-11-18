@@ -44,7 +44,7 @@ surface, and the B06 durable operation ledger:
   Viewer, periodic repair, tools, or Base Skills exist. A terminal connection
   cannot be re-initialized; the composition must create a new owner for a new
   source.
-- `actions` exposes exactly ten bounded, one-at-a-time primitives:
+- `actions` exposes ten bounded B05 body primitives:
   `look`, `pressKeys`, `moveStep`, `mineCell`, `placeCell`, `interact`,
   `useItem`, `hitEntity`, `equip` and `dismount`. Every call takes an exact
   target and bounded parameters, returns a short-lived receipt, and is never
@@ -122,7 +122,33 @@ surface, and the B06 durable operation ledger:
 - Tool/item slot switching requires an explicit `inventorySlot`; an item
   already held is used directly. Preparation and the main action report
   separate evidence, and an invoked-but-interrupted preparation is never
-  reported as `not_invoked` with a known zero effect.
+  reported as `not_invoked` with a known zero effect. An explicit slot binds
+  the exact stack identity (type, metadata, NBT hash, durability and count),
+  not only the display name.
+- B07 adds a bounded window transaction surface: `readWindow()` reports the
+  live window session (owner, source epoch, dimension, window type/id,
+  revision, every window slot, canonical player slots, cursor and a
+  `cursorKnown` flag), and `actions.windowClick`, `actions.transfer`,
+  `actions.toss`, `actions.merge`, `actions.craft`, `actions.furnace`,
+  `actions.trade`, `actions.anvil` and `actions.enchant` execute one frozen
+  plan. A missing slot entry means unknown; `null` is a confirmed empty slot.
+  A container transaction may open one exact block, and every click is a
+  server-confirmed 1.20.1 transaction followed by `_syncWindow` when the
+  locked SDK exposes it.
+- Container contents observations are exposed through
+  `readContainerFacts()` with the real world/generation, dimension,
+  observation time, position, confirmed-empty state and a stale flag. They are
+  not an operation ledger and not a WorldMemory replacement.
+- B07 item effect accounting separates `consumed`, `produced`, `moved`,
+  `transformed` and `residual` changes. The ledger maps only `consumed` to the
+  existing `item:<name>` effect; a player→chest transfer is a move, not a
+  consumption. An unconfirmed consumption keeps the reservation unknown
+  rather than settling it to zero.
+- Operation binding identifiers are structurally encoded (`portId "a:b"` +
+  `scopeId "c"` cannot collide with `"a"` + `"b:c"`). B06 records are read
+  from the legacy namespace only when their stored binding matches, migrated
+  on the next write, and never redelivered. A stale lock holder cannot commit
+  over a newer immutable version.
 - Mining completes only when the exact cell reads back as air or fluid (the
   original block was removed); a change to another non-air block is preserved
   as an unattributed world change, not a completion. Self-use completes only
@@ -189,6 +215,22 @@ const placed = await adapter.actions.placeCell({
 // `mined.status`/`placed.status` are completed only after a readback.
 // Unknown, partial and cancelled outcomes stay distinct.
 const diagnostics = adapter.readActionDiagnostics();
+
+// B07: an exact window transaction. The caller supplies the container,
+// slots, item identity and count; the adapter never chooses a stack or
+// another container.
+const window = adapter.readWindow(); // sessionId, slots, playerSlots, cursor
+const moved = await adapter.actions.transfer({
+  source: { namespace: "player", slot: 36 },
+  destination: { namespace: "window", slot: 0 },
+  count: 3,
+  item: { name: "stone" },
+  container: { position: { x: 12, y: 64, z: -3 }, expectedBlock: "chest" },
+  closeContainer: true,
+});
+// moved.effectAccounting.moved records the transfer; it is not a consumed
+// item effect. moved.window reports before/after slots, clicks and residue.
+const containers = adapter.readContainerFacts();
 
 const unsubscribe = await adapter.eventSource.subscribe((raw) => {
   // Raw Minecraft facts; normalize with a trusted Session id.
@@ -353,22 +395,18 @@ npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-Coverage (B06 final, 512 tests, one sampled run — async branch counts vary
-slightly): `src/index.ts` 100/95.07/98.72 (the `defaultCreateBot` exception
-recorded in the migration ledger); `src/actions/execution.ts` 100/100/100;
-`src/actions/permits.ts` 100/100/100; `src/actions/primitives.ts`
-99.81/95.07/100; `src/actions/runtime.ts` 99.74/98.24/100;
-`src/actions/targets.ts` 100/95.36/100; `src/operations/identity.ts`
-100/97.33/100; `src/operations/ledger.ts` 100/97.97/100;
-`src/operations/port.ts` 100/95.24/100; `src/operations/types.ts`
-100/100/100; `src/operations/file-store.ts` 96.44/95.95/100;
-`src/perception/snapshot.ts` 100/99.20/100; `src/events/source.ts`
-100/98.92/100; `src/time/clock.ts` 100/100/100; the preflight sample
-100/95.90/100; the L5 intake sample 100/98.44/100. Total 99.84/96.45/99.80.
-Uncovered lines are the defensive ranges recorded in the migration ledger:
-two unreachable guards in `primitives.ts`/`runtime.ts` and the two OS-race
-failures in `file-store.ts:181-193` (a non-`EEXIST` hard-link failure and a
-record that disappears between `EEXIST` and the read).
+Coverage after B07 (536+13 tests, one sampled run — async branch counts vary
+slightly): total 94.64/87.36/95.18. The B07 window layer is still below the
+repository target: `src/inventory/operations.ts` 75.95/43.92/81.63 and
+`src/inventory/window.ts` 80.38/62.43/82.22. The uncovered ranges are the
+defensive and not-yet-exercised error branches (unavailable SDK seams,
+interrupted transactions, alternative-item capacity paths, anvil/enchant
+failure paths, merge and read-uncertainty branches). This is recorded as a
+B07 coverage gap in the migration ledger, not as a closed target. The
+existing modules regressed only where new defensive branches were added:
+`primitives.ts` 98.22/94.27/98.00, `runtime.ts` 97.51/97.89/97.40,
+`file-store.ts` 91.32/90.76/96.30, `ledger.ts` 96.42/96.54/97.78,
+`targets.ts` 96.47/91.38/97.14.
 
 The B04 L5 intake tests require the fixed `@ludens/cognitive-resources`
 artifact from commit `d433b7a`. When it is not installed, those tests skip
@@ -396,7 +434,11 @@ persisted ledger and an injected Base, reserved strictly, invoked twice with
 the same id, consumed exactly once (4→3), the second call returning the same
 `observedAt`, and an offline lookup reporting `known`. All 28 scenarios pass.
 The unloaded chunk boundary and a real dismount (B05 has no mount primitive)
-remain Not Run.
+remain Not Run. B07 window scenarios (real chest transfer, fixed-recipe craft
+and villager trade) are **Not Run**: the controlled E1 window transport and
+the real L4 port test cover the adapter logic, but this batch did not add a
+real-server GUI scenario. The E4 harness has no B07 window scenario yet, so
+none of those window families should be read as real-game verified.
 
 B05 also fixes a B04 snapshot defect exposed by the real SDK:
 `bot.blockAt` expects a `vec3` instance with `floored()`, so the previous

@@ -31,16 +31,22 @@ import {
   finiteNumber,
   findEntity,
   findInventoryItem,
+  findItemAtSlot,
+  handReadback,
   horizontalDistance,
   inventoryItems,
   inventorySignature,
   isIntegerCell,
   isRecord,
+  itemCountOf,
+  itemIdentityOf,
+  itemSlotOf,
   normalizeYaw,
   PASSABLE_HIT_BLOCKS,
   readBlock,
   readEquipmentSlot,
   REPLACEABLE_BLOCKS,
+  sameItemIdentity,
   selfEyePosition,
   selfPosition,
   selfRotation,
@@ -114,6 +120,10 @@ const FACE_VECTORS: Readonly<Record<MinecraftBlockFace, { x: number; y: number; 
 const MINE_REACH = 4.5;
 const INTERACT_REACH = 4.5;
 const MELEE_REACH = 3.0;
+/** Allowed sideways drift while executing one bounded step. */
+const MOVE_LATERAL_TOLERANCE = 0.6;
+/** Allowed forward overshoot beyond the requested distance. */
+const MOVE_OVERSHOOT_TOLERANCE = 0.75;
 function reject(stopReason: string, message: string): never {
   throw new MinecraftActionRejection(stopReason, message);
 }
@@ -535,6 +545,10 @@ export async function executeMoveStep(
         break;
       }
       const progress = signedProgress(start, current, vector);
+      if (lateralOffset(start, current, vector) > MOVE_LATERAL_TOLERANCE) {
+        stopReason = "lateral_deviation";
+        break;
+      }
       if (progress >= requestedDistance - 0.15) break;
       if (execution.now() - lastProgressAt >= 250) {
         if (progress - lastProgress < 0.02) {
@@ -573,7 +587,13 @@ export async function executeMoveStep(
     if (stopReason === null) {
       const current = selfPosition(bot);
       const progress = current === null ? 0 : signedProgress(start, current, vector);
-      if (progress < requestedDistance - 0.15) stopReason = "time_limit";
+      const lateral =
+        current === null ? 0 : lateralOffset(start, current, vector);
+      if (lateral > MOVE_LATERAL_TOLERANCE) stopReason = "lateral_deviation";
+      else if (progress < requestedDistance - 0.15) stopReason = "time_limit";
+      else if (progress > requestedDistance + MOVE_OVERSHOOT_TOLERANCE) {
+        stopReason = "overshoot";
+      }
     }
   } catch (error) {
     if (error instanceof MinecraftActionInterruption) {
@@ -601,6 +621,7 @@ export async function executeMoveStep(
   // support and grounded state only after it completes.
   const end = selfPosition(bot);
   const progress = end === null ? null : signedProgress(start, end, vector);
+  const lateral = end === null ? null : lateralOffset(start, end, vector);
   const travelled = end === null ? null : horizontalDistance(start, end);
   const endSupportPosition = end === null ? null : supportPositionOf(end);
   const endSupport =
@@ -610,8 +631,30 @@ export async function executeMoveStep(
     : null;
   const supportKnown = endSupport !== null && endSupport.status === "observed";
   const effectsKnown =
-    end !== null && progress !== null && endedOnGround !== null && supportKnown;
-  const reached = progress !== null && progress >= requestedDistance - 0.15;
+    end !== null &&
+    progress !== null &&
+    lateral !== null &&
+    endedOnGround !== null &&
+    supportKnown;
+  const withinLateral =
+    lateral !== null && lateral <= MOVE_LATERAL_TOLERANCE;
+  const reached =
+    progress !== null &&
+    progress >= requestedDistance - 0.15 &&
+    progress <= requestedDistance + MOVE_OVERSHOOT_TOLERANCE &&
+    withinLateral;
+  if (lateral !== null && !withinLateral && !reached) {
+    // A final position far off the requested heading is the most specific
+    // failure fact, even when the forward projection also timed out.
+    stopReason = "lateral_deviation";
+  }
+  if (
+    stopReason === null &&
+    progress !== null &&
+    progress > requestedDistance + MOVE_OVERSHOOT_TOLERANCE
+  ) {
+    stopReason = "overshoot";
+  }
   const status = interrupted
     ? progress !== null && progress > 0.05
       ? "partial"
@@ -631,6 +674,7 @@ export async function executeMoveStep(
             end,
             travelled,
             progress,
+            lateral,
             requestedDistance,
           }),
         ]
@@ -666,7 +710,7 @@ export async function executeMoveStep(
     evidenceRefs: Object.freeze(evidenceRefs),
     controlState: release,
     ...(landed ? {} : { diagnostics: Object.freeze(["landing was not observed within 500ms"]) }),
-    summary: `move_step ${direction} requested ${requestedDistance.toFixed(2)}; observed ${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}` : ""}`,
+    summary: `move_step ${direction} requested ${requestedDistance.toFixed(2)}; observed ${travelled === null ? "unknown" : travelled.toFixed(2)}; lateral=${lateral === null ? "unknown" : lateral.toFixed(2)}${stopReason ? `; stop=${stopReason}` : ""}`,
   });
 }
 
@@ -686,6 +730,21 @@ function signedProgress(
   return (end.x - start.x) * direction.x + (end.z - start.z) * direction.z;
 }
 
+/**
+ * Perpendicular distance from the requested heading. A large sideways drift
+ * is not a completed step even when the forward projection reaches the
+ * requested distance.
+ */
+function lateralOffset(
+  start: { x: number; z: number },
+  end: { x: number; z: number },
+  direction: { x: number; z: number }
+): number {
+  return Math.abs(
+    (end.x - start.x) * -direction.z + (end.z - start.z) * direction.x
+  );
+}
+
 async function waitForGround(
   execution: MinecraftActionExecution,
   timeoutMs: number
@@ -700,9 +759,22 @@ async function waitForGround(
 // ------------------------------------------------------------------ remaining primitives
 
 function heldItemName(bot: MinecraftActionBotView): string | null {
-  return isRecord(bot.heldItem) && typeof bot.heldItem.name === "string"
-    ? bot.heldItem.name
+  const read = handReadback(bot);
+  return read.known && read.item !== null && typeof read.item.name === "string"
+    ? read.item.name
     : null;
+}
+
+function heldItemObject(bot: MinecraftActionBotView): MinecraftActionBotItem | null {
+  const read = handReadback(bot);
+  return read.known ? read.item : null;
+}
+
+const HOTBAR_START = 36;
+const HOTBAR_END = 45;
+
+function isHotbarSlot(slot: number): boolean {
+  return slot >= HOTBAR_START && slot < HOTBAR_END;
 }
 
 function validateInventorySlot(value: number | undefined): number | undefined {
@@ -737,37 +809,12 @@ function resolveInventoryItem(
   return found.item;
 }
 
-/**
- * Resolves an item for a slot switch. B05 §7.1 requires the caller to
- * authorize the exact slot whenever the action has to change the held item;
- * a uniquely matching stack is not implicit authorization.
- */
-function resolveSwitchItem(
-  bot: MinecraftActionBotView,
-  itemName: string,
-  inventorySlot: number | undefined
-): MinecraftActionBotItem {
-  const items = inventoryItems(bot);
-  if (items === null) reject("inventory_unreadable", "the inventory cannot be read");
-  if (inventorySlot !== undefined) {
-    const found = findInventoryItem(bot, itemName, inventorySlot);
-    if ("reason" in found) reject(found.reason, `cannot use ${itemName}: ${found.reason}`);
-    return found.item;
-  }
-  if (!items.some((item) => item.name === itemName)) {
-    reject("missing_item", `the inventory does not contain ${itemName}`);
-  }
-  reject(
-    "inventory_slot_required",
-    `switching to ${itemName} requires an explicit inventorySlot`
-  );
-}
-
 function handEffect(execution: MinecraftActionExecution) {
+  const held = heldItemObject(execution.bot);
   return Object.freeze({
     kind: "equipment.hand",
     target: "hand",
-    observed: heldItemName(execution.bot),
+    observed: held === null ? null : itemIdentityOf(held),
     source: "readback" as const,
     observedAt: execution.now(),
   });
@@ -843,11 +890,6 @@ export async function executeMineCell(
     reject("out_of_reach", `block (${cellKey(position)}) is beyond ${MINE_REACH} blocks`);
   }
 
-  const heldBefore = heldItemName(bot);
-  let toolItem: unknown = null;
-  if (request.tool !== undefined && heldBefore !== request.tool.item) {
-    toolItem = resolveSwitchItem(bot, request.tool.item, request.tool.inventorySlot);
-  }
   const expectedEffects = Object.freeze([
     Object.freeze({
       kind: "block.identity",
@@ -870,53 +912,27 @@ export async function executeMineCell(
   let toolEquipInvoked = false;
   let digInvoked = false;
 
-  if (request.tool !== undefined && heldBefore !== request.tool.item) {
-    try {
-      await raceWithSignal(
-        () => execution.runSdk(() => Promise.resolve(bot.equip?.(toolItem, "hand"))),
-        execution.signal,
-        () => {
-          toolEquipInvoked = true;
-        }
-      );
-    } catch (error) {
-      if (error instanceof MinecraftActionInterruption) {
-        return preparationInterrupted(
-          execution,
-          request.tool.item,
-          toolEquipInvoked,
-          toolEquipInvoked
-            ? "mine_cell was cancelled while preparing the tool; the main hand may have changed"
-            : "mine_cell was cancelled before the tool equip was invoked",
-          {
-            expectedEffects,
-            observedBefore,
-            evidenceRefs: [
-              `readback:${execution.actionId}:target_before`,
-              `readback:${execution.actionId}:hand`,
-            ],
-          }
-        );
-      }
-      throw error;
-    }
-    if (heldItemName(bot) !== request.tool.item) {
+  if (request.tool !== undefined) {
+    const prepared = await prepareHeldItem(
+      execution,
+      request.tool.item,
+      request.tool.inventorySlot,
+      "tool_equip_unconfirmed"
+    );
+    if (prepared.kind === "outcome") {
       return Object.freeze({
-        status: "failed",
-        sdkOutcome: "returned",
-        observedOutcome: "not_observed",
-        stopReason: "tool_equip_unconfirmed",
-        expectedEffects,
-        observedEffects: Object.freeze([observedBefore, handEffect(execution)]),
-        effectsKnown: true,
-        attribution: "not_observed",
-        evidenceRefs: Object.freeze([
-          `readback:${execution.actionId}:target_before`,
-          `readback:${execution.actionId}:hand`,
+        ...prepared.outcome,
+        expectedEffects: Object.freeze([
+          ...expectedEffects,
+          ...prepared.outcome.expectedEffects,
         ]),
-        summary: `mine_cell did not dig: ${request.tool.item} was not confirmed in the main hand`,
+        observedEffects: Object.freeze([
+          observedBefore,
+          ...prepared.outcome.observedEffects,
+        ]),
       });
     }
+    toolEquipInvoked = prepared.preparedWrite;
   }
 
   const confirmedTarget = readBlock(bot, position);
@@ -1143,12 +1159,6 @@ export async function executePlaceCell(
     reject("body_in_target", `the body overlaps target (${cellKey(position)})`);
   }
 
-  const heldBefore = heldItemName(bot);
-  let itemToPlace: MinecraftActionBotItem | null = null;
-  if (heldBefore !== request.item) {
-    itemToPlace = resolveSwitchItem(bot, request.item, request.inventorySlot);
-  }
-  const beforeItems = countSignature(bot);
   const expectedEffects = Object.freeze([
     Object.freeze({
       kind: "block.placed",
@@ -1176,54 +1186,26 @@ export async function executePlaceCell(
   let itemInvoked = false;
   let placeInvoked = false;
 
-  if (heldBefore !== request.item) {
-    try {
-      await raceWithSignal(
-        () => execution.runSdk(() => Promise.resolve(bot.equip?.(itemToPlace, "hand"))),
-        execution.signal,
-        () => {
-          itemInvoked = true;
-        }
-      );
-    } catch (error) {
-      if (error instanceof MinecraftActionInterruption) {
-        return preparationInterrupted(
-          execution,
-          request.item,
-          itemInvoked,
-          itemInvoked
-            ? "place_cell was cancelled while preparing the item; the main hand may have changed"
-            : "place_cell was cancelled before the item equip was invoked",
-          {
-            expectedEffects,
-            observedBefore,
-            evidenceRefs: [
-              `readback:${execution.actionId}:target_before`,
-              `readback:${execution.actionId}:hand`,
-            ],
-          }
-        );
-      }
-      throw error;
-    }
-    if (heldItemName(bot) !== request.item) {
-      return Object.freeze({
-        status: "failed",
-        sdkOutcome: "returned",
-        observedOutcome: "not_observed",
-        stopReason: "item_equip_unconfirmed",
-        expectedEffects,
-        observedEffects: Object.freeze([observedBefore, handEffect(execution)]),
-        effectsKnown: true,
-        attribution: "not_observed",
-        evidenceRefs: Object.freeze([
-          `readback:${execution.actionId}:target_before`,
-          `readback:${execution.actionId}:hand`,
-        ]),
-        summary: `place_cell did not place: ${request.item} was not confirmed in the main hand`,
-      });
-    }
+  const prepared = await prepareHeldItem(
+    execution,
+    request.item,
+    request.inventorySlot
+  );
+  if (prepared.kind === "outcome") {
+    return Object.freeze({
+      ...prepared.outcome,
+      expectedEffects: Object.freeze([
+        ...expectedEffects,
+        ...prepared.outcome.expectedEffects,
+      ]),
+      observedEffects: Object.freeze([
+        observedBefore,
+        ...prepared.outcome.observedEffects,
+      ]),
+    });
   }
+  itemInvoked = prepared.preparedWrite;
+  const beforeItems = prepared.resourceBefore;
 
   const targetNow = readBlock(bot, position);
   const targetNowName = targetNow.status === "observed" ? blockNameOf(targetNow.block) : null;
@@ -1308,10 +1290,15 @@ export async function executePlaceCell(
   const expectedMatch =
     !changed || request.expectedPlacedBlock === undefined || afterName === request.expectedPlacedBlock;
   let afterItems = countSignature(bot);
-  if (changed && interrupted === null && sdkError === null && beforeItems !== null) {
+  // A readable inventory is not yet a settled consumption fact. The server
+  // may apply the item update after the target block has already changed.
+  // Only an observed post-change inventory observation (or an explicitly
+  // unreadable inventory) may decide consumption.
+  let inventoryFresh = !changed;
+  if (changed && beforeItems !== null) {
     const beforeEntries = inventorySignature(beforeItems);
     try {
-      await waitForCondition(
+      inventoryFresh = await waitForCondition(
         execution,
         () => {
           afterItems = countSignature(bot);
@@ -1322,6 +1309,7 @@ export async function executePlaceCell(
     } catch (error) {
       if (!(error instanceof MinecraftActionInterruption)) throw error;
       interrupted ??= interruptionCause(execution);
+      inventoryFresh = false;
     }
   }
   const resourceChanges = countDelta(beforeItems, afterItems);
@@ -1378,7 +1366,8 @@ export async function executePlaceCell(
     });
   }
 
-  const inventoryKnown = beforeItems !== null && afterItems !== null;
+  const inventoryReadable = beforeItems !== null && afterItems !== null;
+  const inventoryKnown = inventoryReadable && inventoryFresh;
   const status = !changed
     ? interrupted !== null
       ? "cancelled"
@@ -1395,9 +1384,14 @@ export async function executePlaceCell(
       : null;
   const diagnostics = [
     ...(changed ? (afterEffectNote(interrupted, sdkError) ?? []) : []),
-    ...(inventoryKnown
+    ...(inventoryReadable
       ? []
       : ["the inventory could not be read; item consumption is unknown"]),
+    ...(inventoryReadable && changed && !inventoryFresh
+      ? [
+          "the inventory was readable but had not reflected the placement within the observation window; item consumption is unknown",
+        ]
+      : []),
   ];
   return Object.freeze({
     status,
@@ -1407,8 +1401,8 @@ export async function executePlaceCell(
     expectedEffects,
     observedEffects,
     // Target placement and measurable consumption are separate facts: a
-    // visible block change does not turn an unreadable inventory into zero
-    // consumption.
+    // visible block change does not turn an unreadable or stale inventory into
+    // zero consumption.
     effectsKnown: inventoryKnown,
     attribution: changed
       ? expectedMatch
@@ -1471,6 +1465,11 @@ function handExpectedEffect(itemName: string | null) {
  * A preparation that may have written but did not settle. The hand readback
  * is preserved and the action is not reported as a zero-effect cancellation.
  */
+function observedHandName(hand: ReturnType<typeof handEffect>): string | null {
+  const observed = hand.observed;
+  return isRecord(observed) && typeof observed.name === "string" ? observed.name : null;
+}
+
 function preparationInterrupted(
   execution: MinecraftActionExecution,
   itemName: string | null,
@@ -1485,8 +1484,9 @@ function preparationInterrupted(
   const hand = handEffect(execution);
   // A preparation that was never invoked has no hand effect. An invoked
   // preparation is only known when the observed hand already matches the
-  // requested item; otherwise the server may still apply it.
-  const effectsKnown = !invoked || hand.observed === itemName;
+  // requested state; otherwise the server may still apply it.
+  const expectedName = observedHandName(hand);
+  const effectsKnown = !invoked || expectedName === itemName;
   return Object.freeze({
     status: "cancelled",
     sdkOutcome: invoked ? "unknown" : "not_invoked",
@@ -1508,21 +1508,87 @@ function preparationInterrupted(
   });
 }
 
+/**
+ * A preparation call already returned, but the requested hand state was not
+ * confirmed. It must not be reported as a pure pre-dispatch rejection: the
+ * call may have written `held_item_slot` or moved a stack.
+ */
+function preparationUnconfirmed(
+  execution: MinecraftActionExecution,
+  itemName: string | null,
+  handKnown: boolean,
+  invoked: boolean,
+  summary: string,
+  stopReason?: string
+): MinecraftActionOutcome {
+  const hand = handEffect(execution);
+  return Object.freeze({
+    status: handKnown ? "failed" : "unknown",
+    sdkOutcome: invoked ? "returned" : "not_invoked",
+    observedOutcome: handKnown ? "not_observed" : "unknown",
+    stopReason:
+      stopReason ??
+      (itemName === null ? "empty_hand_unavailable" : "item_equip_unconfirmed"),
+    expectedEffects: Object.freeze([handExpectedEffect(itemName)]),
+    observedEffects: Object.freeze([hand]),
+    effectsKnown: handKnown,
+    attribution: handKnown ? "not_observed" : "unknown",
+    evidenceRefs: Object.freeze([`readback:${execution.actionId}:hand`]),
+    diagnostics: Object.freeze([
+      "the preparation call returned but the requested hand state was not confirmed",
+    ]),
+    summary,
+  });
+}
+
+function reusableHeld(
+  held: MinecraftActionBotItem | null,
+  target: MinecraftActionBotItem,
+  slot: number | undefined
+): boolean {
+  if (held === null || !sameItemIdentity(held, target)) return false;
+  if (slot !== undefined && isHotbarSlot(slot)) {
+    // A hotbar selection is bound by the slot itself, not by a count that a
+    // malformed or lagging model may not expose.
+    return itemSlotOf(held) === slot;
+  }
+  // A same-name stack with a different count is a different stack, even when
+  // its remaining identity fields agree. Unreadable counts stay unknown
+  // rather than being treated as a match or a mismatch.
+  const heldCount = itemCountOf(held);
+  const targetCount = itemCountOf(target);
+  if (heldCount !== null && targetCount !== null && heldCount !== targetCount) {
+    return false;
+  }
+  return true;
+}
+
 async function prepareHeldItem(
   execution: MinecraftActionExecution,
   itemName: string | null,
-  inventorySlot: number | undefined
+  inventorySlot: number | undefined,
+  unconfirmedStopReason?: string
 ): Promise<
-  | { readonly kind: "ready"; readonly resourceBefore: ReturnType<typeof countSignature> }
+  | {
+      readonly kind: "ready";
+      readonly resourceBefore: ReturnType<typeof countSignature>;
+      /** True when preparation itself performed a game write. */
+      readonly preparedWrite: boolean;
+    }
   | { readonly kind: "outcome"; readonly outcome: MinecraftActionOutcome }
 > {
   const bot = execution.bot;
   const slot = validateInventorySlot(inventorySlot);
-  const held = heldItemName(bot);
+  const items = inventoryItems(bot);
+  if (items === null) reject("inventory_unreadable", "the inventory cannot be read");
+  let preparedWrite = false;
+
   if (itemName === null) {
-    if (held !== null) {
+    const before = handReadback(bot);
+    if (!before.known) reject("hand_unreadable", "the main hand cannot be read");
+    if (before.item !== null) {
       if (typeof bot.unequip !== "function") {
-        reject("empty_hand_unavailable", `cannot empty the hand while holding ${held}`);
+        reject("empty_hand_unavailable", "the transport cannot empty the main hand");
       }
       let invoked = false;
       try {
@@ -1547,48 +1613,142 @@ async function prepareHeldItem(
         }
         throw error;
       }
-      if (heldItemName(bot) !== null) {
-        reject("empty_hand_unavailable", "the main hand could not be emptied");
-      }
-    }
-    return { kind: "ready", resourceBefore: countSignature(bot) };
-  }
-
-  if (held !== itemName) {
-    const itemToEquip = resolveSwitchItem(bot, itemName, slot);
-    let invoked = false;
-    try {
-      await raceWithSignal(
-        () => execution.runSdk(() => Promise.resolve(bot.equip?.(itemToEquip, "hand"))),
-        execution.signal,
-        () => {
-          invoked = true;
-        }
-      );
-    } catch (error) {
-      if (error instanceof MinecraftActionInterruption) {
+      const after = handReadback(bot);
+      if (!after.known || after.item !== null) {
         return {
           kind: "outcome",
-          outcome: preparationInterrupted(
+          outcome: preparationUnconfirmed(
             execution,
-            itemName,
+            null,
+            after.known,
             invoked,
-            "the interaction was interrupted while the item was being equipped"
+            "the main hand could not be confirmed empty"
           ),
         };
       }
-      throw error;
+      preparedWrite = invoked;
     }
-    if (heldItemName(bot) !== itemName) {
-      reject("item_equip_unconfirmed", `${itemName} was not confirmed in the main hand`);
-    }
-  } else if (slot !== undefined) {
-    // The caller explicitly bound the item to a slot; verify it even when the
-    // item is already held so an inconsistent request is rejected.
+    return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
+  }
+
+  let target: MinecraftActionBotItem | null = null;
+  if (slot !== undefined) {
     const found = findInventoryItem(bot, itemName, slot);
     if ("reason" in found) reject(found.reason, `cannot use ${itemName}: ${found.reason}`);
+    target = found.item;
+  } else if (!items.some((item) => item.name === itemName)) {
+    reject("missing_item", `the inventory does not contain ${itemName}`);
   }
-  return { kind: "ready", resourceBefore: countSignature(bot) };
+
+  const read = handReadback(bot);
+  if (!read.known) reject("hand_unreadable", "the main hand cannot be read");
+  const held = read.item;
+  if (held !== null && held.name === itemName) {
+    if (slot === undefined || target === null) {
+      return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
+    }
+    if (reusableHeld(held, target, slot)) {
+      return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
+    }
+  }
+
+  if (slot === undefined) {
+    reject(
+      "inventory_slot_required",
+      `switching to ${itemName} requires an explicit inventorySlot`
+    );
+  }
+  const itemToEquip = target as MinecraftActionBotItem;
+  let invoked = false;
+  try {
+    if (!isHotbarSlot(slot)) {
+      // Equipping from the main inventory may move the requested stack into
+      // the hotbar. Require a unique identity so the observed hand can only be
+      // that stack, and let the SDK report the move.
+      const sameIdentity = items.filter((item) =>
+        sameItemIdentity(item, itemToEquip)
+      );
+      if (sameIdentity.length > 1) {
+        reject(
+          "ambiguous_stack_identity",
+          `slot ${slot} shares an identical stack with another inventory slot; the moved stack cannot be tracked`
+        );
+      }
+    }
+    // For a hotbar source the locked SDK changes the selected slot and writes
+    // `held_item_slot`; for a main-inventory source it moves that exact stack.
+    await raceWithSignal(
+      () => execution.runSdk(() => Promise.resolve(bot.equip?.(itemToEquip, "hand"))),
+      execution.signal,
+      () => {
+        invoked = true;
+      }
+    );
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      return {
+        kind: "outcome",
+        outcome: preparationInterrupted(
+          execution,
+          itemName,
+          invoked,
+          "the interaction was interrupted while the item was being equipped"
+        ),
+      };
+    }
+    throw error;
+  }
+
+  const confirmed = handReadback(bot);
+  const confirmedItem = confirmed.known ? confirmed.item : null;
+  const confirmedCount = itemCountOf(confirmedItem);
+  const expectedCount = itemCountOf(itemToEquip);
+  const countsAgree =
+    confirmedCount === null ||
+    expectedCount === null ||
+    confirmedCount === expectedCount;
+  const correct =
+    confirmed.known &&
+    confirmedItem !== null &&
+    sameItemIdentity(confirmedItem, itemToEquip) &&
+    countsAgree &&
+    (!isHotbarSlot(slot) || itemSlotOf(confirmedItem) === slot);
+  if (!correct) {
+    return {
+      kind: "outcome",
+      outcome: preparationUnconfirmed(
+        execution,
+        itemName,
+        confirmed.known,
+        invoked,
+        `${itemName} was not confirmed in the main hand`,
+        unconfirmedStopReason
+      ),
+    };
+  }
+  if (!isHotbarSlot(slot)) {
+    // The requested stack must have moved; a same-identity copy at the
+    // original slot would make the binding ambiguous.
+    const stillThere = findItemAtSlot(bot, slot);
+    if (stillThere !== null && sameItemIdentity(stillThere, itemToEquip)) {
+      return {
+        kind: "outcome",
+        outcome: preparationUnconfirmed(
+          execution,
+          itemName,
+          true,
+          invoked,
+          `${itemName} was confirmed in the hand but the source slot still reports it`,
+          unconfirmedStopReason
+        ),
+      };
+    }
+  }
+  return {
+    kind: "ready",
+    resourceBefore: countSignature(bot),
+    preparedWrite: invoked,
+  };
 }
 
 function entityCenter(entity: unknown): { x: number; y: number; z: number } | null {
@@ -2109,11 +2269,30 @@ export async function executeUseItem(
       interrupted ??= interruptionCause(execution);
     }
   }
+  // The inventory update can arrive after the target effect. A readable model
+  // is not proof that the consumption is settled until a post-effect change
+  // (or a stable observation window) has been observed.
+  let inventoryFresh = false;
+  if (prepared.resourceBefore !== null) {
+    const beforeEntries = inventorySignature(prepared.resourceBefore);
+    try {
+      inventoryFresh = await waitForCondition(
+        execution,
+        () => inventorySignature(countSignature(bot)) !== beforeEntries,
+        500
+      );
+    } catch (error) {
+      if (!(error instanceof MinecraftActionInterruption)) throw error;
+      interrupted ??= interruptionCause(execution);
+      inventoryFresh = false;
+    }
+  }
   const afterItems = countSignature(bot);
   const finalBlockRead =
     useTargetPosition === null ? null : readBlock(bot, useTargetPosition);
   const blockReadbackKnown = finalBlockRead === null || finalBlockRead.status === "observed";
-  const inventoryKnown = prepared.resourceBefore !== null && afterItems !== null;
+  const inventoryKnown =
+    prepared.resourceBefore !== null && afterItems !== null && inventoryFresh;
   const effectsKnown = block === null ? inventoryKnown : blockReadbackKnown && inventoryKnown;
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
   // Self-use is confirmed only when the requested item itself was consumed.
@@ -2147,15 +2326,27 @@ export async function executeUseItem(
         ]
       : []),
   ]);
-  const status = !effectsKnown
-    ? "unknown"
-    : changed
-      ? "completed"
+  const targetKnown =
+    block === null
+      ? prepared.resourceBefore !== null && afterItems !== null
+      : blockReadbackKnown;
+  const status = changed
+    ? "completed"
+    : !targetKnown
+      ? "unknown"
       : interrupted !== null
         ? "cancelled"
         : sdkError !== null
           ? "failed"
           : "unknown";
+  const diagnostics = [
+    ...(changed ? (afterEffectNote(interrupted, sdkError) ?? []) : []),
+    ...(prepared.resourceBefore !== null && afterItems !== null && !inventoryFresh
+      ? [
+          "the inventory was readable but had not reflected the item change within the observation window; consumption is unknown",
+        ]
+      : []),
+  ];
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -2165,17 +2356,26 @@ export async function executeUseItem(
           ? "returned"
           : "unknown"
       : "not_invoked",
-    observedOutcome: !effectsKnown ? "unknown" : changed ? "confirmed" : "not_observed",
-    stopReason: !effectsKnown
-      ? "readback_unknown"
-      : changed
-        ? null
-        : interrupted ?? (sdkError === null ? "effect_unconfirmed" : "sdk_error"),
+    observedOutcome: changed
+      ? "confirmed"
+      : block === null
+        ? prepared.resourceBefore !== null && afterItems !== null
+          ? "not_observed"
+          : "unknown"
+        : blockReadbackKnown
+          ? "not_observed"
+          : "unknown",
+    stopReason: changed
+      ? null
+      : !targetKnown
+        ? "readback_unknown"
+        : (interrupted ??
+          (sdkError !== null ? "sdk_error" : "effect_unconfirmed")),
     expectedEffects,
     observedEffects,
     effectsKnown,
     attribution: changed ? "exact_target_effect" : effectsKnown ? "not_observed" : "unknown",
-    diagnostics: changed ? afterEffectNote(interrupted, sdkError) : undefined,
+    diagnostics: diagnostics.length > 0 ? Object.freeze(diagnostics) : undefined,
     evidenceRefs: Object.freeze([
       `readback:${execution.actionId}:use_before`,
       `readback:${execution.actionId}:use_after`,
@@ -2417,20 +2617,25 @@ export async function executeEquip(
       sdkError = error;
     }
   }
-  const readDestination = (): string | null => {
-    const item =
-      request.destination === "hand"
-        ? bot.heldItem
-        : readEquipmentSlot(bot, request.destination);
-    return isRecord(item) && typeof item.name === "string" ? item.name : null;
-  };
-  let observedName = readDestination();
+  const readDestination = (): unknown =>
+    request.destination === "hand"
+      ? bot.heldItem
+      : readEquipmentSlot(bot, request.destination);
+  let observedItem = readDestination();
+  let observedName =
+    isRecord(observedItem) && typeof observedItem.name === "string"
+      ? observedItem.name
+      : null;
   if (sdkError === null && interrupted === null && observedName !== request.item) {
     try {
       await waitForCondition(
         execution,
         () => {
-          observedName = readDestination();
+          observedItem = readDestination();
+          observedName =
+            isRecord(observedItem) && typeof observedItem.name === "string"
+              ? observedItem.name
+              : null;
           return observedName === request.item;
         },
         500
@@ -2440,7 +2645,11 @@ export async function executeEquip(
       interrupted = interruptionCause(execution);
     }
   }
-  const confirmed = observedName === request.item;
+  // The requested stack identity is part of the target, not only its name.
+  const confirmed =
+    observedName === request.item &&
+    sameItemIdentity(observedItem, itemToEquip) &&
+    itemCountOf(observedItem) === itemCountOf(itemToEquip);
   const observedEffects = Object.freeze([
     Object.freeze({
       kind: "equipment.destination",

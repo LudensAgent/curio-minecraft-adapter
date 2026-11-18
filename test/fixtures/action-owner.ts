@@ -23,7 +23,35 @@ export interface FakeItem {
   count: number;
   slot: number;
   type?: number;
+  metadata?: number;
+  nbt?: unknown;
   durabilityUsed?: number;
+  maxDurability?: number;
+  customName?: string;
+  enchants?: string[];
+}
+
+export interface FakeWindow {
+  id: number;
+  type: string;
+  title: string;
+  slots: (FakeItem | null)[];
+  selectedItem: FakeItem | null;
+  inventoryStart: number;
+  inventoryEnd: number;
+  hotbarStart: number;
+  craftingResultSlot: number;
+  close: () => void;
+  trades?: unknown[];
+  enchantments?: { level: number; expected?: { enchant: number; level: number } }[];
+  progress?: number;
+}
+
+export interface FakeRecipe {
+  readonly inShape?: readonly (readonly { id: number; metadata?: number | null; count?: number }[])[];
+  readonly ingredients?: readonly { id: number; metadata?: number | null; count?: number }[];
+  readonly result: { id: number; count: number; metadata?: number | null };
+  readonly requiresTable?: boolean;
 }
 
 export interface FakeBlock {
@@ -68,6 +96,11 @@ export interface ActionFakeBotOptions {
   readonly blocks?: readonly FakeBlock[];
   readonly entities?: readonly FakeEntity[];
   readonly onGround?: boolean;
+  /** Container contents keyed by `x,y,z`, copied into an opened window. */
+  readonly containers?: Readonly<Record<string, readonly (FakeItem | null)[]>>;
+  readonly recipes?: readonly FakeRecipe[];
+  readonly xpLevel?: number;
+  readonly tradeOffers?: readonly Record<string, unknown>[];
 }
 
 export class ActionFakeBot extends EventEmitter implements MinecraftBot {
@@ -94,10 +127,22 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   heldItem: FakeItem | null = null;
   vehicle: FakeEntity | null = null;
   quickBarSlot = 0;
-  readonly inventory: { items(): FakeItem[]; slots: (FakeItem | null)[] };
+  currentWindow: FakeWindow | null = null;
+  experience: { level: number };
+  registry: {
+    itemsByName: Record<string, { id: number }>;
+    items: Record<number, { name: string }>;
+  };
+  readonly inventory: FakeWindow & { items(): FakeItem[] };
   entities: Record<number, FakeEntity> = {};
   readonly blocks = new Map<string, FakeBlock>();
   readonly items: FakeItem[];
+  readonly recipes: readonly FakeRecipe[];
+  readonly tradeOffers: readonly Record<string, unknown>[];
+  private readonly containerContents: Record<string, readonly (FakeItem | null)[]>;
+  private windowSequence = 0;
+  /** Number of server sync requests. */
+  syncCount = 0;
 
   /** Tests set this to simulate an SDK call that never settles. */
   hangDig = false;
@@ -197,13 +242,417 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     this.heldItem = this.items.find((item) => item.slot === this.quickBarSlot) ?? null;
     for (const block of options.blocks ?? []) this.setBlock(block);
     for (const entity of options.entities ?? []) this.entities[entity.id] = { ...entity };
+    const slots: (FakeItem | null)[] = Array.from({ length: 46 }, () => null);
+    for (const item of this.items) {
+      if (Number.isInteger(item.slot) && item.slot >= 0 && item.slot < slots.length) {
+        slots[item.slot] = { ...item };
+      }
+    }
     this.inventory = {
       items: () => {
         if (this.hideInventory) throw new Error("inventory unavailable");
         return this.items.map((item) => ({ ...item }));
       },
-      slots: Array.from({ length: 46 }, () => null),
+      slots,
+      selectedItem: null,
+      id: 0,
+      type: "minecraft:inventory",
+      title: "Inventory",
+      inventoryStart: 9,
+      inventoryEnd: 45,
+      hotbarStart: 36,
+      craftingResultSlot: 0,
+      close: () => {
+        this.currentWindow = null;
+      },
     };
+    this.experience = { level: options.xpLevel ?? 30 };
+    this.registry = {
+      itemsByName: {
+        oak_planks: { id: 100 },
+        stick: { id: 101 },
+        snowball: { id: 102 },
+        stone: { id: 103 },
+        lapis_lazuli: { id: 104 },
+      },
+      items: {
+        100: { name: "oak_planks" },
+        101: { name: "stick" },
+        102: { name: "snowball" },
+        103: { name: "stone" },
+        104: { name: "lapis_lazuli" },
+      },
+    };
+    this.recipes = options.recipes ?? [];
+    this.tradeOffers = options.tradeOffers ?? [];
+    this.containerContents = options.containers ?? {};
+  }
+
+  private activeWindow(): FakeWindow {
+    return this.currentWindow ?? this.inventory;
+  }
+
+  private openWindow(
+    type: string,
+    prefix: readonly (FakeItem | null)[],
+    extra: Partial<FakeWindow> = {}
+  ): FakeWindow {
+    const player = this.inventory.slots
+      .slice(9, 45)
+      .map((item) => (item === null ? null : { ...item }));
+    const slots = [...prefix.map((item) => (item === null ? null : { ...item })), ...player];
+    const window: FakeWindow = {
+      id: ++this.windowSequence,
+      type,
+      title: type,
+      slots,
+      selectedItem: null,
+      inventoryStart: prefix.length,
+      inventoryEnd: prefix.length + 36,
+      hotbarStart: prefix.length + 27,
+      craftingResultSlot: -1,
+      close: () => {
+        this.closeWindow(window);
+      },
+      ...extra,
+    };
+    this.currentWindow = window;
+    return window;
+  }
+
+  async openBlock(block: FakeBlock): Promise<FakeWindow> {
+    this.calls.push({ method: "openBlock", args: [block] });
+    const name = block.name;
+    if (
+      name === "chest" ||
+      name === "barrel" ||
+      name === "trapped_chest" ||
+      name === "ender_chest"
+    ) {
+      const contents =
+        this.containerContents[key(block.position)] ??
+        Array.from({ length: 27 }, () => null);
+      return this.openWindow("minecraft:chest", contents);
+    }
+    if (name === "crafting_table") {
+      return this.openWindow(
+        "minecraft:crafting",
+        Array.from({ length: 10 }, () => null),
+        { craftingResultSlot: 0 }
+      );
+    }
+    if (name === "furnace" || name === "blast_furnace" || name === "smoker") {
+      return this.openWindow(
+        `minecraft:${name}`,
+        Array.from({ length: 3 }, () => null),
+        { craftingResultSlot: 2, progress: 0 }
+      );
+    }
+    if (name === "anvil" || name === "chipped_anvil" || name === "damaged_anvil") {
+      return this.openWindow(
+        "minecraft:anvil",
+        Array.from({ length: 3 }, () => null),
+        { craftingResultSlot: 2 }
+      );
+    }
+    if (name === "enchanting_table") {
+      return this.openWindow(
+        "minecraft:enchanting_table",
+        Array.from({ length: 2 }, () => null),
+        {
+          enchantments: [{ level: 1 }, { level: 5 }, { level: 15 }],
+        }
+      );
+    }
+    throw new Error(`unsupported block window: ${name}`);
+  }
+
+  async openEntity(entity: FakeEntity): Promise<FakeWindow> {
+    this.calls.push({ method: "openEntity", args: [entity] });
+    return this.openWindow(
+      "minecraft:merchant",
+      Array.from({ length: 3 }, () => null),
+      { craftingResultSlot: 2, trades: this.tradeOffers.map((offer) => structuredClone(offer)) }
+    );
+  }
+
+  async openVillager(entity: FakeEntity): Promise<FakeWindow> {
+    this.calls.push({ method: "openVillager", args: [entity] });
+    return this.openEntity(entity);
+  }
+
+  async openFurnace(block: FakeBlock): Promise<FakeWindow> {
+    this.calls.push({ method: "openFurnace", args: [block] });
+    return this.openBlock(block);
+  }
+
+  async openAnvil(block: FakeBlock): Promise<FakeWindow> {
+    this.calls.push({ method: "openAnvil", args: [block] });
+    return this.openBlock(block);
+  }
+
+  async openEnchantmentTable(block: FakeBlock): Promise<FakeWindow> {
+    this.calls.push({ method: "openEnchantmentTable", args: [block] });
+    return this.openBlock(block);
+  }
+
+  closeWindow(window?: unknown): void {
+    const target = this.currentWindow;
+    if (target === null) return;
+    if (window !== undefined && window !== target) return;
+    this._client.write("close_window", { windowId: target.id });
+    // Copy the live player region back into the player inventory window.
+    const playerStart = target.inventoryStart;
+    for (let index = 0; index < 36; index += 1) {
+      this.inventory.slots[9 + index] = target.slots[playerStart + index] ?? null;
+    }
+    this.currentWindow = null;
+  }
+
+  async syncWindow(_window: unknown): Promise<void> {
+    this.syncCount += 1;
+  }
+
+  recipesFor(
+    itemType: number,
+    metadata: number | null | undefined,
+    _minResultCount?: number,
+    craftingTable?: unknown
+  ): readonly FakeRecipe[] {
+    return this.recipes.filter((recipe) => {
+      if (recipe.result.id !== itemType) return false;
+      if (metadata !== null && metadata !== undefined && recipe.result.metadata !== metadata) return false;
+      if (recipe.requiresTable === true && craftingTable === undefined) return false;
+      return true;
+    });
+  }
+
+  async trade(window: unknown, index: number, count: number): Promise<void> {
+    const target = window as FakeWindow;
+    const offer = (target.trades ?? [])[index] as
+      | {
+          inputItem1?: FakeItem;
+          inputItem2?: FakeItem;
+          outputItem?: FakeItem;
+          hasItem2?: boolean;
+          realPrice?: number;
+          nbTradeUses?: number;
+          maximumNbTradeUses?: number;
+          tradeDisabled?: boolean;
+        }
+      | undefined;
+    if (offer === undefined) throw new Error("missing trade");
+    const take = (name: string, needed: number): void => {
+      let remaining = needed;
+      for (let slot = target.inventoryStart; slot < target.inventoryEnd && remaining > 0; slot += 1) {
+        const item = target.slots[slot];
+        if (item === null || item.name !== name) continue;
+        const remove = Math.min(item.count, remaining);
+        item.count -= remove;
+        remaining -= remove;
+        if (item.count === 0) target.slots[slot] = null;
+      }
+      if (remaining > 0) throw new Error(`missing ${name}`);
+    };
+    const price = offer.realPrice ?? offer.inputItem1?.count ?? 0;
+    take(offer.inputItem1?.name ?? "", price * count);
+    if (offer.hasItem2 && offer.inputItem2) {
+      take(offer.inputItem2.name, offer.inputItem2.count * count);
+    }
+    const output = offer.outputItem;
+    if (output !== undefined) {
+      const produced = (output.count ?? 1) * count;
+      let remaining = produced;
+      for (let slot = target.inventoryStart; slot < target.inventoryEnd && remaining > 0; slot += 1) {
+        const item = target.slots[slot];
+        if (item !== null && item.name === output.name && item.count < 64) {
+          const add = Math.min(64 - item.count, remaining);
+          item.count += add;
+          remaining -= add;
+        } else if (item === null) {
+          const add = Math.min(64, remaining);
+          target.slots[slot] = { ...output, count: add, slot };
+          remaining -= add;
+        }
+      }
+    }
+    offer.nbTradeUses = (offer.nbTradeUses ?? 0) + count;
+    this._client.write("select_trade", { slot: index });
+  }
+
+  write(name: string, params?: unknown): boolean {
+    this._client.write(name, params);
+    const target = this.activeWindow();
+    if (name === "name_item") {
+      const nameValue = isRecordLike(params) && typeof params.name === "string" ? params.name : null;
+      const input = target.slots[0];
+      if (input !== null && input !== undefined) {
+        target.slots[2] = { ...input, customName: nameValue ?? undefined };
+        target.slots[0] = null;
+        target.slots[1] = null;
+      }
+    } else if (name === "enchant_item") {
+      const option = isRecordLike(params) && typeof params.enchant === "number" ? params.enchant : 0;
+      const item = target.slots[0];
+      if (item !== null && item !== undefined) {
+        target.slots[0] = { ...item, enchants: ["sharpness"], nbt: { enchanted: true } };
+      }
+      const lapis = target.slots[1];
+      if (lapis !== null && lapis !== undefined) {
+        lapis.count -= option + 1;
+        if (lapis.count <= 0) target.slots[1] = null;
+      }
+      this.experience.level = Math.max(0, this.experience.level - (option + 1));
+    }
+    return true;
+  }
+
+  private recomputeCrafting(target: FakeWindow): void {
+    const table = target.type === "minecraft:crafting";
+    const isCrafting = table || target.type === "minecraft:inventory";
+    if (!isCrafting) return;
+    const width = table ? 3 : 2;
+    const gridSlots: number[] = [];
+    for (let index = 0; index < width * width; index += 1) gridSlots.push(1 + index);
+    const inGrid = gridSlots
+      .map((slot) => target.slots[slot])
+      .filter((item): item is FakeItem => item !== null && item !== undefined);
+    const result = this.recipes.find((recipe) => {
+      if (recipe.inShape !== undefined) {
+        const height = recipe.inShape.length;
+        const shapeWidth = Math.max(...recipe.inShape.map((row) => row.length));
+        if (shapeWidth > width || height > width) return false;
+        for (let y = 0; y < height; y += 1) {
+          for (let x = 0; x < shapeWidth; x += 1) {
+            const cell = recipe.inShape[y]?.[x];
+            const expected = cell === undefined || cell.id === -1 ? null : cell;
+            const actual = target.slots[1 + x + width * y] ?? null;
+            if (expected === null) {
+              if (actual !== null) return false;
+            } else if (
+              actual === null ||
+              actual.type !== expected.id ||
+              (expected.metadata !== undefined &&
+                expected.metadata !== null &&
+                actual.metadata !== expected.metadata)
+            ) {
+              return false;
+            }
+          }
+        }
+        for (let y = height; y < width; y += 1) {
+          for (let x = 0; x < width; x += 1) {
+            if ((target.slots[1 + x + width * y] ?? null) !== null) return false;
+          }
+        }
+        return true;
+      }
+      if (recipe.ingredients !== undefined) {
+        if (inGrid.length !== recipe.ingredients.length) return false;
+        const pool = inGrid.map((item) => item.type);
+        for (const ingredient of recipe.ingredients) {
+          const index = pool.indexOf(ingredient.id);
+          if (index < 0) return false;
+          pool.splice(index, 1);
+        }
+        return true;
+      }
+      return false;
+    });
+    if (result === undefined) {
+      target.slots[0] = null;
+      return;
+    }
+    const name = this.registry.items[result.result.id]?.name ?? "unknown";
+    target.slots[0] = {
+      name,
+      type: result.result.id,
+      count: result.result.count,
+      slot: 0,
+      metadata: result.result.metadata ?? undefined,
+    };
+  }
+
+  async clickWindow(slot: number, button: number, mode: number): Promise<void> {
+    const target = this.activeWindow();
+    this.calls.push({ method: "clickWindow", args: [slot, button, mode] });
+    const table = target.type === "minecraft:crafting";
+    if (
+      (table || target.type === "minecraft:inventory") &&
+      slot === target.craftingResultSlot &&
+      mode === 0 &&
+      (target.slots[slot] ?? null) !== null
+    ) {
+      const result = target.slots[slot] as FakeItem;
+      target.selectedItem =
+        target.selectedItem === null
+          ? { ...result }
+          : { ...target.selectedItem, count: target.selectedItem.count + result.count };
+      target.slots[slot] = null;
+      // Taking the result consumes the placed ingredients for one execution.
+      const width = table ? 3 : 2;
+      for (let index = 0; index < width * width; index += 1) target.slots[1 + index] = null;
+      this.recomputeCrafting(target);
+      this._client.write("window_click", { slot, button, mode });
+      return;
+    }
+    if (slot === -999) {
+      const cursor = target.selectedItem;
+      if (cursor !== null) {
+        if (button === 0 || cursor.count <= 1) target.selectedItem = null;
+        else cursor.count -= 1;
+      }
+    } else if (mode === 4) {
+      const item = target.slots[slot];
+      if (item !== null && item !== undefined) {
+        const remove = button === 1 ? item.count : 1;
+        item.count -= remove;
+        if (item.count <= 0) target.slots[slot] = null;
+      }
+    } else {
+      const item = target.slots[slot] ?? null;
+      const cursor = target.selectedItem;
+      if (button === 0) {
+        if (cursor === null) {
+          target.selectedItem = item === null ? null : { ...item };
+          target.slots[slot] = null;
+        } else if (item === null) {
+          target.slots[slot] = { ...cursor };
+          target.selectedItem = null;
+        } else if (sameFakeItem(cursor, item)) {
+          const move = Math.min(cursor.count, 64 - item.count);
+          item.count += move;
+          cursor.count -= move;
+          if (cursor.count === 0) target.selectedItem = null;
+        } else {
+          target.slots[slot] = { ...cursor };
+          target.selectedItem = { ...item };
+        }
+      } else if (cursor === null) {
+        if (item !== null) {
+          const half = Math.ceil(item.count / 2);
+          target.selectedItem = { ...item, count: half };
+          item.count -= half;
+          if (item.count === 0) target.slots[slot] = null;
+        }
+      } else if (item === null) {
+        target.slots[slot] = { ...cursor, count: 1 };
+        cursor.count -= 1;
+        if (cursor.count === 0) target.selectedItem = null;
+      } else if (sameFakeItem(cursor, item) && item.count < 64) {
+        item.count += 1;
+        cursor.count -= 1;
+        if (cursor.count === 0) target.selectedItem = null;
+      } else if (!sameFakeItem(cursor, item)) {
+        target.slots[slot] = { ...cursor };
+        target.selectedItem = { ...item };
+      }
+    }
+    this._client.write("window_click", { slot, button, mode });
+    this.heldItem = this.inventory.slots[36 + this.quickBarSlot] ?? null;
+    if (target.type === "minecraft:crafting" || target.type === "minecraft:inventory") {
+      this.recomputeCrafting(target);
+    }
   }
 
   end(reason?: string): void {
@@ -322,6 +771,14 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   getControlState(key: string): boolean | undefined {
     if (this.hideControlState) return undefined;
     return this.controls[key];
+  }
+
+  setQuickBarSlot(slot: number): void {
+    this.calls.push({ method: "setQuickBarSlot", args: [slot] });
+    this._client.write("held_item_slot", { slotId: slot });
+    this.quickBarSlot = slot;
+    this.heldItem =
+      this.items.find((item) => item.slot === 36 + slot) ?? null;
   }
 
   clearControlStates(): void {
@@ -575,6 +1032,19 @@ export function block(
 function heldItemBlockName(item: string): string {
   if (item.endsWith("_planks")) return "oak_planks";
   return item;
+}
+
+function sameFakeItem(left: FakeItem, right: FakeItem): boolean {
+  return (
+    left.name === right.name &&
+    (left.metadata ?? null) === (right.metadata ?? null) &&
+    (left.durabilityUsed ?? null) === (right.durabilityUsed ?? null) &&
+    JSON.stringify(left.nbt ?? null) === JSON.stringify(right.nbt ?? null)
+  );
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function finiteYaw(value: unknown): number {
