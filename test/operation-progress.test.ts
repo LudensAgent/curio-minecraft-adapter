@@ -1073,3 +1073,79 @@ test("a reporter from a previous invocation cannot write into a later one", asyn
     await rm(harness.directory, { recursive: true, force: true });
   }
 });
+
+test("a same-process disconnect fences the pre-disconnect reporter", async () => {
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const directory = await mkdtemp(join(tmpdir(), "b06-progress-reconnect-"));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let rejection: unknown = null;
+  const transport = createActionTransport();
+  let adapter: MinecraftAdapter;
+  const base: MinecraftBaseActionImplementation = {
+    identity: IDENTITY,
+    async invoke(request) {
+      started();
+      await gate;
+      try {
+        await request.reportProgress?.({ summary: "after disconnect" });
+      } catch (error) {
+        rejection = error;
+      }
+      return adapter.actions.look({ yaw: 0.25, pitch: 0.125 });
+    },
+  };
+  adapter = createActionAdapter(transport, {
+    worldIdentity: "world.reconnect",
+    worldGeneration: "gen-1",
+    now: (() => {
+      let ticks = 20_000;
+      return () => (ticks += 1);
+    })(),
+    operationLedger: { directory },
+    baseImplementations: [base],
+  });
+  try {
+    const bot = await startActionAdapter(adapter, transport);
+    const port = adapter.getSkillAdapterPort(BINDING);
+    const implementation = await port.getBaseImplementation(IDENTITY);
+    assert.ok(implementation);
+    const before = await port.getEnvironment();
+    const running = implementation.invoke({
+      operationId: "op-reconnect",
+      implementation: IDENTITY,
+      inputs: { target: "reconnect" },
+      reservedEffects: [],
+    });
+    await startedPromise;
+    bot.end("simulated disconnect");
+    await sleep(20);
+    // The owner treats a lost connection as terminal: it must not silently
+    // reconnect under the same owner and resume an old invocation.
+    assert.equal(transport.bots.length, 1, "no silent reconnect");
+    release();
+    const result = await running;
+    assert.equal(result.status, "rejected");
+    assert.match(
+      String(rejection),
+      /environment does not match the current environment/,
+    );
+    await assert.rejects(adapter.initialize(), /closed|ended/);
+  } finally {
+    release();
+    await adapter.shutdown();
+    await rm(directory, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+  }
+});

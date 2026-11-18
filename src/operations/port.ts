@@ -13,6 +13,8 @@ import type {
   AdapterEffectSettleRequest,
   AdapterEnvironmentSnapshot,
   AdapterOperationProgress,
+  AdapterOperationProgressReplay,
+  AdapterOperationProgressReplayRequest,
   AdapterOperationRequest,
   AdapterOperationResult,
   BaseImplementationIdentity,
@@ -23,9 +25,10 @@ import type {
 
 import type { MinecraftActionResult } from "../actions/types.ts";
 import { sameImplementationIdentity } from "./identity.ts";
-import type {
-  MinecraftOperationLedger,
-  MinecraftOperationReportProgressInput,
+import {
+  toAdapterProgress,
+  type MinecraftOperationLedger,
+  type MinecraftOperationReportProgressInput,
 } from "./ledger.ts";
 import type { MinecraftOperationProgressEvent } from "./types.ts";
 
@@ -171,18 +174,12 @@ export function createMinecraftOperationPort(
       listener: (event: AdapterOperationProgress) => void
     ) =>
       options.ledger.subscribeProgress(operationId, (event) =>
-        listener({
-          operationId,
-          sequence: event.sequence,
-          eventId: event.eventId,
-          occurredAt: event.occurredAt,
-          environmentRevision: event.environmentRevision,
-          ...(event.stage === undefined ? {} : { stage: event.stage }),
-          ...(event.fraction === undefined
-            ? {}
-            : { fraction: event.fraction }),
-          summary: event.summary,
-        })
+        listener(toAdapterProgress(operationId, event))
       ),
+    readOperationProgress: (
+      request: AdapterOperationProgressReplayRequest,
+      signal?: AbortSignal
+    ): Promise<AdapterOperationProgressReplay> =>
+      options.ledger.readProgress(request, signal),
   });
 }

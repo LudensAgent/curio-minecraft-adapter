@@ -15,6 +15,9 @@ import type {
   AdapterEffectSettleRequest,
   AdapterOperationEvidence,
   AdapterOperationLookup,
+  AdapterOperationProgress,
+  AdapterOperationProgressReplay,
+  AdapterOperationProgressReplayRequest,
   AdapterOperationResult,
   AdapterOperationStatus,
   BaseImplementationIdentity,
@@ -51,6 +54,89 @@ export const BLOCK_EDIT_EFFECT_KEY = "block:edit";
 const MAX_DIAGNOSTICS = 16;
 const MAX_SUMMARY_CHARS = 1_024;
 const MAX_KNOWN_OPERATIONS = 1_024;
+const DEFAULT_PROGRESS_REPLAY_LIMIT = 32;
+const MAX_PROGRESS_REPLAY_LIMIT = 64;
+// A cursor embeds the operation id. Raw bytes alone do not bound it (JSON
+// escaping can expand them), so operationIdTooLong also checks the encoded
+// worst-case cursor against this limit.
+const MAX_PROGRESS_REPLAY_CURSOR_BYTES = 512;
+const MAX_OPERATION_ID_BYTES = 256;
+const PROGRESS_REPLAY_CURSOR_VERSION = 1;
+
+interface ProgressReplayCursor {
+  readonly operationId: string;
+  readonly afterSequence: number;
+}
+
+/** Opaque, operation-bound continuation cursor for progress replay. */
+function encodeProgressReplayCursor(
+  operationId: string,
+  afterSequence: number
+): string {
+  return Buffer.from(
+    JSON.stringify({
+      v: PROGRESS_REPLAY_CURSOR_VERSION,
+      operationId,
+      afterSequence,
+    }),
+    "utf8"
+  ).toString("base64url");
+}
+
+function decodeProgressReplayCursor(
+  cursor: string
+): ProgressReplayCursor | { readonly error: string } {
+  // Bound the input before decoding: an oversized cursor must not allocate a
+  // large buffer just to be rejected.
+  if (
+    Buffer.byteLength(cursor, "utf8") > MAX_PROGRESS_REPLAY_CURSOR_BYTES
+  ) {
+    return { error: "the cursor is too long" };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+  } catch {
+    return { error: "the cursor is malformed" };
+  }
+  if (typeof value !== "object" || value === null) {
+    return { error: "the cursor is malformed" };
+  }
+  const record = value as Record<string, unknown>;
+  if (record.v !== PROGRESS_REPLAY_CURSOR_VERSION) {
+    return { error: "the cursor uses an unsupported version" };
+  }
+  if (
+    typeof record.operationId !== "string" ||
+    record.operationId.length === 0 ||
+    operationIdTooLong(record.operationId) ||
+    !Number.isInteger(record.afterSequence) ||
+    (record.afterSequence as number) < 0
+  ) {
+    return { error: "the cursor is malformed" };
+  }
+  return {
+    operationId: record.operationId,
+    afterSequence: record.afterSequence as number,
+  };
+}
+
+/** Contract-shaped projection shared by subscription and replay. */
+export function toAdapterProgress(
+  operationId: string,
+  event: MinecraftOperationProgressEvent
+): AdapterOperationProgress {
+  return {
+    operationId,
+    sequence: event.sequence,
+    eventId: event.eventId,
+    occurredAt: event.occurredAt,
+    environmentRevision: event.environmentRevision,
+    ...(event.stage === undefined ? {} : { stage: event.stage }),
+    ...(event.fraction === undefined ? {} : { fraction: event.fraction }),
+    summary: event.summary,
+  };
+}
 
 export interface MinecraftOperationLedgerOptions {
   readonly store: MinecraftOperationStore;
@@ -131,6 +217,31 @@ export interface MinecraftOperationLedger {
     operationId: string,
     listener: (event: MinecraftOperationProgressEvent) => void
   ): () => void;
+  /**
+   * Bounded, read-only replay of persisted progress. It never dispatches,
+   * changes the record, or synthesizes events; retention gaps are reported.
+   */
+  readProgress(
+    request: AdapterOperationProgressReplayRequest,
+    signal?: AbortSignal
+  ): Promise<AdapterOperationProgressReplay>;
+}
+
+/**
+ * An id must be bounded in two ways: a raw sanity bound, and the serialized
+ * form of its worst-case replay cursor. JSON escaping (quotes, backslashes,
+ * control characters, lone surrogates) can expand a 256-byte id far beyond
+ * 512 cursor bytes, so checking raw bytes alone could emit a nextCursor that
+ * the decoder then rejects.
+ */
+function operationIdTooLong(operationId: string): boolean {
+  return (
+    Buffer.byteLength(operationId, "utf8") > MAX_OPERATION_ID_BYTES ||
+    Buffer.byteLength(
+      encodeProgressReplayCursor(operationId, Number.MAX_SAFE_INTEGER),
+      "utf8"
+    ) > MAX_PROGRESS_REPLAY_CURSOR_BYTES
+  );
 }
 
 function truncate(text: string, max = MAX_SUMMARY_CHARS): string {
@@ -824,6 +935,18 @@ export function createMinecraftOperationLedger(
     request: AdapterEffectReserveRequest
   ): Promise<AdapterEffectReserveReply> {
     request.signal?.throwIfAborted();
+    if (
+      typeof request.operationId !== "string" ||
+      request.operationId.length === 0
+    ) {
+      return {
+        kind: "rejected",
+        reason: "the operation id must be a non-empty string",
+      };
+    }
+    if (operationIdTooLong(request.operationId)) {
+      return { kind: "rejected", reason: "the operation id is too long" };
+    }
     const world = options.readWorld();
     if (world === null) {
       return {
@@ -947,6 +1070,25 @@ export function createMinecraftOperationLedger(
         input.operationId,
         "aborted_before_dispatch",
         "the request was aborted before the adapter could dispatch it"
+      );
+    }
+    if (
+      typeof input.operationId !== "string" ||
+      input.operationId.length === 0
+    ) {
+      return unknownResult(
+        input.operationId,
+        "invalid_operation_id",
+        "the operation id must be a non-empty string",
+        "rejected"
+      );
+    }
+    if (operationIdTooLong(input.operationId)) {
+      return unknownResult(
+        input.operationId,
+        "invalid_operation_id",
+        "the operation id is too long",
+        "rejected"
       );
     }
     const world = options.readWorld();
@@ -1300,6 +1442,13 @@ export function createMinecraftOperationLedger(
     signal?: AbortSignal
   ): Promise<AdapterOperationLookup> {
     signal?.throwIfAborted();
+    if (
+      typeof operationId !== "string" ||
+      operationId.length === 0 ||
+      operationIdTooLong(operationId)
+    ) {
+      return { status: "unknown", reason: "invalid_operation_id" };
+    }
     let record: MinecraftOperationRecord | null;
     try {
       // A lookup is read-only: it never migrates a record or writes a file.
@@ -1450,6 +1599,135 @@ export function createMinecraftOperationLedger(
   }
 
   /**
+   * Read one bounded page of persisted progress. This is a pure read: it does
+   * not dispatch, mutate the record, synthesize events, or reinterpret a
+   * retention gap as continuity. A cursor is opaque and bound to the exact
+   * operation, so it can never be used to page another operation's history.
+   */
+  async function readProgress(
+    request: AdapterOperationProgressReplayRequest,
+    signal?: AbortSignal
+  ): Promise<AdapterOperationProgressReplay> {
+    signal?.throwIfAborted();
+    const operationId = request.operationId;
+    if (typeof operationId !== "string" || operationId.length === 0) {
+      return {
+        kind: "invalid_request",
+        operationId: typeof operationId === "string" ? operationId : "",
+        reason: "the operation id must be a non-empty string",
+      };
+    }
+    if (operationIdTooLong(operationId)) {
+      return {
+        kind: "invalid_request",
+        operationId,
+        reason: "the operation id is too long",
+      };
+    }
+    if (request.cursor !== undefined && request.afterSequence !== undefined) {
+      return {
+        kind: "invalid_request",
+        operationId,
+        reason: "provide either afterSequence or cursor, not both",
+      };
+    }
+    let afterSequence = 0;
+    if (request.cursor !== undefined) {
+      // A malformed runtime value reaches the same decoder, which reports
+      // `invalid_cursor` rather than pretending the request is valid.
+      const decoded = decodeProgressReplayCursor(String(request.cursor));
+      if ("error" in decoded) {
+        return { kind: "invalid_cursor", operationId, reason: decoded.error };
+      }
+      if (decoded.operationId !== operationId) {
+        return {
+          kind: "invalid_cursor",
+          operationId,
+          reason: "the cursor belongs to another operation",
+        };
+      }
+      afterSequence = decoded.afterSequence;
+    } else if (request.afterSequence !== undefined) {
+      if (
+        !Number.isInteger(request.afterSequence) ||
+        request.afterSequence < 0
+      ) {
+        return {
+          kind: "invalid_request",
+          operationId,
+          reason: "afterSequence must be a non-negative integer",
+        };
+      }
+      afterSequence = request.afterSequence;
+    }
+    let limit = DEFAULT_PROGRESS_REPLAY_LIMIT;
+    if (request.limit !== undefined) {
+      if (!Number.isInteger(request.limit) || request.limit < 1) {
+        return {
+          kind: "invalid_request",
+          operationId,
+          reason: "limit must be a positive integer",
+        };
+      }
+      limit = Math.min(request.limit, MAX_PROGRESS_REPLAY_LIMIT);
+    }
+    let record: MinecraftOperationRecord | null;
+    try {
+      record = await readOwned(operationId, false);
+    } catch (error) {
+      // A read failure is not proof that the operation is absent, and a
+      // foreign-binding record must stay hidden. Both are `unavailable`, with
+      // a reason that never discloses another binding's record.
+      return {
+        kind: "unavailable",
+        operationId,
+        reason:
+          error instanceof MinecraftOperationBindingError
+            ? "the operation record is not available to this binding"
+            : `the operation record could not be read: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+      };
+    }
+    if (record === null) {
+      return {
+        kind: "unknown_operation",
+        operationId,
+        reason: "the operation is not in the ledger",
+      };
+    }
+    const history = progressOf(record);
+    const firstRetainedSequence = history.events[0]?.sequence ?? null;
+    const candidates = history.events.filter(
+      (event) => event.sequence > afterSequence
+    );
+    const pageEvents = candidates.slice(0, limit);
+    const hasMore = candidates.length > pageEvents.length;
+    const retentionGap =
+      firstRetainedSequence !== null &&
+      afterSequence < firstRetainedSequence - 1;
+    const lastReturned = pageEvents[pageEvents.length - 1];
+    return {
+      kind: "page",
+      page: {
+        operationId,
+        environmentRevision: record.world.environmentRevision,
+        latestSequence: history.lastSequence,
+        firstRetainedSequence,
+        events: pageEvents.map((event) =>
+          toAdapterProgress(operationId, event)
+        ),
+        retentionGap,
+        hasMore,
+        nextCursor:
+          hasMore && lastReturned !== undefined
+            ? encodeProgressReplayCursor(operationId, lastReturned.sequence)
+            : null,
+      },
+    };
+  }
+
+  /**
    * Subscriptions are operation-scoped. L4 subscribes before it dispatches,
    * so an unknown id is accepted as pending and starts receiving only when
    * that exact operation is admitted. A known operation with a terminal phase
@@ -1463,6 +1741,9 @@ export function createMinecraftOperationLedger(
   ): () => void {
     if (typeof operationId !== "string" || operationId.length === 0) {
       throw new Error("the operation id must be a non-empty string");
+    }
+    if (operationIdTooLong(operationId)) {
+      throw new Error("the operation id is too long");
     }
     if (typeof listener !== "function") {
       throw new Error("the progress listener must be a function");
@@ -1501,5 +1782,6 @@ export function createMinecraftOperationLedger(
     lookup,
     settle,
     subscribeProgress,
+    readProgress,
   };
 }
