@@ -110,6 +110,13 @@ surface, and the B06 durable operation ledger:
   versioned updates under a namespace lock, and no I/O during construction
   or port lookup. Corrupt or unreadable records fail closed without
   dispatching.
+- A trusted base implementation may call `request.reportProgress` after it
+  confirms a real sub-step. The ledger assigns `sequence` and `eventId`,
+  persists a bounded history (default 32 events, configurable up to 1024) in
+  the same operation record before notifying operation-scoped subscribers,
+  and stops accepting reports once the operation leaves `dispatching`.
+  Progress never changes the final result, effects or budget, and
+  `subscribeOperationProgress` is optional for older adapters.
 - A cancelled action's write permission is revoked before its receipt is
   returned. Every SDK call that can write a gameplay packet runs in a
   per-action `AsyncLocalStorage` permit, so a late SDK continuation (for

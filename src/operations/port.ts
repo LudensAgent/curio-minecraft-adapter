@@ -12,6 +12,7 @@ import type {
   AdapterEffectReserveRequest,
   AdapterEffectSettleRequest,
   AdapterEnvironmentSnapshot,
+  AdapterOperationProgress,
   AdapterOperationRequest,
   AdapterOperationResult,
   BaseImplementationIdentity,
@@ -22,12 +23,23 @@ import type {
 
 import type { MinecraftActionResult } from "../actions/types.ts";
 import { sameImplementationIdentity } from "./identity.ts";
-import type { MinecraftOperationLedger } from "./ledger.ts";
+import type {
+  MinecraftOperationLedger,
+  MinecraftOperationReportProgressInput,
+} from "./ledger.ts";
+import type { MinecraftOperationProgressEvent } from "./types.ts";
 
 export interface MinecraftBaseActionRequest {
   readonly operationId: string;
   readonly inputs: Readonly<Record<string, unknown>>;
   readonly reservedEffects: readonly AdapterEffectDeclaration[];
+  /**
+   * Report one confirmed sub-step of this invocation. The ledger assigns
+   * sequence/eventId and persists before subscribers see it.
+   */
+  readonly reportProgress?: (
+    input: MinecraftOperationReportProgressInput,
+  ) => Promise<MinecraftOperationProgressEvent>;
   readonly signal?: AbortSignal;
 }
 
@@ -131,6 +143,7 @@ export function createMinecraftOperationPort(
               operationId: request.operationId,
               inputs: snapshot.inputs,
               reservedEffects: snapshot.reservedEffects,
+              reportProgress: snapshot.reportProgress,
               ...(request.signal === undefined ? {} : { signal: request.signal }),
             })
         );
@@ -153,5 +166,23 @@ export function createMinecraftOperationPort(
       options.ledger.reserve(request),
     settleEffect: (request: AdapterEffectSettleRequest) =>
       options.ledger.settle(request),
+    subscribeOperationProgress: (
+      operationId: string,
+      listener: (event: AdapterOperationProgress) => void
+    ) =>
+      options.ledger.subscribeProgress(operationId, (event) =>
+        listener({
+          operationId,
+          sequence: event.sequence,
+          eventId: event.eventId,
+          occurredAt: event.occurredAt,
+          environmentRevision: event.environmentRevision,
+          ...(event.stage === undefined ? {} : { stage: event.stage }),
+          ...(event.fraction === undefined
+            ? {}
+            : { fraction: event.fraction }),
+          summary: event.summary,
+        })
+      ),
   });
 }

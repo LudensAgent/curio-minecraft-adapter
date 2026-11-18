@@ -36,6 +36,9 @@ import { join } from "node:path";
 
 import { sha256Hex } from "./identity.ts";
 import {
+  MAX_ACCEPTED_PROGRESS_EVENTS,
+  MAX_ACCEPTED_PROGRESS_STAGE_BYTES,
+  MAX_ACCEPTED_PROGRESS_SUMMARY_BYTES,
   MinecraftOperationStoreError,
   OPERATION_LEDGER_FORMAT,
   OPERATION_LEDGER_SCHEMA_VERSION,
@@ -116,7 +119,101 @@ function validateRecord(
   if (typeof record.version !== "number" || !Number.isInteger(record.version)) {
     throw new MinecraftOperationStoreError("operation record version is invalid", path);
   }
+  if (record.progress !== undefined) {
+    validateProgressHistory(record.progress, path);
+  }
   return value as MinecraftOperationRecord;
+}
+
+function isByteBounded(value: string, maxBytes: number): boolean {
+  return Buffer.byteLength(value, "utf8") <= maxBytes;
+}
+
+function validateProgressHistory(value: unknown, path: string): void {
+  if (typeof value !== "object" || value === null) {
+    throw new MinecraftOperationStoreError(
+      "operation progress history is not an object",
+      path
+    );
+  }
+  const history = value as {
+    lastSequence?: unknown;
+    events?: unknown;
+    truncated?: unknown;
+  };
+  if (
+    typeof history.lastSequence !== "number" ||
+    !Number.isInteger(history.lastSequence) ||
+    history.lastSequence < 0 ||
+    !Array.isArray(history.events) ||
+    history.events.length > MAX_ACCEPTED_PROGRESS_EVENTS ||
+    typeof history.truncated !== "boolean"
+  ) {
+    throw new MinecraftOperationStoreError(
+      "operation progress history fields are invalid",
+      path
+    );
+  }
+  let previous = 0;
+  const eventIds = new Set<string>();
+  for (const raw of history.events) {
+    if (typeof raw !== "object" || raw === null) {
+      throw new MinecraftOperationStoreError(
+        "operation progress event is not an object",
+        path
+      );
+    }
+    const event = raw as {
+      eventId?: unknown;
+      sequence?: unknown;
+      occurredAt?: unknown;
+      environmentRevision?: unknown;
+      stage?: unknown;
+      fraction?: unknown;
+      summary?: unknown;
+    };
+    if (
+      typeof event.eventId !== "string" ||
+      event.eventId.length === 0 ||
+      eventIds.has(event.eventId) ||
+      typeof event.sequence !== "number" ||
+      !Number.isInteger(event.sequence) ||
+      event.sequence <= previous ||
+      typeof event.occurredAt !== "number" ||
+      !Number.isFinite(event.occurredAt) ||
+      event.occurredAt < 0 ||
+      typeof event.environmentRevision !== "string" ||
+      event.environmentRevision.length === 0 ||
+      (event.stage !== undefined &&
+        (typeof event.stage !== "string" ||
+          event.stage.length === 0 ||
+          !isByteBounded(event.stage, MAX_ACCEPTED_PROGRESS_STAGE_BYTES))) ||
+      typeof event.summary !== "string" ||
+      event.summary.length === 0 ||
+      !isByteBounded(event.summary, MAX_ACCEPTED_PROGRESS_SUMMARY_BYTES) ||
+      (event.fraction !== undefined &&
+        (typeof event.fraction !== "number" ||
+          !Number.isFinite(event.fraction) ||
+          event.fraction < 0 ||
+          event.fraction > 1))
+    ) {
+      throw new MinecraftOperationStoreError(
+        "operation progress event fields are invalid",
+        path
+      );
+    }
+    eventIds.add(event.eventId);
+    previous = event.sequence;
+  }
+  if (
+    (history.events.length > 0 && previous !== history.lastSequence) ||
+    (history.events.length === 0 && history.lastSequence !== 0)
+  ) {
+    throw new MinecraftOperationStoreError(
+      "operation progress lastSequence does not match the events",
+      path
+    );
+  }
 }
 
 async function readJson(path: string): Promise<unknown> {

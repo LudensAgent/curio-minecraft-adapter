@@ -20,6 +20,15 @@ import type { MinecraftOperationJson } from "./identity.ts";
 export const OPERATION_LEDGER_FORMAT = "ludens.minecraft-operation-ledger";
 export const OPERATION_LEDGER_SCHEMA_VERSION = 1;
 
+/**
+ * Hard bounds shared by the writer and the file-store reader. A configured
+ * bound above these values would produce a record this store then rejects on
+ * reopen, so the ledger clamps to them instead.
+ */
+export const MAX_ACCEPTED_PROGRESS_EVENTS = 1_024;
+export const MAX_ACCEPTED_PROGRESS_SUMMARY_BYTES = 4_096;
+export const MAX_ACCEPTED_PROGRESS_STAGE_BYTES = 256;
+
 export type MinecraftOperationPhase =
   | "received"
   | "dispatching"
@@ -50,6 +59,27 @@ export interface MinecraftOperationEvidenceRef {
   readonly ref: string;
   readonly kind: string;
   readonly observedAt: number;
+}
+
+/**
+ * One ordinary progress event for a single operation. It records a real
+ * completed sub-step; it never proves the operation's terminal outcome.
+ */
+export interface MinecraftOperationProgressEvent {
+  readonly eventId: string;
+  /** Strictly increasing within one operationId, starting at 1. */
+  readonly sequence: number;
+  readonly occurredAt: number;
+  readonly environmentRevision: string;
+  readonly stage?: string;
+  readonly fraction?: number;
+  readonly summary: string;
+}
+
+export interface MinecraftOperationProgressHistory {
+  readonly lastSequence: number;
+  readonly events: readonly MinecraftOperationProgressEvent[];
+  readonly truncated: boolean;
 }
 
 export interface MinecraftOperationConsumption {
@@ -88,6 +118,11 @@ export interface MinecraftOperationRecord {
   readonly result: AdapterOperationResult | null;
   readonly consumption: MinecraftOperationConsumption;
   readonly evidence: readonly MinecraftOperationEvidenceRef[];
+  /**
+   * Bounded ordinary progress history. Optional so records written before
+   * progress support remain readable without a schema bump.
+   */
+  readonly progress?: MinecraftOperationProgressHistory;
   readonly diagnostics: readonly string[];
   /** Store-managed conditional-update version. */
   readonly version: number;
