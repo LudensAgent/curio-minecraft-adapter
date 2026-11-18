@@ -37,6 +37,8 @@ export interface CapabilityBodyOptions {
   readonly health?: number;
   readonly oxygen?: number | null;
   readonly inWater?: boolean;
+  readonly inLava?: boolean;
+  readonly alive?: boolean;
   readonly elytraFlying?: boolean;
   readonly vehicle?: {
     entityId: number;
@@ -56,6 +58,7 @@ export interface CapabilityBodyOptions {
   readonly entities?: readonly CapabilityEntityOption[];
   readonly cursorEntityId?: number | null;
   readonly dimension?: string;
+  readonly worldIdentity?: string;
   readonly press?: (
     keys: MinecraftControlKeys,
     durationMs: number,
@@ -75,6 +78,10 @@ export interface CapabilityBodyOptions {
   /** Delay one press so cancellation can interleave with the control loop. */
   readonly pressDelayMs?: number;
   readonly lookOutcome?: "completed" | "cancelled" | "unknown";
+  /** Delay one look so a capability budget can expire while awaiting it. */
+  readonly lookDelayMs?: number;
+  /** Runs after a successful look; used to interleave an environment change. */
+  readonly afterLook?: (state: CapabilityBodyState) => void;
   readonly holdOutcome?: "completed" | "cancelled" | "unknown" | "rejected";
   readonly vehicleUnknown?: boolean;
   /** The vehicle observation becomes unknown from this capture onwards. */
@@ -121,6 +128,7 @@ export interface CapabilityBodyState {
   } | null;
   heldItem: { name: string; count: number } | null;
   dimension: string;
+  worldIdentity: string;
   epoch: number;
   blocks: Map<string, string | null>;
 }
@@ -273,6 +281,7 @@ export function createCapabilityBody(options: CapabilityBodyOptions = {}): Capab
     vehicle: options.vehicle ?? null,
     heldItem: options.heldItem ?? null,
     dimension: options.dimension ?? "overworld",
+    worldIdentity: options.worldIdentity ?? CAPABILITY_WORLD,
     epoch: CAPABILITY_EPOCH,
     blocks,
   };
@@ -345,7 +354,16 @@ export function createCapabilityBody(options: CapabilityBodyOptions = {}): Capab
       observation("self.in_water", "self.in_water", { type: "boolean", value: state.inWater })
     );
     observations.push(
-      observation("self.in_lava", "self.in_lava", { type: "boolean", value: false })
+      observation("self.in_lava", "self.in_lava", {
+        type: "boolean",
+        value: options.inLava ?? false,
+      })
+    );
+    observations.push(
+      observation("self.alive", "self.alive", {
+        type: "boolean",
+        value: options.alive ?? true,
+      })
     );
     observations.push(
       observation("self.elytra_flying", "self.elytra_flying", {
@@ -608,7 +626,7 @@ export function createCapabilityBody(options: CapabilityBodyOptions = {}): Capab
       sourceId: "fixture",
       sourceEpoch: state.epoch,
       environmentRevision: `capability-env:${state.epoch}:${state.dimension}`,
-      worldIdentity: CAPABILITY_WORLD,
+      worldIdentity: state.worldIdentity,
       dimension: state.dimension,
       onlineState: "online",
       scope: Object.freeze({
@@ -681,6 +699,20 @@ export function createCapabilityBody(options: CapabilityBodyOptions = {}): Capab
         if (options.lookOutcome === "unknown") {
           return receipt(nextId("look"), "look", "unknown", { effectsKnown: false });
         }
+        if (options.lookDelayMs !== undefined && options.lookDelayMs > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, options.lookDelayMs);
+            request.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+        }
+        options.afterLook?.(state);
         return receipt(nextId("look"), "look", "completed");
       },
       async pressKeys(request) {
@@ -898,7 +930,7 @@ export function createCapabilityBody(options: CapabilityBodyOptions = {}): Capab
     captureSnapshot,
     readEnvironmentIdentity() {
       return {
-        worldIdentity: CAPABILITY_WORLD,
+        worldIdentity: state.worldIdentity,
         ownerId: CAPABILITY_OWNER,
         dimension: state.dimension,
         sourceEpoch: state.epoch,

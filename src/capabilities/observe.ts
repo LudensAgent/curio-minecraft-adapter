@@ -60,6 +60,8 @@ export const NON_SUPPORT_BLOCKS: ReadonlySet<string> = new Set([
   "soul_fire",
 ]);
 
+export const LAVA_BLOCKS: ReadonlySet<string> = new Set(["lava"]);
+
 export const PORTAL_BLOCKS: ReadonlySet<string> = new Set([
   "nether_portal",
   "end_portal",
@@ -396,6 +398,11 @@ export function isWaterBlock(fact: MinecraftBlockReadFact): boolean {
   if (fact.status !== "observed" || fact.block === null) return false;
   if (WATER_BLOCKS.has(fact.block)) return true;
   return fact.properties?.waterlogged === true || fact.properties?.waterlogged === "true";
+}
+
+/** Hazardous molten fluid; never a dry footing, landing or shore. */
+export function isLavaBlock(fact: MinecraftBlockReadFact): boolean {
+  return fact.status === "observed" && fact.block !== null && LAVA_BLOCKS.has(fact.block);
 }
 
 export function isPassableBlock(fact: MinecraftBlockReadFact): boolean {

@@ -19,9 +19,11 @@ import {
   actionRef,
   assertFiniteVec3,
   boundedInteger,
+  boundedNumber,
   capabilityResultBase,
   capabilityScopeCurrent,
   createCapabilityContext,
+  dispatchBlocker,
   finiteVec3,
   horizontalDistance,
   sleep,
@@ -94,7 +96,7 @@ export async function glide(
   try {
     assertFiniteVec3(request.target, "target");
     const target = finiteVec3(request.target) as MinecraftCapabilityVec3;
-    const arrivalRadius = boundedInteger(request.arrivalRadius, "arrivalRadius", 1, 16, 4);
+    const arrivalRadius = boundedNumber(request.arrivalRadius, "arrivalRadius", 1, 16, 4);
     const maxDurationMs = boundedInteger(
       request.maxDurationMs,
       "maxDurationMs",
@@ -188,6 +190,13 @@ export async function glide(
     }
 
     // Takeoff: one bounded jump. Rockets may add height only when authorized.
+    const blockedBeforeTakeoff = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+    if (blockedBeforeTakeoff !== null) {
+      return finish(blockedBeforeTakeoff.status, blockedBeforeTakeoff.stopReason, "glide stopped before takeoff", {
+        startPosition: start, position: start, landed: startGround === true, crashed: false,
+        rocketsUsed: 0, healthLost: null,
+      }, before);
+    }
     const jump = await deps.body.actions.pressKeys({
       keys: { jump: true },
       durationMs: 350,
@@ -207,6 +216,13 @@ export async function glide(
       }, null);
     }
     if (allowRockets && maxRockets > 0) {
+      const blockedBeforeLaunchRocket = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+      if (blockedBeforeLaunchRocket !== null) {
+        return finish(blockedBeforeLaunchRocket.status, blockedBeforeLaunchRocket.stopReason, "glide stopped before the launch rocket", {
+          startPosition: start, position: lastPosition, landed: false, crashed: false,
+          rocketsUsed: 0, healthLost: null,
+        }, null);
+      }
       const result = await useRocket();
       if (result === "used") rocketsUsed += 1;
       else if (result === "cancelled") {
@@ -240,7 +256,16 @@ export async function glide(
         }, last);
       }
       await sleep(GLIDE_BLOCK_MS, request.signal);
-      last = deps.body.captureSnapshot();
+      const candidate = deps.body.captureSnapshot();
+      const postWait = dispatchBlocker(context, request.signal, deadline, true);
+      if (postWait !== null) {
+        if (postWait.stopReason === "timeout") break;
+        return finish(postWait.status, postWait.stopReason, "glide stopped after waiting: the delegation is no longer current", {
+          startPosition: start, position: lastPosition, landed: lastGround === true, crashed: false,
+          rocketsUsed, healthLost: null,
+        }, last);
+      }
+      last = candidate;
       lastPosition = feetOf(last);
       lastGround = onGroundOf(last);
       if (lastPosition === null || previousPosition === null) {
@@ -319,6 +344,14 @@ export async function glide(
           : remaining <= 30
             ? Math.max(-0.3, Math.min(0.45, (altitude - 12) / 30))
             : -0.35;
+        const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+        if (blockedBeforeLook !== null) {
+          if (blockedBeforeLook.stopReason === "timeout") break;
+          return finish(blockedBeforeLook.status, blockedBeforeLook.stopReason, "glide stopped before the steering dispatch", {
+            startPosition: start, position: lastPosition, landed: false, crashed: false,
+            rocketsUsed, healthLost: null,
+          }, last);
+        }
         const look = await deps.body.actions.look({
           yaw: yawToward(lastPosition, target),
           pitch: Math.max(-0.6, Math.min(0.6, pitch)),
@@ -345,6 +378,14 @@ export async function glide(
           rocketsUsed < maxRockets &&
           needsHeight
         ) {
+          const blockedBeforeRocket = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+          if (blockedBeforeRocket !== null) {
+            if (blockedBeforeRocket.stopReason === "timeout") break;
+            return finish(blockedBeforeRocket.status, blockedBeforeRocket.stopReason, "glide stopped before a rocket dispatch", {
+              startPosition: start, position: lastPosition, landed: false, crashed: false,
+              rocketsUsed, healthLost: null,
+            }, last);
+          }
           const result = await useRocket();
           if (result === "used") rocketsUsed += 1;
           else if (result === "cancelled") {

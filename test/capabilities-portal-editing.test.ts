@@ -430,6 +430,26 @@ test("traversePortal refuses a changed entrance and never retries an unconfirmed
   );
 });
 
+test("a reconnect into another world is not a portal traversal", async () => {
+  const body = portalWorld({
+    press: (_keys, _duration, state) => {
+      state.position = { x: 1.5, y: 64, z: 0.5 };
+      state.dimension = "the_nether";
+      state.epoch = 4;
+      state.worldIdentity = "ludens:other-world";
+    },
+  });
+  const result = await capabilities(body).traversePortal({
+    entrance: { x: 1, y: 64, z: 0 },
+    expectedBlock: "nether_portal",
+    maxWaitMs: 3000,
+  });
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "scope_changed");
+  assert.equal(result.transition, null);
+  assert.equal(result.spatialIngest, "unavailable");
+});
+
 test("an epoch-only change is not treated as a portal transition", async () => {
   const body = portalWorld({
     press: (_keys, _duration, state) => {

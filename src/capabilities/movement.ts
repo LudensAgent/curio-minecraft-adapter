@@ -27,9 +27,11 @@ import {
   mapNavigationStatus,
   assertFiniteVec3,
   boundedInteger,
+  boundedNumber,
   capabilityResultBase,
   capabilityScopeCurrent,
   createCapabilityContext,
+  dispatchBlocker,
   distance,
   finiteVec3,
   horizontalDistance,
@@ -45,6 +47,7 @@ import {
   entityById,
   entityMatchesName,
   feetOf,
+  isLavaBlock,
   isPassableBlock,
   isSupportBlock,
   isWaterBlock,
@@ -564,6 +567,15 @@ export async function descend(
         before
       );
     }
+    if (isLavaBlock(feet) || isLavaBlock(head) || isLavaBlock(support)) {
+      return finish(
+        "blocked",
+        "landing_in_lava",
+        "the landing cell or its support is lava; no landing is attempted",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
     if (isWaterBlock(feet) || isWaterBlock(support)) {
       return finish(
         "blocked",
@@ -592,12 +604,31 @@ export async function descend(
       );
     }
 
+    const deadline = context.now() + maxDurationMs;
+    const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+    if (blockedBeforeLook !== null) {
+      return finish(
+        blockedBeforeLook.status,
+        blockedBeforeLook.stopReason,
+        "descend stopped before the look dispatch: the delegation is no longer current",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
     const look = await deps.body.actions.look({
       yaw: yawToward(start, targetCenter),
       pitch: 0.35,
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
     actions.push(actionRef(look));
+    const postLook = dispatchBlocker(context, request.signal, deadline, true);
+    if (postLook !== null) {
+      return finish(postLook.status, postLook.stopReason, "descend stopped after the look: the delegation is no longer current", {
+        startPosition: start,
+        position: start,
+        onGround: onGroundOf(before),
+      }, before);
+    }
     if (actionIsUnknown(look)) {
       return finish("unknown", "look_unknown", "the look action outcome could not be read back", {
         startPosition: start,
@@ -614,6 +645,16 @@ export async function descend(
         null
       );
     }
+    const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+    if (blockedBeforePress !== null) {
+      return finish(
+        blockedBeforePress.status,
+        blockedBeforePress.stopReason,
+        "descend stopped before the movement dispatch: the delegation is no longer current",
+        { startPosition: start, position: start, onGround: onGroundOf(before) },
+        before
+      );
+    }
     const pressMs = Math.round(Math.min(2000, Math.max(250, (horizontal / 3.5) * 1000 * 1.4)));
     const press = await deps.body.actions.pressKeys({
       keys: { forward: true },
@@ -621,6 +662,14 @@ export async function descend(
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
     actions.push(actionRef(press));
+    const postPress = dispatchBlocker(context, request.signal, deadline, true);
+    if (postPress !== null) {
+      return finish(postPress.status, postPress.stopReason, "descend stopped after moving: the delegation is no longer current", {
+        startPosition: start,
+        position: null,
+        onGround: null,
+      }, null);
+    }
     if (press.status === "cancelled") {
       const current = deps.body.captureSnapshot();
       return finish("cancelled", press.stopReason ?? "aborted", "descend was cancelled while moving", {
@@ -637,7 +686,6 @@ export async function descend(
       }, null);
     }
 
-    const deadline = context.now() + maxDurationMs;
     let last: MinecraftObservationSnapshot | null = null;
     let lastPosition: MinecraftCapabilityVec3 | null = null;
     let lastOnGround: boolean | null = null;
@@ -662,7 +710,19 @@ export async function descend(
         );
       }
       await sleep(150, request.signal);
-      last = deps.body.captureSnapshot();
+      const candidate = deps.body.captureSnapshot();
+      const postWait = dispatchBlocker(context, request.signal, deadline, true);
+      if (postWait !== null) {
+        if (postWait.stopReason === "timeout") break;
+        return finish(
+          postWait.status,
+          postWait.stopReason,
+          "descend stopped after waiting: the delegation is no longer current",
+          { startPosition: start, position: lastPosition, onGround: lastOnGround },
+          last
+        );
+      }
+      last = candidate;
       lastPosition = feetOf(last);
       lastOnGround = onGroundOf(last);
       if (lastPosition === null) continue;
@@ -671,6 +731,31 @@ export async function descend(
         Math.abs(lastPosition.y - target.y) <= 0.6 &&
         horizontalDistance(lastPosition, targetCenter) <= 1.5;
       if (landed) {
+        const feetCell = {
+          x: Math.floor(lastPosition.x),
+          y: Math.floor(lastPosition.y + 0.05),
+          z: Math.floor(lastPosition.z),
+        };
+        const headCell = {
+          x: feetCell.x,
+          y: Math.floor(lastPosition.y + 1),
+          z: feetCell.z,
+        };
+        const [landedOn, headAt] = deps.body.readBlocks([feetCell, headCell]).facts;
+        if (isLavaBlock(landedOn) || isLavaBlock(headAt)) {
+          return finish("partial", "landing_in_lava", "the body landed in lava", {
+            startPosition: start,
+            position: lastPosition,
+            onGround: lastOnGround,
+          }, last);
+        }
+        if (isWaterBlock(landedOn)) {
+          return finish("partial", "landing_in_fluid", "the body landed in water", {
+            startPosition: start,
+            position: lastPosition,
+            onGround: lastOnGround,
+          }, last);
+        }
         return finish("completed", null, "descend measured the requested landing cell", {
           startPosition: start,
           position: lastPosition,
@@ -800,7 +885,7 @@ export async function swim(
       10_000
     );
     const maxActions = boundedInteger(request.maxActions, "maxActions", 1, 64, 40);
-    const maxDistance = boundedInteger(request.maxDistance, "maxDistance", 1, 64, 16);
+    const maxDistance = boundedNumber(request.maxDistance, "maxDistance", 1, 64, 16);
     const minOxygen =
       request.minOxygen === undefined
         ? null
@@ -866,7 +951,13 @@ export async function swim(
         );
       }
       if (request.mode === "dry_shore") {
-        if (isWaterBlock(feetFact) || !isPassableBlock(feetFact) || !isPassableBlock(headFact)) {
+        if (
+          isWaterBlock(feetFact) ||
+          isLavaBlock(feetFact) ||
+          isLavaBlock(headFact) ||
+          !isPassableBlock(feetFact) ||
+          !isPassableBlock(headFact)
+        ) {
           return finish(
             "rejected",
             "target_not_dry_shore",
@@ -933,6 +1024,15 @@ export async function swim(
         z: Math.floor(lastPosition.z),
       };
       const feetFact = deps.body.readBlocks([feetCell]).facts[0];
+      const lavaFeet =
+        booleanValue(last, "self.in_lava") === true || isLavaBlock(feetFact);
+      if (lavaFeet) {
+        return finish("blocked", "in_lava", "the body is in lava; no further swim control is dispatched", {
+          position: lastPosition, onGround: lastOnGround, inWater: false, surfaced: null,
+          dryFooting: false, oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+        }, last);
+      }
       const waterFeet = inWater === true || isWaterBlock(feetFact);
       if (waterFeet) enteredWater = true;
       const eyeCell = eyeCellOf(last);
@@ -947,6 +1047,24 @@ export async function swim(
         lastSubmerged = isWaterBlock(headFact);
       } else {
         lastSubmerged = null;
+      }
+      const supportFact = deps.body.readBlocks([
+        { x: feetCell.x, y: feetCell.y - 1, z: feetCell.z },
+      ]).facts[0];
+      dryFooting =
+        lastOnGround === true &&
+        waterFeet === false &&
+        lavaFeet === false &&
+        headOut === true &&
+        !isLavaBlock(supportFact) &&
+        isSupportBlock(supportFact);
+
+      if ((waterFeet || enteredWater) && minOxygen !== null && lastOxygen === null) {
+        return finish("unknown", "oxygen_unavailable", "oxygen is unreadable while a minimum oxygen budget is required", {
+          position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+          dryFooting, oxygen: null, enteredWater,
+          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+        }, last);
       }
       if (
         (waterFeet || enteredWater) &&
@@ -967,15 +1085,6 @@ export async function swim(
           distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
         }, last);
       }
-      const supportFact = deps.body.readBlocks([
-        { x: feetCell.x, y: feetCell.y - 1, z: feetCell.z },
-      ]).facts[0];
-      dryFooting =
-        lastOnGround === true &&
-        waterFeet === false &&
-        headOut === true &&
-        isSupportBlock(supportFact);
-
       const targetDistance =
         target === null ? null : horizontalDistance(lastPosition, target);
       const verticalGap = target === null ? 0 : Math.abs(target.y - lastPosition.y);
@@ -1032,6 +1141,13 @@ export async function swim(
         const yaw = yawToward(lastPosition, target);
         const currentYaw = readYaw(last);
         if (currentYaw === null || Math.abs(angleDelta(currentYaw, yaw)) > 0.18) {
+          const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+          if (blockedBeforeLook !== null) {
+            return finish(blockedBeforeLook.status, blockedBeforeLook.stopReason, "swim stopped before the look dispatch", {
+              position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+              dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+            }, last);
+          }
           const look = await deps.body.actions.look({
             yaw,
             pitch: target.y > lastPosition.y + 0.5 ? -0.5 : 0.2,
@@ -1056,6 +1172,14 @@ export async function swim(
       const wantRise =
         request.mode === "surface" || (target !== null && target.y > lastPosition.y + 0.5);
       if (actions.length >= maxActions) break;
+      const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+      if (blockedBeforePress !== null) {
+        return finish(blockedBeforePress.status, blockedBeforePress.stopReason, "swim stopped before the movement dispatch", {
+          position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+          dryFooting, oxygen: lastOxygen, enteredWater,
+          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+        }, last);
+      }
       const press = await deps.body.actions.pressKeys({
         keys:
           target === null

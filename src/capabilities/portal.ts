@@ -32,10 +32,12 @@ import {
   capabilityResultBase,
   capabilityScopeCurrent,
   createCapabilityContext,
+  dispatchBlocker,
   distance,
   finiteVec3,
   mapActionReceiptStatus,
   nonEmptyString,
+  sameCapabilityWorld,
   sleep,
   yawToward,
 } from "./common.ts";
@@ -220,6 +222,13 @@ export async function activatePortal(
         activated: false,
       }, before);
     }
+    const blockedBeforeIgnition = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+    if (blockedBeforeIgnition !== null) {
+      return finish(blockedBeforeIgnition.status, blockedBeforeIgnition.stopReason, "activation stopped before the ignition dispatch", {
+        frameBefore: frameFact.block, portalBefore: portalFact.block, portalAfter: null,
+        activated: false,
+      }, before);
+    }
     const receipt = await deps.body.actions.useItem({
       item,
       target: {
@@ -252,6 +261,13 @@ export async function activatePortal(
           activated: false,
         }, last);
       }
+      const blocked = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+      if (blocked !== null) {
+        return finish(blocked.status, blocked.stopReason, "activation stopped while polling: the delegation is no longer current", {
+          frameBefore: frameFact.block, portalBefore: portalFact.block, portalAfter: null,
+          activated: false,
+        }, last);
+      }
       const read = deps.body.readBlocks([request.portalCell]).facts[0];
       if (read.status === "observed" && read.block === request.expectedPortal) {
         return finish("completed", null, "portal activation read back the active portal block", {
@@ -261,6 +277,18 @@ export async function activatePortal(
       }
       await sleep(150, request.signal);
       last = deps.body.captureSnapshot();
+    }
+    const finalBlocker = dispatchBlocker(
+      context,
+      request.signal,
+      undefined,
+      actions.length > 0
+    );
+    if (finalBlocker !== null) {
+      return finish(finalBlocker.status, finalBlocker.stopReason, "activation stopped after waiting: the delegation is no longer current", {
+        frameBefore: frameFact.block, portalBefore: portalFact.block, portalAfter: null,
+        activated: false,
+      }, last);
     }
     const final = deps.body.readBlocks([request.portalCell]).facts[0];
     if (actionIsUnknown(receipt)) {
@@ -478,6 +506,13 @@ export async function traversePortal(
         await sleep(PORTAL_ENTRY_BLOCK_MS, request.signal);
         continue;
       }
+      const blockedBeforeLook = dispatchBlocker(context, request.signal, entryDeadline, actions.length > 0);
+      if (blockedBeforeLook !== null) {
+        return finish(blockedBeforeLook.status, blockedBeforeLook.stopReason, "portal entry stopped before the look dispatch", {
+          entered: false, transition: null, position: current, onGround: null,
+          supportBlock: null, exitFeetBlock: null, bodyInPortal: bodyInPortal(),
+        }, null);
+      }
       const look = await deps.body.actions.look({
         yaw: yawToward(current, entranceCenter),
         pitch: 0.2,
@@ -494,6 +529,13 @@ export async function traversePortal(
         return finish("unknown", "look_unknown", "the portal entry look outcome is unknown", {
           entered: false, transition: null, position: current, onGround: null,
           supportBlock: null, exitFeetBlock: null, bodyInPortal: null,
+        }, null);
+      }
+      const blockedBeforePress = dispatchBlocker(context, request.signal, entryDeadline, actions.length > 0);
+      if (blockedBeforePress !== null) {
+        return finish(blockedBeforePress.status, blockedBeforePress.stopReason, "portal entry stopped before the movement dispatch", {
+          entered: false, transition: null, position: current, onGround: null,
+          supportBlock: null, exitFeetBlock: null, bodyInPortal: bodyInPortal(),
         }, null);
       }
       const press = await deps.body.actions.pressKeys({
@@ -533,18 +575,34 @@ export async function traversePortal(
     }
 
     const deadline = context.now() + maxWaitMs;
-    let last: MinecraftObservationSnapshot | null = null;
+    // Pre-wait evidence from the same owned world; used if the world/owner
+    // changes while waiting, so no new-world fact completes this delegation.
+    let last: MinecraftObservationSnapshot | null = deps.body.captureSnapshot();
     while (context.now() < deadline) {
+      // The dimension transition is the expected outcome here, so the frozen
+      // scope is not re-checked; a real change is confirmed below.
       if (request.signal?.aborted) {
-        last = deps.body.captureSnapshot();
         return finish("cancelled", "aborted", "portal traversal was cancelled while waiting", {
-          entered: true, transition: null, position: feetOf(last), onGround: onGroundOf(last),
-          supportBlock: supportBlockOf(last), exitFeetBlock: null,
-          bodyInPortal: bodyInPortal(),
+          entered: true, transition: null,
+          position: last === null ? null : feetOf(last),
+          onGround: last === null ? null : onGroundOf(last),
+          supportBlock: last === null ? null : supportBlockOf(last),
+          exitFeetBlock: null, bodyInPortal: null,
         }, last);
       }
       await sleep(PORTAL_POLL_MS, request.signal);
       const identity = deps.body.readEnvironmentIdentity();
+      // A traversal must remain in the same owned world. A reconnect into a
+      // different world is not evidence for this portal delegation.
+      if (!sameCapabilityWorld(context, identity)) {
+        return finish("unknown", "scope_changed", "the world or owner changed while waiting; this is not a portal traversal", {
+          entered: true, transition: null,
+          position: last === null ? null : feetOf(last),
+          onGround: last === null ? null : onGroundOf(last),
+          supportBlock: last === null ? null : supportBlockOf(last),
+          exitFeetBlock: null, bodyInPortal: null,
+        }, last);
+      }
       // A traversal is a dimension change. An epoch rotation alone (for
       // example a reconnect) is not a portal transition, so it keeps waiting.
       if (identity.dimension === fromDimension) {

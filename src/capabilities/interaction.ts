@@ -28,6 +28,7 @@ import {
   capabilityResultBase,
   capabilityScopeCurrent,
   createCapabilityContext,
+  dispatchBlocker,
   finiteVec3,
   nonEmptyString,
   sleep,
@@ -117,6 +118,12 @@ export async function pickup(
     }
     const beforeCount = inventoryBefore.get(item) ?? 0;
 
+    const blockedBeforeNavigation = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+    if (blockedBeforeNavigation !== null) {
+      return finish(blockedBeforeNavigation.status, blockedBeforeNavigation.stopReason, "pickup stopped before the navigation dispatch", {
+        item, collected: null, pickupObserved: null, position: entity.position,
+      }, before);
+    }
     navigationCalled = true;
     const navigationResult = await navigation.travelTo({
       delegationId,
@@ -149,6 +156,12 @@ export async function pickup(
     }
 
     const deadline = context.now() + confirmMs;
+    const postNavigation = dispatchBlocker(context, request.signal, undefined, true);
+    if (postNavigation !== null) {
+      return finish(postNavigation.status, postNavigation.stopReason, "pickup stopped after navigation: the delegation is no longer current", {
+        item, collected: null, pickupObserved: null, position: feetOf(before),
+      }, before);
+    }
     let last = deps.body.captureSnapshot();
     let lastPositionVec = feetOf(last);
     while (context.now() < deadline) {
@@ -163,7 +176,15 @@ export async function pickup(
         }, last);
       }
       await sleep(200, request.signal);
-      last = deps.body.captureSnapshot();
+      const candidate = deps.body.captureSnapshot();
+      const postWait = dispatchBlocker(context, request.signal, deadline, true);
+      if (postWait !== null) {
+        if (postWait.stopReason === "timeout") break;
+        return finish(postWait.status, postWait.stopReason, "pickup stopped while waiting: the delegation is no longer current", {
+          item, collected: null, pickupObserved: null, position: lastPositionVec,
+        }, last);
+      }
+      last = candidate;
       lastPositionVec = feetOf(last);
       const stillThere = entityById(last, request.entityId);
       if (stillThere !== null) continue;
@@ -249,6 +270,12 @@ export async function holdItem(
     const durationMs = boundedInteger(request.durationMs, "durationMs", 50, 30_000, 1000);
     before = deps.body.captureSnapshot();
     const heldBefore = heldItemOf(before).item?.name ?? null;
+    const blockedBeforeHold = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+    if (blockedBeforeHold !== null) {
+      return finish(blockedBeforeHold.status, blockedBeforeHold.stopReason, "holdItem stopped before the use dispatch", {
+        heldBefore, heldAfter: heldBefore, resourceChanges: [], durationMs,
+      }, before);
+    }
     const receipt = await deps.body.actions.useItemHold({
       item,
       durationMs,
@@ -348,6 +375,12 @@ export async function fishOnce(
       }
       const feet = feetOf(before);
       if (feet !== null) {
+        const blockedBeforeLook = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+        if (blockedBeforeLook !== null) {
+          return finish(blockedBeforeLook.status, blockedBeforeLook.stopReason, "fishing stopped before the aim dispatch", {
+            usePerformed: false, heldBefore, heldAfter: heldBefore, maxWaitMs,
+          }, before);
+        }
         const look = await deps.body.actions.look({
           yaw: yawToward(feet, {
             x: request.aim.x + 0.5,
@@ -369,6 +402,12 @@ export async function fishOnce(
           }, null);
         }
       }
+    }
+    const blockedBeforeCast = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+    if (blockedBeforeCast !== null) {
+      return finish(blockedBeforeCast.status, blockedBeforeCast.stopReason, "fishing stopped before the hold dispatch", {
+        usePerformed: false, heldBefore, heldAfter: heldBefore, maxWaitMs,
+      }, before);
     }
     const receipt = await deps.body.actions.useItemHold({
       item: "fishing_rod",

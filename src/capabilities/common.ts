@@ -43,15 +43,25 @@ export function createCapabilityContext(
   });
 }
 
+/** True when the current identity still belongs to the frozen owned world. */
+export function sameCapabilityWorld(
+  context: MinecraftCapabilityContext,
+  identity: { readonly worldIdentity: string; readonly ownerId?: string }
+): boolean {
+  return (
+    identity.worldIdentity === context.scope.worldIdentity &&
+    (context.scope.ownerId === null || (identity.ownerId ?? null) === context.scope.ownerId)
+  );
+}
+
 /** True when the same owner/world/dimension/epoch still backs the body. */
 export function capabilityScopeCurrent(context: MinecraftCapabilityContext): boolean {
   const identity = context.body.readEnvironmentIdentity();
   return (
-    identity.worldIdentity === context.scope.worldIdentity &&
+    sameCapabilityWorld(context, identity) &&
     identity.dimension === context.scope.dimension &&
     identity.sourceEpoch === context.scope.sourceEpoch &&
-    identity.environmentRevision === context.scope.environmentRevision &&
-    (context.scope.ownerId === null || (identity.ownerId ?? null) === context.scope.ownerId)
+    identity.environmentRevision === context.scope.environmentRevision
   );
 }
 
@@ -62,6 +72,39 @@ export function actionRef(receipt: MinecraftActionResult): MinecraftCapabilityAc
     status: receipt.status,
     stopReason: receipt.stopReason,
   });
+}
+
+export interface MinecraftDispatchBlocker {
+  readonly status: "cancelled" | "unknown" | "blocked";
+  readonly stopReason: "aborted" | "scope_changed" | "timeout";
+}
+
+/**
+ * Re-validates a frozen capability delegation before a side-effecting B05
+ * dispatch. It does not replace the B05 write permit; it only prevents a
+ * later action from being attributed to a delegation whose environment or
+ * budget already changed.
+ */
+export function dispatchBlocker(
+  context: MinecraftCapabilityContext,
+  signal: AbortSignal | undefined,
+  deadline?: number,
+  dispatched = false
+): MinecraftDispatchBlocker | null {
+  if (signal?.aborted) {
+    return { status: "cancelled", stopReason: "aborted" };
+  }
+  if (deadline !== undefined && context.now() >= deadline) {
+    return dispatched
+      ? { status: "unknown", stopReason: "timeout" }
+      : { status: "blocked", stopReason: "timeout" };
+  }
+  if (!capabilityScopeCurrent(context)) {
+    return dispatched
+      ? { status: "unknown", stopReason: "scope_changed" }
+      : { status: "blocked", stopReason: "scope_changed" };
+  }
+  return null;
 }
 
 /** A receipt that may have changed the world but could not be read back. */
@@ -190,6 +233,20 @@ export function assertBlockPosition(value: unknown, name: string): void {
   ) {
     throw new TypeError(`${name} must be an integer block position`);
   }
+}
+
+export function boundedNumber(
+  value: unknown,
+  name: string,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
+    throw new TypeError(`${name} must be a finite number between ${min} and ${max}`);
+  }
+  return value;
 }
 
 export function nonEmptyString(value: unknown, name: string): string {

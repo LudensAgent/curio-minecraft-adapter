@@ -21,9 +21,11 @@ import {
   actionRef,
   assertFiniteVec3,
   boundedInteger,
+  boundedNumber,
   capabilityResultBase,
   capabilityScopeCurrent,
   createCapabilityContext,
+  dispatchBlocker,
   distance,
   horizontalDistance,
   sleep,
@@ -90,7 +92,7 @@ export async function mountVehicle(
     if (!Number.isInteger(request.entityId)) {
       throw new TypeError("entityId must be an integer");
     }
-    const maxDistance = boundedInteger(request.maxDistance, "maxDistance", 1, 6, 4);
+    const maxDistance = boundedNumber(request.maxDistance, "maxDistance", 1, 6, 4);
     const timeoutMs = boundedInteger(request.timeoutMs, "timeoutMs", 500, 10_000, 3000);
     before = deps.body.captureSnapshot();
     const fields = vehicleFields(before);
@@ -143,6 +145,10 @@ export async function mountVehicle(
       );
     }
 
+    const blockedBeforeMount = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+    if (blockedBeforeMount !== null) {
+      return finish(blockedBeforeMount.status, blockedBeforeMount.stopReason, "mount stopped before the interaction dispatch", before);
+    }
     const receipt = await deps.body.actions.interact({
       target: {
         kind: "entity",
@@ -267,7 +273,7 @@ export async function driveVehicle(
     for (const waypoint of request.route) {
       assertFiniteVec3(waypoint, "route waypoint");
     }
-    const arrivalRadius = boundedInteger(request.arrivalRadius, "arrivalRadius", 0.5, 4, 1.5);
+    const arrivalRadius = boundedNumber(request.arrivalRadius, "arrivalRadius", 0.5, 4, 1.5);
     const maxDurationMs = boundedInteger(
       request.maxDurationMs,
       "maxDurationMs",
@@ -375,6 +381,13 @@ export async function driveVehicle(
         }, last);
       }
       const waypoint = request.route[waypointIndex];
+      const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+      if (blockedBeforeLook !== null) {
+        return finish(blockedBeforeLook.status, blockedBeforeLook.stopReason, "drive stopped before the look dispatch", {
+          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
+          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
+        }, last);
+      }
       const look = await deps.body.actions.look({
         yaw: yawToward(lastPosition, waypoint),
         pitch: 0,
@@ -394,6 +407,13 @@ export async function driveVehicle(
         }, null);
       }
       if (actions.length >= maxActions) break;
+      const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+      if (blockedBeforePress !== null) {
+        return finish(blockedBeforePress.status, blockedBeforePress.stopReason, "drive stopped before the movement dispatch", {
+          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
+          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
+        }, last);
+      }
       const wantRise = waypoint.y > lastPosition.y + 0.5;
       const press = await deps.body.actions.pressKeys({
         keys: { forward: true, ...(wantRise ? { jump: true } : {}) },

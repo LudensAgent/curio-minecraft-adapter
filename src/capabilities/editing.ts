@@ -32,6 +32,7 @@ import {
   mapActionReceiptStatus,
   capabilityScopeCurrent,
   createCapabilityContext,
+  dispatchBlocker,
   distance,
   nonEmptyString,
 } from "./common.ts";
@@ -253,6 +254,12 @@ export async function excavate(
         }, current);
       }
 
+      const blockedBeforeDig = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+      if (blockedBeforeDig !== null) {
+        return finish(blockedBeforeDig.status, blockedBeforeDig.stopReason, "excavate stopped before the dig dispatch", {
+          startCell, planned: length, lastBlock,
+        }, current);
+      }
       const receipt = await deps.body.actions.mineCell({
         position: cell,
         ...(targetFact.block === null ? {} : { expectedBlock: targetFact.block }),
@@ -404,6 +411,12 @@ export async function placeBlock(
       }, before);
     }
 
+    const blockedBeforePlace = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+    if (blockedBeforePlace !== null) {
+      return finish(blockedBeforePlace.status, blockedBeforePlace.stopReason, "placeBlock stopped before the placement dispatch", {
+        beforeBlock: targetFact.block, placedBlock: null, consumed: null,
+      }, before);
+    }
     const receipt = await deps.body.actions.placeCell({
       position: request.position,
       item,
@@ -539,6 +552,12 @@ export async function placeTorch(
     }
     if ((inventory.get("torch") ?? 0) < 1) {
       return finish("blocked", "missing_item", "no torch is in the inventory; no crafting is attempted", {
+        alreadySatisfied: false, placed: false, consumed: null,
+      }, before);
+    }
+    const blockedBeforeTorch = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+    if (blockedBeforeTorch !== null) {
+      return finish(blockedBeforeTorch.status, blockedBeforeTorch.stopReason, "placeTorch stopped before the placement dispatch", {
         alreadySatisfied: false, placed: false, consumed: null,
       }, before);
     }

@@ -15,7 +15,7 @@ import type {
   MinecraftVehicleResult,
 } from "./types.ts";
 import {
-  boundedInteger,
+  boundedNumber,
   capabilityResultBase,
   createCapabilityContext,
   nonEmptyString,
@@ -25,6 +25,7 @@ import {
   entityViews,
   feetOf,
   inventoryCounts,
+  isLavaBlock,
   isPassableBlock,
   onGroundOf,
   vehicleOf,
@@ -37,7 +38,7 @@ export function readDropFacts(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftReadDropsRequest = {}
 ): MinecraftDropFactsResult {
-  const maxDistance = boundedInteger(
+  const maxDistance = boundedNumber(
     request.maxDistance,
     "maxDistance",
     1,
@@ -140,7 +141,7 @@ function hullFacts(
   let unknown = 0;
   for (const fact of facts) {
     if (fact.status !== "observed") unknown += 1;
-    else if (!isPassableBlock(fact)) blocked += 1;
+    else if (isLavaBlock(fact) || !isPassableBlock(fact)) blocked += 1;
   }
   return Object.freeze({
     cells: facts.length,

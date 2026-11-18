@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { readDropFacts } from "../src/capabilities/facts.ts";
 import {
   createCapabilityBody,
   stubNavigation,
@@ -30,7 +31,7 @@ test("drop facts carry identity, position, time and current existence only", () 
       { id: 12, name: "cow", type: "passive", position: { x: 3.5, y: 64, z: 0.5 } },
     ],
   });
-  const first = capabilities(body).readDropFacts({ maxDistance: 8 });
+  const first = capabilities(body).readDropFacts({ maxDistance: 8.5 });
   assert.equal(first.drops.length, 1);
   assert.equal(first.drops[0]?.item, "diamond");
   assert.equal(first.drops[0]?.count, 2);
@@ -120,6 +121,20 @@ test("vehicle facts separate riding identity, velocity and hull from an unknown 
   const unknownFact = capabilities(unknownHull).readVehicleFacts();
   assert.equal(unknownFact.hull?.unknown, 1);
   assert.equal(unknownFact.hull?.clear, null);
+
+  const lavaHull = createCapabilityBody({
+    vehicle: {
+      entityId: 5,
+      name: "oak_boat",
+      type: "object",
+      position: { x: 1.5, y: 64, z: 0.5 },
+    },
+    blockAt: (x, y, z) =>
+      x === 0 && y === 64 && z === 1 ? "lava" : y <= 63 ? "stone" : "air",
+  });
+  const lavaFact = capabilities(lavaHull).readVehicleFacts();
+  assert.equal(lavaFact.hull?.blocked, 1);
+  assert.equal(lavaFact.hull?.clear, false);
 
   const idle = createCapabilityBody();
   const idleFact = capabilities(idle).readVehicleFacts();
@@ -256,4 +271,51 @@ test("pickup refuses an unobserved drop or one without item identity", async () 
   });
   assert.equal(unknown.status, "blocked");
   assert.equal(unknown.stopReason, "drop_identity_unknown");
+});
+
+test("a drop without a measured distance is incomplete, not silently absent", () => {
+  const snapshot = {
+    captureId: "drop-unmeasured",
+    snapshotSeq: 1,
+    capturedAt: 1,
+    sourceId: "fixture",
+    sourceEpoch: 1,
+    environmentRevision: "env",
+    worldIdentity: "ludens:world",
+    dimension: "overworld",
+    onlineState: "online",
+    scope: {
+      radius: 16,
+      maxEntities: 24,
+      maxInventorySlots: 46,
+      observations: 1,
+      truncated: false,
+      domains: [],
+    },
+    completeness: "complete",
+    observations: [
+      Object.freeze({
+        key: "entity.11.item",
+        subject: { kind: "entity", entityId: "11" },
+        property: { namespace: "minecraft", name: "entity.item" },
+        status: "observed",
+        origin: "local_sensor",
+        observedAt: 1,
+        method: "fixture",
+        evidenceRef: "entity.11.item",
+        value: {
+          type: "json",
+          schemaId: "minecraft.inventory_slot.v1",
+          value: { name: "diamond", count: 1 },
+        },
+      }),
+    ],
+  };
+  const result = readDropFacts(
+    { body: { captureSnapshot: () => snapshot } } as never,
+    { maxDistance: 16 }
+  );
+  assert.deepEqual(result.drops, []);
+  assert.equal(result.unidentifiedEntities, 0);
+  assert.equal(result.complete, false);
 });

@@ -535,6 +535,10 @@ await capabilities.swim({
   minOxygen: 4,
 });
 await capabilities.swim({ mode: "surface", minOxygen: 4 });
+// Lava is never a landing, dry shore or dry footing. When a minimum oxygen
+// budget is declared, an unreadable oxygen value stops further swim control
+// instead of being treated as sufficient.
+
 
 // Mount, drive and dismount are distinct operations. The route is frozen by the caller.
 await capabilities.mountVehicle({ entityId: 9, expectedName: "oak_boat" });
@@ -595,7 +599,11 @@ The capability entry does not own a map, pathfinder, operation ledger or
 skill registry. It refuses land approach without B09, refuses water movement
 without an observed target, never chooses a drop/shore/portal/route, never
 digs or places without `authorization.edit === true`, and never dismounts
-after driving. `fishOnce` is one bounded fishing-rod use: it reports
+after driving. Lava is treated as a hazard, never as a landing, dry shore or
+standing surface. Every side-effecting dispatch re-checks the frozen
+delegation scope (owner/world/dimension/epoch/environmentRevision) after any
+prior awaited action; a change stops the capability as `unknown` instead of
+sending a later B05 action under the old delegation. `fishOnce` is one bounded fishing-rod use: it reports
 `partial/bite_not_observable` and `usePerformed`, because the adapter has no
 bite sensor and never fabricates a cast or catch. A multi-block support or
 pillar-up sequence is not an automatic helper: the caller composes exact
@@ -819,23 +827,27 @@ coverage exception, not a closed target. The B07 window layer remains below
 the repository target: `src/inventory/operations.ts` 75.95/43.92/81.63 and
 `src/inventory/window.ts` 80.38/62.43/82.22; B08 did not modify those files.
 
-B10 coverage after the capability batch (`npm test`: 802/802; one sampled run):
-`src/capabilities/common.ts` 100.00/96.34/100.00, `editing.ts`
-98.89/90.57/100.00, `facts.ts` 100.00/97.67/100.00, `interaction.ts`
-100.00/89.11/100.00, `index.ts` 100.00/97.92/100.00, `vehicle.ts`
-98.85/95.38/100.00, `movement.ts` 99.47/94.81/100.00, `portal.ts`
-98.15/88.82/100.00, `flight.ts` 98.26/95.54/100.00, `observe.ts`
-99.53/91.72/100.00 and `perception/blocks.ts` 100.00/97.14/100.00. The
-repository total is 95.99/88.85/96.65. The remaining uncovered lines are the
+B10 coverage after the capability batch and safety increment (`npm test`:
+819/819; one sampled run): `src/capabilities/common.ts` 100.00/97.14/100.00,
+`editing.ts` 97.61/87.75/100.00, `facts.ts` 100.00/97.67/100.00,
+`interaction.ts` 98.21/87.38/100.00, `index.ts` 100.00/97.92/100.00,
+`vehicle.ts` 97.81/94.81/100.00, `movement.ts` 96.18/94.03/100.00,
+`portal.ts` 98.45/89.07/100.00, `flight.ts` 95.95/93.33/100.00,
+`observe.ts` 99.54/91.77/100.00 and `perception/blocks.ts`
+100.00/100.00/100.00. The repository total is 95.78/88.79/96.66. The remaining uncovered lines are the
 loop-head abort checks in `swim`/`glide`/`driveVehicle` (a controlled signal
 aborts through the next bounded action or poll instead of between a completed
 action and the loop head), one held-item shape branch, activation precheck
 branches (not-alive/in-lava/unknown frame adjacency), edit support guards, and
 a few defensive status/JSON-shape branches in the capability error mappers. They are recorded
 as exceptions rather than padded with tests that only reproduce the
-implementation. The branch target (>=95%) is met by `common.ts`, `facts.ts`,
-`flight.ts`, `movement.ts` and `vehicle.ts`; `editing.ts`, `interaction.ts`,
-`observe.ts` and `portal.ts` remain below it on defensive/malformed shapes.
+implementation. The branch target (>=95%) is met by `common.ts` and `blocks.ts`; the other
+new modules remain below it on defensive/malformed shapes, first-dispatch
+guards and impossible synchronous interleavings. The identified safety paths (lava landing/shore/hull, oxygen-unknown, post-wait
+scope revalidation, portal world identity, flight budget) now have targeted
+tests. Remaining low-branch modules are defensive/malformed-shape paths and a
+synchronous excavation guard that cannot be interleaved in the controlled body;
+that residual gap is recorded rather than claimed as covered.
 The B07 window coverage gap is unchanged and not closed by B10.
 
 The B04 L5 intake and B08 spatial tests require the fixed
