@@ -1,0 +1,550 @@
+/**
+ * Minecraft facts as a Core `GameEventSource`.
+ *
+ * The owner records facts from its current connection only. This module owns
+ * the source identity, source epoch string, per-epoch sequence and listener
+ * lifecycle. It is not an EventBus, does not choose a Session, does not decide
+ * wakeups, and never replays history.
+ *
+ * The normalizer is bound to a trusted Session id by the composition layer.
+ * `environmentBindingId` is never stamped here; trusted composition injects it
+ * when it wraps the normalizer.
+ */
+
+import type {
+  EventUrgency,
+  GameEventNormalizer,
+  GameEventSource,
+  GameEventSourceCapabilities,
+  GameSignal,
+} from "@ludens/core/events";
+
+import type { MinecraftVec3 } from "../perception/snapshot.ts";
+
+export const MINECRAFT_EVENT_TYPES = Object.freeze([
+  "connection.spawned",
+  "connection.ended",
+  "connection.kicked",
+  "connection.dimension_changed",
+  "entity.spawned",
+  "entity.removed",
+  "player.health_changed",
+  "player.hurt",
+  "player.death",
+  "player.respawned",
+  "chat.message",
+] as const);
+
+export type MinecraftEventType = (typeof MINECRAFT_EVENT_TYPES)[number];
+
+export const MAX_CHAT_CHARS = 512;
+export const MAX_REASON_CHARS = 512;
+
+export interface MinecraftEntityFact {
+  readonly entityId: string;
+  readonly name: string | null;
+  readonly type: string | null;
+  readonly position: MinecraftVec3 | null;
+  readonly distance: number | null;
+}
+
+export type MinecraftEventFacts =
+  | {
+      readonly type: "connection.spawned";
+      readonly username: string | null;
+      readonly dimension: string;
+      readonly gameVersion: string | null;
+    }
+  | { readonly type: "connection.ended"; readonly reason: string | null }
+  | { readonly type: "connection.kicked"; readonly reason: string }
+  | {
+      readonly type: "connection.dimension_changed";
+      readonly from: string;
+      readonly to: string;
+    }
+  | { readonly type: "entity.spawned"; readonly entity: MinecraftEntityFact }
+  | { readonly type: "entity.removed"; readonly entity: MinecraftEntityFact }
+  | {
+      readonly type: "player.health_changed";
+      readonly health: number | null;
+      readonly food: number | null;
+      readonly previousHealth: number | null;
+      readonly previousFood: number | null;
+    }
+  | {
+      readonly type: "player.hurt";
+      readonly health: number | null;
+      readonly sourceEntityId: string | null;
+      readonly sourceName: string | null;
+    }
+  | { readonly type: "player.death" }
+  | { readonly type: "player.respawned"; readonly dimension: string }
+  | {
+      readonly type: "chat.message";
+      readonly username: string | null;
+      readonly text: string;
+    };
+
+export interface MinecraftRawEvent {
+  readonly sourceId: string;
+  readonly sourceEpoch: string;
+  readonly sourceEventId: string;
+  readonly sequence: number;
+  readonly receivedAt: number;
+  readonly facts: MinecraftEventFacts;
+}
+
+export interface MinecraftEventSourceOptions {
+  readonly sourceId: string;
+  /** Stable per-owner incarnation token; keeps identities distinct across owners. */
+  readonly sourceInstanceId: string;
+  /** Current owner-local source epoch; read on every emit and capability read. */
+  readonly readEpoch: () => number;
+  readonly now: () => number;
+  readonly onListenerError?: (error: unknown, raw: unknown) => void;
+}
+
+/** Read-only source view exposed to composition and Sessions. */
+export interface MinecraftEventSourceView extends GameEventSource {
+  readonly capabilities: GameEventSourceCapabilities;
+  isShutdown(): boolean;
+}
+
+/** Owner-only source; `record` and `shutdown` never leave the package. */
+export interface MinecraftEventSource extends MinecraftEventSourceView {
+  /** Records one current-connection fact; ignored after shutdown. */
+  record(facts: MinecraftEventFacts): void;
+  /** Stops new events and releases all listeners. Idempotent. */
+  shutdown(): void;
+}
+
+export interface MinecraftEventNormalizerOptions {
+  readonly sourceId: string;
+  readonly gameId: string;
+  /** Trusted composition-supplied Session id; never read from the raw event. */
+  readonly sessionId: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function finiteNumberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function bounded(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+function isMinecraftEventType(value: unknown): value is MinecraftEventType {
+  return (
+    typeof value === "string" &&
+    (MINECRAFT_EVENT_TYPES as readonly string[]).includes(value)
+  );
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function isNullableFinite(value: unknown): boolean {
+  return value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isEntityFact(value: unknown): value is MinecraftEntityFact {
+  if (!isRecord(value) || typeof value.entityId !== "string") return false;
+  if (!isNullableString(value.name) || !isNullableString(value.type)) return false;
+  if (!isNullableFinite(value.distance)) return false;
+  if (value.position === null) return true;
+  const position = recordOf(value.position);
+  return (
+    position !== null &&
+    typeof position.x === "number" &&
+    Number.isFinite(position.x) &&
+    typeof position.y === "number" &&
+    Number.isFinite(position.y) &&
+    typeof position.z === "number" &&
+    Number.isFinite(position.z)
+  );
+}
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return isRecord(value) ? value : null;
+}
+
+function isEventFacts(value: unknown): value is MinecraftEventFacts {
+  if (!isRecord(value) || !isMinecraftEventType(value.type)) return false;
+  switch (value.type) {
+    case "connection.spawned":
+      return (
+        isNullableString(value.username) &&
+        typeof value.dimension === "string" &&
+        isNullableString(value.gameVersion)
+      );
+    case "connection.ended":
+      return isNullableString(value.reason);
+    case "connection.kicked":
+      return typeof value.reason === "string";
+    case "connection.dimension_changed":
+      return typeof value.from === "string" && typeof value.to === "string";
+    case "entity.spawned":
+    case "entity.removed":
+      return isEntityFact(value.entity);
+    case "player.health_changed":
+      return (
+        isNullableFinite(value.health) &&
+        isNullableFinite(value.food) &&
+        isNullableFinite(value.previousHealth) &&
+        isNullableFinite(value.previousFood)
+      );
+    case "player.hurt":
+      return (
+        isNullableFinite(value.health) &&
+        isNullableString(value.sourceEntityId) &&
+        isNullableString(value.sourceName)
+      );
+    case "player.death":
+      return true;
+    case "player.respawned":
+      return typeof value.dimension === "string";
+    case "chat.message":
+      return isNullableString(value.username) && typeof value.text === "string";
+  }
+}
+
+function isRawEvent(value: unknown, sourceId: string): value is MinecraftRawEvent {
+  if (!isRecord(value)) return false;
+  if (value.sourceId !== sourceId) return false;
+  if (!isNonEmptyString(value.sourceEpoch)) return false;
+  if (!isNonEmptyString(value.sourceEventId)) return false;
+  if (
+    typeof value.sequence !== "number" ||
+    !Number.isInteger(value.sequence) ||
+    value.sequence < 1
+  ) {
+    return false;
+  }
+  if (typeof value.receivedAt !== "number" || !Number.isFinite(value.receivedAt)) {
+    return false;
+  }
+  return isEventFacts(value.facts);
+}
+
+function entityLabel(entity: MinecraftEntityFact): string {
+  return entity.name ?? entity.type ?? `entity ${entity.entityId}`;
+}
+
+const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object.freeze({
+  "connection.spawned": "low",
+  "connection.ended": "high",
+  "connection.kicked": "high",
+  "connection.dimension_changed": "normal",
+  "entity.spawned": "low",
+  "entity.removed": "low",
+  "player.health_changed": "normal",
+  "player.hurt": "normal",
+  "player.death": "high",
+  "player.respawned": "low",
+  "chat.message": "normal",
+});
+
+function urgencyOf(type: MinecraftEventType): EventUrgency {
+  return EVENT_URGENCY[type];
+}
+
+function summaryOf(facts: MinecraftEventFacts): string {
+  switch (facts.type) {
+    case "connection.spawned": {
+      const who = facts.username === null ? "player" : `player ${facts.username}`;
+      return `${who} spawned in ${facts.dimension}`;
+    }
+    case "connection.ended":
+      return facts.reason === null
+        ? "connection ended"
+        : `connection ended: ${bounded(facts.reason, MAX_REASON_CHARS)}`;
+    case "connection.kicked":
+      return `connection kicked: ${bounded(facts.reason, MAX_REASON_CHARS)}`;
+    case "connection.dimension_changed":
+      return `dimension changed from ${facts.from} to ${facts.to}`;
+    case "entity.spawned": {
+      const distance =
+        facts.entity.distance === null
+          ? ""
+          : ` ${facts.entity.distance.toFixed(1)} blocks away`;
+      return `${entityLabel(facts.entity)} appeared${distance}`;
+    }
+    case "entity.removed":
+      return `${entityLabel(facts.entity)} is no longer tracked by the client`;
+    case "player.health_changed": {
+      if (
+        facts.health !== null &&
+        facts.previousHealth !== null &&
+        facts.health !== facts.previousHealth
+      ) {
+        return `player health changed from ${facts.previousHealth} to ${facts.health}`;
+      }
+      if (
+        facts.food !== null &&
+        facts.previousFood !== null &&
+        facts.food !== facts.previousFood
+      ) {
+        return `player food changed from ${facts.previousFood} to ${facts.food}`;
+      }
+      if (facts.health !== null) {
+        return `player health is ${facts.health}`;
+      }
+      if (facts.food !== null) {
+        return `player food is ${facts.food}`;
+      }
+      return "player health update had no reported values";
+    }
+    case "player.hurt": {
+      const attacker =
+        facts.sourceName === null ? "" : ` by ${facts.sourceName}`;
+      const health =
+        facts.health === null ? "" : `; health is ${facts.health}`;
+      return `player was hurt${attacker}${health}`;
+    }
+    case "player.death":
+      return "player died";
+    case "player.respawned":
+      return `server respawned player in ${facts.dimension}`;
+    case "chat.message": {
+      const who = facts.username === null ? "unknown" : facts.username;
+      return `chat from ${who}: ${bounded(facts.text, MAX_CHAT_CHARS)}`;
+    }
+  }
+}
+
+function payloadOf(facts: MinecraftEventFacts): unknown {
+  if (facts.type === "chat.message") {
+    return { ...facts, text: bounded(facts.text, MAX_CHAT_CHARS) };
+  }
+  if (facts.type === "connection.ended") {
+    return {
+      ...facts,
+      ...(facts.reason === null
+        ? {}
+        : { reason: bounded(facts.reason, MAX_REASON_CHARS) }),
+    };
+  }
+  if (facts.type === "connection.kicked") {
+    return { ...facts, reason: bounded(facts.reason, MAX_REASON_CHARS) };
+  }
+  return facts;
+}
+
+function epochString(
+  sourceId: string,
+  sourceInstanceId: string,
+  epoch: number
+): string {
+  return `${sourceId}:${sourceInstanceId}:epoch:${epoch}`;
+}
+
+/**
+ * Creates the stable owner event source. The source object and its
+ * capabilities object keep their identity for the owner lifetime; the
+ * `sourceEpoch` getter reflects epoch handovers in place, as Core requires.
+ */
+export function createMinecraftEventSource(
+  options: MinecraftEventSourceOptions
+): MinecraftEventSource {
+  if (!isNonEmptyString(options.sourceId)) {
+    throw new TypeError("sourceId must be a non-empty string");
+  }
+  if (!isNonEmptyString(options.sourceInstanceId)) {
+    throw new TypeError("sourceInstanceId must be a non-empty string");
+  }
+  const listeners = new Set<(raw: unknown) => void | Promise<void>>();
+  let closed = false;
+  let sequenceEpoch: number | null = null;
+  let sequence = 0;
+
+  const capabilities: GameEventSourceCapabilities = Object.freeze({
+    supportsReplay: false,
+    get sourceEpoch(): string {
+      return epochString(options.sourceId, options.sourceInstanceId, options.readEpoch());
+    },
+  });
+
+  function report(error: unknown, raw: unknown): void {
+    try {
+      options.onListenerError?.(error, raw);
+    } catch {
+      // A diagnostic observer must not break the source.
+    }
+  }
+
+  function record(facts: MinecraftEventFacts): void {
+    if (closed) return;
+    const epoch = options.readEpoch();
+    if (sequenceEpoch !== epoch) {
+      sequenceEpoch = epoch;
+      sequence = 0;
+    }
+    sequence += 1;
+    const raw: MinecraftRawEvent = {
+      sourceId: options.sourceId,
+      sourceEpoch: epochString(options.sourceId, options.sourceInstanceId, epoch),
+      sourceEventId: `${options.sourceId}:${options.sourceInstanceId}:${epoch}:${sequence}`,
+      sequence,
+      receivedAt: options.now(),
+      facts,
+    };
+    for (const listener of [...listeners]) {
+      if (closed) return;
+      if (!listeners.has(listener)) continue;
+      try {
+        const result = listener(raw);
+        if (result && typeof result.then === "function") {
+          void result.then(undefined, (error: unknown) => report(error, raw));
+        }
+      } catch (error) {
+        report(error, raw);
+      }
+    }
+  }
+
+  return {
+    id: options.sourceId,
+    capabilities,
+
+    async subscribe(listener) {
+      if (typeof listener !== "function") {
+        throw new TypeError("event listener must be a function");
+      }
+      if (closed) return () => undefined;
+      const entry = listener as (raw: unknown) => void | Promise<void>;
+      listeners.add(entry);
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        listeners.delete(entry);
+      };
+    },
+
+    record,
+
+    shutdown() {
+      closed = true;
+      listeners.clear();
+    },
+
+    isShutdown() {
+      return closed;
+    },
+  };
+}
+
+/**
+ * Wraps the owner source in a read-only view. Composition and Sessions can
+ * subscribe, read capabilities and observe shutdown, but cannot record facts
+ * or stop delivery on a live owner.
+ */
+export function createMinecraftEventSourceView(
+  source: MinecraftEventSource
+): MinecraftEventSourceView {
+  return Object.freeze({
+    id: source.id,
+    capabilities: source.capabilities,
+    subscribe: (listener: (raw: unknown) => void | Promise<void>) =>
+      source.subscribe(listener),
+    isShutdown: () => source.isShutdown(),
+  });
+}
+
+/**
+ * Creates a normalizer bound to the trusted Session chosen by composition.
+ * Every signal is a factual report; `payload` is diagnostic only.
+ */
+export function createMinecraftEventNormalizer(
+  options: MinecraftEventNormalizerOptions
+): GameEventNormalizer {
+  if (!isNonEmptyString(options.sessionId)) {
+    throw new TypeError("sessionId must be a non-empty string");
+  }
+  if (!isNonEmptyString(options.sourceId)) {
+    throw new TypeError("sourceId must be a non-empty string");
+  }
+  if (!isNonEmptyString(options.gameId)) {
+    throw new TypeError("gameId must be a non-empty string");
+  }
+
+  return {
+    normalize(raw: unknown): GameSignal | null {
+      if (!isRawEvent(raw, options.sourceId)) return null;
+      const facts = raw.facts;
+      const signal: GameSignal = {
+        id: raw.sourceEventId,
+        sessionId: options.sessionId,
+        gameId: options.gameId,
+        source: raw.sourceId,
+        category: facts.type.slice(0, facts.type.indexOf(".")),
+        type: facts.type,
+        urgency: urgencyOf(facts.type),
+        summary: summaryOf(facts),
+        timestamp: raw.receivedAt,
+        payload: payloadOf(facts),
+        sourceEpoch: raw.sourceEpoch,
+        sourceEventId: raw.sourceEventId,
+        sequence: raw.sequence,
+        handlingHint: "passive",
+        evidence: {
+          source: "game_event",
+          observedAt: raw.receivedAt,
+        },
+      };
+      return signal;
+    },
+  };
+}
+
+/**
+ * Converts one SDK entity into bounded event facts. Position and distance are
+ * reported only when the SDK supplied them; no visibility claim is made.
+ */
+export function minecraftEntityFact(
+  entity: unknown,
+  selfPosition: MinecraftVec3 | null
+): MinecraftEntityFact | null {
+  if (!isRecord(entity)) return null;
+  const id = finiteNumberOrNull(entity.id);
+  if (id === null || !Number.isInteger(id)) return null;
+  const rawPosition = entity.position;
+  const position =
+    isRecord(rawPosition) &&
+    typeof rawPosition.x === "number" &&
+    Number.isFinite(rawPosition.x) &&
+    typeof rawPosition.y === "number" &&
+    Number.isFinite(rawPosition.y) &&
+    typeof rawPosition.z === "number" &&
+    Number.isFinite(rawPosition.z)
+      ? { x: rawPosition.x, y: rawPosition.y, z: rawPosition.z }
+      : null;
+  const distance =
+    position !== null && selfPosition !== null
+      ? Math.sqrt(
+          (position.x - selfPosition.x) ** 2 +
+          (position.y - selfPosition.y) ** 2 +
+          (position.z - selfPosition.z) ** 2
+        )
+      : null;
+  return {
+    entityId: String(id),
+    name: stringOrNull(entity.name),
+    type: stringOrNull(entity.type),
+    position,
+    distance,
+  };
+}

@@ -13,7 +13,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -61,6 +61,8 @@ const config = {
     skipLibCheck: true,
     verbatimModuleSyntax: true,
     erasableSyntaxOnly: true,
+    allowImportingTsExtensions: true,
+    rewriteRelativeImportExtensions: true,
     declaration: true,
     declarationMap: false,
     sourceMap: false,
@@ -88,6 +90,28 @@ const result = spawnSync(process.execPath, [tsc, "-p", configPath], {
 if (result.status !== 0) {
   throw new Error(`build failed with exit code ${result.status}`);
 }
+
+// TypeScript's declaration emit keeps relative `.ts` specifiers even with
+// `rewriteRelativeImportExtensions`; consumers need `.js` specifiers that
+// resolve to the emitted declarations.
+function rewriteDeclarationExtensions(directory) {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const target = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      rewriteDeclarationExtensions(target);
+      continue;
+    }
+    if (!entry.name.endsWith(".d.ts")) continue;
+    const source = readFileSync(target, "utf8");
+    const rewritten = source.replace(
+      /(from\s+["'][^"']+)\.ts(["'])/g,
+      "$1.js$2"
+    );
+    if (rewritten !== source) writeFileSync(target, rewritten);
+  }
+}
+
+rewriteDeclarationExtensions(join(scriptRoot, "dist"));
 
 for (const file of ["index.js", "index.d.ts"]) {
   if (!existsSync(join(scriptRoot, "dist", file))) {

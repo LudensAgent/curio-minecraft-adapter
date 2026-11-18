@@ -1,0 +1,370 @@
+/**
+ * Composition-owned L5 intake sample.
+ *
+ * The Adapter produces Minecraft observation snapshots but never creates an
+ * L5 store/provider, allocates a world id/generation, or writes world state.
+ * This module is owned by the trusted consuming application: it supplies the
+ * world identity and intake time, maps the snapshot to the public
+ * `WorldObservationBatch` contract, and calls the existing
+ * `WorldModelProvider.ingest`.
+ *
+ * Unknown/not-loaded snapshot facts are not asserted. `reported` facts keep
+ * adapter provenance; only direct SDK observation becomes `observed`.
+ */
+
+import type {
+  EvidenceRef,
+  EvidenceRelation,
+  ProvenanceKind,
+} from "@ludens/cognitive-resources/contracts";
+import {
+  WORLD_BATCH_LIMITS,
+  type WorldAssertionObservation,
+  type WorldFactOrigin,
+  type WorldObservationBatch,
+} from "@ludens/cognitive-resources/world/observation";
+import type {
+  WorldFactScope,
+  WorldIdentity,
+  WorldSubjectRef,
+} from "@ludens/cognitive-resources/world/identity";
+import type { WorldModelProvider } from "@ludens/cognitive-resources/world/provider";
+import type {
+  WorldIngestionItemResult,
+  WorldIngestionStatus,
+} from "@ludens/cognitive-resources/world/query";
+
+import type {
+  MinecraftObservation,
+  MinecraftObservationSnapshot,
+} from "../../src/index.ts";
+
+export interface MinecraftL5MappingConfig {
+  /** Trusted world identity; `adapterId` must match the snapshot source. */
+  readonly world: WorldIdentity;
+  /** Trusted intake time used for provenance/recording timestamps. */
+  readonly recordedAt: number;
+  /** Provider id used inside evidence refs. Defaults to the snapshot source. */
+  readonly evidenceProviderId?: string;
+}
+
+export interface MinecraftL5IntakeConfig
+  extends Omit<MinecraftL5MappingConfig, "recordedAt"> {
+  readonly provider: Pick<WorldModelProvider, "ingest">;
+  readonly factScope: WorldFactScope;
+  readonly signal?: AbortSignal;
+  /** Trusted acceptance clock; defaults to `Date.now`. */
+  readonly now?: () => number;
+}
+
+export interface MinecraftL5IntakeReport {
+  readonly batches: number;
+  readonly accepted: number;
+  readonly rejected: number;
+  readonly duplicate: number;
+  readonly late: number;
+  readonly results: readonly WorldIngestionItemResult[];
+  /** False when a provider or transport failure stopped later batches. */
+  readonly ok: boolean;
+  readonly failedBatches: number;
+  readonly errors: readonly string[];
+}
+
+interface TrustedWorld {
+  readonly world: WorldIdentity;
+  readonly generation: string;
+  readonly providerId: string;
+}
+
+interface OriginMapping {
+  readonly origin: WorldFactOrigin;
+  readonly kind: ProvenanceKind;
+  readonly relation: EvidenceRelation;
+}
+
+function trustedWorld(
+  config: MinecraftL5MappingConfig,
+  snapshot: MinecraftObservationSnapshot
+): TrustedWorld {
+  if (typeof config.world.worldId !== "string" || config.world.worldId.length === 0) {
+    throw new Error("trusted worldId is required");
+  }
+  if (
+    typeof config.world.generation !== "string" ||
+    config.world.generation.length === 0
+  ) {
+    throw new Error("trusted generation is required");
+  }
+  if (config.world.adapterId !== snapshot.sourceId) {
+    throw new Error("trusted world adapterId must match the snapshot sourceId");
+  }
+  if (typeof config.recordedAt !== "number" || !Number.isFinite(config.recordedAt)) {
+    throw new Error("trusted recordedAt must be a finite Unix millisecond value");
+  }
+  if (
+    config.evidenceProviderId !== undefined &&
+    config.evidenceProviderId.length === 0
+  ) {
+    throw new Error("evidenceProviderId must be non-empty when provided");
+  }
+  return {
+    world: {
+      ...config.world,
+      adapterId: snapshot.sourceId,
+      generation: config.world.generation,
+    },
+    generation: config.world.generation,
+    providerId: config.evidenceProviderId ?? snapshot.sourceId,
+  };
+}
+
+function originMapping(observation: MinecraftObservation): OriginMapping {
+  switch (observation.origin) {
+    case "current_view":
+    case "local_sensor":
+    case "touch_or_interaction":
+      return {
+        origin: "observed",
+        kind: "direct_observation",
+        relation: "observed_at",
+      };
+    case "reported":
+      return { origin: "reported", kind: "adapter_report", relation: "supports" };
+    case "historical_map":
+      // A stored past map is not a current report. Mapping it without an
+      // applicability window would present history as current state.
+      throw new Error(
+        "historical_map observations require applicability metadata and are unsupported in B04"
+      );
+    case "inferred":
+      // The snapshot's `inferred` origin is rule-derived (guidance §4.3), not
+      // a model guess. It maps to L5 `derived` with explicit derivation.
+      return { origin: "derived", kind: "system_generated", relation: "derived_from" };
+  }
+}
+
+function subjectOf(
+  observation: MinecraftObservation,
+  snapshot: MinecraftObservationSnapshot,
+  trusted: TrustedWorld
+): WorldSubjectRef {
+  const { worldId } = trusted.world;
+  const generation = trusted.generation;
+  switch (observation.subject.kind) {
+    case "self":
+      return { kind: "object", objectId: "minecraft:self", worldId, generation };
+    case "world":
+      return { kind: "object", objectId: "minecraft:world", worldId, generation };
+    case "entity":
+      return {
+        kind: "entity",
+        entityId: `minecraft:entity:${observation.subject.entityId}`,
+        worldId,
+        generation,
+        nativeIdentity: {
+          adapterId: trusted.world.adapterId,
+          nativeEntityId: observation.subject.entityId,
+          generation,
+          idStability: "session",
+          nativeRevision: String(snapshot.sourceEpoch),
+        },
+      };
+    case "block": {
+      const { x, y, z } = observation.subject.position;
+      const objectId = `minecraft:block:${x},${y},${z}`;
+      return {
+        kind: "object",
+        objectId,
+        worldId,
+        generation,
+        locationRef: {
+          providerId: trusted.providerId,
+          resourceType: "block_position",
+          resourceId: objectId,
+        },
+      };
+    }
+  }
+}
+
+type AssertedObservation = MinecraftObservation & {
+  readonly status: "observed";
+  readonly value: NonNullable<MinecraftObservation["value"]>;
+};
+
+function assertionOf(
+  observation: AssertedObservation,
+  snapshot: MinecraftObservationSnapshot,
+  config: MinecraftL5MappingConfig,
+  trusted: TrustedWorld
+): WorldAssertionObservation {
+  const observationId = `${snapshot.captureId}:${observation.evidenceRef}`;
+  if (observationId.length > WORLD_BATCH_LIMITS.maxObservationIdChars) {
+    throw new Error("observationId exceeds the L5 limit");
+  }
+  const mapping = originMapping(observation);
+  const derivation =
+    mapping.origin === "derived"
+      ? (() => {
+          if (observation.derivation === undefined) {
+            throw new Error("inferred observations require derivation metadata");
+          }
+          return {
+            ruleId: observation.derivation.ruleId,
+            ruleVersion: observation.derivation.ruleVersion,
+            inputRefs: observation.derivation.inputRefs.map((inputRef) => ({
+              providerId: trusted.providerId,
+              resourceType: "minecraft_observation",
+              resourceId: `${snapshot.captureId}:${inputRef}`,
+              revision: snapshot.captureId,
+            })),
+          };
+        })()
+      : undefined;
+  const evidence: EvidenceRef = {
+    id: observation.evidenceRef,
+    source: {
+      providerId: trusted.providerId,
+      resourceType: "minecraft_observation",
+      resourceId: snapshot.captureId,
+      revision: snapshot.captureId,
+    },
+    relation: mapping.relation,
+  };
+  return {
+    kind: "assertion",
+    observationId,
+    world: trusted.world,
+    subject: subjectOf(observation, snapshot, trusted),
+    property: {
+      namespace: observation.property.namespace,
+      name: observation.property.name,
+    },
+    value: observation.value,
+    origin: mapping.origin,
+    observedAt: observation.observedAt,
+    assertedAt: snapshot.capturedAt,
+    recordedAt: config.recordedAt,
+    source: {
+      kind: mapping.kind,
+      recordedAt: config.recordedAt,
+      sourceId: snapshot.sourceId,
+      method: observation.method,
+    },
+    evidenceRefs: [evidence],
+    sourceRevision: snapshot.captureId,
+    idempotencyKey: observationId,
+    ...(derivation === undefined ? {} : { derivation }),
+  };
+}
+
+function serializedBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+/**
+ * Maps one snapshot to one or more bounded L5 batches. Unknown/not-loaded
+ * facts are skipped; they are never asserted as null/false/zero.
+ */
+export function mapMinecraftSnapshotToBatches(
+  snapshot: MinecraftObservationSnapshot,
+  config: MinecraftL5MappingConfig
+): WorldObservationBatch[] {
+  const trusted = trustedWorld(config, snapshot);
+  const assertions = snapshot.observations
+    .filter(
+      (observation): observation is AssertedObservation =>
+        observation.status === "observed" && observation.value !== undefined
+    )
+    .map((observation) => assertionOf(observation, snapshot, config, trusted));
+
+  const batches: WorldObservationBatch[] = [];
+  let current: WorldAssertionObservation[] = [];
+  for (const assertion of assertions) {
+    if (current.length >= WORLD_BATCH_LIMITS.maxObservations) {
+      batches.push({ world: trusted.world, observations: current });
+      current = [];
+    }
+    const candidate = [...current, assertion];
+    const candidateBatch = { world: trusted.world, observations: candidate };
+    if (
+      serializedBytes(candidateBatch) > WORLD_BATCH_LIMITS.maxSerializedBytes
+    ) {
+      if (current.length > 0) {
+        batches.push({ world: trusted.world, observations: current });
+      }
+      const single = { world: trusted.world, observations: [assertion] };
+      if (serializedBytes(single) > WORLD_BATCH_LIMITS.maxSerializedBytes) {
+        throw new Error("one observation exceeds the L5 serialized batch limit");
+      }
+      current = [assertion];
+      continue;
+    }
+    current = candidate;
+  }
+  if (current.length > 0) {
+    batches.push({ world: trusted.world, observations: current });
+  }
+  return batches;
+}
+
+const EMPTY_COUNTS: Readonly<Record<WorldIngestionStatus, number>> = Object.freeze({
+  accepted: 0,
+  duplicate: 0,
+  late: 0,
+  rejected: 0,
+});
+
+/**
+ * Maps a snapshot and submits every batch through the existing provider
+ * `ingest`. Acceptance stays provider-owned; this function only counts the
+ * per-item statuses so the composition can report
+ * accepted/rejected/duplicate/late.
+ */
+export async function ingestMinecraftSnapshot(
+  snapshot: MinecraftObservationSnapshot,
+  config: MinecraftL5IntakeConfig
+): Promise<MinecraftL5IntakeReport> {
+  const now = config.now ?? Date.now;
+  const recordedAt = now();
+  if (typeof recordedAt !== "number" || !Number.isFinite(recordedAt)) {
+    throw new Error("trusted acceptance clock must return a finite Unix millisecond value");
+  }
+  const batches = mapMinecraftSnapshotToBatches(snapshot, {
+    world: config.world,
+    recordedAt,
+    ...(config.evidenceProviderId === undefined
+      ? {}
+      : { evidenceProviderId: config.evidenceProviderId }),
+  });
+  const counts = { ...EMPTY_COUNTS };
+  const results: WorldIngestionItemResult[] = [];
+  const errors: string[] = [];
+  let failedBatches = 0;
+  for (let index = 0; index < batches.length; index += 1) {
+    try {
+      const result = await config.provider.ingest(batches[index]!, {
+        scope: config.factScope,
+        ...(config.signal === undefined ? {} : { signal: config.signal }),
+      });
+      for (const item of result.results) {
+        counts[item.status] += 1;
+      }
+      results.push(...result.results);
+    } catch (error) {
+      failedBatches += 1;
+      errors.push(
+        error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+      );
+      break;
+    }
+  }
+  return Object.freeze({
+    batches: batches.length,
+    ...counts,
+    results: Object.freeze(results),
+    ok: failedBatches === 0,
+    failedBatches,
+    errors: Object.freeze(errors),
+  });
+}

@@ -26,6 +26,7 @@ export const CONFIG: MinecraftAdapterConfig = {
 export interface FakeBotOptions {
   readonly version?: string;
   readonly dimension?: unknown;
+  readonly username?: string;
   readonly onDestroy?: () => void;
 }
 
@@ -33,11 +34,15 @@ export class FakeBot extends EventEmitter implements MinecraftBot {
   readonly terminations: string[] = [];
   version?: string;
   game?: { dimension?: unknown };
+  entity?: unknown;
+  time?: Record<string, unknown> | null;
+  username?: string;
 
   constructor(options: FakeBotOptions = {}) {
     super();
     if (options.version !== undefined) this.version = options.version;
     if (options.dimension !== undefined) this.game = { dimension: options.dimension };
+    if (options.username !== undefined) this.username = options.username;
     if (options.onDestroy) {
       (this as FakeBot & { _client?: { socket?: { destroy?: () => void } } })._client = {
         socket: { destroy: options.onDestroy },

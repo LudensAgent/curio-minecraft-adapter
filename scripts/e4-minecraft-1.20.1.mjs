@@ -19,6 +19,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
 import { createBot as realCreateBot } from "mineflayer";
+import { Vec3 } from "vec3";
 
 import { createMinecraftAdapter, MinecraftAdapterError } from "../src/index.ts";
 
@@ -44,6 +45,21 @@ const PORT = Number(process.env.B03_PORT ?? 25565);
 // run that intentionally ended while dead (respawn:false persists that state).
 const USERNAME = process.env.B03_USERNAME ?? `Ludens${Date.now().toString(36).slice(-6)}`;
 const VERSION = "1.20.1";
+
+// B04 L5 intake is composition-owned. The fixed contract artifact is installed
+// manually; when it is absent, the E4 run records that scenario as Not Run.
+let l5 = null;
+try {
+  const [inMemory, provider, intake] = await Promise.all([
+    import("@ludens/cognitive-resources/world/in-memory"),
+    import("@ludens/cognitive-resources/world/provider"),
+    import("../examples/consumer/l5-observation-intake.ts"),
+  ]);
+  l5 = { ...inMemory, ...provider, ...intake };
+} catch (error) {
+  if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
+  l5 = null;
+}
 
 mkdirSync(EVIDENCE_DIR, { recursive: true });
 
@@ -80,12 +96,27 @@ const evidence = {
     usernamePrefix: USERNAME,
   },
   scenarios: [],
+  notRun: [],
+  commands: [],
 };
 
 const failures = [];
 
 function sleep(ms) {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+function observation(snapshot, key) {
+  return snapshot.observations.find((entry) => entry.key === key);
+}
+
+function observationValue(snapshot, key) {
+  return observation(snapshot, key)?.value?.value;
+}
+
+function notRun(name, reason, level = "E4") {
+  evidence.notRun.push({ name, level, reason });
+  console.log(`NOT RUN ${name}: ${reason}`);
 }
 
 function escapeRegExp(value) {
@@ -150,6 +181,7 @@ function startServer() {
 }
 
 function command(server, value) {
+  evidence.commands.push({ at: new Date().toISOString(), value });
   server.child.stdin.write(`${value}\n`);
 }
 
@@ -245,8 +277,8 @@ async function closeOpenAdapters() {
   );
 }
 
-async function scenario(name, body) {
-  const record = { name, result: "PASS", details: {} };
+async function scenario(name, body, level = "E4") {
+  const record = { name, result: "PASS", level, details: {} };
   try {
     await body(record.details);
     console.log(`PASS ${name}`);
@@ -261,7 +293,40 @@ async function scenario(name, body) {
   evidence.scenarios.push(record);
 }
 
+function contractArtifactInfo() {
+  const installed = JSON.parse(
+    readFileSync(
+      join(PROJECT, "node_modules", "@ludens", "cognitive-resources", "package.json"),
+      "utf8"
+    )
+  );
+  const manifestPath = join(
+    PROJECT,
+    "..",
+    "_b02-contracts-build",
+    "contract-artifacts.json"
+  );
+  let artifact = null;
+  try {
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    artifact = {
+      commit: manifest.ludensCommit,
+      packages: manifest.packages,
+    };
+  } catch {
+    artifact = null;
+  }
+  return { installedVersion: installed.version, artifact };
+}
+
 const server = await startServer();
+evidence.command = "npm run test:e4";
+evidence.environment.serverLog = join(EVIDENCE_DIR, "server-e4.log");
+try {
+  evidence.environment.ludensContracts = contractArtifactInfo();
+} catch {
+  evidence.environment.ludensContracts = null;
+}
 const reportedVersion = server.output().match(/Starting minecraft server version (\S+)/);
 evidence.environment.serverVersion = reportedVersion?.[1] ?? "unknown";
 console.log(`[client] server ready (${String(evidence.environment.serverVersion)})`);
@@ -599,8 +664,550 @@ try {
     details.usernames = { first: first.username, second: second.username };
     details.lateEvents = ["end", "kicked", "error"];
   });
+
+  await scenario("b04-first-snapshot-and-clock", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(1_000);
+
+    const snapshot = conn.adapter.captureSnapshot();
+    assert.match(
+      snapshot.captureId,
+      /^minecraft-mineflayer:[0-9a-f-]{36}:1:\d+:\d+$/
+    );
+    assert.equal(observationValue(snapshot, "environment.game_version"), "1.20.1");
+    assert.equal(
+      observationValue(snapshot, "environment.game_version_source"),
+      "observed"
+    );
+    assert.equal(observationValue(snapshot, "environment.dimension"), "overworld");
+    const position = observationValue(snapshot, "self.position");
+    assert.ok(
+      position !== null &&
+        [position.x, position.y, position.z].every((value) => Number.isFinite(value))
+    );
+    assert.equal(typeof observationValue(snapshot, "self.health"), "number");
+    assert.equal(typeof observationValue(snapshot, "self.food"), "number");
+    assert.ok(snapshot.observations.length <= 200);
+    assert.equal(
+      snapshot.observations.every((entry) => typeof entry.evidenceRef === "string"),
+      true
+    );
+    assert.equal(
+      snapshot.observations.every(
+        (entry) => entry.observedAt === snapshot.capturedAt
+      ),
+      true
+    );
+    assert.equal(
+      snapshot.observations.every((entry) => entry.evidenceRef === entry.key),
+      true
+    );
+    assert.equal(
+      new Set(snapshot.observations.map((entry) => entry.evidenceRef)).size,
+      snapshot.observations.length
+    );
+
+    const firstClock = conn.adapter.sampleGameClock();
+    await sleep(1_200);
+    const secondClock = conn.adapter.sampleGameClock();
+    assert.equal(firstClock.continuity, "baseline");
+    assert.equal(secondClock.continuity, "continuous");
+    assert.ok(firstClock.worldAgeTicks !== null);
+    assert.ok(secondClock.worldAgeTicks !== null);
+    assert.ok(secondClock.tickDelta !== null && secondClock.tickDelta > 0);
+    assert.ok(
+      secondClock.observedTicksSinceBaseline !== null &&
+        secondClock.observedTicksSinceBaseline > 0
+    );
+    assert.ok(secondClock.sampledAt - firstClock.sampledAt >= 1_000);
+    assert.ok(
+      secondClock.tickDelta < secondClock.sampledAt - firstClock.sampledAt,
+      "game ticks must not be wall-clock milliseconds"
+    );
+    assert.ok(firstClock.dayTime !== null && secondClock.dayTime !== null);
+    assert.notEqual(firstClock.dayTime, secondClock.dayTime);
+    assert.equal(firstClock.serverPause, "unknown");
+    assert.equal(secondClock.serverPause, "unknown");
+
+    details.snapshot = {
+      captureId: snapshot.captureId,
+      capturedAt: snapshot.capturedAt,
+      completeness: snapshot.completeness,
+      observationCount: snapshot.observations.length,
+      dimension: observationValue(snapshot, "environment.dimension"),
+      gameVersion: observationValue(snapshot, "environment.game_version"),
+      gameVersionSource: observationValue(
+        snapshot,
+        "environment.game_version_source"
+      ),
+      position,
+      health: observationValue(snapshot, "self.health"),
+      food: observationValue(snapshot, "self.food"),
+      oxygen: observationValue(snapshot, "self.oxygen"),
+      originCounts: snapshot.observations.reduce((counts, entry) => {
+        counts[entry.origin] = (counts[entry.origin] ?? 0) + 1;
+        return counts;
+      }, {}),
+    };
+    details.clock = { first: firstClock, second: secondClock };
+    details.username = conn.username;
+  });
+
+  await scenario("b04-raycast-occlusion-and-entity-events", async (details) => {
+    const conn = makeConnection();
+    const events = [];
+    await conn.adapter.eventSource.subscribe((raw) => events.push(raw));
+    await conn.adapter.initialize();
+    await sleep(800);
+
+    const base = conn.adapter.captureSnapshot();
+    const position = observationValue(base, "self.position");
+    assert.ok(position !== null);
+    const x = Math.floor(position.x);
+    const y = Math.floor(position.y);
+    const z = Math.floor(position.z);
+    const directions = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    const wallCells = directions.flatMap(([dx, dz]) => [
+      new Vec3(x + dx * 2, y, z + dz * 2),
+      new Vec3(x + dx * 2, y + 1, z + dz * 2),
+    ]);
+    const originalBlocks = wallCells.map(
+      (cell) => conn.bots[0].blockAt(cell)?.name ?? "air"
+    );
+    const eventTag = "ludens_b04_raycast";
+    const farTag = "ludens_b04_raycast_far";
+    const ourVillager = (event) =>
+      event.facts?.type === "entity.spawned" &&
+      event.facts.entity?.name === "villager" &&
+      event.facts.entity.position !== null &&
+      Math.abs(event.facts.entity.position.x - (x + 0.5)) < 6 &&
+      Math.abs(event.facts.entity.position.z - (z + 0.5)) < 6;
+
+    try {
+      command(server, `tp ${conn.username} ${x + 0.5} ${y} ${z + 0.5} 0 5`);
+      await sleep(500);
+      const afterTeleport = conn.adapter.captureSnapshot();
+
+      for (const [dx, dz] of directions) {
+        command(
+          server,
+          `setblock ${x + dx * 2} ${y} ${z + dz * 2} minecraft:stone`
+        );
+        command(
+          server,
+          `setblock ${x + dx * 2} ${y + 1} ${z + dz * 2} minecraft:stone`
+        );
+        command(
+          server,
+          `summon minecraft:villager ${x + 0.5 + dx * 3.5} ${y} ${z + 0.5 + dz * 3.5} {NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b,Tags:["${eventTag}"]}`
+        );
+      }
+      await waitFor(
+        () =>
+          wallCells.every(
+            (cell) => conn.bots[0].blockAt(cell)?.name === "stone"
+          ),
+        5_000,
+        "the four walls"
+      );
+      await waitFor(
+        () => events.filter(ourVillager).length >= 4,
+        5_000,
+        "the four tagged villagers"
+      );
+      const spawnedIds = new Set(
+        events.filter(ourVillager).map((event) => event.facts.entity.entityId)
+      );
+
+      const blocked = conn.adapter.captureSnapshot();
+      const blockedTarget = observationValue(blocked, "view.target_block");
+      details.debug = {
+        basePosition: position,
+        afterTeleportPosition: observationValue(afterTeleport, "self.position"),
+        yaw: observationValue(afterTeleport, "self.yaw"),
+        pitch: observationValue(afterTeleport, "self.pitch"),
+        blockedTarget,
+        blockedTargetType: observation(blocked, "view.target_block")?.value?.type,
+        blockedTargetStatus: observation(blocked, "view.target_block")?.status,
+        supportBlock: observationValue(blocked, "world.support_block"),
+        bodyCell: observationValue(blocked, "world.body_cell_block"),
+        botCursor: conn.bots[0].blockAtCursor(4)?.name,
+        botEntityCursor: conn.bots[0].entityAtCursor(4)?.name,
+        botEye: conn.bots[0].entity.position.offset(0, conn.bots[0].entity.eyeHeight, 0),
+        botYaw: conn.bots[0].entity.yaw,
+        botPitch: conn.bots[0].entity.pitch,
+      };
+      assert.equal(blockedTarget?.name, "stone");
+      assert.equal(observationValue(blocked, "view.target_entity"), "none");
+      const nearbyVillager = blocked.observations.find(
+        (entry) =>
+          entry.key.endsWith(".name") &&
+          entry.value?.value === "villager" &&
+          entry.subject.kind === "entity" &&
+          spawnedIds.has(entry.subject.entityId)
+      );
+      assert.ok(
+        nearbyVillager,
+        "a summoned villager must be sampled as a local entity"
+      );
+      assert.equal(nearbyVillager.origin, "local_sensor");
+      const spawned = events.find(
+        (event) =>
+          event.facts?.type === "entity.spawned" &&
+          event.facts.entity?.name === "villager" &&
+          spawnedIds.has(event.facts.entity.entityId)
+      );
+      assert.ok(spawned, "entity.spawned must be emitted for a summoned villager");
+
+      for (const [dx, dz] of directions) {
+        command(
+          server,
+          `setblock ${x + dx * 2} ${y} ${z + dz * 2} minecraft:air`
+        );
+        command(
+          server,
+          `setblock ${x + dx * 2} ${y + 1} ${z + dz * 2} minecraft:air`
+        );
+      }
+      await waitFor(
+        () =>
+          wallCells.every(
+            (cell) => conn.bots[0].blockAt(cell)?.name === "air"
+          ),
+        5_000,
+        "the walls to be removed"
+      );
+      await waitFor(
+        () => conn.bots[0].entityAtCursor(4)?.name === "villager",
+        5_000,
+        "a villager under the cursor"
+      );
+      const clear = conn.adapter.captureSnapshot();
+      assert.equal(
+        observationValue(clear, "view.target_entity")?.name,
+        "villager"
+      );
+
+      command(server, `kill @e[type=minecraft:villager,tag=${eventTag}]`);
+      await waitFor(
+        () =>
+          events.some(
+            (event) =>
+              event.facts?.type === "entity.removed" &&
+              spawnedIds.has(event.facts.entity.entityId)
+          ),
+        5_000,
+        "the tagged villager removal event"
+      );
+
+      const afterRemoval = conn.adapter.captureSnapshot();
+      assert.equal(
+        afterRemoval.observations.some(
+          (entry) =>
+            entry.key.endsWith(".name") &&
+            entry.subject.kind === "entity" &&
+            spawnedIds.has(entry.subject.entityId)
+        ),
+        false,
+        "removed villagers must not remain in the entity sample"
+      );
+
+      command(
+        server,
+        `summon minecraft:villager ${x + 0.5} ${y} ${z + 20} {NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b,Tags:["${farTag}"]}`
+      );
+      await waitFor(
+        () =>
+          Object.values(conn.bots[0].entities).some(
+            (entity) =>
+              entity?.name === "villager" &&
+              entity.position !== undefined &&
+              Math.abs(entity.position.x - (x + 0.5)) < 0.5 &&
+              Math.abs(entity.position.z - (z + 20.5)) < 0.5
+          ),
+        5_000,
+        "the far villager in the client entity collection"
+      );
+      const farTracked = true;
+      const farSnapshot = conn.adapter.captureSnapshot();
+      const farSampled = farSnapshot.observations.some(
+        (entry) =>
+          entry.key.endsWith(".position") &&
+          entry.subject.kind === "entity" &&
+          entry.value?.value !== null &&
+          typeof entry.value?.value === "object" &&
+          Math.abs(entry.value.value.x - (x + 0.5)) < 0.5 &&
+          Math.abs(entry.value.value.z - (z + 20.5)) < 0.5
+      );
+      assert.equal(
+        farSampled,
+        false,
+        "entities beyond the radius must not be sampled"
+      );
+
+      details.blocked = {
+        targetBlock: blockedTarget,
+        targetEntity: observationValue(blocked, "view.target_entity"),
+        nearbyEntityOrigin: nearbyVillager.origin,
+        entitySpawned: spawned,
+      };
+      details.clear = {
+        targetEntity: observationValue(clear, "view.target_entity"),
+        targetBlock: observationValue(clear, "view.target_block"),
+        targetEntityStatus: observation(clear, "view.target_entity")?.status,
+      };
+      details.entityRemoved = events.filter(
+        (event) =>
+          event.facts?.type === "entity.removed" &&
+          spawnedIds.has(event.facts.entity.entityId)
+      );
+      details.afterRemovalVillagerSampled = false;
+      details.radiusBoundary = { farTracked, farSampled };
+      details.username = conn.username;
+    } finally {
+      for (let index = 0; index < wallCells.length; index += 1) {
+        const cell = wallCells[index];
+        command(
+          server,
+          `setblock ${cell.x} ${cell.y} ${cell.z} ${originalBlocks[index]}`
+        );
+      }
+      command(server, `kill @e[type=minecraft:villager,tag=${eventTag}]`);
+      command(server, `kill @e[type=minecraft:villager,tag=${farTag}]`);
+    }
+  });
+
+  await scenario("b04-health-and-death-events", async (details) => {
+    const conn = makeConnection();
+    const events = [];
+    await conn.adapter.eventSource.subscribe((raw) => events.push(raw));
+    await conn.adapter.initialize();
+    await sleep(500);
+
+    command(server, `effect give ${conn.username} minecraft:poison 8 1`);
+    await waitFor(
+      () =>
+        events.some(
+          (event) =>
+            event.facts?.type === "player.health_changed" &&
+            typeof event.facts.health === "number" &&
+            event.facts.health < 20
+        ),
+      5_000,
+      "the health change event"
+    );
+    const hurt = conn.adapter.captureSnapshot();
+    const hurtHealth = observationValue(hurt, "self.health");
+    assert.ok(typeof hurtHealth === "number" && hurtHealth > 0 && hurtHealth < 20);
+
+    command(server, `kill ${conn.username}`);
+    await waitFor(
+      () => events.some((event) => event.facts?.type === "player.death"),
+      5_000,
+      "the death event"
+    );
+    await sleep(300);
+    const dead = conn.adapter.captureSnapshot();
+    assert.equal(observationValue(dead, "self.alive"), false);
+    assert.equal(observationValue(dead, "self.health"), 0);
+    assert.equal(conn.statsList[0].respawnCalls, 0);
+    assert.equal(conn.statsList[0].respawnEvents, 0);
+
+    details.healthChanged = events.filter(
+      (event) => event.facts?.type === "player.health_changed"
+    );
+    details.death = events.filter((event) => event.facts?.type === "player.death");
+    details.snapshotAfterHurt = { health: hurtHealth };
+    details.snapshotAfterDeath = {
+      health: observationValue(dead, "self.health"),
+      alive: observationValue(dead, "self.alive"),
+    };
+    details.respawnCalls = conn.statsList[0].respawnCalls;
+    details.respawnEvents = conn.statsList[0].respawnEvents;
+    details.username = conn.username;
+  });
+
+  await scenario("b04-dimension-event-epoch-handover", async (details) => {
+    const conn = makeConnection();
+    const events = [];
+    await conn.adapter.eventSource.subscribe((raw) => events.push(raw));
+    await conn.adapter.initialize();
+    const before = conn.adapter.readEnvironmentIdentity();
+    assert.equal(before.dimension, "overworld");
+
+    command(server, `execute in minecraft:the_nether run tp ${conn.username} 0 64 0`);
+    await waitFor(
+      () => events.some((event) => event.facts?.type === "connection.dimension_changed"),
+      10_000,
+      "the dimension event"
+    );
+    const dimensionEvent = events.find(
+      (event) => event.facts?.type === "connection.dimension_changed"
+    );
+    const after = conn.adapter.readEnvironmentIdentity();
+    assert.equal(after.dimension, "the_nether");
+    assert.equal(after.sourceEpoch, before.sourceEpoch + 1);
+    assert.match(dimensionEvent.sourceEpoch, /:epoch:2$/);
+    assert.equal(dimensionEvent.sequence, 1);
+    assert.equal(
+      conn.adapter.eventSource.capabilities.sourceEpoch,
+      dimensionEvent.sourceEpoch
+    );
+    const snapshot = conn.adapter.captureSnapshot();
+    assert.equal(observationValue(snapshot, "environment.dimension"), "the_nether");
+
+    details.before = before;
+    details.after = after;
+    details.dimensionEvent = dimensionEvent;
+    details.snapshotDimension = observationValue(snapshot, "environment.dimension");
+    details.oldEpochRejection =
+      "E1: test/event-source.test.ts createSessionEventBinding stale_epoch";
+    details.username = conn.username;
+  });
+
+  await scenario("b04-disconnect-new-source-isolation", async (details) => {
+    const first = makeConnection();
+    const firstEvents = [];
+    await first.adapter.eventSource.subscribe((raw) => firstEvents.push(raw));
+    await first.adapter.initialize();
+    const firstEpoch = first.adapter.eventSource.capabilities.sourceEpoch;
+    const firstClock = first.adapter.sampleGameClock();
+    await first.adapter.shutdown();
+    await sleep(500);
+    const offlineClock = first.adapter.sampleGameClock();
+    assert.equal(offlineClock.onlineState, "offline");
+    assert.equal(offlineClock.worldAgeTicks, null);
+    assert.equal(offlineClock.observedTicksSinceBaseline, null);
+    assert.ok(offlineClock.sampledAt >= firstClock.sampledAt);
+    const firstCount = firstEvents.length;
+
+    const second = makeConnection();
+    const secondEvents = [];
+    await second.adapter.eventSource.subscribe((raw) => secondEvents.push(raw));
+    await second.adapter.initialize();
+    await sleep(500);
+    first.bots[0].emit("spawn");
+    first.bots[0].emit("death");
+    first.bots[0].emit("kicked", "late");
+    first.bots[0].emit("error", new Error("late error"));
+    first.bots[0].emit("end", "late end");
+    await sleep(300);
+    assert.equal(second.adapter.readEnvironmentIdentity().sourceEpoch, 1);
+    assert.equal(firstEvents.length, firstCount);
+    assert.ok(secondEvents.length > 0, "the replacement source must emit events");
+    assert.equal(
+      secondEvents.some(
+        (event) => event.facts?.type === "connection.spawned"
+      ),
+      true
+    );
+    assert.equal(
+      secondEvents.every((event) => event.sourceEpoch !== firstEpoch),
+      true
+    );
+    const clock = second.adapter.sampleGameClock();
+    assert.equal(clock.continuity, "baseline");
+    assert.equal(clock.onlineState, "online");
+
+    details.firstEpoch = firstEpoch;
+    details.secondEpoch = second.adapter.eventSource.capabilities.sourceEpoch;
+    details.firstEventCountAfterReplacement = firstEvents.length;
+    details.secondEvents = secondEvents.map((event) => ({
+      type: event.facts.type,
+      sourceEpoch: event.sourceEpoch,
+      sequence: event.sequence,
+    }));
+    details.clock = clock;
+    details.firstClock = firstClock;
+    details.offlineClock = offlineClock;
+    details.lateCallbacksDropped = firstEvents.length === firstCount;
+    details.firstUsername = first.username;
+    details.secondUsername = second.username;
+  });
+
+  if (l5 !== null) {
+    await scenario("b04-l5-intake-real-snapshot", async (details) => {
+      details.evidenceLevel = "E2";
+      const conn = makeConnection();
+      await conn.adapter.initialize();
+      await sleep(800);
+      const snapshot = conn.adapter.captureSnapshot();
+      const world = {
+        worldId: "e4-world",
+        generation: "e4-generation",
+        gameId: "minecraft",
+        edition: "java",
+        adapterId: "minecraft-mineflayer",
+      };
+      const scope = { type: "world", worldId: "e4-world" };
+      const store = l5.createInMemoryWorldStore({ providerId: "e4-world-provider" });
+      const provider = l5.createWorldModelProvider({
+        store,
+        trustedSourceIds: ["minecraft-mineflayer"],
+      });
+      const first = await l5.ingestMinecraftSnapshot(snapshot, {
+        world,
+        factScope: scope,
+        provider,
+        now: () => Date.now(),
+      });
+      const second = await l5.ingestMinecraftSnapshot(snapshot, {
+        world,
+        factScope: scope,
+        provider,
+        now: () => Date.now(),
+      });
+      assert.ok(first.accepted > 0);
+      assert.equal(second.accepted, 0);
+      assert.equal(second.duplicate, first.accepted);
+      const current = await provider.getCurrent({ world }, { scope });
+      assert.ok(current.items.length > 0);
+
+      details.snapshotCaptureId = snapshot.captureId;
+      details.first = {
+        batches: first.batches,
+        accepted: first.accepted,
+        rejected: first.rejected,
+        duplicate: first.duplicate,
+        late: first.late,
+      };
+      details.second = {
+        batches: second.batches,
+        accepted: second.accepted,
+        rejected: second.rejected,
+        duplicate: second.duplicate,
+        late: second.late,
+      };
+      details.currentItems = current.items.length;
+      details.username = conn.username;
+    }, "E2");
+  } else {
+    notRun(
+      "b04-l5-intake-real-snapshot",
+      "cognitive-resources contract artifact is not installed",
+      "E2"
+    );
+  }
+
+  notRun(
+    "b04-unloaded-chunk-boundary",
+    "the harness cannot deterministically force an unloaded chunk while keeping a live observation"
+  );
 } finally {
   await stopServer(server);
+  try {
+    evidence.serverLogSha256 = `sha256:${createHash("sha256")
+      .update(readFileSync(join(EVIDENCE_DIR, "server-e4.log")))
+      .digest("hex")}`;
+  } catch {
+    evidence.serverLogSha256 = null;
+  }
 }
 
 evidence.completedAt = new Date().toISOString();

@@ -6,7 +6,7 @@ Mineflayer 4.39.0.
 ## Scope
 
 The committed runtime exposes the B03 single-owner connection lifecycle and
-environment identity:
+environment identity plus the B04 observation surface:
 
 - `createMinecraftAdapter(config, options)` constructs one owner without I/O.
 - `initialize()` opens one connection, waits for the first `spawn`, and
@@ -23,11 +23,34 @@ environment identity:
   `gameVersion`, `serverIdentity`, `worldIdentity`, `dimension`,
   `sourceEpoch`, and `environmentRevision`. L4 reads the game-agnostic
   `AdapterEnvironmentSnapshot` from `getEnvironment()`.
+- `captureSnapshot(options?)` returns a bounded, read-only Minecraft
+  observation snapshot: environment, self pose/eye/vitals, inventory,
+  nearby entities, cursor/body blocks and explicit `unknown`/`not_loaded`
+  states. `current_view`, `local_sensor`, `reported` and rule-derived
+  origins stay separate; unavailable values never become `false`/`0`.
+- `eventSource` is a Core `GameEventSource` with live
+  `capabilities.sourceEpoch`; `createEventNormalizer(sessionId)` binds the
+  trusted Session id chosen by composition. Events cover connection
+  spawn/end/kick/dimension, entity spawn/remove, player health/hurt/death/
+  respawn and chat. The source id is stable and each owner instance gets a
+  distinct instance token inside `sourceEpoch`/`sourceEventId`.
+- `sampleGameClock()` separates wall-clock `sampledAt`, server
+  `worldAgeTicks`, `dayTime`, world day and `onlineState`. Offline/paused/
+  gap intervals never become experienced game ticks; uncertain server pause
+  stays `unknown`.
 - `respawn: false` is explicit and the adapter also drops the SDK's
   creative `win_game` respawn write; no automatic respawn, reconnect,
-  Viewer, periodic repair, tools, Base Skills, events, or gameplay actions
-  exist. A terminal connection cannot be re-initialized; the composition
-  must create a new owner for a new source.
+  Viewer, periodic repair, tools, Base Skills, or gameplay actions exist.
+  A terminal connection cannot be re-initialized; the composition must
+  create a new owner for a new source.
+- The manifest declares `observation.snapshot`, `observation.event_source`
+  and `observation.game_clock`, plus the normalized event types. It remains
+  a declaration, not a grant.
+
+Mineflayer 4.39.0 returns `null` from `blockAtCursor`/`entityAtCursor` when
+pitch or yaw is exactly zero or the entity height is missing. The snapshot
+therefore marks those cursor samples `unknown` with a diagnostic instead of
+claiming "nothing in sight".
 
 B02 adds the migration inventory, a consumer-side static preflight sample,
 and an installable package artifact. B03 hardens that preflight for
@@ -64,6 +87,16 @@ const l4 = adapter.getSkillAdapterPort({
 const environment = await l4.getEnvironment();
 const identity = adapter.readEnvironmentIdentity();
 
+const snapshot = adapter.captureSnapshot();
+const clock = adapter.sampleGameClock();
+
+const unsubscribe = await adapter.eventSource.subscribe((raw) => {
+  // Raw Minecraft facts; normalize with a trusted Session id.
+});
+const normalizer = adapter.createEventNormalizer("session-id");
+// Composition stamps environmentBindingId itself.
+
+unsubscribe();
 await adapter.shutdown();
 ```
 
@@ -161,19 +194,31 @@ npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-Coverage: `src/index.ts` line 100%, branch 97.16%, function 97.87% (the
+Coverage: `src/index.ts` line 100%, branch 95.17%, function 98.46% (the
 `defaultCreateBot` exception recorded in the migration ledger still applies);
-the preflight sample line 100%, function 100%, branch 95.90%.
+`src/perception/snapshot.ts` 100/98.33/100; `src/events/source.ts`
+100/98.92/100; `src/time/clock.ts` 100/100/100; the preflight sample line
+100%, function 100%, branch 95.90%; the L5 intake sample 100/98.44/100.
+
+The B04 L5 intake tests require the fixed `@ludens/cognitive-resources`
+artifact from commit `d433b7a`. When it is not installed, those tests skip
+with an explicit diagnostic; the adapter runtime still has only
+`mineflayer@4.39.0` as a dependency.
 
 ### Real Minecraft 1.20.1 check
 
 `npm run test:e4` runs `scripts/e4-minecraft-1.20.1.mjs` against a real
 vanilla Java 1.20.1 server with Mineflayer 4.39.0 (offline auth,
-`respawn:false`, no viewer). It verifies first spawn, kicked-before-spawn and
+`respawn:false`, no viewer). B03 verifies first spawn, kicked-before-spawn and
 the SDK's late `end`, a bounded initialize timeout against a stalled real
 socket, unexpected end with no automatic reconnect, shutdown, death without a
 respawn request, dimension-change epoch rotation, and Core/L4 same-owner
-observations across a replacement connection.
+observations across a replacement connection. B04 adds a real first snapshot
+and clock, occlusion/raycast and entity events, health/death events,
+dimension event/epoch handover, disconnect/new-source isolation (13 E4
+scenarios), and a real snapshot ingested through the controlled in-memory L5
+provider (E2). The unloaded chunk boundary is recorded as Not Run because the
+harness cannot force it deterministically.
 
 The harness expects a server directory and a Java 17 runtime outside this
 repository. Defaults: `../_b03-runtime/server` and

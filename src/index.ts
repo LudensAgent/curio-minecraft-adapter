@@ -1,5 +1,11 @@
+import { randomUUID } from "node:crypto";
+
 import { createBot as createMineflayerBot } from "mineflayer";
 
+import type {
+  GameEventNormalizer,
+  GameEventSource,
+} from "@ludens/core/events";
 import type { GameAdapterManifest, GameAdapterPort } from "@ludens/core/extensions";
 import type {
   AdapterEnvironmentSnapshot,
@@ -9,6 +15,63 @@ import type {
   SkillAdapterPort,
 } from "@ludens/execution/contracts";
 
+import {
+  captureMinecraftSnapshot,
+  type CaptureMinecraftSnapshotInput,
+  type MinecraftObservationSnapshot,
+  type MinecraftSnapshotBotView,
+  type MinecraftSnapshotOnlineState,
+  type MinecraftSnapshotOptions,
+  type MinecraftVec3,
+} from "./perception/snapshot.ts";
+import {
+  createMinecraftGameClock,
+  type MinecraftClockOnlineState,
+  type MinecraftClockReading,
+  type MinecraftGameClockSample,
+} from "./time/clock.ts";
+
+export type {
+  MinecraftClockContinuity,
+  MinecraftClockOnlineState,
+  MinecraftGameClockSample,
+} from "./time/clock.ts";
+
+import {
+  createMinecraftEventNormalizer,
+  createMinecraftEventSource,
+  createMinecraftEventSourceView,
+  minecraftEntityFact,
+  MAX_CHAT_CHARS,
+  MINECRAFT_EVENT_TYPES,
+  type MinecraftEntityFact,
+  type MinecraftEventSourceView,
+} from "./events/source.ts";
+
+export type {
+  MinecraftEventFacts,
+  MinecraftEventType,
+  MinecraftRawEvent,
+} from "./events/source.ts";
+export { MINECRAFT_EVENT_TYPES } from "./events/source.ts";
+
+export type {
+  MinecraftBlockPosition,
+  MinecraftObservation,
+  MinecraftObservationDerivation,
+  MinecraftObservationDomain,
+  MinecraftObservationOrigin,
+  MinecraftObservationSnapshot,
+  MinecraftObservationStatus,
+  MinecraftObservationSubject,
+  MinecraftObservationValue,
+  MinecraftSnapshotCompleteness,
+  MinecraftSnapshotOnlineState,
+  MinecraftSnapshotOptions,
+  MinecraftSnapshotScope,
+  MinecraftVec3,
+} from "./perception/snapshot.ts";
+
 const ADAPTER_ID = "minecraft-mineflayer";
 const GAME_ID = "minecraft";
 const EXTENSION_VERSION = "0.1.0";
@@ -17,18 +80,23 @@ const SUPPORTED_GAME_VERSION = "1.20.1";
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
 const UNKNOWN_DIMENSION = "unknown";
+const ENTITY_EVENT_RADIUS = 16;
 const EMPTY_CAPABILITIES: readonly string[] = Object.freeze([]);
 
 /**
- * Core view of this adapter. It intentionally declares no capabilities and no
- * event types: B03 exposes only the connection lifecycle and environment.
+ * Core view of this adapter. Capabilities and event types describe the B04
+ * observation surface actually implemented by this package.
  */
 export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
   adapterId: ADAPTER_ID,
   gameId: GAME_ID,
   extensionVersion: EXTENSION_VERSION,
-  capabilities: [],
-  eventTypes: [],
+  capabilities: [
+    "observation.snapshot",
+    "observation.event_source",
+    "observation.game_clock",
+  ],
+  eventTypes: [...MINECRAFT_EVENT_TYPES],
 });
 
 export interface MinecraftAdapterConfig {
@@ -45,9 +113,9 @@ export interface MinecraftCreateBotOptions extends MinecraftAdapterConfig {
 }
 
 /**
- * The subset of the Mineflayer bot used by the lifecycle and environment
- * projection. The SDK client and the full bot object are never exposed by this
- * package.
+ * The narrow SDK surface used by the lifecycle, environment, snapshot and
+ * clock projections. The SDK client and the full bot object are never exposed
+ * by this package.
  */
 export interface MinecraftBot {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -60,6 +128,8 @@ export interface MinecraftBot {
 }
 
 export type MinecraftBotFactory = (options: MinecraftCreateBotOptions) => MinecraftBot;
+
+type MinecraftOwnedBot = MinecraftBot & MinecraftSnapshotBotView & { readonly time?: unknown };
 
 interface MinecraftClientWrite {
   write?: (name: string, params?: unknown) => unknown;
@@ -84,6 +154,11 @@ export interface MinecraftAdapterOptions {
    * `host:port` value rather than inventing a server UUID.
    */
   readonly worldIdentity?: string;
+  /**
+   * Test/composition wall clock for observation capture time and game-clock
+   * sampling. It never fabricates game ticks.
+   */
+  readonly now?: () => number;
 }
 
 export type MinecraftAdapterErrorCode =
@@ -134,6 +209,27 @@ export interface MinecraftAdapter extends GameAdapterPort {
   /** Adapter-specific environment facts; not an L4 public contract. */
   readEnvironmentIdentity(): MinecraftEnvironmentIdentity;
   /**
+   * Stable owner event source. Composition should bind it per Session with a
+   * normalizer created by `createEventNormalizer` and an environmentBindingId
+   * it owns.
+   */
+  readonly eventSource: MinecraftEventSourceView;
+  /**
+   * Binds the Minecraft normalizer to a trusted Session id. The adapter never
+   * reads a Session id from a game payload.
+   */
+  createEventNormalizer(sessionId: string): GameEventNormalizer;
+  /**
+   * Captures one bounded, read-only observation snapshot from the current
+   * connection. It performs no game action and does not write any store.
+   */
+  captureSnapshot(options?: MinecraftSnapshotOptions): MinecraftObservationSnapshot;
+  /**
+   * Samples wall time, world age, day time and online state as separate facts.
+   * It never converts wall-clock duration or a pause into game ticks.
+   */
+  sampleGameClock(): MinecraftGameClockSample;
+  /**
    * Builds the L4 view for composition-supplied `portId`/`scopeId`. The view
    * reads the same connection and environment state as the Core view.
    */
@@ -152,11 +248,18 @@ interface ConnectionHandlers {
   readonly kicked: (reason?: unknown) => void;
   readonly error: (error?: unknown) => void;
   readonly end: (reason?: unknown) => void;
+  readonly death: () => void;
+  readonly respawn: () => void;
+  readonly health: () => void;
+  readonly entityHurt: (entity?: unknown, source?: unknown) => void;
+  readonly entitySpawn: (entity?: unknown) => void;
+  readonly entityGone: (entity?: unknown) => void;
+  readonly chat: (username?: unknown, message?: unknown) => void;
 }
 
 interface Connection {
   readonly token: object;
-  readonly bot: MinecraftBot;
+  readonly bot: MinecraftOwnedBot;
   readonly handlers: ConnectionHandlers;
 }
 
@@ -172,6 +275,51 @@ function describeReason(reason: unknown): string {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function recordOrNull(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function entityPositionOf(bot: MinecraftSnapshotBotView): MinecraftVec3 | null {
+  const position = recordOrNull(recordOrNull(bot.entity)?.position);
+  if (
+    position === null ||
+    typeof position.x !== "number" ||
+    !Number.isFinite(position.x) ||
+    typeof position.y !== "number" ||
+    !Number.isFinite(position.y) ||
+    typeof position.z !== "number" ||
+    !Number.isFinite(position.z)
+  ) {
+    return null;
+  }
+  return { x: position.x, y: position.y, z: position.z };
+}
+
+function selfEntityIdOf(bot: MinecraftSnapshotBotView): number | null {
+  const id = finiteOrNull(recordOrNull(bot.entity)?.id);
+  return id !== null && Number.isInteger(id) ? id : null;
+}
+
+/** Bounded entity fact for events; excludes self, objects and distant entities. */
+function eventEntityFact(
+  bot: MinecraftSnapshotBotView,
+  entity: unknown
+): MinecraftEntityFact | null {
+  const fact = minecraftEntityFact(entity, entityPositionOf(bot));
+  if (fact === null) return null;
+  const selfId = selfEntityIdOf(bot);
+  if (selfId !== null && fact.entityId === String(selfId)) return null;
+  if (fact.type === "object") return null;
+  if (fact.distance === null || fact.distance > ENTITY_EVENT_RADIUS) return null;
+  return fact;
 }
 
 function configError(config: MinecraftAdapterConfig): MinecraftAdapterError | null {
@@ -264,15 +412,26 @@ export function createMinecraftAdapter(
     version: config.version,
   };
   const createBot = options.createBot ?? defaultCreateBot;
+  const now = options.now ?? Date.now;
   const initializeTimeoutMs = options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS;
   const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
   const serverIdentity = `${settings.host}:${settings.port}`;
   const worldIdentity = options.worldIdentity ?? serverIdentity;
+  const ownerToken = randomUUID();
+  const gameClock = createMinecraftGameClock();
+  const ownerEventSource = createMinecraftEventSource({
+    sourceId: ADAPTER_ID,
+    sourceInstanceId: ownerToken,
+    readEpoch: () => sourceEpoch,
+    now,
+  });
+  const eventSource = createMinecraftEventSourceView(ownerEventSource);
 
   let state: ConnectionState = "idle";
   let active: Connection | null = null;
   let retiredToken: object | null = null;
-  let ownedBot: MinecraftBot | null = null;
+  let ownedBot: MinecraftOwnedBot | null = null;
+  let eventsClosing = false;
   let terminationRequested = false;
   let terminationError: unknown = null;
   let connectionEnded = false;
@@ -287,6 +446,9 @@ export function createMinecraftAdapter(
   let sourceEpoch = 0;
   let observedDimension = UNKNOWN_DIMENSION;
   let observedVersion: string | null = null;
+  let lastHealth: number | null = null;
+  let lastFood: number | null = null;
+  let snapshotSeq = 0;
   const endWaiters = new Set<() => void>();
 
   function clearInitializeTimer(): void {
@@ -354,6 +516,10 @@ export function createMinecraftAdapter(
 
     if (wasActive) {
       lastTerminationReason ??= describeReason(reason);
+      ownerEventSource.record({
+        type: "connection.ended",
+        reason: lastTerminationReason,
+      });
       retireConnection(connection);
       if (state === "starting") {
         const message = `connection ended before the first spawn: ${lastTerminationReason}`;
@@ -376,27 +542,47 @@ export function createMinecraftAdapter(
     resolveEndWaiters();
   }
 
-  function createConnection(bot: MinecraftBot): Connection {
+  function createConnection(bot: MinecraftOwnedBot): Connection {
     const token = {};
     const connection: Connection = {
       token,
       bot,
       handlers: {
         spawn: () => {
-          if (!isActive(connection) || state !== "starting") return;
+          if (!isActive(connection) || state !== "starting" || eventsClosing) return;
           refreshObservedDimension(connection, false);
           if (isNonEmptyString(bot.version)) observedVersion = bot.version;
           state = "ready";
+          ownerEventSource.record({
+            type: "connection.spawned",
+            username: isNonEmptyString(bot.username) ? bot.username : settings.username,
+            dimension: observedDimension,
+            gameVersion: observedVersion,
+          });
           settle(null);
         },
         game: () => {
           if (!isActive(connection)) return;
           if (state !== "starting" && state !== "ready") return;
+          const previous = observedDimension;
           refreshObservedDimension(connection, state === "ready");
+          if (
+            state === "ready" &&
+            previous !== UNKNOWN_DIMENSION &&
+            observedDimension !== previous
+          ) {
+            ownerEventSource.record({
+              type: "connection.dimension_changed",
+              from: previous,
+              to: observedDimension,
+            });
+          }
         },
         kicked: (reason?: unknown) => {
           if (!isActive(connection)) return;
-          const message = `connection was kicked: ${describeReason(reason)}`;
+          const reasonText = describeReason(reason);
+          const message = `connection was kicked: ${reasonText}`;
+          ownerEventSource.record({ type: "connection.kicked", reason: reasonText });
           if (state === "starting") {
             failInitialize(new MinecraftAdapterError("kicked", message));
             retireConnection(connection);
@@ -413,6 +599,68 @@ export function createMinecraftAdapter(
           lastError = error;
         },
         end: (reason?: unknown) => handleEnd(connection, reason),
+        death: () => {
+          if (!isActive(connection) || state !== "ready") return;
+          ownerEventSource.record({ type: "player.death" });
+        },
+        respawn: () => {
+          if (!isActive(connection) || state !== "ready") return;
+          ownerEventSource.record({
+            type: "player.respawned",
+            dimension: observedDimension,
+          });
+        },
+        health: () => {
+          if (!isActive(connection) || state !== "ready") return;
+          const health = finiteOrNull(bot.health);
+          const food = finiteOrNull(bot.food);
+          ownerEventSource.record({
+            type: "player.health_changed",
+            health,
+            food,
+            previousHealth: lastHealth,
+            previousFood: lastFood,
+          });
+          lastHealth = health;
+          lastFood = food;
+        },
+        entityHurt: (entity?: unknown, source?: unknown) => {
+          if (!isActive(connection) || state !== "ready") return;
+          const selfId = selfEntityIdOf(bot);
+          const candidate = recordOrNull(entity);
+          const candidateId = finiteOrNull(candidate?.id);
+          const isSelf =
+            entity === bot.entity ||
+            (selfId !== null && candidateId !== null && candidateId === selfId);
+          if (!isSelf) return;
+          const sourceRecord = recordOrNull(source);
+          const sourceId = finiteOrNull(sourceRecord?.id);
+          ownerEventSource.record({
+            type: "player.hurt",
+            health: finiteOrNull(bot.health),
+            sourceEntityId:
+              sourceId !== null && Number.isInteger(sourceId) ? String(sourceId) : null,
+            sourceName: isNonEmptyString(sourceRecord?.name) ? sourceRecord.name : null,
+          });
+        },
+        entitySpawn: (entity?: unknown) => {
+          if (!isActive(connection) || state !== "ready") return;
+          const fact = eventEntityFact(bot, entity);
+          if (fact !== null) ownerEventSource.record({ type: "entity.spawned", entity: fact });
+        },
+        entityGone: (entity?: unknown) => {
+          if (!isActive(connection) || state !== "ready") return;
+          const fact = eventEntityFact(bot, entity);
+          if (fact !== null) ownerEventSource.record({ type: "entity.removed", entity: fact });
+        },
+        chat: (username?: unknown, message?: unknown) => {
+          if (!isActive(connection) || state !== "ready") return;
+          ownerEventSource.record({
+            type: "chat.message",
+            username: isNonEmptyString(username) ? username : null,
+            text: String(message ?? "").slice(0, MAX_CHAT_CHARS),
+          });
+        },
       },
     };
     return connection;
@@ -424,6 +672,13 @@ export function createMinecraftAdapter(
     connection.bot.on("kicked", connection.handlers.kicked);
     connection.bot.on("error", connection.handlers.error);
     connection.bot.on("end", connection.handlers.end);
+    connection.bot.on("death", connection.handlers.death);
+    connection.bot.on("respawn", connection.handlers.respawn);
+    connection.bot.on("health", connection.handlers.health);
+    connection.bot.on("entityHurt", connection.handlers.entityHurt);
+    connection.bot.on("entitySpawn", connection.handlers.entitySpawn);
+    connection.bot.on("entityGone", connection.handlers.entityGone);
+    connection.bot.on("chat", connection.handlers.chat);
   }
 
   function requestTermination(reason: string): void {
@@ -496,6 +751,39 @@ export function createMinecraftAdapter(
     });
   }
 
+  function snapshotOnlineState(): MinecraftSnapshotOnlineState {
+    if (state === "ready") return "online";
+    if (state === "starting" || state === "closing") return "unknown";
+    return "offline";
+  }
+
+  function captureSnapshot(options?: MinecraftSnapshotOptions): MinecraftObservationSnapshot {
+    const onlineState = snapshotOnlineState();
+    snapshotSeq += 1;
+    const capturedAt = now();
+    const bot = onlineState === "online" && active !== null ? active.bot : null;
+    const unavailableReason =
+      state === "starting" ? "starting" : state === "closing" ? "closing" : "offline";
+    const input: CaptureMinecraftSnapshotInput = {
+      bot,
+      onlineState,
+      capturedAt,
+      captureId: `${ADAPTER_ID}:${ownerToken}:${sourceEpoch}:${capturedAt}:${snapshotSeq}`,
+      snapshotSeq,
+      sourceId: ADAPTER_ID,
+      sourceEpoch,
+      environmentRevision: environmentRevision(),
+      worldIdentity,
+      dimension: onlineState === "online" ? observedDimension : UNKNOWN_DIMENSION,
+      observedGameVersion: observedVersion,
+      configuredGameVersion: settings.version,
+      selfEntityId: null,
+      ...(onlineState === "online" ? {} : { unavailableReason }),
+      ...(options === undefined ? {} : { options }),
+    };
+    return captureMinecraftSnapshot(input);
+  }
+
   function environmentSnapshot(): AdapterEnvironmentSnapshot {
     const identity = readEnvironmentIdentity();
     return Object.freeze({
@@ -549,7 +837,7 @@ export function createMinecraftAdapter(
         else resolve();
       };
 
-      let created: MinecraftBot;
+      let created: MinecraftOwnedBot;
       try {
         created = createBot({
           host: settings.host,
@@ -559,7 +847,7 @@ export function createMinecraftAdapter(
           auth: "offline",
           viewDistance: 32,
           respawn: false,
-        });
+        }) as MinecraftOwnedBot;
       } catch (error) {
         const message = `createBot failed: ${describeReason(error)}`;
         failInitialize(new MinecraftAdapterError("create_failed", message, { cause: error }));
@@ -569,7 +857,9 @@ export function createMinecraftAdapter(
       suppressImplicitRespawn(created);
       sourceEpoch += 1;
       observedDimension = UNKNOWN_DIMENSION;
-      observedVersion = isNonEmptyString(created.version) ? created.version : null;
+      observedVersion = null;
+      lastHealth = null;
+      lastFood = null;
       ownedBot = created;
       const connection = createConnection(created);
       active = connection;
@@ -596,13 +886,16 @@ export function createMinecraftAdapter(
 
   function shutdown(): Promise<void> {
     if (shutdownAttempt) return shutdownAttempt;
+    eventsClosing = true;
     if (closedBy === null) closedBy = "owner";
     if (state === "idle") {
       state = "ended";
+      ownerEventSource.shutdown();
       return Promise.resolve();
     }
     if (connectionEnded || !ownedBot) {
       state = "ended";
+      ownerEventSource.shutdown();
       return Promise.resolve();
     }
 
@@ -621,9 +914,41 @@ export function createMinecraftAdapter(
     const wait = waitForEnd();
     requestTermination("disconnect.quitting");
     shutdownAttempt = wait.finally(() => {
+      ownerEventSource.shutdown();
       shutdownAttempt = null;
     });
     return shutdownAttempt;
+  }
+
+  function clockOnlineState(): MinecraftClockOnlineState {
+    if (state === "ready") return "online";
+    if (state === "starting" || state === "closing") return "unknown";
+    return "offline";
+  }
+
+  function sampleGameClock(): MinecraftGameClockSample {
+    const onlineState = clockOnlineState();
+    const bot = onlineState === "online" && active !== null ? active.bot : null;
+    const time = recordOrNull(bot?.time);
+    const reading: MinecraftClockReading = {
+      onlineState,
+      sourceEpoch,
+      dimension: onlineState === "online" ? observedDimension : UNKNOWN_DIMENSION,
+      worldAgeTicks: time?.age ?? null,
+      dayTime: time?.timeOfDay ?? null,
+      worldDay: time?.day ?? null,
+      isDay: time?.isDay ?? null,
+      doDaylightCycle: time?.doDaylightCycle ?? null,
+    };
+    return gameClock.sample(reading, now());
+  }
+
+  function createEventNormalizer(sessionId: string): GameEventNormalizer {
+    return createMinecraftEventNormalizer({
+      sourceId: ADAPTER_ID,
+      gameId: GAME_ID,
+      sessionId,
+    });
   }
 
   const coreView: GameAdapterPort = Object.freeze({
@@ -638,6 +963,10 @@ export function createMinecraftAdapter(
     initialize,
     shutdown,
     readEnvironmentIdentity,
+    captureSnapshot,
+    sampleGameClock,
+    eventSource,
+    createEventNormalizer,
     getSkillAdapterPort,
   };
 }

@@ -1,0 +1,383 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
+import { MINECRAFT_EVENT_TYPES, type MinecraftRawEvent } from "../src/events/source.ts";
+import type { GameSignal } from "@ludens/core/events";
+
+const NOW = 1_700_000_000_000;
+
+function rawEvents(): {
+  readonly events: MinecraftRawEvent[];
+  subscribe(adapter: ReturnType<typeof createAdapter>): Promise<() => void>;
+} {
+  const events: MinecraftRawEvent[] = [];
+  return {
+    events,
+    async subscribe(adapter) {
+      return adapter.eventSource.subscribe((raw) => {
+        events.push(raw as MinecraftRawEvent);
+      });
+    },
+  };
+}
+
+test("the owner manifest declares the implemented event surface", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport);
+  assert.deepEqual(adapter.manifest.eventTypes, [...MINECRAFT_EVENT_TYPES]);
+  assert.deepEqual(adapter.manifest.capabilities, [
+    "observation.snapshot",
+    "observation.event_source",
+    "observation.game_clock",
+  ]);
+});
+
+test("connection, player and chat facts carry stable source identity", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, { health: 20, food: 20, username: "Curio" });
+  bot.emit("health");
+  Object.assign(bot, { health: 14, food: 18 });
+  bot.emit("health");
+  bot.emit("death");
+  bot.emit("chat", "Alex", "hello");
+  bot.emit("respawn");
+
+  assert.deepEqual(
+    source.events.map((event) => event.facts.type),
+    [
+      "connection.spawned",
+      "player.health_changed",
+      "player.health_changed",
+      "player.death",
+      "chat.message",
+      "player.respawned",
+    ]
+  );
+  const spawnedEvent = source.events[0];
+  assert.equal(spawnedEvent?.sourceId, "minecraft-mineflayer");
+  assert.match(
+    spawnedEvent?.sourceEpoch ?? "",
+    /^minecraft-mineflayer:[0-9a-f-]{36}:epoch:1$/
+  );
+  assert.match(
+    spawnedEvent?.sourceEventId ?? "",
+    /^minecraft-mineflayer:[0-9a-f-]{36}:1:1$/
+  );
+  assert.equal(spawnedEvent?.sequence, 1);
+  assert.equal(spawnedEvent?.receivedAt, NOW);
+  assert.deepEqual(spawnedEvent?.facts, {
+    type: "connection.spawned",
+    username: "Ludens",
+    dimension: "overworld",
+    gameVersion: "1.20.1",
+  });
+  const health = source.events[1]?.facts;
+  assert.deepEqual(health, {
+    type: "player.health_changed",
+    health: 20,
+    food: 20,
+    previousHealth: null,
+    previousFood: null,
+  });
+  assert.deepEqual(source.events[2]?.facts, {
+    type: "player.health_changed",
+    health: 14,
+    food: 18,
+    previousHealth: 20,
+    previousFood: 20,
+  });
+  assert.deepEqual(source.events[3]?.facts, { type: "player.death" });
+  assert.deepEqual(source.events[4]?.facts, {
+    type: "chat.message",
+    username: "Alex",
+    text: "hello",
+  });
+  assert.deepEqual(source.events[5]?.facts, {
+    type: "player.respawned",
+    dimension: "overworld",
+  });
+
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const signals = source.events
+    .map((event) => normalizer.normalize(event))
+    .filter((signal): signal is GameSignal => signal !== null && !Array.isArray(signal));
+  assert.equal(signals.length, source.events.length);
+  assert.equal(signals.every((signal) => signal.sessionId === "session-1"), true);
+  assert.equal(signals.every((signal) => signal.source === "minecraft-mineflayer"), true);
+});
+
+test("dimension changes rotate the source epoch before the fact is emitted", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, { game: { dimension: "the_nether" } });
+
+  assert.match(adapter.eventSource.capabilities?.sourceEpoch ?? "", /^minecraft-mineflayer:[0-9a-f-]{36}:epoch:1$/);
+  bot.emit("game");
+  assert.match(adapter.eventSource.capabilities?.sourceEpoch ?? "", /^minecraft-mineflayer:[0-9a-f-]{36}:epoch:2$/);
+  const dimension = source.events.at(-1);
+  assert.deepEqual(dimension?.facts, {
+    type: "connection.dimension_changed",
+    from: "overworld",
+    to: "the_nether",
+  });
+  assert.match(dimension?.sourceEpoch ?? "", /^minecraft-mineflayer:[0-9a-f-]{36}:epoch:2$/);
+  assert.equal(dimension?.sequence, 1);
+
+  const count = source.events.length;
+  bot.emit("end", "socket closed");
+  assert.equal(source.events.at(-1)?.facts.type, "connection.ended");
+  assert.equal(source.events.at(-1)?.sequence, 2);
+  bot.emit("spawn");
+  bot.emit("death");
+  bot.emit("game");
+  assert.equal(source.events.length, count + 1, "retired connection facts are dropped");
+  await adapter.shutdown();
+});
+
+test("entity and hurt facts are bounded, self-excluding and radius-scoped", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    entities: {},
+  });
+
+  bot.emit("entitySpawn", {
+    id: 7,
+    name: "zombie",
+    type: "hostile",
+    position: { x: 3.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entitySpawn", {
+    id: 8,
+    name: "far",
+    type: "passive",
+    position: { x: 40, y: 64, z: 0.5 },
+  });
+  bot.emit("entitySpawn", {
+    id: 1,
+    name: "self",
+    type: "player",
+    position: { x: 0.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entitySpawn", {
+    id: 9,
+    name: "item",
+    type: "object",
+    position: { x: 1.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entityGone", {
+    id: 7,
+    name: "zombie",
+    type: "hostile",
+    position: { x: 3.5, y: 64, z: 0.5 },
+  });
+  Object.assign(bot, { health: 16 });
+  bot.emit("entityHurt", bot.entity, {
+    id: 7,
+    name: "zombie",
+    type: "hostile",
+    position: { x: 3.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entityHurt", { id: 9, name: "item", type: "object" }, null);
+  bot.emit("health");
+
+  assert.deepEqual(
+    source.events.map((event) => event.facts.type),
+    [
+      "connection.spawned",
+      "entity.spawned",
+      "entity.removed",
+      "player.hurt",
+      "player.health_changed",
+    ]
+  );
+  const appeared = source.events[1]?.facts;
+  assert.equal(appeared.type, "entity.spawned");
+  assert.equal(appeared.type === "entity.spawned" && appeared.entity.entityId, "7");
+  assert.equal(appeared.type === "entity.spawned" && appeared.entity.distance, 3);
+  const hurt = source.events[3]?.facts;
+  assert.equal(hurt.type, "player.hurt");
+  assert.equal(hurt.type === "player.hurt" && hurt.sourceName, "zombie");
+  assert.equal(hurt.type === "player.hurt" && hurt.health, 16);
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end");
+  await closing;
+});
+
+test("the owner view hides record/shutdown and two owners get distinct source epochs", async () => {
+  const first = createTransport();
+  const firstAdapter = createAdapter(first, { now: () => NOW });
+  const firstSource = rawEvents();
+  await firstSource.subscribe(firstAdapter);
+  await start(firstAdapter, first);
+
+  const second = createTransport();
+  const secondAdapter = createAdapter(second, { now: () => NOW });
+  const secondSource = rawEvents();
+  await secondSource.subscribe(secondAdapter);
+  await start(secondAdapter, second);
+
+  assert.equal("record" in firstAdapter.eventSource, false);
+  assert.equal("shutdown" in firstAdapter.eventSource, false);
+  assert.notEqual(
+    firstSource.events[0]?.sourceEpoch,
+    secondSource.events[0]?.sourceEpoch
+  );
+  assert.notEqual(
+    firstSource.events[0]?.sourceEventId,
+    secondSource.events[0]?.sourceEventId
+  );
+
+  for (const entry of [first, second]) {
+    const adapter = entry === first ? firstAdapter : secondAdapter;
+    const closing = adapter.shutdown();
+    entry.bots[0].emit("end");
+    await closing;
+  }
+});
+
+test("configured and observed game versions stay distinct", async () => {
+  const transport = createTransport("injected", { version: "1.20.2" });
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+
+  const initialized = adapter.initialize();
+  assert.equal(adapter.readEnvironmentIdentity().gameVersion.value, "1.20.1");
+  transport.bots[0].emit("spawn");
+  await initialized;
+  assert.equal(adapter.readEnvironmentIdentity().gameVersion.value, "1.20.2");
+  const spawned = source.events[0]?.facts;
+  assert.equal(spawned?.type === "connection.spawned" && spawned.gameVersion, "1.20.2");
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end");
+  await closing;
+});
+
+test("owner shutdown stops event delivery, and no events exist before initialize", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+
+  transport.bots.length = 0;
+  assert.equal(source.events.length, 0);
+  const closing = adapter.shutdown();
+  await closing;
+  assert.equal(source.events.length, 0);
+
+  const secondTransport = createTransport();
+  const second = createAdapter(secondTransport, { now: () => NOW });
+  const secondSource = rawEvents();
+  await secondSource.subscribe(second);
+  await start(second, secondTransport);
+  const before = secondSource.events.length;
+  const stopping = second.shutdown();
+  secondTransport.bots[0].emit("death");
+  secondTransport.bots[0].emit("end", "disconnect.quitting");
+  await stopping;
+  assert.equal(secondSource.events.length, before + 1);
+  assert.equal(secondSource.events.at(-1)?.facts.type, "connection.ended");
+  assert.equal(second.eventSource.isShutdown(), true);
+});
+
+test("spawn uses the observed username and pre-spawn game facts stay silent", async () => {
+  const transport = createTransport("injected", { username: "Curio" });
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+
+  const initialized = adapter.initialize();
+  const bot = transport.bots[0];
+  Object.assign(bot, { game: { dimension: "overworld" } });
+  bot.emit("game");
+  bot.emit("spawn");
+  await initialized;
+
+  const spawned = source.events[0]?.facts;
+  assert.equal(spawned?.type, "connection.spawned");
+  assert.equal(spawned?.type === "connection.spawned" && spawned.username, "Curio");
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});
+
+test("kicked facts are recorded before the connection is retired", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+
+  const initialized = adapter.initialize();
+  transport.bots[0].emit("kicked", "whitelist");
+  await assert.rejects(initialized, (error: unknown) => {
+    return (error as { code?: string }).code === "kicked";
+  });
+  assert.deepEqual(source.events.at(-1)?.facts, {
+    type: "connection.kicked",
+    reason: "whitelist",
+  });
+  assert.match(
+    source.events.at(-1)?.sourceEpoch ?? "",
+    /^minecraft-mineflayer:[0-9a-f-]{36}:epoch:1$/
+  );
+});
+
+test("malformed event inputs are dropped and missing metadata stays null", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, { entity: { id: 1.5, position: {} } });
+
+  bot.emit("entitySpawn", {
+    id: 2,
+    name: "cow",
+    type: "passive",
+    position: { x: 1, y: 64, z: 0 },
+  });
+  bot.emit("entitySpawn", null);
+  bot.emit("entitySpawn", 42);
+  bot.emit("entityGone", { id: 3 });
+  bot.emit("entityHurt", bot.entity, null);
+  bot.emit("chat", null, "hello");
+
+  assert.deepEqual(
+    source.events.map((event) => event.facts.type),
+    ["connection.spawned", "player.hurt", "chat.message"]
+  );
+  assert.deepEqual(source.events[1]?.facts, {
+    type: "player.hurt",
+    health: null,
+    sourceEntityId: null,
+    sourceName: null,
+  });
+  assert.deepEqual(source.events[2]?.facts, {
+    type: "chat.message",
+    username: null,
+    text: "hello",
+  });
+
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});

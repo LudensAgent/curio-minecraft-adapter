@@ -1,0 +1,561 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  createSessionEventBinding,
+  type GameSignal,
+  type PublishResult,
+  type SessionEventDiagnostic,
+} from "@ludens/core/events";
+
+import {
+  createMinecraftEventNormalizer,
+  createMinecraftEventSource,
+  minecraftEntityFact,
+  type MinecraftEventFacts,
+  type MinecraftRawEvent,
+} from "../src/events/source.ts";
+
+const SOURCE_ID = "minecraft-mineflayer";
+const GAME_ID = "minecraft";
+const SESSION_ID = "session-1";
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+const FACT_CASES: ReadonlyArray<{
+  readonly facts: MinecraftEventFacts;
+  readonly summary: string;
+  readonly urgency: string;
+}> = [
+  {
+    facts: {
+      type: "connection.spawned",
+      username: "Curio",
+      dimension: "overworld",
+      gameVersion: "1.20.1",
+    },
+    summary: "player Curio spawned in overworld",
+    urgency: "low",
+  },
+  {
+    facts: {
+      type: "connection.spawned",
+      username: null,
+      dimension: "the_nether",
+      gameVersion: null,
+    },
+    summary: "player spawned in the_nether",
+    urgency: "low",
+  },
+  {
+    facts: { type: "connection.ended", reason: null },
+    summary: "connection ended",
+    urgency: "high",
+  },
+  {
+    facts: { type: "connection.ended", reason: "socket closed" },
+    summary: "connection ended: socket closed",
+    urgency: "high",
+  },
+  {
+    facts: { type: "connection.kicked", reason: "whitelist" },
+    summary: "connection kicked: whitelist",
+    urgency: "high",
+  },
+  {
+    facts: { type: "connection.dimension_changed", from: "overworld", to: "the_nether" },
+    summary: "dimension changed from overworld to the_nether",
+    urgency: "normal",
+  },
+  {
+    facts: {
+      type: "entity.spawned",
+      entity: {
+        entityId: "7",
+        name: "zombie",
+        type: "hostile",
+        position: { x: 1, y: 64, z: 0 },
+        distance: 2.83,
+      },
+    },
+    summary: "zombie appeared 2.8 blocks away",
+    urgency: "low",
+  },
+  {
+    facts: {
+      type: "entity.spawned",
+      entity: { entityId: "7", name: null, type: null, position: null, distance: null },
+    },
+    summary: "entity 7 appeared",
+    urgency: "low",
+  },
+  {
+    facts: {
+      type: "entity.removed",
+      entity: { entityId: "7", name: "zombie", type: "hostile", position: null, distance: null },
+    },
+    summary: "zombie is no longer tracked by the client",
+    urgency: "low",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: 14,
+      food: 18,
+      previousHealth: 20,
+      previousFood: 18,
+    },
+    summary: "player health changed from 20 to 14",
+    urgency: "normal",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: 20,
+      food: 12,
+      previousHealth: 20,
+      previousFood: 18,
+    },
+    summary: "player food changed from 18 to 12",
+    urgency: "normal",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: 20,
+      food: null,
+      previousHealth: 20,
+      previousFood: null,
+    },
+    summary: "player health is 20",
+    urgency: "normal",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: null,
+      food: 18,
+      previousHealth: null,
+      previousFood: null,
+    },
+    summary: "player food is 18",
+    urgency: "normal",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: null,
+      food: null,
+      previousHealth: null,
+      previousFood: null,
+    },
+    summary: "player health update had no reported values",
+    urgency: "normal",
+  },
+  {
+    facts: { type: "player.hurt", health: 16, sourceEntityId: "9", sourceName: "zombie" },
+    summary: "player was hurt by zombie; health is 16",
+    urgency: "normal",
+  },
+  {
+    facts: { type: "player.hurt", health: null, sourceEntityId: null, sourceName: null },
+    summary: "player was hurt",
+    urgency: "normal",
+  },
+  { facts: { type: "player.death" }, summary: "player died", urgency: "high" },
+  {
+    facts: { type: "player.respawned", dimension: "overworld" },
+    summary: "server respawned player in overworld",
+    urgency: "low",
+  },
+  {
+    facts: { type: "chat.message", username: "Alex", text: "hello" },
+    summary: "chat from Alex: hello",
+    urgency: "normal",
+  },
+  {
+    facts: { type: "chat.message", username: null, text: "x".repeat(600) },
+    summary: `chat from unknown: ${"x".repeat(511)}…`,
+    urgency: "normal",
+  },
+];
+
+test("source identity, epoch and sequence are stable and reset on epoch handover", async () => {
+  let epoch = 1;
+  let now = 1_000;
+  const source = createMinecraftEventSource({
+    sourceId: SOURCE_ID,
+    sourceInstanceId: "owner-1",
+    readEpoch: () => epoch,
+    now: () => now,
+  });
+  const received: MinecraftRawEvent[] = [];
+  const unsubscribe = await source.subscribe((raw) => {
+    received.push(raw as MinecraftRawEvent);
+  });
+
+  source.record({
+    type: "connection.spawned",
+    username: "Curio",
+    dimension: "overworld",
+    gameVersion: "1.20.1",
+  });
+  now = 1_001;
+  source.record({ type: "player.death" });
+
+  assert.equal(source.id, SOURCE_ID);
+  assert.equal(source.capabilities.sourceEpoch, `${SOURCE_ID}:owner-1:epoch:1`);
+  assert.equal(source.capabilities.supportsReplay, false);
+  assert.equal(source.replay, undefined);
+  assert.deepEqual(received[0], {
+    sourceId: SOURCE_ID,
+    sourceEpoch: `${SOURCE_ID}:owner-1:epoch:1`,
+    sourceEventId: `${SOURCE_ID}:owner-1:1:1`,
+    sequence: 1,
+    receivedAt: 1_000,
+    facts: {
+      type: "connection.spawned",
+      username: "Curio",
+      dimension: "overworld",
+      gameVersion: "1.20.1",
+    },
+  });
+  assert.equal(received[1]?.sequence, 2);
+  assert.equal(received[1]?.receivedAt, 1_001);
+
+  epoch = 2;
+  assert.equal(source.capabilities.sourceEpoch, `${SOURCE_ID}:owner-1:epoch:2`);
+  source.record({ type: "connection.dimension_changed", from: "overworld", to: "the_nether" });
+  assert.equal(received[2]?.sourceEpoch, `${SOURCE_ID}:owner-1:epoch:2`);
+  assert.equal(received[2]?.sourceEventId, `${SOURCE_ID}:owner-1:2:1`);
+  assert.equal(received[2]?.sequence, 1);
+
+  unsubscribe();
+  unsubscribe();
+  source.record({ type: "player.death" });
+  assert.equal(received.length, 3);
+});
+
+test("listener failures are isolated and shutdown releases every subscription", async () => {
+  const errors: unknown[] = [];
+  const throwingObserver = createMinecraftEventSource({
+    sourceId: SOURCE_ID,
+    sourceInstanceId: "owner-1",
+    readEpoch: () => 1,
+    now: () => 1_000,
+    onListenerError: () => {
+      throw new Error("observer failed");
+    },
+  });
+  await throwingObserver.subscribe(() => {
+    throw new Error("listener failed");
+  });
+  throwingObserver.record({ type: "player.death" });
+  await assert.rejects(
+    throwingObserver.subscribe(null as unknown as (raw: unknown) => void),
+    TypeError
+  );
+
+  const source = createMinecraftEventSource({
+    sourceId: SOURCE_ID,
+    sourceInstanceId: "owner-1",
+    readEpoch: () => 1,
+    now: () => 1_000,
+    onListenerError: (error) => errors.push(error),
+  });
+  const received: unknown[] = [];
+  await source.subscribe(() => {
+    throw new Error("sync listener failed");
+  });
+  await source.subscribe(() => Promise.reject(new Error("async listener failed")));
+  const unsubscribe = await source.subscribe((raw) => {
+    received.push(raw);
+  });
+
+  source.record({ type: "player.death" });
+  await nextTurn();
+  assert.equal(received.length, 1);
+  assert.equal(errors.length, 2);
+  assert.match(String(errors[0]), /sync listener failed/);
+  assert.match(String(errors[1]), /async listener failed/);
+
+  unsubscribe();
+  source.shutdown();
+  assert.equal(source.isShutdown(), true);
+  source.record({ type: "player.death" });
+  const late = await source.subscribe(() => {
+    throw new Error("must not receive events after shutdown");
+  });
+  late();
+  assert.equal(received.length, 1);
+});
+
+test("unsubscribe during dispatch prevents later delivery to the removed listener", async () => {
+  const source = createMinecraftEventSource({
+    sourceId: SOURCE_ID,
+    sourceInstanceId: "owner-1",
+    readEpoch: () => 1,
+    now: () => 1_000,
+  });
+  let secondReceived = 0;
+  let unsubscribeSecond: () => void = () => undefined;
+  await source.subscribe(() => {
+    unsubscribeSecond();
+  });
+  unsubscribeSecond = await source.subscribe(() => {
+    secondReceived += 1;
+  });
+  source.record({ type: "player.death" });
+  assert.equal(secondReceived, 0);
+  source.shutdown();
+});
+
+test("the normalizer binds the trusted session and maps every fact type", async () => {
+  let epoch = 1;
+  const source = createMinecraftEventSource({
+    sourceId: SOURCE_ID,
+    sourceInstanceId: "owner-1",
+    readEpoch: () => epoch,
+    now: () => 5_000,
+  });
+  const raws: MinecraftRawEvent[] = [];
+  await source.subscribe((raw) => {
+    raws.push(raw as MinecraftRawEvent);
+  });
+  for (const entry of FACT_CASES) source.record(entry.facts);
+
+  const normalizer = createMinecraftEventNormalizer({
+    sourceId: SOURCE_ID,
+    gameId: GAME_ID,
+    sessionId: SESSION_ID,
+  });
+  FACT_CASES.forEach((entry, index) => {
+    const signal = normalizer.normalize(raws[index]);
+    assert.ok(signal && !Array.isArray(signal));
+    assert.equal(signal.sessionId, SESSION_ID);
+    assert.equal(signal.gameId, GAME_ID);
+    assert.equal(signal.source, SOURCE_ID);
+    assert.equal(signal.type, entry.facts.type);
+    assert.equal(signal.category, entry.facts.type.split(".")[0]);
+    assert.equal(signal.summary, entry.summary);
+    assert.equal(signal.urgency, entry.urgency);
+    assert.equal(signal.timestamp, 5_000);
+    assert.equal(signal.sourceEpoch, `${SOURCE_ID}:owner-1:epoch:1`);
+    assert.equal(signal.sequence, index + 1);
+    assert.equal(signal.handlingHint, "passive");
+    assert.equal(signal.evidence?.source, "game_event");
+    assert.equal(signal.environmentBindingId, undefined);
+  });
+
+  const signal = normalizer.normalize(raws[0]);
+  assert.ok(signal && !Array.isArray(signal));
+  assert.deepEqual(signal.payload, FACT_CASES[0]?.facts);
+  const chat = normalizer.normalize(raws[raws.length - 1]);
+  assert.ok(chat && !Array.isArray(chat));
+  assert.equal(
+    (chat.payload as { text: string }).text,
+    `${"x".repeat(511)}…`
+  );
+});
+
+test("the normalizer rejects malformed identity and unknown facts", () => {
+  const normalizer = createMinecraftEventNormalizer({
+    sourceId: SOURCE_ID,
+    gameId: GAME_ID,
+    sessionId: SESSION_ID,
+  });
+  const valid: MinecraftRawEvent = {
+    sourceId: SOURCE_ID,
+    sourceEpoch: `${SOURCE_ID}:owner-1:epoch:1`,
+    sourceEventId: `${SOURCE_ID}:owner-1:1:1`,
+    sequence: 1,
+    receivedAt: 5_000,
+    facts: { type: "player.death" },
+  };
+  assert.ok(normalizer.normalize(valid));
+  for (const raw of [
+    null,
+    {},
+    { ...valid, sourceId: "other-source" },
+    { ...valid, sourceEpoch: "" },
+    { ...valid, sourceEventId: "" },
+    { ...valid, sequence: 0 },
+    { ...valid, sequence: 1.5 },
+    { ...valid, receivedAt: Number.NaN },
+    { ...valid, facts: null },
+    { ...valid, facts: { type: "unknown.event" } },
+    { ...valid, facts: { type: "connection.spawned", username: null, gameVersion: null } },
+    { ...valid, facts: { type: "connection.ended", reason: 5 } },
+    { ...valid, facts: { type: "connection.kicked", reason: 5 } },
+    { ...valid, facts: { type: "connection.dimension_changed", from: "overworld" } },
+    { ...valid, facts: { type: "entity.spawned", entity: null } },
+    { ...valid, facts: { type: "entity.spawned", entity: { entityId: "1" } } },
+    {
+      ...valid,
+      facts: {
+        type: "entity.spawned",
+        entity: {
+          entityId: "1",
+          name: null,
+          type: null,
+          position: { x: 1 },
+          distance: null,
+        },
+      },
+    },
+    {
+      ...valid,
+      facts: {
+        type: "player.health_changed",
+        health: "20",
+        food: 20,
+        previousHealth: null,
+        previousFood: null,
+      },
+    },
+    {
+      ...valid,
+      facts: { type: "player.hurt", health: 1, sourceEntityId: null, sourceName: 5 },
+    },
+    { ...valid, facts: { type: "player.respawned", dimension: 5 } },
+    { ...valid, facts: { type: "chat.message", username: null, text: 5 } },
+  ]) {
+    assert.equal(normalizer.normalize(raw), null);
+  }
+  assert.ok(
+    normalizer.normalize({
+      ...valid,
+      facts: {
+        type: "entity.spawned",
+        entity: { entityId: "1", name: null, type: null, position: null, distance: null },
+      },
+    })
+  );
+
+  assert.throws(
+    () => createMinecraftEventNormalizer({ sourceId: SOURCE_ID, gameId: GAME_ID, sessionId: "" }),
+    TypeError
+  );
+  assert.throws(
+    () => createMinecraftEventNormalizer({ sourceId: "", gameId: GAME_ID, sessionId: SESSION_ID }),
+    TypeError
+  );
+  assert.throws(
+    () => createMinecraftEventNormalizer({ sourceId: SOURCE_ID, gameId: "", sessionId: SESSION_ID }),
+    TypeError
+  );
+  assert.throws(
+    () =>
+      createMinecraftEventSource({
+        sourceId: "",
+        sourceInstanceId: "owner-1",
+        readEpoch: () => 1,
+        now: () => 1,
+      }),
+    TypeError
+  );
+  assert.throws(
+    () =>
+      createMinecraftEventSource({
+        sourceId: SOURCE_ID,
+        sourceInstanceId: "",
+        readEpoch: () => 1,
+        now: () => 1,
+      }),
+    TypeError
+  );
+});
+
+test("SDK entities are reduced to bounded facts without a visibility claim", () => {
+  assert.equal(minecraftEntityFact(null, null), null);
+  assert.equal(minecraftEntityFact({}, null), null);
+  assert.equal(minecraftEntityFact({ id: 1.5 }, null), null);
+  assert.deepEqual(
+    minecraftEntityFact(
+      {
+        id: 7,
+        name: "zombie",
+        type: "hostile",
+        position: { x: 3, y: 64, z: 4 },
+      },
+      { x: 0, y: 64, z: 0 }
+    ),
+    {
+      entityId: "7",
+      name: "zombie",
+      type: "hostile",
+      position: { x: 3, y: 64, z: 4 },
+      distance: 5,
+    }
+  );
+  assert.deepEqual(minecraftEntityFact({ id: 7, position: { x: 1 } }, null), {
+    entityId: "7",
+    name: null,
+    type: null,
+    position: null,
+    distance: null,
+  });
+});
+
+test("Core session binding accepts the current epoch and rejects a stale handover until reconnect", async () => {
+  let epoch = 1;
+  const source = createMinecraftEventSource({
+    sourceId: SOURCE_ID,
+    sourceInstanceId: "owner-1",
+    readEpoch: () => epoch,
+    now: () => 5_000,
+  });
+  const normalizer = createMinecraftEventNormalizer({
+    sourceId: SOURCE_ID,
+    gameId: GAME_ID,
+    sessionId: SESSION_ID,
+  });
+  const published: GameSignal[] = [];
+  const diagnostics: SessionEventDiagnostic[] = [];
+  const publisher = {
+    async publishSignal(signal: GameSignal): Promise<PublishResult> {
+      published.push(signal);
+      return {
+        eventId: signal.id,
+        accepted: true,
+        duplicate: false,
+        queueSize: published.length,
+      };
+    },
+  };
+  const binding = createSessionEventBinding({
+    sessionId: SESSION_ID,
+    source,
+    normalizer,
+    publisher,
+    onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+  });
+
+  await binding.start();
+  source.record({ type: "player.death" });
+  await nextTurn();
+  assert.equal(published.length, 1);
+  assert.equal(binding.currentEpoch(), `${SOURCE_ID}:owner-1:epoch:1`);
+
+  epoch = 2;
+  source.record({ type: "player.respawned", dimension: "overworld" });
+  await nextTurn();
+  assert.equal(published.length, 1);
+  assert.deepEqual(
+    diagnostics.map((diagnostic) => diagnostic.kind),
+    ["stale_epoch"]
+  );
+
+  await binding.reconnect();
+  source.record({ type: "player.respawned", dimension: "overworld" });
+  await nextTurn();
+  assert.equal(published.length, 2);
+  assert.equal(binding.currentEpoch(), `${SOURCE_ID}:owner-1:epoch:2`);
+  assert.equal(published[1]?.sourceEpoch, `${SOURCE_ID}:owner-1:epoch:2`);
+  assert.equal(published[1]?.sequence, 2);
+
+  await binding.dispose();
+  assert.equal(source.isShutdown(), false, "Session dispose must not close the shared source");
+});

@@ -18,8 +18,24 @@ const EXPECTED_MANIFEST = {
   adapterId: "minecraft-mineflayer",
   gameId: "minecraft",
   extensionVersion: "0.1.0",
-  capabilities: [],
-  eventTypes: [],
+  capabilities: [
+    "observation.snapshot",
+    "observation.event_source",
+    "observation.game_clock",
+  ],
+  eventTypes: [
+    "connection.spawned",
+    "connection.ended",
+    "connection.kicked",
+    "connection.dimension_changed",
+    "entity.spawned",
+    "entity.removed",
+    "player.health_changed",
+    "player.hurt",
+    "player.death",
+    "player.respawned",
+    "chat.message",
+  ],
 };
 
 const EXPECTED_CREATE_OPTIONS: MinecraftCreateBotOptions = {

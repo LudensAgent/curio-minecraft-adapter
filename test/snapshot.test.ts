@@ -1,0 +1,340 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
+import type { MinecraftObservation } from "../src/index.ts";
+
+const NOW = 1_700_000_000_000;
+const SERVER = "127.0.0.1:25565";
+const REVISION = `minecraft-env:1:ready:overworld:${SERVER}`;
+
+function slotItem(name: string, count: number) {
+  return { name, count, maxDurability: null, durabilityUsed: null };
+}
+
+function inventorySlots(): Array<unknown> {
+  const slots: Array<unknown> = Array.from({ length: 46 }, () => null);
+  slots[36] = slotItem("oak_log", 3);
+  return slots;
+}
+
+function block(name: string, x: number, y: number, z: number) {
+  return { name, position: { x, y, z } };
+}
+
+function byKey(snapshot: {
+  observations: readonly MinecraftObservation[];
+}): Map<string, MinecraftObservation> {
+  return new Map(snapshot.observations.map((observation) => [observation.key, observation]));
+}
+
+test("a ready capture is bounded, source-labelled, and preserves exact values", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    entity: {
+      position: { x: 12.5, y: 64, z: -3.25 },
+      velocity: { x: 0.1, y: 0, z: -0.2 },
+      yaw: 0.5,
+      pitch: -0.2,
+      onGround: true,
+      eyeHeight: 1.62,
+      height: 1.8,
+    },
+    health: 18,
+    food: 17,
+    foodSaturation: 4.2,
+    oxygenLevel: 20,
+    isAlive: true,
+    inventory: { slots: inventorySlots() },
+    entities: {
+      "7": {
+        id: 7,
+        name: "zombie",
+        type: "hostile",
+        position: { x: 14.5, y: 64, z: -1.25 },
+      },
+      "9": {
+        id: 9,
+        name: "cow",
+        type: "passive",
+        position: { x: 40, y: 64, z: 0 },
+      },
+    },
+    blockAt: (position: { x: number; y: number; z: number }) =>
+      block(
+        position.y === 63 ? "stone" : "air",
+        position.x,
+        position.y,
+        position.z
+      ),
+    blockAtCursor: () => block("oak_planks", 12, 65, -5),
+    entityAtCursor: () => null,
+  });
+
+  const snapshot = adapter.captureSnapshot();
+
+  assert.match(snapshot.captureId, /^minecraft-mineflayer:[0-9a-f-]{36}:1:1700000000000:1$/);
+  assert.equal(snapshot.snapshotSeq, 1);
+  assert.equal(snapshot.capturedAt, NOW);
+  assert.equal(snapshot.sourceId, "minecraft-mineflayer");
+  assert.equal(snapshot.sourceEpoch, 1);
+  assert.equal(snapshot.environmentRevision, REVISION);
+  assert.equal(snapshot.worldIdentity, SERVER);
+  assert.equal(snapshot.dimension, "overworld");
+  assert.equal(snapshot.onlineState, "online");
+  assert.equal(snapshot.completeness, "complete");
+  assert.deepEqual(snapshot.scope, {
+    radius: 16,
+    maxEntities: 24,
+    maxInventorySlots: 46,
+    observations: snapshot.observations.length,
+    truncated: false,
+    domains: ["environment", "self", "inventory", "entities", "blocks"],
+  });
+
+  const observations = byKey(snapshot);
+  assert.equal(observations.size, snapshot.observations.length);
+  assert.deepEqual(observations.get("environment.online_state")?.value, {
+    type: "enum",
+    value: "online",
+    namespace: "minecraft",
+  });
+  assert.deepEqual(observations.get("environment.dimension")?.value, {
+    type: "string",
+    value: "overworld",
+  });
+  assert.deepEqual(observations.get("environment.game_version")?.value, {
+    type: "string",
+    value: "1.20.1",
+  });
+  assert.deepEqual(observations.get("environment.game_version_source")?.value, {
+    type: "enum",
+    value: "observed",
+    namespace: "minecraft",
+  });
+  assert.deepEqual(observations.get("self.position")?.value, {
+    type: "json",
+    schemaId: "minecraft.vec3.v1",
+    value: { x: 12.5, y: 64, z: -3.25 },
+  });
+  assert.equal(observations.get("self.position")?.origin, "local_sensor");
+  assert.deepEqual(observations.get("self.eye_position")?.value, {
+    type: "json",
+    schemaId: "minecraft.vec3.v1",
+    value: { x: 12.5, y: 65.62, z: -3.25 },
+  });
+  assert.deepEqual(observations.get("self.velocity")?.value, {
+    type: "json",
+    schemaId: "minecraft.vec3.v1",
+    value: { x: 0.1, y: 0, z: -0.2 },
+  });
+  assert.deepEqual(observations.get("self.yaw")?.value, { type: "number", value: 0.5, unit: "radian" });
+  assert.deepEqual(observations.get("self.pitch")?.value, { type: "number", value: -0.2, unit: "radian" });
+  assert.deepEqual(observations.get("self.on_ground")?.value, { type: "boolean", value: true });
+  assert.deepEqual(observations.get("self.health")?.value, { type: "number", value: 18 });
+  assert.equal(observations.get("self.health")?.origin, "reported");
+  assert.deepEqual(observations.get("self.food")?.value, { type: "number", value: 17 });
+  assert.deepEqual(observations.get("self.food_saturation")?.value, { type: "number", value: 4.2 });
+  assert.deepEqual(observations.get("self.oxygen")?.value, { type: "number", value: 20 });
+  assert.deepEqual(observations.get("self.alive")?.value, { type: "boolean", value: true });
+
+  assert.deepEqual(observations.get("inventory.slot.36")?.value, {
+    type: "json",
+    schemaId: "minecraft.inventory_slot.v1",
+    value: { name: "oak_log", count: 3 },
+  });
+  assert.equal(observations.get("inventory.slot.36")?.origin, "reported");
+  assert.deepEqual(observations.get("inventory.empty_slots")?.value, {
+    type: "number",
+    value: 45,
+  });
+
+  assert.deepEqual(observations.get("entity.7.type")?.value, {
+    type: "string",
+    value: "hostile",
+  });
+  assert.deepEqual(observations.get("entity.7.name")?.value, {
+    type: "string",
+    value: "zombie",
+  });
+  assert.deepEqual(observations.get("entity.7.position")?.value, {
+    type: "json",
+    schemaId: "minecraft.vec3.v1",
+    value: { x: 14.5, y: 64, z: -1.25 },
+  });
+  const distance = observations.get("entity.7.distance")?.value;
+  assert.equal(distance?.type, "number");
+  assert.ok(distance.type === "number" && Math.abs(distance.value - Math.sqrt(8)) < 1e-9);
+  assert.equal(observations.get("entity.7.distance")?.origin, "local_sensor");
+  assert.equal(observations.has("entity.9.type"), false, "entities beyond the radius are not sampled");
+
+  assert.deepEqual(observations.get("view.target_block")?.value, {
+    type: "json",
+    schemaId: "minecraft.block_hit.v1",
+    value: { name: "oak_planks", position: { x: 12, y: 65, z: -5 } },
+  });
+  assert.equal(observations.get("view.target_block")?.origin, "current_view");
+  assert.deepEqual(observations.get("view.target_entity")?.value, {
+    type: "enum",
+    value: "none",
+    namespace: "minecraft",
+  });
+  assert.deepEqual(observations.get("world.support_block")?.value, {
+    type: "string",
+    value: "stone",
+  });
+  assert.equal(observations.get("world.support_block")?.origin, "local_sensor");
+  assert.deepEqual(observations.get("world.body_cell_block")?.value, {
+    type: "string",
+    value: "air",
+  });
+  assert.deepEqual(observations.get("world.entities.count")?.value, {
+    type: "number",
+    value: 1,
+  });
+  assert.equal(snapshot.observations.every((observation) => observation.status === "observed"), true);
+});
+
+test("unavailable fields stay unknown and never become zero, false, or empty", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  Object.assign(transport.bots[0], {
+    entity: {
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+    },
+    blockAt: () => null,
+  });
+
+  const snapshot = adapter.captureSnapshot();
+  const observations = byKey(snapshot);
+
+  assert.equal(snapshot.completeness, "partial");
+  for (const key of [
+    "self.health",
+    "self.food",
+    "self.oxygen",
+    "self.alive",
+    "inventory.slots",
+    "world.entities",
+    "view.target_block",
+  ]) {
+    assert.equal(observations.get(key)?.status, "unknown", key);
+    assert.equal("value" in (observations.get(key) ?? {}), false, `${key} must not carry a value`);
+  }
+  assert.equal(observations.get("world.support_block")?.status, "not_loaded");
+  assert.equal(observations.get("world.body_cell_block")?.status, "not_loaded");
+});
+
+test("a capture outside a ready connection reports unavailable, not offline world facts", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+
+  const idle = adapter.captureSnapshot();
+  assert.equal(idle.onlineState, "offline");
+  assert.equal(idle.completeness, "unavailable");
+  assert.match(idle.captureId, /^minecraft-mineflayer:[0-9a-f-]{36}:0:1700000000000:1$/);
+  const idleObservations = byKey(idle);
+  assert.deepEqual(idleObservations.get("environment.online_state")?.value, {
+    type: "enum",
+    value: "offline",
+    namespace: "minecraft",
+  });
+  for (const key of [
+    "self.position",
+    "self.eye_position",
+    "self.health",
+    "inventory.slots",
+    "world.entities.count",
+    "view.target_block",
+  ]) {
+    assert.equal(idleObservations.get(key)?.status, "not_loaded", key);
+    assert.equal("value" in (idleObservations.get(key) ?? {}), false, key);
+  }
+
+  await start(adapter, transport);
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end");
+  await closing;
+  const ended = adapter.captureSnapshot();
+  assert.equal(ended.sourceEpoch, 2);
+  assert.equal(ended.onlineState, "offline");
+  assert.equal(ended.completeness, "unavailable");
+  assert.match(ended.captureId, /^minecraft-mineflayer:[0-9a-f-]{36}:2:1700000000000:2$/);
+});
+
+test("entity sampling is bounded by radius and count and reports truncation", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const entities: Record<string, unknown> = {};
+  for (let index = 0; index < 100; index += 1) {
+    entities[String(index)] = {
+      id: index,
+      name: `mob_${index}`,
+      type: "passive",
+      position: { x: 0.5 + index, y: 64, z: 0.5 },
+    };
+  }
+  Object.assign(transport.bots[0], {
+    entity: { position: { x: 0.5, y: 64, z: 0.5 }, onGround: true },
+    entities,
+    blockAt: () => block("stone", 0, 63, 0),
+    blockAtCursor: () => null,
+    entityAtCursor: () => null,
+  });
+
+  const snapshot = adapter.captureSnapshot({ radius: 16, maxEntities: 3 });
+  const entityIds = new Set(
+    snapshot.observations
+      .filter((observation) => observation.subject.kind === "entity")
+      .map((observation) => observation.subject.kind === "entity" ? observation.subject.entityId : "")
+  );
+  assert.deepEqual([...entityIds].sort(), ["0", "1", "2"]);
+  assert.equal(snapshot.scope.truncated, true);
+  assert.equal(snapshot.scope.radius, 16);
+  assert.equal(snapshot.scope.maxEntities, 3);
+  assert.equal(snapshot.completeness, "partial");
+
+  assert.throws(() => adapter.captureSnapshot({ radius: 0 }), TypeError);
+  assert.throws(() => adapter.captureSnapshot({ maxEntities: 65 }), TypeError);
+});
+
+test("a closing connection is unknown until the SDK confirms end", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+
+  const closing = adapter.shutdown();
+  const during = adapter.captureSnapshot();
+  assert.equal(during.onlineState, "unknown");
+  assert.equal(during.completeness, "unavailable");
+  assert.equal(byKey(during).get("environment.online_state")?.value?.type, "enum");
+  assert.equal(
+    during.observations
+      .filter((observation) => observation.status === "not_loaded")
+      .every((observation) => observation.method === "connection.closing"),
+    true
+  );
+
+  transport.bots[0].emit("end");
+  await closing;
+  const ended = adapter.captureSnapshot();
+  assert.equal(ended.onlineState, "offline");
+});
+
+test("capture ids include an owner instance token and do not collide across owners", () => {
+  const first = createAdapter(createTransport(), { now: () => NOW });
+  const second = createAdapter(createTransport(), { now: () => NOW });
+  const firstCapture = first.captureSnapshot();
+  const secondCapture = second.captureSnapshot();
+  assert.notEqual(firstCapture.captureId, secondCapture.captureId);
+  assert.equal(firstCapture.captureId.split(":")[1]?.length, 36);
+});

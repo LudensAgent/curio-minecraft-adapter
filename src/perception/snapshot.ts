@@ -1,0 +1,1354 @@
+/**
+ * Bounded Minecraft observation snapshots.
+ *
+ * A snapshot is one read-only sample of the current connection and the
+ * currently loaded world view. It is not the authoritative world state, not a
+ * persistent map, and not an event history. Every sampled fact carries its
+ * origin, sampling method and time; unavailable fields stay unknown or
+ * not-loaded instead of becoming zero, false, or an empty collection.
+ *
+ * The owner passes only the narrow SDK view defined here. The Mineflayer bot,
+ * its client and its private caches never leave the package.
+ */
+
+export interface MinecraftVec3 {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export interface MinecraftBlockPosition {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+/** Where a sampled fact came from. Never inferred from the field name. */
+export type MinecraftObservationOrigin =
+  | "current_view"
+  | "local_sensor"
+  | "touch_or_interaction"
+  | "historical_map"
+  | "reported"
+  | "inferred";
+
+/**
+ * `stale` is part of the vocabulary but is not emitted by B04: the adapter
+ * never carries a value forward from an earlier capture. A future cache-backed
+ * source must label carried values `stale` rather than re-asserting them.
+ */
+export type MinecraftObservationStatus =
+  | "observed"
+  | "unknown"
+  | "not_loaded"
+  | "stale";
+
+export type MinecraftObservationValue =
+  | { readonly type: "boolean"; readonly value: boolean }
+  | { readonly type: "number"; readonly value: number; readonly unit?: string }
+  | { readonly type: "string"; readonly value: string }
+  | { readonly type: "enum"; readonly value: string; readonly namespace?: string }
+  | { readonly type: "json"; readonly schemaId: string; readonly value: unknown };
+
+export type MinecraftObservationSubject =
+  | { readonly kind: "self" }
+  | { readonly kind: "world" }
+  | { readonly kind: "entity"; readonly entityId: string }
+  | { readonly kind: "block"; readonly position: MinecraftBlockPosition };
+
+/** Deterministic rule metadata for an `inferred` (rule-derived) sample. */
+export interface MinecraftObservationDerivation {
+  readonly ruleId: string;
+  readonly ruleVersion: string;
+  /** Evidence refs (observation keys) used as rule inputs. */
+  readonly inputRefs: readonly string[];
+}
+
+export interface MinecraftObservation {
+  /** Stable within one capture; unique across the snapshot. */
+  readonly key: string;
+  readonly subject: MinecraftObservationSubject;
+  readonly property: {
+    readonly namespace: "minecraft";
+    readonly name: string;
+  };
+  readonly status: MinecraftObservationStatus;
+  /** Present only when status is `observed`. */
+  readonly value?: MinecraftObservationValue;
+  readonly origin: MinecraftObservationOrigin;
+  readonly observedAt: number;
+  /** SDK field or bounded derivation that produced this sample. */
+  readonly method: string;
+  /** Stable evidence reference inside this capture; equals `key`. */
+  readonly evidenceRef: string;
+  /** Bounded SDK failure text for an unknown sample, when one was thrown. */
+  readonly diagnostic?: string;
+  /** Required when origin is `inferred`; absent otherwise. */
+  readonly derivation?: MinecraftObservationDerivation;
+}
+
+export type MinecraftSnapshotCompleteness =
+  | "complete"
+  | "partial"
+  | "unavailable";
+
+export type MinecraftSnapshotOnlineState = "online" | "offline" | "unknown";
+
+export type MinecraftObservationDomain =
+  | "environment"
+  | "self"
+  | "inventory"
+  | "entities"
+  | "blocks";
+
+export interface MinecraftSnapshotScope {
+  readonly radius: number;
+  readonly maxEntities: number;
+  readonly maxInventorySlots: number;
+  readonly observations: number;
+  readonly truncated: boolean;
+  readonly domains: readonly MinecraftObservationDomain[];
+}
+
+export interface MinecraftObservationSnapshot {
+  readonly captureId: string;
+  readonly snapshotSeq: number;
+  readonly capturedAt: number;
+  readonly sourceId: string;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+  /** Adapter-private world description; never an L5 worldId/generation. */
+  readonly worldIdentity: string;
+  readonly dimension: string;
+  readonly onlineState: MinecraftSnapshotOnlineState;
+  readonly scope: MinecraftSnapshotScope;
+  readonly completeness: MinecraftSnapshotCompleteness;
+  readonly observations: readonly MinecraftObservation[];
+}
+
+export interface MinecraftSnapshotOptions {
+  /** Local Euclidean sampling radius in blocks. Defaults to 16 (max 32). */
+  readonly radius?: number;
+  /** Maximum nearby entities sampled. Defaults to 24 (max 64). */
+  readonly maxEntities?: number;
+}
+
+/** The SDK surface needed to build a snapshot. */
+export interface MinecraftSnapshotBotView {
+  readonly entity?: unknown;
+  readonly health?: unknown;
+  readonly food?: unknown;
+  readonly foodSaturation?: unknown;
+  readonly oxygenLevel?: unknown;
+  readonly isAlive?: unknown;
+  readonly inventory?: unknown;
+  readonly entities?: unknown;
+  readonly username?: unknown;
+  blockAt?(position: MinecraftBlockPosition): unknown;
+  blockAtCursor?(maxDistance?: number): unknown;
+  entityAtCursor?(maxDistance?: number): unknown;
+}
+
+export interface CaptureMinecraftSnapshotInput {
+  readonly bot: MinecraftSnapshotBotView | null;
+  readonly onlineState: MinecraftSnapshotOnlineState;
+  readonly capturedAt: number;
+  readonly captureId: string;
+  readonly snapshotSeq: number;
+  readonly sourceId: string;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+  readonly worldIdentity: string;
+  readonly dimension: string;
+  readonly observedGameVersion: string | null;
+  readonly configuredGameVersion: string;
+  readonly selfEntityId: number | null;
+  /** Why a non-online capture has no world view; defaults to offline. */
+  readonly unavailableReason?: "starting" | "closing" | "offline";
+  readonly options?: MinecraftSnapshotOptions;
+}
+
+const DEFAULT_RADIUS = 16;
+const MAX_RADIUS = 32;
+const DEFAULT_MAX_ENTITIES = 24;
+const MAX_ENTITIES = 64;
+const MAX_INVENTORY_SLOTS = 46;
+const MAX_OBSERVATIONS = 200;
+const CURSOR_DISTANCE = 4;
+const SNAPSHOT_DOMAINS: readonly MinecraftObservationDomain[] = Object.freeze([
+  "environment",
+  "self",
+  "inventory",
+  "entities",
+  "blocks",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function finiteNumberOrNull(value: unknown): number | null {
+  return isFiniteNumber(value) ? value : null;
+}
+
+function nonEmptyStringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function isVec3(value: unknown): value is MinecraftVec3 {
+  return (
+    isRecord(value) &&
+    isFiniteNumber(value.x) &&
+    isFiniteNumber(value.y) &&
+    isFiniteNumber(value.z)
+  );
+}
+
+function vec3OrNull(value: unknown): MinecraftVec3 | null {
+  return isVec3(value) ? Object.freeze({ x: value.x, y: value.y, z: value.z }) : null;
+}
+
+function blockPositionOf(value: unknown): MinecraftBlockPosition | null {
+  if (!isRecord(value)) return null;
+  const position = value.position;
+  if (!isRecord(position)) return null;
+  if (!isFiniteNumber(position.x) || !isFiniteNumber(position.y) || !isFiniteNumber(position.z)) {
+    return null;
+  }
+  return Object.freeze({
+    x: Math.trunc(position.x),
+    y: Math.trunc(position.y),
+    z: Math.trunc(position.z),
+  });
+}
+
+function blockNameOf(value: unknown): string | null {
+  if (!isRecord(value)) return null;
+  return nonEmptyStringOrNull(value.name);
+}
+
+function dimensionOf(value: unknown): string {
+  if (typeof value !== "string") return "unknown";
+  const normalized = value.replace(/^minecraft:/, "").trim();
+  return normalized.length > 0 ? normalized : "unknown";
+}
+
+function resolveSnapshotBounds(options: MinecraftSnapshotOptions | undefined): {
+  readonly radius: number;
+  readonly maxEntities: number;
+} {
+  const radius = options?.radius ?? DEFAULT_RADIUS;
+  if (!Number.isInteger(radius) || radius < 1 || radius > MAX_RADIUS) {
+    throw new TypeError(
+      `snapshot radius must be an integer between 1 and ${MAX_RADIUS}, got ${String(radius)}`
+    );
+  }
+  const maxEntities = options?.maxEntities ?? DEFAULT_MAX_ENTITIES;
+  if (!Number.isInteger(maxEntities) || maxEntities < 1 || maxEntities > MAX_ENTITIES) {
+    throw new TypeError(
+      `snapshot maxEntities must be an integer between 1 and ${MAX_ENTITIES}, got ${String(maxEntities)}`
+    );
+  }
+  return { radius, maxEntities };
+}
+
+interface ObservationInput {
+  readonly key: string;
+  readonly subject: MinecraftObservationSubject;
+  readonly propertyName: string;
+  readonly origin: MinecraftObservationOrigin;
+  readonly method: string;
+  readonly status?: MinecraftObservationStatus;
+  readonly value?: MinecraftObservationValue;
+  readonly diagnostic?: string;
+  readonly derivation?: MinecraftObservationDerivation;
+}
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return isRecord(value) ? value : null;
+}
+
+function observation(input: ObservationInput, observedAt: number): MinecraftObservation {
+  const status = input.status ?? "observed";
+  return Object.freeze({
+    key: input.key,
+    subject: Object.freeze(input.subject),
+    property: Object.freeze({ namespace: "minecraft" as const, name: input.propertyName }),
+    status,
+    ...(status === "observed" && input.value !== undefined
+      ? { value: Object.freeze(input.value) }
+      : {}),
+    origin: input.origin,
+    observedAt,
+    method: input.method,
+    evidenceRef: input.key,
+    ...(input.diagnostic === undefined ? {} : { diagnostic: input.diagnostic }),
+    ...(input.derivation === undefined
+      ? {}
+      : { derivation: Object.freeze({ ...input.derivation, inputRefs: Object.freeze([...input.derivation.inputRefs]) }) }),
+  });
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) return `${error.name}: ${error.message}`.slice(0, 512);
+  try {
+    return String(error).slice(0, 512);
+  } catch {
+    return "unknown error";
+  }
+}
+
+function unavailableObservation(
+  key: string,
+  subject: MinecraftObservationSubject,
+  propertyName: string,
+  origin: MinecraftObservationOrigin,
+  method: string,
+  status: "unknown" | "not_loaded",
+  observedAt: number
+): MinecraftObservation {
+  return observation({ key, subject, propertyName, origin, method, status }, observedAt);
+}
+
+function selfVec3(
+  key: string,
+  propertyName: string,
+  value: unknown,
+  method: string,
+  observedAt: number
+): MinecraftObservation {
+  const vector = vec3OrNull(value);
+  if (vector === null) {
+    return observation(
+      { key, subject: { kind: "self" }, propertyName, origin: "local_sensor", method, status: "unknown" },
+      observedAt
+    );
+  }
+  return observation(
+    {
+      key,
+      subject: { kind: "self" },
+      propertyName,
+      origin: "local_sensor",
+      method,
+      value: { type: "json", schemaId: "minecraft.vec3.v1", value: vector },
+    },
+    observedAt
+  );
+}
+
+function numberObservation(
+  key: string,
+  subject: MinecraftObservationSubject,
+  propertyName: string,
+  origin: MinecraftObservationOrigin,
+  method: string,
+  value: unknown,
+  unit: string | undefined,
+  observedAt: number
+): MinecraftObservation {
+  const number = finiteNumberOrNull(value);
+  if (number === null) {
+    return observation(
+      { key, subject, propertyName, origin, method, status: "unknown" },
+      observedAt
+    );
+  }
+  return observation(
+    {
+      key,
+      subject,
+      propertyName,
+      origin,
+      method,
+      value: unit === undefined
+        ? { type: "number", value: number }
+        : { type: "number", value: number, unit },
+    },
+    observedAt
+  );
+}
+
+function booleanObservation(
+  key: string,
+  subject: MinecraftObservationSubject,
+  propertyName: string,
+  origin: MinecraftObservationOrigin,
+  method: string,
+  value: unknown,
+  observedAt: number
+): MinecraftObservation {
+  if (typeof value !== "boolean") {
+    return observation(
+      { key, subject, propertyName, origin, method, status: "unknown" },
+      observedAt
+    );
+  }
+  return observation(
+    { key, subject, propertyName, origin, method, value: { type: "boolean", value } },
+    observedAt
+  );
+}
+
+function blockObservation(
+  key: string,
+  propertyName: string,
+  block: unknown,
+  observedAt: number
+): MinecraftObservation {
+  const name = blockNameOf(block);
+  const position = blockPositionOf(block);
+  if (name === null || position === null) {
+    return observation(
+      {
+        key,
+        subject: { kind: "world" },
+        propertyName,
+        origin: "current_view",
+        method: "bot.blockAtCursor",
+        status: "unknown",
+      },
+      observedAt
+    );
+  }
+  return observation(
+    {
+      key,
+      subject: { kind: "block", position },
+      propertyName,
+      origin: "current_view",
+      method: "bot.blockAtCursor",
+      value: {
+        type: "json",
+        schemaId: "minecraft.block_hit.v1",
+        value: { name, position },
+      },
+    },
+    observedAt
+  );
+}
+
+function nearbyBlockObservation(
+  key: string,
+  bot: MinecraftSnapshotBotView,
+  position: MinecraftBlockPosition,
+  observedAt: number
+): MinecraftObservation {
+  if (typeof bot.blockAt !== "function") {
+    return observation(
+      {
+        key,
+        subject: { kind: "block", position },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.blockAt",
+        status: "unknown",
+      },
+      observedAt
+    );
+  }
+  let block: unknown;
+  try {
+    block = bot.blockAt(position);
+  } catch (error) {
+    return observation(
+      {
+        key,
+        subject: { kind: "block", position },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.blockAt",
+        status: "unknown",
+        diagnostic: describeError(error),
+      },
+      observedAt
+    );
+  }
+  if (block === null || block === undefined) {
+    return observation(
+      {
+        key,
+        subject: { kind: "block", position },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.blockAt",
+        status: "not_loaded",
+      },
+      observedAt
+    );
+  }
+  const name = blockNameOf(block);
+  const actual = blockPositionOf(block) ?? position;
+  if (name === null) {
+    return observation(
+      {
+        key,
+        subject: { kind: "block", position: actual },
+        propertyName: key,
+        origin: "local_sensor",
+        method: "bot.blockAt",
+        status: "unknown",
+      },
+      observedAt
+    );
+  }
+  return observation(
+    {
+      key,
+      subject: { kind: "block", position: actual },
+      propertyName: key,
+      origin: "local_sensor",
+      method: "bot.blockAt",
+      value: { type: "string", value: name },
+    },
+    observedAt
+  );
+}
+
+function gameVersionObservations(
+  configured: string,
+  observed: string | null,
+  observedAt: number
+): readonly MinecraftObservation[] {
+  if (observed !== null) {
+    return [
+      observation(
+        {
+          key: "environment.game_version",
+          subject: { kind: "world" },
+          propertyName: "environment.game_version",
+          origin: "reported",
+          method: "bot.version",
+          value: { type: "string", value: observed },
+        },
+        observedAt
+      ),
+      observation(
+        {
+          key: "environment.game_version_source",
+          subject: { kind: "world" },
+          propertyName: "environment.game_version_source",
+          origin: "reported",
+          method: "bot.version",
+          value: { type: "enum", value: "observed", namespace: "minecraft" },
+        },
+        observedAt
+      ),
+    ];
+  }
+  if (configured.length > 0) {
+    return [
+      observation(
+        {
+          key: "environment.game_version",
+          subject: { kind: "world" },
+          propertyName: "environment.game_version",
+          origin: "reported",
+          method: "connection.configuration",
+          value: { type: "string", value: configured },
+        },
+        observedAt
+      ),
+      observation(
+        {
+          key: "environment.game_version_source",
+          subject: { kind: "world" },
+          propertyName: "environment.game_version_source",
+          origin: "reported",
+          method: "connection.configuration",
+          value: { type: "enum", value: "configured", namespace: "minecraft" },
+        },
+        observedAt
+      ),
+    ];
+  }
+  return [
+    observation(
+      {
+        key: "environment.game_version",
+        subject: { kind: "world" },
+        propertyName: "environment.game_version",
+        origin: "reported",
+        method: "connection.configuration",
+        status: "unknown",
+      },
+      observedAt
+    ),
+  ];
+}
+
+interface EntitySample {
+  readonly id: number;
+  readonly entity: Record<string, unknown>;
+  readonly position: MinecraftVec3;
+  readonly distance: number;
+}
+
+interface CollectedEntities {
+  readonly samples: readonly EntitySample[];
+  /** False when any entry could not be read as an id + position. */
+  readonly complete: boolean;
+}
+
+function collectEntities(
+  raw: unknown,
+  selfPosition: MinecraftVec3 | null,
+  selfEntityId: number | null,
+  radius: number
+): CollectedEntities {
+  if (!isRecord(raw)) return { samples: [], complete: false };
+  const entries = Object.values(raw);
+  if (selfPosition === null) {
+    // Without a self position, proximity cannot be decided. An empty record is
+    // still a readable "no entities" fact; a non-empty one is incomplete.
+    return { samples: [], complete: entries.length === 0 };
+  }
+  const samples: EntitySample[] = [];
+  const seen = new Set<number>();
+  let skipped = 0;
+  for (const value of Object.values(raw)) {
+    if (!isRecord(value)) {
+      skipped += 1;
+      continue;
+    }
+    const id = finiteNumberOrNull(value.id);
+    if (id === null || !Number.isInteger(id)) {
+      skipped += 1;
+      continue;
+    }
+    // Observation keys include the SDK id; a malformed duplicate must not
+    // produce two assertions with the same key.
+    if (seen.has(id)) continue;
+    if (selfEntityId !== null && id === selfEntityId) continue;
+    const position = vec3OrNull(value.position);
+    if (position === null) {
+      skipped += 1;
+      continue;
+    }
+    const distance = Math.sqrt(
+      (position.x - selfPosition.x) ** 2 +
+      (position.y - selfPosition.y) ** 2 +
+      (position.z - selfPosition.z) ** 2
+    );
+    if (distance > radius) continue;
+    seen.add(id);
+    samples.push({ id, entity: value, position, distance });
+  }
+  samples.sort((left, right) => left.distance - right.distance || left.id - right.id);
+  return { samples, complete: skipped === 0 };
+}
+
+function entityObservations(
+  sample: EntitySample,
+  observedAt: number
+): readonly MinecraftObservation[] {
+  const keyPrefix = `entity.${sample.id}`;
+  const subject: MinecraftObservationSubject = { kind: "entity", entityId: String(sample.id) };
+  const type = nonEmptyStringOrNull(sample.entity.type);
+  const name = nonEmptyStringOrNull(sample.entity.name);
+  const observations: MinecraftObservation[] = [
+    observation(
+      {
+        key: `${keyPrefix}.type`,
+        subject,
+        propertyName: "entity.type",
+        origin: "local_sensor",
+        method: "bot.entities",
+        ...(type === null
+          ? { status: "unknown" as const }
+          : { value: { type: "string" as const, value: type } }),
+      },
+      observedAt
+    ),
+    observation(
+      {
+        key: `${keyPrefix}.name`,
+        subject,
+        propertyName: "entity.name",
+        origin: "local_sensor",
+        method: "bot.entities",
+        ...(name === null
+          ? { status: "unknown" as const }
+          : { value: { type: "string" as const, value: name } }),
+      },
+      observedAt
+    ),
+    observation(
+      {
+        key: `${keyPrefix}.position`,
+        subject,
+        propertyName: "entity.position",
+        origin: "local_sensor",
+        method: "bot.entities",
+        value: { type: "json", schemaId: "minecraft.vec3.v1", value: sample.position },
+      },
+      observedAt
+    ),
+    observation(
+      {
+        key: `${keyPrefix}.distance`,
+        subject,
+        propertyName: "entity.distance",
+        origin: "local_sensor",
+        method: "bot.entities",
+        value: { type: "number", value: sample.distance, unit: "block" },
+      },
+      observedAt
+    ),
+  ];
+  return observations;
+}
+
+function inventoryObservations(
+  raw: unknown,
+  observedAt: number
+): { readonly observations: readonly MinecraftObservation[]; readonly truncated: boolean } {
+  if (!isRecord(raw) || !Array.isArray(raw.slots)) {
+    return {
+      observations: [
+        observation(
+          {
+            key: "inventory.slots",
+            subject: { kind: "self" },
+            propertyName: "inventory.slots",
+            origin: "reported",
+            method: "bot.inventory.slots",
+            status: "unknown",
+          },
+          observedAt
+        ),
+      ],
+      truncated: false,
+    };
+  }
+  const slots = raw.slots;
+  const observations: MinecraftObservation[] = [];
+  let empty = 0;
+  let unreadable = 0;
+  const sampleCount = Math.min(slots.length, MAX_INVENTORY_SLOTS);
+  for (let index = 0; index < sampleCount; index += 1) {
+    const slot = slots[index];
+    if (slot === null || slot === undefined) {
+      empty += 1;
+      continue;
+    }
+    if (!isRecord(slot)) {
+      unreadable += 1;
+      observations.push(
+        observation(
+          {
+            key: `inventory.slot.${index}`,
+            subject: { kind: "self" },
+            propertyName: `inventory.slot.${index}`,
+            origin: "reported",
+            method: "bot.inventory.slots",
+            status: "unknown",
+          },
+          observedAt
+        )
+      );
+      continue;
+    }
+    const name = nonEmptyStringOrNull(slot.name);
+    const count = finiteNumberOrNull(slot.count);
+    if (name === null || count === null) {
+      unreadable += 1;
+      observations.push(
+        observation(
+          {
+            key: `inventory.slot.${index}`,
+            subject: { kind: "self" },
+            propertyName: `inventory.slot.${index}`,
+            origin: "reported",
+            method: "bot.inventory.slots",
+            status: "unknown",
+          },
+          observedAt
+        )
+      );
+      continue;
+    }
+    const durabilityUsed = finiteNumberOrNull(slot.durabilityUsed);
+    const maxDurability = finiteNumberOrNull(slot.maxDurability);
+    const enchanted = slot.enchants;
+    const customName = nonEmptyStringOrNull(slot.customName);
+    observations.push(
+      observation(
+        {
+          key: `inventory.slot.${index}`,
+          subject: { kind: "self" },
+          propertyName: `inventory.slot.${index}`,
+          origin: "reported",
+          method: "bot.inventory.slots",
+          value: {
+            type: "json",
+            schemaId: "minecraft.inventory_slot.v1",
+            value: {
+              name,
+              count,
+              ...(durabilityUsed === null ? {} : { durabilityUsed }),
+              ...(maxDurability === null ? {} : { maxDurability }),
+              ...(Array.isArray(enchanted) && enchanted.length > 0
+                ? { enchanted: enchanted.length }
+                : {}),
+              ...(customName === null ? {} : { customName }),
+            },
+          },
+        },
+        observedAt
+      )
+    );
+  }
+  observations.push(
+    unreadable === 0
+      ? observation(
+          {
+            key: "inventory.empty_slots",
+            subject: { kind: "self" },
+            propertyName: "inventory.empty_slots",
+            origin: "reported",
+            method: "bot.inventory.slots",
+            value: { type: "number", value: empty },
+          },
+          observedAt
+        )
+      : observation(
+          {
+            key: "inventory.empty_slots",
+            subject: { kind: "self" },
+            propertyName: "inventory.empty_slots",
+            origin: "reported",
+            method: "bot.inventory.slots",
+            status: "unknown",
+            diagnostic: "one or more inventory slots could not be read",
+          },
+          observedAt
+        )
+  );
+  return { observations, truncated: slots.length > MAX_INVENTORY_SLOTS };
+}
+
+/**
+ * Mineflayer's `blockAtEntityCursor` returns null when pitch or yaw is exactly
+ * zero or the entity height is missing. Treating that null as "nothing in
+ * sight" would fabricate a fact, so the snapshot marks both cursor samples
+ * unknown with an explicit diagnostic instead.
+ */
+function cursorUnsupportedReason(bot: MinecraftSnapshotBotView): string | null {
+  const entity = recordOf(bot.entity);
+  if (entity === null) return "player entity is unavailable";
+  if (!isRecord(entity.position)) return "player position is unavailable";
+  if (!isFiniteNumber(entity.height) || entity.height <= 0) {
+    return "player height is unavailable";
+  }
+  if (!isFiniteNumber(entity.pitch) || entity.pitch === 0) {
+    return "SDK raycast does not support pitch 0";
+  }
+  if (!isFiniteNumber(entity.yaw) || entity.yaw === 0) {
+    return "SDK raycast does not support yaw 0";
+  }
+  return null;
+}
+
+function cursorObservations(
+  bot: MinecraftSnapshotBotView,
+  observedAt: number
+): readonly MinecraftObservation[] {
+  const observations: MinecraftObservation[] = [];
+  const unsupported = cursorUnsupportedReason(bot);
+  if (unsupported !== null) {
+    for (const key of ["view.target_block", "view.target_entity"]) {
+      observations.push(
+        observation(
+          {
+            key,
+            subject: { kind: "world" },
+            propertyName: key,
+            origin: "current_view",
+            method: key === "view.target_block" ? "bot.blockAtCursor" : "bot.entityAtCursor",
+            status: "unknown",
+            diagnostic: unsupported,
+          },
+          observedAt
+        )
+      );
+    }
+    return observations;
+  }
+  if (typeof bot.blockAtCursor !== "function") {
+    observations.push(
+      observation(
+        {
+          key: "view.target_block",
+          subject: { kind: "world" },
+          propertyName: "view.target_block",
+          origin: "current_view",
+          method: "bot.blockAtCursor",
+          status: "unknown",
+        },
+        observedAt
+      )
+    );
+  } else {
+    let target: unknown;
+    let failure: string | null = null;
+    try {
+      target = bot.blockAtCursor(CURSOR_DISTANCE);
+    } catch (error) {
+      target = undefined;
+      failure = describeError(error);
+    }
+    if (failure !== null) {
+      observations.push(
+        observation(
+          {
+            key: "view.target_block",
+            subject: { kind: "world" },
+            propertyName: "view.target_block",
+            origin: "current_view",
+            method: "bot.blockAtCursor",
+            status: "unknown",
+            diagnostic: failure,
+          },
+          observedAt
+        )
+      );
+    } else if (target === null) {
+      observations.push(
+        observation(
+          {
+            key: "view.target_block",
+            subject: { kind: "world" },
+            propertyName: "view.target_block",
+            origin: "current_view",
+            method: "bot.blockAtCursor",
+            value: { type: "enum", value: "none", namespace: "minecraft" },
+          },
+          observedAt
+        )
+      );
+    } else {
+      observations.push(blockObservation("view.target_block", "view.target_block", target, observedAt));
+    }
+  }
+
+  if (typeof bot.entityAtCursor !== "function") {
+    observations.push(
+      observation(
+        {
+          key: "view.target_entity",
+          subject: { kind: "world" },
+          propertyName: "view.target_entity",
+          origin: "current_view",
+          method: "bot.entityAtCursor",
+          status: "unknown",
+        },
+        observedAt
+      )
+    );
+    return observations;
+  }
+  let target: unknown;
+  let failure: string | null = null;
+  try {
+    target = bot.entityAtCursor(CURSOR_DISTANCE);
+  } catch (error) {
+    target = undefined;
+    failure = describeError(error);
+  }
+  if (failure !== null || (target !== null && !isRecord(target))) {
+    observations.push(
+      observation(
+        {
+          key: "view.target_entity",
+          subject: { kind: "world" },
+          propertyName: "view.target_entity",
+          origin: "current_view",
+          method: "bot.entityAtCursor",
+          status: "unknown",
+          ...(failure === null ? {} : { diagnostic: failure }),
+        },
+        observedAt
+      )
+    );
+    return observations;
+  }
+  if (target === null) {
+    observations.push(
+      observation(
+        {
+          key: "view.target_entity",
+          subject: { kind: "world" },
+          propertyName: "view.target_entity",
+          origin: "current_view",
+          method: "bot.entityAtCursor",
+          value: { type: "enum", value: "none", namespace: "minecraft" },
+        },
+        observedAt
+      )
+    );
+    return observations;
+  }
+  if (!isFiniteNumber(target.id)) {
+    observations.push(
+      observation(
+        {
+          key: "view.target_entity",
+          subject: { kind: "world" },
+          propertyName: "view.target_entity",
+          origin: "current_view",
+          method: "bot.entityAtCursor",
+          status: "unknown",
+        },
+        observedAt
+      )
+    );
+    return observations;
+  }
+  const entityId = String(Math.trunc(target.id));
+  const subject: MinecraftObservationSubject = { kind: "entity", entityId };
+  const name = nonEmptyStringOrNull(target.name);
+  const position = vec3OrNull(target.position);
+  observations.push(
+    observation(
+      {
+        key: "view.target_entity",
+        subject,
+        propertyName: "view.target_entity",
+        origin: "current_view",
+        method: "bot.entityAtCursor",
+        value: {
+          type: "json",
+          schemaId: "minecraft.entity_hit.v1",
+          value: {
+            entityId,
+            ...(name === null ? {} : { name }),
+            ...(position === null ? {} : { position }),
+          },
+        },
+      },
+      observedAt
+    )
+  );
+  return observations;
+}
+
+function selfEntityView(bot: MinecraftSnapshotBotView | null): Record<string, unknown> | null {
+  if (bot === null || !isRecord(bot.entity)) return null;
+  return bot.entity;
+}
+
+function selfEntityIdOf(bot: MinecraftSnapshotBotView | null): number | null {
+  const entity = selfEntityView(bot);
+  const id = entity === null ? null : finiteNumberOrNull(entity.id);
+  return id !== null && Number.isInteger(id) ? id : null;
+}
+
+function unavailableSnapshot(
+  input: CaptureMinecraftSnapshotInput,
+  radius: number,
+  maxEntities: number
+): MinecraftObservationSnapshot {
+  const observedAt = input.capturedAt;
+  const method = `connection.${input.unavailableReason ?? "offline"}`;
+  const observations = [
+    observation(
+      {
+        key: "environment.online_state",
+        subject: { kind: "world" },
+        propertyName: "environment.online_state",
+        origin: "reported",
+        method: "owner.connection_state",
+        value: { type: "enum", value: input.onlineState, namespace: "minecraft" },
+      },
+      observedAt
+    ),
+    unavailableObservation("environment.dimension", { kind: "world" }, "environment.dimension", "reported", method, "not_loaded", observedAt),
+    unavailableObservation("self.position", { kind: "self" }, "self.position", "local_sensor", method, "not_loaded", observedAt),
+    unavailableObservation("self.eye_position", { kind: "self" }, "self.eye_position", "local_sensor", method, "not_loaded", observedAt),
+    unavailableObservation("self.health", { kind: "self" }, "self.health", "reported", method, "not_loaded", observedAt),
+    unavailableObservation("inventory.slots", { kind: "self" }, "inventory.slots", "reported", method, "not_loaded", observedAt),
+    unavailableObservation("world.entities", { kind: "world" }, "world.entities", "local_sensor", method, "not_loaded", observedAt),
+    unavailableObservation("world.entities.count", { kind: "world" }, "world.entities.count", "local_sensor", method, "not_loaded", observedAt),
+    unavailableObservation("view.target_block", { kind: "world" }, "view.target_block", "current_view", method, "not_loaded", observedAt),
+    unavailableObservation("world.support_block", { kind: "world" }, "world.support_block", "local_sensor", method, "not_loaded", observedAt),
+    unavailableObservation("world.body_cell_block", { kind: "world" }, "world.body_cell_block", "local_sensor", method, "not_loaded", observedAt),
+  ];
+  return Object.freeze({
+    captureId: input.captureId,
+    snapshotSeq: input.snapshotSeq,
+    capturedAt: observedAt,
+    sourceId: input.sourceId,
+    sourceEpoch: input.sourceEpoch,
+    environmentRevision: input.environmentRevision,
+    worldIdentity: input.worldIdentity,
+    dimension: "unknown",
+    onlineState: input.onlineState,
+    scope: Object.freeze({
+      radius,
+      maxEntities,
+      maxInventorySlots: MAX_INVENTORY_SLOTS,
+      observations: observations.length,
+      truncated: false,
+      domains: SNAPSHOT_DOMAINS,
+    }),
+    completeness: "unavailable",
+    observations: Object.freeze(observations),
+  });
+}
+
+/**
+ * Builds one bounded snapshot from the narrow SDK view. The function performs
+ * no I/O, starts no background work and never mutates the game. Options are
+ * validated here because this module owns the bound.
+ */
+export function captureMinecraftSnapshot(
+  input: CaptureMinecraftSnapshotInput
+): MinecraftObservationSnapshot {
+  const { radius, maxEntities } = resolveSnapshotBounds(input.options);
+  if (!isFiniteNumber(input.capturedAt)) {
+    throw new TypeError("capturedAt must be a finite Unix millisecond value");
+  }
+  const bot = input.bot;
+  if (bot === null && input.onlineState === "online") {
+    return unavailableSnapshot({ ...input, onlineState: "unknown" }, radius, maxEntities);
+  }
+  if (input.onlineState !== "online" || bot === null) {
+    return unavailableSnapshot(input, radius, maxEntities);
+  }
+
+  const observedAt = input.capturedAt;
+  const observations: MinecraftObservation[] = [];
+  const dimension = dimensionOf(input.dimension);
+  observations.push(
+    observation(
+      {
+        key: "environment.online_state",
+        subject: { kind: "world" },
+        propertyName: "environment.online_state",
+        origin: "reported",
+        method: "owner.connection_state",
+        value: { type: "enum", value: "online", namespace: "minecraft" },
+      },
+      observedAt
+    )
+  );
+  observations.push(
+    dimension === "unknown"
+      ? observation(
+          {
+            key: "environment.dimension",
+            subject: { kind: "world" },
+            propertyName: "environment.dimension",
+            origin: "reported",
+            method: "bot.game.dimension",
+            status: "unknown",
+          },
+          observedAt
+        )
+      : observation(
+          {
+            key: "environment.dimension",
+            subject: { kind: "world" },
+            propertyName: "environment.dimension",
+            origin: "reported",
+            method: "bot.game.dimension",
+            value: { type: "string", value: dimension },
+          },
+          observedAt
+        )
+  );
+  observations.push(...gameVersionObservations(input.configuredGameVersion, input.observedGameVersion, observedAt));
+
+  const entity = selfEntityView(bot);
+  const position = entity === null ? null : vec3OrNull(entity.position);
+  const eyeHeight = entity === null ? null : finiteNumberOrNull(entity.eyeHeight);
+  observations.push(selfVec3("self.position", "self.position", entity?.position, "bot.entity.position", observedAt));
+  if (position !== null && eyeHeight !== null) {
+    const eye = Object.freeze({ x: position.x, y: position.y + eyeHeight, z: position.z });
+    observations.push(
+      observation(
+        {
+          key: "self.eye_position",
+          subject: { kind: "self" },
+          propertyName: "self.eye_position",
+          origin: "local_sensor",
+          method: "bot.entity.eyeHeight",
+          value: { type: "json", schemaId: "minecraft.vec3.v1", value: eye },
+        },
+        observedAt
+      )
+    );
+  } else {
+    observations.push(
+      observation(
+        {
+          key: "self.eye_position",
+          subject: { kind: "self" },
+          propertyName: "self.eye_position",
+          origin: "local_sensor",
+          method: "bot.entity.eyeHeight",
+          status: "unknown",
+        },
+        observedAt
+      )
+    );
+  }
+  observations.push(selfVec3("self.velocity", "self.velocity", entity?.velocity, "bot.entity.velocity", observedAt));
+  observations.push(
+    numberObservation("self.yaw", { kind: "self" }, "self.yaw", "local_sensor", "bot.entity.yaw", entity?.yaw, "radian", observedAt)
+  );
+  observations.push(
+    numberObservation("self.pitch", { kind: "self" }, "self.pitch", "local_sensor", "bot.entity.pitch", entity?.pitch, "radian", observedAt)
+  );
+  observations.push(
+    booleanObservation("self.on_ground", { kind: "self" }, "self.on_ground", "local_sensor", "bot.entity.onGround", entity?.onGround, observedAt)
+  );
+  observations.push(
+    numberObservation("self.health", { kind: "self" }, "self.health", "reported", "update_health", bot.health, undefined, observedAt)
+  );
+  observations.push(
+    numberObservation("self.food", { kind: "self" }, "self.food", "reported", "update_health", bot.food, undefined, observedAt)
+  );
+  observations.push(
+    numberObservation("self.food_saturation", { kind: "self" }, "self.food_saturation", "reported", "update_health", bot.foodSaturation, undefined, observedAt)
+  );
+  observations.push(
+    numberObservation("self.oxygen", { kind: "self" }, "self.oxygen", "reported", "bot.oxygenLevel", bot.oxygenLevel, undefined, observedAt)
+  );
+  observations.push(
+    booleanObservation("self.alive", { kind: "self" }, "self.alive", "reported", "bot.isAlive", bot.isAlive, observedAt)
+  );
+
+  const inventory = inventoryObservations(bot.inventory, observedAt);
+  observations.push(...inventory.observations);
+
+  // Reserve the entity count, cursor and body-block samples appended after
+  // entities so the whole snapshot stays under MAX_OBSERVATIONS.
+  const entityBudget = Math.max(0, MAX_OBSERVATIONS - observations.length - 5);
+  const entities = collectEntities(
+    bot.entities,
+    position,
+    input.selfEntityId ?? selfEntityIdOf(bot),
+    radius
+  );
+  const samples = entities.samples;
+  const boundedEntities = Math.min(maxEntities, Math.floor(entityBudget / 4));
+  const selected = samples.slice(0, boundedEntities);
+  for (const sample of selected) {
+    observations.push(...entityObservations(sample, observedAt));
+  }
+  if (isRecord(bot.entities)) {
+    observations.push(
+      entities.complete
+        ? numberObservation(
+            "world.entities.count",
+            { kind: "world" },
+            "world.entities.count",
+            "local_sensor",
+            "bot.entities",
+            samples.length,
+            undefined,
+            observedAt
+          )
+        : observation(
+            {
+              key: "world.entities.count",
+              subject: { kind: "world" },
+              propertyName: "world.entities.count",
+              origin: "local_sensor",
+              method: "bot.entities",
+              status: "unknown",
+              diagnostic: "one or more entity entries could not be read",
+            },
+            observedAt
+          )
+    );
+  } else {
+    observations.push(
+      observation(
+        {
+          key: "world.entities",
+          subject: { kind: "world" },
+          propertyName: "world.entities",
+          origin: "local_sensor",
+          method: "bot.entities",
+          status: "unknown",
+        },
+        observedAt
+      )
+    );
+  }
+
+  observations.push(...cursorObservations(bot, observedAt));
+
+  if (position !== null) {
+    const supportPosition: MinecraftBlockPosition = Object.freeze({
+      x: Math.floor(position.x),
+      y: Math.floor(position.y - 0.05),
+      z: Math.floor(position.z),
+    });
+    observations.push(nearbyBlockObservation("world.support_block", bot, supportPosition, observedAt));
+    const bodyCellPosition: MinecraftBlockPosition = Object.freeze({
+      x: Math.floor(position.x),
+      y: Math.floor(position.y + 0.5),
+      z: Math.floor(position.z),
+    });
+    observations.push(
+      nearbyBlockObservation("world.body_cell_block", bot, bodyCellPosition, observedAt)
+    );
+  } else {
+    observations.push(
+      observation(
+        {
+          key: "world.support_block",
+          subject: { kind: "world" },
+          propertyName: "world.support_block",
+          origin: "local_sensor",
+          method: "bot.entity.position",
+          status: "unknown",
+        },
+        observedAt
+      ),
+      observation(
+        {
+          key: "world.body_cell_block",
+          subject: { kind: "world" },
+          propertyName: "world.body_cell_block",
+          origin: "local_sensor",
+          method: "bot.entity.position",
+          status: "unknown",
+        },
+        observedAt
+      )
+    );
+  }
+
+  const truncated = inventory.truncated || samples.length > selected.length;
+  const hasGap = observations.some((item) => item.status !== "observed");
+  return Object.freeze({
+    captureId: input.captureId,
+    snapshotSeq: input.snapshotSeq,
+    capturedAt: observedAt,
+    sourceId: input.sourceId,
+    sourceEpoch: input.sourceEpoch,
+    environmentRevision: input.environmentRevision,
+    worldIdentity: input.worldIdentity,
+    dimension,
+    onlineState: "online",
+    scope: Object.freeze({
+      radius,
+      maxEntities,
+      maxInventorySlots: MAX_INVENTORY_SLOTS,
+      observations: observations.length,
+      truncated,
+      domains: SNAPSHOT_DOMAINS,
+    }),
+    completeness: hasGap || truncated ? "partial" : "complete",
+    observations: Object.freeze(observations),
+  });
+}

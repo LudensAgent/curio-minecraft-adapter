@@ -102,8 +102,24 @@ test("manifest matches the frozen schema and the Core view", async () => {
   assert.deepEqual(manifest.integrity, { algorithm: "sha256", files: [] });
 
   assert.equal(sameCoreIdentity(minecraftAdapterManifest, manifest), true);
-  assert.deepEqual(minecraftAdapterManifest.capabilities, []);
-  assert.deepEqual(minecraftAdapterManifest.eventTypes, []);
+  assert.deepEqual(minecraftAdapterManifest.capabilities, [
+    "observation.snapshot",
+    "observation.event_source",
+    "observation.game_clock",
+  ]);
+  assert.deepEqual(minecraftAdapterManifest.eventTypes, [
+    "connection.spawned",
+    "connection.ended",
+    "connection.kicked",
+    "connection.dimension_changed",
+    "entity.spawned",
+    "entity.removed",
+    "player.health_changed",
+    "player.hurt",
+    "player.death",
+    "player.respawned",
+    "chat.message",
+  ]);
 });
 
 test("schema failures and identity mismatches fail at their own layer", async () => {
