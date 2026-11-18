@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { MinecraftAdapterError, createMinecraftAdapter } from "@ludens/minecraft-adapter";
+import { MinecraftAdapterError, createMinecraftAdapter } from "../src/index.ts";
 import type {
   MinecraftAdapter,
   MinecraftAdapterConfig,
@@ -12,7 +12,7 @@ import type {
   MinecraftBot,
   MinecraftBotFactory,
   MinecraftCreateBotOptions,
-} from "@ludens/minecraft-adapter";
+} from "../src/index.ts";
 
 const CONFIG: MinecraftAdapterConfig = {
   host: "127.0.0.1",

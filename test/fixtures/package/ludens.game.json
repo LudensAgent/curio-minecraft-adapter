@@ -1,0 +1,117 @@
+{
+  "format": "ludens.game",
+  "manifestSchemaVersion": 1,
+  "packageId": "ludens.minecraft.fixture",
+  "packageVersion": "1.0.0",
+  "game": {
+    "gameId": "minecraft",
+    "supportedVersions": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    }
+  },
+  "skillNamespace": "minecraft.fixture",
+  "adapter": {
+    "adapterId": "minecraft-fixture",
+    "runtimeVersion": "0.1.0",
+    "runtime": {
+      "language": "typescript",
+      "moduleId": "@ludens/minecraft-adapter"
+    }
+  },
+  "dependencies": [
+    {
+      "packageId": "ludens.minecraft.shared",
+      "version": {
+        "type": "exact",
+        "value": "1.0.0"
+      }
+    }
+  ],
+  "assets": {
+    "knowledgeDomains": [
+      {
+        "domainId": "minecraft.fixture.mechanics",
+        "title": "Minecraft fixture mechanics",
+        "description": "Fixture-only mechanism documentation.",
+        "authority": "community"
+      }
+    ],
+    "knowledge": [
+      {
+        "assetId": "fixture-note",
+        "domainId": "minecraft.fixture.mechanics",
+        "path": "knowledge/echo.md",
+        "mediaType": "text/markdown",
+        "title": "Fixture echo note",
+        "canonicalId": "package:ludens.minecraft.fixture/fixture-note",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      }
+    ],
+    "contracts": [
+      {
+        "id": "ludens.fixture.echo",
+        "version": "1",
+        "path": "contracts/echo.contract.json"
+      }
+    ],
+    "skills": {
+      "base": [
+        {
+          "path": "skills/base/echo.skill.json",
+          "skillId": "fixture.echo",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-fixture/base/echo",
+          "implementationId": "minecraft.base.echo",
+          "implementationVersion": "1.0.0"
+        }
+      ],
+      "derived": []
+    },
+    "observationContracts": [],
+    "eventContracts": [
+      {
+        "id": "ludens.minecraft.fixture.event.notice",
+        "version": "1",
+        "path": "events/notice.schema.json"
+      }
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "files": [
+      {
+        "path": "knowledge/echo.md",
+        "sha256": "sha256:2e5a69737915be96b581581f4891d85a9d74a4192e6c37b15045ba01ded0a338",
+        "bytes": 149
+      },
+      {
+        "path": "contracts/echo.contract.json",
+        "sha256": "sha256:030bb2d3d609ae17679b56d6c52195b5fb5851f3c794c35d14cce84684e678c0",
+        "bytes": 128
+      },
+      {
+        "path": "skills/base/echo.skill.json",
+        "sha256": "sha256:261ddd54b3487c064d6cce10a7ba43cc42d3ae96b7fae28cb9bd8147157768ec",
+        "bytes": 816
+      },
+      {
+        "path": "events/notice.schema.json",
+        "sha256": "sha256:d9dc60d6b63ed87e831adcce82be5ef7504405d566d588746edd17e54a09fa3c",
+        "bytes": 349
+      }
+    ]
+  },
+  "provenance": {
+    "publisher": "LudensAgent",
+    "source": "https://github.com/LudensAgent/curio-minecraft-adapter#test-fixture",
+    "builtAt": "2026-11-18T00:00:00Z"
+  },
+  "gameSpecific": {}
+}

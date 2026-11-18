@@ -1,0 +1,27 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.fixture",
+    "skillId": "fixture.echo",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Echo one delegated value without choosing a goal.",
+    "inputContract": { "id": "ludens.fixture.echo", "version": "1" },
+    "outputContract": { "id": "ludens.fixture.echo", "version": "1" },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": { "id": "ludens.minecraft.fixture.contract.base.echo", "version": "1" }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-fixture/base/echo",
+    "implementationId": "minecraft.base.echo",
+    "implementationVersion": "1.0.0"
+  }
+}

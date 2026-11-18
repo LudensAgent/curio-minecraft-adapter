@@ -6,7 +6,7 @@ import type { AnySchema } from "ajv";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import formatsPlugin from "ajv-formats";
 
-import { createMinecraftAdapter, minecraftAdapterManifest } from "@ludens/minecraft-adapter";
+import { createMinecraftAdapter, minecraftAdapterManifest } from "../src/index.ts";
 import type { GameAdapterManifest } from "@ludens/core/extensions";
 
 interface PackageManifest {

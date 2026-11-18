@@ -1,2 +1,9 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Byte-exact package assets, frozen schema, migration tables, and fixtures must
+# keep LF on every checkout: integrity digests are computed over raw bytes.
+assets/** text eol=lf
+schema/** text eol=lf
+docs/migration/** text eol=lf
+test/fixtures/package/** text eol=lf

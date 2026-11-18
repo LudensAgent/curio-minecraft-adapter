@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ludens.dev/fixtures/event.notice.schema.json",
+  "title": "Fixture notice",
+  "type": "object",
+  "properties": {
+    "kind": { "type": "string", "const": "notice" },
+    "at": { "type": "integer" }
+  },
+  "required": ["kind", "at"],
+  "additionalProperties": false
+}

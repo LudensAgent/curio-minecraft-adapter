@@ -1,0 +1,52 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+interface PackageJson {
+  private: boolean;
+  main: string;
+  types: string;
+  exports: Record<string, unknown>;
+  files: string[];
+  scripts: Record<string, string>;
+  dependencies: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+}
+
+const packageJson = JSON.parse(
+  await readFile(new URL("../package.json", import.meta.url), "utf8")
+) as PackageJson;
+
+// This test checks declarations only. The built dist entry and module resolution
+// are verified by the clean-consumer E1 run recorded in the migration ledger.
+test("the package manifest declares compiled runtime, declarations, and assets", () => {
+  assert.equal(packageJson.private, true);
+  assert.equal(packageJson.main, "./dist/index.js");
+  assert.equal(packageJson.types, "./dist/index.d.ts");
+  assert.deepEqual(packageJson.exports["."], {
+    types: "./dist/index.d.ts",
+    import: "./dist/index.js",
+  });
+  assert.equal(packageJson.exports["./assets/ludens.game.json"], "./assets/ludens.game.json");
+  assert.equal(
+    packageJson.exports["./schema/ludens-game-manifest.schema.json"],
+    "./schema/ludens-game-manifest.schema.json"
+  );
+  assert.deepEqual(packageJson.files, [
+    "dist",
+    "assets/ludens.game.json",
+    "schema/ludens-game-manifest.schema.json",
+    "README.md",
+    "LICENSE",
+  ]);
+});
+
+test("only the locked SDK is a runtime dependency and Core stays a typed peer", () => {
+  assert.deepEqual(packageJson.dependencies, { mineflayer: "4.39.0" });
+  assert.deepEqual(packageJson.peerDependencies, { "@ludens/core": "0.1.0" });
+  assert.equal(packageJson.peerDependenciesMeta?.["@ludens/core"]?.optional, true);
+  assert.equal(packageJson.files.some((entry) => entry.includes("test")), false);
+  assert.equal(packageJson.files.some((entry) => entry.includes("fixtures")), false);
+  assert.equal(packageJson.scripts.build, "node scripts/build-package.mjs");
+});
