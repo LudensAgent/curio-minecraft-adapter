@@ -1,6 +1,8 @@
 /**
- * Internal boundary helpers shared by the knowledge declaration and manual
- * validators. They are not part of the public knowledge interface.
+ * Boundary helpers shared by the knowledge declaration and manual validators.
+ * `DeclarationError` is re-exported from the public knowledge entry because
+ * sibling package entries reuse its coded error shape; the shape helpers stay
+ * internal to the knowledge and Base modules.
  */
 
 /** Shared shape for a declaration failure with a stable code and field. */

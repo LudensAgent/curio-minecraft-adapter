@@ -1,0 +1,32 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.block.mine.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        }
+      },
+      "expectedBlock": { "type": "string" },
+      "expectedStateId": { "type": "number" },
+      "tool": {
+        "type": "object",
+        "fields": {
+          "item": { "type": "string" },
+          "inventorySlot": { "type": "number" }
+        },
+        "optional": ["inventorySlot"]
+      },
+      "timeoutMs": { "type": "number" }
+    },
+    "optional": ["expectedBlock", "expectedStateId", "tool", "timeoutMs"]
+  },
+  "output": { "type": "null" }
+}

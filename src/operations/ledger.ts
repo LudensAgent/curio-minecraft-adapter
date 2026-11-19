@@ -85,11 +85,29 @@ export interface MinecraftOperationRunSnapshot {
   readonly reservedEffects: readonly AdapterEffectDeclaration[];
 }
 
+/**
+ * What one implementation delivered: its B05 receipt, and optionally a stable
+ * domain output declared by the Base Skill output contract. The receipt stays
+ * the evidence; the output is the value L4 exposes to callers.
+ */
+export type MinecraftOperationRunResult =
+  | MinecraftActionResult
+  | {
+      readonly receipt: MinecraftActionResult;
+      readonly output?: unknown;
+    };
+
+function isRunOutcome(
+  value: MinecraftOperationRunResult
+): value is { readonly receipt: MinecraftActionResult; readonly output?: unknown } {
+  return typeof value === "object" && value !== null && "receipt" in value;
+}
+
 export interface MinecraftOperationLedger {
   reserve(request: AdapterEffectReserveRequest): Promise<AdapterEffectReserveReply>;
   invoke(
     input: MinecraftOperationInvokeInput,
-    run: (snapshot: MinecraftOperationRunSnapshot) => Promise<MinecraftActionResult>
+    run: (snapshot: MinecraftOperationRunSnapshot) => Promise<MinecraftOperationRunResult>
   ): Promise<AdapterOperationResult>;
   lookup(operationId: string, signal?: AbortSignal): Promise<AdapterOperationLookup>;
   settle(request: AdapterEffectSettleRequest): Promise<void>;
@@ -830,7 +848,7 @@ export function createMinecraftOperationLedger(
     record: MinecraftOperationRecord,
     input: MinecraftOperationInvokeInput,
     effects: readonly AdapterEffectDeclaration[],
-    run: (snapshot: MinecraftOperationRunSnapshot) => Promise<MinecraftActionResult>
+    run: (snapshot: MinecraftOperationRunSnapshot) => Promise<MinecraftOperationRunResult>
   ): Promise<AdapterOperationResult> {
     // The persisted, normalized record is the only input the real
     // implementation may execute. Freeze it so a late mutation of the caller's
@@ -842,8 +860,15 @@ export function createMinecraftOperationLedger(
       reservedEffects: deepFreezeJson([...record.reservedEffects]),
     });
     let receipt: MinecraftActionResult;
+    let output: unknown;
     try {
-      receipt = await run(snapshot);
+      const completed = await run(snapshot);
+      if (isRunOutcome(completed)) {
+        receipt = completed.receipt;
+        output = completed.output === undefined ? undefined : deepFreezeJson(completed.output);
+      } else {
+        receipt = completed;
+      }
     } catch (error) {
       // The dispatch mark is already durable. The operation must stay unknown
       // and must never be replayed.
@@ -880,7 +905,10 @@ export function createMinecraftOperationLedger(
       evidence: operationEvidence(evidence),
       consumedEffects: consumed,
       effectsKnown: receipt.effectsKnown,
-      output: receipt,
+      // The historical shape exposed the receipt. Base implementations that
+      // declare a stable output expose it instead; the receipt stays in the
+      // durable record through actionId/evidence/consumption.
+      output: output === undefined ? receipt : output,
       ...(status === "completed"
         ? {}
         : {

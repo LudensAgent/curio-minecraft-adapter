@@ -48,8 +48,18 @@ interface PackageManifest {
   assets: {
     knowledgeDomains: KnowledgeDomainView[];
     knowledge: KnowledgeAssetView[];
-    contracts: unknown[];
-    skills: { base: unknown[]; derived: unknown[] };
+    contracts: Array<{ id: string; version: string; path: string }>;
+    skills: {
+      base: Array<{
+        path: string;
+        skillId: string;
+        version: string;
+        bindingKey: string;
+        implementationId: string;
+        implementationVersion: string;
+      }>;
+      derived: unknown[];
+    };
     observationContracts: unknown[];
     eventContracts: unknown[];
   };
@@ -121,8 +131,9 @@ test("manifest matches the frozen schema and the Core view", async () => {
       authority: "community",
     },
   ]);
-  assert.deepEqual(manifest.assets.contracts, []);
-  assert.deepEqual(manifest.assets.skills, { base: [], derived: [] });
+  assert.equal(manifest.assets.contracts.length, 6);
+  assert.equal(manifest.assets.skills.base.length, 3);
+  assert.deepEqual(manifest.assets.skills.derived, []);
   assert.deepEqual(manifest.assets.observationContracts, []);
   assert.deepEqual(manifest.assets.eventContracts, []);
   assert.equal(manifest.integrity.algorithm, "sha256");
@@ -178,7 +189,12 @@ test("knowledge assets are declared, present, hashed and reviewable", async () =
   const integrity = new Map(manifest.integrity.files.map((entry) => [entry.path, entry]));
 
   assert.equal(manifest.assets.knowledge.length, 34);
-  assert.equal(manifest.integrity.files.length, manifest.assets.knowledge.length);
+  assert.equal(
+    manifest.integrity.files.length,
+    manifest.assets.knowledge.length +
+      manifest.assets.contracts.length +
+      manifest.assets.skills.base.length
+  );
   assert.equal(integrity.size, manifest.integrity.files.length);
 
   for (const asset of manifest.assets.knowledge) {

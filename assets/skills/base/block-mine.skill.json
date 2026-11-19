@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "block.mine",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Break one observed block at the exact cell supplied by the caller. The implementation equips only an explicitly supplied tool and performs one bounded dig; it never searches for, selects or extends a target.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.block.mine.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.block.mine.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.dig_block",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/dig_block",
+    "implementationId": "minecraft.base.dig_block",
+    "implementationVersion": "1.0.0"
+  }
+}

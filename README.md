@@ -53,9 +53,11 @@ surface, and the B06 durable operation ledger:
   stays `unknown`.
 - `respawn: false` is explicit and the adapter also drops the SDK's
   creative `win_game` respawn write; no automatic respawn, reconnect,
-  Viewer, periodic repair, tools, or Base Skills exist. A terminal connection
-  cannot be re-initialized; the composition must create a new owner for a new
-  source.
+  Viewer, periodic repair, tool selection or implicit Base Skill exists. The
+  only Base Skills are the three explicitly declared and registered B12
+  capabilities; they run only when L4 dispatches an exact registered
+  operation. A terminal connection cannot be re-initialized; the composition
+  must create a new owner for a new source.
 - `actions` exposes eleven bounded B05 body primitives:
   `look`, `pressKeys`, `moveStep`, `mineCell`, `placeCell`, `interact`,
   `useItem`, `useItemHold`, `hitEntity`, `equip` and `dismount`. Every call
@@ -673,8 +675,9 @@ adapter = createMinecraftAdapter(config, {
       { effectKey: "item:dirt", amount: 16 },
     ],
   },
-  // B06 accepts explicitly injected trusted bases. B15 owns the formal
-  // catalog; an unregistered identity still returns null.
+  // B06 accepts explicitly injected trusted bases. B12 ships the formal
+  // catalog, exact binding plan and L6 registration seam; an unregistered or
+  // non-matching identity still returns null.
   baseImplementations: [mineBase],
 });
 
@@ -810,9 +813,11 @@ Skill. The catalog must supply the manual's `authority` (and optionally
 `verification`); the generator has no "official"/"verified" default. Every
 manual declaration carries `applicability: { gameVersion, edition: "java" }`
 so the L5 version filter applies to manuals exactly as it does to
-encyclopedia assets. B12 has not supplied a real catalog yet, so no production
-manual is declared: every unimplemented operation is recorded with the pinned
-reason `blocked_by_B12_contract` (`planOperationManuals`). When an
+encyclopedia assets. B12 supplies the trusted catalog projection
+(`planMinecraftBaseManuals`); the composition decides when to generate and
+ingest a manual. No production manual is declared as a static knowledge asset;
+an operation without a real descriptor stays deferred with the pinned reason
+`blocked_by_B12_contract` (`planOperationManuals`). When an
 implementation version or registration revision changes, the previous manual
 is `stale` and must be regenerated and updated with the explicit L5.2
 `update`. Each manual also records a `descriptorDigest` of the normalized
@@ -826,6 +831,176 @@ checks). E3 opens the same file-backed store in a separate process and reads
 the exact document ref. **E4 and real-model E5 are Not Run**: this batch adds
 no game action and no model query loop. Adding a knowledge asset does not
 create a task, activity, Skill call or action queue.
+
+### Base Skills and L6 registration (B12)
+
+The package declares three bounded Minecraft Base Skills. Each is one exact
+B05 operation with a closed input contract, a stable domain output and an
+explicit effect set:
+
+| Skill | Binding | Behavior |
+| --- | --- | --- |
+| `block.mine` | `minecraft-mineflayer/base/dig_block` | Dig one observed cell; optional exact block/state precheck and explicit tool; reports the read-back block and `block:edit`. |
+| `block.place` | `minecraft-mineflayer/base/place_block` | Place one exact item stack at one exact cell against the given support/face; reports the placed block and measured item consumption. |
+| `move.step` | `minecraft-mineflayer/base/step` | Hold one bounded ground step in a caller direction/distance; reports measured progress and stops on hazards or unknown support. No effects. |
+
+The declarations in `assets/skills/base/` are authoritative. The manifest
+summary is derived by `scripts/build-base-assets.mjs`; a mismatch between the
+summary and a declaration fails closed. `assets/contracts/minecraft-java-1.20.1/`
+holds the six input/output contracts in L6's closed `SkillDataSchema` DSL.
+Nothing in a package declaration supplies `registrationId`, `contentHash`,
+`providerRegistrationRevision`, a provider identity or release state.
+
+A trusted composition owns registration. It parses only preflight-accepted
+paths, supplies `RegistryContext.providerId`/permissions, reads the exact ref
+before registering, records the real L6 validator result, and publishes only
+as a separate explicit operation:
+
+```ts
+import { readFile } from "node:fs/promises";
+import { createSkillRegistry } from "@ludens/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+import {
+  applyMinecraftBaseRegistrations,
+  createMinecraftBaseContractResolver,
+  createMinecraftBaseImplementations,
+  createMinecraftBaseTemplates,
+  minecraftBaseDefinitionIdentity,
+  parseMinecraftBaseDeclaration,
+  planMinecraftBaseBindings,
+  planMinecraftBaseRegistrations,
+  recordMinecraftBaseValidation,
+} from "@ludens/minecraft-adapter/base";
+// The consumer's preflight must first accept every path read here.
+
+const context = {
+  skillNamespace: manifest.skillNamespace,
+  supportedVersions: manifest.game.supportedVersions,
+  contracts: manifest.assets.contracts.map(({ id, version }) => ({ id, version })),
+};
+const declarations = [];
+for (const entry of manifest.assets.skills.base) {
+  declarations.push(
+    parseMinecraftBaseDeclaration(
+      JSON.parse(await readFile(new URL(entry.path, packageRootUrl), "utf8")),
+      context
+    )
+  );
+}
+
+const contractValues = [];
+for (const entry of manifest.assets.contracts) {
+  contractValues.push(
+    JSON.parse(await readFile(new URL(entry.path, packageRootUrl), "utf8"))
+  );
+}
+const resolver = createMinecraftBaseContractResolver(contractValues);
+
+const registry = createSkillRegistry({ store: createMemoryRegistryStore() });
+await registry.open();
+// Trusted composition values: never package data or model input.
+const installer = {
+  actorId: "installer",
+  source: "package-install",
+  permissions: ["registry.read", "registry.base.register", "registry.evidence.validation"],
+  providerId: "provider.minecraft",
+};
+const plan = await planMinecraftBaseRegistrations({
+  registry,
+  context: installer,
+  declarations,
+});
+await applyMinecraftBaseRegistrations({
+  registry,
+  context: installer,
+  plan,
+  mutationIdFor: (declaration) =>
+    `register:${declaration.definition.skillId}@${declaration.definition.version}`,
+});
+for (const declaration of declarations) {
+  await recordMinecraftBaseValidation({
+    registry,
+    context: installer,
+    declaration,
+    contractResolver: resolver,
+    mutationId: `validate:${declaration.definition.skillId}@${declaration.definition.version}`,
+  });
+}
+// registry.publish({ target: { type: "base", ref }, ... }) is a separate,
+// explicit operation. Registration and validation never publish.
+
+// The adapter's action port is the real implementation body. Templates can be
+// built before the adapter starts by forwarding to the port the owner exposes
+// after initialize(); the five-field identity never depends on the instance.
+let actions;
+const forward = {
+  actions: {
+    mineCell: (request) => actions.mineCell(request),
+    placeCell: (request) => actions.placeCell(request),
+    moveStep: (request) => actions.moveStep(request),
+  },
+};
+const templates = createMinecraftBaseTemplates(forward);
+const registrations = [];
+for (const declaration of declarations) {
+  const identity = minecraftBaseDefinitionIdentity(declaration);
+  registrations.push((await registry.getExact(identity.ref, installer)).baseRegistration);
+}
+const bindings = planMinecraftBaseBindings({
+  providerId: installer.providerId, // trusted composition value
+  declarations,
+  registrations,
+  templates,
+});
+const implementations = createMinecraftBaseImplementations(bindings);
+const adapter = createMinecraftAdapter(config, {
+  baseImplementations: implementations,
+});
+await adapter.initialize();
+actions = adapter.actions;
+```
+
+`planMinecraftBaseBindings` requires exactly one declaration per exact
+registration, exactly one template per implementation triple, and the trusted
+composition `providerId`. It rejects a registration owned by another provider
+and recomputes the L3-C per-registration revision from the declaration and
+binding, so a registration cannot be re-used under a different provenance.
+`planMinecraftBaseRegistrations` returns frozen plan items; apply treats the
+plan as untrusted data and re-derives the ref, contentHash and revision before
+the first Registry mutation. The five-field identity is built only from the L6
+registration. `createMinecraftAdapter` rejects duplicate identities, and the L4
+port returns an implementation only when all five fields match; there is no
+`latest` or compatible-version fallback. A malformed input shape (including a throwing `validateInputs`) is
+rejected by the port before the durable dispatch boundary; range, reach and
+world precondition failures come back as the B05 receipt's rejection, never as
+a guessed result. Implementations return a stable `output` object plus the B05
+receipt. Every output separates `accepted`, `started`, `status`,
+`observedOutcome`, `attribution` and `effectsKnown`, and carries the receipt's
+`evidenceRefs`, so request admission, start, completion and the effect boundary
+are never conflated. The B05 `status` can be `partial`; the ledger maps a known
+partial boundary to `failed` and an unknown boundary to `unknown`, so the
+manual's L4 status table has no `partial` row and
+`partialEvidenceSemantics` describes that case. The closed L6 schema cannot
+express enums or ranges; the template's trusted `inputConstraints` (direction,
+face, bounds) are rendered in the manual and enforced by the implementation
+reader before dispatch. Extending `SkillDataSchema` with enums/ranges (and an
+enumerated output `status`) is an L6 contract change outside B12 and is
+recorded as a B13/L6 gap; the adapter does not fork the DSL.
+
+Implementation behavior changes require a new Skill version, a new
+contentHash/SkillRef and a new registration. The same exact SkillRef is never
+rebound. `disable`/`revokeRegistration` are L6 lifecycle operations; a
+reinstall with the same declaration reports the registration as inactive
+instead of silently reactivating it, and old registrations stay readable for
+old fixed descriptions.
+
+Operation manuals are projected only from the trusted catalog
+(`planMinecraftBaseManuals`): the L6 registration identity, the L3 contract
+definitions, the template semantics and the composition's effect budget. The
+B11 freshness digest makes any semantic edit stale. Generated manuals enter
+L5.2 only through the explicit `createKnowledgeAssetPlan` /
+`applyKnowledgeAssetPlan` call; importing the Base entry or generating a
+manual performs no ingestion, registration or game action.
 
 ## Package artifact
 
@@ -845,10 +1020,16 @@ The package builds ESM JavaScript and declarations into `dist/`:
 - `./knowledge`: `dist/knowledge/index.js` (`types`:
   `dist/knowledge/index.d.ts`); the B11 package-asset -> L5.2 ingestion plan
   and the deterministic Base-operation manual generator
+- `./base`: `dist/base/index.js` (`types`: `dist/base/index.d.ts`); the B12
+  Base declaration parser, L3-C revision formula, real B05 templates, exact
+  binding plan and trusted L6 registration/validation seam
 - `./assets/ludens.game.json`: the declaration asset, usable with
   `import.meta.resolve` and `fs.readFile`
 - `./assets/knowledge/minecraft-java-1.20.1/*`: the packaged knowledge
   documents (read by path from the package root; the manifest is the index)
+- `./assets/contracts/minecraft-java-1.20.1/*`: the six L3 data contracts for
+  the Base Skills
+- `./assets/skills/base/*`: the three authoritative Base Skill declarations
 - `./schema/ludens-game-manifest.schema.json`: the frozen draft 2020-12
   manifest schema
 - `./package.json`: package metadata for tooling
@@ -861,10 +1042,13 @@ The package builds ESM JavaScript and declarations into `dist/`:
 - supported game version: `1.20.1` only
 
 The manifest is a declaration, not a grant. It declares one knowledge domain,
-34 knowledge assets and their integrity digests; it declares no Base/Derived
-Skills and does not authorize execution. Knowledge declarations carry source
-identity, applicability (`java` / `1.20.1`), `community` authority and
-`unverified` verification; they are not proof that a value was re-checked.
+34 knowledge assets, six L3 contracts and three Base Skills, all covered by
+integrity digests; it declares no Derived Skills and does not authorize
+execution. Knowledge declarations carry source identity, applicability
+(`java` / `1.20.1`), `community` authority and `unverified` verification; they
+are not proof that a value was re-checked. Base declarations carry the exact
+L6 definition/binding only; registration, content hash, registration revision
+and release state are never package data.
 
 ### Building from fixed contract artifacts
 
@@ -920,8 +1104,9 @@ regardless of allowlist order. Package-local knowledge identities are checked
 for duplicate `assetId`, conflicting `canonicalId`, and duplicate domains; a
 failed preflight never returns a partial plan.
 
-The production manifest declares 34 knowledge assets, so its plan contains 34
-knowledge entries and 34 file assets; contracts and Skills stay empty.
+The production manifest declares 34 knowledge assets, six contracts and three
+Base Skills, so its plan contains 34 knowledge entries, six contract entries,
+three Base entries and 43 file assets.
 `test/fixtures/package/` is a separate synthetically populated fixture used
 only by tests and by the clean consumer sample; it is not packaged.
 
@@ -943,6 +1128,8 @@ npm install
 npm run typecheck
 npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
+node scripts/build-knowledge-assets.mjs --check
+node scripts/build-base-assets.mjs --check
 node scripts/benchmark-b08-spatial.mjs   # offline replay, after npm run build
 ```
 
@@ -1001,6 +1188,21 @@ B11 coverage (`node --test --experimental-test-coverage "test/**/*.test.ts"`;
 and cancellation branches; the asset and manual validation tables exercise
 every declared rejection path. B11 adds no game action and does not change the
 recorded B07/B10 gaps.
+
+B12 coverage (`node --test --experimental-test-coverage "test/**/*.test.ts"`;
+897/897 passing, one sampled run): `src/base/binding.ts` 98.31/98.15/100.00,
+`comparison.ts` 100.00/100.00/100.00, `contracts.ts` 100.00/100.00/100.00,
+`declaration.ts` 100.00/100.00/100.00, `index.ts` 100.00/100.00/100.00,
+`manual.ts` 100.00/97.83/100.00, `registration.ts` 99.36/98.28/100.00,
+`revision.ts` 100.00/100.00/100.00, `templates.ts` 100.00/95.60/100.00 and
+`validation.ts` 100.00/100.00/100.00. The repository total is
+96.28/89.74/97.08. Two defensive B12 branches are recorded exceptions:
+`registration.ts` 747-751 (a valid L6 validator result must carry the exact
+registered content hash; the frozen validator always does) and
+`binding.ts` 237-241 (duplicate five-field identity, normally impossible once
+the L3-C revision is verified and L6 derives the registrationId; the adapter
+constructor is the final guard). Both are kept to fail closed rather than
+exercised with a fake validator or corrupted L6 record.
 
 The B04 L5 intake and B08 spatial tests require the fixed
 `@ludens/cognitive-resources` artifact. B04 uses the `d433b7a` world contracts;

@@ -44,8 +44,14 @@ test("the package manifest declares compiled runtime, declarations, and assets",
     types: "./dist/knowledge/index.d.ts",
     import: "./dist/knowledge/index.js",
   });
+  assert.deepEqual(packageJson.exports["./base"], {
+    types: "./dist/base/index.d.ts",
+    import: "./dist/base/index.js",
+  });
   assert.equal(packageJson.exports["./assets/ludens.game.json"], "./assets/ludens.game.json");
   assert.equal(packageJson.exports["./assets/knowledge/*"], "./assets/knowledge/*");
+  assert.equal(packageJson.exports["./assets/contracts/*"], "./assets/contracts/*");
+  assert.equal(packageJson.exports["./assets/skills/*"], "./assets/skills/*");
   assert.equal(
     packageJson.exports["./schema/ludens-game-manifest.schema.json"],
     "./schema/ludens-game-manifest.schema.json"
@@ -54,6 +60,8 @@ test("the package manifest declares compiled runtime, declarations, and assets",
     "dist",
     "assets/ludens.game.json",
     "assets/knowledge",
+    "assets/contracts",
+    "assets/skills",
     "schema/ludens-game-manifest.schema.json",
     "README.md",
     "LICENSE",
@@ -67,6 +75,7 @@ test("only the locked SDK, its vector type and block-state data are runtime depe
     vec3: "0.1.10",
   });
   assert.deepEqual(packageJson.peerDependencies, {
+    "@ludens/capabilities": "0.1.0",
     "@ludens/core": "0.1.0",
     "@ludens/execution": "0.1.0",
     "@ludens/cognitive-resources": "0.1.0",
@@ -74,6 +83,7 @@ test("only the locked SDK, its vector type and block-state data are runtime depe
     "better-sqlite3": "^12.0.0",
   });
   for (const name of [
+    "@ludens/capabilities",
     "@ludens/core",
     "@ludens/execution",
     "@ludens/cognitive-resources",

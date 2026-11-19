@@ -1,0 +1,828 @@
+/**
+ * E0/E1: committed Base assets, closed declaration parsing and the frozen
+ * L3-C per-registration revision.
+ *
+ * The test reads the real package files and uses L6's canonicalization as the
+ * only oracle for the revision formula; a second normalizer is never added to
+ * the adapter or the test.
+ */
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+import type { GameVersionRequirement } from "@ludens/capabilities/contracts";
+import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+
+import {
+  assertMinecraftBaseManifestConsistency,
+  createMinecraftBaseTemplates,
+  minecraftBaseDefinitionIdentity,
+  minecraftBaseProviderRegistrationRevision,
+  parseMinecraftBaseDeclaration,
+  type ParsedMinecraftBaseDeclaration,
+} from "../src/base/index.ts";
+import {
+  readBaseAssets,
+  readJson,
+  type BaseAssetManifest,
+} from "./fixtures/base-assets.ts";
+
+type ContractManifestEntry = BaseAssetManifest["assets"]["contracts"][number];
+type BaseManifestEntry =
+  BaseAssetManifest["assets"]["skills"]["base"][number];
+
+function validDeclaration(): unknown {
+  return {
+    definition: {
+      kind: "base",
+      namespace: "minecraft.java",
+      skillId: "block.mine",
+      version: "1.0.0",
+      gameVersionRequirement: {
+        type: "exact",
+        scheme: "minecraft-java",
+        value: "1.20.1",
+      },
+      description: "Break one block.",
+      inputContract: {
+        id: "ludens.minecraft.java.contract.block.mine.input",
+        version: "1",
+      },
+      outputContract: {
+        id: "ludens.minecraft.java.contract.block.mine.output",
+        version: "1",
+      },
+      dependencyRefs: [],
+      execution: {
+        type: "base",
+        contract: {
+          id: "ludens.minecraft.java.contract.base.dig_block",
+          version: "1",
+        },
+      },
+      lineage: null,
+    },
+    implementation: {
+      bindingKey: "minecraft-mineflayer/base/dig_block",
+      implementationId: "minecraft.base.dig_block",
+      implementationVersion: "1.0.0",
+    },
+  };
+}
+
+const CONTEXT = {
+  skillNamespace: "minecraft.java",
+  supportedVersions: {
+    type: "exact",
+    scheme: "minecraft-java",
+    value: "1.20.1",
+  } satisfies GameVersionRequirement,
+  contracts: [
+    {
+      id: "ludens.minecraft.java.contract.block.mine.input",
+      version: "1",
+    },
+    {
+      id: "ludens.minecraft.java.contract.block.mine.output",
+      version: "1",
+    },
+  ],
+};
+
+test("committed Base declarations parse and match the manifest summary", async () => {
+  const { manifest, assets } = await readBaseAssets();
+
+  assert.equal(manifest.assets.contracts.length, 6);
+  assert.equal(manifest.assets.skills.base.length, 3);
+  assert.deepEqual(manifest.assets.skills.derived, []);
+  assert.deepEqual(
+    assets.map((asset) => asset.declaration.definition.skillId),
+    ["block.mine", "block.place", "move.step"]
+  );
+  for (const asset of assets) {
+    assert.equal(asset.declaration.definition.kind, "base");
+    assert.equal(asset.declaration.definition.namespace, "minecraft.java");
+    assert.equal(asset.declaration.definition.version, "1.0.0");
+    assert.equal(asset.declaration.definition.lineage, null);
+    assert.deepEqual(asset.declaration.definition.dependencyRefs, []);
+    assert.equal(
+      asset.declaration.definition.inputContract.id ===
+        asset.declaration.definition.outputContract.id,
+      false
+    );
+  }
+  assert.match(manifest.assets.skills.base[0]!.bindingKey, /^minecraft-mineflayer\/base\//);
+
+  assert.doesNotThrow(() =>
+    assertMinecraftBaseManifestConsistency(manifest, assets)
+  );
+
+  const templates = createMinecraftBaseTemplates({
+    actions: {
+      mineCell: () => assert.fail("templates must not execute during planning"),
+      placeCell: () => assert.fail("templates must not execute during planning"),
+      moveStep: () => assert.fail("templates must not execute during planning"),
+    },
+  });
+  assert.deepEqual(
+    templates.map((template) => ({
+      bindingKey: template.bindingKey,
+      implementationId: template.implementationId,
+      implementationVersion: template.implementationVersion,
+    })),
+    manifest.assets.skills.base.map((entry) => ({
+      bindingKey: entry.bindingKey,
+      implementationId: entry.implementationId,
+      implementationVersion: entry.implementationVersion,
+    }))
+  );
+});
+
+test("integrity covers every Base declaration and contract exactly", async () => {
+  const { manifest } = await readBaseAssets();
+  const integrity = new Map(
+    manifest.integrity.files.map((entry) => [entry.path, entry])
+  );
+  assert.equal(integrity.size, manifest.integrity.files.length);
+
+  const referenced = [
+    ...manifest.assets.contracts.map((entry) => entry.path),
+    ...manifest.assets.skills.base.map((entry) => entry.path),
+  ];
+  for (const path of referenced) {
+    const entry = integrity.get(path);
+    assert.ok(entry, `missing integrity entry for ${path}`);
+    const bytes = await readFile(new URL(`../${path}`, import.meta.url));
+    assert.equal(
+      entry.sha256,
+      `sha256:${createHash("sha256").update(bytes).digest("hex")}`
+    );
+    assert.equal(entry.bytes, bytes.length);
+  }
+  for (const path of integrity.keys()) {
+    if (
+      path.startsWith("assets/contracts/") ||
+      path.startsWith("assets/skills/")
+    ) {
+      assert.equal(referenced.includes(path), true, `unreferenced ${path}`);
+    }
+  }
+  for (const contract of manifest.assets.contracts) {
+    const value = await readJson<Record<string, unknown>>(contract.path);
+    assert.deepEqual(value.ref, {
+      id: contract.id,
+      version: contract.version,
+    });
+  }
+});
+
+function expectedRevision(input: {
+  providerId: string;
+  declaration: ParsedMinecraftBaseDeclaration;
+  contentHash: string;
+  implementation: ParsedMinecraftBaseDeclaration["implementation"];
+}): string {
+  const canonical = canonicalizeJson({
+    format: "ludens.base-registration-declaration",
+    schemaVersion: 1,
+    canonicalizationVersion: 1,
+    providerId: input.providerId,
+    ref: {
+      namespace: input.declaration.definition.namespace,
+      skillId: input.declaration.definition.skillId,
+      version: input.declaration.definition.version,
+      contentHash: input.contentHash,
+    },
+    implementation: {
+      bindingKey: input.implementation.bindingKey,
+      implementationId: input.implementation.implementationId,
+      implementationVersion: input.implementation.implementationVersion,
+    },
+  });
+  return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+}
+
+test("providerRegistrationRevision follows L3-C and changes only with its inputs", () => {
+  const declaration = parseMinecraftBaseDeclaration(
+    validDeclaration(),
+    CONTEXT
+  );
+  const identity = minecraftBaseDefinitionIdentity(declaration);
+  assert.match(identity.contentHash, /^sha256:[0-9a-f]{64}$/);
+
+  const stable = minecraftBaseProviderRegistrationRevision({
+    providerId: "provider.minecraft",
+    definition: declaration.definition,
+    implementation: declaration.implementation,
+    contentHash: identity.contentHash,
+  });
+  assert.equal(
+    stable,
+    expectedRevision({
+      providerId: "provider.minecraft",
+      declaration,
+      contentHash: identity.contentHash,
+      implementation: declaration.implementation,
+    })
+  );
+  assert.equal(
+    minecraftBaseProviderRegistrationRevision({
+      providerId: "provider.minecraft",
+      definition: declaration.definition,
+      implementation: declaration.implementation,
+      contentHash: identity.contentHash,
+    }),
+    stable
+  );
+
+  const variants = {
+    provider: minecraftBaseProviderRegistrationRevision({
+      providerId: "provider.other",
+      definition: declaration.definition,
+      implementation: declaration.implementation,
+      contentHash: identity.contentHash,
+    }),
+    binding: minecraftBaseProviderRegistrationRevision({
+      providerId: "provider.minecraft",
+      definition: declaration.definition,
+      implementation: { ...declaration.implementation, bindingKey: "other" },
+      contentHash: identity.contentHash,
+    }),
+    implementationVersion: minecraftBaseProviderRegistrationRevision({
+      providerId: "provider.minecraft",
+      definition: declaration.definition,
+      implementation: { ...declaration.implementation, implementationVersion: "1.0.1" },
+      contentHash: identity.contentHash,
+    }),
+    content: minecraftBaseProviderRegistrationRevision({
+      providerId: "provider.minecraft",
+      definition: {
+        ...declaration.definition,
+        description: `${declaration.definition.description} Changed.`,
+      },
+      implementation: declaration.implementation,
+    }),
+  };
+  for (const [label, value] of Object.entries(variants)) {
+    assert.notEqual(value, stable, label);
+    assert.match(value, /^sha256:[0-9a-f]{64}$/, label);
+  }
+
+  assert.equal(
+    minecraftBaseProviderRegistrationRevision({
+      providerId: "provider.minecraft",
+      definition: declaration.definition,
+      implementation: declaration.implementation,
+    }),
+    stable,
+    "omitting contentHash computes the same L6 hash"
+  );
+
+  assert.throws(
+    () =>
+      minecraftBaseProviderRegistrationRevision({
+        providerId: "   ",
+        definition: declaration.definition,
+        implementation: declaration.implementation,
+      }),
+    (error: unknown) =>
+      (error as { code?: string }).code === "invalid_provider_id"
+  );
+  assert.throws(
+    () =>
+      minecraftBaseProviderRegistrationRevision({
+        providerId: "provider.minecraft",
+        definition: declaration.definition,
+        implementation: declaration.implementation,
+        contentHash: `sha256:${"a".repeat(64)}`,
+      }),
+    (error: unknown) =>
+      (error as { code?: string }).code === "content_hash_mismatch"
+  );
+});
+
+interface MutableDeclaration {
+  definition: {
+    kind?: unknown;
+    namespace?: unknown;
+    skillId?: unknown;
+    version?: unknown;
+    effects?: unknown;
+    providerRegistrationRevision?: unknown;
+    inputContract: { id: string; version: string };
+    outputContract: { id: string; version: string };
+    dependencyRefs?: unknown;
+    gameVersionRequirement: { value?: string; scheme?: string };
+    lineage?: unknown;
+    description?: unknown;
+    execution?: unknown;
+  };
+  implementation: {
+    implementationVersion?: string;
+    contentHash?: string;
+    providerId?: string;
+  };
+}
+
+function mutate(edit: (declaration: MutableDeclaration) => void): unknown {
+  const value = structuredClone(validDeclaration()) as MutableDeclaration;
+  edit(value);
+  return value;
+}
+
+test("declaration parsing rejects unknown, foreign and loader-owned content", () => {
+  const cases: Array<{ label: string; value: unknown; code: string }> = [
+    {
+      label: "derived kind",
+      value: mutate((value) => (value.definition.kind = "derived")),
+      code: "invalid_definition",
+    },
+    {
+      label: "foreign namespace",
+      value: mutate((value) => (value.definition.namespace = "other.game")),
+      code: "namespace_mismatch",
+    },
+    {
+      label: "unknown definition field",
+      value: mutate((value) => (value.definition.effects = ["block:edit"])),
+      code: "invalid_definition",
+    },
+    {
+      label: "loader-owned revision",
+      value: mutate(
+        (value) => (value.definition.providerRegistrationRevision = "rev-1")
+      ),
+      code: "forbidden_field",
+    },
+    {
+      label: "registry-owned contentHash",
+      value: mutate((value) => (value.implementation.contentHash = "sha256:0")),
+      code: "forbidden_field",
+    },
+    {
+      label: "latest version",
+      value: mutate((value) => (value.definition.version = "latest")),
+      code: "invalid_version",
+    },
+    {
+      label: "missing contract",
+      value: mutate(
+        (value) =>
+          (value.definition.outputContract.id =
+            "ludens.minecraft.java.contract.block.mine.missing")
+      ),
+      code: "missing_contract",
+    },
+    {
+      label: "shared input/output contract",
+      value: mutate(
+        (value) =>
+          (value.definition.outputContract.id =
+            value.definition.inputContract.id)
+      ),
+      code: "invalid_contract_ref",
+    },
+    {
+      label: "non-empty dependencyRefs",
+      value: mutate(
+        (value) =>
+          (value.definition.dependencyRefs = [
+            {
+              namespace: "minecraft.java",
+              skillId: "other",
+              version: "1",
+              contentHash: `sha256:${"b".repeat(64)}`,
+            },
+          ])
+      ),
+      code: "invalid_dependency_refs",
+    },
+    {
+      label: "unsupported game version",
+      value: mutate(
+        (value) =>
+          (value.definition.gameVersionRequirement.value = "1.19.4")
+      ),
+      code: "game_version_incompatible",
+    },
+    {
+      label: "missing implementation version",
+      value: mutate(
+        (value) => delete value.implementation.implementationVersion
+      ),
+      code: "invalid_version",
+    },
+    {
+      label: "lineage on a Base",
+      value: mutate((value) => (value.definition.lineage = { relation: "x" })),
+      code: "invalid_lineage",
+    },
+    {
+      label: "extra implementation field",
+      value: mutate((value) => (value.implementation.providerId = "p")),
+      code: "forbidden_field",
+    },
+  ];
+
+  for (const testCase of cases) {
+    assert.throws(
+      () => parseMinecraftBaseDeclaration(testCase.value, CONTEXT),
+      (error: unknown) =>
+        (error as { code?: string }).code === testCase.code,
+      testCase.label
+    );
+  }
+
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  assert.throws(
+    () =>
+      parseMinecraftBaseDeclaration(
+        { ...(validDeclaration() as object), circular: cyclic },
+        CONTEXT
+      ),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+});
+
+test("manifest consistency fails closed on summary drift", async () => {
+  const { manifest, assets } = await readBaseAssets();
+
+  const wrongVersion = structuredClone(manifest) as BaseAssetManifest;
+  (
+    wrongVersion.assets.skills.base[0] as unknown as { implementationVersion: string }
+  ).implementationVersion = "9.9.9";
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(wrongVersion, assets),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+
+  const missingEntry = structuredClone(manifest) as BaseAssetManifest;
+  (missingEntry.assets.skills as unknown as { base: BaseManifestEntry[] }).base =
+    missingEntry.assets.skills.base.slice(1);
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(missingEntry, assets),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+
+  const missingContract = structuredClone(manifest) as BaseAssetManifest;
+  (missingContract.assets as unknown as { contracts: ContractManifestEntry[] }).contracts =
+    missingContract.assets.contracts.slice(1);
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(missingContract, assets),
+    (error: unknown) => (error as { code?: string }).code === "missing_contract"
+  );
+
+  const derived = structuredClone(manifest) as BaseAssetManifest;
+  (derived.assets.skills.derived as unknown[]).push({});
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(derived, assets),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+});
+
+test("game version requirements accept contained exact/one_of sets and reject the rest", () => {
+  const oneOf = (values: unknown): unknown =>
+    mutate((value) => {
+      value.definition.gameVersionRequirement = {
+        type: "one_of",
+        scheme: "minecraft-java",
+        values,
+      } as never;
+    });
+
+  const parsed = parseMinecraftBaseDeclaration(oneOf(["1.20.1"]), CONTEXT);
+  assert.deepEqual(parsed.definition.gameVersionRequirement, {
+    type: "one_of",
+    scheme: "minecraft-java",
+    values: ["1.20.1"],
+  });
+
+  const cases: Array<{ label: string; value: unknown; code: string }> = [
+    {
+      label: "outside the package",
+      value: oneOf(["1.20.1", "1.19.4"]),
+      code: "game_version_incompatible",
+    },
+    {
+      label: "empty values",
+      value: oneOf([]),
+      code: "invalid_game_version",
+    },
+    {
+      label: "duplicate values",
+      value: oneOf(["1.20.1", "1.20.1"]),
+      code: "invalid_game_version",
+    },
+    {
+      label: "values not an array",
+      value: oneOf("1.20.1"),
+      code: "invalid_game_version",
+    },
+    {
+      label: "unknown type",
+      value: mutate(
+        (value) =>
+          (value.definition.gameVersionRequirement = {
+            type: "range",
+            scheme: "minecraft-java",
+          } as never)
+      ),
+      code: "invalid_game_version",
+    },
+    {
+      label: "scheme mismatch",
+      value: mutate(
+        (value) =>
+          (value.definition.gameVersionRequirement.scheme = "bedrock")
+      ),
+      code: "game_version_incompatible",
+    },
+    {
+      label: "requirement not an object",
+      value: mutate(
+        (value) => (value.definition.gameVersionRequirement = "1.20.1" as never)
+      ),
+      code: "invalid_game_version",
+    },
+    {
+      label: "invalid namespace characters",
+      value: mutate((value) => (value.definition.namespace = "Minecraft.Java")),
+      code: "invalid_namespace",
+    },
+    {
+      label: "invalid skill id",
+      value: mutate((value) => (value.definition.skillId = "Block Mine")),
+      code: "invalid_skill_id",
+    },
+    {
+      label: "control character in version",
+      value: mutate((value) => (value.definition.version = "1.0.0\u0001")),
+      code: "invalid_version",
+    },
+    {
+      label: "empty description",
+      value: mutate((value) => (value.definition.description = " ")),
+      code: "invalid_description",
+    },
+    {
+      label: "root is not an object",
+      value: "declaration",
+      code: "invalid_declaration",
+    },
+    {
+      label: "definition is not an object",
+      value: mutate((value) => (value.definition = [] as never)),
+      code: "invalid_definition",
+    },
+    {
+      label: "implementation is not an object",
+      value: mutate((value) => (value.implementation = null as never)),
+      code: "invalid_implementation",
+    },
+    {
+      label: "execution is not a base",
+      value: mutate(
+        (value) => (value.definition.execution = { type: "derived" } as never)
+      ),
+      code: "invalid_execution",
+    },
+    {
+      label: "input contract is not an object",
+      value: mutate(
+        (value) => (value.definition.inputContract = "contract" as never)
+      ),
+      code: "invalid_contract_ref",
+    },
+  ];
+  for (const testCase of cases) {
+    assert.throws(
+      () => parseMinecraftBaseDeclaration(testCase.value, CONTEXT),
+      (error: unknown) => (error as { code?: string }).code === testCase.code,
+      testCase.label
+    );
+  }
+
+  const oneOfSupported = {
+    ...CONTEXT,
+    supportedVersions: {
+      type: "one_of" as const,
+      scheme: "minecraft-java",
+      values: ["1.20.1", "1.20.2"],
+    },
+  };
+  assert.doesNotThrow(() =>
+    parseMinecraftBaseDeclaration(validDeclaration(), oneOfSupported)
+  );
+  assert.doesNotThrow(() =>
+    parseMinecraftBaseDeclaration(oneOf(["1.20.1"]), oneOfSupported)
+  );
+  assert.throws(
+    () =>
+      parseMinecraftBaseDeclaration(
+        mutate(
+          (value) =>
+            (value.definition.gameVersionRequirement.value = "1.19.4")
+        ),
+        oneOfSupported
+      ),
+    (error: unknown) =>
+      (error as { code?: string }).code === "game_version_incompatible"
+  );
+
+  const noLineage = validateWithoutLineage();
+  assert.equal(noLineage.definition.lineage, null);
+});
+
+function validateWithoutLineage(): ParsedMinecraftBaseDeclaration {
+  const value = structuredClone(validDeclaration()) as Record<string, unknown>;
+  delete (value.definition as Record<string, unknown>).lineage;
+  return parseMinecraftBaseDeclaration(value, CONTEXT);
+}
+
+test("manifest consistency validates its own untrusted view", async () => {
+  const { manifest, assets } = await readBaseAssets();
+  const cases: Array<{ label: string; value: unknown; code: string }> = [
+    { label: "not an object", value: null, code: "invalid_declaration" },
+    {
+      label: "missing assets",
+      value: {},
+      code: "invalid_declaration",
+    },
+    {
+      label: "missing skills",
+      value: { assets: { contracts: [] } },
+      code: "invalid_declaration",
+    },
+    {
+      label: "contracts not an array",
+      value: { assets: { contracts: "x", skills: { base: [], derived: [] } } },
+      code: "invalid_declaration",
+    },
+    {
+      label: "contract id is not a string",
+      value: {
+        assets: {
+          contracts: [{ id: 1, version: "1", path: "p" }],
+          skills: { base: [], derived: [] },
+        },
+      },
+      code: "invalid_contract_ref",
+    },
+    {
+      label: "contract version is latest",
+      value: {
+        assets: {
+          contracts: [{ id: "c", version: "latest", path: "p" }],
+          skills: { base: [], derived: [] },
+        },
+      },
+      code: "invalid_contract_ref",
+    },
+    {
+      label: "base is not an array",
+      value: {
+        assets: { contracts: [], skills: { base: "x", derived: [] } },
+      },
+      code: "invalid_declaration",
+    },
+    {
+      label: "derived is not an array",
+      value: {
+        assets: { contracts: [], skills: { base: [], derived: "x" } },
+      },
+      code: "invalid_declaration",
+    },
+    {
+      label: "base path missing",
+      value: {
+        assets: {
+          contracts: [],
+          skills: { base: [{ skillId: "s" }], derived: [] },
+        },
+      },
+      code: "invalid_declaration",
+    },
+    {
+      label: "base skillId not a string",
+      value: {
+        assets: {
+          contracts: [],
+          skills: {
+            base: [
+              {
+                path: "p",
+                skillId: 1,
+                version: "1",
+                bindingKey: "b",
+                implementationId: "i",
+                implementationVersion: "1",
+              },
+            ],
+            derived: [],
+          },
+        },
+      },
+      code: "invalid_skill_id",
+    },
+    {
+      label: "base version is latest",
+      value: {
+        assets: {
+          contracts: [],
+          skills: {
+            base: [
+              {
+                path: "p",
+                skillId: "s",
+                version: "latest",
+                bindingKey: "b",
+                implementationId: "i",
+                implementationVersion: "1",
+              },
+            ],
+            derived: [],
+          },
+        },
+      },
+      code: "invalid_version",
+    },
+    {
+      label: "base binding is empty",
+      value: {
+        assets: {
+          contracts: [],
+          skills: {
+            base: [
+              {
+                path: "p",
+                skillId: "s",
+                version: "1",
+                bindingKey: "",
+                implementationId: "i",
+                implementationVersion: "1",
+              },
+            ],
+            derived: [],
+          },
+        },
+      },
+      code: "invalid_implementation",
+    },
+  ];
+  for (const testCase of cases) {
+    assert.throws(
+      () =>
+        assertMinecraftBaseManifestConsistency(
+          testCase.value as never,
+          assets
+        ),
+      (error: unknown) => (error as { code?: string }).code === testCase.code,
+      testCase.label
+    );
+  }
+});
+
+test("manifest consistency rejects duplicate and orphan entries", async () => {
+  const { manifest, assets } = await readBaseAssets();
+
+  const duplicatePath = structuredClone(manifest) as BaseAssetManifest;
+  (duplicatePath.assets.skills as unknown as { base: BaseManifestEntry[] }).base.push(
+    duplicatePath.assets.skills.base[0]!
+  );
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(duplicatePath, assets),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+
+  const orphanEntry = structuredClone(manifest) as BaseAssetManifest;
+  (orphanEntry.assets.skills as unknown as { base: BaseManifestEntry[] }).base.push({
+    path: "assets/skills/base/orphan.skill.json",
+    skillId: "orphan",
+    version: "1.0.0",
+    bindingKey: "orphan",
+    implementationId: "orphan",
+    implementationVersion: "1.0.0",
+  });
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(orphanEntry, assets),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+
+  const duplicateAsset = [...assets, assets[0]!];
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(manifest, duplicateAsset),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+
+  const wrongBinding = structuredClone(manifest) as BaseAssetManifest;
+  (
+    wrongBinding.assets.skills.base[0] as unknown as { bindingKey: string }
+  ).bindingKey = "wrong/binding";
+  assert.throws(
+    () => assertMinecraftBaseManifestConsistency(wrongBinding, assets),
+    (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
+  );
+});

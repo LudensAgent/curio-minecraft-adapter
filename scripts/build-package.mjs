@@ -131,9 +131,13 @@ for (const file of [
   "capabilities/index.d.ts",
   "knowledge/index.js",
   "knowledge/index.d.ts",
+  "base/index.js",
+  "base/index.d.ts",
 ]) {
   if (!existsSync(join(scriptRoot, "dist", file))) {
     throw new Error(`build did not produce dist/${file}`);
   }
 }
-console.log("built core, spatial, navigation, capabilities and knowledge entries");
+console.log(
+  "built core, spatial, navigation, capabilities, knowledge and base entries"
+);

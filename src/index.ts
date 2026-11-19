@@ -18,6 +18,7 @@ import type {
 
 import { createFileOperationStore } from "./operations/file-store.ts";
 import { createMinecraftOperationLedger } from "./operations/ledger.ts";
+import { sameImplementationIdentity } from "./operations/identity.ts";
 import {
   createMinecraftOperationPort,
   type MinecraftBaseActionImplementation,
@@ -87,7 +88,10 @@ import type {
 
 export type {
   MinecraftBaseActionImplementation,
+  MinecraftBaseActionOutcome,
   MinecraftBaseActionRequest,
+  MinecraftBaseInputValidation,
+  MinecraftBaseInvocationResult,
 } from "./operations/port.ts";
 
 export type {
@@ -468,6 +472,66 @@ export interface MinecraftAdapter extends GameAdapterPort {
 const defaultCreateBot: MinecraftBotFactory = (options) =>
   createMineflayerBot(options) as unknown as MinecraftBot;
 
+const IDENTITY_FIELDS = [
+  "registrationId",
+  "providerRegistrationRevision",
+  "bindingKey",
+  "implementationId",
+  "implementationVersion",
+] as const;
+
+function assertUniqueBaseImplementations(
+  implementations: readonly MinecraftBaseActionImplementation[]
+): void {
+  if (!Array.isArray(implementations)) {
+    throw new MinecraftAdapterError(
+      "invalid_config",
+      "baseImplementations must be an array"
+    );
+  }
+  const identities: BaseImplementationIdentity[] = [];
+  for (const implementation of implementations) {
+    const identity = (
+      implementation as { readonly identity?: unknown } | null | undefined
+    )?.identity;
+    if (identity === null || typeof identity !== "object") {
+      throw new MinecraftAdapterError(
+        "invalid_config",
+        "every base implementation requires a five-field identity"
+      );
+    }
+    const record = identity as Record<string, unknown>;
+    for (const field of IDENTITY_FIELDS) {
+      if (typeof record[field] !== "string" || record[field].length === 0) {
+        throw new MinecraftAdapterError(
+          "invalid_config",
+          `base implementation identity.${field} must be a non-empty string`
+        );
+      }
+    }
+    if (
+      typeof (implementation as { readonly invoke?: unknown }).invoke !==
+      "function"
+    ) {
+      throw new MinecraftAdapterError(
+        "invalid_config",
+        "every base implementation requires an invoke function"
+      );
+    }
+    if (
+      identities.some((existing) =>
+        sameImplementationIdentity(existing, identity as BaseImplementationIdentity)
+      )
+    ) {
+      throw new MinecraftAdapterError(
+        "invalid_config",
+        "baseImplementations must not contain duplicate five-field identities"
+      );
+    }
+    identities.push(identity as BaseImplementationIdentity);
+  }
+}
+
 type ConnectionState = "idle" | "starting" | "ready" | "closing" | "ended";
 type ClosedBy = "owner" | "connection" | "initialize";
 
@@ -670,6 +734,9 @@ export function createMinecraftAdapter(
     username: config.username,
     version: config.version,
   };
+  if (options.baseImplementations !== undefined) {
+    assertUniqueBaseImplementations(options.baseImplementations);
+  }
   const createBot = options.createBot ?? defaultCreateBot;
   const now = options.now ?? Date.now;
   const initializeTimeoutMs = options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS;

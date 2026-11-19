@@ -32,6 +32,26 @@ export interface MinecraftBaseActionRequest {
 }
 
 /**
+ * One bounded Base result. The receipt is the B05 evidence chain; `output` is
+ * the stable domain value declared by the Base Skill's output contract. An
+ * implementation without a domain value returns the receipt in the B06 shape,
+ * which the ledger keeps as the historical output.
+ */
+export interface MinecraftBaseActionOutcome {
+  readonly receipt: MinecraftActionResult;
+  readonly output?: unknown;
+}
+
+export type MinecraftBaseInvocationResult =
+  | MinecraftActionResult
+  | MinecraftBaseActionOutcome;
+
+/** Shape-only admission performed before any durable dispatch record exists. */
+export type MinecraftBaseInputValidation =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+/**
  * Adapter-native B06 base operation. `invoke` maps trusted inputs onto the
  * existing bounded primitives and returns their receipt; it must not choose a
  * target or strategy of its own.
@@ -41,7 +61,15 @@ export interface MinecraftBaseActionImplementation {
   declareEffects?(
     inputs: Readonly<Record<string, unknown>>
   ): readonly AdapterEffectDeclaration[];
-  invoke(request: MinecraftBaseActionRequest): Promise<MinecraftActionResult>;
+  /**
+   * Rejects malformed inputs before the ledger records a dispatch boundary.
+   * Range, reach and world preconditions stay with the B05 primitive so they
+   * produce their own receipt.
+   */
+  validateInputs?(
+    inputs: Readonly<Record<string, unknown>>
+  ): MinecraftBaseInputValidation;
+  invoke(request: MinecraftBaseActionRequest): Promise<MinecraftBaseInvocationResult>;
 }
 
 export interface MinecraftOperationPortOptions {
@@ -115,6 +143,31 @@ export function createMinecraftOperationPort(
             request.operationId,
             "implementation_conflict",
             "the requested implementation identity does not match this operation",
+            options.now()
+          );
+        }
+        let validation: MinecraftBaseInputValidation | undefined;
+        try {
+          validation = raw.validateInputs?.(request.inputs);
+        } catch (error) {
+          // A trusted implementation must not turn a shape-check defect into a
+          // dispatched operation; nothing has run, so rejected is honest.
+          return rejectedResult(
+            request.operationId,
+            "input_validation_error",
+            `the implementation rejected its inputs: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            options.now()
+          );
+        }
+        if (validation !== undefined && !validation.ok) {
+          // Nothing was dispatched, so no durable record is created and the
+          // same operationId may be evaluated again deterministically.
+          return rejectedResult(
+            request.operationId,
+            validation.code,
+            validation.message,
             options.now()
           );
         }

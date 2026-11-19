@@ -19,10 +19,11 @@
  * manifest differ from the committed ones.
  */
 
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { digestFile, replaceIntegrityOwnedBy } from "./lib/package-integrity.mjs";
 
 const SOURCE_REVISION = "1d5ded5464d6713103a57a053972053d6c58576f";
 const GAME_VERSION = "1.20.1";
@@ -211,9 +212,6 @@ function assetDeclaration({ assetId, file, title }) {
   };
 }
 
-function digest(buffer) {
-  return createHash("sha256").update(buffer).digest("hex");
-}
 
 function main() {
   if (!existsSync(sourceDirectory)) {
@@ -270,16 +268,14 @@ function main() {
     },
   ];
   manifest.assets.knowledge = declarations;
+  // Base/contract integrity entries are owned by build-base-assets.mjs.
   manifest.integrity = {
     algorithm: "sha256",
-    files: declarations.map((declaration) => {
-      const buffer = readFileSync(join(repoRoot, declaration.path));
-      return {
-        path: declaration.path,
-        sha256: `sha256:${digest(buffer)}`,
-        bytes: buffer.length,
-      };
-    }),
+    files: replaceIntegrityOwnedBy(
+      manifest.integrity.files,
+      "assets/knowledge/",
+      declarations.map((declaration) => digestFile(repoRoot, declaration.path))
+    ),
   };
 
   if (checkOnly) {

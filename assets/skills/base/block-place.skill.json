@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "block.place",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Place one exact item stack at the exact target cell against the exact support block and face supplied by the caller. The implementation performs one bounded placement and reports the observed block and measured item consumption; it never gathers or chooses materials.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.block.place.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.block.place.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.place_block",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/place_block",
+    "implementationId": "minecraft.base.place_block",
+    "implementationVersion": "1.0.0"
+  }
+}

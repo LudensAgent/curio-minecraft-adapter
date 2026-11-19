@@ -1,0 +1,34 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.block.place.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        }
+      },
+      "item": { "type": "string" },
+      "inventorySlot": { "type": "number" },
+      "support": {
+        "type": "object",
+        "fields": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        }
+      },
+      "face": { "type": "string" },
+      "expectedPlacedBlock": { "type": "string" },
+      "timeoutMs": { "type": "number" }
+    },
+    "optional": ["inventorySlot", "expectedPlacedBlock", "timeoutMs"]
+  },
+  "output": { "type": "null" }
+}

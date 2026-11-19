@@ -18,6 +18,8 @@
     },
     "./assets/ludens.game.json": "./assets/ludens.game.json",
     "./assets/knowledge/*": "./assets/knowledge/*",
+    "./assets/contracts/*": "./assets/contracts/*",
+    "./assets/skills/*": "./assets/skills/*",
     "./schema/ludens-game-manifest.schema.json": "./schema/ludens-game-manifest.schema.json",
     "./package.json": "./package.json",
     "./navigation": {
@@ -31,12 +33,18 @@
     "./knowledge": {
       "types": "./dist/knowledge/index.d.ts",
       "import": "./dist/knowledge/index.js"
+    },
+    "./base": {
+      "types": "./dist/base/index.d.ts",
+      "import": "./dist/base/index.js"
     }
   },
   "files": [
     "dist",
     "assets/ludens.game.json",
     "assets/knowledge",
+    "assets/contracts",
+    "assets/skills",
     "schema/ludens-game-manifest.schema.json",
     "README.md",
     "LICENSE",
@@ -55,6 +63,7 @@
     "vec3": "0.1.10"
   },
   "peerDependencies": {
+    "@ludens/capabilities": "0.1.0",
     "@ludens/cognitive-resources": "0.1.0",
     "@ludens/core": "0.1.0",
     "@ludens/execution": "0.1.0",
@@ -62,6 +71,9 @@
     "curio-minecraft-3d-memory": "0.11.8"
   },
   "peerDependenciesMeta": {
+    "@ludens/capabilities": {
+      "optional": true
+    },
     "@ludens/core": {
       "optional": true
     },

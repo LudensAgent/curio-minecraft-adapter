@@ -542,9 +542,65 @@
         }
       }
     ],
-    "contracts": [],
+    "contracts": [
+      {
+        "id": "ludens.minecraft.java.contract.block.mine.input",
+        "version": "1",
+        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.mine.output",
+        "version": "1",
+        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.place.input",
+        "version": "1",
+        "path": "assets/contracts/minecraft-java-1.20.1/block-place.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.place.output",
+        "version": "1",
+        "path": "assets/contracts/minecraft-java-1.20.1/block-place.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.step.input",
+        "version": "1",
+        "path": "assets/contracts/minecraft-java-1.20.1/move-step.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.step.output",
+        "version": "1",
+        "path": "assets/contracts/minecraft-java-1.20.1/move-step.output.contract.json"
+      }
+    ],
     "skills": {
-      "base": [],
+      "base": [
+        {
+          "path": "assets/skills/base/block-mine.skill.json",
+          "skillId": "block.mine",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/dig_block",
+          "implementationId": "minecraft.base.dig_block",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "assets/skills/base/block-place.skill.json",
+          "skillId": "block.place",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/place_block",
+          "implementationId": "minecraft.base.place_block",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "assets/skills/base/move-step.skill.json",
+          "skillId": "move.step",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/step",
+          "implementationId": "minecraft.base.step",
+          "implementationVersion": "1.0.0"
+        }
+      ],
       "derived": []
     },
     "observationContracts": [],
@@ -553,6 +609,36 @@
   "integrity": {
     "algorithm": "sha256",
     "files": [
+      {
+        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.input.contract.json",
+        "sha256": "sha256:53561640415da165f534adaf35a161ada2500b59797ce41bd2c273505585da1c",
+        "bytes": 803
+      },
+      {
+        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.output.contract.json",
+        "sha256": "sha256:db9d953137a4b142dff728f9386605a364335a2579d0048284f022c3bae56789",
+        "bytes": 960
+      },
+      {
+        "path": "assets/contracts/minecraft-java-1.20.1/block-place.input.contract.json",
+        "sha256": "sha256:1a5e6ba8483bb44367946f11a18fc06df5c254eddb62cf676f640b42dfe04813",
+        "bytes": 862
+      },
+      {
+        "path": "assets/contracts/minecraft-java-1.20.1/block-place.output.contract.json",
+        "sha256": "sha256:fd092b8476fec96162cc0fc2a1977f2d14c747961b46028b8c8ce3d92a831105",
+        "bytes": 983
+      },
+      {
+        "path": "assets/contracts/minecraft-java-1.20.1/move-step.input.contract.json",
+        "sha256": "sha256:821a1e0c686b9f29d461a534de2b5e1da1c8e8a4441ce029554eeb9b1c73e8a3",
+        "bytes": 406
+      },
+      {
+        "path": "assets/contracts/minecraft-java-1.20.1/move-step.output.contract.json",
+        "sha256": "sha256:ac666f4c3187906e4bcd0f5ec3c4f2270c4e6cb1818c2d860ef38a6d26207e5d",
+        "bytes": 1052
+      },
       {
         "path": "assets/knowledge/minecraft-java-1.20.1/animal-husbandry.md",
         "sha256": "sha256:2fe058d8cabf49ac03b011eb7e42bef9bef902d39b120ac13614c63fe19ae2d9",
@@ -722,6 +808,21 @@
         "path": "assets/knowledge/minecraft-java-1.20.1/water-and-fluids.md",
         "sha256": "sha256:4d12aed39bb1519406f9cd1b3378995af67944a8b88d7ef120416ddf8980074b",
         "bytes": 4896
+      },
+      {
+        "path": "assets/skills/base/block-mine.skill.json",
+        "sha256": "sha256:2b221afc0a4c67fb0894ac719600bd3ffd91d1f94e8086de9bb4e7bb5add156b",
+        "bytes": 1095
+      },
+      {
+        "path": "assets/skills/base/block-place.skill.json",
+        "sha256": "sha256:e376e8cc77992c40aa0b8f3f687e5704edbe5de86cb8d93d31ed5ef17e51ef9a",
+        "bytes": 1164
+      },
+      {
+        "path": "assets/skills/base/move-step.skill.json",
+        "sha256": "sha256:f9a6d95828d1c55bc0aabae5d4aeb17f92a900ab72b120c0fa8343cc514a3c36",
+        "bytes": 1138
       }
     ]
   },

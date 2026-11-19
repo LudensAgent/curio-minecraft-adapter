@@ -29,6 +29,7 @@ export type {
   KnowledgeAssetPlanInput,
   KnowledgeDomainDeclaration,
 } from "./assets.ts";
+export { DeclarationError } from "./validation.ts";
 export {
   BLOCKED_BY_B12_CONTRACT,
   OperationManualError,

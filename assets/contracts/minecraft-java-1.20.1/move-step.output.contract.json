@@ -1,0 +1,37 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.step.output",
+    "version": "1"
+  },
+  "input": { "type": "null" },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": { "type": "string" },
+      "accepted": { "type": "boolean" },
+      "started": { "type": "boolean" },
+      "observedOutcome": { "type": "string" },
+      "attribution": { "type": "string" },
+      "effectsKnown": { "type": "boolean" },
+      "evidenceRefs": {
+        "type": "array",
+        "items": { "type": "string" },
+        "maxItems": 64
+      },
+      "requestedDistance": { "type": "number" },
+      "stopReason": { "type": "string" },
+      "travelled": { "type": "number" },
+      "progress": { "type": "number" },
+      "lateral": { "type": "number" },
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        }
+      }
+    },
+    "optional": ["stopReason", "travelled", "progress", "lateral", "position"]
+  }
+}

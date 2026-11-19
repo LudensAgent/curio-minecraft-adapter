@@ -70,15 +70,19 @@ export interface BaseDescriptionInput {
   readonly implementation: BaseImplementationIdentity;
   readonly environment: AdapterEnvironmentSnapshot;
   readonly inputs: unknown;
+  /** Exact L6 ref when the description comes from a real registration. */
+  readonly ref?: FixedExecutionDescription["root"];
+  /** Exact execution contract when the description comes from a real registration. */
+  readonly contract?: { readonly id: string; readonly version: string };
 }
 
 export function baseDescription(input: BaseDescriptionInput): FixedExecutionDescription {
-  const ref = {
+  const ref = input.ref ?? {
     namespace: input.namespace,
     skillId: input.skillId,
     version: "1.0.0",
     contentHash: `sha256:${"c".repeat(64)}`,
-  } as const;
+  };
   const node: FixedExecutionNode = {
     ref,
     kind: "base",
@@ -93,7 +97,7 @@ export function baseDescription(input: BaseDescriptionInput): FixedExecutionDesc
       providerId: "provider.minecraft",
       providerRegistrationRevision:
         input.implementation.providerRegistrationRevision,
-      contract: { id: "minecraft.b06.contract", version: "1" },
+      contract: input.contract ?? { id: "minecraft.b06.contract", version: "1" },
       implementation: {
         bindingKey: input.implementation.bindingKey,
         implementationId: input.implementation.implementationId,

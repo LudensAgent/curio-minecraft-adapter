@@ -1,0 +1,17 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.step.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "direction": { "type": "string" },
+      "distance": { "type": "number" },
+      "maxDurationMs": { "type": "number" },
+      "timeoutMs": { "type": "number" }
+    },
+    "optional": ["maxDurationMs", "timeoutMs"]
+  },
+  "output": { "type": "null" }
+}
