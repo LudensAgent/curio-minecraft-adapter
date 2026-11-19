@@ -25,7 +25,7 @@ import {
   writeManifest,
 } from "./fixtures/preflight-harness.ts";
 
-test("production empty asset package produces a valid empty plan", async () => {
+test("production knowledge package produces a valid install plan", async () => {
   const input: PreflightInput = {
     assetRoot: repoRoot,
     manifestPath: "assets/ludens.game.json",
@@ -50,15 +50,23 @@ test("production empty asset package produces a valid empty plan", async () => {
   if (!result.ok) return;
   assert.deepEqual(result.plan.dependencies, []);
   assert.deepEqual(result.plan.contracts, []);
-  assert.deepEqual(result.plan.knowledge, []);
+  assert.equal(result.plan.knowledge.length, 34);
+  assert.equal(
+    result.plan.knowledge.every(
+      (entry) =>
+        entry.domainId === "minecraft-java-1.20.1" &&
+        entry.path.startsWith("assets/knowledge/minecraft-java-1.20.1/")
+    ),
+    true
+  );
   assert.deepEqual(result.plan.skills, { base: [], derived: [] });
   assert.deepEqual(result.plan.observationContracts, []);
   assert.deepEqual(result.plan.eventContracts, []);
-  assert.deepEqual(result.plan.assets, []);
-  assert.deepEqual(result.plan.steps, []);
+  assert.equal(result.plan.assets.length, 34);
+  assert.equal(result.plan.steps.length, 35);
   assert.deepEqual(
     result.plan.stages.map((stage) => stage.itemCount),
-    [0, 0, 1]
+    [34, 0, 1]
   );
   assert.equal(Object.isFrozen(result.plan), true);
 });

@@ -17,6 +17,7 @@
       "import": "./dist/spatial/index.js"
     },
     "./assets/ludens.game.json": "./assets/ludens.game.json",
+    "./assets/knowledge/*": "./assets/knowledge/*",
     "./schema/ludens-game-manifest.schema.json": "./schema/ludens-game-manifest.schema.json",
     "./package.json": "./package.json",
     "./navigation": {
@@ -26,11 +27,16 @@
     "./capabilities": {
       "types": "./dist/capabilities/index.d.ts",
       "import": "./dist/capabilities/index.js"
+    },
+    "./knowledge": {
+      "types": "./dist/knowledge/index.d.ts",
+      "import": "./dist/knowledge/index.js"
     }
   },
   "files": [
     "dist",
     "assets/ludens.game.json",
+    "assets/knowledge",
     "schema/ludens-game-manifest.schema.json",
     "README.md",
     "LICENSE",

@@ -308,8 +308,10 @@ claiming "nothing in sight".
 B02 adds the migration inventory, a consumer-side static preflight sample,
 and an installable package artifact. B03 hardens that preflight for
 transitive dependency resolution, deterministic trusted-builtin approvals,
-and package-local knowledge identity. Neither batch writes L5/L6 stores,
-grants permissions, or executes Skills.
+and package-local knowledge identity. B11 adds reviewable 1.20.1 knowledge
+assets and the explicit L5.2 ingestion seam; the adapter still does not
+construct or own a Knowledge backend, register a Skill, grant permissions,
+or execute a Skill unless composition explicitly calls it.
 
 ## Usage
 
@@ -694,6 +696,137 @@ should omit it so the locked Mineflayer SDK is used. `options.worldIdentity`
 is optional; without it the adapter keeps the legacy `host:port` world
 identity rather than inventing a server UUID.
 
+### Knowledge assets and operation manuals (B11)
+
+The package ships 34 Markdown knowledge assets under
+`assets/knowledge/minecraft-java-1.20.1/`, declared in
+`assets/ludens.game.json` and covered by `integrity.files`. They are curated
+mechanics facts for vanilla Java 1.20.1: crafting/smelting, food and hunger
+values, ores, portals, mobs, farming, combat, damage, trading and the other
+topics listed in `docs/knowledge/b11-asset-review.md`. The review record keeps
+the per-document disposition, rejected strategy text and the one rewritten
+flight-limitation section. Every asset is `authority: community`,
+`verification: unverified` and records `sourceRevision`
+`1d5ded5464d6713103a57a053972053d6c58576f` (the MinecraftLLM commit; the
+documents cite it as `MinecraftLLM@...`). The wiki page revisions were not
+recorded.
+
+The adapter does not create a Knowledge backend, SQLite database, FTS index,
+Provider registry or package loader. A trusted composition runs its preflight,
+then passes only validated package-relative paths and trusted source values to
+the explicit ingestion seam:
+
+```ts
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
+import {
+  applyKnowledgeAssetPlan,
+  createKnowledgeAssetPlan,
+} from "@ludens/minecraft-adapter/knowledge";
+// Consumer-owned preflight; examples/consumer/preflight.ts is the sample.
+import { preflightPackage } from "./preflight.ts";
+
+// Resolve the installed package root, not the process cwd.
+const manifestUrl = new URL(
+  import.meta.resolve("@ludens/minecraft-adapter/assets/ludens.game.json")
+);
+const packageRootUrl = new URL("../", manifestUrl);
+const packageRoot = fileURLToPath(packageRootUrl);
+const manifest = JSON.parse(await readFile(manifestUrl, "utf8"));
+
+// 1. Trusted preflight: package identity, path escape, size and SHA-256.
+const preflight = await preflightPackage({
+  assetRoot: packageRoot,
+  manifestPath: "assets/ludens.game.json",
+  manifestSchemaPath: "schema/ludens-game-manifest.schema.json",
+  coreView,          // trusted Core adapter view
+  allowedBuiltins,   // trusted composition allowlist
+  runtimeArtifactPath: "dist/index.js",
+  installedPackages: [],
+  installedContracts: [],
+});
+if (!preflight.ok) throw new Error(JSON.stringify(preflight.diagnostics));
+const validatedPaths = new Set(preflight.plan.assets.map((asset) => asset.path));
+
+// 2. Load only paths the preflight accepted, resolved from the package root.
+const assets = [];
+for (const declaration of manifest.assets.knowledge) {
+  if (!validatedPaths.has(declaration.path)) {
+    throw new Error(`asset was not validated: ${declaration.path}`);
+  }
+  assets.push({
+    ...declaration,
+    content: await readFile(new URL(declaration.path, packageRootUrl), "utf8"),
+  });
+}
+
+// 3. Explicit ingestion; the composition chooses provider and source id.
+const provider = await createSqliteKnowledgeProvider({
+  filePath: "C:/curio-data/knowledge.sqlite",
+  providerId: "minecraft-knowledge", // any stable provider id
+});
+const plan = createKnowledgeAssetPlan({
+  packageId: manifest.packageId,
+  sourceProviderId: "minecraft-adapter.knowledge", // trusted composition value
+  fetchedAt: Date.now(),                            // trusted fetch event time
+  domains: manifest.assets.knowledgeDomains,
+  assets,
+});
+await applyKnowledgeAssetPlan({
+  provider,
+  plan,
+  mode: "ingest", // "update" for an existing revision
+  context: { scope: { type: "global" } },
+});
+```
+
+Do not feed arbitrary manifest paths directly to `readFile`; the preflight is
+the path, identity and integrity gate. `preflightPackage` and the asset
+declarations are consumer-side planning inputs, not an Adapter loader.
+
+`createKnowledgeAssetPlan` is pure: importing it, constructing the package or
+reading the manifest never touches a store. `applyKnowledgeAssetPlan` calls
+`ingest` or `update` explicitly, stops on the first failure, and reports the
+assets already completed. On cancellation it throws
+`KnowledgeAssetApplyCancelledError` (name `AbortError`) carrying the completed
+assets and the current asset id with state `not_dispatched` or `unknown`;
+callers can safely resume from the completed set because L5 ingests are
+idempotent. The L5 provider remains the only document store and
+the only search index; the adapter adds no second library, vector store,
+reranker or P7 wrapper. Search uses the provider's bounded snippets and
+anchored refs; exact reads must pass the anchored `ref` (a fabricated hash or
+revision fails with `stale_reference`, never "latest"). Asset search terms
+include title/alias bigrams because the frozen FTS tokenizer treats a
+continuous Han run as one token; longer Chinese phrases still need an exact
+token, while English item ids are directly searchable.
+
+Operation manuals are generated only from a trusted
+`BaseOperationManualDescriptor` supplied by B12's Base catalog. The generator
+is pure, deterministic and binds `implementationId`, `implementationVersion`,
+`providerRegistrationRevision`, `bindingKey` and `gameVersion`; it never invents inputs,
+effects, outputs or recovery text, and it does not register or execute a
+Skill. The catalog must supply the manual's `authority` (and optionally
+`verification`); the generator has no "official"/"verified" default. Every
+manual declaration carries `applicability: { gameVersion, edition: "java" }`
+so the L5 version filter applies to manuals exactly as it does to
+encyclopedia assets. B12 has not supplied a real catalog yet, so no production
+manual is declared: every unimplemented operation is recorded with the pinned
+reason `blocked_by_B12_contract` (`planOperationManuals`). When an
+implementation version or registration revision changes, the previous manual
+is `stale` and must be regenerated and updated with the explicit L5.2
+`update`. Each manual also records a `descriptorDigest` of the normalized
+descriptor; freshness requires both the identity revision and the digest to
+match, so a version-less edit to inputs, effects or recovery text is stale.
+
+The B11 evidence is E0/E1 (asset declarations, validation, controlled
+ingestion) and E2 (the real fixed `8e45ea7` SQLite provider ingesting all 34
+assets, then discover/search/exact-read/revision/update/applicability
+checks). E3 opens the same file-backed store in a separate process and reads
+the exact document ref. **E4 and real-model E5 are Not Run**: this batch adds
+no game action and no model query loop. Adding a knowledge asset does not
+create a task, activity, Skill call or action queue.
+
 ## Package artifact
 
 The package builds ESM JavaScript and declarations into `dist/`:
@@ -709,8 +842,13 @@ The package builds ESM JavaScript and declarations into `dist/`:
   `dist/capabilities/index.d.ts`); the B10 non-navigation coordinator
   (approach, descend, swim, vehicles, elytra, portal, authorized editing,
   single-step interaction and bounded facts)
+- `./knowledge`: `dist/knowledge/index.js` (`types`:
+  `dist/knowledge/index.d.ts`); the B11 package-asset -> L5.2 ingestion plan
+  and the deterministic Base-operation manual generator
 - `./assets/ludens.game.json`: the declaration asset, usable with
   `import.meta.resolve` and `fs.readFile`
+- `./assets/knowledge/minecraft-java-1.20.1/*`: the packaged knowledge
+  documents (read by path from the package root; the manifest is the index)
 - `./schema/ludens-game-manifest.schema.json`: the frozen draft 2020-12
   manifest schema
 - `./package.json`: package metadata for tooling
@@ -722,8 +860,11 @@ The package builds ESM JavaScript and declarations into `dist/`:
 - `adapter.runtime.moduleId`: `@ludens/minecraft-adapter`
 - supported game version: `1.20.1` only
 
-The manifest is a declaration, not a grant. It contains no assets and does not
-authorize execution.
+The manifest is a declaration, not a grant. It declares one knowledge domain,
+34 knowledge assets and their integrity digests; it declares no Base/Derived
+Skills and does not authorize execution. Knowledge declarations carry source
+identity, applicability (`java` / `1.20.1`), `community` authority and
+`unverified` verification; they are not proof that a value was re-checked.
 
 ### Building from fixed contract artifacts
 
@@ -779,9 +920,10 @@ regardless of allowlist order. Package-local knowledge identities are checked
 for duplicate `assetId`, conflicting `canonicalId`, and duplicate domains; a
 failed preflight never returns a partial plan.
 
-The production manifest has zero assets, so it produces a valid empty plan.
-`test/fixtures/package/` is a non-empty fixture used only by tests and by the
-clean consumer sample; it is not packaged.
+The production manifest declares 34 knowledge assets, so its plan contains 34
+knowledge entries and 34 file assets; contracts and Skills stay empty.
+`test/fixtures/package/` is a separate synthetically populated fixture used
+only by tests and by the clean consumer sample; it is not packaged.
 
 ## Migration inventory
 
@@ -849,6 +991,16 @@ tests. Remaining low-branch modules are defensive/malformed-shape paths and a
 synchronous excavation guard that cannot be interleaved in the controlled body;
 that residual gap is recorded rather than claimed as covered.
 The B07 window coverage gap is unchanged and not closed by B10.
+
+B11 coverage (`node --test --experimental-test-coverage "test/**/*.test.ts"`;
+842/842 passing, one sampled run): `src/knowledge/assets.ts`
+100.00/100.00/100.00, `src/knowledge/manual.ts` 100.00/96.00/100.00,
+`src/knowledge/validation.ts` 100.00/100.00/100.00 and
+`src/knowledge/index.ts` 100.00/100.00/100.00. The repository total is
+95.92/89.02/96.79. The remaining B11 branch gaps are defensive malformed-shape
+and cancellation branches; the asset and manual validation tables exercise
+every declared rejection path. B11 adds no game action and does not change the
+recorded B07/B10 gaps.
 
 The B04 L5 intake and B08 spatial tests require the fixed
 `@ludens/cognitive-resources` artifact. B04 uses the `d433b7a` world contracts;

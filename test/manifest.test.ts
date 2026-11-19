@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
@@ -8,6 +9,26 @@ import formatsPlugin from "ajv-formats";
 
 import { createMinecraftAdapter, minecraftAdapterManifest } from "../src/index.ts";
 import type { GameAdapterManifest } from "@ludens/core/extensions";
+
+interface KnowledgeDomainView {
+  domainId: string;
+  title?: string;
+  description?: string;
+  authority: string;
+}
+
+interface KnowledgeAssetView {
+  assetId: string;
+  domainId: string;
+  path: string;
+  mediaType: string;
+  title?: string;
+  canonicalId: string;
+  sourceRevision: string;
+  authority: string;
+  verification?: string;
+  applicability?: Record<string, string>;
+}
 
 interface PackageManifest {
   format: string;
@@ -25,14 +46,14 @@ interface PackageManifest {
     runtime: { language: string; moduleId: string };
   };
   assets: {
-    knowledgeDomains: unknown[];
-    knowledge: unknown[];
+    knowledgeDomains: KnowledgeDomainView[];
+    knowledge: KnowledgeAssetView[];
     contracts: unknown[];
     skills: { base: unknown[]; derived: unknown[] };
     observationContracts: unknown[];
     eventContracts: unknown[];
   };
-  integrity: { algorithm: string; files: unknown[] };
+  integrity: { algorithm: string; files: Array<{ path: string; sha256: string; bytes: number }> };
 }
 
 async function readJson(relative: string): Promise<unknown> {
@@ -91,15 +112,20 @@ test("manifest matches the frozen schema and the Core view", async () => {
     language: "typescript",
     moduleId: "@ludens/minecraft-adapter",
   });
-  assert.deepEqual(manifest.assets, {
-    knowledgeDomains: [],
-    knowledge: [],
-    contracts: [],
-    skills: { base: [], derived: [] },
-    observationContracts: [],
-    eventContracts: [],
-  });
-  assert.deepEqual(manifest.integrity, { algorithm: "sha256", files: [] });
+  assert.deepEqual(manifest.assets.knowledgeDomains, [
+    {
+      domainId: "minecraft-java-1.20.1",
+      title: "Minecraft Java 1.20.1 mechanics",
+      description:
+        "Version-scoped vanilla Java mechanics facts curated from MinecraftLLM knowledge documents; strategy and personal experience are excluded.",
+      authority: "community",
+    },
+  ]);
+  assert.deepEqual(manifest.assets.contracts, []);
+  assert.deepEqual(manifest.assets.skills, { base: [], derived: [] });
+  assert.deepEqual(manifest.assets.observationContracts, []);
+  assert.deepEqual(manifest.assets.eventContracts, []);
+  assert.equal(manifest.integrity.algorithm, "sha256");
 
   assert.equal(sameCoreIdentity(minecraftAdapterManifest, manifest), true);
   assert.deepEqual(minecraftAdapterManifest.capabilities, [
@@ -142,6 +168,72 @@ test("manifest matches the frozen schema and the Core view", async () => {
     "player.respawned",
     "chat.message",
   ]);
+});
+
+test("knowledge assets are declared, present, hashed and reviewable", async () => {
+  const manifest = (await readJson("../assets/ludens.game.json")) as PackageManifest;
+  const domainIds = new Set(manifest.assets.knowledgeDomains.map((domain) => domain.domainId));
+  const assetIds = new Set<string>();
+  const canonicalIds = new Set<string>();
+  const integrity = new Map(manifest.integrity.files.map((entry) => [entry.path, entry]));
+
+  assert.equal(manifest.assets.knowledge.length, 34);
+  assert.equal(manifest.integrity.files.length, manifest.assets.knowledge.length);
+  assert.equal(integrity.size, manifest.integrity.files.length);
+
+  for (const asset of manifest.assets.knowledge) {
+    assert.equal(assetIds.has(asset.assetId), false, `duplicate ${asset.assetId}`);
+    assetIds.add(asset.assetId);
+    assert.equal(canonicalIds.has(asset.canonicalId), false, `duplicate ${asset.canonicalId}`);
+    canonicalIds.add(asset.canonicalId);
+    assert.equal(domainIds.has(asset.domainId), true, asset.assetId);
+    assert.equal(asset.mediaType, "text/markdown", asset.assetId);
+    assert.equal(asset.authority, "community", asset.assetId);
+    assert.equal(asset.verification, "unverified", asset.assetId);
+    assert.deepEqual(
+      asset.applicability,
+      { gameVersion: "1.20.1", edition: "java" },
+      asset.assetId
+    );
+    assert.equal(asset.sourceRevision, "1d5ded5464d6713103a57a053972053d6c58576f");
+    assert.equal(asset.canonicalId.startsWith(`package:${manifest.packageId}/`), true);
+    assert.equal(asset.path.startsWith("assets/knowledge/minecraft-java-1.20.1/"), true);
+    assert.ok((asset.title ?? "").length > 0, asset.assetId);
+
+    const bytes = await readFile(new URL(`../${asset.path}`, import.meta.url));
+    const entry = integrity.get(asset.path);
+    assert.ok(entry, `missing integrity entry for ${asset.path}`);
+    assert.equal(
+      entry.sha256,
+      `sha256:${createHash("sha256").update(bytes).digest("hex")}`
+    );
+    assert.equal(entry.bytes, bytes.length);
+
+    const text = bytes.toString("utf8");
+    assert.ok(text.startsWith("# "), asset.assetId);
+    assert.equal(text.startsWith("---"), false, asset.assetId);
+    assert.equal(text.includes("\r"), false, asset.assetId);
+    assert.match(text, /^## Applicability$/m, asset.assetId);
+    assert.match(text, /^## Search terms$/m, asset.assetId);
+    assert.match(text, /^## Sources$/m, asset.assetId);
+    assert.match(text, /\| Game version \| 1\.20\.1 \|/, asset.assetId);
+  }
+
+  const elytra = await readFile(
+    new URL("../assets/knowledge/minecraft-java-1.20.1/elytra-flight.md", import.meta.url),
+    "utf8"
+  );
+  assert.equal(elytra.includes("不代表前方地形为空"), true);
+  assert.equal(elytra.includes("爬升到安全高度"), false, "flight tactic must not be an encyclopedia fact");
+
+  const ore = await readFile(
+    new URL(
+      "../assets/knowledge/minecraft-java-1.20.1/ore-distribution-and-search.md",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  assert.match(ore, /^## additional-ore-distributions \|/m);
 });
 
 test("schema failures and identity mismatches fail at their own layer", async () => {
