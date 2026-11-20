@@ -71,6 +71,7 @@ import {
   resolveVisibilityLimits,
   scanMinecraftVisibility,
   type MinecraftVisibilityLimits,
+  type MinecraftVisibilityPose,
   type MinecraftVisibilityScanResult,
 } from "./perception/visibility.ts";
 import {
@@ -82,6 +83,27 @@ import {
   type MinecraftVisibilitySchedulerTimers,
 } from "./perception/visibility-scheduler.ts";
 import { readMinecraftVisibilitySeam } from "./perception/visibility-seam.ts";
+import {
+  resolveEntityVisibilityConfig,
+  scanMinecraftEntities,
+  type MinecraftEntityVisibilityConfig,
+  type MinecraftEntityVisibilityResult,
+} from "./perception/entity-visibility.ts";
+import {
+  castVisibilityRay,
+  visibilityViewDirection,
+  type MinecraftVisibilityScope,
+} from "./perception/visibility.ts";
+import {
+  compassLabelFromBearing,
+  MinecraftSoundBuffer,
+  resolveSoundBufferConfig,
+  soundDistanceBand,
+  type MinecraftSoundBufferConfig,
+  type MinecraftSoundCategory,
+  type MinecraftSoundDistanceBand,
+  type MinecraftSoundSignal,
+} from "./perception/sound.ts";
 import {
   bindSpatialSourceContext,
   ingestVisionBatch,
@@ -197,6 +219,87 @@ export interface MinecraftVisibilityHostDiagnostics {
   readonly lastPersistenceError: string | null;
 }
 
+export interface MinecraftEntityPerceptionModuleOptions {
+  readonly scan?: Partial<MinecraftEntityVisibilityConfig>;
+  readonly schedule?: Partial<MinecraftVisibilityScheduleConfig>;
+  /** How long a finished entity scan stays current. Defaults to 1000 ms. */
+  readonly validityMs?: number;
+}
+
+export interface MinecraftSoundPerceptionModuleOptions {
+  readonly buffer?: Partial<MinecraftSoundBufferConfig>;
+}
+
+interface ResolvedEntityOptions {
+  readonly scan: MinecraftEntityVisibilityConfig;
+  readonly schedule: MinecraftVisibilityScheduleConfig;
+  readonly validityMs: number;
+}
+
+interface ResolvedSoundOptions {
+  readonly buffer: MinecraftSoundBufferConfig;
+}
+
+export interface MinecraftPerceptionSummaryEntity {
+  readonly name: string;
+  readonly type: string | null;
+  readonly distance: number;
+  readonly distanceBand: MinecraftSoundDistanceBand;
+  readonly bearingRadians: number;
+  readonly sectorLabel: string | null;
+  readonly observedAt: number;
+  readonly ageMs: number;
+}
+
+export interface MinecraftPerceptionSummarySound {
+  readonly kind: "named_sound" | "world_event";
+  readonly source: "protocol_named_sound" | "protocol_world_event";
+  readonly label: string;
+  readonly category: MinecraftSoundCategory;
+  readonly distanceBand: MinecraftSoundDistanceBand;
+  readonly sectorLabel: string | null;
+  readonly ageMs: number;
+  readonly count: number;
+}
+
+export interface MinecraftPerceptionSummary {
+  readonly enabled: boolean;
+  readonly capturedAt: number;
+  readonly entities: readonly MinecraftPerceptionSummaryEntity[];
+  readonly sounds: readonly MinecraftPerceptionSummarySound[];
+  readonly entityStatus:
+    | "fresh"
+    | "partial"
+    | "stale"
+    | "unavailable"
+    | "scope_changed"
+    | "disabled";
+  readonly soundStatus: "fresh" | "empty" | "scope_changed" | "disabled";
+  readonly diagnostics: readonly string[];
+}
+
+export interface MinecraftPerceptionDiagnostics {
+  readonly entitiesEnabled: boolean;
+  readonly soundEnabled: boolean;
+  readonly entityScheduler: MinecraftVisibilitySchedulerDiagnostics | null;
+  readonly lastEntityScan: {
+    readonly status: MinecraftEntityVisibilityResult["status"];
+    readonly partialReason: MinecraftEntityVisibilityResult["partialReason"];
+    readonly discardReason: MinecraftEntityVisibilityResult["discardReason"];
+    readonly considered: number;
+    readonly tested: number;
+    readonly rays: number;
+    readonly ddaSteps: number;
+    readonly seen: number;
+    readonly elapsedMs: number;
+  } | null;
+  readonly entitySkipped: number;
+  readonly lastEntitySkip: string | null;
+  readonly lastEntityError: string | null;
+  readonly sound: ReturnType<MinecraftSoundBuffer["readDiagnostics"]> | null;
+  readonly lastSoundError: string | null;
+}
+
 export interface MinecraftAdapterModuleOptions {
   /** Transport seam; production uses the locked Mineflayer factory. */
   readonly createBot?: MinecraftBotFactory;
@@ -226,6 +329,10 @@ export interface MinecraftAdapterModuleOptions {
   };
   /** Opt-in geometric visibility sampler; disabled when absent. */
   readonly visibility?: MinecraftVisibilityModuleOptions;
+  /** Opt-in entity visibility sampling; disabled when absent. */
+  readonly entities?: MinecraftEntityPerceptionModuleOptions;
+  /** Opt-in short-lived protocol sound clues; disabled when absent. */
+  readonly sound?: MinecraftSoundPerceptionModuleOptions;
 }
 
 const GLOBAL_VISIBILITY_TIMERS: MinecraftVisibilitySchedulerTimers = {
@@ -272,6 +379,42 @@ function resolveVisibilityModuleOptions(
     maxAirUpdates,
     timers: input.timers ?? GLOBAL_VISIBILITY_TIMERS,
   });
+}
+
+const ENTITY_SCHEDULE: MinecraftVisibilityScheduleConfig = Object.freeze({
+  translationThreshold: 1,
+  angleThresholdDegrees: 12,
+  coalesceWindowMs: 120,
+  minScanIntervalMs: 250,
+  idleRescanMs: 500,
+});
+
+function resolveEntityModuleOptions(
+  input: MinecraftEntityPerceptionModuleOptions | undefined
+): ResolvedEntityOptions | undefined {
+  if (input === undefined) return undefined;
+  const validityMs = input.validityMs ?? 1_000;
+  if (
+    !Number.isSafeInteger(validityMs) ||
+    validityMs < 1 ||
+    validityMs > 60_000
+  ) {
+    throw new TypeError(
+      "entities.validityMs must be an integer 1..60000"
+    );
+  }
+  return Object.freeze({
+    scan: resolveEntityVisibilityConfig(input.scan),
+    schedule: resolveVisibilitySchedule({ ...ENTITY_SCHEDULE, ...input.schedule }),
+    validityMs,
+  });
+}
+
+function resolveSoundModuleOptions(
+  input: MinecraftSoundPerceptionModuleOptions | undefined
+): ResolvedSoundOptions | undefined {
+  if (input === undefined) return undefined;
+  return Object.freeze({ buffer: resolveSoundBufferConfig(input.buffer) });
 }
 
 const DEFAULT_SPATIAL_READ_WINDOW = {
@@ -355,6 +498,10 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
   readonly hostEpoch: number;
   /** Visibility scheduling, last scan/ingest and persistence diagnostics. */
   readVisibilityDiagnostics(): MinecraftVisibilityHostDiagnostics;
+  /** Bounded current entities/sounds for composition's Run signals. */
+  readPerceptionSummary(): MinecraftPerceptionSummary;
+  /** Entity scan and sound buffer diagnostics. */
+  readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics;
 }
 
 class Host implements MinecraftAdapterHost {
@@ -366,6 +513,8 @@ class Host implements MinecraftAdapterHost {
   private readonly connection: MinecraftModuleConnection;
   private readonly options: MinecraftAdapterModuleOptions;
   private readonly visibilityOptions: ResolvedVisibilityOptions | undefined;
+  private readonly entityOptions: ResolvedEntityOptions | undefined;
+  private readonly soundOptions: ResolvedSoundOptions | undefined;
   private readonly clock: () => number;
   private spatial: MinecraftSpatialMemory | undefined;
   private readonly source: GameEventSource;
@@ -384,7 +533,9 @@ class Host implements MinecraftAdapterHost {
   private snapshotScheduled = false;
   private currentEpoch = 0;
   private visibilityScheduler: MinecraftVisibilityScheduler | null = null;
-  private visibilityUnsubscribe: (() => void) | null = null;
+  private entityScheduler: MinecraftVisibilityScheduler | null = null;
+  private soundBuffer: MinecraftSoundBuffer | null = null;
+  private readonly perceptionUnsubscribers: (() => void)[] = [];
   private visibilityTask: Promise<void> = Promise.resolve();
   private lastVisibilityScan: MinecraftVisibilityLastScan | null = null;
   private lastVisibilityIngest: MinecraftSpatialVisionIngestReport | null = null;
@@ -396,17 +547,35 @@ class Host implements MinecraftAdapterHost {
     null;
   private visibilitySkipped = 0;
   private lastVisibilitySkip: string | null = null;
+  private latestEntities:
+    | {
+        readonly result: MinecraftEntityVisibilityResult;
+        readonly scope: MinecraftVisibilityScope;
+        readonly capturedAt: number;
+      }
+    | null = null;
+  private lastEntityScan: MinecraftPerceptionDiagnostics["lastEntityScan"] =
+    null;
+  private entitySkipped = 0;
+  private lastEntitySkip: string | null = null;
+  private lastEntityError: string | null = null;
+  private lastSoundError: string | null = null;
+  private soundScopeKey: string | null = null;
 
   constructor(
     input: AdapterHostInput,
     connection: MinecraftModuleConnection,
     options: MinecraftAdapterModuleOptions,
-    visibility: ResolvedVisibilityOptions | undefined
+    visibility: ResolvedVisibilityOptions | undefined,
+    entities: ResolvedEntityOptions | undefined,
+    sound: ResolvedSoundOptions | undefined
   ) {
     this.input = input;
     this.connection = connection;
     this.options = options;
     this.visibilityOptions = visibility;
+    this.entityOptions = entities;
+    this.soundOptions = sound;
     this.clock = input.clock ?? options.now ?? Date.now;
     this.health = { state: "connecting", since: this.clock() };
     const host = this;
@@ -457,19 +626,55 @@ class Host implements MinecraftAdapterHost {
           this.lastVisibilityError = describeVisibilityError(error);
         },
       });
-      this.attachVisibilityPose();
     }
+    if (entities !== undefined) {
+      this.entityScheduler = new MinecraftVisibilityScheduler({
+        config: entities.schedule,
+        now: () => performance.now(),
+        timers: visibility?.timers ?? GLOBAL_VISIBILITY_TIMERS,
+        readPose: () =>
+          readMinecraftVisibilitySeam(this.owner)?.readPose() ?? null,
+        scan: (trigger, signal) => this.runEntityScan(trigger, signal),
+        onError: (error) => {
+          this.lastEntityError = describeVisibilityError(error);
+        },
+      });
+    }
+    if (sound !== undefined) {
+      this.soundBuffer = new MinecraftSoundBuffer({
+        config: sound.buffer,
+        now: this.clock,
+      });
+    }
+    this.attachPerceptionSignals();
   }
 
-  private attachVisibilityPose(): void {
-    this.visibilityUnsubscribe?.();
-    this.visibilityUnsubscribe = null;
-    if (this.visibilityScheduler === null) return;
+  private attachPerceptionSignals(): void {
+    for (const unsubscribe of this.perceptionUnsubscribers) {
+      try {
+        unsubscribe();
+      } catch {
+        // Detaching a signal must not prevent the owner from being replaced.
+      }
+    }
+    this.perceptionUnsubscribers.length = 0;
     const seam = readMinecraftVisibilitySeam(this.owner);
     if (seam === undefined) return;
-    this.visibilityUnsubscribe = seam.subscribePose(() => {
-      this.visibilityScheduler?.notifyPose();
-    });
+    if (this.visibilityScheduler !== null) {
+      this.perceptionUnsubscribers.push(
+        seam.subscribePose(() => this.visibilityScheduler?.notifyPose())
+      );
+    }
+    if (this.entityScheduler !== null) {
+      this.perceptionUnsubscribers.push(
+        seam.subscribePose(() => this.entityScheduler?.notifyPose())
+      );
+    }
+    if (this.soundBuffer !== null) {
+      this.perceptionUnsubscribers.push(
+        seam.subscribeSound((signal) => this.onSoundSignal(signal))
+      );
+    }
   }
 
   get hostEpoch(): number {
@@ -679,7 +884,10 @@ class Host implements MinecraftAdapterHost {
           await this.spatial.ingestSnapshot(snapshot);
         }
         this.publishSnapshot(snapshot);
-        if (!this.closed) this.visibilityScheduler?.start();
+        if (!this.closed) {
+          this.visibilityScheduler?.start();
+          this.entityScheduler?.start();
+        }
       } catch (error) {
         this.connected = false;
         this.markHealth(
@@ -711,12 +919,13 @@ class Host implements MinecraftAdapterHost {
       // token; close it before the replacement owner opens the same database.
       await this.closeSpatial();
       this.buildOwner();
-      this.attachVisibilityPose();
+      this.attachPerceptionSignals();
       if (this.options.spatial !== false) {
         this.spatial = this.createSpatial(this.owner);
       }
     } else {
       this.buildOwner();
+      this.attachPerceptionSignals();
     }
     await this.initialize();
   }
@@ -738,8 +947,14 @@ class Host implements MinecraftAdapterHost {
     this.connected = false;
     this.unsubscribeOwner?.();
     this.unsubscribeOwner = null;
-    this.visibilityUnsubscribe?.();
-    this.visibilityUnsubscribe = null;
+    for (const unsubscribe of this.perceptionUnsubscribers) {
+      try {
+        unsubscribe();
+      } catch {
+        // Detaching a signal must not prevent shutdown.
+      }
+    }
+    this.perceptionUnsubscribers.length = 0;
     await this.stopVisibility();
     try {
       await this.owner.shutdown();
@@ -790,7 +1005,7 @@ class Host implements MinecraftAdapterHost {
       now: this.clock,
       yieldControl: () => new Promise<void>((resolve) => setImmediate(resolve)),
       isScopeCurrent: () =>
-        this.visibilityScopeCurrent(owner, pose.scope, signal),
+        this.perceptionScopeCurrent(owner, pose.scope, signal),
       signal,
     });
     this.lastVisibilityScan = Object.freeze({
@@ -808,7 +1023,7 @@ class Host implements MinecraftAdapterHost {
     });
     if (result.status === "discarded") return;
     if (result.surfaces.length === 0 && result.air.length === 0) return;
-    if (!this.visibilityScopeCurrent(owner, pose.scope, signal)) return;
+    if (!this.perceptionScopeCurrent(owner, pose.scope, signal)) return;
     // A dimension can become known after the sampler started; bind the
     // current scope here so the first batch is not rejected as unbound.
     bindSpatialSourceContext(
@@ -847,9 +1062,9 @@ class Host implements MinecraftAdapterHost {
     this.lastVisibilitySkip = reason;
   }
 
-  private visibilityScopeCurrent(
+  private perceptionScopeCurrent(
     owner: MinecraftAdapter,
-    scope: MinecraftVisibilityScanResult["scope"],
+    scope: MinecraftVisibilityScanResult["scope"] | MinecraftVisibilityScope,
     signal: AbortSignal
   ): boolean {
     if (signal.aborted) return false;
@@ -868,24 +1083,44 @@ class Host implements MinecraftAdapterHost {
   }
 
   private pauseVisibility(): void {
-    const scheduler = this.visibilityScheduler;
-    if (scheduler === null) return;
+    this.clearPerceptionState();
+    const schedulers = [this.visibilityScheduler, this.entityScheduler].filter(
+      (scheduler): scheduler is MinecraftVisibilityScheduler =>
+        scheduler !== null
+    );
+    if (schedulers.length === 0) return;
     this.visibilityTask = this.visibilityTask
-      .then(() => scheduler.stop())
+      .then(async () => {
+        for (const scheduler of schedulers) await scheduler.stop();
+      })
       .catch((error) => {
         this.lastVisibilityError = describeVisibilityError(error);
       });
   }
 
+  private clearPerceptionState(): void {
+    this.latestEntities = null;
+    this.soundBuffer?.clear();
+    this.soundScopeKey = null;
+  }
+
   private scheduleVisibilityRestart(): void {
-    const scheduler = this.visibilityScheduler;
-    if (scheduler === null) return;
+    this.clearPerceptionState();
+    const schedulers = [this.visibilityScheduler, this.entityScheduler].filter(
+      (scheduler): scheduler is MinecraftVisibilityScheduler =>
+        scheduler !== null
+    );
+    if (schedulers.length === 0) return;
     this.visibilityTask = this.visibilityTask
       .then(async () => {
-        await scheduler.stop();
+        for (const scheduler of schedulers) await scheduler.stop();
         if (!this.connected) return;
         const spatial = this.spatial;
-        if (spatial !== undefined && this.spatialReady) {
+        if (
+          this.visibilityOptions !== undefined &&
+          spatial !== undefined &&
+          this.spatialReady
+        ) {
           const identity = this.owner.readEnvironmentIdentity();
           if (
             identity.dimension !== "unknown" &&
@@ -899,7 +1134,7 @@ class Host implements MinecraftAdapterHost {
             );
           }
         }
-        scheduler.start();
+        for (const scheduler of schedulers) scheduler.start();
       })
       .catch((error) => {
         this.lastVisibilityError = describeVisibilityError(error);
@@ -907,10 +1142,13 @@ class Host implements MinecraftAdapterHost {
   }
 
   private async stopVisibility(): Promise<void> {
-    const scheduler = this.visibilityScheduler;
-    if (scheduler === null) return;
+    const schedulers = [this.visibilityScheduler, this.entityScheduler].filter(
+      (scheduler): scheduler is MinecraftVisibilityScheduler =>
+        scheduler !== null
+    );
+    this.clearPerceptionState();
     await this.visibilityTask.catch(() => undefined);
-    await scheduler.stop();
+    for (const scheduler of schedulers) await scheduler.stop();
   }
 
   private async closeSpatial(): Promise<void> {
@@ -948,6 +1186,271 @@ class Host implements MinecraftAdapterHost {
     }
   }
 
+  private async runEntityScan(
+    _trigger: MinecraftVisibilityScanTrigger,
+    signal: AbortSignal
+  ): Promise<void> {
+    const options = this.entityOptions;
+    if (options === undefined) return;
+    const owner = this.owner;
+    const seam = readMinecraftVisibilitySeam(owner);
+    if (seam === undefined) {
+      this.entitySkipped += 1;
+      this.lastEntitySkip = "the owner has no visibility seam";
+      return;
+    }
+    const pose = seam.readPose();
+    if (pose === null || pose.bounds === null) {
+      this.entitySkipped += 1;
+      this.lastEntitySkip = "the current pose or dimension bounds are unavailable";
+      return;
+    }
+    const bounds = pose.bounds;
+    const entities = seam.readEntities();
+    const result = await scanMinecraftEntities({
+      pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+      scope: pose.scope,
+      config: options.scan,
+      candidates: entities.candidates,
+      candidatesTruncated: entities.truncated,
+      castRay: (direction, maxDistance, maxSteps) =>
+        castVisibilityRay({
+          pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+          bounds,
+          direction,
+          maxDistance,
+          maxSteps,
+          readBlock: (position) => seam.readBlock(position),
+        }),
+      now: () => performance.now(),
+      yieldControl: () =>
+        new Promise<void>((resolve) => setImmediate(resolve)),
+      isScopeCurrent: () =>
+        this.perceptionScopeCurrent(owner, pose.scope, signal),
+      signal,
+    });
+    this.lastEntityScan = Object.freeze({
+      status: result.status,
+      partialReason: result.partialReason,
+      discardReason: result.discardReason,
+      considered: result.considered,
+      tested: result.tested,
+      rays: result.rays,
+      ddaSteps: result.ddaSteps,
+      seen: result.seen.length,
+      elapsedMs: result.elapsedMs,
+    });
+    if (result.status === "discarded") return;
+    this.latestEntities = {
+      result,
+      scope: pose.scope,
+      capturedAt: this.clock(),
+    };
+    this.lastEntitySkip = null;
+    this.lastEntityError = null;
+  }
+
+  private onSoundSignal(signal: MinecraftSoundSignal): void {
+    if (this.closed || !this.connected || this.soundBuffer === null) return;
+    try {
+      const key = this.perceptionScopeKey();
+      if (key !== null && key !== this.soundScopeKey) {
+        this.soundBuffer.clear();
+        this.soundScopeKey = key;
+      }
+      const eye =
+        readMinecraftVisibilitySeam(this.owner)?.readPose()?.eye ?? null;
+      this.soundBuffer.push(signal, eye, key);
+      this.lastSoundError = null;
+    } catch (error) {
+      this.lastSoundError = describeVisibilityError(error);
+    }
+  }
+
+  private perceptionScopeKey(): string | null {
+    const identity = this.owner.readEnvironmentIdentity();
+    if (identity.dimension === "unknown") return null;
+    return [
+      identity.worldIdentity,
+      this.input.worldIdentity.generation,
+      identity.dimension,
+      identity.ownerId,
+      String(identity.sourceEpoch),
+      identity.environmentRevision,
+    ].join("\u0000");
+  }
+
+  readPerceptionSummary(): MinecraftPerceptionSummary {
+    const now = this.clock();
+    const diagnostics: string[] = [];
+    const enabled = this.entityOptions !== undefined || this.soundOptions !== undefined;
+    const currentKey = this.perceptionScopeKey();
+    let entityStatus: MinecraftPerceptionSummary["entityStatus"] = "disabled";
+    const entities: MinecraftPerceptionSummaryEntity[] = [];
+    if (this.entityOptions !== undefined) {
+      if (this.latestEntities === null) {
+        entityStatus = "unavailable";
+        diagnostics.push("entity:no completed scan");
+      } else if (!this.scopeMatches(this.latestEntities.scope)) {
+        entityStatus = "scope_changed";
+        diagnostics.push("entity:scan belongs to another scope");
+      } else if (
+        now - this.latestEntities.capturedAt > this.entityOptions.validityMs
+      ) {
+        entityStatus = "stale";
+        diagnostics.push("entity:scan outside the validity window");
+      } else if (
+        !this.scanPoseStillApplies(this.latestEntities.result.pose)
+      ) {
+        entityStatus = "stale";
+        diagnostics.push("entity:pose changed since the scan");
+      } else {
+        const entityPartial =
+          this.latestEntities.result.status === "partial" ||
+          this.latestEntities.result.coverage.truncated > 0;
+        entityStatus = entityPartial ? "partial" : "fresh";
+        if (this.latestEntities.result.partialReason !== null) {
+          diagnostics.push(
+            `entity:partial ${this.latestEntities.result.partialReason}`
+          );
+        }
+        if (this.latestEntities.result.coverage.truncated > 0) {
+          diagnostics.push("entity:candidate list truncated");
+        }
+        const liveEntities = new Map(
+          (readMinecraftVisibilitySeam(this.owner)?.readEntities().candidates ??
+            []).map((candidate) => [candidate.entityId, candidate])
+        );
+        let invalidated = 0;
+        for (const entity of [...this.latestEntities.result.seen]
+          .sort((left, right) => left.distance - right.distance)
+          .slice(0, 5)) {
+          const live = liveEntities.get(entity.entityId);
+          if (
+            live === undefined ||
+            Math.hypot(
+              live.position.x - entity.position.x,
+              live.position.y - entity.position.y,
+              live.position.z - entity.position.z
+            ) > 0.5
+          ) {
+            invalidated += 1;
+            continue;
+          }
+          entities.push(
+            Object.freeze({
+              name: entity.name,
+              type: entity.type,
+              distance: entity.distance,
+              distanceBand: soundDistanceBand(entity.distance),
+              bearingRadians: entity.bearingRadians,
+              sectorLabel: compassLabelFromBearing(entity.bearingRadians),
+              observedAt: entity.observedAt,
+              ageMs: Math.max(0, now - entity.observedAt),
+            })
+          );
+        }
+        if (invalidated > 0) {
+          entityStatus = "partial";
+          diagnostics.push("entity:target moved or removed");
+        }
+      }
+    }
+    let soundStatus: MinecraftPerceptionSummary["soundStatus"] = "disabled";
+    const sounds: MinecraftPerceptionSummarySound[] = [];
+    if (this.soundBuffer !== null) {
+      if (
+        currentKey !== null &&
+        this.soundScopeKey !== null &&
+        currentKey !== this.soundScopeKey
+      ) {
+        // Keep this a pure read; the next signal or lifecycle event clears.
+        soundStatus = "scope_changed";
+      }
+      const clues =
+        soundStatus === "scope_changed"
+          ? []
+          : this.soundBuffer
+              .read()
+              .filter(
+                (clue) => currentKey === null || clue.scope === currentKey
+              );
+      if (soundStatus !== "scope_changed") {
+        soundStatus = clues.length > 0 ? "fresh" : "empty";
+      }
+      for (const clue of clues.slice(0, 3)) {
+        sounds.push(
+          Object.freeze({
+            kind: clue.kind,
+            source: clue.source,
+            label: clue.label,
+            category: clue.category,
+            distanceBand: clue.distanceBand,
+            sectorLabel: clue.sectorLabel,
+            ageMs: Math.max(0, now - clue.receivedAt),
+            count: clue.count,
+          })
+        );
+      }
+    }
+    return Object.freeze({
+      enabled,
+      capturedAt: now,
+      entities: Object.freeze(entities),
+      sounds: Object.freeze(sounds),
+      entityStatus,
+      soundStatus,
+      diagnostics: Object.freeze(diagnostics),
+    });
+  }
+
+  private scanPoseStillApplies(scanned: MinecraftVisibilityPose): boolean {
+    const current = readMinecraftVisibilitySeam(this.owner)?.readPose();
+    if (current === null || current === undefined) return false;
+    const distance = Math.hypot(
+      current.eye.x - scanned.eye.x,
+      current.eye.y - scanned.eye.y,
+      current.eye.z - scanned.eye.z
+    );
+    // A dedicated, conservative validity threshold; trigger tuning must not
+    // silently loosen how long an old body point stays current.
+    if (distance >= 0.5) return false;
+    const left = visibilityViewDirection(current.yaw, current.pitch);
+    const right = visibilityViewDirection(scanned.yaw, scanned.pitch);
+    const dot = Math.max(
+      -1,
+      Math.min(1, left.x * right.x + left.y * right.y + left.z * right.z)
+    );
+    return (Math.acos(dot) * 180) / Math.PI < 5;
+  }
+
+  private scopeMatches(scope: MinecraftVisibilityScope): boolean {
+    const current = readMinecraftVisibilitySeam(this.owner)?.readPose();
+    if (current === null || current === undefined) return false;
+    return (
+      current.scope.ownerId === scope.ownerId &&
+      current.scope.worldIdentity === scope.worldIdentity &&
+      current.scope.worldGeneration === scope.worldGeneration &&
+      current.scope.dimension === scope.dimension &&
+      current.scope.sourceEpoch === scope.sourceEpoch &&
+      current.scope.environmentRevision === scope.environmentRevision
+    );
+  }
+
+  readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics {
+    return Object.freeze({
+      entitiesEnabled: this.entityOptions !== undefined,
+      soundEnabled: this.soundOptions !== undefined,
+      entityScheduler: this.entityScheduler?.readDiagnostics() ?? null,
+      lastEntityScan: this.lastEntityScan,
+      entitySkipped: this.entitySkipped,
+      lastEntitySkip: this.lastEntitySkip,
+      lastEntityError: this.lastEntityError,
+      sound: this.soundBuffer?.readDiagnostics() ?? null,
+      lastSoundError: this.lastSoundError,
+    });
+  }
+
   readVisibilityDiagnostics(): MinecraftVisibilityHostDiagnostics {
     return Object.freeze({
       enabled: this.visibilityOptions !== undefined,
@@ -968,7 +1471,7 @@ class Host implements MinecraftAdapterHost {
     if (this.closed) {
       this.closed = false;
       this.buildOwner();
-      this.attachVisibilityPose();
+      this.attachPerceptionSignals();
       if (this.spatial === undefined) {
         this.spatial = this.createSpatial(this.owner);
       }
@@ -1111,6 +1614,8 @@ export function createMinecraftAdapterModule(
   if (visibility !== undefined && !spatial) {
     throw new TypeError("visibility requires the spatial backend");
   }
+  const entities = resolveEntityModuleOptions(options.entities);
+  const sound = resolveSoundModuleOptions(options.sound);
   return {
     descriptor: {
       moduleId: MINECRAFT_MODULE_ID,
@@ -1178,7 +1683,9 @@ export function createMinecraftAdapterModule(
         input,
         readMinecraftModuleConnection(input.connection),
         options,
-        visibility
+        visibility,
+        entities,
+        sound
       );
     },
   };

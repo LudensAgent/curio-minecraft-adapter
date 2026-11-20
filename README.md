@@ -558,6 +558,60 @@ available in this workspace. The performance comparison against a real server
 and action load is also Not Run. The sampler therefore stays opt-in; enabling
 it by default needs that evidence.
 
+### Entity and sound perception (opt-in)
+
+The Host can also produce bounded current entity evidence and short-lived
+protocol sound clues. Both are off by default and do not require the spatial
+backend:
+
+```ts
+const module = createMinecraftAdapterModule({
+  spatial: false,
+  entities: {
+    scan: { maxDistance: 80, horizontalFovDegrees: 105, verticalFovDegrees: 70 },
+    schedule: { minScanIntervalMs: 250, idleRescanMs: 500 },
+    validityMs: 1_000,
+  },
+  sound: {
+    buffer: { capacity: 16, validForMs: 3_000, dedupeWindowMs: 250 },
+  },
+});
+const host = await module.createHost(input);
+const summary = host.readPerceptionSummary(); // bounded, read-only
+// { entities: [...<=5], sounds: [...<=3], entityStatus, soundStatus }
+```
+
+Entities come only from the SDK's synchronized `bot.entities`. The owner drops
+self, invalid, unreadable and unsized entries and returns a bounded nearest
+list. The scanner applies an independent 80-block distance and 105x70 FOV,
+then casts at most two LOS rays at the 50% and 90% body heights through the
+same AVS geometry used by the block scanner. A point must be reported `clear`
+to become `seen`; a wall, an unloaded block, an unknown shape, a budget cut or
+an unavailable pose leaves the entity unconfirmed. Entity scans have their own
+scheduler (pose changes plus a short periodic check), a 1-second summary
+validity window, and never write the spatial map.
+
+Sounds use the locked Mineflayer named `soundEffectHeard` path plus the two
+verified 1.20.1 ghast world events (1015 warn, 1016 shoot). The compatibility
+`hardcodedSoundEffectHeard` callback is deliberately ignored so a named sound
+is counted once; world events without a known ID are ignored. A clue records
+the receipt time, the compass sector and a coarse distance band computed from
+the eye at receipt (or unknown), and the protocol source. Duplicates in the
+same direction sector merge within 250 ms, entries expire after 3 s, capacity
+is bounded, and all clues are cleared on dimension/owner change, disconnect
+and shutdown. A sound clue means the connection received the signal; it does
+not claim the source entity or the client's audio experience.
+
+`readPerceptionSummary()` is the composition seam for `fast`/`deliberate`
+model input. It returns at most 5 entities and 3 sounds with age and compass
+labels, never the raw `bot.entities` map or a stale entity id. Composition
+should pass it once as an observation `ContextSignal`; the adapter does not
+assemble prompts, choose whether to look, or take any action. The P3
+composition wiring and the E2 real-model-request capture are **Not Run** in
+this repository, as are real-server E4 (entity sync/LOS at 48/64/80, actual
+sounds and ghast charge/fire) and E5. E1 evidence covers the controlled
+geometry, body points, budgets, scope clearing and summary bounds.
+
 ### Navigation
 
 ```ts

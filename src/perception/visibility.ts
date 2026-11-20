@@ -222,6 +222,68 @@ export function visibilityViewDirection(
   };
 }
 
+export interface MinecraftVisibilityCameraBasis {
+  readonly forward: MinecraftVisibilityVec3;
+  readonly right: MinecraftVisibilityVec3;
+  readonly up: MinecraftVisibilityVec3;
+}
+
+export function visibilityCameraBasis(
+  pose: MinecraftVisibilityPose
+): MinecraftVisibilityCameraBasis {
+  const forward = visibilityViewDirection(pose.yaw, pose.pitch);
+  const right = {
+    x: Math.cos(pose.yaw),
+    y: 0,
+    z: -Math.sin(pose.yaw),
+  };
+  const up = {
+    x: right.y * forward.z - right.z * forward.y,
+    y: right.z * forward.x - right.x * forward.z,
+    z: right.x * forward.y - right.y * forward.x,
+  };
+  return { forward, right, up };
+}
+
+export interface MinecraftVisibilityViewOffset {
+  readonly distance: number;
+  readonly horizontalRadians: number;
+  readonly verticalRadians: number;
+  readonly direction: MinecraftVisibilityVec3;
+}
+
+/** Camera-relative offset of a world point from the frozen eye. */
+export function visibilityViewOffset(
+  eye: MinecraftVisibilityVec3,
+  point: MinecraftVisibilityVec3,
+  basis: MinecraftVisibilityCameraBasis
+): MinecraftVisibilityViewOffset | null {
+  const dx = point.x - eye.x;
+  const dy = point.y - eye.y;
+  const dz = point.z - eye.z;
+  const distance = Math.hypot(dx, dy, dz);
+  if (!Number.isFinite(distance) || distance === 0) return null;
+  const direction = { x: dx / distance, y: dy / distance, z: dz / distance };
+  const forward =
+    direction.x * basis.forward.x +
+    direction.y * basis.forward.y +
+    direction.z * basis.forward.z;
+  const right =
+    direction.x * basis.right.x +
+    direction.y * basis.right.y +
+    direction.z * basis.right.z;
+  const up =
+    direction.x * basis.up.x +
+    direction.y * basis.up.y +
+    direction.z * basis.up.z;
+  return {
+    distance,
+    horizontalRadians: Math.atan2(right, forward),
+    verticalRadians: Math.asin(Math.max(-1, Math.min(1, up))),
+    direction,
+  };
+}
+
 function finite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
@@ -827,5 +889,92 @@ export async function scanMinecraftVisibility(
     startedAt,
     finishedAt,
     elapsedMs: finishedAt - startedAt,
+  });
+}
+
+export type MinecraftVisibilityRayCastStatus =
+  | "clear"
+  | "blocked"
+  | "unknown"
+  | "out_of_bounds"
+  | "budget";
+
+export interface MinecraftVisibilityRayCastRequest {
+  readonly pose: MinecraftVisibilityPose;
+  readonly bounds: MinecraftVisibilityBounds;
+  /** Direction from the eye; normalized inside the cast. */
+  readonly direction: MinecraftVisibilityVec3;
+  readonly maxDistance: number;
+  readonly maxSteps: number;
+  readonly readBlock: (
+    position: MinecraftVisibilityVec3
+  ) => MinecraftVisibilityBlockSample;
+}
+
+export interface MinecraftVisibilityRayCastResult {
+  readonly status: MinecraftVisibilityRayCastStatus;
+  readonly distance: number | null;
+  readonly ddaSteps: number;
+  readonly blockReads: number;
+  readonly surface: MinecraftVisibilitySurface | null;
+}
+
+/**
+ * One shared geometry cast for callers that need a single LOS ray (entity
+ * verification). It uses the same DDA, dimension bounds and state-shape rules
+ * as the full scanner; unknown/unverified occlusion is reported as `unknown`,
+ * never as clear.
+ */
+export function castVisibilityRay(
+  request: MinecraftVisibilityRayCastRequest
+): MinecraftVisibilityRayCastResult {
+  const length = Math.hypot(
+    request.direction.x,
+    request.direction.y,
+    request.direction.z
+  );
+  if (!Number.isFinite(length) || length === 0) {
+    throw new TypeError("visibility ray direction must be a finite non-zero vector");
+  }
+  const config = resolveVisibilityLimits({
+    maxDistance: request.maxDistance,
+    maxDdaSteps: request.maxSteps,
+    gridColumns: 1,
+    gridRows: 1,
+    maxPlannedRays: 1,
+  });
+  const direction = {
+    x: request.direction.x / length,
+    y: request.direction.y / length,
+    z: request.direction.z / length,
+  };
+  const cache = new Map<string, MinecraftVisibilityBlockSample>();
+  const counters = { blockReads: 0, cacheHits: 0 };
+  const steps: StepCounter = { total: 0 };
+  const outcome = traceRay(
+    request.pose.eye,
+    direction,
+    request.bounds,
+    config,
+    request.readBlock,
+    cache,
+    counters,
+    steps
+  );
+  const status: MinecraftVisibilityRayCastStatus = outcome.exhausted
+    ? "budget"
+    : outcome.stop === "surface"
+      ? "blocked"
+      : outcome.stop === "range"
+        ? "clear"
+        : outcome.stop === "out_of_bounds"
+          ? "out_of_bounds"
+          : "unknown";
+  return Object.freeze({
+    status,
+    distance: outcome.surface?.distance ?? null,
+    ddaSteps: steps.total,
+    blockReads: counters.blockReads,
+    surface: outcome.surface,
   });
 }

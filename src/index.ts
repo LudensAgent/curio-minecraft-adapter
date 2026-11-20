@@ -39,9 +39,14 @@ import {
   readMinecraftBlocks,
   type MinecraftBlockReadResult,
 } from "./perception/blocks.ts";
+import type {
+  MinecraftSoundSignal,
+  MinecraftSoundWorldEvent,
+} from "./perception/sound.ts";
 import {
   attachMinecraftVisibilitySeam,
   readMinecraftVisibilityBlock,
+  readMinecraftVisibilityEntities,
   readMinecraftVisibilityPose,
   type MinecraftVisibilityOwnerSeam,
 } from "./perception/visibility-seam.ts";
@@ -309,6 +314,7 @@ type MinecraftOwnedBot = MinecraftBot &
 
 interface MinecraftClientWrite {
   write?: (name: string, params?: unknown) => unknown;
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   readonly socket?: { destroy?: () => void };
 }
 
@@ -563,6 +569,13 @@ interface ConnectionHandlers {
   readonly entityGone: (entity?: unknown) => void;
   readonly chat: (username?: unknown, message?: unknown) => void;
   readonly move: () => void;
+  readonly soundEffect: (
+    name?: unknown,
+    position?: unknown,
+    volume?: unknown,
+    pitch?: unknown
+  ) => void;
+  readonly worldEvent: (packet?: unknown) => void;
 }
 
 interface Connection {
@@ -860,6 +873,7 @@ export function createMinecraftAdapter(
   // Package-internal wakeups for the Host visibility sampler. The callback
   // only signals a possible pose change; it never carries SDK state.
   const visibilityPoseListeners = new Set<() => void>();
+  const soundListeners = new Set<(signal: MinecraftSoundSignal) => void>();
 
   function clearInitializeTimer(): void {
     if (initializeTimer) {
@@ -1088,6 +1102,75 @@ export function createMinecraftAdapter(
             }
           }
         },
+        soundEffect: (name, position, volume, pitch) => {
+          if (!isActive(connection) || state !== "ready") return;
+          if (typeof name !== "string" || name.length === 0) return;
+          const point = recordOrNull(position);
+          const located =
+            point !== null &&
+            finiteOrNull(point.x) !== null &&
+            finiteOrNull(point.y) !== null &&
+            finiteOrNull(point.z) !== null;
+          const signal: MinecraftSoundSignal = {
+            kind: "named_sound",
+            name,
+            // A missing or unreadable position keeps the clue but not a
+            // direction; it is never guessed from another field.
+            position: located
+              ? {
+                  x: point.x as number,
+                  y: point.y as number,
+                  z: point.z as number,
+                }
+              : null,
+            volume: finiteOrNull(volume),
+            pitch: finiteOrNull(pitch),
+            receivedAt: now(),
+          };
+          for (const listener of soundListeners) {
+            try {
+              listener(signal);
+            } catch {
+              // A protocol sound must not break the SDK event path.
+            }
+          }
+        },
+        worldEvent: (packet) => {
+          if (!isActive(connection) || state !== "ready") return;
+          const record = recordOrNull(packet);
+          if (record === null) return;
+          const effectId = finiteOrNull(record.effectId);
+          if (effectId !== 1015 && effectId !== 1016) return;
+          const location = recordOrNull(record.location);
+          const located =
+            location !== null &&
+            finiteOrNull(location.x) !== null &&
+            finiteOrNull(location.y) !== null &&
+            finiteOrNull(location.z) !== null;
+          const event: MinecraftSoundWorldEvent =
+            effectId === 1015 ? "ghast_warns" : "ghast_shoots";
+          const signal: MinecraftSoundSignal = {
+            kind: "world_event",
+            event,
+            // The verified event id remains attributable even if the packet's
+            // location is unusable; direction stays unknown.
+            position: located
+              ? {
+                  x: location.x as number,
+                  y: location.y as number,
+                  z: location.z as number,
+                }
+              : null,
+            receivedAt: now(),
+          };
+          for (const listener of soundListeners) {
+            try {
+              listener(signal);
+            } catch {
+              // A protocol sound must not break the SDK event path.
+            }
+          }
+        },
       },
     };
     return connection;
@@ -1107,6 +1190,11 @@ export function createMinecraftAdapter(
     connection.bot.on("entityGone", connection.handlers.entityGone);
     connection.bot.on("chat", connection.handlers.chat);
     connection.bot.on("move", connection.handlers.move);
+    connection.bot.on("soundEffectHeard", connection.handlers.soundEffect);
+    const client = (connection.bot as MinecraftBotWithClient)._client;
+    if (typeof client?.on === "function") {
+      client.on("world_event", connection.handlers.worldEvent);
+    }
   }
 
   function requestTermination(reason: string): void {
@@ -1608,6 +1696,12 @@ export function createMinecraftAdapter(
         },
       };
     },
+    readEntities() {
+      if (state !== "ready" || active === null) {
+        return { candidates: [], truncated: false };
+      }
+      return readMinecraftVisibilityEntities(active.bot, now());
+    },
     readBlock(position) {
       if (state !== "ready" || active === null) {
         return { status: "unknown", diagnostic: `the connection is ${state}` };
@@ -1618,6 +1712,12 @@ export function createMinecraftAdapter(
       visibilityPoseListeners.add(listener);
       return () => {
         visibilityPoseListeners.delete(listener);
+      };
+    },
+    subscribeSound(listener) {
+      soundListeners.add(listener);
+      return () => {
+        soundListeners.delete(listener);
       };
     },
   };

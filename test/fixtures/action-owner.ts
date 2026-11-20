@@ -71,6 +71,7 @@ export interface FakeEntity {
   type: string;
   isValid: boolean;
   position: { x: number; y: number; z: number };
+  width?: number;
   height?: number;
 }
 
@@ -82,9 +83,18 @@ export interface FakeWrite {
 export class FakeActionClient {
   readonly writes: FakeWrite[] = [];
   readonly socket = { destroyed: 0, destroy: () => { this.socket.destroyed += 1; } };
+  private readonly handlers = new Map<string, ((...args: unknown[]) => void)[]>();
   write(name: string, params?: unknown): boolean {
     this.writes.push({ name, params });
     return true;
+  }
+  on(event: string, listener: (...args: unknown[]) => void): void {
+    const existing = this.handlers.get(event) ?? [];
+    existing.push(listener);
+    this.handlers.set(event, existing);
+  }
+  emit(event: string, ...args: unknown[]): void {
+    for (const listener of this.handlers.get(event) ?? []) listener(...args);
   }
 }
 
@@ -139,6 +149,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   registry: {
     itemsByName: Record<string, { id: number }>;
     items: Record<number, { name: string }>;
+    entitiesByName?: Record<string, { width?: number; height?: number }>;
   };
   readonly inventory: FakeWindow & { items(): FakeItem[] };
   entities: Record<number, FakeEntity> = {};

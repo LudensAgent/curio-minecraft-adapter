@@ -328,3 +328,405 @@ test("the seam fails closed without a trusted generation or a known dimension", 
   assert.equal(seam.readPose()?.scope.dimension, "overworld");
   await adapter.shutdown();
 });
+
+test("the seam reduces synchronized entities to bounded nearest-first candidates", async () => {
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport, { worldGeneration: "gen-1" });
+  const seam = seamOf(adapter);
+  const initialized = adapter.initialize();
+  const bot = transport.bots[0]!;
+  bot.emit("spawn");
+  await initialized;
+
+  bot.entities[2] = {
+    id: 2,
+    name: "zombie",
+    type: "mob",
+    isValid: true,
+    position: { x: 0.5, y: 64, z: -5 },
+    width: 0.6,
+    height: 1.95,
+  };
+  bot.entities[3] = {
+    id: 3,
+    name: "cow",
+    type: "animal",
+    isValid: false,
+    position: { x: 0.5, y: 64, z: -3 },
+  };
+  bot.entities[4] = {
+    id: 4,
+    name: "cow",
+    type: "animal",
+    isValid: true,
+    position: { x: Number.NaN, y: 64, z: -4 },
+  };
+  bot.entities[5] = {
+    id: 5,
+    name: "ghast",
+    type: "mob",
+    isValid: true,
+    position: { x: 0.5, y: 64, z: -8 },
+  };
+  bot.registry = {
+    ...bot.registry,
+    entitiesByName: { ghast: { width: 4, height: 4 } },
+  };
+  const snapshot = seam.readEntities();
+  assert.equal(snapshot.truncated, false);
+  assert.deepEqual(
+    snapshot.candidates.map((candidate) => [candidate.entityId, candidate.name]),
+    [
+      [2, "zombie"],
+      [5, "ghast"],
+    ]
+  );
+  assert.equal(snapshot.candidates[0]?.height, 1.95);
+  assert.equal(snapshot.candidates[1]?.height, 4);
+  assert.equal(typeof snapshot.candidates[0]?.observedAt, "number");
+  await adapter.shutdown();
+});
+
+test("the owner normalizes named sounds and the two ghast world events only", async () => {
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport, {
+    worldGeneration: "gen-1",
+    now: () => 5_000,
+  });
+  const seam = seamOf(adapter);
+  const initialized = adapter.initialize();
+  const bot = transport.bots[0]!;
+  bot.emit("spawn");
+  await initialized;
+
+  const signals: unknown[] = [];
+  const unsubscribe = seam.subscribeSound((signal) => {
+    signals.push(signal);
+  });
+  bot.emit(
+    "soundEffectHeard",
+    "minecraft:entity.ghast.scream",
+    { x: 10, y: 64, z: -10 },
+    1,
+    1
+  );
+  bot.emit(
+    "soundEffectHeard",
+    "minecraft:entity.cow.ambient",
+    null,
+    1,
+    1
+  );
+  bot.emit("hardcodedSoundEffectHeard", 0, "master", { x: 1, y: 64, z: 1 }, 1, 1);
+  bot._client.emit("world_event", {
+    effectId: 1015,
+    location: { x: 40, y: 64, z: 0 },
+  });
+  bot._client.emit("world_event", {
+    effectId: 1016,
+    location: { x: 40, y: 64, z: 0 },
+  });
+  bot._client.emit("world_event", {
+    effectId: 1000,
+    location: { x: 40, y: 64, z: 0 },
+  });
+  bot._client.emit("world_event", {
+    effectId: 1015,
+    location: { x: Number.NaN, y: 64, z: 0 },
+  });
+
+  assert.deepEqual([...signals], [
+    {
+      kind: "named_sound",
+      name: "minecraft:entity.ghast.scream",
+      position: { x: 10, y: 64, z: -10 },
+      volume: 1,
+      pitch: 1,
+      receivedAt: 5_000,
+    },
+    {
+      kind: "named_sound",
+      name: "minecraft:entity.cow.ambient",
+      position: null,
+      volume: 1,
+      pitch: 1,
+      receivedAt: 5_000,
+    },
+    {
+      kind: "world_event",
+      event: "ghast_warns",
+      position: { x: 40, y: 64, z: 0 },
+      receivedAt: 5_000,
+    },
+    {
+      kind: "world_event",
+      event: "ghast_shoots",
+      position: { x: 40, y: 64, z: 0 },
+      receivedAt: 5_000,
+    },
+    {
+      kind: "world_event",
+      event: "ghast_warns",
+      position: null,
+      receivedAt: 5_000,
+    },
+  ]);
+  unsubscribe();
+  bot.emit(
+    "soundEffectHeard",
+    "minecraft:entity.cow.ambient",
+    { x: 1, y: 64, z: 1 },
+    1,
+    1
+  );
+  assert.equal(signals.length, 5);
+
+  seam.subscribeSound((signal) => {
+    signals.push(signal);
+  });
+  await adapter.shutdown();
+  bot.emit(
+    "soundEffectHeard",
+    "minecraft:entity.cow.ambient",
+    { x: 1, y: 64, z: 1 },
+    1,
+    1
+  );
+  assert.equal(signals.length, 5);
+});
+
+test("the entity reader bounds, filters and sizes synchronized candidates", async () => {
+  const { readMinecraftVisibilityEntities } = await import(
+    "../src/perception/visibility-seam.ts"
+  );
+  assert.deepEqual(readMinecraftVisibilityEntities(null, 1), {
+    candidates: [],
+    truncated: false,
+  });
+  assert.deepEqual(
+    readMinecraftVisibilityEntities(
+      { entity: { id: 1, position: { x: 0, y: 64, z: 0 }, yaw: 0, pitch: 0, eyeHeight: 1.62 } },
+      1
+    ),
+    { candidates: [], truncated: false }
+  );
+
+  const entities: Record<string, unknown> = {
+    self: {
+      id: 1,
+      name: "player",
+      type: "player",
+      isValid: true,
+      position: { x: 0, y: 64, z: 0 },
+    },
+    invalid: 42,
+    gone: {
+      id: 3,
+      name: "cow",
+      type: "animal",
+      isValid: false,
+      position: { x: 1, y: 64, z: 0 },
+    },
+    zero: {
+      id: 0,
+      name: "cow",
+      type: "animal",
+      isValid: true,
+      position: { x: 1, y: 64, z: 0 },
+    },
+    badPosition: {
+      id: 4,
+      name: "cow",
+      type: "animal",
+      isValid: true,
+      position: { x: Number.NaN, y: 64, z: 0 },
+    },
+    noName: {
+      id: 5,
+      name: "",
+      type: "animal",
+      isValid: true,
+      position: { x: 1, y: 64, z: 0 },
+    },
+    sized: {
+      id: 6,
+      name: "zombie",
+      type: "mob",
+      isValid: true,
+      position: { x: 2, y: 64, z: 0 },
+      width: 0.6,
+      height: 1.95,
+    },
+    fallback: {
+      id: 7,
+      name: "ghast",
+      type: "mob",
+      isValid: true,
+      position: { x: 3, y: 64, z: 0 },
+      width: Number.NaN,
+    },
+    unsized: {
+      id: 8,
+      name: "unknown",
+      type: 7,
+      isValid: true,
+      position: { x: 4, y: 64, z: 0 },
+    },
+  };
+  const bot = {
+    entity: {
+      id: 1,
+      position: { x: 0, y: 64, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      eyeHeight: 1.62,
+    },
+    entities,
+    registry: { entitiesByName: { ghast: { width: 4, height: 4 } } },
+  };
+  const snapshot = readMinecraftVisibilityEntities(bot, 9_000);
+  assert.equal(snapshot.truncated, false);
+  assert.deepEqual(
+    snapshot.candidates.map((candidate) => [
+      candidate.entityId,
+      candidate.name,
+      candidate.height,
+      candidate.type,
+    ]),
+    [
+      [6, "zombie", 1.95, "mob"],
+      [7, "ghast", 4, "mob"],
+      [8, "unknown", null, null],
+    ]
+  );
+  assert.equal(snapshot.candidates[0]?.observedAt, 9_000);
+
+  const many: Record<string, unknown> = {};
+  for (let id = 10; id < 270; id += 1) {
+    many[String(id)] = {
+      id,
+      name: "cow",
+      type: "animal",
+      isValid: true,
+      position: { x: id, y: 64, z: 0 },
+      width: 1,
+      height: 1,
+    };
+  }
+  const bounded = readMinecraftVisibilityEntities(
+    {
+      entity: {
+        id: 1,
+        position: { x: 0, y: 64, z: 0 },
+        yaw: 0,
+        pitch: 0,
+        eyeHeight: 1.62,
+      },
+      entities: many,
+    },
+    1
+  );
+  assert.equal(bounded.candidates.length, 256);
+  assert.equal(bounded.truncated, true);
+});
+
+test("the entity reader handles missing self state, bad positions and ties", async () => {
+  const { readMinecraftVisibilityEntities, readMinecraftVisibilityBlock } =
+    await import("../src/perception/visibility-seam.ts");
+  const sharedSelf = {
+    id: 1,
+    name: "player",
+    type: "player",
+    isValid: true,
+    position: { x: 0, y: 64, z: 0 },
+  };
+  const snapshot = readMinecraftVisibilityEntities(
+    {
+      entity: sharedSelf,
+      entities: {
+        self: sharedSelf,
+        badPosition: {
+          id: 2,
+          name: "cow",
+          type: "animal",
+          isValid: true,
+          position: 42,
+        },
+        badId: {
+          id: "three",
+          name: "cow",
+          type: "animal",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+        },
+        tieA: {
+          id: 4,
+          name: "cow",
+          type: "animal",
+          isValid: true,
+          position: { x: 5, y: 64, z: 0 },
+          width: 1,
+          height: 1,
+        },
+        tieB: {
+          id: 3,
+          name: "cow",
+          type: "animal",
+          isValid: true,
+          position: { x: -5, y: 64, z: 0 },
+          width: 1,
+          height: 1,
+        },
+      },
+      registry: { entitiesByName: "bad" },
+    },
+    1
+  );
+  assert.deepEqual(
+    snapshot.candidates.map((candidate) => candidate.entityId),
+    [3, 4]
+  );
+
+  const withoutEye = readMinecraftVisibilityEntities(
+    {
+      entity: null,
+      entities: {
+        a: {
+          id: 6,
+          name: "cow",
+          type: "animal",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+          width: 1,
+          height: 1,
+        },
+        b: {
+          id: 5,
+          name: "cow",
+          type: "animal",
+          isValid: true,
+          position: { x: 2, y: 64, z: 0 },
+          width: 1,
+          height: 1,
+        },
+      },
+    },
+    1
+  );
+  assert.deepEqual(
+    withoutEye.candidates.map((candidate) => candidate.entityId),
+    [5, 6]
+  );
+
+  const thrown = readMinecraftVisibilityBlock(
+    {
+      blockAt: () => {
+        throw "plain text";
+      },
+    },
+    { x: 0, y: 64, z: 0 },
+    1
+  );
+  assert.equal(thrown.status, "unknown");
+  assert.equal(thrown.diagnostic, "block read failed");
+});
