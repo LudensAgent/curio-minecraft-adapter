@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "move.swim",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Perform a bounded swim in the caller-selected mode (surface, water point or dry shore) with optional distance, action and oxygen bounds. It never changes the shore or direction.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.move.swim.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.move.swim.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.swim",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/swim",
+    "implementationId": "minecraft.base.swim",
+    "implementationVersion": "1.0.0"
+  }
+}

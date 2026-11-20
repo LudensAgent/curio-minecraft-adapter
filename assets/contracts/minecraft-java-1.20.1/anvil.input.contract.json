@@ -1,0 +1,118 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.anvil.operate.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "expectedBlock": {
+        "type": "string"
+      },
+      "input": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "second": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "rename": {
+        "type": "string"
+      },
+      "destination": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "expectedResult": {
+        "type": "object",
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "number"
+          },
+          "nbtHash": {
+            "type": "string"
+          },
+          "durabilityUsed": {
+            "type": "number"
+          },
+          "customName": {
+            "type": "string"
+          },
+          "enchants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32
+          }
+        },
+        "optional": [
+          "count",
+          "metadata",
+          "nbtHash",
+          "durabilityUsed",
+          "customName",
+          "enchants"
+        ]
+      },
+      "maxXpLevels": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "second",
+      "rename",
+      "expectedResult",
+      "maxXpLevels",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

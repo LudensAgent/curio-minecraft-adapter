@@ -79,8 +79,8 @@ function plan(
     ...(authority === "official" ? { verification: "unverified" as const } : {}),
     effectBudget: EFFECT_BUDGET,
     contracts,
-    entries: bindings.map((binding, index) => ({
-      assetId: ASSET_IDS[index]!,
+    entries: bindings.map((binding) => ({
+      assetId: `manual-${binding.declaration.definition.skillId.replaceAll(".", "-")}`,
       binding,
     })),
   });
@@ -94,7 +94,7 @@ test("manuals derive purpose, inputs, effects, evidence and identity from real s
   const { bindings, contracts } = await setup();
   const result = plan(bindings, contracts);
 
-  assert.equal(result.manuals.length, 3);
+  assert.equal(result.manuals.length, 36);
   assert.deepEqual(result.deferred, []);
   assert.deepEqual(result.domain, DOMAIN);
 
@@ -102,7 +102,9 @@ test("manuals derive purpose, inputs, effects, evidence and identity from real s
     (manual) => manual.assetId === "manual-block-mine"
   );
   assert.ok(mine);
-  const binding = bindings[0]!;
+  const binding = bindings.find(
+    (candidate) => candidate.declaration.definition.skillId === "block.mine"
+  )!;
   const declaration = binding.declaration;
   assert.ok(mine.markdown.includes(`# ${binding.template.operationName}`));
   assert.ok(mine.markdown.includes("## Purpose"));

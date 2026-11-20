@@ -125,11 +125,26 @@ async function harness(
   const directory = await mkdtemp(join(tmpdir(), "b12-e2-"));
   let actions: MinecraftActionPort | null = null;
   const forward: MinecraftBaseTemplateBody = {
-    actions: {
-      mineCell: (request) => actions!.mineCell(request),
-      placeCell: (request) => actions!.placeCell(request),
-      moveStep: (request) => actions!.moveStep(request),
-    },
+    actions: new Proxy({} as MinecraftActionPort, {
+      get(_target, property) {
+        return (...args: unknown[]) =>
+          (
+            actions as unknown as Record<
+              string,
+              (...values: unknown[]) => unknown
+            >
+          )[String(property)]!(...args);
+      },
+    }),
+    environment: () => ({
+      worldIdentity: WORLD.worldIdentity,
+      worldGeneration: WORLD.worldGeneration,
+      dimension: "overworld",
+      sourceEpoch: 0,
+      environmentRevision: "env-e2",
+      ownerId: "owner-e2",
+    }),
+    now: () => 1_700_000_000_000,
   };
   const templates = createMinecraftBaseTemplates(forward);
   const bindings: MinecraftBaseBinding[] = [];
@@ -421,4 +436,91 @@ test("E3: a separate process restores the exact registration and operation witho
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+test("E2: registered look and move.step run through L4 and the ledger", async () => {
+  const registered = await registeredFixture();
+  const ground = [];
+  for (let z = -4; z <= 1; z += 1) {
+    ground.push(block("stone", { x: 0, y: 63, z }));
+  }
+  const transport = createActionTransport({ blocks: ground });
+  const value = await harness(registered, transport);
+  const port = value.adapter.getSkillAdapterPort(BINDING);
+  const environment = await port.getEnvironment();
+  const cases = [
+    {
+      skillId: "look",
+      executionId: "b18-e2-look",
+      inputs: { yaw: 0.5, pitch: 0.25 },
+      method: "look",
+      assertOutput: (output: Record<string, unknown>) => {
+        assert.equal(output.status, "completed");
+        assert.equal(output.effectsKnown, true);
+      },
+    },
+    {
+      skillId: "move.step",
+      executionId: "b18-e2-step",
+      inputs: { direction: "N", distance: 1, maxDurationMs: 2000 },
+      method: "look",
+      assertOutput: (output: Record<string, unknown>) => {
+        assert.equal(output.status, "completed");
+        assert.equal(output.requestedDistance, 1);
+      },
+    },
+  ];
+  for (const testCase of cases) {
+    const callsBefore = value.bot.calls.filter(
+      (call) => call.method === testCase.method
+    ).length;
+    const binding = bindingFor(value, testCase.skillId);
+    const description = baseDescription({
+      namespace: binding.declaration.definition.namespace,
+      skillId: binding.declaration.definition.skillId,
+      implementation: identityOf(binding),
+      ref: binding.registration.ref,
+      contract: binding.declaration.definition.execution.contract,
+      environment,
+      inputs: testCase.inputs,
+    });
+    const material = await createMaterial({
+      description,
+      binding: port.binding,
+      environment,
+      executionId: testCase.executionId,
+      store: value.fixture.store,
+    });
+    const outcome = await startMaterial(value.fixture, {
+      executionId: testCase.executionId,
+      material,
+      port,
+    });
+    assert.equal(outcome.kind, "accepted", testCase.skillId);
+    assert.equal(
+      await waitForTerminal(value.fixture.runtime, testCase.executionId),
+      "completed",
+      testCase.skillId
+    );
+    assert.equal(
+      callsBefore <
+        value.bot.calls.filter((call) => call.method === testCase.method)
+          .length,
+      true,
+      testCase.skillId
+    );
+    const stored = await value.fixture.store.findByExecutionId(
+      testCase.executionId
+    );
+    assert.ok(stored);
+    const output = stored.program.calls["root"]?.output as Record<
+      string,
+      unknown
+    >;
+    testCase.assertOutput(output);
+  }
+
+  await value.fixture.runtime.shutdown();
+  await value.adapter.shutdown();
+  await registered.registry.close();
+  await rm(value.directory, { recursive: true, force: true });
 });

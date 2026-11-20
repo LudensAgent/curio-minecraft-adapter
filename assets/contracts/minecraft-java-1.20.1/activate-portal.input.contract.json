@@ -1,0 +1,57 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.portal.activate.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "frame": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "expectedFrameBlock": {
+        "type": "string"
+      },
+      "portalCell": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "expectedPortal": {
+        "type": "string"
+      },
+      "item": {
+        "type": "string"
+      },
+      "inventorySlot": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "inventorySlot"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

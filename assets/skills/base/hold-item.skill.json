@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "item.hold",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Continuously use the exact item for the requested bounded duration and report the observed before/after holding facts.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.item.hold.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.item.hold.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.hold_item",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/hold_item",
+    "implementationId": "minecraft.base.hold_item",
+    "implementationVersion": "1.0.0"
+  }
+}

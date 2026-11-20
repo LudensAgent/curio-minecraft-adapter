@@ -1,0 +1,83 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.item.pickup.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "entityId": {
+        "type": "number"
+      },
+      "budget": {
+        "type": "object",
+        "fields": {
+          "maxWallTimeMs": {
+            "type": "number"
+          },
+          "maxDistance": {
+            "type": "number"
+          },
+          "maxSegments": {
+            "type": "number"
+          },
+          "maxActions": {
+            "type": "number"
+          },
+          "maxSearchRuns": {
+            "type": "number"
+          },
+          "maxSearchNodes": {
+            "type": "number"
+          },
+          "maxSearchEdges": {
+            "type": "number"
+          },
+          "maxSurfaceReads": {
+            "type": "number"
+          },
+          "maxSections": {
+            "type": "number"
+          },
+          "maxVerifications": {
+            "type": "number"
+          },
+          "maxFrontierProbes": {
+            "type": "number"
+          },
+          "maxReplans": {
+            "type": "number"
+          },
+          "perSegmentTimeoutMs": {
+            "type": "number"
+          }
+        },
+        "optional": [
+          "maxWallTimeMs",
+          "maxDistance",
+          "maxSegments",
+          "maxActions",
+          "maxSearchRuns",
+          "maxSearchNodes",
+          "maxSearchEdges",
+          "maxSurfaceReads",
+          "maxSections",
+          "maxVerifications",
+          "maxFrontierProbes",
+          "maxReplans",
+          "perSegmentTimeoutMs"
+        ]
+      },
+      "confirmMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "budget",
+      "confirmMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

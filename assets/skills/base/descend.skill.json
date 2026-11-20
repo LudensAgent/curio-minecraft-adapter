@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "move.descend",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Descend to an exact landing cell with a caller-supplied maximum drop, using bounded look and control primitives. It never chooses a landing spot or starts a rescue.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.move.descend.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.move.descend.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.descend",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/descend",
+    "implementationId": "minecraft.base.descend",
+    "implementationVersion": "1.0.0"
+  }
+}

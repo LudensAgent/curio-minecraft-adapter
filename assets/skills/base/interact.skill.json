@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "interact",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Activate the exact block or entity supplied by the caller with the exact held item or an empty hand. No target, item, or replacement is chosen.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.interact.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.interact.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.interact",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/interact",
+    "implementationId": "minecraft.base.interact",
+    "implementationVersion": "1.0.0"
+  }
+}

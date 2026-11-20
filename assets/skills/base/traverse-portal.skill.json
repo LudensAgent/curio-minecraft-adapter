@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "portal.traverse",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Enter the exact observed portal block supplied by the caller and report the dimension transition facts. It never chooses a portal or triggers a second transition.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.portal.traverse.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.portal.traverse.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.traverse_portal",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/traverse_portal",
+    "implementationId": "minecraft.base.traverse_portal",
+    "implementationVersion": "1.0.0"
+  }
+}

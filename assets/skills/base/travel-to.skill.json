@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "move.travel_to",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Travel to the exact target supplied by the caller (feet, cell or reach-block) with an explicit arrival rule and budget. The adapter plans only on observed voxel evidence; it never changes the destination, digs, places, or falls back to a different pathfinder.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.move.travel_to.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.move.travel_to.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.travel_to",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/travel_to",
+    "implementationId": "minecraft.base.travel_to",
+    "implementationVersion": "1.0.0"
+  }
+}

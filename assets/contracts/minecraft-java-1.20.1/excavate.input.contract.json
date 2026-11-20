@@ -1,0 +1,54 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.block.excavate.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "direction": {
+        "type": "string"
+      },
+      "mode": {
+        "type": "string"
+      },
+      "length": {
+        "type": "number"
+      },
+      "authorization": {
+        "type": "object",
+        "fields": {
+          "edit": {
+            "type": "boolean"
+          },
+          "maxActions": {
+            "type": "number"
+          }
+        },
+        "optional": [
+          "maxActions"
+        ]
+      },
+      "tool": {
+        "type": "object",
+        "fields": {
+          "item": {
+            "type": "string"
+          },
+          "inventorySlot": {
+            "type": "number"
+          }
+        },
+        "optional": [
+          "inventorySlot"
+        ]
+      }
+    },
+    "optional": [
+      "tool"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

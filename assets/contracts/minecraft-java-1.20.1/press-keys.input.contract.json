@@ -1,0 +1,58 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.press.keys.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "keys": {
+        "type": "object",
+        "fields": {
+          "forward": {
+            "type": "boolean"
+          },
+          "back": {
+            "type": "boolean"
+          },
+          "left": {
+            "type": "boolean"
+          },
+          "right": {
+            "type": "boolean"
+          },
+          "jump": {
+            "type": "boolean"
+          },
+          "sprint": {
+            "type": "boolean"
+          },
+          "sneak": {
+            "type": "boolean"
+          }
+        },
+        "optional": [
+          "forward",
+          "back",
+          "left",
+          "right",
+          "jump",
+          "sprint",
+          "sneak"
+        ]
+      },
+      "durationMs": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "move.approach",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Approach a caller-supplied entity id or exact point within an explicit radius using the shared navigation coordinator. It does not search the map for a different target, never picks up items, and never changes the arrival rule.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.move.approach.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.move.approach.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.approach",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/approach",
+    "implementationId": "minecraft.base.approach",
+    "implementationVersion": "1.0.0"
+  }
+}

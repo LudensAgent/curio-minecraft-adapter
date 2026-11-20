@@ -94,12 +94,12 @@ const CONTEXT = {
 test("committed Base declarations parse and match the manifest summary", async () => {
   const { manifest, assets } = await readBaseAssets();
 
-  assert.equal(manifest.assets.contracts.length, 6);
-  assert.equal(manifest.assets.skills.base.length, 3);
+  assert.equal(manifest.assets.contracts.length, 72);
+  assert.equal(manifest.assets.skills.base.length, 36);
   assert.deepEqual(manifest.assets.skills.derived, []);
-  assert.deepEqual(
-    assets.map((asset) => asset.declaration.definition.skillId),
-    ["block.mine", "block.place", "move.step"]
+  assert.equal(
+    new Set(assets.map((asset) => asset.declaration.definition.skillId)).size,
+    36
   );
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
@@ -126,17 +126,15 @@ test("committed Base declarations parse and match the manifest summary", async (
       moveStep: () => assert.fail("templates must not execute during planning"),
     },
   });
+  const identityOf = (entry: {
+    readonly bindingKey: string;
+    readonly implementationId: string;
+    readonly implementationVersion: string;
+  }): string =>
+    `${entry.bindingKey}|${entry.implementationId}|${entry.implementationVersion}`;
   assert.deepEqual(
-    templates.map((template) => ({
-      bindingKey: template.bindingKey,
-      implementationId: template.implementationId,
-      implementationVersion: template.implementationVersion,
-    })),
-    manifest.assets.skills.base.map((entry) => ({
-      bindingKey: entry.bindingKey,
-      implementationId: entry.implementationId,
-      implementationVersion: entry.implementationVersion,
-    }))
+    templates.map(identityOf).sort(),
+    manifest.assets.skills.base.map(identityOf).sort()
   );
 });
 

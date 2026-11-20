@@ -544,6 +544,26 @@
     ],
     "contracts": [
       {
+        "id": "ludens.minecraft.java.contract.anvil.operate.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/anvil.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.anvil.operate.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/anvil.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.excavate.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/excavate.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.excavate.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/excavate.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.block.mine.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/block-mine.input.contract.json"
@@ -552,6 +572,16 @@
         "id": "ludens.minecraft.java.contract.block.mine.output",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/block-mine.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.place_torch.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/place-torch.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.place_torch.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/place-torch.output.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.block.place.input",
@@ -564,6 +594,196 @@
         "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.craft.recipe.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/craft.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.craft.recipe.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/craft.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.enchant.operate.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/enchant.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.enchant.operate.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/enchant.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.entity.hit.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/hit-entity.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.entity.hit.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/hit-entity.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.fish.once.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/fish-once.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.fish.once.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/fish-once.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.furnace.operate.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/furnace.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.furnace.operate.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/furnace.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.interact.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/interact.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.interact.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/interact.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.equip.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/equip.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.equip.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/equip.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.hold.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/hold-item.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.hold.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/hold-item.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.merge.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/merge.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.merge.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/merge.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.pickup.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/pickup.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.pickup.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/pickup.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.toss.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/toss.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.toss.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/toss.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.transfer.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/transfer.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.transfer.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/transfer.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.use_hold.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/use-item-hold.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.use_hold.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/use-item-hold.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.use.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/use-item.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.use.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/use-item.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.look.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/look.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.look.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/look.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.approach.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/approach.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.approach.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/approach.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.descend.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/descend.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.descend.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/descend.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.explore_toward.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.explore_toward.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.glide.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/glide.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.glide.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/glide.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.move.step.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/move-step.input.contract.json"
@@ -572,16 +792,150 @@
         "id": "ludens.minecraft.java.contract.move.step.output",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/move-step.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.swim.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.swim.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/swim.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.travel_to.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.travel_to.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.portal.activate.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/activate-portal.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.portal.activate.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/activate-portal.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.portal.traverse.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/traverse-portal.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.portal.traverse.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/traverse-portal.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.press.keys.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/press-keys.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.press.keys.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/press-keys.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.trade.offer.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/trade.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.trade.offer.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/trade.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.vehicle.dismount.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/dismount.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.vehicle.dismount.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/dismount.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.vehicle.drive.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/drive-vehicle.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.vehicle.drive.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/drive-vehicle.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.vehicle.mount.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/mount-vehicle.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.vehicle.mount.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/mount-vehicle.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.walk.waypoints.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/walk-waypoints.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.walk.waypoints.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/walk-waypoints.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.window.click.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/window-click.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.window.click.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/window-click.output.contract.json"
       }
     ],
     "skills": {
       "base": [
+        {
+          "path": "skills/base/anvil.skill.json",
+          "skillId": "anvil.operate",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/anvil",
+          "implementationId": "minecraft.base.anvil",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/excavate.skill.json",
+          "skillId": "block.excavate",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/excavate",
+          "implementationId": "minecraft.base.excavate",
+          "implementationVersion": "1.0.0"
+        },
         {
           "path": "skills/base/block-mine.skill.json",
           "skillId": "block.mine",
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/dig_block",
           "implementationId": "minecraft.base.dig_block",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/place-torch.skill.json",
+          "skillId": "block.place_torch",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/place_torch",
+          "implementationId": "minecraft.base.place_torch",
           "implementationVersion": "1.0.0"
         },
         {
@@ -593,11 +947,251 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/craft.skill.json",
+          "skillId": "craft.recipe",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/craft",
+          "implementationId": "minecraft.base.craft",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/enchant.skill.json",
+          "skillId": "enchant.operate",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/enchant",
+          "implementationId": "minecraft.base.enchant",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/hit-entity.skill.json",
+          "skillId": "entity.hit",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/hit_entity",
+          "implementationId": "minecraft.base.hit_entity",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/fish-once.skill.json",
+          "skillId": "fish.once",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/fish_once",
+          "implementationId": "minecraft.base.fish_once",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/furnace.skill.json",
+          "skillId": "furnace.operate",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/furnace",
+          "implementationId": "minecraft.base.furnace",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/interact.skill.json",
+          "skillId": "interact",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/interact",
+          "implementationId": "minecraft.base.interact",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/equip.skill.json",
+          "skillId": "item.equip",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/equip",
+          "implementationId": "minecraft.base.equip",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/hold-item.skill.json",
+          "skillId": "item.hold",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/hold_item",
+          "implementationId": "minecraft.base.hold_item",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/merge.skill.json",
+          "skillId": "item.merge",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/merge",
+          "implementationId": "minecraft.base.merge",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/pickup.skill.json",
+          "skillId": "item.pickup",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/pickup",
+          "implementationId": "minecraft.base.pickup",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/toss.skill.json",
+          "skillId": "item.toss",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/toss",
+          "implementationId": "minecraft.base.toss",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/transfer.skill.json",
+          "skillId": "item.transfer",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/transfer",
+          "implementationId": "minecraft.base.transfer",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/use-item-hold.skill.json",
+          "skillId": "item.use_hold",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/use_item_hold",
+          "implementationId": "minecraft.base.use_item_hold",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/use-item.skill.json",
+          "skillId": "item.use",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/use_item",
+          "implementationId": "minecraft.base.use_item",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/look.skill.json",
+          "skillId": "look",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/look",
+          "implementationId": "minecraft.base.look",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/approach.skill.json",
+          "skillId": "move.approach",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/approach",
+          "implementationId": "minecraft.base.approach",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/descend.skill.json",
+          "skillId": "move.descend",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/descend",
+          "implementationId": "minecraft.base.descend",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/explore-toward.skill.json",
+          "skillId": "move.explore_toward",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/explore_toward",
+          "implementationId": "minecraft.base.explore_toward",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/glide.skill.json",
+          "skillId": "move.glide",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/glide",
+          "implementationId": "minecraft.base.glide",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/move-step.skill.json",
           "skillId": "move.step",
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/step",
           "implementationId": "minecraft.base.step",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/swim.skill.json",
+          "skillId": "move.swim",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/swim",
+          "implementationId": "minecraft.base.swim",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/travel-to.skill.json",
+          "skillId": "move.travel_to",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/travel_to",
+          "implementationId": "minecraft.base.travel_to",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/activate-portal.skill.json",
+          "skillId": "portal.activate",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/activate_portal",
+          "implementationId": "minecraft.base.activate_portal",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/traverse-portal.skill.json",
+          "skillId": "portal.traverse",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/traverse_portal",
+          "implementationId": "minecraft.base.traverse_portal",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/press-keys.skill.json",
+          "skillId": "press.keys",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/press_keys",
+          "implementationId": "minecraft.base.press_keys",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/trade.skill.json",
+          "skillId": "trade.offer",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/trade",
+          "implementationId": "minecraft.base.trade",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/dismount.skill.json",
+          "skillId": "vehicle.dismount",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/dismount",
+          "implementationId": "minecraft.base.dismount",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/drive-vehicle.skill.json",
+          "skillId": "vehicle.drive",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/drive_vehicle",
+          "implementationId": "minecraft.base.drive_vehicle",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/mount-vehicle.skill.json",
+          "skillId": "vehicle.mount",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/mount_vehicle",
+          "implementationId": "minecraft.base.mount_vehicle",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/walk-waypoints.skill.json",
+          "skillId": "walk.waypoints",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/walk_waypoints",
+          "implementationId": "minecraft.base.walk_waypoints",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/window-click.skill.json",
+          "skillId": "window.click",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/window_click",
+          "implementationId": "minecraft.base.window_click",
           "implementationVersion": "1.0.0"
         }
       ],
@@ -615,6 +1209,36 @@
   "integrity": {
     "algorithm": "sha256",
     "files": [
+      {
+        "path": "contracts/minecraft-java-1.20.1/activate-portal.input.contract.json",
+        "sha256": "sha256:650ee06160ba580010beb3c5b8d40b6193974b57c3d12be0089edbd0265f298e",
+        "bytes": 1004
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/activate-portal.output.contract.json",
+        "sha256": "sha256:e9420ffeb3eedb17d1cf42618373a98025bc5c6d8d33d5a1470cfbc8c7b48b10",
+        "bytes": 1008
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/anvil.input.contract.json",
+        "sha256": "sha256:233adc430531cd00669962fd9143cca00a7126795f9405eea57702dec1df35e3",
+        "bytes": 2258
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/anvil.output.contract.json",
+        "sha256": "sha256:fa0ed8aa212e7c9621e9b59b4b6d8f42316d59facc639bb577ea51ffcfd2598a",
+        "bytes": 1127
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/approach.input.contract.json",
+        "sha256": "sha256:4647048324f8dc34e6e3148406714b5d607b86cbca1c7fe3276020b3870fd5bf",
+        "bytes": 2700
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/approach.output.contract.json",
+        "sha256": "sha256:571ecf8a168017ae0234180b8188400c024094f7b422ab9eb8c69aeaa570b7a4",
+        "bytes": 1383
+      },
       {
         "path": "contracts/minecraft-java-1.20.1/block-mine.input.contract.json",
         "sha256": "sha256:53561640415da165f534adaf35a161ada2500b59797ce41bd2c273505585da1c",
@@ -636,6 +1260,176 @@
         "bytes": 983
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/craft.input.contract.json",
+        "sha256": "sha256:08654414eac47eb1e0a347ecb8b018c0ff5e33da6cd42519b6819c6cb3c506f1",
+        "bytes": 3350
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/craft.output.contract.json",
+        "sha256": "sha256:fb51041497532d48d39b436f1d485df0be1b211faf26964910c472de58340dc5",
+        "bytes": 1126
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/descend.input.contract.json",
+        "sha256": "sha256:97285838ca39f98da9ebdf0c12a31ae2b4f7dfbd513cfe40acc6b06dbc6dd218",
+        "bytes": 618
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/descend.output.contract.json",
+        "sha256": "sha256:239ed2c2d5034aec6b0c41f3bd11d6a1324bd5f286b2861fd58946d1fec914b3",
+        "bytes": 1491
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/dismount.input.contract.json",
+        "sha256": "sha256:bea212fccc125affea406ef1e17f1c400ed6520337f63412fd22f68f340648a0",
+        "bytes": 302
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/dismount.output.contract.json",
+        "sha256": "sha256:c43d6f6b05eacc04722e2740e9895a8148057121f40b8273259b2f402759ec01",
+        "bytes": 1130
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/drive-vehicle.input.contract.json",
+        "sha256": "sha256:c10c2f9f45ccb12277a72c3d429a3ccc70748beba9d50831bae244d8009bcaa5",
+        "bytes": 825
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/drive-vehicle.output.contract.json",
+        "sha256": "sha256:066ad4e87268630ee8cecdb4d228cfdb85145c53e6bfbf1c59b820032107af26",
+        "bytes": 1389
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/enchant.input.contract.json",
+        "sha256": "sha256:0d0d7fa013da1064e8a65adc7d70721116c3c43c6324134aaa82a5d99bf6b0d3",
+        "bytes": 1480
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/enchant.output.contract.json",
+        "sha256": "sha256:5015b339670410237418a9063d634dfe0c99de59c06dcb8e7cc3280d1f4cb265",
+        "bytes": 1129
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/equip.input.contract.json",
+        "sha256": "sha256:6b869e4ba9a660db173eb61c2515aa3bea612d15b462ae80d3ed1431b3d97df3",
+        "bytes": 485
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/equip.output.contract.json",
+        "sha256": "sha256:c8fe68c7fba479c41d792f7f8ceca38c1f7f8307c0de7712f277c2cf06b67d8a",
+        "bytes": 987
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/excavate.input.contract.json",
+        "sha256": "sha256:ecee7496e52ee4475ecfd5d670b0c9216c7c55c857d9f2c267b5dce0da9b51d1",
+        "bytes": 945
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/excavate.output.contract.json",
+        "sha256": "sha256:be80f37c8a60f9cd228e95308604a100417d17796b696f8ed38afd3b845dbd81",
+        "bytes": 1551
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
+        "sha256": "sha256:6d5f165482508fc846973e999f554daeb9595383bfa2e96da98ed92882a9d8b3",
+        "bytes": 2784
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
+        "sha256": "sha256:987bb708ecca9893a6ddc18a82f3f18b4c5a8086180857be7e261d14d6f10704",
+        "bytes": 1433
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/fish-once.input.contract.json",
+        "sha256": "sha256:8a1e463a64cb1959ae05aca3ec32716e4a4d2f32ad6cf6bc2f42ef9ad3dc31eb",
+        "bytes": 646
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/fish-once.output.contract.json",
+        "sha256": "sha256:bd762eac7eb4ca35d782708dbb7655bcf1f9b0e3126157bb7013e0d1c29f018e",
+        "bytes": 1194
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/furnace.input.contract.json",
+        "sha256": "sha256:7d5b1d38d09218891dfbbc0d69ea1b8ac00eac28d4a46365e2956e7340906290",
+        "bytes": 2825
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/furnace.output.contract.json",
+        "sha256": "sha256:b5f043779d9ddffe34a8c76ed30f9d5b747e50b347f363690d5148bab968f3bf",
+        "bytes": 1129
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/glide.input.contract.json",
+        "sha256": "sha256:de3fb1f26b5a09d1ea61877ee9521fdf4e978393570adea3424200494cf67e0b",
+        "bytes": 870
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/glide.output.contract.json",
+        "sha256": "sha256:718b6bb945fa018764123ccec73256fb6ef27e9c0b0a9a3ea159e19154f2f0d9",
+        "bytes": 1352
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/hit-entity.input.contract.json",
+        "sha256": "sha256:fd5a08d2bf33aed19e0381de3a0ddf05d320fb97ee1a9eaac41a6051c01214f1",
+        "bytes": 430
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/hit-entity.output.contract.json",
+        "sha256": "sha256:05a35137dd2400ae6c211776875330dedba95092aca29a2f328a8f974b703e9d",
+        "bytes": 917
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/hold-item.input.contract.json",
+        "sha256": "sha256:5ae952e8cfb56f9bc061927eb518602a07859d475d5065fe8ef9d34011a9af4f",
+        "bytes": 483
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/hold-item.output.contract.json",
+        "sha256": "sha256:05ff418b8ccf12f2776cf46ec66820003907a5d8fe3946edb90d81e4ad65c6d2",
+        "bytes": 984
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/interact.input.contract.json",
+        "sha256": "sha256:cc1bf359aeb8b7b5c05b8da2a859e400f4bb8c887a44f10266781958d2eff367",
+        "bytes": 1312
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/interact.output.contract.json",
+        "sha256": "sha256:727f656c81dd8727ae9cd55faf0cc40ab6054e5cfec573c7a28880598fa5e45d",
+        "bytes": 1270
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/look.input.contract.json",
+        "sha256": "sha256:cb15793d449ceb28ac5dec6ce2a72312c6ac35968deb081900928e81cc92a2ce",
+        "bytes": 390
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/look.output.contract.json",
+        "sha256": "sha256:2822bb1e15e8976d0b5c87b0516c69e4ff772833ed3a03b4704f87f709cbff53",
+        "bytes": 967
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/merge.input.contract.json",
+        "sha256": "sha256:903accf0376c0f429ef2b227becb1603418fcd54b0d65fc5c681846f53682311",
+        "bytes": 2203
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/merge.output.contract.json",
+        "sha256": "sha256:0c16e1e061ba41ab976f270989872621656823f29ca5a0b08ec2999737f4455d",
+        "bytes": 917
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/mount-vehicle.input.contract.json",
+        "sha256": "sha256:aad8985ebba342a5acc2bae94f4523ee17906f585abef27d22f012ca029b22a2",
+        "bytes": 511
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/mount-vehicle.output.contract.json",
+        "sha256": "sha256:dd84f8202fc5169ed192709c215f4b4b101279f5691ff07db2d96aa53b362413",
+        "bytes": 989
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/move-step.input.contract.json",
         "sha256": "sha256:821a1e0c686b9f29d461a534de2b5e1da1c8e8a4441ce029554eeb9b1c73e8a3",
         "bytes": 406
@@ -646,9 +1440,139 @@
         "bytes": 1052
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/pickup.input.contract.json",
+        "sha256": "sha256:17463ca721589da12136cb1302cec5bb1cfc0decf352ac88cd56264a65f998eb",
+        "bytes": 1765
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/pickup.output.contract.json",
+        "sha256": "sha256:62333cd13ecce4f9630122870b7ba1156cf51f7f2d4431535bf1b249eba7b4ce",
+        "bytes": 1348
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/place-torch.input.contract.json",
+        "sha256": "sha256:24d670259c2db7e061bb8bc686f19a45bbc2d093941a163ffcca40165cc316ee",
+        "bytes": 1158
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/place-torch.output.contract.json",
+        "sha256": "sha256:59c8d9d43675f3cd735b6476ce87ec15fa66433e412afef2168e2edb5be8af12",
+        "bytes": 1010
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/player-death.event.schema.json",
         "sha256": "sha256:ee91837b3e2592fce24a962531c102541db49f5075ee7fc228d6425753555d26",
         "bytes": 232
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/press-keys.input.contract.json",
+        "sha256": "sha256:44d385f8f0ff3aba72a45708229ba066dee58ae94f8f98f8d99b0f066e32fb0e",
+        "bytes": 1045
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/press-keys.output.contract.json",
+        "sha256": "sha256:94f5d602fa838fb59c5367498e08ae813e115a4cac2db179c7c7a525f766ab79",
+        "bytes": 1205
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
+        "sha256": "sha256:14a7d435a383d71165a4defd094f31470a69733f28383e1a2c5c0d2b758b03d3",
+        "bytes": 856
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/swim.output.contract.json",
+        "sha256": "sha256:8dabb423e9bb144d77af38dfd7f31b1fa60a74781f91c3df4512f313ccab6cdf",
+        "bytes": 1258
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/toss.input.contract.json",
+        "sha256": "sha256:e8f4423771543501357e11c4c26fd5fac62dfacf2ba9b99ffa033e940aedac38",
+        "bytes": 1375
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/toss.output.contract.json",
+        "sha256": "sha256:ec4169ce2638b031ab2abc73967dcccbaaf2c6318bb215a6ba95d337e1437ef5",
+        "bytes": 974
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/trade.input.contract.json",
+        "sha256": "sha256:b7f35f76f368c3538de727ea1ee240b8ffd5be0e58a7b57ee2fab3724d6b6bbb",
+        "bytes": 3640
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/trade.output.contract.json",
+        "sha256": "sha256:9e8e4cf542328fb93b1a06017cb485ea46f61a51e1848f5eab92d23464cf7831",
+        "bytes": 994
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/transfer.input.contract.json",
+        "sha256": "sha256:a3ce0b22755041e1799922a864012aeeb32c14db8801b3de17d09fd2f0d01a7a",
+        "bytes": 2421
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/transfer.output.contract.json",
+        "sha256": "sha256:d260cf01beb7468b1ad30305f966efc81067820f0901d3b3f75f322c9f325832",
+        "bytes": 920
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
+        "sha256": "sha256:c2492a9033b263765894bd1d554e1a6576953cd3313431b15bf8492b6a1445f5",
+        "bytes": 3122
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",
+        "sha256": "sha256:411d03791a5dfc028b7b2013e7d8106a027f04608d4f7c86d8099944f6217ac5",
+        "bytes": 1388
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/traverse-portal.input.contract.json",
+        "sha256": "sha256:0ebd3df7f1f8def00b992b3679659c9dd5c7dd6426513310f185b1c658adfaf3",
+        "bytes": 621
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/traverse-portal.output.contract.json",
+        "sha256": "sha256:980145cda545d42abb82e650bd9619b5a68074c9483da965be7d617801349f38",
+        "bytes": 1010
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/use-item-hold.input.contract.json",
+        "sha256": "sha256:87f723162dadefb82172cbcb3f5e52cdeb44025caba4c0a50a40b22ca5e83a5c",
+        "bytes": 487
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/use-item-hold.output.contract.json",
+        "sha256": "sha256:07bdb8301b0ede697abb22d989d3e3648ad91ea27f3e0ad202de9950ad759c13",
+        "bytes": 988
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/use-item.input.contract.json",
+        "sha256": "sha256:40e894c350507a105cba2be0d9c814f9e3b42eb706e6866eecbfb56aa88398fd",
+        "bytes": 1039
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/use-item.output.contract.json",
+        "sha256": "sha256:096dd01e973fd86288eb338217a3c87523bcb708c7cfab42c55a189e2a757bd4",
+        "bytes": 1186
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/walk-waypoints.input.contract.json",
+        "sha256": "sha256:6724684183a955b939e58c1899ed229e8969376afa962461abaf7fefeaf88c6c",
+        "bytes": 746
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/walk-waypoints.output.contract.json",
+        "sha256": "sha256:9cb58143e32707d4fa24d384c2bc359c9155a2c790fc8b1a00648ed0b2649f2e",
+        "bytes": 1264
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/window-click.input.contract.json",
+        "sha256": "sha256:2b8e7ce1c8cb6f36399a79971d2da3371b1bbe80edb25f5634972609344dead7",
+        "bytes": 1445
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/window-click.output.contract.json",
+        "sha256": "sha256:73c01b3a5826587888f43776e016ca3999a4b33bced0edb646d313090a4adca8",
+        "bytes": 919
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/animal-husbandry.md",
@@ -821,6 +1745,21 @@
         "bytes": 4896
       },
       {
+        "path": "skills/base/activate-portal.skill.json",
+        "sha256": "sha256:8de5ebf62b5ba91b33559eab9932d9428995bce0d851237b26168b67f669c0c6",
+        "bytes": 1081
+      },
+      {
+        "path": "skills/base/anvil.skill.json",
+        "sha256": "sha256:0be261a36f754e2d3065119e0e30e0216a19737378bb8b23de6c76830b2fbf1f",
+        "bytes": 990
+      },
+      {
+        "path": "skills/base/approach.skill.json",
+        "sha256": "sha256:364db64cf644f7f8be8c0f916c3c14fff89180c8b9e8d432bf5ba77616d928c2",
+        "bytes": 1121
+      },
+      {
         "path": "skills/base/block-mine.skill.json",
         "sha256": "sha256:2b221afc0a4c67fb0894ac719600bd3ffd91d1f94e8086de9bb4e7bb5add156b",
         "bytes": 1095
@@ -831,9 +1770,159 @@
         "bytes": 1164
       },
       {
+        "path": "skills/base/craft.skill.json",
+        "sha256": "sha256:76c7b0da5ffc6a1aa548292c596f474830b25fceceb67e2ef24842db20de6928",
+        "bytes": 1032
+      },
+      {
+        "path": "skills/base/descend.skill.json",
+        "sha256": "sha256:078072704f0ab8881fed9cb329fd0f48b3b5d1c37786e8a9e7594b5123bef30a",
+        "bytes": 1052
+      },
+      {
+        "path": "skills/base/dismount.skill.json",
+        "sha256": "sha256:b8ddfc23031fdc2cab80ed066302fc691866955cb1d5ec91b818ca646ef7b4e4",
+        "bytes": 980
+      },
+      {
+        "path": "skills/base/drive-vehicle.skill.json",
+        "sha256": "sha256:7aaa0a0e148d0eaf4de9a3e967c5cd3f731a08f81357203ba95b011fa0097470",
+        "bytes": 1090
+      },
+      {
+        "path": "skills/base/enchant.skill.json",
+        "sha256": "sha256:50c99be38707a9f6ef20ef86c340cac2108a013fbaaca2fcec901da6f1697ec3",
+        "bytes": 1008
+      },
+      {
+        "path": "skills/base/equip.skill.json",
+        "sha256": "sha256:6665fe238d177c00d4e9f4c1f0d81012dbbe06dd470004ef759e9ace737f1fc7",
+        "bytes": 974
+      },
+      {
+        "path": "skills/base/excavate.skill.json",
+        "sha256": "sha256:567b9daeb643fc15da51b17b688d11e50da1512e419c119d937177dc64c35e5d",
+        "bytes": 1083
+      },
+      {
+        "path": "skills/base/explore-toward.skill.json",
+        "sha256": "sha256:e66b6339738580dc07aed05db22a23e694330b74c4b4b3475c9e88048780108c",
+        "bytes": 1168
+      },
+      {
+        "path": "skills/base/fish-once.skill.json",
+        "sha256": "sha256:09ccd0370786eaa446fef0ef1dea5fabe21047d2e56a7eff2104522b837d0802",
+        "bytes": 1057
+      },
+      {
+        "path": "skills/base/furnace.skill.json",
+        "sha256": "sha256:b6c8b117665c71a9dd4ed0ae1aecf0e92ace756dd4bcdf1ce819945c677633a7",
+        "bytes": 1032
+      },
+      {
+        "path": "skills/base/glide.skill.json",
+        "sha256": "sha256:a94a004107495c9b7debecb69152da8937cc808509a84f5e25fcdd774860c092",
+        "bytes": 1071
+      },
+      {
+        "path": "skills/base/hit-entity.skill.json",
+        "sha256": "sha256:b96bc51735c069ee58fc5fd843c44cf7adc12b0fd5951c6a497cc7ec5af69aed",
+        "bytes": 1025
+      },
+      {
+        "path": "skills/base/hold-item.skill.json",
+        "sha256": "sha256:efff5e20ecd8a5d28b7e5c19a05cdd9d1a975047b668cbd679976f6d34bd27d5",
+        "bytes": 1003
+      },
+      {
+        "path": "skills/base/interact.skill.json",
+        "sha256": "sha256:0c6f80722ac30a231038246aae46345a1bc3c1786d133f76f9572916dfe57ae2",
+        "bytes": 1022
+      },
+      {
+        "path": "skills/base/look.skill.json",
+        "sha256": "sha256:c9791c598e1dc9b1bdaed914252619e9b3bd143e7f74f20e1fc8e5d6adc05a03",
+        "bytes": 999
+      },
+      {
+        "path": "skills/base/merge.skill.json",
+        "sha256": "sha256:f6ed01dfd6b7d0efd39718073d77443763bfb6f4e4af2910c1c8cabafc016ddd",
+        "bytes": 980
+      },
+      {
+        "path": "skills/base/mount-vehicle.skill.json",
+        "sha256": "sha256:b92124ba9bb8d7b5830e3044365600509b9bb0f880132cdf1fe45a1cdff1c5f0",
+        "bytes": 1059
+      },
+      {
         "path": "skills/base/move-step.skill.json",
         "sha256": "sha256:f9a6d95828d1c55bc0aabae5d4aeb17f92a900ab72b120c0fa8343cc514a3c36",
         "bytes": 1138
+      },
+      {
+        "path": "skills/base/pickup.skill.json",
+        "sha256": "sha256:0131b0140412dfeccfce504532dbd6f7016d2b970ddfa84fdbefda112bd0c9b4",
+        "bytes": 1041
+      },
+      {
+        "path": "skills/base/place-torch.skill.json",
+        "sha256": "sha256:ec604243613f6fa0747178928599493be9f28e4d1e510ddc28c5e91bbc12ee1a",
+        "bytes": 1085
+      },
+      {
+        "path": "skills/base/press-keys.skill.json",
+        "sha256": "sha256:8d0f3f982cd71e396059bc51490579f361befb0db2b9c42ad72bb9090c4895ab",
+        "bytes": 1089
+      },
+      {
+        "path": "skills/base/swim.skill.json",
+        "sha256": "sha256:e01aafa6406aa2ae8abbc354b983f0eee2e72ec26efdb3d1ad45a41f659e5c1f",
+        "bytes": 1047
+      },
+      {
+        "path": "skills/base/toss.skill.json",
+        "sha256": "sha256:6ecdbd0e1c12523519d6840c80334ec3cf90b8237044873a8b123e6e9b7d0146",
+        "bytes": 956
+      },
+      {
+        "path": "skills/base/trade.skill.json",
+        "sha256": "sha256:7dd2b0ebd51d939b9e7720d08d0c60e0711c9cca4236406888cefb35545b10ac",
+        "bytes": 1013
+      },
+      {
+        "path": "skills/base/transfer.skill.json",
+        "sha256": "sha256:e967e60097abec81f1918411c556e55c6ef9f1f284170122ee7118db21926c36",
+        "bytes": 1055
+      },
+      {
+        "path": "skills/base/travel-to.skill.json",
+        "sha256": "sha256:ff25ffaa9a932d27878505746939a018a358e67e1382a75d14a78bf1c649ac20",
+        "bytes": 1159
+      },
+      {
+        "path": "skills/base/traverse-portal.skill.json",
+        "sha256": "sha256:aa15d088d30178b44b60516af05d1dab6dfe8b15f7483e3c9c117d425513e696",
+        "bytes": 1083
+      },
+      {
+        "path": "skills/base/use-item-hold.skill.json",
+        "sha256": "sha256:4979c0869886c845ac8d69cc5ca9a0acc807e44c9c147a2ce8d53cf0865ea93d",
+        "bytes": 1014
+      },
+      {
+        "path": "skills/base/use-item.skill.json",
+        "sha256": "sha256:afe61013f39ffac5ca04142b05c4b18f06a785e2a70c4a9d4032a3662689bd7e",
+        "bytes": 991
+      },
+      {
+        "path": "skills/base/walk-waypoints.skill.json",
+        "sha256": "sha256:9e780fc16fce738e5b6f5bd915accb0e4e7a367f2c473c5fe8ce2a419b7c1669",
+        "bytes": 1065
+      },
+      {
+        "path": "skills/base/window-click.skill.json",
+        "sha256": "sha256:a59c1594101e9d90c83ffbf670c8437a956c8fc646db41325f6d67380e0e5146",
+        "bytes": 1001
       }
     ]
   },

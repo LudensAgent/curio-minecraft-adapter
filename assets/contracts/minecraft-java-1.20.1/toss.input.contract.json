@@ -1,0 +1,73 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.item.toss.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "slot": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "count": {
+        "type": "number"
+      },
+      "item": {
+        "type": "object",
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "number"
+          },
+          "nbtHash": {
+            "type": "string"
+          },
+          "durabilityUsed": {
+            "type": "number"
+          },
+          "customName": {
+            "type": "string"
+          },
+          "enchants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32
+          }
+        },
+        "optional": [
+          "count",
+          "metadata",
+          "nbtHash",
+          "durabilityUsed",
+          "customName",
+          "enchants"
+        ]
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "item",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

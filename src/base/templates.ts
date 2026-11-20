@@ -22,6 +22,69 @@ import type {
   MinecraftBaseActionRequest,
   MinecraftBaseInputValidation,
 } from "../operations/port.ts";
+import { createActionTemplates } from "./action-templates.ts";
+import { createCapabilityTemplates } from "./capability-templates.ts";
+import type { CapabilityEnvironment } from "./capability-receipt.ts";
+import type { MinecraftCapabilities } from "../capabilities/types.ts";
+import type { MinecraftNavigation } from "../navigation/types.ts";
+import {
+  MinecraftBaseTemplateInputError,
+  DIRECTIONS,
+  FACES,
+  inputFail,
+  isRecord,
+  optional,
+  readFiniteNumber,
+  readObservedBlock,
+  readObject,
+  readOptionalInteger,
+  readOptionalString,
+  readPosition,
+  readRequiredString,
+  readSelfPosition,
+  requestOutput,
+  validationOf,
+  type MinecraftBaseDirection,
+  type MinecraftBaseFace,
+  type MinecraftBasePosition,
+} from "./input.ts";
+
+export {
+  MinecraftBaseTemplateInputError,
+} from "./input.ts";
+export type {
+  MinecraftBaseDirection,
+  MinecraftBaseFace,
+  MinecraftBasePosition,
+} from "./input.ts";
+
+export interface MinecraftBlockMineInput {
+  readonly position: MinecraftBasePosition;
+  readonly expectedBlock?: string;
+  readonly expectedStateId?: number;
+  readonly tool?: {
+    readonly item: string;
+    readonly inventorySlot?: number;
+  };
+  readonly timeoutMs?: number;
+}
+
+export interface MinecraftBlockPlaceInput {
+  readonly position: MinecraftBasePosition;
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly support: MinecraftBasePosition;
+  readonly face: MinecraftBaseFace;
+  readonly expectedPlacedBlock?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface MinecraftMoveStepInput {
+  readonly direction: MinecraftBaseDirection;
+  readonly distance: number;
+  readonly maxDurationMs?: number;
+  readonly timeoutMs?: number;
+}
 
 export type MinecraftBaseEffectSemantic = {
   readonly effectKey: string;
@@ -65,180 +128,25 @@ export interface MinecraftBaseTemplate extends MinecraftBaseTemplateSemantics {
 }
 
 export interface MinecraftBaseTemplateBody {
+  /**
+   * Tests may supply only the primitives they exercise; production binds the
+   * complete action port. An unimplemented method fails at invoke, never at
+   * construction.
+   */
   readonly actions: Pick<
     MinecraftActionPort,
     "mineCell" | "placeCell" | "moveStep"
-  >;
+  > &
+    Partial<MinecraftActionPort>;
+  /** Lazy owner-scoped navigation surface; absent tests only bind. */
+  readonly navigation?: () => MinecraftNavigation | undefined;
+  /** Lazy owner-scoped capability surface; absent tests only bind. */
+  readonly capabilities?: () => MinecraftCapabilities | undefined;
+  /** Trusted owner identity used only to shape capability receipts. */
+  readonly environment?: () => CapabilityEnvironment;
+  readonly now?: () => number;
 }
 
-export interface MinecraftBasePosition {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-}
-
-export type MinecraftBaseFace =
-  | "up"
-  | "down"
-  | "north"
-  | "south"
-  | "east"
-  | "west";
-
-export type MinecraftBaseDirection =
-  | "N"
-  | "NE"
-  | "E"
-  | "SE"
-  | "S"
-  | "SW"
-  | "W"
-  | "NW";
-
-export interface MinecraftBlockMineInput {
-  readonly position: MinecraftBasePosition;
-  readonly expectedBlock?: string;
-  readonly expectedStateId?: number;
-  readonly tool?: {
-    readonly item: string;
-    readonly inventorySlot?: number;
-  };
-  readonly timeoutMs?: number;
-}
-
-export interface MinecraftBlockPlaceInput {
-  readonly position: MinecraftBasePosition;
-  readonly item: string;
-  readonly inventorySlot?: number;
-  readonly support: MinecraftBasePosition;
-  readonly face: MinecraftBaseFace;
-  readonly expectedPlacedBlock?: string;
-  readonly timeoutMs?: number;
-}
-
-export interface MinecraftMoveStepInput {
-  readonly direction: MinecraftBaseDirection;
-  readonly distance: number;
-  readonly maxDurationMs?: number;
-  readonly timeoutMs?: number;
-}
-
-export class MinecraftBaseTemplateInputError extends Error {
-  readonly field: string;
-
-  constructor(field: string, message: string) {
-    super(`${field}: ${message}`);
-    this.name = "MinecraftBaseTemplateInputError";
-    this.field = field;
-  }
-}
-
-const FACES: readonly MinecraftBaseFace[] = [
-  "up",
-  "down",
-  "north",
-  "south",
-  "east",
-  "west",
-];
-const DIRECTIONS: readonly MinecraftBaseDirection[] = [
-  "N",
-  "NE",
-  "E",
-  "SE",
-  "S",
-  "SW",
-  "W",
-  "NW",
-];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function inputFail(field: string, message: string): never {
-  throw new MinecraftBaseTemplateInputError(field, message);
-}
-
-function readObject(
-  value: unknown,
-  field: string,
-  allowed: readonly string[],
-  required: readonly string[]
-): Record<string, unknown> {
-  if (!isRecord(value)) inputFail(field, "must be an object");
-  for (const key of Object.keys(value)) {
-    if (!allowed.includes(key)) inputFail(`${field}.${key}`, "is not a supported input");
-  }
-  for (const key of required) {
-    if (!Object.hasOwn(value, key)) inputFail(`${field}.${key}`, "is required");
-  }
-  return value;
-}
-
-function readPosition(value: unknown, field: string): MinecraftBasePosition {
-  const raw = readObject(value, field, ["x", "y", "z"], ["x", "y", "z"]);
-  const read = (key: "x" | "y" | "z"): number => {
-    const entry = raw[key];
-    if (typeof entry !== "number" || !Number.isInteger(entry)) {
-      inputFail(`${field}.${key}`, "must be an integer coordinate");
-    }
-    return entry;
-  };
-  return { x: read("x"), y: read("y"), z: read("z") };
-}
-
-function readRequiredString(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    inputFail(field, "must be a non-empty string");
-  }
-  return value;
-}
-
-function readOptionalString(
-  value: unknown,
-  field: string
-): string | undefined {
-  if (value === undefined) return undefined;
-  return readRequiredString(value, field);
-}
-
-function readOptionalInteger(
-  value: unknown,
-  field: string,
-  minimum: number,
-  maximum: number
-): number | undefined {
-  if (value === undefined) return undefined;
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < minimum ||
-    value > maximum
-  ) {
-    inputFail(field, `must be an integer between ${minimum} and ${maximum}`);
-  }
-  return value;
-}
-
-function readFiniteNumber(
-  value: unknown,
-  field: string,
-  minimum: number,
-  maximum: number
-): number {
-  if (
-    typeof value !== "number" ||
-    !Number.isFinite(value) ||
-    value < minimum ||
-    value > maximum
-  ) {
-    inputFail(field, `must be a number between ${minimum} and ${maximum}`);
-  }
-  return value;
-}
-
-/** Strict shape/range check; unknown fields are rejected. */
 export function readMinecraftBlockMineInput(
   inputs: Readonly<Record<string, unknown>>
 ): MinecraftBlockMineInput {
@@ -374,69 +282,6 @@ export function readMinecraftMoveStepInput(
     distance: readFiniteNumber(raw.distance, "inputs.distance", 0.25, 8),
     ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
-  };
-}
-
-function validationOf(
-  read: () => unknown
-): MinecraftBaseInputValidation {
-  try {
-    read();
-    return { ok: true };
-  } catch (error) {
-    if (error instanceof MinecraftBaseTemplateInputError) {
-      return {
-        ok: false,
-        code: "invalid_input",
-        message: error.message,
-      };
-    }
-    throw error;
-  }
-}
-
-function readObservedBlock(
-  receipt: MinecraftActionResult,
-  target: string
-): string | undefined {
-  let observed: string | undefined;
-  for (const effect of receipt.observedEffects) {
-    if (effect.kind !== "block.identity" || effect.target !== target) continue;
-    if (!isRecord(effect.observed)) continue;
-    const name = effect.observed.name;
-    if (typeof name === "string" && name.length > 0) observed = name;
-  }
-  return observed;
-}
-
-function readSelfPosition(
-  receipt: MinecraftActionResult
-): Record<string, unknown> | undefined {
-  for (const effect of receipt.observedEffects) {
-    if (effect.kind !== "self.position") continue;
-    if (isRecord(effect.observed)) return effect.observed;
-  }
-  return undefined;
-}
-
-function optional<T>(value: T | undefined, key: string): Record<string, T> {
-  return value === undefined ? {} : { [key]: value };
-}
-
-/**
- * The stable part every Base output carries: request admission, start and the
- * effect-boundary fact are separate from completion, and the receipt's
- * evidence refs stay attached.
- */
-function requestOutput(receipt: MinecraftActionResult): Record<string, unknown> {
-  return {
-    status: receipt.status,
-    accepted: receipt.acceptedAt !== null,
-    started: receipt.startedAt !== null,
-    observedOutcome: receipt.observedOutcome,
-    attribution: receipt.attribution,
-    effectsKnown: receipt.effectsKnown,
-    evidenceRefs: [...receipt.evidenceRefs],
   };
 }
 
@@ -810,5 +655,20 @@ export function createMinecraftBaseTemplates(
     },
   };
 
-  return Object.freeze([mine, place, step]);
+  return Object.freeze([
+    mine,
+    place,
+    step,
+    ...createActionTemplates(actions as MinecraftActionPort),
+    ...createCapabilityTemplates({
+      ...(body.navigation === undefined ? {} : { navigation: body.navigation }),
+      ...(body.capabilities === undefined
+        ? {}
+        : { capabilities: body.capabilities }),
+      ...(body.environment === undefined
+        ? {}
+        : { environment: body.environment }),
+      ...(body.now === undefined ? {} : { now: body.now }),
+    }),
+  ]);
 }

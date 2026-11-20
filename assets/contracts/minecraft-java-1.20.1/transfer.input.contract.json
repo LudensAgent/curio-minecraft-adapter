@@ -1,0 +1,123 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.item.transfer.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "source": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "destination": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "count": {
+        "type": "number"
+      },
+      "item": {
+        "type": "object",
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "number"
+          },
+          "nbtHash": {
+            "type": "string"
+          },
+          "durabilityUsed": {
+            "type": "number"
+          },
+          "customName": {
+            "type": "string"
+          },
+          "enchants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32
+          }
+        },
+        "optional": [
+          "count",
+          "metadata",
+          "nbtHash",
+          "durabilityUsed",
+          "customName",
+          "enchants"
+        ]
+      },
+      "container": {
+        "type": "object",
+        "fields": {
+          "position": {
+            "type": "object",
+            "fields": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "expectedBlock": {
+            "type": "string"
+          }
+        }
+      },
+      "cursorReturnSlot": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "closeContainer": {
+        "type": "boolean"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "item",
+      "container",
+      "cursorReturnSlot",
+      "closeContainer",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.vehicle.mount.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "entityId": {
+        "type": "number"
+      },
+      "expectedName": {
+        "type": "string"
+      },
+      "maxDistance": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "expectedName",
+      "maxDistance",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

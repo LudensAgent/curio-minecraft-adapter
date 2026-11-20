@@ -1,0 +1,50 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.swim.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "mode": {
+        "type": "string"
+      },
+      "target": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "maxDurationMs": {
+        "type": "number"
+      },
+      "maxActions": {
+        "type": "number"
+      },
+      "maxDistance": {
+        "type": "number"
+      },
+      "minOxygen": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "target",
+      "maxDurationMs",
+      "maxActions",
+      "maxDistance",
+      "minOxygen"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

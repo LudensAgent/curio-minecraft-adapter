@@ -1,0 +1,46 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.vehicle.drive.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "route": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "z": {
+              "type": "number"
+            }
+          }
+        },
+        "maxItems": 32
+      },
+      "arrivalRadius": {
+        "type": "number"
+      },
+      "maxDurationMs": {
+        "type": "number"
+      },
+      "maxActions": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "arrivalRadius",
+      "maxDurationMs",
+      "maxActions"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

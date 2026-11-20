@@ -1,0 +1,30 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.item.use_hold.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "item": {
+        "type": "string"
+      },
+      "inventorySlot": {
+        "type": "number"
+      },
+      "durationMs": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "inventorySlot",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

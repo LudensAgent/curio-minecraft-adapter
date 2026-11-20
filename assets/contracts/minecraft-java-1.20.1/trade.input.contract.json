@@ -1,0 +1,159 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.trade.offer.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "entityId": {
+        "type": "number"
+      },
+      "expectedName": {
+        "type": "string"
+      },
+      "offerIndex": {
+        "type": "number"
+      },
+      "times": {
+        "type": "number"
+      },
+      "expectedOffer": {
+        "type": "object",
+        "fields": {
+          "input": {
+            "type": "object",
+            "fields": {
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number"
+              },
+              "metadata": {
+                "type": "number"
+              },
+              "nbtHash": {
+                "type": "string"
+              },
+              "durabilityUsed": {
+                "type": "number"
+              },
+              "customName": {
+                "type": "string"
+              },
+              "enchants": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 32
+              }
+            },
+            "optional": [
+              "count",
+              "metadata",
+              "nbtHash",
+              "durabilityUsed",
+              "customName",
+              "enchants"
+            ]
+          },
+          "second": {
+            "type": "object",
+            "fields": {
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number"
+              },
+              "metadata": {
+                "type": "number"
+              },
+              "nbtHash": {
+                "type": "string"
+              },
+              "durabilityUsed": {
+                "type": "number"
+              },
+              "customName": {
+                "type": "string"
+              },
+              "enchants": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 32
+              }
+            },
+            "optional": [
+              "count",
+              "metadata",
+              "nbtHash",
+              "durabilityUsed",
+              "customName",
+              "enchants"
+            ]
+          },
+          "output": {
+            "type": "object",
+            "fields": {
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number"
+              },
+              "metadata": {
+                "type": "number"
+              },
+              "nbtHash": {
+                "type": "string"
+              },
+              "durabilityUsed": {
+                "type": "number"
+              },
+              "customName": {
+                "type": "string"
+              },
+              "enchants": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 32
+              }
+            },
+            "optional": [
+              "count",
+              "metadata",
+              "nbtHash",
+              "durabilityUsed",
+              "customName",
+              "enchants"
+            ]
+          },
+          "price": {
+            "type": "number"
+          }
+        },
+        "optional": [
+          "second",
+          "price"
+        ]
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "expectedName",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

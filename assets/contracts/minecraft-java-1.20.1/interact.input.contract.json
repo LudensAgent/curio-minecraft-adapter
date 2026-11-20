@@ -1,0 +1,69 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.interact.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "target": {
+        "type": "object",
+        "fields": {
+          "kind": {
+            "type": "string"
+          },
+          "position": {
+            "type": "object",
+            "fields": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "expectedBlock": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "number"
+          },
+          "expectedName": {
+            "type": "string"
+          }
+        },
+        "optional": [
+          "position",
+          "expectedBlock",
+          "entityId",
+          "expectedName"
+        ]
+      },
+      "item": {
+        "type": "string"
+      },
+      "emptyHand": {
+        "type": "boolean"
+      },
+      "inventorySlot": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "item",
+      "emptyHand",
+      "inventorySlot",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

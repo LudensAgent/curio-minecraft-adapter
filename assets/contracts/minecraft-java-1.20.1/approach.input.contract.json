@@ -1,0 +1,128 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.approach.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "target": {
+        "type": "object",
+        "fields": {
+          "kind": {
+            "type": "string"
+          },
+          "entityId": {
+            "type": "number"
+          },
+          "position": {
+            "type": "object",
+            "fields": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "expectedName": {
+            "type": "string"
+          }
+        },
+        "optional": [
+          "entityId",
+          "position",
+          "expectedName"
+        ]
+      },
+      "arrival": {
+        "type": "object",
+        "fields": {
+          "kind": {
+            "type": "string"
+          },
+          "radius": {
+            "type": "number"
+          },
+          "metric": {
+            "type": "string"
+          }
+        },
+        "optional": [
+          "radius",
+          "metric"
+        ]
+      },
+      "budget": {
+        "type": "object",
+        "fields": {
+          "maxWallTimeMs": {
+            "type": "number"
+          },
+          "maxDistance": {
+            "type": "number"
+          },
+          "maxSegments": {
+            "type": "number"
+          },
+          "maxActions": {
+            "type": "number"
+          },
+          "maxSearchRuns": {
+            "type": "number"
+          },
+          "maxSearchNodes": {
+            "type": "number"
+          },
+          "maxSearchEdges": {
+            "type": "number"
+          },
+          "maxSurfaceReads": {
+            "type": "number"
+          },
+          "maxSections": {
+            "type": "number"
+          },
+          "maxVerifications": {
+            "type": "number"
+          },
+          "maxFrontierProbes": {
+            "type": "number"
+          },
+          "maxReplans": {
+            "type": "number"
+          },
+          "perSegmentTimeoutMs": {
+            "type": "number"
+          }
+        },
+        "optional": [
+          "maxWallTimeMs",
+          "maxDistance",
+          "maxSegments",
+          "maxActions",
+          "maxSearchRuns",
+          "maxSearchNodes",
+          "maxSearchEdges",
+          "maxSurfaceReads",
+          "maxSections",
+          "maxVerifications",
+          "maxFrontierProbes",
+          "maxReplans",
+          "perSegmentTimeoutMs"
+        ]
+      }
+    },
+    "optional": [
+      "arrival",
+      "budget"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

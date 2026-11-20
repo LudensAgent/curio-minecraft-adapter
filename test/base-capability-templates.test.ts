@@ -1,0 +1,1061 @@
+/**
+ * E1: navigation and capability Base templates delegate the exact caller
+ * request, project a capability receipt and reject a missing owner seam.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
+import {
+  capabilityActionStatus,
+  capabilityReceipt,
+  unavailableReceipt,
+} from "../src/base/capability-receipt.ts";
+
+const NOW = 1_700_000_000_000;
+const ENVIRONMENT = {
+  worldIdentity: "world",
+  worldGeneration: "gen-1",
+  dimension: "overworld",
+  sourceEpoch: 3,
+  environmentRevision: "env-3",
+  ownerId: "owner-1",
+};
+
+function capabilityResult(overrides: Record<string, unknown> = {}) {
+  return {
+    status: "completed",
+    stopReason: null,
+    summary: "done",
+    startedAt: NOW,
+    returnedAt: NOW + 1,
+    scope: {
+      worldIdentity: "world",
+      worldGeneration: "gen-1",
+      dimension: "overworld",
+      sourceEpoch: 3,
+      environmentRevision: "env-3",
+      ownerId: "owner-1",
+    },
+    beforeCaptureId: "cap-before",
+    afterCaptureId: "cap-after",
+    actions: [],
+    diagnostics: [],
+    ...overrides,
+  };
+}
+
+test("capability status maps to the receipt status without inventing success", () => {
+  const cases: Array<[string, string]> = [
+    ["completed", "completed"],
+    ["ARRIVED", "completed"],
+    ["EXPLORED", "completed"],
+    ["partial", "partial"],
+    ["STOPPED", "partial"],
+    ["cancelled", "cancelled"],
+    ["CANCELLED", "cancelled"],
+    ["unknown", "unknown"],
+    ["INSUFFICIENT_EVIDENCE", "unknown"],
+    ["blocked", "rejected"],
+    ["unavailable", "rejected"],
+    ["NO_PATH", "rejected"],
+    ["TIMEOUT", "failed"],
+    ["BUDGET_EXHAUSTED", "failed"],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(capabilityActionStatus(input), expected, input);
+  }
+
+  const receipt = capabilityReceipt({
+    operationId: "op-1",
+    result: capabilityResult({ status: "ARRIVED", actions: [{ actionId: "a-1", status: "completed" }] }),
+    environment: ENVIRONMENT,
+    now: NOW,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(receipt.actionType, "capability");
+  assert.equal(receipt.status, "completed");
+  assert.equal(receipt.observedOutcome, "confirmed");
+  assert.equal(receipt.startedAt, NOW);
+  assert.deepEqual(receipt.evidenceRefs, [
+    "capability:op-1",
+    "before:cap-before",
+    "after:cap-after",
+    "action:a-1",
+  ]);
+  assert.deepEqual(receipt.expectedEffects, []);
+  assert.equal(receipt.attribution, "not_observed");
+
+  const unavailable = unavailableReceipt({
+    operationId: "op-2",
+    environment: ENVIRONMENT,
+    now: NOW,
+    reason: "seam missing",
+  });
+  assert.equal(unavailable.status, "rejected");
+  assert.equal(unavailable.acceptedAt, null);
+  assert.equal(unavailable.startedAt, null);
+  assert.equal(unavailable.sdkOutcome, "not_invoked");
+});
+
+test("navigation templates delegate the exact target and project progress", async () => {
+  const travels: unknown[] = [];
+  const explores: unknown[] = [];
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () => ({
+      async travelTo(request: unknown) {
+        travels.push(request);
+        return capabilityResult({
+          status: "ARRIVED",
+          lastPosition: { x: 10, y: 64, z: 2 },
+          progress: {
+            travelledDistance: 12,
+            remainingDistance: 0,
+          },
+          segments: [{}, {}],
+        });
+      },
+      async exploreToward(request: unknown) {
+        explores.push(request);
+        return capabilityResult({
+          status: "EXPLORED",
+          lastPosition: { x: 5, y: 64, z: 0 },
+          progress: {
+            along: 5,
+            lateral: 0.2,
+            changedCells: 9,
+            frontierProbes: 1,
+          },
+        });
+      },
+    }) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+
+  const travel = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to"
+  )!;
+  const travelOutcome = (await travel.invoke({
+    operationId: "op-travel",
+    inputs: {
+      target: { kind: "feet", position: { x: 10, y: 64, z: 2 } },
+      arrival: { kind: "near", radius: 1 },
+    },
+    reservedEffects: [],
+  })) as { output: Record<string, unknown>; receipt: { actionType: string } };
+  assert.equal((travels[0] as { delegationId: string }).delegationId, "op-travel");
+  assert.deepEqual((travels[0] as { target: unknown }).target, {
+    kind: "feet",
+    position: { x: 10, y: 64, z: 2 },
+  });
+  assert.equal(travelOutcome.receipt.actionType, "capability");
+  assert.equal(travelOutcome.output.status, "completed");
+  assert.deepEqual(travelOutcome.output.position, { x: 10, y: 64, z: 2 });
+  assert.equal(travelOutcome.output.travelledDistance, 12);
+  assert.equal(travelOutcome.output.segmentCount, 2);
+
+  const explore = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/explore_toward"
+  )!;
+  const exploreOutcome = (await explore.invoke({
+    operationId: "op-explore",
+    inputs: { direction: "E", distance: 8, maxLateral: 2 },
+    reservedEffects: [],
+  })) as { output: Record<string, unknown> };
+  assert.equal((explores[0] as { direction: string }).direction, "E");
+  assert.equal(exploreOutcome.output.along, 5);
+  assert.equal(exploreOutcome.output.changedCells, 9);
+});
+
+test("capability templates delegate and reject a missing seam without dispatch", async () => {
+  const held: unknown[] = [];
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    capabilities: () =>
+      ({
+        async holdItem(request: unknown) {
+          held.push(request);
+          return capabilityResult({
+            item: "bow",
+            durationMs: 500,
+            actions: [{ actionId: "a-use", status: "completed" }],
+          });
+        },
+      }) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+
+  const hold = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/hold_item"
+  )!;
+  const outcome = (await hold.invoke({
+    operationId: "op-hold",
+    inputs: { item: "bow", durationMs: 500 },
+    reservedEffects: [],
+  })) as { output: Record<string, unknown> };
+  assert.equal((held[0] as { item: string }).item, "bow");
+  assert.equal(outcome.output.item, "bow");
+  assert.equal(outcome.output.durationMs, 500);
+
+  const bare = createMinecraftBaseTemplates({
+    actions: {} as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const travel = bare.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to"
+  )!;
+  const unavailable = (await travel.invoke({
+    operationId: "op-none",
+    inputs: { target: { kind: "feet", position: { x: 0, y: 64, z: 0 } } },
+    reservedEffects: [],
+  })) as { receipt: { status: string; stopReason: string | null } };
+  assert.equal(unavailable.receipt.status, "rejected");
+  assert.equal(unavailable.receipt.stopReason, "spatial_unavailable");
+});
+
+test("every capability template delegates its exact request", async () => {
+  const calls: Array<{ readonly method: string; readonly request: unknown }> = [];
+  const position = { x: 1, y: 64, z: 2 };
+  const methods: Record<string, (request: unknown) => unknown> = {
+    async approachVisible(request) {
+      calls.push({ method: "approachVisible", request });
+      return capabilityResult({
+        distanceToTarget: 1,
+        targetEntityId: 7,
+        targetEvidence: "current_view",
+        position,
+      });
+    },
+    async approach(request) {
+      calls.push({ method: "approach", request });
+      return capabilityResult({ distanceToTarget: 1, position });
+    },
+    async descend(request) {
+      calls.push({ method: "descend", request });
+      return capabilityResult({ dropAchieved: 1, landingCell: position });
+    },
+    async swim(request) {
+      calls.push({ method: "swim", request });
+      return capabilityResult({ inWater: true, mode: "surface", position });
+    },
+    async pickup(request) {
+      calls.push({ method: "pickup", request });
+      return capabilityResult({
+        item: "stone",
+        collected: 1,
+        pickupObserved: true,
+        position,
+      });
+    },
+    async fishOnce(request) {
+      calls.push({ method: "fishOnce", request });
+      return capabilityResult({ usePerformed: true, aim: null });
+    },
+    async excavate(request) {
+      calls.push({ method: "excavate", request });
+      return capabilityResult({
+        startCell: position,
+        planned: 2,
+        residual: 0,
+        cells: [],
+      });
+    },
+    async placeTorch(request) {
+      calls.push({ method: "placeTorch", request });
+      return capabilityResult({ placed: true, alreadySatisfied: false });
+    },
+    async mountVehicle(request) {
+      calls.push({ method: "mountVehicle", request });
+      return capabilityResult({ riding: true });
+    },
+    async driveVehicle(request) {
+      calls.push({ method: "driveVehicle", request });
+      return capabilityResult({
+        waypointsReached: 1,
+        waypointsTotal: 1,
+        distanceTravelled: 2,
+        position,
+      });
+    },
+    async activatePortal(request) {
+      calls.push({ method: "activatePortal", request });
+      return capabilityResult({
+        portalBefore: null,
+        portalAfter: "nether_portal",
+      });
+    },
+    async traversePortal(request) {
+      calls.push({ method: "traversePortal", request });
+      return capabilityResult({
+        transition: {
+          fromDimension: "overworld",
+          toDimension: "the_nether",
+        },
+      });
+    },
+    async glide(request) {
+      calls.push({ method: "glide", request });
+      return capabilityResult({
+        landed: true,
+        crashed: false,
+        distanceToTarget: 0,
+        position,
+      });
+    },
+  };
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    capabilities: () => methods as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+
+  const cases: Array<{
+    readonly binding: string;
+    readonly method: string;
+    readonly inputs: Record<string, unknown>;
+    readonly output?: Record<string, unknown>;
+  }> = [
+    {
+      binding: "minecraft-mineflayer/base/approach",
+      method: "approachVisible",
+      inputs: { target: { kind: "entity", entityId: 7 } },
+      output: { targetEntityId: 7, targetEvidence: "current_view" },
+    },
+    {
+      binding: "minecraft-mineflayer/base/approach",
+      method: "approach",
+      inputs: { target: { kind: "cell", position } },
+      output: { distanceToTarget: 1 },
+    },
+    {
+      binding: "minecraft-mineflayer/base/approach",
+      method: "approach",
+      inputs: {
+        target: { kind: "feet", position: { x: 1.5, y: 64, z: 2.5 } },
+      },
+    },
+    {
+      binding: "minecraft-mineflayer/base/descend",
+      method: "descend",
+      inputs: { target: position, maxDrop: 3 },
+      output: { dropAchieved: 1 },
+    },
+    {
+      binding: "minecraft-mineflayer/base/swim",
+      method: "swim",
+      inputs: { mode: "surface" },
+      output: { inWater: true, mode: "surface" },
+    },
+    {
+      binding: "minecraft-mineflayer/base/pickup",
+      method: "pickup",
+      inputs: { entityId: 4 },
+      output: { item: "stone", collected: 1, pickupObserved: true },
+    },
+    {
+      binding: "minecraft-mineflayer/base/fish_once",
+      method: "fishOnce",
+      inputs: {},
+      output: { usePerformed: true },
+    },
+    {
+      binding: "minecraft-mineflayer/base/excavate",
+      method: "excavate",
+      inputs: {
+        direction: "E",
+        mode: "tunnel",
+        length: 2,
+        authorization: { edit: true },
+      },
+      output: { planned: 2, residual: 0 },
+    },
+    {
+      binding: "minecraft-mineflayer/base/place_torch",
+      method: "placeTorch",
+      inputs: {
+        position,
+        support: { x: 1, y: 64, z: 1 },
+        face: "north",
+        authorization: { edit: true },
+      },
+      output: { placed: true },
+    },
+    {
+      binding: "minecraft-mineflayer/base/mount_vehicle",
+      method: "mountVehicle",
+      inputs: { entityId: 3 },
+      output: { riding: true },
+    },
+    {
+      binding: "minecraft-mineflayer/base/drive_vehicle",
+      method: "driveVehicle",
+      inputs: { route: [position] },
+      output: { waypointsReached: 1, waypointsTotal: 1, distanceTravelled: 2 },
+    },
+    {
+      binding: "minecraft-mineflayer/base/activate_portal",
+      method: "activatePortal",
+      inputs: {
+        frame: position,
+        expectedFrameBlock: "obsidian",
+        portalCell: { x: 1, y: 65, z: 2 },
+        expectedPortal: "nether_portal",
+        item: "flint_and_steel",
+      },
+      output: { portalAfter: "nether_portal" },
+    },
+    {
+      binding: "minecraft-mineflayer/base/traverse_portal",
+      method: "traversePortal",
+      inputs: { entrance: position, expectedBlock: "nether_portal" },
+      output: { fromDimension: "overworld", toDimension: "the_nether" },
+    },
+    {
+      binding: "minecraft-mineflayer/base/glide",
+      method: "glide",
+      inputs: { target: position },
+      output: { landed: true, crashed: false, distanceToTarget: 0 },
+    },
+  ];
+
+  for (const testCase of cases) {
+    const template = templates.find(
+      (entry) => entry.bindingKey === testCase.binding
+    )!;
+    assert.deepEqual(
+      template.validateInputs?.(testCase.inputs),
+      { ok: true },
+      testCase.binding
+    );
+    const before = calls.length;
+    const outcome = (await template.invoke({
+      operationId: `op-${before}`,
+      inputs: testCase.inputs,
+      reservedEffects: [],
+    })) as { output: Record<string, unknown> };
+    assert.equal(calls.length, before + 1, testCase.binding);
+    assert.equal(calls[before]!.method, testCase.method, testCase.binding);
+    for (const [key, value] of Object.entries(testCase.output ?? {})) {
+      assert.deepEqual(outcome.output[key], value, `${testCase.binding}.${key}`);
+    }
+  }
+
+  const excavate = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/excavate"
+  )!;
+  assert.deepEqual(
+    excavate.declareEffects?.({
+      direction: "E",
+      mode: "tunnel",
+      length: 2,
+      authorization: { edit: true },
+    }),
+    [{ effectKey: "block:edit", amount: 2 }]
+  );
+  assert.deepEqual(excavate.declareEffects?.({}), []);
+});
+
+test("capability templates reject unknown fields before dispatch", () => {
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () => ({}) as never,
+    capabilities: () => ({}) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const cases: Array<[string, Record<string, unknown>]> = [
+    [
+      "minecraft-mineflayer/base/excavate",
+      { direction: "E", mode: "tunnel", length: 1, authorization: { edit: true } },
+    ],
+    [
+      "minecraft-mineflayer/base/place_torch",
+      {
+        position: { x: 0, y: 64, z: 0 },
+        support: { x: 0, y: 64, z: 1 },
+        face: "up",
+        authorization: { edit: true },
+      },
+    ],
+    ["minecraft-mineflayer/base/mount_vehicle", { entityId: 1 }],
+    [
+      "minecraft-mineflayer/base/drive_vehicle",
+      { route: [{ x: 0, y: 64, z: 0 }] },
+    ],
+    [
+      "minecraft-mineflayer/base/activate_portal",
+      {
+        frame: { x: 0, y: 64, z: 0 },
+        expectedFrameBlock: "obsidian",
+        portalCell: { x: 0, y: 65, z: 0 },
+        expectedPortal: "nether_portal",
+        item: "flint_and_steel",
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/traverse_portal",
+      { entrance: { x: 0, y: 64, z: 0 }, expectedBlock: "nether_portal" },
+    ],
+    ["minecraft-mineflayer/base/glide", { target: { x: 0, y: 64, z: 0 } }],
+  ];
+  for (const [binding, valid] of cases) {
+    const template = templates.find((entry) => entry.bindingKey === binding)!;
+    assert.deepEqual(
+      template.validateInputs?.({ ...valid, unexpected: true }),
+      {
+        ok: false,
+        code: "invalid_input",
+        message: "inputs.unexpected: is not a supported input",
+      },
+      binding
+    );
+  }
+});
+
+test("capability readers accept every optional field", async () => {
+  const position = { x: 1, y: 64, z: 2 };
+  const slot = { namespace: "player", slot: 9 };
+  const cases: Array<[string, Record<string, unknown>]> = [
+    [
+      "minecraft-mineflayer/base/travel_to",
+      {
+        target: { kind: "reach-block", position, expectedBlock: "stone" },
+        arrival: { kind: "reach-block", radius: 2 },
+        allowedModes: ["walk", "step"],
+        targetSource: { kind: "caller", ref: "ref-1", revision: "rev-1" },
+        budget: { maxWallTimeMs: 1_000, maxActions: 4 },
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/travel_to",
+      {
+        target: { kind: "cell", position },
+        arrival: { kind: "near", radius: 2 },
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/explore_toward",
+      {
+        direction: "NE",
+        distance: 8,
+        origin: position,
+        maxLateral: 2,
+        maxDescent: 3,
+        stop: { kind: "until-visible", target: "cow", maxDistance: 16 },
+        allowedModes: ["walk"],
+        unknownFrontierPolicy: "probe",
+        budget: { maxDistance: 16 },
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/approach",
+      {
+        target: { kind: "entity", entityId: 3, expectedName: "cow" },
+        arrival: { kind: "near", radius: 2 },
+        budget: { maxActions: 8 },
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/descend",
+      { target: position, maxDrop: 3, maxDurationMs: 1_000 },
+    ],
+    [
+      "minecraft-mineflayer/base/swim",
+      {
+        mode: "water_point",
+        target: position,
+        maxDurationMs: 1_000,
+        maxActions: 4,
+        maxDistance: 8,
+        minOxygen: 4,
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/pickup",
+      { entityId: 4, budget: { maxActions: 4 }, confirmMs: 1_000 },
+    ],
+    [
+      "minecraft-mineflayer/base/hold_item",
+      { item: "bow", inventorySlot: 9, durationMs: 100, timeoutMs: 200 },
+    ],
+    [
+      "minecraft-mineflayer/base/fish_once",
+      { aim: position, maxWaitMs: 2_000, inventorySlot: 9 },
+    ],
+    [
+      "minecraft-mineflayer/base/excavate",
+      {
+        direction: "E",
+        mode: "stairs",
+        length: 2,
+        authorization: { edit: true, maxActions: 4 },
+        tool: { item: "iron_pickaxe", inventorySlot: 9 },
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/place_torch",
+      {
+        position,
+        support: position,
+        face: "up",
+        authorization: { edit: true, maxActions: 1 },
+        inventorySlot: 9,
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/mount_vehicle",
+      { entityId: 3, expectedName: "boat", maxDistance: 3, timeoutMs: 1_000 },
+    ],
+    [
+      "minecraft-mineflayer/base/drive_vehicle",
+      {
+        route: [position, { x: 2, y: 64, z: 2 }],
+        arrivalRadius: 2,
+        maxDurationMs: 1_000,
+        maxActions: 4,
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/activate_portal",
+      {
+        frame: position,
+        expectedFrameBlock: "obsidian",
+        portalCell: { x: 1, y: 65, z: 2 },
+        expectedPortal: "nether_portal",
+        item: "flint_and_steel",
+        inventorySlot: 9,
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/traverse_portal",
+      { entrance: position, expectedBlock: "nether_portal", maxWaitMs: 2_000 },
+    ],
+    [
+      "minecraft-mineflayer/base/glide",
+      {
+        target: position,
+        arrivalRadius: 2,
+        rockets: { allow: true, max: 2 },
+        maxDurationMs: 1_000,
+      },
+    ],
+  ];
+  const navigation = {
+    async travelTo() {
+      return capabilityResult({
+        status: "ARRIVED",
+        lastPosition: position,
+        progress: { travelledDistance: 1, remainingDistance: 0 },
+        segments: [],
+      });
+    },
+    async exploreToward() {
+      return capabilityResult({
+        status: "EXPLORED",
+        lastPosition: position,
+        progress: {
+          along: 1,
+          lateral: 0,
+          changedCells: 1,
+          frontierProbes: 0,
+        },
+      });
+    },
+  };
+  const capabilities = new Proxy(
+    {},
+    {
+      get: () => async () => capabilityResult({ position }),
+    }
+  );
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () => navigation as never,
+    capabilities: () => capabilities as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  for (const [binding, inputs] of cases) {
+    const template = templates.find((entry) => entry.bindingKey === binding)!;
+    assert.deepEqual(template.validateInputs?.(inputs), { ok: true }, binding);
+    await template.invoke({
+      operationId: `optional-${binding}`,
+      inputs,
+      reservedEffects: [],
+    });
+  }
+  assert.deepEqual(slot, { namespace: "player", slot: 9 });
+});
+
+test("capability readers reject malformed values with a field label", () => {
+  const position = { x: 1, y: 64, z: 2 };
+  const cases: Array<[string, Record<string, unknown>, string]> = [
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "other", position } }, "inputs.target.kind"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "other" } }, "inputs.arrival.kind"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, budget: { maxActions: 0 } }, "inputs.budget.maxActions"],
+    ["minecraft-mineflayer/base/explore_toward", { distance: 1, maxLateral: 1 }, "inputs.direction"],
+    ["minecraft-mineflayer/base/approach", { target: { kind: "other" } }, "inputs.target.kind"],
+    ["minecraft-mineflayer/base/descend", { target: position, maxDrop: 0 }, "inputs.maxDrop"],
+    ["minecraft-mineflayer/base/swim", { mode: "other" }, "inputs.mode"],
+    ["minecraft-mineflayer/base/pickup", { entityId: -1 }, "inputs.entityId"],
+    ["minecraft-mineflayer/base/hold_item", { item: "bow", durationMs: 0 }, "inputs.durationMs"],
+    ["minecraft-mineflayer/base/fish_once", { maxWaitMs: 0 }, "inputs.maxWaitMs"],
+    ["minecraft-mineflayer/base/excavate", { direction: "E", mode: "tunnel", length: 1, authorization: { edit: false } }, "inputs.authorization.edit"],
+    ["minecraft-mineflayer/base/excavate", { direction: "E", mode: "other", length: 1, authorization: { edit: true } }, "inputs.mode"],
+    ["minecraft-mineflayer/base/place_torch", { position, support: position, face: "up", authorization: { edit: false } }, "inputs.authorization.edit"],
+    ["minecraft-mineflayer/base/mount_vehicle", { entityId: 1, maxDistance: 0 }, "inputs.maxDistance"],
+    ["minecraft-mineflayer/base/drive_vehicle", { route: [] }, "inputs.route"],
+    ["minecraft-mineflayer/base/activate_portal", { frame: position, expectedFrameBlock: "obsidian", portalCell: position, expectedPortal: "nether_portal", item: "flint_and_steel", inventorySlot: 46 }, "inputs.inventorySlot"],
+    ["minecraft-mineflayer/base/traverse_portal", { entrance: position, expectedBlock: "nether_portal", maxWaitMs: 0 }, "inputs.maxWaitMs"],
+    ["minecraft-mineflayer/base/glide", { target: position, rockets: { allow: true, max: 65 } }, "inputs.rockets.max"],
+  ];
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  for (const [binding, inputs, field] of cases) {
+    const template = templates.find((entry) => entry.bindingKey === binding)!;
+    const result = template.validateInputs?.(inputs);
+    assert.equal(result?.ok, false, `${binding} ${field}`);
+    assert.match(
+      (result as { message: string }).message,
+      new RegExp(`^${field.replaceAll(".", "\\.")}`),
+      binding
+    );
+  }
+});
+
+test("capability receipts keep unknown defaults and explicit overrides", () => {
+  const defaults = capabilityReceipt({
+    operationId: "op-default",
+    result: { status: "unknown", stopReason: null, summary: "unread" },
+    environment: ENVIRONMENT,
+    now: NOW,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(defaults.status, "unknown");
+  assert.equal(defaults.acceptedAt, NOW);
+  assert.equal(defaults.startedAt, null);
+  assert.equal(defaults.sdkOutcome, "not_invoked");
+  assert.equal(defaults.observedOutcome, "unknown");
+  assert.equal(defaults.effectsKnown, false);
+  assert.equal(defaults.beforeCaptureId, null);
+  assert.deepEqual(defaults.evidenceRefs, ["capability:op-default"]);
+  assert.equal(defaults.worldIdentity, ENVIRONMENT.worldIdentity);
+
+  const overridden = capabilityReceipt({
+    operationId: "op-override",
+    result: capabilityResult({
+      status: "completed",
+      scope: null,
+      actions: [{ actionId: "a-1", status: "completed" }],
+    }),
+    environment: ENVIRONMENT,
+    now: NOW,
+    inputs: {},
+    reservedEffects: [],
+    effectsKnown: false,
+    observedOutcome: "not_observed",
+  });
+  assert.equal(overridden.effectsKnown, false);
+  assert.equal(overridden.observedOutcome, "not_observed");
+  assert.equal(overridden.worldGeneration, ENVIRONMENT.worldGeneration);
+});
+
+test("capability templates omit null domain values instead of inventing them", async () => {
+  const position = { x: 1, y: 64, z: 2 };
+  const nullResult = (overrides: Record<string, unknown> = {}) =>
+    capabilityResult({
+      position: null,
+      distanceToTarget: null,
+      targetEntityId: null,
+      targetEvidence: null,
+      dropAchieved: null,
+      landingCell: null,
+      inWater: null,
+      item: null,
+      collected: null,
+      pickupObserved: null,
+      durationMs: null,
+      usePerformed: false,
+      aim: null,
+      startCell: null,
+      planned: 0,
+      residual: 0,
+      placed: false,
+      alreadySatisfied: true,
+      riding: null,
+      distanceTravelled: null,
+      portalBefore: null,
+      portalAfter: null,
+      transition: null,
+      landed: false,
+      crashed: false,
+      ...overrides,
+    });
+  const capabilities = new Proxy(
+    {},
+    { get: () => async () => nullResult() }
+  );
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    capabilities: () => capabilities as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ["minecraft-mineflayer/base/approach", { target: { kind: "entity", entityId: 1 } }],
+    ["minecraft-mineflayer/base/descend", { target: position, maxDrop: 1 }],
+    ["minecraft-mineflayer/base/swim", { mode: "surface" }],
+    ["minecraft-mineflayer/base/pickup", { entityId: 1 }],
+    ["minecraft-mineflayer/base/hold_item", { item: "bow", durationMs: 100 }],
+    ["minecraft-mineflayer/base/fish_once", {}],
+    ["minecraft-mineflayer/base/excavate", { direction: "E", mode: "tunnel", length: 1, authorization: { edit: true } }],
+    ["minecraft-mineflayer/base/place_torch", { position, support: position, face: "up", authorization: { edit: true } }],
+    ["minecraft-mineflayer/base/mount_vehicle", { entityId: 1 }],
+    ["minecraft-mineflayer/base/drive_vehicle", { route: [position] }],
+    ["minecraft-mineflayer/base/activate_portal", { frame: position, expectedFrameBlock: "obsidian", portalCell: position, expectedPortal: "nether_portal", item: "flint_and_steel" }],
+    ["minecraft-mineflayer/base/traverse_portal", { entrance: position, expectedBlock: "nether_portal" }],
+    ["minecraft-mineflayer/base/glide", { target: position }],
+  ];
+  for (const [binding, inputs] of cases) {
+    const template = templates.find((entry) => entry.bindingKey === binding)!;
+    const outcome = (await template.invoke({
+      operationId: `null-${binding}`,
+      inputs,
+      reservedEffects: [],
+    })) as { output: Record<string, unknown>; receipt: { effectsKnown: boolean } };
+    assert.equal("position" in outcome.output, false, binding);
+    assert.equal("distanceToTarget" in outcome.output, false, binding);
+    assert.equal("landingCell" in outcome.output, false, binding);
+    assert.equal("portalAfter" in outcome.output, false, binding);
+  }
+});
+
+test("capability templates forward cancellation", async () => {
+  let seen: AbortSignal | undefined;
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () =>
+      ({
+        async travelTo(request: { readonly signal?: AbortSignal }) {
+          seen = request.signal;
+          return capabilityResult({
+            status: "ARRIVED",
+            lastPosition: null,
+            progress: { travelledDistance: 0, remainingDistance: null },
+            segments: [],
+          });
+        },
+        async exploreToward() {
+          return capabilityResult({ status: "EXPLORED" });
+        },
+      }) as never,
+    capabilities: () => ({}) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const travel = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to"
+  )!;
+  const controller = new AbortController();
+  const outcome = (await travel.invoke({
+    operationId: "op-cancel",
+    inputs: { target: { kind: "feet", position: { x: 1, y: 64, z: 2 } } },
+    reservedEffects: [],
+    signal: controller.signal,
+  })) as { receipt: { status: string } };
+  assert.equal(seen, controller.signal);
+  assert.equal(outcome.receipt.status, "completed");
+});
+
+test("a missing environment fails closed before dispatch", async () => {
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () => ({}) as never,
+    capabilities: () => ({}) as never,
+  });
+  const travel = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to"
+  )!;
+  const outcome = (await travel.invoke({
+    operationId: "op-unbound",
+    inputs: { target: { kind: "feet", position: { x: 1, y: 64, z: 2 } } },
+    reservedEffects: [],
+  })) as { receipt: { status: string; stopReason: string | null } };
+  assert.equal(outcome.receipt.status, "rejected");
+  assert.equal(outcome.receipt.stopReason, "spatial_unavailable");
+});
+
+test("navigation readers mirror the coordinator's request rules", () => {
+  const position = { x: 1, y: 64, z: 2 };
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () => ({}) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const cases: Array<[string, Record<string, unknown>, string]> = [
+    ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 0, maxLateral: 1 }, "inputs.distance"],
+    ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, stop: { kind: "until-visible" } }, "inputs.stop.target"],
+    ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, stop: { kind: "until-visible", target: "cow", maxDistance: 200 } }, "inputs.stop.maxDistance"],
+    ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, unknownFrontierPolicy: "bogus" }, "inputs.unknownFrontierPolicy"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "reach-block", position }, arrival: { kind: "near", radius: 1 } }, "inputs.arrival.kind"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "reach-block", position }, arrival: { kind: "reach-block", radius: 0 } }, "inputs.arrival.radius"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "near" } }, "inputs.arrival.radius"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "exact", radius: 1 } }, "inputs.arrival.radius"],
+    ["minecraft-mineflayer/base/approach", { target: { kind: "entity", entityId: 1 }, arrival: { kind: "reach-block", radius: 1 } }, "inputs.arrival.kind"],
+    ["minecraft-mineflayer/base/approach", { target: { kind: "entity", entityId: 1 }, arrival: { kind: "near" } }, "inputs.arrival.radius"],
+    ["minecraft-mineflayer/base/approach", { target: { kind: "entity", entityId: 1 }, arrival: { kind: "exact", radius: 1 } }, "inputs.arrival.radius"],
+  ];
+  for (const [binding, inputs, field] of cases) {
+    const template = templates.find((entry) => entry.bindingKey === binding)!;
+    const result = template.validateInputs?.(inputs);
+    assert.equal(result?.ok, false, `${binding} ${field}`);
+    assert.match(
+      (result as { message: string }).message,
+      new RegExp(`^${field.replaceAll(".", "\\.")}`),
+      binding
+    );
+  }
+});
+
+test("navigation readers reject the remaining coordinator violations", () => {
+  const position = { x: 1, y: 64, z: 2 };
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () => ({}) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const cases: Array<[string, Record<string, unknown>, string]> = [
+    [
+      "minecraft-mineflayer/base/travel_to",
+      {
+        target: { kind: "feet", position },
+        arrival: { kind: "near", radius: 1, metric: "diagonal" },
+      },
+      "inputs.arrival.metric",
+    ],
+    [
+      "minecraft-mineflayer/base/explore_toward",
+      {
+        direction: "E",
+        distance: 1,
+        maxLateral: 1,
+        stop: { kind: "until-visible", target: "x".repeat(65) },
+      },
+      "inputs.stop.target",
+    ],
+    [
+      "minecraft-mineflayer/base/explore_toward",
+      {
+        direction: "E",
+        distance: 1,
+        maxLateral: 1,
+        stop: { kind: "until-visible", target: "cow", maxDistance: 0 },
+      },
+      "inputs.stop.maxDistance",
+    ],
+    [
+      "minecraft-mineflayer/base/approach",
+      {
+        target: { kind: "entity", entityId: 1 },
+        arrival: { kind: "near", radius: 0 },
+      },
+      "inputs.arrival.radius",
+    ],
+    [
+      "minecraft-mineflayer/base/swim",
+      { mode: "surface", target: position },
+      "inputs.target",
+    ],
+    [
+      "minecraft-mineflayer/base/swim",
+      { mode: "water_point" },
+      "inputs.target",
+    ],
+  ];
+  for (const [binding, inputs, field] of cases) {
+    const template = templates.find((entry) => entry.bindingKey === binding)!;
+    const result = template.validateInputs?.(inputs);
+    assert.equal(result?.ok, false, `${binding} ${field}`);
+    assert.match(
+      (result as { message: string }).message,
+      new RegExp(`^${field.replaceAll(".", "\\.")}`),
+      binding
+    );
+  }
+});
+
+test("placement capabilities declare their exact edit effects", () => {
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const torch = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/place_torch"
+  )!;
+  assert.deepEqual(
+    torch.declareEffects?.({
+      position: { x: 1, y: 64, z: 2 },
+      support: { x: 1, y: 63, z: 2 },
+      face: "up",
+      authorization: { edit: true },
+    }),
+    [{ effectKey: "block:edit", amount: 1 }]
+  );
+  const portal = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/activate_portal"
+  )!;
+  assert.deepEqual(
+    portal.declareEffects?.({
+      frame: { x: 1, y: 64, z: 2 },
+      expectedFrameBlock: "obsidian",
+      portalCell: { x: 1, y: 65, z: 2 },
+      expectedPortal: "nether_portal",
+      item: "flint_and_steel",
+    }),
+    [{ effectKey: "block:edit", amount: 1 }]
+  );
+});
+
+test("receipt acceptance follows dispatch facts, not status alone", () => {
+  const withActions = capabilityReceipt({
+    operationId: "op-blocked-after-dispatch",
+    result: capabilityResult({
+      status: "BLOCKED",
+      actions: [{ actionId: "a-1", status: "completed" }],
+    }),
+    environment: ENVIRONMENT,
+    now: NOW,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(withActions.status, "rejected");
+  assert.equal(withActions.acceptedAt, NOW);
+  assert.notEqual(withActions.startedAt, null);
+
+  const beforeDispatch = capabilityReceipt({
+    operationId: "op-blocked-before-dispatch",
+    result: capabilityResult({ status: "BLOCKED", actions: [], startedAt: NOW }),
+    environment: ENVIRONMENT,
+    now: NOW,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(beforeDispatch.status, "rejected");
+  assert.equal(beforeDispatch.acceptedAt, null);
+  assert.equal(beforeDispatch.startedAt, null);
+});

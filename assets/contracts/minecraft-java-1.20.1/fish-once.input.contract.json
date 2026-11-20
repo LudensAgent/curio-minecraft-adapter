@@ -1,0 +1,39 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.fish.once.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "aim": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "maxWaitMs": {
+        "type": "number"
+      },
+      "inventorySlot": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "aim",
+      "maxWaitMs",
+      "inventorySlot"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

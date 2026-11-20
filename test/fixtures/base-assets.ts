@@ -1,5 +1,5 @@
 /**
- * Committed B12 Base assets for tests.
+ * Committed Base assets for tests (B12 catalog, expanded by B18).
  *
  * Declarations are parsed with the real package context; registrations are
  * shaped exactly as L6 returns them. No test writes a second manifest or a
@@ -19,12 +19,6 @@ import {
   type MinecraftBaseTemplate,
   type ParsedMinecraftBaseDeclaration,
 } from "../../src/base/index.ts";
-
-export const BASE_SKILL_PATHS = {
-  blockMine: "assets/skills/base/block-mine.skill.json",
-  blockPlace: "assets/skills/base/block-place.skill.json",
-  moveStep: "assets/skills/base/move-step.skill.json",
-} as const;
 
 export const BASE_PROVIDER_ID = "provider.minecraft";
 
@@ -83,11 +77,12 @@ export async function readBaseAssets(): Promise<BaseAssetFixture> {
       version,
     })),
   };
-  const declarations = [
-    await readJson(BASE_SKILL_PATHS.blockMine),
-    await readJson(BASE_SKILL_PATHS.blockPlace),
-    await readJson(BASE_SKILL_PATHS.moveStep),
-  ].map((value) => parseMinecraftBaseDeclaration(value, context));
+  const declarations = await Promise.all(
+    manifest.assets.skills.base.map(async (entry) => {
+      const value = await readJson(`assets/${entry.path}`);
+      return parseMinecraftBaseDeclaration(value, context);
+    })
+  );
   const assets = manifest.assets.skills.base.map((entry) => {
     const declaration = declarations.find(
       (candidate) =>

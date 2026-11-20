@@ -1,0 +1,37 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.portal.traverse.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "entrance": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "expectedBlock": {
+        "type": "string"
+      },
+      "maxWaitMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "maxWaitMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.item.use.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "item": {
+        "type": "string"
+      },
+      "inventorySlot": {
+        "type": "number"
+      },
+      "target": {
+        "type": "object",
+        "fields": {
+          "kind": {
+            "type": "string"
+          },
+          "position": {
+            "type": "object",
+            "fields": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "expectedBlock": {
+            "type": "string"
+          }
+        },
+        "optional": [
+          "position",
+          "expectedBlock"
+        ]
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "inventorySlot",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

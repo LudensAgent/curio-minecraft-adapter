@@ -96,7 +96,7 @@ async function registerAll(
 test("a fresh package registers exact Base refs and installs are idempotent", async () => {
   const value = await fixture();
   const plan = await registerAll(value);
-  assert.equal(plan.length, 3);
+  assert.equal(plan.length, 36);
   for (const item of plan) {
     assert.equal(item.decision.kind, "register");
     if (item.decision.kind === "register") {
@@ -122,7 +122,7 @@ test("a fresh package registers exact Base refs and installs are idempotent", as
   });
   assert.deepEqual(
     secondPlan.map((item) => item.decision.kind),
-    ["satisfied", "satisfied", "satisfied"]
+    value.declarations.map(() => "satisfied")
   );
   const replay = await applyMinecraftBaseRegistrations({
     registry: value.registry,
@@ -131,7 +131,7 @@ test("a fresh package registers exact Base refs and installs are idempotent", as
     mutationIdFor: () => assert.fail("satisfied registrations must not mutate"),
   });
   assert.equal(replay.registered.length, 0);
-  assert.equal(replay.satisfied.length, 3);
+  assert.equal(replay.satisfied.length, 36);
   await value.registry.close();
 });
 

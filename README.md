@@ -856,20 +856,24 @@ create a task, activity, Skill call or action queue.
 
 ### Base Skills and L6 registration (B12)
 
-The package declares three bounded Minecraft Base Skills. Each is one exact
-B05 operation with a closed input contract, a stable domain output and an
-explicit effect set:
+The package declares 36 bounded Minecraft Base Skills (B18). Each is one exact
+caller-supplied operation with a closed input contract and a stable domain
+output; operations with a bounded world or item effect also declare an explicit
+effect set. No Skill chooses a target, item, slot, route, vehicle, portal,
+price or replacement:
 
-| Skill | Binding | Behavior |
-| --- | --- | --- |
-| `block.mine` | `minecraft-mineflayer/base/dig_block` | Dig one observed cell; optional exact block/state precheck and explicit tool; reports the read-back block and `block:edit`. |
-| `block.place` | `minecraft-mineflayer/base/place_block` | Place one exact item stack at one exact cell against the given support/face; reports the placed block and measured item consumption. |
-| `move.step` | `minecraft-mineflayer/base/step` | Hold one bounded ground step in a caller direction/distance; reports measured progress and stops on hazards or unknown support. No effects. |
+| Group | Skills |
+| --- | --- |
+| Blocks | `block.mine`, `block.place`, `block.excavate`, `block.place_torch` |
+| View / input / movement | `look`, `press.keys`, `move.step`, `walk.waypoints`, `move.travel_to`, `move.explore_toward`, `move.approach`, `move.descend`, `move.swim`, `move.glide` |
+| Interaction / items | `interact`, `item.use`, `item.use_hold`, `item.equip`, `item.pickup`, `item.hold`, `fish.once`, `entity.hit`, `vehicle.dismount` |
+| Containers / stations | `window.click`, `item.transfer`, `item.toss`, `item.merge`, `furnace.operate`, `trade.offer`, `anvil.operate`, `enchant.operate`, `craft.recipe` |
+| Vehicles / portals | `vehicle.mount`, `vehicle.drive`, `portal.activate`, `portal.traverse` |
 
 The declarations in `assets/skills/base/` are authoritative. The manifest
 summary is derived by `scripts/build-base-assets.mjs`; a mismatch between the
 summary and a declaration fails closed. `assets/contracts/minecraft-java-1.20.1/`
-holds the six input/output contracts in L6's closed `SkillDataSchema` DSL.
+holds the 72 input/output contracts in L6's closed `SkillDataSchema` DSL.
 Nothing in a package declaration supplies `registrationId`, `contentHash`,
 `providerRegistrationRevision`, a provider identity or release state.
 
@@ -1065,7 +1069,7 @@ The package builds ESM JavaScript and declarations into `dist/`:
 - supported game version: `1.20.1` only
 
 The manifest is a declaration, not a grant. It declares one knowledge domain,
-34 knowledge assets, six L3 contracts and three Base Skills, all covered by
+34 knowledge assets, 72 L3 contracts and 36 Base Skills, all covered by
 integrity digests; it declares no Derived Skills and does not authorize
 execution. Knowledge declarations carry source identity, applicability
 (`java` / `1.20.1`), `community` authority and `unverified` verification; they
@@ -1132,9 +1136,9 @@ regardless of allowlist order. Package-local knowledge identities are checked
 for duplicate `assetId`, conflicting `canonicalId`, and duplicate domains; a
 failed preflight never returns a partial plan.
 
-The production manifest declares 34 knowledge assets, six contracts and three
-Base Skills, so its plan contains 34 knowledge entries, six contract entries,
-three Base entries and 43 file assets.
+The production manifest declares 34 knowledge assets, 72 contracts and 36 Base
+Skills, so its plan contains 34 knowledge entries, 72 contract entries, 36 Base
+entries and 143 file assets.
 `test/fixtures/package/` is a separate synthetically populated fixture used
 only by tests and by the clean consumer sample; it is not packaged.
 

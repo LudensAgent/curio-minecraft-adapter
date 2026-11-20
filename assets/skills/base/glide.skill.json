@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "move.glide",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Glide toward the caller-supplied target with an explicit arrival radius and, only when authorized, a bounded number of rockets. It never chooses a landing target or spends an unauthorized rocket.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.move.glide.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.move.glide.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.glide",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/glide",
+    "implementationId": "minecraft.base.glide",
+    "implementationVersion": "1.0.0"
+  }
+}

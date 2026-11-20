@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "craft.recipe",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Execute the caller-specified crafting recipe the requested number of times, optionally at an exact crafting table. Materials and slots are not chosen.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.craft.recipe.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.craft.recipe.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.craft",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/craft",
+    "implementationId": "minecraft.base.craft",
+    "implementationVersion": "1.0.0"
+  }
+}

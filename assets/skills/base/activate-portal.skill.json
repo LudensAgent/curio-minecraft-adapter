@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "portal.activate",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Ignite the exact portal frame and interior cell supplied by the caller with the exact item. It never searches for another frame or substitutes an ignition item.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.portal.activate.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.portal.activate.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.activate_portal",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/activate_portal",
+    "implementationId": "minecraft.base.activate_portal",
+    "implementationVersion": "1.0.0"
+  }
+}

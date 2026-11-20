@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "vehicle.drive",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Drive the current vehicle along the caller-supplied ordered waypoints with an explicit arrival radius and bounds. It never chooses a route or leaves the vehicle to continue on foot.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.vehicle.drive.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.vehicle.drive.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.drive_vehicle",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/drive_vehicle",
+    "implementationId": "minecraft.base.drive_vehicle",
+    "implementationVersion": "1.0.0"
+  }
+}

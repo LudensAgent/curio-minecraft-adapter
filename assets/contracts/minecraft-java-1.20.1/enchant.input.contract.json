@@ -1,0 +1,81 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.enchant.operate.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "expectedBlock": {
+        "type": "string"
+      },
+      "item": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "lapis": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "option": {
+        "type": "number"
+      },
+      "destination": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "expectedEnchantment": {
+        "type": "string"
+      },
+      "maxXpLevels": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "expectedEnchantment",
+      "maxXpLevels",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

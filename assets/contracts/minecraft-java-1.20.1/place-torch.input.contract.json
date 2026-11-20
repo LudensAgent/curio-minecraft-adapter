@@ -1,0 +1,65 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.block.place_torch.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "support": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "face": {
+        "type": "string"
+      },
+      "authorization": {
+        "type": "object",
+        "fields": {
+          "edit": {
+            "type": "boolean"
+          },
+          "maxActions": {
+            "type": "number"
+          }
+        },
+        "optional": [
+          "maxActions"
+        ]
+      },
+      "inventorySlot": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "inventorySlot"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

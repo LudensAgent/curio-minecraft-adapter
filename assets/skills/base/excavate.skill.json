@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "block.excavate",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Excavate a bounded tunnel or stair run along a caller-chosen direction and length with an explicit edit authorization. It never extends the run, replaces tools, or re-plans after a stop.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.block.excavate.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.block.excavate.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.excavate",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/excavate",
+    "implementationId": "minecraft.base.excavate",
+    "implementationVersion": "1.0.0"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "furnace.operate",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Run the caller-specified furnace steps against the exact furnace block. The adapter never chooses inputs, fuel, output, or wait timing.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.furnace.operate.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.furnace.operate.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.furnace",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/furnace",
+    "implementationId": "minecraft.base.furnace",
+    "implementationVersion": "1.0.0"
+  }
+}

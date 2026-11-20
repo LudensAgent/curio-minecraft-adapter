@@ -1,0 +1,76 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.window.click.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "slot": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "button": {
+        "type": "number"
+      },
+      "mode": {
+        "type": "number"
+      },
+      "expectedItem": {
+        "type": "object",
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "number"
+          },
+          "nbtHash": {
+            "type": "string"
+          },
+          "durabilityUsed": {
+            "type": "number"
+          },
+          "customName": {
+            "type": "string"
+          },
+          "enchants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32
+          }
+        },
+        "optional": [
+          "count",
+          "metadata",
+          "nbtHash",
+          "durabilityUsed",
+          "customName",
+          "enchants"
+        ]
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "expectedItem",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.walk.waypoints.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "waypoints": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "z": {
+              "type": "number"
+            }
+          }
+        },
+        "maxItems": 16
+      },
+      "maxDurationMs": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "maxDurationMs",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

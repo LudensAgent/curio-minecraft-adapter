@@ -1,0 +1,76 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.vehicle.drive.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "waypointsReached": {
+        "type": "number"
+      },
+      "waypointsTotal": {
+        "type": "number"
+      },
+      "distanceTravelled": {
+        "type": "number"
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "stopReason",
+      "summary",
+      "position",
+      "waypointsReached",
+      "waypointsTotal",
+      "distanceTravelled"
+    ]
+  }
+}

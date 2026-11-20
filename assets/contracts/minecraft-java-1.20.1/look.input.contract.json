@@ -1,0 +1,26 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.look.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "yaw": {
+        "type": "number"
+      },
+      "pitch": {
+        "type": "number"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

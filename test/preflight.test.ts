@@ -58,7 +58,7 @@ test("production knowledge package produces a valid install plan", async () => {
   assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
   if (!result.ok) return;
   assert.deepEqual(result.plan.dependencies, []);
-  assert.equal(result.plan.contracts.length, 6);
+  assert.equal(result.plan.contracts.length, 72);
   assert.equal(
     result.plan.contracts.every((contract) => contract.kind === "contract"),
     true
@@ -72,38 +72,27 @@ test("production knowledge package produces a valid install plan", async () => {
     ),
     true
   );
-  assert.deepEqual(
-    result.plan.skills.base.map((skill) => ({
-      skillId: skill.skillId,
-      version: skill.version,
-      bindingKey: skill.bindingKey,
-      implementationId: skill.implementationId,
-      implementationVersion: skill.implementationVersion,
-    })),
-    [
-      {
-        skillId: "block.mine",
-        version: "1.0.0",
-        bindingKey: "minecraft-mineflayer/base/dig_block",
-        implementationId: "minecraft.base.dig_block",
-        implementationVersion: "1.0.0",
-      },
-      {
-        skillId: "block.place",
-        version: "1.0.0",
-        bindingKey: "minecraft-mineflayer/base/place_block",
-        implementationId: "minecraft.base.place_block",
-        implementationVersion: "1.0.0",
-      },
-      {
-        skillId: "move.step",
-        version: "1.0.0",
-        bindingKey: "minecraft-mineflayer/base/step",
-        implementationId: "minecraft.base.step",
-        implementationVersion: "1.0.0",
-      },
-    ]
+  assert.equal(result.plan.skills.base.length, 36);
+  const mine = result.plan.skills.base.find(
+    (skill) => skill.skillId === "block.mine"
   );
+  assert.ok(mine);
+  assert.equal(mine.version, "1.0.0");
+  assert.equal(mine.bindingKey, "minecraft-mineflayer/base/dig_block");
+  assert.equal(mine.implementationId, "minecraft.base.dig_block");
+  assert.equal(mine.implementationVersion, "1.0.0");
+  assert.deepEqual(mine.inputContract, {
+    id: "ludens.minecraft.java.contract.block.mine.input",
+    version: "1",
+  });
+  assert.deepEqual(mine.outputContract, {
+    id: "ludens.minecraft.java.contract.block.mine.output",
+    version: "1",
+  });
+  assert.deepEqual(mine.executionContract, {
+    id: "ludens.minecraft.java.contract.base.dig_block",
+    version: "1",
+  });
   assert.deepEqual(result.plan.skills.derived, []);
   assert.deepEqual(result.plan.observationContracts, []);
   assert.equal(result.plan.eventContracts.length, 1);
@@ -111,11 +100,11 @@ test("production knowledge package produces a valid install plan", async () => {
     result.plan.eventContracts[0]?.id,
     "ludens.minecraft.java.contract.player.death"
   );
-  assert.equal(result.plan.assets.length, 44);
-  assert.equal(result.plan.steps.length, 45);
+  assert.equal(result.plan.assets.length, 143);
+  assert.equal(result.plan.steps.length, 144);
   assert.deepEqual(
     result.plan.stages.map((stage) => stage.itemCount),
-    [34, 3, 1]
+    [34, 36, 1]
   );
   assert.equal(Object.isFrozen(result.plan), true);
   } finally {

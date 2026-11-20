@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "press.keys",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Hold the explicitly listed control keys for the exact duration, then release them and report the observed control facts. The caller chooses every key; no input sequence or movement goal is inferred.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.press.keys.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.press.keys.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.press_keys",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/press_keys",
+    "implementationId": "minecraft.base.press_keys",
+    "implementationVersion": "1.0.0"
+  }
+}

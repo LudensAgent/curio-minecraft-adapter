@@ -277,7 +277,7 @@ test("the exact binding map materializes five-field implementations", async () =
     registrations,
     templates,
   });
-  assert.equal(bindings.length, 3);
+  assert.equal(bindings.length, 36);
   const implementations = createMinecraftBaseImplementations(bindings);
   assert.deepEqual(
     implementations.map((entry) => entry.identity),
@@ -299,7 +299,11 @@ test("the binding map fails closed on missing, mismatched and ambiguous entries"
   const registrations = parsed.map((declaration) =>
     registrationFor(declaration)
   );
-  const mine = parsed[0]!;
+  const mineIndex = parsed.findIndex(
+    (declaration) => declaration.definition.skillId === "block.mine"
+  );
+  const mine = parsed[mineIndex]!;
+  const mineRegistration = registrations[mineIndex]!;
 
   const cases: Array<{
     label: string;
@@ -368,7 +372,7 @@ test("the binding map fails closed on missing, mismatched and ambiguous entries"
       input: {
         providerId: BASE_PROVIDER_ID,
         declarations: [mine],
-        registrations: [registrations[0]!],
+        registrations: [mineRegistration],
         templates: templates.filter(
           (entry) => entry.implementationId !== "minecraft.base.dig_block"
         ),
@@ -380,7 +384,7 @@ test("the binding map fails closed on missing, mismatched and ambiguous entries"
       input: {
         providerId: BASE_PROVIDER_ID,
         declarations: [mine],
-        registrations: [registrations[0]!],
+        registrations: [mineRegistration],
         templates: [...templates, templates[0]!],
       },
       code: "duplicate_template",
@@ -400,7 +404,7 @@ test("the binding map fails closed on missing, mismatched and ambiguous entries"
         planMinecraftBaseBindings({
           providerId: providerId as never,
           declarations: [mine],
-          registrations: [registrations[0]!],
+          registrations: [mineRegistration],
           templates,
         }),
       (error: unknown) =>
@@ -1111,8 +1115,15 @@ test("implementations without optional hooks remain valid", async () => {
     },
   });
   // A trusted catalog template may omit the optional pre-dispatch hooks.
+  const target = parsed[0]!;
+  const template = templates.find(
+    (entry) =>
+      entry.bindingKey === target.implementation.bindingKey &&
+      entry.implementationId === target.implementation.implementationId
+  );
+  assert.ok(template);
   const metadata = {
-    ...templates[0]!,
+    ...template,
     declareEffects: undefined,
     validateInputs: undefined,
   };

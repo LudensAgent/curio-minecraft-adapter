@@ -3,6 +3,8 @@
  * L6 catalog identities the module binds to its builtin templates.
  */
 
+import { readFileSync } from "node:fs";
+
 import type { AdapterHostInput } from "@ludens/composition/adapter-module";
 import type { BaseSkillImplementation } from "@ludens/execution/contracts";
 
@@ -21,32 +23,40 @@ export const MODULE_CONNECTION = {
   version: "1.20.1",
 };
 
+interface BaseSkillEntry {
+  readonly skillId: string;
+  readonly bindingKey: string;
+  readonly implementationId: string;
+  readonly implementationVersion: string;
+}
+
+const manifest = JSON.parse(
+  readFileSync(new URL("../../assets/ludens.game.json", import.meta.url), "utf8")
+) as { assets: { skills: { base: BaseSkillEntry[] } } };
+
+function identityOf(entry: BaseSkillEntry) {
+  return {
+    registrationId: `registration:${entry.skillId}`,
+    providerRegistrationRevision: "revision-1",
+    bindingKey: entry.bindingKey,
+    implementationId: entry.implementationId,
+    implementationVersion: entry.implementationVersion,
+  };
+}
+
+const allIdentities = Object.fromEntries(
+  manifest.assets.skills.base.map((entry) => [entry.skillId, identityOf(entry)])
+) as Record<string, ReturnType<typeof identityOf>>;
+
 export const MODULE_IDENTITIES = {
-  dig: {
-    registrationId: "registration:block.mine",
-    providerRegistrationRevision: "revision-1",
-    bindingKey: "minecraft-mineflayer/base/dig_block",
-    implementationId: "minecraft.base.dig_block",
-    implementationVersion: "1.0.0",
-  },
-  place: {
-    registrationId: "registration:block.place",
-    providerRegistrationRevision: "revision-1",
-    bindingKey: "minecraft-mineflayer/base/place_block",
-    implementationId: "minecraft.base.place_block",
-    implementationVersion: "1.0.0",
-  },
-  step: {
-    registrationId: "registration:move.step",
-    providerRegistrationRevision: "revision-1",
-    bindingKey: "minecraft-mineflayer/base/step",
-    implementationId: "minecraft.base.step",
-    implementationVersion: "1.0.0",
-  },
-} as const;
+  dig: allIdentities["block.mine"]!,
+  place: allIdentities["block.place"]!,
+  step: allIdentities["move.step"]!,
+  ...allIdentities,
+};
 
 export const MODULE_IMPLEMENTATIONS: readonly BaseSkillImplementation[] =
-  Object.values(MODULE_IDENTITIES).map((identity) => ({
+  Object.values(allIdentities).map((identity) => ({
     identity,
     async invoke() {
       throw new Error(

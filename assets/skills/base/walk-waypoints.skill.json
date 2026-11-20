@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "walk.waypoints",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Walk a bounded same-height list of absolute feet waypoints in order, holding forward across them, and report how many waypoints were actually reached.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.walk.waypoints.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.walk.waypoints.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.walk_waypoints",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/walk_waypoints",
+    "implementationId": "minecraft.base.walk_waypoints",
+    "implementationVersion": "1.0.0"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "entity.hit",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Send one attack at the exact entity id, optionally checking its observed name first. Damage or removal is only reported when observed.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.entity.hit.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.entity.hit.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.hit_entity",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/hit_entity",
+    "implementationId": "minecraft.base.hit_entity",
+    "implementationVersion": "1.0.0"
+  }
+}

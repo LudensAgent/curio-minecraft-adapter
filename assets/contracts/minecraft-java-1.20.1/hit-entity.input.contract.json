@@ -1,0 +1,27 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.entity.hit.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "entityId": {
+        "type": "number"
+      },
+      "expectedName": {
+        "type": "string"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "expectedName",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

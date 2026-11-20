@@ -1,0 +1,1976 @@
+/**
+ * Base templates for B09 navigation and B10 capability helpers.
+ *
+ * A template validates the caller's exact request, delegates to the owner's
+ * navigation coordinator or capability surface, and projects the result into
+ * a B05-shaped receipt plus a stable domain output. Targets, directions,
+ * vehicles, portals and edit authorizations are always caller-supplied.
+ */
+
+import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+import type { MinecraftCapabilities } from "../capabilities/types.ts";
+import type { MinecraftNavigation } from "../navigation/types.ts";
+import type {
+  MinecraftBaseActionOutcome,
+  MinecraftBaseActionRequest,
+} from "../operations/port.ts";
+import type { MinecraftBaseTemplate } from "./templates.ts";
+import {
+  MinecraftBaseTemplateInputError,
+  inputFail,
+  optional,
+  readArray,
+  readFiniteNumber,
+  readInteger,
+  readObject,
+  readOptionalBoolean,
+  readOptionalInteger,
+  readOptionalString,
+  readPosition,
+  readEnumString,
+  readRequiredString,
+  readVec3,
+  requestOutput,
+  validationOf,
+  DIRECTIONS,
+  FACES,
+  type MinecraftBasePosition,
+} from "./input.ts";
+import {
+  capabilityReceipt,
+  unavailableReceipt,
+  type CapabilityEnvironment,
+  type CapabilityResultView,
+} from "./capability-receipt.ts";
+
+const NAVIGATION_MODES = ["walk", "step", "drop", "jump"] as const;
+
+const GRANT_AUTHORIZATION = [
+  "L4 admission must grant the exact SkillRef before dispatch; the adapter does not read an authorization flag from inputs.",
+] as const;
+const LEDGER_RECOVERY = [
+  "Read the durable B06 operation record by the exact L4 operationId; a recorded result is returned as-is.",
+  "An unknown operation is never replayed by the adapter.",
+] as const;
+const SHARED_CANCELLATION = [
+  "An AbortSignal is a cancellation request, not proof that the operation stopped.",
+  "The adapter reports cancelled only after the operation stopped and the effect boundary was read; an unreadable boundary stays unknown.",
+] as const;
+
+export interface CapabilityTemplateBody {
+  readonly navigation?: () => MinecraftNavigation | undefined;
+  readonly capabilities?: () => MinecraftCapabilities | undefined;
+  readonly environment?: () => CapabilityEnvironment;
+  readonly now?: () => number;
+}
+
+interface CapabilityTemplateSpec<I> {
+  readonly bindingKey: string;
+  readonly implementationId: string;
+  readonly operationName: string;
+  readonly noun: string;
+  readonly seam: "navigation" | "capabilities";
+  readonly preconditions: readonly string[];
+  readonly inputConstraints: Readonly<Record<string, string>>;
+  readonly evidence: readonly string[];
+  readonly effects?: readonly { effectKey: string; description: string }[];
+  readonly read: (inputs: Readonly<Record<string, unknown>>) => I;
+  readonly run: (
+    seam: MinecraftNavigation | MinecraftCapabilities,
+    input: I,
+    request: MinecraftBaseActionRequest
+  ) => Promise<{
+    readonly result: CapabilityResultView;
+    readonly output: Record<string, unknown>;
+    readonly effectsKnown?: boolean;
+  }>;
+  readonly declareEffects?: (
+    input: I
+  ) => readonly AdapterEffectDeclaration[];
+}
+
+function statusSemantics(noun: string) {
+  return [
+    {
+      status: "completed" as const,
+      meaning: `the ${noun} result measured the requested target state`,
+    },
+    {
+      status: "rejected" as const,
+      meaning:
+        "no operation was dispatched: invalid input, missing owner seam, or a failed precondition/authorization",
+    },
+    {
+      status: "failed" as const,
+      meaning:
+        "the operation ran but did not reach the requested target; the receipt carries the stop reason and the measured progress",
+    },
+    {
+      status: "cancelled" as const,
+      meaning:
+        "cancellation stopped the operation and the readback did not confirm the target state",
+    },
+    {
+      status: "unknown" as const,
+      meaning:
+        "the outcome could not be measured after dispatch; the operation is never replayed",
+    },
+  ];
+}
+
+function capabilityTemplate<I>(
+  body: CapabilityTemplateBody,
+  spec: CapabilityTemplateSpec<I>
+): MinecraftBaseTemplate {
+  return {
+    bindingKey: spec.bindingKey,
+    implementationId: spec.implementationId,
+    implementationVersion: "1.0.0",
+    operationName: spec.operationName,
+    preconditions: spec.preconditions,
+    effects: spec.effects ?? [],
+    inputConstraints: spec.inputConstraints,
+    authorization: GRANT_AUTHORIZATION,
+    evidence: spec.evidence,
+    statusSemantics: statusSemantics(spec.noun),
+    partialEvidenceSemantics:
+      "Measured progress without the target state is partial evidence; an unreadable outcome after dispatch stays unknown.",
+    cancellation: SHARED_CANCELLATION,
+    recovery: LEDGER_RECOVERY,
+    validateInputs: (inputs) => validationOf(() => spec.read(inputs)),
+    declareEffects: (inputs) => {
+      try {
+        return spec.declareEffects?.(spec.read(inputs)) ?? [];
+      } catch (error) {
+        if (error instanceof MinecraftBaseTemplateInputError) return [];
+        throw error;
+      }
+    },
+    async invoke(request): Promise<MinecraftBaseActionOutcome> {
+      const input = spec.read(request.inputs);
+      const seam =
+        spec.seam === "navigation" ? body.navigation?.() : body.capabilities?.();
+      const environment = body.environment?.();
+      const now = body.now?.() ?? 0;
+      if (seam === undefined || environment === undefined) {
+        const receipt = unavailableReceipt({
+          operationId: request.operationId,
+          environment:
+            environment ?? {
+              worldIdentity: "unbound",
+              worldGeneration: "unbound",
+              dimension: "unbound",
+              sourceEpoch: 0,
+              environmentRevision: "unbound",
+              ownerId: "unbound",
+            },
+          now,
+          code: "spatial_unavailable",
+          reason:
+            seam === undefined
+              ? "the owner does not expose this capability seam"
+              : "the adapter environment is not bound",
+        });
+        return Object.freeze({
+          receipt,
+          output: Object.freeze({
+            ...requestOutput(receipt),
+            ...optional(receipt.stopReason ?? undefined, "stopReason"),
+            ...optional(receipt.summary, "summary"),
+          }),
+        });
+      }
+      const completed = await spec.run(seam, input, request);
+      const receipt = capabilityReceipt({
+        operationId: request.operationId,
+        result: completed.result,
+        environment,
+        now,
+        inputs: request.inputs,
+        reservedEffects: request.reservedEffects,
+        ...(completed.effectsKnown === undefined
+          ? {}
+          : { effectsKnown: completed.effectsKnown }),
+      });
+      return Object.freeze({
+        receipt,
+        output: Object.freeze({
+          ...requestOutput(receipt),
+          ...optional(receipt.stopReason ?? undefined, "stopReason"),
+          ...optional(receipt.summary, "summary"),
+          ...completed.output,
+        }),
+      });
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ readers */
+
+interface BudgetInput {
+  readonly maxWallTimeMs?: number;
+  readonly maxDistance?: number;
+  readonly maxSegments?: number;
+  readonly maxActions?: number;
+  readonly maxSearchRuns?: number;
+  readonly maxSearchNodes?: number;
+  readonly maxSearchEdges?: number;
+  readonly maxSurfaceReads?: number;
+  readonly maxSections?: number;
+  readonly maxVerifications?: number;
+  readonly maxFrontierProbes?: number;
+  readonly maxReplans?: number;
+  readonly perSegmentTimeoutMs?: number;
+}
+
+const BUDGET_FIELDS = [
+  "maxWallTimeMs",
+  "maxDistance",
+  "maxSegments",
+  "maxActions",
+  "maxSearchRuns",
+  "maxSearchNodes",
+  "maxSearchEdges",
+  "maxSurfaceReads",
+  "maxSections",
+  "maxVerifications",
+  "maxFrontierProbes",
+  "maxReplans",
+  "perSegmentTimeoutMs",
+] as const;
+
+function readBudget(value: unknown, field: string): BudgetInput {
+  const raw = readObject(value, field, BUDGET_FIELDS, []);
+  return Object.fromEntries(
+    BUDGET_FIELDS.flatMap((key) => {
+      const entry = readOptionalInteger(
+        raw[key],
+        `${field}.${key}`,
+        1,
+        10_000_000
+      );
+      return entry === undefined ? [] : [[key, entry]];
+    })
+  ) as BudgetInput;
+}
+
+interface ArrivalInput {
+  readonly kind: "exact" | "near" | "reach-block";
+  readonly radius?: number;
+  readonly metric?: "horizontal" | "3d";
+}
+
+function readArrival(value: unknown, field: string): ArrivalInput {
+  const raw = readObject(
+    value,
+    field,
+    ["kind", "radius", "metric"],
+    ["kind"]
+  );
+  if (raw.kind !== "exact" && raw.kind !== "near" && raw.kind !== "reach-block") {
+    inputFail(`${field}.kind`, "must be exact, near or reach-block");
+  }
+  const metric =
+    raw.metric === undefined
+      ? undefined
+      : raw.metric === "horizontal" || raw.metric === "3d"
+        ? raw.metric
+        : inputFail(`${field}.metric`, "must be horizontal or 3d");
+  return {
+    kind: raw.kind,
+    ...(raw.radius === undefined
+      ? {}
+      : { radius: readFiniteNumber(raw.radius, `${field}.radius`, 0, 64) }),
+    ...(metric === undefined ? {} : { metric }),
+  };
+}
+
+type TravelTargetInput =
+  | {
+      readonly kind: "feet" | "cell";
+      readonly position: { readonly x: number; readonly y: number; readonly z: number };
+    }
+  | {
+      readonly kind: "reach-block";
+      readonly position: { readonly x: number; readonly y: number; readonly z: number };
+      readonly expectedBlock?: string;
+    };
+
+interface TravelInput {
+  readonly target: TravelTargetInput;
+  readonly arrival?: ArrivalInput;
+  readonly allowedModes?: readonly string[];
+  readonly targetSource?: {
+    readonly kind: string;
+    readonly ref?: string;
+    readonly revision?: string;
+  };
+  readonly budget?: BudgetInput;
+}
+
+function readTravelInput(
+  inputs: Readonly<Record<string, unknown>>
+): TravelInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["target", "arrival", "allowedModes", "targetSource", "budget"],
+    ["target"]
+  );
+  const target = readObject(
+    raw.target,
+    "inputs.target",
+    ["kind", "position", "expectedBlock"],
+    ["kind", "position"]
+  );
+  if (
+    target.kind !== "feet" &&
+    target.kind !== "cell" &&
+    target.kind !== "reach-block"
+  ) {
+    inputFail("inputs.target.kind", "must be feet, cell or reach-block");
+  }
+  const position =
+    target.kind === "cell"
+      ? readPosition(target.position, "inputs.target.position")
+      : readVec3(target.position, "inputs.target.position");
+  const expectedBlock = readOptionalString(
+    target.expectedBlock,
+    "inputs.target.expectedBlock"
+  );
+  const targetSource =
+    raw.targetSource === undefined
+      ? undefined
+      : (() => {
+          const source = readObject(
+            raw.targetSource,
+            "inputs.targetSource",
+            ["kind", "ref", "revision"],
+            ["kind"]
+          );
+          return {
+            kind: readRequiredString(source.kind, "inputs.targetSource.kind"),
+            ...(source.ref === undefined
+              ? {}
+              : {
+                  ref: readRequiredString(source.ref, "inputs.targetSource.ref"),
+                }),
+            ...(source.revision === undefined
+              ? {}
+              : {
+                  revision: readRequiredString(
+                    source.revision,
+                    "inputs.targetSource.revision"
+                  ),
+                }),
+          };
+        })();
+  const arrival =
+    raw.arrival === undefined ? undefined : readArrival(raw.arrival, "inputs.arrival");
+  if ((target.kind === "reach-block") !== (arrival?.kind === "reach-block")) {
+    inputFail(
+      "inputs.arrival.kind",
+      "a reach-block target and arrival must be supplied together"
+    );
+  }
+  if (arrival?.kind === "near" && arrival.radius === undefined) {
+    inputFail("inputs.arrival.radius", "a near arrival requires a radius");
+  }
+  if (arrival?.kind === "exact" && arrival.radius !== undefined) {
+    inputFail("inputs.arrival.radius", "an exact arrival does not take a radius");
+  }
+  if (
+    arrival?.kind === "reach-block" &&
+    arrival.radius !== undefined &&
+    arrival.radius <= 0
+  ) {
+    inputFail("inputs.arrival.radius", "must be a positive finite number");
+  }
+  return {
+    target:
+      target.kind === "reach-block"
+        ? {
+            kind: "reach-block",
+            position,
+            ...(expectedBlock === undefined ? {} : { expectedBlock }),
+          }
+        : { kind: target.kind, position },
+    ...(arrival === undefined ? {} : { arrival }),
+    ...(raw.allowedModes === undefined
+      ? {}
+      : {
+          allowedModes: readArray(
+            raw.allowedModes,
+            "inputs.allowedModes",
+            1,
+            4
+          ).map((entry, index) =>
+            readEnumString(
+              entry,
+              `inputs.allowedModes[${index}]`,
+              NAVIGATION_MODES
+            )
+          ),
+        }),
+    ...(targetSource === undefined ? {} : { targetSource }),
+    ...(raw.budget === undefined
+      ? {}
+      : { budget: readBudget(raw.budget, "inputs.budget") }),
+  };
+}
+
+interface ExploreInput {
+  readonly direction: string;
+  readonly distance: number;
+  readonly origin?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly maxLateral: number;
+  readonly maxDescent?: number;
+  readonly stop?: {
+    readonly kind: string;
+    readonly target?: string;
+    readonly maxDistance?: number;
+  };
+  readonly allowedModes?: readonly string[];
+  readonly unknownFrontierPolicy?: string;
+  readonly budget?: BudgetInput;
+}
+
+function readExploreInput(
+  inputs: Readonly<Record<string, unknown>>
+): ExploreInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "direction",
+      "distance",
+      "origin",
+      "maxLateral",
+      "maxDescent",
+      "stop",
+      "allowedModes",
+      "unknownFrontierPolicy",
+      "budget",
+    ],
+    ["direction", "distance", "maxLateral"]
+  );
+  const distance = readFiniteNumber(
+    raw.distance,
+    "inputs.distance",
+    0,
+    2048
+  );
+  if (distance <= 0) {
+    inputFail("inputs.distance", "must be greater than 0 and at most 2048");
+  }
+  const stop =
+    raw.stop === undefined
+      ? undefined
+      : (() => {
+          const value = readObject(
+            raw.stop,
+            "inputs.stop",
+            ["kind", "target", "maxDistance"],
+            ["kind"]
+          );
+          const kind = readEnumString(value.kind, "inputs.stop.kind", [
+            "distance",
+            "until-visible",
+          ]);
+          if (kind === "distance") return { kind };
+          const stopTarget = readRequiredString(
+            value.target,
+            "inputs.stop.target"
+          );
+          if (stopTarget.length > 64) {
+            inputFail("inputs.stop.target", "must be 1-64 characters");
+          }
+          const maxDistance =
+            value.maxDistance === undefined
+              ? undefined
+              : readFiniteNumber(
+                  value.maxDistance,
+                  "inputs.stop.maxDistance",
+                  0,
+                  128
+                );
+          if (maxDistance !== undefined && maxDistance <= 0) {
+            inputFail(
+              "inputs.stop.maxDistance",
+              "must be greater than 0 and at most 128"
+            );
+          }
+          return {
+            kind,
+            target: stopTarget,
+            ...(maxDistance === undefined ? {} : { maxDistance }),
+          };
+        })();
+  return {
+    direction: readEnumString(
+      raw.direction,
+      "inputs.direction",
+      DIRECTIONS
+    ),
+    distance,
+    maxLateral: readFiniteNumber(raw.maxLateral, "inputs.maxLateral", 0, 128),
+    ...(raw.origin === undefined
+      ? {}
+      : { origin: readVec3(raw.origin, "inputs.origin") }),
+    ...(raw.maxDescent === undefined
+      ? {}
+      : {
+          maxDescent: readFiniteNumber(
+            raw.maxDescent,
+            "inputs.maxDescent",
+            0,
+            128
+          ),
+        }),
+    ...(stop === undefined ? {} : { stop }),
+    ...(raw.allowedModes === undefined
+      ? {}
+      : {
+          allowedModes: readArray(
+            raw.allowedModes,
+            "inputs.allowedModes",
+            1,
+            4
+          ).map((entry, index) =>
+            readEnumString(
+              entry,
+              `inputs.allowedModes[${index}]`,
+              NAVIGATION_MODES
+            )
+          ),
+        }),
+    ...(raw.unknownFrontierPolicy === undefined
+      ? {}
+      : {
+          unknownFrontierPolicy: readEnumString(
+            raw.unknownFrontierPolicy,
+            "inputs.unknownFrontierPolicy",
+            ["probe", "stop"]
+          ),
+        }),
+    ...(raw.budget === undefined
+      ? {}
+      : { budget: readBudget(raw.budget, "inputs.budget") }),
+  };
+}
+
+type ApproachTargetInput =
+  | { readonly kind: "cell"; readonly position: MinecraftBasePosition }
+  | {
+      readonly kind: "feet";
+      readonly position: { readonly x: number; readonly y: number; readonly z: number };
+    }
+  | {
+      readonly kind: "entity";
+      readonly entityId: number;
+      readonly expectedName?: string;
+    };
+
+interface ApproachInput {
+  readonly target: ApproachTargetInput;
+  readonly arrival?: ArrivalInput;
+  readonly budget?: BudgetInput;
+}
+
+function readApproachInput(
+  inputs: Readonly<Record<string, unknown>>
+): ApproachInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["target", "arrival", "budget"],
+    ["target"]
+  );
+  const target = readObject(
+    raw.target,
+    "inputs.target",
+    ["kind", "entityId", "position", "expectedName"],
+    ["kind"]
+  );
+  let parsed: ApproachTargetInput;
+  if (target.kind === "cell") {
+    parsed = {
+      kind: "cell",
+      position: readPosition(target.position, "inputs.target.position"),
+    };
+  } else if (target.kind === "feet") {
+    parsed = {
+      kind: "feet",
+      position: readVec3(target.position, "inputs.target.position"),
+    };
+  } else if (target.kind === "entity") {
+    parsed = {
+      kind: "entity",
+      entityId: readInteger(
+        target.entityId,
+        "inputs.target.entityId",
+        0,
+        Number.MAX_SAFE_INTEGER
+      ),
+      ...(target.expectedName === undefined
+        ? {}
+        : {
+            expectedName: readRequiredString(
+              target.expectedName,
+              "inputs.target.expectedName"
+            ),
+          }),
+    };
+  } else {
+    return inputFail("inputs.target.kind", "must be cell, feet or entity");
+  }
+  const arrival =
+    raw.arrival === undefined
+      ? undefined
+      : readArrival(raw.arrival, "inputs.arrival");
+  if (arrival !== undefined && arrival.kind !== "exact" && arrival.kind !== "near") {
+    inputFail("inputs.arrival.kind", "must be exact or near");
+  }
+  if (
+    arrival?.kind === "near" &&
+    (arrival.radius === undefined || arrival.radius <= 0 || arrival.radius > 8)
+  ) {
+    inputFail("inputs.arrival.radius", "must be greater than 0 and at most 8");
+  }
+  if (arrival?.kind === "exact" && arrival.radius !== undefined) {
+    inputFail("inputs.arrival.radius", "an exact arrival does not take a radius");
+  }
+  return {
+    target: parsed,
+    ...(arrival === undefined ? {} : { arrival }),
+    ...(raw.budget === undefined
+      ? {}
+      : { budget: readBudget(raw.budget, "inputs.budget") }),
+  };
+}
+
+interface DescendInput {
+  readonly target: MinecraftBasePosition;
+  readonly maxDrop: number;
+  readonly maxDurationMs?: number;
+}
+
+function readDescendInput(
+  inputs: Readonly<Record<string, unknown>>
+): DescendInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["target", "maxDrop", "maxDurationMs"],
+    ["target", "maxDrop"]
+  );
+  return {
+    target: readPosition(raw.target, "inputs.target"),
+    maxDrop: readInteger(raw.maxDrop, "inputs.maxDrop", 1, 16),
+    ...(raw.maxDurationMs === undefined
+      ? {}
+      : {
+          maxDurationMs: readInteger(
+            raw.maxDurationMs,
+            "inputs.maxDurationMs",
+            200,
+            30_000
+          ),
+        }),
+  };
+}
+
+interface SwimInput {
+  readonly mode: string;
+  readonly target?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly maxDurationMs?: number;
+  readonly maxActions?: number;
+  readonly maxDistance?: number;
+  readonly minOxygen?: number;
+}
+
+function readSwimInput(inputs: Readonly<Record<string, unknown>>): SwimInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "mode",
+      "target",
+      "maxDurationMs",
+      "maxActions",
+      "maxDistance",
+      "minOxygen",
+    ],
+    ["mode"]
+  );
+  if (
+    raw.mode !== "water_point" &&
+    raw.mode !== "dry_shore" &&
+    raw.mode !== "surface"
+  ) {
+    inputFail("inputs.mode", "must be water_point, dry_shore or surface");
+  }
+  const target =
+    raw.target === undefined ? undefined : readVec3(raw.target, "inputs.target");
+  if (raw.mode === "surface" && target !== undefined) {
+    inputFail("inputs.target", "surface mode does not accept a target");
+  }
+  if (raw.mode !== "surface" && target === undefined) {
+    inputFail("inputs.target", "water_point and dry_shore require a target");
+  }
+  return {
+    mode: raw.mode,
+    ...(target === undefined ? {} : { target }),
+    ...(raw.maxDurationMs === undefined
+      ? {}
+      : {
+          maxDurationMs: readInteger(
+            raw.maxDurationMs,
+            "inputs.maxDurationMs",
+            1_000,
+            20_000
+          ),
+        }),
+    ...(raw.maxActions === undefined
+      ? {}
+      : {
+          maxActions: readInteger(raw.maxActions, "inputs.maxActions", 1, 64),
+        }),
+    ...(raw.maxDistance === undefined
+      ? {}
+      : {
+          maxDistance: readFiniteNumber(
+            raw.maxDistance,
+            "inputs.maxDistance",
+            1,
+            64
+          ),
+        }),
+    ...(raw.minOxygen === undefined
+      ? {}
+      : {
+          minOxygen: readInteger(raw.minOxygen, "inputs.minOxygen", 0, 19),
+        }),
+  };
+}
+
+interface PickupInput {
+  readonly entityId: number;
+  readonly budget?: BudgetInput;
+  readonly confirmMs?: number;
+}
+
+function readPickupInput(
+  inputs: Readonly<Record<string, unknown>>
+): PickupInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["entityId", "budget", "confirmMs"],
+    ["entityId"]
+  );
+  return {
+    entityId: readInteger(
+      raw.entityId,
+      "inputs.entityId",
+      0,
+      Number.MAX_SAFE_INTEGER
+    ),
+    ...(raw.budget === undefined
+      ? {}
+      : { budget: readBudget(raw.budget, "inputs.budget") }),
+    ...(raw.confirmMs === undefined
+      ? {}
+      : {
+          confirmMs: readInteger(raw.confirmMs, "inputs.confirmMs", 500, 5_000),
+        }),
+  };
+}
+
+interface HoldItemInput {
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly durationMs: number;
+  readonly timeoutMs?: number;
+}
+
+function readHoldItemInput(
+  inputs: Readonly<Record<string, unknown>>
+): HoldItemInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["item", "inventorySlot", "durationMs", "timeoutMs"],
+    ["item", "durationMs"]
+  );
+  return {
+    item: readRequiredString(raw.item, "inputs.item"),
+    durationMs: readInteger(raw.durationMs, "inputs.durationMs", 50, 30_000),
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 32_000) }),
+  };
+}
+
+interface FishInput {
+  readonly aim?: MinecraftBasePosition;
+  readonly maxWaitMs?: number;
+  readonly inventorySlot?: number;
+}
+
+function readFishInput(inputs: Readonly<Record<string, unknown>>): FishInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["aim", "maxWaitMs", "inventorySlot"],
+    []
+  );
+  return {
+    ...(raw.aim === undefined
+      ? {}
+      : { aim: readPosition(raw.aim, "inputs.aim") }),
+    ...(raw.maxWaitMs === undefined
+      ? {}
+      : {
+          maxWaitMs: readInteger(raw.maxWaitMs, "inputs.maxWaitMs", 1_000, 30_000),
+        }),
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+  };
+}
+
+type EditAuthorizationInput = { readonly edit: true; readonly maxActions?: number };
+
+function readEditAuthorization(value: unknown, field: string): EditAuthorizationInput {
+  const raw = readObject(value, field, ["edit", "maxActions"], ["edit"]);
+  if (raw.edit !== true) inputFail(`${field}.edit`, "must be true");
+  return {
+    edit: true,
+    ...(raw.maxActions === undefined
+      ? {}
+      : {
+          maxActions: readInteger(raw.maxActions, `${field}.maxActions`, 1, 128),
+        }),
+  };
+}
+
+interface ExcavateInput {
+  readonly direction: string;
+  readonly mode: "tunnel" | "stairs";
+  readonly length: number;
+  readonly authorization: EditAuthorizationInput;
+  readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+}
+
+function readExcavateInput(
+  inputs: Readonly<Record<string, unknown>>
+): ExcavateInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["direction", "mode", "length", "authorization", "tool"],
+    ["direction", "mode", "length", "authorization"]
+  );
+  if (raw.mode !== "tunnel" && raw.mode !== "stairs") {
+    inputFail("inputs.mode", "must be tunnel or stairs");
+  }
+  const tool =
+    raw.tool === undefined
+      ? undefined
+      : (() => {
+          const value = readObject(
+            raw.tool,
+            "inputs.tool",
+            ["item", "inventorySlot"],
+            ["item"]
+          );
+          return {
+            item: readRequiredString(value.item, "inputs.tool.item"),
+            ...(value.inventorySlot === undefined
+              ? {}
+              : {
+                  inventorySlot: readInteger(
+                    value.inventorySlot,
+                    "inputs.tool.inventorySlot",
+                    0,
+                    45
+                  ),
+                }),
+          };
+        })();
+  return {
+    direction: readEnumString(
+      raw.direction,
+      "inputs.direction",
+      DIRECTIONS
+    ),
+    mode: raw.mode,
+    length: readInteger(raw.length, "inputs.length", 1, 16),
+    authorization: readEditAuthorization(
+      raw.authorization,
+      "inputs.authorization"
+    ),
+    ...(tool === undefined ? {} : { tool }),
+  };
+}
+
+interface PlaceTorchInput {
+  readonly position: MinecraftBasePosition;
+  readonly support: MinecraftBasePosition;
+  readonly face: string;
+  readonly authorization: EditAuthorizationInput;
+  readonly inventorySlot?: number;
+}
+
+function readPlaceTorchInput(
+  inputs: Readonly<Record<string, unknown>>
+): PlaceTorchInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["position", "support", "face", "authorization", "inventorySlot"],
+    ["position", "support", "face", "authorization"]
+  );
+  return {
+    position: readPosition(raw.position, "inputs.position"),
+    support: readPosition(raw.support, "inputs.support"),
+    face: readEnumString(raw.face, "inputs.face", FACES),
+    authorization: readEditAuthorization(
+      raw.authorization,
+      "inputs.authorization"
+    ),
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+  };
+}
+
+interface MountInput {
+  readonly entityId: number;
+  readonly expectedName?: string;
+  readonly maxDistance?: number;
+  readonly timeoutMs?: number;
+}
+
+function readMountInput(
+  inputs: Readonly<Record<string, unknown>>
+): MountInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["entityId", "expectedName", "maxDistance", "timeoutMs"],
+    ["entityId"]
+  );
+  return {
+    entityId: readInteger(
+      raw.entityId,
+      "inputs.entityId",
+      0,
+      Number.MAX_SAFE_INTEGER
+    ),
+    ...(raw.expectedName === undefined
+      ? {}
+      : {
+          expectedName: readRequiredString(
+            raw.expectedName,
+            "inputs.expectedName"
+          ),
+        }),
+    ...(raw.maxDistance === undefined
+      ? {}
+      : {
+          maxDistance: readFiniteNumber(
+            raw.maxDistance,
+            "inputs.maxDistance",
+            1,
+            6
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : {
+          timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 500, 10_000),
+        }),
+  };
+}
+
+interface DriveInput {
+  readonly route: readonly { readonly x: number; readonly y: number; readonly z: number }[];
+  readonly arrivalRadius?: number;
+  readonly maxDurationMs?: number;
+  readonly maxActions?: number;
+}
+
+function readDriveInput(inputs: Readonly<Record<string, unknown>>): DriveInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["route", "arrivalRadius", "maxDurationMs", "maxActions"],
+    ["route"]
+  );
+  return {
+    route: readArray(raw.route, "inputs.route", 1, 32).map((entry, index) =>
+      readVec3(entry, `inputs.route[${index}]`)
+    ),
+    ...(raw.arrivalRadius === undefined
+      ? {}
+      : {
+          arrivalRadius: readFiniteNumber(
+            raw.arrivalRadius,
+            "inputs.arrivalRadius",
+            0.5,
+            4
+          ),
+        }),
+    ...(raw.maxDurationMs === undefined
+      ? {}
+      : {
+          maxDurationMs: readInteger(
+            raw.maxDurationMs,
+            "inputs.maxDurationMs",
+            1_000,
+            120_000
+          ),
+        }),
+    ...(raw.maxActions === undefined
+      ? {}
+      : {
+          maxActions: readInteger(raw.maxActions, "inputs.maxActions", 1, 200),
+        }),
+  };
+}
+
+interface ActivatePortalInput {
+  readonly frame: MinecraftBasePosition;
+  readonly expectedFrameBlock: string;
+  readonly portalCell: MinecraftBasePosition;
+  readonly expectedPortal: string;
+  readonly item: string;
+  readonly inventorySlot?: number;
+}
+
+function readActivatePortalInput(
+  inputs: Readonly<Record<string, unknown>>
+): ActivatePortalInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "frame",
+      "expectedFrameBlock",
+      "portalCell",
+      "expectedPortal",
+      "item",
+      "inventorySlot",
+    ],
+    ["frame", "expectedFrameBlock", "portalCell", "expectedPortal", "item"]
+  );
+  return {
+    frame: readPosition(raw.frame, "inputs.frame"),
+    expectedFrameBlock: readRequiredString(
+      raw.expectedFrameBlock,
+      "inputs.expectedFrameBlock"
+    ),
+    portalCell: readPosition(raw.portalCell, "inputs.portalCell"),
+    expectedPortal: readEnumString(
+      raw.expectedPortal,
+      "inputs.expectedPortal",
+      ["nether_portal", "end_portal"]
+    ),
+    item: readRequiredString(raw.item, "inputs.item"),
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+  };
+}
+
+interface TraversePortalInput {
+  readonly entrance: MinecraftBasePosition;
+  readonly expectedBlock: string;
+  readonly maxWaitMs?: number;
+}
+
+function readTraversePortalInput(
+  inputs: Readonly<Record<string, unknown>>
+): TraversePortalInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["entrance", "expectedBlock", "maxWaitMs"],
+    ["entrance", "expectedBlock"]
+  );
+  return {
+    entrance: readPosition(raw.entrance, "inputs.entrance"),
+    expectedBlock: readEnumString(
+      raw.expectedBlock,
+      "inputs.expectedBlock",
+      ["nether_portal", "end_portal", "end_gateway"]
+    ),
+    ...(raw.maxWaitMs === undefined
+      ? {}
+      : {
+          maxWaitMs: readInteger(raw.maxWaitMs, "inputs.maxWaitMs", 1_000, 60_000),
+        }),
+  };
+}
+
+interface GlideInput {
+  readonly target: { readonly x: number; readonly y: number; readonly z: number };
+  readonly arrivalRadius?: number;
+  readonly rockets?: { readonly allow: boolean; readonly max: number };
+  readonly maxDurationMs?: number;
+}
+
+function readGlideInput(inputs: Readonly<Record<string, unknown>>): GlideInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["target", "arrivalRadius", "rockets", "maxDurationMs"],
+    ["target"]
+  );
+  const rockets =
+    raw.rockets === undefined
+      ? undefined
+      : (() => {
+          const value = readObject(
+            raw.rockets,
+            "inputs.rockets",
+            ["allow", "max"],
+            ["allow", "max"]
+          );
+          const allow = readOptionalBoolean(value.allow, "inputs.rockets.allow");
+          if (allow === undefined) inputFail("inputs.rockets.allow", "is required");
+          return {
+            allow,
+            max: readInteger(value.max, "inputs.rockets.max", 0, 64),
+          };
+        })();
+  return {
+    target: readVec3(raw.target, "inputs.target"),
+    ...(raw.arrivalRadius === undefined
+      ? {}
+      : {
+          arrivalRadius: readFiniteNumber(
+            raw.arrivalRadius,
+            "inputs.arrivalRadius",
+            1,
+            16
+          ),
+        }),
+    ...(rockets === undefined ? {} : { rockets }),
+    ...(raw.maxDurationMs === undefined
+      ? {}
+      : {
+          maxDurationMs: readInteger(
+            raw.maxDurationMs,
+            "inputs.maxDurationMs",
+            1_000,
+            120_000
+          ),
+        }),
+  };
+}
+
+/* --------------------------------------------------------------- templates */
+
+function selfPosition(
+  result: { readonly position: { readonly x: number; readonly y: number; readonly z: number } | null }
+): Record<string, unknown> {
+  return result.position === null ? {} : { position: result.position };
+}
+
+export function createCapabilityTemplates(
+  body: CapabilityTemplateBody
+): readonly MinecraftBaseTemplate[] {
+  return Object.freeze([
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/travel_to",
+      implementationId: "minecraft.base.travel_to",
+      operationName: "Travel to an exact target",
+      noun: "travel",
+      seam: "navigation",
+      preconditions: [
+        "the target and arrival rule are caller-supplied",
+        "the spatial backend exposes observed voxel evidence for the route",
+        "digging and placing are never authorized on this path",
+      ],
+      inputConstraints: {
+        target: "feet/cell/reach-block position",
+        arrival:
+          "exact (no radius) | near (required radius) | reach-block (target must be reach-block)",
+        allowedModes: "walk/step/drop/jump subset",
+        budget: "bounded counters",
+      },
+      evidence: [
+        "per-segment action receipts and route verification",
+        "the final measured position and remaining distance",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readTravelInput,
+      run: async (surface, input, request) => {
+        const navigation = (surface as MinecraftNavigation);
+        const result = await navigation.travelTo({
+          delegationId: request.operationId,
+          target: input.target as never,
+          ...(input.arrival === undefined
+            ? {}
+            : { arrival: input.arrival as never }),
+          ...(input.allowedModes === undefined
+            ? {}
+            : { allowedModes: input.allowedModes as never }),
+          ...(input.targetSource === undefined
+            ? {}
+            : { targetSource: input.targetSource }),
+          ...(input.budget === undefined
+            ? {}
+            : { budget: input.budget as never }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...(result.lastPosition === null
+              ? {}
+              : { position: result.lastPosition }),
+            ...(result.progress.travelledDistance === undefined
+              ? {}
+              : { travelledDistance: result.progress.travelledDistance }),
+            ...(result.progress.remainingDistance === null
+              ? {}
+              : { remainingDistance: result.progress.remainingDistance }),
+            segmentCount: result.segments.length,
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/explore_toward",
+      implementationId: "minecraft.base.explore_toward",
+      operationName: "Explore along one frozen bearing",
+      noun: "exploration",
+      seam: "navigation",
+      preconditions: [
+        "the bearing, distance, lateral tolerance and stop rule are caller-supplied",
+        "the spatial backend exposes observed voxel evidence",
+        "digging and placing are never authorized on this path",
+      ],
+      inputConstraints: {
+        direction: "N/NE/E/SE/S/SW/W/NW",
+        distance: "(0, 2048] blocks",
+        maxLateral: "[0, 128] blocks",
+        maxDescent: "[0, 128] blocks",
+        stop: "distance | until-visible(target 1–64 chars, maxDistance (0, 128])",
+        unknownFrontierPolicy: "probe | stop",
+        budget: "bounded counters",
+      },
+      evidence: [
+        "per-segment action receipts and measured cells",
+        "the final along/lateral measurement and sighting",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readExploreInput,
+      run: async (surface, input, request) => {
+        const navigation = (surface as MinecraftNavigation);
+        const result = await navigation.exploreToward({
+          delegationId: request.operationId,
+          direction: input.direction as never,
+          distance: input.distance,
+          maxLateral: input.maxLateral,
+          ...(input.origin === undefined ? {} : { origin: input.origin }),
+          ...(input.maxDescent === undefined
+            ? {}
+            : { maxDescent: input.maxDescent }),
+          ...(input.stop === undefined ? {} : { stop: input.stop as never }),
+          ...(input.allowedModes === undefined
+            ? {}
+            : { allowedModes: input.allowedModes as never }),
+          ...(input.unknownFrontierPolicy === undefined
+            ? {}
+            : {
+                unknownFrontierPolicy:
+                  input.unknownFrontierPolicy as never,
+              }),
+          ...(input.budget === undefined
+            ? {}
+            : { budget: input.budget as never }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...(result.lastPosition === null
+              ? {}
+              : { position: result.lastPosition }),
+            along: result.progress.along,
+            lateral: result.progress.lateral,
+            changedCells: result.progress.changedCells,
+            frontierProbes: result.progress.frontierProbes,
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/approach",
+      implementationId: "minecraft.base.approach",
+      operationName: "Approach one exact target",
+      noun: "approach",
+      seam: "capabilities",
+      preconditions: [
+        "the target entity id or exact point is caller-supplied",
+        "visibility rules are not upgraded to remembered targets",
+      ],
+      inputConstraints: {
+        target: "cell | feet | entity id",
+        arrival: "exact | near(radius)",
+        budget: "bounded counters",
+      },
+      evidence: [
+        "the navigation result with measured distance",
+        "the target identity used for the approach",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readApproachInput,
+      run: async (surface, input, request) => {
+        const capabilities = (surface as MinecraftCapabilities);
+        const result =
+          input.target.kind === "entity"
+            ? await capabilities.approachVisible({
+                delegationId: request.operationId,
+                target: input.target as never,
+                ...(input.arrival === undefined
+                  ? {}
+                  : { arrival: input.arrival as never }),
+                ...(input.budget === undefined
+                  ? {}
+                  : { budget: input.budget as never }),
+                ...(request.signal === undefined
+                  ? {}
+                  : { signal: request.signal }),
+              })
+            : await capabilities.approach({
+                delegationId: request.operationId,
+                target: input.target as never,
+                ...(input.arrival === undefined
+                  ? {}
+                  : { arrival: input.arrival as never }),
+                ...(input.budget === undefined
+                  ? {}
+                  : { budget: input.budget as never }),
+                ...(request.signal === undefined
+                  ? {}
+                  : { signal: request.signal }),
+              });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...selfPosition(result),
+            ...(result.distanceToTarget === null
+              ? {}
+              : { distanceToTarget: result.distanceToTarget }),
+            ...(result.targetEntityId === null
+              ? {}
+              : { targetEntityId: result.targetEntityId }),
+            ...(result.targetEvidence === null
+              ? {}
+              : { targetEvidence: result.targetEvidence }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/descend",
+      implementationId: "minecraft.base.descend",
+      operationName: "Descend to one exact landing cell",
+      noun: "descent",
+      seam: "capabilities",
+      preconditions: [
+        "the landing cell and maximum drop are caller-supplied",
+        "the body is grounded and the drop path is observed",
+      ],
+      inputConstraints: {
+        target: "integer x/y/z",
+        maxDrop: "1–16 blocks",
+        maxDurationMs: "100–30000 ms",
+      },
+      evidence: [
+        "the measured start/end position and support block",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readDescendInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).descend({
+          target: input.target,
+          maxDrop: input.maxDrop,
+          ...(input.maxDurationMs === undefined
+            ? {}
+            : { maxDurationMs: input.maxDurationMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...selfPosition(result),
+            ...(result.dropAchieved === null
+              ? {}
+              : { dropAchieved: result.dropAchieved }),
+            ...(result.landingCell === null
+              ? {}
+              : { landingCell: result.landingCell }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/swim",
+      implementationId: "minecraft.base.swim",
+      operationName: "Swim one bounded leg",
+      noun: "swim",
+      seam: "capabilities",
+      preconditions: [
+        "the mode, target and bounds are caller-supplied",
+        "the body and water state are observable",
+      ],
+      inputConstraints: {
+        mode: "water_point | dry_shore | surface",
+        target: "vec3 (required for water_point/dry_shore)",
+        maxDistance: "1–64 blocks",
+        minOxygen: "0–19",
+      },
+      evidence: [
+        "the measured positions and oxygen facts",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readSwimInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).swim({
+          mode: input.mode as never,
+          ...(input.target === undefined ? {} : { target: input.target }),
+          ...(input.maxDurationMs === undefined
+            ? {}
+            : { maxDurationMs: input.maxDurationMs }),
+          ...(input.maxActions === undefined
+            ? {}
+            : { maxActions: input.maxActions }),
+          ...(input.maxDistance === undefined
+            ? {}
+            : { maxDistance: input.maxDistance }),
+          ...(input.minOxygen === undefined
+            ? {}
+            : { minOxygen: input.minOxygen }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...selfPosition(result),
+            ...(result.inWater === null ? {} : { inWater: result.inWater }),
+            mode: result.mode,
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/pickup",
+      implementationId: "minecraft.base.pickup",
+      operationName: "Pick up one exact dropped item",
+      noun: "pickup",
+      seam: "capabilities",
+      preconditions: [
+        "the dropped-item entity id is caller-supplied",
+        "the inventory and entity readback are observable",
+      ],
+      inputConstraints: {
+        entityId: "non-negative integer",
+        budget: "bounded counters",
+        confirmMs: "500–5000 ms",
+      },
+      evidence: [
+        "the navigation result and inventory readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readPickupInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).pickup({
+          delegationId: request.operationId,
+          entityId: input.entityId,
+          ...(input.budget === undefined
+            ? {}
+            : { budget: input.budget as never }),
+          ...(input.confirmMs === undefined
+            ? {}
+            : { confirmMs: input.confirmMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...selfPosition(result),
+            ...(result.item === null ? {} : { item: result.item }),
+            ...(result.collected === null
+              ? {}
+              : { collected: result.collected }),
+            ...(result.pickupObserved === null
+              ? {}
+              : { pickupObserved: result.pickupObserved }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/hold_item",
+      implementationId: "minecraft.base.hold_item",
+      operationName: "Sustain one exact item use",
+      noun: "held item use",
+      seam: "capabilities",
+      preconditions: [
+        "the exact item and bounded duration are caller-supplied",
+        "the item and optional slot exist",
+      ],
+      inputConstraints: {
+        item: "inventory item name",
+        inventorySlot: "0–45",
+        durationMs: "50–30000 ms",
+        timeoutMs: "1–32000 ms",
+      },
+      evidence: [
+        "the B05 receipt with before/after held-item facts",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readHoldItemInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).holdItem({
+          item: input.item,
+          durationMs: input.durationMs,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(input.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: input.timeoutMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...(result.item === null ? {} : { item: result.item }),
+            ...(result.durationMs === null
+              ? {}
+              : { durationMs: result.durationMs }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/fish_once",
+      implementationId: "minecraft.base.fish_once",
+      operationName: "Perform one bounded fishing use",
+      noun: "fishing use",
+      seam: "capabilities",
+      preconditions: [
+        "the aim cell is optional and caller-supplied",
+        "a fishing rod is equipped or supplied by slot",
+      ],
+      inputConstraints: {
+        aim: "integer x/y/z",
+        maxWaitMs: "1000–30000 ms",
+        inventorySlot: "0–45",
+      },
+      evidence: [
+        "the B05 receipt for one rod use",
+        "no bite sensor is claimed; biteObserved is always null",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readFishInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).fishOnce({
+          ...(input.aim === undefined ? {} : { aim: input.aim }),
+          ...(input.maxWaitMs === undefined
+            ? {}
+            : { maxWaitMs: input.maxWaitMs }),
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            usePerformed: result.usePerformed,
+            ...(result.aim === null ? {} : { aim: result.aim }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/excavate",
+      implementationId: "minecraft.base.excavate",
+      operationName: "Excavate one bounded run",
+      noun: "excavation",
+      seam: "capabilities",
+      preconditions: [
+        "the direction, mode and length are caller-supplied",
+        "the caller explicitly authorizes edits and a maximum action count",
+        "the exact tool, when supplied, exists",
+      ],
+      inputConstraints: {
+        direction: "N/NE/E/SE/S/SW/W/NW",
+        mode: "tunnel | stairs",
+        length: "1–16 cells",
+        authorization: "edit=true with optional maxActions",
+        tool: "item plus optional slot",
+      },
+      effects: [
+        {
+          effectKey: "block:edit",
+          description: "one block edit per excavated cell, bounded by length",
+        },
+      ],
+      evidence: [
+        "per-cell B05 receipts and world readback",
+        "the planned/residual cell counts",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readExcavateInput,
+      declareEffects: (input) => [
+        { effectKey: "block:edit", amount: input.length },
+      ],
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).excavate({
+          direction: input.direction as never,
+          mode: input.mode,
+          length: input.length,
+          authorization: input.authorization,
+          ...(input.tool === undefined ? {} : { tool: input.tool }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...(result.startCell === null ? {} : { startCell: result.startCell }),
+            planned: result.planned,
+            residual: result.residual,
+          },
+          effectsKnown: result.residual === 0,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/place_torch",
+      implementationId: "minecraft.base.place_torch",
+      operationName: "Place one exact torch",
+      noun: "torch placement",
+      seam: "capabilities",
+      preconditions: [
+        "the cell, support and face are caller-supplied",
+        "the caller explicitly authorizes edits",
+      ],
+      inputConstraints: {
+        position: "integer x/y/z",
+        support: "integer x/y/z",
+        face: "up/down/north/south/east/west",
+        authorization: "edit=true with optional maxActions",
+        inventorySlot: "0–45",
+      },
+      effects: [
+        {
+          effectKey: "block:edit",
+          description: "one block identity change at the exact target cell",
+        },
+      ],
+      evidence: [
+        "the B05 receipt with target-cell readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readPlaceTorchInput,
+      declareEffects: () => [{ effectKey: "block:edit", amount: 1 }],
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).placeTorch({
+          position: input.position,
+          support: input.support,
+          face: input.face as never,
+          authorization: input.authorization,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            placed: result.placed,
+            alreadySatisfied: result.alreadySatisfied,
+          },
+          effectsKnown: result.alreadySatisfied || result.placed,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/mount_vehicle",
+      implementationId: "minecraft.base.mount_vehicle",
+      operationName: "Mount one exact vehicle",
+      noun: "mount",
+      seam: "capabilities",
+      preconditions: [
+        "the vehicle entity id is caller-supplied",
+        "the body is within the caller's distance bound",
+      ],
+      inputConstraints: {
+        entityId: "non-negative integer",
+        expectedName: "observed entity name",
+        maxDistance: "1–6 blocks",
+        timeoutMs: "1–30000 ms",
+      },
+      evidence: [
+        "the B05 receipt and vehicle readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readMountInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).mountVehicle({
+          entityId: input.entityId,
+          ...(input.expectedName === undefined
+            ? {}
+            : { expectedName: input.expectedName }),
+          ...(input.maxDistance === undefined
+            ? {}
+            : { maxDistance: input.maxDistance }),
+          ...(input.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: input.timeoutMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            entityId: input.entityId,
+            ...(result.riding === null ? {} : { riding: result.riding }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/drive_vehicle",
+      implementationId: "minecraft.base.drive_vehicle",
+      operationName: "Drive along exact waypoints",
+      noun: "drive",
+      seam: "capabilities",
+      preconditions: [
+        "the ordered route is caller-supplied",
+        "the body is riding the vehicle",
+      ],
+      inputConstraints: {
+        route: "1–32 ordered vec3 waypoints",
+        arrivalRadius: "0.5–4 blocks",
+        maxDurationMs: "1–120000 ms",
+        maxActions: "1–128",
+      },
+      evidence: [
+        "per-waypoint measured progress and vehicle readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readDriveInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).driveVehicle({
+          route: input.route,
+          ...(input.arrivalRadius === undefined
+            ? {}
+            : { arrivalRadius: input.arrivalRadius }),
+          ...(input.maxDurationMs === undefined
+            ? {}
+            : { maxDurationMs: input.maxDurationMs }),
+          ...(input.maxActions === undefined
+            ? {}
+            : { maxActions: input.maxActions }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...selfPosition(result),
+            waypointsReached: result.waypointsReached,
+            waypointsTotal: result.waypointsTotal,
+            ...(result.distanceTravelled === null
+              ? {}
+              : { distanceTravelled: result.distanceTravelled }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/activate_portal",
+      implementationId: "minecraft.base.activate_portal",
+      operationName: "Ignite one exact portal frame",
+      noun: "portal activation",
+      seam: "capabilities",
+      preconditions: [
+        "the frame, interior cell and ignition item are caller-supplied",
+        "the frame and portal cells are observable",
+      ],
+      inputConstraints: {
+        frame: "integer x/y/z",
+        expectedFrameBlock: "observed block name",
+        portalCell: "integer x/y/z",
+        expectedPortal: "nether_portal | end_portal",
+        item: "inventory item name",
+        inventorySlot: "0–45",
+      },
+      effects: [
+        {
+          effectKey: "block:edit",
+          description: "one portal block created at the exact interior cell",
+        },
+      ],
+      evidence: [
+        "the B05 receipt with portal-cell readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readActivatePortalInput,
+      declareEffects: () => [{ effectKey: "block:edit", amount: 1 }],
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).activatePortal({
+          frame: input.frame,
+          expectedFrameBlock: input.expectedFrameBlock,
+          portalCell: input.portalCell,
+          expectedPortal: input.expectedPortal as never,
+          item: input.item,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...(result.portalBefore === null
+              ? {}
+              : { portalBefore: result.portalBefore }),
+            ...(result.portalAfter === null
+              ? {}
+              : { portalAfter: result.portalAfter }),
+          },
+          effectsKnown: result.portalAfter !== null,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/traverse_portal",
+      implementationId: "minecraft.base.traverse_portal",
+      operationName: "Traverse one exact portal block",
+      noun: "portal traversal",
+      seam: "capabilities",
+      preconditions: [
+        "the entrance block is caller-supplied and observed",
+        "the transition waits within the caller's bound",
+      ],
+      inputConstraints: {
+        entrance: "integer x/y/z",
+        expectedBlock: "portal kind",
+        maxWaitMs: "1000–60000 ms",
+      },
+      evidence: [
+        "the measured dimension transition with source epochs",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readTraversePortalInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).traversePortal({
+          entrance: input.entrance,
+          expectedBlock: input.expectedBlock as never,
+          ...(input.maxWaitMs === undefined
+            ? {}
+            : { maxWaitMs: input.maxWaitMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...(result.transition == null
+              ? {}
+              : {
+                  fromDimension: result.transition.fromDimension,
+                  toDimension: result.transition.toDimension,
+                }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/glide",
+      implementationId: "minecraft.base.glide",
+      operationName: "Glide toward an exact target",
+      noun: "glide",
+      seam: "capabilities",
+      preconditions: [
+        "the target and arrival radius are caller-supplied",
+        "rocket use requires explicit allow=true and a maximum",
+      ],
+      inputConstraints: {
+        target: "vec3",
+        arrivalRadius: "1–16 blocks",
+        rockets: "{allow, max}",
+        maxDurationMs: "100–120000 ms",
+      },
+      evidence: [
+        "the measured positions, landed/crashed facts and rocket count",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readGlideInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).glide({
+          target: input.target,
+          ...(input.arrivalRadius === undefined
+            ? {}
+            : { arrivalRadius: input.arrivalRadius }),
+          ...(input.rockets === undefined ? {} : { rockets: input.rockets }),
+          ...(input.maxDurationMs === undefined
+            ? {}
+            : { maxDurationMs: input.maxDurationMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...selfPosition(result),
+            landed: result.landed,
+            crashed: result.crashed,
+            ...(result.distanceToTarget === null
+              ? {}
+              : { distanceToTarget: result.distanceToTarget }),
+          },
+        };
+      },
+    }),
+  ]);
+}

@@ -1,0 +1,1833 @@
+/**
+ * Base templates for the remaining B05/B07 action primitives.
+ *
+ * Each template validates a closed input shape, dispatches exactly one bounded
+ * action through the owner's action port, and projects the action receipt into
+ * a stable domain output. Nothing here chooses a target, item, slot, price,
+ * route, replacement tool or follow-up action.
+ */
+
+import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+
+import type {
+  MinecraftActionPort,
+  MinecraftActionResult,
+} from "../actions/types.ts";
+import type {
+  MinecraftBaseActionOutcome,
+  MinecraftBaseActionRequest,
+} from "../operations/port.ts";
+import type { MinecraftBaseTemplate } from "./templates.ts";
+import {
+  MinecraftBaseTemplateInputError,
+  inputFail,
+  isRecord,
+  optional,
+  readArray,
+  readContainer,
+  readFiniteNumber,
+  readInteger,
+  readItemConstraint,
+  readObject,
+  readOptionalBoolean,
+  readOptionalInteger,
+  readOptionalString,
+  readPosition,
+  readEnumString,
+  readRequiredString,
+  readSlotRef,
+  readVec3,
+  requestOutput,
+  validationOf,
+  type MinecraftBasePosition,
+  type MinecraftContainerInput,
+  type MinecraftItemConstraintInput,
+  type MinecraftSlotRefInput,
+} from "./input.ts";
+
+const GRANT_AUTHORIZATION = [
+  "L4 admission must grant the exact SkillRef before dispatch; the adapter does not read an authorization flag from inputs.",
+] as const;
+const LEDGER_RECOVERY = [
+  "Read the durable B06 operation record by the exact L4 operationId; a recorded result is returned as-is.",
+  "An unknown operation is never replayed by the adapter.",
+] as const;
+const SHARED_CANCELLATION = [
+  "An AbortSignal is a cancellation request, not proof that the action stopped.",
+  "The adapter reports cancelled only after the action stopped and the effect boundary was read; an unreadable boundary stays unknown.",
+] as const;
+
+type StatusSemantic = MinecraftBaseTemplate["statusSemantics"][number];
+
+function standardStatusSemantics(noun: string): readonly StatusSemantic[] {
+  return [
+    {
+      status: "completed",
+      meaning: `the action receipt reports completion for the exact caller-supplied ${noun}`,
+    },
+    {
+      status: "rejected",
+      meaning:
+        "no SDK action was dispatched: invalid input, unreadable target, stale window or a precondition failed",
+    },
+    {
+      status: "failed",
+      meaning:
+        "the SDK call was attempted but the requested ${noun} effect was not confirmed; the receipt carries the stop reason",
+    },
+    {
+      status: "cancelled",
+      meaning:
+        "cancellation stopped the action and the readback did not confirm a change",
+    },
+    {
+      status: "unknown",
+      meaning:
+        "the post-state could not be read after dispatch; the operation is never replayed",
+    },
+  ];
+}
+
+interface ActionTemplateSpec<I> {
+  readonly bindingKey: string;
+  readonly implementationId: string;
+  readonly operationName: string;
+  readonly noun: string;
+  readonly preconditions: readonly string[];
+  readonly inputConstraints: Readonly<Record<string, string>>;
+  readonly evidence: readonly string[];
+  readonly effects?: readonly { effectKey: string; description: string }[];
+  readonly read: (inputs: Readonly<Record<string, unknown>>) => I;
+  readonly invoke: (
+    input: I,
+    request: MinecraftBaseActionRequest,
+    actions: MinecraftActionPort
+  ) => Promise<MinecraftActionResult>;
+  readonly output: (
+    input: I,
+    receipt: MinecraftActionResult
+  ) => Record<string, unknown>;
+  readonly declareEffects?: (
+    input: I
+  ) => readonly AdapterEffectDeclaration[];
+}
+
+function actionTemplate<I>(
+  actions: MinecraftActionPort,
+  spec: ActionTemplateSpec<I>
+): MinecraftBaseTemplate {
+  return {
+    bindingKey: spec.bindingKey,
+    implementationId: spec.implementationId,
+    implementationVersion: "1.0.0",
+    operationName: spec.operationName,
+    preconditions: spec.preconditions,
+    effects: spec.effects ?? [],
+    inputConstraints: spec.inputConstraints,
+    authorization: GRANT_AUTHORIZATION,
+    evidence: spec.evidence,
+    statusSemantics: standardStatusSemantics(spec.noun),
+    partialEvidenceSemantics:
+      "A dispatched action with an unreadable post-state stays unknown; missing consumption or progress is never reported as zero.",
+    cancellation: SHARED_CANCELLATION,
+    recovery: LEDGER_RECOVERY,
+    validateInputs: (inputs) => validationOf(() => spec.read(inputs)),
+    declareEffects: (inputs) => {
+      try {
+        const input = spec.read(inputs);
+        return spec.declareEffects?.(input) ?? [];
+      } catch (error) {
+        if (error instanceof MinecraftBaseTemplateInputError) return [];
+        throw error;
+      }
+    },
+    async invoke(request): Promise<MinecraftBaseActionOutcome> {
+      const input = spec.read(request.inputs);
+      const receipt = await spec.invoke(input, request, actions);
+      return Object.freeze({
+        receipt,
+        output: Object.freeze({
+          ...requestOutput(receipt),
+          ...optional(receipt.stopReason ?? undefined, "stopReason"),
+          ...optional(receipt.summary, "summary"),
+          ...spec.output(input, receipt),
+        }),
+      });
+    },
+  };
+}
+
+function signalOf(
+  request: MinecraftBaseActionRequest
+): { readonly signal?: AbortSignal } {
+  return request.signal === undefined ? {} : { signal: request.signal };
+}
+
+const TIMEOUT = (maximum: number): string => `1–${maximum} ms`;
+
+/* ------------------------------------------------------------------- look */
+
+interface LookInput {
+  readonly yaw: number;
+  readonly pitch: number;
+  readonly timeoutMs?: number;
+}
+
+function readLookInput(inputs: Readonly<Record<string, unknown>>): LookInput {
+  const raw = readObject(inputs, "inputs", ["yaw", "pitch", "timeoutMs"], [
+    "yaw",
+    "pitch",
+  ]);
+  return {
+    yaw: readFiniteNumber(raw.yaw, "inputs.yaw", -Math.PI * 4, Math.PI * 4),
+    pitch: readFiniteNumber(
+      raw.pitch,
+      "inputs.pitch",
+      -Math.PI / 2,
+      Math.PI / 2
+    ),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 8_000) }),
+  };
+}
+
+/* ------------------------------------------------------------- press keys */
+
+const CONTROL_KEYS = [
+  "forward",
+  "back",
+  "left",
+  "right",
+  "jump",
+  "sprint",
+  "sneak",
+] as const;
+
+interface PressKeysInput {
+  readonly keys: Readonly<Record<string, boolean>>;
+  readonly durationMs: number;
+  readonly timeoutMs?: number;
+}
+
+function readPressKeysInput(
+  inputs: Readonly<Record<string, unknown>>
+): PressKeysInput {
+  const raw = readObject(inputs, "inputs", ["keys", "durationMs", "timeoutMs"], [
+    "keys",
+    "durationMs",
+  ]);
+  const keys = readObject(raw.keys, "inputs.keys", CONTROL_KEYS, []);
+  const pressed = Object.fromEntries(
+    CONTROL_KEYS.flatMap((key) => {
+      const value = readOptionalBoolean(keys[key], `inputs.keys.${key}`);
+      return value === undefined ? [] : [[key, value]];
+    })
+  );
+  if (!Object.values(pressed).some((value) => value === true)) {
+    inputFail("inputs.keys", "at least one key must be true");
+  }
+  return {
+    keys: pressed,
+    durationMs: readInteger(raw.durationMs, "inputs.durationMs", 50, 10_000),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 12_000) }),
+  };
+}
+
+/* ---------------------------------------------------------- walk waypoints */
+
+interface WalkWaypointsInput {
+  readonly waypoints: readonly MinecraftBasePosition[];
+  readonly maxDurationMs?: number;
+  readonly timeoutMs?: number;
+}
+
+function readWalkWaypointsInput(
+  inputs: Readonly<Record<string, unknown>>
+): WalkWaypointsInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["waypoints", "maxDurationMs", "timeoutMs"],
+    ["waypoints"]
+  );
+  const waypoints = readArray(raw.waypoints, "inputs.waypoints", 1, 16).map(
+    (entry, index) => readPosition(entry, `inputs.waypoints[${index}]`)
+  );
+  return {
+    waypoints,
+    ...(raw.maxDurationMs === undefined
+      ? {}
+      : {
+          maxDurationMs: readInteger(
+            raw.maxDurationMs,
+            "inputs.maxDurationMs",
+            100,
+            5_000
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 8_000) }),
+  };
+}
+
+/* ---------------------------------------------------------------- interact */
+
+type InteractTargetInput =
+  | { readonly kind: "block"; readonly position: MinecraftBasePosition; readonly expectedBlock?: string }
+  | { readonly kind: "entity"; readonly entityId: number; readonly expectedName?: string };
+
+interface InteractInput {
+  readonly target: InteractTargetInput;
+  readonly item: string | null;
+  readonly inventorySlot?: number;
+  readonly timeoutMs?: number;
+}
+
+function readInteractInput(
+  inputs: Readonly<Record<string, unknown>>
+): InteractInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["target", "item", "emptyHand", "inventorySlot", "timeoutMs"],
+    ["target"]
+  );
+  const target = readObject(
+    raw.target,
+    "inputs.target",
+    ["kind", "position", "expectedBlock", "entityId", "expectedName"],
+    ["kind"]
+  );
+  const emptyHand = readOptionalBoolean(raw.emptyHand, "inputs.emptyHand");
+  const item = readOptionalString(raw.item, "inputs.item");
+  if ((item === undefined) === (emptyHand !== true)) {
+    inputFail("inputs.item", "supply exactly one of item or emptyHand=true");
+  }
+  const timeoutMs = raw.timeoutMs === undefined
+    ? undefined
+    : readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 10_000);
+  if (target.kind === "block") {
+    return {
+      target: {
+        kind: "block",
+        position: readPosition(target.position, "inputs.target.position"),
+        ...(target.expectedBlock === undefined
+          ? {}
+          : {
+              expectedBlock: readRequiredString(
+                target.expectedBlock,
+                "inputs.target.expectedBlock"
+              ),
+            }),
+      },
+      item: emptyHand === true ? null : item!,
+      ...(raw.inventorySlot === undefined
+        ? {}
+        : {
+            inventorySlot: readInteger(
+              raw.inventorySlot,
+              "inputs.inventorySlot",
+              0,
+              45
+            ),
+          }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    };
+  }
+  if (target.kind === "entity") {
+    return {
+      target: {
+        kind: "entity",
+        entityId: readInteger(
+          target.entityId,
+          "inputs.target.entityId",
+          0,
+          Number.MAX_SAFE_INTEGER
+        ),
+        ...(target.expectedName === undefined
+          ? {}
+          : {
+              expectedName: readRequiredString(
+                target.expectedName,
+                "inputs.target.expectedName"
+              ),
+            }),
+      },
+      item: emptyHand === true ? null : item!,
+      ...(raw.inventorySlot === undefined
+        ? {}
+        : {
+            inventorySlot: readInteger(
+              raw.inventorySlot,
+              "inputs.inventorySlot",
+              0,
+              45
+            ),
+          }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    };
+  }
+  return inputFail("inputs.target.kind", "must be block or entity");
+}
+
+/* ---------------------------------------------------------------- use item */
+
+interface UseItemInput {
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly target:
+    | { readonly kind: "self" }
+    | {
+        readonly kind: "block";
+        readonly position: MinecraftBasePosition;
+        readonly expectedBlock?: string;
+      };
+  readonly timeoutMs?: number;
+}
+
+function readUseItemInput(
+  inputs: Readonly<Record<string, unknown>>
+): UseItemInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["item", "inventorySlot", "target", "timeoutMs"],
+    ["item", "target"]
+  );
+  const target = readObject(
+    raw.target,
+    "inputs.target",
+    ["kind", "position", "expectedBlock"],
+    ["kind"]
+  );
+  const parsedTarget =
+    target.kind === "self"
+      ? ({ kind: "self" } as const)
+      : target.kind === "block"
+        ? {
+            kind: "block" as const,
+            position: readPosition(target.position, "inputs.target.position"),
+            ...(target.expectedBlock === undefined
+              ? {}
+              : {
+                  expectedBlock: readRequiredString(
+                    target.expectedBlock,
+                    "inputs.target.expectedBlock"
+                  ),
+                }),
+          }
+        : inputFail("inputs.target.kind", "must be self or block");
+  return {
+    item: readRequiredString(raw.item, "inputs.item"),
+    target: parsedTarget,
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 10_000) }),
+  };
+}
+
+/* ----------------------------------------------------------- use item hold */
+
+interface UseItemHoldInput {
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly durationMs: number;
+  readonly timeoutMs?: number;
+}
+
+function readUseItemHoldInput(
+  inputs: Readonly<Record<string, unknown>>
+): UseItemHoldInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["item", "inventorySlot", "durationMs", "timeoutMs"],
+    ["item", "durationMs"]
+  );
+  return {
+    item: readRequiredString(raw.item, "inputs.item"),
+    durationMs: readInteger(raw.durationMs, "inputs.durationMs", 50, 30_000),
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 32_000) }),
+  };
+}
+
+/* ------------------------------------------------------------- hit entity */
+
+interface HitEntityInput {
+  readonly entityId: number;
+  readonly expectedName?: string;
+  readonly timeoutMs?: number;
+}
+
+function readHitEntityInput(
+  inputs: Readonly<Record<string, unknown>>
+): HitEntityInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["entityId", "expectedName", "timeoutMs"],
+    ["entityId"]
+  );
+  return {
+    entityId: readInteger(
+      raw.entityId,
+      "inputs.entityId",
+      0,
+      Number.MAX_SAFE_INTEGER
+    ),
+    ...(raw.expectedName === undefined
+      ? {}
+      : {
+          expectedName: readRequiredString(
+            raw.expectedName,
+            "inputs.expectedName"
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 5_000) }),
+  };
+}
+
+/* ------------------------------------------------------------------ equip */
+
+interface EquipInput {
+  readonly item: string;
+  readonly destination: string;
+  readonly inventorySlot?: number;
+  readonly timeoutMs?: number;
+}
+
+const EQUIPMENT_DESTINATIONS = [
+  "hand",
+  "off-hand",
+  "head",
+  "torso",
+  "legs",
+  "feet",
+] as const;
+
+function readEquipInput(
+  inputs: Readonly<Record<string, unknown>>
+): EquipInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["item", "destination", "inventorySlot", "timeoutMs"],
+    ["item", "destination"]
+  );
+  if (!EQUIPMENT_DESTINATIONS.includes(raw.destination as never)) {
+    inputFail(
+      "inputs.destination",
+      `must be one of ${EQUIPMENT_DESTINATIONS.join(", ")}`
+    );
+  }
+  return {
+    item: readRequiredString(raw.item, "inputs.item"),
+    destination: raw.destination as string,
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 5_000) }),
+  };
+}
+
+/* --------------------------------------------------------------- dismount */
+
+interface DismountInput {
+  readonly timeoutMs?: number;
+}
+
+function readDismountInput(
+  inputs: Readonly<Record<string, unknown>>
+): DismountInput {
+  const raw = readObject(inputs, "inputs", ["timeoutMs"], []);
+  return raw.timeoutMs === undefined
+    ? {}
+    : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 5_000) };
+}
+
+/* ----------------------------------------------------------- window click */
+
+interface WindowClickInput {
+  readonly slot: MinecraftSlotRefInput;
+  readonly button: number;
+  readonly mode: number;
+  readonly expectedItem?: MinecraftItemConstraintInput;
+  readonly timeoutMs?: number;
+}
+
+function readWindowClickInput(
+  inputs: Readonly<Record<string, unknown>>
+): WindowClickInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["slot", "button", "mode", "expectedItem", "timeoutMs"],
+    ["slot", "button", "mode"]
+  );
+  return {
+    slot: readSlotRef(raw.slot, "inputs.slot"),
+    button: readInteger(raw.button, "inputs.button", 0, 1),
+    mode: readInteger(raw.mode, "inputs.mode", 0, 4),
+    ...(raw.expectedItem === undefined
+      ? {}
+      : {
+          expectedItem: readItemConstraint(
+            raw.expectedItem,
+            "inputs.expectedItem"
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 10_000) }),
+  };
+}
+
+/* --------------------------------------------------------------- transfer */
+
+interface TransferInput {
+  readonly source: MinecraftSlotRefInput;
+  readonly destination: MinecraftSlotRefInput;
+  readonly count: number;
+  readonly item?: MinecraftItemConstraintInput;
+  readonly container?: MinecraftContainerInput;
+  readonly cursorReturnSlot?: MinecraftSlotRefInput;
+  readonly closeContainer?: boolean;
+  readonly timeoutMs?: number;
+}
+
+function readTransferInput(
+  inputs: Readonly<Record<string, unknown>>
+): TransferInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "source",
+      "destination",
+      "count",
+      "item",
+      "container",
+      "cursorReturnSlot",
+      "closeContainer",
+      "timeoutMs",
+    ],
+    ["source", "destination", "count"]
+  );
+  return {
+    source: readSlotRef(raw.source, "inputs.source"),
+    destination: readSlotRef(raw.destination, "inputs.destination"),
+    count: readInteger(raw.count, "inputs.count", 1, 64 * 64),
+    ...(raw.item === undefined
+      ? {}
+      : { item: readItemConstraint(raw.item, "inputs.item") }),
+    ...(raw.container === undefined
+      ? {}
+      : { container: readContainer(raw.container, "inputs.container") }),
+    ...(raw.cursorReturnSlot === undefined
+      ? {}
+      : {
+          cursorReturnSlot: readSlotRef(
+            raw.cursorReturnSlot,
+            "inputs.cursorReturnSlot"
+          ),
+        }),
+    ...(raw.closeContainer === undefined
+      ? {}
+      : {
+          closeContainer: readOptionalBoolean(
+            raw.closeContainer,
+            "inputs.closeContainer"
+          )!,
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 30_000) }),
+  };
+}
+
+/* ------------------------------------------------------------------- toss */
+
+interface TossInput {
+  readonly slot: MinecraftSlotRefInput;
+  readonly count: number;
+  readonly item?: MinecraftItemConstraintInput;
+  readonly timeoutMs?: number;
+}
+
+function readTossInput(inputs: Readonly<Record<string, unknown>>): TossInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["slot", "count", "item", "timeoutMs"],
+    ["slot", "count"]
+  );
+  return {
+    slot: readSlotRef(raw.slot, "inputs.slot"),
+    count: readInteger(raw.count, "inputs.count", 1, 64 * 64),
+    ...(raw.item === undefined
+      ? {}
+      : { item: readItemConstraint(raw.item, "inputs.item") }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 10_000) }),
+  };
+}
+
+/* ------------------------------------------------------------------ merge */
+
+interface MergeInput {
+  readonly sources: readonly MinecraftSlotRefInput[];
+  readonly destination: MinecraftSlotRefInput;
+  readonly item: MinecraftItemConstraintInput;
+  readonly container?: MinecraftContainerInput;
+  readonly closeContainer?: boolean;
+  readonly timeoutMs?: number;
+}
+
+function readMergeInput(inputs: Readonly<Record<string, unknown>>): MergeInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["sources", "destination", "item", "container", "closeContainer", "timeoutMs"],
+    ["sources", "destination", "item"]
+  );
+  return {
+    sources: readArray(raw.sources, "inputs.sources", 1, 36).map(
+      (entry, index) => readSlotRef(entry, `inputs.sources[${index}]`)
+    ),
+    destination: readSlotRef(raw.destination, "inputs.destination"),
+    item: readItemConstraint(raw.item, "inputs.item"),
+    ...(raw.container === undefined
+      ? {}
+      : { container: readContainer(raw.container, "inputs.container") }),
+    ...(raw.closeContainer === undefined
+      ? {}
+      : {
+          closeContainer: readOptionalBoolean(
+            raw.closeContainer,
+            "inputs.closeContainer"
+          )!,
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 30_000) }),
+  };
+}
+
+/* ---------------------------------------------------------------- furnace */
+
+type FurnaceStepInput =
+  | {
+      readonly kind: "put_input" | "put_fuel";
+      readonly source: MinecraftSlotRefInput;
+      readonly count: number;
+      readonly item: MinecraftItemConstraintInput;
+    }
+  | {
+      readonly kind: "wait_output";
+      readonly item: MinecraftItemConstraintInput;
+      readonly count: number;
+      readonly timeoutMs: number;
+    }
+  | {
+      readonly kind: "take_output";
+      readonly destination: MinecraftSlotRefInput;
+      readonly count: number;
+      readonly item?: MinecraftItemConstraintInput;
+    };
+
+interface FurnaceInput {
+  readonly position: MinecraftBasePosition;
+  readonly expectedBlock: string;
+  readonly steps: readonly FurnaceStepInput[];
+  readonly closeContainer?: boolean;
+  readonly timeoutMs?: number;
+}
+
+function readFurnaceStep(
+  value: unknown,
+  field: string
+): FurnaceStepInput {
+  const raw = readObject(
+    value,
+    field,
+    ["kind", "source", "count", "item", "destination", "timeoutMs"],
+    ["kind"]
+  );
+  if (raw.kind === "put_input" || raw.kind === "put_fuel") {
+    return {
+      kind: raw.kind,
+      source: readSlotRef(raw.source, `${field}.source`),
+      count: readInteger(raw.count, `${field}.count`, 1, 64 * 64),
+      item: readItemConstraint(raw.item, `${field}.item`),
+    };
+  }
+  if (raw.kind === "wait_output") {
+    return {
+      kind: "wait_output",
+      item: readItemConstraint(raw.item, `${field}.item`),
+      count: readInteger(raw.count, `${field}.count`, 1, 64 * 64),
+      timeoutMs: readInteger(raw.timeoutMs, `${field}.timeoutMs`, 1_000, 120_000),
+    };
+  }
+  if (raw.kind === "take_output") {
+    return {
+      kind: "take_output",
+      destination: readSlotRef(raw.destination, `${field}.destination`),
+      count: readInteger(raw.count, `${field}.count`, 1, 64 * 64),
+      ...(raw.item === undefined
+        ? {}
+        : { item: readItemConstraint(raw.item, `${field}.item`) }),
+    };
+  }
+  return inputFail(`${field}.kind`, "is not a supported furnace step");
+}
+
+function readFurnaceInput(
+  inputs: Readonly<Record<string, unknown>>
+): FurnaceInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["position", "expectedBlock", "steps", "closeContainer", "timeoutMs"],
+    ["position", "expectedBlock", "steps"]
+  );
+  return {
+    position: readPosition(raw.position, "inputs.position"),
+    expectedBlock: readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
+      "furnace",
+      "blast_furnace",
+      "smoker",
+    ]),
+    steps: readArray(raw.steps, "inputs.steps", 1, 32).map((entry, index) =>
+      readFurnaceStep(entry, `inputs.steps[${index}]`)
+    ),
+    ...(raw.closeContainer === undefined
+      ? {}
+      : {
+          closeContainer: readOptionalBoolean(
+            raw.closeContainer,
+            "inputs.closeContainer"
+          )!,
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 120_000) }),
+  };
+}
+
+/* ------------------------------------------------------------------ trade */
+
+const TRADE_OFFER_FIELDS = ["input", "second", "output", "price"];
+
+interface TradeInput {
+  readonly entityId: number;
+  readonly expectedName?: string;
+  readonly offerIndex: number;
+  readonly times: number;
+  readonly expectedOffer: {
+    readonly input: MinecraftItemConstraintInput;
+    readonly second?: MinecraftItemConstraintInput;
+    readonly output: MinecraftItemConstraintInput;
+    readonly price?: number;
+  };
+  readonly timeoutMs?: number;
+}
+
+function readTradeInput(inputs: Readonly<Record<string, unknown>>): TradeInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["entityId", "expectedName", "offerIndex", "times", "expectedOffer", "timeoutMs"],
+    ["entityId", "offerIndex", "times", "expectedOffer"]
+  );
+  const offer = readObject(
+    raw.expectedOffer,
+    "inputs.expectedOffer",
+    TRADE_OFFER_FIELDS,
+    ["input", "output"]
+  );
+  return {
+    entityId: readInteger(
+      raw.entityId,
+      "inputs.entityId",
+      0,
+      Number.MAX_SAFE_INTEGER
+    ),
+    ...(raw.expectedName === undefined
+      ? {}
+      : {
+          expectedName: readRequiredString(
+            raw.expectedName,
+            "inputs.expectedName"
+          ),
+        }),
+    offerIndex: readInteger(raw.offerIndex, "inputs.offerIndex", 0, 1_000),
+    times: readInteger(raw.times, "inputs.times", 1, 64),
+    expectedOffer: {
+      input: readItemConstraint(offer.input, "inputs.expectedOffer.input"),
+      output: readItemConstraint(offer.output, "inputs.expectedOffer.output"),
+      ...(offer.second === undefined
+        ? {}
+        : {
+            second: readItemConstraint(
+              offer.second,
+              "inputs.expectedOffer.second"
+            ),
+          }),
+      ...(offer.price === undefined
+        ? {}
+        : {
+            price: readInteger(
+              offer.price,
+              "inputs.expectedOffer.price",
+              0,
+              64 * 64
+            ),
+          }),
+    },
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 120_000) }),
+  };
+}
+
+/* ------------------------------------------------------------------ anvil */
+
+interface AnvilInput {
+  readonly position: MinecraftBasePosition;
+  readonly expectedBlock: string;
+  readonly input: MinecraftSlotRefInput;
+  readonly second?: MinecraftSlotRefInput;
+  readonly rename?: string;
+  readonly destination: MinecraftSlotRefInput;
+  readonly expectedResult?: MinecraftItemConstraintInput;
+  readonly maxXpLevels?: number;
+  readonly timeoutMs?: number;
+}
+
+function readAnvilInput(inputs: Readonly<Record<string, unknown>>): AnvilInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "position",
+      "expectedBlock",
+      "input",
+      "second",
+      "rename",
+      "destination",
+      "expectedResult",
+      "maxXpLevels",
+      "timeoutMs",
+    ],
+    ["position", "expectedBlock", "input", "destination"]
+  );
+  return {
+    position: readPosition(raw.position, "inputs.position"),
+    expectedBlock: readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
+      "anvil",
+      "chipped_anvil",
+      "damaged_anvil",
+    ]),
+    input: readSlotRef(raw.input, "inputs.input"),
+    destination: readSlotRef(raw.destination, "inputs.destination"),
+    ...(raw.second === undefined
+      ? {}
+      : { second: readSlotRef(raw.second, "inputs.second") }),
+    ...(raw.rename === undefined
+      ? {}
+      : { rename: readRequiredString(raw.rename, "inputs.rename") }),
+    ...(raw.expectedResult === undefined
+      ? {}
+      : {
+          expectedResult: readItemConstraint(
+            raw.expectedResult,
+            "inputs.expectedResult"
+          ),
+        }),
+    ...(raw.maxXpLevels === undefined
+      ? {}
+      : {
+          maxXpLevels: readInteger(
+            raw.maxXpLevels,
+            "inputs.maxXpLevels",
+            0,
+            100
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 30_000) }),
+  };
+}
+
+/* ---------------------------------------------------------------- enchant */
+
+interface EnchantInput {
+  readonly position: MinecraftBasePosition;
+  readonly expectedBlock: string;
+  readonly item: MinecraftSlotRefInput;
+  readonly lapis: MinecraftSlotRefInput;
+  readonly option: number;
+  readonly destination: MinecraftSlotRefInput;
+  readonly expectedEnchantment?: string;
+  readonly maxXpLevels?: number;
+  readonly timeoutMs?: number;
+}
+
+function readEnchantInput(
+  inputs: Readonly<Record<string, unknown>>
+): EnchantInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "position",
+      "expectedBlock",
+      "item",
+      "lapis",
+      "option",
+      "destination",
+      "expectedEnchantment",
+      "maxXpLevels",
+      "timeoutMs",
+    ],
+    ["position", "expectedBlock", "item", "lapis", "option", "destination"]
+  );
+  return {
+    position: readPosition(raw.position, "inputs.position"),
+    expectedBlock: readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
+      "enchanting_table",
+    ]),
+    item: readSlotRef(raw.item, "inputs.item"),
+    lapis: readSlotRef(raw.lapis, "inputs.lapis"),
+    option: readInteger(raw.option, "inputs.option", 0, 2),
+    destination: readSlotRef(raw.destination, "inputs.destination"),
+    ...(raw.expectedEnchantment === undefined
+      ? {}
+      : {
+          expectedEnchantment: readRequiredString(
+            raw.expectedEnchantment,
+            "inputs.expectedEnchantment"
+          ),
+        }),
+    ...(raw.maxXpLevels === undefined
+      ? {}
+      : {
+          maxXpLevels: readInteger(
+            raw.maxXpLevels,
+            "inputs.maxXpLevels",
+            0,
+            100
+          ),
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 30_000) }),
+  };
+}
+
+/* ------------------------------------------------------------------ craft */
+
+interface CraftInput {
+  readonly result: MinecraftItemConstraintInput;
+  readonly executions: number;
+  readonly table?: MinecraftContainerInput;
+  readonly materials?: readonly MinecraftItemConstraintInput[];
+  readonly sourceSlots?: readonly MinecraftSlotRefInput[];
+  readonly destination: MinecraftSlotRefInput;
+  readonly recipeFingerprint?: string;
+  readonly closeContainer?: boolean;
+  readonly timeoutMs?: number;
+}
+
+function readCraftInput(inputs: Readonly<Record<string, unknown>>): CraftInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "result",
+      "executions",
+      "table",
+      "materials",
+      "sourceSlots",
+      "destination",
+      "recipeFingerprint",
+      "closeContainer",
+      "timeoutMs",
+    ],
+    ["result", "executions", "destination"]
+  );
+  return {
+    result: readItemConstraint(raw.result, "inputs.result"),
+    executions: readInteger(raw.executions, "inputs.executions", 1, 64),
+    destination: readSlotRef(raw.destination, "inputs.destination"),
+    ...(raw.table === undefined
+      ? {}
+      : { table: readContainer(raw.table, "inputs.table") }),
+    ...(raw.materials === undefined
+      ? {}
+      : {
+          materials: readArray(raw.materials, "inputs.materials", 1, 16).map(
+            (entry, index) =>
+              readItemConstraint(entry, `inputs.materials[${index}]`)
+          ),
+        }),
+    ...(raw.sourceSlots === undefined
+      ? {}
+      : {
+          sourceSlots: readArray(
+            raw.sourceSlots,
+            "inputs.sourceSlots",
+            1,
+            36
+          ).map((entry, index) =>
+            readSlotRef(entry, `inputs.sourceSlots[${index}]`)
+          ),
+        }),
+    ...(raw.recipeFingerprint === undefined
+      ? {}
+      : {
+          recipeFingerprint: readRequiredString(
+            raw.recipeFingerprint,
+            "inputs.recipeFingerprint"
+          ),
+        }),
+    ...(raw.closeContainer === undefined
+      ? {}
+      : {
+          closeContainer: readOptionalBoolean(
+            raw.closeContainer,
+            "inputs.closeContainer"
+          )!,
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 120_000) }),
+  };
+}
+
+/* ------------------------------------------------------------- templates */
+
+const POSITION_OF_SELF = (
+  receipt: MinecraftActionResult
+): Record<string, unknown> => {
+  const effect = (receipt.observedEffects ?? []).find(
+    (entry) => entry.kind === "self.position"
+  );
+  const observed = effect?.observed;
+  if (!isRecord(observed)) return {};
+  const point = isRecord(observed.end) ? observed.end : observed;
+  if (
+    typeof point.x !== "number" ||
+    typeof point.y !== "number" ||
+    typeof point.z !== "number"
+  ) {
+    return {};
+  }
+  return { position: { x: point.x, y: point.y, z: point.z } };
+};
+
+export function createActionTemplates(
+  actions: MinecraftActionPort
+): readonly MinecraftBaseTemplate[] {
+  return Object.freeze([
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/look",
+      implementationId: "minecraft.base.look",
+      operationName: "Turn to exact angles",
+      noun: "view angles",
+      preconditions: ["the body is connected and its view is readable"],
+      inputConstraints: {
+        yaw: "finite radians",
+        pitch: "radians in [-PI/2, PI/2]",
+        timeoutMs: TIMEOUT(8_000),
+      },
+      evidence: [
+        "the B05 action receipt with observed yaw/pitch readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readLookInput,
+      invoke: (input, request) =>
+        actions.look({
+          yaw: input.yaw,
+          pitch: input.pitch,
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (_input, receipt) => ({
+        ...(typeof receipt.inputs.yaw === "number"
+          ? { yaw: receipt.inputs.yaw }
+          : {}),
+        ...(typeof receipt.inputs.pitch === "number"
+          ? { pitch: receipt.inputs.pitch }
+          : {}),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/press_keys",
+      implementationId: "minecraft.base.press_keys",
+      operationName: "Hold exact control keys",
+      noun: "control keys",
+      preconditions: [
+        "the body is connected and control state is readable",
+        "at least one allowlisted key is requested for a bounded duration",
+      ],
+      inputConstraints: {
+        keys: "forward/back/left/right/jump/sprint/sneak booleans",
+        durationMs: "50–10000 ms",
+        timeoutMs: TIMEOUT(12_000),
+      },
+      evidence: [
+        "the B05 action receipt with control release readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readPressKeysInput,
+      invoke: (input, request) =>
+        actions.pressKeys({
+          keys: input.keys as never,
+          durationMs: input.durationMs,
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (_input, receipt) => ({
+        ...POSITION_OF_SELF(receipt),
+        ...(receipt.controlState === null
+          ? {}
+          : { keysReleased: receipt.controlState.releaseConfirmed === true }),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/walk_waypoints",
+      implementationId: "minecraft.base.walk_waypoints",
+      operationName: "Walk bounded feet waypoints",
+      noun: "waypoints",
+      preconditions: [
+        "the body is grounded and its position is readable",
+        "waypoints are absolute feet cells at the start height is not required; the B05 walker stops on blocked or unsafe terrain",
+      ],
+      inputConstraints: {
+        waypoints: "1–16 absolute feet positions",
+        maxDurationMs: "100–5000 ms",
+        timeoutMs: TIMEOUT(8_000),
+      },
+      evidence: [
+        "the B05 action receipt with measured waypoint progress",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readWalkWaypointsInput,
+      invoke: (input, request) =>
+        actions.walkWaypoints({
+          waypoints: input.waypoints,
+          ...(input.maxDurationMs === undefined
+            ? {}
+            : { maxDurationMs: input.maxDurationMs }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input, receipt) => ({
+        ...POSITION_OF_SELF(receipt),
+        ...(receipt.waypointProgress === undefined
+          ? {}
+          : {
+              reached: receipt.waypointProgress.reached,
+              total: receipt.waypointProgress.total,
+            }),
+        ...(receipt.waypointProgress === undefined
+          ? { total: input.waypoints.length }
+          : {}),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/interact",
+      implementationId: "minecraft.base.interact",
+      operationName: "Interact with one exact target",
+      noun: "interaction",
+      preconditions: [
+        "the target block or entity is loaded and readable",
+        "the supplied item is held exactly or the hand is explicitly empty",
+      ],
+      inputConstraints: {
+        target: "block position or entity id",
+        item: "item name, or emptyHand=true",
+        inventorySlot: "0–45",
+        timeoutMs: TIMEOUT(10_000),
+      },
+      evidence: [
+        "the B05 action receipt bound to the exact target",
+        "before/after target readback when observable",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readInteractInput,
+      invoke: (input, request) =>
+        actions.interact({
+          target: input.target,
+          item: input.item,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({
+        targetKind: input.target.kind,
+        ...(input.target.kind === "block"
+          ? { position: input.target.position }
+          : { entityId: input.target.entityId }),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/use_item",
+      implementationId: "minecraft.base.use_item",
+      operationName: "Use one exact item",
+      noun: "item use",
+      preconditions: [
+        "the supplied item and optional slot exist",
+        "the target is self or a loaded, readable block",
+      ],
+      inputConstraints: {
+        item: "inventory item name",
+        inventorySlot: "0–45",
+        target: "self or exact block position",
+        timeoutMs: TIMEOUT(10_000),
+      },
+      evidence: [
+        "the B05 action receipt bound to the exact item and target",
+        "observable inventory or target readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readUseItemInput,
+      invoke: (input, request) =>
+        actions.useItem({
+          item: input.item,
+          target: input.target,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input, receipt) => ({
+        item: input.item,
+        ...POSITION_OF_SELF(receipt),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/use_item_hold",
+      implementationId: "minecraft.base.use_item_hold",
+      operationName: "Hold one exact item in use",
+      noun: "held item use",
+      preconditions: [
+        "the supplied item and optional slot exist",
+        "the hold duration is bounded",
+      ],
+      inputConstraints: {
+        item: "inventory item name",
+        inventorySlot: "0–45",
+        durationMs: "50–30000 ms",
+        timeoutMs: TIMEOUT(32_000),
+      },
+      evidence: [
+        "the B05 action receipt with before/after held-item readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readUseItemHoldInput,
+      invoke: (input, request) =>
+        actions.useItemHold({
+          item: input.item,
+          durationMs: input.durationMs,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({ item: input.item, durationMs: input.durationMs }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/hit_entity",
+      implementationId: "minecraft.base.hit_entity",
+      operationName: "Hit one exact entity",
+      noun: "attack",
+      preconditions: [
+        "the target entity is loaded and its identity is readable",
+        "when expectedName is supplied it matches before the attack",
+      ],
+      inputConstraints: {
+        entityId: "non-negative integer",
+        expectedName: "observed entity name",
+        timeoutMs: TIMEOUT(5_000),
+      },
+      evidence: [
+        "the B05 action receipt for one attack",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readHitEntityInput,
+      invoke: (input, request) =>
+        actions.hitEntity({
+          entityId: input.entityId,
+          ...(input.expectedName === undefined
+            ? {}
+            : { expectedName: input.expectedName }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({ entityId: input.entityId }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/equip",
+      implementationId: "minecraft.base.equip",
+      operationName: "Equip one exact item",
+      noun: "equipment",
+      preconditions: [
+        "the supplied item and optional slot exist",
+        "the destination slot is one of hand/off-hand/head/torso/legs/feet",
+      ],
+      inputConstraints: {
+        item: "inventory item name",
+        destination: "hand | off-hand | head | torso | legs | feet",
+        inventorySlot: "0–45",
+        timeoutMs: TIMEOUT(5_000),
+      },
+      evidence: [
+        "the B05 action receipt with destination-slot readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readEquipInput,
+      invoke: (input, request) =>
+        actions.equip({
+          item: input.item,
+          destination: input.destination as never,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({ item: input.item, destination: input.destination }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/dismount",
+      implementationId: "minecraft.base.dismount",
+      operationName: "Dismount the current vehicle",
+      noun: "dismount",
+      preconditions: ["the body is riding a vehicle"],
+      inputConstraints: { timeoutMs: TIMEOUT(5_000) },
+      evidence: [
+        "the B05 action receipt with vehicle readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readDismountInput,
+      invoke: (input, request) =>
+        actions.dismount({
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (_input, receipt) => POSITION_OF_SELF(receipt),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/window_click",
+      implementationId: "minecraft.base.window_click",
+      operationName: "Apply one exact window click",
+      noun: "window click",
+      preconditions: [
+        "a window is open and the slot is readable",
+        "when expectedItem is supplied the slot must match before the click",
+      ],
+      inputConstraints: {
+        slot: "{namespace: window|player, slot}",
+        button: "0–1",
+        mode: "0–4",
+        expectedItem: "observed item constraint",
+        timeoutMs: TIMEOUT(10_000),
+      },
+      evidence: [
+        "the B05 action receipt with window facts",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readWindowClickInput,
+      invoke: (input, request) =>
+        actions.windowClick({
+          slot: input.slot,
+          button: input.button as 0 | 1,
+          mode: input.mode as 0 | 1 | 2 | 3 | 4,
+          ...(input.expectedItem === undefined
+            ? {}
+            : { expectedItem: input.expectedItem }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (_input, receipt) => ({
+        ...(receipt.window?.windowId === undefined
+          ? {}
+          : { windowId: receipt.window.windowId }),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/transfer",
+      implementationId: "minecraft.base.transfer",
+      operationName: "Transfer an exact item count",
+      noun: "transfer",
+      preconditions: [
+        "the exact source and destination slots are readable",
+        "when a container is supplied it is open or opens at the exact position",
+      ],
+      inputConstraints: {
+        source: "{namespace, slot}",
+        destination: "{namespace, slot}",
+        count: "1–4096",
+        item: "observed item constraint",
+        container: "exact block position plus expectedBlock",
+        cursorReturnSlot: "{namespace, slot}",
+        closeContainer: "boolean",
+        timeoutMs: TIMEOUT(30_000),
+      },
+      evidence: [
+        "the B05 action receipt with slot-level window evidence",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readTransferInput,
+      invoke: (input, request) =>
+        actions.transfer({
+          source: input.source,
+          destination: input.destination,
+          count: input.count,
+          ...(input.item === undefined ? {} : { item: input.item }),
+          ...(input.container === undefined ? {} : { container: input.container }),
+          ...(input.cursorReturnSlot === undefined
+            ? {}
+            : { cursorReturnSlot: input.cursorReturnSlot }),
+          ...(input.closeContainer === undefined
+            ? {}
+            : { closeContainer: input.closeContainer }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (_input, receipt) => ({
+        ...(receipt.window?.windowId === undefined
+          ? {}
+          : { windowId: receipt.window.windowId }),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/toss",
+      implementationId: "minecraft.base.toss",
+      operationName: "Toss an exact item count",
+      noun: "toss",
+      preconditions: [
+        "the exact slot is readable",
+        "the requested count is exact and bounded",
+      ],
+      inputConstraints: {
+        slot: "{namespace, slot}",
+        count: "1–4096",
+        item: "observed item constraint",
+        timeoutMs: TIMEOUT(10_000),
+      },
+      evidence: [
+        "the B05 action receipt with inventory readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readTossInput,
+      invoke: (input, request) =>
+        actions.toss({
+          slot: input.slot,
+          count: input.count,
+          ...(input.item === undefined ? {} : { item: input.item }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({
+        ...(input.item === undefined ? {} : { item: input.item.name }),
+        count: input.count,
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/merge",
+      implementationId: "minecraft.base.merge",
+      operationName: "Merge one exact item into a slot",
+      noun: "merge",
+      preconditions: [
+        "all explicit source slots and the destination are readable",
+        "the supplied item identity matches every moved stack",
+      ],
+      inputConstraints: {
+        sources: "1–36 explicit slots",
+        destination: "{namespace, slot}",
+        item: "observed item constraint",
+        container: "exact block position plus expectedBlock",
+        closeContainer: "boolean",
+        timeoutMs: TIMEOUT(30_000),
+      },
+      evidence: [
+        "the B05 action receipt with slot-level window evidence",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readMergeInput,
+      invoke: (input, request) =>
+        actions.merge({
+          sources: input.sources,
+          destination: input.destination,
+          item: input.item,
+          ...(input.container === undefined ? {} : { container: input.container }),
+          ...(input.closeContainer === undefined
+            ? {}
+            : { closeContainer: input.closeContainer }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (_input, receipt) => ({
+        ...(receipt.window?.windowId === undefined
+          ? {}
+          : { windowId: receipt.window.windowId }),
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/furnace",
+      implementationId: "minecraft.base.furnace",
+      operationName: "Operate one exact furnace",
+      noun: "furnace operation",
+      preconditions: [
+        "the exact furnace block matches expectedBlock and is in reach",
+        "every step names its exact source/destination slots and item constraints",
+      ],
+      inputConstraints: {
+        position: "integer x/y/z",
+        expectedBlock: "furnace | blast_furnace | smoker",
+        steps: "1–32 explicit put/wait/take steps",
+        closeContainer: "boolean",
+        timeoutMs: TIMEOUT(120_000),
+      },
+      evidence: [
+        "the B05 action receipt with furnace window evidence per step",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readFurnaceInput,
+      invoke: (input, request) =>
+        actions.furnace({
+          position: input.position,
+          expectedBlock: input.expectedBlock as never,
+          steps: input.steps as never,
+          ...(input.closeContainer === undefined
+            ? {}
+            : { closeContainer: input.closeContainer }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({ position: input.position }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/trade",
+      implementationId: "minecraft.base.trade",
+      operationName: "Execute one exact trade offer",
+      noun: "trade",
+      preconditions: [
+        "the exact villager entity is loaded and its offers are readable",
+        "the live offer still matches the caller-supplied expectation",
+      ],
+      inputConstraints: {
+        entityId: "non-negative integer",
+        expectedName: "observed entity name",
+        offerIndex: "0–1000",
+        times: "1–64",
+        expectedOffer: "input/second/output item constraints and optional price",
+        timeoutMs: TIMEOUT(120_000),
+      },
+      evidence: [
+        "the B05 action receipt with trade window evidence",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readTradeInput,
+      invoke: (input, request) =>
+        actions.trade({
+          entityId: input.entityId,
+          ...(input.expectedName === undefined
+            ? {}
+            : { expectedName: input.expectedName }),
+          offerIndex: input.offerIndex,
+          times: input.times,
+          expectedOffer: input.expectedOffer,
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({
+        entityId: input.entityId,
+        offerIndex: input.offerIndex,
+      }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/anvil",
+      implementationId: "minecraft.base.anvil",
+      operationName: "Operate one exact anvil",
+      noun: "anvil operation",
+      preconditions: [
+        "the exact anvil block matches expectedBlock and is in reach",
+        "the authorized XP level bound is respected",
+      ],
+      inputConstraints: {
+        position: "integer x/y/z",
+        expectedBlock: "anvil | chipped_anvil | damaged_anvil",
+        input: "{namespace, slot}",
+        second: "{namespace, slot}",
+        rename: "string",
+        destination: "{namespace, slot}",
+        expectedResult: "observed item constraint",
+        maxXpLevels: "0–100",
+        timeoutMs: TIMEOUT(30_000),
+      },
+      evidence: [
+        "the B05 action receipt with anvil window evidence",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readAnvilInput,
+      invoke: (input, request) =>
+        actions.anvil({
+          position: input.position,
+          expectedBlock: input.expectedBlock as never,
+          input: input.input,
+          destination: input.destination,
+          ...(input.second === undefined ? {} : { second: input.second }),
+          ...(input.rename === undefined ? {} : { rename: input.rename }),
+          ...(input.expectedResult === undefined
+            ? {}
+            : { expectedResult: input.expectedResult }),
+          ...(input.maxXpLevels === undefined
+            ? {}
+            : { maxXpLevels: input.maxXpLevels }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({ position: input.position }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/enchant",
+      implementationId: "minecraft.base.enchant",
+      operationName: "Operate one exact enchanting table",
+      noun: "enchanting operation",
+      preconditions: [
+        "the exact enchanting table matches expectedBlock and is in reach",
+        "the chosen option is 0–2 and the authorized XP level bound is respected",
+      ],
+      inputConstraints: {
+        position: "integer x/y/z",
+        expectedBlock: "enchanting_table",
+        item: "{namespace, slot}",
+        lapis: "{namespace, slot}",
+        option: "0–2",
+        destination: "{namespace, slot}",
+        expectedEnchantment: "enchantment id",
+        maxXpLevels: "0–100",
+        timeoutMs: TIMEOUT(30_000),
+      },
+      evidence: [
+        "the B05 action receipt with enchanting window evidence",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readEnchantInput,
+      invoke: (input, request) =>
+        actions.enchant({
+          position: input.position,
+          expectedBlock: input.expectedBlock as never,
+          item: input.item,
+          lapis: input.lapis,
+          option: input.option as 0 | 1 | 2,
+          destination: input.destination,
+          ...(input.expectedEnchantment === undefined
+            ? {}
+            : { expectedEnchantment: input.expectedEnchantment }),
+          ...(input.maxXpLevels === undefined
+            ? {}
+            : { maxXpLevels: input.maxXpLevels }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (input) => ({ position: input.position }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/craft",
+      implementationId: "minecraft.base.craft",
+      operationName: "Execute one exact crafting recipe",
+      noun: "crafting",
+      preconditions: [
+        "the exact result identity and executions are supplied",
+        "when materials/slots/table are supplied they are readable and still match",
+      ],
+      inputConstraints: {
+        result: "observed item constraint",
+        executions: "1–64",
+        table: "exact block position plus expectedBlock",
+        materials: "0–16 item constraints",
+        sourceSlots: "0–36 explicit slots",
+        destination: "{namespace, slot}",
+        recipeFingerprint: "recipe identity when ambiguous",
+        closeContainer: "boolean",
+        timeoutMs: TIMEOUT(120_000),
+      },
+      evidence: [
+        "the B05 action receipt with crafting window evidence",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readCraftInput,
+      invoke: (input, request) =>
+        actions.craft({
+          result: input.result,
+          executions: input.executions,
+          destination: input.destination,
+          ...(input.table === undefined ? {} : { table: input.table }),
+          ...(input.materials === undefined
+            ? {}
+            : { materials: input.materials }),
+          ...(input.sourceSlots === undefined
+            ? {}
+            : { sourceSlots: input.sourceSlots }),
+          ...(input.recipeFingerprint === undefined
+            ? {}
+            : { recipeFingerprint: input.recipeFingerprint }),
+          ...(input.closeContainer === undefined
+            ? {}
+            : { closeContainer: input.closeContainer }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        }),
+      output: (_input, receipt) => POSITION_OF_SELF(receipt),
+    }),
+  ]);
+}

@@ -1,0 +1,162 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.craft.recipe.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "result": {
+        "type": "object",
+        "fields": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number"
+          },
+          "metadata": {
+            "type": "number"
+          },
+          "nbtHash": {
+            "type": "string"
+          },
+          "durabilityUsed": {
+            "type": "number"
+          },
+          "customName": {
+            "type": "string"
+          },
+          "enchants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32
+          }
+        },
+        "optional": [
+          "count",
+          "metadata",
+          "nbtHash",
+          "durabilityUsed",
+          "customName",
+          "enchants"
+        ]
+      },
+      "executions": {
+        "type": "number"
+      },
+      "table": {
+        "type": "object",
+        "fields": {
+          "position": {
+            "type": "object",
+            "fields": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "expectedBlock": {
+            "type": "string"
+          }
+        }
+      },
+      "materials": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "name": {
+              "type": "string"
+            },
+            "count": {
+              "type": "number"
+            },
+            "metadata": {
+              "type": "number"
+            },
+            "nbtHash": {
+              "type": "string"
+            },
+            "durabilityUsed": {
+              "type": "number"
+            },
+            "customName": {
+              "type": "string"
+            },
+            "enchants": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32
+            }
+          },
+          "optional": [
+            "count",
+            "metadata",
+            "nbtHash",
+            "durabilityUsed",
+            "customName",
+            "enchants"
+          ]
+        },
+        "maxItems": 16
+      },
+      "sourceSlots": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "namespace": {
+              "type": "string"
+            },
+            "slot": {
+              "type": "number"
+            }
+          }
+        },
+        "maxItems": 36
+      },
+      "destination": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "number"
+          }
+        }
+      },
+      "recipeFingerprint": {
+        "type": "string"
+      },
+      "closeContainer": {
+        "type": "boolean"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "table",
+      "materials",
+      "sourceSlots",
+      "recipeFingerprint",
+      "closeContainer",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

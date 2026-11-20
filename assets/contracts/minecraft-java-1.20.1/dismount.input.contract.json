@@ -1,0 +1,20 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.vehicle.dismount.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

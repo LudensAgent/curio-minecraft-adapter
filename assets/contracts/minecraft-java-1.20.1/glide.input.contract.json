@@ -1,0 +1,50 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.glide.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "target": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "arrivalRadius": {
+        "type": "number"
+      },
+      "rockets": {
+        "type": "object",
+        "fields": {
+          "allow": {
+            "type": "boolean"
+          },
+          "max": {
+            "type": "number"
+          }
+        }
+      },
+      "maxDurationMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "arrivalRadius",
+      "rockets",
+      "maxDurationMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

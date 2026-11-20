@@ -25,6 +25,7 @@ import type {
 } from "@ludens/composition/adapter-module";
 import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
 import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
+import type { AdapterSpatialOptions } from "@ludens/composition/adapter-module";
 import type { GameAdapterPort } from "@ludens/core/extensions";
 import type {
   GameEventNormalizer,
@@ -53,8 +54,15 @@ import type { MinecraftBaseActionImplementation } from "./operations/port.ts";
 import { mapMinecraftSnapshotToBatches } from "./observations/intake.ts";
 import {
   createMinecraftSpatialMemory,
+  MINECRAFT_SPATIAL_FRAME_ID,
+  MINECRAFT_SPATIAL_FRAME_REVISION,
+  MINECRAFT_SPATIAL_PROVIDER_ID,
   type MinecraftSpatialMemory,
 } from "./spatial/index.ts";
+import { createMinecraftNavigation } from "./navigation/index.ts";
+import type { MinecraftNavigation } from "./navigation/types.ts";
+import { createMinecraftCapabilities } from "./capabilities/index.ts";
+import type { MinecraftCapabilities } from "./capabilities/types.ts";
 
 export const MINECRAFT_MODULE_ID = "@ludens/minecraft-adapter";
 export const MINECRAFT_RUNTIME_VERSION = minecraftAdapterManifest.extensionVersion;
@@ -123,6 +131,31 @@ export interface MinecraftAdapterModuleOptions {
    * to the unsupported list instead of fabricating the capability.
    */
   readonly spatial?: boolean;
+  /**
+   * Static spatial read window for the L5 spatial resource provider. The
+   * provider is configured per Session and the current L5.4 provider has no
+   * dynamic recenter, so a deployment should choose a window covering the
+   * area it intends to expose. Defaults to a bounded window around the world
+   * origin.
+   */
+  readonly spatialReadWindow?: {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  };
+}
+
+const DEFAULT_SPATIAL_READ_WINDOW = {
+  min: [-16, -64, -16] as const,
+  max: [16, 128, 16] as const,
+};
+
+function spatialFrameRef() {
+  return {
+    providerId: MINECRAFT_SPATIAL_PROVIDER_ID,
+    resourceType: "spatial-frame",
+    resourceId: MINECRAFT_SPATIAL_FRAME_ID,
+    revision: MINECRAFT_SPATIAL_FRAME_REVISION,
+  };
 }
 
 function templateFor(
@@ -295,7 +328,50 @@ class Host implements MinecraftAdapterHost {
     // The templates are created once over a lazy action view: behavior is
     // shared, while the owner that executes it may be replaced on reconnect.
     const actions = lazyActionPort(() => this.owner.actions);
-    const templates = createMinecraftBaseTemplates({ actions });
+    // Navigation and capabilities are owner-scoped and may depend on the
+    // spatial backend created right after the owner; keep them lazy. This
+    // closure is recreated with every owner, so its cache is owner-scoped.
+    let navigationValue: MinecraftNavigation | undefined;
+    const navigation = (): MinecraftNavigation | undefined => {
+      if (navigationValue !== undefined) return navigationValue;
+      const spatial = this.spatial;
+      if (spatial === undefined) return undefined;
+      navigationValue = createMinecraftNavigation({
+        body: this.owner,
+        spatial,
+        now: this.clock,
+      });
+      return navigationValue;
+    };
+    let capabilityValue: MinecraftCapabilities | undefined;
+    const capabilities = (): MinecraftCapabilities | undefined => {
+      if (capabilityValue !== undefined) return capabilityValue;
+      const nav = navigation();
+      capabilityValue = createMinecraftCapabilities({
+        body: this.owner,
+        ...(nav === undefined ? {} : { navigation: nav }),
+        ...(this.spatial === undefined ? {} : { spatial: this.spatial }),
+        now: this.clock,
+      });
+      return capabilityValue;
+    };
+    const templates = createMinecraftBaseTemplates({
+      actions,
+      navigation,
+      capabilities,
+      environment: () => {
+        const identity = this.owner.readEnvironmentIdentity();
+        return {
+          worldIdentity: identity.worldIdentity,
+          worldGeneration: this.input.worldIdentity.generation,
+          dimension: identity.dimension,
+          sourceEpoch: identity.sourceEpoch,
+          environmentRevision: identity.environmentRevision,
+          ownerId: identity.ownerId,
+        };
+      },
+      now: this.clock,
+    });
     const implementations = bindImplementations(
       this.input.baseImplementations.entries,
       templates
@@ -645,6 +721,37 @@ export function createMinecraftAdapterModule(
         severity: "severe",
       },
     ],
+    ...(spatial
+      ? {
+          spatialFor: ({
+            dimension,
+          }: {
+            readonly dimension?: string;
+          }): AdapterSpatialOptions | undefined => {
+            if (dimension === undefined) return undefined;
+            const frameRef = spatialFrameRef();
+            const window =
+              options.spatialReadWindow ?? DEFAULT_SPATIAL_READ_WINDOW;
+            return {
+              space: {
+                spaceId: dimension,
+                representation: "voxel-3d",
+                frameRef,
+              },
+              target: {
+                kind: "metric-window",
+                bounds: {
+                  kind: "bounds-3d",
+                  frameRef,
+                  min: [...window.min] as [number, number, number],
+                  max: [...window.max] as [number, number, number],
+                },
+              },
+              sourceProviderId: MINECRAFT_SPATIAL_PROVIDER_ID,
+            };
+          },
+        }
+      : {}),
     async createHost(input: AdapterHostInput): Promise<GameAdapterHost> {
       return new Host(
         input,

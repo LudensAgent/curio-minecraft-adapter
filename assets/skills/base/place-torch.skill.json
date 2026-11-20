@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "block.place_torch",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Place an exact torch at the caller-supplied cell and support face with an explicit edit authorization. It does not choose the position or substitute another light source.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.block.place_torch.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.block.place_torch.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.place_torch",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/place_torch",
+    "implementationId": "minecraft.base.place_torch",
+    "implementationVersion": "1.0.0"
+  }
+}

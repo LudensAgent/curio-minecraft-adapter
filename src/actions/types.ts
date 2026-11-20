@@ -37,7 +37,9 @@ export type MinecraftActionType =
   | "furnace_operate"
   | "trade_offer"
   | "anvil_operate"
-  | "enchant_operate";
+  | "enchant_operate"
+  /** A B09/B10 capability operation projected into a B05-shaped receipt. */
+  | "capability";
 
 export type MinecraftActionStatus =
   | "completed"

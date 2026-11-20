@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "item.transfer",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Move an exact item count between two caller-specified slots, optionally opening the exact container. The adapter never chooses an amount, source, or destination.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.item.transfer.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.item.transfer.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.transfer",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/transfer",
+    "implementationId": "minecraft.base.transfer",
+    "implementationVersion": "1.0.0"
+  }
+}

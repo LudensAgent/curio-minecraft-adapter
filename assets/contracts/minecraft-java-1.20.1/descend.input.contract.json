@@ -1,0 +1,37 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.descend.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "target": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "maxDrop": {
+        "type": "number"
+      },
+      "maxDurationMs": {
+        "type": "number"
+      }
+    },
+    "optional": [
+      "maxDurationMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}
