@@ -751,25 +751,30 @@ import { preflightPackage } from "./preflight.ts";
 const manifestUrl = new URL(
   import.meta.resolve("@ludens/minecraft-adapter/assets/ludens.game.json")
 );
-const packageRootUrl = new URL("../", manifestUrl);
+const assetRootUrl = new URL("./", manifestUrl);
+const packageRootUrl = new URL("../", assetRootUrl);
+const assetRoot = fileURLToPath(assetRootUrl);
 const packageRoot = fileURLToPath(packageRootUrl);
 const manifest = JSON.parse(await readFile(manifestUrl, "utf8"));
 
 // 1. Trusted preflight: package identity, path escape, size and SHA-256.
+//    The runtime artifact must live inside assetRoot; a deployment stages the
+//    built entry beside the assets (for example assets/runtime/index.js).
 const preflight = await preflightPackage({
-  assetRoot: packageRoot,
-  manifestPath: "assets/ludens.game.json",
-  manifestSchemaPath: "schema/ludens-game-manifest.schema.json",
+  assetRoot,
+  manifestPath: "ludens.game.json",
+  manifestSchemaPath: `${packageRoot}/schema/ludens-game-manifest.schema.json`,
   coreView,          // trusted Core adapter view
   allowedBuiltins,   // trusted composition allowlist
-  runtimeArtifactPath: "dist/index.js",
+  runtimeArtifactPath: "runtime/index.js",
   installedPackages: [],
   installedContracts: [],
 });
 if (!preflight.ok) throw new Error(JSON.stringify(preflight.diagnostics));
 const validatedPaths = new Set(preflight.plan.assets.map((asset) => asset.path));
 
-// 2. Load only paths the preflight accepted, resolved from the package root.
+// 2. Load only paths the preflight accepted, resolved from the asset root
+//    (the directory that holds ludens.game.json).
 const assets = [];
 for (const declaration of manifest.assets.knowledge) {
   if (!validatedPaths.has(declaration.path)) {
@@ -777,7 +782,7 @@ for (const declaration of manifest.assets.knowledge) {
   }
   assets.push({
     ...declaration,
-    content: await readFile(new URL(declaration.path, packageRootUrl), "utf8"),
+    content: await readFile(new URL(declaration.path, assetRootUrl), "utf8"),
   });
 }
 
@@ -1043,7 +1048,8 @@ The package builds ESM JavaScript and declarations into `dist/`:
 - `./assets/ludens.game.json`: the declaration asset, usable with
   `import.meta.resolve` and `fs.readFile`
 - `./assets/knowledge/minecraft-java-1.20.1/*`: the packaged knowledge
-  documents (read by path from the package root; the manifest is the index)
+  documents (manifest paths are relative to the directory holding
+  `ludens.game.json`, i.e. `assets/`; the manifest is the index)
 - `./assets/contracts/minecraft-java-1.20.1/*`: the six L3 data contracts for
   the Base Skills
 - `./assets/skills/base/*`: the three authoritative Base Skill declarations
@@ -1078,30 +1084,35 @@ the 1.20.1 block-state collision shapes used by the navigation entry. To build t
 package from fixed artifacts:
 
 ```bash
-# 1. B02 contracts (capabilities/core/cognitive-resources/execution) at d433b7a.
+# 1. All framework contracts at the pinned integration/framework commit:
+#    capabilities, cognitive-resources, execution, core and composition.
+#    The L5.4 spatial contracts are already part of cognitive-resources.
 node scripts/build-contract-artifacts.mjs
 
-# 2. L5.4 spatial contracts at 8e45ea7 (a single-package artifact).
-node scripts/build-contract-artifacts.mjs   --sha 8e45ea7c939c0a580b54a61117029f6c1883e817   --packages cognitive-resources --out ../_b08-spatial-contracts
-
-# 3. Combine: copy the B02 packages and the new cognitive-resources package
-#    into ../_b08-contracts, then install the backend tarball with npm.
+# 2. Compile the adapter against those artifacts.
 npm run build
 ```
 
 `scripts/build-contract-artifacts.mjs` reads a `git archive` of a fixed Ludens
 commit, never modifies the Ludens checkout, and writes outside either
-repository. `scripts/build-package.mjs` prefers `../_b08-contracts` and falls
-back to `../_b02-contracts-build`; set `LUDENS_CONTRACTS_DIR` to override. It
-installs the artifacts into `node_modules/@ludens/` so module resolution is the
-same as a consumer's. The generated `tsconfig.build.generated.json` is ignored.
+repository. One artifact set supplies every package, including the
+`GameAdapterModule` contract and the conformance suite; the former
+`_b08-contracts` overlay is no longer needed. `scripts/build-package.mjs`
+reads `../_b02-contracts-build` by default; set `LUDENS_CONTRACTS_DIR` to
+override. It installs the artifacts into `node_modules/@ludens/` so module
+resolution is the same as a consumer's. The generated
+`tsconfig.build.generated.json` is ignored.
 
-`npm run typecheck` maps `@ludens/core`, `@ludens/execution` and
-`@ludens/capabilities` to a sibling Ludens checkout through `tsconfig.json`
-`paths`; that bridge is development-only. `@ludens/cognitive-resources` is
-resolved from the installed fixed artifact because the spatial contracts must
-be the same declarations the runtime consumes. `npm test` uses installed
-packages and does not need the sibling path bridge.
+`npm run typecheck` maps `@ludens/core`, `@ludens/execution`,
+`@ludens/capabilities` and `@ludens/composition` to a sibling Ludens checkout
+through `tsconfig.json` `paths`; that bridge is development-only and follows
+whatever branch `../Ludens` currently checks out (the fixed artifact commit is
+recorded in `docs/tasks/minecraft-adapter-migration.md` §27.1). Release builds
+resolve artifacts through `LUDENS_CONTRACTS_DIR` and do not use `paths`.
+`@ludens/cognitive-resources` is resolved from the installed fixed artifact
+because the spatial contracts must be the same declarations the runtime
+consumes. `npm test` uses installed packages and does not need the sibling
+path bridge.
 
 ## Consumer-side preflight
 

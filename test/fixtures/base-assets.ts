@@ -34,6 +34,7 @@ export interface BaseAssetManifest {
   game: { supportedVersions: GameVersionRequirement };
   assets: {
     contracts: Array<{ id: string; version: string; path: string }>;
+    eventContracts: Array<{ id: string; version: string; path: string }>;
     skills: {
       base: Array<{
         path: string;
@@ -72,7 +73,7 @@ export async function readBaseAssets(): Promise<BaseAssetFixture> {
   const manifest = await readJson<BaseAssetManifest>("assets/ludens.game.json");
   const contractValues: unknown[] = [];
   for (const contract of manifest.assets.contracts) {
-    contractValues.push(await readJson(contract.path));
+    contractValues.push(await readJson(`assets/${contract.path}`));
   }
   const context = {
     skillNamespace: manifest.skillNamespace,

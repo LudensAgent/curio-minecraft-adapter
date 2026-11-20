@@ -4,7 +4,7 @@
  * commit without writing into the Ludens working tree.
  *
  * The Ludens packages currently export TypeScript source. This script exports
- * a `git archive` of the four public contract packages, compiles them in
+ * a `git archive` of the five public contract packages, compiles them in
  * dependency order into ESM JavaScript plus declarations, rewrites package
  * exports to the compiled files, and packs each result with `npm pack`.
  *
@@ -12,9 +12,9 @@
  *   node scripts/build-contract-artifacts.mjs [--out <dir>] [--ludens <dir>]
  *     [--sha <commit>] [--packages <csv>]
  *
- * `--sha` and `--packages` exist so a later batch can emit a single package
- * from another fixed Ludens commit (B08 needs the L5.4 spatial contracts) while
- * the default invocation still reproduces the B02 artifact set.
+ * `--sha` and `--packages` are diagnostic seams for reproducing one package
+ * from another fixed commit; the default invocation emits the complete set
+ * from the pinned commit.
  */
 
 import { spawnSync } from "node:child_process";
@@ -28,8 +28,8 @@ function rawArgValue(name, fallback) {
   return index === -1 ? fallback : process.argv[index + 1];
 }
 
-const LUDENS_SHA = rawArgValue("--sha", "d433b7a897c2e4852b0c23f63ea94856a3e9e6c5");
-const DEFAULT_PACKAGES = ["capabilities", "cognitive-resources", "execution", "core"];
+const LUDENS_SHA = rawArgValue("--sha", "7e916c04469458b163d3e133f7b5a1b735470aa0");
+const DEFAULT_PACKAGES = ["capabilities", "cognitive-resources", "execution", "core", "composition"];
 const requestedPackages = (() => {
   const raw = process.argv.indexOf("--packages");
   if (raw === -1) return DEFAULT_PACKAGES;

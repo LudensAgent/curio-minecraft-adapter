@@ -150,11 +150,14 @@ test("integrity covers every Base declaration and contract exactly", async () =>
   const referenced = [
     ...manifest.assets.contracts.map((entry) => entry.path),
     ...manifest.assets.skills.base.map((entry) => entry.path),
+    ...manifest.assets.eventContracts.map((entry) => entry.path),
   ];
   for (const path of referenced) {
     const entry = integrity.get(path);
     assert.ok(entry, `missing integrity entry for ${path}`);
-    const bytes = await readFile(new URL(`../${path}`, import.meta.url));
+    const bytes = await readFile(
+      new URL(`../assets/${path}`, import.meta.url)
+    );
     assert.equal(
       entry.sha256,
       `sha256:${createHash("sha256").update(bytes).digest("hex")}`
@@ -163,14 +166,13 @@ test("integrity covers every Base declaration and contract exactly", async () =>
   }
   for (const path of integrity.keys()) {
     if (
-      path.startsWith("assets/contracts/") ||
-      path.startsWith("assets/skills/")
+      path.startsWith("contracts/") || path.startsWith("skills/")
     ) {
       assert.equal(referenced.includes(path), true, `unreferenced ${path}`);
     }
   }
   for (const contract of manifest.assets.contracts) {
-    const value = await readJson<Record<string, unknown>>(contract.path);
+    const value = await readJson<Record<string, unknown>>(`assets/${contract.path}`);
     assert.deepEqual(value.ref, {
       id: contract.id,
       version: contract.version,

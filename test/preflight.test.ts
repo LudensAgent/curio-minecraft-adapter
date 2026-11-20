@@ -26,25 +26,34 @@ import {
 } from "./fixtures/preflight-harness.ts";
 
 test("production knowledge package produces a valid install plan", async () => {
-  const input: PreflightInput = {
-    assetRoot: repoRoot,
-    manifestPath: "assets/ludens.game.json",
-    manifestSchemaPath: schemaPath,
-    coreView: minecraftAdapterManifest,
-    allowedBuiltins: [
-      {
-        moduleId: "@ludens/minecraft-adapter",
-        packageId: "ludens.minecraft.java",
-        packageVersion: "0.1.0",
-        adapterId: "minecraft-mineflayer",
-        runtimeVersion: "0.1.0",
-        artifactSha256: await digest(join(repoRoot, "src/index.ts")),
-      },
-    ],
-    runtimeArtifactPath: "src/index.ts",
-    installedPackages: [],
-    installedContracts: [],
-  };
+  // The framework loader reads the manifest at packageRoot; preflight also
+  // requires the runtime artifact inside the same asset root. This test
+  // stages that preflight layout (assets + a runtime entry) rather than the
+  // packaged tarball, whose dist/ entry sits outside assets/.
+  const root = await mkdtemp(join(tmpdir(), "preflight-production-"));
+  try {
+    await cp(join(repoRoot, "assets"), root, { recursive: true });
+    const runtimePath = join(root, "runtime.js");
+    await cp(join(repoRoot, "src/index.ts"), runtimePath);
+    const input: PreflightInput = {
+      assetRoot: root,
+      manifestPath: "ludens.game.json",
+      manifestSchemaPath: schemaPath,
+      coreView: minecraftAdapterManifest,
+      allowedBuiltins: [
+        {
+          moduleId: "@ludens/minecraft-adapter",
+          packageId: "ludens.minecraft.java",
+          packageVersion: "0.1.0",
+          adapterId: "minecraft-mineflayer",
+          runtimeVersion: "0.1.0",
+          artifactSha256: await digest(runtimePath),
+        },
+      ],
+      runtimeArtifactPath: "runtime.js",
+      installedPackages: [],
+      installedContracts: [],
+    };
   const result = await preflightPackage(input);
   assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
   if (!result.ok) return;
@@ -59,7 +68,7 @@ test("production knowledge package produces a valid install plan", async () => {
     result.plan.knowledge.every(
       (entry) =>
         entry.domainId === "minecraft-java-1.20.1" &&
-        entry.path.startsWith("assets/knowledge/minecraft-java-1.20.1/")
+        entry.path.startsWith("knowledge/minecraft-java-1.20.1/")
     ),
     true
   );
@@ -97,14 +106,21 @@ test("production knowledge package produces a valid install plan", async () => {
   );
   assert.deepEqual(result.plan.skills.derived, []);
   assert.deepEqual(result.plan.observationContracts, []);
-  assert.deepEqual(result.plan.eventContracts, []);
-  assert.equal(result.plan.assets.length, 43);
-  assert.equal(result.plan.steps.length, 44);
+  assert.equal(result.plan.eventContracts.length, 1);
+  assert.equal(
+    result.plan.eventContracts[0]?.id,
+    "ludens.minecraft.java.contract.player.death"
+  );
+  assert.equal(result.plan.assets.length, 44);
+  assert.equal(result.plan.steps.length, 45);
   assert.deepEqual(
     result.plan.stages.map((stage) => stage.itemCount),
     [34, 3, 1]
   );
   assert.equal(Object.isFrozen(result.plan), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("non-empty fixture produces a deterministic plan with contracts before the Base", async (t) => {

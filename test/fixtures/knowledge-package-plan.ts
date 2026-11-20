@@ -44,7 +44,7 @@ export async function loadKnowledgePlan(
       continue;
     }
     const content = await readFile(
-      new URL(`../../${declaration.path}`, import.meta.url),
+      new URL(`../../assets/${declaration.path}`, import.meta.url),
       "utf8"
     );
     assets.push({

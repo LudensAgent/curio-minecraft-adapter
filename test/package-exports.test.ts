@@ -28,6 +28,10 @@ test("the package manifest declares compiled runtime, declarations, and assets",
     types: "./dist/index.d.ts",
     import: "./dist/index.js",
   });
+  assert.deepEqual(packageJson.exports["./module"], {
+    types: "./dist/module.d.ts",
+    import: "./dist/module.js",
+  });
   assert.deepEqual(packageJson.exports["./spatial"], {
     types: "./dist/spatial/index.d.ts",
     import: "./dist/spatial/index.js",
@@ -79,6 +83,7 @@ test("only the locked SDK, its vector type and block-state data are runtime depe
     "@ludens/core": "0.1.0",
     "@ludens/execution": "0.1.0",
     "@ludens/cognitive-resources": "0.1.0",
+    "@ludens/composition": "0.1.0",
     "curio-minecraft-3d-memory": "0.11.8",
     "better-sqlite3": "^12.0.0",
   });

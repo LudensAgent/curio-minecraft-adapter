@@ -135,7 +135,13 @@ test("manifest matches the frozen schema and the Core view", async () => {
   assert.equal(manifest.assets.skills.base.length, 3);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.deepEqual(manifest.assets.observationContracts, []);
-  assert.deepEqual(manifest.assets.eventContracts, []);
+  assert.deepEqual(manifest.assets.eventContracts, [
+    {
+      id: "ludens.minecraft.java.contract.player.death",
+      version: "1",
+      path: "contracts/minecraft-java-1.20.1/player-death.event.schema.json",
+    },
+  ]);
   assert.equal(manifest.integrity.algorithm, "sha256");
 
   assert.equal(sameCoreIdentity(minecraftAdapterManifest, manifest), true);
@@ -194,7 +200,8 @@ test("knowledge assets are declared, present, hashed and reviewable", async () =
     manifest.integrity.files.length,
     manifest.assets.knowledge.length +
       manifest.assets.contracts.length +
-      manifest.assets.skills.base.length
+      manifest.assets.skills.base.length +
+      manifest.assets.eventContracts.length
   );
   assert.equal(integrity.size, manifest.integrity.files.length);
 
@@ -214,10 +221,12 @@ test("knowledge assets are declared, present, hashed and reviewable", async () =
     );
     assert.equal(asset.sourceRevision, "1d5ded5464d6713103a57a053972053d6c58576f");
     assert.equal(asset.canonicalId.startsWith(`package:${manifest.packageId}/`), true);
-    assert.equal(asset.path.startsWith("assets/knowledge/minecraft-java-1.20.1/"), true);
+    assert.equal(asset.path.startsWith("knowledge/minecraft-java-1.20.1/"), true);
     assert.ok((asset.title ?? "").length > 0, asset.assetId);
 
-    const bytes = await readFile(new URL(`../${asset.path}`, import.meta.url));
+    const bytes = await readFile(
+      new URL(`../assets/${asset.path}`, import.meta.url)
+    );
     const entry = integrity.get(asset.path);
     assert.ok(entry, `missing integrity entry for ${asset.path}`);
     assert.equal(

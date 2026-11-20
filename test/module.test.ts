@@ -1,0 +1,424 @@
+/**
+ * F6: `GameAdapterModule` host/lease behavior over the controlled transport.
+ *
+ * These cases cover the shared host, ref-counted composition leases, the
+ * stable event source across reconnect, the observation stream, and the
+ * explicit optional spatial surface. They do not use a real server.
+ */
+
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { createLeaseManager } from "@ludens/composition/lease";
+import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+
+import {
+  createMinecraftAdapterModule,
+  minecraftAdapterModule,
+  readMinecraftModuleConnection,
+  type MinecraftAdapterHost,
+} from "../src/module.ts";
+import { createActionTransport } from "./fixtures/action-owner.ts";
+import {
+  MODULE_CONNECTION,
+  MODULE_WORLD,
+  moduleHostInput,
+} from "./fixtures/module-catalog.ts";
+
+async function waitFor(predicate: () => boolean, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+test("the production module declares the package identity and connection schema", () => {
+  assert.equal(minecraftAdapterModule.descriptor.moduleId, "@ludens/minecraft-adapter");
+  assert.equal(minecraftAdapterModule.descriptor.adapterId, "minecraft-mineflayer");
+  assert.equal(minecraftAdapterModule.descriptor.gameId, "minecraft");
+  assert.equal(minecraftAdapterModule.descriptor.runtimeVersion, "0.1.0");
+  assert.match(
+    minecraftAdapterModule.packageRoot.href,
+    /curio-minecraft-adapter\/assets\/$/
+  );
+  const schema = minecraftAdapterModule.connectionSchema as {
+    required: readonly string[];
+    properties: Record<string, unknown>;
+  };
+  assert.deepEqual(schema.required, ["host", "port", "username", "version"]);
+  assert.equal("host" in schema.properties, true);
+});
+
+test("connection input is validated once at the module boundary", () => {
+  assert.deepEqual(readMinecraftModuleConnection(MODULE_CONNECTION), MODULE_CONNECTION);
+  for (const invalid of [
+    null,
+    {},
+    { ...MODULE_CONNECTION, port: 0 },
+    { ...MODULE_CONNECTION, port: 65_536 },
+    { ...MODULE_CONNECTION, port: "25565" },
+    { ...MODULE_CONNECTION, host: "" },
+    { ...MODULE_CONNECTION, extra: true },
+  ]) {
+    assert.throws(() => readMinecraftModuleConnection(invalid));
+  }
+});
+
+test("two composition leases share one host and one connection", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-leases-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const manager = createLeaseManager(host);
+    const first = manager.acquire({ portId: "port-a", scopeId: "scope-a" });
+    const second = manager.acquire({ portId: "port-b", scopeId: "scope-b" });
+
+    const initialized = first.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+    assert.equal(host.readHealth().state, "ready");
+    assert.equal(transport.calls.length, 1);
+
+    await second.gameAdapterPort.shutdown?.();
+    assert.equal(host.readHealth().state, "ready");
+    assert.equal(transport.calls.length, 1);
+
+    await first.gameAdapterPort.shutdown?.();
+    await manager.close();
+    assert.equal(host.readHealth().state, "disconnected");
+    assert.equal(transport.calls.length, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("closing one raw lease does not close a shared host", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-raw-leases-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const first = host.openLease({ portId: "port-a", scopeId: "scope-a" });
+    const second = host.openLease({ portId: "port-b", scopeId: "scope-b" });
+    const initialized = first.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    await first.gameAdapterPort.shutdown?.();
+    await first.gameAdapterPort.shutdown?.();
+    assert.equal(host.readHealth().state, "ready");
+    await second.gameAdapterPort.shutdown?.();
+    assert.equal(host.readHealth().state, "disconnected");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("reconnect replaces the owner but keeps the source object and advances its epoch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-reconnect-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = (await module.createHost(
+      await moduleHostInput(directory, transport)
+    )) as MinecraftAdapterHost;
+    const manager = createLeaseManager(host);
+    const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    const source = host.eventSource?.source;
+    assert.ok(source);
+    const beforeEpoch = String(source.capabilities?.sourceEpoch);
+
+    transport.bots[0]!.emit("end", "test-disconnect");
+    await waitFor(
+      () => host.readHealth().state === "disconnected",
+      "the disconnect fact"
+    );
+
+    const reconnecting = host.reconnect();
+    await waitFor(() => transport.bots.length === 2, "the replacement bot");
+    transport.bots[1]!.emit("spawn");
+    await reconnecting;
+
+    assert.equal(host.eventSource?.source, source, "the source object is stable");
+    assert.notEqual(String(source.capabilities?.sourceEpoch), beforeEpoch);
+    assert.equal(host.readHealth().state, "ready");
+    assert.equal(transport.calls.length, 2);
+    assert.equal(host.hostEpoch >= 2, true);
+    const environment = await host.readEnvironmentIdentity();
+    assert.equal(
+      environment.sourceEpoch,
+      source.capabilities?.sourceEpoch
+    );
+
+    await lease.gameAdapterPort.shutdown?.();
+    await manager.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the observation stream publishes a bounded batch for a subscriber", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-observations-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const manager = createLeaseManager(host);
+    const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    const batches: WorldObservationBatch[] = [];
+    const unsubscribe = host.subscribeObservations?.((batch) => {
+      batches.push(batch);
+    });
+    assert.ok(unsubscribe);
+    assert.ok(batches.length >= 1);
+    assert.equal(batches[0]!.world.worldId, MODULE_WORLD.worldId);
+    assert.equal(batches[0]!.world.generation, MODULE_WORLD.generation);
+
+    const before = batches.length;
+    transport.bots[0]!.emit("chat", "operator", "hello");
+    await waitFor(
+      () => batches.length > before,
+      "an observation refresh after an event"
+    );
+    unsubscribe();
+
+    await lease.gameAdapterPort.shutdown?.();
+    await manager.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("spatial is exposed only when enabled and declared supported", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-spatial-"));
+  const transport = createActionTransport();
+  try {
+    const enabled = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: true,
+    });
+    const disabled = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    assert.equal(enabled.capabilities.supported.includes("spatial"), true);
+    assert.equal(disabled.capabilities.supported.includes("spatial"), false);
+    assert.equal(disabled.capabilities.unsupported.includes("spatial"), true);
+
+    // Composition passes a nested per-Session directory that does not exist
+    // yet; the host must create it before opening the spatial backend.
+    const input = await moduleHostInput(directory, transport);
+    const nested = join(directory, "adapters", "minecraft", "session-1");
+    const host = await enabled.createHost({ ...input, dataDir: nested });
+    assert.ok(host.spatialFacts);
+    const manager = createLeaseManager(host);
+    const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+    assert.equal(host.readHealth().state, "ready");
+    await lease.gameAdapterPort.shutdown?.();
+    await manager.close();
+    assert.equal(host.readHealth().state, "disconnected");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("owner events reach host subscribers and drive health", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-events-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const manager = createLeaseManager(host);
+    const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    const seen: unknown[] = [];
+    const unsubscribe = await host.eventSource!.source.subscribe((raw) => {
+      seen.push(raw);
+    });
+    transport.bots[0]!.emit("chat", "operator", "hello");
+    await waitFor(() => seen.length >= 1, "a live fact");
+    const advertised = host.eventSource!.source.capabilities?.sourceEpoch;
+    const normalized = host.eventSource!.createNormalizer("session-x").normalize(
+      seen[0]
+    );
+    assert.ok(normalized);
+    const signal = Array.isArray(normalized) ? normalized[0]! : normalized;
+    assert.equal(signal.sourceEpoch, advertised);
+    assert.equal(
+      (await host.readEnvironmentIdentity()).sourceEpoch,
+      advertised
+    );
+
+    transport.bots[0]!.emit("end", "test");
+    await waitFor(
+      () => host.readHealth().state === "disconnected",
+      "the disconnect fact"
+    );
+    unsubscribe();
+    await lease.gameAdapterPort.shutdown?.();
+    await manager.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an initialize failure marks the host failed and is rethrown", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-failed-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot() {
+        throw new Error("transport refused");
+      },
+      spatial: false,
+      initializeTimeoutMs: 100,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const lease = host.openLease({ portId: "port", scopeId: "scope" });
+    await assert.rejects(
+      lease.gameAdapterPort.initialize?.() ?? Promise.resolve()
+    );
+    assert.equal(host.readHealth().state, "failed");
+    await host.shutdown();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a closed host reopens on the next lease", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-reopen-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const manager = createLeaseManager(host);
+    const first = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = first.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+    await first.gameAdapterPort.shutdown?.();
+    await manager.close();
+    assert.equal(host.readHealth().state, "disconnected");
+
+    const reopened = host.openLease({ portId: "port", scopeId: "scope" });
+    const initializing = reopened.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 2, "the replacement bot");
+    transport.bots[1]!.emit("spawn");
+    await initializing;
+    assert.equal(host.readHealth().state, "ready");
+    await reopened.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an unknown trusted binding fails host creation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-catalog-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const input = await moduleHostInput(directory, transport);
+    await assert.rejects(
+      module.createHost({
+        ...input,
+        baseImplementations: {
+          entries: [
+            {
+              identity: {
+                registrationId: "registration:unknown",
+                providerRegistrationRevision: "revision-1",
+                bindingKey: "minecraft-mineflayer/base/unknown",
+                implementationId: "minecraft.base.unknown",
+                implementationVersion: "1.0.0",
+              },
+              async invoke() {
+                throw new Error("unused");
+              },
+            },
+          ],
+        },
+      }),
+      /no builtin template/
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("module options reach the durable operation ledger", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-options-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+      progressHistoryLimit: 4,
+      maxProgressSummaryBytes: 128,
+      containerFactStaleMs: 1_000,
+      closeTimeoutMs: 2_000,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const manager = createLeaseManager(host);
+    const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+    const environment = await host.readEnvironmentIdentity();
+    assert.equal(environment.adapterId, "minecraft-mineflayer");
+    assert.equal(environment.gameId, "minecraft");
+    assert.equal(environment.world.worldId, MODULE_WORLD.worldId);
+    assert.equal(typeof environment.sourceEpoch, "string");
+    await lease.gameAdapterPort.shutdown?.();
+    await manager.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

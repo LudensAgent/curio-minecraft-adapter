@@ -38,7 +38,7 @@ function asset(overrides: Record<string, unknown> = {}) {
   return {
     assetId: "animal-husbandry",
     domainId: DOMAIN.domainId,
-    path: "assets/knowledge/minecraft-java-1.20.1/animal-husbandry.md",
+    path: "knowledge/minecraft-java-1.20.1/animal-husbandry.md",
     mediaType: "text/markdown" as const,
     title: "Animal husbandry",
     canonicalId: `package:${PACKAGE_ID}/knowledge/minecraft-java-1.20.1/animal-husbandry`,
@@ -143,7 +143,7 @@ test("plan maps package declarations to L5 inputs and trusted composition values
   });
   const entry = plan.entries[0];
   assert.equal(entry.assetId, "animal-husbandry");
-  assert.equal(entry.path, "assets/knowledge/minecraft-java-1.20.1/animal-husbandry.md");
+  assert.equal(entry.path, "knowledge/minecraft-java-1.20.1/animal-husbandry.md");
   assert.equal(entry.input.domain.domainId, DOMAIN.domainId);
   assert.equal(entry.input.domain.authority, "community");
   assert.deepEqual(entry.input.domain.sourceProviderIds, [SOURCE_PROVIDER]);

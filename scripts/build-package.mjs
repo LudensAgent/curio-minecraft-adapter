@@ -8,8 +8,9 @@
  *
  *   LUDENS_CONTRACTS_DIR=../_b02-contracts-build npm run build
  *
- * The default prefers the B08 overlay directory (the B02 packages plus the
- * L5.4 spatial contracts) and falls back to the B02 directory. No Ludens
+ * The L5.4 spatial contracts were merged into `cognitive-resources`, so the
+ * former B08 overlay is no longer needed: one artifact set from one fixed
+ * Ludens commit supplies every package, including composition. No Ludens
  * source path or workspace alias is used for the build.
  */
 
@@ -19,14 +20,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scriptRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const defaultContractRoots = [
-  join(scriptRoot, "..", "_b08-contracts"),
-  join(scriptRoot, "..", "_b02-contracts-build"),
-];
 const contractsRoot = resolve(
   process.env.LUDENS_CONTRACTS_DIR ??
-    defaultContractRoots.find((dir) => existsSync(join(dir, "contract-artifacts.json"))) ??
-    defaultContractRoots[defaultContractRoots.length - 1]
+    join(scriptRoot, "..", "_b02-contracts-build")
 );
 const manifestPath = join(contractsRoot, "contract-artifacts.json");
 
@@ -123,6 +119,8 @@ rewriteDeclarationExtensions(join(scriptRoot, "dist"));
 for (const file of [
   "index.js",
   "index.d.ts",
+  "module.js",
+  "module.d.ts",
   "spatial/index.js",
   "spatial/index.d.ts",
   "navigation/index.js",
@@ -139,5 +137,5 @@ for (const file of [
   }
 }
 console.log(
-  "built core, spatial, navigation, capabilities, knowledge and base entries"
+  "built core, module, spatial, navigation, capabilities, knowledge and base entries"
 );

@@ -34,7 +34,7 @@
       {
         "assetId": "animal-husbandry",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/animal-husbandry.md",
+        "path": "knowledge/minecraft-java-1.20.1/animal-husbandry.md",
         "mediaType": "text/markdown",
         "title": "动物引诱、繁殖与羊毛",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/animal-husbandry",
@@ -49,7 +49,7 @@
       {
         "assetId": "beds-and-sleep",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/beds-and-sleep.md",
+        "path": "knowledge/minecraft-java-1.20.1/beds-and-sleep.md",
         "mediaType": "text/markdown",
         "title": "床、睡眠与重生点",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/beds-and-sleep",
@@ -64,7 +64,7 @@
       {
         "assetId": "blazes-and-fortresses",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/blazes-and-fortresses.md",
+        "path": "knowledge/minecraft-java-1.20.1/blazes-and-fortresses.md",
         "mediaType": "text/markdown",
         "title": "下界要塞、烈焰人和烈焰棒",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/blazes-and-fortresses",
@@ -79,7 +79,7 @@
       {
         "assetId": "boats",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/boats.md",
+        "path": "knowledge/minecraft-java-1.20.1/boats.md",
         "mediaType": "text/markdown",
         "title": "船",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/boats",
@@ -94,7 +94,7 @@
       {
         "assetId": "brewing-and-potions",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/brewing-and-potions.md",
+        "path": "knowledge/minecraft-java-1.20.1/brewing-and-potions.md",
         "mediaType": "text/markdown",
         "title": "酿造、抗火与缓降药水",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/brewing-and-potions",
@@ -109,7 +109,7 @@
       {
         "assetId": "combat-and-survival",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/combat-and-survival.md",
+        "path": "knowledge/minecraft-java-1.20.1/combat-and-survival.md",
         "mediaType": "text/markdown",
         "title": "战斗反馈、格挡与饥饿恢复",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/combat-and-survival",
@@ -124,7 +124,7 @@
       {
         "assetId": "crafting-and-smelting",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/crafting-and-smelting.md",
+        "path": "knowledge/minecraft-java-1.20.1/crafting-and-smelting.md",
         "mediaType": "text/markdown",
         "title": "合成、冶炼与燃料",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/crafting-and-smelting",
@@ -139,7 +139,7 @@
       {
         "assetId": "crop-farming",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/crop-farming.md",
+        "path": "knowledge/minecraft-java-1.20.1/crop-farming.md",
         "mediaType": "text/markdown",
         "title": "耕地、作物生长与收获",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/crop-farming",
@@ -154,7 +154,7 @@
       {
         "assetId": "early-survival-and-resources",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
+        "path": "knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
         "mediaType": "text/markdown",
         "title": "木材、石料、铁锭与生存设施",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/early-survival-and-resources",
@@ -169,7 +169,7 @@
       {
         "assetId": "elytra-flight",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/elytra-flight.md",
+        "path": "knowledge/minecraft-java-1.20.1/elytra-flight.md",
         "mediaType": "text/markdown",
         "title": "鞘翅与飞行",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/elytra-flight",
@@ -184,7 +184,7 @@
       {
         "assetId": "enchanting-and-repair",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/enchanting-and-repair.md",
+        "path": "knowledge/minecraft-java-1.20.1/enchanting-and-repair.md",
         "mediaType": "text/markdown",
         "title": "附魔、修理与附魔移除",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/enchanting-and-repair",
@@ -199,7 +199,7 @@
       {
         "assetId": "end-exit-and-recovery",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/end-exit-and-recovery.md",
+        "path": "knowledge/minecraft-java-1.20.1/end-exit-and-recovery.md",
         "mediaType": "text/markdown",
         "title": "末影龙死亡、退出传送门与死亡掉落物",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/end-exit-and-recovery",
@@ -214,7 +214,7 @@
       {
         "assetId": "ender-dragon-and-crystals",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/ender-dragon-and-crystals.md",
+        "path": "knowledge/minecraft-java-1.20.1/ender-dragon-and-crystals.md",
         "mediaType": "text/markdown",
         "title": "末影人、末地水晶与末影龙战斗机制",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/ender-dragon-and-crystals",
@@ -229,7 +229,7 @@
       {
         "assetId": "ender-pearls-and-eyes",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/ender-pearls-and-eyes.md",
+        "path": "knowledge/minecraft-java-1.20.1/ender-pearls-and-eyes.md",
         "mediaType": "text/markdown",
         "title": "末影珍珠、末影之眼与定位消耗",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/ender-pearls-and-eyes",
@@ -244,7 +244,7 @@
       {
         "assetId": "equipment-and-supplies",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/equipment-and-supplies.md",
+        "path": "knowledge/minecraft-java-1.20.1/equipment-and-supplies.md",
         "mediaType": "text/markdown",
         "title": "工具、护甲、盾、弓与桶",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/equipment-and-supplies",
@@ -259,7 +259,7 @@
       {
         "assetId": "fall-damage",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/fall-damage.md",
+        "path": "knowledge/minecraft-java-1.20.1/fall-damage.md",
         "mediaType": "text/markdown",
         "title": "摔落伤害：公式、减免与落地缓冲",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/fall-damage",
@@ -274,7 +274,7 @@
       {
         "assetId": "fire-and-burning",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/fire-and-burning.md",
+        "path": "knowledge/minecraft-java-1.20.1/fire-and-burning.md",
         "mediaType": "text/markdown",
         "title": "火焰、着火与灭火",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/fire-and-burning",
@@ -289,7 +289,7 @@
       {
         "assetId": "food-and-hunger-values",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/food-and-hunger-values.md",
+        "path": "knowledge/minecraft-java-1.20.1/food-and-hunger-values.md",
         "mediaType": "text/markdown",
         "title": "食物恢复值与饥饿机制",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/food-and-hunger-values",
@@ -304,7 +304,7 @@
       {
         "assetId": "free-the-end",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/free-the-end.md",
+        "path": "knowledge/minecraft-java-1.20.1/free-the-end.md",
         "mediaType": "text/markdown",
         "title": "解放末地（进度）",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/free-the-end",
@@ -319,7 +319,7 @@
       {
         "assetId": "ghasts",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/ghasts.md",
+        "path": "knowledge/minecraft-java-1.20.1/ghasts.md",
         "mediaType": "text/markdown",
         "title": "恶魂与恶魂火球",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/ghasts",
@@ -334,7 +334,7 @@
       {
         "assetId": "inventory-and-stacks",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/inventory-and-stacks.md",
+        "path": "knowledge/minecraft-java-1.20.1/inventory-and-stacks.md",
         "mediaType": "text/markdown",
         "title": "物品栏、槽位与堆叠",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/inventory-and-stacks",
@@ -349,7 +349,7 @@
       {
         "assetId": "mining-and-drops",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/mining-and-drops.md",
+        "path": "knowledge/minecraft-java-1.20.1/mining-and-drops.md",
         "mediaType": "text/markdown",
         "title": "采矿、工具等级与掉落",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/mining-and-drops",
@@ -364,7 +364,7 @@
       {
         "assetId": "nether-exploration",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/nether-exploration.md",
+        "path": "knowledge/minecraft-java-1.20.1/nether-exploration.md",
         "mediaType": "text/markdown",
         "title": "下界群系、环境规则与传送门连接",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/nether-exploration",
@@ -379,7 +379,7 @@
       {
         "assetId": "nether-mobs",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/nether-mobs.md",
+        "path": "knowledge/minecraft-java-1.20.1/nether-mobs.md",
         "mediaType": "text/markdown",
         "title": "下界敌对生物：猪灵、疣猪兽、岩浆怪与凋灵骷髅",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/nether-mobs",
@@ -394,7 +394,7 @@
       {
         "assetId": "obsidian-and-portal-building",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/obsidian-and-portal-building.md",
+        "path": "knowledge/minecraft-java-1.20.1/obsidian-and-portal-building.md",
         "mediaType": "text/markdown",
         "title": "黑曜石形成、采收与下界门结构",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/obsidian-and-portal-building",
@@ -409,7 +409,7 @@
       {
         "assetId": "ore-distribution-and-search",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/ore-distribution-and-search.md",
+        "path": "knowledge/minecraft-java-1.20.1/ore-distribution-and-search.md",
         "mediaType": "text/markdown",
         "title": "铁、煤、钻石与金矿的生成分布",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/ore-distribution-and-search",
@@ -424,7 +424,7 @@
       {
         "assetId": "portals-and-dimensions",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/portals-and-dimensions.md",
+        "path": "knowledge/minecraft-java-1.20.1/portals-and-dimensions.md",
         "mediaType": "text/markdown",
         "title": "传送门、维度与重生规则",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/portals-and-dimensions",
@@ -439,7 +439,7 @@
       {
         "assetId": "redstone-basics",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/redstone-basics.md",
+        "path": "knowledge/minecraft-java-1.20.1/redstone-basics.md",
         "mediaType": "text/markdown",
         "title": "红石信号、方向与逻辑元件",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/redstone-basics",
@@ -454,7 +454,7 @@
       {
         "assetId": "respawn-anchor",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/respawn-anchor.md",
+        "path": "knowledge/minecraft-java-1.20.1/respawn-anchor.md",
         "mediaType": "text/markdown",
         "title": "重生锚：合成、充能与下界重生",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/respawn-anchor",
@@ -469,7 +469,7 @@
       {
         "assetId": "smelting-and-fuel-values",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/smelting-and-fuel-values.md",
+        "path": "knowledge/minecraft-java-1.20.1/smelting-and-fuel-values.md",
         "mediaType": "text/markdown",
         "title": "冶炼产物与燃料燃烧值",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/smelting-and-fuel-values",
@@ -484,7 +484,7 @@
       {
         "assetId": "strongholds-and-end-entry",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/strongholds-and-end-entry.md",
+        "path": "knowledge/minecraft-java-1.20.1/strongholds-and-end-entry.md",
         "mediaType": "text/markdown",
         "title": "要塞结构、末影之眼定位与末地门",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/strongholds-and-end-entry",
@@ -499,7 +499,7 @@
       {
         "assetId": "tree-planting",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/tree-planting.md",
+        "path": "knowledge/minecraft-java-1.20.1/tree-planting.md",
         "mediaType": "text/markdown",
         "title": "树苗、植树与树木生长",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/tree-planting",
@@ -514,7 +514,7 @@
       {
         "assetId": "villagers-and-trading",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/villagers-and-trading.md",
+        "path": "knowledge/minecraft-java-1.20.1/villagers-and-trading.md",
         "mediaType": "text/markdown",
         "title": "村民职业、交易与补货",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/villagers-and-trading",
@@ -529,7 +529,7 @@
       {
         "assetId": "water-and-fluids",
         "domainId": "minecraft-java-1.20.1",
-        "path": "assets/knowledge/minecraft-java-1.20.1/water-and-fluids.md",
+        "path": "knowledge/minecraft-java-1.20.1/water-and-fluids.md",
         "mediaType": "text/markdown",
         "title": "水源、流水、桶与摔落伤害",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/water-and-fluids",
@@ -546,38 +546,38 @@
       {
         "id": "ludens.minecraft.java.contract.block.mine.input",
         "version": "1",
-        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.input.contract.json"
+        "path": "contracts/minecraft-java-1.20.1/block-mine.input.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.block.mine.output",
         "version": "1",
-        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.output.contract.json"
+        "path": "contracts/minecraft-java-1.20.1/block-mine.output.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.block.place.input",
         "version": "1",
-        "path": "assets/contracts/minecraft-java-1.20.1/block-place.input.contract.json"
+        "path": "contracts/minecraft-java-1.20.1/block-place.input.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.block.place.output",
         "version": "1",
-        "path": "assets/contracts/minecraft-java-1.20.1/block-place.output.contract.json"
+        "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.move.step.input",
         "version": "1",
-        "path": "assets/contracts/minecraft-java-1.20.1/move-step.input.contract.json"
+        "path": "contracts/minecraft-java-1.20.1/move-step.input.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.move.step.output",
         "version": "1",
-        "path": "assets/contracts/minecraft-java-1.20.1/move-step.output.contract.json"
+        "path": "contracts/minecraft-java-1.20.1/move-step.output.contract.json"
       }
     ],
     "skills": {
       "base": [
         {
-          "path": "assets/skills/base/block-mine.skill.json",
+          "path": "skills/base/block-mine.skill.json",
           "skillId": "block.mine",
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/dig_block",
@@ -585,7 +585,7 @@
           "implementationVersion": "1.0.0"
         },
         {
-          "path": "assets/skills/base/block-place.skill.json",
+          "path": "skills/base/block-place.skill.json",
           "skillId": "block.place",
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/place_block",
@@ -593,7 +593,7 @@
           "implementationVersion": "1.0.0"
         },
         {
-          "path": "assets/skills/base/move-step.skill.json",
+          "path": "skills/base/move-step.skill.json",
           "skillId": "move.step",
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/step",
@@ -604,223 +604,234 @@
       "derived": []
     },
     "observationContracts": [],
-    "eventContracts": []
+    "eventContracts": [
+      {
+        "id": "ludens.minecraft.java.contract.player.death",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/player-death.event.schema.json"
+      }
+    ]
   },
   "integrity": {
     "algorithm": "sha256",
     "files": [
       {
-        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.input.contract.json",
+        "path": "contracts/minecraft-java-1.20.1/block-mine.input.contract.json",
         "sha256": "sha256:53561640415da165f534adaf35a161ada2500b59797ce41bd2c273505585da1c",
         "bytes": 803
       },
       {
-        "path": "assets/contracts/minecraft-java-1.20.1/block-mine.output.contract.json",
+        "path": "contracts/minecraft-java-1.20.1/block-mine.output.contract.json",
         "sha256": "sha256:db9d953137a4b142dff728f9386605a364335a2579d0048284f022c3bae56789",
         "bytes": 960
       },
       {
-        "path": "assets/contracts/minecraft-java-1.20.1/block-place.input.contract.json",
+        "path": "contracts/minecraft-java-1.20.1/block-place.input.contract.json",
         "sha256": "sha256:1a5e6ba8483bb44367946f11a18fc06df5c254eddb62cf676f640b42dfe04813",
         "bytes": 862
       },
       {
-        "path": "assets/contracts/minecraft-java-1.20.1/block-place.output.contract.json",
+        "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json",
         "sha256": "sha256:fd092b8476fec96162cc0fc2a1977f2d14c747961b46028b8c8ce3d92a831105",
         "bytes": 983
       },
       {
-        "path": "assets/contracts/minecraft-java-1.20.1/move-step.input.contract.json",
+        "path": "contracts/minecraft-java-1.20.1/move-step.input.contract.json",
         "sha256": "sha256:821a1e0c686b9f29d461a534de2b5e1da1c8e8a4441ce029554eeb9b1c73e8a3",
         "bytes": 406
       },
       {
-        "path": "assets/contracts/minecraft-java-1.20.1/move-step.output.contract.json",
+        "path": "contracts/minecraft-java-1.20.1/move-step.output.contract.json",
         "sha256": "sha256:ac666f4c3187906e4bcd0f5ec3c4f2270c4e6cb1818c2d860ef38a6d26207e5d",
         "bytes": 1052
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/animal-husbandry.md",
+        "path": "contracts/minecraft-java-1.20.1/player-death.event.schema.json",
+        "sha256": "sha256:ee91837b3e2592fce24a962531c102541db49f5075ee7fc228d6425753555d26",
+        "bytes": 232
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/animal-husbandry.md",
         "sha256": "sha256:2fe058d8cabf49ac03b011eb7e42bef9bef902d39b120ac13614c63fe19ae2d9",
         "bytes": 2872
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/beds-and-sleep.md",
+        "path": "knowledge/minecraft-java-1.20.1/beds-and-sleep.md",
         "sha256": "sha256:2a9cc0f43cacf46b2dd1f83204c59c56d9209f6430179399e43b09676a4fcda9",
         "bytes": 2611
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/blazes-and-fortresses.md",
+        "path": "knowledge/minecraft-java-1.20.1/blazes-and-fortresses.md",
         "sha256": "sha256:0f706a7cfe6211f0c3ea6e72608da8b50c8f48893bf069051c388c9044e46ee6",
         "bytes": 6161
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/boats.md",
+        "path": "knowledge/minecraft-java-1.20.1/boats.md",
         "sha256": "sha256:1d59ad1df5537c394e4c3be9dd64d5c8cf22eea7ce9fdfa68ce65c71290fb78d",
         "bytes": 3467
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/brewing-and-potions.md",
+        "path": "knowledge/minecraft-java-1.20.1/brewing-and-potions.md",
         "sha256": "sha256:b55e8f7bbca598b540f266578a4dd58cf791776d439787cc11a08abf0bbd2e45",
         "bytes": 3750
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/combat-and-survival.md",
+        "path": "knowledge/minecraft-java-1.20.1/combat-and-survival.md",
         "sha256": "sha256:8484cb33b155ee04092a0aa3a8dd2afe762c0847ceabf0dfb65986d505d8b4dd",
         "bytes": 4855
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/crafting-and-smelting.md",
+        "path": "knowledge/minecraft-java-1.20.1/crafting-and-smelting.md",
         "sha256": "sha256:99740d6a26f8c2b035ee67da11f9e9ab68a9e270526dc5dfc652c1be25d366d5",
         "bytes": 3319
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/crop-farming.md",
+        "path": "knowledge/minecraft-java-1.20.1/crop-farming.md",
         "sha256": "sha256:6fc1d9fdadfeee727389a28e4ba92a91bd607a2227ad4acf5b6aefe64ae402f8",
         "bytes": 4020
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
+        "path": "knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
         "sha256": "sha256:1ad17273f5025ba7397de2de7d482a4b4e9dcfb010972b249ba44e96a8668d4c",
         "bytes": 3998
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/elytra-flight.md",
+        "path": "knowledge/minecraft-java-1.20.1/elytra-flight.md",
         "sha256": "sha256:54deca091464be876c07c26dd577680dfce8351a5b0039d28d470f06422d77a6",
         "bytes": 3118
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/enchanting-and-repair.md",
+        "path": "knowledge/minecraft-java-1.20.1/enchanting-and-repair.md",
         "sha256": "sha256:36fdff271fabaffc02af88e727b968366e950b226f0cd8e748576f7bc8b3008d",
         "bytes": 3818
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/end-exit-and-recovery.md",
+        "path": "knowledge/minecraft-java-1.20.1/end-exit-and-recovery.md",
         "sha256": "sha256:64a5f532d4224bb20b5abe4f2ca7c47abef0f33d432eab5093e6408f55178b2d",
         "bytes": 5386
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/ender-dragon-and-crystals.md",
+        "path": "knowledge/minecraft-java-1.20.1/ender-dragon-and-crystals.md",
         "sha256": "sha256:cf4397fc61c6bc56a271790824c0f7fbec270c91550c3b2bdc2139fa927534b0",
         "bytes": 4916
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/ender-pearls-and-eyes.md",
+        "path": "knowledge/minecraft-java-1.20.1/ender-pearls-and-eyes.md",
         "sha256": "sha256:354af6fd334d417b89792e10a23a78b0910b66047b7b9856b3ea9055dd6203bb",
         "bytes": 5078
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/equipment-and-supplies.md",
+        "path": "knowledge/minecraft-java-1.20.1/equipment-and-supplies.md",
         "sha256": "sha256:f7ccf442d9c05cfbf21f1a4b9dd0037d8b6a589eb3ec6c2d5d7b4dde71658ba9",
         "bytes": 3946
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/fall-damage.md",
+        "path": "knowledge/minecraft-java-1.20.1/fall-damage.md",
         "sha256": "sha256:df619c18669d6bf42cd1a2f46753134e0c851bdc97d9b94946cd7b7163cee47f",
         "bytes": 5028
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/fire-and-burning.md",
+        "path": "knowledge/minecraft-java-1.20.1/fire-and-burning.md",
         "sha256": "sha256:7ddf2e3d4114a391328739e619c5dd2eb6b824b80fab168df7ef925a86822fb1",
         "bytes": 6230
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/food-and-hunger-values.md",
+        "path": "knowledge/minecraft-java-1.20.1/food-and-hunger-values.md",
         "sha256": "sha256:9fdc15903601b7eec6d448faac3c4790c03aa54357cfdee0066adbf814794557",
         "bytes": 2942
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/free-the-end.md",
+        "path": "knowledge/minecraft-java-1.20.1/free-the-end.md",
         "sha256": "sha256:e94de7153d81dafc05f27bf860cf751aed56cd64e907b27873e01276fe9c0330",
         "bytes": 2257
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/ghasts.md",
+        "path": "knowledge/minecraft-java-1.20.1/ghasts.md",
         "sha256": "sha256:695ce30acac29f89aecabd819ec6a1f86736543bf75806e3680565683cf35030",
         "bytes": 3496
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/inventory-and-stacks.md",
+        "path": "knowledge/minecraft-java-1.20.1/inventory-and-stacks.md",
         "sha256": "sha256:a018109f5d2893ad3667064681794bd3ebdba38c371cadbc71077a495010dd0d",
         "bytes": 3438
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/mining-and-drops.md",
+        "path": "knowledge/minecraft-java-1.20.1/mining-and-drops.md",
         "sha256": "sha256:a9fcf8d01a95ecf058f2240841ddfe9001d5fe9d8d326f3f7a0c3cf95370c110",
         "bytes": 2929
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/nether-exploration.md",
+        "path": "knowledge/minecraft-java-1.20.1/nether-exploration.md",
         "sha256": "sha256:b2ed205e40eb015f305281c6d6436cf1e70022cd844ff6ed801faf320c055da7",
         "bytes": 3907
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/nether-mobs.md",
+        "path": "knowledge/minecraft-java-1.20.1/nether-mobs.md",
         "sha256": "sha256:a6bc36ef0b88ab39733d06f5a1069a88aeae83b9e13798b084c1c2da08a763dc",
         "bytes": 9624
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/obsidian-and-portal-building.md",
+        "path": "knowledge/minecraft-java-1.20.1/obsidian-and-portal-building.md",
         "sha256": "sha256:881ec576fcd84e2ceb7d90cde1ad85c56bd1154915e8de8b4e27707c18d57638",
         "bytes": 4512
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/ore-distribution-and-search.md",
+        "path": "knowledge/minecraft-java-1.20.1/ore-distribution-and-search.md",
         "sha256": "sha256:ff1975cb2aa99dda0b0f310dccd83b1b75798e63919f74270698ffdadfb97d94",
         "bytes": 4030
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/portals-and-dimensions.md",
+        "path": "knowledge/minecraft-java-1.20.1/portals-and-dimensions.md",
         "sha256": "sha256:6949ac8f21e35033106d9dcb95e1fd93eaf57dba24147e14971a9c1d6dbcb0c6",
         "bytes": 4497
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/redstone-basics.md",
+        "path": "knowledge/minecraft-java-1.20.1/redstone-basics.md",
         "sha256": "sha256:de025bd8b82683b7583ce4d8296d46bdffe7a702cb5a07ee133733a8b0618579",
         "bytes": 3592
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/respawn-anchor.md",
+        "path": "knowledge/minecraft-java-1.20.1/respawn-anchor.md",
         "sha256": "sha256:60496fd61f172a95a4a1676ec783ad65038180d63944ba8f358dc48b06fdb991",
         "bytes": 4419
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/smelting-and-fuel-values.md",
+        "path": "knowledge/minecraft-java-1.20.1/smelting-and-fuel-values.md",
         "sha256": "sha256:6091d106131f42803fcfc0be8d62eae01e78857e3aa5bafb973fdc392ce62d26",
         "bytes": 3241
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/strongholds-and-end-entry.md",
+        "path": "knowledge/minecraft-java-1.20.1/strongholds-and-end-entry.md",
         "sha256": "sha256:d6f9b183674e4aebcb685b67392c9ace3d5ada6fb0989bd1f28f7ba4eed5278f",
         "bytes": 4518
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/tree-planting.md",
+        "path": "knowledge/minecraft-java-1.20.1/tree-planting.md",
         "sha256": "sha256:c17bfdc230d2debadea89884c654d2a8bc14fb36685176b3adab300106b4d335",
         "bytes": 3418
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/villagers-and-trading.md",
+        "path": "knowledge/minecraft-java-1.20.1/villagers-and-trading.md",
         "sha256": "sha256:88fa5a3b7712201046cf1911190a31ec243d7de0ccc65dd73db9639030e89902",
         "bytes": 3343
       },
       {
-        "path": "assets/knowledge/minecraft-java-1.20.1/water-and-fluids.md",
+        "path": "knowledge/minecraft-java-1.20.1/water-and-fluids.md",
         "sha256": "sha256:4d12aed39bb1519406f9cd1b3378995af67944a8b88d7ef120416ddf8980074b",
         "bytes": 4896
       },
       {
-        "path": "assets/skills/base/block-mine.skill.json",
+        "path": "skills/base/block-mine.skill.json",
         "sha256": "sha256:2b221afc0a4c67fb0894ac719600bd3ffd91d1f94e8086de9bb4e7bb5add156b",
         "bytes": 1095
       },
       {
-        "path": "assets/skills/base/block-place.skill.json",
+        "path": "skills/base/block-place.skill.json",
         "sha256": "sha256:e376e8cc77992c40aa0b8f3f687e5704edbe5de86cb8d93d31ed5ef17e51ef9a",
         "bytes": 1164
       },
       {
-        "path": "assets/skills/base/move-step.skill.json",
+        "path": "skills/base/move-step.skill.json",
         "sha256": "sha256:f9a6d95828d1c55bc0aabae5d4aeb17f92a900ab72b120c0fa8343cc514a3c36",
         "bytes": 1138
       }

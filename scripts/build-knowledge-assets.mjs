@@ -29,7 +29,11 @@ const SOURCE_REVISION = "1d5ded5464d6713103a57a053972053d6c58576f";
 const GAME_VERSION = "1.20.1";
 const PACKAGE_ID = "ludens.minecraft.java";
 const DOMAIN_ID = "minecraft-java-1.20.1";
+const ASSET_ROOT = "assets";
 const ASSET_DIRECTORY = "assets/knowledge/minecraft-java-1.20.1";
+/** Manifest paths are relative to the declaration package root (`assets/`). */
+const manifestPathFor = (file) =>
+  `${ASSET_DIRECTORY.slice(ASSET_ROOT.length + 1)}/${file}`;
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const sourceArg = process.argv.indexOf("--source");
@@ -201,7 +205,7 @@ function assetDeclaration({ assetId, file, title }) {
   return {
     assetId,
     domainId: DOMAIN_ID,
-    path: `${ASSET_DIRECTORY}/${file}`,
+    path: manifestPathFor(file),
     mediaType: "text/markdown",
     title,
     canonicalId: `package:${PACKAGE_ID}/knowledge/${DOMAIN_ID}/${assetId}`,
@@ -273,8 +277,10 @@ function main() {
     algorithm: "sha256",
     files: replaceIntegrityOwnedBy(
       manifest.integrity.files,
-      "assets/knowledge/",
-      declarations.map((declaration) => digestFile(repoRoot, declaration.path))
+      "knowledge/",
+      declarations.map((declaration) =>
+        digestFile(join(repoRoot, ASSET_ROOT), declaration.path)
+      )
     ),
   };
 

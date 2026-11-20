@@ -24,12 +24,12 @@ import { fileURLToPath } from "node:url";
 
 import { digestFile, replaceIntegrityOwnedBy } from "./lib/package-integrity.mjs";
 
+const ASSET_ROOT = "assets";
 const CONTRACT_DIRECTORY = "assets/contracts/minecraft-java-1.20.1";
 const SKILL_DIRECTORY = "assets/skills/base";
-const OWNED_INTEGRITY_PREFIXES = [
-  "assets/contracts/",
-  "assets/skills/",
-];
+/** Manifest paths are relative to the declaration package root (`assets/`). */
+const manifestRelative = (path) => path.slice(ASSET_ROOT.length + 1);
+const OWNED_INTEGRITY_PREFIXES = ["contracts/", "skills/"];
 const EXPECTED_CONTRACT_KINDS = ["input", "output"];
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -91,7 +91,7 @@ function readContracts() {
     if (!EXPECTED_CONTRACT_KINDS.some((kind) => file.endsWith(`.${kind}.contract.json`))) {
       fail(`${relativePath}: contract file must be named <name>.input|output.contract.json`);
     }
-    contracts.push({ ...ref, path: relativePath });
+    contracts.push({ ...ref, path: manifestRelative(relativePath) });
   }
   contracts.sort((left, right) => contractKey(left).localeCompare(contractKey(right)));
   return { contracts, refs };
@@ -163,7 +163,7 @@ function readDeclarations(manifest, contractRefs) {
       `${relativePath}: implementationVersion`
     );
     declarations.push({
-      path: relativePath,
+      path: manifestRelative(relativePath),
       skillId,
       version,
       bindingKey,
@@ -181,7 +181,14 @@ function main() {
   const committed = readJson("assets/ludens.game.json");
   const { contracts, refs } = readContracts();
   const baseSkills = readDeclarations(committed, refs);
-  const paths = [...contracts.map((entry) => entry.path), ...baseSkills.map((entry) => entry.path)];
+  const eventSchemaPaths = committed.assets.eventContracts.map(
+    (entry) => entry.path
+  );
+  const paths = [
+    ...contracts.map((entry) => entry.path),
+    ...baseSkills.map((entry) => entry.path),
+    ...eventSchemaPaths,
+  ];
 
   const manifest = structuredClone(committed);
   manifest.assets.contracts = contracts.map(({ id, version, path }) => ({
@@ -201,7 +208,7 @@ function main() {
     files: replaceIntegrityOwnedBy(
       committed.integrity.files,
       OWNED_INTEGRITY_PREFIXES,
-      paths.map((path) => digestFile(repoRoot, path))
+      paths.map((path) => digestFile(join(repoRoot, ASSET_ROOT), path))
     ),
   };
 

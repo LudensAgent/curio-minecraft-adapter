@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "player.death",
+  "type": "object",
+  "properties": {
+    "type": { "enum": ["player.death"] }
+  },
+  "required": ["type"],
+  "additionalProperties": false
+}

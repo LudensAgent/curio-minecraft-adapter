@@ -119,7 +119,10 @@ export interface Diagnostic {
 export interface PreflightInput {
   /** Absolute path to the selected package asset root. */
   readonly assetRoot: string;
-  /** Package-relative manifest path. Defaults to `assets/ludens.game.json`. */
+  /**
+   * Manifest path relative to `assetRoot`. Defaults to `ludens.game.json`;
+   * point `assetRoot` at the package's `assets/` directory.
+   */
   readonly manifestPath?: string;
   /** Path to the frozen `ludens-game-manifest.schema.json`. */
   readonly manifestSchemaPath: string;
@@ -657,7 +660,7 @@ async function runPreflight(input: PreflightInput): Promise<PreflightResult> {
   }
 
   const preflight = new Preflight(input, rootReal);
-  const manifestPath = input.manifestPath ?? "assets/ludens.game.json";
+  const manifestPath = input.manifestPath ?? "ludens.game.json";
   const manifestFile = await preflight.checkedFile(manifestPath, "manifest");
   if (!manifestFile) {
     return failed(preflight.diagnostics.length > 0 ? preflight.diagnostics : [

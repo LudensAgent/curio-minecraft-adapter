@@ -20,7 +20,13 @@
       "@ludens/execution/contracts": ["../Ludens/packages/execution/src/contracts.ts"],
       "@ludens/execution/*": ["../Ludens/packages/execution/src/*"],
       "@ludens/capabilities": ["../Ludens/packages/capabilities/src/index.ts"],
-      "@ludens/capabilities/*": ["../Ludens/packages/capabilities/src/*"]
+      "@ludens/capabilities/*": ["../Ludens/packages/capabilities/src/*"],
+      "@ludens/composition": ["../Ludens/packages/composition/src/index.ts"],
+      "@ludens/composition/adapter-module": ["../Ludens/packages/composition/src/adapter-module.ts"],
+      "@ludens/composition/conformance": ["../Ludens/packages/composition/src/conformance.ts"],
+      "@ludens/composition/lease": ["../Ludens/packages/composition/src/lease.ts"],
+      "@ludens/composition/packages": ["../Ludens/packages/composition/src/packages/index.ts"],
+      "@ludens/composition/packages/*": ["../Ludens/packages/composition/src/packages/*"]
     }
   },
   "include": ["src", "test"]
