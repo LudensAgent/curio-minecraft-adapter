@@ -4,6 +4,7 @@ import test from "node:test";
 import type { MinecraftActionResult } from "../src/actions/types.ts";
 import { createMinecraftNavigation } from "../src/navigation/index.ts";
 import type {
+  MinecraftNavigationBudget,
   MinecraftNavigationSpatialPort,
   MinecraftNavigationVec3,
 } from "../src/navigation/index.ts";
@@ -93,6 +94,69 @@ function searchStatus(
     status,
     reason,
   });
+}
+
+function prefixRoute(
+  feet: MinecraftNavigationVec3,
+  cells: number,
+  target: MinecraftNavigationVec3
+): MinecraftRouteSearchResult {
+  const route = walkRoute(feet, cells, target);
+  return Object.freeze({
+    ...route,
+    status: "INSUFFICIENT_EVIDENCE",
+    reason: "bounded prefix",
+    prefix: Object.freeze({
+      endpoint: route.transitions.at(-1)?.to ?? feet,
+      points: route.points,
+      transitions: route.transitions,
+      distanceToTarget: Math.hypot(
+        target.x - feet.x,
+        target.z - feet.z
+      ),
+      atTarget: false,
+      atStart: true,
+    }),
+  });
+}
+
+function routeFrom(
+  feet: MinecraftNavigationVec3,
+  transitions: readonly MinecraftRouteTransition[],
+  target: MinecraftNavigationVec3
+): MinecraftRouteSearchResult {
+  return Object.freeze({
+    ...walkRoute(feet, 0, target),
+    transitions: Object.freeze([...transitions]),
+    points: Object.freeze([feet, ...transitions.map((entry) => entry.to)]),
+    cost: transitions.reduce((sum, entry) => sum + entry.cost, 0),
+  });
+}
+
+function perpendicularPair(
+  feet: MinecraftNavigationVec3,
+  first: { readonly x: number; readonly z: number },
+  second: { readonly x: number; readonly z: number },
+  target: MinecraftNavigationVec3
+): MinecraftRouteSearchResult {
+  const firstTo = Object.freeze({
+    x: feet.x + first.x,
+    y: feet.y,
+    z: feet.z + first.z,
+  });
+  const secondTo = Object.freeze({
+    x: firstTo.x + second.x,
+    y: feet.y,
+    z: firstTo.z + second.z,
+  });
+  return routeFrom(
+    feet,
+    [
+      transition("walk", feet, firstTo),
+      transition("walk", firstTo, secondTo),
+    ],
+    target
+  );
 }
 
 function openVerdict(
@@ -296,6 +360,49 @@ function navigationFor(
   now = () => NAVIGATION_NOW
 ) {
   return createMinecraftNavigation({ body, spatial, now });
+}
+
+/**
+ * A body whose measured step differs from the plan through the fixture seam.
+ * It moves along +x, so it is only used by the eastward scenarios below.
+ */
+function bodyWithScriptedStep(
+  start: MinecraftNavigationVec3,
+  step: (
+    dispatch: number,
+    requestedDistance: number
+  ) => { readonly distance: number; readonly zOffset: number }
+): ReturnType<typeof createFakeBody> {
+  let body: ReturnType<typeof createFakeBody>;
+  let dispatches = 0;
+  body = createFakeBody({
+    position: start,
+    move: async (request) => {
+      dispatches += 1;
+      const position = body.position;
+      const planned = step(dispatches, request.distance);
+      body.setPosition({
+        x: position.x + planned.distance,
+        y: position.y,
+        z: position.z + planned.zOffset,
+      });
+      return receipt("completed");
+    },
+  });
+  return body;
+}
+
+/** A scripted spatial seam returning the remaining +x distance in whole cells. */
+function scriptedLongRoute(): ScriptedSpatial {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) =>
+    walkRoute(
+      request.body.feet,
+      Math.round(request.target.x - request.body.feet.x),
+      request.target
+    )
+  );
+  return spatial;
 }
 
 test("travel request validation returns structured failures", async () => {
@@ -1582,6 +1689,734 @@ test("an explore continuation recovers the frozen origin when omitted", async ()
   assert.equal(second.status, "STOPPED", second.summary);
   assert.equal(second.stopReason, "distance_met");
   assert.ok(second.progress.along >= 15.5);
+});
+
+test("a retained route candidate is consumed across segments with one search", async () => {
+  const spatial = scriptedLongRoute();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const body = createFakeBody({ position: start });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "retained-route",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 1);
+  assert.equal(result.budget.used.searchRuns, 1);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [8, 8, 4]
+  );
+});
+
+test("an exhausted search budget only blocks the next search, not a retained route", async () => {
+  const spatial = scriptedLongRoute();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const body = createFakeBody({ position: start });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "retained-search-budget",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    budget: { maxSearchRuns: 1 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(result.budget.used.searchRuns, 1);
+  assert.equal(result.segments.length, 3);
+});
+
+test("a new search after the retained route is consumed is blocked by its own budget", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) =>
+    walkRoute(request.body.feet, 8, request.target)
+  );
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "route-consumed",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    budget: { maxSearchRuns: 1 },
+  });
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxSearchRuns");
+  assert.equal(result.budget.used.searchRuns, 1);
+  assert.equal(result.segments.length, 1);
+  assert.ok((result.lastPosition?.x ?? 0) > 8);
+});
+
+test("the cursor advances by measured checkpoints, not by planned steps", async () => {
+  const spatial = scriptedLongRoute();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const body = bodyWithScriptedStep(start, (dispatch, distance) => ({
+    distance: dispatch === 1 ? distance - 1 : distance,
+    zOffset: 0,
+  }));
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "measured-cursor",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 1);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [7, 8, 5]
+  );
+  assert.ok(
+    Math.abs((result.segments[1]?.from.x ?? 0) - 7.5) < 1e-6,
+    JSON.stringify(result.segments.map((segment) => segment.from))
+  );
+});
+
+test("each exhausted search resource blocks only the next search", async () => {
+  const cases: readonly [
+    string,
+    {
+      readonly budget: Partial<MinecraftNavigationBudget>;
+      readonly result: MinecraftRouteSearchResult;
+    }
+  ][] = [
+    ["maxSearchNodes", { budget: { maxSearchNodes: 8 }, result: walkRoute({ x: 0.5, y: 64, z: 0.5 }, 8) }],
+    ["maxSearchEdges", { budget: { maxSearchEdges: 8 }, result: walkRoute({ x: 0.5, y: 64, z: 0.5 }, 8) }],
+    ["maxSurfaceReads", { budget: { maxSurfaceReads: 8 }, result: walkRoute({ x: 0.5, y: 64, z: 0.5 }, 8) }],
+  ];
+  for (const [field, scenario] of cases) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(() => scenario.result);
+    const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.travelTo({
+      delegationId: `search-budget-${field}`,
+      target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+      budget: scenario.budget,
+    });
+    assert.equal(result.status, "BUDGET_EXHAUSTED", `${field}: ${result.summary}`);
+    assert.equal(result.stopReason, field, field);
+    assert.equal(result.segments.length, 1, field);
+    assert.equal(spatial.calls.search, 1, field);
+  }
+});
+
+test("an exhausted section budget still passes a positive per-search cap", async () => {
+  const spatial = createScriptedSpatial();
+  const sectionBudgets: (number | undefined)[] = [];
+  let searches = 0;
+  spatial.setSearch((request) => {
+    searches += 1;
+    sectionBudgets.push(request.budget?.maxSections);
+    const remaining = Math.round(request.target.x - request.body.feet.x);
+    return Object.freeze({
+      ...walkRoute(request.body.feet, Math.min(8, remaining), request.target),
+      ...(searches === 1
+        ? {
+            preparation: Object.freeze({
+              requested: 1,
+              prepared: 1,
+              alreadyResident: 0,
+              noRecord: 0,
+              notReady: 0,
+              evicted: 0,
+              failed: false,
+              capacity: null,
+            }),
+          }
+        : {}),
+    });
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "resident-search",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    budget: { maxSections: 1 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 3);
+  assert.equal(sectionBudgets[1], 1);
+  assert.equal(result.budget.used.sectionsPrepared, 1);
+});
+
+test("the replan budget allows only a bounded number of prefix searches", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) =>
+    prefixRoute(
+      request.body.feet,
+      Math.min(
+        2,
+        Math.round(request.target.x - request.body.feet.x)
+      ),
+      request.target
+    )
+  );
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "prefix-replans",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    budget: { maxReplans: 2 },
+  });
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxReplans");
+  assert.equal(result.budget.used.replans, 2);
+  assert.equal(spatial.calls.search, 2);
+  assert.equal(result.segments.length, 2);
+  assert.ok((result.lastPosition?.x ?? 0) > 4);
+});
+
+test("a step that stops within the action tolerance advances at the cross-section", async () => {
+  const spatial = scriptedLongRoute();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const body = bodyWithScriptedStep(start, (dispatch, distance) => ({
+    distance: dispatch === 1 ? distance - 0.15 : distance,
+    zOffset: 0,
+  }));
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "cross-section",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    arrival: { kind: "near", radius: 0.3, metric: "3d" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 1);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [7.85, 8, 4]
+  );
+  assert.ok(
+    Math.abs((result.segments[1]?.from.x ?? 0) - 8.35) < 1e-6,
+    JSON.stringify(result.segments.map((segment) => segment.from))
+  );
+});
+
+test("a measured stance outside the reconnect band discards the retained route", async () => {
+  const spatial = scriptedLongRoute();
+  const body = bodyWithScriptedStep(
+    { x: 0.5, y: 64, z: 0.5 },
+    (dispatch, distance) => ({
+      distance,
+      zOffset: dispatch === 1 ? 0.8 : 0,
+    })
+  );
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "reanchor",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    arrival: { kind: "near", radius: 1.5, metric: "3d" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 2);
+  assert.ok(
+    Math.abs((result.lastPosition?.z ?? 0) - 1.3) < 1e-6,
+    JSON.stringify(result.lastPosition)
+  );
+});
+
+test("a retained suffix is discarded when its live verification fails", async () => {
+  const spatial = scriptedLongRoute();
+  let verdicts = 0;
+  spatial.setVerify(() => {
+    verdicts += 1;
+    return openVerdict(verdicts <= 8 ? "OPEN" : "STALE");
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "retained-invalidated",
+    target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+    budget: { maxReplans: 2 },
+  });
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxReplans");
+  assert.equal(spatial.calls.search, 2);
+  assert.equal(result.segments.length, 1);
+  assert.ok(
+    result.diagnostics.some((entry) => entry.includes("route invalidated")),
+    JSON.stringify(result.diagnostics)
+  );
+});
+
+test("an orthogonal pair is synthesized into a verified diagonal", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-synthesis",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(result.segments.length, 1);
+  assert.ok(
+    Math.abs((result.segments[0]?.movedHorizontal ?? 0) - Math.SQRT2) < 0.01,
+    JSON.stringify(result.segments)
+  );
+  assert.equal(
+    checks.filter(
+      (check) =>
+        Math.abs(check.to.x - check.from.x) > 0.9 &&
+        Math.abs(check.to.z - check.from.z) > 0.9
+    ).length,
+    1,
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
+  assert.equal(spatial.calls.search, 1);
+  assert.equal(result.budget.used.verifications, 1);
+});
+
+test("a merged plan skips only the synthesized edge and verifies the follow-up", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = { x: 0.5, y: 64, z: 0.5 };
+  const first = Object.freeze({ x: 1.5, y: 64, z: 0.5 });
+  const second = Object.freeze({ x: 1.5, y: 64, z: 1.5 });
+  const third = Object.freeze({ x: 2.5, y: 64, z: 2.5 });
+  spatial.setSearch(() =>
+    routeFrom(
+      feet,
+      [
+        transition("walk", feet, first),
+        transition("walk", first, second),
+        transition("walk", second, third),
+      ],
+      third
+    )
+  );
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const body = createFakeBody({ position: feet });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-merged",
+    target: { kind: "feet", position: { x: 2.5, y: 64, z: 2.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(result.segments.length, 1);
+  assert.equal(result.segments[0]?.movedHorizontal, 2.83);
+  assert.equal(result.budget.used.verifications, 2);
+  assert.equal(
+    checks.filter(
+      (check) =>
+        Math.abs(check.to.x - check.from.x) > 0.9 &&
+        Math.abs(check.to.z - check.from.z) > 0.9
+    ).length,
+    2
+  );
+});
+
+test("a synthesized diagonal reuses its verification under a tight budget", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-verification-budget",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+    budget: { maxVerifications: 1 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(result.segments.length, 1);
+  assert.equal(result.budget.used.verifications, 1);
+});
+
+test("synthesis applies to a retained suffix after the cursor has advanced", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = { x: 0.5, y: 64, z: 0.5 };
+  spatial.setSearch(() => {
+    const east1 = Object.freeze({ x: 1.5, y: 64, z: 0.5 });
+    const east2 = Object.freeze({ x: 2.5, y: 64, z: 0.5 });
+    const north = Object.freeze({ x: 2.5, y: 64, z: -0.5 });
+    const east3 = Object.freeze({ x: 3.5, y: 64, z: -0.5 });
+    return routeFrom(
+      feet,
+      [
+        transition("walk", feet, east1),
+        transition("walk", east1, east2),
+        transition("walk", east2, north),
+        transition("walk", north, east3),
+      ],
+      east3
+    );
+  });
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const body = createFakeBody({ position: feet });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-retained-suffix",
+    target: { kind: "feet", position: { x: 3.5, y: 64, z: -0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [2, 1.41]
+  );
+  assert.ok(
+    checks.some(
+      (check) =>
+        Math.abs(check.from.x - 2.5) < 1e-9 &&
+        Math.abs(check.from.z - 0.5) < 1e-9 &&
+        Math.abs(check.to.x - 3.5) < 1e-9 &&
+        Math.abs(check.to.z + 0.5) < 1e-9
+    ),
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
+});
+
+test("synthesis keeps integer route endpoints after a fractional measured step", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  spatial.setSearch(() => {
+    const transitions: MinecraftRouteTransition[] = [];
+    let from: MinecraftNavigationVec3 = feet;
+    for (let index = 1; index <= 8; index += 1) {
+      const to = Object.freeze({ x: feet.x + index, y: 64, z: 0.5 });
+      transitions.push(transition("walk", from, to));
+      from = to;
+    }
+    const north = Object.freeze({ x: 8.5, y: 64, z: -0.5 });
+    const east = Object.freeze({ x: 9.5, y: 64, z: -0.5 });
+    transitions.push(transition("walk", from, north));
+    transitions.push(transition("walk", north, east));
+    return routeFrom(feet, transitions, east);
+  });
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const vectors = {
+    N: { x: 0, z: -1 },
+    NE: { x: Math.SQRT1_2, z: -Math.SQRT1_2 },
+    E: { x: 1, z: 0 },
+    SE: { x: Math.SQRT1_2, z: Math.SQRT1_2 },
+    S: { x: 0, z: 1 },
+    SW: { x: -Math.SQRT1_2, z: Math.SQRT1_2 },
+    W: { x: -1, z: 0 },
+    NW: { x: -Math.SQRT1_2, z: -Math.SQRT1_2 },
+  } as const;
+  let dispatches = 0;
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: feet,
+    move: async (request) => {
+      dispatches += 1;
+      const vector = vectors[request.direction];
+      const distance =
+        dispatches === 1 ? request.distance - 0.15 : request.distance;
+      const position = body.position;
+      body.setPosition({
+        x: position.x + vector.x * distance,
+        y: position.y,
+        z: position.z + vector.z * distance,
+      });
+      return receipt("completed");
+    },
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-fractional",
+    target: { kind: "feet", position: { x: 9.5, y: 64, z: -0.5 } },
+    arrival: { kind: "near", radius: 0.3, metric: "3d" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [7.85, 1.41]
+  );
+  assert.ok(
+    checks.some(
+      (check) =>
+        Math.abs(check.from.x - 8.35) < 1e-6 &&
+        Math.abs(check.from.z - 0.5) < 1e-6 &&
+        Math.abs(check.to.x - 9.35) < 1e-6 &&
+        Math.abs(check.to.z + 0.5) < 1e-6
+    ),
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
+});
+
+test("a rejected diagonal falls back to the original orthogonal steps", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  spatial.setVerify((request) => {
+    const diagonal =
+      Math.abs(request.to.x - request.from.x) > 0.9 &&
+      Math.abs(request.to.z - request.from.z) > 0.9;
+    return openVerdict(diagonal ? "STALE" : "OPEN");
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-fallback",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+    budget: { maxVerifications: 2 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [1, 1]
+  );
+  assert.equal(result.budget.used.verifications, 2);
+  assert.equal(spatial.calls.search, 1);
+});
+
+test("synthesis requires two same-height unit orthogonal walks", async () => {
+  const feet = { x: 0.5, y: 64, z: 0.5 };
+  const cases: readonly [
+    string,
+    readonly [MinecraftRouteTransition, MinecraftRouteTransition]
+  ][] = [
+    [
+      "non-walk",
+      [
+        transition("step", feet, { x: 1.5, y: 65, z: 0.5 }),
+        transition("walk", { x: 1.5, y: 65, z: 0.5 }, { x: 1.5, y: 65, z: 1.5 }),
+      ],
+    ],
+    [
+      "vertical walk",
+      [
+        transition("walk", feet, { x: 1.5, y: 65, z: 0.5 }),
+        transition("walk", { x: 1.5, y: 65, z: 0.5 }, { x: 1.5, y: 65, z: 1.5 }),
+      ],
+    ],
+    [
+      "opposite directions",
+      [
+        transition("walk", feet, { x: 1.5, y: 64, z: 0.5 }),
+        transition("walk", { x: 1.5, y: 64, z: 0.5 }, { x: 0.5, y: 64, z: 0.5 }),
+      ],
+    ],
+  ];
+  for (const [label, transitions] of cases) {
+    const spatial = createScriptedSpatial();
+    const target = transitions[0].to;
+    spatial.setSearch(() => routeFrom(feet, transitions, target));
+    const checks: MinecraftRouteTransitionRequest[] = [];
+    spatial.setVerify((request) => {
+      checks.push(request);
+      return openVerdict();
+    });
+    const body = createFakeBody({ position: feet });
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.travelTo({
+      delegationId: `synthesis-shape-${label}`,
+      target: { kind: "feet", position: target },
+    });
+    assert.equal(spatial.calls.search, 1, label);
+    assert.equal(
+      checks.filter(
+        (check) =>
+          Math.abs(check.to.x - check.from.x) > 0.9 &&
+          Math.abs(check.to.z - check.from.z) > 0.9
+      ).length,
+      0,
+      `${label}: ${result.summary}`
+    );
+  }
+});
+
+test("a diagonal inside the explore corridor is synthesized", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) => {
+    // Real routes sit on the half-block cell grid.
+    const x = Math.round(request.body.feet.x - 0.5) + 0.5;
+    const z = Math.round(request.body.feet.z - 0.5) + 0.5;
+    return perpendicularPair(
+      { x, y: request.body.feet.y, z },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: x + 1, y: request.body.feet.y, z: z + 1 }
+    );
+  });
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.exploreToward({
+    delegationId: "diagonal-corridor-pass",
+    direction: "SE",
+    distance: 2,
+    maxLateral: 0.5,
+  });
+  assert.equal(result.status, "STOPPED", result.summary);
+  assert.equal(result.stopReason, "distance_met");
+  assert.equal(result.segments.length, 2);
+  assert.ok(
+    checks.some(
+      (check) =>
+        Math.abs(check.to.x - check.from.x) > 0.9 &&
+        Math.abs(check.to.z - check.from.z) > 0.9
+    ),
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
+});
+
+test("synthesis ignores non-unit and non-adjacent pairs", async () => {
+  const cases: readonly [
+    string,
+    MinecraftNavigationVec3,
+    readonly [MinecraftRouteTransition, MinecraftRouteTransition],
+    MinecraftNavigationVec3,
+    string
+  ][] = [
+    [
+      "non-unit",
+      { x: 0.5, y: 64, z: 0.5 },
+      [
+        transition("walk", { x: 0.5, y: 64, z: 0.5 }, { x: 2.5, y: 64, z: 0.5 }),
+        transition("walk", { x: 2.5, y: 64, z: 0.5 }, { x: 2.5, y: 64, z: 1.5 }),
+      ],
+      { x: 2.5, y: 64, z: 1.5 },
+      "unsupported_segment:walk_geometry",
+    ],
+    [
+      "non-adjacent",
+      { x: 0.5, y: 64, z: 0.5 },
+      [
+        transition("walk", { x: 0.5, y: 64, z: 0.5 }, { x: 1.5, y: 64, z: 0.5 }),
+        transition("walk", { x: 5.5, y: 64, z: 0.5 }, { x: 5.5, y: 64, z: 1.5 }),
+      ],
+      { x: 1.5, y: 64, z: 0.5 },
+      "arrived",
+    ],
+  ];
+  for (const [label, feet, transitions, target, expectedStop] of cases) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(() => routeFrom(feet, transitions, target));
+    const checks: MinecraftRouteTransitionRequest[] = [];
+    spatial.setVerify((request) => {
+      checks.push(request);
+      return openVerdict();
+    });
+    const body = createFakeBody({ position: feet });
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.travelTo({
+      delegationId: `synthesis-${label}`,
+      target: { kind: "feet", position: target },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.stopReason, expectedStop, `${label}: ${result.summary}`);
+    assert.equal(
+      checks.filter(
+        (check) =>
+          Math.abs(check.to.x - check.from.x) > 0.9 &&
+          Math.abs(check.to.z - check.from.z) > 0.9
+      ).length,
+      0,
+      label
+    );
+  }
+});
+
+test("a synthesized diagonal must fit the remaining distance budget", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-budget",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+    budget: { maxDistance: 1.2 },
+  });
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxDistance");
+  assert.equal(result.segments.length, 1);
+  assert.ok(
+    checks.every(
+      (check) =>
+        Math.abs(check.to.x - check.from.x) < 0.1 ||
+        Math.abs(check.to.z - check.from.z) < 0.1
+    ),
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
+});
+
+test("a diagonal that leaves the explore corridor is not synthesized", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 0, z: -1 },
+      { x: 1, z: 0 },
+      { x: 1.5, y: 64, z: -0.5 }
+    )
+  );
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.exploreToward({
+    delegationId: "diagonal-corridor",
+    direction: "E",
+    distance: 4,
+    maxLateral: 0.5,
+  });
+  assert.equal(result.status, "BLOCKED", result.summary);
+  assert.equal(result.stopReason, "lateral_drift");
+  assert.equal(result.segments.length, 1);
+  assert.ok(
+    checks.every(
+      (check) =>
+        Math.abs(check.to.x - check.from.x) < 0.1 ||
+        Math.abs(check.to.z - check.from.z) < 0.1
+    ),
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
 });
 
 test("an exact continuous feet target without an integral offset is refused explicitly", async () => {

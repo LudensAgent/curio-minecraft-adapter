@@ -146,6 +146,35 @@ test("a step transition is executed through B05 and measured before ARRIVED", as
   }
 });
 
+test("a fully observed diagonal route is searched once and walked in bounded windows", async () => {
+  const { harness, navigation } = await setup({
+    world: {
+      minX: -4,
+      maxX: 24,
+      minZ: -4,
+      maxZ: 24,
+      floorY: 63,
+      airTop: 67,
+    },
+  });
+  try {
+    const result = await navigation.travelTo({
+      delegationId: "travel-diagonal-long",
+      target: { kind: "feet", position: { x: 18.5, y: 64, z: 18.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.equal(result.budget.used.searchRuns, 1);
+    assert.equal(result.evidence.spatialSearchRuns.length, 1);
+    assert.equal(result.segments.length, 4);
+    for (const point of result.trace) {
+      assert.ok(Math.abs(point.x - point.z) < 1e-6, JSON.stringify(point));
+    }
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("the cumulative budget is not reset between segments", async () => {
   const { harness, navigation } = await setup();
   try {

@@ -26,11 +26,15 @@ export interface SegmentPlan {
   readonly transitions: readonly MinecraftRouteTransition[];
 }
 
-function transitionDelta(transition: MinecraftRouteTransition): {
+export interface TransitionDelta {
   readonly dx: number;
   readonly dy: number;
   readonly dz: number;
-} | null {
+}
+
+export function transitionDelta(
+  transition: MinecraftRouteTransition
+): TransitionDelta | null {
   const dx = transition.to.x - transition.from.x;
   const dy = transition.to.y - transition.from.y;
   const dz = transition.to.z - transition.from.z;

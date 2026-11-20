@@ -16,7 +16,7 @@ import {
   EMPTY_NAVIGATION_USAGE,
   addNavigationUsage,
   budgetReport,
-  exhaustedField,
+  exhaustedSearchField,
   extendNavigationLimits,
   resolveNavigationLimits,
 } from "../src/navigation/budget.ts";
@@ -277,32 +277,35 @@ test("navigation budget validation, extension and exhaustion are cumulative", ()
     replans: 1,
   });
   assert.equal(used.segments, 2);
-  assert.equal(exhaustedField(limits, used, 20), "maxSegments");
   assert.equal(
-    exhaustedField({ ...limits, maxSegments: 5, maxSearchNodes: 2 }, used, 20),
+    exhaustedSearchField({ ...limits, maxSearchNodes: 2 }, used),
     "maxSearchNodes"
   );
   assert.equal(
-    exhaustedField({ ...limits, maxSegments: 5, maxSearchNodes: 10, maxSearchEdges: 2 }, used, 20),
+    exhaustedSearchField({ ...limits, maxSearchNodes: 10, maxSearchEdges: 2 }, used),
     "maxSearchEdges"
   );
   assert.equal(
-    exhaustedField(
-      { ...limits, maxSegments: 5, maxSearchNodes: 10, maxSearchEdges: 10, maxSurfaceReads: 2 },
-      used,
-      20
+    exhaustedSearchField(
+      { ...limits, maxSearchNodes: 10, maxSearchEdges: 10, maxSurfaceReads: 2 },
+      used
     ),
     "maxSurfaceReads"
   );
   assert.equal(
-    exhaustedField(
-      { ...extended, maxSegments: 5 },
-      { ...used, sectionsPrepared: 200 },
-      20
+    exhaustedSearchField(
+      { ...limits, maxSearchNodes: 10, maxSearchEdges: 10, maxSurfaceReads: 10 },
+      { ...used, searchRuns: 200 }
     ),
-    "maxSections"
+    "maxSearchRuns"
   );
-  assert.equal(exhaustedField({ ...extended, maxSegments: 5 }, used, 2000), "maxWallTimeMs");
+  assert.equal(
+    exhaustedSearchField(
+      { ...limits, maxSearchNodes: 10, maxSearchEdges: 10, maxSurfaceReads: 10 },
+      { ...used, searchRuns: 0, sectionsPrepared: 200 }
+    ),
+    null
+  );
   const report = budgetReport(extended, used);
   assert.equal(report.remaining.segments, 2);
   assert.equal(report.remaining.wallTimeMs, 990);

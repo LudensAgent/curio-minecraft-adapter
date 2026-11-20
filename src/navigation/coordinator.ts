@@ -18,6 +18,7 @@ import type {
   MinecraftRouteFrontierResult,
   MinecraftRouteSearchResult,
   MinecraftRouteSectionKey,
+  MinecraftRouteTransition,
   MinecraftRouteTransitionVerdict,
 } from "../spatial/navigation-types.ts";
 import {
@@ -25,7 +26,7 @@ import {
   EMPTY_NAVIGATION_USAGE,
   addNavigationUsage,
   budgetReport,
-  exhaustedField,
+  exhaustedSearchField,
   extendNavigationLimits,
   resolveNavigationLimits,
 } from "./budget.ts";
@@ -48,6 +49,7 @@ import { createMinecraftNavigationRules } from "./rules.ts";
 import {
   planSegment,
   segmentUnsupportedReason,
+  transitionDelta,
   walkVerificationEndpoints,
   type SegmentPlan,
 } from "./segment.ts";
@@ -84,6 +86,19 @@ import type {
 
 const MAX_SEGMENT_DISTANCE = 8;
 const MAX_RETAINED_DELEGATIONS = 16;
+/** A retained waypoint may be re-anchored from a measured stance this close. */
+const ROUTE_REANCHOR_HORIZONTAL = 0.75;
+const ROUTE_REANCHOR_VERTICAL = 0.55;
+/**
+ * A unit step's checkpoint is the cell cross-section halfway along it. The
+ * cursor advances when the measured stance enters the next cell, not when it
+ * reaches the waypoint centre.
+ */
+const CHECKPOINT_CROSS_SECTION = 0.5;
+/** A measured stance this far off the planned line does not advance a cursor. */
+const CHECKPOINT_LATERAL_LIMIT = 0.6;
+/** A non-walk landing may differ vertically by this much from the plan. */
+const STEP_VERTICAL_TOLERANCE = 0.6;
 const DEFAULT_TRAVEL_MODES: readonly MinecraftNavigationMode[] = Object.freeze([
   "walk",
   "step",
@@ -146,11 +161,51 @@ interface DelegationRecord {
   readonly exploreOrigin: MinecraftNavigationVec3 | null;
 }
 
+/**
+ * A route candidate retained for one active run. The run's `RunState` already
+ * holds the frozen `intentKey` and scope, so they cannot be mixed with another
+ * delegation; `transitions` is the bounded target window and `nextIndex` the
+ * cursor advanced only from measured checkpoints, never from a planned step
+ * count. A continuation is a new run and searches again.
+ */
+interface RetainedRoute {
+  readonly transitions: readonly MinecraftRouteTransition[];
+  readonly nextIndex: number;
+}
+
+interface ExploreCorridor {
+  readonly origin: MinecraftNavigationVec3;
+  readonly bearing: { readonly x: number; readonly z: number };
+  readonly maxLateral: number;
+}
+
+interface TransitionCheck {
+  readonly kind: MinecraftNavigationMode;
+  readonly from: MinecraftNavigationVec3;
+  readonly to: MinecraftNavigationVec3;
+  readonly plannedFrom?: MinecraftNavigationVec3;
+}
+
+interface RouteSearchArrival {
+  readonly kind: "exact" | "near";
+  readonly radius?: number;
+  readonly coordinates?: "continuous" | "cell";
+}
+
+interface DiagonalSynthesis {
+  readonly route: RetainedRoute;
+  readonly transitions: readonly MinecraftRouteTransition[];
+  /** The one edge that was already verified; the plan skips it. */
+  readonly check: TransitionCheck;
+}
+
 interface RunState {
   readonly intentKey: string;
   scope: MinecraftNavigationScope | null;
   limits: MinecraftNavigationLimits;
   used: MinecraftNavigationUsage;
+  /** Candidate to consume before searching again; null means search next. */
+  route: RetainedRoute | null;
   readonly runStartedAt: number;
   readonly trace: MinecraftNavigationVec3[];
   readonly segments: MinecraftNavigationSegmentReceipt[];
@@ -426,6 +481,22 @@ function normalizeExplore(
 function isIntegralOffset(a: number, b: number): boolean {
   const delta = a - b;
   return Math.abs(delta - Math.round(delta)) <= 1e-6;
+}
+
+/**
+ * A measured stance reaches a non-walk destination when it is in the expected
+ * column and within the vertical step tolerance. Cursor advancement and segment
+ * classification share this rule.
+ */
+function reachedPlannedStance(
+  measured: MinecraftNavigationVec3,
+  expected: MinecraftNavigationVec3
+): boolean {
+  return (
+    Math.floor(measured.x) === Math.floor(expected.x) &&
+    Math.floor(measured.z) === Math.floor(expected.z) &&
+    Math.abs(measured.y - expected.y) <= STEP_VERTICAL_TOLERANCE
+  );
 }
 
 function sameNavigationScope(
@@ -716,14 +787,85 @@ export function createMinecraftNavigation(
     }
   }
 
-  function budgetProblem(state: RunState): string | null {
-    const projected = state.used.wallTimeMs + Math.max(0, now() - state.runStartedAt);
-    return exhaustedField(state.limits, state.used, projected);
-  }
-
   function scheduleRemaining(state: RunState): number {
     const projected = state.used.wallTimeMs + Math.max(0, now() - state.runStartedAt);
     return Math.max(1, state.limits.maxWallTimeMs - projected);
+  }
+
+  function discardRoute(state: RunState): void {
+    state.route = null;
+  }
+
+  /**
+   * Takes the remaining suffix of a retained candidate when the measured
+   * stance can reconnect to its next absolute waypoint. A stance outside the
+   * reconnect band discards the candidate, so the next iteration searches from
+   * what was actually measured instead of carrying a stale route.
+   */
+  function takeRetainedTransitions(
+    state: RunState,
+    feet: MinecraftNavigationVec3
+  ): readonly MinecraftRouteTransition[] | null {
+    const route = state.route;
+    if (route === null) return null;
+    if (route.nextIndex >= route.transitions.length) {
+      discardRoute(state);
+      return null;
+    }
+    const next = route.transitions[route.nextIndex]!;
+    if (
+      horizontalDistance(feet, next.from) > ROUTE_REANCHOR_HORIZONTAL ||
+      Math.abs(feet.y - next.from.y) > ROUTE_REANCHOR_VERTICAL
+    ) {
+      discardRoute(state);
+      return null;
+    }
+    return route.transitions.slice(route.nextIndex);
+  }
+
+  /**
+   * Advances the retained cursor by checkpoints the body measurably crossed.
+   * A short step does not move the cursor past a waypoint it never reached.
+   * Exhaustion is decided by `takeRetainedTransitions` next iteration.
+   */
+  function advanceRetainedRoute(
+    state: RunState,
+    from: MinecraftNavigationVec3,
+    plan: SegmentPlan,
+    measured: MinecraftNavigationVec3
+  ): void {
+    const route = state.route;
+    if (route === null) return;
+    if (plan.kind !== "walk") {
+      if (reachedPlannedStance(measured, plan.expectedTo)) {
+        state.route = {
+          transitions: route.transitions,
+          nextIndex: route.nextIndex + 1,
+        };
+      }
+      return;
+    }
+    // `planSegment` only emits a walk plan for an integer unit delta, so the
+    // length is 1 or sqrt(2); a zero delta cannot be a walk.
+    const length = Math.hypot(plan.delta.x, plan.delta.z);
+    const ux = plan.delta.x / length;
+    const uz = plan.delta.z / length;
+    const dx = measured.x - from.x;
+    const dz = measured.z - from.z;
+    const along = dx * ux + dz * uz;
+    const lateral = Math.abs(dx * uz - dz * ux);
+    if (lateral > CHECKPOINT_LATERAL_LIMIT) return;
+    const crossed = Math.max(
+      0,
+      Math.min(
+        plan.cells,
+        Math.floor(along / length + CHECKPOINT_CROSS_SECTION)
+      )
+    );
+    state.route = {
+      transitions: route.transitions,
+      nextIndex: route.nextIndex + crossed,
+    };
   }
 
   async function measureAfterMovement(
@@ -791,9 +933,9 @@ export function createMinecraftNavigation(
     state: RunState,
     intent: FrozenTravelIntent | FrozenExploreIntent,
     target: MinecraftNavigationVec3,
-    arrival: { readonly kind: "exact" | "near"; readonly radius?: number; readonly coordinates?: "continuous" | "cell" },
+    arrival: RouteSearchArrival,
     goalMetric: "3d" | "horizontal",
-    corridor: { readonly origin: MinecraftNavigationVec3; readonly bearing: { readonly x: number; readonly z: number }; readonly maxLateral: number } | undefined,
+    corridor: ExploreCorridor | undefined,
     signal: AbortSignal
   ): Promise<MinecraftRouteSearchResult> {
     const remaining = scheduleRemaining(state);
@@ -818,6 +960,10 @@ export function createMinecraftNavigation(
           1,
           state.limits.maxSurfaceReads - state.used.surfaceReads
         ),
+        // The backend requires a positive per-search cap. The cumulative
+        // preparation budget is enforced through maxPrepareSections; when it
+        // is exhausted this leaves one read to the backend, not a prepared
+        // retry.
         maxSections: Math.max(
           1,
           Math.min(16, state.limits.maxSections - state.used.sectionsPrepared)
@@ -853,19 +999,76 @@ export function createMinecraftNavigation(
     return result;
   }
 
+  /**
+   * Runs one live edge verification inside the cumulative verification budget.
+   * A speculative probe (`chargeRejected: false`) is charged only when the
+   * edge verifies OPEN, so a rejected synthesis cannot starve the
+   * original-route fallback of its verification budget.
+   */
+  async function verifyLiveTransition(
+    state: RunState,
+    check: TransitionCheck,
+    signal: AbortSignal,
+    chargeRejected = true
+  ): Promise<MinecraftRouteTransitionVerdict> {
+    if (state.used.verifications >= state.limits.maxVerifications) {
+      throw new NavigationStop("budget", "maxVerifications");
+    }
+    const verdict = await spatial.verifyRouteTransition({
+      dim: body.readEnvironmentIdentity().dimension,
+      kind: check.kind,
+      from: check.from,
+      to: check.to,
+      ...(check.plannedFrom === undefined
+        ? {}
+        : { plannedFrom: check.plannedFrom }),
+      body: Object.freeze({
+        feet: check.from,
+        width: 0.6,
+        height: 1.8,
+        pose: "standing" as const,
+      }),
+      rules,
+      maxPrepareSections: Math.max(
+        0,
+        Math.min(8, state.limits.maxSections - state.used.sectionsPrepared)
+      ),
+      signal,
+      clock: now,
+    });
+    if (chargeRejected || verdict.status === "OPEN") {
+      charge(state, {
+        verifications: 1,
+        sectionsPrepared: Math.max(
+          0,
+          (verdict.preparation?.prepared ?? 0) -
+            (verdict.preparation?.alreadyResident ?? 0)
+        ),
+      });
+    }
+    return verdict;
+  }
+
+  function sameTransitionCheck(a: TransitionCheck, b: TransitionCheck): boolean {
+    return (
+      a.kind === b.kind &&
+      a.from.x === b.from.x &&
+      a.from.y === b.from.y &&
+      a.from.z === b.from.z &&
+      a.to.x === b.to.x &&
+      a.to.y === b.to.y &&
+      a.to.z === b.to.z
+    );
+  }
+
   async function verifyPlan(
     state: RunState,
     plan: SegmentPlan,
     actual: MinecraftNavigationVec3,
-    signal: AbortSignal
+    signal: AbortSignal,
+    preVerified: TransitionCheck | null = null
   ): Promise<{ readonly ok: boolean; readonly reason: string; readonly detail: string }> {
-    const dim = body.readEnvironmentIdentity().dimension;
-    const checks: {
-      readonly kind: MinecraftNavigationMode;
-      readonly from: MinecraftNavigationVec3;
-      readonly to: MinecraftNavigationVec3;
-      readonly plannedFrom?: MinecraftNavigationVec3;
-    }[] =
+    const checks: readonly TransitionCheck[] =
       plan.kind === "walk"
         ? walkVerificationEndpoints(plan, actual).map((pair) =>
             Object.freeze({ kind: "walk" as const, ...pair })
@@ -878,41 +1081,13 @@ export function createMinecraftNavigation(
               plannedFrom: plan.transitions[0]?.from,
             }),
           ];
+    let skip = preVerified;
     for (const check of checks) {
-      if (state.used.verifications >= state.limits.maxVerifications) {
-        throw new NavigationStop("budget", "maxVerifications");
+      if (skip !== null && sameTransitionCheck(check, skip)) {
+        skip = null;
+        continue;
       }
-      const verdict: MinecraftRouteTransitionVerdict =
-        await spatial.verifyRouteTransition({
-          dim,
-          kind: check.kind,
-          from: check.from,
-          to: check.to,
-          ...(check.plannedFrom === undefined
-            ? {}
-            : { plannedFrom: check.plannedFrom }),
-          body: Object.freeze({
-            feet: check.from,
-            width: 0.6,
-            height: 1.8,
-            pose: "standing" as const,
-          }),
-          rules,
-          maxPrepareSections: Math.max(
-            0,
-            Math.min(8, state.limits.maxSections - state.used.sectionsPrepared)
-          ),
-          signal,
-          clock: now,
-        });
-      charge(state, {
-        verifications: 1,
-        sectionsPrepared: Math.max(
-          0,
-          (verdict.preparation?.prepared ?? 0) -
-            (verdict.preparation?.alreadyResident ?? 0)
-        ),
-      });
+      const verdict = await verifyLiveTransition(state, check, signal);
       if (verdict.status !== "OPEN") {
         return {
           ok: false,
@@ -922,6 +1097,100 @@ export function createMinecraftNavigation(
       }
     }
     return { ok: true, reason: "", detail: "" };
+  }
+
+  function isUnitOrthogonal(dx: number, dz: number): boolean {
+    return Math.abs(dx) + Math.abs(dz) === 1;
+  }
+
+  /**
+   * Replaces an adjacent same-height orthogonal walk pair with one verified
+   * diagonal connection. The full diagonal sweep must be OPEN against current
+   * evidence; otherwise the original pair is kept. Only the head pair of the
+   * current suffix is considered, so the verification cost stays bounded. The
+   * returned route is a new value; the caller commits it only after the
+   * synthesis succeeds.
+   */
+  async function synthesizeDiagonalPrefix(
+    state: RunState,
+    route: RetainedRoute,
+    feet: MinecraftNavigationVec3,
+    transitions: readonly MinecraftRouteTransition[],
+    corridor: ExploreCorridor | undefined,
+    remainingDistance: number,
+    signal: AbortSignal
+  ): Promise<DiagonalSynthesis | null> {
+    if (transitions.length < 2) return null;
+    const first = transitions[0]!;
+    const second = transitions[1]!;
+    if (first.kind !== "walk" || second.kind !== "walk") return null;
+    const a = transitionDelta(first);
+    const b = transitionDelta(second);
+    if (a === null || b === null) return null;
+    if (Math.abs(a.dy) > 1e-9 || Math.abs(b.dy) > 1e-9) return null;
+    if (!isUnitOrthogonal(a.dx, a.dz) || !isUnitOrthogonal(b.dx, b.dz)) {
+      return null;
+    }
+    if (a.dx * b.dx !== 0 || a.dz * b.dz !== 0) return null;
+    if (
+      first.to.x !== second.from.x ||
+      first.to.y !== second.from.y ||
+      first.to.z !== second.from.z
+    ) {
+      return null;
+    }
+    const dx = a.dx + b.dx;
+    const dz = a.dz + b.dz;
+    if (Math.abs(dx) !== 1 || Math.abs(dz) !== 1) return null;
+    // The stored transition keeps the route's integer-grid endpoints so its
+    // delta stays integral. The live check and corridor use the re-anchored
+    // sweep from the measured feet, exactly like `planSegment` will.
+    const destination = vec(feet.x + dx, feet.y, feet.z + dz);
+    const length = horizontalDistance(feet, destination);
+    if (length > remainingDistance + 1e-9) return null;
+    if (corridor !== undefined) {
+      // The corridor is a convex strip: a straight segment whose endpoints are
+      // inside stays inside.
+      for (const point of [feet, destination]) {
+        if (
+          project(corridor.origin, corridor.bearing, point).lateral >
+          corridor.maxLateral + 0.05
+        ) {
+          return null;
+        }
+      }
+    }
+    const check: TransitionCheck = {
+      kind: "walk",
+      from: feet,
+      to: destination,
+    };
+    const verdict = await verifyLiveTransition(state, check, signal, false);
+    if (verdict.status !== "OPEN") return null;
+    const index = route.nextIndex;
+    const synthetic: MinecraftRouteTransition = Object.freeze({
+      kind: "walk",
+      from: copyVec(first.from),
+      to: copyVec(second.to),
+      cost: length,
+      hazards: Object.freeze([...first.hazards, ...second.hazards]),
+    });
+    const nextRoute: RetainedRoute = Object.freeze({
+      transitions: Object.freeze([
+        ...route.transitions.slice(0, index),
+        synthetic,
+        ...route.transitions.slice(index + 2),
+      ]),
+      nextIndex: index,
+    });
+    return Object.freeze({
+      route: nextRoute,
+      transitions: Object.freeze([
+        synthetic,
+        ...nextRoute.transitions.slice(index + 1),
+      ]),
+      check,
+    });
   }
 
   async function executePlan(
@@ -1087,11 +1356,7 @@ export function createMinecraftNavigation(
           // Already classified above.
         } else if (stopReason === null) {
           deviation = distance3d(feet, plan.expectedTo);
-          const sameColumn =
-            Math.floor(feet.x) === Math.floor(plan.expectedTo.x) &&
-            Math.floor(feet.z) === Math.floor(plan.expectedTo.z) &&
-            Math.abs(feet.y - plan.expectedTo.y) <= 0.6;
-          if (!sameColumn) stopReason = "deviation";
+          if (!reachedPlannedStance(feet, plan.expectedTo)) stopReason = "deviation";
           else if (measured.measure.onGround !== true) {
             stopReason = "landing_unconfirmed";
           }
@@ -1212,11 +1477,7 @@ export function createMinecraftNavigation(
     feet: MinecraftNavigationVec3
   ): {
     target: MinecraftNavigationVec3;
-    arrival: {
-      kind: "exact" | "near";
-      radius?: number;
-      coordinates?: "continuous" | "cell";
-    };
+    arrival: RouteSearchArrival;
     goalMetric: "3d" | "horizontal";
   } {
     const target = intent.target.position;
@@ -1558,6 +1819,7 @@ export function createMinecraftNavigation(
       scope,
       limits,
       used,
+      route: null,
       runStartedAt: now(),
       trace: [],
       segments: [],
@@ -1645,6 +1907,14 @@ export function createMinecraftNavigation(
         state.trace.push(copyVec(measured.measure.feet!));
       }
       const feet = measured.measure.feet!;
+      const exploreCorridor: ExploreCorridor | undefined =
+        intent.kind === "explore"
+          ? Object.freeze({
+              origin: intent.origin,
+              bearing: intent.bearing,
+              maxLateral: intent.maxLateral,
+            })
+          : undefined;
 
       if (intent.kind === "travel") {
         if (arrivalSatisfied(intent, measured.measure)) {
@@ -1685,119 +1955,124 @@ export function createMinecraftNavigation(
         }
       }
 
-      const budgetField = budgetProblem(state);
-      if (budgetField !== null) {
-        throw new NavigationStop(
-          budgetField === "maxWallTimeMs" ? "timeout" : "budget",
-          budgetField
-        );
+      // The segment budget blocks only the next segment. An arrival above
+      // still wins, and a retained candidate is verified/executed without a
+      // new search.
+      if (state.used.segments >= state.limits.maxSegments) {
+        throw new NavigationStop("budget", "maxSegments");
       }
 
-      let searchTarget: MinecraftNavigationVec3;
-      let searchArrival: {
-        kind: "exact" | "near";
-        radius?: number;
-        coordinates?: "continuous" | "cell";
-      };
-      let goalMetric: "3d" | "horizontal";
-      let corridor:
-        | {
-            readonly origin: MinecraftNavigationVec3;
-            readonly bearing: { readonly x: number; readonly z: number };
-            readonly maxLateral: number;
-          }
-        | undefined;
-      if (intent.kind === "travel") {
-        if (
-          !state.feetTargetOffsetChecked &&
-          intent.target.kind === "feet" &&
-          intent.arrival.kind === "exact"
-        ) {
-          state.feetTargetOffsetChecked = true;
+      let executableTransitions = takeRetainedTransitions(state, feet);
+      let searchReturnedPrefix = false;
+      if (executableTransitions === null) {
+        let searchTarget: MinecraftNavigationVec3;
+        let searchArrival: RouteSearchArrival;
+        let goalMetric: "3d" | "horizontal";
+        if (intent.kind === "travel") {
           if (
-            !isIntegralOffset(intent.target.position.x, feet.x) ||
-            !isIntegralOffset(intent.target.position.z, feet.z)
+            !state.feetTargetOffsetChecked &&
+            intent.target.kind === "feet" &&
+            intent.arrival.kind === "exact"
           ) {
-            throw new NavigationStop(
-              "blocked",
-              "unsupported_continuous_feet_target"
+            state.feetTargetOffsetChecked = true;
+            if (
+              !isIntegralOffset(intent.target.position.x, feet.x) ||
+              !isIntegralOffset(intent.target.position.z, feet.z)
+            ) {
+              throw new NavigationStop(
+                "blocked",
+                "unsupported_continuous_feet_target"
+              );
+            }
+          }
+          const planned = travelSearchTarget(intent, feet);
+          searchTarget = planned.target;
+          searchArrival = planned.arrival;
+          goalMetric = planned.goalMetric;
+        } else {
+          const projection = project(intent.origin, intent.bearing, feet);
+          if (state.pendingFrontier !== null) {
+            searchTarget = state.pendingFrontier;
+            state.pendingFrontier = null;
+          } else {
+            const reach = Math.min(
+              intent.distance,
+              Math.max(0, projection.along) + MAX_SEGMENT_DISTANCE
+            );
+            searchTarget = vec(
+              intent.bearing.x === 0 ? feet.x : intent.origin.x + intent.bearing.x * reach,
+              feet.y,
+              intent.bearing.z === 0 ? feet.z : intent.origin.z + intent.bearing.z * reach
             );
           }
+          searchArrival = { kind: "near", radius: 0.75, coordinates: "continuous" };
+          goalMetric = "3d";
         }
-        const planned = travelSearchTarget(intent, feet);
-        searchTarget = planned.target;
-        searchArrival = planned.arrival;
-        goalMetric = planned.goalMetric;
-        corridor = undefined;
-      } else {
-        const projection = project(intent.origin, intent.bearing, feet);
-        if (state.pendingFrontier !== null) {
-          searchTarget = state.pendingFrontier;
-          state.pendingFrontier = null;
-        } else {
-          const reach = Math.min(
-            intent.distance,
-            Math.max(0, projection.along) + MAX_SEGMENT_DISTANCE
-          );
-          searchTarget = vec(
-            intent.bearing.x === 0 ? feet.x : intent.origin.x + intent.bearing.x * reach,
-            feet.y,
-            intent.bearing.z === 0 ? feet.z : intent.origin.z + intent.bearing.z * reach
-          );
-        }
-        searchArrival = { kind: "near", radius: 0.75, coordinates: "continuous" };
-        goalMetric = "3d";
-        corridor = Object.freeze({
-          origin: intent.origin,
-          bearing: intent.bearing,
-          maxLateral: intent.maxLateral,
-        });
-      }
 
-      const search = await searchOnce(
-        state,
-        intent,
-        searchTarget,
-        searchArrival,
-        goalMetric,
-        corridor,
-        signal
-      );
-      assertDispatchAllowed(state, signal);
-      const afterSearchBudget = budgetProblem(state);
-      if (afterSearchBudget !== null) {
-        throw new NavigationStop(
-          afterSearchBudget === "maxWallTimeMs" ? "timeout" : "budget",
-          afterSearchBudget
+        assertDispatchAllowed(state, signal);
+        const searchField = exhaustedSearchField(state.limits, state.used);
+        if (searchField !== null) {
+          throw new NavigationStop("budget", searchField);
+        }
+        const search = await searchOnce(
+          state,
+          intent,
+          searchTarget,
+          searchArrival,
+          goalMetric,
+          exploreCorridor,
+          signal
         );
-      }
+        assertDispatchAllowed(state, signal);
 
-      if (search.status === "INVALIDATED") {
-        state.diagnostics.push("search candidate was invalidated; bounded re-search");
-        charge(state, { replans: 1 });
-        if (state.used.replans > state.limits.maxReplans) {
-          throw new NavigationStop("budget", "maxReplans");
-        }
-        continue;
-      }
-      const executableTransitions =
-        search.status === "FOUND"
-          ? search.transitions
-          : search.prefix?.transitions ?? [];
-      if (executableTransitions.length === 0) {
-        if (intent.kind === "explore") {
-          const failure = await handleExploreNoPath(state, intent, signal);
-          if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
+        if (search.status === "INVALIDATED") {
+          state.diagnostics.push("search candidate was invalidated; bounded re-search");
+          charge(state, { replans: 1 });
+          if (state.used.replans >= state.limits.maxReplans) {
+            throw new NavigationStop("budget", "maxReplans");
+          }
           continue;
         }
-        const failure = stopFromSearch(search);
-        throw new NavigationStop(failure.status, failure.reason);
+        executableTransitions =
+          search.status === "FOUND"
+            ? search.transitions
+            : search.prefix?.transitions ?? [];
+        searchReturnedPrefix = search.status !== "FOUND";
+        if (executableTransitions.length === 0) {
+          if (intent.kind === "explore") {
+            const failure = await handleExploreNoPath(state, intent, signal);
+            if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
+            continue;
+          }
+          const failure = stopFromSearch(search);
+          throw new NavigationStop(failure.status, failure.reason);
+        }
+        state.route = { transitions: executableTransitions, nextIndex: 0 };
       }
-      const firstTransition = executableTransitions[0]!;
+
       const remainingDistance = Math.max(
         0,
         state.limits.maxDistance - state.used.distance
       );
+      let preVerified: TransitionCheck | null = null;
+      const retainedRoute = state.route;
+      if (retainedRoute !== null) {
+        const synthesized = await synthesizeDiagonalPrefix(
+          state,
+          retainedRoute,
+          feet,
+          executableTransitions,
+          exploreCorridor,
+          remainingDistance,
+          signal
+        );
+        if (synthesized !== null) {
+          state.route = synthesized.route;
+          executableTransitions = synthesized.transitions;
+          preVerified = synthesized.check;
+        }
+      }
+      const firstTransition = executableTransitions[0]!;
       const firstLength = horizontalDistance(
         firstTransition.from,
         firstTransition.to
@@ -1815,23 +2090,31 @@ export function createMinecraftNavigation(
         if (unsupported !== null) {
           throw new NavigationStop("blocked", `unsupported_segment:${unsupported}`);
         }
+        discardRoute(state);
         charge(state, { replans: 1 });
-        if (state.used.replans > state.limits.maxReplans) {
+        if (state.used.replans >= state.limits.maxReplans) {
           throw new NavigationStop("budget", "maxReplans");
         }
         continue;
       }
-      const verification = await verifyPlan(state, plan, feet, signal);
+      const verification = await verifyPlan(
+        state,
+        plan,
+        feet,
+        signal,
+        preVerified
+      );
       if (!verification.ok) {
         state.diagnostics.push(`route invalidated: ${verification.detail}`);
+        discardRoute(state);
         charge(state, { replans: 1 });
-        if (state.used.replans > state.limits.maxReplans) {
+        if (state.used.replans >= state.limits.maxReplans) {
           throw new NavigationStop("budget", "maxReplans");
         }
         state.lastMeasure = measured.measure;
         continue;
       }
-      if (search.status !== "FOUND") {
+      if (searchReturnedPrefix) {
         charge(state, { replans: 1 });
       }
       const execution = await executePlan(
@@ -1850,6 +2133,9 @@ export function createMinecraftNavigation(
       }
       if (execution.measure !== null) {
         state.lastMeasure = execution.measure;
+        if (execution.measure.feet !== null) {
+          advanceRetainedRoute(state, feet, plan, execution.measure.feet);
+        }
       }
     }
   }

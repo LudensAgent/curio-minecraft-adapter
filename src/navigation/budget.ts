@@ -169,25 +169,21 @@ export function addNavigationUsage(
 }
 
 /**
- * Returns the first exhausted field, or null. `projectedWallTimeMs` includes
- * the current run's elapsed time without mutating the stored usage.
+ * Returns the first exhausted search resource, or null. Search gating is
+ * separate from execution gating: an exhausted search resource blocks the next
+ * search but not the verification/execution of a retained candidate. Section
+ * preparation is a shared read resource, not a search attempt; an exhausted
+ * preparation budget still lets a search start with a positive per-search cap,
+ * though a multi-section search may then end as budget-exhausted.
  */
-export function exhaustedField(
+export function exhaustedSearchField(
   limits: MinecraftNavigationLimits,
-  used: MinecraftNavigationUsage,
-  projectedWallTimeMs: number
+  used: MinecraftNavigationUsage
 ): string | null {
-  if (projectedWallTimeMs > limits.maxWallTimeMs) return "maxWallTimeMs";
-  if (used.distance > limits.maxDistance) return "maxDistance";
-  if (used.segments >= limits.maxSegments) return "maxSegments";
-  if (used.actions >= limits.maxActions) return "maxActions";
   if (used.searchRuns >= limits.maxSearchRuns) return "maxSearchRuns";
   if (used.searchNodes >= limits.maxSearchNodes) return "maxSearchNodes";
   if (used.searchEdges >= limits.maxSearchEdges) return "maxSearchEdges";
   if (used.surfaceReads >= limits.maxSurfaceReads) return "maxSurfaceReads";
-  if (used.verifications >= limits.maxVerifications) return "maxVerifications";
-  if (used.frontierProbes >= limits.maxFrontierProbes) return "maxFrontierProbes";
-  if (used.sectionsPrepared >= limits.maxSections) return "maxSections";
   if (used.replans >= limits.maxReplans) return "maxReplans";
   return null;
 }
