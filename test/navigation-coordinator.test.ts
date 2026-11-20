@@ -175,6 +175,23 @@ test("a fully observed diagonal route is searched once and walked in bounded win
   }
 });
 
+test("a local fractional exact target is aligned through the real spatial verify", async () => {
+  const { harness, navigation, body } = await setup();
+  try {
+    const result = await navigation.travelTo({
+      delegationId: "travel-fractional-alignment",
+      target: { kind: "feet", position: { x: 0.8, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.equal(result.budget.used.searchRuns, 0);
+    assert.equal(body.calls.walkWaypoints, 1);
+    assert.ok(Math.abs((result.lastPosition?.x ?? 0) - 0.8) < 1e-6);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("the cumulative budget is not reset between segments", async () => {
   const { harness, navigation } = await setup();
   try {

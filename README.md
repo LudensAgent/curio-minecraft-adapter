@@ -303,15 +303,17 @@ surface, and the B06 durable operation ledger:
   cancellation and scope before evaluating arrival; a cancel or environment
   change during ingest cannot produce `ARRIVED`. An explore continuation that
   omits `origin` recovers the frozen origin from the prior delegation instead
-  of re-deriving it from the new position. Exact continuous `feet` targets are
-  supported only when their horizontal offset from the current measured feet is
-  integral; arbitrary fractional destinations are refused as
-  `unsupported_continuous_feet_target` before search/action and must use a
-  `cell` or `near` arrival.
+  of re-deriving it from the new position. An exact continuous `feet` target
+  with an integral horizontal offset is routed normally; a fractional offset
+  within one block at the same height is reached by one verified local
+  `walkWaypoints` alignment, bounded to two attempts and subject to the
+  distance and allowed-mode budgets. Farther or vertically offset fractional
+  targets are still refused as `unsupported_continuous_feet_target` before
+  search/action and must use a `cell` or `near` arrival.
 - Navigation never digs, places, changes tools or materials, chooses a
   destination/bearing, or creates a second VoxelMap, path search, Operation
   Ledger, Executor or SQLite session. Each segment uses the local B05
-  `look`/`moveStep`/`pressKeys` surface. A formal public navigation Base invoke
+  `look`/`moveStep`/`walkWaypoints`/`pressKeys` surface. A formal public navigation Base invoke
   with one L4 `operationId` and B06 persistence is still composition work;
   internal segments carry local action/segment ids and evidence, not a second
   ledger. `editAuthorization` accepts only `false`/absent; authorized make-way

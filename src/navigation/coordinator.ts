@@ -90,6 +90,11 @@ import type {
 
 const MAX_SEGMENT_DISTANCE = 8;
 const MAX_WALK_WINDOW_CELLS = 8;
+/** Local exact-feet alignment band and its bounded retry count. */
+const EXACT_ALIGNMENT_MIN_DISTANCE = 0.05;
+const EXACT_ALIGNMENT_RADIUS = 1.0;
+const EXACT_ALIGNMENT_VERTICAL = 0.05;
+const MAX_EXACT_ALIGNMENT_ATTEMPTS = 2;
 const MAX_RETAINED_DELEGATIONS = 16;
 /** A retained waypoint may be re-anchored from a measured stance this close. */
 const ROUTE_REANCHOR_HORIZONTAL = 0.75;
@@ -182,6 +187,8 @@ interface ExploreCorridor {
   readonly origin: MinecraftNavigationVec3;
   readonly bearing: { readonly x: number; readonly z: number };
   readonly maxLateral: number;
+  readonly distance: number;
+  readonly maxDescent: number | null;
 }
 
 interface TransitionCheck {
@@ -232,6 +239,8 @@ interface RunState {
   lastIngestedCaptureId: string | null;
   /** The exact-feet horizontal offset was validated at the delegation start. */
   feetTargetOffsetChecked: boolean;
+  /** Bounded local exact-feet alignment attempts. */
+  exactAlignmentAttempts: number;
 }
 
 type UnresolvedReason =
@@ -495,6 +504,35 @@ function isIntegralOffset(a: number, b: number): boolean {
  * column and within the vertical step tolerance. Cursor advancement and segment
  * classification share this rule.
  */
+/**
+ * Returns the exact target point when a fractional exact-feet target is within
+ * the local alignment band and walking is authorized; null otherwise.
+ */
+function exactAlignmentPoint(
+  intent: FrozenTravelIntent,
+  feet: MinecraftNavigationVec3
+): MinecraftNavigationVec3 | null {
+  if (intent.target.kind !== "feet" || intent.arrival.kind !== "exact") {
+    return null;
+  }
+  if (!intent.allowedModes.includes("walk")) return null;
+  const target = intent.target.position;
+  const fractional =
+    !isIntegralOffset(target.x, feet.x) ||
+    !isIntegralOffset(target.z, feet.z);
+  if (!fractional) return null;
+  const point = vec(target.x, feet.y, target.z);
+  const distance = horizontalDistance(feet, point);
+  if (
+    distance < EXACT_ALIGNMENT_MIN_DISTANCE ||
+    distance > EXACT_ALIGNMENT_RADIUS ||
+    Math.abs(target.y - feet.y) > EXACT_ALIGNMENT_VERTICAL
+  ) {
+    return null;
+  }
+  return point;
+}
+
 function reachedPlannedStance(
   measured: MinecraftNavigationVec3,
   expected: MinecraftNavigationVec3
@@ -969,7 +1007,15 @@ export function createMinecraftNavigation(
       arrival,
       goalMetric,
       allowed: intent.allowedModes,
-      ...(corridor === undefined ? {} : { corridor }),
+      ...(corridor === undefined
+        ? {}
+        : {
+            corridor: {
+              origin: corridor.origin,
+              bearing: corridor.bearing,
+              maxLateral: corridor.maxLateral,
+            },
+          }),
       budget: {
         maxNodes: Math.max(1, state.limits.maxSearchNodes - state.used.searchNodes),
         maxEdges: Math.max(1, state.limits.maxSearchEdges - state.used.searchEdges),
@@ -1078,6 +1124,36 @@ export function createMinecraftNavigation(
     );
   }
 
+  /**
+   * Checks every planned waypoint against the frozen explore corridor before
+   * any verification or dispatch. Lateral, along and descent limits are all
+   * derived from the original bearing, origin and authorized distance.
+   */
+  function explorePlanViolation(
+    intent: FrozenExploreIntent,
+    plan: SegmentPlan
+  ): string | null {
+    const points = plan.waypoints ?? [plan.expectedTo];
+    for (const point of points) {
+      const projection = project(intent.origin, intent.bearing, point);
+      if (projection.lateral > intent.maxLateral + 0.05) {
+        return "lateral_drift";
+      }
+      // Match the live completion tolerance: a stance at distance - 0.5 is
+      // already "distance met", so a plan may end this far past the cap.
+      if (projection.along > intent.distance + 0.5) {
+        return "distance_limit";
+      }
+      if (
+        intent.maxDescent !== null &&
+        intent.origin.y - point.y > intent.maxDescent
+      ) {
+        return "descent_limit";
+      }
+    }
+    return null;
+  }
+
   async function verifyPlan(
     state: RunState,
     plan: SegmentPlan,
@@ -1174,15 +1250,17 @@ export function createMinecraftNavigation(
     const length = horizontalDistance(feet, destination);
     if (length > remainingDistance + 1e-9) return null;
     if (corridor !== undefined) {
-      // The corridor is a convex strip: a straight segment whose endpoints are
-      // inside stays inside.
-      for (const point of [feet, destination]) {
-        if (
-          project(corridor.origin, corridor.bearing, point).lateral >
-          corridor.maxLateral + 0.05
-        ) {
-          return null;
-        }
+      // The corridor is a convex strip; check the synthesized endpoint before
+      // spending a live verification. Lateral, along and descent limits match
+      // the pre-dispatch guard.
+      const projection = project(corridor.origin, corridor.bearing, destination);
+      if (projection.lateral > corridor.maxLateral + 0.05) return null;
+      if (projection.along > corridor.distance + 0.5) return null;
+      if (
+        corridor.maxDescent !== null &&
+        corridor.origin.y - destination.y > corridor.maxDescent
+      ) {
+        return null;
       }
     }
     const check: TransitionCheck = {
@@ -1925,6 +2003,7 @@ export function createMinecraftNavigation(
       displacementUnknown: false,
       lastIngestedCaptureId: null,
       feetTargetOffsetChecked: false,
+      exactAlignmentAttempts: 0,
     };
   }
 
@@ -2000,6 +2079,8 @@ export function createMinecraftNavigation(
               origin: intent.origin,
               bearing: intent.bearing,
               maxLateral: intent.maxLateral,
+              distance: intent.distance,
+              maxDescent: intent.maxDescent,
             })
           : undefined;
 
@@ -2049,6 +2130,71 @@ export function createMinecraftNavigation(
         throw new NavigationStop("budget", "maxSegments");
       }
 
+      // A local fractional exact target gets one verified continuous
+      // alignment step instead of a route search. The step is aimed at the
+      // exact target and still covered by the live walk evidence gate.
+      const alignmentPoint =
+        intent.kind === "travel"
+          ? exactAlignmentPoint(intent, feet)
+          : null;
+      if (alignmentPoint !== null) {
+        if (state.exactAlignmentAttempts >= MAX_EXACT_ALIGNMENT_ATTEMPTS) {
+          throw new NavigationStop(
+            "blocked",
+            "exact_alignment_not_converged"
+          );
+        }
+        const alignmentDistance = horizontalDistance(feet, alignmentPoint);
+        if (
+          state.used.distance + alignmentDistance >
+          state.limits.maxDistance + 1e-9
+        ) {
+          throw new NavigationStop("budget", "maxDistance");
+        }
+        state.exactAlignmentAttempts += 1;
+        const alignmentPlan: SegmentPlan = Object.freeze({
+          kind: "walk",
+          direction: null,
+          cells: 1,
+          delta: vec(0, 0, 0),
+          expectedTo: alignmentPoint,
+          transitions: Object.freeze([]),
+          waypoints: Object.freeze([alignmentPoint]),
+        });
+        const verification = await verifyPlan(
+          state,
+          alignmentPlan,
+          feet,
+          signal,
+          null
+        );
+        if (!verification.ok) {
+          state.diagnostics.push(
+            `exact alignment invalidated: ${verification.detail}`
+          );
+          throw new NavigationStop("blocked", "exact_alignment_invalidated");
+        }
+        state.route = null;
+        const execution = await executePlan(
+          state,
+          alignmentPlan,
+          feet,
+          signal,
+          segmentIndex
+        );
+        segmentIndex += 1;
+        if (execution.stopReason !== null) {
+          if (execution.stopReason === "cancelled") {
+            throw new NavigationStop("cancelled", "cancelled");
+          }
+          throw new NavigationStop("blocked", execution.stopReason);
+        }
+        if (execution.measure !== null) {
+          state.lastMeasure = execution.measure;
+        }
+        continue;
+      }
+
       let executableTransitions = takeRetainedTransitions(state, feet);
       let searchReturnedPrefix = false;
       if (executableTransitions === null) {
@@ -2062,9 +2208,17 @@ export function createMinecraftNavigation(
             intent.arrival.kind === "exact"
           ) {
             state.feetTargetOffsetChecked = true;
+            const targetPosition = intent.target.position;
+            const fractional =
+              !isIntegralOffset(targetPosition.x, feet.x) ||
+              !isIntegralOffset(targetPosition.z, feet.z);
+            const localDistance = horizontalDistance(targetPosition, feet);
             if (
-              !isIntegralOffset(intent.target.position.x, feet.x) ||
-              !isIntegralOffset(intent.target.position.z, feet.z)
+              fractional &&
+              (localDistance < EXACT_ALIGNMENT_MIN_DISTANCE ||
+                localDistance > EXACT_ALIGNMENT_RADIUS ||
+                Math.abs(targetPosition.y - feet.y) >
+                  EXACT_ALIGNMENT_VERTICAL)
             ) {
               throw new NavigationStop(
                 "blocked",
@@ -2199,6 +2353,12 @@ export function createMinecraftNavigation(
           throw new NavigationStop("budget", "maxReplans");
         }
         continue;
+      }
+      if (intent.kind === "explore") {
+        const violation = explorePlanViolation(intent, plan);
+        if (violation !== null) {
+          throw new NavigationStop("stopped", violation);
+        }
       }
       const verification = await verifyPlan(
         state,

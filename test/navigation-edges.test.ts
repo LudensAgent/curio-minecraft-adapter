@@ -2648,12 +2648,12 @@ test("a diagonal inside the explore corridor is synthesized", async () => {
   const result = await navigation.exploreToward({
     delegationId: "diagonal-corridor-pass",
     direction: "SE",
-    distance: 2,
+    distance: 1.5,
     maxLateral: 0.5,
   });
   assert.equal(result.status, "STOPPED", result.summary);
   assert.equal(result.stopReason, "distance_met");
-  assert.equal(result.segments.length, 2);
+  assert.equal(result.segments.length, 1);
   assert.ok(
     checks.some(
       (check) =>
@@ -2757,40 +2757,246 @@ test("a synthesized diagonal must fit the remaining distance budget", async () =
   );
 });
 
-test("a diagonal that leaves the explore corridor is not synthesized", async () => {
+test("an over-distance diagonal synthesis is rejected before verification", async () => {
   const spatial = createScriptedSpatial();
   spatial.setSearch(() =>
     perpendicularPair(
       { x: 0.5, y: 64, z: 0.5 },
-      { x: 0, z: -1 },
       { x: 1, z: 0 },
-      { x: 1.5, y: 64, z: -0.5 }
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
     )
   );
-  const checks: MinecraftRouteTransitionRequest[] = [];
-  spatial.setVerify((request) => {
-    checks.push(request);
-    return openVerdict();
-  });
   const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
   const navigation = navigationFor(body, spatial);
   const result = await navigation.exploreToward({
-    delegationId: "diagonal-corridor",
-    direction: "E",
-    distance: 4,
-    maxLateral: 0.5,
+    delegationId: "explore-synthesis-distance",
+    direction: "SE",
+    distance: 0.75,
+    maxLateral: 1,
+  });
+  assert.equal(result.status, "STOPPED", result.summary);
+  assert.equal(result.stopReason, "distance_limit");
+  assert.equal(result.actions.length, 0);
+  assert.equal(result.segments.length, 0);
+  assert.equal(spatial.calls.verify, 0);
+});
+
+test("explore boundary violations stop before verification or dispatch", async () => {
+  const feet = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const cases: readonly [
+    string,
+    {
+      readonly direction: "N" | "E";
+      readonly distance: number;
+      readonly maxLateral: number;
+      readonly maxDescent?: number;
+    },
+    readonly MinecraftRouteTransition[],
+    string,
+    string
+  ][] = [
+    [
+      "lateral",
+      { direction: "N", distance: 4, maxLateral: 0 },
+      [transition("walk", feet, { x: 1.5, y: 64, z: 0.5 })],
+      "BLOCKED",
+      "lateral_drift",
+    ],
+    [
+      "descent",
+      { direction: "E", distance: 4, maxLateral: 1, maxDescent: 0 },
+      [transition("drop", feet, { x: 0.5, y: 63, z: 1.5 })],
+      "BLOCKED",
+      "descent_limit",
+    ],
+    [
+      "distance",
+      { direction: "E", distance: 2, maxLateral: 1 },
+      Array.from({ length: 5 }, (_value, index) =>
+        transition(
+          "walk",
+          { x: 0.5 + index, y: 64, z: 0.5 },
+          { x: 1.5 + index, y: 64, z: 0.5 }
+        )
+      ),
+      "STOPPED",
+      "distance_limit",
+    ],
+  ];
+  for (const [label, intent, transitions, status, stopReason] of cases) {
+    const spatial = createScriptedSpatial();
+    const last = transitions[transitions.length - 1]!;
+    spatial.setSearch(() => routeFrom(feet, transitions, last.to));
+    const body = createFakeBody({ position: feet });
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.exploreToward({
+      delegationId: `explore-boundary-${label}`,
+      ...intent,
+    });
+    assert.equal(result.status, status, `${label}: ${result.summary}`);
+    assert.equal(result.stopReason, stopReason, label);
+    assert.equal(result.actions.length, 0, label);
+    assert.equal(result.segments.length, 0, label);
+    assert.equal(body.calls.walkWaypoints, 0, label);
+    assert.equal(body.calls.moveStep, 0, label);
+    assert.equal(body.calls.pressKeys, 0, label);
+    assert.equal(spatial.calls.verify, 0, label);
+  }
+});
+
+test("a local fractional exact feet target is reached by one verified alignment", async () => {
+  const cases: readonly [string, { x: number; z: number }][] = [
+    ["axis", { x: 0.8, z: 0.5 }],
+    ["diagonal", { x: 1.2, z: 1.2 }],
+  ];
+  for (const [label, position] of cases) {
+    const spatial = createScriptedSpatial();
+    const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.travelTo({
+      delegationId: `feet-align-${label}`,
+      target: {
+        kind: "feet",
+        position: { x: position.x, y: 64, z: position.z },
+      },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", `${label}: ${result.summary}`);
+    assert.equal(spatial.calls.search, 0, label);
+    assert.equal(spatial.calls.verify, 1, label);
+    assert.equal(body.calls.walkWaypoints, 1, label);
+    assert.equal(body.calls.moveStep, 0, label);
+    assert.equal(result.segments.length, 1, label);
+    assert.ok(
+      Math.abs((result.lastPosition?.x ?? 0) - position.x) < 1e-6 &&
+        Math.abs((result.lastPosition?.z ?? 0) - position.z) < 1e-6,
+      `${label}: ${JSON.stringify(result.lastPosition)}`
+    );
+  }
+});
+
+test("a local alignment respects distance and allowed-mode limits", async () => {
+  const distanceSpatial = createScriptedSpatial();
+  const distanceBody = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+  });
+  const distanceNav = navigationFor(distanceBody, distanceSpatial);
+  const overBudget = await distanceNav.travelTo({
+    delegationId: "feet-align-budget",
+    target: { kind: "feet", position: { x: 0.8, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+    budget: { maxDistance: 0.1 },
+  });
+  assert.equal(overBudget.status, "BUDGET_EXHAUSTED", overBudget.summary);
+  assert.equal(overBudget.stopReason, "maxDistance");
+  assert.equal(distanceBody.calls.walkWaypoints, 0);
+  assert.equal(distanceSpatial.calls.verify, 0);
+
+  const modeSpatial = createScriptedSpatial();
+  modeSpatial.setSearch(() => searchStatus("NO_PATH_IN_MEMORY"));
+  const modeBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const modeNav = navigationFor(modeBody, modeSpatial);
+  const disallowed = await modeNav.travelTo({
+    delegationId: "feet-align-mode",
+    target: { kind: "feet", position: { x: 0.8, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+    allowedModes: ["drop"],
+  });
+  assert.equal(disallowed.status, "NO_PATH", disallowed.summary);
+  assert.equal(modeBody.calls.walkWaypoints, 0);
+  assert.equal(modeBody.calls.moveStep, 0);
+  assert.equal(disallowed.actions.length, 0);
+});
+
+test("a local alignment with a vertical or distance mismatch is refused", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const vertical = await navigation.travelTo({
+    delegationId: "feet-align-height",
+    target: { kind: "feet", position: { x: 0.8, y: 65, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(vertical.status, "BLOCKED", vertical.summary);
+  assert.equal(vertical.stopReason, "unsupported_continuous_feet_target");
+  assert.equal(body.calls.walkWaypoints, 0);
+  assert.equal(spatial.calls.search, 0);
+
+  const tooFar = await navigation.travelTo({
+    delegationId: "feet-align-too-far",
+    target: { kind: "feet", position: { x: 1.51, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(tooFar.status, "BLOCKED", tooFar.summary);
+  assert.equal(tooFar.stopReason, "unsupported_continuous_feet_target");
+  assert.equal(body.calls.walkWaypoints, 0);
+  assert.equal(spatial.calls.search, 0);
+});
+
+test("a failed local alignment keeps its measured progress", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    walk: async (request) =>
+      receipt("partial", "blocked", "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
+      }),
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "feet-align-failed",
+    target: { kind: "feet", position: { x: 0.8, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
   });
   assert.equal(result.status, "BLOCKED", result.summary);
-  assert.equal(result.stopReason, "lateral_drift");
+  assert.equal(result.stopReason, "blocked");
+  assert.equal(result.actions.length, 1);
   assert.equal(result.segments.length, 1);
   assert.ok(
-    checks.every(
-      (check) =>
-        Math.abs(check.to.x - check.from.x) < 0.1 ||
-        Math.abs(check.to.z - check.from.z) < 0.1
-    ),
-    JSON.stringify(checks.map((check) => [check.from, check.to]))
+    Math.abs((result.lastPosition?.x ?? 0) - 0.5) < 1e-6,
+    JSON.stringify(result.lastPosition)
   );
+});
+
+test("a local alignment that never converges stops after bounded attempts", async () => {
+  const spatial = createScriptedSpatial();
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    walk: async (request) =>
+      receipt("completed", null, "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
+      }),
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "feet-align-stuck",
+    target: { kind: "feet", position: { x: 0.8, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "BLOCKED", result.summary);
+  assert.equal(result.stopReason, "exact_alignment_not_converged");
+  assert.equal(result.actions.length, 2);
+});
+
+test("an invalidated local alignment does not dispatch a key", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setVerify(() => openVerdict("STALE"));
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "feet-align-invalid",
+    target: { kind: "feet", position: { x: 0.8, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "BLOCKED", result.summary);
+  assert.equal(result.stopReason, "exact_alignment_invalidated");
+  assert.equal(body.calls.walkWaypoints, 0);
+  assert.equal(body.calls.moveStep, 0);
+  assert.equal(result.actions.length, 0);
+  assert.equal(spatial.calls.search, 0);
 });
 
 test("an exact continuous feet target without an integral offset is refused explicitly", async () => {
