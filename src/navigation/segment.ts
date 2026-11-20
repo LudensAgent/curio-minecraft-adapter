@@ -38,6 +38,10 @@ export interface TransitionDelta {
   readonly dz: number;
 }
 
+/** Adapter capability limit for same-axis jumps. */
+const MIN_JUMP_DISTANCE = 1;
+const MAX_JUMP_DISTANCE = 2;
+
 export function transitionDelta(
   transition: MinecraftRouteTransition
 ): TransitionDelta | null {
@@ -77,7 +81,10 @@ export function segmentUnsupportedReason(
         ? null
         : "drop_geometry";
     case "jump":
-      return Math.abs(delta.dy) < 1e-9 && horizontal >= 1 && horizontal <= 2
+      return Math.abs(delta.dy) < 1e-9 &&
+        horizontal >= MIN_JUMP_DISTANCE &&
+        horizontal <= MAX_JUMP_DISTANCE &&
+        (delta.dx === 0 || delta.dz === 0)
         ? null
         : "jump_geometry";
     case "ladder":

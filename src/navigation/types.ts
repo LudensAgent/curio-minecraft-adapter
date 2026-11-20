@@ -59,6 +59,8 @@ export interface MinecraftNavigationBody {
     readonly maxEntities?: number;
     /** Bounded navigation-local block sample around the body; default 0. */
     readonly navigationSampleRadius?: 0 | 1 | 2;
+    /** Up to 16 exact cells sampled for a short diagonal's sweep evidence. */
+    readonly sampleCells?: readonly MinecraftNavigationVec3[];
   }): MinecraftObservationSnapshot;
   readEnvironmentIdentity(): {
     readonly worldIdentity: string;

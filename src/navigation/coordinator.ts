@@ -1179,7 +1179,12 @@ export function createMinecraftNavigation(
                 kind: plan.kind,
                 from: actual,
                 to: plan.expectedTo,
-                plannedFrom: plan.transitions[0]?.from,
+                // Only step/drop use the planned column start; a jump must be
+                // verified against the actual pre-jump stance.
+                plannedFrom:
+                  plan.kind === "step" || plan.kind === "drop"
+                    ? plan.transitions[0]?.from
+                    : undefined,
               }),
             ];
     let skip = preVerified;
@@ -1202,6 +1207,67 @@ export function createMinecraftNavigation(
 
   function isUnitOrthogonal(dx: number, dz: number): boolean {
     return Math.abs(dx) + Math.abs(dz) === 1;
+  }
+
+  /**
+   * The bounded cell set a one-step diagonal sweep needs: both side columns
+   * at the crown (the pair's corner cells) and the destination column, each at
+   * feet, head and support height. The body start is covered by the normal
+   * radius-1 navigation sample.
+   */
+  function diagonalEvidenceCells(
+    feet: MinecraftNavigationVec3,
+    destination: MinecraftNavigationVec3
+  ): readonly MinecraftNavigationVec3[] {
+    const dx = Math.sign(destination.x - feet.x);
+    const dz = Math.sign(destination.z - feet.z);
+    const feetX = Math.floor(feet.x);
+    const feetZ = Math.floor(feet.z);
+    const feetY = Math.floor(feet.y + 0.05);
+    const columns: readonly [number, number][] = [
+      [feetX + dx, feetZ],
+      [feetX, feetZ + dz],
+      [Math.floor(destination.x), Math.floor(destination.z)],
+    ];
+    const cells = new Map<string, MinecraftNavigationVec3>();
+    for (const [x, z] of columns) {
+      // feet, body, head and the head-top layer cover fractional stances too.
+      for (const y of [feetY - 1, feetY, feetY + 1, feetY + 2]) {
+        const cell = vec(x, y, z);
+        cells.set(`${x},${y},${z}`, cell);
+      }
+    }
+    // Three columns times four layers dedupe to at most twelve cells; the
+    // perception owner still enforces its own <=16 bound.
+    return Object.freeze([...cells.values()]);
+  }
+
+  async function sampleDiagonalEvidence(
+    state: RunState,
+    feet: MinecraftNavigationVec3,
+    destination: MinecraftNavigationVec3,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    if (signal.aborted) return false;
+    const cells = diagonalEvidenceCells(feet, destination);
+    let snapshot: MinecraftObservationSnapshot;
+    try {
+      // No additional proximity radius: the exact diagonal cells are the only
+      // block observations this sample is meant to add.
+      snapshot = body.captureSnapshot({ sampleCells: cells });
+    } catch (error) {
+      state.diagnostics.push(
+        `diagonal evidence sample failed: ${String(error)}`
+      );
+      return false;
+    }
+    const summary = await ingest(state, snapshot);
+    state.diagnostics.push(
+      `sampled ${cells.length} cells around a short diagonal; changed=${summary?.changedCells ?? "unknown"}`
+    );
+    if (signal.aborted) return false;
+    if (state.scope !== null && scopeChanged(state.scope)) return false;
+    return (summary?.changedCells ?? 0) > 0;
   }
 
   /**
@@ -1268,8 +1334,27 @@ export function createMinecraftNavigation(
       from: feet,
       to: destination,
     };
-    const verdict = await verifyLiveTransition(state, check, signal, false);
-    if (verdict.status !== "OPEN") return null;
+    let verdict = await verifyLiveTransition(state, check, signal, false);
+    if (verdict.status !== "OPEN") {
+      // Only a missing/stale/unknown evidence verdict can be improved by a
+      // targeted sample. A known wall, pit or support gap falls straight back
+      // to the orthogonal polyline.
+      const evidenceGap =
+        verdict.status === "STALE" || verdict.status === "UNKNOWN";
+      if (!evidenceGap) return null;
+      // A short diagonal may be missing side/corner evidence even though both
+      // orthogonal ends are known. Sample the bounded sweep cells (at most 16)
+      // and retry once, only when the ingest actually changed evidence.
+      const sampled = await sampleDiagonalEvidence(
+        state,
+        feet,
+        destination,
+        signal
+      );
+      if (!sampled) return null;
+      verdict = await verifyLiveTransition(state, check, signal, false);
+      if (verdict.status !== "OPEN") return null;
+    }
     const index = route.nextIndex;
     const synthetic: MinecraftRouteTransition = Object.freeze({
       kind: "walk",

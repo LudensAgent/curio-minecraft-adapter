@@ -395,6 +395,30 @@ function bodyWithScriptedStep(
 }
 
 /** A body whose measured walk window position and reached count are scripted. */
+interface CapturedSnapshotOptions {
+  readonly sampleCells?: readonly MinecraftNavigationVec3[];
+  readonly navigationSampleRadius?: 0 | 1 | 2;
+}
+
+/** A body wrapper that records the explicit sample cells each capture asks for. */
+function bodyRecordingSamples(base: ReturnType<typeof createFakeBody>): {
+  readonly body: ReturnType<typeof createFakeBody>;
+  readonly sampled: (readonly MinecraftNavigationVec3[] | undefined)[];
+  readonly optionsSeen: (CapturedSnapshotOptions | undefined)[];
+} {
+  const sampled: (readonly MinecraftNavigationVec3[] | undefined)[] = [];
+  const optionsSeen: (CapturedSnapshotOptions | undefined)[] = [];
+  const body = {
+    ...base,
+    captureSnapshot: (options?: CapturedSnapshotOptions) => {
+      sampled.push(options?.sampleCells);
+      optionsSeen.push(options);
+      return base.captureSnapshot(options);
+    },
+  };
+  return { body, sampled, optionsSeen };
+}
+
 function bodyWithScriptedWalk(
   start: MinecraftNavigationVec3,
   step: (
@@ -1629,22 +1653,99 @@ test("a two-block jump candidate is planned and executed", async () => {
       ]),
     })
   );
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
   let body: ReturnType<typeof createFakeBody>;
   body = createFakeBody({
-    position: { x: 0.5, y: 64, z: 0.5 },
+    position: { x: 0.3, y: 64, z: 0.5 },
     look: async () => receipt("completed", null, "look"),
     press: async () => {
-      body.setPosition({ x: 2.5, y: 64, z: 0.5 });
+      body.setPosition({ x: 2.3, y: 64, z: 0.5 });
       return receipt("completed", null, "press_keys");
     },
   });
   const navigation = navigationFor(body, spatial);
   const result = await navigation.travelTo({
     delegationId: "jump-two",
-    target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+    target: { kind: "feet", position: { x: 2.3, y: 64, z: 0.5 } },
   });
   assert.equal(result.status, "ARRIVED", result.summary);
   assert.equal(result.segments[0]?.kind, "jump");
+  const jumpCheck = checks.find((check) => check.kind === "jump");
+  assert.ok(jumpCheck);
+  assert.equal("plannedFrom" in jumpCheck, false);
+  assert.ok(
+    Math.abs((jumpCheck?.from.x ?? 0) - 0.3) < 1e-6,
+    JSON.stringify(jumpCheck?.from)
+  );
+});
+
+test("step verification keeps the planned column start", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const landing = Object.freeze({ x: 1.5, y: 65, z: 0.5 });
+  spatial.setSearch(() =>
+    routeFrom(feet, [transition("step", feet, landing)], landing)
+  );
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: feet,
+    look: async () => receipt("completed", null, "look"),
+    press: async () => {
+      body.setPosition(landing);
+      return receipt("completed", null, "press_keys");
+    },
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "step-planned-from",
+    target: { kind: "feet", position: landing },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  const stepCheck = checks.find((check) => check.kind === "step");
+  assert.ok(stepCheck);
+  assert.deepEqual(stepCheck?.plannedFrom, feet);
+});
+
+test("a diagonal jump candidate is refused as unsupported geometry", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch((request) =>
+    Object.freeze({
+      ...walkRoute(request.body.feet, 0),
+      transitions: Object.freeze([
+        transition(
+          "jump",
+          { x: 0.5, y: 64, z: 0.5 },
+          { x: 1.5, y: 64, z: 1.5 }
+        ),
+      ]),
+      points: Object.freeze([
+        { x: 0.5, y: 64, z: 0.5 },
+        { x: 1.5, y: 64, z: 1.5 },
+      ]),
+    })
+  );
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "jump-diagonal",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+  });
+  assert.equal(result.status, "BLOCKED", result.summary);
+  assert.equal(result.stopReason, "unsupported_segment:jump_geometry");
+  assert.equal(result.actions.length, 0);
+  assert.equal(result.segments.length, 0);
+  assert.equal(spatial.calls.verify, 0);
+  assert.equal(body.calls.pressKeys, 0);
 });
 
 test("cancellation or epoch change during ingest is not reported as ARRIVED", async () => {
@@ -2312,6 +2413,291 @@ test("a retained suffix is discarded when its live verification fails", async ()
     result.diagnostics.some((entry) => entry.includes("route invalidated")),
     JSON.stringify(result.diagnostics)
   );
+});
+
+test("a missing diagonal side column is sampled and retried once", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  let diagonalChecks = 0;
+  spatial.setVerify((request) => {
+    const diagonal =
+      Math.abs(request.to.x - request.from.x) > 0.9 &&
+      Math.abs(request.to.z - request.from.z) > 0.9;
+    if (!diagonal) return openVerdict();
+    diagonalChecks += 1;
+    return openVerdict(diagonalChecks === 1 ? "STALE" : "OPEN");
+  });
+  const base = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const { body, sampled, optionsSeen } = bodyRecordingSamples(base);
+  const navigation = createMinecraftNavigation({
+    body,
+    spatial,
+    now: () => NAVIGATION_NOW,
+  });
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-sample",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(diagonalChecks, 2);
+  const cells = sampled.filter(
+    (entry): entry is readonly MinecraftNavigationVec3[] => entry !== undefined
+  );
+  assert.ok(cells.length >= 1);
+  assert.ok(
+    cells.some((entry) =>
+      entry.some(
+        (cell) => cell.x === 1 && cell.y === 64 && cell.z === 0
+      )
+    ),
+    JSON.stringify(cells)
+  );
+  assert.ok(
+    cells.some((entry) =>
+      entry.some(
+        (cell) => cell.x === 0 && cell.y === 64 && cell.z === 1
+      )
+    ),
+    JSON.stringify(cells)
+  );
+  assert.ok(
+    cells.some((entry) =>
+      entry.some(
+        (cell) => cell.x === 1 && cell.y === 65 && cell.z === 0
+      )
+    ),
+    "head cell"
+  );
+  assert.ok(
+    cells.some((entry) =>
+      entry.some(
+        (cell) => cell.x === 1 && cell.y === 63 && cell.z === 0
+      )
+    ),
+    "support cell"
+  );
+  assert.ok(cells.every((entry) => entry.length <= 16));
+  assert.ok(
+    cells.some((entry) =>
+      entry.some(
+        (cell) => cell.x === 0 && cell.y === 65 && cell.z === 1
+      )
+    ),
+    "second head cell"
+  );
+  assert.ok(
+    cells.some((entry) =>
+      entry.some(
+        (cell) => cell.x === 0 && cell.y === 63 && cell.z === 1
+      )
+    ),
+    "second support cell"
+  );
+  assert.ok(
+    optionsSeen
+      .filter((options) => options?.sampleCells !== undefined)
+      .every((options) => options?.navigationSampleRadius === undefined),
+    "the targeted sample must not add a proximity radius"
+  );
+  assert.ok(
+    cells.some((entry) =>
+      entry.some(
+        (cell) => cell.x === 1 && cell.y === 64 && cell.z === 1
+      )
+    ),
+    "destination cell"
+  );
+  assert.ok(
+    cells.every((entry) =>
+      entry.every(
+        (cell) =>
+          Number.isInteger(cell.x) &&
+          Number.isInteger(cell.y) &&
+          Number.isInteger(cell.z)
+      )
+    )
+  );
+});
+
+test("an unknown diagonal is sampled and retried once", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  let diagonalChecks = 0;
+  spatial.setVerify((request) => {
+    const diagonal =
+      Math.abs(request.to.x - request.from.x) > 0.9 &&
+      Math.abs(request.to.z - request.from.z) > 0.9;
+    if (!diagonal) return openVerdict();
+    diagonalChecks += 1;
+    return openVerdict(diagonalChecks === 1 ? "UNKNOWN" : "OPEN");
+  });
+  const base = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const { body, sampled } = bodyRecordingSamples(base);
+  const navigation = createMinecraftNavigation({
+    body,
+    spatial,
+    now: () => NAVIGATION_NOW,
+  });
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-unknown-sample",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(diagonalChecks, 2);
+  assert.ok(sampled.some((entry) => entry !== undefined && entry.length > 0));
+});
+
+test("a failed diagonal sample falls back without a retry", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  let diagonalChecks = 0;
+  spatial.setVerify((request) => {
+    const diagonal =
+      Math.abs(request.to.x - request.from.x) > 0.9 &&
+      Math.abs(request.to.z - request.from.z) > 0.9;
+    if (!diagonal) return openVerdict();
+    diagonalChecks += 1;
+    return openVerdict("STALE");
+  });
+  const base = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const body = {
+    ...base,
+    captureSnapshot: (options?: {
+      readonly sampleCells?: readonly MinecraftNavigationVec3[];
+    }) => {
+      if (options?.sampleCells !== undefined) {
+        throw new Error("sample failed");
+      }
+      return base.captureSnapshot(options);
+    },
+  };
+  const navigation = createMinecraftNavigation({
+    body,
+    spatial,
+    now: () => NAVIGATION_NOW,
+  });
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-sample-failed",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(diagonalChecks, 1);
+  assert.ok(
+    result.diagnostics.some((entry) =>
+      entry.includes("diagonal evidence sample failed")
+    ),
+    JSON.stringify(result.diagnostics)
+  );
+});
+
+test("a known diagonal obstruction is not sampled", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  spatial.setVerify((request) => {
+    const diagonal =
+      Math.abs(request.to.x - request.from.x) > 0.9 &&
+      Math.abs(request.to.z - request.from.z) > 0.9;
+    return openVerdict(diagonal ? "BLOCKED" : "OPEN");
+  });
+  const base = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const { body, sampled, optionsSeen } = bodyRecordingSamples(base);
+  const navigation = createMinecraftNavigation({
+    body,
+    spatial,
+    now: () => NAVIGATION_NOW,
+  });
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-blocked-no-sample",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(
+    sampled.filter((entry) => entry !== undefined).length,
+    0
+  );
+});
+
+test("diagonal sampling does not retry when evidence is unchanged", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() =>
+    perpendicularPair(
+      { x: 0.5, y: 64, z: 0.5 },
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: 1.5, y: 64, z: 1.5 }
+    )
+  );
+  let diagonalChecks = 0;
+  spatial.setVerify((request) => {
+    const diagonal =
+      Math.abs(request.to.x - request.from.x) > 0.9 &&
+      Math.abs(request.to.z - request.from.z) > 0.9;
+    if (!diagonal) return openVerdict();
+    diagonalChecks += 1;
+    return openVerdict("STALE");
+  });
+  spatial.setIngest(async () =>
+    Object.freeze({
+      accepted: 1,
+      superseded: 0,
+      attempted: 1,
+      rejected: 0,
+      rejections: Object.freeze([]),
+      changedSections: 0,
+      changedCells: 0,
+      gaps: 0,
+      ok: true,
+    })
+  );
+  const base = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const { body, sampled, optionsSeen } = bodyRecordingSamples(base);
+  const navigation = createMinecraftNavigation({
+    body,
+    spatial,
+    now: () => NAVIGATION_NOW,
+  });
+  const result = await navigation.travelTo({
+    delegationId: "diagonal-sample-unchanged",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 1.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(diagonalChecks, 1);
+  assert.equal(body.calls.walkWaypoints, 1);
+  assert.equal(body.calls.moveStep, 0);
+  assert.ok(sampled.some((entry) => entry !== undefined && entry.length > 0));
 });
 
 test("an orthogonal pair is synthesized into a verified diagonal", async () => {

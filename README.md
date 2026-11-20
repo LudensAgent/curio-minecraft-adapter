@@ -295,7 +295,7 @@ surface, and the B06 durable operation ledger:
   unread cells as air.
 - Supported segment geometry follows the backend's actual candidates: unit
   walk/step/drop (including diagonal and half-block step), multi-block drops up
-  to four blocks, and same-height jumps of one or two blocks. Ladder candidates
+  to four blocks, and same-height single-axis (cardinal) jumps of one or two blocks; diagonal jump candidates stop with an explicit capability reason. Ladder candidates
   stop with an explicit capability reason instead of re-searching. Step, jump
   and drop execution still uses bounded `look`/`pressKeys` and measured
   verification; physical reliability is unverified without E4.

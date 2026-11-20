@@ -243,6 +243,26 @@ test("segment planning rejects non-unit, ladder and inconsistent transitions", (
 
   assert.equal(
     segmentUnsupportedReason({
+      kind: "jump",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 1.5, y: 64, z: 0.5 },
+      cost: 1,
+      hazards: [],
+    }),
+    null
+  );
+  assert.equal(
+    segmentUnsupportedReason({
+      kind: "jump",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 1.5, y: 64, z: 1.5 },
+      cost: 1,
+      hazards: [],
+    }),
+    "jump_geometry"
+  );
+  assert.equal(
+    segmentUnsupportedReason({
       kind: "ladder",
       from: { x: 0.5, y: 64, z: 0.5 },
       to: { x: 0.5, y: 65, z: 0.5 },
