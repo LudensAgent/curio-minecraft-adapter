@@ -490,6 +490,74 @@ old-epoch observations and call sites are rejected, while the persistent cells
 remain. A new world generation must use a
 new database path or backend world id and must not reuse the old facts.
 
+### Visibility scanner (opt-in)
+
+The module host can run a bounded geometric visibility sampler inside the same
+owner. It is off by default; enable it on the module, which requires the
+spatial backend:
+
+```ts
+const module = createMinecraftAdapterModule({
+  spatial: true,
+  visibility: {
+    // Optional partial overrides; the recorded baseline is 90x60 degrees,
+    // 16 blocks, 48x27 rays, 4 ms slices and a 50 ms soft deadline.
+    scan: { maxSurfaceEvidence: 512 },
+    schedule: {
+      coalesceWindowMs: 120,
+      minScanIntervalMs: 400,
+      idleRescanMs: 2_000,
+    },
+    writeBatchSize: 512,
+    maxAirUpdates: 256,
+  },
+});
+const host = await module.createHost(input);
+// host.readVisibilityDiagnostics() reports starts, coalesces, revokes,
+// the last scan/ingest, and the checkpoint/close result.
+```
+
+The owner exposes only a package-internal read seam (pose, dimension height
+bounds, one exact block read, a `move` wakeup). The scanner samples the frozen
+eye pose through a perspective FOV grid and traverses each ray with DDA. A
+ray records the first supported occluding surface; plain glass is traversed,
+fluids and unknown shape models stop conservatively, half slabs and doors use
+the exact 1.20.1 state shape, unloaded cells become diagnostics, and an unread
+or unknown cell never becomes air. A scan publishes evidence only after a ray
+ends. Surface names are normalized, and reads carry the read-time clock.
+
+The Host schedules scans after the connection is online, the spatial owner is
+initialized and its source epoch/revision/dimension are bound. Triggers are:
+one initial scan, eye displacement or view-angle changes (shortest yaw
+difference), one short coalesce window that later signals do not extend, and a
+low-frequency idle rescan. Pose and idle triggers share the minimum start
+interval. At most one scan plus spatial ingest runs at a time and at most one
+request is pending; after completion the latest pose is re-checked. A dimension
+or epoch change stops the sampler, rebinds the spatial source context, and
+resumes. Reconnect stops the old sampler, checks in and closes the old spatial
+owner, builds a new owner, and opens a new spatial owner on the same database.
+Shutdown stops new scans, waits for admitted scans/writes, checkpoints, closes
+the spatial owner, and reports the confirmed/dirty/unconfirmed result.
+
+The scanner writes through a package-internal seam on the real B08 owner: it
+reuses the serialized ingest queue, residency preparation and `observeBatch`.
+Surface evidence is written as `vision`/`seen` with the read time. Air
+candidates update only already-resident cells that already have occupied
+evidence and only when the air read is strictly newer; they never load a
+section and never turn an unobserved cell into a confirmed empty one. The batch
+is bounded (default 512, air updates first) and gap counts remain diagnostics
+only. The public `MinecraftSpatialMemory` and `./spatial` contract are
+unchanged.
+
+Evidence is E1 (controlled geometry, budgets, scheduler and real spatial
+readback) and E3 (a separate process restores a checkpointed surface and a new
+observation refreshes it). P7 E2 and real Minecraft 1.20.1 E4 are **Not Run**:
+composition reads the environment identity before the Host is initialized, so
+`spatialFor()` receives `dimension: "unknown"`; and no server/JDK runtime is
+available in this workspace. The performance comparison against a real server
+and action load is also Not Run. The sampler therefore stays opt-in; enabling
+it by default needs that evidence.
+
 ### Navigation
 
 ```ts

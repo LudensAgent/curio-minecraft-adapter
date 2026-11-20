@@ -40,6 +40,12 @@ import {
   type MinecraftBlockReadResult,
 } from "./perception/blocks.ts";
 import {
+  attachMinecraftVisibilitySeam,
+  readMinecraftVisibilityBlock,
+  readMinecraftVisibilityPose,
+  type MinecraftVisibilityOwnerSeam,
+} from "./perception/visibility-seam.ts";
+import {
   createMinecraftGameClock,
   type MinecraftClockOnlineState,
   type MinecraftClockReading,
@@ -556,6 +562,7 @@ interface ConnectionHandlers {
   readonly entitySpawn: (entity?: unknown) => void;
   readonly entityGone: (entity?: unknown) => void;
   readonly chat: (username?: unknown, message?: unknown) => void;
+  readonly move: () => void;
 }
 
 interface Connection {
@@ -850,6 +857,9 @@ export function createMinecraftAdapter(
   let lastFood: number | null = null;
   let snapshotSeq = 0;
   const endWaiters = new Set<() => void>();
+  // Package-internal wakeups for the Host visibility sampler. The callback
+  // only signals a possible pose change; it never carries SDK state.
+  const visibilityPoseListeners = new Set<() => void>();
 
   function clearInitializeTimer(): void {
     if (initializeTimer) {
@@ -1067,6 +1077,17 @@ export function createMinecraftAdapter(
             text: String(message ?? "").slice(0, MAX_CHAT_CHARS),
           });
         },
+        move: () => {
+          if (!isActive(connection) || state !== "ready") return;
+          for (const listener of visibilityPoseListeners) {
+            try {
+              listener();
+            } catch {
+              // A sampler wakeup must not break the SDK event path. The Host
+              // records scan errors on its own scheduling path.
+            }
+          }
+        },
       },
     };
     return connection;
@@ -1085,6 +1106,7 @@ export function createMinecraftAdapter(
     connection.bot.on("entitySpawn", connection.handlers.entitySpawn);
     connection.bot.on("entityGone", connection.handlers.entityGone);
     connection.bot.on("chat", connection.handlers.chat);
+    connection.bot.on("move", connection.handlers.move);
   }
 
   function requestTermination(reason: string): void {
@@ -1560,13 +1582,53 @@ export function createMinecraftAdapter(
     });
   }
 
+  const visibilitySeam: MinecraftVisibilityOwnerSeam = {
+    readPose() {
+      if (state !== "ready" || active === null) return null;
+      // A scan without the trusted world generation or a known dimension
+      // cannot produce a batch the spatial owner would accept; fail closed
+      // instead of fabricating an empty generation or an unknown space.
+      if (!isNonEmptyString(options.worldGeneration)) return null;
+      if (observedDimension === UNKNOWN_DIMENSION) return null;
+      const pose = readMinecraftVisibilityPose(active.bot);
+      if (pose === null) return null;
+      return {
+        eye: pose.eye,
+        yaw: pose.yaw,
+        pitch: pose.pitch,
+        bounds: pose.bounds,
+        capturedAt: now(),
+        scope: {
+          ownerId: ownerToken,
+          worldIdentity,
+          worldGeneration: options.worldGeneration,
+          dimension: observedDimension,
+          sourceEpoch,
+          environmentRevision: environmentRevision(),
+        },
+      };
+    },
+    readBlock(position) {
+      if (state !== "ready" || active === null) {
+        return { status: "unknown", diagnostic: `the connection is ${state}` };
+      }
+      return readMinecraftVisibilityBlock(active.bot, position, now());
+    },
+    subscribePose(listener) {
+      visibilityPoseListeners.add(listener);
+      return () => {
+        visibilityPoseListeners.delete(listener);
+      };
+    },
+  };
+
   const coreView: GameAdapterPort = Object.freeze({
     manifest: minecraftAdapterManifest,
     initialize,
     shutdown,
   });
 
-  return {
+  const adapter: MinecraftAdapter = {
     manifest: minecraftAdapterManifest,
     coreView,
     initialize,
@@ -1583,4 +1645,6 @@ export function createMinecraftAdapter(
     createEventNormalizer,
     getSkillAdapterPort,
   };
+  attachMinecraftVisibilitySeam(adapter, visibilitySeam);
+  return adapter;
 }

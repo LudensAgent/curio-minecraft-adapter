@@ -91,7 +91,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function integerPosition(value: unknown): MinecraftBlockPosition | null {
+export function integerPosition(value: unknown): MinecraftBlockPosition | null {
   if (!isRecord(value)) return null;
   const { x, y, z } = value;
   if (
@@ -116,7 +116,7 @@ function isKnownDimension(dim: unknown): dim is string {
   return typeof dim === "string" && dim.length > 0 && dim !== "unknown";
 }
 
-function isAirName(name: string): boolean {
+export function isAirName(name: string): boolean {
   return name === "air" || name === "minecraft:air";
 }
 
@@ -126,7 +126,7 @@ function stateFromName(name: string): BlockState | null {
   return { name: trimmed, properties: {} };
 }
 
-function normalizeProperties(
+export function normalizeProperties(
   value: unknown
 ): Record<string, string> | null {
   if (!isRecord(value)) return null;

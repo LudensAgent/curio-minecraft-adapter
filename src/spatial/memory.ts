@@ -54,9 +54,13 @@ import {
   containerEnvelopeProblem,
   mapActionResult,
   mapContainerFact,
+  integerPosition,
+  isAirName,
   mapSnapshotObservations,
+  normalizeProperties,
   RejectionCollector,
   snapshotEnvelopeProblem,
+  type EnvelopeProblem,
   type SpatialMappingContext,
 } from "./ingest.ts";
 import {
@@ -101,6 +105,10 @@ import {
   type MinecraftSpatialIngestRejectionCode,
   type MinecraftSpatialIngestReport,
   type MinecraftSpatialMemoryConfig,
+  type MinecraftSpatialVisionAir,
+  type MinecraftSpatialVisionBatch,
+  type MinecraftSpatialVisionIngestReport,
+  type MinecraftSpatialVisionSurface,
   type ResolvedSpatialConfig,
 } from "./types.ts";
 import { validateSpatialRefs } from "./validate.ts";
@@ -173,6 +181,106 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
     position: MinecraftRouteVec3,
     dim: string
   ): { readonly recorded: boolean; readonly reason: string | null };
+}
+
+/** Package-internal readback for a cell's vision evidence (verification/diagnostics). */
+export type MinecraftSpatialVisionCellEvidence =
+  | { readonly observed: false }
+  | {
+      readonly observed: true;
+      readonly state: {
+        readonly name: string;
+        readonly properties: Readonly<Record<string, string>>;
+      };
+      readonly stateComplete: boolean;
+      readonly evidence: string;
+      readonly source: string;
+      readonly freshness: string;
+      readonly sessionCurrent: boolean;
+      readonly observedAt: number;
+    };
+
+interface MinecraftSpatialVisionSeam {
+  ingestVisionBatch(
+    batch: MinecraftSpatialVisionBatch
+  ): Promise<MinecraftSpatialVisionIngestReport>;
+  bindSourceContext(
+    sourceEpoch: number,
+    environmentRevision: string,
+    dimension: string
+  ): void;
+  readCellEvidence(
+    dim: string,
+    position: MinecraftSpatialVisionSurface["position"]
+  ): MinecraftSpatialVisionCellEvidence;
+}
+
+const visionSeams = new WeakMap<object, MinecraftSpatialVisionSeam>();
+
+function emptyVisionReport(
+  code: MinecraftSpatialIngestRejectionCode,
+  detail: string
+): MinecraftSpatialVisionIngestReport {
+  return Object.freeze({
+    accepted: 0,
+    superseded: 0,
+    attempted: 0,
+    rejected: 1,
+    rejections: Object.freeze([Object.freeze({ code, detail, count: 1 })]),
+    changedSections: 0,
+    changedCells: 0,
+    gaps: 0,
+    ok: false,
+    surfacesAccepted: 0,
+    airAccepted: 0,
+    airSkipped: 0,
+    surfaceOverflow: 0,
+    airOverflow: 0,
+  });
+}
+
+/**
+ * Package-internal Host seam for bounded visibility evidence. It reuses the
+ * serialized ingest queue and the real backend, updates only occupied resident
+ * cells with air, and never advances the source epoch. It is not part of the
+ * public `MinecraftSpatialMemory` contract or the `./spatial` entry.
+ */
+export function ingestVisionBatch(
+  memory: MinecraftSpatialMemory,
+  batch: MinecraftSpatialVisionBatch
+): Promise<MinecraftSpatialVisionIngestReport> {
+  const seam = visionSeams.get(memory);
+  if (seam === undefined) {
+    return Promise.resolve(
+      emptyVisionReport("not_initialized", "memory has no vision seam")
+    );
+  }
+  return seam.ingestVisionBatch(batch);
+}
+
+/** Package-internal binding of the current owner epoch/revision/dimension. */
+export function bindSpatialSourceContext(
+  memory: MinecraftSpatialMemory,
+  sourceEpoch: number,
+  environmentRevision: string,
+  dimension: string
+): void {
+  visionSeams
+    .get(memory)
+    ?.bindSourceContext(sourceEpoch, environmentRevision, dimension);
+}
+
+/** Package-internal evidence read used to verify the stored source/time. */
+export function readSpatialVisionCell(
+  memory: MinecraftSpatialMemory,
+  dim: string,
+  position: MinecraftSpatialVisionSurface["position"]
+): MinecraftSpatialVisionCellEvidence {
+  return (
+    visionSeams.get(memory)?.readCellEvidence(dim, position) ?? {
+      observed: false,
+    }
+  );
 }
 
 interface SubscriptionEntry {
@@ -260,6 +368,9 @@ export function createMinecraftSpatialMemory(
   let manager: WorkingSetManager | null = null;
   const ownerToken = randomUUID();
   let currentEpoch = config.sourceEpoch;
+  let currentEnvironmentRevision = resolved.environmentRevision;
+  let currentDimension: string | undefined = undefined;
+  let sessionGeneration = 0;
   let sessionId = sessionIdFor(currentEpoch);
   let sequence = 0;
   let lastCheckpointId: string | null = null;
@@ -278,6 +389,21 @@ export function createMinecraftSpatialMemory(
   let ingestionRejections = 0;
   let deliveredSequence = 0;
 
+  /**
+   * The resolved config with the revision currently bound to this owner. A
+   * reconnect or dimension change can advance the environment revision while
+   * the world, generation and provider stay fixed.
+   */
+  function currentConfig(): ResolvedSpatialConfig {
+    if (currentEnvironmentRevision === resolved.environmentRevision) {
+      return resolved;
+    }
+    return Object.freeze({
+      ...resolved,
+      environmentRevision: currentEnvironmentRevision,
+    });
+  }
+
   function runtime(): SpatialReadRuntime {
     if (lifecycle !== "open" || session === null) {
       throw new DomainProviderError(
@@ -292,7 +418,7 @@ export function createMinecraftSpatialMemory(
         session?.releasePins(tokens);
       },
       maxPrepareBatchSections: session.residencyLimits.maxLoadBatchSections,
-      config: resolved,
+      config: currentConfig(),
       sourceEpoch: currentEpoch,
       sessionId,
       staleRestoredEvidence: resolved.staleRestoredEvidence,
@@ -300,7 +426,7 @@ export function createMinecraftSpatialMemory(
   }
 
   function scopeFor(spaceId: string): SpatialScope {
-    return createSpatialScope(resolved, spaceId, currentEpoch, sessionId);
+    return createSpatialScope(currentConfig(), spaceId, currentEpoch, sessionId);
   }
 
   function sessionIdFor(epoch: number): string {
@@ -310,7 +436,7 @@ export function createMinecraftSpatialMemory(
     // The owner token makes restored evidence from a previous process
     // distinguishable even when composition reuses the same session prefix and
     // epoch. Without it, persisted observations would look like this session's.
-    return `${base}:epoch-${epoch}:${ownerToken}`;
+    return `${base}:epoch-${epoch}:${ownerToken}:session-${sessionGeneration}`;
   }
 
   function assertContextMatches(
@@ -331,7 +457,7 @@ export function createMinecraftSpatialMemory(
     }
     assertSpatialBinding(
       scope,
-      createSpatialWorldBinding(resolved, currentEpoch, sessionId)
+      createSpatialWorldBinding(currentConfig(), currentEpoch, sessionId)
     );
     if (spatialScopeKey(scope) !== spatialScopeKey(context.spatialScope)) {
       throw new DomainProviderError(
@@ -364,6 +490,66 @@ export function createMinecraftSpatialMemory(
     // A new incarnation invalidates subscriptions bound to the old scope.
     clearSubscriptions();
     if (lifecycle === "open" && session !== null) {
+      session.voxel.beginSession(sessionId);
+    }
+  }
+
+  function bindSourceContext(
+    sourceEpoch: number,
+    environmentRevision: string,
+    dimension: string
+  ): void {
+    if (!Number.isSafeInteger(sourceEpoch) || sourceEpoch < 0) {
+      throw new MinecraftSpatialError(
+        "scope_mismatch",
+        "source epoch must be a non-negative safe integer"
+      );
+    }
+    if (sourceEpoch < currentEpoch) {
+      throw new MinecraftSpatialError(
+        "scope_mismatch",
+        `source epoch cannot move backwards (${sourceEpoch} < ${currentEpoch})`
+      );
+    }
+    if (
+      typeof environmentRevision !== "string" ||
+      environmentRevision.length === 0
+    ) {
+      throw new MinecraftSpatialError(
+        "scope_mismatch",
+        "environment revision must be a non-empty string"
+      );
+    }
+    if (
+      typeof dimension !== "string" ||
+      dimension.length === 0 ||
+      dimension === "unknown"
+    ) {
+      throw new MinecraftSpatialError(
+        "scope_mismatch",
+        "dimension must be a known non-empty string"
+      );
+    }
+    const moved = sourceEpoch !== currentEpoch;
+    if (
+      !moved &&
+      environmentRevision === currentEnvironmentRevision &&
+      dimension === currentDimension
+    ) {
+      return;
+    }
+    const contextChanged =
+      environmentRevision !== currentEnvironmentRevision ||
+      dimension !== currentDimension;
+    if (moved || contextChanged) {
+      currentEpoch = sourceEpoch;
+      if (contextChanged) sessionGeneration += 1;
+      sessionId = sessionIdFor(sourceEpoch);
+      clearSubscriptions();
+    }
+    currentEnvironmentRevision = environmentRevision;
+    currentDimension = dimension;
+    if ((moved || contextChanged) && lifecycle === "open" && session !== null) {
       session.voxel.beginSession(sessionId);
     }
   }
@@ -699,6 +885,490 @@ export function createMinecraftSpatialMemory(
     });
   }
 
+  const DEFAULT_VISION_WRITES = 512;
+  const MAX_VISION_WRITES = 512;
+
+  type VisionCandidate =
+    | {
+        readonly kind: "surface";
+        readonly position: MinecraftSpatialVisionSurface["position"];
+        readonly name: string;
+        readonly properties: Record<string, string> | null;
+        readonly observedAt: number;
+        readonly order: number;
+      }
+    | {
+        readonly kind: "air";
+        readonly position: MinecraftSpatialVisionAir["position"];
+        readonly properties: null;
+        readonly observedAt: number;
+        readonly order: number;
+      };
+
+  function visionProperties(
+    value: unknown
+  ): Record<string, string> | null | undefined {
+    if (value === null) return null;
+    const normalized = normalizeProperties(value);
+    return normalized === null ? undefined : normalized;
+  }
+
+  function visionEnvelopeProblem(
+    batch: MinecraftSpatialVisionBatch
+  ): EnvelopeProblem | null {
+    if (typeof batch !== "object" || batch === null) {
+      return { code: "malformed", detail: "vision batch is required" };
+    }
+    if (!Array.isArray(batch.surfaces) || !Array.isArray(batch.air)) {
+      return {
+        code: "malformed",
+        detail: "vision batch surfaces and air must be arrays",
+      };
+    }
+    if (
+      typeof batch.gaps !== "number" ||
+      !Number.isSafeInteger(batch.gaps) ||
+      batch.gaps < 0
+    ) {
+      return {
+        code: "malformed",
+        detail: "vision batch gaps must be a non-negative integer",
+      };
+    }
+    if (batch.online !== true) {
+      return { code: "offline", detail: "vision batch was captured while not online" };
+    }
+    if (batch.worldIdentity !== resolved.world.adapterWorldIdentity) {
+      return {
+        code: "world_mismatch",
+        detail: "vision batch belongs to another adapter world",
+      };
+    }
+    if (batch.worldGeneration !== resolved.world.generation) {
+      return {
+        code: "generation_mismatch",
+        detail: "vision batch belongs to another world generation",
+      };
+    }
+    if (
+      resolved.adapterOwnerId !== undefined &&
+      batch.ownerId !== resolved.adapterOwnerId
+    ) {
+      return {
+        code: "world_mismatch",
+        detail: "vision batch belongs to another adapter owner instance",
+      };
+    }
+    if (batch.sourceEpoch !== currentEpoch) {
+      return {
+        code: "stale_epoch",
+        detail: `vision batch source epoch ${String(batch.sourceEpoch)} is not the active epoch ${currentEpoch}`,
+      };
+    }
+    if (
+      currentEnvironmentRevision !== undefined &&
+      batch.environmentRevision !== currentEnvironmentRevision
+    ) {
+      return {
+        code: "stale_epoch",
+        detail: "vision batch environment revision is not current",
+      };
+    }
+    if (
+      typeof batch.dimension !== "string" ||
+      batch.dimension.length === 0 ||
+      batch.dimension === "unknown"
+    ) {
+      return {
+        code: "dimension_unknown",
+        detail: "vision batch dimension is not known",
+      };
+    }
+    if (currentDimension === undefined) {
+      return {
+        code: "dimension_unknown",
+        detail: "vision batch has no bound source dimension",
+      };
+    }
+    if (batch.dimension !== currentDimension) {
+      return {
+        code: "dimension_unknown",
+        detail: "vision batch dimension does not match the bound dimension",
+      };
+    }
+    return null;
+  }
+
+  function visionRejection(
+    code: MinecraftSpatialIngestRejectionCode,
+    detail: string
+  ): MinecraftSpatialVisionIngestReport {
+    ingestionRejections += 1;
+    return emptyVisionReport(code, detail);
+  }
+
+  function visionReport(input: {
+    readonly attempted: number;
+    readonly gaps: number;
+    readonly rejections: RejectionCollector;
+    readonly change: ChangeReport | null;
+    readonly superseded: number;
+    readonly surfacesAccepted: number;
+    readonly airAccepted: number;
+    readonly airSkipped: number;
+    readonly surfaceOverflow: number;
+    readonly airOverflow: number;
+  }): MinecraftSpatialVisionIngestReport {
+    const changedSections = input.change?.sections.length ?? 0;
+    let changedCells = 0;
+    for (const section of input.change?.sections ?? []) {
+      changedCells += section.cells.length;
+    }
+    const rejected = input.rejections.total;
+    ingestionRejections += rejected;
+    return Object.freeze({
+      accepted: input.surfacesAccepted + input.airAccepted,
+      superseded: input.superseded,
+      attempted: input.attempted,
+      rejected,
+      rejections: input.rejections.list(),
+      changedSections,
+      changedCells,
+      gaps: input.gaps,
+      ok: rejected === 0,
+      surfacesAccepted: input.surfacesAccepted,
+      airAccepted: input.airAccepted,
+      airSkipped: input.airSkipped,
+      surfaceOverflow: input.surfaceOverflow,
+      airOverflow: input.airOverflow,
+    });
+  }
+
+  function residentVisionCell(
+    dim: string,
+    position: MinecraftSpatialVisionSurface["position"]
+  ) {
+    const active = session;
+    if (active === null) return null;
+    const { cx, cz, sy } = blockToSection(position.x, position.y, position.z);
+    const residency = active.voxel.sectionResidency({
+      worldId: active.voxel.worldId,
+      dim,
+      cx,
+      cz,
+      sy,
+    }).residency;
+    if (residency !== "resident") return null;
+    return active.voxel.cellAt(dim, position.x, position.y, position.z);
+  }
+
+  function visionObservation(
+    candidate: VisionCandidate,
+    dim: string,
+    name: string,
+    stateComplete: boolean,
+    sequence: number
+  ): Observation {
+    return {
+      pos: { ...candidate.position },
+      state: {
+        name,
+        properties:
+          candidate.properties === null ? {} : { ...candidate.properties },
+      },
+      stateComplete,
+      evidence: "seen",
+      observedAt: candidate.observedAt,
+      source: "vision",
+      sessionId,
+      sequence,
+      dim,
+      worldId: resolved.backendWorldId,
+    };
+  }
+
+  function collectVisionCandidates(
+    batch: MinecraftSpatialVisionBatch,
+    rejections: RejectionCollector
+  ): { readonly candidates: readonly VisionCandidate[]; readonly attempted: number } {
+    const candidates = new Map<string, VisionCandidate>();
+    let attempted = 0;
+    let order = 0;
+    const merge = (candidate: VisionCandidate): void => {
+      const key = `${candidate.position.x},${candidate.position.y},${candidate.position.z}`;
+      const existing = candidates.get(key);
+      if (existing === undefined) {
+        candidates.set(key, candidate);
+        return;
+      }
+      const rank = (value: VisionCandidate): number =>
+        value.kind === "surface" ? 2 : 1;
+      const newer = candidate.observedAt > existing.observedAt;
+      const sameTimeWins =
+        candidate.observedAt === existing.observedAt &&
+        (rank(candidate) > rank(existing) ||
+          (rank(candidate) === rank(existing) &&
+            candidate.order > existing.order));
+      if (newer || sameTimeWins) candidates.set(key, candidate);
+    };
+
+    for (const surface of batch.surfaces) {
+      attempted += 1;
+      const position = integerPosition(surface?.position);
+      const properties = visionProperties(surface?.properties);
+      const name = typeof surface?.name === "string" ? surface.name.trim() : "";
+      if (
+        position === null ||
+        name.length === 0 ||
+        properties === undefined ||
+        typeof surface.observedAt !== "number" ||
+        !Number.isFinite(surface.observedAt) ||
+        surface.observedAt < 0
+      ) {
+        rejections.add("malformed", "vision surface has no usable state");
+        continue;
+      }
+      order += 1;
+      merge({
+        kind: "surface",
+        position,
+        name,
+        properties,
+        observedAt: surface.observedAt,
+        order,
+      });
+    }
+    for (const cell of batch.air) {
+      attempted += 1;
+      const position = integerPosition(cell?.position);
+      if (
+        position === null ||
+        typeof cell.observedAt !== "number" ||
+        !Number.isFinite(cell.observedAt) ||
+        cell.observedAt < 0
+      ) {
+        rejections.add(
+          "malformed",
+          "vision air cell has no usable position/time"
+        );
+        continue;
+      }
+      order += 1;
+      merge({
+        kind: "air",
+        position,
+        properties: null,
+        observedAt: cell.observedAt,
+        order,
+      });
+    }
+    return { candidates: [...candidates.values()], attempted };
+  }
+
+  function selectVisionAir(
+    candidates: readonly VisionCandidate[],
+    dim: string,
+    maxAirUpdates: number
+  ): {
+    readonly observations: readonly Observation[];
+    readonly skipped: number;
+    readonly overflow: number;
+  } {
+    const observations: Observation[] = [];
+    let skipped = 0;
+    let overflow = 0;
+    for (const candidate of candidates) {
+      if (candidate.kind !== "air") continue;
+      if (observations.length >= maxAirUpdates) {
+        overflow += 1;
+        continue;
+      }
+      const view = residentVisionCell(dim, candidate.position);
+      if (view === null || !view.observed) {
+        skipped += 1;
+        continue;
+      }
+      if (isAirName(view.evidence.observation.state.name)) {
+        skipped += 1;
+        continue;
+      }
+      // Equal-time different content is a backend STALE conflict, not an
+      // applied update. Only strictly newer air evidence may replace it.
+      if (view.evidence.observation.observedAt >= candidate.observedAt) {
+        skipped += 1;
+        continue;
+      }
+      observations.push(
+        visionObservation(
+          candidate,
+          dim,
+          "air",
+          true,
+          mappingContext().nextSequence()
+        )
+      );
+    }
+    return { observations, skipped, overflow };
+  }
+
+  async function ingestVisionBatch(
+    batch: MinecraftSpatialVisionBatch
+  ): Promise<MinecraftSpatialVisionIngestReport> {
+    if (lifecycle !== "open") {
+      return visionRejection(
+        lifecycle === "idle" ? "not_initialized" : "closed",
+        lifecycle === "closing"
+          ? "spatial memory is closing"
+          : "spatial memory is not open"
+      );
+    }
+    const envelope = visionEnvelopeProblem(batch);
+    if (envelope !== null) {
+      return visionRejection(envelope.code, envelope.detail);
+    }
+    const maxWrites =
+      batch.maxWrites === undefined ? DEFAULT_VISION_WRITES : batch.maxWrites;
+    if (
+      !Number.isSafeInteger(maxWrites) ||
+      maxWrites < 1 ||
+      maxWrites > MAX_VISION_WRITES
+    ) {
+      return visionRejection(
+        "malformed",
+        `vision maxWrites must be an integer 1..${MAX_VISION_WRITES}`
+      );
+    }
+    const maxAirUpdates =
+      batch.maxAirUpdates === undefined
+        ? Math.min(256, maxWrites)
+        : batch.maxAirUpdates;
+    if (
+      !Number.isSafeInteger(maxAirUpdates) ||
+      maxAirUpdates < 0 ||
+      maxAirUpdates > maxWrites
+    ) {
+      return visionRejection(
+        "malformed",
+        `vision maxAirUpdates must be an integer 0..${maxWrites}`
+      );
+    }
+    try {
+      return await enqueue(async () => {
+        if (lifecycle !== "open" || session === null) {
+          return visionRejection("closed", "spatial memory is not open");
+        }
+        const recheck = visionEnvelopeProblem(batch);
+        if (recheck !== null) {
+          return visionRejection(recheck.code, recheck.detail);
+        }
+        const rejections = new RejectionCollector();
+        const collected = collectVisionCandidates(batch, rejections);
+        const air = selectVisionAir(
+          collected.candidates,
+          batch.dimension,
+          maxAirUpdates
+        );
+        const remaining = maxWrites - air.observations.length;
+        const surfaceCandidates = collected.candidates.filter(
+          (candidate): candidate is Extract<VisionCandidate, { kind: "surface" }> =>
+            candidate.kind === "surface"
+        );
+        const selectedSurfaces = surfaceCandidates.slice(0, remaining);
+        const surfaceOverflow =
+          surfaceCandidates.length - selectedSurfaces.length;
+        const surfaceObservations = selectedSurfaces.map((candidate) =>
+          visionObservation(
+            candidate,
+            batch.dimension,
+            candidate.name,
+            candidate.properties !== null,
+            mappingContext().nextSequence()
+          )
+        );
+
+        let acceptedSurfaces = surfaceObservations;
+        if (surfaceObservations.length > 0) {
+          const prepared = await ensureResident(surfaceObservations);
+          const afterLoad = visionEnvelopeProblem(batch);
+          if (afterLoad !== null) {
+            return visionRejection(afterLoad.code, afterLoad.detail);
+          }
+          if (prepared.blocked.length > 0) {
+            rejections.add(
+              "residency_unavailable",
+              prepared.detail ?? "observation sections are not resident",
+              prepared.blocked.length
+            );
+            const blocked = new Set(prepared.blocked);
+            acceptedSurfaces = surfaceObservations.filter(
+              (observation) => !blocked.has(observation)
+            );
+          }
+        }
+
+        const submitted = [...air.observations, ...acceptedSurfaces];
+        const superseded = countSuperseded(submitted);
+        let change: ChangeReport | null = null;
+        if (submitted.length > 0) {
+          if (session === null) {
+            return visionRejection("closed", "spatial memory is not open");
+          }
+          try {
+            change = session.voxel.observeBatch({
+              observations: submitted,
+              unobserved: [],
+            });
+          } catch (error) {
+            rejections.add("backend_rejected", String(error));
+          }
+        }
+        return visionReport({
+          attempted: collected.attempted,
+          gaps: batch.gaps,
+          rejections,
+          change,
+          superseded,
+          surfacesAccepted: change === null ? 0 : acceptedSurfaces.length,
+          airAccepted: change === null ? 0 : air.observations.length,
+          airSkipped: air.skipped,
+          surfaceOverflow,
+          airOverflow: air.overflow,
+        });
+      });
+    } catch (error) {
+      if (
+        error instanceof MinecraftSpatialError &&
+        error.code === "backend_unavailable"
+      ) {
+        return visionRejection("backend_rejected", error.message);
+      }
+      throw error;
+    }
+  }
+
+  function readCellEvidence(
+    dim: string,
+    position: MinecraftSpatialVisionSurface["position"]
+  ): MinecraftSpatialVisionCellEvidence {
+    if (lifecycle !== "open" || session === null) return { observed: false };
+    const view = session.voxel.cellAt(dim, position.x, position.y, position.z);
+    if (!view.observed) return { observed: false };
+    const observation = view.evidence.observation;
+    return {
+      observed: true,
+      state: {
+        name: observation.state.name,
+        properties: { ...observation.state.properties },
+      },
+      stateComplete: observation.stateComplete,
+      evidence: observation.evidence,
+      source: observation.source,
+      freshness: view.evidence.freshness,
+      sessionCurrent: observation.sessionId === sessionId,
+      observedAt: observation.observedAt,
+    };
+  }
+
   function ingestContainerFact(
     fact: MinecraftContainerFact
   ): MinecraftSpatialContainerIngestReport {
@@ -1031,7 +1701,7 @@ export function createMinecraftSpatialMemory(
     });
   }
 
-  return {
+  const memory: MinecraftSpatialMemory = {
     initialize,
     checkpoint,
     close,
@@ -1051,7 +1721,7 @@ export function createMinecraftSpatialMemory(
       recordMeasuredStance(runtime(), position, dim),
     createScope: scopeFor,
     createWorldBinding: () =>
-      createSpatialWorldBinding(resolved, currentEpoch, sessionId),
+      createSpatialWorldBinding(currentConfig(), currentEpoch, sessionId),
 
     async describe(
       query: SpatialDescribeQuery,
@@ -1164,4 +1834,10 @@ export function createMinecraftSpatialMemory(
       });
     },
   };
+  visionSeams.set(memory, {
+    ingestVisionBatch,
+    bindSourceContext,
+    readCellEvidence,
+  });
+  return memory;
 }

@@ -9,6 +9,8 @@
 
 import type { ResidencyLimits } from "curio-minecraft-3d-memory";
 
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+
 export const MINECRAFT_SPATIAL_PROVIDER_ID = "minecraft-spatial-facts";
 export const MINECRAFT_SPATIAL_SOURCE_ID = "minecraft-mineflayer";
 export const MINECRAFT_SPATIAL_GAME_ID = "minecraft";
@@ -118,6 +120,55 @@ export interface MinecraftSpatialIngestReport {
   readonly gaps: number;
   /** True when no observation was rejected; gaps are diagnostics, not rejections. */
   readonly ok: boolean;
+}
+
+/** One package-internal vision surface, already normalized by the scanner. */
+export interface MinecraftSpatialVisionSurface {
+  readonly position: MinecraftBlockPosition;
+  readonly name: string;
+  /** `null` means the property set was not readable; the state is partial. */
+  readonly properties: Readonly<Record<string, string>> | null;
+  readonly observedAt: number;
+}
+
+/** One ray-confirmed air cell; only occupied resident cells can be updated. */
+export interface MinecraftSpatialVisionAir {
+  readonly position: MinecraftBlockPosition;
+  readonly observedAt: number;
+}
+
+/**
+ * One bounded vision batch from the package-internal scanner. The trusted
+ * adapter world/generation/owner scope is checked again at queue execution and
+ * before the backend write; it never advances the epoch.
+ */
+export interface MinecraftSpatialVisionBatch {
+  /** Must be true; the scan was captured from a live connection. */
+  readonly online: boolean;
+  readonly worldIdentity: string;
+  readonly worldGeneration: string;
+  readonly ownerId: string;
+  readonly dimension: string;
+  readonly sourceEpoch: number;
+  readonly environmentRevision: string;
+  readonly surfaces: readonly MinecraftSpatialVisionSurface[];
+  readonly air: readonly MinecraftSpatialVisionAir[];
+  /** Scanner gap count; diagnostics only, never written as observations. */
+  readonly gaps: number;
+  /** Total observations admitted to one backend write. Defaults to 512. */
+  readonly maxWrites?: number;
+  /** Air updates admitted before surfaces. Defaults to 256. */
+  readonly maxAirUpdates?: number;
+}
+
+export interface MinecraftSpatialVisionIngestReport
+  extends MinecraftSpatialIngestReport {
+  readonly surfacesAccepted: number;
+  readonly airAccepted: number;
+  /** Air candidates that were not resident, not occupied or not newer. */
+  readonly airSkipped: number;
+  readonly surfaceOverflow: number;
+  readonly airOverflow: number;
 }
 
 export interface MinecraftSpatialContainerIngestReport {

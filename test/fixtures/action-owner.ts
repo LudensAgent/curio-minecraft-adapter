@@ -61,6 +61,7 @@ export interface FakeBlock {
   diggable: boolean;
   boundingBox: "block" | "empty";
   props: Record<string, string | number | boolean>;
+  shapes?: readonly (readonly number[])[];
   getProperties?: () => Record<string, string | number | boolean>;
 }
 
@@ -92,6 +93,8 @@ export interface ActionFakeBotOptions {
   readonly dimension?: string;
   readonly username?: string;
   readonly position?: { x: number; y: number; z: number };
+  readonly minY?: number;
+  readonly height?: number;
   readonly items?: readonly FakeItem[];
   readonly blocks?: readonly FakeBlock[];
   readonly entities?: readonly FakeEntity[];
@@ -120,7 +123,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     sneak: false,
   };
   version: string;
-  game: { dimension: string };
+  game: { dimension: string; minY?: number; height?: number };
   username: string;
   entity: Record<string, unknown>;
   health = 20;
@@ -171,6 +174,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   attackThrows = false;
   /** SDK-level failures used by the error-path tests. */
   lookThrows = false;
+  blockAtThrows = false;
   digThrows = false;
   placeThrows = false;
   activateThrows = false;
@@ -233,7 +237,11 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     super();
     this.options = options;
     this.version = options.version ?? "1.20.1";
-    this.game = { dimension: options.dimension ?? "overworld" };
+    this.game = {
+      dimension: options.dimension ?? "overworld",
+      ...(options.minY === undefined ? {} : { minY: options.minY }),
+      ...(options.height === undefined ? {} : { height: options.height }),
+    };
     this.username = options.username ?? "Ludens";
     const position = options.position ?? { x: 0.5, y: 64, z: 0.5 };
     this.entity = {
@@ -704,8 +712,9 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     return this.blocks.get(key(position)) ?? null;
   }
 
-  blockAt(position: { x: number; y: number; z: number }): unknown {
-    this.calls.push({ method: "blockAt", args: [position] });
+  blockAt(position: { x: number; y: number; z: number }, extraInfos?: boolean): unknown {
+    this.calls.push({ method: "blockAt", args: [position, extraInfos] });
+    if (this.blockAtThrows) throw new Error("blockAt failed");
     return this.blocks.get(key(position)) ?? null;
   }
 
