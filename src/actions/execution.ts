@@ -20,6 +20,7 @@ import type {
   MinecraftControlLeaseReport,
   MinecraftExpectedEffect,
   MinecraftObservedEffect,
+  MinecraftWaypointProgress,
 } from "./types.ts";
 
 export type MinecraftActionAbortCause =
@@ -92,6 +93,7 @@ export interface MinecraftActionOutcome {
   readonly controlState?: MinecraftControlLeaseReport | null;
   readonly window?: MinecraftWindowEvidence | null;
   readonly effectAccounting?: MinecraftActionEffectAccounting;
+  readonly waypointProgress?: MinecraftWaypointProgress;
   readonly diagnostics?: readonly string[];
   readonly summary: string;
 }

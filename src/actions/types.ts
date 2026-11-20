@@ -20,6 +20,7 @@ export type MinecraftActionType =
   | "look"
   | "press_keys"
   | "move_step"
+  | "walk_waypoints"
   | "mine_cell"
   | "place_cell"
   | "interact"
@@ -115,6 +116,29 @@ export interface MinecraftMoveStepActionRequest extends MinecraftActionRequestBa
   /** Horizontal distance in blocks, 0.25-8. */
   readonly distance: number;
   /** Maximum control time, 100-5000 ms. Defaults to 3000. */
+  readonly maxDurationMs?: number;
+}
+
+export interface MinecraftWalkWaypoint {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export interface MinecraftWaypointProgress {
+  readonly reached: number;
+  readonly total: number;
+}
+
+/**
+ * A bounded same-height walk through absolute feet waypoints. The body keeps
+ * forward held across waypoints, re-aims at each one, and reports how many
+ * measured checkpoints it actually reached.
+ */
+export interface MinecraftWalkWaypointsActionRequest extends MinecraftActionRequestBase {
+  /** Absolute feet waypoints, 1-16, same height as the start stance. */
+  readonly waypoints: readonly MinecraftWalkWaypoint[];
+  /** Maximum control time, 100-5000 ms. Defaults to 5000. */
   readonly maxDurationMs?: number;
 }
 
@@ -418,6 +442,8 @@ export interface MinecraftActionResult {
   /** Window/slot/cursor evidence for B07 transactions. */
   readonly window?: MinecraftWindowEvidence | null;
   readonly effectAccounting?: MinecraftActionEffectAccounting;
+  /** Measured waypoint progress for `walk_waypoints`; absent for other actions. */
+  readonly waypointProgress?: MinecraftWaypointProgress;
   readonly diagnostics: readonly string[];
   readonly summary: string;
 }
@@ -444,6 +470,9 @@ export interface MinecraftActionPort {
   look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
   moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;
+  walkWaypoints(
+    request: MinecraftWalkWaypointsActionRequest
+  ): Promise<MinecraftActionResult>;
   mineCell(request: MinecraftMineCellActionRequest): Promise<MinecraftActionResult>;
   placeCell(request: MinecraftPlaceCellActionRequest): Promise<MinecraftActionResult>;
   interact(request: MinecraftInteractActionRequest): Promise<MinecraftActionResult>;

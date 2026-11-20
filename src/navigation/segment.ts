@@ -1,9 +1,10 @@
 /**
  * Segment planning over a bounded route candidate.
  *
- * A plan is at most one straight walk run of `maxSegmentDistance` blocks or one
- * non-walk transition. Endpoints are derived from the actual measured feet, so
- * a fractional start offset is preserved instead of snapped to a cell center.
+ * A plan is one bounded same-height walk run of `maxSegmentDistance` blocks
+ * (straight or with turns) or one non-walk transition. Endpoints are derived
+ * from the actual measured feet, so a fractional start offset is preserved
+ * instead of snapped to a cell center.
  */
 
 import { compassOfDelta, vec } from "./coordinates.ts";
@@ -24,6 +25,11 @@ export interface SegmentPlan {
   readonly delta: MinecraftNavigationVec3;
   readonly expectedTo: MinecraftNavigationVec3;
   readonly transitions: readonly MinecraftRouteTransition[];
+  /**
+   * Re-anchored absolute waypoints for a multi-cell same-height walk window,
+   * including turns. Absent for single move_step and non-walk plans.
+   */
+  readonly waypoints?: readonly MinecraftNavigationVec3[];
 }
 
 export interface TransitionDelta {
@@ -159,6 +165,58 @@ export function planSegment(
       actualFeet.z + firstDelta.dz * cells
     ),
     transitions: Object.freeze(transitions),
+  });
+}
+
+/**
+ * Groups consecutive same-height unit walk transitions, including turns, into
+ * one bounded window. Waypoints are re-anchored from the measured feet so the
+ * window starts where the body actually is; the route's absolute connectivity
+ * is still required between successive transitions.
+ */
+export function planWalkWindow(
+  route: Pick<MinecraftRouteSearchResult, "transitions">,
+  actualFeet: MinecraftNavigationVec3,
+  maxSegmentDistance: number,
+  maxCells: number
+): SegmentPlan | null {
+  const transitions: MinecraftRouteTransition[] = [];
+  const waypoints: MinecraftNavigationVec3[] = [];
+  let x = actualFeet.x;
+  let z = actualFeet.z;
+  let total = 0;
+  for (const transition of route.transitions) {
+    if (transitions.length >= maxCells) break;
+    if (transition.kind !== "walk") break;
+    if (segmentUnsupportedReason(transition) !== null) break;
+    const delta = transitionDelta(transition);
+    if (delta === null) break;
+    const previous = transitions[transitions.length - 1];
+    if (
+      previous !== undefined &&
+      (previous.to.x !== transition.from.x ||
+        previous.to.y !== transition.from.y ||
+        previous.to.z !== transition.from.z)
+    ) {
+      break;
+    }
+    const length = Math.hypot(delta.dx, delta.dz);
+    if (total + length > maxSegmentDistance + 1e-9) break;
+    x += delta.dx;
+    z += delta.dz;
+    total += length;
+    transitions.push(transition);
+    waypoints.push(vec(x, actualFeet.y, z));
+  }
+  if (transitions.length === 0) return null;
+  return Object.freeze({
+    kind: "walk",
+    direction: null,
+    cells: transitions.length,
+    delta: vec(0, 0, 0),
+    expectedTo: waypoints[waypoints.length - 1]!,
+    transitions: Object.freeze(transitions),
+    waypoints: Object.freeze(waypoints),
   });
 }
 

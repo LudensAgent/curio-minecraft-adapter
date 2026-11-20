@@ -66,6 +66,8 @@ import type {
   MinecraftPressKeysActionRequest,
   MinecraftUseItemActionRequest,
   MinecraftUseItemHoldActionRequest,
+  MinecraftWalkWaypoint,
+  MinecraftWalkWaypointsActionRequest,
 } from "./types.ts";
 
 const CONTROL_KEYS: readonly MinecraftControlKey[] = Object.freeze([
@@ -125,6 +127,13 @@ const MELEE_REACH = 3.0;
 const MOVE_LATERAL_TOLERANCE = 0.6;
 /** Allowed forward overshoot beyond the requested distance. */
 const MOVE_OVERSHOOT_TOLERANCE = 0.75;
+/** Bounded waypoint-following window for the `walk_waypoints` action. */
+const MAX_WALK_WAYPOINTS = 16;
+const MAX_WAYPOINT_STEP = 2;
+const WAYPOINT_REACH_TOLERANCE = 0.15;
+const WAYPOINT_POLL_MS = 50;
+/** A re-aiming follower gets slightly longer than move_step before "blocked". */
+const WAYPOINT_STALL_MS = 400;
 function reject(stopReason: string, message: string): never {
   throw new MinecraftActionRejection(stopReason, message);
 }
@@ -712,6 +721,365 @@ export async function executeMoveStep(
     controlState: release,
     ...(landed ? {} : { diagnostics: Object.freeze(["landing was not observed within 500ms"]) }),
     summary: `move_step ${direction} requested ${requestedDistance.toFixed(2)}; observed ${travelled === null ? "unknown" : travelled.toFixed(2)}; lateral=${lateral === null ? "unknown" : lateral.toFixed(2)}${stopReason ? `; stop=${stopReason}` : ""}`,
+  });
+}
+
+// ------------------------------------------------------------- walk_waypoints
+
+function isWalkWaypointValue(value: unknown): value is MinecraftWalkWaypoint {
+  return (
+    isRecord(value) &&
+    typeof value.x === "number" &&
+    Number.isFinite(value.x) &&
+    typeof value.y === "number" &&
+    Number.isFinite(value.y) &&
+    typeof value.z === "number" &&
+    Number.isFinite(value.z)
+  );
+}
+
+function yawTo(
+  from: { x: number; z: number },
+  to: { x: number; z: number }
+): number {
+  return Math.atan2(-(to.x - from.x), -(to.z - from.z));
+}
+
+/**
+ * Reads the feet, the next body cell and its support in the current heading.
+ * Unreadable or unloaded cells are unknown, never air; a non-solid support is
+ * an edge. This is the bounded fall-prevention read shared by the preflight
+ * and each following poll.
+ */
+function walkSafetyProblem(
+  bot: MinecraftActionBotView,
+  position: { x: number; y: number; z: number },
+  ux: number,
+  uz: number
+): string | null {
+  const feet = feetPositionOf(position);
+  const ahead = {
+    x: Math.floor(position.x + ux * 0.7),
+    y: feet.y,
+    z: Math.floor(position.z + uz * 0.7),
+  };
+  const feetRead = readBlock(bot, feet);
+  if (feetRead.status !== "observed") return "terrain_unknown";
+  const feetName = blockNameOf(feetRead.block);
+  if (feetName !== null && HAZARD_BLOCKS.has(feetName)) return "hazard";
+  const aheadRead = readBlock(bot, ahead);
+  if (aheadRead.status !== "observed") return "terrain_unknown";
+  const aheadName = blockNameOf(aheadRead.block);
+  if (aheadName !== null && HAZARD_BLOCKS.has(aheadName)) return "hazard";
+  const support = readBlock(bot, { x: ahead.x, y: ahead.y - 1, z: ahead.z });
+  if (support.status !== "observed") return "terrain_unknown";
+  if (!isSolid(support.block)) return "edge";
+  return null;
+}
+
+/**
+ * One bounded same-height walk through absolute feet waypoints. Forward stays
+ * held across waypoints; the body re-aims at the next one every poll. The
+ * cursor advances only from measured cross-section crossings, and the caller
+ * receives the count it actually reached.
+ */
+export async function executeWalkWaypoints(
+  execution: MinecraftActionExecution,
+  request: MinecraftWalkWaypointsActionRequest
+): Promise<MinecraftActionOutcome> {
+  const rawWaypoints = request.waypoints;
+  if (
+    !Array.isArray(rawWaypoints) ||
+    rawWaypoints.length === 0 ||
+    rawWaypoints.length > MAX_WALK_WAYPOINTS
+  ) {
+    reject(
+      "invalid_input",
+      `waypoints must contain 1-${MAX_WALK_WAYPOINTS} positions`
+    );
+  }
+  const waypoints: MinecraftWalkWaypoint[] = [];
+  for (const value of rawWaypoints) {
+    if (!isWalkWaypointValue(value)) {
+      reject("invalid_input", "every waypoint must contain finite x, y and z");
+    }
+    waypoints.push({ x: value.x, y: value.y, z: value.z });
+  }
+  const maxDurationMs = request.maxDurationMs ?? 5000;
+  if (
+    !Number.isInteger(maxDurationMs) ||
+    maxDurationMs < 100 ||
+    maxDurationMs > 5000
+  ) {
+    reject("invalid_input", "maxDurationMs must be an integer between 100 and 5000");
+  }
+  assertTimeoutBound(request.timeoutMs, 15_000, "timeoutMs");
+  const { bot } = execution;
+  if (typeof bot.look !== "function") {
+    reject("unsupported", "the transport does not support bounded movement");
+  }
+  const start = selfPosition(bot);
+  if (start === null) reject("invalid_input", "the body position is not readable");
+  const onGround = isRecord(bot.entity) && bot.entity.onGround === true;
+  if (!onGround) reject("not_grounded", "walk_waypoints requires a grounded body");
+  if (bot.vehicle !== null && bot.vehicle !== undefined) {
+    reject("riding", "walk_waypoints does not control a vehicle");
+  }
+  let previous: { x: number; y: number; z: number } = start;
+  for (const waypoint of waypoints) {
+    if (Math.abs(waypoint.y - start.y) > 0.05) {
+      reject("invalid_input", "waypoints must stay at the start height");
+    }
+    const step = horizontalDistance(previous, waypoint);
+    if (step < 0.05 || step > MAX_WAYPOINT_STEP) {
+      reject(
+        "invalid_input",
+        `a waypoint must be 0.05-${MAX_WAYPOINT_STEP} blocks from the previous one`
+      );
+    }
+    previous = waypoint;
+  }
+  const firstWaypoint = waypoints[0]!;
+  const firstLength = Math.hypot(
+    firstWaypoint.x - start.x,
+    firstWaypoint.z - start.z
+  );
+  const preflightProblem = walkSafetyProblem(
+    bot,
+    start,
+    (firstWaypoint.x - start.x) / firstLength,
+    (firstWaypoint.z - start.z) / firstLength
+  );
+  if (preflightProblem !== null) {
+    reject(preflightProblem, `the first waypoint is not safely reachable: ${preflightProblem}`);
+  }
+
+  const expectedEffects = Object.freeze([
+    Object.freeze({
+      kind: "self.position",
+      target: "self",
+      expected: { waypoints },
+    }),
+    Object.freeze({
+      kind: "self.controls",
+      target: "self",
+      expected: { keys: ["forward"], released: true },
+    }),
+  ]);
+  const evidenceRefs = [
+    `readback:${execution.actionId}:start`,
+    `readback:${execution.actionId}:end`,
+  ];
+  execution.markStarted();
+  execution.checkContext();
+  await raceWithSignal(
+    () =>
+      execution.runSdk(() =>
+        Promise.resolve(bot.look?.(yawTo(start, waypoints[0]!), 0, true))
+      ),
+    execution.signal
+  );
+  ensureNotAborted(execution);
+  const lease = execution.acquireControls(["forward"]);
+  let reached = 0;
+  let targetIndex = 0;
+  let segmentStart: { x: number; y: number; z: number } = { ...start };
+  const reachedAt: { x: number; y: number; z: number }[] = [];
+  let stopReason: string | null = null;
+  let interrupted: string | null = null;
+  let lastProgressAt = execution.now();
+  let lastProgress = 0;
+  const controlDeadline = execution.now() + maxDurationMs;
+
+  try {
+    while (execution.now() < controlDeadline && execution.now() < execution.deadline) {
+      execution.checkContext();
+      await execution.sleep(WAYPOINT_POLL_MS);
+      const current = selfPosition(bot);
+      if (current === null) {
+        stopReason = "position_unreadable";
+        break;
+      }
+      let advanced = false;
+      while (targetIndex < waypoints.length) {
+        const target = waypoints[targetIndex]!;
+        const dx = target.x - segmentStart.x;
+        const dz = target.z - segmentStart.z;
+        // Validation guarantees a non-zero step for every waypoint.
+        const length = Math.hypot(dx, dz);
+        const ux = dx / length;
+        const uz = dz / length;
+        const px = current.x - segmentStart.x;
+        const pz = current.z - segmentStart.z;
+        const along = px * ux + pz * uz;
+        const lateral = Math.abs(px * uz - pz * ux);
+        if (lateral > MOVE_LATERAL_TOLERANCE) {
+          stopReason = "lateral_deviation";
+          break;
+        }
+        const distanceToTarget = Math.hypot(current.x - target.x, current.z - target.z);
+        const crossedSection = along >= length / 2;
+        if (
+          crossedSection &&
+          along >= length - WAYPOINT_REACH_TOLERANCE &&
+          distanceToTarget <= MOVE_LATERAL_TOLERANCE
+        ) {
+          reached += 1;
+          reachedAt.push({ x: current.x, y: current.y, z: current.z });
+          targetIndex += 1;
+          segmentStart = target;
+          advanced = true;
+          continue;
+        }
+        break;
+      }
+      if (stopReason !== null) break;
+      if (targetIndex >= waypoints.length) break;
+      const target = waypoints[targetIndex]!;
+      const vx = target.x - current.x;
+      const vz = target.z - current.z;
+      const remaining = Math.hypot(vx, vz);
+      const ux = remaining === 0 ? 0 : vx / remaining;
+      const uz = remaining === 0 ? 0 : vz / remaining;
+      const safety = walkSafetyProblem(bot, current, ux, uz);
+      if (safety !== null) {
+        stopReason = safety;
+        break;
+      }
+      const progress = signedProgress(segmentStart, current, { x: ux, z: uz });
+      if (advanced) {
+        lastProgressAt = execution.now();
+        lastProgress = 0;
+      }
+      if (execution.now() - lastProgressAt >= WAYPOINT_STALL_MS) {
+        if (progress - lastProgress < 0.02) {
+          stopReason = "blocked";
+          break;
+        }
+        lastProgress = progress;
+        lastProgressAt = execution.now();
+      }
+      await raceWithSignal(
+        () =>
+          execution.runSdk(() =>
+            Promise.resolve(bot.look?.(Math.atan2(-vx, -vz), 0, true))
+          ),
+        execution.signal
+      );
+    }
+    if (stopReason === null && targetIndex < waypoints.length) {
+      stopReason = "time_limit";
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = interruptionCause(execution);
+      stopReason = interrupted;
+    } else {
+      throw error;
+    }
+  } finally {
+    lease.release();
+  }
+
+  const release = lease.release();
+  let landed = false;
+  if (interrupted === null) {
+    try {
+      landed = await waitForGround(execution, 500);
+    } catch (error) {
+      if (!(error instanceof MinecraftActionInterruption)) throw error;
+      interrupted = interruptionCause(execution);
+      stopReason = interrupted;
+    }
+  }
+  const end = selfPosition(bot);
+  const travelled = end === null ? null : horizontalDistance(start, end);
+  const endSupportPosition = end === null ? null : supportPositionOf(end);
+  const endSupport =
+    endSupportPosition === null ? null : readBlock(bot, endSupportPosition);
+  const endedOnGround = isRecord(bot.entity) && typeof bot.entity.onGround === "boolean"
+    ? bot.entity.onGround
+    : null;
+  const supportKnown = endSupport !== null && endSupport.status === "observed";
+  const effectsKnown =
+    end !== null && endedOnGround !== null && supportKnown;
+  const allReached = targetIndex >= waypoints.length;
+  if (
+    stopReason === null &&
+    allReached &&
+    !landed &&
+    endedOnGround !== true
+  ) {
+    stopReason = "landing_unconfirmed";
+  }
+  const status = interrupted
+    ? travelled !== null && travelled > 0.05
+      ? "partial"
+      : "cancelled"
+    : !effectsKnown
+      ? "unknown"
+      : stopReason === null && allReached && endedOnGround === true
+        ? "completed"
+        : (travelled ?? 0) > 0.05 || reached > 0
+          ? "partial"
+          : "failed";
+  const observedEffects = Object.freeze([
+    ...(end !== null && travelled !== null
+      ? [
+          readbackEffect(execution, "self.position", "self", {
+            start,
+            end,
+            travelled,
+            reached,
+            total: waypoints.length,
+          }),
+        ]
+      : []),
+    Object.freeze({
+      kind: "self.waypoints",
+      target: "self",
+      observed: Object.freeze(reachedAt.map((point) => ({ ...point }))),
+      source: "readback" as const,
+      observedAt: execution.now(),
+    }),
+    Object.freeze({
+      kind: "self.controls",
+      target: "self",
+      observed: release,
+      source: "control_state" as const,
+      observedAt: execution.now(),
+    }),
+  ]);
+  const receiptKnown = effectsKnown && release.releaseConfirmed;
+  const targetAchieved =
+    receiptKnown &&
+    allReached &&
+    endedOnGround === true &&
+    stopReason === null;
+  return Object.freeze({
+    status,
+    sdkOutcome: "returned",
+    observedOutcome: receiptKnown
+      ? targetAchieved
+        ? "confirmed"
+        : "not_observed"
+      : "unknown",
+    stopReason: stopReason ?? (release.releaseConfirmed ? null : "control_release_unconfirmed"),
+    expectedEffects,
+    observedEffects,
+    effectsKnown: receiptKnown,
+    attribution: targetAchieved
+      ? "exact_target_effect"
+      : receiptKnown
+        ? "observed_but_unattributed"
+        : "unknown",
+    evidenceRefs: Object.freeze(evidenceRefs),
+    controlState: release,
+    waypointProgress: Object.freeze({
+      reached,
+      total: waypoints.length,
+    }),
+    summary: `walk_waypoints ${reached}/${waypoints.length} reached; travelled=${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}` : ""}`,
   });
 }
 

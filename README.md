@@ -58,15 +58,18 @@ surface, and the B06 durable operation ledger:
   capabilities; they run only when L4 dispatches an exact registered
   operation. A terminal connection cannot be re-initialized; the composition
   must create a new owner for a new source.
-- `actions` exposes eleven bounded B05 body primitives:
-  `look`, `pressKeys`, `moveStep`, `mineCell`, `placeCell`, `interact`,
-  `useItem`, `useItemHold`, `hitEntity`, `equip` and `dismount`. Every call
-  takes an exact target and bounded parameters, returns a short-lived
-  receipt, and is never queued or replayed. `useItemHold` is one explicit
-  continuous use (shield block, bow draw, fishing cast) with a bounded
-  duration; it is not a combat or survival loop. The adapter does not choose a
-  target, tool, item, route, tool upgrade, material, mount or attack
-  follow-up.
+- `actions` exposes twelve bounded B05 body primitives:
+  `look`, `pressKeys`, `moveStep`, `walkWaypoints`, `mineCell`, `placeCell`,
+  `interact`, `useItem`, `useItemHold`, `hitEntity`, `equip` and `dismount`.
+  Every call takes an exact target and bounded parameters, returns a
+  short-lived receipt, and is never queued or replayed. `useItemHold` is one
+  explicit continuous use (shield block, bow draw, fishing cast) with a
+  bounded duration; it is not a combat or survival loop. `walkWaypoints`
+  holds forward across up to 16 same-height absolute waypoints in one call,
+  re-aims at each, and reports the measured number reached; it is the bounded
+  surface a navigation window can use, not a pathfinder or destination
+  chooser. The adapter does not choose a target, tool, item, route, tool
+  upgrade, material, mount or attack follow-up.
 - Each receipt separates request admission (`acceptedAt`), the first SDK
   side effect (`startedAt`), the SDK outcome (`returned`/`threw`/`unknown`),
   the observed target effect and `effectsKnown`. `status` is `completed`
@@ -92,7 +95,12 @@ surface, and the B06 durable operation ledger:
   changes during an action. It never exposes the SDK bot or client.
 - `look` only turns the body. `pressKeys` uses a fixed control allowlist and
   a 50–10000 ms bound. `moveStep` is one horizontal segment (0.25–8 blocks,
-  ≤5 s) with a hazard/edge stop; it is not navigation. `mineCell` and
+  ≤5 s) with a hazard/edge stop; it is not navigation. `walkWaypoints` follows
+  one bounded same-height waypoint window (1–16 waypoints, ≤5 s), keeping
+  forward held and re-aiming at each waypoint; it returns the measured
+  `waypointProgress` and the reached waypoint positions, and stops on hazard,
+  edge or unreadable terrain (unreadable cells are `terrain_unknown`, never
+  air). `mineCell` and
   `placeCell` use exact integer cells and read the target back before and
   after. `interact` uses an exact block position or entity id. `useItem`
   requires the exact item and an explicit target. `hitEntity` sends one

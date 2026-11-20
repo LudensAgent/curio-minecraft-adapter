@@ -22,6 +22,7 @@ import {
   executePressKeys,
   executeUseItem,
   executeUseItemHold,
+  executeWalkWaypoints,
 } from "./primitives.ts";
 import { describeError } from "./targets.ts";
 import type { MinecraftWindowContext } from "../inventory/window.ts";
@@ -645,6 +646,9 @@ export function createMinecraftActionRuntime(
           ...(outcome.effectAccounting === undefined
             ? {}
             : { effectAccounting: outcome.effectAccounting }),
+          ...(outcome.waypointProgress === undefined
+            ? {}
+            : { waypointProgress: outcome.waypointProgress }),
           diagnostics: Object.freeze(receiptDiagnostics),
         });
       }
@@ -734,6 +738,19 @@ export function createMinecraftActionRuntime(
           request
         ),
         (execution) => executeMoveStep(execution, request)
+      ),
+    walkWaypoints: (request) =>
+      run(
+        requestFor(
+          "walk_waypoints",
+          null,
+          {
+            waypoints: request.waypoints,
+            maxDurationMs: request.maxDurationMs,
+          },
+          request
+        ),
+        (execution) => executeWalkWaypoints(execution, request)
       ),
     mineCell: (request) =>
       run(

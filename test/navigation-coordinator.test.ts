@@ -62,7 +62,7 @@ test("travel_to reports ARRIVED only from a measured stance", async () => {
     assert.ok(result.actions.length >= 1);
     assert.ok(result.evidence.captureIds.length > 0);
     assert.equal(result.continuation?.eligible, false);
-    assert.equal(body.calls.moveStep >= 1, true);
+    assert.equal(body.calls.walkWaypoints >= 1, true);
     assert.equal(Object.isFrozen(result), true);
   } finally {
     await harness.dispose();
@@ -235,6 +235,10 @@ test("cancelling mid-segment keeps the real displacement and releases control", 
     assert.ok((result.lastPosition?.x ?? 0) > 0.5);
     assert.equal(result.actions.length, 1);
     assert.equal(result.actions[0]?.controlState?.releaseConfirmed, true);
+    assert.ok(
+      (result.actions[0]?.waypointProgress?.reached ?? 0) > 0,
+      JSON.stringify(result.actions[0]?.waypointProgress)
+    );
     assert.equal(navigation.readDiagnostics().cancelledDelegations, 1);
   } finally {
     await harness.dispose();
@@ -375,7 +379,7 @@ test("invalid edit authorization is rejected without physical effect", async () 
     });
     assert.equal(malformed.status, "FAILED");
     assert.equal(malformed.stopReason, "invalid_request");
-    assert.equal(body.calls.moveStep, 1);
+    assert.equal(body.calls.walkWaypoints, 1);
   } finally {
     await harness.dispose();
   }

@@ -11,6 +11,7 @@ import type {
   MinecraftLookActionRequest,
   MinecraftMoveStepActionRequest,
   MinecraftPressKeysActionRequest,
+  MinecraftWalkWaypointsActionRequest,
 } from "../../src/actions/types.ts";
 import type {
   MinecraftObservation,
@@ -52,6 +53,7 @@ export interface FakeBodyOptions {
   readonly look?: (request: MinecraftLookActionRequest) => Promise<MinecraftActionResult>;
   readonly move?: (request: MinecraftMoveStepActionRequest) => Promise<MinecraftActionResult>;
   readonly press?: (request: MinecraftPressKeysActionRequest) => Promise<MinecraftActionResult>;
+  readonly walk?: (request: MinecraftWalkWaypointsActionRequest) => Promise<MinecraftActionResult>;
   /** Forces the reported grounded state; defaults to support detection. */
   readonly grounded?: boolean;
   /** Overrides reported adapter identity fields. */
@@ -77,6 +79,7 @@ export interface FakeBody extends MinecraftNavigationBody {
     look: number;
     moveStep: number;
     pressKeys: number;
+    walkWaypoints: number;
   };
   readonly position: MinecraftNavigationVec3;
   readonly captures: number;
@@ -117,12 +120,14 @@ function actionReceipt(
   actionType: MinecraftActionResult["actionType"],
   status: MinecraftActionResult["status"],
   stopReason: string | null,
-  position: MinecraftNavigationVec3
+  position: MinecraftNavigationVec3,
+  waypointProgress?: { readonly reached: number; readonly total: number }
 ): MinecraftActionResult {
   return Object.freeze({
     actionId,
     actionType,
     status,
+    ...(waypointProgress === undefined ? {} : { waypointProgress }),
     acceptedAt: NAVIGATION_NOW,
     startedAt: NAVIGATION_NOW,
     returnedAt: NAVIGATION_NOW,
@@ -139,7 +144,7 @@ function actionReceipt(
     stopReason,
     expectedEffects: [],
     observedEffects: [],
-    effectsKnown: status === "completed" || status === "cancelled",
+    effectsKnown: status !== "unknown",
     attribution: status === "completed" ? "exact_target_effect" : "observed_but_unattributed",
     beforeCaptureId: null,
     afterCaptureId: null,
@@ -187,7 +192,7 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
   let yaw = 0;
   let captureSeq = 0;
   let actionSeq = 0;
-  const calls = { look: 0, moveStep: 0, pressKeys: 0 };
+  const calls = { look: 0, moveStep: 0, pressKeys: 0, walkWaypoints: 0 };
   const solid =
     options.solid ??
     ((_x: number, y: number, _z: number) => y === 63);
@@ -352,6 +357,45 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
       });
       onGround = supported(feet.x, feet.y, feet.z);
       return actionReceipt(id, "press_keys", "completed", null, feet);
+    },
+    async walkWaypoints(request: MinecraftWalkWaypointsActionRequest) {
+      calls.walkWaypoints += 1;
+      if (options.walk !== undefined) return options.walk(request);
+      actionSeq += 1;
+      const id = `act-${actionSeq}`;
+      const total = request.waypoints.length;
+      const last = request.waypoints[total - 1]!;
+      let partialReached = 0;
+      if (options.slowMoveMs !== undefined) {
+        if (options.halfMoveThenWait === true) {
+          partialReached = Math.floor(total / 2);
+          const midpoint = request.waypoints[
+            Math.max(0, partialReached - 1)
+          ]!;
+          feet = Object.freeze({ x: midpoint.x, y: midpoint.y, z: midpoint.z });
+        }
+        await abortableDelay(options.slowMoveMs, request.signal);
+        if (request.signal?.aborted) {
+          return actionReceipt(
+            id,
+            "walk_waypoints",
+            "cancelled",
+            "cancelled",
+            feet,
+            { reached: partialReached, total }
+          );
+        }
+      }
+      feet = Object.freeze({ x: last.x, y: last.y, z: last.z });
+      onGround = supported(feet.x, feet.y, feet.z);
+      return actionReceipt(
+        id,
+        "walk_waypoints",
+        "completed",
+        null,
+        feet,
+        { reached: total, total }
+      );
     },
   };
 

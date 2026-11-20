@@ -318,12 +318,14 @@ function createScriptedSpatial(): ScriptedSpatial {
 function receipt(
   status: MinecraftActionResult["status"],
   stopReason: string | null = null,
-  actionType: MinecraftActionResult["actionType"] = "move_step"
+  actionType: MinecraftActionResult["actionType"] = "move_step",
+  waypointProgress?: { readonly reached: number; readonly total: number }
 ): MinecraftActionResult {
   return Object.freeze({
     actionId: `scripted-${Math.random().toString(36).slice(2)}`,
     actionType,
     status,
+    ...(waypointProgress === undefined ? {} : { waypointProgress }),
     acceptedAt: NAVIGATION_NOW,
     startedAt: NAVIGATION_NOW,
     returnedAt: NAVIGATION_NOW,
@@ -340,7 +342,7 @@ function receipt(
     stopReason,
     expectedEffects: [],
     observedEffects: [],
-    effectsKnown: status === "completed",
+    effectsKnown: status !== "unknown",
     attribution: status === "completed" ? "exact_target_effect" : "unknown",
     beforeCaptureId: null,
     afterCaptureId: null,
@@ -387,6 +389,41 @@ function bodyWithScriptedStep(
         z: position.z + planned.zOffset,
       });
       return receipt("completed");
+    },
+  });
+  return body;
+}
+
+/** A body whose measured walk window position and reached count are scripted. */
+function bodyWithScriptedWalk(
+  start: MinecraftNavigationVec3,
+  step: (
+    dispatch: number,
+    waypoints: readonly MinecraftNavigationVec3[]
+  ) => {
+    readonly position: MinecraftNavigationVec3;
+    readonly reached: number;
+    readonly status?: MinecraftActionResult["status"];
+    readonly stopReason?: string | null;
+  }
+): ReturnType<typeof createFakeBody> {
+  let body: ReturnType<typeof createFakeBody>;
+  let dispatches = 0;
+  body = createFakeBody({
+    position: start,
+    walk: async (request) => {
+      dispatches += 1;
+      const planned = step(dispatches, request.waypoints);
+      body.setPosition(planned.position);
+      return receipt(
+        planned.status ?? "completed",
+        planned.stopReason ?? null,
+        "walk_waypoints",
+        {
+          reached: planned.reached,
+          total: request.waypoints.length,
+        }
+      );
     },
   });
   return body;
@@ -673,17 +710,17 @@ test("action outcomes are classified without dispatching a second segment", asyn
     }) => Promise<MinecraftActionResult>,
     string
   ][] = [
-    ["failed", async () => receipt("failed"), "BLOCKED"],
-    ["unknown", async () => receipt("unknown"), "BLOCKED"],
-    ["cancelled", async () => receipt("cancelled"), "CANCELLED"],
+    ["failed", async () => receipt("failed", null, "walk_waypoints"), "BLOCKED"],
+    ["unknown", async () => receipt("unknown", null, "walk_waypoints"), "BLOCKED"],
+    ["cancelled", async () => receipt("cancelled", null, "walk_waypoints"), "CANCELLED"],
     [
       "blocked",
-      async () => receipt("partial", "blocked"),
+      async () => receipt("partial", "blocked", "walk_waypoints"),
       "BLOCKED",
     ],
     [
       "lateral",
-      async () => receipt("partial", "lateral_deviation"),
+      async () => receipt("partial", "lateral_deviation", "walk_waypoints"),
       "BLOCKED",
     ],
   ];
@@ -692,7 +729,7 @@ test("action outcomes are classified without dispatching a second segment", asyn
     const navigation = navigationFor(
       createFakeBody({
         position: { x: 0.5, y: 64, z: 0.5 },
-        move: move as never,
+        walk: move as never,
       }),
       spatial
     );
@@ -841,9 +878,12 @@ test("explore reports lateral drift and descent without correcting them", async 
   let body: ReturnType<typeof createFakeBody>;
   const drifting = createFakeBody({
     position: { x: 0.5, y: 64, z: 0.5 },
-    move: async () => {
+    walk: async (request) => {
       body.setPosition({ x: 4.5, y: 64, z: 1.0 });
-      return receipt("completed");
+      return receipt("completed", null, "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
+      });
     },
   });
   body = drifting;
@@ -861,9 +901,12 @@ test("explore reports lateral drift and descent without correcting them", async 
   let descending: ReturnType<typeof createFakeBody>;
   const down = createFakeBody({
     position: { x: 0.5, y: 64, z: 0.5 },
-    move: async () => {
+    walk: async (request) => {
       descending.setPosition({ x: 4.5, y: 63, z: 0.5 });
-      return receipt("completed");
+      return receipt("completed", null, "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
+      });
     },
   });
   descending = down;
@@ -1410,14 +1453,14 @@ test("reusing a delegation id without continuation is rejected", async () => {
     budget: { maxSegments: 1 },
   });
   assert.equal(first.status, "BUDGET_EXHAUSTED");
-  const actions = body.calls.moveStep;
+  const actions = body.calls.walkWaypoints;
   const reused = await navigation.travelTo({
     delegationId: "reused-id",
     target: { kind: "feet", position: { x: 24.5, y: 64, z: 0.5 } },
   });
   assert.equal(reused.status, "FAILED");
   assert.equal(reused.stopReason, "delegation_id_reused");
-  assert.equal(body.calls.moveStep, actions);
+  assert.equal(body.calls.walkWaypoints, actions);
 });
 
 test("an unresolved unknown action locks body control until explicit reconciliation", async () => {
@@ -1462,7 +1505,7 @@ test("an unresolved unknown action locks body control until explicit reconciliat
   assert.equal(first.stopReason, "action_unknown");
   assert.equal(first.continuation?.eligible, false);
   assert.equal(navigation.readDiagnostics().unresolvedActionId, unknown.actionId);
-  const actions = body.calls.moveStep;
+  const actions = body.calls.walkWaypoints;
 
   const blocked = await navigation.travelTo({
     delegationId: "unknown-2",
@@ -1470,7 +1513,7 @@ test("an unresolved unknown action locks body control until explicit reconciliat
   });
   assert.equal(blocked.status, "BLOCKED");
   assert.equal(blocked.stopReason, "unknown_recovery_required");
-  assert.equal(body.calls.moveStep, actions);
+  assert.equal(body.calls.walkWaypoints, actions);
 
   const missing = await navigation.acknowledgeUnknownAction(undefined as never);
   assert.equal(missing.cleared, false);
@@ -1709,6 +1752,330 @@ test("a retained route candidate is consumed across segments with one search", a
   );
 });
 
+test("a multi-cell straight run uses one walk window instead of per-cell steps", async () => {
+  const spatial = scriptedLongRoute();
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "walk-window",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(body.calls.walkWaypoints, 1);
+  assert.equal(body.calls.moveStep, 0);
+  assert.equal(result.segments.length, 1);
+  assert.equal(result.segments[0]?.movedHorizontal, 8);
+});
+
+test("a turn-inclusive walk run is one window", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  spatial.setSearch(() => {
+    const east1 = Object.freeze({ x: 1.5, y: 64, z: 0.5 });
+    const east2 = Object.freeze({ x: 2.5, y: 64, z: 0.5 });
+    const north = Object.freeze({ x: 2.5, y: 64, z: -0.5 });
+    const east3 = Object.freeze({ x: 3.5, y: 64, z: -0.5 });
+    return routeFrom(
+      feet,
+      [
+        transition("walk", feet, east1),
+        transition("walk", east1, east2),
+        transition("walk", east2, north),
+        transition("walk", north, east3),
+      ],
+      east3
+    );
+  });
+  const checks: MinecraftRouteTransitionRequest[] = [];
+  spatial.setVerify((request) => {
+    checks.push(request);
+    return openVerdict();
+  });
+  const body = createFakeBody({ position: feet });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "walk-turn-window",
+    target: { kind: "feet", position: { x: 3.5, y: 64, z: -0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(body.calls.walkWaypoints, 1);
+  assert.equal(body.calls.moveStep, 0);
+  assert.equal(result.segments.length, 1);
+  assert.equal(spatial.calls.search, 1);
+  assert.equal(result.budget.used.verifications, 4);
+  assert.ok(
+    Math.abs(result.budget.used.distance - 4) < 1e-6,
+    JSON.stringify(result.budget.used)
+  );
+  assert.deepEqual(result.actions[0]?.waypointProgress, { reached: 4, total: 4 });
+  assert.ok(
+    checks.some(
+      (check) =>
+        Math.abs(check.from.x - 2.5) < 1e-9 &&
+        Math.abs(check.from.z - 0.5) < 1e-9 &&
+        Math.abs(check.to.x - 2.5) < 1e-9 &&
+        Math.abs(check.to.z + 0.5) < 1e-9
+    ),
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
+});
+
+test("a partial turn window continues from the measured checkpoint", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  spatial.setSearch(() => {
+    const east1 = Object.freeze({ x: 1.5, y: 64, z: 0.5 });
+    const east2 = Object.freeze({ x: 2.5, y: 64, z: 0.5 });
+    const north = Object.freeze({ x: 2.5, y: 64, z: -0.5 });
+    const east3 = Object.freeze({ x: 3.5, y: 64, z: -0.5 });
+    return routeFrom(
+      feet,
+      [
+        transition("walk", feet, east1),
+        transition("walk", east1, east2),
+        transition("walk", east2, north),
+        transition("walk", north, east3),
+      ],
+      east3
+    );
+  });
+  spatial.setVerify((request) => {
+    const diagonal =
+      Math.abs(request.to.x - request.from.x) > 0.9 &&
+      Math.abs(request.to.z - request.from.z) > 0.9;
+    return openVerdict(diagonal ? "STALE" : "OPEN");
+  });
+  const requested: MinecraftNavigationVec3[][] = [];
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: feet,
+    walk: async (request) => {
+      requested.push(request.waypoints.map((waypoint) => ({ ...waypoint })));
+      const dispatch = requested.length;
+      const position =
+        dispatch === 1
+          ? request.waypoints[1]!
+          : request.waypoints[request.waypoints.length - 1]!;
+      body.setPosition(position);
+      return receipt(
+        dispatch === 1 ? "partial" : "completed",
+        dispatch === 1 ? "time_limit" : null,
+        "walk_waypoints",
+        {
+          reached: dispatch === 1 ? 2 : request.waypoints.length,
+          total: request.waypoints.length,
+        }
+      );
+    },
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "walk-turn-partial",
+    target: { kind: "feet", position: { x: 3.5, y: 64, z: -0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 1);
+  assert.equal(body.calls.walkWaypoints, 2);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [2, 1.41]
+  );
+  assert.ok(
+    Math.abs((result.segments[1]?.from.x ?? 0) - 2.5) < 1e-6 &&
+      Math.abs((result.segments[1]?.from.z ?? 0) - 0.5) < 1e-6,
+    JSON.stringify(result.segments.map((segment) => segment.from))
+  );
+  assert.equal(result.actions[0]?.waypointProgress?.reached, 2);
+  assert.deepEqual(requested, [
+    [
+      { x: 1.5, y: 64, z: 0.5 },
+      { x: 2.5, y: 64, z: 0.5 },
+      { x: 2.5, y: 64, z: -0.5 },
+      { x: 3.5, y: 64, z: -0.5 },
+    ],
+    [
+      { x: 2.5, y: 64, z: -0.5 },
+      { x: 3.5, y: 64, z: -0.5 },
+    ],
+  ]);
+  assert.equal(result.budget.used.verifications, 6);
+});
+
+test("a walk window with no reached checkpoint and no displacement stops", async () => {
+  const spatial = scriptedLongRoute();
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    walk: async (request) =>
+      receipt("partial", "time_limit", "walk_waypoints", {
+        reached: 0,
+        total: request.waypoints.length,
+      }),
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "walk-window-no-progress",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "BLOCKED", result.summary);
+  assert.equal(result.stopReason, "no_progress");
+  assert.equal(result.segments.length, 1);
+});
+
+test("a partial walk window continues from the measured checkpoint", async () => {
+  const spatial = scriptedLongRoute();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const body = bodyWithScriptedWalk(start, (dispatch, waypoints) => {
+    if (dispatch === 1) {
+      return {
+        position: waypoints[2]!,
+        reached: 3,
+        status: "partial" as const,
+        stopReason: "time_limit",
+      };
+    }
+    return {
+      position: waypoints[waypoints.length - 1]!,
+      reached: waypoints.length,
+    };
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "walk-partial",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 1);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [3, 5]
+  );
+  assert.ok(
+    Math.abs((result.segments[1]?.from.x ?? 0) - 3.5) < 1e-6,
+    JSON.stringify(result.segments.map((segment) => segment.from))
+  );
+  assert.equal(result.segments[0]?.stopReason, "time_limit");
+});
+
+test("a completed window without progress advances no checkpoint", async () => {
+  const spatial = scriptedLongRoute();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  let dispatch = 0;
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: start,
+    walk: async (request) => {
+      dispatch += 1;
+      if (dispatch === 1) {
+        body.setPosition(request.waypoints[2]!);
+        return receipt("completed", null, "walk_waypoints");
+      }
+      body.setPosition(request.waypoints[request.waypoints.length - 1]!);
+      return receipt("completed", null, "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
+      });
+    },
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "walk-window-no-progress-field",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(spatial.calls.search, 2);
+  assert.deepEqual(
+    result.segments.map((segment) => segment.movedHorizontal),
+    [3, 5]
+  );
+});
+
+test("a timed-out walk window keeps its partial displacement", async () => {
+  const spatial = scriptedLongRoute();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const body = bodyWithScriptedWalk(start, (dispatch, waypoints) =>
+    dispatch === 1
+      ? {
+          position: waypoints[2]!,
+          reached: 3,
+          status: "partial" as const,
+          stopReason: "timeout",
+        }
+      : {
+          position: waypoints[waypoints.length - 1]!,
+          reached: waypoints.length,
+        }
+  );
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "walk-timeout",
+    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+  });
+  assert.equal(result.status, "CANCELLED", result.summary);
+  assert.equal(result.stopReason, "cancelled");
+  assert.ok(
+    Math.abs((result.lastPosition?.x ?? 0) - 3.5) < 1e-6,
+    JSON.stringify(result.lastPosition)
+  );
+  assert.equal(result.actions[0]?.waypointProgress?.reached, 3);
+});
+
+test("walk window stop reasons map to delegation statuses", async () => {
+  const cases: readonly [string, string, string][] = [
+    ["position_unreadable", "measure_unavailable", "BLOCKED"],
+    ["aborted", "cancelled", "CANCELLED"],
+    ["timeout", "cancelled", "CANCELLED"],
+    ["shutdown", "shutdown", "BLOCKED"],
+    ["connection_lost", "connection_lost", "BLOCKED"],
+    ["environment_changed", "environment_changed", "BLOCKED"],
+    ["landing_unconfirmed", "blocked", "BLOCKED"],
+    ["hazard", "blocked", "BLOCKED"],
+    ["edge", "blocked", "BLOCKED"],
+    ["terrain_unknown", "blocked", "BLOCKED"],
+  ];
+  for (const [actionStop, expectedStop, expectedStatus] of cases) {
+    const spatial = scriptedLongRoute();
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      walk: async (request) =>
+        receipt("partial", actionStop, "walk_waypoints", {
+          reached: 4,
+          total: request.waypoints.length,
+        }),
+    });
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.travelTo({
+      delegationId: `walk-window-${actionStop}`,
+      target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    });
+    assert.equal(result.status, expectedStatus, actionStop);
+    assert.equal(result.stopReason, expectedStop, actionStop);
+    assert.equal(result.segments.length, 1, actionStop);
+  }
+});
+
+test("a cancelled window keeps a connection or environment cause", async () => {
+  for (const cause of ["shutdown", "connection_lost", "environment_changed"]) {
+    const spatial = scriptedLongRoute();
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      walk: async () => receipt("cancelled", cause, "walk_waypoints"),
+    });
+    const navigation = navigationFor(body, spatial);
+    const result = await navigation.travelTo({
+      delegationId: `walk-window-cause-${cause}`,
+      target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
+    });
+    assert.equal(result.status, "BLOCKED", cause);
+    assert.equal(result.stopReason, cause);
+    assert.equal(result.actions.length, 1);
+  }
+});
+
 test("an exhausted search budget only blocks the next search, not a retained route", async () => {
   const spatial = scriptedLongRoute();
   const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
@@ -1746,9 +2113,10 @@ test("a new search after the retained route is consumed is blocked by its own bu
 test("the cursor advances by measured checkpoints, not by planned steps", async () => {
   const spatial = scriptedLongRoute();
   const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
-  const body = bodyWithScriptedStep(start, (dispatch, distance) => ({
-    distance: dispatch === 1 ? distance - 1 : distance,
-    zOffset: 0,
+  const body = bodyWithScriptedWalk(start, (dispatch, waypoints) => ({
+    position:
+      dispatch === 1 ? waypoints[6]! : waypoints[waypoints.length - 1]!,
+    reached: dispatch === 1 ? 7 : waypoints.length,
   }));
   const navigation = navigationFor(body, spatial);
   const result = await navigation.travelTo({
@@ -1862,13 +2230,19 @@ test("the replan budget allows only a bounded number of prefix searches", async 
   assert.ok((result.lastPosition?.x ?? 0) > 4);
 });
 
-test("a step that stops within the action tolerance advances at the cross-section", async () => {
+test("a completed window advances by its checkpoints when the measured stance is short", async () => {
   const spatial = scriptedLongRoute();
   const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
-  const body = bodyWithScriptedStep(start, (dispatch, distance) => ({
-    distance: dispatch === 1 ? distance - 0.15 : distance,
-    zOffset: 0,
-  }));
+  const body = bodyWithScriptedWalk(start, (dispatch, waypoints) => {
+    const last = waypoints[waypoints.length - 1]!;
+    return {
+      position:
+        dispatch === 1
+          ? { x: last.x - 0.15, y: last.y, z: last.z }
+          : last,
+      reached: waypoints.length,
+    };
+  });
   const navigation = navigationFor(body, spatial);
   const result = await navigation.travelTo({
     delegationId: "cross-section",
@@ -1889,12 +2263,18 @@ test("a step that stops within the action tolerance advances at the cross-sectio
 
 test("a measured stance outside the reconnect band discards the retained route", async () => {
   const spatial = scriptedLongRoute();
-  const body = bodyWithScriptedStep(
+  const body = bodyWithScriptedWalk(
     { x: 0.5, y: 64, z: 0.5 },
-    (dispatch, distance) => ({
-      distance,
-      zOffset: dispatch === 1 ? 0.8 : 0,
-    })
+    (dispatch, waypoints) => {
+      const last = waypoints[waypoints.length - 1]!;
+      return {
+        position:
+          dispatch === 1
+            ? { x: last.x, y: last.y, z: last.z + 0.8 }
+            : last,
+        reached: waypoints.length,
+      };
+    }
   );
   const navigation = navigationFor(body, spatial);
   const result = await navigation.travelTo({
@@ -2045,20 +2425,18 @@ test("synthesis applies to a retained suffix after the cursor has advanced", asy
   const spatial = createScriptedSpatial();
   const feet = { x: 0.5, y: 64, z: 0.5 };
   spatial.setSearch(() => {
-    const east1 = Object.freeze({ x: 1.5, y: 64, z: 0.5 });
-    const east2 = Object.freeze({ x: 2.5, y: 64, z: 0.5 });
-    const north = Object.freeze({ x: 2.5, y: 64, z: -0.5 });
-    const east3 = Object.freeze({ x: 3.5, y: 64, z: -0.5 });
-    return routeFrom(
-      feet,
-      [
-        transition("walk", feet, east1),
-        transition("walk", east1, east2),
-        transition("walk", east2, north),
-        transition("walk", north, east3),
-      ],
-      east3
-    );
+    const transitions: MinecraftRouteTransition[] = [];
+    let from: MinecraftNavigationVec3 = feet;
+    for (let index = 1; index <= 8; index += 1) {
+      const to = Object.freeze({ x: feet.x + index, y: 64, z: 0.5 });
+      transitions.push(transition("walk", from, to));
+      from = to;
+    }
+    const north = Object.freeze({ x: 8.5, y: 64, z: -0.5 });
+    const east = Object.freeze({ x: 9.5, y: 64, z: -0.5 });
+    transitions.push(transition("walk", from, north));
+    transitions.push(transition("walk", north, east));
+    return routeFrom(feet, transitions, east);
   });
   const checks: MinecraftRouteTransitionRequest[] = [];
   spatial.setVerify((request) => {
@@ -2069,20 +2447,21 @@ test("synthesis applies to a retained suffix after the cursor has advanced", asy
   const navigation = navigationFor(body, spatial);
   const result = await navigation.travelTo({
     delegationId: "diagonal-retained-suffix",
-    target: { kind: "feet", position: { x: 3.5, y: 64, z: -0.5 } },
+    target: { kind: "feet", position: { x: 9.5, y: 64, z: -0.5 } },
     arrival: { kind: "exact" },
   });
   assert.equal(result.status, "ARRIVED", result.summary);
-  assert.deepEqual(
-    result.segments.map((segment) => segment.movedHorizontal),
-    [2, 1.41]
+  assert.equal(result.segments.length, 2);
+  assert.equal(result.segments[0]?.movedHorizontal, 8);
+  assert.ok(
+    Math.abs((result.segments[1]?.movedHorizontal ?? 0) - Math.SQRT2) < 0.01
   );
   assert.ok(
     checks.some(
       (check) =>
-        Math.abs(check.from.x - 2.5) < 1e-9 &&
+        Math.abs(check.from.x - 8.5) < 1e-9 &&
         Math.abs(check.from.z - 0.5) < 1e-9 &&
-        Math.abs(check.to.x - 3.5) < 1e-9 &&
+        Math.abs(check.to.x - 9.5) < 1e-9 &&
         Math.abs(check.to.z + 0.5) < 1e-9
     ),
     JSON.stringify(checks.map((check) => [check.from, check.to]))
@@ -2111,32 +2490,16 @@ test("synthesis keeps integer route endpoints after a fractional measured step",
     checks.push(request);
     return openVerdict();
   });
-  const vectors = {
-    N: { x: 0, z: -1 },
-    NE: { x: Math.SQRT1_2, z: -Math.SQRT1_2 },
-    E: { x: 1, z: 0 },
-    SE: { x: Math.SQRT1_2, z: Math.SQRT1_2 },
-    S: { x: 0, z: 1 },
-    SW: { x: -Math.SQRT1_2, z: Math.SQRT1_2 },
-    W: { x: -1, z: 0 },
-    NW: { x: -Math.SQRT1_2, z: -Math.SQRT1_2 },
-  } as const;
-  let dispatches = 0;
   let body: ReturnType<typeof createFakeBody>;
   body = createFakeBody({
     position: feet,
-    move: async (request) => {
-      dispatches += 1;
-      const vector = vectors[request.direction];
-      const distance =
-        dispatches === 1 ? request.distance - 0.15 : request.distance;
-      const position = body.position;
-      body.setPosition({
-        x: position.x + vector.x * distance,
-        y: position.y,
-        z: position.z + vector.z * distance,
+    walk: async (request) => {
+      const last = request.waypoints[request.waypoints.length - 1]!;
+      body.setPosition({ x: last.x - 0.15, y: last.y, z: last.z });
+      return receipt("completed", null, "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
       });
-      return receipt("completed");
     },
   });
   const navigation = navigationFor(body, spatial);
@@ -2178,7 +2541,20 @@ test("a rejected diagonal falls back to the original orthogonal steps", async ()
       Math.abs(request.to.z - request.from.z) > 0.9;
     return openVerdict(diagonal ? "STALE" : "OPEN");
   });
-  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const requested: MinecraftNavigationVec3[][] = [];
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    walk: async (request) => {
+      requested.push(request.waypoints.map((waypoint) => ({ ...waypoint })));
+      const last = request.waypoints[request.waypoints.length - 1]!;
+      body.setPosition(last);
+      return receipt("completed", null, "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
+      });
+    },
+  });
   const navigation = navigationFor(body, spatial);
   const result = await navigation.travelTo({
     delegationId: "diagonal-fallback",
@@ -2187,10 +2563,15 @@ test("a rejected diagonal falls back to the original orthogonal steps", async ()
     budget: { maxVerifications: 2 },
   });
   assert.equal(result.status, "ARRIVED", result.summary);
-  assert.deepEqual(
-    result.segments.map((segment) => segment.movedHorizontal),
-    [1, 1]
-  );
+  assert.equal(result.segments.length, 1);
+  assert.deepEqual(requested, [
+    [
+      { x: 1.5, y: 64, z: 0.5 },
+      { x: 1.5, y: 64, z: 1.5 },
+    ],
+  ]);
+  assert.equal(body.calls.walkWaypoints, 1);
+  assert.equal(body.calls.moveStep, 0);
   assert.equal(result.budget.used.verifications, 2);
   assert.equal(spatial.calls.search, 1);
 });
@@ -2213,13 +2594,6 @@ test("synthesis requires two same-height unit orthogonal walks", async () => {
       [
         transition("walk", feet, { x: 1.5, y: 65, z: 0.5 }),
         transition("walk", { x: 1.5, y: 65, z: 0.5 }, { x: 1.5, y: 65, z: 1.5 }),
-      ],
-    ],
-    [
-      "opposite directions",
-      [
-        transition("walk", feet, { x: 1.5, y: 64, z: 0.5 }),
-        transition("walk", { x: 1.5, y: 64, z: 0.5 }, { x: 0.5, y: 64, z: 0.5 }),
       ],
     ],
   ];

@@ -26,6 +26,7 @@ const EXPECTED_MANIFEST = {
     "action.look",
     "action.press_keys",
     "action.move_step",
+    "action.walk_waypoints",
     "action.mine_cell",
     "action.place_cell",
     "action.interact",

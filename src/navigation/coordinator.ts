@@ -12,7 +12,10 @@
  * changes an exploration bearing. It returns the actual partial progress.
  */
 
-import type { MinecraftActionResult } from "../actions/types.ts";
+import type {
+  MinecraftActionResult,
+  MinecraftWaypointProgress,
+} from "../actions/types.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
   MinecraftRouteFrontierResult,
@@ -48,6 +51,7 @@ import { findVisibleEntity, measureOf } from "./observation.ts";
 import { createMinecraftNavigationRules } from "./rules.ts";
 import {
   planSegment,
+  planWalkWindow,
   segmentUnsupportedReason,
   transitionDelta,
   walkVerificationEndpoints,
@@ -85,6 +89,7 @@ import type {
 } from "./types.ts";
 
 const MAX_SEGMENT_DISTANCE = 8;
+const MAX_WALK_WINDOW_CELLS = 8;
 const MAX_RETAINED_DELEGATIONS = 16;
 /** A retained waypoint may be re-anchored from a measured stance this close. */
 const ROUTE_REANCHOR_HORIZONTAL = 0.75;
@@ -250,6 +255,8 @@ interface SegmentExecution {
   readonly measure: MinecraftNavigationMeasure | null;
   readonly snapshot: MinecraftObservationSnapshot | null;
   readonly receipt: MinecraftNavigationSegmentReceipt;
+  /** Measured waypoint progress for a multi-cell walk window; null otherwise. */
+  readonly progress: MinecraftWaypointProgress | null;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -823,6 +830,16 @@ export function createMinecraftNavigation(
     return route.transitions.slice(route.nextIndex);
   }
 
+  /** Advances by the checkpoints a walk window reported as measured. */
+  function advanceRetainedBy(state: RunState, count: number): void {
+    const route = state.route;
+    if (route === null || count <= 0) return;
+    state.route = {
+      transitions: route.transitions,
+      nextIndex: Math.min(route.transitions.length, route.nextIndex + count),
+    };
+  }
+
   /**
    * Advances the retained cursor by checkpoints the body measurably crossed.
    * A short step does not move the cursor past a waypoint it never reached.
@@ -1069,18 +1086,26 @@ export function createMinecraftNavigation(
     preVerified: TransitionCheck | null = null
   ): Promise<{ readonly ok: boolean; readonly reason: string; readonly detail: string }> {
     const checks: readonly TransitionCheck[] =
-      plan.kind === "walk"
-        ? walkVerificationEndpoints(plan, actual).map((pair) =>
-            Object.freeze({ kind: "walk" as const, ...pair })
-          )
-        : [
+      plan.waypoints !== undefined
+        ? plan.waypoints.map((waypoint, index) =>
             Object.freeze({
-              kind: plan.kind,
-              from: actual,
-              to: plan.expectedTo,
-              plannedFrom: plan.transitions[0]?.from,
-            }),
-          ];
+              kind: "walk" as const,
+              from: index === 0 ? actual : plan.waypoints![index - 1]!,
+              to: waypoint,
+            })
+          )
+        : plan.kind === "walk"
+          ? walkVerificationEndpoints(plan, actual).map((pair) =>
+              Object.freeze({ kind: "walk" as const, ...pair })
+            )
+          : [
+              Object.freeze({
+                kind: plan.kind,
+                from: actual,
+                to: plan.expectedTo,
+                plannedFrom: plan.transitions[0]?.from,
+              }),
+            ];
     let skip = preVerified;
     for (const check of checks) {
       if (skip !== null && sameTransitionCheck(check, skip)) {
@@ -1209,48 +1234,80 @@ export function createMinecraftNavigation(
     let stopReason: string | null = null;
     let observedStopReason: string | null = null;
     let actionDispatched = false;
+    let windowReached: number | null = null;
     assertDispatchAllowed(state, signal);
     if (plan.kind === "walk") {
-      if (plan.direction === null) {
-        stopReason = "unsupported_mode";
-      } else {
-        if (state.used.actions + 1 > state.limits.maxActions) {
-          throw new NavigationStop("budget", "maxActions");
-        }
-        assertDispatchAllowed(state, signal);
-        const diagonal = plan.delta.x !== 0 && plan.delta.z !== 0;
-        const action = await body.actions.moveStep({
-          direction: plan.direction,
-          distance: plan.cells * (diagonal ? Math.SQRT2 : 1),
-          maxDurationMs: Math.max(100, Math.min(timeoutMs, 5_000)),
-          timeoutMs: Math.max(100, timeoutMs),
+      if (state.used.actions + 1 > state.limits.maxActions) {
+        throw new NavigationStop("budget", "maxActions");
+      }
+      assertDispatchAllowed(state, signal);
+      const actionMaxDurationMs = Math.max(100, Math.min(timeoutMs, 5_000));
+      const actionTimeoutMs = Math.max(100, timeoutMs);
+      let action: MinecraftActionResult;
+      if (plan.waypoints !== undefined) {
+        action = await body.actions.walkWaypoints({
+          waypoints: plan.waypoints,
+          maxDurationMs: actionMaxDurationMs,
+          timeoutMs: actionTimeoutMs,
           signal,
         });
-        actionDispatched = true;
-        lockUnresolved(action);
-        charge(state, { actions: 1 });
-        state.actions.push(action);
-        actionIds.push(action.actionId);
-        actionStatuses.push(action.status);
-        observedStopReason = action.stopReason;
-        if (action.status === "rejected" || action.status === "failed") {
-          stopReason = "action_failed";
-        } else if (action.status === "unknown") {
-          stopReason = "action_unknown";
-        } else if (action.status === "cancelled") {
-          stopReason = "cancelled";
-        } else if (
-          action.stopReason === "blocked" ||
-          action.stopReason === "hazard" ||
-          action.stopReason === "edge" ||
-          action.stopReason === "terrain_unknown"
-        ) {
-          stopReason = "blocked";
-        } else if (action.stopReason === "lateral_deviation") {
-          stopReason = "deviation";
-        } else if (action.stopReason === "position_unreadable") {
-          stopReason = "measure_unavailable";
-        }
+        // Only measured progress advances the cursor; an executor that omits
+        // `waypointProgress` is treated as having crossed no checkpoint.
+        windowReached = Math.max(
+          0,
+          Math.min(plan.cells, action.waypointProgress?.reached ?? 0)
+        );
+      } else {
+        // planSegment is the only producer of a direction-bearing walk plan
+        // without waypoints; planWalkWindow always sets waypoints.
+        const direction = plan.direction!;
+        const diagonal = plan.delta.x !== 0 && plan.delta.z !== 0;
+        action = await body.actions.moveStep({
+          direction,
+          distance: plan.cells * (diagonal ? Math.SQRT2 : 1),
+          maxDurationMs: actionMaxDurationMs,
+          timeoutMs: actionTimeoutMs,
+          signal,
+        });
+      }
+      actionDispatched = true;
+      lockUnresolved(action);
+      charge(state, { actions: 1 });
+      state.actions.push(action);
+      actionIds.push(action.actionId);
+      actionStatuses.push(action.status);
+      observedStopReason = action.stopReason;
+      if (
+        action.stopReason === "shutdown" ||
+        action.stopReason === "connection_lost" ||
+        action.stopReason === "environment_changed"
+      ) {
+        // A connection/environment cause is more specific than the generic
+        // cancelled status the primitive reports for a zero-displacement stop.
+        stopReason = action.stopReason;
+      } else if (action.status === "rejected" || action.status === "failed") {
+        stopReason = "action_failed";
+      } else if (action.status === "unknown") {
+        stopReason = "action_unknown";
+      } else if (action.status === "cancelled") {
+        stopReason = "cancelled";
+      } else if (
+        action.stopReason === "blocked" ||
+        action.stopReason === "hazard" ||
+        action.stopReason === "edge" ||
+        action.stopReason === "terrain_unknown" ||
+        action.stopReason === "landing_unconfirmed"
+      ) {
+        stopReason = "blocked";
+      } else if (action.stopReason === "lateral_deviation") {
+        stopReason = "deviation";
+      } else if (action.stopReason === "position_unreadable") {
+        stopReason = "measure_unavailable";
+      } else if (
+        action.stopReason === "aborted" ||
+        action.stopReason === "timeout"
+      ) {
+        stopReason = "cancelled";
       }
     } else {
       if (state.used.actions + 2 > state.limits.maxActions) {
@@ -1338,6 +1395,17 @@ export function createMinecraftNavigation(
         if (plan.kind === "walk") {
           if (feet === null) {
             // Already classified above.
+          } else if (windowReached !== null) {
+            deviation = distance3d(feet, plan.expectedTo);
+            if (
+              stopReason === null &&
+              windowReached === 0 &&
+              (moved ?? 0) < 0.05
+            ) {
+              stopReason = "no_progress";
+            }
+            // A partial window that reached at least one checkpoint is a
+            // bounded continuation, not a deviation to the window end.
           } else if (stopReason === null) {
             deviation = distance3d(feet, plan.expectedTo);
             if ((moved ?? 0) < 0.05) {
@@ -1380,9 +1448,24 @@ export function createMinecraftNavigation(
     if (actionDispatched && moved === null) {
       state.displacementUnknown = true;
     }
+    let chargedDistance: number | null = moved;
+    if (windowReached !== null) {
+      // The distance budget counts the path actually walked through reached
+      // checkpoints, not the smaller straight-line displacement.
+      const traversed = plan.transitions
+        .slice(0, windowReached)
+        .reduce(
+          (sum, transition) =>
+            sum + horizontalDistance(transition.from, transition.to),
+          0
+        );
+      chargedDistance = Math.max(traversed, moved ?? 0);
+    }
     charge(
       state,
-      moved === null ? { segments: 1 } : { segments: 1, distance: moved }
+      chargedDistance === null
+        ? { segments: 1 }
+        : { segments: 1, distance: chargedDistance }
     );
     const receipt: MinecraftNavigationSegmentReceipt = Object.freeze({
       index,
@@ -1403,6 +1486,10 @@ export function createMinecraftNavigation(
       measure: measured?.measure ?? null,
       snapshot: measured?.snapshot ?? null,
       receipt,
+      progress:
+        windowReached === null
+          ? null
+          : Object.freeze({ reached: windowReached, total: plan.cells }),
     });
   }
 
@@ -2080,11 +2167,27 @@ export function createMinecraftNavigation(
       if (remainingDistance + 1e-9 < firstLength) {
         throw new NavigationStop("budget", "maxDistance");
       }
-      const plan = planSegment(
-        { transitions: executableTransitions },
-        feet,
-        Math.min(MAX_SEGMENT_DISTANCE, remainingDistance)
+      const maxSegmentDistance = Math.min(
+        MAX_SEGMENT_DISTANCE,
+        remainingDistance
       );
+      const windowPlan =
+        firstTransition.kind === "walk"
+          ? planWalkWindow(
+              { transitions: executableTransitions },
+              feet,
+              maxSegmentDistance,
+              MAX_WALK_WINDOW_CELLS
+            )
+          : null;
+      const plan =
+        windowPlan !== null && windowPlan.cells >= 2
+          ? windowPlan
+          : planSegment(
+              { transitions: executableTransitions },
+              feet,
+              maxSegmentDistance
+            );
       if (plan === null) {
         const unsupported = segmentUnsupportedReason(firstTransition);
         if (unsupported !== null) {
@@ -2134,7 +2237,11 @@ export function createMinecraftNavigation(
       if (execution.measure !== null) {
         state.lastMeasure = execution.measure;
         if (execution.measure.feet !== null) {
-          advanceRetainedRoute(state, feet, plan, execution.measure.feet);
+          if (execution.progress !== null) {
+            advanceRetainedBy(state, execution.progress.reached);
+          } else {
+            advanceRetainedRoute(state, feet, plan, execution.measure.feet);
+          }
         }
       }
     }

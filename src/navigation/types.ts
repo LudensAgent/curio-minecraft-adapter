@@ -12,6 +12,7 @@ import type {
   MinecraftLookActionRequest,
   MinecraftMoveStepActionRequest,
   MinecraftPressKeysActionRequest,
+  MinecraftWalkWaypointsActionRequest,
 } from "../actions/types.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
@@ -44,6 +45,10 @@ export interface MinecraftNavigationActionExecutor {
   look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
   moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
+  /** Holds forward across a bounded same-height waypoint window. */
+  walkWaypoints(
+    request: MinecraftWalkWaypointsActionRequest
+  ): Promise<MinecraftActionResult>;
 }
 
 /** The narrow adapter surface navigation reads. */
