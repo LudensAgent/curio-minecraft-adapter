@@ -7,33 +7,54 @@
     "type": "object",
     "fields": {
       "mode": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "water_point",
+          "dry_shore",
+          "surface"
+        ]
       },
       "target": {
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "description": "continuous feet position"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "description": "continuous feet position"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "description": "continuous feet position"
           }
         }
       },
       "maxDurationMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 20000,
+        "unit": "ms"
       },
       "maxActions": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 64
       },
       "maxDistance": {
-        "type": "number"
+        "type": "number",
+        "minimum": 1,
+        "maximum": 64,
+        "unit": "block"
       },
       "minOxygen": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 19
       }
     },
     "optional": [

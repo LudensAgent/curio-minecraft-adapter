@@ -10,21 +10,37 @@
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           }
         }
       },
       "expectedBlock": {
-        "type": "string"
+        "type": "string",
+        "description": "portal kind",
+        "enum": [
+          "nether_portal",
+          "end_portal",
+          "end_gateway"
+        ]
       },
       "maxWaitMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 60000,
+        "unit": "ms"
       }
     },
     "optional": [

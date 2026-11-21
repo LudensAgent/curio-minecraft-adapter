@@ -10,27 +10,43 @@
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           }
         }
       },
       "expectedBlock": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "enchanting_table"
+        ]
       },
       "item": {
         "type": "object",
         "fields": {
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "window",
+              "player"
+            ]
           },
           "slot": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 200
           }
         }
       },
@@ -38,35 +54,60 @@
         "type": "object",
         "fields": {
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "window",
+              "player"
+            ]
           },
           "slot": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 200
           }
         }
       },
       "option": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 2
       },
       "destination": {
         "type": "object",
         "fields": {
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "window",
+              "player"
+            ]
           },
           "slot": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 200
           }
         }
       },
       "expectedEnchantment": {
-        "type": "string"
+        "type": "string",
+        "description": "enchantment id"
       },
       "maxXpLevels": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 100
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 30000,
+        "unit": "ms"
       }
     },
     "optional": [

@@ -11,13 +11,21 @@
         "description": "entity reference: minecraft:entity:<id> or <id>"
       },
       "expectedName": {
-        "type": "string"
+        "type": "string",
+        "description": "observed entity name"
       },
       "maxDistance": {
-        "type": "number"
+        "type": "number",
+        "minimum": 1,
+        "maximum": 6,
+        "unit": "block"
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 500,
+        "maximum": 10000,
+        "unit": "ms"
       }
     },
     "optional": [

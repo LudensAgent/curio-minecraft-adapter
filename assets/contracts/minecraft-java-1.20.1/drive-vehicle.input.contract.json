@@ -12,26 +12,39 @@
           "type": "object",
           "fields": {
             "x": {
-              "type": "number"
+              "type": "number",
+              "description": "continuous feet position"
             },
             "y": {
-              "type": "number"
+              "type": "number",
+              "description": "continuous feet position"
             },
             "z": {
-              "type": "number"
+              "type": "number",
+              "description": "continuous feet position"
             }
           }
         },
         "maxItems": 32
       },
       "arrivalRadius": {
-        "type": "number"
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 4,
+        "unit": "block"
       },
       "maxDurationMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 120000,
+        "unit": "ms"
       },
       "maxActions": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 200
       }
     },
     "optional": [

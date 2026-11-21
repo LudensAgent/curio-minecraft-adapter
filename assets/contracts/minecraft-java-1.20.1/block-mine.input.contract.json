@@ -9,24 +9,65 @@
       "position": {
         "type": "object",
         "fields": {
-          "x": { "type": "number" },
-          "y": { "type": "number" },
-          "z": { "type": "number" }
+          "x": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "y": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "z": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          }
         }
       },
-      "expectedBlock": { "type": "string" },
-      "expectedStateId": { "type": "number" },
+      "expectedBlock": {
+        "type": "string"
+      },
+      "expectedStateId": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
       "tool": {
         "type": "object",
         "fields": {
-          "item": { "type": "string" },
-          "inventorySlot": { "type": "number" }
+          "item": {
+            "type": "string"
+          },
+          "inventorySlot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 45
+          }
         },
-        "optional": ["inventorySlot"]
+        "optional": [
+          "inventorySlot"
+        ]
       },
-      "timeoutMs": { "type": "number" }
+      "timeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 30000,
+        "unit": "ms"
+      }
     },
-    "optional": ["expectedBlock", "expectedStateId", "tool", "timeoutMs"]
+    "optional": [
+      "expectedBlock",
+      "expectedStateId",
+      "tool",
+      "timeoutMs"
+    ]
   },
-  "output": { "type": "null" }
+  "output": {
+    "type": "null"
+  }
 }

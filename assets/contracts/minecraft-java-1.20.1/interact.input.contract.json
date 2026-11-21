@@ -10,19 +10,29 @@
         "type": "object",
         "fields": {
           "kind": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "block",
+              "entity"
+            ]
           },
           "position": {
             "type": "object",
             "fields": {
               "x": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               },
               "y": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               },
               "z": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               }
             }
           },
@@ -45,16 +55,24 @@
         ]
       },
       "item": {
-        "type": "string"
+        "type": "string",
+        "description": "inventory item name, or emptyHand=true"
       },
       "emptyHand": {
         "type": "boolean"
       },
       "inventorySlot": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 10000,
+        "unit": "ms"
       }
     },
     "optional": [

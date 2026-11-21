@@ -10,10 +10,17 @@
         "type": "object",
         "fields": {
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "window",
+              "player"
+            ]
           },
           "slot": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 200
           }
         }
       },
@@ -21,33 +28,53 @@
         "type": "object",
         "fields": {
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "window",
+              "player"
+            ]
           },
           "slot": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 200
           }
         }
       },
       "count": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 4096
       },
       "item": {
         "type": "object",
         "fields": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "observed item name"
           },
           "count": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 4096
           },
           "metadata": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 65535
           },
           "nbtHash": {
             "type": "string"
           },
           "durabilityUsed": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 100000
           },
           "customName": {
             "type": "string"
@@ -57,7 +84,8 @@
             "items": {
               "type": "string"
             },
-            "maxItems": 32
+            "maxItems": 32,
+            "description": "bounded enchantment ids"
           }
         },
         "optional": [
@@ -76,13 +104,19 @@
             "type": "object",
             "fields": {
               "x": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               },
               "y": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               },
               "z": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               }
             }
           },
@@ -95,10 +129,17 @@
         "type": "object",
         "fields": {
           "namespace": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "window",
+              "player"
+            ]
           },
           "slot": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 200
           }
         }
       },
@@ -106,7 +147,11 @@
         "type": "boolean"
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 30000,
+        "unit": "ms"
       }
     },
     "optional": [

@@ -14,10 +14,16 @@
         "type": "string"
       },
       "offerIndex": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 1000
       },
       "times": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 64
       },
       "expectedOffer": {
         "type": "object",
@@ -26,19 +32,29 @@
             "type": "object",
             "fields": {
               "name": {
-                "type": "string"
+                "type": "string",
+                "description": "observed item name"
               },
               "count": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 4096
               },
               "metadata": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 65535
               },
               "nbtHash": {
                 "type": "string"
               },
               "durabilityUsed": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 100000
               },
               "customName": {
                 "type": "string"
@@ -48,7 +64,8 @@
                 "items": {
                   "type": "string"
                 },
-                "maxItems": 32
+                "maxItems": 32,
+                "description": "bounded enchantment ids"
               }
             },
             "optional": [
@@ -64,19 +81,29 @@
             "type": "object",
             "fields": {
               "name": {
-                "type": "string"
+                "type": "string",
+                "description": "observed item name"
               },
               "count": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 4096
               },
               "metadata": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 65535
               },
               "nbtHash": {
                 "type": "string"
               },
               "durabilityUsed": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 100000
               },
               "customName": {
                 "type": "string"
@@ -86,7 +113,8 @@
                 "items": {
                   "type": "string"
                 },
-                "maxItems": 32
+                "maxItems": 32,
+                "description": "bounded enchantment ids"
               }
             },
             "optional": [
@@ -102,19 +130,29 @@
             "type": "object",
             "fields": {
               "name": {
-                "type": "string"
+                "type": "string",
+                "description": "observed item name"
               },
               "count": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 4096
               },
               "metadata": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 65535
               },
               "nbtHash": {
                 "type": "string"
               },
               "durabilityUsed": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 100000
               },
               "customName": {
                 "type": "string"
@@ -124,7 +162,8 @@
                 "items": {
                   "type": "string"
                 },
-                "maxItems": 32
+                "maxItems": 32,
+                "description": "bounded enchantment ids"
               }
             },
             "optional": [
@@ -137,7 +176,10 @@
             ]
           },
           "price": {
-            "type": "number"
+            "type": "number",
+            "minimum": 0,
+            "maximum": 4096,
+            "integer": true
           }
         },
         "optional": [
@@ -146,7 +188,11 @@
         ]
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 120000,
+        "unit": "ms"
       }
     },
     "optional": [

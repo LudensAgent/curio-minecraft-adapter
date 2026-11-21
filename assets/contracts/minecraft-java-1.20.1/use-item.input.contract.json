@@ -7,28 +7,42 @@
     "type": "object",
     "fields": {
       "item": {
-        "type": "string"
+        "type": "string",
+        "description": "inventory item name"
       },
       "inventorySlot": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
       },
       "target": {
         "type": "object",
         "fields": {
           "kind": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "self",
+              "block"
+            ]
           },
           "position": {
             "type": "object",
             "fields": {
               "x": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               },
               "y": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               },
               "z": {
-                "type": "number"
+                "type": "number",
+                "integer": true,
+                "description": "integer block cell"
               }
             }
           },
@@ -42,7 +56,11 @@
         ]
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 10000,
+        "unit": "ms"
       }
     },
     "optional": [

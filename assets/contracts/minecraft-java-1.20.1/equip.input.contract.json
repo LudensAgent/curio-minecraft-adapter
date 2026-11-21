@@ -7,16 +7,32 @@
     "type": "object",
     "fields": {
       "item": {
-        "type": "string"
+        "type": "string",
+        "description": "inventory item name"
       },
       "destination": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "hand",
+          "off-hand",
+          "head",
+          "torso",
+          "legs",
+          "feet"
+        ]
       },
       "inventorySlot": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 5000,
+        "unit": "ms"
       }
     },
     "optional": [

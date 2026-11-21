@@ -7,13 +7,23 @@
     "type": "object",
     "fields": {
       "yaw": {
-        "type": "number"
+        "type": "number",
+        "minimum": -12.566370614359172,
+        "maximum": 12.566370614359172,
+        "unit": "rad"
       },
       "pitch": {
-        "type": "number"
+        "type": "number",
+        "minimum": -1.5707963267948966,
+        "maximum": 1.5707963267948966,
+        "unit": "rad"
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 8000,
+        "unit": "ms"
       }
     },
     "optional": [

@@ -10,18 +10,24 @@
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "description": "continuous feet position"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "description": "continuous feet position"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "description": "continuous feet position"
           }
         }
       },
       "arrivalRadius": {
-        "type": "number"
+        "type": "number",
+        "minimum": 1,
+        "maximum": 16,
+        "unit": "block"
       },
       "rockets": {
         "type": "object",
@@ -30,12 +36,19 @@
             "type": "boolean"
           },
           "max": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 64
           }
         }
       },
       "maxDurationMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 120000,
+        "unit": "ms"
       }
     },
     "optional": [

@@ -10,21 +10,35 @@
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           }
         }
       },
       "maxDrop": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16,
+        "unit": "block"
       },
       "maxDurationMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 200,
+        "maximum": 30000,
+        "unit": "ms"
       }
     },
     "optional": [

@@ -12,24 +12,35 @@
           "type": "object",
           "fields": {
             "x": {
-              "type": "number"
+              "type": "number",
+              "description": "continuous feet position"
             },
             "y": {
-              "type": "number"
+              "type": "number",
+              "description": "continuous feet position"
             },
             "z": {
-              "type": "number"
+              "type": "number",
+              "description": "continuous feet position"
             }
           }
         },
         "maxItems": 16,
-        "description": "absolute feet positions in block coordinates; continuous decimals are allowed"
+        "description": "1-16 absolute feet positions; continuous decimals allowed"
       },
       "maxDurationMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 100,
+        "maximum": 5000,
+        "unit": "ms"
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 8000,
+        "unit": "ms"
       }
     },
     "optional": [

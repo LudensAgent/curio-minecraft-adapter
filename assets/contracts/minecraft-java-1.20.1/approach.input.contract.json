@@ -10,7 +10,12 @@
         "type": "object",
         "fields": {
           "kind": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "cell",
+              "feet",
+              "entity"
+            ]
           },
           "entityId": {
             "type": "string",
@@ -20,13 +25,16 @@
             "type": "object",
             "fields": {
               "x": {
-                "type": "number"
+                "type": "number",
+                "description": "cell requires integer cells; feet accepts continuous decimals"
               },
               "y": {
-                "type": "number"
+                "type": "number",
+                "description": "cell requires integer cells; feet accepts continuous decimals"
               },
               "z": {
-                "type": "number"
+                "type": "number",
+                "description": "cell requires integer cells; feet accepts continuous decimals"
               }
             }
           },
@@ -44,13 +52,25 @@
         "type": "object",
         "fields": {
           "kind": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "exact",
+              "near"
+            ]
           },
           "radius": {
-            "type": "number"
+            "type": "number",
+            "minimum": 0,
+            "maximum": 8,
+            "unit": "block",
+            "description": "greater than 0"
           },
           "metric": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "horizontal",
+              "3d"
+            ]
           }
         },
         "optional": [
@@ -62,43 +82,82 @@
         "type": "object",
         "fields": {
           "maxWallTimeMs": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxDistance": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxSegments": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxActions": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxSearchRuns": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxSearchNodes": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxSearchEdges": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxSurfaceReads": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxSections": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxVerifications": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxFrontierProbes": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "maxReplans": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           },
           "perSegmentTimeoutMs": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 10000000
           }
         },
         "optional": [

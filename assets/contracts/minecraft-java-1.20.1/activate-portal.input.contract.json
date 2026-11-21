@@ -10,41 +10,62 @@
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           }
         }
       },
       "expectedFrameBlock": {
-        "type": "string"
+        "type": "string",
+        "description": "observed block name"
       },
       "portalCell": {
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           }
         }
       },
       "expectedPortal": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "nether_portal",
+          "end_portal"
+        ]
       },
       "item": {
-        "type": "string"
+        "type": "string",
+        "description": "inventory item name"
       },
       "inventorySlot": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
       }
     },
     "optional": [

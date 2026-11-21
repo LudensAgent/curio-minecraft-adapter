@@ -7,13 +7,31 @@
     "type": "object",
     "fields": {
       "direction": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "N",
+          "NE",
+          "E",
+          "SE",
+          "S",
+          "SW",
+          "W",
+          "NW"
+        ]
       },
       "mode": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "tunnel",
+          "stairs"
+        ]
       },
       "length": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16,
+        "unit": "cell"
       },
       "authorization": {
         "type": "object",
@@ -22,7 +40,10 @@
             "type": "boolean"
           },
           "maxActions": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 128
           }
         },
         "optional": [
@@ -36,7 +57,10 @@
             "type": "string"
           },
           "inventorySlot": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 45
           }
         },
         "optional": [

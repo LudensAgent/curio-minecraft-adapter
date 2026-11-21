@@ -6,12 +6,46 @@
   "input": {
     "type": "object",
     "fields": {
-      "direction": { "type": "string" },
-      "distance": { "type": "number" },
-      "maxDurationMs": { "type": "number" },
-      "timeoutMs": { "type": "number" }
+      "direction": {
+        "type": "string",
+        "enum": [
+          "N",
+          "NE",
+          "E",
+          "SE",
+          "S",
+          "SW",
+          "W",
+          "NW"
+        ]
+      },
+      "distance": {
+        "type": "number",
+        "minimum": 0.25,
+        "maximum": 8,
+        "unit": "block"
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 100,
+        "maximum": 5000,
+        "unit": "ms"
+      },
+      "timeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 8000,
+        "unit": "ms"
+      }
     },
-    "optional": ["maxDurationMs", "timeoutMs"]
+    "optional": [
+      "maxDurationMs",
+      "timeoutMs"
+    ]
   },
-  "output": { "type": "null" }
+  "output": {
+    "type": "null"
+  }
 }

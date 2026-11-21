@@ -7,16 +7,28 @@
     "type": "object",
     "fields": {
       "item": {
-        "type": "string"
+        "type": "string",
+        "description": "inventory item name"
       },
       "inventorySlot": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
       },
       "durationMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 50,
+        "maximum": 30000,
+        "unit": "ms"
       },
       "timeoutMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 32000,
+        "unit": "ms"
       }
     },
     "optional": [

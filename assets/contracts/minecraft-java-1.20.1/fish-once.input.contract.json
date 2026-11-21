@@ -10,21 +10,34 @@
         "type": "object",
         "fields": {
           "x": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "y": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           },
           "z": {
-            "type": "number"
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
           }
         }
       },
       "maxWaitMs": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 30000,
+        "unit": "ms"
       },
       "inventorySlot": {
-        "type": "number"
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
       }
     },
     "optional": [

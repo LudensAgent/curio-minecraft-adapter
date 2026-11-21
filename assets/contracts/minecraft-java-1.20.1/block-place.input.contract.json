@@ -9,26 +9,81 @@
       "position": {
         "type": "object",
         "fields": {
-          "x": { "type": "number" },
-          "y": { "type": "number" },
-          "z": { "type": "number" }
+          "x": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "y": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "z": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          }
         }
       },
-      "item": { "type": "string" },
-      "inventorySlot": { "type": "number" },
+      "item": {
+        "type": "string"
+      },
+      "inventorySlot": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
+      },
       "support": {
         "type": "object",
         "fields": {
-          "x": { "type": "number" },
-          "y": { "type": "number" },
-          "z": { "type": "number" }
+          "x": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "y": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "z": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          }
         }
       },
-      "face": { "type": "string" },
-      "expectedPlacedBlock": { "type": "string" },
-      "timeoutMs": { "type": "number" }
+      "face": {
+        "type": "string",
+        "enum": [
+          "up",
+          "down",
+          "north",
+          "south",
+          "east",
+          "west"
+        ]
+      },
+      "expectedPlacedBlock": {
+        "type": "string"
+      },
+      "timeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 10000,
+        "unit": "ms"
+      }
     },
-    "optional": ["inventorySlot", "expectedPlacedBlock", "timeoutMs"]
+    "optional": [
+      "inventorySlot",
+      "expectedPlacedBlock",
+      "timeoutMs"
+    ]
   },
-  "output": { "type": "null" }
+  "output": {
+    "type": "null"
+  }
 }
