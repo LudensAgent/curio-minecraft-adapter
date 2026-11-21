@@ -58,6 +58,13 @@ const DEFAULT_MAX_PREPARE_SECTIONS = 32;
 const DEFAULT_FRONTIER_COLUMNS = 128;
 const DEFAULT_FRONTIER_CELLS = 4096;
 const FRONTIER_FOOT_RANGE = 16;
+/** Matches `curio-minecraft-3d-memory`'s default raw surface-read safety ceiling. */
+const BACKEND_RAW_SURFACE_READ_CAP = 262_144;
+/**
+ * Multiplier giving the backend enough raw `columnSurfaces` headroom when the
+ * caller's `maxSurfaceReads` budget is enforced on deduplicated unique cells.
+ */
+const RAW_SURFACE_READ_MULTIPLIER = 32;
 
 function requireFinite(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -473,6 +480,112 @@ function sectionsAround(
   return [...keys.values()];
 }
 
+type SpatialMap = SpatialReadRuntime["map"];
+type SpatialCellView = ReturnType<SpatialMap["cellAt"]>;
+type SpatialSectionRef = ReturnType<SpatialMap["sectionRef"]>;
+
+interface SearchMapView {
+  readonly map: SpatialMap;
+  readonly abortSignal: AbortSignal;
+  readonly budgetExhausted: boolean;
+  readonly mutatedDuringSearch: boolean;
+  dispose(): void;
+}
+
+/**
+ * Per-search read-only Proxy over the owner's single `VoxelMap`.
+ *
+ * Caches `sectionRef` lookups by section key guarded by live
+ * `residencyGeneration` and immediately clears on any `ChangeReport`. Tracks
+ * unique `(dim, x, y, z)` cells touched during the search (shared across a
+ * prepared retry) so repeated uncached backend `columnSurfaces` probes do not
+ * multiply `surfaceReads` budget usage while preserving full `VoxelMap`
+ * delegation, exact unique-cell budget enforcement and invalidation.
+ */
+function createSearchMapView(
+  source: SpatialMap,
+  uniqueCells: Set<string>,
+  uniqueSurfaceReadLimit: number | undefined
+): SearchMapView {
+  const sectionCache = new Map<
+    string,
+    { readonly generation: number; readonly section: SpatialSectionRef }
+  >();
+  const internalAbort = new AbortController();
+  let budgetExhausted = false;
+  let mutatedDuringSearch = false;
+  const unsubscribe = source.subscribeChanges(() => {
+    mutatedDuringSearch = true;
+    sectionCache.clear();
+  });
+
+  const cachedSectionRef: SpatialMap["sectionRef"] = (dim, x, y, z) => {
+    const cellKey = `${dim}|${x},${y},${z}`;
+    if (!uniqueCells.has(cellKey)) {
+      if (
+        uniqueSurfaceReadLimit !== undefined &&
+        uniqueCells.size >= uniqueSurfaceReadLimit
+      ) {
+        budgetExhausted = true;
+        if (!internalAbort.signal.aborted) {
+          internalAbort.abort("reads");
+        }
+        return null;
+      }
+      uniqueCells.add(cellKey);
+    }
+    const { cx, cz, sy } = blockToSection(x, y, z);
+    const secKey = `${dim}|${cx},${cz},${sy}`;
+    const generation = source.residencyGeneration(dim, cx, cz, sy);
+    const cached = sectionCache.get(secKey);
+    if (cached !== undefined && cached.generation === generation) {
+      return cached.section;
+    }
+    const section = source.sectionRef(dim, x, y, z);
+    sectionCache.set(secKey, { generation, section });
+    return section;
+  };
+
+  const proxy = new Proxy(source, {
+    get(target, prop) {
+      if (prop === "sectionRef") return cachedSectionRef;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  return {
+    map: proxy,
+    abortSignal: internalAbort.signal,
+    get budgetExhausted() {
+      return budgetExhausted;
+    },
+    get mutatedDuringSearch() {
+      return mutatedDuringSearch;
+    },
+    dispose() {
+      unsubscribe();
+      sectionCache.clear();
+    },
+  };
+}
+
+function cachedCellReader(
+  map: SpatialMap,
+  dim: string,
+  cache: Map<string, SpatialCellView>
+): (x: number, y: number, z: number) => SpatialCellView {
+  return (x, y, z) => {
+    const key = `${x},${y},${z}`;
+    let view = cache.get(key);
+    if (view === undefined) {
+      view = map.cellAt(dim, x, y, z);
+      cache.set(key, view);
+    }
+    return view;
+  };
+}
+
 async function withPreparedSections<T>(
   runtime: SpatialReadRuntime,
   keys: readonly MinecraftRouteSectionKey[],
@@ -532,6 +645,38 @@ export async function searchRouteCandidate(
           budget.maxPrepareSections,
           "budget.maxPrepareSections"
         );
+  const maxJumpDistance =
+    request.geometryLimits?.maxJumpDistance === undefined
+      ? undefined
+      : (() => {
+          const value = requireFinite(
+            request.geometryLimits.maxJumpDistance,
+            "geometryLimits.maxJumpDistance"
+          );
+          if (value <= 0) {
+            throw new MinecraftSpatialError(
+              "invalid_request",
+              "geometryLimits.maxJumpDistance must be positive"
+            );
+          }
+          return value;
+        })();
+  const maxSurfaceReads =
+    budget.maxSurfaceReads === undefined
+      ? undefined
+      : (() => {
+          const value = requireSafeInteger(
+            budget.maxSurfaceReads,
+            "budget.maxSurfaceReads"
+          );
+          if (value <= 0) {
+            throw new MinecraftSpatialError(
+              "invalid_request",
+              "budget.maxSurfaceReads must be positive"
+            );
+          }
+          return value;
+        })();
   const corridor =
     request.corridor === undefined
       ? undefined
@@ -564,10 +709,57 @@ export async function searchRouteCandidate(
               "corridor.maxLateral must be non-negative"
             );
           }
+          const minAlong =
+            request.corridor.minAlong === undefined
+              ? undefined
+              : requireFinite(request.corridor.minAlong, "corridor.minAlong");
+          const maxAlong =
+            request.corridor.maxAlong === undefined
+              ? undefined
+              : requireFinite(request.corridor.maxAlong, "corridor.maxAlong");
+          if (
+            minAlong !== undefined &&
+            maxAlong !== undefined &&
+            minAlong > maxAlong
+          ) {
+            throw new MinecraftSpatialError(
+              "invalid_request",
+              "corridor.minAlong must be at most corridor.maxAlong"
+            );
+          }
           return Object.freeze({
             origin,
             bearing: Object.freeze({ x: bx, z: bz }),
             maxLateral,
+            ...(minAlong === undefined ? {} : { minAlong }),
+            ...(maxAlong === undefined ? {} : { maxAlong }),
+          });
+        })();
+
+  const alongEdgePolicy =
+    corridor === undefined ||
+    (corridor.minAlong === undefined && corridor.maxAlong === undefined)
+      ? undefined
+      : (() => {
+          const length = Math.hypot(corridor.bearing.x, corridor.bearing.z);
+          const ux = corridor.bearing.x / length;
+          const uz = corridor.bearing.z / length;
+          const ox = corridor.origin.x;
+          const oz = corridor.origin.z;
+          const minAlong = corridor.minAlong;
+          const maxAlong = corridor.maxAlong;
+          return Object.freeze({
+            version: "minecraft-corridor-along/v1",
+            evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
+              const along = (edge.to.x - ox) * ux + (edge.to.z - oz) * uz;
+              if (minAlong !== undefined && along < minAlong - GATE_EPS) {
+                return { allow: false as const, reason: "behind_corridor_window" };
+              }
+              if (maxAlong !== undefined && along > maxAlong + GATE_EPS) {
+                return { allow: false as const, reason: "past_corridor_distance" };
+              }
+              return { allow: true as const };
+            },
           });
         })();
 
@@ -587,12 +779,21 @@ export async function searchRouteCandidate(
     rules: request.rules,
     evidenceMode: request.evidenceMode ?? "current",
     ...(request.allowed === undefined ? {} : { allowed: request.allowed }),
-    ...(corridor === undefined ? {} : { corridor }),
+    ...(corridor === undefined
+      ? {}
+      : {
+          corridor: Object.freeze({
+            origin: corridor.origin,
+            bearing: corridor.bearing,
+            maxLateral: corridor.maxLateral,
+          }),
+        }),
+    ...(alongEdgePolicy === undefined ? {} : { edgePolicy: alongEdgePolicy }),
+    ...(maxJumpDistance === undefined
+      ? {}
+      : { geometryLimits: { maxJumpDistance } }),
     ...(budget.maxNodes === undefined ? {} : { maxNodes: budget.maxNodes }),
     ...(budget.maxEdges === undefined ? {} : { maxEdges: budget.maxEdges }),
-    ...(budget.maxSurfaceReads === undefined
-      ? {}
-      : { maxSurfaceReads: budget.maxSurfaceReads }),
     ...(budget.maxSections === undefined
       ? {}
       : { maxSections: budget.maxSections }),
@@ -608,22 +809,68 @@ export async function searchRouteCandidate(
     ...(budget.deadlineMs === undefined
       ? {}
       : { deadlineMs: budget.deadlineMs }),
-    signal: request.signal,
     clock,
   };
 
   let searches = 0;
+  const uniqueCells = new Set<string>();
+  let totalRawSurfaceReads = 0;
+  let uniqueBudgetExhausted = false;
+  let concurrentInvalidated = false;
   const run = async () => {
     searches += 1;
-    return searchLandRouteAsync(runtime.map, searchRequest, now);
+    const view = createSearchMapView(runtime.map, uniqueCells, maxSurfaceReads);
+    const signal =
+      request.signal === undefined
+        ? view.abortSignal
+        : AbortSignal.any([request.signal, view.abortSignal]);
+    const remainingUnique =
+      maxSurfaceReads === undefined
+        ? undefined
+        : Math.max(1, maxSurfaceReads - uniqueCells.size);
+    const rawLimit =
+      remainingUnique === undefined
+        ? undefined
+        : Math.max(
+            remainingUnique,
+            Math.min(
+              BACKEND_RAW_SURFACE_READ_CAP,
+              remainingUnique * RAW_SURFACE_READ_MULTIPLIER
+            )
+          );
+    try {
+      const outcome = await searchLandRouteAsync(
+        view.map,
+        {
+          ...searchRequest,
+          ...(rawLimit === undefined ? {} : { maxSurfaceReads: rawLimit }),
+          signal,
+        },
+        now
+      );
+      totalRawSurfaceReads += outcome.stats.surfaceReads;
+      if (!request.signal?.aborted && view.budgetExhausted) {
+        if (view.mutatedDuringSearch && outcome.status === "CANCELLED") {
+          concurrentInvalidated = true;
+        } else {
+          uniqueBudgetExhausted = true;
+        }
+      }
+      return outcome;
+    } finally {
+      view.dispose();
+    }
   };
 
   let result = await run();
   let preparation: MinecraftRoutePreparation | null = null;
   if (
+    !uniqueBudgetExhausted &&
+    !concurrentInvalidated &&
     result.status !== "FOUND" &&
     result.unavailableSections.length > 0 &&
-    maxPrepareSections > 0
+    maxPrepareSections > 0 &&
+    (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
   ) {
     const keys = new Map<string, MinecraftRouteSectionKey>();
     for (const section of result.unavailableSections) {
@@ -651,21 +898,63 @@ export async function searchRouteCandidate(
     }
   }
 
+  const totalSurfaceReads = uniqueBudgetExhausted
+    ? (maxSurfaceReads ?? uniqueCells.size)
+    : totalRawSurfaceReads === 0
+      ? 0
+      : Math.min(totalRawSurfaceReads, Math.max(1, uniqueCells.size));
+
   // Every returned transition (full route or reachable prefix) must pass the
   // body-footprint freshness/completeness gate; truncate at the first gap so a
   // multi-cell walk window never discards valid earlier steps in a replan loop.
-  let gatedStatus = result.status;
-  let gatedReason = result.reason;
-  let gatedTransitions = result.transitions;
-  let gatedPoints = result.points;
-  let gatedPrefix = result.prefix;
+  let gatedStatus = concurrentInvalidated
+    ? "INVALIDATED"
+    : uniqueBudgetExhausted
+      ? "BUDGET_EXHAUSTED"
+      : result.status;
+  let gatedReason = concurrentInvalidated
+    ? "search dependency changed during search"
+    : uniqueBudgetExhausted
+      ? "surface read budget exhausted"
+      : result.reason;
+  let gatedBudget = concurrentInvalidated
+    ? null
+    : uniqueBudgetExhausted
+      ? "reads"
+      : (result.budget ?? null);
+  let gatedTransitions =
+    concurrentInvalidated || uniqueBudgetExhausted ? [] : result.transitions;
+  let gatedPoints =
+    concurrentInvalidated || uniqueBudgetExhausted
+      ? [result.from]
+      : result.points;
+  let gatedPrefix =
+    concurrentInvalidated || uniqueBudgetExhausted ? undefined : result.prefix;
   const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
+  // A corridor along-window policy exists only to keep exploration from
+  // expanding indefinitely behind the body; when boundaries are untruncated
+  // and no genuine UNSUPPORTED movement boundary occurred, preserve
+  // NO_PATH_IN_MEMORY for solid walls.
+  if (
+    alongEdgePolicy !== undefined &&
+    gatedStatus === "UNSUPPORTED" &&
+    (result.policy?.rejectedEdges ?? 0) > 0 &&
+    !result.stats.boundariesTruncated &&
+    !gatedBoundaries.some((entry) => entry.status === "UNSUPPORTED")
+  ) {
+    gatedStatus = "NO_PATH_IN_MEMORY";
+    gatedReason =
+      "no candidate was found within the available geometry, requested movement kinds and requested corridor";
+  }
   const candidateSequence =
-    result.status === "FOUND"
-      ? result.transitions
-      : gatedStatus !== "CANCELLED" && gatedStatus !== "BUDGET_EXHAUSTED"
+    gatedStatus === "FOUND"
+      ? gatedTransitions
+      : gatedStatus !== "CANCELLED" &&
+          gatedStatus !== "BUDGET_EXHAUSTED" &&
+          gatedStatus !== "INVALIDATED"
         ? (gatedPrefix?.transitions ?? [])
         : [];
+  const gateCellCache = new Map<string, SpatialCellView>();
   for (let index = 0; index < candidateSequence.length; index += 1) {
     const step = candidateSequence[index]!;
     const sweepFrom = index === 0 ? bodyFeet : candidateSequence[index - 1]!.to;
@@ -678,7 +967,8 @@ export async function searchRouteCandidate(
       now,
       body.width,
       body.height,
-      request.rules.shapeProvider
+      request.rules.shapeProvider,
+      gateCellCache
     );
     if (gate === null) continue;
     gatedStatus = "INSUFFICIENT_EVIDENCE";
@@ -779,9 +1069,12 @@ export async function searchRouteCandidate(
     corridorLimited: result.corridorLimited === true,
     unavailableSections: Object.freeze(unavailable),
     reason: gatedReason,
-    budget: result.budget ?? null,
+    budget: gatedBudget,
     evaluatedAt: result.evaluatedAt,
-    stats: mapStats(result.stats),
+    stats: mapStats({
+      ...result.stats,
+      surfaceReads: totalSurfaceReads,
+    }),
     preparation,
     searches,
   });
@@ -857,8 +1150,10 @@ function evidenceGate(
       cell: MinecraftRouteVec3,
       read: NeighborRead
     ) => unknown;
-  }
+  },
+  cellCache: Map<string, SpatialCellView> = new Map()
 ): EvidenceGateFailure | null {
+  const cellAt = cachedCellReader(runtime.map, dim, cellCache);
   const halfWidth = Math.max(0, bodyWidth) / 2;
   const required = new Map<string, MinecraftRouteVec3>();
   let overflow = false;
@@ -1048,7 +1343,7 @@ function evidenceGate(
         }
         neighborChecked.add(key);
       }
-      const view = runtime.map.cellAt(dim, nx, ny, nz);
+      const view = cellAt(nx, ny, nz);
       if (!view.observed) {
         return { pos, kind: "unobserved" };
       }
@@ -1077,7 +1372,7 @@ function evidenceGate(
 
   for (const cell of required.values()) {
     if (overflow) break;
-    const view = runtime.map.cellAt(dim, cell.x, cell.y, cell.z);
+    const view = cellAt(cell.x, cell.y, cell.z);
     if (!view.observed) {
       unknownCells.push(cell);
       continue;
@@ -1268,12 +1563,12 @@ function evidenceFresh(
 
 function neighborRead(
   runtime: SpatialReadRuntime,
-  dim: string
+  cellAt: (x: number, y: number, z: number) => SpatialCellView
 ): NeighborRead {
   return {
     cell(x: number, y: number, z: number) {
       const pos = Object.freeze({ x, y, z });
-      const view = runtime.map.cellAt(dim, x, y, z);
+      const view = cellAt(x, y, z);
       if (!view.observed) {
         return { pos, kind: "unobserved" as const };
       }
@@ -1390,6 +1685,7 @@ export async function probeRouteFrontier(
     readonly along: number;
     readonly lateral: number;
   }[] = [];
+  const seenColumns = new Set<string>();
   let truncated = false;
   for (
     let along = Math.floor(maxAlong);
@@ -1403,6 +1699,9 @@ export async function probeRouteFrontier(
       const z = Math.floor(
         origin.z + bearing.z * along + side.z * lateral
       );
+      const columnKey = `${x},${z}`;
+      if (seenColumns.has(columnKey)) continue;
+      seenColumns.add(columnKey);
       columns.push({ x, z, along, lateral });
       if (columns.length >= maxColumns) {
         truncated = true;
@@ -1434,7 +1733,12 @@ export async function probeRouteFrontier(
       : await prepareSections(runtime, entries, request.signal);
   try {
     request.signal?.throwIfAborted();
-    const read = neighborRead(runtime, dim);
+    // The scan below is synchronous (zero awaits), so per-call cell and
+    // residency caches cannot observe a concurrent mutation.
+    const cellCache = new Map<string, SpatialCellView>();
+    const cellAt = cachedCellReader(runtime.map, dim, cellCache);
+    const residencyCache = new Map<string, boolean>();
+    const read = neighborRead(runtime, cellAt);
     const scan = {
       columns: 0,
       cells: 0,
@@ -1446,23 +1750,26 @@ export async function probeRouteFrontier(
     };
     const residentColumn = (x: number, z: number): boolean => {
       for (const key of columnSections(dim, x, z, anchorY)) {
-        const backendKey: SectionKey = {
-          worldId: runtime.map.worldId,
-          dim: key.dim,
-          cx: key.cx,
-          cz: key.cz,
-          sy: key.sy,
-        };
-        const residency = runtime.map.sectionResidency(backendKey).residency;
-        // `no_record` means the section was never observed, which is an
-        // unknown cell fact rather than an unreadable committed page.
-        if (
-          residency === "not_resident" ||
-          residency === "loading" ||
-          residency === "load_failed"
-        ) {
-          return false;
+        const id = sectionId(key);
+        let ok = residencyCache.get(id);
+        if (ok === undefined) {
+          const backendKey: SectionKey = {
+            worldId: runtime.map.worldId,
+            dim: key.dim,
+            cx: key.cx,
+            cz: key.cz,
+            sy: key.sy,
+          };
+          const residency = runtime.map.sectionResidency(backendKey).residency;
+          // `no_record` means the section was never observed, which is an
+          // unknown cell fact rather than an unreadable committed page.
+          ok =
+            residency !== "not_resident" &&
+            residency !== "loading" &&
+            residency !== "load_failed";
+          residencyCache.set(id, ok);
         }
+        if (!ok) return false;
       }
       return true;
     };
@@ -1483,14 +1790,9 @@ export async function probeRouteFrontier(
           truncated = true;
           break;
         }
-        const supportView = runtime.map.cellAt(
-          dim,
-          column.x,
-          y - 1,
-          column.z
-        );
-        const feetView = runtime.map.cellAt(dim, column.x, y, column.z);
-        const headView = runtime.map.cellAt(dim, column.x, y + 1, column.z);
+        const supportView = cellAt(column.x, y - 1, column.z);
+        const feetView = cellAt(column.x, y, column.z);
+        const headView = cellAt(column.x, y + 1, column.z);
         if (!supportView.observed || !feetView.observed || !headView.observed) {
           scan.unknown += 1;
           continue;
@@ -1562,18 +1864,8 @@ export async function probeRouteFrontier(
           [0, 1],
           [0, -1],
         ] as const) {
-          const feetNeighbor = runtime.map.cellAt(
-            dim,
-            column.x + dx,
-            y,
-            column.z + dz
-          );
-          const headNeighbor = runtime.map.cellAt(
-            dim,
-            column.x + dx,
-            y + 1,
-            column.z + dz
-          );
+          const feetNeighbor = cellAt(column.x + dx, y, column.z + dz);
+          const headNeighbor = cellAt(column.x + dx, y + 1, column.z + dz);
           if (
             !feetNeighbor.observed ||
             !headNeighbor.observed ||

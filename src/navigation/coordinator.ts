@@ -35,6 +35,7 @@ import {
 } from "./budget.ts";
 import {
   COMPASS_BEARINGS,
+  MAX_JUMP_DISTANCE,
   arrivalDistance,
   cellTargetStance,
   compassOfDelta,
@@ -1113,11 +1114,33 @@ export function createMinecraftNavigation(
     signal: AbortSignal
   ): Promise<MinecraftRouteSearchResult> {
     const remaining = scheduleRemaining(state);
+    const feet = state.lastMeasure?.feet ?? target;
+    const searchCorridor =
+      corridor === undefined
+        ? undefined
+        : (() => {
+            const currentAlong = project(
+              corridor.origin,
+              corridor.bearing,
+              feet
+            ).along;
+            const backtrackMargin =
+              corridor.maxLateral === 0
+                ? 0.05
+                : Math.min(2, corridor.maxLateral);
+            return {
+              origin: corridor.origin,
+              bearing: corridor.bearing,
+              maxLateral: corridor.maxLateral,
+              minAlong: currentAlong - backtrackMargin,
+              maxAlong: Math.max(corridor.distance + 0.5, currentAlong + 0.5),
+            };
+          })();
     const result = await spatial.searchRouteCandidate({
       dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
       target,
       body: Object.freeze({
-        feet: state.lastMeasure?.feet ?? target,
+        feet,
         width: 0.6,
         height: 1.8,
         pose: "standing" as const,
@@ -1126,15 +1149,8 @@ export function createMinecraftNavigation(
       arrival,
       goalMetric,
       allowed: intent.allowedModes,
-      ...(corridor === undefined
-        ? {}
-        : {
-            corridor: {
-              origin: corridor.origin,
-              bearing: corridor.bearing,
-              maxLateral: corridor.maxLateral,
-            },
-          }),
+      ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
+      geometryLimits: { maxJumpDistance: MAX_JUMP_DISTANCE },
       budget: {
         maxNodes: Math.max(1, state.limits.maxSearchNodes - state.used.searchNodes),
         maxEdges: Math.max(1, state.limits.maxSearchEdges - state.used.searchEdges),
@@ -2391,6 +2407,25 @@ export function createMinecraftNavigation(
     return true;
   }
 
+  const SEARCH_BUDGET_STOP_REASONS: Readonly<Record<string, string>> = Object.freeze({
+    reads: "maxSurfaceReads",
+    nodes: "maxSearchNodes",
+    edges: "maxSearchEdges",
+    sections: "maxSections",
+    time: "maxWallTimeMs",
+  });
+
+  function searchBudgetStopReason(
+    result: MinecraftRouteSearchResult,
+    state: RunState
+  ): string {
+    return (
+      (result.budget !== null ? SEARCH_BUDGET_STOP_REASONS[result.budget] : undefined) ??
+      exhaustedSearchField(state.limits, state.used) ??
+      "search_budget"
+    );
+  }
+
   function stopFromSearch(
     result: MinecraftRouteSearchResult
   ): { readonly status: MinecraftTravelStatus | MinecraftExploreStatus; readonly reason: string } {
@@ -2618,6 +2653,7 @@ export function createMinecraftNavigation(
           if (state.pendingFrontier !== null) {
             searchTarget = state.pendingFrontier;
             state.pendingFrontier = null;
+            goalMetric = "3d";
           } else {
             const reach = Math.min(
               intent.distance,
@@ -2628,9 +2664,12 @@ export function createMinecraftNavigation(
               feet.y,
               intent.bearing.z === 0 ? feet.z : intent.origin.z + intent.bearing.z * reach
             );
+            // The reach waypoint's Y is an unobserved elevation estimate; use
+            // horizontal arrival so slopes and hills terminate on FOUND instead
+            // of exhausting the observed map.
+            goalMetric = "horizontal";
           }
           searchArrival = { kind: "near", radius: 0.75, coordinates: "continuous" };
-          goalMetric = "3d";
         }
 
         assertDispatchAllowed(state, signal);
@@ -2670,6 +2709,12 @@ export function createMinecraftNavigation(
         if (executableTransitions.length === 0) {
           state.lastStopDetail = searchStopDetail(search, feet);
           if (intent.kind === "explore") {
+            if (search.status === "BUDGET_EXHAUSTED") {
+              throw new NavigationStop(
+                "budget",
+                searchBudgetStopReason(search, state)
+              );
+            }
             // The search already identified the edge that lacks evidence.
             // Read that edge before declaring an unknown boundary; a second
             // search can then use the same map the body just measured.
@@ -2866,7 +2911,8 @@ export function createMinecraftNavigation(
                   (entry) => entry.status === "STALE"
                 ),
               },
-              feet
+              feet,
+              state.frontierObservationKeys
             );
             return {
               boundary: staleBoundary,
@@ -2879,7 +2925,11 @@ export function createMinecraftNavigation(
           })()
         : (() => {
             const exploreBoundary =
-              selectBoundaryForObservation(search, feet) ??
+              selectBoundaryForObservation(
+                search,
+                feet,
+                state.frontierObservationKeys
+              ) ??
               (intent.maxLateral > 0
                 ? search.prefix?.knownBlockerAhead
                 : undefined);

@@ -772,3 +772,302 @@ test("evidence gate handles jump apex, ladder, capacity overflow, and shapeProvi
     await harness.dispose();
   }
 });
+
+test("route search deduplicates repeated surface reads, enforces tight caps, and respects cancellation priority", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -8,
+        maxX: 12,
+        minZ: -6,
+        maxZ: 6,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const feet = { x: 0.2, y: 64, z: 0.2 };
+    const found = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 8.2, y: 64, z: 0.2 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop", "jump"],
+      arrival: { kind: "near", radius: 0.75, coordinates: "continuous" },
+      goalMetric: "horizontal",
+      corridor: {
+        origin: feet,
+        bearing: { x: 1, z: 0 },
+        maxLateral: 6,
+        minAlong: -2,
+        maxAlong: 14.5,
+      },
+      geometryLimits: { maxJumpDistance: 2 },
+      budget: { maxSurfaceReads: 16_384 },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(found.status, "FOUND", found.reason);
+    assert.equal(found.transitions.length, 8);
+    // Uncached raw reads on fractional feet + jump exceed 5,000 for 8 flat steps;
+    // unique-cell deduplication keeps actual reads under 1,000.
+    assert.ok(
+      found.stats.surfaceReads > 0 && found.stats.surfaceReads < 1_000,
+      `expected deduplicated surfaceReads < 1000, got ${found.stats.surfaceReads}`
+    );
+
+    const capped = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 8.2, y: 64, z: 0.2 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop", "jump"],
+      arrival: { kind: "near", radius: 0.75, coordinates: "continuous" },
+      goalMetric: "horizontal",
+      geometryLimits: { maxJumpDistance: 2 },
+      budget: { maxSurfaceReads: 16 },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(capped.status, "BUDGET_EXHAUSTED", capped.reason);
+    assert.equal(capped.budget, "reads");
+    assert.equal(capped.stats.surfaceReads, 16);
+
+    const aborted = new AbortController();
+    aborted.abort("caller-cancel");
+    const cancelled = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 8.2, y: 64, z: 0.2 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop", "jump"],
+      geometryLimits: { maxJumpDistance: 2 },
+      budget: { maxSurfaceReads: 16 },
+      signal: aborted.signal,
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(cancelled.status, "CANCELLED");
+
+    // A caller-supplied maxSurfaceReads above the internal raw multiplier cap
+    // (262,144) must still be honored without silently undercutting the budget.
+    const largeCap = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 8.2, y: 64, z: 0.2 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop", "jump"],
+      arrival: { kind: "near", radius: 0.75, coordinates: "continuous" },
+      goalMetric: "horizontal",
+      geometryLimits: { maxJumpDistance: 2 },
+      budget: { maxSurfaceReads: 300_000 },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(largeCap.status, "FOUND", largeCap.reason);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("per-search read cache invalidates on map updates and never hides newly placed walls or stale epochs", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -2,
+        maxX: 6,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const feet = { x: 0.5, y: 64, z: 0.5 };
+    const open = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 4.5, y: 64, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "exact" },
+      corridor: {
+        origin: feet,
+        bearing: { x: 1, z: 0 },
+        maxLateral: 0,
+        minAlong: -0.05,
+        maxAlong: 5,
+      },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(open.status, "FOUND", open.reason);
+
+    // Place a solid wall across x=2; the next search must see NO_PATH_IN_MEMORY
+    // (not cached air and not bogus UNSUPPORTED from the corridor along-window).
+    await harness.observe([
+      blockStateObservation({ x: 2, y: 64, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 2, y: 65, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+    ]);
+    const blocked = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 4.5, y: 64, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "exact" },
+      corridor: {
+        origin: feet,
+        bearing: { x: 1, z: 0 },
+        maxLateral: 0,
+        minAlong: -0.05,
+        maxAlong: 5,
+      },
+      clock: () => NAVIGATION_NOW + 1,
+    });
+    assert.equal(blocked.status, "NO_PATH_IN_MEMORY", blocked.reason);
+    assert.equal(blocked.transitions.length, 0);
+
+    // Advancing sourceEpoch marks previous-session cells stale; search must never
+    // reuse any cached evidence across sessions.
+    harness.memory.bindSourceEpoch(NAVIGATION_EPOCH + 1);
+    const stale = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 1.5, y: 64, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "exact" },
+      clock: () => NAVIGATION_NOW + 2,
+    });
+    assert.equal(stale.status, "INSUFFICIENT_EVIDENCE", stale.reason);
+    assert.equal(stale.transitions.length, 0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("diagonal frontier probing deduplicates column scans and finds the farthest frontier", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 6,
+        minZ: -6,
+        maxZ: 0,
+        floorY: 63,
+        airTop: 65,
+      })
+    );
+    const result = await harness.memory.probeRouteFrontier({
+      dim: NAVIGATION_DIM,
+      origin: { x: 0.5, y: 64, z: -0.5 },
+      bearing: { x: Math.SQRT1_2, z: -Math.SQRT1_2 },
+      maxLateral: 2,
+      maxAlong: 8,
+      anchorY: 64,
+      from: { x: 0.5, y: 64, z: -0.5 },
+      shapeProvider: harness.rules.shapeProvider,
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.ok(result.frontier, result.reason);
+    assert.ok(result.frontier.unknownNeighbors > 0);
+    assert.ok(result.scan.columns > 0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("corridor maxAlong rejects overshooting edges and concurrent map mutation invalidates in-flight cached reads", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -1,
+        maxX: 10,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const feet = { x: 0.5, y: 64, z: 0.5 };
+    const bounded = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 6.5, y: 64, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "exact" },
+      corridor: {
+        origin: feet,
+        bearing: { x: 1, z: 0 },
+        maxLateral: 0,
+        minAlong: -0.05,
+        maxAlong: 3.5,
+      },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(bounded.status, "NO_PATH_IN_MEMORY", bounded.reason);
+    assert.equal(bounded.prefix?.endpoint.x, 3.5);
+
+    // Trigger an observation write while a search is yielding across slices so
+    // the per-search section cache invalidates via subscribeChanges.
+    let scheduled = false;
+    let mutationPromise: Promise<void> | null = null;
+    const inflight = harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 9.5, y: 64, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: {
+        ...harness.rules,
+        shapeProvider: {
+          version: harness.rules.shapeProvider.version,
+          resolve(state, cell, read) {
+            if (!scheduled) {
+              scheduled = true;
+              mutationPromise = harness.observe([
+                blockStateObservation({ x: 4, y: 64, z: 0 }, "stone", {}, {
+                  observedAt: NAVIGATION_NOW + 1,
+                }),
+                blockStateObservation({ x: 4, y: 65, z: 0 }, "stone", {}, {
+                  observedAt: NAVIGATION_NOW + 1,
+                }),
+              ]);
+            }
+            return harness.rules.shapeProvider.resolve(state, cell, read);
+          },
+        },
+      },
+      allowed: ["walk", "step", "drop", "jump"],
+      arrival: { kind: "exact" },
+      geometryLimits: { maxJumpDistance: 2 },
+      budget: { maxSurfaceReads: 16_384 },
+      clock: () => NAVIGATION_NOW,
+    });
+    const mutatedSearch = await inflight;
+    if (mutationPromise !== null) await mutationPromise;
+    assert.equal(mutatedSearch.status, "INVALIDATED", mutatedSearch.reason);
+
+    // Any subsequent search after the mutation must reflect the newly placed wall.
+    const afterWall = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 6.5, y: 64, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "exact" },
+      corridor: {
+        origin: feet,
+        bearing: { x: 1, z: 0 },
+        maxLateral: 0,
+        minAlong: -0.05,
+        maxAlong: 8,
+      },
+      clock: () => NAVIGATION_NOW + 1,
+    });
+    assert.equal(afterWall.status, "NO_PATH_IN_MEMORY", afterWall.reason);
+  } finally {
+    await harness.dispose();
+  }
+});

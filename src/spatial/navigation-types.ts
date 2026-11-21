@@ -71,6 +71,10 @@ export interface MinecraftRouteCorridor {
   readonly origin: MinecraftRouteVec3;
   readonly bearing: { readonly x: number; readonly z: number };
   readonly maxLateral: number;
+  /** Optional minimum signed distance along `bearing` from `origin`. */
+  readonly minAlong?: number;
+  /** Optional maximum signed distance along `bearing` from `origin`. */
+  readonly maxAlong?: number;
 }
 
 export interface MinecraftRouteSectionRef {
@@ -159,6 +163,11 @@ export interface MinecraftRouteSearchBudget {
   readonly maxPrepareSections?: number;
 }
 
+export interface MinecraftRouteGeometryLimits {
+  /** Maximum horizontal jump distance in blocks matching the active jump model. */
+  readonly maxJumpDistance?: number;
+}
+
 export interface MinecraftRouteSearchRequest {
   readonly dim: string;
   /** Continuous feet target understood by the backend search. */
@@ -170,6 +179,7 @@ export interface MinecraftRouteSearchRequest {
   readonly evidenceMode?: "current" | "remembered";
   readonly allowed?: readonly MinecraftRouteMovementKind[];
   readonly corridor?: MinecraftRouteCorridor;
+  readonly geometryLimits?: MinecraftRouteGeometryLimits;
   readonly budget?: MinecraftRouteSearchBudget;
   readonly signal?: AbortSignal;
   /** Evaluation clock; must return values comparable to observation times. */

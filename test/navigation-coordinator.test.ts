@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftNavigation } from "../src/navigation/index.ts";
+import { captureMinecraftSnapshot } from "../src/perception/snapshot.ts";
 import {
   NAVIGATION_NOW,
   blockStateObservation,
@@ -10,6 +11,11 @@ import {
   type NavigationHarness,
 } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody, type FakeBodyOptions } from "./fixtures/navigation-body.ts";
+import {
+  ADAPTER_OWNER_ID,
+  ADAPTER_WORLD_IDENTITY,
+  EPOCH,
+} from "./fixtures/spatial-fixtures.ts";
 
 const FLAT = {
   minX: -3,
@@ -838,5 +844,367 @@ test("navigation non-success summaries include actionable budget or boundary det
     assert.match(budgetStop.summary, /detail=.*distance=/, budgetStop.summary);
   } finally {
     await harness.dispose();
+  }
+});
+
+test("14-block exploreToward completes within the 16384 surfaceReads budget across cold-start, observed-behind, production-snapshot, and hilly terrain", async () => {
+  const cases = [
+    {
+      name: "observed behind with unobserved frontier ahead (fractional feet + jump)",
+      seed: () =>
+        flatWorldObservations({
+          minX: -16,
+          maxX: 2,
+          minZ: -8,
+          maxZ: 8,
+          floorY: 63,
+          airTop: 67,
+        }),
+      solid: (_x: number, y: number) => y === 63,
+      allowedModes: ["walk", "step", "drop", "jump"] as const,
+      expectedY: 64,
+      useProductionSnapshot: false,
+      maxExpectedSurfaceReads: 14_000,
+    },
+    {
+      name: "observed behind with production captureMinecraftSnapshot (navigationSampleRadius=1)",
+      seed: () =>
+        flatWorldObservations({
+          minX: -16,
+          maxX: 2,
+          minZ: -8,
+          maxZ: 8,
+          floorY: 63,
+          airTop: 67,
+        }),
+      solid: (_x: number, y: number) => y === 63,
+      allowedModes: ["walk", "step", "drop", "jump"] as const,
+      expectedY: 64,
+      useProductionSnapshot: true,
+      maxExpectedSurfaceReads: 9_000,
+    },
+    {
+      name: "cold-start 14-block flat explore via boundary observation (fractional feet + jump)",
+      seed: () =>
+        flatWorldObservations({
+          minX: -1,
+          maxX: 1,
+          minZ: -1,
+          maxZ: 1,
+          floorY: 63,
+          airTop: 67,
+        }),
+      solid: (_x: number, y: number) => y === 63,
+      allowedModes: ["walk", "step", "drop", "jump"] as const,
+      expectedY: 64,
+      useProductionSnapshot: false,
+      maxExpectedSurfaceReads: 11_000,
+    },
+    {
+      name: "hilly terrain with 1-block rise and drop across 14 blocks (fractional feet)",
+      seed: () => {
+        const obs: ReturnType<typeof blockStateObservation>[] = [];
+        for (let x = -16; x <= 16; x += 1) {
+          const floorY = x >= 4 && x <= 10 ? 64 : 63;
+          for (let z = -8; z <= 8; z += 1) {
+            obs.push(blockStateObservation({ x, y: 63, z }, "stone"));
+            if (floorY === 64) {
+              obs.push(blockStateObservation({ x, y: 64, z }, "stone"));
+            }
+            for (let y = floorY + 1; y <= 68; y += 1) {
+              obs.push(blockStateObservation({ x, y, z }, "air"));
+            }
+          }
+        }
+        return obs;
+      },
+      solid: (x: number, y: number) => y === 63 || (x >= 4 && x <= 10 && y === 64),
+      allowedModes: ["walk", "step", "drop"] as const,
+      expectedY: 64,
+      useProductionSnapshot: false,
+      maxExpectedSurfaceReads: 2_500,
+    },
+  ] as const;
+
+  for (const scenario of cases) {
+    const harness = await createNavigationHarness();
+    try {
+      await harness.observe(scenario.seed());
+      const baseBody = createFakeBody({
+        position: { x: 0.2, y: 64, z: 0.2 },
+        solid: scenario.solid,
+      });
+      let snapshotSeq = 0;
+      const body = scenario.useProductionSnapshot
+        ? {
+            ...baseBody,
+            captureSnapshot(req?: Parameters<typeof baseBody.captureSnapshot>[0]) {
+              snapshotSeq += 1;
+              const pos = baseBody.position;
+              const bot = {
+                entity: {
+                  position: { x: pos.x, y: pos.y, z: pos.z },
+                  onGround: true,
+                  yaw: 0,
+                  pitch: 0,
+                },
+                blockAt(v: { readonly x: number; readonly y: number; readonly z: number }) {
+                  const x = Math.floor(v.x);
+                  const y = Math.floor(v.y);
+                  const z = Math.floor(v.z);
+                  const name = scenario.solid(x, y) ? "stone" : "air";
+                  return { name, getProperties: () => ({}), position: { x, y, z } };
+                },
+                entities: {},
+              };
+              return captureMinecraftSnapshot({
+                bot,
+                onlineState: "online",
+                dimension: "overworld",
+                capturedAt: NAVIGATION_NOW + snapshotSeq,
+                captureId: `prod-snap-${snapshotSeq}`,
+                snapshotSeq,
+                sourceId: ADAPTER_OWNER_ID,
+                sourceEpoch: EPOCH,
+                environmentRevision: "fixture-env:overworld",
+                worldIdentity: ADAPTER_WORLD_IDENTITY,
+                observedGameVersion: "1.21.4",
+                configuredGameVersion: "1.21.4",
+                selfEntityId: 1,
+                options: {
+                  radius: 1,
+                  navigationSampleRadius: req?.navigationSampleRadius ?? 1,
+                  ...(req?.sampleCells === undefined ? {} : { sampleCells: req.sampleCells }),
+                },
+              });
+            },
+          }
+        : baseBody;
+      const navigation = createMinecraftNavigation({
+        body,
+        spatial: harness.memory,
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.exploreToward({
+        delegationId: `explore-14-${scenario.name}`,
+        direction: "E",
+        distance: 14,
+        maxLateral: 6,
+        allowedModes: [...scenario.allowedModes],
+      });
+      assert.equal(result.status, "STOPPED", `${scenario.name}: ${result.summary}`);
+      assert.equal(result.stopReason, "distance_met", `${scenario.name}: ${result.summary}`);
+      assert.ok(result.progress.along >= 13.5, `${scenario.name}: ${result.summary}`);
+      assert.equal(result.lastPosition?.y, scenario.expectedY, scenario.name);
+      assert.ok(
+        result.budget.used.surfaceReads < scenario.maxExpectedSurfaceReads,
+        `${scenario.name}: expected surfaceReads < ${scenario.maxExpectedSurfaceReads}, got ${result.budget.used.surfaceReads}`
+      );
+    } finally {
+      await harness.dispose();
+    }
+  }
+});
+
+test("exploreToward preserves wall stop, tight surfaceReads budget stop, unknown_boundary, descent_limit, and lateral_drift", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    const obs = flatWorldObservations({
+      minX: -16,
+      maxX: 16,
+      minZ: -8,
+      maxZ: 8,
+      floorY: 63,
+      airTop: 67,
+    });
+    for (let z = -8; z <= 8; z += 1) {
+      for (let y = 64; y <= 66; y += 1) {
+        obs.push(
+          blockStateObservation({ x: 2, y, z }, "stone", {}, {
+            observedAt: NAVIGATION_NOW + 1,
+          })
+        );
+      }
+    }
+    await harness.observe(obs);
+
+    const wallBody = createFakeBody({
+      position: { x: 0.2, y: 64, z: 0.2 },
+      solid: (x, y) => y === 63 || (x === 2 && y >= 64 && y <= 66),
+    });
+    const wallNav = createMinecraftNavigation({
+      body: wallBody,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 1,
+    });
+    const wallResult = await wallNav.exploreToward({
+      delegationId: "explore-wall-observed-behind",
+      direction: "E",
+      distance: 14,
+      maxLateral: 6,
+      allowedModes: ["walk", "step", "drop", "jump"],
+    });
+    assert.equal(wallResult.status, "INSUFFICIENT_EVIDENCE", wallResult.summary);
+    assert.equal(wallResult.stopReason, "unknown_boundary", wallResult.summary);
+    assert.match(wallResult.summary, /detail=BLOCKED:/, wallResult.summary);
+    assert.equal(wallResult.segments.length, 1, wallResult.summary);
+    assert.ok(
+      wallResult.progress.along >= 0.9 && wallResult.progress.along <= 1.1,
+      `expected ~1 block advance before wall, got ${wallResult.progress.along}`
+    );
+    assert.ok(
+      wallResult.budget.used.surfaceReads < 3_000,
+      `wall stop should not burn budget behind player: ${wallResult.budget.used.surfaceReads}`
+    );
+    for (const point of wallResult.trace) {
+      assert.ok(point.x <= 2.01, `never crossed solid wall: ${JSON.stringify(point)}`);
+    }
+
+    const tightBody = createFakeBody({
+      position: { x: 0.2, y: 64, z: 0.2 },
+      solid: (_x, y) => y === 63,
+    });
+    const tightNav = createMinecraftNavigation({
+      body: tightBody,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 1,
+    });
+    const tightResult = await tightNav.exploreToward({
+      delegationId: "explore-tight-surface-reads",
+      direction: "E",
+      distance: 14,
+      maxLateral: 6,
+      allowedModes: ["walk", "step", "drop", "jump"],
+      budget: { maxSurfaceReads: 32 },
+    });
+    assert.equal(tightResult.status, "BUDGET_EXHAUSTED", tightResult.summary);
+    assert.equal(tightResult.stopReason, "maxSurfaceReads", tightResult.summary);
+    assert.ok(
+      tightResult.budget.used.surfaceReads <= 32,
+      `tight surfaceReads cap exceeded: ${tightResult.budget.used.surfaceReads}`
+    );
+  } finally {
+    await harness.dispose();
+  }
+
+  // Preserved stop reasons under horizontal explore target and bounded along corridor.
+  const boundaryHarness = await createNavigationHarness();
+  try {
+    await boundaryHarness.observe(
+      flatWorldObservations({
+        minX: -4,
+        maxX: 2,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const boundaryBody = createFakeBody({
+      position: { x: 0.2, y: 64, z: 0.2 },
+      solid: (_x, y) => y === 63,
+      ignoreSampleCells: true,
+    });
+    const boundaryNav = createMinecraftNavigation({
+      body: boundaryBody,
+      spatial: boundaryHarness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const boundaryStop = await boundaryNav.exploreToward({
+      delegationId: "explore-stop-unknown-boundary",
+      direction: "E",
+      distance: 10,
+      maxLateral: 2,
+      unknownFrontierPolicy: "stop",
+    });
+    assert.equal(boundaryStop.status, "INSUFFICIENT_EVIDENCE", boundaryStop.summary);
+    assert.equal(boundaryStop.stopReason, "unknown_boundary", boundaryStop.summary);
+    assert.ok(boundaryStop.progress.along >= 1.5 && boundaryStop.progress.along <= 2.5, boundaryStop.summary);
+  } finally {
+    await boundaryHarness.dispose();
+  }
+
+  const cliffHarness = await createNavigationHarness();
+  try {
+    const cliffObs: ReturnType<typeof blockStateObservation>[] = [];
+    for (let x = -1; x <= 6; x += 1) {
+      const floorY = x >= 2 ? 61 : 63;
+      for (let z = -2; z <= 2; z += 1) {
+        cliffObs.push(blockStateObservation({ x, y: floorY, z }, "stone"));
+        for (let y = floorY + 1; y <= 67; y += 1) {
+          cliffObs.push(blockStateObservation({ x, y, z }, "air"));
+        }
+      }
+    }
+    await cliffHarness.observe(cliffObs);
+    const cliffBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y) => (x >= 2 ? y === 61 : y === 63),
+    });
+    const cliffNav = createMinecraftNavigation({
+      body: cliffBody,
+      spatial: cliffHarness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const descentStop = await cliffNav.exploreToward({
+      delegationId: "explore-stop-descent-limit",
+      direction: "E",
+      distance: 6,
+      maxLateral: 1,
+      maxDescent: 1,
+      allowedModes: ["walk", "step", "drop"],
+    });
+    assert.equal(descentStop.status, "BLOCKED", descentStop.summary);
+    assert.equal(descentStop.stopReason, "descent_limit", descentStop.summary);
+    assert.ok((descentStop.lastPosition?.y ?? 0) >= 63, descentStop.summary);
+  } finally {
+    await cliffHarness.dispose();
+  }
+
+  const driftHarness = await createNavigationHarness();
+  try {
+    await driftHarness.observe(
+      flatWorldObservations({
+        minX: -1,
+        maxX: 8,
+        minZ: -4,
+        maxZ: 4,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const baseDriftBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (_x, y) => y === 63,
+    });
+    const driftBody = {
+      ...baseDriftBody,
+      actions: {
+        ...baseDriftBody.actions,
+        async walkWaypoints(req: Parameters<typeof baseDriftBody.actions.walkWaypoints>[0]) {
+          const receipt = await baseDriftBody.actions.walkWaypoints(req);
+          // Simulate knockback/slip drifting 2.5 blocks laterally off the corridor.
+          baseDriftBody.setPosition({ x: 2.5, y: 64, z: 3.0 });
+          return receipt;
+        },
+      },
+    };
+    const driftNav = createMinecraftNavigation({
+      body: driftBody,
+      spatial: driftHarness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const driftStop = await driftNav.exploreToward({
+      delegationId: "explore-stop-lateral-drift",
+      direction: "E",
+      distance: 8,
+      maxLateral: 1,
+      allowedModes: ["walk", "step", "drop"],
+    });
+    assert.equal(driftStop.status, "BLOCKED", driftStop.summary);
+    assert.equal(driftStop.stopReason, "lateral_drift", driftStop.summary);
+    assert.ok(driftStop.progress.lateral >= 2.0, driftStop.summary);
+  } finally {
+    await driftHarness.dispose();
   }
 });

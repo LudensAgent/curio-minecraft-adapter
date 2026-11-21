@@ -65,6 +65,33 @@ test("search rejects malformed requests at the owner boundary", async () => {
       ["near radius missing", { ...base, arrival: { kind: "near" } }],
       ["near radius negative", { ...base, arrival: { kind: "near", radius: -1 } }],
       ["prepare budget", { ...base, budget: { maxPrepareSections: -1 } }],
+      ["maxJumpDistance non-positive", { ...base, geometryLimits: { maxJumpDistance: 0 } }],
+      ["maxSurfaceReads non-positive", { ...base, budget: { maxSurfaceReads: 0 } }],
+      [
+        "corridor minAlong > maxAlong",
+        {
+          ...base,
+          corridor: {
+            origin: { x: 0, y: 64, z: 0 },
+            bearing: { x: 1, z: 0 },
+            maxLateral: 1,
+            minAlong: 5,
+            maxAlong: 2,
+          },
+        },
+      ],
+      [
+        "corridor minAlong NaN",
+        {
+          ...base,
+          corridor: {
+            origin: { x: 0, y: 64, z: 0 },
+            bearing: { x: 1, z: 0 },
+            maxLateral: 1,
+            minAlong: Number.NaN,
+          },
+        },
+      ],
     ];
     for (const [label, request] of cases) {
       await assert.rejects(

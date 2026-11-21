@@ -137,7 +137,8 @@ export function selectBoundaryForObservation(
     MinecraftRouteSearchResult,
     "boundaries" | "prefix" | "target"
   >,
-  fallbackFeet: MinecraftNavigationVec3
+  fallbackFeet: MinecraftNavigationVec3,
+  excludeKeys?: ReadonlySet<string>
 ): MinecraftRouteBoundary | undefined {
   const endpoint = cellOf(search.prefix?.endpoint ?? fallbackFeet);
   const target = cellOf(search.target);
@@ -150,13 +151,29 @@ export function selectBoundaryForObservation(
       Math.abs(to.y - target.y) * 2
     );
   };
+  const score = (boundary: MinecraftRouteBoundary): number => {
+    const base = closeness(boundary);
+    if (boundary.status !== "UNKNOWN") return base;
+    const from = cellOf(boundary.from);
+    const to = cellOf(boundary.to);
+    const stepDistance = Math.max(
+      Math.abs(to.x - from.x),
+      Math.abs(to.z - from.z)
+    );
+    // A multi-block jump UNKNOWN boundary (stepDistance > 1) requires observing
+    // the intermediate cell too; adding 1.5 lets an adjacent forward UNKNOWN
+    // cell win first while still keeping a forward jump ahead of lateral or
+    // backward adjacent cells, and keeps the sort comparator strictly transitive.
+    return stepDistance > 1 ? base + 1.5 : base;
+  };
   return search.boundaries
     .filter(
       (boundary) =>
         keyOf(cellOf(boundary.from)) === endpointKey &&
-        OBSERVATION_RESOLVABLE_STATUSES.has(boundary.status)
+        OBSERVATION_RESOLVABLE_STATUSES.has(boundary.status) &&
+        !(excludeKeys?.has(boundaryObservationKey(boundary)) ?? false)
     )
-    .sort((a, b) => closeness(a) - closeness(b))[0];
+    .sort((a, b) => score(a) - score(b))[0];
 }
 
 /**

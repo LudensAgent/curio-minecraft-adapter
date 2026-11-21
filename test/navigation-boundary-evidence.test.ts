@@ -271,3 +271,53 @@ test("boundary selection rejects a reachable endpoint with only known blockers",
   );
   assert.equal(selected, undefined);
 });
+
+test("boundary selection prefers an adjacent UNKNOWN gap over a 2-block jump gap and skips excluded keys", () => {
+  const adjacent = boundary({ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 }, "UNKNOWN");
+  const jumpGap = boundary({ x: 0, y: 64, z: 0 }, { x: 2, y: 64, z: 0 }, "UNKNOWN");
+  const view = searchView([jumpGap, adjacent], { x: 0, y: 64, z: 0 });
+  const first = selectBoundaryForObservation(view, { x: 0.5, y: 64, z: 0.5 });
+  assert.equal(first?.to.x, 1);
+
+  const second = selectBoundaryForObservation(
+    view,
+    { x: 0.5, y: 64, z: 0.5 },
+    new Set([boundaryObservationKey(adjacent)])
+  );
+  assert.equal(second?.to.x, 2);
+});
+
+test("boundary selection ordering is permutation-invariant across mixed STALE/UNKNOWN and prefers forward jump over backward adjacent", () => {
+  const forwardJumpUnknown = boundary({ x: 0, y: 64, z: 0 }, { x: 2, y: 64, z: 0 }, "UNKNOWN");
+  const adjacentStale = boundary({ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 }, "STALE");
+  const adjacentUnknown = boundary({ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 0 }, "UNKNOWN");
+  const backwardAdjacentUnknown = boundary({ x: 0, y: 64, z: 0 }, { x: -1, y: 64, z: 0 }, "UNKNOWN");
+
+  // All 6 permutations of mixed (forwardJumpUnknown, adjacentStale, adjacentUnknown)
+  // must agree on the same winner (adjacentStale / adjacentUnknown both score 7.0,
+  // strictly better than forwardJumpUnknown at 7.5).
+  const triple = [forwardJumpUnknown, adjacentStale, adjacentUnknown];
+  const permutations: MinecraftRouteBoundary[][] = [
+    [triple[0]!, triple[1]!, triple[2]!],
+    [triple[0]!, triple[2]!, triple[1]!],
+    [triple[1]!, triple[0]!, triple[2]!],
+    [triple[1]!, triple[2]!, triple[0]!],
+    [triple[2]!, triple[0]!, triple[1]!],
+    [triple[2]!, triple[1]!, triple[0]!],
+  ];
+  for (const perm of permutations) {
+    const picked = selectBoundaryForObservation(
+      searchView(perm, { x: 0, y: 64, z: 0 }),
+      { x: 0.5, y: 64, z: 0.5 }
+    );
+    assert.equal(picked?.to.x, 1, `unexpected winner for permutation: ${JSON.stringify(picked)}`);
+  }
+
+  // Forward 2-block jump UNKNOWN (score 6 + 1.5 = 7.5) still beats backward
+  // adjacent UNKNOWN (score 9.0).
+  const forwardVsBackward = selectBoundaryForObservation(
+    searchView([backwardAdjacentUnknown, forwardJumpUnknown], { x: 0, y: 64, z: 0 }),
+    { x: 0.5, y: 64, z: 0.5 }
+  );
+  assert.equal(forwardVsBackward?.to.x, 2);
+});
