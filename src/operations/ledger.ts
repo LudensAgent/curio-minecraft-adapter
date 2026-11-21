@@ -134,6 +134,7 @@ export function toAdapterProgress(
     environmentRevision: event.environmentRevision,
     ...(event.stage === undefined ? {} : { stage: event.stage }),
     ...(event.fraction === undefined ? {} : { fraction: event.fraction }),
+    ...(event.important === true ? { important: true } : {}),
     summary: event.summary,
   };
 }
@@ -180,6 +181,14 @@ export interface MinecraftOperationLedgerOptions {
 export interface MinecraftOperationReportProgressInput {
   readonly stage?: string;
   readonly fraction?: number;
+  /**
+   * Marks the event as an important milestone. L4 delivers it on the control
+   * lane so the Agent can plan while the delegation finishes. The flag never
+   * changes the delegation and never proves a terminal outcome. The notice
+   * carries only `summary`, so the summary must stand alone; `stage` and
+   * `fraction` stay in the operation record.
+   */
+  readonly important?: boolean;
   readonly summary: string;
 }
 
@@ -654,6 +663,12 @@ export function createMinecraftOperationLedger(
     ) {
       throw new Error("progress fraction must be within [0, 1]");
     }
+    if (
+      input.important !== undefined &&
+      typeof input.important !== "boolean"
+    ) {
+      throw new Error("progress important must be a boolean");
+    }
     if (activeInvocations.get(operationId) !== invocation) {
       try {
         const record = await readOwned(operationId, false);
@@ -734,6 +749,7 @@ export function createMinecraftOperationLedger(
             ),
           }),
       ...(input.fraction === undefined ? {} : { fraction: input.fraction }),
+      ...(input.important === true ? { important: true } : {}),
       summary: truncateBytes(input.summary, maxProgressSummaryBytes),
     });
     const events = [...current.events, event];

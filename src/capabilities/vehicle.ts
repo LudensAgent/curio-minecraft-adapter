@@ -43,6 +43,8 @@ import {
 
 const MOUNT_POLL_MS = 200;
 const DRIVE_BLOCK_MS = 250;
+/** Wall-time budget used when the caller supplies none. */
+export const DEFAULT_DRIVE_MAX_DURATION_MS = 30_000;
 
 function vehicleFields(snapshot: MinecraftObservationSnapshot | null): {
   view: MinecraftVehicleView;
@@ -279,7 +281,7 @@ export async function driveVehicle(
       "maxDurationMs",
       1000,
       120_000,
-      30_000
+      DEFAULT_DRIVE_MAX_DURATION_MS
     );
     const maxActions = boundedInteger(request.maxActions, "maxActions", 1, 200, 120);
     before = deps.body.captureSnapshot();

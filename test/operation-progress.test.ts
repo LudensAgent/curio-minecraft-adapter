@@ -10,7 +10,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+import type {
+  AdapterOperationProgress,
+  BaseImplementationIdentity,
+} from "@ludens/execution/contracts";
 
 import type {
   MinecraftActionResult,
@@ -621,6 +624,86 @@ test("progress is durable before a subscriber observes it", async () => {
       [1],
     );
     assert.equal(observed[0]?.phase, "dispatching");
+  } finally {
+    await harness.adapter.shutdown();
+    await rm(harness.directory, { recursive: true, force: true });
+  }
+});
+
+test("an important progress flag reaches the L4 projection", async () => {
+  let harness: Harness;
+  const base: MinecraftBaseActionImplementation = {
+    identity: IDENTITY,
+    async invoke(request) {
+      await request.reportProgress!({
+        important: true,
+        stage: "near_end",
+        fraction: 0.6,
+        summary: "near the wall-time budget",
+      });
+      await request.reportProgress!({ important: false, summary: "ordinary step" });
+      return harness.adapter.actions.look({ yaw: 0, pitch: 0 });
+    },
+  };
+  harness = await createCustomHarness(base);
+  try {
+    const implementation = await harness.port.getBaseImplementation(IDENTITY);
+    assert.ok(implementation);
+    const observed: AdapterOperationProgress[] = [];
+    const unsubscribe = harness.port.subscribeOperationProgress?.(
+      "op-important",
+      (event) => observed.push(event),
+    );
+    assert.ok(unsubscribe);
+    await implementation.invoke({
+      operationId: "op-important",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: [],
+    });
+    unsubscribe();
+    assert.equal(observed.length, 2);
+    assert.equal(observed[0]?.important, true);
+    assert.equal(observed[0]?.stage, "near_end");
+    assert.equal(observed[0]?.fraction, 0.6);
+    assert.equal(observed[1]?.important, undefined);
+    const record = (await records(harness.directory)).find(
+      (item) => item.operationId === "op-important",
+    );
+    assert.equal(record?.progress?.events[0]?.important, true);
+    assert.equal(record?.progress?.events[1]?.important, undefined);
+  } finally {
+    await harness.adapter.shutdown();
+    await rm(harness.directory, { recursive: true, force: true });
+  }
+});
+
+test("the writer rejects a non-boolean important flag", async () => {
+  let harness: Harness;
+  const base: MinecraftBaseActionImplementation = {
+    identity: IDENTITY,
+    async invoke(request) {
+      await assert.rejects(
+        () =>
+          request.reportProgress!({
+            important: 1 as unknown as boolean,
+            summary: "bad flag",
+          }),
+        /important must be a boolean/,
+      );
+      return harness.adapter.actions.look({ yaw: 0, pitch: 0 });
+    },
+  };
+  harness = await createCustomHarness(base);
+  try {
+    const implementation = await harness.port.getBaseImplementation(IDENTITY);
+    assert.ok(implementation);
+    await implementation.invoke({
+      operationId: "op-bad-important",
+      implementation: IDENTITY,
+      inputs: {},
+      reservedEffects: [],
+    });
   } finally {
     await harness.adapter.shutdown();
     await rm(harness.directory, { recursive: true, force: true });

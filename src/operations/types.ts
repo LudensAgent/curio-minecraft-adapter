@@ -73,6 +73,12 @@ export interface MinecraftOperationProgressEvent {
   readonly environmentRevision: string;
   readonly stage?: string;
   readonly fraction?: number;
+  /**
+   * True only for a bounded fact the Agent may want before the delegation
+   * ends. L4 routes it as an `important_event`; at most one per operation is
+   * emitted by the delegation itself.
+   */
+  readonly important?: boolean;
   readonly summary: string;
 }
 

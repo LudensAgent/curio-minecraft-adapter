@@ -8,7 +8,9 @@
  */
 
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+import { DEFAULT_DRIVE_MAX_DURATION_MS } from "../capabilities/vehicle.ts";
 import type { MinecraftCapabilities } from "../capabilities/types.ts";
+import { DEFAULT_NAVIGATION_LIMITS } from "../navigation/budget.ts";
 import type { MinecraftNavigation } from "../navigation/types.ts";
 import type {
   MinecraftBaseActionOutcome,
@@ -1197,6 +1199,49 @@ function selfPosition(
   return result.position === null ? {} : { position: result.position };
 }
 
+const NEAR_END_FRACTION = 0.6;
+const NEAR_END_PERCENT = Math.round(NEAR_END_FRACTION * 100);
+
+/**
+ * Schedules one wall-time fact when a long delegation passes most of its
+ * budget. It starts no work, changes no target and proves no outcome; the
+ * Agent may ignore it. The returned cleanup cancels the timer.
+ */
+function scheduleNearEnd(
+  request: MinecraftBaseActionRequest,
+  budgetMs: number,
+  delegation: string
+): () => void {
+  const report = request.reportProgress;
+  if (report === undefined) return () => undefined;
+  const timer = setTimeout(() => {
+    // A late or rejected fact is already recorded by the ledger's diagnostic;
+    // it must never surface as a delegation failure. No `fraction` here:
+    // elapsed wall time is not measured route progress.
+    void report({
+      important: true,
+      stage: "near_end",
+      summary: `${delegation} is still running after ${NEAR_END_PERCENT}% of its ${budgetMs} ms wall-time budget`,
+    }).catch(() => undefined);
+  }, Math.max(1, Math.floor(budgetMs * NEAR_END_FRACTION)));
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
+/**
+ * Clears the near-end timer whenever the delegation settles. `finally` runs
+ * on resolution, rejection and cancellation.
+ */
+function withNearEnd<T>(
+  request: MinecraftBaseActionRequest,
+  budgetMs: number,
+  delegation: string,
+  settle: Promise<T>
+): Promise<T> {
+  const stop = scheduleNearEnd(request, budgetMs, delegation);
+  return settle.finally(stop);
+}
+
 export function createCapabilityTemplates(
   body: CapabilityTemplateBody
 ): readonly MinecraftBaseTemplate[] {
@@ -1227,23 +1272,29 @@ export function createCapabilityTemplates(
       read: readTravelInput,
       run: async (surface, input, request) => {
         const navigation = (surface as MinecraftNavigation);
-        const result = await navigation.travelTo({
-          delegationId: request.operationId,
-          target: input.target as never,
-          ...(input.arrival === undefined
-            ? {}
-            : { arrival: input.arrival as never }),
-          ...(input.allowedModes === undefined
-            ? {}
-            : { allowedModes: input.allowedModes as never }),
-          ...(input.targetSource === undefined
-            ? {}
-            : { targetSource: input.targetSource }),
-          ...(input.budget === undefined
-            ? {}
-            : { budget: input.budget as never }),
-          ...(request.signal === undefined ? {} : { signal: request.signal }),
-        });
+        const result = await withNearEnd(
+          request,
+          input.budget?.maxWallTimeMs ??
+            DEFAULT_NAVIGATION_LIMITS.maxWallTimeMs,
+          "travel_to delegation",
+          navigation.travelTo({
+            delegationId: request.operationId,
+            target: input.target as never,
+            ...(input.arrival === undefined
+              ? {}
+              : { arrival: input.arrival as never }),
+            ...(input.allowedModes === undefined
+              ? {}
+              : { allowedModes: input.allowedModes as never }),
+            ...(input.targetSource === undefined
+              ? {}
+              : { targetSource: input.targetSource }),
+            ...(input.budget === undefined
+              ? {}
+              : { budget: input.budget as never }),
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          })
+        );
         return {
           result: result as CapabilityResultView,
           output: {
@@ -1289,30 +1340,36 @@ export function createCapabilityTemplates(
       read: readExploreInput,
       run: async (surface, input, request) => {
         const navigation = (surface as MinecraftNavigation);
-        const result = await navigation.exploreToward({
-          delegationId: request.operationId,
-          direction: input.direction as never,
-          distance: input.distance,
-          maxLateral: input.maxLateral,
-          ...(input.origin === undefined ? {} : { origin: input.origin }),
-          ...(input.maxDescent === undefined
-            ? {}
-            : { maxDescent: input.maxDescent }),
-          ...(input.stop === undefined ? {} : { stop: input.stop as never }),
-          ...(input.allowedModes === undefined
-            ? {}
-            : { allowedModes: input.allowedModes as never }),
-          ...(input.unknownFrontierPolicy === undefined
-            ? {}
-            : {
-                unknownFrontierPolicy:
-                  input.unknownFrontierPolicy as never,
-              }),
-          ...(input.budget === undefined
-            ? {}
-            : { budget: input.budget as never }),
-          ...(request.signal === undefined ? {} : { signal: request.signal }),
-        });
+        const result = await withNearEnd(
+          request,
+          input.budget?.maxWallTimeMs ??
+            DEFAULT_NAVIGATION_LIMITS.maxWallTimeMs,
+          "explore_toward delegation",
+          navigation.exploreToward({
+            delegationId: request.operationId,
+            direction: input.direction as never,
+            distance: input.distance,
+            maxLateral: input.maxLateral,
+            ...(input.origin === undefined ? {} : { origin: input.origin }),
+            ...(input.maxDescent === undefined
+              ? {}
+              : { maxDescent: input.maxDescent }),
+            ...(input.stop === undefined ? {} : { stop: input.stop as never }),
+            ...(input.allowedModes === undefined
+              ? {}
+              : { allowedModes: input.allowedModes as never }),
+            ...(input.unknownFrontierPolicy === undefined
+              ? {}
+              : {
+                  unknownFrontierPolicy:
+                    input.unknownFrontierPolicy as never,
+                }),
+            ...(input.budget === undefined
+              ? {}
+              : { budget: input.budget as never }),
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          })
+        );
         return {
           result: result as CapabilityResultView,
           output: {
@@ -1788,19 +1845,24 @@ export function createCapabilityTemplates(
       ],
       read: readDriveInput,
       run: async (surface, input, request) => {
-        const result = await (surface as MinecraftCapabilities).driveVehicle({
-          route: input.route,
-          ...(input.arrivalRadius === undefined
-            ? {}
-            : { arrivalRadius: input.arrivalRadius }),
-          ...(input.maxDurationMs === undefined
-            ? {}
-            : { maxDurationMs: input.maxDurationMs }),
-          ...(input.maxActions === undefined
-            ? {}
-            : { maxActions: input.maxActions }),
-          ...(request.signal === undefined ? {} : { signal: request.signal }),
-        });
+        const result = await withNearEnd(
+          request,
+          input.maxDurationMs ?? DEFAULT_DRIVE_MAX_DURATION_MS,
+          "drive_vehicle delegation",
+          (surface as MinecraftCapabilities).driveVehicle({
+            route: input.route,
+            ...(input.arrivalRadius === undefined
+              ? {}
+              : { arrivalRadius: input.arrivalRadius }),
+            ...(input.maxDurationMs === undefined
+              ? {}
+              : { maxDurationMs: input.maxDurationMs }),
+            ...(input.maxActions === undefined
+              ? {}
+              : { maxActions: input.maxActions }),
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          })
+        );
         return {
           result: result as CapabilityResultView,
           output: {
