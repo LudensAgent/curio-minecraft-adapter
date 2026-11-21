@@ -193,6 +193,25 @@ test("a live snapshot maps to L5 and is accepted with trusted provenance", { ski
     (item) => item.property.namespace === "minecraft" && item.property.name === "self.position"
   );
   assert.equal(position?.state.status, "known");
+  assert.equal(
+    position?.subject.kind === "object" ? position.subject.objectId : undefined,
+    "minecraft:player",
+    "the Agent's own facts use the discoverable player subject",
+  );
+
+  // Lexical discovery must reach the Agent's own facts by the avatar name.
+  const playerQuery = await provider.getCurrent(
+    { world: WORLD, text: "player" },
+    { scope: SCOPE }
+  );
+  assert.ok(
+    playerQuery.items.some(
+      (item) =>
+        item.property.namespace === "minecraft" &&
+        item.property.name === "self.position"
+    ),
+    "a 'player' query reaches the avatar's own facts"
+  );
   assert.deepEqual(
     position?.state.status === "known" ? position.state.value : undefined,
     {

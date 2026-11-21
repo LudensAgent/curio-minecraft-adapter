@@ -30,8 +30,42 @@
           "y": { "type": "number" },
           "z": { "type": "number" }
         }
+      },
+      "stopFacts": {
+        "type": "object",
+        "fields": {
+          "feet": {
+            "type": "object",
+            "fields": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "z": { "type": "number" }
+            }
+          },
+          "ahead": {
+            "type": "object",
+            "fields": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "z": { "type": "number" }
+            }
+          },
+          "supportStatus": { "type": "string" },
+          "supportBlock": { "type": "string" },
+          "headStatus": { "type": "string" },
+          "headBlock": { "type": "string" },
+          "drop": { "type": "number", "integer": true, "minimum": 0 }
+        },
+        "optional": ["supportBlock", "headBlock", "drop"]
       }
     },
-    "optional": ["stopReason", "travelled", "progress", "lateral", "position"]
+    "optional": [
+      "stopReason",
+      "travelled",
+      "progress",
+      "lateral",
+      "position",
+      "stopFacts"
+    ]
   }
 }

@@ -236,6 +236,29 @@ test("spatial is exposed only when enabled and declared supported", async () => 
     assert.equal(disabled.capabilities.supported.includes("spatial"), false);
     assert.equal(disabled.capabilities.unsupported.includes("spatial"), true);
 
+    const spatialInput = {
+      environment: {
+        packageId: "ludens.minecraft.java",
+        adapterId: "minecraft-mineflayer",
+        gameId: "minecraft",
+        worldKey: MODULE_WORLD.worldKey,
+        worldId: MODULE_WORLD.worldId,
+        generation: MODULE_WORLD.generation,
+        environmentBindingId: "binding-1",
+        sourceId: "minecraft-mineflayer",
+        sourceEpoch: "1",
+      },
+      world: MODULE_WORLD,
+      dimension: "overworld",
+    };
+    // Before a pose exists the window keeps its legacy absolute bounds.
+    const beforePose = enabled.spatialFor?.(spatialInput);
+    assert.ok(beforePose);
+    if (beforePose.target.kind === "metric-window") {
+      assert.deepEqual(beforePose.target.bounds.min, [-16, -64, -16]);
+      assert.deepEqual(beforePose.target.bounds.max, [16, 128, 16]);
+    }
+
     // Composition passes a nested per-Session directory that does not exist
     // yet; the host must create it before opening the spatial backend.
     const input = await moduleHostInput(directory, transport);
@@ -249,6 +272,45 @@ test("spatial is exposed only when enabled and declared supported", async () => 
     transport.bots[0]!.emit("spawn");
     await initialized;
     assert.equal(host.readHealth().state, "ready");
+    // A later identity read seeds the relative window from the observed feet.
+    const identity = await host.readEnvironmentIdentity();
+    const feet = transport.bots[0]!.entity.position as {
+      x: number;
+      y: number;
+      z: number;
+    };
+    const centeredInput = {
+      ...spatialInput,
+      environment: {
+        ...spatialInput.environment,
+        sourceEpoch: identity.sourceEpoch,
+      },
+    };
+    const centered = enabled.spatialFor?.(centeredInput);
+    assert.ok(centered);
+    if (centered.target.kind === "metric-window") {
+      assert.deepEqual(centered.target.bounds.min, [
+        Math.floor(feet.x - 16),
+        Math.floor(feet.y - 64),
+        Math.floor(feet.z - 16),
+      ]);
+      assert.deepEqual(centered.target.bounds.max, [
+        Math.ceil(feet.x + 16),
+        Math.ceil(feet.y + 128),
+        Math.ceil(feet.z + 16),
+      ]);
+    }
+    // Another Session (a different trusted source epoch) must not inherit
+    // this host's feet.
+    const otherSession = enabled.spatialFor?.({
+      ...centeredInput,
+      environment: { ...centeredInput.environment, sourceEpoch: "other" },
+    });
+    assert.ok(otherSession);
+    if (otherSession.target.kind === "metric-window") {
+      assert.deepEqual(otherSession.target.bounds.min, [-16, -64, -16]);
+      assert.deepEqual(otherSession.target.bounds.max, [16, 128, 16]);
+    }
     await lease.gameAdapterPort.shutdown?.();
     await manager.close();
     assert.equal(host.readHealth().state, "disconnected");
@@ -409,6 +471,12 @@ test("module options reach the durable operation ledger", async () => {
     const host = await module.createHost(await moduleHostInput(directory, transport));
     const manager = createLeaseManager(host);
     const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const beforeConnect = await host.readEnvironmentIdentity();
+    assert.equal(
+      "dimension" in beforeConnect,
+      false,
+      "missing evidence must not be fabricated as a dimension"
+    );
     const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
     await waitFor(() => transport.bots.length === 1, "the first bot");
     transport.bots[0]!.emit("spawn");
@@ -418,6 +486,11 @@ test("module options reach the durable operation ledger", async () => {
     assert.equal(environment.gameId, "minecraft");
     assert.equal(environment.world.worldId, MODULE_WORLD.worldId);
     assert.equal(typeof environment.sourceEpoch, "string");
+    assert.equal(
+      environment.dimension,
+      "overworld",
+      "a connected host reports the observed dimension for spatial binding"
+    );
     await lease.gameAdapterPort.shutdown?.();
     await manager.close();
   } finally {

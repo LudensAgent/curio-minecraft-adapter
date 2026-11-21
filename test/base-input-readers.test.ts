@@ -129,6 +129,7 @@ test("validationOf returns a coded result and rethrows real defects", () => {
       ok: false,
       code: "invalid_input",
       message: "name: must be a non-empty string",
+      field: "name",
     }
   );
   assert.deepEqual(validationOf(() => 1), { ok: true });

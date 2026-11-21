@@ -540,6 +540,7 @@ export async function executeMoveStep(
   ensureNotAborted(execution);
   const lease = execution.acquireControls(["forward"]);
   let stopReason: string | null = null;
+  let stopFacts: MinecraftMoveStopFacts | null = null;
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
@@ -562,6 +563,22 @@ export async function executeMoveStep(
       if (progress >= requestedDistance - 0.15) break;
       if (execution.now() - lastProgressAt >= 250) {
         if (progress - lastProgress < 0.02) {
+          const blockedFeet = feetPositionOf(current);
+          const blockedAhead = {
+            x: Math.floor(current.x + vector.x * 0.7),
+            y: blockedFeet.y,
+            z: Math.floor(current.z + vector.z * 0.7),
+          };
+          stopFacts = moveStopFacts(
+            bot,
+            blockedFeet,
+            blockedAhead,
+            readBlock(bot, {
+              x: blockedAhead.x,
+              y: blockedAhead.y - 1,
+              z: blockedAhead.z,
+            })
+          );
           stopReason = "blocked";
           break;
         }
@@ -585,11 +602,18 @@ export async function executeMoveStep(
         break;
       }
       const aheadSupport = readBlock(bot, { x: ahead.x, y: ahead.y - 1, z: ahead.z });
-      if (aheadSupport.status === "not_loaded") {
+      if (aheadSupport.status !== "observed") {
+        // Unloaded and unreadable support are missing evidence, not air.
+        stopFacts = moveStopFacts(bot, feet, ahead, aheadSupport);
         stopReason = "terrain_unknown";
         break;
       }
-      if (aheadSupport.status === "observed" && !isSolid(aheadSupport.block) && onGround) {
+      if (
+        !isSolid(aheadSupport.block) &&
+        onGround &&
+        !safeSingleStepDown(bot, ahead, feet.y, aheadSupport)
+      ) {
+        stopFacts = moveStopFacts(bot, feet, ahead, aheadSupport);
         stopReason = "edge";
         break;
       }
@@ -689,6 +713,9 @@ export async function executeMoveStep(
           }),
         ]
       : []),
+    ...(stopFacts === null
+      ? []
+      : [readbackEffect(execution, "move.stop_facts", "self", stopFacts)]),
     ...(endSupportPosition !== null && endSupport !== null && endSupport.status === "observed"
       ? [
           Object.freeze({
@@ -743,6 +770,92 @@ function yawTo(
   to: { x: number; z: number }
 ): number {
   return Math.atan2(-(to.x - from.x), -(to.z - from.z));
+}
+
+export interface MinecraftMoveStopFacts {
+  readonly feet: { readonly x: number; readonly y: number; readonly z: number };
+  readonly ahead: { readonly x: number; readonly y: number; readonly z: number };
+  readonly supportStatus: string;
+  readonly supportBlock?: string;
+  readonly headStatus: string;
+  readonly headBlock?: string;
+  /** Bounded verified drop below the feet; omitted when it is unknown. */
+  readonly drop?: number;
+}
+
+/**
+ * Bounded geometry for a stop decision: last confirmed feet, the next body
+ * cell, its support and head cell, and a verified drop depth. It never scans.
+ */
+function moveStopFacts(
+  bot: MinecraftActionBotView,
+  feet: { x: number; y: number; z: number },
+  ahead: { x: number; y: number; z: number },
+  aheadSupport: ReturnType<typeof readBlock>
+): MinecraftMoveStopFacts {
+  const head = readBlock(bot, ahead);
+  let drop: number | null = null;
+  if (aheadSupport.status === "observed") {
+    drop = 0;
+    for (let depth = 1; depth <= 4; depth += 1) {
+      const cell = readBlock(bot, { x: ahead.x, y: feet.y - depth, z: ahead.z });
+      if (cell.status !== "observed") {
+        drop = null;
+        break;
+      }
+      if (isSolid(cell.block)) {
+        drop = depth - 1;
+        break;
+      }
+      if (depth === 4) drop = null;
+    }
+  }
+  const supportBlock =
+    aheadSupport.status === "observed"
+      ? blockNameOf(aheadSupport.block)
+      : null;
+  const headBlock =
+    head.status === "observed" ? blockNameOf(head.block) : null;
+  return Object.freeze({
+    feet: { x: feet.x, y: feet.y, z: feet.z },
+    ahead: { x: ahead.x, y: ahead.y, z: ahead.z },
+    supportStatus: aheadSupport.status,
+    ...(supportBlock === null ? {} : { supportBlock }),
+    headStatus: head.status,
+    ...(headBlock === null ? {} : { headBlock }),
+    ...(drop === null ? {} : { drop }),
+  });
+}
+
+/**
+ * A one-block step down is a bounded, safe move when the lower landing cell is
+ * already observed air, its support is solid and no hazard fills the landing.
+ * Anything deeper, unloaded or blocked stays an edge: the walk primitive must
+ * never turn a refusal into a fall.
+ */
+function safeSingleStepDown(
+  bot: MinecraftActionBotView,
+  ahead: { x: number; y: number; z: number },
+  feetY: number,
+  landing: ReturnType<typeof readBlock>
+): boolean {
+  if (landing.status !== "observed" || isSolid(landing.block)) {
+    return false;
+  }
+  const support = readBlock(bot, { x: ahead.x, y: feetY - 2, z: ahead.z });
+  if (support.status !== "observed" || !isSolid(support.block)) {
+    return false;
+  }
+  const landingName = blockNameOf(landing.block);
+  if (landingName === null) {
+    // An observed block with no readable identity cannot prove a safe landing.
+    return false;
+  }
+  if (HAZARD_BLOCKS.has(landingName) || landingName === "water") {
+    return false;
+  }
+  const head = readBlock(bot, ahead);
+  return head.status === "observed" && !isSolid(head.block);
 }
 
 /**

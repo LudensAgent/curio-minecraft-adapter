@@ -22,7 +22,8 @@
             }
           }
         },
-        "maxItems": 16
+        "maxItems": 16,
+        "description": "absolute feet positions in block coordinates; continuous decimals are allowed"
       },
       "maxDurationMs": {
         "type": "number"

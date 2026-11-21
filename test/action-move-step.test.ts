@@ -115,7 +115,146 @@ test("move_step reports a blocked stop with no invented route", async () => {
   assert.equal(result.attribution, "observed_but_unattributed");
   assert.equal(bot.controls.forward, false);
   assert.equal(methods(bot).includes("clearControlStates"), false);
+  const facts = stopFactsOf(result);
+  assert.ok(facts, "a blocked stop reports its last confirmed geometry");
+  assert.deepEqual(facts?.feet, { x: 0, y: 64, z: 0 });
   await adapter.shutdown();
+});
+
+function stopFactsOf(result: {
+  readonly observedEffects: readonly { readonly kind: string; readonly observed: unknown }[];
+}): Record<string, unknown> | undefined {
+  return result.observedEffects.find(
+    (effect) => effect.kind === "move.stop_facts"
+  )?.observed as Record<string, unknown> | undefined;
+}
+
+test("move_step allows a verified one-block step down", async () => {
+  const blocks = [
+    ...floor({ x: 0, z: 0 }, { x: 0, z: 0 }),
+    block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+    block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
+    block("stone", { x: 0, y: 62, z: -1 }),
+  ];
+  const transport = createActionTransport({ blocks });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  // The fake body records the landing drop only when movement stops.
+  bot.landingDrift = { x: 0, y: -1, z: 0 };
+
+  const result = await adapter.actions.moveStep({
+    direction: "N",
+    distance: 1,
+    maxDurationMs: 1200,
+  });
+
+  // The fake applies the landing drop after movement stops, so the receipt
+  // readback is partial by design; crossing the landing and the measured
+  // position are the evidence that the step was traversed. The fixture has no
+  // cells beyond the landing, so a later terrain_unknown stop is expected.
+  assert.notEqual(result.stopReason, "edge");
+  assert.ok(bot.getPosition().z < 0.3, "a verified one-block drop is traversed");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(bot.getPosition().y, 63, "the body landed one cell lower");
+  await adapter.shutdown();
+});
+
+test("move_step refuses an unverified step down", async (t) => {
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly blocks: ReturnType<typeof block>[];
+    readonly stopReason: string;
+  }> = [
+    {
+      name: "landing hazard",
+      blocks: [
+        block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("lava", { x: 0, y: 63, z: -1 }, { boundingBox: "empty" }),
+        block("stone", { x: 0, y: 62, z: -1 }),
+      ],
+      stopReason: "edge",
+    },
+    {
+      name: "deeper drop",
+      blocks: [
+        block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 62, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 61, z: -1 }),
+      ],
+      stopReason: "edge",
+    },
+    {
+      name: "blocked headroom",
+      blocks: [
+        block("stone", { x: 0, y: 64, z: -1 }),
+        block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 62, z: -1 }),
+      ],
+      stopReason: "edge",
+    },
+    {
+      name: "unloaded landing",
+      blocks: [],
+      stopReason: "terrain_unknown",
+    },
+  ];
+  for (const entry of cases) {
+    await t.test(entry.name, async () => {
+      const transport = createActionTransport({
+        blocks: [...floor({ x: 0, z: 0 }, { x: 0, z: 0 }), ...entry.blocks],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+
+      const result = await adapter.actions.moveStep({
+        direction: "N",
+        distance: 1,
+        maxDurationMs: 1200,
+      });
+
+      assert.equal(result.status, "failed", entry.name);
+      assert.equal(result.stopReason, entry.stopReason, entry.name);
+      assert.ok(bot.getPosition().z > 0.3, `${entry.name}: no fall`);
+      const facts = stopFactsOf(result);
+      assert.ok(facts, `${entry.name}: stop geometry is reported`);
+      if (entry.name === "deeper drop") {
+        assert.equal(facts?.drop, 2, "the verified drop depth is reported");
+      }
+      await adapter.shutdown();
+    });
+  }
+
+  await t.test("unreadable landing identity", async () => {
+    const unreadable = {
+      ...block("air", { x: 0, y: 63, z: -1 }, {
+        boundingBox: "empty",
+        diggable: false,
+      }),
+      name: undefined as never,
+    };
+    const transport = createActionTransport({
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 0 }),
+        block("air", { x: 0, y: 64, z: -1 }, {
+          boundingBox: "empty",
+          diggable: false,
+        }),
+        unreadable,
+        block("stone", { x: 0, y: 62, z: -1 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.moveStep({
+      direction: "N",
+      distance: 1,
+      maxDurationMs: 1200,
+    });
+    assert.equal(result.stopReason, "edge");
+    assert.ok(bot.getPosition().z > 0.3);
+    await adapter.shutdown();
+  });
 });
 
 test("move_step stops before a missing support edge or a hazard", async (t) => {
@@ -137,6 +276,14 @@ test("move_step stops before a missing support edge or a hazard", async (t) => {
     assert.equal(result.status, "failed");
     assert.equal(result.stopReason, "edge");
     assert.ok(bot.getPosition().z > 0.3, "must not step off the observed edge");
+    const facts = stopFactsOf(result);
+    assert.deepEqual(facts?.feet, { x: 0, y: 64, z: 0 });
+    assert.deepEqual(facts?.ahead, { x: 0, y: 64, z: -1 });
+    assert.equal(facts?.supportStatus, "observed");
+    assert.equal(facts?.supportBlock, "air");
+    assert.equal(facts?.headStatus, "not_loaded");
+    assert.equal(facts?.headBlock, undefined);
+    assert.equal(facts?.drop, undefined, "the missing support is not a verified drop");
     await adapter.shutdown();
   });
 

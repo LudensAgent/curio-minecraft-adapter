@@ -151,7 +151,10 @@ function subjectOf(
   const generation = trusted.generation;
   switch (observation.subject.kind) {
     case "self":
-      return { kind: "object", objectId: "minecraft:self", worldId, generation };
+      // The game's own avatar is a player. Naming the world subject
+      // `minecraft:player` lets "player" and "inventory" lexical queries
+      // match the Agent's own facts instead of an internal-only alias.
+      return { kind: "object", objectId: "minecraft:player", worldId, generation };
     case "world":
       return { kind: "object", objectId: "minecraft:world", worldId, generation };
     case "entity":

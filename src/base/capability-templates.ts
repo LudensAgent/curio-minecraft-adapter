@@ -35,6 +35,7 @@ import {
   DIRECTIONS,
   FACES,
   type MinecraftBasePosition,
+  readEntityId,
 } from "./input.ts";
 import {
   capabilityReceipt,
@@ -606,12 +607,7 @@ function readApproachInput(
   } else if (target.kind === "entity") {
     parsed = {
       kind: "entity",
-      entityId: readInteger(
-        target.entityId,
-        "inputs.target.entityId",
-        0,
-        Number.MAX_SAFE_INTEGER
-      ),
+      entityId: readEntityId(target.entityId, "inputs.target.entityId"),
       ...(target.expectedName === undefined
         ? {}
         : {
@@ -770,12 +766,7 @@ function readPickupInput(
     ["entityId"]
   );
   return {
-    entityId: readInteger(
-      raw.entityId,
-      "inputs.entityId",
-      0,
-      Number.MAX_SAFE_INTEGER
-    ),
+    entityId: readEntityId(raw.entityId, "inputs.entityId"),
     ...(raw.budget === undefined
       ? {}
       : { budget: readBudget(raw.budget, "inputs.budget") }),
@@ -987,12 +978,7 @@ function readMountInput(
     ["entityId"]
   );
   return {
-    entityId: readInteger(
-      raw.entityId,
-      "inputs.entityId",
-      0,
-      Number.MAX_SAFE_INTEGER
-    ),
+    entityId: readEntityId(raw.entityId, "inputs.entityId"),
     ...(raw.expectedName === undefined
       ? {}
       : {

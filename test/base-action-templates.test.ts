@@ -477,7 +477,7 @@ test("action Base readers reject malformed values with a field label", () => {
     ["minecraft-mineflayer/base/interact", { target: { kind: "other" }, emptyHand: true }, "inputs.target.kind"],
     ["minecraft-mineflayer/base/interact", { target: { kind: "block", position: { x: 0, y: 0, z: 0 } } }, "inputs.item"],
     ["minecraft-mineflayer/base/use_item", { item: "bread", target: { kind: "other" } }, "inputs.target.kind"],
-    ["minecraft-mineflayer/base/walk_waypoints", { waypoints: [{ x: 0.5, y: 64, z: 0 }] }, "inputs.waypoints[0].x"],
+    ["minecraft-mineflayer/base/hit_entity", { entityId: "minecraft:entity:x" }, "inputs.entityId"],
     ["minecraft-mineflayer/base/equip", { item: "x", destination: "tail" }, "inputs.destination"],
     ["minecraft-mineflayer/base/window_click", { slot: { namespace: "player", slot: 1 }, button: 2, mode: 0 }, "inputs.button"],
     ["minecraft-mineflayer/base/transfer", { source: { namespace: "player", slot: 1 }, destination: { namespace: "player", slot: 2 }, count: 0 }, "inputs.count"],
@@ -493,6 +493,33 @@ test("action Base readers reject malformed values with a field label", () => {
   }
 });
 
+
+test("entity references and continuous waypoints are accepted", () => {
+  const templates = createMinecraftBaseTemplates({ actions: {} as never });
+  const hit = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/hit_entity"
+  )!;
+  for (const entityId of [42, "42", "minecraft:entity:42"]) {
+    assert.deepEqual(
+      hit.validateInputs?.({ entityId }),
+      { ok: true },
+      String(entityId)
+    );
+  }
+  assert.equal(
+    hit.validateInputs?.({ entityId: "minecraft:entity:x" })?.ok,
+    false
+  );
+
+  const walk = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/walk_waypoints"
+  )!;
+  assert.deepEqual(
+    walk.validateInputs?.({ waypoints: [{ x: 0.5, y: 64, z: -0.25 }] }),
+    { ok: true },
+    "continuous feet positions are accepted"
+  );
+});
 
 test("action templates hide malformed effect declarations", () => {
   const look = templateFor("minecraft-mineflayer/base/look");
@@ -541,6 +568,45 @@ test("action templates forward cancellation and project waypoint progress", asyn
     signal: controller.signal,
   });
   assert.equal(seen, controller.signal);
+});
+
+test("move_step output carries bounded stop facts on a refusal", async () => {
+  const facts = {
+    feet: { x: 1, y: 64, z: 2 },
+    ahead: { x: 1, y: 64, z: 1 },
+    supportStatus: "observed",
+    supportBlock: "air",
+    headStatus: "observed",
+    headBlock: "air",
+  };
+  const templates = createMinecraftBaseTemplates({
+    actions: {
+      mineCell: async () => receipt("look"),
+      placeCell: async () => receipt("look"),
+      moveStep: async () => ({
+        ...receipt("move_step"),
+        stopReason: "edge",
+        observedEffects: [
+          {
+            kind: "move.stop_facts",
+            target: "self",
+            observed: facts,
+            source: "readback",
+            observedAt: 1,
+          },
+        ],
+      }),
+    } as never,
+  });
+  const step = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/step"
+  )!;
+  const outcome = (await step.invoke({
+    operationId: "op-step",
+    inputs: { direction: "N", distance: 1 },
+    reservedEffects: [],
+  })) as { output: Record<string, unknown> };
+  assert.deepEqual(outcome.output.stopFacts, facts);
 });
 
 test("self position projection rejects a malformed observed record", async () => {

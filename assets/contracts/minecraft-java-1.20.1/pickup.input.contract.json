@@ -7,7 +7,8 @@
     "type": "object",
     "fields": {
       "entityId": {
-        "type": "number"
+        "type": "string",
+        "description": "entity reference: minecraft:entity:<id> or <id>"
       },
       "budget": {
         "type": "object",

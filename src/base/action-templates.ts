@@ -43,6 +43,7 @@ import {
   type MinecraftContainerInput,
   type MinecraftItemConstraintInput,
   type MinecraftSlotRefInput,
+  readEntityId,
 } from "./input.ts";
 
 const GRANT_AUTHORIZATION = [
@@ -253,8 +254,10 @@ function readWalkWaypointsInput(
     ["waypoints", "maxDurationMs", "timeoutMs"],
     ["waypoints"]
   );
+  // Absolute feet positions: the bounded walk primitive accepts continuous
+  // decimals, so the Skill entry must not reject them.
   const waypoints = readArray(raw.waypoints, "inputs.waypoints", 1, 16).map(
-    (entry, index) => readPosition(entry, `inputs.waypoints[${index}]`)
+    (entry, index) => readVec3(entry, `inputs.waypoints[${index}]`)
   );
   return {
     waypoints,
@@ -342,12 +345,7 @@ function readInteractInput(
     return {
       target: {
         kind: "entity",
-        entityId: readInteger(
-          target.entityId,
-          "inputs.target.entityId",
-          0,
-          Number.MAX_SAFE_INTEGER
-        ),
+        entityId: readEntityId(target.entityId, "inputs.target.entityId"),
         ...(target.expectedName === undefined
           ? {}
           : {
@@ -495,12 +493,7 @@ function readHitEntityInput(
     ["entityId"]
   );
   return {
-    entityId: readInteger(
-      raw.entityId,
-      "inputs.entityId",
-      0,
-      Number.MAX_SAFE_INTEGER
-    ),
+    entityId: readEntityId(raw.entityId, "inputs.entityId"),
     ...(raw.expectedName === undefined
       ? {}
       : {
@@ -885,12 +878,7 @@ function readTradeInput(inputs: Readonly<Record<string, unknown>>): TradeInput {
     ["input", "output"]
   );
   return {
-    entityId: readInteger(
-      raw.entityId,
-      "inputs.entityId",
-      0,
-      Number.MAX_SAFE_INTEGER
-    ),
+    entityId: readEntityId(raw.entityId, "inputs.entityId"),
     ...(raw.expectedName === undefined
       ? {}
       : {

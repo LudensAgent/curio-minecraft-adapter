@@ -12,6 +12,8 @@ import type {
   AdapterEffectReserveRequest,
   AdapterEffectSettleRequest,
   AdapterEnvironmentSnapshot,
+  AdapterInputValidationRequest,
+  AdapterInputValidationResult,
   AdapterOperationProgress,
   AdapterOperationProgressReplay,
   AdapterOperationProgressReplayRequest,
@@ -64,7 +66,13 @@ export type MinecraftBaseInvocationResult =
 /** Shape-only admission performed before any durable dispatch record exists. */
 export type MinecraftBaseInputValidation =
   | { readonly ok: true }
-  | { readonly ok: false; readonly code: string; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      /** Field path when the reader identified one, for example `position.x`. */
+      readonly field?: string;
+    };
 
 /**
  * Adapter-native B06 base operation. `invoke` maps trusted inputs onto the
@@ -215,6 +223,43 @@ export function createMinecraftOperationPort(
     ): Promise<BaseSkillImplementation | null> => {
       const raw = findImplementation(identity);
       return raw === null ? null : wrap(raw);
+    },
+    /**
+     * Read-only input check before admission. It uses the template's reader
+     * and never creates a ledger record, reserves an effect or invokes the
+     * action; the admitted invoke path validates again.
+     */
+    validateInputs: async (
+      request: AdapterInputValidationRequest
+    ): Promise<AdapterInputValidationResult> => {
+      const raw = findImplementation(request.implementation);
+      if (raw === null) {
+        return {
+          valid: false,
+          issues: [
+            {
+              path: "implementation",
+              message: "the exact Base implementation is not bound",
+            },
+          ],
+        };
+      }
+      if (raw.validateInputs === undefined) {
+        return { valid: true, issues: [] };
+      }
+      const validation = raw.validateInputs(request.inputs);
+      if (validation.ok) {
+        return { valid: true, issues: [] };
+      }
+      return {
+        valid: false,
+        issues: [
+          {
+            path: validation.field ?? "inputs",
+            message: validation.message,
+          },
+        ],
+      };
     },
     getOperationStatus: (operationId: string, signal?: AbortSignal) =>
       options.ledger.lookup(operationId, signal),

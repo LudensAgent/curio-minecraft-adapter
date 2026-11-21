@@ -327,6 +327,9 @@ function outputForStep(
 ): Record<string, unknown> {
   const observed = readSelfPosition(receipt);
   const end = observed?.end;
+  const stopFacts = receipt.observedEffects.find(
+    (effect) => effect.kind === "move.stop_facts"
+  )?.observed;
   const position =
     isRecord(end) &&
     typeof end.x === "number" &&
@@ -351,6 +354,7 @@ function outputForStep(
       "lateral"
     ),
     ...optional(position, "position"),
+    ...optional(stopFacts, "stopFacts"),
   };
 }
 

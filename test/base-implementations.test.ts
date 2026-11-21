@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,7 @@ import {
   readMinecraftBlockPlaceInput,
   readMinecraftMoveStepInput,
 } from "../src/base/templates.ts";
+import { validationOf } from "../src/base/input.ts";
 import type { MinecraftActionResult } from "../src/actions/types.ts";
 import type { MinecraftAdapter } from "../src/index.ts";
 import {
@@ -1016,6 +1017,88 @@ test("a throwing input hook rejects before dispatch without a ledger record", as
       (await port.getOperationStatus?.("op.throw"))?.status,
       "unknown"
     );
+  } finally {
+    await adapter.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the port exposes read-only input validation before admission", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "b12-validate-"));
+  const transport = createActionTransport();
+  const identity = {
+    registrationId: "reg.validate",
+    providerRegistrationRevision: "rev.validate",
+    bindingKey: "binding.validate",
+    implementationId: "impl.validate",
+    implementationVersion: "1.0.0",
+  };
+  const adapter = createActionAdapter(transport, {
+    operationLedger: { directory },
+    baseImplementations: [
+      {
+        identity,
+        validateInputs: (inputs) =>
+          validationOf(() => readMinecraftBlockMineInput(inputs)),
+        invoke: () => assert.fail("validation must not invoke"),
+      },
+      {
+        identity: { ...identity, implementationId: "impl.no_validation" },
+        invoke: () => assert.fail("validation must not invoke"),
+      },
+      {
+        identity: { ...identity, implementationId: "impl.no_field" },
+        validateInputs: () => ({
+          ok: false,
+          code: "invalid_input",
+          message: "the reader reported no field",
+        }),
+        invoke: () => assert.fail("validation must not invoke"),
+      },
+    ],
+  });
+  await startActionAdapter(adapter, transport);
+  try {
+    const port = adapter.getSkillAdapterPort({
+      portId: "port.validate",
+      scopeId: "scope.validate",
+    });
+    const valid = await port.validateInputs!({
+      implementation: identity,
+      inputs: { position: { x: 2, y: 64, z: 0 } },
+    });
+    assert.deepEqual(valid, { valid: true, issues: [] });
+
+    const invalid = await port.validateInputs!({
+      implementation: identity,
+      inputs: { position: { x: 2.5, y: 64, z: 0 } },
+    });
+    assert.equal(invalid.valid, false);
+    assert.equal(invalid.issues[0]?.path, "inputs.position.x");
+    assert.match(invalid.issues[0]?.message ?? "", /integer coordinate/);
+
+    const unknown = await port.validateInputs!({
+      implementation: { ...identity, implementationId: "impl.missing" },
+      inputs: {},
+    });
+    assert.equal(unknown.valid, false);
+    assert.equal(unknown.issues[0]?.path, "implementation");
+
+    const unchecked = await port.validateInputs!({
+      implementation: { ...identity, implementationId: "impl.no_validation" },
+      inputs: {},
+    });
+    assert.deepEqual(unchecked, { valid: true, issues: [] });
+
+    const fieldless = await port.validateInputs!({
+      implementation: { ...identity, implementationId: "impl.no_field" },
+      inputs: {},
+    });
+    assert.equal(fieldless.valid, false);
+    assert.equal(fieldless.issues[0]?.path, "inputs");
+
+    // Validation is read-only: no ledger record or file was created.
+    assert.deepEqual(await readdir(directory).catch(() => []), []);
   } finally {
     await adapter.shutdown();
     await rm(directory, { recursive: true, force: true });

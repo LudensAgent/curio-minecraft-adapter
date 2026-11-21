@@ -437,10 +437,65 @@ function resolveSoundModuleOptions(
   return Object.freeze({ buffer: resolveSoundBufferConfig(input.buffer) });
 }
 
+/**
+ * Offsets around the most recently observed feet. Composition binds the
+ * spatial target before a connection may have a pose; until the first
+ * observation the bounds stay absolute (the legacy behavior).
+ */
 const DEFAULT_SPATIAL_READ_WINDOW = {
   min: [-16, -64, -16] as const,
   max: [16, 128, 16] as const,
 };
+
+type SpatialFeet = { readonly x: number; readonly y: number; readonly z: number };
+
+/**
+ * Anchors are keyed by the trusted environment identity (source epoch, world
+ * and generation), never shared across Sessions or owners. A stale entry is
+ * removed when its host shuts down.
+ */
+function spatialAnchorKey(environment: {
+  readonly sourceId: string;
+  readonly sourceEpoch: string;
+  readonly worldId: string;
+  readonly generation: string;
+}): string {
+  return [
+    environment.sourceId,
+    environment.sourceEpoch,
+    environment.worldId,
+    environment.generation,
+  ].join("\u0000");
+}
+
+function spatialWindowBounds(
+  window: { readonly min: readonly [number, number, number]; readonly max: readonly [number, number, number] },
+  feet: SpatialFeet | null,
+  frameRef: ReturnType<typeof spatialFrameRef>
+) {
+  if (feet === null) {
+    return {
+      kind: "bounds-3d" as const,
+      frameRef,
+      min: [...window.min] as [number, number, number],
+      max: [...window.max] as [number, number, number],
+    };
+  }
+  return {
+    kind: "bounds-3d" as const,
+    frameRef,
+    min: [
+      Math.floor(feet.x + window.min[0]),
+      Math.floor(feet.y + window.min[1]),
+      Math.floor(feet.z + window.min[2]),
+    ] as [number, number, number],
+    max: [
+      Math.ceil(feet.x + window.max[0]),
+      Math.ceil(feet.y + window.max[1]),
+      Math.ceil(feet.z + window.max[2]),
+    ] as [number, number, number],
+  };
+}
 
 function spatialFrameRef() {
   return {
@@ -449,6 +504,10 @@ function spatialFrameRef() {
     resourceId: MINECRAFT_SPATIAL_FRAME_ID,
     revision: MINECRAFT_SPATIAL_FRAME_REVISION,
   };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function templateFor(
@@ -537,6 +596,9 @@ class Host implements MinecraftAdapterHost {
   private readonly visibilityOptions: ResolvedVisibilityOptions | undefined;
   private readonly entityOptions: ResolvedEntityOptions | undefined;
   private readonly soundOptions: ResolvedSoundOptions | undefined;
+  private readonly spatialAnchors: Map<string, SpatialFeet>;
+  private spatialFeet: SpatialFeet | null = null;
+  private spatialKey: string | null = null;
   private readonly clock: () => number;
   private spatial: MinecraftSpatialMemory | undefined;
   private readonly source: GameEventSource;
@@ -590,7 +652,8 @@ class Host implements MinecraftAdapterHost {
     options: MinecraftAdapterModuleOptions,
     visibility: ResolvedVisibilityOptions | undefined,
     entities: ResolvedEntityOptions | undefined,
-    sound: ResolvedSoundOptions | undefined
+    sound: ResolvedSoundOptions | undefined,
+    spatialAnchors: Map<string, SpatialFeet>
   ) {
     this.input = input;
     this.connection = connection;
@@ -598,6 +661,7 @@ class Host implements MinecraftAdapterHost {
     this.visibilityOptions = visibility;
     this.entityOptions = entities;
     this.soundOptions = sound;
+    this.spatialAnchors = spatialAnchors;
     this.clock = input.clock ?? options.now ?? Date.now;
     this.health = { state: "connecting", since: this.clock() };
     const host = this;
@@ -981,6 +1045,10 @@ class Host implements MinecraftAdapterHost {
     this.closed = true;
     this.leaseCount = 0;
     this.connected = false;
+    if (this.spatialKey !== null) {
+      this.spatialAnchors.delete(this.spatialKey);
+      this.spatialKey = null;
+    }
     this.unsubscribeOwner?.();
     this.unsubscribeOwner = null;
     for (const unsubscribe of this.perceptionUnsubscribers) {
@@ -1593,6 +1661,12 @@ class Host implements MinecraftAdapterHost {
       ...(initial.validate === undefined
         ? {}
         : { validate: (request) => current().validate!(request) }),
+      ...(initial.validateInputs === undefined
+        ? {}
+        : {
+            validateInputs: (request) =>
+              current().validateInputs!(request),
+          }),
       ...(initial.getOperationStatus === undefined
         ? {}
         : {
@@ -1634,7 +1708,50 @@ class Host implements MinecraftAdapterHost {
     };
   }
 
+  /**
+   * The spatial read window follows the most recently observed feet. A
+   * missing or unreadable position leaves the previous anchor unchanged; it
+   * never invents a location.
+   */
+  private updateSpatialAnchor(
+    snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>
+  ): void {
+    for (const observation of snapshot.observations) {
+      if (
+        observation.subject.kind !== "self" ||
+        observation.property.name !== "self.position" ||
+        observation.status !== "observed"
+      ) {
+        continue;
+      }
+      const value = observation.value;
+      if (
+        !isPlainRecord(value) ||
+        value.type !== "json" ||
+        !isPlainRecord(value.value)
+      ) {
+        continue;
+      }
+      const { x, y, z } = value.value;
+      if (
+        typeof x === "number" &&
+        Number.isFinite(x) &&
+        typeof y === "number" &&
+        Number.isFinite(y) &&
+        typeof z === "number" &&
+        Number.isFinite(z)
+      ) {
+        this.spatialFeet = { x, y, z };
+        if (this.spatialKey !== null) {
+          this.spatialAnchors.set(this.spatialKey, this.spatialFeet);
+        }
+        return;
+      }
+    }
+  }
+
   private publishSnapshot(snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>): void {
+    this.updateSpatialAnchor(snapshot);
     const batches = mapMinecraftSnapshotToBatches(snapshot, {
       world: {
         worldId: this.input.worldIdentity.worldId,
@@ -1652,21 +1769,36 @@ class Host implements MinecraftAdapterHost {
 
   async readEnvironmentIdentity(): Promise<AdapterEnvironmentFacts> {
     const identity = this.owner.readEnvironmentIdentity();
+    const sourceEpoch =
+      this.owner.eventSource.capabilities?.sourceEpoch ??
+      String(this.currentEpoch);
+    this.spatialKey = spatialAnchorKey({
+      sourceId: MINECRAFT_ADAPTER_ID,
+      sourceEpoch,
+      worldId: this.input.worldIdentity.worldId,
+      generation: this.input.worldIdentity.generation,
+    });
+    if (this.spatialFeet === null && this.connected) {
+      this.updateSpatialAnchor(this.owner.captureSnapshot());
+    }
+    if (this.spatialFeet !== null) {
+      this.spatialAnchors.set(this.spatialKey, this.spatialFeet);
+    }
     return {
       world: { ...this.input.worldIdentity },
       adapterId: MINECRAFT_ADAPTER_ID,
       gameId: MINECRAFT_GAME_ID,
       gameVersion: identity.gameVersion.value,
       environmentRevision: identity.environmentRevision,
-      // Missing evidence is not a dimension; omit it while unknown.
+      // The composition binds its spatial space to this dimension. Report it
+      // only when the connection actually observed one: "unknown" is missing
+      // evidence, not a dimension, and must not be fabricated as a space.
       ...(identity.dimension === "unknown"
         ? {}
         : { dimension: identity.dimension }),
       // The fencing token is the owner's compound source epoch (it includes
       // the owner token), matching what the event source advertises.
-      sourceEpoch:
-        this.owner.eventSource.capabilities?.sourceEpoch ??
-        String(identity.sourceEpoch),
+      sourceEpoch,
       // The adapter's spatial store fences reads with the numeric owner epoch
       // inside the compound event token; composition uses this only for P7.
       // Without an observed space there is no scope to describe.
@@ -1709,6 +1841,7 @@ export function createMinecraftAdapterModule(
   }
   const entities = resolveEntityModuleOptions(options.entities);
   const sound = resolveSoundModuleOptions(options.sound);
+  const spatialAnchors = new Map<string, SpatialFeet>();
   return {
     descriptor: {
       moduleId: MINECRAFT_MODULE_ID,
@@ -1743,8 +1876,15 @@ export function createMinecraftAdapterModule(
     ...(spatial
       ? {
           spatialFor: ({
+            environment,
             dimension,
           }: {
+            readonly environment: {
+              readonly sourceId: string;
+              readonly sourceEpoch: string;
+              readonly worldId: string;
+              readonly generation: string;
+            };
             readonly dimension?: string;
           }): AdapterSpatialOptions | undefined => {
             if (dimension === undefined) return undefined;
@@ -1759,12 +1899,11 @@ export function createMinecraftAdapterModule(
               },
               target: {
                 kind: "metric-window",
-                bounds: {
-                  kind: "bounds-3d",
-                  frameRef,
-                  min: [...window.min] as [number, number, number],
-                  max: [...window.max] as [number, number, number],
-                },
+                bounds: spatialWindowBounds(
+                  window,
+                  spatialAnchors.get(spatialAnchorKey(environment)) ?? null,
+                  frameRef
+                ),
               },
               sourceProviderId: MINECRAFT_SPATIAL_PROVIDER_ID,
             };
@@ -1778,7 +1917,8 @@ export function createMinecraftAdapterModule(
         options,
         visibility,
         entities,
-        sound
+        sound,
+        spatialAnchors
       );
     },
   };

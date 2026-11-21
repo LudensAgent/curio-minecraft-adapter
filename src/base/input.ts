@@ -206,6 +206,30 @@ export function readInteger(
   return read;
 }
 
+/**
+ * Accepts the world-fact entity form (`minecraft:entity:<id>` or `<id>`) and
+ * a plain non-negative integer, so an entity read from world facts can be used
+ * directly. The returned id is the numeric SDK entity id.
+ */
+export function readEntityId(value: unknown, field: string): number {
+  if (typeof value === "number") {
+    return readInteger(value, field, 0, Number.MAX_SAFE_INTEGER);
+  }
+  if (typeof value === "string") {
+    const match = /^(?:minecraft:entity:)?(\d+)$/.exec(value);
+    if (match !== null) {
+      const id = Number(match[1]);
+      if (Number.isSafeInteger(id)) {
+        return id;
+      }
+    }
+  }
+  inputFail(
+    field,
+    "must be an entity id: a non-negative integer or minecraft:entity:<id>"
+  );
+}
+
 export function readFiniteNumber(
   value: unknown,
   field: string,
@@ -339,6 +363,7 @@ export function validationOf(
         ok: false,
         code: "invalid_input",
         message: error.message,
+        field: error.field,
       };
     }
     throw error;

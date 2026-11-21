@@ -413,14 +413,85 @@ function validateSkillDataSchema(
   }
   const type = value.type;
   if (type === "string" || type === "number" || type === "boolean" || type === "null") {
-    if (keys.length !== 1) {
-      diagnostics.push({ code: "contract_definition_invalid", message: "primitive schema must only declare type", path });
+    const allowed = new Set([
+      "type",
+      "enum",
+      "integer",
+      "minimum",
+      "maximum",
+      "unit",
+      "description",
+    ]);
+    for (const key of keys) {
+      if (!allowed.has(key)) {
+        diagnostics.push({ code: "contract_definition_invalid", message: `unsupported scalar schema key ${key}`, path: `${path}.${key}` });
+        return false;
+      }
+    }
+    if ("description" in value && (!isNonEmptyString(value.description) || value.description.length > 200)) {
+      diagnostics.push({ code: "contract_definition_invalid", message: "description must be a bounded non-empty string", path: `${path}.description` });
+      return false;
+    }
+    if ("enum" in value) {
+      if (!Array.isArray(value.enum) || value.enum.length === 0 || value.enum.length > 64) {
+        diagnostics.push({ code: "contract_definition_invalid", message: "enum must be a non-empty array of at most 64 values", path: `${path}.enum` });
+        return false;
+      }
+      const matchesType = (candidate: unknown): boolean =>
+        type === "string"
+          ? typeof candidate === "string"
+          : type === "number"
+            ? typeof candidate === "number" && Number.isFinite(candidate)
+            : type === "boolean"
+              ? typeof candidate === "boolean"
+              : candidate === null;
+      const seen = new Set<string>();
+      for (const [index, candidate] of value.enum.entries()) {
+        if (!matchesType(candidate)) {
+          diagnostics.push({ code: "contract_definition_invalid", message: `enum value must match type ${type}`, path: `${path}.enum[${index}]` });
+          return false;
+        }
+        const key = `${typeof candidate}:${String(candidate)}`;
+        if (seen.has(key)) {
+          diagnostics.push({ code: "contract_definition_invalid", message: "enum values must be unique", path: `${path}.enum[${index}]` });
+          return false;
+        }
+        seen.add(key);
+      }
+    }
+    if (type !== "number") {
+      if ("integer" in value || "minimum" in value || "maximum" in value || "unit" in value) {
+        diagnostics.push({ code: "contract_definition_invalid", message: "integer, minimum, maximum and unit require a number field", path });
+        return false;
+      }
+      return true;
+    }
+    if ("integer" in value && typeof value.integer !== "boolean") {
+      diagnostics.push({ code: "contract_definition_invalid", message: "integer must be a boolean", path: `${path}.integer` });
+      return false;
+    }
+    for (const key of ["minimum", "maximum"] as const) {
+      if (key in value && (typeof value[key] !== "number" || !Number.isFinite(value[key] as number))) {
+        diagnostics.push({ code: "contract_definition_invalid", message: `${key} must be a finite number`, path: `${path}.${key}` });
+        return false;
+      }
+    }
+    if (
+      typeof value.minimum === "number" &&
+      typeof value.maximum === "number" &&
+      value.minimum > value.maximum
+    ) {
+      diagnostics.push({ code: "contract_definition_invalid", message: "minimum must not exceed maximum", path: `${path}.minimum` });
+      return false;
+    }
+    if ("unit" in value && (!isNonEmptyString(value.unit) || value.unit.length > 64)) {
+      diagnostics.push({ code: "contract_definition_invalid", message: "unit must be a bounded non-empty string", path: `${path}.unit` });
       return false;
     }
     return true;
   }
   if (type === "array") {
-    const allowed = new Set(["type", "items", "maxItems"]);
+    const allowed = new Set(["type", "items", "maxItems", "description"]);
     for (const key of keys) {
       if (!allowed.has(key)) {
         diagnostics.push({ code: "contract_definition_invalid", message: `unsupported array schema key ${key}`, path: `${path}.${key}` });
@@ -435,15 +506,23 @@ function validateSkillDataSchema(
       diagnostics.push({ code: "contract_definition_invalid", message: "maxItems must be a positive integer", path });
       return false;
     }
+    if ("description" in value && (!isNonEmptyString(value.description) || value.description.length > 200)) {
+      diagnostics.push({ code: "contract_definition_invalid", message: "description must be a bounded non-empty string", path: `${path}.description` });
+      return false;
+    }
     return validateSkillDataSchema(value.items, `${path}.items`, depth + 1, diagnostics);
   }
   if (type === "object") {
-    const allowed = new Set(["type", "fields", "optional", "additional"]);
+    const allowed = new Set(["type", "fields", "optional", "additional", "description"]);
     for (const key of keys) {
       if (!allowed.has(key)) {
         diagnostics.push({ code: "contract_definition_invalid", message: `unsupported object schema key ${key}`, path: `${path}.${key}` });
         return false;
       }
+    }
+    if ("description" in value && (!isNonEmptyString(value.description) || value.description.length > 200)) {
+      diagnostics.push({ code: "contract_definition_invalid", message: "description must be a bounded non-empty string", path: `${path}.description` });
+      return false;
     }
     if (!isRecord(value.fields)) {
       diagnostics.push({ code: "contract_definition_invalid", message: "object schema requires fields", path });

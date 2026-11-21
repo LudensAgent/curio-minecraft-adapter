@@ -513,6 +513,7 @@ test("capability templates reject unknown fields before dispatch", () => {
         ok: false,
         code: "invalid_input",
         message: "inputs.unexpected: is not a supported input",
+        field: "inputs.unexpected",
       },
       binding
     );

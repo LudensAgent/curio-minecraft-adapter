@@ -13,7 +13,8 @@
             "type": "string"
           },
           "entityId": {
-            "type": "number"
+            "type": "string",
+            "description": "entity reference: minecraft:entity:<id> or <id>"
           },
           "position": {
             "type": "object",
