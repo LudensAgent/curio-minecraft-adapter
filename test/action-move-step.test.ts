@@ -89,6 +89,16 @@ test("move_step completes only with measured displacement and a read support", a
     ["self.position", "self.on_ground"]
   );
   assert.ok(result.observedEffects.some((effect) => effect.kind === "world.support_block"));
+  const position = result.observedEffects.find(
+    (effect) => effect.kind === "self.position"
+  );
+  assert.ok(position);
+  const observed = position.observed as {
+    onGround?: unknown;
+    supportStatus?: unknown;
+  };
+  assert.equal(observed.onGround, true);
+  assert.equal(observed.supportStatus, "observed");
   assert.equal(methods(bot).includes("dig"), false);
   assert.equal(methods(bot).includes("placeBlock"), false);
   assert.equal(methods(bot).includes("jump"), false);

@@ -1211,6 +1211,62 @@ test("an unconfirmed landing is not treated as a reached step", async () => {
   assert.equal(result.stopReason, "landing_unconfirmed");
 });
 
+test("an airborne off-cell landing is unconfirmed, not a deviation", async () => {
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly grounded: boolean;
+    readonly expected: string;
+  }> = [
+    { name: "airborne", grounded: false, expected: "landing_unconfirmed" },
+    { name: "grounded", grounded: true, expected: "deviation" },
+  ];
+  for (const entry of cases) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch((request) =>
+      Object.freeze({
+        ...walkRoute(request.body.feet, 0),
+        transitions: Object.freeze([
+          transition(
+            "step",
+            { x: 0.5, y: 64, z: 0.5 },
+            { x: 1.5, y: 65, z: 0.5 }
+          ),
+        ]),
+        points: Object.freeze([
+          { x: 0.5, y: 64, z: 0.5 },
+          { x: 1.5, y: 65, z: 0.5 },
+        ]),
+      })
+    );
+    let virtualNow = NAVIGATION_NOW;
+    let landingBody: ReturnType<typeof createFakeBody>;
+    const navigation = createMinecraftNavigation({
+      body: (landingBody = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        grounded: entry.grounded,
+        press: async () => {
+          // A different block cell, so `reachedPlannedStance` is false.
+          landingBody.setPosition({ x: 2.5, y: 65, z: 0.5 });
+          return receipt("completed", null, "press_keys");
+        },
+        look: async () => receipt("completed", null, "look"),
+      })),
+      spatial,
+      now: () => virtualNow,
+      sleep: async (ms) => {
+        virtualNow += ms;
+      },
+    });
+    const result = await navigation.travelTo({
+      delegationId: `landing-off-cell-${entry.name}`,
+      target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
+      budget: { perSegmentTimeoutMs: 500 },
+    });
+    assert.equal(result.status, "BLOCKED", entry.name);
+    assert.equal(result.stopReason, entry.expected, entry.name);
+  }
+});
+
 test("a failed non-walk action is classified before another segment", async () => {
   const cases: readonly [string, MinecraftActionResult["status"], string][] = [
     ["failed", "failed", "BLOCKED"],

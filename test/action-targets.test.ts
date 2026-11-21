@@ -22,8 +22,10 @@ import {
   readBlock,
   readEquipmentSlot,
   selfEyePosition,
+  selfHorizontalSpeed,
   selfPosition,
   selfRotation,
+  landingStateOf,
   vec3Of,
 } from "../src/actions/targets.ts";
 
@@ -187,6 +189,21 @@ test("entity and self readers keep missing fields unknown", () => {
   );
   assert.equal(selfRotation({ entity: { yaw: 1 } }), null);
   assert.deepEqual(selfRotation({ entity: { yaw: 1, pitch: 2 } }), { yaw: 1, pitch: 2 });
+
+  assert.equal(selfHorizontalSpeed({}), null);
+  assert.equal(selfHorizontalSpeed({ entity: {} }), null);
+  assert.equal(
+    selfHorizontalSpeed({ entity: { velocity: { x: 3, y: 9, z: 4 } } }),
+    5
+  );
+  assert.deepEqual(landingStateOf({}, null), {
+    onGround: null,
+    supportStatus: null,
+  });
+  assert.deepEqual(landingStateOf({ entity: { onGround: false } }, null), {
+    onGround: false,
+    supportStatus: null,
+  });
 });
 
 test("yaw normalization and error descriptions stay bounded", () => {

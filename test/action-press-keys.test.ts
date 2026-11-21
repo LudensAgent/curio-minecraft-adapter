@@ -61,6 +61,28 @@ test("press_keys holds exactly the requested allowlisted keys and releases them"
     ["self.controls", "self.position"]
   );
   assert.ok(result.observedEffects.some((effect) => effect.kind === "self.controls"));
+  const position = result.observedEffects.find(
+    (effect) => effect.kind === "self.position"
+  );
+  assert.ok(position);
+  const observed = position.observed as {
+    onGround?: unknown;
+    supportStatus?: unknown;
+  };
+  assert.equal(observed.onGround, true);
+  assert.equal(observed.supportStatus, "not_loaded");
+  const landing = result.observedEffects.find(
+    (effect) => effect.kind === "self.landing"
+  );
+  assert.ok(landing);
+  const landingObserved = landing.observed as {
+    feet?: unknown;
+    onGround?: unknown;
+    supportStatus?: unknown;
+  };
+  assert.ok(landingObserved.feet);
+  assert.equal(landingObserved.onGround, true);
+  assert.equal(landingObserved.supportStatus, "not_loaded");
   await adapter.shutdown();
 });
 

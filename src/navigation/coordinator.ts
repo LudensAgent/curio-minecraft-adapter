@@ -1741,9 +1741,12 @@ export function createMinecraftNavigation(
           // Already classified above.
         } else if (stopReason === null) {
           deviation = distance3d(feet, plan.expectedTo);
-          if (!reachedPlannedStance(feet, plan.expectedTo)) stopReason = "deviation";
-          else if (measured.measure.onGround !== true) {
+          if (measured.measure.onGround !== true) {
+            // An airborne body has not landed; a positional miss is not a
+            // deviation yet, and progress must not advance.
             stopReason = "landing_unconfirmed";
+          } else if (!reachedPlannedStance(feet, plan.expectedTo)) {
+            stopReason = "deviation";
           }
         }
         if (measured.measure.feet !== null) {

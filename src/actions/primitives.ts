@@ -39,6 +39,7 @@ import {
   isIntegerCell,
   isRecord,
   itemCountOf,
+  landingStateOf,
   itemIdentityOf,
   itemSlotOf,
   normalizeYaw,
@@ -48,6 +49,7 @@ import {
   REPLACEABLE_BLOCKS,
   sameItemIdentity,
   selfEyePosition,
+  selfHorizontalSpeed,
   selfPosition,
   selfRotation,
   vec3Of,
@@ -138,6 +140,12 @@ const WAYPOINT_STALL_MS = 400;
 const CONTINUATION_WAIT_MS = 500;
 /** Request the next window only when this few waypoints remain unread. */
 const ROLLING_PREPARE_WAYPOINTS = 8;
+/** Four game ticks of travel is the braking margin at the measured speed. */
+const BRAKING_TICKS = 4;
+/** Upper bound on the braking margin, in blocks. */
+const MAX_BRAKING_BLOCKS = 1.5;
+/** Conservative margin when the body speed is unreadable. */
+const UNREADABLE_SPEED_BRAKING_BLOCKS = 0.75;
 function reject(stopReason: string, message: string): never {
   throw new MinecraftActionRejection(stopReason, message);
 }
@@ -449,12 +457,32 @@ export async function executePressKeys(
 
   const after = selfPosition(execution.bot);
   const rotationAfter = selfRotation(execution.bot);
+  const landing = landingStateOf(execution.bot, after);
   const release = lease.release();
   const moved =
     before !== null && after !== null ? horizontalDistance(before, after) : null;
   const observedEffects = Object.freeze([
     ...(before !== null && after !== null
-      ? [readbackEffect(execution, "self.position", "self", { before, after, horizontal: moved })]
+      ? [
+          readbackEffect(execution, "self.position", "self", {
+            before,
+            after,
+            horizontal: moved,
+            onGround: landing.onGround,
+            supportStatus: landing.supportStatus,
+          }),
+          Object.freeze({
+            kind: "self.landing",
+            target: "self",
+            observed: Object.freeze({
+              feet: after,
+              onGround: landing.onGround,
+              supportStatus: landing.supportStatus,
+            }),
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
       : []),
     Object.freeze({
       kind: "self.controls",
@@ -714,6 +742,8 @@ export async function executeMoveStep(
             progress,
             lateral,
             requestedDistance,
+            onGround: endedOnGround,
+            supportStatus: endSupport?.status ?? null,
           }),
         ]
       : []),
@@ -767,6 +797,21 @@ function isWalkWaypointValue(value: unknown): value is MinecraftWalkWaypoint {
     typeof value.z === "number" &&
     Number.isFinite(value.z)
   );
+}
+
+function remainingPathDistance(
+  current: { readonly x: number; readonly y: number; readonly z: number },
+  waypoints: readonly MinecraftWalkWaypoint[],
+  fromIndex: number
+): number {
+  let total = 0;
+  let from = current;
+  for (let index = fromIndex; index < waypoints.length; index += 1) {
+    const target = waypoints[index]!;
+    total += horizontalDistance(from, target);
+    from = target;
+  }
+  return total;
 }
 
 function yawTo(
@@ -1016,6 +1061,7 @@ export async function executeWalkWaypoints(
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
+  let lastSpeed: number | null = null;
   const controlDeadline = execution.now() + maxDurationMs;
 
   // Rolling state machine: idle -> requesting -> ready (consumed at the top of
@@ -1066,6 +1112,32 @@ export async function executeWalkWaypoints(
     });
   }
 
+  /**
+   * Stops input and waits a bounded time for the pending window. The caller
+   * re-presses only for a real continuation.
+   */
+  async function awaitContinuation(): Promise<"ready" | "none"> {
+    if (rollingExhausted && !rollingPending) return "none";
+    if (!rollingPending) requestWindow();
+    if (rollingSettled) return "ready";
+    holdForward(false);
+    const waitUntil = Math.min(
+      execution.now() + CONTINUATION_WAIT_MS,
+      execution.deadline,
+      controlDeadline
+    );
+    while (!rollingSettled && execution.now() < waitUntil) {
+      await execution.sleep(
+        Math.min(
+          WAYPOINT_POLL_MS,
+          Math.max(1, waitUntil - execution.now())
+        )
+      );
+      execution.checkContext();
+    }
+    return rollingSettled ? "ready" : "none";
+  }
+
   function requestWindow(): void {
     if (nextWindow === undefined || rollingPending || rollingExhausted) return;
     rollingPending = true;
@@ -1099,6 +1171,7 @@ export async function executeWalkWaypoints(
         stopReason = "position_unreadable";
         break;
       }
+      lastSpeed = selfHorizontalSpeed(bot);
       if (rollingSettled) {
         rollingSettled = false;
         rollingPending = false;
@@ -1151,6 +1224,36 @@ export async function executeWalkWaypoints(
         break;
       }
       if (stopReason !== null) break;
+      if (rollingPending && targetIndex < waypoints.length) {
+        // Use measured speed to stop before the verified end when the next
+        // window is not ready. The remaining distance follows the waypoints,
+        // not the straight line, so turns do not brake early. An unreadable
+        // speed takes a conservative fixed margin.
+        const brakingDistance =
+          lastSpeed === null
+            ? UNREADABLE_SPEED_BRAKING_BLOCKS
+            : Math.min(MAX_BRAKING_BLOCKS, lastSpeed * BRAKING_TICKS);
+        const remainingToEnd = remainingPathDistance(
+          current,
+          waypoints,
+          targetIndex
+        );
+        if (
+          brakingDistance > 0 &&
+          remainingToEnd > WAYPOINT_REACH_TOLERANCE &&
+          remainingToEnd <= brakingDistance
+        ) {
+          const outcome = await awaitContinuation();
+          if (outcome === "ready") {
+            if (targetIndex < waypoints.length || readRollingExtension() !== null) {
+              holdForward(true);
+            }
+            continue;
+          }
+          stopReason = "next_window_not_ready";
+          break;
+        }
+      }
       if (targetIndex >= waypoints.length) {
         // The current verified list is drained. Append a settled next
         // window, or wait a bounded time for one.
@@ -1159,26 +1262,8 @@ export async function executeWalkWaypoints(
           break;
         }
         if (rollingExhausted && !rollingPending) break;
-        if (!rollingPending) requestWindow();
-        if (rollingSettled) continue;
-        // Stop input before waiting: the body must not keep walking past the
-        // last verified checkpoint toward unverified terrain.
-        holdForward(false);
-        const waitUntil = Math.min(
-          execution.now() + CONTINUATION_WAIT_MS,
-          execution.deadline,
-          controlDeadline
-        );
-        while (!rollingSettled && execution.now() < waitUntil) {
-          await execution.sleep(
-            Math.min(
-              WAYPOINT_POLL_MS,
-              Math.max(1, waitUntil - execution.now())
-            )
-          );
-          execution.checkContext();
-        }
-        if (rollingSettled) {
+        const outcome = await awaitContinuation();
+        if (outcome === "ready") {
           // Re-press only for a real continuation. A null or invalid result
           // leaves input stopped; the top of the loop ends the action.
           if (readRollingExtension() !== null) holdForward(true);
@@ -1257,13 +1342,9 @@ export async function executeWalkWaypoints(
   }
   const end = selfPosition(bot);
   const travelled = end === null ? null : horizontalDistance(start, end);
-  const endSupportPosition = end === null ? null : supportPositionOf(end);
-  const endSupport =
-    endSupportPosition === null ? null : readBlock(bot, endSupportPosition);
-  const endedOnGround = isRecord(bot.entity) && typeof bot.entity.onGround === "boolean"
-    ? bot.entity.onGround
-    : null;
-  const supportKnown = endSupport !== null && endSupport.status === "observed";
+  const landing = landingStateOf(bot, end);
+  const endedOnGround = landing.onGround;
+  const supportKnown = landing.supportStatus === "observed";
   const effectsKnown =
     end !== null && endedOnGround !== null && supportKnown;
   const allReached = targetIndex >= waypoints.length;
@@ -1296,7 +1377,8 @@ export async function executeWalkWaypoints(
             reached,
             total: waypoints.length,
             onGround: endedOnGround,
-            supportStatus: endSupport?.status ?? null,
+            supportStatus: landing.supportStatus,
+            speed: selfHorizontalSpeed(bot),
           }),
         ]
       : []),

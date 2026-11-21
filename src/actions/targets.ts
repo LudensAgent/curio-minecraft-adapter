@@ -313,6 +313,42 @@ export function selfPosition(bot: MinecraftActionBotView): MinecraftActionVec3 |
   return entity ? vec3Of(entity.position) : null;
 }
 
+/** Horizontal body speed in blocks per game tick; null when unreadable. */
+export function selfHorizontalSpeed(bot: MinecraftActionBotView): number | null {
+  const entity = isRecord(bot.entity) ? bot.entity : null;
+  const velocity = entity === null ? null : vec3Of(entity.velocity);
+  return velocity === null ? null : Math.hypot(velocity.x, velocity.z);
+}
+
+/** Landing readback: grounded state and support status, honest when unknown. */
+export function landingStateOf(
+  bot: MinecraftActionBotView,
+  feet: MinecraftActionVec3 | null
+): {
+  readonly onGround: boolean | null;
+  readonly supportStatus: string | null;
+} {
+  const entity = isRecord(bot.entity) ? bot.entity : null;
+  const onGround =
+    entity !== null && typeof entity.onGround === "boolean"
+      ? entity.onGround
+      : null;
+  const supportPosition =
+    feet === null
+      ? null
+      : {
+          x: Math.floor(feet.x),
+          y: Math.floor(feet.y + 0.05) - 1,
+          z: Math.floor(feet.z),
+        };
+  const support =
+    supportPosition === null ? null : readBlock(bot, supportPosition);
+  return {
+    onGround,
+    supportStatus: support === null ? null : support.status,
+  };
+}
+
 export function selfEyePosition(bot: MinecraftActionBotView): MinecraftActionVec3 | null {
   const entity = isRecord(bot.entity) ? bot.entity : null;
   if (!entity) return null;

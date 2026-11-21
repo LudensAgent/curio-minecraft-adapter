@@ -243,6 +243,59 @@ test("walk_waypoints appends a window prepared during the walk", async () => {
   await adapter.shutdown();
 });
 
+test("walk_waypoints brakes before an unready window using measured or fallback speed", async () => {
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly margin: number;
+    readonly prepare: (bot: Awaited<ReturnType<typeof startActionAdapter>>) => void;
+  }> = [
+    {
+      name: "measured speed",
+      margin: 0.8,
+      prepare: (bot) => {
+        bot.entity.velocity = { x: 0, y: 0, z: 0.2 };
+      },
+    },
+    {
+      name: "unreadable speed",
+      margin: 0.75,
+      prepare: (bot) => {
+        delete bot.entity.velocity;
+      },
+    },
+  ];
+  for (const entry of cases) {
+    const transport = createActionTransport({
+      blocks: floor({ x: 0, z: 0 }, { x: 0, z: 7 }),
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    entry.prepare(bot);
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [
+        { x: 0.5, y: 64, z: 2.5 },
+        { x: 0.5, y: 64, z: 4.5 },
+      ],
+      maxDurationMs: 4_000,
+      nextWindow: () => new Promise(() => {}),
+    });
+    assert.equal(result.status, "partial", `${entry.name}: ${result.summary}`);
+    assert.equal(result.stopReason, "next_window_not_ready", entry.name);
+    // The body stops within one 0.2-block poll of the applied margin.
+    const shortfall = 4.5 - bot.getPosition().z;
+    assert.ok(
+      shortfall >= entry.margin - 0.25,
+      `${entry.name}: ${JSON.stringify(bot.getPosition())}`
+    );
+    assert.ok(
+      shortfall <= entry.margin + 0.05,
+      `${entry.name}: ${JSON.stringify(bot.getPosition())}`
+    );
+    await adapter.shutdown();
+  }
+});
+
 test("walk_waypoints stops at the window end when the next window is late", async () => {
   const transport = createActionTransport({
     blocks: floor({ x: 0, z: 0 }, { x: 0, z: 7 }),
