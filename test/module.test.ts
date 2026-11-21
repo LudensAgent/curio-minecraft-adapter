@@ -41,9 +41,11 @@ test("the production module declares the package identity and connection schema"
   assert.equal(minecraftAdapterModule.descriptor.adapterId, "minecraft-mineflayer");
   assert.equal(minecraftAdapterModule.descriptor.gameId, "minecraft");
   assert.equal(minecraftAdapterModule.descriptor.runtimeVersion, "0.1.0");
+  // The checkout may be a linked worktree, so accept any path segment
+  // between the package directory and its assets.
   assert.match(
     minecraftAdapterModule.packageRoot.href,
-    /curio-minecraft-adapter\/assets\/$/
+    /curio-minecraft-adapter\/.*assets\/$/
   );
   const schema = minecraftAdapterModule.connectionSchema as {
     required: readonly string[];

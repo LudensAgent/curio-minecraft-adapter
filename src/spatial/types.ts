@@ -36,6 +36,12 @@ export interface MinecraftSpatialWorldConfig {
   /** Reset/rollback generation. Different generations never share facts. */
   readonly generation: string;
   /**
+   * Trusted L3 world key. Echoed into the spatial scope so composition's P7
+   * identity check sees the same world key it supplied. Never inferred from
+   * host/port.
+   */
+  readonly worldKey?: string;
+  /**
    * The adapter's trusted `worldIdentity` value. Snapshots whose
    * `worldIdentity` differs are rejected, which keeps an owner bound to the
    * composition-provided world.

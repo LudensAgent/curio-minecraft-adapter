@@ -107,6 +107,10 @@ export function resolveSpatialConfig(
   const worldId = requireNonEmpty(world.worldId, "world.worldId");
   const generation = requireNonEmpty(world.generation, "world.generation");
   requireNonEmpty(world.adapterWorldIdentity, "world.adapterWorldIdentity");
+  const worldKey =
+    world.worldKey === undefined
+      ? undefined
+      : requireNonEmpty(world.worldKey, "world.worldKey");
   requireEpoch(config.sourceEpoch, "sourceEpoch");
   const gameVersion =
     config.gameVersion === undefined
@@ -148,6 +152,7 @@ export function resolveSpatialConfig(
     world: Object.freeze({
       worldId,
       generation,
+      ...(worldKey === undefined ? {} : { worldKey }),
       adapterWorldIdentity: world.adapterWorldIdentity,
     }),
     backendWorldId: deriveBackendWorldId(worldId, generation),
@@ -200,6 +205,7 @@ function sharedIdentity(
   readonly sourceId: string;
   readonly adapterId: string;
   readonly packageId: string;
+  readonly worldKey?: string;
   readonly environmentRevision?: string;
   readonly environmentBindingId?: string;
 } {
@@ -207,6 +213,9 @@ function sharedIdentity(
     gameId: MINECRAFT_SPATIAL_GAME_ID,
     gameVersion: config.gameVersion,
     sourceId: MINECRAFT_SPATIAL_SOURCE_ID,
+    ...(config.world.worldKey === undefined
+      ? {}
+      : { worldKey: config.world.worldKey }),
     adapterId: MINECRAFT_SPATIAL_SOURCE_ID,
     packageId: MINECRAFT_SPATIAL_PACKAGE_ID,
     ...(config.environmentRevision === undefined

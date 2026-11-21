@@ -497,3 +497,219 @@ test("a removed or displaced target stops being presented as current", async () 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Run observations separate seen entities from heard protocol sounds", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-run-"));
+  const run = createActionTransport(botOptions());
+  try {
+    const { host, lease } = await startHost(directory, run, {
+      entities: { ...ENTITIES, validityMs: 10_000 },
+      sound: { buffer: { capacity: 8, validForMs: 10_000, dedupeWindowMs: 100 } },
+    });
+    await waitFor(
+      () => host.readPerceptionSummary().entityStatus === "fresh",
+      "the entity scan"
+    );
+    run.bots[0]!.emit(
+      "soundEffectHeard",
+      "minecraft:entity.ghast.scream",
+      { x: 10, y: 64, z: -10 },
+      1,
+      1
+    );
+    await waitFor(
+      () => host.readPerceptionSummary().soundStatus === "fresh",
+      "the sound"
+    );
+    const observations = host.readRunObservations();
+    assert.equal(observations.length, 2);
+    const seen = observations.find((entry) =>
+      entry.summary.startsWith("Seen entities")
+    );
+    const heard = observations.find((entry) =>
+      entry.summary.startsWith("Heard protocol sounds")
+    );
+    assert.ok(seen);
+    assert.ok(heard);
+    assert.match(seen.summary, /cow/);
+    assert.equal(seen.summary.includes("Seen entities: "), true);
+    assert.match(heard.summary, /minecraft:entity\.ghast\.scream/);
+    assert.match(heard.summary, /named_sound/);
+    // No SDK entity id or raw entity list leaks into the model-facing text.
+    assert.equal(seen.summary.includes("\"id\""), false);
+    assert.equal(seen.summary.includes("entityId"), false);
+    assert.equal(observations.filter((entry) => entry.id === seen.id).length, 1);
+    assert.notEqual(seen.id, heard.id);
+    assert.equal(seen.observedAt > 0, true);
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Run observations omit stale, unavailable and disabled evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-run-stale-"));
+  const run = createActionTransport(botOptions());
+  try {
+    const { host, lease } = await startHost(directory, run, {
+      entities: { ...ENTITIES, validityMs: 20 },
+      sound: SOUND,
+    });
+    await waitFor(
+      () => host.readPerceptionSummary().entityStatus === "fresh",
+      "the entity scan"
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(host.readPerceptionSummary().entityStatus, "stale");
+    assert.equal(host.readRunObservations().length, 0);
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Run observations omit unavailable entity evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-run-unavailable-"));
+  const run = createActionTransport({ ...botOptions(), dimension: "unknown" });
+  try {
+    const { host, lease } = await startHost(directory, run, {
+      entities: ENTITIES,
+    });
+    try {
+      await waitFor(
+        () =>
+          (host.readPerceptionDiagnostics().entityScheduler?.skipped ?? 0) >=
+          1,
+        "the skipped entity scan"
+      );
+      const summary = host.readPerceptionSummary();
+      assert.equal(summary.entityStatus, "unavailable");
+      assert.deepEqual(host.readRunObservations(), []);
+    } finally {
+      await lease.gameAdapterPort.shutdown?.().catch(() => undefined);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Run observations omit empty, disconnected and scope-changed evidence", async () => {
+  const emptyDirectory = await mkdtemp(join(tmpdir(), "perception-host-run-empty-"));
+  const emptyRun = createActionTransport(botOptions());
+  try {
+    const { host, lease } = await startHost(emptyDirectory, emptyRun, {
+      sound: SOUND,
+    });
+    assert.equal(host.readPerceptionSummary().soundStatus, "empty");
+    assert.deepEqual(host.readRunObservations(), []);
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(emptyDirectory, { recursive: true, force: true });
+  }
+
+  const scopeDirectory = await mkdtemp(join(tmpdir(), "perception-host-run-scope-"));
+  const scopeRun = createActionTransport(botOptions());
+  try {
+    const { host, lease } = await startHost(scopeDirectory, scopeRun, {
+      entities: ENTITIES,
+      sound: SOUND,
+    });
+    await waitFor(
+      () => host.readPerceptionSummary().entityStatus === "fresh",
+      "the entity scan"
+    );
+    scopeRun.bots[0]!.emit(
+      "soundEffectHeard",
+      "minecraft:entity.cow.ambient",
+      { x: 1, y: 64, z: -1 },
+      1,
+      1
+    );
+    await waitFor(
+      () => host.readPerceptionSummary().soundStatus === "fresh",
+      "the sound"
+    );
+    scopeRun.bots[0]!.game = { dimension: "the_nether", minY: 0, height: 256 };
+    scopeRun.bots[0]!.emit("game");
+    await waitFor(
+      () => host.readPerceptionSummary().soundStatus !== "fresh",
+      "the cleared sound"
+    );
+    assert.equal(
+      host
+        .readRunObservations()
+        .some((entry) => entry.summary.startsWith("Heard protocol sounds")),
+      false
+    );
+    scopeRun.bots[0]!.emit("end", "test-disconnect");
+    await waitFor(
+      () => host.readHealth().state === "disconnected",
+      "the disconnect"
+    );
+    assert.deepEqual(host.readRunObservations(), []);
+    await lease.gameAdapterPort.shutdown?.().catch(() => undefined);
+  } finally {
+    await rm(scopeDirectory, { recursive: true, force: true });
+  }
+});
+
+test("Run observations are empty when perception is disabled", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-run-off-"));
+  const run = createActionTransport(botOptions());
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: run.createBot,
+      spatial: false,
+    });
+    const host = (await module.createHost(
+      hostInput(directory)
+    )) as MinecraftAdapterHost;
+    assert.deepEqual(host.readRunObservations(), []);
+    await host.shutdown();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the Host reports the observed dimension and spatial epoch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-identity-"));
+  const run = createActionTransport(botOptions());
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: run.createBot,
+      spatial: true,
+    });
+    const host = (await module.createHost(
+      hostInput(directory)
+    )) as MinecraftAdapterHost;
+    const before = await host.readEnvironmentIdentity();
+    assert.equal(before.dimension, undefined);
+    assert.equal(before.spatialSourceEpoch, undefined);
+    const lease = host.openLease({ portId: "port", scopeId: "scope" });
+    const initialized =
+      lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => run.bots.length === 1, "the bot");
+    run.bots[0]!.emit("spawn");
+    await initialized;
+    const after = await host.readEnvironmentIdentity();
+    assert.equal(after.dimension, "overworld");
+    assert.equal(after.spatialSourceEpoch, "1");
+    assert.notEqual(after.sourceEpoch, after.spatialSourceEpoch);
+    const identity = host.readSpatialIdentity?.("overworld");
+    assert.equal(identity?.scope.spaceId, "overworld");
+    assert.equal(identity?.scope.worldId, MODULE_WORLD.worldId);
+    assert.equal(identity?.scope.generation, MODULE_WORLD.generation);
+    assert.equal(identity?.scope.worldKey, MODULE_WORLD.worldKey);
+    assert.equal(identity?.scope.sourceEpoch, "1");
+    assert.equal(identity?.scope.sourceId, "minecraft-mineflayer");
+    assert.equal(identity?.binding.worldId, MODULE_WORLD.worldId);
+    assert.equal(identity?.binding.sourceEpoch, "1");
+    assert.equal(
+      identity?.binding.environmentBindingId,
+      identity?.scope.environmentBindingId
+    );
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

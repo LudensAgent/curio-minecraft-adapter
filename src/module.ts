@@ -20,6 +20,8 @@ import type {
   AdapterHealth,
   AdapterHostInput,
   AdapterLease,
+  AdapterRunObservation,
+  AdapterSpatialIdentity,
   GameAdapterHost,
   GameAdapterModule,
 } from "@ludens/composition/adapter-module";
@@ -348,6 +350,24 @@ function describeVisibilityError(error: unknown): string {
     : String(error).slice(0, 512);
 }
 
+function formatEvidenceAge(ageMs: number): string {
+  return `${(Math.max(0, ageMs) / 1_000).toFixed(1)}s`;
+}
+
+function formatEntityObservation(
+  entity: MinecraftPerceptionSummaryEntity
+): string {
+  const direction = entity.sectorLabel ?? "direction unknown";
+  return `${entity.name} (${entity.type ?? "type unknown"}), ${direction}, ${entity.distanceBand} blocks, ${formatEvidenceAge(entity.ageMs)} ago`;
+}
+
+function formatSoundObservation(
+  sound: MinecraftPerceptionSummarySound
+): string {
+  const direction = sound.sectorLabel ?? "direction unknown";
+  return `${sound.label} (${sound.kind}), ${direction}, ${sound.distanceBand} blocks, ${formatEvidenceAge(sound.ageMs)} ago, x${sound.count}`;
+}
+
 function resolveVisibilityModuleOptions(
   input: MinecraftVisibilityModuleOptions | undefined
 ): ResolvedVisibilityOptions | undefined {
@@ -500,6 +520,8 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
   readVisibilityDiagnostics(): MinecraftVisibilityHostDiagnostics;
   /** Bounded current entities/sounds for composition's Run signals. */
   readPerceptionSummary(): MinecraftPerceptionSummary;
+  /** Fresh, in-scope entity and sound evidence for one Run. */
+  readRunObservations(): readonly AdapterRunObservation[];
   /** Entity scan and sound buffer diagnostics. */
   readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics;
 }
@@ -685,6 +707,19 @@ class Host implements MinecraftAdapterHost {
     return this.spatial;
   }
 
+  /**
+   * The adapter-owned scope and binding composition must echo for P7 reads.
+   * Both are captured together so the spatial owner's session token and
+   * numeric epoch cannot be paired across a rotation.
+   */
+  readSpatialIdentity(spaceId: string): AdapterSpatialIdentity | undefined {
+    if (this.spatial === undefined) return undefined;
+    return {
+      scope: this.spatial.createScope(spaceId),
+      binding: this.spatial.createWorldBinding(),
+    };
+  }
+
   private createSpatial(
     owner: MinecraftAdapter
   ): MinecraftSpatialMemory | undefined {
@@ -695,6 +730,7 @@ class Host implements MinecraftAdapterHost {
       world: {
         worldId: this.input.worldIdentity.worldId,
         generation: this.input.worldIdentity.generation,
+        worldKey: this.input.worldIdentity.worldKey,
         adapterWorldIdentity: identity.worldIdentity,
       },
       sourceEpoch: identity.sourceEpoch,
@@ -1437,6 +1473,53 @@ class Host implements MinecraftAdapterHost {
     );
   }
 
+  /**
+   * Reads the already-completed, bounded entity and sound evidence once per
+   * Run. It never scans, waits for disk, or mutates the buffers. Stale,
+   * out-of-scope, unavailable, and empty evidence is omitted so a previous
+   * Run's facts are never re-presented as current.
+   */
+  readRunObservations(): readonly AdapterRunObservation[] {
+    const summary = this.readPerceptionSummary();
+    if (!summary.enabled) return [];
+    const observations: AdapterRunObservation[] = [];
+    if (
+      (summary.entityStatus === "fresh" ||
+        summary.entityStatus === "partial") &&
+      summary.entities.length > 0
+    ) {
+      const coverage =
+        summary.entityStatus === "partial" ? " (partial coverage)" : "";
+      observations.push(
+        Object.freeze({
+          id: `minecraft:entities:${summary.capturedAt}`,
+          summary: `Seen entities${coverage}: ${summary.entities
+            .map(formatEntityObservation)
+            .join("; ")}`,
+          observedAt: Math.min(
+            ...summary.entities.map((entity) => entity.observedAt)
+          ),
+          source: MINECRAFT_ADAPTER_ID,
+        })
+      );
+    }
+    if (summary.soundStatus === "fresh" && summary.sounds.length > 0) {
+      observations.push(
+        Object.freeze({
+          id: `minecraft:sounds:${summary.capturedAt}`,
+          summary: `Heard protocol sounds: ${summary.sounds
+            .map(formatSoundObservation)
+            .join("; ")}`,
+          observedAt:
+            summary.capturedAt -
+            Math.min(...summary.sounds.map((sound) => sound.ageMs)),
+          source: MINECRAFT_ADAPTER_ID,
+        })
+      );
+    }
+    return Object.freeze(observations);
+  }
+
   readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics {
     return Object.freeze({
       entitiesEnabled: this.entityOptions !== undefined,
@@ -1575,11 +1658,21 @@ class Host implements MinecraftAdapterHost {
       gameId: MINECRAFT_GAME_ID,
       gameVersion: identity.gameVersion.value,
       environmentRevision: identity.environmentRevision,
+      // Missing evidence is not a dimension; omit it while unknown.
+      ...(identity.dimension === "unknown"
+        ? {}
+        : { dimension: identity.dimension }),
       // The fencing token is the owner's compound source epoch (it includes
       // the owner token), matching what the event source advertises.
       sourceEpoch:
         this.owner.eventSource.capabilities?.sourceEpoch ??
         String(identity.sourceEpoch),
+      // The adapter's spatial store fences reads with the numeric owner epoch
+      // inside the compound event token; composition uses this only for P7.
+      // Without an observed space there is no scope to describe.
+      ...(this.spatial === undefined || identity.dimension === "unknown"
+        ? {}
+        : { spatialSourceEpoch: String(identity.sourceEpoch) }),
     };
   }
 

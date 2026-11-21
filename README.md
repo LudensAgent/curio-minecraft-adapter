@@ -550,13 +550,13 @@ only. The public `MinecraftSpatialMemory` and `./spatial` contract are
 unchanged.
 
 Evidence is E1 (controlled geometry, budgets, scheduler and real spatial
-readback) and E3 (a separate process restores a checkpointed surface and a new
-observation refreshes it). P7 E2 and real Minecraft 1.20.1 E4 are **Not Run**:
-composition reads the environment identity before the Host is initialized, so
-`spatialFor()` receives `dimension: "unknown"`; and no server/JDK runtime is
-available in this workspace. The performance comparison against a real server
-and action load is also Not Run. The sampler therefore stays opt-in; enabling
-it by default needs that evidence.
+readback), E2 (a controlled Ludens Session assembled from the real Host, B08
+and adapter-owned dimension/scope reads the scanned voxel through the P7
+provider) and E3 (a separate process restores a checkpointed surface and a new
+observation refreshes it). Real Minecraft 1.20.1 E4 and the performance
+comparison against a real server and action load are **Not Run** because no
+server/JDK runtime is available in this workspace. The generic sampler
+therefore stays opt-in; the Minecraft deployment example enables it explicitly.
 
 ### Entity and sound perception (opt-in)
 
