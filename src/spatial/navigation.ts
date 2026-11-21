@@ -241,7 +241,7 @@ function mapTransition(transition: {
   });
 }
 
-function mapBoundary(boundary: {
+interface RawRouteBoundary {
   readonly from: MinecraftRouteVec3;
   readonly to: MinecraftRouteVec3;
   readonly status: string;
@@ -249,7 +249,10 @@ function mapBoundary(boundary: {
   readonly supportColumn?:
     | { readonly minY: number; readonly maxY: number }
     | undefined;
-}): MinecraftRouteBoundary {
+  readonly evidenceCells?: readonly MinecraftRouteVec3[] | undefined;
+}
+
+function mapBoundary(boundary: RawRouteBoundary): MinecraftRouteBoundary {
   return Object.freeze({
     from: frozenPoint(boundary.from),
     to: frozenPoint(boundary.to),
@@ -262,6 +265,11 @@ function mapBoundary(boundary: {
             minY: boundary.supportColumn.minY,
             maxY: boundary.supportColumn.maxY,
           }),
+    ...(boundary.evidenceCells === undefined || boundary.evidenceCells.length === 0
+      ? {}
+      : {
+          evidenceCells: Object.freeze(boundary.evidenceCells.map(frozenPoint)),
+        }),
   });
 }
 
@@ -643,33 +651,89 @@ export async function searchRouteCandidate(
     }
   }
 
-  // A candidate whose first transition rests on stale, expired,
-  // foreign-session or unobserved evidence is not a FOUND current route. Later
-  // transitions are re-verified by the coordinator before every segment.
-  const firstTransition = result.transitions[0];
+  // Every returned transition (full route or reachable prefix) must pass the
+  // body-footprint freshness/completeness gate; truncate at the first gap so a
+  // multi-cell walk window never discards valid earlier steps in a replan loop.
   let gatedStatus = result.status;
   let gatedReason = result.reason;
   let gatedTransitions = result.transitions;
   let gatedPoints = result.points;
   let gatedPrefix = result.prefix;
-  if (result.status === "FOUND" && firstTransition !== undefined) {
+  const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
+  const candidateSequence =
+    result.status === "FOUND"
+      ? result.transitions
+      : gatedStatus !== "CANCELLED" && gatedStatus !== "BUDGET_EXHAUSTED"
+        ? (gatedPrefix?.transitions ?? [])
+        : [];
+  for (let index = 0; index < candidateSequence.length; index += 1) {
+    const step = candidateSequence[index]!;
+    const sweepFrom = index === 0 ? bodyFeet : candidateSequence[index - 1]!.to;
     const gate = evidenceGate(
       runtime,
       dim,
-      firstTransition.kind,
-      bodyFeet,
-      firstTransition.to,
+      step.kind,
+      sweepFrom,
+      step.to,
       now,
       body.width,
-      body.height
+      body.height,
+      request.rules.shapeProvider
     );
-    if (gate !== null) {
-      gatedStatus = "INSUFFICIENT_EVIDENCE";
-      gatedReason = `route evidence is not current: ${gate.reasons[0]?.detail ?? gate.status}`;
-      gatedTransitions = [];
-      gatedPoints = [result.from];
+    if (gate === null) continue;
+    gatedStatus = "INSUFFICIENT_EVIDENCE";
+    gatedReason = `route evidence is not current: ${gate.reasons[0]?.detail ?? gate.status}`;
+    gatedTransitions = [];
+    gatedPoints = [result.from];
+    if (index === 0) {
       gatedPrefix = undefined;
+    } else {
+      const valid = candidateSequence.slice(0, index);
+      const endpoint = valid[valid.length - 1]!.to;
+      const distanceToTarget =
+        (request.goalMetric ?? "3d") === "horizontal"
+          ? Math.hypot(endpoint.x - target.x, endpoint.z - target.z)
+          : Math.hypot(
+              endpoint.x - target.x,
+              endpoint.y - target.y,
+              endpoint.z - target.z
+            );
+      gatedPrefix = {
+        endpoint,
+        points: [result.from, ...valid.map((entry) => entry.to)],
+        transitions: valid,
+        distanceToTarget,
+        atTarget: false,
+        atStart: false,
+      };
     }
+    const evidenceCells = gate.reasons.flatMap((entry) => entry.cells);
+    const sameEdge = (entry: RawRouteBoundary): boolean =>
+      Math.floor(entry.from.x) === Math.floor(step.from.x) &&
+      Math.floor(entry.from.y) === Math.floor(step.from.y) &&
+      Math.floor(entry.from.z) === Math.floor(step.from.z) &&
+      Math.floor(entry.to.x) === Math.floor(step.to.x) &&
+      Math.floor(entry.to.y) === Math.floor(step.to.y) &&
+      Math.floor(entry.to.z) === Math.floor(step.to.z);
+    const existingIndex = gatedBoundaries.findIndex(
+      (entry) => sameEdge(entry) && entry.status === gate.status
+    );
+    const existing =
+      existingIndex === -1 ? undefined : gatedBoundaries.splice(existingIndex, 1)[0];
+    const gateBoundary: RawRouteBoundary = {
+      from: step.from,
+      to: step.to,
+      status: gate.status,
+      reason: gatedReason,
+      ...(existing?.supportColumn === undefined
+        ? {}
+        : { supportColumn: existing.supportColumn }),
+      ...(evidenceCells.length === 0 ? {} : { evidenceCells }),
+    };
+    // Prepend the gating boundary so boundary selection always sees its
+    // exact evidenceCells ahead of lower-priority search boundaries.
+    gatedBoundaries.unshift(gateBoundary);
+    break;
   }
 
   if (
@@ -709,7 +773,7 @@ export async function searchRouteCandidate(
     points: Object.freeze(gatedPoints.map(frozenPoint)),
     transitions: Object.freeze(gatedTransitions.map(mapTransition)),
     cost: result.cost,
-    boundaries: Object.freeze(result.boundaries.map(mapBoundary)),
+    boundaries: Object.freeze(gatedBoundaries.map(mapBoundary)),
     prefix:
       gatedPrefix === undefined ? null : mapPrefix(gatedPrefix),
     corridorLimited: result.corridorLimited === true,
@@ -728,12 +792,55 @@ interface EvidenceGateFailure {
   readonly reasons: readonly MinecraftRouteTransitionReason[];
 }
 
+/** Positive-overlap boundary tolerance matching `curio-minecraft-3d-memory`. */
+const GATE_EPS = 1e-9;
+/** Standing jump apex matching `curio-minecraft-3d-memory`'s land transition envelope. */
+const GATE_JUMP_APEX = 1.25;
+
+interface GateAabb {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly minZ: number;
+  readonly maxZ: number;
+}
+
+function gateBodyAabb(
+  feet: MinecraftRouteVec3,
+  halfWidth: number,
+  bodyHeight: number
+): GateAabb {
+  return {
+    minX: feet.x - halfWidth,
+    maxX: feet.x + halfWidth,
+    minY: feet.y,
+    maxY: feet.y + bodyHeight,
+    minZ: feet.z - halfWidth,
+    maxZ: feet.z + halfWidth,
+  };
+}
+
+function gateUnionAabb(a: GateAabb, b: GateAabb): GateAabb {
+  return {
+    minX: Math.min(a.minX, b.minX),
+    maxX: Math.max(a.maxX, b.maxX),
+    minY: Math.min(a.minY, b.minY),
+    maxY: Math.max(a.maxY, b.maxY),
+    minZ: Math.min(a.minZ, b.minZ),
+    maxZ: Math.max(a.maxZ, b.maxZ),
+  };
+}
+
 /**
- * Cell-level freshness gate. The backend's walk evaluator does not compare a
- * cell's observation session with the active session, so evidence restored
- * from disk (whose FRESH bit survives a reload) could otherwise prove an OPEN
- * walk. This gate checks every body/support column the transition touches and
- * refuses to let old-session, stale or unobserved evidence become OPEN.
+ * Cell-level freshness gate. The backend's evaluators do not compare a cell's
+ * observation session with the active session, so evidence restored from disk
+ * (whose FRESH bit survives a reload) could otherwise prove an OPEN move.
+ *
+ * This gate mirrors `curio-minecraft-3d-memory`'s exact positive-overlap cell
+ * convention (`GATE_EPS`) and per-kind corridor geometry (separate legs for
+ * `step` and `drop` plus start/end support faces) and inspects only those
+ * neighbour cells actually consulted by `shapeProvider`.
  */
 function evidenceGate(
   runtime: SpatialReadRuntime,
@@ -743,84 +850,161 @@ function evidenceGate(
   to: MinecraftRouteVec3,
   now: number,
   bodyWidth: number,
-  bodyHeight: number
+  bodyHeight: number,
+  shapeProvider?: {
+    readonly resolve: (
+      state: { readonly name: string; readonly properties: Record<string, string> },
+      cell: MinecraftRouteVec3,
+      read: NeighborRead
+    ) => unknown;
+  }
 ): EvidenceGateFailure | null {
-  const horizontal = Math.hypot(to.x - from.x, to.z - from.z);
-  // 0.5-block sweep spacing keeps the full 0.6x1.8 footprint bounded while
-  // still covering the body edge; one horizontal halo cell covers shape
-  // provider neighbour reads.
-  const samples = Math.min(32, Math.max(1, Math.ceil(horizontal / 0.5)));
   const halfWidth = Math.max(0, bodyWidth) / 2;
-  const minFeetY = Math.min(from.y, to.y);
-  const maxFeetY = Math.max(from.y, to.y);
-  const verticalTop =
-    kind === "jump"
-      ? maxFeetY + 1.25 + bodyHeight
-      : maxFeetY + bodyHeight;
-  const verticalBottom = minFeetY - 1;
   const required = new Map<string, MinecraftRouteVec3>();
-  const optional = new Map<string, MinecraftRouteVec3>();
-  const makeCell = (x: number, y: number, z: number): MinecraftRouteVec3 =>
-    Object.freeze({ x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) });
-  for (let index = 0; index <= samples; index += 1) {
-    const t = samples === 0 ? 0 : index / samples;
-    const x = from.x + (to.x - from.x) * t;
-    const z = from.z + (to.z - from.z) * t;
-    const minX = Math.floor(x - halfWidth);
-    const maxX = Math.floor(x + halfWidth);
-    const minZ = Math.floor(z - halfWidth);
-    const maxZ = Math.floor(z + halfWidth);
+  let overflow = false;
+  const MAX_GATE_CELLS = 4096;
+
+  const addRange = (
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number,
+    minZ: number,
+    maxZ: number
+  ): void => {
+    if (overflow) return;
+    if (minX > maxX || minY > maxY || minZ > maxZ) return;
+    const count = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+    if (!Number.isSafeInteger(count) || count > MAX_GATE_CELLS) {
+      overflow = true;
+      return;
+    }
     for (let cx = minX; cx <= maxX; cx += 1) {
-      for (let cz = minZ; cz <= maxZ; cz += 1) {
-        for (
-          let cy = Math.floor(verticalBottom);
-          cy <= Math.floor(verticalTop);
-          cy += 1
-        ) {
-          const cell = makeCell(cx, cy, cz);
-          required.set(`${cell.x},${cell.y},${cell.z}`, cell);
+      for (let cy = minY; cy <= maxY; cy += 1) {
+        for (let cz = minZ; cz <= maxZ; cz += 1) {
+          const key = `${cx},${cy},${cz}`;
+          if (required.has(key)) continue;
+          if (required.size >= MAX_GATE_CELLS) {
+            overflow = true;
+            return;
+          }
+          required.set(key, Object.freeze({ x: cx, y: cy, z: cz }));
         }
       }
     }
-    // A shape provider may read one cell beyond the body footprint. Observed
-    // halo evidence must also be current; an unobserved halo cell is left to
-    // the geometry evaluator's own neighbour-gap handling instead of being
-    // treated as a required body cell.
-    for (let cx = minX - 1; cx <= maxX + 1; cx += 1) {
-      for (let cz = minZ - 1; cz <= maxZ + 1; cz += 1) {
-        for (
-          let cy = Math.floor(verticalBottom);
-          cy <= Math.floor(verticalTop);
-          cy += 1
-        ) {
-          const cell = makeCell(cx, cy, cz);
-          const key = `${cell.x},${cell.y},${cell.z}`;
-          if (!required.has(key)) optional.set(key, cell);
-        }
+  };
+
+  const addAabb = (aabb: GateAabb): void => {
+    addRange(
+      Math.floor(aabb.minX + GATE_EPS),
+      Math.floor(aabb.maxX - GATE_EPS),
+      Math.floor(aabb.minY + GATE_EPS),
+      Math.floor(aabb.maxY - GATE_EPS),
+      Math.floor(aabb.minZ + GATE_EPS),
+      Math.floor(aabb.maxZ - GATE_EPS)
+    );
+  };
+
+  const addSupport = (feet: MinecraftRouteVec3): void => {
+    addRange(
+      Math.floor(feet.x - halfWidth + GATE_EPS),
+      Math.floor(feet.x + halfWidth - GATE_EPS),
+      Math.floor(feet.y - GATE_EPS),
+      Math.floor(feet.y + GATE_EPS),
+      Math.floor(feet.z - halfWidth + GATE_EPS),
+      Math.floor(feet.z + halfWidth - GATE_EPS)
+    );
+  };
+
+  switch (kind) {
+    case "walk": {
+      addAabb(
+        gateUnionAabb(
+          gateBodyAabb(from, halfWidth, bodyHeight),
+          gateBodyAabb(to, halfWidth, bodyHeight)
+        )
+      );
+      const horizontal = Math.hypot(to.x - from.x, to.z - from.z);
+      const stepSize = Math.max(0.25, Math.min(0.5, bodyWidth > 0 ? bodyWidth / 2 : 0.5));
+      const samples = Math.max(1, Math.ceil(horizontal / stepSize));
+      if (samples > MAX_GATE_CELLS) {
+        overflow = true;
+        break;
       }
+      for (let index = 0; index <= samples && !overflow; index += 1) {
+        const t = index / samples;
+        addSupport({
+          x: from.x + (to.x - from.x) * t,
+          y: from.y + (to.y - from.y) * t,
+          z: from.z + (to.z - from.z) * t,
+        });
+      }
+      break;
+    }
+    case "step": {
+      const lifted = { x: from.x, y: to.y, z: from.z };
+      addAabb(
+        gateUnionAabb(
+          gateBodyAabb(from, halfWidth, bodyHeight),
+          gateBodyAabb(lifted, halfWidth, bodyHeight)
+        )
+      );
+      addAabb(
+        gateUnionAabb(
+          gateBodyAabb(lifted, halfWidth, bodyHeight),
+          gateBodyAabb(to, halfWidth, bodyHeight)
+        )
+      );
+      addSupport(from);
+      addSupport(to);
+      break;
+    }
+    case "drop": {
+      const ledge = { x: to.x, y: from.y, z: to.z };
+      addAabb(
+        gateUnionAabb(
+          gateBodyAabb(from, halfWidth, bodyHeight),
+          gateBodyAabb(ledge, halfWidth, bodyHeight)
+        )
+      );
+      addAabb(
+        gateUnionAabb(
+          gateBodyAabb(ledge, halfWidth, bodyHeight),
+          gateBodyAabb(to, halfWidth, bodyHeight)
+        )
+      );
+      addSupport(from);
+      addSupport(to);
+      break;
+    }
+    case "jump": {
+      // Matches `jumpEnvelope` in `curio-minecraft-3d-memory`: same-height
+      // parabolic arc anchored at `from.y` with apex `from.y + GATE_JUMP_APEX`.
+      addAabb({
+        minX: Math.min(from.x, to.x) - halfWidth,
+        maxX: Math.max(from.x, to.x) + halfWidth,
+        minY: from.y,
+        maxY: from.y + GATE_JUMP_APEX + bodyHeight,
+        minZ: Math.min(from.z, to.z) - halfWidth,
+        maxZ: Math.max(from.z, to.z) + halfWidth,
+      });
+      addSupport(from);
+      addSupport(to);
+      break;
+    }
+    case "ladder": {
+      addAabb(
+        gateUnionAabb(
+          gateBodyAabb(from, halfWidth, bodyHeight),
+          gateBodyAabb(to, halfWidth, bodyHeight)
+        )
+      );
+      break;
     }
   }
-  const staleCells: MinecraftRouteVec3[] = [];
-  const unknownCells: MinecraftRouteVec3[] = [];
-  for (const cell of required.values()) {
-    const view = runtime.map.cellAt(dim, cell.x, cell.y, cell.z);
-    if (!view.observed) {
-      unknownCells.push(cell);
-      continue;
-    }
-    if (!evidenceFresh(runtime, view.evidence) || view.evidence.validUntil < now) {
-      staleCells.push(cell);
-    }
-  }
-  for (const cell of optional.values()) {
-    const view = runtime.map.cellAt(dim, cell.x, cell.y, cell.z);
-    if (!view.observed) continue;
-    if (!evidenceFresh(runtime, view.evidence) || view.evidence.validUntil < now) {
-      staleCells.push(cell);
-    }
-  }
-  if (required.size + optional.size > 4096) {
-    return Object.freeze({
+
+  const capacityFailure = (): EvidenceGateFailure =>
+    Object.freeze({
       status: "INCOMPLETE" as const,
       reasons: Object.freeze([
         Object.freeze({
@@ -830,7 +1014,92 @@ function evidenceGate(
         }),
       ]),
     });
+
+  if (overflow || required.size > MAX_GATE_CELLS) {
+    return capacityFailure();
   }
+
+  const staleCells: MinecraftRouteVec3[] = [];
+  const staleKeys = new Set<string>();
+  const unknownCells: MinecraftRouteVec3[] = [];
+  const recordStale = (cell: MinecraftRouteVec3): void => {
+    const key = `${cell.x},${cell.y},${cell.z}`;
+    if (staleKeys.has(key)) return;
+    staleKeys.add(key);
+    staleCells.push(cell);
+  };
+  const copyState = (state: {
+    readonly name: string;
+    readonly properties: Readonly<Record<string, string>>;
+  }) => ({
+    name: state.name,
+    properties: { ...state.properties },
+  });
+
+  const neighborChecked = new Set<string>();
+  const neighborRead: NeighborRead = {
+    cell(nx, ny, nz) {
+      const pos = Object.freeze({ x: nx, y: ny, z: nz });
+      const key = `${nx},${ny},${nz}`;
+      if (!required.has(key) && !neighborChecked.has(key)) {
+        if (required.size + neighborChecked.size >= MAX_GATE_CELLS) {
+          overflow = true;
+          return { pos, kind: "unobserved" };
+        }
+        neighborChecked.add(key);
+      }
+      const view = runtime.map.cellAt(dim, nx, ny, nz);
+      if (!view.observed) {
+        return { pos, kind: "unobserved" };
+      }
+      const { evidence } = view;
+      const fresh = evidenceFresh(runtime, evidence);
+      const expired = evidence.validUntil < now;
+      if (!fresh || expired) {
+        recordStale(pos);
+      }
+      if (!evidence.observation.stateComplete) {
+        return { pos, kind: "incomplete" };
+      }
+      if (!fresh) {
+        return { pos, kind: "stale", reason: "session" };
+      }
+      if (expired) {
+        return { pos, kind: "stale", reason: "expired" };
+      }
+      return {
+        pos,
+        kind: "observed",
+        state: copyState(evidence.observation.state),
+      };
+    },
+  };
+
+  for (const cell of required.values()) {
+    if (overflow) break;
+    const view = runtime.map.cellAt(dim, cell.x, cell.y, cell.z);
+    if (!view.observed) {
+      unknownCells.push(cell);
+      continue;
+    }
+    const { evidence } = view;
+    if (!evidenceFresh(runtime, evidence) || evidence.validUntil < now) {
+      recordStale(cell);
+      continue;
+    }
+    if (shapeProvider !== undefined && evidence.observation.stateComplete) {
+      shapeProvider.resolve(
+        copyState(evidence.observation.state),
+        cell,
+        neighborRead
+      );
+    }
+  }
+
+  if (overflow) {
+    return capacityFailure();
+  }
+
   if (staleCells.length > 0) {
     return Object.freeze({
       status: "STALE" as const,
@@ -900,7 +1169,8 @@ export async function verifyRouteTransition(
       to,
       now,
       request.body.width,
-      request.body.height
+      request.body.height,
+      request.rules.shapeProvider
     );
     if (gate !== null) {
       return Object.freeze({

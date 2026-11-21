@@ -13,6 +13,7 @@ import type {
   MinecraftRouteBoundaryStatus,
   MinecraftRouteSearchResult,
 } from "../spatial/navigation-types.ts";
+import { project } from "./coordinates.ts";
 import type { MinecraftNavigationVec3 } from "./types.ts";
 
 export const MAX_BOUNDARY_OBSERVATION_CELLS = 16;
@@ -68,12 +69,11 @@ function withinCorridor(
   bearing: Bearing
 ): boolean {
   if (corridor === undefined) return true;
-  const sideX = -bearing.z;
-  const sideZ = bearing.x;
-  const lateral = Math.abs(
-    (stance.x + 0.5 - corridor.origin.x) * sideX +
-      (stance.z + 0.5 - corridor.origin.z) * sideZ
-  );
+  const { lateral } = project(corridor.origin, bearing, {
+    x: stance.x + 0.5,
+    y: 0,
+    z: stance.z + 0.5,
+  });
   return lateral <= corridor.maxLateral + 0.01;
 }
 
@@ -186,16 +186,27 @@ export function boundaryObservationCells(
     add({ x: stance.x, y: stance.y + 1, z: stance.z });
   };
 
+  // Explicit evidence-gate cells are prioritized first so a freshness or
+  // coverage rejection refreshes the exact voxels that blocked the edge.
+  if (boundary.evidenceCells !== undefined) {
+    for (const cell of boundary.evidenceCells) {
+      add(cellOf(cell));
+    }
+  }
+
   // The far stance decides whether the searched edge is open at all.
   addStance(to);
 
   // One stance beyond the boundary: this is the cell the old frontier probe
   // skipped, and the one that turns "unknown edge" into "known next stance".
-  addStance({
+  // The boundary itself is search-authorized; the stance beyond it is only
+  // read when it stays inside the delegated lateral corridor.
+  const beyond = {
     x: to.x + step.x,
     y: to.y + step.y,
     z: to.z + step.z,
-  });
+  };
+  if (withinCorridor(beyond, corridor, bearing)) addStance(beyond);
 
   // A boundary without a support surface needs the entire scanned column,
   // bounded to the remaining slots.

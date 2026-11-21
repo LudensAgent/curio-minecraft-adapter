@@ -995,6 +995,8 @@ export function stubNavigation(
     readonly stopReason?: string;
     readonly moveTo?: { x: number; y: number; z: number } | null;
     readonly after?: () => void;
+    readonly diagnostics?: readonly string[];
+    readonly summary?: string;
   } = {}
 ): {
   readonly requests: MinecraftTravelRequest[];
@@ -1077,8 +1079,8 @@ export function stubNavigation(
         evidence: { captureIds: [], actionIds: [], operationIds: [], spatialSearchRuns: [] },
         continuation: null,
         displacementUnknown: false,
-        diagnostics: [],
-        summary: status,
+        diagnostics: Object.freeze([...(options.diagnostics ?? [])]),
+        summary: options.summary ?? status,
       } as MinecraftTravelResult;
     },
   };

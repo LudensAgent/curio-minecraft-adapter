@@ -156,6 +156,56 @@ test("approach is unavailable without the B09 coordinator", async () => {
   assert.equal(result.stopReason, "navigation_unavailable");
 });
 
+test("approach preserves navigation diagnostics and failure detail in summary", async () => {
+  const cases = [
+    {
+      label: "budget exhausted",
+      status: "BUDGET_EXHAUSTED" as const,
+      stopReason: "maxReplans",
+      navSummary:
+        "travel_to BUDGET_EXHAUSTED (maxReplans); position=-805.34,89,-167.37; remaining=10.16; segments=1; detail=replans=2/2",
+      navDiagnostics: ["route invalidated: STALE: expired"],
+      expectedFragment: "replans=2/2",
+    },
+    {
+      label: "insufficient evidence",
+      status: "INSUFFICIENT_EVIDENCE" as const,
+      stopReason: "insufficient_evidence",
+      navSummary:
+        "travel_to INSUFFICIENT_EVIDENCE (insufficient_evidence); position=-805.59,89,-167.37; remaining=3.02; segments=0; detail=UNKNOWN: support-surface coverage incomplete",
+      navDiagnostics: ["no stale boundary available"],
+      expectedFragment: "UNKNOWN: support-surface coverage incomplete",
+    },
+  ];
+  for (const item of cases) {
+    const body = createCapabilityBody();
+    const navigation = stubNavigation(body, {
+      status: item.status,
+      stopReason: item.stopReason,
+      summary: item.navSummary,
+      diagnostics: item.navDiagnostics,
+    });
+    const result = await capabilities(body, { navigation }).approach({
+      delegationId: `approach-${item.stopReason}`,
+      target: { kind: "cell", position: { x: 3, y: 64, z: 0 } },
+    });
+    assert.ok(
+      result.summary.startsWith(`approach ${item.status}: ${item.stopReason}`),
+      `${item.label}: ${result.summary}`
+    );
+    assert.ok(
+      result.summary.includes(item.expectedFragment),
+      `${item.label}: expected "${item.expectedFragment}" in "${result.summary}"`
+    );
+    for (const line of item.navDiagnostics) {
+      assert.ok(
+        result.diagnostics.includes(line),
+        `${item.label}: missing diagnostic "${line}"`
+      );
+    }
+  }
+});
+
 test("descend lands only after measuring the requested support and feet cell", async () => {
   const body = createCapabilityBody({
     position: { x: 0.5, y: 64, z: 0.5 },

@@ -24,6 +24,7 @@ import {
 import { createActionTransport } from "./fixtures/action-owner.ts";
 import {
   MODULE_CONNECTION,
+  MODULE_IMPLEMENTATIONS,
   MODULE_WORLD,
   moduleHostInput,
 } from "./fixtures/module-catalog.ts";
@@ -211,6 +212,44 @@ test("the observation stream publishes a bounded batch for a subscriber", async 
       () => batches.length > before,
       "an observation refresh after an event"
     );
+
+    const beforeAction = batches.length;
+    const entityPosition = transport.bots[0]!.entity.position as {
+      x: number;
+      y: number;
+      z: number;
+    };
+    entityPosition.x = 12.5;
+    entityPosition.y = 70;
+    const lookIdentity = MODULE_IMPLEMENTATIONS.find(
+      (entry) => entry.identity.bindingKey === "minecraft-mineflayer/base/look"
+    )?.identity;
+    assert.ok(lookIdentity);
+    const lookImpl = await lease.skillAdapterPort.getBaseImplementation(
+      lookIdentity
+    );
+    assert.ok(lookImpl);
+    const lookResult = await lookImpl.invoke({
+      operationId: "op-look-refresh",
+      implementation: lookIdentity,
+      inputs: { yaw: 1.25, pitch: -0.1 },
+      reservedEffects: [],
+    });
+    assert.equal(lookResult.status, "completed");
+    await waitFor(
+      () => batches.length > beforeAction,
+      "an observation refresh after a base operation"
+    );
+    const latest = batches.at(-1)!;
+    const positionObs = latest.observations.find(
+      (entry) => entry.property.name === "self.position"
+    );
+    assert.ok(positionObs !== undefined && "value" in positionObs);
+    assert.deepEqual(positionObs.value, {
+      type: "json",
+      schemaId: "minecraft.vec3.v1",
+      value: { x: 12.5, y: 70, z: 0.5 },
+    });
     unsubscribe();
 
     await lease.gameAdapterPort.shutdown?.();

@@ -110,9 +110,11 @@ export interface MinecraftNavigationUsage {
   readonly searchRuns: number;
   readonly searchNodes: number;
   readonly searchEdges: number;
+  /** Search and boundary-observation block reads. */
   readonly surfaceReads: number;
   readonly sectionsPrepared: number;
   readonly verifications: number;
+  /** Frontier evidence attempts: boundary re-reads plus fallback probes. */
   readonly frontierProbes: number;
   readonly replans: number;
 }
@@ -360,6 +362,7 @@ export interface MinecraftExploreProgressReport {
   readonly verticalDelta: number;
   readonly changedCells: number;
   readonly changedSections: number;
+  /** Frontier evidence attempts: boundary re-reads plus fallback probes. */
   readonly frontierProbes: number;
 }
 

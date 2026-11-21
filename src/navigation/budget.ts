@@ -22,7 +22,7 @@ export const DEFAULT_NAVIGATION_LIMITS: MinecraftNavigationLimits = Object.freez
   maxSurfaceReads: 16_384,
   maxSections: 128,
   maxVerifications: 2048,
-  maxFrontierProbes: 32,
+  maxFrontierProbes: 64,
   maxReplans: 16,
   perSegmentTimeoutMs: 5000,
 });

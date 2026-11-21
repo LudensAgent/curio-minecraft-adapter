@@ -394,3 +394,381 @@ test("freshness covers the body footprint and edge neighbours, not only the cent
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("prefix first-step gating uses the positive-overlap fractional body sweep", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Radius-1 sampling around (-804.3, 90, -167.3725) covers x=-806..-804 and
+    // leaves x=-803 unobserved. At x=-804.3 (width 0.6), stepping to x=-803.3
+    // occupies [-803.6, -803.0], which touches x=-803 with zero overlap and
+    // therefore stays within observed x=-804; shifting to x=-804.2 overhangs
+    // into unobserved x=-803 by 0.1 blocks and stops at an UNKNOWN boundary.
+    await harness.observe(
+      flatWorldObservations({
+        minX: -806,
+        maxX: -804,
+        minZ: -169,
+        maxZ: -167,
+        floorY: 89,
+        airTop: 93,
+      })
+    );
+
+    const exactTouchFeet = { x: -804.3, y: 90, z: -167.37246969451752 };
+    const exactTouch = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: -796.3, y: 89, z: -168.5 },
+      body: { ...NAVIGATION_BODY, feet: exactTouchFeet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "near", radius: 2, coordinates: "continuous" },
+      goalMetric: "horizontal",
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(exactTouch.status, "INSUFFICIENT_EVIDENCE", exactTouch.reason);
+    assert.equal(
+      exactTouch.prefix?.transitions.length,
+      1,
+      JSON.stringify(exactTouch.prefix)
+    );
+    assert.equal(exactTouch.prefix?.transitions[0]?.to.x, -803.3);
+
+    const overhangFeet = { x: -804.2, y: 90, z: -167.37246969451752 };
+    const overhang = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: -796.2, y: 90, z: -167.37246969451752 },
+      body: { ...NAVIGATION_BODY, feet: overhangFeet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "near", radius: 2, coordinates: "continuous" },
+      goalMetric: "horizontal",
+      corridor: {
+        origin: overhangFeet,
+        bearing: { x: 1, z: 0 },
+        maxLateral: 0,
+      },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(overhang.status, "INSUFFICIENT_EVIDENCE", overhang.reason);
+    assert.equal(overhang.transitions.length, 0);
+    assert.equal(
+      overhang.prefix === null || overhang.prefix.transitions.length === 0,
+      true,
+      JSON.stringify(overhang.prefix)
+    );
+    assert.ok(
+      overhang.boundaries.some(
+        (boundary) =>
+          Math.floor(boundary.from.x) === -805 &&
+          boundary.status === "UNKNOWN"
+      ),
+      JSON.stringify(overhang.boundaries)
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("evidence gate uses two-leg step and drop envelopes without requiring buried cells or unused stale halos", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { createMinecraftSpatialMemory } = await import("../src/spatial/index.ts");
+  const {
+    ADAPTER_WORLD_IDENTITY,
+    EPOCH,
+    GENERATION,
+    SESSION_ID,
+    WORLD_ID,
+  } = await import("./fixtures/spatial-fixtures.ts");
+  const directory = await mkdtemp(join(tmpdir(), "ludens-nav-twoleg-"));
+  const config = {
+    databasePath: join(directory, "spatial.sqlite"),
+    sourceEpoch: EPOCH,
+    sessionId: SESSION_ID,
+    world: {
+      worldId: WORLD_ID,
+      generation: GENERATION,
+      adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+    },
+  };
+  const first = createMinecraftSpatialMemory(config);
+  const second = createMinecraftSpatialMemory(config);
+  try {
+    // Session 1 records an unrelated side-underground cell that will become
+    // previous-session stale after reopen.
+    await first.initialize();
+    await first.ingestSnapshot(
+      snapshotOf(
+        [
+          blockStateObservation({ x: -806, y: 88, z: -168 }, "grass_block", {}, {
+            observedAt: NAVIGATION_NOW - 10_000,
+          }),
+        ],
+        { capturedAt: NAVIGATION_NOW - 10_000 }
+      )
+    );
+    await first.checkpoint();
+    await first.close();
+
+    // Session 2 observes only the real surface geometry around (-804.3, 90, -167.3725):
+    // - standing cell (-805, 89, -168) is grass_block; buried (-805, 88, -168) is UNOBSERVED
+    // - north drop cell (-805, 88, -169) is grass_block with air at y=89..91
+    // - east hill cell (-804, 90, -168) is grass_block with air at y=91..92;
+    //   buried (-804, 89, -168) and (-803, 89, -168) are UNOBSERVED
+    await second.initialize();
+    const surfaceObs = [
+      // Standing column (-805, -168): support y=89, air y=90..92
+      blockStateObservation({ x: -805, y: 89, z: -168 }, "grass_block", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -805, y: 90, z: -168 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -805, y: 91, z: -168 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -805, y: 92, z: -168 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+      // North drop column (-805, -169): support y=88, air y=89..91
+      blockStateObservation({ x: -805, y: 88, z: -169 }, "grass_block", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -805, y: 89, z: -169 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -805, y: 90, z: -169 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -805, y: 91, z: -169 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+      // East step column (-804, -168): support y=90, air y=91..92 (no y=89!)
+      blockStateObservation({ x: -804, y: 90, z: -168 }, "grass_block", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -804, y: 91, z: -168 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+      blockStateObservation({ x: -804, y: 92, z: -168 }, "air", {}, { observedAt: NAVIGATION_NOW }),
+    ];
+    const report = await second.ingestSnapshot(
+      snapshotOf(surfaceObs, { capturedAt: NAVIGATION_NOW })
+    );
+    assert.equal(report.ok, true);
+
+    const feet = { x: -804.3, y: 90, z: -167.37246969451752 };
+    const rules = createMinecraftNavigationRules();
+
+    const dropVerdict = await second.verifyRouteTransition({
+      dim: NAVIGATION_DIM,
+      kind: "drop",
+      from: feet,
+      to: { x: -804.3, y: 89, z: -168.37246969451752 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules,
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(dropVerdict.status, "OPEN", JSON.stringify(dropVerdict.reasons));
+
+    const stepVerdict = await second.verifyRouteTransition({
+      dim: NAVIGATION_DIM,
+      kind: "step",
+      from: feet,
+      to: { x: -803.3, y: 91, z: -167.37246969451752 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules,
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(stepVerdict.status, "OPEN", JSON.stringify(stepVerdict.reasons));
+
+    const searchNorth = await second.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: -804.3, y: 90, z: -191.37246969451752 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules,
+      allowed: ["walk", "step", "drop", "jump"],
+      arrival: { kind: "near", radius: 0.75 },
+      goalMetric: "horizontal",
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(
+      searchNorth.prefix?.transitions[0]?.kind,
+      "drop",
+      JSON.stringify(searchNorth)
+    );
+
+    const searchEast = await second.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: -780.3, y: 90, z: -167.37246969451752 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules,
+      allowed: ["walk", "step", "drop", "jump"],
+      arrival: { kind: "near", radius: 0.75 },
+      goalMetric: "horizontal",
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(
+      searchEast.prefix?.transitions[0]?.kind,
+      "step",
+      JSON.stringify(searchEast)
+    );
+  } finally {
+    try {
+      await second.close();
+    } catch {
+      // A failed open leaves no session to close.
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("evidence gate forwards rejected gate cells onto the search boundary when a step fails freshness", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { createMinecraftSpatialMemory } = await import("../src/spatial/index.ts");
+  const {
+    ADAPTER_WORLD_IDENTITY,
+    EPOCH,
+    GENERATION,
+    SESSION_ID,
+    WORLD_ID,
+  } = await import("./fixtures/spatial-fixtures.ts");
+  const directory = await mkdtemp(join(tmpdir(), "ludens-nav-gate-cells-"));
+  const config = {
+    databasePath: join(directory, "spatial.sqlite"),
+    sourceEpoch: EPOCH,
+    sessionId: SESSION_ID,
+    world: {
+      worldId: WORLD_ID,
+      generation: GENERATION,
+      adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+    },
+  };
+  const first = createMinecraftSpatialMemory(config);
+  const second = createMinecraftSpatialMemory(config);
+  try {
+    await first.initialize();
+    await first.ingestSnapshot(
+      snapshotOf(
+        flatWorldObservations({
+          minX: 0,
+          maxX: 2,
+          minZ: -1,
+          maxZ: 1,
+          floorY: 63,
+          airTop: 66,
+        }),
+        { capturedAt: NAVIGATION_NOW }
+      )
+    );
+    await first.checkpoint();
+    await first.close();
+
+    await second.initialize();
+    // Target beyond observed x=2 so the search returns both a prefix (0->2)
+    // and an existing UNKNOWN boundary at x=2->3; the stale gate on step 0->1
+    // must prepend its STALE boundary (with evidenceCells) ahead of x=2->3.
+    const result = await second.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 4.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: createMinecraftNavigationRules(),
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "exact" },
+      budget: { maxPrepareSections: 4 },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(result.status, "INSUFFICIENT_EVIDENCE");
+    const firstBoundary = result.boundaries[0];
+    assert.equal(firstBoundary?.status, "STALE", JSON.stringify(result.boundaries));
+    assert.ok(
+      (firstBoundary?.evidenceCells?.length ?? 0) > 0,
+      JSON.stringify(firstBoundary)
+    );
+  } finally {
+    try {
+      await second.close();
+    } catch {
+      // A failed open leaves no session to close.
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("evidence gate handles jump apex, ladder, capacity overflow, and shapeProvider neighbor reads", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Observe floor at y=63 and air up to y=67 (jump apex from y=64 reaches
+    // 64 + 1.25 + 1.8 = 67.05 -> cell 67, leaving y=68 unobserved).
+    await harness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 2,
+        minZ: 0,
+        maxZ: 0,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const jump = await harness.memory.verifyRouteTransition({
+      dim: NAVIGATION_DIM,
+      kind: "jump",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 2.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(jump.status, "OPEN", JSON.stringify(jump.reasons));
+
+    // Ladder transition in an isolated column (x=5, z=0) checks only the
+    // vertical climb corridor without requiring unobserved y=63 below.
+    await harness.observe([
+      blockStateObservation({ x: 5, y: 64, z: 0 }, "ladder", { facing: "north" }, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 5, y: 65, z: 0 }, "ladder", { facing: "north" }, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 5, y: 66, z: 0 }, "ladder", { facing: "north" }, { observedAt: NAVIGATION_NOW + 1 }),
+    ]);
+    const ladder = await harness.memory.verifyRouteTransition({
+      dim: NAVIGATION_DIM,
+      kind: "ladder",
+      from: { x: 5.5, y: 64, z: 0.5 },
+      to: { x: 5.5, y: 65, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet: { x: 5.5, y: 64, z: 0.5 } },
+      rules: harness.rules,
+      clock: () => NAVIGATION_NOW + 1,
+    });
+    assert.equal(ladder.status, "OPEN", JSON.stringify(ladder.reasons));
+
+    // Oversized transition exceeds MAX_GATE_CELLS and returns INCOMPLETE (capacity).
+    const overflow = await harness.memory.verifyRouteTransition({
+      dim: NAVIGATION_DIM,
+      kind: "walk",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 5000.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      clock: () => NAVIGATION_NOW + 1,
+    });
+    assert.equal(overflow.status, "INCOMPLETE", JSON.stringify(overflow.reasons));
+    assert.equal(overflow.reasons[0]?.kind, "capacity");
+
+    // A shapeProvider that consults a neighbor via NeighborRead catches an
+    // expired neighbor without double-counting required cells.
+    await harness.observe([
+      blockStateObservation({ x: 0, y: 64, z: 1 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW - 120_000,
+      }),
+    ]);
+    const neighborRules = {
+      ...harness.rules,
+      shapeProvider: {
+        version: "test-neighbor-reader/v1",
+        resolve(
+          state: { readonly name: string; readonly properties: Record<string, string> },
+          cell: { readonly x: number; readonly y: number; readonly z: number },
+          read: { cell(x: number, y: number, z: number): unknown }
+        ) {
+          read.cell(cell.x, cell.y, cell.z); // already in required; must not double-count
+          read.cell(0, 64, 1); // expired side neighbor
+          return harness.rules.shapeProvider.resolve(state, cell, read as never);
+        },
+      },
+    };
+    const neighborStale = await harness.memory.verifyRouteTransition({
+      dim: NAVIGATION_DIM,
+      kind: "walk",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 1.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: neighborRules,
+      clock: () => NAVIGATION_NOW + 1,
+    });
+    assert.equal(neighborStale.status, "STALE", JSON.stringify(neighborStale.reasons));
+    assert.deepEqual(neighborStale.reasons[0]?.cells, [{ x: 0, y: 64, z: 1 }]);
+  } finally {
+    await harness.dispose();
+  }
+});

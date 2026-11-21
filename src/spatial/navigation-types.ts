@@ -106,6 +106,8 @@ export interface MinecraftRouteBoundary {
   readonly supportColumn?:
     | { readonly minY: number; readonly maxY: number }
     | undefined;
+  /** Specific cells that caused a freshness or coverage gate to reject this edge. */
+  readonly evidenceCells?: readonly MinecraftRouteVec3[] | undefined;
 }
 
 export interface MinecraftRoutePrefix {

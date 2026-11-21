@@ -30,6 +30,8 @@ export interface CapabilityResultView {
     readonly status: string;
     readonly stopReason?: string | null;
   }[];
+  /** True when a dispatched movement could not be measured back. */
+  readonly displacementUnknown?: boolean;
   readonly diagnostics?: readonly string[];
   readonly scope?: {
     readonly worldIdentity: string;
@@ -51,8 +53,15 @@ export interface CapabilityEnvironment {
 }
 
 export function capabilityActionStatus(
-  status: string
+  status: string,
+  options?: {
+    readonly dispatched?: boolean;
+    readonly displacementUnknown?: boolean;
+  }
 ): MinecraftActionStatus {
+  if (options?.displacementUnknown === true) {
+    return "unknown";
+  }
   if (status === "completed" || status === "ARRIVED" || status === "EXPLORED") {
     return "completed";
   }
@@ -62,8 +71,11 @@ export function capabilityActionStatus(
   if (status === "cancelled" || status === "CANCELLED") {
     return "cancelled";
   }
-  if (status === "unknown" || status === "INSUFFICIENT_EVIDENCE") {
+  if (status === "unknown") {
     return "unknown";
+  }
+  if (status === "INSUFFICIENT_EVIDENCE") {
+    return options?.dispatched === true ? "partial" : "rejected";
   }
   if (
     status === "blocked" ||
@@ -96,8 +108,11 @@ export function capabilityReceipt(
 ): MinecraftActionResult {
   const result = input.result;
   const scope = result.scope ?? null;
-  const status = capabilityActionStatus(result.status);
   const actionRefs = result.actions ?? [];
+  const status = capabilityActionStatus(result.status, {
+    dispatched: actionRefs.length > 0,
+    displacementUnknown: result.displacementUnknown,
+  });
   const evidenceRefs = [
     `capability:${input.operationId}`,
     ...(result.beforeCaptureId === null ||

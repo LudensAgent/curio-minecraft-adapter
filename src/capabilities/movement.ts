@@ -334,7 +334,22 @@ export async function approach(
     let status = mapNavigationStatus(navigationResult.status);
     let stopReason = navigationResult.stopReason;
     let distanceToTarget: number | null = null;
-    let summary = `approach ${navigationResult.status}: ${navigationResult.stopReason}`;
+    for (const line of navigationResult.diagnostics) {
+      diagnostics.push(line);
+    }
+    const navPrefix = `travel_to ${navigationResult.status} (${navigationResult.stopReason}); `;
+    const navDetail =
+      navigationResult.status === "ARRIVED"
+        ? ""
+        : navigationResult.summary.startsWith(navPrefix)
+          ? navigationResult.summary.slice(navPrefix.length)
+          : navigationResult.summary !== navigationResult.status
+            ? navigationResult.summary
+            : "";
+    let summary =
+      navDetail.length > 0
+        ? `approach ${navigationResult.status}: ${navigationResult.stopReason}; ${navDetail}`
+        : `approach ${navigationResult.status}: ${navigationResult.stopReason}`;
 
     if (targetEntityId !== null && navigationResult.status === "ARRIVED") {
       const current = after === null ? null : entityById(after, targetEntityId);

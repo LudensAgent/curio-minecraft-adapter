@@ -565,3 +565,278 @@ test("invalid edit authorization is rejected without physical effect", async () 
     await harness.dispose();
   }
 });
+
+test("fractional feet offset near cell boundary stops with insufficient evidence instead of maxReplans", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -806,
+        maxX: -804,
+        minZ: -169,
+        maxZ: -167,
+        floorY: 89,
+        airTop: 93,
+      })
+    );
+    const feet = { x: -804.3, y: 90, z: -167.37246969451752 };
+    const body = createFakeBody({
+      position: feet,
+      solid: (_x, y) => y === 89,
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const travel = await navigation.travelTo({
+      delegationId: "op-approach-fractional",
+      target: { kind: "feet", position: { x: -796.3, y: 89, z: -168.5 } },
+      arrival: { kind: "near", radius: 2, metric: "horizontal" },
+    });
+    assert.equal(travel.status, "INSUFFICIENT_EVIDENCE", travel.summary);
+    assert.equal(travel.stopReason, "insufficient_evidence", travel.summary);
+    // Exact boundary contact (x=-803.3 + 0.3 = -803.0) stays within observed
+    // x=-804, so travelTo advances one verified segment and stops cleanly at
+    // the unobserved x=-803 frontier instead of burning maxReplans.
+    assert.equal(travel.segments.length, 1, travel.summary);
+    assert.equal(travel.budget.used.replans, 1, travel.summary);
+
+    const explore = await navigation.exploreToward({
+      delegationId: "op-explore-fractional",
+      direction: "E",
+      distance: 4,
+      maxLateral: 1,
+    });
+    assert.equal(explore.status, "STOPPED", explore.summary);
+    assert.equal(explore.stopReason, "distance_met");
+    assert.ok(explore.progress.along >= 3.5, explore.summary);
+    assert.ok(
+      explore.budget.used.replans <= explore.segments.length,
+      explore.summary
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("travelTo refreshes stale observed boundary cells without exploring unknown terrain", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Seed a 3-block floor observed 120 seconds before the travel clock so the
+    // cells exist in memory but have passed their 60s freshness horizon.
+    const staleAt = NAVIGATION_NOW - 120_000;
+    const staleObservations = flatWorldObservations({
+      minX: 0,
+      maxX: 2,
+      minZ: -1,
+      maxZ: 1,
+      floorY: 63,
+      airTop: 66,
+    }).map((item) => Object.freeze({ ...item, observedAt: staleAt }));
+    await harness.observe(staleObservations);
+
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y) => x >= 0 && x <= 2 && y === 63,
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+
+    const refreshed = await navigation.travelTo({
+      delegationId: "travel-refresh-stale",
+      target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(refreshed.status, "ARRIVED", refreshed.summary);
+    assert.ok(body.calls.sampledCells > 0, "expected stale boundary re-read");
+    assert.equal(refreshed.segments.length, 1, refreshed.summary);
+
+    // Beyond x=2 is genuinely unobserved (UNKNOWN); travelTo refreshes only the
+    // remaining stale x=2 column, advances to x=2.5, and stops at x=3 without
+    // probing unobserved cells.
+    const unknownTarget = await navigation.travelTo({
+      delegationId: "travel-never-explores-unknown",
+      target: { kind: "feet", position: { x: 6.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(unknownTarget.status, "INSUFFICIENT_EVIDENCE", unknownTarget.summary);
+    assert.match(unknownTarget.summary, /detail=/, unknownTarget.summary);
+
+    // Repeating from the now-fresh x=2.5 frontier toward unobserved x=6.5 must
+    // perform zero boundary samples.
+    const sampledAtUnknownFrontier = body.calls.sampledCells;
+    const repeatedAtUnknown = await navigation.travelTo({
+      delegationId: "travel-unknown-frontier-no-probe",
+      target: { kind: "feet", position: { x: 6.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(
+      repeatedAtUnknown.status,
+      "INSUFFICIENT_EVIDENCE",
+      repeatedAtUnknown.summary
+    );
+    assert.equal(
+      body.calls.sampledCells,
+      sampledAtUnknownFrontier,
+      "travelTo must not probe unobserved UNKNOWN cells"
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("travelTo selects a STALE boundary ahead of UNKNOWN boundaries and samples only stale cells", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Only (0,63..66,0) and (1,63..66,0) are observed, and stale (120s old).
+    // (2,*,0) and side columns z=+-1 are completely unobserved (UNKNOWN).
+    const staleAt = NAVIGATION_NOW - 120_000;
+    const staleObservations = flatWorldObservations({
+      minX: 0,
+      maxX: 1,
+      minZ: 0,
+      maxZ: 0,
+      floorY: 63,
+      airTop: 66,
+    }).map((item) => Object.freeze({ ...item, observedAt: staleAt }));
+    await harness.observe(staleObservations);
+
+    const sampledCoords: { x: number; y: number; z: number }[] = [];
+    const base = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (_x, y) => y === 63,
+    });
+    const body = {
+      ...base,
+      captureSnapshot: (
+        options?: Parameters<typeof base.captureSnapshot>[0]
+      ) => {
+        if (options?.sampleCells !== undefined) {
+          sampledCoords.push(...options.sampleCells);
+        }
+        return base.captureSnapshot(options);
+      },
+    };
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+
+    const result = await navigation.travelTo({
+      delegationId: "travel-stale-only-cells",
+      target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.ok(sampledCoords.length > 0, "expected stale boundary sampling");
+    for (const cell of sampledCoords) {
+      assert.ok(
+        cell.x >= 0 && cell.x <= 1 && cell.z === 0,
+        `travelTo must not sample unobserved side/beyond cell (${cell.x},${cell.y},${cell.z})`
+      );
+    }
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("exploreToward reports BLOCKED unsupported_route instead of unknown_boundary when drop is disallowed", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Player stands on a 1-block high ledge at (0,64,0); east is blocked by a
+    // 2-block wall at x=1, while N/S/W drop 1 block to y=63 so BLOCKED and
+    // UNSUPPORTED boundaries coexist (matching the real-world ledge layout).
+    const observations = [
+      ...flatWorldObservations({
+        minX: -2,
+        maxX: 2,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 62,
+        airTop: 66,
+      }),
+      blockStateObservation({ x: 0, y: 63, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 1, y: 63, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 1, y: 64, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 1, y: 65, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+    ];
+    await harness.observe(observations);
+
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) =>
+        y === 62 ||
+        (x === 0 && y === 63 && z === 0) ||
+        (x === 1 && y >= 63 && y <= 65 && z === 0),
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 1,
+    });
+
+    const withoutDrop = await navigation.exploreToward({
+      delegationId: "explore-no-drop-ledge",
+      direction: "W",
+      distance: 4,
+      maxLateral: 2,
+      allowedModes: ["walk", "step", "jump"],
+      unknownFrontierPolicy: "probe",
+    });
+    assert.equal(withoutDrop.status, "BLOCKED", withoutDrop.summary);
+    assert.equal(withoutDrop.stopReason, "unsupported_route", withoutDrop.summary);
+    assert.match(
+      withoutDrop.summary,
+      /detail=UNSUPPORTED:.*drop is outside the requested movement kinds/i,
+      withoutDrop.summary
+    );
+
+    const withDrop = await navigation.exploreToward({
+      delegationId: "explore-with-drop-ledge",
+      direction: "W",
+      distance: 2,
+      maxLateral: 1,
+      allowedModes: ["walk", "step", "drop", "jump"],
+      unknownFrontierPolicy: "probe",
+    });
+    assert.equal(withDrop.status, "STOPPED", withDrop.summary);
+    assert.equal(withDrop.stopReason, "distance_met", withDrop.summary);
+    assert.doesNotMatch(
+      withDrop.summary,
+      /; detail=/,
+      `normal distance_met stop must not leak an earlier detail: ${withDrop.summary}`
+    );
+    assert.ok(withDrop.progress.along >= 1.5, withDrop.summary);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("navigation non-success summaries include actionable budget or boundary detail", async () => {
+  const { harness, navigation } = await setup();
+  try {
+    const budgetStop = await navigation.travelTo({
+      delegationId: "travel-budget-detail",
+      target: { kind: "feet", position: { x: 6.5, y: 64, z: 0.5 } },
+      budget: { maxDistance: 0.5 },
+    });
+    assert.equal(budgetStop.status, "BUDGET_EXHAUSTED", budgetStop.summary);
+    assert.equal(budgetStop.stopReason, "maxDistance");
+    assert.match(budgetStop.summary, /detail=.*distance=/, budgetStop.summary);
+  } finally {
+    await harness.dispose();
+  }
+});

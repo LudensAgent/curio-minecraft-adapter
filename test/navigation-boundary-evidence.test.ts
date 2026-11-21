@@ -13,7 +13,8 @@ function boundary(
   from: { x: number; y: number; z: number },
   to: { x: number; y: number; z: number },
   status: MinecraftRouteBoundary["status"] = "UNKNOWN",
-  supportColumn?: { minY: number; maxY: number }
+  supportColumn?: { minY: number; maxY: number },
+  evidenceCells?: readonly { x: number; y: number; z: number }[]
 ): MinecraftRouteBoundary {
   return Object.freeze({
     from,
@@ -21,6 +22,7 @@ function boundary(
     status,
     reason: "fixture boundary",
     ...(supportColumn === undefined ? {} : { supportColumn }),
+    ...(evidenceCells === undefined ? {} : { evidenceCells }),
   });
 }
 
@@ -79,6 +81,15 @@ const CELL_CASES: readonly CellCase[] = [
     length: 9,
   },
   {
+    name: "beyond stance outside the lateral corridor is skipped",
+    boundary: boundary({ x: 0, y: 64, z: 0 }, { x: 1, y: 64, z: 1 }),
+    bearing: { x: 1, z: 0 },
+    corridor: { origin: { x: 0.5, y: 64, z: 0.5 }, maxLateral: 1 },
+    includes: ["1,64,1", "1,64,0", "0,64,1", "0,64,0"],
+    excludes: ["2,64,2"],
+    length: 12,
+  },
+  {
     name: "missing support reads down to the scanned bottom",
     boundary: boundary(
       { x: 0, y: 64, z: 0 },
@@ -103,6 +114,23 @@ const CELL_CASES: readonly CellCase[] = [
     bearing: { x: 0, z: 1 },
     includes: ["0,63,0", "0,64,0", "0,65,0", "0,64,1", "0,63,1", "0,65,1"],
     length: 12,
+  },
+  {
+    name: "gate evidenceCells are prioritized ahead of the generic stencil",
+    boundary: boundary(
+      { x: 0, y: 64, z: 0 },
+      { x: 1, y: 65, z: 0 },
+      "UNKNOWN",
+      undefined,
+      [
+        { x: 0, y: 66, z: 0 },
+        { x: 1, y: 67, z: 0 },
+      ]
+    ),
+    bearing: { x: 1, z: 0 },
+    corridor: { origin: { x: 0.5, y: 64, z: 0.5 }, maxLateral: 1 },
+    includes: ["0,66,0", "1,67,0", "1,64,0", "1,65,0", "1,66,0"],
+    length: MAX_BOUNDARY_OBSERVATION_CELLS,
   },
 ];
 
@@ -133,11 +161,35 @@ test("boundary observation cell sets are bounded and complete", () => {
       `${item.name}: cell count ${cells.length}`
     );
     assert.equal(
-      new Set(cells.map(key)).size,
+      keys.size,
       cells.length,
       `${item.name}: duplicate cells`
     );
   }
+  const gated = boundaryObservationCells({
+    boundary: boundary(
+      { x: 0, y: 64, z: 0 },
+      { x: 1, y: 65, z: 0 },
+      "UNKNOWN",
+      undefined,
+      [
+        { x: 0, y: 66, z: 0 },
+        { x: 1, y: 67, z: 0 },
+      ]
+    ),
+    bearing: { x: 1, z: 0 },
+    corridor: { origin: { x: 0.5, y: 64, z: 0.5 }, maxLateral: 1 },
+  });
+  assert.deepEqual(
+    gated.slice(0, 2).map(key),
+    ["0,66,0", "1,67,0"],
+    "evidenceCells must be placed ahead of the generic stencil"
+  );
+  assert.equal(
+    gated.some((cell) => key(cell) === "0,65,0"),
+    false,
+    "prioritizing evidenceCells displaces the tail of the near stance at the 16-cell cap"
+  );
 });
 
 test("boundary identity separates the same cells at a different status", () => {

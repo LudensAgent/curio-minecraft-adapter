@@ -535,7 +535,8 @@ function templateFor(
  */
 function bindImplementations(
   entries: readonly BaseSkillImplementation[],
-  templates: readonly MinecraftBaseTemplate[]
+  templates: readonly MinecraftBaseTemplate[],
+  onSettled?: () => void
 ): readonly MinecraftBaseActionImplementation[] {
   return entries.map((entry) => {
     const template = templateFor(templates, entry.identity);
@@ -547,7 +548,13 @@ function bindImplementations(
       ...(template.validateInputs === undefined
         ? {}
         : { validateInputs: template.validateInputs }),
-      invoke: template.invoke,
+      async invoke(request) {
+        try {
+          return await template.invoke(request);
+        } finally {
+          onSettled?.();
+        }
+      },
     };
   });
 }
@@ -854,7 +861,12 @@ class Host implements MinecraftAdapterHost {
     });
     const implementations = bindImplementations(
       this.input.baseImplementations.entries,
-      templates
+      templates,
+      () => {
+        if (this.connected && !this.closed) {
+          this.scheduleSnapshot();
+        }
+      }
     );
     const adapter = createMinecraftAdapter(
       {

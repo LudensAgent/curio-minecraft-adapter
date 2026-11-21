@@ -135,8 +135,9 @@ export interface MinecraftSnapshotOptions {
   readonly maxEntities?: number;
   /**
    * B09: sample a bounded 3D block neighbourhood around the standing body
-   * (0 = none, 1 = one horizontal cell, 2 = two). These are `local_sensor`
-   * samples, not a current-view visibility claim.
+   * (0 = none, 1 = one horizontal cell, 2 = two; vertically `dy = -2..+2` so
+   * adjacent one-block drops observe their landing support). These are
+   * `local_sensor` samples, not a current-view visibility claim.
    */
   readonly navigationSampleRadius?: 0 | 1 | 2;
   /**
@@ -1630,28 +1631,34 @@ export function captureMinecraftSnapshot(
       const baseX = Math.floor(position.x);
       const baseZ = Math.floor(position.z);
       let added = 0;
-      outer: for (let dx = -sampleRadius; dx <= sampleRadius; dx += 1) {
-        for (let dz = -sampleRadius; dz <= sampleRadius; dz += 1) {
-          for (let dy = -1; dy <= 2; dy += 1) {
-            if (added >= MAX_NAVIGATION_SAMPLES) break outer;
-            if (observations.length >= MAX_OBSERVATIONS) break outer;
-            const cell = Object.freeze({
-              x: baseX + dx,
-              y: feetY + dy,
-              z: baseZ + dz,
-            });
-            const key = `${cell.x},${cell.y},${cell.z}`;
-            if (sampled.has(key)) continue;
-            observations.push(
-              nearbyBlockObservation(
-                `world.nav_block.${key}`,
-                bot,
-                cell,
-                observedAt
-              )
-            );
-            sampled.add(key);
-            added += 1;
+      // Expand by horizontal Chebyshev ring so inner cells (including the
+      // body column and all radius-1 neighbours at dy=-2..+2) are always
+      // captured before outer ring cells reach MAX_NAVIGATION_SAMPLES.
+      outer: for (let ring = 0; ring <= sampleRadius; ring += 1) {
+        for (let dx = -ring; dx <= ring; dx += 1) {
+          for (let dz = -ring; dz <= ring; dz += 1) {
+            if (Math.max(Math.abs(dx), Math.abs(dz)) !== ring) continue;
+            for (let dy = -2; dy <= 2; dy += 1) {
+              if (added >= MAX_NAVIGATION_SAMPLES) break outer;
+              if (observations.length >= MAX_OBSERVATIONS) break outer;
+              const cell = Object.freeze({
+                x: baseX + dx,
+                y: feetY + dy,
+                z: baseZ + dz,
+              });
+              const key = `${cell.x},${cell.y},${cell.z}`;
+              if (sampled.has(key)) continue;
+              observations.push(
+                nearbyBlockObservation(
+                  `world.nav_block.${key}`,
+                  bot,
+                  cell,
+                  observedAt
+                )
+              );
+              sampled.add(key);
+              added += 1;
+            }
           }
         }
       }

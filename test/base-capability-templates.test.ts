@@ -56,7 +56,7 @@ test("capability status maps to the receipt status without inventing success", (
     ["cancelled", "cancelled"],
     ["CANCELLED", "cancelled"],
     ["unknown", "unknown"],
-    ["INSUFFICIENT_EVIDENCE", "unknown"],
+    ["INSUFFICIENT_EVIDENCE", "rejected"],
     ["blocked", "rejected"],
     ["unavailable", "rejected"],
     ["NO_PATH", "rejected"],
@@ -98,6 +98,58 @@ test("capability status maps to the receipt status without inventing success", (
   assert.equal(unavailable.acceptedAt, null);
   assert.equal(unavailable.startedAt, null);
   assert.equal(unavailable.sdkOutcome, "not_invoked");
+
+  const boundaryCases = [
+    {
+      label: "insufficient evidence with no dispatched actions is rejected with known effects",
+      result: capabilityResult({
+        status: "INSUFFICIENT_EVIDENCE",
+        stopReason: "unknown_boundary",
+        actions: [],
+        displacementUnknown: false,
+      }),
+      expectedStatus: "rejected",
+      expectedEffectsKnown: true,
+      expectedStarted: false,
+    },
+    {
+      label: "insufficient evidence after measured partial movement is partial with known effects",
+      result: capabilityResult({
+        status: "INSUFFICIENT_EVIDENCE",
+        stopReason: "unknown_boundary",
+        actions: [{ actionId: "a-step", status: "completed" }],
+        displacementUnknown: false,
+      }),
+      expectedStatus: "partial",
+      expectedEffectsKnown: true,
+      expectedStarted: true,
+    },
+    {
+      label: "unmeasured post-dispatch displacement stays unknown with effectsKnown false",
+      result: capabilityResult({
+        status: "BLOCKED",
+        stopReason: "post_measure_unavailable",
+        actions: [{ actionId: "a-step", status: "unknown" }],
+        displacementUnknown: true,
+      }),
+      expectedStatus: "unknown",
+      expectedEffectsKnown: false,
+      expectedStarted: true,
+    },
+  ] as const;
+  for (const entry of boundaryCases) {
+    const mapped = capabilityReceipt({
+      operationId: "op-boundary",
+      result: entry.result,
+      environment: ENVIRONMENT,
+      now: NOW,
+      inputs: {},
+      reservedEffects: [],
+    });
+    assert.equal(mapped.status, entry.expectedStatus, entry.label);
+    assert.equal(mapped.effectsKnown, entry.expectedEffectsKnown, entry.label);
+    assert.equal(mapped.startedAt !== null, entry.expectedStarted, entry.label);
+  }
 });
 
 test("navigation templates delegate the exact target and project progress", async () => {

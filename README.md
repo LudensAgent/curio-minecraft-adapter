@@ -254,7 +254,10 @@ surface, and the B06 durable operation ledger:
   stance that satisfies the original exact/near/reach predicate. `exploreToward`
   requires a caller-supplied bearing and lateral authorization, treats the
   unknown frontier as a probe target rather than an open path, and never
-  changes direction on its own. Reaching the requested distance is reported as
+  changes direction on its own. Before falling back to that probe it re-reads
+  the reachable search boundary's unresolved cells (at most 16, including the
+  stance beyond the edge) and re-searches only when the read changed evidence;
+  these reads share the cumulative frontier-probe and surface-read budgets. Reaching the requested distance is reported as
   a real `STOPPED/distance_met`, not as exploration success; `EXPLORED` is
   reserved for `until-visible`, which currently requires the crosshair target
   (`view.target_entity`, `current_view`). A nearby `local_sensor` entity alone

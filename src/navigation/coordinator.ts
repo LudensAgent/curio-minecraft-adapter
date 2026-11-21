@@ -96,9 +96,6 @@ import type {
 
 const MAX_SEGMENT_DISTANCE = 8;
 const MAX_WALK_WINDOW_CELLS = 8;
-/** Boundary re-reads per explore run: fixed headroom plus one per two blocks. */
-const FRONTIER_OBSERVATION_BASE = 8;
-const MAX_FRONTIER_OBSERVATIONS = 64;
 /** Local exact-feet alignment band and its bounded retry count. */
 const EXACT_ALIGNMENT_MIN_DISTANCE = 0.05;
 const EXACT_ALIGNMENT_RADIUS = 1.0;
@@ -130,6 +127,120 @@ const SUPPORTED_MODES = new Set<MinecraftNavigationMode>([
 const DEFAULT_REACH_RADIUS = 4.5;
 const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
+const MAX_STOP_DETAIL_CHARS = 160;
+
+function truncateDetail(detail: string): string {
+  return detail.length <= MAX_STOP_DETAIL_CHARS
+    ? detail
+    : `${detail.slice(0, MAX_STOP_DETAIL_CHARS - 3)}...`;
+}
+
+function searchStopDetail(
+  search: MinecraftRouteSearchResult,
+  feet: MinecraftNavigationVec3
+): string | null {
+  let primary =
+    search.status === "UNSUPPORTED"
+      ? search.boundaries.find((boundary) => boundary.status === "UNSUPPORTED")
+      : search.status === "INSUFFICIENT_EVIDENCE"
+        ? (selectBoundaryForObservation(search, feet) ??
+          search.boundaries.find(
+            (boundary) =>
+              boundary.status === "STALE" ||
+              boundary.status === "UNKNOWN" ||
+              boundary.status === "INCOMPLETE"
+          ))
+        : search.status === "NO_PATH_IN_MEMORY"
+          ? (search.prefix?.knownBlockerAhead ??
+            search.boundaries.find((boundary) => boundary.status === "BLOCKED"))
+          : undefined;
+  primary ??= search.boundaries[0];
+  if (primary !== undefined) {
+    return truncateDetail(`${primary.status}: ${primary.reason}`);
+  }
+  return search.reason.length > 0 ? truncateDetail(search.reason) : null;
+}
+
+function staleBoundaryCells(
+  boundary: MinecraftRouteSearchResult["boundaries"][number]
+): readonly MinecraftNavigationVec3[] {
+  const cells = new Map<string, MinecraftNavigationVec3>();
+  const add = (cell: MinecraftNavigationVec3): void => {
+    if (cells.size >= 16) return;
+    const floored = {
+      x: Math.floor(cell.x),
+      y: Math.floor(cell.y),
+      z: Math.floor(cell.z),
+    };
+    cells.set(`${floored.x},${floored.y},${floored.z}`, Object.freeze(floored));
+  };
+  if (boundary.evidenceCells !== undefined && boundary.evidenceCells.length > 0) {
+    for (const cell of boundary.evidenceCells) add(cell);
+    return Object.freeze([...cells.values()]);
+  }
+  for (const stance of [boundary.to, boundary.from]) {
+    const baseY = Math.floor(stance.y);
+    for (const dy of [-1, 0, 1]) {
+      add({ x: stance.x, y: baseY + dy, z: stance.z });
+    }
+  }
+  return Object.freeze([...cells.values()]);
+}
+
+function budgetStopDetail(
+  stopReason: string,
+  limits: MinecraftNavigationLimits,
+  used: MinecraftNavigationUsage
+): string | null {
+  switch (stopReason) {
+    case "maxWallTimeMs":
+      return `wallTimeMs=${used.wallTimeMs}/${limits.maxWallTimeMs}`;
+    case "maxDistance":
+      return `distance=${round2(used.distance)}/${limits.maxDistance}`;
+    case "maxSegments":
+      return `segments=${used.segments}/${limits.maxSegments}`;
+    case "maxActions":
+      return `actions=${used.actions}/${limits.maxActions}`;
+    case "maxSearchRuns":
+      return `searchRuns=${used.searchRuns}/${limits.maxSearchRuns}`;
+    case "maxSearchNodes":
+      return `searchNodes=${used.searchNodes}/${limits.maxSearchNodes}`;
+    case "maxSearchEdges":
+      return `searchEdges=${used.searchEdges}/${limits.maxSearchEdges}`;
+    case "maxSurfaceReads":
+      return `surfaceReads=${used.surfaceReads}/${limits.maxSurfaceReads}`;
+    case "maxVerifications":
+      return `verifications=${used.verifications}/${limits.maxVerifications}`;
+    case "maxFrontierProbes":
+      return `frontierProbes=${used.frontierProbes}/${limits.maxFrontierProbes}`;
+    case "maxReplans":
+      return `replans=${used.replans}/${limits.maxReplans}`;
+    default:
+      return null;
+  }
+}
+
+function formatStopDetail(
+  status: string,
+  stopReason: string,
+  state: RunState,
+  used: MinecraftNavigationUsage
+): string {
+  if (
+    status === "ARRIVED" ||
+    status === "EXPLORED" ||
+    status === "CANCELLED" ||
+    (status === "STOPPED" && stopReason === "distance_met")
+  ) {
+    return "";
+  }
+  const detail =
+    status === "BUDGET_EXHAUSTED" || status === "TIMEOUT"
+      ? (budgetStopDetail(stopReason, state.limits, used) ??
+        state.lastStopDetail)
+      : state.lastStopDetail;
+  return detail === null ? "" : `; detail=${detail}`;
+}
 
 class NavigationStop extends Error {
   readonly status: string;
@@ -240,10 +351,10 @@ interface RunState {
   lastFrontier: MinecraftRouteFrontierResult["frontier"] | null;
   frontierBoundaries: string[];
   pendingFrontier: MinecraftNavigationVec3 | null;
-  /** Boundary evidence reads attempted in this run. */
-  frontierObservationCount: number;
   /** Boundaries already re-read in this run, so a no-change edge is not retried. */
   frontierObservationKeys: Set<string>;
+  /** Frontier probe stances already targeted from the same feet cell. */
+  triedFrontierKeys: Set<string>;
   /** A dispatched movement could not be measured; never report it as zero. */
   displacementUnknown: boolean;
   /** Most recent capture ingested into the owner, to avoid duplicates. */
@@ -252,6 +363,8 @@ interface RunState {
   feetTargetOffsetChecked: boolean;
   /** Bounded local exact-feet alignment attempts. */
   exactAlignmentAttempts: number;
+  /** Most recent boundary or verification failure detail for non-success summaries. */
+  lastStopDetail: string | null;
 }
 
 type UnresolvedReason =
@@ -2007,7 +2120,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}`,
+      summary: `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${formatStopDetail(status, stopReason, state, used)}`,
     });
   }
 
@@ -2075,7 +2188,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${formatStopDetail(status, stopReason, state, used)}`,
     });
   }
 
@@ -2262,12 +2375,13 @@ export function createMinecraftNavigation(
       lastFrontier: null,
       frontierBoundaries: [],
       pendingFrontier: null,
-      frontierObservationCount: 0,
       frontierObservationKeys: new Set<string>(),
+      triedFrontierKeys: new Set<string>(),
       displacementUnknown: false,
       lastIngestedCaptureId: null,
       feetTargetOffsetChecked: false,
       exactAlignmentAttempts: 0,
+      lastStopDetail: null,
     };
   }
 
@@ -2306,6 +2420,7 @@ export function createMinecraftNavigation(
     const signal = controller.signal;
     let segmentIndex = 0;
     for (;;) {
+      state.lastStopDetail = null;
       if (signal.aborted) {
         throw new NavigationStop("cancelled", active?.reason ?? "cancelled");
       }
@@ -2535,6 +2650,8 @@ export function createMinecraftNavigation(
         assertDispatchAllowed(state, signal);
 
         if (search.status === "CANCELLED") {
+          // `stopFromSearch` returns the travel-facing uppercase status; the
+          // explore loop's NavigationStop vocabulary is lowercase.
           throw new NavigationStop("cancelled", "cancelled");
         }
         if (search.status === "INVALIDATED") {
@@ -2551,15 +2668,33 @@ export function createMinecraftNavigation(
             : search.prefix?.transitions ?? [];
         searchReturnedPrefix = search.status !== "FOUND";
         if (executableTransitions.length === 0) {
+          state.lastStopDetail = searchStopDetail(search, feet);
           if (intent.kind === "explore") {
             // The search already identified the edge that lacks evidence.
             // Read that edge before declaring an unknown boundary; a second
             // search can then use the same map the body just measured.
             if (await observeSearchBoundary(state, intent, search, signal)) {
+              state.lastStopDetail = null;
               continue;
+            }
+            if (search.status === "UNSUPPORTED") {
+              if (state.lastStopDetail !== null) {
+                state.diagnostics.push(
+                  `explore blocked by unsupported movement: ${state.lastStopDetail}`
+                );
+              }
+              throw new NavigationStop("blocked", "unsupported_route");
             }
             const failure = await handleExploreNoPath(state, intent, signal);
             if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
+            state.lastStopDetail = null;
+            continue;
+          }
+          if (
+            search.status === "INSUFFICIENT_EVIDENCE" &&
+            (await observeSearchBoundary(state, intent, search, signal))
+          ) {
+            state.lastStopDetail = null;
             continue;
           }
           const failure = stopFromSearch(search);
@@ -2645,6 +2780,7 @@ export function createMinecraftNavigation(
         preVerified
       );
       if (!verification.ok) {
+        state.lastStopDetail = truncateDetail(verification.detail);
         state.diagnostics.push(`route invalidated: ${verification.detail}`);
         discardRoute(state);
         charge(state, { replans: 1 });
@@ -2654,6 +2790,7 @@ export function createMinecraftNavigation(
         state.lastMeasure = measured.measure;
         continue;
       }
+      state.lastStopDetail = null;
       if (searchReturnedPrefix) {
         charge(state, { replans: 1 });
       }
@@ -2697,50 +2834,95 @@ export function createMinecraftNavigation(
    */
   async function observeSearchBoundary(
     state: RunState,
-    intent: FrozenExploreIntent,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
     search: MinecraftRouteSearchResult,
     signal: AbortSignal
   ): Promise<boolean> {
     // An explicit "stop" policy also suppresses boundary re-reads; the caller
     // asked not to resolve an unknown frontier, not merely not to probe it.
-    if (intent.frontierPolicy === "stop") return false;
-    const limit = Math.min(
-      MAX_FRONTIER_OBSERVATIONS,
-      FRONTIER_OBSERVATION_BASE + Math.ceil(intent.distance / 2)
-    );
-    if (state.frontierObservationCount >= limit) {
+    if (intent.kind === "explore" && intent.frontierPolicy === "stop") {
+      return false;
+    }
+    // Boundary reads are frontier evidence attempts, so they share the
+    // cumulative probe and surface-read budgets with the fallback probe.
+    if (state.used.frontierProbes >= state.limits.maxFrontierProbes) {
       state.diagnostics.push(
-        `boundary observation budget exhausted (${state.frontierObservationCount}/${limit})`
+        `frontier evidence budget exhausted (${state.used.frontierProbes}/${state.limits.maxFrontierProbes})`
       );
       return false;
     }
     const feet = state.lastMeasure?.feet;
     if (feet === null || feet === undefined) return false;
-    const boundary =
-      selectBoundaryForObservation(search, feet) ??
-      (intent.maxLateral > 0.01
-        ? search.prefix?.knownBlockerAhead
-        : undefined);
-    if (boundary === undefined) {
+    // Travel never explores unobserved (UNKNOWN) terrain beyond the spatial
+    // map; it only filters and refreshes already-observed STALE boundaries,
+    // strictly limited to that stale edge's own cells.
+    const selection =
+      intent.kind === "travel"
+        ? (() => {
+            const staleBoundary = selectBoundaryForObservation(
+              {
+                ...search,
+                boundaries: search.boundaries.filter(
+                  (entry) => entry.status === "STALE"
+                ),
+              },
+              feet
+            );
+            return {
+              boundary: staleBoundary,
+              missingDiagnostic: `no stale boundary at the reachable endpoint (${search.boundaries.length} boundaries)`,
+              cells:
+                staleBoundary === undefined
+                  ? []
+                  : staleBoundaryCells(staleBoundary),
+            };
+          })()
+        : (() => {
+            const exploreBoundary =
+              selectBoundaryForObservation(search, feet) ??
+              (intent.maxLateral > 0
+                ? search.prefix?.knownBlockerAhead
+                : undefined);
+            return {
+              boundary: exploreBoundary,
+              missingDiagnostic: `no observation-resolvable boundary at the reachable endpoint (${search.boundaries.length} boundaries)`,
+              cells:
+                exploreBoundary === undefined
+                  ? []
+                  : boundaryObservationCells({
+                      boundary: exploreBoundary,
+                      bearing: intent.bearing,
+                      corridor: {
+                        origin: intent.origin,
+                        maxLateral: intent.maxLateral,
+                      },
+                    }),
+            };
+          })();
+    if (selection.boundary === undefined) {
+      state.diagnostics.push(selection.missingDiagnostic);
+      return false;
+    }
+    const key = boundaryObservationKey(selection.boundary);
+    if (state.frontierObservationKeys.has(key)) return false;
+    const cells = selection.cells;
+    if (cells.length === 0) return false;
+    const remainingSurfaceReads = Math.max(
+      0,
+      state.limits.maxSurfaceReads - state.used.surfaceReads
+    );
+    if (cells.length > remainingSurfaceReads) {
       state.diagnostics.push(
-        `no observation-resolvable boundary at the reachable endpoint (${search.boundaries.length} boundaries)`
+        `boundary observation needs ${cells.length} surface reads; ${remainingSurfaceReads} remain`
       );
       return false;
     }
-    const key = boundaryObservationKey(boundary);
-    if (state.frontierObservationKeys.has(key)) return false;
-    const cells = boundaryObservationCells({
-      boundary,
-      bearing: intent.bearing,
-      corridor: {
-        origin: intent.origin,
-        maxLateral: intent.maxLateral,
-      },
-    });
-    if (cells.length === 0) return false;
 
     state.frontierObservationKeys.add(key);
-    state.frontierObservationCount += 1;
+    charge(state, {
+      frontierProbes: 1,
+      surfaceReads: cells.length,
+    });
     assertDispatchAllowed(state, signal);
     let snapshot: MinecraftObservationSnapshot;
     try {
@@ -2813,6 +2995,11 @@ export function createMinecraftNavigation(
     if (horizontalDistance(feet, result.frontier.feet) < 0.5) {
       return { status: "insufficient_evidence", reason: "unknown_boundary" };
     }
+    const frontierKey = `${Math.floor(feet.x)},${Math.floor(feet.y)},${Math.floor(feet.z)}->${result.frontier.cell.x},${result.frontier.cell.y},${result.frontier.cell.z}`;
+    if (state.triedFrontierKeys.has(frontierKey)) {
+      return { status: "insufficient_evidence", reason: "unknown_boundary" };
+    }
+    state.triedFrontierKeys.add(frontierKey);
     state.pendingFrontier = result.frontier.feet;
     return null;
   }

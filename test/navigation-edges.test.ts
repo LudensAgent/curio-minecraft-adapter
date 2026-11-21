@@ -889,7 +889,7 @@ function boundarySearch(index: number): MinecraftRouteSearchResult {
   });
 }
 
-test("boundary observation stops at its per-run budget", async () => {
+test("boundary observation shares the cumulative frontier budget", async () => {
   const spatial = createScriptedSpatial();
   let searches = 0;
   spatial.setSearch(() => {
@@ -903,15 +903,94 @@ test("boundary observation stops at its per-run budget", async () => {
     direction: "E",
     distance: 3,
     maxLateral: 0,
+    budget: { maxFrontierProbes: 10 },
   });
-  assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
-  assert.ok(searches >= 11, `the observation budget did not stop the loop: ${searches}`);
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxFrontierProbes");
+  assert.ok(searches >= 11, `the shared budget did not stop the loop: ${searches}`);
   assert.ok(
     result.diagnostics.some((line) =>
-      line.includes("boundary observation budget exhausted")
+      line.includes("frontier evidence budget exhausted")
     ),
     result.diagnostics.join("\n")
   );
+
+  const surfaceShortfall = createScriptedSpatial();
+  surfaceShortfall.setSearch(() => boundarySearch(1));
+  const shortfallBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const shortfallResult = await navigationFor(
+    shortfallBody,
+    surfaceShortfall
+  ).exploreToward({
+    delegationId: "explore-observation-surface-shortfall",
+    direction: "E",
+    distance: 3,
+    maxLateral: 0,
+    budget: { maxSurfaceReads: 4 },
+  });
+  assert.equal(shortfallResult.status, "INSUFFICIENT_EVIDENCE");
+  assert.equal(shortfallBody.calls.sampledCells, 0);
+  assert.ok(
+    shortfallResult.diagnostics.some((line) =>
+      line.includes("boundary observation needs") &&
+      line.includes("surface reads; 4 remain")
+    ),
+    shortfallResult.diagnostics.join("\n")
+  );
+});
+
+test("travelTo refreshes a STALE boundary without evidenceCells using only its from/to stances", async () => {
+  const spatial = createScriptedSpatial();
+  const endpoint = { x: 0.5, y: 64, z: 0.5 };
+  let searches = 0;
+  spatial.setSearch((request) => {
+    searches += 1;
+    if (searches === 1) {
+      return Object.freeze({
+        ...walkRoute(endpoint, 0, request.target),
+        status: "INSUFFICIENT_EVIDENCE" as const,
+        reason: "stale edge",
+        boundaries: Object.freeze([
+          Object.freeze({
+            from: endpoint,
+            to: { x: 0.5, y: 64, z: 1.5 },
+            status: "UNKNOWN" as const,
+            reason: "unobserved side",
+          }),
+          Object.freeze({
+            from: endpoint,
+            to: { x: 1.5, y: 64, z: 0.5 },
+            status: "STALE" as const,
+            reason: "expired edge without evidenceCells",
+          }),
+        ]),
+      });
+    }
+    return walkRoute(request.body.feet, 1, request.target);
+  });
+  const sampled: { x: number; y: number; z: number }[] = [];
+  const base = createFakeBody({ position: endpoint });
+  const body = {
+    ...base,
+    captureSnapshot: (options?: Parameters<typeof base.captureSnapshot>[0]) => {
+      if (options?.sampleCells !== undefined) sampled.push(...options.sampleCells);
+      return base.captureSnapshot(options);
+    },
+  };
+  const result = await navigationFor(body, spatial).travelTo({
+    delegationId: "travel-stale-fallback-cells",
+    target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(searches, 2);
+  assert.equal(sampled.length, 6);
+  for (const cell of sampled) {
+    assert.ok(
+      (cell.x === 0 || cell.x === 1) && cell.z === 0 && cell.y >= 63 && cell.y <= 65,
+      `unexpected sampled cell (${cell.x},${cell.y},${cell.z})`
+    );
+  }
 });
 
 test("explore stops at a frontier when probing is disabled or exhausted", async () => {
