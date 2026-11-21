@@ -356,6 +356,122 @@ test("explore_toward follows the caller bearing and stops on measured distance",
   }
 });
 
+test("explore_toward observes a searched boundary and keeps advancing", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 0,
+        minZ: -1,
+        maxZ: 1,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const result = await navigation.exploreToward({
+      delegationId: "explore-boundary-observation",
+      direction: "E",
+      distance: 3,
+      maxLateral: 0,
+    });
+    assert.equal(result.status, "STOPPED", result.summary);
+    assert.equal(result.stopReason, "distance_met");
+    assert.ok(result.progress.along >= 2.5, result.summary);
+    assert.ok(
+      body.calls.sampledCells >= 12,
+      `the exploration did not re-read successive boundaries: ${body.calls.sampledCells}`
+    );
+    const observed = result.diagnostics.filter((line) =>
+      line.startsWith("observed ")
+    );
+    assert.ok(observed.length >= 2, result.diagnostics.join("\n"));
+    assert.match(observed[0]!, /^observed \d+ boundary cells \(.+\); changed=\d+$/);
+    assert.ok(
+      result.evidence.spatialSearchRuns.length >= 3,
+      `expected repeated searches after observation: ${result.evidence.spatialSearchRuns.length}`
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("explore_toward falls back when a boundary read yields no usable evidence", async () => {
+  const cases = [
+    {
+      name: "unknown sample cells",
+      body: { ignoreSampleCells: true },
+      diagnostic: "frontier probe",
+    },
+    {
+      name: "sample failure",
+      body: { sampleCellsError: "fixture sample failure" },
+      diagnostic: "boundary observation failed",
+    },
+  ] as const;
+  for (const item of cases) {
+    const harness = await createNavigationHarness();
+    try {
+      await harness.observe(
+        flatWorldObservations({
+          minX: 0,
+          maxX: 0,
+          minZ: -1,
+          maxZ: 1,
+          floorY: 63,
+          airTop: 67,
+        })
+      );
+      const body = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        ...item.body,
+      });
+      const navigation = createMinecraftNavigation({
+        body,
+        spatial: harness.memory,
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.exploreToward({
+        delegationId: `explore-boundary-${item.name}`,
+        direction: "E",
+        distance: 3,
+        maxLateral: 0,
+      });
+      assert.equal(
+        result.status,
+        "INSUFFICIENT_EVIDENCE",
+        `${item.name}: ${result.summary}`
+      );
+      assert.ok(body.calls.sampledCells > 0, `${item.name}: no sample requested`);
+      assert.equal(
+        result.evidence.spatialSearchRuns.length,
+        1,
+        `${item.name}: a no-change read triggered another search`
+      );
+      assert.ok(
+        result.diagnostics.some((line) => line.includes(item.diagnostic)),
+        `${item.name}: ${result.diagnostics.join("\n")}`
+      );
+      const probe = result.diagnostics.find((line) =>
+        line.includes("frontier probe")
+      );
+      assert.ok(probe, `${item.name}: missing probe diagnostics`);
+      assert.match(probe, /unknown=\d+/, item.name);
+      assert.match(probe, /truncated=(true|false)/, item.name);
+    } finally {
+      await harness.dispose();
+    }
+  }
+});
+
 test("explore_toward stops at a wall without changing direction", async () => {
   const wall: ReturnType<typeof blockStateObservation>[] = [];
   for (let z = -4; z <= 4; z += 1) {

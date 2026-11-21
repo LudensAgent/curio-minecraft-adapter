@@ -1,0 +1,239 @@
+/**
+ * Bounded cells worth re-reading when a route search stops on an evidence gap.
+ *
+ * A search boundary is an edge between two stance positions. Re-reading only
+ * the far stance is not enough: the cell beyond it decides whether the edge is
+ * a frontier or a wall, and a missing support surface needs its whole column.
+ * The selection is deterministic, bounded and side-effect free; it never reads
+ * the world, chooses a route or changes the delegated direction.
+ */
+
+import type {
+  MinecraftRouteBoundary,
+  MinecraftRouteBoundaryStatus,
+  MinecraftRouteSearchResult,
+} from "../spatial/navigation-types.ts";
+import type { MinecraftNavigationVec3 } from "./types.ts";
+
+export const MAX_BOUNDARY_OBSERVATION_CELLS = 16;
+
+/**
+ * Only these statuses can be turned into usable evidence by reading blocks.
+ * A known blocker is not "resolved" by re-reading the same wall; its sides
+ * are handled separately when the delegation authorizes lateral movement.
+ */
+const OBSERVATION_RESOLVABLE_STATUSES: ReadonlySet<MinecraftRouteBoundaryStatus> =
+  new Set(["UNKNOWN", "STALE", "INCOMPLETE"]);
+
+interface Bearing {
+  readonly x: number;
+  readonly z: number;
+}
+
+interface BoundaryObservationCorridor {
+  readonly origin: MinecraftNavigationVec3;
+  readonly maxLateral: number;
+}
+
+export interface BoundaryObservationInput {
+  readonly boundary: MinecraftRouteBoundary;
+  /** Frozen delegation bearing, used for the step fallback and side filtering. */
+  readonly bearing: Bearing;
+  /** When present, side probes outside the delegated lateral corridor are skipped. */
+  readonly corridor?: BoundaryObservationCorridor;
+}
+
+interface Step {
+  readonly x: number;
+  readonly z: number;
+  readonly y: number;
+}
+
+function cellOf(position: MinecraftNavigationVec3): MinecraftNavigationVec3 {
+  return {
+    x: Math.floor(position.x),
+    y: Math.floor(position.y),
+    z: Math.floor(position.z),
+  };
+}
+
+function keyOf(cell: MinecraftNavigationVec3): string {
+  return `${cell.x},${cell.y},${cell.z}`;
+}
+
+/** A stance is the block cell the body's feet occupy. */
+function withinCorridor(
+  stance: MinecraftNavigationVec3,
+  corridor: BoundaryObservationCorridor | undefined,
+  bearing: Bearing
+): boolean {
+  if (corridor === undefined) return true;
+  const sideX = -bearing.z;
+  const sideZ = bearing.x;
+  const lateral = Math.abs(
+    (stance.x + 0.5 - corridor.origin.x) * sideX +
+      (stance.z + 0.5 - corridor.origin.z) * sideZ
+  );
+  return lateral <= corridor.maxLateral + 0.01;
+}
+
+function sign(value: number): number {
+  return value > 0 ? 1 : value < 0 ? -1 : 0;
+}
+
+/**
+ * The boundary's horizontal step, or the frozen bearing when the boundary is
+ * a vertical/self edge. The vertical component is only used for a boundary
+ * that stays in one column; a horizontal drop still extends horizontally.
+ */
+function stepOf(
+  from: MinecraftNavigationVec3,
+  to: MinecraftNavigationVec3,
+  bearing: Bearing
+): Step {
+  const dx = to.x - from.x;
+  const dz = to.z - from.z;
+  const dy = to.y - from.y;
+  if (dx !== 0 || dz !== 0) {
+    // Preserve both signs: a diagonal walk needs its corner columns, not
+    // just the dominant axis.
+    return { x: sign(dx), z: sign(dz), y: 0 };
+  }
+  if (dy !== 0) return { x: 0, z: 0, y: sign(dy) };
+  return { x: sign(bearing.x), z: sign(bearing.z), y: 0 };
+}
+
+/**
+ * Side stances worth reading around the far stance. A cardinal step reads its
+ * two lateral neighbours; a diagonal step reads the two corner columns that
+ * decide whether the diagonal is clear.
+ */
+function sideStances(
+  to: MinecraftNavigationVec3,
+  step: Step
+): readonly MinecraftNavigationVec3[] {
+  if (step.x !== 0 && step.z !== 0) {
+    return [
+      { x: to.x - step.x, y: to.y, z: to.z },
+      { x: to.x, y: to.y, z: to.z - step.z },
+    ];
+  }
+  return [
+    { x: to.x - step.z, y: to.y, z: to.z + step.x },
+    { x: to.x + step.z, y: to.y, z: to.z - step.x },
+  ];
+}
+
+/**
+ * Picks the evidence gap that actually stopped the reachable prefix.
+ *
+ * Boundaries from other nodes (lateral or behind the body) and known blockers
+ * are not observable evidence gaps. Among the remaining candidates, the one
+ * closest to the delegated search target wins, matching the old movement
+ * coordinator's `boundaryAfter` rule.
+ */
+export function selectBoundaryForObservation(
+  search: Pick<
+    MinecraftRouteSearchResult,
+    "boundaries" | "prefix" | "target"
+  >,
+  fallbackFeet: MinecraftNavigationVec3
+): MinecraftRouteBoundary | undefined {
+  const endpoint = cellOf(search.prefix?.endpoint ?? fallbackFeet);
+  const target = cellOf(search.target);
+  const endpointKey = keyOf(endpoint);
+  const closeness = (boundary: MinecraftRouteBoundary): number => {
+    const to = cellOf(boundary.to);
+    return (
+      Math.abs(to.x - target.x) +
+      Math.abs(to.z - target.z) +
+      Math.abs(to.y - target.y) * 2
+    );
+  };
+  return search.boundaries
+    .filter(
+      (boundary) =>
+        keyOf(cellOf(boundary.from)) === endpointKey &&
+        OBSERVATION_RESOLVABLE_STATUSES.has(boundary.status)
+    )
+    .sort((a, b) => closeness(a) - closeness(b))[0];
+}
+
+/**
+ * Ordered, de-duplicated cells for one boundary observation.
+ *
+ * Order is intentional: the far stance, the stance beyond it, the unknown
+ * support column, the two side columns, then the near stance. The first
+ * sixteen cells win, so a deep support column cannot crowd out the next
+ * stance entirely.
+ */
+export function boundaryObservationCells(
+  input: BoundaryObservationInput
+): readonly MinecraftNavigationVec3[] {
+  const { boundary, bearing, corridor } = input;
+  const from = cellOf(boundary.from);
+  const to = cellOf(boundary.to);
+  const step = stepOf(from, to, bearing);
+  const cells = new Map<string, MinecraftNavigationVec3>();
+
+  const add = (cell: MinecraftNavigationVec3): void => {
+    if (cells.size >= MAX_BOUNDARY_OBSERVATION_CELLS) return;
+    cells.set(keyOf(cell), Object.freeze(cell));
+  };
+  const addStance = (stance: MinecraftNavigationVec3): void => {
+    add({ x: stance.x, y: stance.y - 1, z: stance.z });
+    add({ x: stance.x, y: stance.y, z: stance.z });
+    add({ x: stance.x, y: stance.y + 1, z: stance.z });
+  };
+
+  // The far stance decides whether the searched edge is open at all.
+  addStance(to);
+
+  // One stance beyond the boundary: this is the cell the old frontier probe
+  // skipped, and the one that turns "unknown edge" into "known next stance".
+  addStance({
+    x: to.x + step.x,
+    y: to.y + step.y,
+    z: to.z + step.z,
+  });
+
+  // A boundary without a support surface needs the entire scanned column,
+  // bounded to the remaining slots.
+  if (boundary.supportColumn !== undefined) {
+    for (
+      let y = boundary.supportColumn.maxY;
+      y >= boundary.supportColumn.minY;
+      y -= 1
+    ) {
+      add({ x: to.x, y, z: to.z });
+    }
+  }
+
+  // Side columns catch a detour around a known blocker without changing the
+  // delegated bearing.
+  if (step.x !== 0 || step.z !== 0) {
+    for (const side of sideStances(to, step)) {
+      if (withinCorridor(side, corridor, bearing)) addStance(side);
+    }
+  }
+
+  // The near stance is least likely to be new, so it is last.
+  addStance(from);
+
+  return Object.freeze([...cells.values()]);
+}
+
+/** Stable identity for one boundary attempt inside a run. */
+export function boundaryObservationKey(
+  boundary: MinecraftRouteBoundary
+): string {
+  return [
+    boundary.from.x,
+    boundary.from.y,
+    boundary.from.z,
+    boundary.to.x,
+    boundary.to.y,
+    boundary.to.z,
+    boundary.status,
+  ].join(":");
+}

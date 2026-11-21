@@ -75,6 +75,10 @@ export interface FakeBodyOptions {
     readonly distance: number;
     readonly position: MinecraftNavigationVec3;
   }[];
+  /** Return unknown gaps for exact samples instead of observable states. */
+  readonly ignoreSampleCells?: boolean;
+  /** Throw when a snapshot requests exact cells. */
+  readonly sampleCellsError?: string;
 }
 
 export interface FakeBody extends MinecraftNavigationBody {
@@ -85,6 +89,7 @@ export interface FakeBody extends MinecraftNavigationBody {
     walkWaypoints: number;
     windowProviders: number;
     rolledWindows: number;
+    sampledCells: number;
   };
   readonly position: MinecraftNavigationVec3;
   readonly captures: number;
@@ -204,13 +209,23 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
     walkWaypoints: 0,
     windowProviders: 0,
     rolledWindows: 0,
+    sampledCells: 0,
   };
   const solid =
     options.solid ??
     ((_x: number, y: number, _z: number) => y === 63);
 
-  function snapshot(): MinecraftObservationSnapshot {
+  function snapshot(request?: {
+    readonly sampleCells?: readonly MinecraftNavigationVec3[];
+  }): MinecraftObservationSnapshot {
     captureSeq += 1;
+    const requestedSamples = request?.sampleCells ?? [];
+    calls.sampledCells += new Set(
+      requestedSamples.map((cell) => `${cell.x},${cell.y},${cell.z}`)
+    ).size;
+    if (requestedSamples.length > 0 && options.sampleCellsError !== undefined) {
+      throw new Error(options.sampleCellsError);
+    }
     const supportPosition = Object.freeze({
       x: Math.floor(feet.x),
       y: Math.floor(feet.y - 0.05),
@@ -232,6 +247,50 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
         { type: "json", schemaId: "minecraft.block_state.v1", value: { name: supportName, properties: {} } }
       ),
     ];
+    const sampled = new Set<string>([
+      `${supportPosition.x},${supportPosition.y},${supportPosition.z}`,
+    ]);
+    for (const cell of request?.sampleCells ?? []) {
+      const key = `${cell.x},${cell.y},${cell.z}`;
+      if (sampled.has(key)) continue;
+      sampled.add(key);
+      if (options.ignoreSampleCells === true) {
+        observations.push(
+          Object.freeze({
+            key: `sample:${key}`,
+            subject: {
+              kind: "block" as const,
+              position: { x: cell.x, y: cell.y, z: cell.z },
+            },
+            property: {
+              namespace: "minecraft" as const,
+              name: "block",
+            },
+            status: "unknown" as const,
+            origin: "local_sensor" as const,
+            observedAt: NAVIGATION_NOW,
+            method: "fixture",
+            evidenceRef: `sample:${key}`,
+          })
+        );
+        continue;
+      }
+      observations.push(
+        observation(
+          `sample:${key}`,
+          "world.sample_block",
+          { kind: "block", position: { x: cell.x, y: cell.y, z: cell.z } },
+          {
+            type: "json",
+            schemaId: "minecraft.block_state.v1",
+            value: {
+              name: solid(cell.x, cell.y, cell.z) ? "stone" : "air",
+              properties: {},
+            },
+          }
+        )
+      );
+    }
     const visibleEntities = options.visibleEntities ?? [];
     if (options.cursorTarget !== false && visibleEntities.length > 0) {
       const target = visibleEntities[0]!;

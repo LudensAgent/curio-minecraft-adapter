@@ -48,6 +48,11 @@ import {
   vec,
   yawToward,
 } from "./coordinates.ts";
+import {
+  boundaryObservationCells,
+  boundaryObservationKey,
+  selectBoundaryForObservation,
+} from "./boundary-evidence.ts";
 import { findVisibleEntity, measureOf } from "./observation.ts";
 import { createMinecraftNavigationRules } from "./rules.ts";
 import {
@@ -91,6 +96,9 @@ import type {
 
 const MAX_SEGMENT_DISTANCE = 8;
 const MAX_WALK_WINDOW_CELLS = 8;
+/** Boundary re-reads per explore run: fixed headroom plus one per two blocks. */
+const FRONTIER_OBSERVATION_BASE = 8;
+const MAX_FRONTIER_OBSERVATIONS = 64;
 /** Local exact-feet alignment band and its bounded retry count. */
 const EXACT_ALIGNMENT_MIN_DISTANCE = 0.05;
 const EXACT_ALIGNMENT_RADIUS = 1.0;
@@ -232,6 +240,10 @@ interface RunState {
   lastFrontier: MinecraftRouteFrontierResult["frontier"] | null;
   frontierBoundaries: string[];
   pendingFrontier: MinecraftNavigationVec3 | null;
+  /** Boundary evidence reads attempted in this run. */
+  frontierObservationCount: number;
+  /** Boundaries already re-read in this run, so a no-change edge is not retried. */
+  frontierObservationKeys: Set<string>;
   /** A dispatched movement could not be measured; never report it as zero. */
   displacementUnknown: boolean;
   /** Most recent capture ingested into the owner, to avoid duplicates. */
@@ -2250,6 +2262,8 @@ export function createMinecraftNavigation(
       lastFrontier: null,
       frontierBoundaries: [],
       pendingFrontier: null,
+      frontierObservationCount: 0,
+      frontierObservationKeys: new Set<string>(),
       displacementUnknown: false,
       lastIngestedCaptureId: null,
       feetTargetOffsetChecked: false,
@@ -2520,6 +2534,9 @@ export function createMinecraftNavigation(
         );
         assertDispatchAllowed(state, signal);
 
+        if (search.status === "CANCELLED") {
+          throw new NavigationStop("cancelled", "cancelled");
+        }
         if (search.status === "INVALIDATED") {
           state.diagnostics.push("search candidate was invalidated; bounded re-search");
           charge(state, { replans: 1 });
@@ -2535,6 +2552,12 @@ export function createMinecraftNavigation(
         searchReturnedPrefix = search.status !== "FOUND";
         if (executableTransitions.length === 0) {
           if (intent.kind === "explore") {
+            // The search already identified the edge that lacks evidence.
+            // Read that edge before declaring an unknown boundary; a second
+            // search can then use the same map the body just measured.
+            if (await observeSearchBoundary(state, intent, search, signal)) {
+              continue;
+            }
             const failure = await handleExploreNoPath(state, intent, signal);
             if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
             continue;
@@ -2665,6 +2688,76 @@ export function createMinecraftNavigation(
     }
   }
 
+  /**
+   * Re-reads the bounded cells around the selected search boundary and lets
+   * the caller search again with that evidence. This is the navigation-level
+   * equivalent of the old movement coordinator's `observeBoundary`: it never
+   * picks a direction or destination, and a bounded number of attempts keeps
+   * an unreadable region from becoming a loop.
+   */
+  async function observeSearchBoundary(
+    state: RunState,
+    intent: FrozenExploreIntent,
+    search: MinecraftRouteSearchResult,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    // An explicit "stop" policy also suppresses boundary re-reads; the caller
+    // asked not to resolve an unknown frontier, not merely not to probe it.
+    if (intent.frontierPolicy === "stop") return false;
+    const limit = Math.min(
+      MAX_FRONTIER_OBSERVATIONS,
+      FRONTIER_OBSERVATION_BASE + Math.ceil(intent.distance / 2)
+    );
+    if (state.frontierObservationCount >= limit) {
+      state.diagnostics.push(
+        `boundary observation budget exhausted (${state.frontierObservationCount}/${limit})`
+      );
+      return false;
+    }
+    const feet = state.lastMeasure?.feet;
+    if (feet === null || feet === undefined) return false;
+    const boundary =
+      selectBoundaryForObservation(search, feet) ??
+      (intent.maxLateral > 0.01
+        ? search.prefix?.knownBlockerAhead
+        : undefined);
+    if (boundary === undefined) {
+      state.diagnostics.push(
+        `no observation-resolvable boundary at the reachable endpoint (${search.boundaries.length} boundaries)`
+      );
+      return false;
+    }
+    const key = boundaryObservationKey(boundary);
+    if (state.frontierObservationKeys.has(key)) return false;
+    const cells = boundaryObservationCells({
+      boundary,
+      bearing: intent.bearing,
+      corridor: {
+        origin: intent.origin,
+        maxLateral: intent.maxLateral,
+      },
+    });
+    if (cells.length === 0) return false;
+
+    state.frontierObservationKeys.add(key);
+    state.frontierObservationCount += 1;
+    assertDispatchAllowed(state, signal);
+    let snapshot: MinecraftObservationSnapshot;
+    try {
+      snapshot = body.captureSnapshot({ sampleCells: cells });
+    } catch (error) {
+      state.diagnostics.push(`boundary observation failed: ${String(error)}`);
+      return false;
+    }
+    const summary = await ingest(state, snapshot);
+    assertScopeAndSignal(state, signal);
+    const changed = summary?.changedCells ?? 0;
+    state.diagnostics.push(
+      `observed ${cells.length} boundary cells (${key}); changed=${changed}`
+    );
+    return changed > 0;
+  }
+
   async function handleExploreNoPath(
     state: RunState,
     intent: FrozenExploreIntent,
@@ -2708,6 +2801,12 @@ export function createMinecraftNavigation(
     });
     state.lastFrontier = result.frontier;
     state.frontierBoundaries.push(result.reason);
+    state.diagnostics.push(
+      `frontier probe ${result.reason}; columns=${result.scan.columns} cells=${result.scan.cells}` +
+        ` unknown=${result.scan.unknown} stale=${result.scan.stale}` +
+        ` blocked=${result.scan.knownBlocked} unsupported=${result.scan.unsupported}` +
+        ` notResident=${result.scan.notResident} truncated=${result.truncated}`
+    );
     if (result.frontier === null) {
       return { status: "insufficient_evidence", reason: "unknown_boundary" };
     }

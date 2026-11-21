@@ -711,6 +711,23 @@ test("search terminal states map to explicit travel statuses", async () => {
   }
 });
 
+test("explore maps a cancelled search to CANCELLED without probing or sampling", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() => searchStatus("CANCELLED"));
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.exploreToward({
+    delegationId: "explore-cancel",
+    direction: "E",
+    distance: 3,
+    maxLateral: 0,
+  });
+  assert.equal(result.status, "CANCELLED", result.summary);
+  assert.equal(result.stopReason, "cancelled");
+  assert.equal(spatial.calls.probe, 0);
+  assert.equal(body.calls.sampledCells, 0);
+});
+
 test("a stale live edge causes bounded replanning before a budget stop", async () => {
   const spatial = createScriptedSpatial();
   spatial.setVerify(() => openVerdict("STALE"));
@@ -847,10 +864,61 @@ test("explore probes a bounded frontier after an evidence gap", async () => {
   assert.ok(spatial.calls.ingest >= 2, "the next loop must ingest its fresh snapshot");
 });
 
+function boundarySearch(index: number): MinecraftRouteSearchResult {
+  const endpoint = { x: 0.5, y: 64, z: 0.5 };
+  return Object.freeze({
+    ...walkRoute(endpoint, 0, endpoint),
+    status: "INSUFFICIENT_EVIDENCE",
+    reason: "boundary",
+    boundaries: Object.freeze([
+      Object.freeze({
+        from: endpoint,
+        to: { x: index + 0.5, y: 64, z: 0.5 },
+        status: "UNKNOWN" as const,
+        reason: "unknown",
+      }),
+    ]),
+    prefix: Object.freeze({
+      endpoint,
+      points: Object.freeze([endpoint]),
+      transitions: Object.freeze([]),
+      distanceToTarget: 0,
+      atTarget: false,
+      atStart: true,
+    }),
+  });
+}
+
+test("boundary observation stops at its per-run budget", async () => {
+  const spatial = createScriptedSpatial();
+  let searches = 0;
+  spatial.setSearch(() => {
+    searches += 1;
+    return boundarySearch(searches);
+  });
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.exploreToward({
+    delegationId: "explore-observation-budget",
+    direction: "E",
+    distance: 3,
+    maxLateral: 0,
+  });
+  assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
+  assert.ok(searches >= 11, `the observation budget did not stop the loop: ${searches}`);
+  assert.ok(
+    result.diagnostics.some((line) =>
+      line.includes("boundary observation budget exhausted")
+    ),
+    result.diagnostics.join("\n")
+  );
+});
+
 test("explore stops at a frontier when probing is disabled or exhausted", async () => {
   const stopPolicy = createScriptedSpatial();
   stopPolicy.setSearch(() => searchStatus("INSUFFICIENT_EVIDENCE"));
-  const navStop = navigationFor(undefined, stopPolicy);
+  const stopBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const navStop = navigationFor(stopBody, stopPolicy);
   const stopped = await navStop.exploreToward({
     delegationId: "e",
     direction: "E",
@@ -860,6 +928,7 @@ test("explore stops at a frontier when probing is disabled or exhausted", async 
   });
   assert.equal(stopped.status, "INSUFFICIENT_EVIDENCE");
   assert.equal(stopPolicy.calls.probe, 0);
+  assert.equal(stopBody.calls.sampledCells, 0);
 
   const exhausted = createScriptedSpatial();
   exhausted.setSearch(() => searchStatus("INSUFFICIENT_EVIDENCE"));
