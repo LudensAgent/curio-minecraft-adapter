@@ -1386,7 +1386,8 @@ export function createMinecraftNavigation(
     plan: SegmentPlan,
     actual: MinecraftNavigationVec3,
     signal: AbortSignal,
-    index: number
+    index: number,
+    intent: FrozenTravelIntent | FrozenExploreIntent
   ): Promise<SegmentExecution> {
     const actionIds: string[] = [];
     const actionStatuses: string[] = [];
@@ -1398,6 +1399,19 @@ export function createMinecraftNavigation(
     let observedStopReason: string | null = null;
     let actionDispatched = false;
     let windowReached: number | null = null;
+    let segmentExpectedTo = plan.expectedTo;
+    let nextWindow:
+      | (() => Promise<readonly MinecraftNavigationVec3[] | null>)
+      | undefined;
+    let rollingAbort: AbortController | null = null;
+    let rollingTask: Promise<readonly MinecraftNavigationVec3[] | null> | null =
+      null;
+    // The provider updates this from an async context; reading through a call
+    // prevents TypeScript from narrowing it to its synchronous value.
+    const takeRollingTask = ():
+      | Promise<readonly MinecraftNavigationVec3[] | null>
+      | null => rollingTask;
+    const rollingTransitions: MinecraftRouteTransition[] = [];
     assertDispatchAllowed(state, signal);
     if (plan.kind === "walk") {
       if (state.used.actions + 1 > state.limits.maxActions) {
@@ -1406,19 +1420,152 @@ export function createMinecraftNavigation(
       assertDispatchAllowed(state, signal);
       const actionMaxDurationMs = Math.max(100, Math.min(timeoutMs, 5_000));
       const actionTimeoutMs = Math.max(100, timeoutMs);
+      if (plan.waypoints !== undefined) {
+        const routeAtPlan = state.route;
+        const planStart = routeAtPlan?.nextIndex ?? 0;
+        const planEnd = planStart + plan.cells;
+        const planLast = plan.transitions[plan.transitions.length - 1];
+        const routeLast = routeAtPlan?.transitions[planEnd - 1];
+        const planDistance = plan.transitions.reduce(
+          (sum, transition) =>
+            sum + horizontalDistance(transition.from, transition.to),
+          0
+        );
+        if (
+          routeAtPlan !== null &&
+          planLast !== undefined &&
+          routeLast !== undefined &&
+          planLast.kind === routeLast.kind &&
+          horizontalDistance(planLast.to, routeLast.to) <= 1e-6 &&
+          Math.abs(planLast.to.y - routeLast.to.y) <= 1e-6 &&
+          planEnd < routeAtPlan.transitions.length
+        ) {
+          let cursor = planEnd;
+          let rollingDistance = planDistance;
+          let chainEnd = plan.expectedTo;
+          const abort = new AbortController();
+          rollingAbort = abort;
+          const rollingSignal = AbortSignal.any([signal, abort.signal]);
+          const planNextWindow = async (): Promise<
+            readonly MinecraftNavigationVec3[] | null
+          > => {
+            if (rollingSignal.aborted) return null;
+            if (!intent.allowedModes.includes("walk")) return null;
+            const identity = body.readEnvironmentIdentity();
+            if (
+              state.scope !== null &&
+              (identity.dimension !== state.scope.dimension ||
+                identity.sourceEpoch !== state.scope.sourceEpoch ||
+                identity.environmentRevision !== state.scope.environmentRevision)
+            ) {
+              return null;
+            }
+            const route = state.route;
+            if (route !== routeAtPlan || cursor >= route.transitions.length) {
+              return null;
+            }
+            const budget =
+              state.limits.maxDistance - state.used.distance - rollingDistance;
+            if (budget <= 0) return null;
+            const first = route.transitions[cursor];
+            if (
+              first === undefined ||
+              first.kind !== "walk" ||
+              // The plan is re-anchored at the measured feet, so the next
+              // route cell may sit within the re-anchor band rather than
+              // exactly at the planned endpoint. Later windows chain from
+              // the previous window's planned end.
+              horizontalDistance(first.from, chainEnd) >
+                ROUTE_REANCHOR_HORIZONTAL ||
+              Math.abs(first.from.y - chainEnd.y) > 0.05
+            ) {
+              return null;
+            }
+            if (state.used.verifications >= state.limits.maxVerifications) {
+              return null;
+            }
+            const window = planWalkWindow(
+              { transitions: route.transitions.slice(cursor) },
+              chainEnd,
+              Math.min(budget, MAX_SEGMENT_DISTANCE),
+              MAX_WALK_WINDOW_CELLS
+            );
+            if (window === null || window.cells === 0) return null;
+            if (intent.kind === "explore") {
+              const violation = explorePlanViolation(intent, window);
+              if (violation !== null) {
+                state.diagnostics.push(
+                  `rolling window left the explore corridor: ${violation}`
+                );
+                return null;
+              }
+            }
+            const waypoints = window.waypoints;
+            if (waypoints === undefined) return null;
+            let verdict: { readonly ok: boolean; readonly detail: string };
+            try {
+              verdict = await verifyPlan(
+                state,
+                window,
+                chainEnd,
+                rollingSignal
+              );
+            } catch (error) {
+              if (!rollingSignal.aborted) {
+                state.diagnostics.push(
+                  `rolling window verification failed: ${String(error)}`
+                );
+              }
+              return null;
+            }
+            if (!verdict.ok) {
+              state.diagnostics.push(
+                `rolling window invalidated: ${verdict.detail}`
+              );
+              return null;
+            }
+            rollingTransitions.push(...window.transitions);
+            cursor += window.cells;
+            chainEnd = window.expectedTo;
+            rollingDistance += window.transitions.reduce(
+              (sum, transition) =>
+                sum + horizontalDistance(transition.from, transition.to),
+              0
+            );
+            return waypoints;
+          };
+          nextWindow = () => {
+            const task = planNextWindow();
+            rollingTask = task;
+            return task;
+          };
+        }
+      }
       let action: MinecraftActionResult;
       if (plan.waypoints !== undefined) {
-        action = await body.actions.walkWaypoints({
-          waypoints: plan.waypoints,
-          maxDurationMs: actionMaxDurationMs,
-          timeoutMs: actionTimeoutMs,
-          signal,
-        });
+        try {
+          action = await body.actions.walkWaypoints({
+            waypoints: plan.waypoints,
+            maxDurationMs: actionMaxDurationMs,
+            timeoutMs: actionTimeoutMs,
+            signal,
+            ...(nextWindow === undefined ? {} : { nextWindow }),
+          });
+        } finally {
+          // Stop an in-flight preparation before the next segment reads or
+          // mutates the shared budget/diagnostics, including when the action
+          // throws.
+          rollingAbort?.abort();
+          const task = takeRollingTask();
+          if (task !== null) await task.catch(() => null);
+        }
         // Only measured progress advances the cursor; an executor that omits
-        // `waypointProgress` is treated as having crossed no checkpoint.
+        // `waypointProgress` is treated as having crossed no checkpoint. A
+        // rolling action may report checkpoints from appended windows.
+        const supplied = plan.cells + rollingTransitions.length;
         windowReached = Math.max(
           0,
-          Math.min(plan.cells, action.waypointProgress?.reached ?? 0)
+          Math.min(supplied, action.waypointProgress?.reached ?? 0)
         );
       } else {
         // planSegment is the only producer of a direction-bearing walk plan
@@ -1559,7 +1706,14 @@ export function createMinecraftNavigation(
           if (feet === null) {
             // Already classified above.
           } else if (windowReached !== null) {
-            deviation = distance3d(feet, plan.expectedTo);
+            // A rolling window may end beyond the plan; the expected stance
+            // is then the last reached checkpoint of the appended windows.
+            const rolledEnd =
+              windowReached > plan.cells
+                ? rollingTransitions[windowReached - plan.cells - 1]?.to
+                : plan.expectedTo;
+            if (rolledEnd !== undefined) segmentExpectedTo = rolledEnd;
+            deviation = distance3d(feet, segmentExpectedTo);
             if (
               stopReason === null &&
               windowReached === 0 &&
@@ -1614,14 +1768,19 @@ export function createMinecraftNavigation(
     let chargedDistance: number | null = moved;
     if (windowReached !== null) {
       // The distance budget counts the path actually walked through reached
-      // checkpoints, not the smaller straight-line displacement.
-      const traversed = plan.transitions
-        .slice(0, windowReached)
-        .reduce(
-          (sum, transition) =>
-            sum + horizontalDistance(transition.from, transition.to),
-          0
-        );
+      // checkpoints, not the smaller straight-line displacement. A rolling
+      // action may also have crossed appended windows.
+      const traversed = [
+        ...plan.transitions.slice(0, Math.min(windowReached, plan.cells)),
+        ...rollingTransitions.slice(
+          0,
+          Math.max(0, windowReached - plan.cells)
+        ),
+      ].reduce(
+        (sum, transition) =>
+          sum + horizontalDistance(transition.from, transition.to),
+        0
+      );
       chargedDistance = Math.max(traversed, moved ?? 0);
     }
     charge(
@@ -1634,7 +1793,7 @@ export function createMinecraftNavigation(
       index,
       kind: plan.kind,
       from: copyVec(actual),
-      expectedTo: copyVec(plan.expectedTo),
+      expectedTo: copyVec(segmentExpectedTo),
       measuredTo: measured?.measure.feet ?? null,
       actionIds: Object.freeze(actionIds),
       actionStatuses: Object.freeze(actionStatuses),
@@ -1652,7 +1811,10 @@ export function createMinecraftNavigation(
       progress:
         windowReached === null
           ? null
-          : Object.freeze({ reached: windowReached, total: plan.cells }),
+          : Object.freeze({
+              reached: windowReached,
+              total: Math.max(plan.cells, windowReached),
+            }),
     });
   }
 
@@ -2265,7 +2427,8 @@ export function createMinecraftNavigation(
           alignmentPlan,
           feet,
           signal,
-          segmentIndex
+          segmentIndex,
+          intent
         );
         segmentIndex += 1;
         if (execution.stopReason !== null) {
@@ -2470,7 +2633,8 @@ export function createMinecraftNavigation(
         plan,
         feet,
         signal,
-        segmentIndex
+        segmentIndex,
+        intent
       );
       segmentIndex += 1;
       if (execution.stopReason !== null) {

@@ -69,6 +69,52 @@ test("travel_to reports ARRIVED only from a measured stance", async () => {
   }
 });
 
+test("a long walk rolls verified windows without a boundary release", async () => {
+  const { harness, body, navigation } = await setup();
+  try {
+    const result = await navigation.travelTo({
+      delegationId: "travel-rolling",
+      target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.ok(
+      body.calls.rolledWindows >= 1,
+      "the coordinator supplied a next verified window"
+    );
+    assert.equal(
+      body.calls.walkWaypoints,
+      2,
+      "two rolling actions cover twenty cells"
+    );
+    assert.ok(
+      result.budget.used.distance >= 19,
+      `distance is charged across rolled windows: ${result.budget.used.distance}`
+    );
+    assert.ok(Math.abs((result.lastPosition?.x ?? 0) - 20.5) < 0.01);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("rolling survives a re-anchored measured stance", async () => {
+  const { harness, body, navigation } = await setup({
+    body: { walkEndOffset: 0.1 },
+  });
+  try {
+    const result = await navigation.travelTo({
+      delegationId: "travel-rolling-offset",
+      target: { kind: "feet", position: { x: 20.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.ok(body.calls.rolledWindows >= 1);
+    assert.equal(body.calls.walkWaypoints, 2);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("a vertical target is never reported as ARRIVED", async () => {
   const { harness, navigation } = await setup();
   try {
@@ -166,7 +212,9 @@ test("a fully observed diagonal route is searched once and walked in bounded win
     assert.equal(result.status, "ARRIVED", result.summary);
     assert.equal(result.budget.used.searchRuns, 1);
     assert.equal(result.evidence.spatialSearchRuns.length, 1);
-    assert.equal(result.segments.length, 4);
+    // Each verified window rolls into the next while the body walks, so two
+    // actions cover the eighteen diagonal cells.
+    assert.equal(result.segments.length, 2);
     for (const point of result.trace) {
       assert.ok(Math.abs(point.x - point.z) < 1e-6, JSON.stringify(point));
     }

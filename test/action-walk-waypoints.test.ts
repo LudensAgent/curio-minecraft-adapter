@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import type { MinecraftWalkContinuationRequest } from "../src/actions/types.ts";
 import {
   block,
   createActionAdapter,
@@ -45,6 +46,14 @@ function lookYaws(
     .map((call) => call.args[0] as number);
 }
 
+/** Calls the internal rolling variant through the public action port. */
+function walkContinuation(
+  actions: ReturnType<typeof createActionAdapter>["actions"],
+  request: MinecraftWalkContinuationRequest
+) {
+  return actions.walkWaypoints(request);
+}
+
 test("walk_waypoints validates bounded input before pressing a key", async () => {
   const valid = [{ x: 0.5, y: 64, z: 1.5 }];
   const cases: readonly [string, Record<string, unknown>][] = [
@@ -77,6 +86,10 @@ test("walk_waypoints validates bounded input before pressing a key", async () =>
       { waypoints: valid, maxDurationMs: 50 },
     ],
     ["bad timeout", { waypoints: valid, timeoutMs: 0 }],
+    [
+      "non-function window provider",
+      { waypoints: valid, nextWindow: 5 as never },
+    ],
   ];
   for (const [label, request] of cases) {
     const transport = createActionTransport({
@@ -137,7 +150,7 @@ test("walk_waypoints holds forward across successive waypoints", async () => {
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.2;
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [
       { x: 0.5, y: 64, z: 2.5 },
       { x: 0.5, y: 64, z: 4.5 },
@@ -166,6 +179,232 @@ test("walk_waypoints holds forward across successive waypoints", async () => {
   await adapter.shutdown();
 });
 
+test("walk_waypoints rolls into a verified next window without releasing", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 0, z: 11 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  let windows = 0;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 2.5 },
+      { x: 0.5, y: 64, z: 4.5 },
+    ],
+    maxDurationMs: 4_000,
+    nextWindow: async () => {
+      windows += 1;
+      return windows === 1
+        ? [
+            { x: 0.5, y: 64, z: 6.5 },
+            { x: 0.5, y: 64, z: 8.5 },
+          ]
+        : null;
+    },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.stopReason, null);
+  assert.deepEqual(result.waypointProgress, { reached: 4, total: 4 });
+  assert.equal(controlCalls(bot, "forward", true), 1);
+  assert.equal(controlCalls(bot, "forward", false), 1);
+  assert.equal(bot.controls.forward, false);
+  assert.ok(bot.getPosition().z >= 8.4, JSON.stringify(bot.getPosition()));
+  assert.equal(windows, 2);
+  await adapter.shutdown();
+});
+
+test("walk_waypoints appends a window prepared during the walk", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 0, z: 7 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  let windows = 0;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 2.5 },
+      { x: 0.5, y: 64, z: 4.5 },
+    ],
+    maxDurationMs: 4_000,
+    nextWindow: async () => {
+      windows += 1;
+      if (windows > 1) return null;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return [{ x: 0.5, y: 64, z: 6.5 }];
+    },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(result.waypointProgress, { reached: 3, total: 3 });
+  assert.equal(controlCalls(bot, "forward", true), 1);
+  assert.equal(controlCalls(bot, "forward", false), 1);
+  assert.ok(bot.getPosition().z >= 6.4, JSON.stringify(bot.getPosition()));
+  await adapter.shutdown();
+});
+
+test("walk_waypoints stops at the window end when the next window is late", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 0, z: 7 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 2.5 },
+      { x: 0.5, y: 64, z: 4.5 },
+    ],
+    maxDurationMs: 4_000,
+    nextWindow: () => new Promise(() => {}),
+  });
+  assert.equal(result.status, "partial", result.summary);
+  assert.equal(result.stopReason, "next_window_not_ready");
+  assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+  assert.equal(controlCalls(bot, "forward", true), 1);
+  // Input stops before the bounded wait and the lease release stops it again.
+  assert.equal(controlCalls(bot, "forward", false), 2);
+  assert.equal(bot.controls.forward, false);
+  assert.ok(bot.getPosition().z >= 4.4, JSON.stringify(bot.getPosition()));
+  await adapter.shutdown();
+});
+
+test("walk_waypoints rolls across multiple verified windows in one lease", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 0, z: 17 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  let windows = 0;
+  let nextZ = 4.5;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 2.5 },
+      { x: 0.5, y: 64, z: 4.5 },
+    ],
+    maxDurationMs: 5_000,
+    nextWindow: async () => {
+      windows += 1;
+      if (windows > 3) return null;
+      const window = [
+        { x: 0.5, y: 64, z: nextZ + 2 },
+        { x: 0.5, y: 64, z: nextZ + 4 },
+      ];
+      nextZ += 4;
+      return window;
+    },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(result.waypointProgress, { reached: 8, total: 8 });
+  assert.equal(controlCalls(bot, "forward", true), 1);
+  assert.equal(controlCalls(bot, "forward", false), 1);
+  assert.equal(bot.controls.forward, false);
+  assert.ok(bot.getPosition().z >= 16.4, JSON.stringify(bot.getPosition()));
+  assert.equal(windows, 4);
+  await adapter.shutdown();
+});
+
+test("walk_waypoints stops on a malformed next window", async () => {
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly nextWindow: () => Promise<readonly { x: number; y: number; z: number }[]>;
+  }> = [
+    {
+      name: "height change",
+      nextWindow: async () => [{ x: 0.5, y: 65, z: 6.5 }],
+    },
+    { name: "empty window", nextWindow: async () => [] },
+  ];
+  for (const entry of cases) {
+    const transport = createActionTransport({
+      blocks: floor({ x: 0, z: 0 }, { x: 0, z: 7 }),
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [
+        { x: 0.5, y: 64, z: 2.5 },
+        { x: 0.5, y: 64, z: 4.5 },
+      ],
+      maxDurationMs: 4_000,
+      nextWindow: entry.nextWindow,
+    });
+    assert.equal(result.status, "partial", `${entry.name}: ${result.summary}`);
+    assert.equal(result.stopReason, "next_window_invalid", entry.name);
+    assert.deepEqual(
+      result.waypointProgress,
+      { reached: 2, total: 2 },
+      entry.name
+    );
+    assert.equal(controlCalls(bot, "forward", true), 1, entry.name);
+    assert.equal(controlCalls(bot, "forward", false), 1, entry.name);
+    await adapter.shutdown();
+  }
+});
+
+test("walk_waypoints completes when the next window cannot be prepared", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 0, z: 7 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 2.5 },
+      { x: 0.5, y: 64, z: 4.5 },
+    ],
+    maxDurationMs: 4_000,
+    nextWindow: async () => {
+      throw new Error("no verified continuation");
+    },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.stopReason, null);
+  assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+  assert.equal(controlCalls(bot, "forward", true), 1);
+  assert.equal(controlCalls(bot, "forward", false), 1);
+  await adapter.shutdown();
+});
+
+test("a window that settles after the action never changes the receipt", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 0, z: 7 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  let release: (() => void) | undefined;
+  const late = new Promise<readonly { x: number; y: number; z: number }[]>(
+    (resolve) => {
+      release = () => resolve([{ x: 0.5, y: 64, z: 6.5 }]);
+    }
+  );
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 2.5 },
+      { x: 0.5, y: 64, z: 4.5 },
+    ],
+    maxDurationMs: 4_000,
+    nextWindow: () => late,
+  });
+  assert.equal(result.status, "partial", result.summary);
+  assert.equal(result.stopReason, "next_window_not_ready");
+  assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+  release?.();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  // The receipt was already frozen, but a late append before the total was
+  // computed would have changed it; the closed guard keeps it at two.
+  assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+  // Post-release slip is allowed; the late window (z=6.5) was not walked.
+  assert.ok(bot.getPosition().z < 6.4, JSON.stringify(bot.getPosition()));
+  // Input stopped before the wait; the lease release stopped it again.
+  assert.equal(controlCalls(bot, "forward", false), 2);
+  await adapter.shutdown();
+});
+
 test("walk_waypoints re-aims at a turn without releasing forward", async () => {
   const transport = createActionTransport({
     blocks: floor({ x: 0, z: 0 }, { x: 3, z: 3 }),
@@ -173,7 +412,7 @@ test("walk_waypoints re-aims at a turn without releasing forward", async () => {
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.2;
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [
       { x: 0.5, y: 64, z: 2.5 },
       { x: 2.5, y: 64, z: 2.5 },
@@ -198,6 +437,41 @@ test("walk_waypoints re-aims at a turn without releasing forward", async () => {
   await adapter.shutdown();
 });
 
+test("walk_waypoints rolls a turn into one continuous lease", async () => {
+  const transport = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 3, z: 3 }),
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  let windows = 0;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 2.5 },
+      { x: 2.5, y: 64, z: 2.5 },
+    ],
+    maxDurationMs: 4_000,
+    nextWindow: async () => {
+      windows += 1;
+      return windows === 1 ? [{ x: 2.5, y: 64, z: 1.5 }] : null;
+    },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(result.waypointProgress, { reached: 3, total: 3 });
+  assert.equal(controlCalls(bot, "forward", true), 1);
+  assert.equal(controlCalls(bot, "forward", false), 1);
+  const yaws = lookYaws(bot);
+  assert.ok(
+    Math.abs(yaws[yaws.length - 1] ?? Infinity) < 0.2,
+    `expected the final aim north, got ${JSON.stringify(yaws)}`
+  );
+  assert.ok(
+    Math.abs((bot.getPosition().z ?? Infinity) - 1.5) < 0.2,
+    JSON.stringify(bot.getPosition())
+  );
+  await adapter.shutdown();
+});
+
 test("walk_waypoints stops at a missing support edge", async () => {
   const transport = createActionTransport({
     blocks: [
@@ -209,7 +483,7 @@ test("walk_waypoints stops at a missing support edge", async () => {
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.2;
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [
       { x: 0.5, y: 64, z: 1.5 },
       { x: 0.5, y: 64, z: 2.5 },
@@ -281,7 +555,7 @@ test("walk_waypoints stops on hazards, unknown terrain and no progress", async (
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
     bot.moveSpeed = 0.2;
-    const result = await adapter.actions.walkWaypoints({
+    const result = await walkContinuation(adapter.actions, {
       waypoints,
       maxDurationMs: 1500,
     });
@@ -363,7 +637,7 @@ test("walk_waypoints reports an unconfirmed landing instead of completing", asyn
   const airborne = setInterval(() => {
     bot.entity.onGround = false;
   }, 10);
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [{ x: 0.5, y: 64, z: 1.5 }],
     maxDurationMs: 1500,
   });
@@ -385,7 +659,7 @@ test("walk_waypoints cancellation releases control and reports reached", async (
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.1;
   const controller = new AbortController();
-  const running = adapter.actions.walkWaypoints({
+  const running = walkContinuation(adapter.actions, {
     waypoints: [
       { x: 0.5, y: 64, z: 1.5 },
       { x: 0.5, y: 64, z: 2.5 },
@@ -415,7 +689,7 @@ test("walk_waypoints reports a time limit with the reached waypoint count", asyn
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.02;
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [
       { x: 0.5, y: 64, z: 1.5 },
       { x: 0.5, y: 64, z: 3.5 },
@@ -437,7 +711,7 @@ test("walk_waypoints timeout releases control and keeps measured progress", asyn
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.02;
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [{ x: 0.5, y: 64, z: 1.5 }],
     maxDurationMs: 4000,
     timeoutMs: 100,
@@ -461,7 +735,7 @@ test("walk_waypoints measures post-release slip before completing", async () => 
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.2;
   bot.landingDrift = { x: 0.4, y: 0, z: 0 };
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [{ x: 0.5, y: 64, z: 1.5 }],
     maxDurationMs: 1500,
   });
@@ -488,7 +762,7 @@ test("walk_waypoints rejects a transport without bounded movement", async () => 
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
   (bot as unknown as { look?: unknown }).look = undefined;
-  const result = await adapter.actions.walkWaypoints({
+  const result = await walkContinuation(adapter.actions, {
     waypoints: [{ x: 0.5, y: 64, z: 1.5 }],
   });
   assert.equal(result.status, "rejected");

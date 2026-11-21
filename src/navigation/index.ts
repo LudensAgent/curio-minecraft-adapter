@@ -50,6 +50,7 @@ export type {
   MinecraftTravelStatus,
   MinecraftTravelTarget,
 } from "./types.ts";
+export type { MinecraftWalkContinuationRequest } from "../actions/types.ts";
 export type {
   MinecraftNavigationSpatialPort,
   MinecraftRouteFrontierCandidate,

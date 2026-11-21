@@ -144,6 +144,26 @@ export interface MinecraftWalkWaypointsActionRequest extends MinecraftActionRequ
   readonly maxDurationMs?: number;
 }
 
+/**
+ * Internal rolling-window variant used by the navigation coordinator. Base
+ * skills always send the base request.
+ *
+ * The provider may be called at action start and again while unread waypoints
+ * remain; only one request is pending at a time. It returns the next
+ * already-verified, same-height window, contiguous with the current endpoint,
+ * 0.05-2 blocks per step and at most 16 waypoints. `null` (or a rejected call)
+ * means no further verified window: the action completes the supplied list. A
+ * malformed window stops the action with `next_window_invalid`; a window that
+ * is not ready by the bounded wait stops with `next_window_not_ready` at the
+ * last verified waypoint, with input stopped before the wait.
+ */
+export interface MinecraftWalkContinuationRequest extends MinecraftWalkWaypointsActionRequest {
+  readonly nextWindow?: () =>
+    | Promise<readonly MinecraftWalkWaypoint[] | null>
+    | readonly MinecraftWalkWaypoint[]
+    | null;
+}
+
 export interface MinecraftToolSelection {
   readonly item: string;
   /** Exact inventory slot; when present the slot must contain the item. */

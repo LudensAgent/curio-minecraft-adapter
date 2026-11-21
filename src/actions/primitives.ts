@@ -66,8 +66,8 @@ import type {
   MinecraftPressKeysActionRequest,
   MinecraftUseItemActionRequest,
   MinecraftUseItemHoldActionRequest,
+  MinecraftWalkContinuationRequest,
   MinecraftWalkWaypoint,
-  MinecraftWalkWaypointsActionRequest,
 } from "./types.ts";
 
 const CONTROL_KEYS: readonly MinecraftControlKey[] = Object.freeze([
@@ -134,6 +134,10 @@ const WAYPOINT_REACH_TOLERANCE = 0.15;
 const WAYPOINT_POLL_MS = 50;
 /** A re-aiming follower gets slightly longer than move_step before "blocked". */
 const WAYPOINT_STALL_MS = 400;
+/** Bounded wait at a window end for a pending verified continuation. */
+const CONTINUATION_WAIT_MS = 500;
+/** Request the next window only when this few waypoints remain unread. */
+const ROLLING_PREPARE_WAYPOINTS = 8;
 function reject(stopReason: string, message: string): never {
   throw new MinecraftActionRejection(stopReason, message);
 }
@@ -898,7 +902,7 @@ function walkSafetyProblem(
  */
 export async function executeWalkWaypoints(
   execution: MinecraftActionExecution,
-  request: MinecraftWalkWaypointsActionRequest
+  request: MinecraftWalkContinuationRequest
 ): Promise<MinecraftActionOutcome> {
   const rawWaypoints = request.waypoints;
   if (
@@ -927,12 +931,19 @@ export async function executeWalkWaypoints(
     reject("invalid_input", "maxDurationMs must be an integer between 100 and 5000");
   }
   assertTimeoutBound(request.timeoutMs, 15_000, "timeoutMs");
+  if (
+    request.nextWindow !== undefined &&
+    typeof request.nextWindow !== "function"
+  ) {
+    reject("invalid_input", "nextWindow must be a function");
+  }
   const { bot } = execution;
   if (typeof bot.look !== "function") {
     reject("unsupported", "the transport does not support bounded movement");
   }
   const start = selfPosition(bot);
   if (start === null) reject("invalid_input", "the body position is not readable");
+  const startY = start.y;
   const onGround = isRecord(bot.entity) && bot.entity.onGround === true;
   if (!onGround) reject("not_grounded", "walk_waypoints requires a grounded body");
   if (bot.vehicle !== null && bot.vehicle !== undefined) {
@@ -967,11 +978,14 @@ export async function executeWalkWaypoints(
     reject(preflightProblem, `the first waypoint is not safely reachable: ${preflightProblem}`);
   }
 
+  const requestedWaypoints = Object.freeze(
+    waypoints.map((waypoint) => ({ ...waypoint }))
+  );
   const expectedEffects = Object.freeze([
     Object.freeze({
       kind: "self.position",
       target: "self",
-      expected: { waypoints },
+      expected: { waypoints: requestedWaypoints },
     }),
     Object.freeze({
       kind: "self.controls",
@@ -1004,6 +1018,78 @@ export async function executeWalkWaypoints(
   let lastProgress = 0;
   const controlDeadline = execution.now() + maxDurationMs;
 
+  // Rolling state machine: idle -> requesting -> ready (consumed at the top of
+  // the loop) | invalid | exhausted. `closed` is terminal once the control
+  // loop ends, so a late provider result cannot change the receipt.
+  const nextWindow = request.nextWindow;
+  let rollingPending = false;
+  let rollingSettled = false;
+  let rollingExhausted = nextWindow === undefined;
+  let rollingInvalid = false;
+  let rollingClosed = false;
+  let rollingExtension: readonly MinecraftWalkWaypoint[] | null = null;
+
+  function normalizeExtension(
+    value: unknown
+  ): readonly MinecraftWalkWaypoint[] | null {
+    if (
+      !Array.isArray(value) ||
+      value.length === 0 ||
+      value.length > MAX_WALK_WAYPOINTS
+    ) {
+      return null;
+    }
+    const normalized: MinecraftWalkWaypoint[] = [];
+    let previous = waypoints[waypoints.length - 1]!;
+    for (const entry of value) {
+      if (!isWalkWaypointValue(entry)) return null;
+      if (Math.abs(entry.y - startY) > 0.05) return null;
+      const step = horizontalDistance(previous, entry);
+      if (step < 0.05 || step > MAX_WAYPOINT_STEP) return null;
+      normalized.push({ x: entry.x, y: entry.y, z: entry.z });
+      previous = entry;
+    }
+    return Object.freeze(normalized);
+  }
+
+  /**
+   * Reading through a call keeps TypeScript from narrowing the variable to
+   * its synchronous assignment; the async provider updates it later.
+   */
+  function readRollingExtension(): readonly MinecraftWalkWaypoint[] | null {
+    return rollingExtension;
+  }
+
+  function holdForward(held: boolean): void {
+    execution.runSdk(() => {
+      bot.setControlState?.("forward", held);
+    });
+  }
+
+  function requestWindow(): void {
+    if (nextWindow === undefined || rollingPending || rollingExhausted) return;
+    rollingPending = true;
+    rollingSettled = false;
+    rollingExtension = null;
+    void Promise.resolve()
+      .then(() => nextWindow())
+      .then(
+        (value) => {
+          if (rollingClosed) return;
+          rollingExtension = normalizeExtension(value);
+          rollingInvalid = value !== null && rollingExtension === null;
+          rollingSettled = true;
+        },
+        () => {
+          if (rollingClosed) return;
+          rollingExtension = null;
+          rollingSettled = true;
+        }
+      );
+  }
+
+  if (nextWindow !== undefined) requestWindow();
+
   try {
     while (execution.now() < controlDeadline && execution.now() < execution.deadline) {
       execution.checkContext();
@@ -1012,6 +1098,24 @@ export async function executeWalkWaypoints(
       if (current === null) {
         stopReason = "position_unreadable";
         break;
+      }
+      if (rollingSettled) {
+        rollingSettled = false;
+        rollingPending = false;
+        const extension = readRollingExtension();
+        rollingExtension = null;
+        if (extension === null) {
+          rollingExhausted = true;
+        } else {
+          waypoints.push(...extension);
+        }
+      }
+      if (
+        !rollingExhausted &&
+        !rollingPending &&
+        waypoints.length - targetIndex <= ROLLING_PREPARE_WAYPOINTS
+      ) {
+        requestWindow();
       }
       let advanced = false;
       while (targetIndex < waypoints.length) {
@@ -1047,7 +1151,42 @@ export async function executeWalkWaypoints(
         break;
       }
       if (stopReason !== null) break;
-      if (targetIndex >= waypoints.length) break;
+      if (targetIndex >= waypoints.length) {
+        // The current verified list is drained. Append a settled next
+        // window, or wait a bounded time for one.
+        if (rollingInvalid) {
+          stopReason = "next_window_invalid";
+          break;
+        }
+        if (rollingExhausted && !rollingPending) break;
+        if (!rollingPending) requestWindow();
+        if (rollingSettled) continue;
+        // Stop input before waiting: the body must not keep walking past the
+        // last verified checkpoint toward unverified terrain.
+        holdForward(false);
+        const waitUntil = Math.min(
+          execution.now() + CONTINUATION_WAIT_MS,
+          execution.deadline,
+          controlDeadline
+        );
+        while (!rollingSettled && execution.now() < waitUntil) {
+          await execution.sleep(
+            Math.min(
+              WAYPOINT_POLL_MS,
+              Math.max(1, waitUntil - execution.now())
+            )
+          );
+          execution.checkContext();
+        }
+        if (rollingSettled) {
+          // Re-press only for a real continuation. A null or invalid result
+          // leaves input stopped; the top of the loop ends the action.
+          if (readRollingExtension() !== null) holdForward(true);
+          continue;
+        }
+        stopReason = "next_window_not_ready";
+        break;
+      }
       const target = waypoints[targetIndex]!;
       const vx = target.x - current.x;
       const vz = target.z - current.z;
@@ -1080,8 +1219,16 @@ export async function executeWalkWaypoints(
         execution.signal
       );
     }
-    if (stopReason === null && targetIndex < waypoints.length) {
-      stopReason = "time_limit";
+    if (stopReason === null) {
+      if (targetIndex < waypoints.length) {
+        // The control window ended before the supplied route was drained.
+        stopReason = "time_limit";
+      } else if (rollingInvalid) {
+        stopReason = "next_window_invalid";
+      } else if (!rollingExhausted) {
+        // The route was drained but an extension was still pending.
+        stopReason = "time_limit";
+      }
     }
   } catch (error) {
     if (error instanceof MinecraftActionInterruption) {
@@ -1091,6 +1238,9 @@ export async function executeWalkWaypoints(
       throw error;
     }
   } finally {
+    // A provider that settles after the control loop must not change the
+    // receipt or append a window the body never walked.
+    rollingClosed = true;
     lease.release();
   }
 
@@ -1145,6 +1295,8 @@ export async function executeWalkWaypoints(
             travelled,
             reached,
             total: waypoints.length,
+            onGround: endedOnGround,
+            supportStatus: endSupport?.status ?? null,
           }),
         ]
       : []),

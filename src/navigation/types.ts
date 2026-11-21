@@ -12,7 +12,7 @@ import type {
   MinecraftLookActionRequest,
   MinecraftMoveStepActionRequest,
   MinecraftPressKeysActionRequest,
-  MinecraftWalkWaypointsActionRequest,
+  MinecraftWalkContinuationRequest,
 } from "../actions/types.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
@@ -47,7 +47,7 @@ export interface MinecraftNavigationActionExecutor {
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
   /** Holds forward across a bounded same-height waypoint window. */
   walkWaypoints(
-    request: MinecraftWalkWaypointsActionRequest
+    request: MinecraftWalkContinuationRequest
   ): Promise<MinecraftActionResult>;
 }
 

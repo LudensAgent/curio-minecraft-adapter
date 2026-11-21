@@ -11,6 +11,7 @@ import type {
   MinecraftLookActionRequest,
   MinecraftMoveStepActionRequest,
   MinecraftPressKeysActionRequest,
+  MinecraftWalkContinuationRequest,
   MinecraftWalkWaypointsActionRequest,
 } from "../../src/actions/types.ts";
 import type {
@@ -49,6 +50,8 @@ export interface FakeBodyOptions {
   readonly slowMoveMs?: number;
   /** Move half the requested distance before waiting for the signal. */
   readonly halfMoveThenWait?: boolean;
+  /** Measured feet offset after the first walk window (re-anchor realism). */
+  readonly walkEndOffset?: number;
   /** Overrides the built-in simulation for one action. */
   readonly look?: (request: MinecraftLookActionRequest) => Promise<MinecraftActionResult>;
   readonly move?: (request: MinecraftMoveStepActionRequest) => Promise<MinecraftActionResult>;
@@ -80,6 +83,8 @@ export interface FakeBody extends MinecraftNavigationBody {
     moveStep: number;
     pressKeys: number;
     walkWaypoints: number;
+    windowProviders: number;
+    rolledWindows: number;
   };
   readonly position: MinecraftNavigationVec3;
   readonly captures: number;
@@ -192,7 +197,14 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
   let yaw = 0;
   let captureSeq = 0;
   let actionSeq = 0;
-  const calls = { look: 0, moveStep: 0, pressKeys: 0, walkWaypoints: 0 };
+  const calls = {
+    look: 0,
+    moveStep: 0,
+    pressKeys: 0,
+    walkWaypoints: 0,
+    windowProviders: 0,
+    rolledWindows: 0,
+  };
   const solid =
     options.solid ??
     ((_x: number, y: number, _z: number) => y === 63);
@@ -358,18 +370,27 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
       onGround = supported(feet.x, feet.y, feet.z);
       return actionReceipt(id, "press_keys", "completed", null, feet);
     },
-    async walkWaypoints(request: MinecraftWalkWaypointsActionRequest) {
+    async walkWaypoints(request: MinecraftWalkContinuationRequest) {
       calls.walkWaypoints += 1;
       if (options.walk !== undefined) return options.walk(request);
       actionSeq += 1;
       const id = `act-${actionSeq}`;
-      const total = request.waypoints.length;
-      const last = request.waypoints[total - 1]!;
+      let waypoints = request.waypoints;
+      if (request.nextWindow !== undefined) {
+        calls.windowProviders += 1;
+        const extension = await request.nextWindow();
+        if (extension !== null && extension.length > 0) {
+          calls.rolledWindows += 1;
+          waypoints = [...waypoints, ...extension];
+        }
+      }
+      const total = waypoints.length;
+      const last = waypoints[total - 1]!;
       let partialReached = 0;
       if (options.slowMoveMs !== undefined) {
         if (options.halfMoveThenWait === true) {
           partialReached = Math.floor(total / 2);
-          const midpoint = request.waypoints[
+          const midpoint = waypoints[
             Math.max(0, partialReached - 1)
           ]!;
           feet = Object.freeze({ x: midpoint.x, y: midpoint.y, z: midpoint.z });
@@ -387,6 +408,16 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
         }
       }
       feet = Object.freeze({ x: last.x, y: last.y, z: last.z });
+      if (
+        options.walkEndOffset !== undefined &&
+        calls.walkWaypoints === 1
+      ) {
+        feet = Object.freeze({
+          x: feet.x + options.walkEndOffset,
+          y: feet.y,
+          z: feet.z,
+        });
+      }
       onGround = supported(feet.x, feet.y, feet.z);
       return actionReceipt(
         id,

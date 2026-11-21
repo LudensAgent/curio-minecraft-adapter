@@ -1849,7 +1849,7 @@ test("a retained route candidate is consumed across segments with one search", a
   assert.equal(result.budget.used.searchRuns, 1);
   assert.deepEqual(
     result.segments.map((segment) => segment.movedHorizontal),
-    [8, 8, 4]
+    [16, 4]
   );
 });
 
@@ -2189,7 +2189,7 @@ test("an exhausted search budget only blocks the next search, not a retained rou
   });
   assert.equal(result.status, "ARRIVED", result.summary);
   assert.equal(result.budget.used.searchRuns, 1);
-  assert.equal(result.segments.length, 3);
+  assert.equal(result.segments.length, 2);
 });
 
 test("a new search after the retained route is consumed is blocked by its own budget", async () => {
@@ -2807,7 +2807,7 @@ test("a synthesized diagonal reuses its verification under a tight budget", asyn
   assert.equal(result.budget.used.verifications, 1);
 });
 
-test("synthesis applies to a retained suffix after the cursor has advanced", async () => {
+test("a retained corner rolls as one turn window without a boundary release", async () => {
   const spatial = createScriptedSpatial();
   const feet = { x: 0.5, y: 64, z: 0.5 };
   spatial.setSearch(() => {
@@ -2837,16 +2837,30 @@ test("synthesis applies to a retained suffix after the cursor has advanced", asy
     arrival: { kind: "exact" },
   });
   assert.equal(result.status, "ARRIVED", result.summary);
-  assert.equal(result.segments.length, 2);
-  assert.equal(result.segments[0]?.movedHorizontal, 8);
+  // The next verified window rolls the corner as two turn waypoints, so the
+  // eight-cell approach and the turn commit as one continuous segment. The
+  // diagonal-synthesis optimization remains covered by the preceding tests
+  // for windows that are planned without a rolling provider.
+  assert.equal(result.segments.length, 1);
   assert.ok(
-    Math.abs((result.segments[1]?.movedHorizontal ?? 0) - Math.SQRT2) < 0.01
+    Math.abs((result.segments[0]?.movedHorizontal ?? 0) - Math.hypot(9, 1)) <
+      0.01
   );
   assert.ok(
     checks.some(
       (check) =>
         Math.abs(check.from.x - 8.5) < 1e-9 &&
         Math.abs(check.from.z - 0.5) < 1e-9 &&
+        Math.abs(check.to.x - 8.5) < 1e-9 &&
+        Math.abs(check.to.z + 0.5) < 1e-9
+    ),
+    JSON.stringify(checks.map((check) => [check.from, check.to]))
+  );
+  assert.ok(
+    checks.some(
+      (check) =>
+        Math.abs(check.from.x - 8.5) < 1e-9 &&
+        Math.abs(check.from.z + 0.5) < 1e-9 &&
         Math.abs(check.to.x - 9.5) < 1e-9 &&
         Math.abs(check.to.z + 0.5) < 1e-9
     ),
