@@ -491,6 +491,16 @@ test("module options reach the durable operation ledger", async () => {
       "overworld",
       "a connected host reports the observed dimension for spatial binding"
     );
+    assert.deepEqual(environment.stateSnapshot, {
+      selfSubject: { kind: "object", id: "minecraft:player" },
+      fields: {
+        position: "self.position",
+        dimension: "environment.dimension",
+        health: "self.health",
+        food: "self.food",
+        held: "self.held_item",
+      },
+    });
     await lease.gameAdapterPort.shutdown?.();
     await manager.close();
   } finally {

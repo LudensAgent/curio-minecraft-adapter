@@ -1805,6 +1805,22 @@ class Host implements MinecraftAdapterHost {
       ...(this.spatial === undefined || identity.dimension === "unknown"
         ? {}
         : { spatialSourceEpoch: String(identity.sourceEpoch) }),
+      // P2: name the avatar subject and the observable world-fact properties
+      // for the generic snapshot slots. Composition forwards this declaration;
+      // Core renders only these slots and omits any missing fact. Inventory
+      // summary and nearby entities stay undeclared until the snapshot emits
+      // observed aggregate properties; per-slot inventory facts and entity
+      // counts are not the bounded aggregates P2 describes.
+      stateSnapshot: {
+        selfSubject: { kind: "object", id: "minecraft:player" },
+        fields: {
+          position: "self.position",
+          dimension: "environment.dimension",
+          health: "self.health",
+          food: "self.food",
+          held: "self.held_item",
+        },
+      },
     };
   }
 
