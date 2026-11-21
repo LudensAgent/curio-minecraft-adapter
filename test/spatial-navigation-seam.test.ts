@@ -1071,3 +1071,38 @@ test("corridor maxAlong rejects overshooting edges and concurrent map mutation i
     await harness.dispose();
   }
 });
+
+test("searchRouteCandidate enriches UNKNOWN boundaries with evidenceCells", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 1,
+        minZ: 0,
+        maxZ: 0,
+        floorY: 63,
+        airTop: 66,
+      })
+    );
+    const feet = { x: 0.5, y: 64, z: 0.5 };
+    const search = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 5.5, y: 64, z: 0.5 },
+      body: { ...NAVIGATION_BODY, feet },
+      rules: harness.rules,
+      allowed: ["walk", "step", "drop"],
+      arrival: { kind: "exact" },
+      clock: () => NAVIGATION_NOW,
+    });
+    const unknownBoundary = search.boundaries.find(
+      (b) => b.status === "UNKNOWN" && (b.evidenceCells?.length ?? 0) > 0
+    );
+    assert.ok(
+      unknownBoundary !== undefined,
+      `expected enriched UNKNOWN boundary with evidenceCells: ${JSON.stringify(search.boundaries)}`
+    );
+  } finally {
+    await harness.dispose();
+  }
+});

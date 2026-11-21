@@ -66,6 +66,19 @@ test("capability status maps to the receipt status without inventing success", (
   for (const [input, expected] of cases) {
     assert.equal(capabilityActionStatus(input), expected, input);
   }
+  assert.equal(capabilityActionStatus("STOPPED", { stopReason: "distance_met" }), "completed");
+  assert.equal(capabilityActionStatus("STOPPED", { stopReason: "lateral_drift" }), "partial");
+
+  const distanceMetReceipt = capabilityReceipt({
+    operationId: "op-distance-met",
+    result: capabilityResult({ status: "STOPPED", stopReason: "distance_met" }),
+    environment: ENVIRONMENT,
+    now: NOW,
+    inputs: {},
+    reservedEffects: [],
+  });
+  assert.equal(distanceMetReceipt.status, "completed");
+  assert.equal(distanceMetReceipt.observedOutcome, "confirmed");
 
   const receipt = capabilityReceipt({
     operationId: "op-1",

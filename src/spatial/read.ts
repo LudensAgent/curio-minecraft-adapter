@@ -412,7 +412,7 @@ function readSection(
     const air = isAirState(evidence.observation.state);
     if (!fresh) {
       staleCount += 1;
-      elements.push(elementOf(evidence.observation, evidence, entry.id, "partial", runtime, includeMaterial));
+      elements.push(elementOf(evidence.observation, evidence, entry.id, "partial", runtime, includeMaterial && !air));
     } else if (air) {
       emptyCount += 1;
       elements.push(elementOf(evidence.observation, evidence, entry.id, "empty", runtime, includeMaterial));

@@ -558,10 +558,12 @@ export async function executeTransfer(
   // and would otherwise turn the transaction evidence into the player window.
   const windowEvidence = transaction.evidence(synced);
 
-  if (opened !== null && request.closeContainer === true && afterCursor === null) {
+  const canCloseWindow =
+    opened !== null || transaction.window !== execution.bot.inventory;
+  if (canCloseWindow && request.closeContainer === true && afterCursor === null) {
     const closed = await closeIfActive(execution, transaction.window);
     if (!closed) diagnostics.push("the container close was requested but not confirmed");
-  } else if (opened !== null && request.closeContainer === true) {
+  } else if (canCloseWindow && request.closeContainer === true) {
     diagnostics.push("the container was left open because the cursor still holds items");
   }
 
@@ -831,6 +833,7 @@ interface RecipeItemShape {
 }
 
 interface RecipeShape {
+  readonly shaped: boolean;
   readonly grid: readonly (RecipeItemShape | null)[];
   readonly width: number;
   readonly height: number;
@@ -873,6 +876,7 @@ function recipeShapeOf(recipe: unknown): RecipeShape | null {
       }
     }
     const shape = {
+      shaped: true,
       grid,
       width,
       height,
@@ -901,6 +905,7 @@ function recipeShapeOf(recipe: unknown): RecipeShape | null {
       }
     }
     return {
+      shaped: false,
       grid,
       width: 3,
       height: 3,
@@ -1013,11 +1018,15 @@ function materialSources(
   return sources;
 }
 
-function gridSlotFor(_shape: RecipeShape, index: number, table: boolean): number {
-  // The result slot is 0; the grid starts at 1. Row-major placement must use
-  // the active window's width (2x2 inventory or 3x3 table), not the shape's.
-  const width = table ? 3 : 2;
-  return 1 + (index % width) + width * Math.floor(index / width);
+function gridSlotFor(shape: RecipeShape, index: number, table: boolean): number {
+  // The result slot is 0; the grid starts at 1. Shaped recipes flatten
+  // `inShape` with row stride `shape.width`, so preserve each cell's `(row, col)`
+  // inside the active window's grid width (2x2 inventory or 3x3 table).
+  if (!shape.shaped) return 1 + index;
+  const windowWidth = table ? 3 : 2;
+  const col = index % shape.width;
+  const row = Math.floor(index / shape.width);
+  return 1 + col + windowWidth * row;
 }
 
 async function placeGrid(
@@ -1100,6 +1109,17 @@ export async function executeCraft(
   if (resultSlot < 0) reject("crafting_window_unavailable", "the active window has no crafting result slot");
   const destinationIndex = transaction.resolve(request.destination);
   if (destinationIndex === null) reject("destination_slot_unavailable", "the destination slot is not addressable");
+  const gridSlots = table ? 9 : 4;
+  if (
+    destinationIndex === resultSlot ||
+    (destinationIndex >= 1 && destinationIndex <= gridSlots) ||
+    (!table && destinationIndex >= 5 && destinationIndex <= 8)
+  ) {
+    reject(
+      "destination_slot_unavailable",
+      `destination slot ${request.destination.slot} is a crafting/armor slot; choose a player inventory or hotbar slot (9..44)`
+    );
+  }
   const destination = transaction.itemAt(destinationIndex);
   if (destination === undefined) reject("destination_slot_unreadable", "the destination cannot be read");
   if (destination !== null && destination.name !== request.result.name) {

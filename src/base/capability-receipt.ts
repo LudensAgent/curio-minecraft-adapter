@@ -57,12 +57,18 @@ export function capabilityActionStatus(
   options?: {
     readonly dispatched?: boolean;
     readonly displacementUnknown?: boolean;
+    readonly stopReason?: string | null;
   }
 ): MinecraftActionStatus {
   if (options?.displacementUnknown === true) {
     return "unknown";
   }
-  if (status === "completed" || status === "ARRIVED" || status === "EXPLORED") {
+  if (
+    status === "completed" ||
+    status === "ARRIVED" ||
+    status === "EXPLORED" ||
+    (status === "STOPPED" && options?.stopReason === "distance_met")
+  ) {
     return "completed";
   }
   if (status === "partial" || status === "PARTIAL" || status === "STOPPED") {
@@ -112,6 +118,7 @@ export function capabilityReceipt(
   const status = capabilityActionStatus(result.status, {
     dispatched: actionRefs.length > 0,
     displacementUnknown: result.displacementUnknown,
+    stopReason: result.stopReason,
   });
   const evidenceRefs = [
     `capability:${input.operationId}`,

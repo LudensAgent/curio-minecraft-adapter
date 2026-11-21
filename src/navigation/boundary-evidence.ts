@@ -214,6 +214,23 @@ export function boundaryObservationCells(
   // The far stance decides whether the searched edge is open at all.
   addStance(to);
 
+  // When the boundary carries fractional feet coordinates, the 0.6-wide body
+  // AABB can overhang into adjacent/diagonal corner columns beyond floor(to).
+  if (!Number.isInteger(boundary.to.x) || !Number.isInteger(boundary.to.z)) {
+    const halfWidth = 0.3;
+    const eps = 1e-9;
+    const minX = Math.floor(boundary.to.x - halfWidth + eps);
+    const maxX = Math.floor(boundary.to.x + halfWidth - eps);
+    const minZ = Math.floor(boundary.to.z - halfWidth + eps);
+    const maxZ = Math.floor(boundary.to.z + halfWidth - eps);
+    for (let cx = minX; cx <= maxX; cx += 1) {
+      for (let cz = minZ; cz <= maxZ; cz += 1) {
+        if (cx === to.x && cz === to.z) continue;
+        addStance({ x: cx, y: to.y, z: cz });
+      }
+    }
+  }
+
   // One stance beyond the boundary: this is the cell the old frontier probe
   // skipped, and the one that turns "unknown edge" into "known next stance".
   // The boundary itself is search-authorized; the stance beyond it is only

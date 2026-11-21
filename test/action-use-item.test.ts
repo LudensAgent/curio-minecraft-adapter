@@ -246,3 +246,29 @@ test("use_item_hold validates the duration and releases the item when cancelled"
   assert.equal(methods(bot).includes("deactivateItem"), true);
   await adapter.shutdown();
 });
+
+test("use_item_hold reports completed when consuming the last item in a stack", async () => {
+  const transport = useTransport({ items: [{ name: "apple", count: 1, slot: 36 }] });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  const originalActivate = bot.activateItem.bind(bot);
+  bot.activateItem = () => {
+    originalActivate();
+    // Simulate server clearing the now-empty hotbar stack during the hold.
+    bot.items.splice(0, bot.items.length);
+    bot.inventory.slots[36] = null;
+    bot.heldItem = null;
+  };
+
+  const result = await adapter.actions.useItemHold({
+    item: "apple",
+    inventorySlot: 36,
+    durationMs: 120,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.observedOutcome, "confirmed");
+  assert.deepEqual(result.resourceChanges, [
+    { item: "apple", before: 1, after: 0, delta: -1 },
+  ]);
+  await adapter.shutdown();
+});

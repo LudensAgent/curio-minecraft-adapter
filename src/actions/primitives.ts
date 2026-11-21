@@ -618,10 +618,11 @@ export async function executeMoveStep(
         lastProgressAt = execution.now();
       }
       const feet = feetPositionOf(current);
+      const lookahead = clampWalkLookahead(requestedDistance - progress);
       const ahead = {
-        x: Math.floor(current.x + vector.x * 0.7),
+        x: Math.floor(current.x + vector.x * lookahead),
         y: feet.y,
-        z: Math.floor(current.z + vector.z * 0.7),
+        z: Math.floor(current.z + vector.z * lookahead),
       };
       const feetBlock = blockNameAt(bot, feet);
       const aheadBlock = blockNameAt(bot, ahead);
@@ -908,6 +909,14 @@ function safeSingleStepDown(
 }
 
 /**
+ * Clamps horizontal walk safety lookahead to `[0.15, 0.7]` based on remaining
+ * segment distance so short waypoints do not probe past the turn or drop edge.
+ */
+function clampWalkLookahead(remaining: number): number {
+  return Math.min(0.7, Math.max(0.15, remaining + 0.2));
+}
+
+/**
  * Reads the feet, the next body cell and its support in the current heading.
  * Unreadable or unloaded cells are unknown, never air; a non-solid support is
  * an edge. This is the bounded fall-prevention read shared by the preflight
@@ -917,13 +926,15 @@ function walkSafetyProblem(
   bot: MinecraftActionBotView,
   position: { x: number; y: number; z: number },
   ux: number,
-  uz: number
+  uz: number,
+  maxLookahead = 0.7
 ): string | null {
   const feet = feetPositionOf(position);
+  const lookahead = Math.min(0.7, Math.max(0.15, maxLookahead));
   const ahead = {
-    x: Math.floor(position.x + ux * 0.7),
+    x: Math.floor(position.x + ux * lookahead),
     y: feet.y,
-    z: Math.floor(position.z + uz * 0.7),
+    z: Math.floor(position.z + uz * lookahead),
   };
   const feetRead = readBlock(bot, feet);
   if (feetRead.status !== "observed") return "terrain_unknown";
@@ -1017,7 +1028,8 @@ export async function executeWalkWaypoints(
     bot,
     start,
     (firstWaypoint.x - start.x) / firstLength,
-    (firstWaypoint.z - start.z) / firstLength
+    (firstWaypoint.z - start.z) / firstLength,
+    clampWalkLookahead(firstLength)
   );
   if (preflightProblem !== null) {
     reject(preflightProblem, `the first waypoint is not safely reachable: ${preflightProblem}`);
@@ -1278,7 +1290,13 @@ export async function executeWalkWaypoints(
       const remaining = Math.hypot(vx, vz);
       const ux = remaining === 0 ? 0 : vx / remaining;
       const uz = remaining === 0 ? 0 : vz / remaining;
-      const safety = walkSafetyProblem(bot, current, ux, uz);
+      const safety = walkSafetyProblem(
+        bot,
+        current,
+        ux,
+        uz,
+        clampWalkLookahead(remaining)
+      );
       if (safety !== null) {
         stopReason = safety;
         break;
@@ -3179,7 +3197,11 @@ export async function executeUseItemHold(
   const afterItems = countSignature(bot);
   const inventoryKnown = prepared.resourceBefore !== null && afterItems !== null;
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
-  const heldConfirmed = heldAfter === request.item;
+  const itemConsumed = resourceChanges.some(
+    (change) => change.item === request.item && (change.delta ?? 0) < 0
+  );
+  const heldConfirmed =
+    heldAfter === request.item || (heldAfter === null && itemConsumed);
   const effectsKnown = inventoryKnown && !releaseFailed;
   const observedEffects = Object.freeze([
     Object.freeze({

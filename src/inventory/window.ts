@@ -478,12 +478,22 @@ export function requireWindowTransaction(
       return observedItemOf(raw.selectedItem);
     },
     async sync() {
-      if (typeof bot.syncWindow !== "function") return false;
+      // Mineflayer attaches `_syncWindow` lazily on `inject_allowed` (after
+      // `createBot` returns), so fall back to `_syncWindow` at call time if the
+      // `syncWindow` alias was not wired before plugin injection completed.
+      const sdkInternals = bot as {
+        readonly syncWindow?: (target: unknown) => Promise<void>;
+        readonly _syncWindow?: (target: unknown) => Promise<void>;
+      };
+      const syncFn =
+        typeof sdkInternals.syncWindow === "function"
+          ? sdkInternals.syncWindow
+          : typeof sdkInternals._syncWindow === "function"
+            ? sdkInternals._syncWindow
+            : null;
+      if (syncFn === null) return false;
       execution.checkContext();
-      await wrapperWithSignal(
-        execution,
-        () => bot.syncWindow?.(window)
-      );
+      await wrapperWithSignal(execution, () => syncFn.call(bot, window));
       serverSynced = true;
       return true;
     },

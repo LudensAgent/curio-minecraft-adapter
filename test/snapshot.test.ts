@@ -501,3 +501,104 @@ test("exact sampleCells add bounded local_sensor facts outside the proximity rad
   transport.bots[0].emit("end", "client");
   await closing;
 });
+
+test("captureSnapshot emits bounded inventory.summary and nearby.summary aggregates", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const slots: unknown[] = Array.from({ length: 46 }, () => null);
+  slots[36] = { name: "oak_log", count: 3 };
+  slots[40] = { name: "rotten_flesh", count: 1 };
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 10, y: 64, z: 20 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    inventory: { slots },
+    entities: {
+      1: { id: 1, name: "player", type: "player", position: { x: 10, y: 64, z: 20 } },
+      42: {
+        id: 42,
+        name: "item",
+        type: "object",
+        position: { x: 11, y: 64, z: 20 },
+        getDroppedItem: () => ({ name: "oak_planks", count: 4 }),
+      },
+      99: {
+        id: 99,
+        name: "cow",
+        type: "mob",
+        position: { x: 13, y: 64, z: 20 },
+      },
+    },
+  });
+  const snapshot = adapter.captureSnapshot();
+  const map = byKey(snapshot);
+  const invSummary = map.get("inventory.summary");
+  assert.equal(invSummary?.status, "observed");
+  assert.deepEqual(invSummary?.value, {
+    type: "string",
+    value: "oak_log x3 [s36], rotten_flesh x1 [s40] (44 empty, e.g. s9,s10)",
+  });
+  const nearbySummary = map.get("nearby.summary");
+  assert.equal(nearbySummary?.status, "observed");
+  assert.deepEqual(nearbySummary?.value, {
+    type: "string",
+    value: "item:oak_planksx4 id=42 @(11,64,20) 1.0m; cow id=99 @(13,64,20) 3.0m",
+  });
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
+
+test("nearby.summary still lists closest entities when a full inventory exhausts entityBudget", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  // Fill all 46 inventory slots so per-entity observation budget is tight/zero.
+  const fullSlots: unknown[] = Array.from({ length: 46 }, (_, slot) => ({
+    name: "cobblestone",
+    count: 1,
+    slot,
+  }));
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 10, y: 64, z: 20 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    inventory: { slots: fullSlots },
+    entities: {
+      1: { id: 1, name: "player", type: "player", position: { x: 10, y: 64, z: 20 } },
+      77: {
+        id: 77,
+        name: "item",
+        type: "object",
+        position: { x: 11, y: 64, z: 20 },
+        getDroppedItem: () => ({ name: "oak_log", count: 2 }),
+      },
+    },
+  });
+  const snapshot = adapter.captureSnapshot();
+  const map = byKey(snapshot);
+  const nearbySummary = map.get("nearby.summary");
+  assert.equal(nearbySummary?.status, "observed");
+  assert.deepEqual(nearbySummary?.value, {
+    type: "string",
+    value: "item:oak_logx2 id=77 @(11,64,20) 1.0m",
+  });
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});

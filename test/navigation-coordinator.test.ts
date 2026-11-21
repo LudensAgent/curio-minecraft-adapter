@@ -1208,3 +1208,207 @@ test("exploreToward preserves wall stop, tight surfaceReads budget stop, unknown
     await driftHarness.dispose();
   }
 });
+
+test("coordinator centers an off-center body when overhang blocks movement and never misreports failed centering", async () => {
+  // Dead-end alcove at (0,64,0) with a 1-block-wide exit corridor along +Z:
+  // (1,64,0) is open so standing off-center at x=0.85 is valid, while walls at
+  // x=-1 (z=-1..4), z=-1 (x=0..1), x=2 (z=-1..1), and x=1 (z=1..4) block all
+  // detours and overhang-block (0.85,64,0.5) -> (0.85,64,1.5) against (1,64,1).
+  const wallCells: { x: number; z: number }[] = [
+    ...[-1, 0, 1, 2, 3, 4].map((z) => ({ x: -1, z })),
+    { x: 0, z: -1 },
+    { x: 1, z: -1 },
+    { x: 2, z: -1 },
+    { x: 2, z: 0 },
+    { x: 2, z: 1 },
+    ...[1, 2, 3, 4].map((z) => ({ x: 1, z })),
+  ];
+  const wallSet = new Set(wallCells.map((cell) => `${cell.x},${cell.z}`));
+  const baseFloorObs = flatWorldObservations({
+    minX: -2,
+    maxX: 3,
+    minZ: -2,
+    maxZ: 5,
+    floorY: 63,
+    airTop: 67,
+  });
+  const wallObs = wallCells.flatMap(({ x, z }) => [
+    blockStateObservation({ x, y: 64, z }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x, y: 65, z }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x, y: 66, z }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+  ]);
+  const solid = (x: number, y: number, z: number) =>
+    y === 63 || (wallSet.has(`${x},${z}`) && y >= 64 && y <= 66);
+
+  // Case 1: Centering succeeds and unblocks travel along the narrow corridor.
+  const okHarness = await createNavigationHarness();
+  try {
+    await okHarness.observe(baseFloorObs);
+    await okHarness.observe(wallObs);
+    const body = createFakeBody({
+      position: { x: 0.85, y: 64, z: 0.5 },
+      solid,
+    });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: okHarness.memory,
+      now: () => NAVIGATION_NOW + 1,
+    });
+    const arrived = await nav.travelTo({
+      delegationId: "center-ok",
+      target: { kind: "feet", position: { x: 0.5, y: 64, z: 3.5 } },
+      arrival: { kind: "near", radius: 0.5 },
+      allowedModes: ["walk", "step", "drop"],
+    });
+    assert.equal(arrived.status, "ARRIVED", arrived.summary);
+    assert.ok(
+      arrived.diagnostics.some((line) => line.includes("centered in cell (0,64,0)")),
+      `expected centering diagnostic: ${JSON.stringify(arrived.diagnostics)}`
+    );
+  } finally {
+    await okHarness.dispose();
+  }
+
+  // Case 2: When centering walk fails (blocked), diagnostics must not claim centering succeeded.
+  const failHarness = await createNavigationHarness();
+  try {
+    await failHarness.observe(baseFloorObs);
+    await failHarness.observe(wallObs);
+    const baseBody = createFakeBody({
+      position: { x: 0.85, y: 64, z: 0.5 },
+      solid,
+    });
+    const blockedBody = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        async walkWaypoints(req: Parameters<typeof baseBody.actions.walkWaypoints>[0]) {
+          const receipt = await baseBody.actions.walkWaypoints(req);
+          baseBody.setPosition({ x: 0.85, y: 64, z: 0.5 });
+          return {
+            ...receipt,
+            status: "failed" as const,
+            stopReason: "blocked",
+            observedOutcome: "not_observed" as const,
+            attribution: "not_observed" as const,
+            waypointProgress: { reached: 0, total: req.waypoints.length },
+            summary: "blocked during centering",
+          };
+        },
+      },
+    };
+    const nav = createMinecraftNavigation({
+      body: blockedBody,
+      spatial: failHarness.memory,
+      now: () => NAVIGATION_NOW + 1,
+    });
+    const stopped = await nav.travelTo({
+      delegationId: "center-fail",
+      target: { kind: "feet", position: { x: 0.5, y: 64, z: 3.5 } },
+      arrival: { kind: "near", radius: 0.5 },
+      allowedModes: ["walk", "step", "drop"],
+    });
+    assert.equal(stopped.status, "NO_PATH", stopped.summary);
+    assert.equal(
+      stopped.diagnostics.some((line) => line.includes("centered in cell (0,64,0)")),
+      false,
+      `failed centering must not claim success: ${JSON.stringify(stopped.diagnostics)}`
+    );
+    assert.ok(
+      stopped.diagnostics.some((line) => line.includes("cell centering stopped (action_failed)")),
+      `expected failed centering diagnostic: ${JSON.stringify(stopped.diagnostics)}`
+    );
+  } finally {
+    await failHarness.dispose();
+  }
+});
+
+test("explore_toward replans up to twice after grounded progress blocks then stops on a third block", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(flatWorldObservations({ ...FLAT, maxX: 16 }));
+    const baseBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+    });
+    let blockedCalls = 0;
+    let curX = 0.5;
+    const flakyBody = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        async walkWaypoints(req: Parameters<typeof baseBody.actions.walkWaypoints>[0]) {
+          blockedCalls += 1;
+          const receipt = await baseBody.actions.walkWaypoints(req);
+          if (blockedCalls <= 2) {
+            curX += 1;
+            baseBody.setPosition({ x: curX, y: 64, z: 0.5 });
+            return {
+              ...receipt,
+              status: "partial" as const,
+              stopReason: "blocked",
+              waypointProgress: { reached: 1, total: req.waypoints.length },
+              summary: "transient block after 1m progress",
+            };
+          }
+          return receipt;
+        },
+      },
+    };
+    const nav = createMinecraftNavigation({
+      body: flakyBody,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const recovered = await nav.exploreToward({
+      delegationId: "explore-replan-recover",
+      direction: "E",
+      distance: 6,
+      maxLateral: 1,
+      allowedModes: ["walk"],
+    });
+    assert.equal(recovered.status, "STOPPED", recovered.summary);
+    assert.equal(recovered.stopReason, "distance_met", recovered.summary);
+    assert.ok(recovered.budget.used.replans >= 2, JSON.stringify(recovered.budget.used));
+
+    // A third consecutive grounded progress block exceeds the 2-replan cap and stops.
+    baseBody.setPosition({ x: 0.5, y: 64, z: 0.5 });
+    let alwaysBlockCalls = 0;
+    let capX = 0.5;
+    const alwaysBlockedBody = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        async walkWaypoints(req: Parameters<typeof baseBody.actions.walkWaypoints>[0]) {
+          alwaysBlockCalls += 1;
+          const receipt = await baseBody.actions.walkWaypoints(req);
+          capX += 0.5;
+          baseBody.setPosition({ x: capX, y: 64, z: 0.5 });
+          return {
+            ...receipt,
+            status: "partial" as const,
+            stopReason: "blocked",
+            waypointProgress: { reached: 0, total: req.waypoints.length },
+            summary: "persistent block",
+          };
+        },
+      },
+    };
+    const navCap = createMinecraftNavigation({
+      body: alwaysBlockedBody,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const capped = await navCap.exploreToward({
+      delegationId: "explore-replan-cap",
+      direction: "E",
+      distance: 10,
+      maxLateral: 1,
+      allowedModes: ["walk"],
+    });
+    assert.equal(capped.status, "BLOCKED", capped.summary);
+    assert.equal(capped.stopReason, "blocked", capped.summary);
+    assert.equal(alwaysBlockCalls, 3);
+  } finally {
+    await harness.dispose();
+  }
+});

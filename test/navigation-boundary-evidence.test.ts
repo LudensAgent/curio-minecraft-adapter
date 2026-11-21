@@ -132,6 +132,18 @@ const CELL_CASES: readonly CellCase[] = [
     includes: ["0,66,0", "1,67,0", "1,64,0", "1,65,0", "1,66,0"],
     length: MAX_BOUNDARY_OBSERVATION_CELLS,
   },
+  {
+    name: "fractional body footprint includes overhanging corner columns",
+    boundary: boundary(
+      { x: -845.814, y: 87, z: -148.719 },
+      { x: -846.814, y: 87, z: -148.719 },
+      "UNKNOWN"
+    ),
+    bearing: { x: -1, z: 0 },
+    corridor: { origin: { x: -845.814, y: 87, z: -148.719 }, maxLateral: 1 },
+    includes: ["-848,87,-150", "-848,88,-150", "-847,87,-149", "-847,88,-149"],
+    length: 15,
+  },
 ];
 
 test("boundary observation cell sets are bounded and complete", () => {

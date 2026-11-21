@@ -605,7 +605,7 @@ class Host implements MinecraftAdapterHost {
   private readonly soundOptions: ResolvedSoundOptions | undefined;
   private readonly spatialAnchors: Map<string, SpatialFeet>;
   private spatialFeet: SpatialFeet | null = null;
-  private spatialKey: string | null = null;
+  private spatialKeys: string[] = [];
   private readonly clock: () => number;
   private spatial: MinecraftSpatialMemory | undefined;
   private readonly source: GameEventSource;
@@ -1057,10 +1057,10 @@ class Host implements MinecraftAdapterHost {
     this.closed = true;
     this.leaseCount = 0;
     this.connected = false;
-    if (this.spatialKey !== null) {
-      this.spatialAnchors.delete(this.spatialKey);
-      this.spatialKey = null;
+    for (const key of this.spatialKeys) {
+      this.spatialAnchors.delete(key);
     }
+    this.spatialKeys = [];
     this.unsubscribeOwner?.();
     this.unsubscribeOwner = null;
     for (const unsubscribe of this.perceptionUnsubscribers) {
@@ -1754,8 +1754,8 @@ class Host implements MinecraftAdapterHost {
         Number.isFinite(z)
       ) {
         this.spatialFeet = { x, y, z };
-        if (this.spatialKey !== null) {
-          this.spatialAnchors.set(this.spatialKey, this.spatialFeet);
+        for (const key of this.spatialKeys) {
+          this.spatialAnchors.set(key, this.spatialFeet);
         }
         return;
       }
@@ -1784,17 +1784,37 @@ class Host implements MinecraftAdapterHost {
     const sourceEpoch =
       this.owner.eventSource.capabilities?.sourceEpoch ??
       String(this.currentEpoch);
-    this.spatialKey = spatialAnchorKey({
-      sourceId: MINECRAFT_ADAPTER_ID,
-      sourceEpoch,
-      worldId: this.input.worldIdentity.worldId,
-      generation: this.input.worldIdentity.generation,
-    });
+    const nextKeys = [
+      spatialAnchorKey({
+        sourceId: MINECRAFT_ADAPTER_ID,
+        sourceEpoch,
+        worldId: this.input.worldIdentity.worldId,
+        generation: this.input.worldIdentity.generation,
+      }),
+      ...(this.spatial === undefined
+        ? []
+        : [
+            spatialAnchorKey({
+              sourceId: MINECRAFT_ADAPTER_ID,
+              sourceEpoch: String(identity.sourceEpoch),
+              worldId: this.input.worldIdentity.worldId,
+              generation: this.input.worldIdentity.generation,
+            }),
+          ]),
+    ];
+    for (const oldKey of this.spatialKeys) {
+      if (!nextKeys.includes(oldKey)) {
+        this.spatialAnchors.delete(oldKey);
+      }
+    }
+    this.spatialKeys = [...new Set(nextKeys)];
     if (this.spatialFeet === null && this.connected) {
       this.updateSpatialAnchor(this.owner.captureSnapshot());
     }
     if (this.spatialFeet !== null) {
-      this.spatialAnchors.set(this.spatialKey, this.spatialFeet);
+      for (const key of this.spatialKeys) {
+        this.spatialAnchors.set(key, this.spatialFeet);
+      }
     }
     return {
       world: { ...this.input.worldIdentity },
@@ -1819,10 +1839,7 @@ class Host implements MinecraftAdapterHost {
         : { spatialSourceEpoch: String(identity.sourceEpoch) }),
       // P2: name the avatar subject and the observable world-fact properties
       // for the generic snapshot slots. Composition forwards this declaration;
-      // Core renders only these slots and omits any missing fact. Inventory
-      // summary and nearby entities stay undeclared until the snapshot emits
-      // observed aggregate properties; per-slot inventory facts and entity
-      // counts are not the bounded aggregates P2 describes.
+      // Core renders only these slots and omits any missing fact.
       stateSnapshot: {
         selfSubject: { kind: "object", id: "minecraft:player" },
         fields: {
@@ -1831,6 +1848,8 @@ class Host implements MinecraftAdapterHost {
           health: "self.health",
           food: "self.food",
           held: "self.held_item",
+          inventory: "inventory.summary",
+          nearby: "nearby.summary",
         },
       },
     };

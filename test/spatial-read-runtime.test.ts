@@ -614,3 +614,49 @@ test("validateRefs reports a disappeared resident section and a past deadline", 
       (error as { code?: string }).code === "timeout"
   );
 });
+
+test("readMetricWindow omits material on stale air cells while keeping fresh air and stale solids", async () => {
+  const section = fakeSection(0, 0, 4, [
+    [0, 64, 0],
+    [1, 64, 0],
+    [2, 64, 0],
+  ], "air");
+  const staleAir = evidenceAt(1, 64, 0, "air");
+  staleAir.freshness = "STALE" as unknown as "FRESH";
+  section.evidence.set(((0 * 16) + 0) * 16 + 1, staleAir);
+  const staleSolid = evidenceAt(2, 64, 0, "oak_log");
+  staleSolid.freshness = "STALE" as unknown as "FRESH";
+  section.evidence.set(((0 * 16) + 0) * 16 + 2, staleSolid);
+
+  const prepared = runtime(
+    fakeMap({
+      residency: { "0,0,4": "resident" },
+      sections: { "0,0,4": section },
+    })
+  );
+  const result = await readMetricWindow(
+    prepared.runtime,
+    scope(),
+    {
+      kind: "metric-window",
+      bounds: {
+        kind: "bounds-3d",
+        frameRef: scope().frameRef,
+        min: [0, 64, 0],
+        max: [2, 64, 0],
+      },
+    },
+    ["occupancy", "material"],
+    LIMITS,
+    undefined
+  );
+  const byX = new Map(
+    result.snapshot.elements.map((el) => [el.coordinates[0], el])
+  );
+  assert.equal(byX.get(0)?.state, "empty");
+  assert.equal(byX.get(0)?.material, "air");
+  assert.equal(byX.get(1)?.state, "partial");
+  assert.equal(byX.get(1)?.material, undefined);
+  assert.equal(byX.get(2)?.state, "partial");
+  assert.equal(byX.get(2)?.material, "oak_log");
+});

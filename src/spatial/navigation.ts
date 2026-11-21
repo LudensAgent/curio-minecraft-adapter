@@ -1050,6 +1050,54 @@ export async function searchRouteCandidate(
     })
   );
 
+  // Enrich UNKNOWN/STALE/INCOMPLETE boundaries that lack explicit evidenceCells
+  // using the same positive-overlap body AABB gate so fractional-feet overhang
+  // corners (which sit outside floor(to)'s immediate 4-neighbourhood) are
+  // surfaced to boundary observation.
+  const MAX_ENRICHED_BOUNDARIES = 16;
+  let enrichedBoundaries = 0;
+  for (let i = 0; i < gatedBoundaries.length && enrichedBoundaries < MAX_ENRICHED_BOUNDARIES; i += 1) {
+    const entry = gatedBoundaries[i]!;
+    if (
+      (entry.status !== "UNKNOWN" &&
+        entry.status !== "STALE" &&
+        entry.status !== "INCOMPLETE") ||
+      (entry.evidenceCells !== undefined && entry.evidenceCells.length > 0)
+    ) {
+      continue;
+    }
+    const dy = entry.to.y - entry.from.y;
+    const horiz = Math.hypot(entry.to.x - entry.from.x, entry.to.z - entry.from.z);
+    const kind: MinecraftRouteMovementKind =
+      dy > 0.05
+        ? "step"
+        : dy < -0.05
+          ? "drop"
+          : horiz > 1.5
+            ? "jump"
+            : "walk";
+    const gate = evidenceGate(
+      runtime,
+      dim,
+      kind,
+      entry.from,
+      entry.to,
+      now,
+      body.width,
+      body.height,
+      request.rules.shapeProvider,
+      gateCellCache
+    );
+    enrichedBoundaries += 1;
+    if (gate === null) continue;
+    const cells = gate.reasons.flatMap((reason) => reason.cells);
+    if (cells.length === 0) continue;
+    gatedBoundaries[i] = {
+      ...entry,
+      evidenceCells: cells,
+    };
+  }
+
   return Object.freeze({
     status: gatedStatus as MinecraftRouteSearchStatus,
     assurance: result.assurance,

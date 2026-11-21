@@ -824,3 +824,28 @@ test("walk_waypoints rejects a transport without bounded movement", async () => 
   assert.equal(methods(bot).includes("look"), false);
   await adapter.shutdown();
 });
+
+test("walk_waypoints clamps safety lookahead on an intermediate turn before a drop-off", async () => {
+  // L-shaped floor: (0,0) -> (0,1) -> (1,1), with air drop-off directly ahead at (0,63,2).
+  const transport = createActionTransport({
+    blocks: [
+      ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
+      ...floor({ x: 1, z: 1 }, { x: 1, z: 1 }),
+      block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 1.5 },
+      { x: 1.5, y: 64, z: 1.5 },
+    ],
+    maxDurationMs: 3_000,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+  await adapter.shutdown();
+});

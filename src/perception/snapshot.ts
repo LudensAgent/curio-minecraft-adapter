@@ -984,6 +984,8 @@ function inventoryObservations(
   }
   const slots = raw.slots;
   const observations: MinecraftObservation[] = [];
+  const summaryParts: string[] = [];
+  const emptyUsableSlots: number[] = [];
   let empty = 0;
   let unreadable = 0;
   const sampleCount = Math.min(slots.length, MAX_INVENTORY_SLOTS);
@@ -991,6 +993,9 @@ function inventoryObservations(
     const slot = slots[index];
     if (slot === null || slot === undefined) {
       empty += 1;
+      if (index >= 9 && index <= 44 && emptyUsableSlots.length < 2) {
+        emptyUsableSlots.push(index);
+      }
       continue;
     }
     if (!isRecord(slot)) {
@@ -1029,6 +1034,7 @@ function inventoryObservations(
       );
       continue;
     }
+    summaryParts.push(`${name} x${count} [s${index}]`);
     const durabilityUsed = finiteNumberOrNull(slot.durabilityUsed);
     const maxDurability = finiteNumberOrNull(slot.maxDurability);
     const enchanted = slot.enchants;
@@ -1078,6 +1084,45 @@ function inventoryObservations(
             key: "inventory.empty_slots",
             subject: { kind: "self" },
             propertyName: "inventory.empty_slots",
+            origin: "reported",
+            method: "bot.inventory.slots",
+            status: "unknown",
+            diagnostic: "one or more inventory slots could not be read",
+          },
+          observedAt
+        )
+  );
+  const MAX_SUMMARY_SLOTS = 12;
+  const emptyHint =
+    emptyUsableSlots.length > 0
+      ? `${empty} empty, e.g. ${emptyUsableSlots.map((slotIndex) => `s${slotIndex}`).join(",")}`
+      : `${empty} empty`;
+  const summaryText =
+    summaryParts.length === 0
+      ? `empty (${emptyHint})`
+      : `${summaryParts.slice(0, MAX_SUMMARY_SLOTS).join(", ")}${
+          summaryParts.length > MAX_SUMMARY_SLOTS
+            ? `, +${summaryParts.length - MAX_SUMMARY_SLOTS} more`
+            : ""
+        } (${emptyHint})`;
+  observations.push(
+    unreadable === 0
+      ? observation(
+          {
+            key: "inventory.summary",
+            subject: { kind: "self" },
+            propertyName: "inventory.summary",
+            origin: "reported",
+            method: "bot.inventory.slots",
+            value: { type: "string", value: summaryText },
+          },
+          observedAt
+        )
+      : observation(
+          {
+            key: "inventory.summary",
+            subject: { kind: "self" },
+            propertyName: "inventory.summary",
             origin: "reported",
             method: "bot.inventory.slots",
             status: "unknown",
@@ -1540,9 +1585,9 @@ export function captureMinecraftSnapshot(
   const inventory = inventoryObservations(bot.inventory, observedAt);
   observations.push(...inventory.observations);
 
-  // Reserve the entity count, cursor and body-block samples appended after
-  // entities so the whole snapshot stays under MAX_OBSERVATIONS.
-  const entityBudget = Math.max(0, MAX_OBSERVATIONS - observations.length - 5);
+  // Reserve the entity count, nearby summary, cursor and body-block samples
+  // appended after entities so the whole snapshot stays under MAX_OBSERVATIONS.
+  const entityBudget = Math.max(0, MAX_OBSERVATIONS - observations.length - 6);
   const entities = collectEntities(
     bot.entities,
     position,
@@ -1556,6 +1601,51 @@ export function captureMinecraftSnapshot(
     observations.push(...entityObservations(sample, observedAt));
   }
   if (isRecord(bot.entities)) {
+    const MAX_NEARBY_SUMMARY = 6;
+    const nearbyParts = samples.slice(0, MAX_NEARBY_SUMMARY).map((sample) => {
+      const dropped = droppedItemOf(sample.entity);
+      const label =
+        dropped !== null
+          ? `item:${dropped.name}x${dropped.count}`
+          : (nonEmptyStringOrNull(sample.entity.name) ??
+            nonEmptyStringOrNull(sample.entity.type) ??
+            "entity");
+      return `${label} id=${sample.id} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m`;
+    });
+    const nearbyText =
+      nearbyParts.length === 0
+        ? "none"
+        : `${nearbyParts.join("; ")}${
+            samples.length > nearbyParts.length
+              ? ` (+${samples.length - nearbyParts.length} more)`
+              : ""
+          }`;
+    observations.push(
+      entities.complete
+        ? observation(
+            {
+              key: "nearby.summary",
+              subject: { kind: "self" },
+              propertyName: "nearby.summary",
+              origin: "local_sensor",
+              method: "bot.entities",
+              value: { type: "string", value: nearbyText },
+            },
+            observedAt
+          )
+        : observation(
+            {
+              key: "nearby.summary",
+              subject: { kind: "self" },
+              propertyName: "nearby.summary",
+              origin: "local_sensor",
+              method: "bot.entities",
+              status: "unknown",
+              diagnostic: "one or more entity entries could not be read",
+            },
+            observedAt
+          )
+    );
     observations.push(
       entities.complete
         ? numberObservation(

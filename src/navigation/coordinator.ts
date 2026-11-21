@@ -18,6 +18,7 @@ import type {
 } from "../actions/types.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
+  MinecraftRouteBoundary,
   MinecraftRouteFrontierResult,
   MinecraftRouteSearchResult,
   MinecraftRouteSectionKey,
@@ -366,6 +367,10 @@ interface RunState {
   exactAlignmentAttempts: number;
   /** Most recent boundary or verification failure detail for non-success summaries. */
   lastStopDetail: string | null;
+  /** Integer cells where bounded local centering was already attempted in this run. */
+  centeredCells: Set<string>;
+  /** Consecutive grounded partial-progress execution replans in explore mode. */
+  executionReplans: number;
 }
 
 type UnresolvedReason =
@@ -1801,7 +1806,7 @@ export function createMinecraftNavigation(
                 ? 600
                 : 450
               : plan.kind === "step"
-                ? 350
+                ? 480
                 : 250,
           timeoutMs: Math.max(100, Math.min(timeoutMs, 15_000)),
           signal,
@@ -2398,6 +2403,8 @@ export function createMinecraftNavigation(
       feetTargetOffsetChecked: false,
       exactAlignmentAttempts: 0,
       lastStopDetail: null,
+      centeredCells: new Set<string>(),
+      executionReplans: 0,
     };
   }
 
@@ -2722,6 +2729,20 @@ export function createMinecraftNavigation(
               state.lastStopDetail = null;
               continue;
             }
+            if (
+              await tryCenterInCurrentCell(
+                state,
+                intent,
+                search,
+                feet,
+                signal,
+                segmentIndex
+              )
+            ) {
+              segmentIndex += 1;
+              state.lastStopDetail = null;
+              continue;
+            }
             if (search.status === "UNSUPPORTED") {
               if (state.lastStopDetail !== null) {
                 state.diagnostics.push(
@@ -2739,6 +2760,23 @@ export function createMinecraftNavigation(
             search.status === "INSUFFICIENT_EVIDENCE" &&
             (await observeSearchBoundary(state, intent, search, signal))
           ) {
+            state.lastStopDetail = null;
+            continue;
+          }
+          if (
+            (search.status === "NO_PATH_IN_MEMORY" ||
+              search.status === "INSUFFICIENT_EVIDENCE" ||
+              search.status === "BUDGET_EXHAUSTED") &&
+            (await tryCenterInCurrentCell(
+              state,
+              intent,
+              search,
+              feet,
+              signal,
+              segmentIndex
+            ))
+          ) {
+            segmentIndex += 1;
             state.lastStopDetail = null;
             continue;
           }
@@ -2855,8 +2893,27 @@ export function createMinecraftNavigation(
         if (execution.stopReason === "timeout") {
           throw new NavigationStop("timeout", "action_timeout");
         }
+        if (
+          intent.kind === "explore" &&
+          (execution.stopReason === "deviation" ||
+            execution.stopReason === "blocked") &&
+          execution.measure?.onGround === true &&
+          (execution.receipt.movedHorizontal ?? 0) >= 0.25 &&
+          state.executionReplans < 2 &&
+          state.used.replans < state.limits.maxReplans
+        ) {
+          state.executionReplans += 1;
+          state.diagnostics.push(
+            `explore replanning after ${execution.stopReason} (moved=${execution.receipt.movedHorizontal})`
+          );
+          discardRoute(state);
+          charge(state, { replans: 1 });
+          state.lastMeasure = execution.measure;
+          continue;
+        }
         throw new NavigationStop("blocked", execution.stopReason);
       }
+      state.executionReplans = 0;
       if (execution.measure !== null) {
         state.lastMeasure = execution.measure;
         if (execution.measure.feet !== null) {
@@ -2868,6 +2925,163 @@ export function createMinecraftNavigation(
         }
       }
     }
+  }
+
+  /**
+   * Finds BLOCKED boundaries originating from this cell while the body is
+   * off-center, so `tryCenterInCurrentCell` can verify geometrically whether
+   * centering to `(floor(x) + 0.5, y, floor(z) + 0.5)` clears a fractional
+   * AABB overhang collision.
+   */
+  function overhangBlockedBoundaries(
+    search: MinecraftRouteSearchResult,
+    feet: MinecraftNavigationVec3
+  ): readonly MinecraftRouteBoundary[] {
+    const cellX = Math.floor(feet.x);
+    const cellY = Math.floor(feet.y);
+    const cellZ = Math.floor(feet.z);
+    if (
+      Math.abs(feet.x - (cellX + 0.5)) <= 0.2 + 1e-6 &&
+      Math.abs(feet.z - (cellZ + 0.5)) <= 0.2 + 1e-6
+    ) {
+      return [];
+    }
+    const matches: MinecraftRouteBoundary[] = [];
+    for (const boundary of search.boundaries) {
+      if (boundary.status !== "BLOCKED") continue;
+      if (
+        Math.floor(boundary.from.x) !== cellX ||
+        Math.floor(boundary.from.y) !== cellY ||
+        Math.floor(boundary.from.z) !== cellZ
+      ) {
+        continue;
+      }
+      if (horizontalDistance(boundary.from, boundary.to) <= 0.05) {
+        continue;
+      }
+      matches.push(boundary);
+    }
+    return matches;
+  }
+
+  /**
+   * Centers an off-center grounded body to the middle of its current block cell
+   * `(floor(x) + 0.5, y, floor(z) + 0.5)` only when a fractional AABB overhang
+   * collision is confirmed to clear once centered. This avoids wasted moves
+   * into solid walls while unblocking narrow/stepped terrain.
+   */
+  async function tryCenterInCurrentCell(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    search: MinecraftRouteSearchResult,
+    feet: MinecraftNavigationVec3,
+    signal: AbortSignal,
+    segmentIndex: number
+  ): Promise<boolean> {
+    if (!intent.allowedModes.includes("walk")) return false;
+    if (state.lastMeasure?.onGround !== true) return false;
+    const overhangCandidates = overhangBlockedBoundaries(search, feet);
+    if (overhangCandidates.length === 0) return false;
+    const cellX = Math.floor(feet.x);
+    const cellY = Math.floor(feet.y);
+    const cellZ = Math.floor(feet.z);
+    const cellKey = `${cellX},${cellY},${cellZ}`;
+    if (state.centeredCells.has(cellKey)) return false;
+    const center = vec(cellX + 0.5, feet.y, cellZ + 0.5);
+    const offset = horizontalDistance(feet, center);
+    if (offset <= 0.12) return false;
+    if (intent.kind === "explore") {
+      const projection = project(intent.origin, intent.bearing, center);
+      if (projection.lateral > intent.maxLateral + 0.01) return false;
+    }
+    if (
+      state.used.segments >= state.limits.maxSegments ||
+      state.used.actions + 1 > state.limits.maxActions ||
+      state.used.distance + offset > state.limits.maxDistance + 1e-9 ||
+      state.used.verifications + 2 > state.limits.maxVerifications
+    ) {
+      return false;
+    }
+    // Verify that at least one overhang-blocked neighbour is genuinely clear
+    // once centered, so a solid wall across the full width does not trigger
+    // an unnecessary centering move.
+    const dim = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
+    let clearsBlocker = false;
+    for (const candidate of overhangCandidates.slice(0, 4)) {
+      const toCenter = vec(
+        Math.floor(candidate.to.x) + 0.5,
+        candidate.to.y,
+        Math.floor(candidate.to.z) + 0.5
+      );
+      const dy = toCenter.y - center.y;
+      const kind: MinecraftNavigationMode =
+        dy > 0.05 ? "step" : dy < -0.05 ? "drop" : "walk";
+      if (!intent.allowedModes.includes(kind)) continue;
+      // Reserve at least one verification for `verifyPlan` below.
+      if (state.used.verifications + 1 >= state.limits.maxVerifications) break;
+      const check = await spatial.verifyRouteTransition({
+        dim,
+        kind,
+        from: center,
+        to: toCenter,
+        body: { feet: center, width: 0.6, height: 1.8, pose: "standing" },
+        rules,
+        maxPrepareSections: 0,
+        signal,
+        clock: now,
+      });
+      charge(state, { verifications: 1 });
+      if (check.status === "OPEN") {
+        clearsBlocker = true;
+        break;
+      }
+    }
+    if (!clearsBlocker) {
+      return false;
+    }
+    state.centeredCells.add(cellKey);
+    const centerPlan: SegmentPlan = Object.freeze({
+      kind: "walk",
+      direction: null,
+      cells: 1,
+      delta: vec(0, 0, 0),
+      expectedTo: center,
+      transitions: Object.freeze([]),
+      waypoints: Object.freeze([center]),
+    });
+    const verification = await verifyPlan(state, centerPlan, feet, signal, null);
+    if (!verification.ok) {
+      state.diagnostics.push(`cell centering not open: ${verification.detail}`);
+      return false;
+    }
+    discardRoute(state);
+    const execution = await executePlan(
+      state,
+      centerPlan,
+      feet,
+      signal,
+      segmentIndex,
+      intent
+    );
+    if (execution.measure !== null) {
+      state.lastMeasure = execution.measure;
+    }
+    if (execution.stopReason === "cancelled") {
+      throw new NavigationStop("cancelled", "cancelled");
+    }
+    if (execution.stopReason === "timeout") {
+      throw new NavigationStop("timeout", "action_timeout");
+    }
+    if (execution.stopReason === null) {
+      state.diagnostics.push(
+        `centered in cell (${cellX},${cellY},${cellZ}) from offset ${round2(offset)}`
+      );
+      return true;
+    }
+    state.diagnostics.push(
+      `cell centering stopped (${execution.stopReason}) in cell (${cellX},${cellY},${cellZ})`
+    );
+    return false;
   }
 
   /**

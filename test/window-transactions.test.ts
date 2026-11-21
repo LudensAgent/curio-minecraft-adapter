@@ -557,3 +557,119 @@ test("a craft leaving grid residue reports residual, not consumption", async () 
   assert.equal(result.effectAccounting?.residual[0]?.delta, 2);
   await adapter.shutdown();
 });
+
+test("shaped non-square recipes map rows into 2x2 and 3x3 crafting grids", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("oak_planks", 8, 36, 100)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }], [{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+  });
+  const result2x2 = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.equal(result2x2.status, "completed", result2x2.summary);
+  const placedSlots2x2 = result2x2.window?.clicks
+    .filter((click) => click.button === 1)
+    .map((click) => click.slot);
+  assert.deepEqual(placedSlots2x2, [1, 3]);
+  assert.equal(bot.inventory.slots[37]?.name, "stick");
+  assert.equal(bot.inventory.slots[37]?.count, 4);
+  await adapter.shutdown();
+
+  const { adapter: tableAdapter } = await setup({
+    items: [item("oak_planks", 8, 36, 100), item("stick", 4, 38, 101)],
+    blocks: [block("crafting_table", CHEST)],
+    containers: {
+      [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(10).fill(null),
+    },
+    recipes: [
+      {
+        inShape: [
+          [{ id: 100 }, { id: 100 }],
+          [{ id: 100 }, { id: 101 }],
+          [{ id: -1 }, { id: 101 }],
+        ],
+        result: { id: 103, count: 1 },
+        requiresTable: true,
+      },
+    ],
+  });
+  const result3x3 = await tableAdapter.actions.craft({
+    result: { name: "stone" },
+    executions: 1,
+    table: { position: CHEST, expectedBlock: "crafting_table" },
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.equal(result3x3.status, "completed", result3x3.summary);
+  // Verify exact 2x3 shape mapped into 3x3 row stride: (0,0)=1, (0,1)=2, (1,0)=4, (1,1)=5, (2,1)=8.
+  const placedSlots3x3 = result3x3.window?.clicks
+    .filter((click) => click.button === 1)
+    .map((click) => click.slot);
+  assert.deepEqual(placedSlots3x3, [1, 2, 4, 5, 8]);
+  await tableAdapter.shutdown();
+});
+
+test("craft rejects crafting result, grid, and armor destination slots before clicking", async () => {
+  const { adapter } = await setup({
+    items: [item("oak_planks", 4, 36, 100)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+  });
+  for (const badSlot of [0, 1, 4, 5, 8]) {
+    const result = await adapter.actions.craft({
+      result: { name: "stick" },
+      executions: 1,
+      destination: { namespace: "player", slot: badSlot },
+    });
+    assert.equal(result.status, "rejected", `slot ${badSlot}`);
+    assert.equal(result.stopReason, "destination_slot_unavailable", `slot ${badSlot}`);
+    assert.equal(result.window, undefined, `slot ${badSlot} should not click`);
+  }
+  await adapter.shutdown();
+});
+
+test("transfer closes an already-open container window when closeContainer is true and falls back to lazy _syncWindow", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("stone", 4, 36, 103)],
+    blocks: [block("chest", CHEST)],
+    containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(27).fill(null) },
+  });
+  // Simulate Mineflayer's lazy `_syncWindow` without synchronous `syncWindow`.
+  const lazyBot = bot as unknown as {
+    syncWindow?: (window: unknown) => Promise<void>;
+    _syncWindow?: (window: unknown) => Promise<void>;
+  };
+  lazyBot._syncWindow = lazyBot.syncWindow;
+  delete lazyBot.syncWindow;
+
+  const first = await adapter.actions.transfer({
+    source: { namespace: "player", slot: 36 },
+    destination: { namespace: "window", slot: 0 },
+    count: 2,
+    item: { name: "stone" },
+    container: { position: CHEST, expectedBlock: "chest" },
+  });
+  assert.equal(first.status, "completed", first.summary);
+  assert.ok(bot.currentWindow !== null);
+
+  const second = await adapter.actions.transfer({
+    source: { namespace: "window", slot: 0 },
+    destination: { namespace: "player", slot: 37 },
+    count: 2,
+    item: { name: "stone" },
+    closeContainer: true,
+  });
+  assert.equal(second.status, "completed", second.summary);
+  assert.equal(bot.currentWindow, null);
+  await adapter.shutdown();
+});

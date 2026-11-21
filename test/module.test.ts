@@ -350,6 +350,28 @@ test("spatial is exposed only when enabled and declared supported", async () => 
       assert.deepEqual(otherSession.target.bounds.min, [-16, -64, -16]);
       assert.deepEqual(otherSession.target.bounds.max, [16, 128, 16]);
     }
+    // Numeric spatialSourceEpoch also resolves the same live feet anchor.
+    assert.ok(identity.spatialSourceEpoch);
+    const numericCentered = enabled.spatialFor?.({
+      ...spatialInput,
+      environment: {
+        ...spatialInput.environment,
+        sourceEpoch: identity.spatialSourceEpoch,
+      },
+    });
+    assert.ok(numericCentered);
+    if (numericCentered.target.kind === "metric-window") {
+      assert.deepEqual(numericCentered.target.bounds.min, [
+        Math.floor(feet.x - 16),
+        Math.floor(feet.y - 64),
+        Math.floor(feet.z - 16),
+      ]);
+      assert.deepEqual(numericCentered.target.bounds.max, [
+        Math.ceil(feet.x + 16),
+        Math.ceil(feet.y + 128),
+        Math.ceil(feet.z + 16),
+      ]);
+    }
     await lease.gameAdapterPort.shutdown?.();
     await manager.close();
     assert.equal(host.readHealth().state, "disconnected");
@@ -538,6 +560,8 @@ test("module options reach the durable operation ledger", async () => {
         health: "self.health",
         food: "self.food",
         held: "self.held_item",
+        inventory: "inventory.summary",
+        nearby: "nearby.summary",
       },
     });
     await lease.gameAdapterPort.shutdown?.();
