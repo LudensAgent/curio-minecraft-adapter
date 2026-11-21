@@ -7,7 +7,13 @@
  * instead of snapped to a cell center.
  */
 
-import { compassOfDelta, vec } from "./coordinates.ts";
+import {
+  compassOfDelta,
+  isIntegralDelta,
+  vec,
+  MAX_JUMP_DISTANCE,
+  MIN_JUMP_DISTANCE,
+} from "./coordinates.ts";
 import type {
   MinecraftCompassDirection,
   MinecraftNavigationMode,
@@ -38,18 +44,16 @@ export interface TransitionDelta {
   readonly dz: number;
 }
 
-/** Adapter capability limit for same-axis jumps. */
-const MIN_JUMP_DISTANCE = 1;
-const MAX_JUMP_DISTANCE = 2;
-
 export function transitionDelta(
   transition: MinecraftRouteTransition
 ): TransitionDelta | null {
   const dx = transition.to.x - transition.from.x;
   const dy = transition.to.y - transition.from.y;
   const dz = transition.to.z - transition.from.z;
-  if (!Number.isInteger(dx) || !Number.isInteger(dz)) return null;
-  return { dx, dy, dz };
+  if (!isIntegralDelta(dx) || !isIntegralDelta(dz)) return null;
+  // Fractional feet produce values like 1.0000000000000002; every downstream
+  // geometry check compares against integers, so normalize the delta.
+  return { dx: Math.round(dx), dy, dz: Math.round(dz) };
 }
 
 /**

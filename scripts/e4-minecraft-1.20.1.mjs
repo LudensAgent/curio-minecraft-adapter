@@ -279,7 +279,424 @@ async function closeOpenAdapters() {
   );
 }
 
+/**
+ * A7c: same-owner navigation evidence. The navigation coordinator is created
+ * over the production adapter body (actions, snapshots, identity). The module's
+ * internal spatial owner is not exposed, so this harness opens a spatial owner
+ * with the same adapter world/epoch/owner identity instead of a second model.
+ */
+const A7_PLATFORM = Object.freeze({
+  floorY: 300,
+  feetY: 301,
+  straight: Object.freeze({
+    name: "straight-windows",
+    start: Object.freeze({ x: 1991.5, y: 301, z: 1992.5, yaw: -90, pitch: 0 }),
+    target: Object.freeze({ x: 2026, y: 301, z: 1992 }),
+    cells: Object.freeze({ x1: 1989, x2: 2028, z1: 1991, z2: 1993, y1: 300, y2: 302 }),
+  }),
+  turn: Object.freeze({
+    name: "narrow-turn",
+    start: Object.freeze({ x: 2041.5, y: 301, z: 2000.5, yaw: -90, pitch: 0 }),
+    target: Object.freeze({ x: 2058, y: 301, z: 2007 }),
+    cells: Object.freeze({ x1: 2039, x2: 2059, z1: 1999, z2: 2001, y1: 300, y2: 302 }),
+    cells2: Object.freeze({ x1: 2057, x2: 2059, z1: 2001, z2: 2010, y1: 300, y2: 302 }),
+  }),
+  step: Object.freeze({
+    name: "step-up-down",
+    start: Object.freeze({ x: 2061.5, y: 301, z: 2022.5, yaw: -90, pitch: 0 }),
+    target: Object.freeze({ x: 2075, y: 301, z: 2022 }),
+    cells: Object.freeze({ x1: 2059, x2: 2077, z1: 2021, z2: 2023, y1: 300, y2: 303 }),
+  }),
+  jump: Object.freeze({
+    name: "jump-gap",
+    start: Object.freeze({ x: 2079.5, y: 301, z: 2032.5, yaw: -90, pitch: 0 }),
+    target: Object.freeze({ x: 2093, y: 301, z: 2032 }),
+    // The bounded column scan for a jump reaches four blocks below the feet
+    // and the envelope above the head.
+    cells: Object.freeze({ x1: 2077, x2: 2095, z1: 2031, z2: 2033, y1: 295, y2: 305 }),
+    allowedModes: Object.freeze(["walk", "jump"]),
+    window: Object.freeze({ min: [2084, 295, 2030], max: [2091, 306, 2036] }),
+    probeTransition: Object.freeze({
+      kind: "jump",
+      from: Object.freeze({ x: 2085.5, y: 301, z: 2032.5 }),
+      to: Object.freeze({ x: 2087.5, y: 301, z: 2032.5 }),
+    }),
+  }),
+  drop: Object.freeze({
+    name: "drop-ledge",
+    start: Object.freeze({ x: 2097.5, y: 301, z: 2042.5, yaw: -90, pitch: 0 }),
+    target: Object.freeze({ x: 2114, y: 300, z: 2042 }),
+    // Include the lower column so the drop's landing height is fully proven.
+    cells: Object.freeze({ x1: 2095, x2: 2116, z1: 2041, z2: 2043, y1: 295, y2: 302 }),
+    allowedModes: Object.freeze(["walk", "drop"]),
+  }),
+});
+
+const a7Navigation = { level: "A7c", setup: null, cases: [], cancellation: null };
+// Loaded lazily when the A7 section starts so the SQLite-backed spatial owner
+// and navigation graph do not affect the earlier real-server scenarios.
+let a7CreateSpatialMemory = null;
+let a7CreateNavigation = null;
+let a7NavigationRules = null;
+
+function a7CellGrid(bounds) {
+  const cells = [];
+  for (let x = bounds.x1; x <= bounds.x2; x += 1) {
+    for (let z = bounds.z1; z <= bounds.z2; z += 1) {
+      for (let y = bounds.y1; y <= bounds.y2; y += 1) cells.push({ x, y, z });
+    }
+  }
+  return cells;
+}
+
+/** Observes exact route/feature cells through the public snapshot seam. */
+async function a7IngestCells(adapter, spatial, cells, label) {
+  const unique = [...new Map(cells.map((cell) => [`${cell.x},${cell.y},${cell.z}`, cell])).values()];
+  let accepted = 0;
+  let changedCells = 0;
+  let gaps = 0;
+  let observations = 0;
+  let calls = 0;
+  const rejected = [];
+  for (let index = 0; index < unique.length; index += 16) {
+    const chunk = unique.slice(index, index + 16);
+    const snapshot = adapter.captureSnapshot({ sampleCells: chunk });
+    observations += snapshot.observations.length;
+    const report = await spatial.ingestSnapshot(snapshot);
+    calls += 1;
+    accepted += report.accepted;
+    changedCells += report.changedCells;
+    gaps += report.gaps;
+    if (!report.ok) rejected.push({ accepted: report.accepted, gaps: report.gaps });
+  }
+  return { label, requestedCells: unique.length, calls, observations, accepted, changedCells, gaps, rejected };
+}
+
+function a7CreateHarness(conn, label) {
+  const identity = conn.adapter.readEnvironmentIdentity();
+  const directory = join(EVIDENCE_DIR, "a7-spatial");
+  mkdirSync(directory, { recursive: true });
+  if (a7CreateSpatialMemory === null) throw new Error("A7 spatial module was not loaded");
+  const spatial = a7CreateSpatialMemory({
+    databasePath: join(directory, `a7-${process.pid}-${Date.now()}-${label}.sqlite`),
+    world: {
+      worldId: `e4-a7-${label}`,
+      generation: "e4-a7-generation-1",
+      worldKey: `e4-a7-${label}`,
+      adapterWorldIdentity: identity.worldIdentity,
+    },
+    sourceEpoch: identity.sourceEpoch,
+    environmentRevision: identity.environmentRevision,
+    adapterOwnerId: identity.ownerId,
+  });
+  const actionLog = [];
+  const wrap = (kind, invoke) => async (request) => {
+    const startedAt = performance.now();
+    try {
+      const result = await invoke(request);
+      actionLog.push({
+        kind,
+        startedAt,
+        endedAt: performance.now(),
+        actionId: result.actionId,
+        status: result.status,
+        stopReason: result.stopReason,
+        effectsKnown: result.effectsKnown,
+        observedOutcome: result.observedOutcome,
+        controlState: result.controlState,
+        sdkOutcome: result.sdkOutcome,
+        summary: result.summary,
+        diagnostics: result.diagnostics,
+      });
+      return result;
+    } catch (error) {
+      actionLog.push({ kind, startedAt, endedAt: performance.now(), status: "threw", error: String(error) });
+      throw error;
+    }
+  };
+  const body = {
+    actions: {
+      look: wrap("look", (request) => conn.adapter.actions.look(request)),
+      moveStep: wrap("moveStep", (request) => conn.adapter.actions.moveStep(request)),
+      pressKeys: wrap("pressKeys", (request) => conn.adapter.actions.pressKeys(request)),
+      walkWaypoints: wrap("walkWaypoints", (request) =>
+        conn.adapter.actions.walkWaypoints(request)
+      ),
+    },
+    captureSnapshot: (options) => conn.adapter.captureSnapshot(options),
+    readEnvironmentIdentity: () => conn.adapter.readEnvironmentIdentity(),
+  };
+  if (a7CreateNavigation === null) throw new Error("A7 navigation module was not loaded");
+  const navigation = a7CreateNavigation({ body, spatial, now: () => Date.now() });
+  return { identity, spatial, navigation, actionLog };
+}
+
+async function a7Teleport(server, conn, pose, label) {
+  command(
+    server,
+    `tp ${conn.username} ${pose.x} ${pose.y} ${pose.z} ${pose.yaw} ${pose.pitch}`
+  );
+  await waitFor(() => {
+    const position = observationValue(conn.adapter.captureSnapshot(), "self.position");
+    return (
+      position !== null &&
+      Math.abs(position.x - pose.x) < 0.75 &&
+      Math.abs(position.z - pose.z) < 0.75 &&
+      Math.abs(position.y - pose.y) < 0.35
+    );
+  }, 10_000, label);
+  await sleep(800);
+}
+
+function a7ActionGaps(actionLog) {
+  const gaps = [];
+  for (let index = 1; index < actionLog.length; index += 1) {
+    const gap = actionLog[index].startedAt - actionLog[index - 1].endedAt;
+    if (gap > 0) gaps.push(gap);
+  }
+  return gaps;
+}
+
+function a7SummarizeResult(result, elapsedMs, startFeet, finalFeet, actionLog) {
+  const gaps = a7ActionGaps(actionLog);
+  const last = result.segments[result.segments.length - 1] ?? null;
+  return {
+    status: result.status,
+    stopReason: result.stopReason,
+    arrived: result.status === "ARRIVED",
+    elapsedMs: Math.round(elapsedMs),
+    startFeet,
+    finalFeet,
+    lastMeasuredSegment: last === null ? null : last.index,
+    segmentCount: result.segments.length,
+    actionCount: result.actions.length,
+    actionTrace: actionLog,
+    actionStatuses: result.actions.reduce((counts, action) => {
+      counts[action.status] = (counts[action.status] ?? 0) + 1;
+      return counts;
+    }, {}),
+    actionGapsMs: gaps.map((gap) => Math.round(gap)),
+    maxActionGapMs: gaps.length === 0 ? null : Math.round(Math.max(...gaps)),
+    segments: result.segments.map((segment) => ({
+      index: segment.index,
+      kind: segment.kind,
+      from: segment.from,
+      expectedTo: segment.expectedTo,
+      measuredTo: segment.measuredTo,
+      actionStatuses: segment.actionStatuses,
+      stopReason: segment.stopReason,
+      movedHorizontal: segment.movedHorizontal,
+      deviation: segment.deviation,
+    })),
+    searchRuns: result.evidence.spatialSearchRuns,
+    budgetUsed: result.budget.used,
+    progress: result.progress,
+    diagnostics: result.diagnostics,
+    summary: result.summary,
+  };
+}
+
+/** Read-only L5.4 window: shows which exact cells the spatial owner holds. */
+async function a7ReadCellWindow(harness, bounds) {
+  const spatialScope = harness.spatial.createScope(harness.identity.dimension);
+  const context = {
+    scope: { type: "world", worldId: harness.identity.worldIdentity },
+    spatialScope,
+  };
+  const read = await harness.spatial.readWindow(
+    {
+      scope: spatialScope,
+      target: {
+        kind: "metric-window",
+        bounds: {
+          kind: "bounds-3d",
+          frameRef: spatialScope.frameRef,
+          min: bounds.min,
+          max: bounds.max,
+        },
+      },
+      fields: ["occupancy", "material"],
+      limits: {
+        maxElements: 1_000,
+        maxPartitions: 64,
+        maxSnapshotBytes: 1_000_000,
+        maxResultBytes: 1_000_000,
+        timeoutMs: 5_000,
+      },
+    },
+    context
+  );
+  return {
+    coverage: read.snapshot.coverage,
+    partitions: (read.snapshot.partitions ?? []).map((partition) => ({
+      state: partition.state,
+      elementCount: partition.elementCount,
+    })),
+    elements: read.snapshot.elements.map((element) => ({
+      coordinates: element.coordinates,
+      state: element.state,
+      material: element.material,
+    })),
+  };
+}
+
+async function a7DebugRouteSearch(harness, testCase, result) {
+  const feet = result.lastMeasure?.feet ?? result.lastPosition;
+  if (feet === null || feet === undefined) return null;
+  try {
+    const search = await harness.spatial.searchRouteCandidate({
+      dim: harness.identity.dimension,
+      target: testCase.target,
+      body: { feet, width: 0.6, height: 1.8, pose: "standing" },
+      rules: a7NavigationRules(),
+      arrival: { kind: "near", radius: 0.75 },
+      goalMetric: "horizontal",
+      allowed: testCase.allowedModes,
+      budget: {
+        maxNodes: 2048,
+        maxEdges: 16_384,
+        maxSurfaceReads: 16_384,
+        maxSections: 128,
+        maxRoutePoints: 256,
+        maxBoundaries: 64,
+        maxSearchMs: 5_000,
+      },
+      clock: () => Date.now(),
+    });
+    return {
+      status: search.status,
+      reason: search.reason,
+      from: search.from,
+      target: search.target,
+      pointCount: search.points.length,
+      transitions: search.transitions.slice(0, 12),
+      boundaries: search.boundaries.slice(0, 8),
+      unavailableSections: search.unavailableSections.length,
+      stats: search.stats,
+    };
+  } catch (error) {
+    return { error: String(error) };
+  }
+}
+
+async function a7RunTravelCase(server, name, testCase, details) {
+  const conn = makeConnection();
+  await conn.adapter.initialize();
+  await sleep(500);
+  const harness = a7CreateHarness(conn, name);
+  try {
+    await harness.spatial.initialize();
+    await a7Teleport(server, conn, testCase.start, `${name} start pose`);
+    const evidenceReport = await a7IngestCells(
+      conn.adapter,
+      harness.spatial,
+      a7CellGrid(testCase.cells),
+      name
+    );
+    if (testCase.cells2 !== undefined) {
+      evidenceReport.second = await a7IngestCells(
+        conn.adapter,
+        harness.spatial,
+        a7CellGrid(testCase.cells2),
+        `${name}-turn`
+      );
+    }
+    const start = observationValue(conn.adapter.captureSnapshot(), "self.position");
+    const startedAt = performance.now();
+    const result = await harness.navigation.travelTo({
+      delegationId: `a7-${name}-${Date.now()}`,
+      target: { kind: "cell", position: testCase.target },
+      arrival: { kind: "near", radius: 0.75, metric: "horizontal" },
+      targetSource: { kind: "e2e-a7-navigation" },
+      allowedModes: testCase.allowedModes,
+      budget: {
+        maxWallTimeMs: 60_000,
+        maxDistance: 256,
+        maxSegments: 64,
+        maxActions: 256,
+        maxVerifications: 512,
+        // Longer than the 5s per-action cap so a rolling walk that reaches
+        // that cap ends as time_limit (continuable), not an action timeout;
+        // 8000 is the maximum moveStep accepts.
+        perSegmentTimeoutMs: 8_000,
+      },
+    });
+    const elapsedMs = performance.now() - startedAt;
+    const immediateFeet = observationValue(conn.adapter.captureSnapshot(), "self.position");
+    // A drop/landing may still be settling when navigation measures; record
+    // the settled stance separately from the navigation-owned measurement.
+    await sleep(1_500);
+    const finalFeet = observationValue(conn.adapter.captureSnapshot(), "self.position");
+    const summary = a7SummarizeResult(result, elapsedMs, start, finalFeet, harness.actionLog);
+    summary.case = name;
+    summary.ingest = evidenceReport;
+    summary.immediateFeet = immediateFeet;
+    summary.routeSearchDebug = await a7DebugRouteSearch(harness, testCase, result);
+    if (testCase.window !== undefined) {
+      summary.cellWindow = await a7ReadCellWindow(harness, testCase.window);
+    }
+    if (testCase.probeTransition !== undefined) {
+      const probe = testCase.probeTransition;
+      try {
+        const verdict = await harness.spatial.verifyRouteTransition({
+          dim: harness.identity.dimension,
+          kind: probe.kind,
+          from: probe.from,
+          to: probe.to,
+          body: { feet: probe.from, width: 0.6, height: 1.8, pose: "standing" },
+          rules: a7NavigationRules(),
+          clock: () => Date.now(),
+        });
+        summary.transitionDebug = {
+          status: verdict.status,
+          reasons: verdict.reasons.map((reason) => ({
+            kind: reason.kind,
+            detail: reason.detail,
+            cells: reason.cells,
+          })),
+          dependencies: verdict.dependencies,
+        };
+      } catch (error) {
+        summary.transitionDebug = { error: String(error) };
+      }
+    }
+    for (const action of summary.actionTrace) {
+      if (action.sdkOutcome === "threw" || action.status === "unknown") {
+        console.log(
+          `A7 raw action [${name}] ${action.kind}: ${action.summary} diagnostics=${JSON.stringify(action.diagnostics)}`
+        );
+      }
+    }
+    details.case = summary;
+    return summary;
+  } finally {
+    await harness.spatial.close().catch(() => {});
+  }
+}
+
+const A7_ONLY = process.env.B03_A7_ONLY === "1";
+
+/** A navigation case passes only on a measured ARRIVED, never on a stop. */
+async function a7RequireArrival(server, name, testCase, details) {
+  const summary = await a7RunTravelCase(server, name, testCase, details);
+  a7Navigation.cases.push(summary);
+  const final =
+    summary.finalFeet === null
+      ? "unreadable"
+      : `${summary.finalFeet.x.toFixed(2)},${summary.finalFeet.y.toFixed(2)},${summary.finalFeet.z.toFixed(2)}`;
+  assert.equal(
+    summary.arrived,
+    true,
+    `${name} must record a measured ARRIVED; got ${summary.status}/${summary.stopReason} final=${final}`
+  );
+  return summary;
+}
+
 async function scenario(name, body, level = "E4") {
+  if (A7_ONLY && !name.startsWith("a7-")) {
+    console.log(`SKIP ${name}`);
+    return;
+  }
   const record = { name, result: "PASS", level, details: {} };
   try {
     await body(record.details);
@@ -1900,6 +2317,198 @@ try {
     details.lookup = { status: lookup.status, operationId: lookup.result?.operationId };
     details.username = conn.username;
   });
+
+  const a7SpatialModule = await import("../src/spatial/index.ts");
+  const a7NavigationModule = await import("../src/navigation/index.ts");
+  a7CreateSpatialMemory = a7SpatialModule.createMinecraftSpatialMemory;
+  a7CreateNavigation = a7NavigationModule.createMinecraftNavigation;
+  a7NavigationRules = a7NavigationModule.createMinecraftNavigationRules;
+
+  // A7c: controlled navigation platform. These gamerules are applied only
+  // after the earlier scenarios so they cannot change clock/entity evidence.
+  const a7SetupCommands = [
+    "gamerule doDaylightCycle false",
+    "gamerule doWeatherCycle false",
+    "gamerule doMobSpawning false",
+    "gamerule fallDamage false",
+    "gamerule keepInventory true",
+    "difficulty peaceful",
+    "time set day",
+    "weather clear",
+    "forceload add 1980 1980 2130 2060",
+    // Straight lane: 5 wide, floor y=300 (feet 301).
+    "fill 1990 300 1990 2030 300 1994 minecraft:stone",
+    // Narrow L turn: one-wide floor with two-high walls.
+    "fill 2040 300 2000 2058 300 2000 minecraft:stone",
+    "fill 2058 300 2001 2058 300 2010 minecraft:stone",
+    "fill 2040 301 1999 2058 302 1999 minecraft:stone",
+    // Leave the corner cell (2058,2001) open for the north lane.
+    "fill 2040 301 2001 2057 302 2001 minecraft:stone",
+    "fill 2057 301 2001 2057 302 2010 minecraft:stone",
+    "fill 2059 301 2001 2059 302 2010 minecraft:stone",
+    // One-block step up/down platform.
+    "fill 2060 300 2020 2076 300 2024 minecraft:stone",
+    "fill 2066 301 2020 2070 301 2024 minecraft:stone",
+    // One-block same-height jump gap.
+    "fill 2078 300 2030 2094 300 2034 minecraft:stone",
+    "fill 2086 300 2030 2086 300 2034 minecraft:air",
+    // One-block drop ledge.
+    "fill 2096 300 2040 2104 300 2044 minecraft:stone",
+    "fill 2105 299 2040 2115 299 2044 minecraft:stone",
+  ];
+  for (const value of a7SetupCommands) command(server, value);
+  await sleep(2_000);
+  a7Navigation.setup = { commands: a7SetupCommands };
+
+  await scenario("a7-navigation-platform", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    // Client-side chunks load around the body (view-distance is 4), so visit
+    // each feature before reading it rather than trusting /forceload alone.
+    const expected = [
+      { pose: A7_PLATFORM.straight.start, position: { x: 1991, y: 300, z: 1992 }, block: "stone", label: "straight support" },
+      { pose: A7_PLATFORM.turn.start, position: { x: 2044, y: 300, z: 2000 }, block: "stone", label: "turn floor" },
+      { pose: A7_PLATFORM.turn.start, position: { x: 2058, y: 300, z: 2007 }, block: "stone", label: "turn target" },
+      { pose: A7_PLATFORM.step.start, position: { x: 2068, y: 301, z: 2022 }, block: "stone", label: "step plateau" },
+      { pose: A7_PLATFORM.jump.start, position: { x: 2086, y: 300, z: 2032 }, block: "air", label: "jump gap" },
+      { pose: A7_PLATFORM.drop.start, position: { x: 2110, y: 299, z: 2042 }, block: "stone", label: "drop landing" },
+    ];
+    details.blocks = [];
+    for (const entry of expected) {
+      await a7Teleport(server, conn, entry.pose, `platform pose ${entry.label}`);
+      let fact = conn.adapter.readBlocks([entry.position]).facts[0];
+      for (let attempt = 0; attempt < 20 && fact.status !== "observed"; attempt += 1) {
+        await sleep(250);
+        fact = conn.adapter.readBlocks([entry.position]).facts[0];
+      }
+      details.blocks.push({
+        label: entry.label,
+        position: fact.position,
+        status: fact.status,
+        block: fact.block,
+      });
+    }
+    for (let index = 0; index < details.blocks.length; index += 1) {
+      const fact = details.blocks[index];
+      assert.equal(fact.status, "observed", `${fact.label} must be loaded and readable`);
+      assert.equal(fact.block, expected[index].block, `${fact.label} has the built block`);
+    }
+    a7Navigation.setup.blocks = details.blocks;
+    details.username = conn.username;
+  });
+
+  await scenario("a7-navigation-straight-windows", async (details) => {
+    await a7RequireArrival(server, A7_PLATFORM.straight.name, A7_PLATFORM.straight, details);
+  });
+
+  await scenario("a7-navigation-narrow-turn", async (details) => {
+    await a7RequireArrival(server, A7_PLATFORM.turn.name, A7_PLATFORM.turn, details);
+  });
+
+  await scenario("a7-navigation-step-up-down", async (details) => {
+    await a7RequireArrival(server, A7_PLATFORM.step.name, A7_PLATFORM.step, details);
+  });
+
+  await scenario("a7-navigation-jump-gap", async (details) => {
+    await a7RequireArrival(server, A7_PLATFORM.jump.name, A7_PLATFORM.jump, details);
+  });
+
+  await scenario("a7-navigation-drop-ledge", async (details) => {
+    await a7RequireArrival(server, A7_PLATFORM.drop.name, A7_PLATFORM.drop, details);
+  });
+
+  await scenario("a7-navigation-cancel-mid-route", async (details) => {
+    const conn = makeConnection();
+    await conn.adapter.initialize();
+    await sleep(500);
+    const harness = a7CreateHarness(conn, "cancel");
+    try {
+      await harness.spatial.initialize();
+      const testCase = A7_PLATFORM.straight;
+      await a7Teleport(server, conn, testCase.start, "cancel start pose");
+      details.ingest = await a7IngestCells(
+        conn.adapter,
+        harness.spatial,
+        a7CellGrid(testCase.cells),
+        "cancel"
+      );
+      const startedAt = performance.now();
+      const run = harness.navigation.travelTo({
+        delegationId: `a7-cancel-${Date.now()}`,
+        target: { kind: "cell", position: { x: 2028, y: 301, z: 1992 } },
+        arrival: { kind: "near", radius: 0.75, metric: "horizontal" },
+        targetSource: { kind: "e2e-a7-navigation" },
+        budget: {
+          maxWallTimeMs: 60_000,
+          maxDistance: 256,
+          maxSegments: 64,
+          maxActions: 256,
+          maxVerifications: 512,
+          perSegmentTimeoutMs: 8_000,
+        },
+      });
+      await waitFor(
+        () => harness.navigation.readDiagnostics().active,
+        15_000,
+        "a navigation delegation to become active"
+      );
+      // The first rolling walk action runs for up to 5s; cancel inside it.
+      await sleep(1_200);
+      const delegationActive = harness.navigation.readDiagnostics().active;
+      const cancelSnapshot = conn.adapter.captureSnapshot();
+      const cancelFeet = observationValue(cancelSnapshot, "self.position");
+      const cancelOnGround = observationValue(cancelSnapshot, "self.on_ground");
+      const cancelSupport = observationValue(cancelSnapshot, "world.support_block");
+      harness.navigation.cancel("a7-cancel-mid-route");
+      const result = await run;
+      const elapsedMs = performance.now() - startedAt;
+      const finalFeet = observationValue(conn.adapter.captureSnapshot(), "self.position");
+      const summary = a7SummarizeResult(
+        result,
+        elapsedMs,
+        testCase.start,
+        finalFeet,
+        harness.actionLog
+      );
+      summary.case = "cancel-mid-route";
+      summary.cancelledAtFeet = cancelFeet;
+      summary.cancelledOnGround = cancelOnGround;
+      summary.cancelledSupport = cancelSupport ?? null;
+      summary.delegationActiveAtCancel = delegationActive;
+      // Mid-action means the dispatched action was aborted while partial, not
+      // merely that the delegation was still active.
+      summary.cancelledDuringAction = summary.actionTrace.some(
+        (entry) => entry.status === "partial" && entry.stopReason === "aborted"
+      );
+      summary.cancelledBeforeTarget =
+        cancelFeet !== null && Math.floor(cancelFeet.x) < 2028;
+      details.case = summary;
+      a7Navigation.cancellation = summary;
+      assert.equal(
+        summary.status,
+        "CANCELLED",
+        `mid-route cancel must yield CANCELLED; got ${summary.status}/${summary.stopReason}`
+      );
+      assert.equal(
+        summary.cancelledDuringAction,
+        true,
+        "the cancel must abort a partially completed action"
+      );
+      assert.equal(summary.cancelledBeforeTarget, true, "the cancel must occur before the target");
+    } finally {
+      await harness.spatial.close().catch(() => {});
+    }
+  });
+
+  evidence.a7Navigation = a7Navigation;
+  const a7Lines = [...a7Navigation.cases, ...(a7Navigation.cancellation === null ? [] : [a7Navigation.cancellation])]
+    .map((entry) => {
+      const final = entry.finalFeet === null ? "unreadable" : `${entry.finalFeet.x.toFixed(2)},${entry.finalFeet.y.toFixed(2)},${entry.finalFeet.z.toFixed(2)}`;
+      const segments = entry.segments.map((segment) => `${segment.kind}:${segment.stopReason ?? "ok"}`).join("+") || "none";
+      return `${entry.case}=${entry.status}/${entry.stopReason} final=${final} segments=${entry.segmentCount} actions=${entry.actionCount} [${segments}]`;
+    });
+  for (const line of a7Lines) console.log(`A7 ${line}`);
 
   notRun(
     "b04-unloaded-chunk-boundary",

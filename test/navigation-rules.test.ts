@@ -92,7 +92,7 @@ test("unknown, portal and malformed states stay capability gaps", () => {
   assert.equal(malformed.kind, "unsupported_shape");
 });
 
-test("the jump model only accepts a 0.6 x 1.8 standing same-height body", () => {
+test("the jump model accepts only 0.6x1.8 same-height 1-2 block single-axis jumps", () => {
   const body = { feet: { x: 0, y: 0, z: 0 }, width: 0.6, height: 1.8, pose: "standing" as const };
   const supported = minecraftWalkJumpModel.resolve({
     from: { x: 0, y: 64, z: 0 },
@@ -112,6 +112,49 @@ test("the jump model only accepts a 0.6 x 1.8 standing same-height body", () => 
     body,
   });
   assert.equal(differentHeight.kind, "unsupported");
+  const tooFar = minecraftWalkJumpModel.resolve({
+    from: { x: 0, y: 64, z: 0 },
+    to: { x: 4, y: 64, z: 0 },
+    body,
+  });
+  assert.equal(tooFar.kind, "unsupported");
+  const diagonal = minecraftWalkJumpModel.resolve({
+    from: { x: 0, y: 64, z: 0 },
+    to: { x: 2, y: 64, z: 2 },
+    body,
+  });
+  assert.equal(diagonal.kind, "unsupported");
+  const fractional = minecraftWalkJumpModel.resolve({
+    from: { x: 0, y: 64, z: 0 },
+    to: { x: 1.5, y: 64, z: 0 },
+    body,
+  });
+  assert.equal(fractional.kind, "unsupported");
+  const zero = minecraftWalkJumpModel.resolve({
+    from: { x: 0, y: 64, z: 0 },
+    to: { x: 0, y: 64, z: 0 },
+    body,
+  });
+  assert.equal(zero.kind, "unsupported");
+  const twoBlocks = minecraftWalkJumpModel.resolve({
+    from: { x: 0, y: 64, z: 0 },
+    to: { x: 2, y: 64, z: 0 },
+    body,
+  });
+  assert.equal(twoBlocks.kind, "supported");
+  // Fractional starts must not lose a valid 1- or 2-block jump to float noise.
+  const fractionalOne = minecraftWalkJumpModel.resolve({
+    from: { x: 0.17, y: 64, z: 0.5 },
+    to: { x: 1.17, y: 64, z: 0.5 },
+    body,
+  });
+  assert.equal(fractionalOne.kind, "supported");
+  const fractionalTwo = minecraftWalkJumpModel.resolve({
+    from: { x: 0.17, y: 64, z: 0.5 },
+    to: { x: 2.17, y: 64, z: 0.5 },
+    body,
+  });
+  assert.equal(fractionalTwo.kind, "supported");
 });
 
 test("the climb provider uses an explicit climbable set", () => {

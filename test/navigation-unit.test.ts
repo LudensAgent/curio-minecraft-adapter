@@ -9,6 +9,7 @@ import { measureOf, findVisibleEntity } from "../src/navigation/observation.ts";
 import {
   planSegment,
   segmentUnsupportedReason,
+  transitionDelta,
   walkVerificationEndpoints,
 } from "../src/navigation/segment.ts";
 import {
@@ -20,6 +21,7 @@ import {
   extendNavigationLimits,
   resolveNavigationLimits,
 } from "../src/navigation/budget.ts";
+import { landingReached } from "../src/navigation/coordinates.ts";
 import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
 
 function snapshot(
@@ -261,6 +263,25 @@ test("segment planning rejects non-unit, ladder and inconsistent transitions", (
     }),
     "jump_geometry"
   );
+  // Fractional feet produce float noise such as 1.0000000000000002; the
+  // normalized delta must still be accepted as a unit walk/jump.
+  const fractionalWalk = {
+    kind: "walk" as const,
+    from: { x: 1.7, y: 64, z: 0.5 },
+    to: { x: 2.7, y: 64, z: 0.5 },
+    cost: 1,
+    hazards: [],
+  };
+  assert.deepEqual(transitionDelta(fractionalWalk), { dx: 1, dy: 0, dz: 0 });
+  assert.equal(segmentUnsupportedReason(fractionalWalk), null);
+  const fractionalJump = {
+    kind: "jump" as const,
+    from: { x: 0.17, y: 64, z: 0.5 },
+    to: { x: 1.17, y: 64, z: 0.5 },
+    cost: 1,
+    hazards: [],
+  };
+  assert.equal(segmentUnsupportedReason(fractionalJump), null);
   assert.equal(
     segmentUnsupportedReason({
       kind: "ladder",
@@ -330,4 +351,14 @@ test("navigation budget validation, extension and exhaustion are cumulative", ()
   assert.equal(report.remaining.segments, 2);
   assert.equal(report.remaining.wallTimeMs, 990);
   assert.equal(DEFAULT_NAVIGATION_LIMITS.maxWallTimeMs, 120_000);
+});
+
+test("a step/drop/jump landing tolerates one near cell but not a far one", () => {
+  const expected = { x: 1.5, y: 65, z: 0.5 };
+  // A landing in the adjacent cell is accepted when within the near radius.
+  assert.equal(landingReached({ x: 2.0, y: 65, z: 0.5 }, expected), true);
+  assert.equal(landingReached({ x: 2.1, y: 65, z: 0.5 }, expected), true);
+  assert.equal(landingReached({ x: 1.5, y: 65.4, z: 0.5 }, expected), true);
+  assert.equal(landingReached({ x: 2.5, y: 65, z: 0.5 }, expected), false);
+  assert.equal(landingReached({ x: 1.5, y: 66, z: 0.5 }, expected), false);
 });

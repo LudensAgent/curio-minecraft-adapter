@@ -62,6 +62,29 @@ export function horizontalDistance(
   return Math.hypot(a.x - b.x, a.z - b.z);
 }
 
+/** A delta built from fractional feet is still integral within float error. */
+export function isIntegralDelta(value: number): boolean {
+  return Math.abs(value - Math.round(value)) <= 1e-6;
+}
+
+/** Adapter capability limit for same-axis jumps. */
+export const MIN_JUMP_DISTANCE = 1;
+export const MAX_JUMP_DISTANCE = 2;
+
+/** Near landing tolerance for a single step/drop/jump transition. */
+export const LANDING_HORIZONTAL_TOLERANCE = 0.75;
+export const LANDING_VERTICAL_TOLERANCE = 0.5;
+
+export function landingReached(
+  measured: MinecraftNavigationVec3,
+  expected: MinecraftNavigationVec3
+): boolean {
+  return (
+    horizontalDistance(measured, expected) <= LANDING_HORIZONTAL_TOLERANCE &&
+    Math.abs(measured.y - expected.y) <= LANDING_VERTICAL_TOLERANCE
+  );
+}
+
 export function distance3d(
   a: MinecraftNavigationVec3,
   b: MinecraftNavigationVec3

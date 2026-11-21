@@ -42,6 +42,7 @@ import {
   distance3d,
   horizontalDistance,
   isFiniteVec3,
+  landingReached,
   project,
   round2,
   vec,
@@ -107,8 +108,6 @@ const ROUTE_REANCHOR_VERTICAL = 0.55;
 const CHECKPOINT_CROSS_SECTION = 0.5;
 /** A measured stance this far off the planned line does not advance a cursor. */
 const CHECKPOINT_LATERAL_LIMIT = 0.6;
-/** A non-walk landing may differ vertically by this much from the plan. */
-const STEP_VERTICAL_TOLERANCE = 0.6;
 const DEFAULT_TRAVEL_MODES: readonly MinecraftNavigationMode[] = Object.freeze([
   "walk",
   "step",
@@ -500,11 +499,6 @@ function isIntegralOffset(a: number, b: number): boolean {
 }
 
 /**
- * A measured stance reaches a non-walk destination when it is in the expected
- * column and within the vertical step tolerance. Cursor advancement and segment
- * classification share this rule.
- */
-/**
  * Returns the exact target point when a fractional exact-feet target is within
  * the local alignment band and walking is authorized; null otherwise.
  */
@@ -531,17 +525,6 @@ function exactAlignmentPoint(
     return null;
   }
   return point;
-}
-
-function reachedPlannedStance(
-  measured: MinecraftNavigationVec3,
-  expected: MinecraftNavigationVec3
-): boolean {
-  return (
-    Math.floor(measured.x) === Math.floor(expected.x) &&
-    Math.floor(measured.z) === Math.floor(expected.z) &&
-    Math.abs(measured.y - expected.y) <= STEP_VERTICAL_TOLERANCE
-  );
 }
 
 function sameNavigationScope(
@@ -892,12 +875,12 @@ export function createMinecraftNavigation(
     const route = state.route;
     if (route === null) return;
     if (plan.kind !== "walk") {
-      if (reachedPlannedStance(measured, plan.expectedTo)) {
-        state.route = {
-          transitions: route.transitions,
-          nextIndex: route.nextIndex + 1,
-        };
-      }
+      // Classification only leaves a non-walk segment unstopped after a
+      // confirmed landing within the near-cell tolerance.
+      state.route = {
+        transitions: route.transitions,
+        nextIndex: route.nextIndex + 1,
+      };
       return;
     }
     // `planSegment` only emits a walk plan for an integer unit delta, so the
@@ -925,8 +908,16 @@ export function createMinecraftNavigation(
 
   async function measureAfterMovement(
     state: RunState,
-    signal: AbortSignal
+    signal: AbortSignal,
+    expected?: MinecraftNavigationVec3
   ): Promise<{ snapshot: MinecraftObservationSnapshot; measure: MinecraftNavigationMeasure } | null> {
+    const settled = (value: {
+      readonly measure: MinecraftNavigationMeasure;
+    }): boolean =>
+      value.measure.onGround === true &&
+      (expected === undefined ||
+        (value.measure.feet !== null &&
+          landingReached(value.measure.feet, expected)));
     let latest: {
       snapshot: MinecraftObservationSnapshot;
       measure: MinecraftNavigationMeasure;
@@ -937,10 +928,13 @@ export function createMinecraftNavigation(
       return null;
     }
     if (latest === null) return null;
-    if (latest.measure.onGround === true) return latest;
+    if (settled(latest)) return latest;
     const deadline =
       now() + Math.min(MAX_LANDING_WAIT_MS, state.limits.perSegmentTimeoutMs);
-    while (now() < deadline) {
+    // A stuck or fixed test clock must not turn the bounded wait into a loop.
+    let attempts = 0;
+    while (now() < deadline && attempts < 16) {
+      attempts += 1;
       if (signal.aborted) break;
       await sleep(LANDING_POLL_MS, signal);
       try {
@@ -949,7 +943,7 @@ export function createMinecraftNavigation(
         break;
       }
       if (latest === null) return null;
-      if (latest.measure.onGround === true) return latest;
+      if (settled(latest)) return latest;
     }
     return latest;
   }
@@ -1419,7 +1413,9 @@ export function createMinecraftNavigation(
       }
       assertDispatchAllowed(state, signal);
       const actionMaxDurationMs = Math.max(100, Math.min(timeoutMs, 5_000));
-      const actionTimeoutMs = Math.max(100, timeoutMs);
+      // Each B05 action has its own timeout bound; keep the per-segment
+      // budget from producing a rejected action.
+      const actionTimeoutMs = Math.max(100, Math.min(timeoutMs, 15_000));
       if (plan.waypoints !== undefined) {
         const routeAtPlan = state.route;
         const planStart = routeAtPlan?.nextIndex ?? 0;
@@ -1576,7 +1572,7 @@ export function createMinecraftNavigation(
           direction,
           distance: plan.cells * (diagonal ? Math.SQRT2 : 1),
           maxDurationMs: actionMaxDurationMs,
-          timeoutMs: actionTimeoutMs,
+          timeoutMs: Math.max(100, Math.min(actionTimeoutMs, 8_000)),
           signal,
         });
       }
@@ -1613,11 +1609,11 @@ export function createMinecraftNavigation(
         stopReason = "deviation";
       } else if (action.stopReason === "position_unreadable") {
         stopReason = "measure_unavailable";
-      } else if (
-        action.stopReason === "aborted" ||
-        action.stopReason === "timeout"
-      ) {
+      } else if (action.stopReason === "aborted") {
         stopReason = "cancelled";
+      } else if (action.stopReason === "timeout") {
+        // A bounded action timeout is not a user cancellation.
+        stopReason = "timeout";
       }
     } else {
       if (state.used.actions + 2 > state.limits.maxActions) {
@@ -1627,7 +1623,7 @@ export function createMinecraftNavigation(
       const look = await body.actions.look({
         yaw: yawToward(actual, plan.expectedTo),
         pitch: 0,
-        timeoutMs: Math.max(100, timeoutMs),
+        timeoutMs: Math.max(100, Math.min(timeoutMs, 8_000)),
         signal,
       });
       actionDispatched = true;
@@ -1666,7 +1662,7 @@ export function createMinecraftNavigation(
               : plan.kind === "step"
                 ? 350
                 : 250,
-          timeoutMs: Math.max(100, timeoutMs),
+          timeoutMs: Math.max(100, Math.min(timeoutMs, 15_000)),
           signal,
         });
         actionDispatched = true;
@@ -1691,7 +1687,11 @@ export function createMinecraftNavigation(
     let deviation: number | null = null;
     let moved: number | null = null;
     if (actionDispatched) {
-      measured = await measureAfterMovement(state, signal);
+      measured = await measureAfterMovement(
+        state,
+        signal,
+        plan.kind === "walk" ? undefined : plan.expectedTo
+      );
       if (measured === null) {
         state.displacementUnknown = true;
         stopReason = stopReason ?? "measure_unavailable";
@@ -1745,7 +1745,7 @@ export function createMinecraftNavigation(
             // An airborne body has not landed; a positional miss is not a
             // deviation yet, and progress must not advance.
             stopReason = "landing_unconfirmed";
-          } else if (!reachedPlannedStance(feet, plan.expectedTo)) {
+          } else if (!landingReached(feet, plan.expectedTo)) {
             stopReason = "deviation";
           }
         }
@@ -2438,6 +2438,9 @@ export function createMinecraftNavigation(
           if (execution.stopReason === "cancelled") {
             throw new NavigationStop("cancelled", "cancelled");
           }
+          if (execution.stopReason === "timeout") {
+            throw new NavigationStop("timeout", "action_timeout");
+          }
           throw new NavigationStop("blocked", execution.stopReason);
         }
         if (execution.measure !== null) {
@@ -2643,6 +2646,9 @@ export function createMinecraftNavigation(
       if (execution.stopReason !== null) {
         if (execution.stopReason === "cancelled") {
           throw new NavigationStop("cancelled", "cancelled");
+        }
+        if (execution.stopReason === "timeout") {
+          throw new NavigationStop("timeout", "action_timeout");
         }
         throw new NavigationStop("blocked", execution.stopReason);
       }

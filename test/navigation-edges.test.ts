@@ -1245,7 +1245,7 @@ test("an airborne off-cell landing is unconfirmed, not a deviation", async () =>
         position: { x: 0.5, y: 64, z: 0.5 },
         grounded: entry.grounded,
         press: async () => {
-          // A different block cell, so `reachedPlannedStance` is false.
+          // One cell away, outside the near-cell landing tolerance.
           landingBody.setPosition({ x: 2.5, y: 65, z: 0.5 });
           return receipt("completed", null, "press_keys");
         },
@@ -1265,6 +1265,106 @@ test("an airborne off-cell landing is unconfirmed, not a deviation", async () =>
     assert.equal(result.status, "BLOCKED", entry.name);
     assert.equal(result.stopReason, entry.expected, entry.name);
   }
+});
+
+test("a near-cell landing advances and reanchors to the target", async () => {
+  const spatial = createScriptedSpatial();
+  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const target = Object.freeze({ x: 1.5, y: 65, z: 0.5 });
+  const reanchor = Object.freeze({ x: 1.0, y: 65, z: 0.5 });
+  spatial.setSearch((request) => {
+    const from = request.body.feet;
+    if (from.x >= 1.8) {
+      return routeFrom(from, [transition("walk", from, reanchor)], reanchor);
+    }
+    return routeFrom(from, [transition("step", from, target)], target);
+  });
+  let body: ReturnType<typeof createFakeBody>;
+  let moves = 0;
+  body = createFakeBody({
+    position: start,
+    press: async () => {
+      body.setPosition({ x: 2.0, y: 65, z: 0.5 });
+      return receipt("completed", null, "press_keys");
+    },
+    move: async () => {
+      moves += 1;
+      body.setPosition(reanchor);
+      return receipt("completed", null, "move_step");
+    },
+    look: async () => receipt("completed", null, "look"),
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "near-cell-reanchor",
+    target: { kind: "feet", position: target },
+    arrival: { kind: "near", radius: 0.75 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.equal(moves, 1);
+  assert.equal(result.segments[0]?.stopReason, null);
+});
+
+test("a long per-segment timeout is clamped to each action's bound", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const landing = Object.freeze({ x: 1.5, y: 65, z: 0.5 });
+  spatial.setSearch(() =>
+    routeFrom(feet, [transition("step", feet, landing)], landing)
+  );
+  const timeouts: number[] = [];
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: feet,
+    look: async (request) => {
+      timeouts.push(request.timeoutMs ?? 0);
+      return receipt("completed", null, "look");
+    },
+    press: async (request) => {
+      timeouts.push(request.timeoutMs ?? 0);
+      body.setPosition(landing);
+      return receipt("completed", null, "press_keys");
+    },
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "timeout-clamp",
+    target: { kind: "feet", position: landing },
+    budget: { perSegmentTimeoutMs: 20_000 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.ok(timeouts.length >= 2);
+  assert.ok(timeouts.every((value) => value <= 15_000));
+  assert.equal(timeouts.includes(8_000), true);
+  assert.equal(timeouts.includes(15_000), true);
+});
+
+test("a long per-segment timeout is clamped for a single-cell walk", async () => {
+  const spatial = createScriptedSpatial();
+  const feet = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
+  const landing = Object.freeze({ x: 1.5, y: 64, z: 0.5 });
+  spatial.setSearch(() =>
+    routeFrom(feet, [transition("walk", feet, landing)], landing)
+  );
+  const timeouts: number[] = [];
+  let body: ReturnType<typeof createFakeBody>;
+  body = createFakeBody({
+    position: feet,
+    move: async (request) => {
+      timeouts.push(request.timeoutMs ?? 0);
+      body.setPosition(landing);
+      return receipt("completed", null, "move_step");
+    },
+  });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "timeout-clamp-move",
+    target: { kind: "feet", position: landing },
+    arrival: { kind: "near", radius: 0.75 },
+    budget: { perSegmentTimeoutMs: 20_000 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.deepEqual(timeouts, [8_000]);
 });
 
 test("a failed non-walk action is classified before another segment", async () => {
@@ -2172,8 +2272,8 @@ test("a timed-out walk window keeps its partial displacement", async () => {
     delegationId: "walk-timeout",
     target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
   });
-  assert.equal(result.status, "CANCELLED", result.summary);
-  assert.equal(result.stopReason, "cancelled");
+  assert.equal(result.status, "TIMEOUT", result.summary);
+  assert.equal(result.stopReason, "action_timeout");
   assert.ok(
     Math.abs((result.lastPosition?.x ?? 0) - 3.5) < 1e-6,
     JSON.stringify(result.lastPosition)
@@ -2185,7 +2285,7 @@ test("walk window stop reasons map to delegation statuses", async () => {
   const cases: readonly [string, string, string][] = [
     ["position_unreadable", "measure_unavailable", "BLOCKED"],
     ["aborted", "cancelled", "CANCELLED"],
-    ["timeout", "cancelled", "CANCELLED"],
+    ["timeout", "action_timeout", "TIMEOUT"],
     ["shutdown", "shutdown", "BLOCKED"],
     ["connection_lost", "connection_lost", "BLOCKED"],
     ["environment_changed", "environment_changed", "BLOCKED"],

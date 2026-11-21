@@ -9,6 +9,12 @@
 
 import { createRequire } from "node:module";
 
+import {
+  isIntegralDelta,
+  MAX_JUMP_DISTANCE,
+  MIN_JUMP_DISTANCE,
+} from "./coordinates.ts";
+
 import type {
   BlockState,
   ClimbCellInput,
@@ -206,6 +212,24 @@ export const minecraftWalkJumpModel: LandMotionModel = Object.freeze({
       return Object.freeze({
         kind: "unsupported" as const,
         detail: "the jump model accepts only same-height horizontal moves",
+      });
+    }
+    const dx = to.x - from.x;
+    const dz = to.z - from.z;
+    const ix = Math.round(dx);
+    const iz = Math.round(dz);
+    const horizontal = Math.abs(ix) + Math.abs(iz);
+    if (
+      !isIntegralDelta(dx) ||
+      !isIntegralDelta(dz) ||
+      horizontal < MIN_JUMP_DISTANCE ||
+      horizontal > MAX_JUMP_DISTANCE ||
+      (ix !== 0 && iz !== 0)
+    ) {
+      return Object.freeze({
+        kind: "unsupported" as const,
+        detail:
+          "the jump model accepts only 1-2 block single-axis horizontal moves",
       });
     }
     return Object.freeze({
