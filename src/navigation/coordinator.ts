@@ -81,6 +81,7 @@ import type {
   MinecraftNavigationLimits,
   MinecraftNavigationMeasure,
   MinecraftNavigationMode,
+  MinecraftNavigationProgressUpdate,
   MinecraftNavigationScope,
   MinecraftNavigationSegmentReceipt,
   MinecraftNavigationSighting,
@@ -127,6 +128,7 @@ const SUPPORTED_MODES = new Set<MinecraftNavigationMode>([
   "jump",
 ]);
 const DEFAULT_REACH_RADIUS = 4.5;
+const PLAYER_EYE_HEIGHT = 1.62;
 const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
 const MAX_STOP_DETAIL_CHARS = 160;
@@ -371,6 +373,10 @@ interface RunState {
   centeredCells: Set<string>;
   /** Consecutive grounded partial-progress execution replans in explore mode. */
   executionReplans: number;
+  /** Initial measured remaining distance for progress-based near_end reporting. */
+  initialRemainingDistance: number | null;
+  /** Whether a progress-based near_end update has already been emitted. */
+  nearEndEmitted: boolean;
 }
 
 type UnresolvedReason =
@@ -2000,7 +2006,7 @@ export function createMinecraftNavigation(
       case "reach-block": {
         const radius = intent.arrival.radius ?? DEFAULT_REACH_RADIUS;
         const center = vec(target.x + 0.5, target.y + 0.5, target.z + 0.5);
-        const eye = measure.eye ?? vec(feet.x, feet.y + 1.62, feet.z);
+        const eye = measure.eye ?? vec(feet.x, feet.y + PLAYER_EYE_HEIGHT, feet.z);
         // One 3D reach sphere, matching the interaction distance; horizontal
         // and vertical bounds are not combined independently.
         return distance3d(eye, center) <= radius;
@@ -2023,7 +2029,7 @@ export function createMinecraftNavigation(
       );
     }
     if (intent.arrival.kind === "reach-block") {
-      const eye = vec(feet.x, feet.y + 1.62, feet.z);
+      const eye = vec(feet.x, feet.y + PLAYER_EYE_HEIGHT, feet.z);
       return Math.max(
         0,
         distance3d(eye, vec(target.x + 0.5, target.y + 0.5, target.z + 0.5)) -
@@ -2043,14 +2049,22 @@ export function createMinecraftNavigation(
   } {
     const target = intent.target.position;
     if (intent.arrival.kind === "reach-block") {
+      // Shift target Y by -PLAYER_EYE_HEIGHT so 3D distance from a candidate feet
+      // stance equals exact 3D reach distance from the body's eye to the block
+      // center. Slightly tighten radius so the found stance satisfies arrival.
+      const reachRadius = intent.arrival.radius ?? DEFAULT_REACH_RADIUS;
       return {
-        target: vec(target.x + 0.5, feet.y, target.z + 0.5),
+        target: vec(
+          target.x + 0.5,
+          target.y + 0.5 - PLAYER_EYE_HEIGHT,
+          target.z + 0.5
+        ),
         arrival: {
           kind: "near",
-          radius: intent.arrival.radius ?? DEFAULT_REACH_RADIUS,
+          radius: Math.max(0.5, reachRadius - 0.1),
           coordinates: "continuous",
         },
-        goalMetric: "horizontal",
+        goalMetric: "3d",
       };
     }
     if (intent.target.kind === "cell") {
@@ -2405,7 +2419,53 @@ export function createMinecraftNavigation(
       lastStopDetail: null,
       centeredCells: new Set<string>(),
       executionReplans: 0,
+      initialRemainingDistance: null,
+      nearEndEmitted: false,
     };
+  }
+
+  function maybeEmitNearEnd(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    feet: MinecraftNavigationVec3,
+    onProgress: ((progress: MinecraftNavigationProgressUpdate) => void) | undefined
+  ): void {
+    if (onProgress === undefined || state.nearEndEmitted) return;
+    if (state.used.segments < 1 && now() - state.runStartedAt < 1_200) return;
+    let remaining: number;
+    let total: number;
+    let label: string;
+    if (intent.kind === "travel") {
+      remaining = travelRemaining(intent, feet);
+      total = state.initialRemainingDistance ?? remaining;
+      label = "travel_to";
+    } else {
+      const projection = project(intent.origin, intent.bearing, feet);
+      remaining = Math.max(0, intent.distance - projection.along);
+      total = intent.distance;
+      label = `explore_toward ${intent.direction}`;
+    }
+    if (remaining <= 0.5 || total <= 0.5) return;
+    const fraction = Math.max(0, Math.min(0.99, (total - remaining) / total));
+    const nearByFraction = fraction >= 0.55;
+    const nearByDistance = total > 4 && remaining <= 4.5;
+    if (!nearByFraction && !nearByDistance) return;
+    state.nearEndEmitted = true;
+    const pct = Math.round(fraction * 100);
+    try {
+      onProgress(
+        Object.freeze({
+          stage: "near_end",
+          fraction: round2(fraction),
+          remainingDistance: round2(remaining),
+          travelledDistance: round2(state.used.distance),
+          position: copyVec(feet),
+          summary: `${label} is nearing completion (${pct}%, ~${round2(remaining)} blocks remaining near (${Math.floor(feet.x)}, ${Math.floor(feet.y)}, ${Math.floor(feet.z)}))`,
+        })
+      );
+    } catch {
+      // Progress observation must never abort or alter navigation execution.
+    }
   }
 
   function activeGuard(): boolean {
@@ -2457,7 +2517,8 @@ export function createMinecraftNavigation(
   async function runLoop(
     state: RunState,
     intent: FrozenTravelIntent | FrozenExploreIntent,
-    controller: AbortController
+    controller: AbortController,
+    onProgress?: (progress: MinecraftNavigationProgressUpdate) => void
   ): Promise<void> {
     const signal = controller.signal;
     let segmentIndex = 0;
@@ -2492,6 +2553,12 @@ export function createMinecraftNavigation(
       if (state.startPose === null) {
         state.startPose = measured.measure.feet;
         state.trace.push(copyVec(measured.measure.feet!));
+        if (intent.kind === "travel") {
+          state.initialRemainingDistance = travelRemaining(
+            intent,
+            measured.measure.feet!
+          );
+        }
       }
       const feet = measured.measure.feet!;
       const exploreCorridor: ExploreCorridor | undefined =
@@ -2922,6 +2989,7 @@ export function createMinecraftNavigation(
           } else {
             advanceRetainedRoute(state, feet, plan, execution.measure.feet);
           }
+          maybeEmitNearEnd(state, intent, execution.measure.feet, onProgress);
         }
       }
     }
@@ -3343,7 +3411,7 @@ export function createMinecraftNavigation(
           continuationScopeMismatch = true;
           throw new NavigationStop("scope_changed", "continuation_scope_changed");
         }
-        await runLoop(state, intent, controller);
+        await runLoop(state, intent, controller, request.onProgress);
         status = "FAILED";
         stopReason = "loop_ended";
       } catch (error) {
@@ -3532,7 +3600,7 @@ export function createMinecraftNavigation(
           continuationScopeMismatch = true;
           throw new NavigationStop("scope_changed", "continuation_scope_changed");
         }
-        await runLoop(state, intent, controller);
+        await runLoop(state, intent, controller, request.onProgress);
         status = "STOPPED";
         stopReason = "loop_ended";
       } catch (error) {

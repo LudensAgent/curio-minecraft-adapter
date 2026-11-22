@@ -101,6 +101,54 @@ export interface MinecraftOperationPortOptions {
   readonly implementations: readonly MinecraftBaseActionImplementation[];
   readonly getEnvironment: (signal?: AbortSignal) => Promise<AdapterEnvironmentSnapshot>;
   readonly now: () => number;
+  /**
+   * Bounded handoff wait (ms) when a new operation arrives after the currently
+   * running operation has emitted a `near_end` milestone. Defaults to 4_000 ms.
+   */
+  readonly nearEndHandoffTimeoutMs?: number;
+}
+
+const DEFAULT_NEAR_END_HANDOFF_TIMEOUT_MS = 4_000;
+
+interface ActivePortOperation {
+  readonly operationId: string;
+  nearEndObserved: boolean;
+  waitingHandoff: boolean;
+  readonly settled: Promise<AdapterOperationResult>;
+}
+
+function waitForHandoff(
+  active: ActivePortOperation,
+  timeoutMs: number,
+  signal: AbortSignal | undefined
+): Promise<
+  | { readonly kind: "settled"; readonly result: AdapterOperationResult }
+  | { readonly kind: "timeout" }
+  | { readonly kind: "aborted" }
+> {
+  if (signal?.aborted) {
+    return Promise.resolve({ kind: "aborted" });
+  }
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = (
+      outcome:
+        | { readonly kind: "settled"; readonly result: AdapterOperationResult }
+        | { readonly kind: "timeout" }
+        | { readonly kind: "aborted" }
+    ): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const onAbort = (): void => finish({ kind: "aborted" });
+    const timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void active.settled.then((result) => finish({ kind: "settled", result }));
+  });
 }
 
 function rejectedResult(
@@ -128,6 +176,12 @@ export function createMinecraftOperationPort(
     portId: options.binding.portId,
     scopeId: options.binding.scopeId,
   });
+  const handoffTimeoutMs =
+    options.nearEndHandoffTimeoutMs ?? DEFAULT_NEAR_END_HANDOFF_TIMEOUT_MS;
+  if (!Number.isInteger(handoffTimeoutMs) || handoffTimeoutMs <= 0) {
+    throw new RangeError("nearEndHandoffTimeoutMs must be a positive integer");
+  }
+  const activeOperations = new Set<ActivePortOperation>();
 
   function findImplementation(
     identity: BaseImplementationIdentity
@@ -194,23 +248,118 @@ export function createMinecraftOperationPort(
             options.now()
           );
         }
-        return options.ledger.invoke(
-          {
-            operationId: request.operationId,
-            implementation: raw.identity,
-            inputs: request.inputs,
-            reservedEffects: request.reservedEffects,
-            ...(request.signal === undefined ? {} : { signal: request.signal }),
-          },
-          (snapshot) =>
-            raw.invoke({
+
+        // Single-slot sequential handoff: if an active operation already
+        // emitted a `near_end` milestone so the Agent could plan its next
+        // action while finishing, wait briefly for that operation to settle
+        // instead of rejecting immediately with busy. Fail closed if another
+        // handoff waiter already occupies the slot, or if the predecessor does
+        // not complete cleanly or exceeds the handoff window.
+        let predecessor: ActivePortOperation | null = null;
+        for (const op of activeOperations) {
+          if (op.operationId !== request.operationId && op.nearEndObserved) {
+            predecessor = op;
+            break;
+          }
+        }
+        if (predecessor !== null) {
+          if (predecessor.waitingHandoff) {
+            return rejectedResult(
+              request.operationId,
+              "handoff_slot_occupied",
+              `a queued handoff is already waiting for finishing operation ${predecessor.operationId}`,
+              options.now()
+            );
+          }
+          predecessor.waitingHandoff = true;
+          try {
+            const outcome = await waitForHandoff(
+              predecessor,
+              handoffTimeoutMs,
+              request.signal
+            );
+            if (outcome.kind === "aborted") {
+              return rejectedResult(
+                request.operationId,
+                "aborted_before_dispatch",
+                "the queued handoff operation was aborted while waiting for the finishing operation",
+                options.now()
+              );
+            }
+            if (outcome.kind === "timeout") {
+              return rejectedResult(
+                request.operationId,
+                "handoff_timeout",
+                `the finishing operation ${predecessor.operationId} did not settle within the ${handoffTimeoutMs} ms handoff window`,
+                options.now()
+              );
+            }
+            if (outcome.result.status !== "completed") {
+              return rejectedResult(
+                request.operationId,
+                "previous_operation_not_completed",
+                `the finishing operation ${predecessor.operationId} ended with status ${outcome.result.status}; queued handoff aborted`,
+                options.now()
+              );
+            }
+          } finally {
+            predecessor.waitingHandoff = false;
+          }
+        }
+
+        let resolveSettled!: (result: AdapterOperationResult) => void;
+        const settled = new Promise<AdapterOperationResult>((resolve) => {
+          resolveSettled = resolve;
+        });
+        const current: ActivePortOperation = {
+          operationId: request.operationId,
+          nearEndObserved: false,
+          waitingHandoff: false,
+          settled,
+        };
+        activeOperations.add(current);
+        try {
+          const result = await options.ledger.invoke(
+            {
               operationId: request.operationId,
-              inputs: snapshot.inputs,
-              reservedEffects: snapshot.reservedEffects,
-              reportProgress: snapshot.reportProgress,
+              implementation: raw.identity,
+              inputs: request.inputs,
+              reservedEffects: request.reservedEffects,
               ...(request.signal === undefined ? {} : { signal: request.signal }),
-            })
-        );
+            },
+            (snapshot) => {
+              const trackedReportProgress: typeof snapshot.reportProgress = async (
+                progressInput
+              ) => {
+                if (progressInput.stage === "near_end") {
+                  current.nearEndObserved = true;
+                }
+                return snapshot.reportProgress(progressInput);
+              };
+              return raw.invoke({
+                operationId: request.operationId,
+                inputs: snapshot.inputs,
+                reservedEffects: snapshot.reservedEffects,
+                reportProgress: trackedReportProgress,
+                ...(request.signal === undefined ? {} : { signal: request.signal }),
+              });
+            }
+          );
+          resolveSettled(result);
+          return result;
+        } catch (error) {
+          resolveSettled(
+            rejectedResult(
+              request.operationId,
+              "invocation_error",
+              error instanceof Error ? error.message : String(error),
+              options.now()
+            )
+          );
+          throw error;
+        } finally {
+          activeOperations.delete(current);
+        }
       },
     });
   }

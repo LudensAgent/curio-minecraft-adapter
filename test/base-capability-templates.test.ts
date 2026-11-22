@@ -1125,3 +1125,171 @@ test("receipt acceptance follows dispatch facts, not status alone", () => {
   assert.equal(beforeDispatch.acceptedAt, null);
   assert.equal(beforeDispatch.startedAt, null);
 });
+
+test("travel_to normalizes cell+reach-block while rejecting feet+reach-block, and edit templates keep effectsKnown accurate", async () => {
+  const position = { x: 1, y: 64, z: 2 };
+  let capturedTravelTarget: unknown = null;
+  let capturedNearEndCalls = 0;
+  let excavateMode: "partial_reach" | "failed_after_dig" = "partial_reach";
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () =>
+      ({
+        async travelTo(request: {
+          target: unknown;
+          onProgress?: (p: { stage: "near_end"; fraction: number; summary: string }) => void;
+        }) {
+          capturedTravelTarget = request.target;
+          request.onProgress?.({
+            stage: "near_end",
+            fraction: 0.65,
+            summary: "travel_to is nearing completion",
+          });
+          // Duplicate call must be suppressed by the single-fire guard.
+          request.onProgress?.({
+            stage: "near_end",
+            fraction: 0.85,
+            summary: "duplicate should be ignored",
+          });
+          return capabilityResult({
+            status: "ARRIVED",
+            lastPosition: { x: 1, y: 64, z: 2 },
+            progress: { travelledDistance: 4, remainingDistance: 0 },
+            segments: [{}],
+          });
+        },
+      }) as never,
+    capabilities: () =>
+      ({
+        async excavate() {
+          if (excavateMode === "failed_after_dig") {
+            return capabilityResult({
+              status: "failed",
+              stopReason: "dig_failed",
+              startCell: { x: 0, y: 64, z: 0 },
+              planned: 6,
+              residual: 5,
+              cells: [{ x: 1, y: 65, z: 0 }],
+              actions: [
+                { actionId: "a1", status: "completed" },
+                { actionId: "a2", status: "failed" },
+              ],
+            });
+          }
+          return capabilityResult({
+            status: "partial",
+            stopReason: "out_of_reach",
+            startCell: { x: 0, y: 64, z: 0 },
+            planned: 6,
+            residual: 4,
+            cells: [
+              { x: 1, y: 65, z: 0 },
+              { x: 1, y: 64, z: 0 },
+            ],
+            actions: [{ actionId: "a1", status: "completed" }],
+          });
+        },
+        async placeTorch() {
+          return capabilityResult({
+            status: "rejected",
+            stopReason: "out_of_reach",
+            placed: false,
+            alreadySatisfied: false,
+            actions: [],
+          });
+        },
+        async activatePortal() {
+          return capabilityResult({
+            status: "rejected",
+            stopReason: "missing_item",
+            portalAfter: null,
+            actions: [],
+          });
+        },
+      }) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+
+  const travel = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to"
+  )!;
+  assert.equal(
+    travel.validateInputs?.({
+      target: { kind: "cell", position },
+      arrival: { kind: "reach-block", radius: 4 },
+    })?.ok,
+    true
+  );
+  assert.equal(
+    travel.validateInputs?.({
+      target: { kind: "feet", position },
+      arrival: { kind: "reach-block", radius: 4 },
+    })?.ok,
+    false
+  );
+  await travel.invoke({
+    operationId: "op-travel-cell-reach",
+    inputs: {
+      target: { kind: "cell", position },
+      arrival: { kind: "reach-block", radius: 4 },
+    },
+    reservedEffects: [],
+    reportProgress: async () => {
+      capturedNearEndCalls += 1;
+      return {} as never;
+    },
+  });
+  assert.deepEqual(capturedTravelTarget, { kind: "reach-block", position });
+  assert.equal(capturedNearEndCalls, 1);
+
+  const excavate = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/excavate"
+  )!;
+  const excRes = (await excavate.invoke({
+    operationId: "op-exc-partial",
+    inputs: { direction: "E", mode: "tunnel", length: 6, authorization: { edit: true } },
+    reservedEffects: [],
+  })) as { receipt: { status: string; effectsKnown: boolean }; output: Record<string, unknown> };
+  assert.equal(excRes.receipt.status, "partial");
+  assert.equal(excRes.receipt.effectsKnown, true);
+  assert.equal(excRes.output.cellsMined, 2);
+  assert.deepEqual(excRes.output.lastCell, { x: 1, y: 64, z: 0 });
+
+  excavateMode = "failed_after_dig";
+  const excFailRes = (await excavate.invoke({
+    operationId: "op-exc-failed",
+    inputs: { direction: "E", mode: "tunnel", length: 6, authorization: { edit: true } },
+    reservedEffects: [],
+  })) as { receipt: { status: string; effectsKnown: boolean } };
+  assert.equal(excFailRes.receipt.status, "failed");
+  assert.equal(excFailRes.receipt.effectsKnown, false);
+
+  const torch = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/place_torch"
+  )!;
+  const torchRes = (await torch.invoke({
+    operationId: "op-torch-rej",
+    inputs: { position, support: { x: 1, y: 63, z: 2 }, face: "up", authorization: { edit: true } },
+    reservedEffects: [],
+  })) as { receipt: { status: string; effectsKnown: boolean } };
+  assert.equal(torchRes.receipt.status, "rejected");
+  assert.equal(torchRes.receipt.effectsKnown, true);
+
+  const portal = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/activate_portal"
+  )!;
+  const portalRes = (await portal.invoke({
+    operationId: "op-portal-rej",
+    inputs: {
+      frame: position,
+      expectedFrameBlock: "obsidian",
+      portalCell: { x: 1, y: 65, z: 2 },
+      expectedPortal: "nether_portal",
+      item: "flint_and_steel",
+    },
+    reservedEffects: [],
+  })) as { receipt: { status: string; effectsKnown: boolean } };
+  assert.equal(portalRes.receipt.status, "rejected");
+  assert.equal(portalRes.receipt.effectsKnown, true);
+});

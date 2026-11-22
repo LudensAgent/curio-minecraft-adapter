@@ -240,22 +240,47 @@ test("place_cell reports equip and placement failures as failures, not success",
     await adapter.shutdown();
   });
 
-  await t.test("a slot switch without an explicit slot is rejected", async () => {
-    const transport = placeTransport();
-    const adapter = createActionAdapter(transport);
-    const bot = await startActionAdapter(adapter, transport);
-    bot.heldItem = null;
-    const result = await adapter.actions.placeCell({
+  await t.test("a unique stack switch succeeds without explicit slot, while duplicate stacks are rejected", async () => {
+    const uniqueTransport = placeTransport();
+    const uniqueAdapter = createActionAdapter(uniqueTransport);
+    const uniqueBot = await startActionAdapter(uniqueAdapter, uniqueTransport);
+    uniqueBot.heldItem = null;
+    const uniqueResult = await uniqueAdapter.actions.placeCell({
       position: PLACE_TARGET,
       item: "stone",
       support: SUPPORT,
       face: "east",
     });
-    assert.equal(result.status, "rejected");
-    assert.equal(result.stopReason, "inventory_slot_required");
-    assert.equal(methods(bot).includes("equip"), false);
-    assert.equal(methods(bot).includes("placeBlock"), false);
-    await adapter.shutdown();
+    assert.equal(uniqueResult.status, "completed");
+    assert.equal(methods(uniqueBot).includes("equip"), true);
+    assert.equal(methods(uniqueBot).includes("placeBlock"), true);
+    await uniqueAdapter.shutdown();
+
+    const dupTransport = createActionTransport({
+      blocks: [
+        block("stone", SUPPORT),
+        block("air", PLACE_TARGET, { boundingBox: "empty" }),
+        block("stone", { x: 0, y: 63, z: 0 }),
+      ],
+      items: [
+        { name: "stone", count: 8, slot: 36 },
+        { name: "stone", count: 8, slot: 37 },
+      ],
+    });
+    const dupAdapter = createActionAdapter(dupTransport);
+    const dupBot = await startActionAdapter(dupAdapter, dupTransport);
+    dupBot.heldItem = null;
+    const dupResult = await dupAdapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(dupResult.status, "rejected");
+    assert.equal(dupResult.stopReason, "inventory_slot_required");
+    assert.equal(methods(dupBot).includes("equip"), false);
+    assert.equal(methods(dupBot).includes("placeBlock"), false);
+    await dupAdapter.shutdown();
   });
 
   await t.test("place throws", async () => {

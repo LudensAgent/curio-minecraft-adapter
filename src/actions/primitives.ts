@@ -2386,16 +2386,26 @@ async function prepareHeldItem(
     }
   }
 
+  let resolvedSlot: number;
   if (slot === undefined) {
-    reject(
-      "inventory_slot_required",
-      `switching to ${itemName} requires an explicit inventorySlot`
-    );
+    const matching = items.filter((item) => item.name === itemName);
+    const candidate = matching.length === 1 ? matching[0]! : null;
+    const candidateSlot = candidate === null ? null : itemSlotOf(candidate);
+    if (candidate === null || candidateSlot === null) {
+      reject(
+        "inventory_slot_required",
+        `switching to ${itemName} requires an explicit inventorySlot`
+      );
+    }
+    target = candidate;
+    resolvedSlot = candidateSlot;
+  } else {
+    resolvedSlot = slot;
   }
   const itemToEquip = target as MinecraftActionBotItem;
   let invoked = false;
   try {
-    if (!isHotbarSlot(slot)) {
+    if (!isHotbarSlot(resolvedSlot)) {
       // Equipping from the main inventory may move the requested stack into
       // the hotbar. Require a unique identity so the observed hand can only be
       // that stack, and let the SDK report the move.
@@ -2405,7 +2415,7 @@ async function prepareHeldItem(
       if (sameIdentity.length > 1) {
         reject(
           "ambiguous_stack_identity",
-          `slot ${slot} shares an identical stack with another inventory slot; the moved stack cannot be tracked`
+          `slot ${resolvedSlot} shares an identical stack with another inventory slot; the moved stack cannot be tracked`
         );
       }
     }
@@ -2446,7 +2456,7 @@ async function prepareHeldItem(
     confirmedItem !== null &&
     sameItemIdentity(confirmedItem, itemToEquip) &&
     countsAgree &&
-    (!isHotbarSlot(slot) || itemSlotOf(confirmedItem) === slot);
+    (!isHotbarSlot(resolvedSlot) || itemSlotOf(confirmedItem) === resolvedSlot);
   if (!correct) {
     return {
       kind: "outcome",
@@ -2460,10 +2470,10 @@ async function prepareHeldItem(
       ),
     };
   }
-  if (!isHotbarSlot(slot)) {
+  if (!isHotbarSlot(resolvedSlot)) {
     // The requested stack must have moved; a same-identity copy at the
     // original slot would make the binding ambiguous.
-    const stillThere = findItemAtSlot(bot, slot);
+    const stillThere = findItemAtSlot(bot, resolvedSlot);
     if (stillThere !== null && sameItemIdentity(stillThere, itemToEquip)) {
       return {
         kind: "outcome",

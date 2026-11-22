@@ -182,6 +182,15 @@ export interface MinecraftNavigationEditAuthorization {
   readonly place?: false;
 }
 
+export interface MinecraftNavigationProgressUpdate {
+  readonly stage: "near_end";
+  readonly fraction: number;
+  readonly remainingDistance: number;
+  readonly travelledDistance: number;
+  readonly position: MinecraftNavigationVec3;
+  readonly summary: string;
+}
+
 export interface MinecraftTravelRequest {
   readonly delegationId: string;
   readonly target: MinecraftTravelTarget;
@@ -192,6 +201,8 @@ export interface MinecraftTravelRequest {
   readonly signal?: AbortSignal;
   readonly continuation?: MinecraftNavigationContinuationRequest;
   readonly editAuthorization?: MinecraftNavigationEditAuthorization;
+  /** Optional milestone progress callback (e.g. near_end) for thinking-while-moving. */
+  readonly onProgress?: (progress: MinecraftNavigationProgressUpdate) => void;
 }
 
 export type MinecraftExploreStop =
@@ -221,6 +232,8 @@ export interface MinecraftExploreRequest {
   readonly signal?: AbortSignal;
   readonly continuation?: MinecraftNavigationContinuationRequest;
   readonly editAuthorization?: MinecraftNavigationEditAuthorization;
+  /** Optional milestone progress callback (e.g. near_end) for thinking-while-moving. */
+  readonly onProgress?: (progress: MinecraftNavigationProgressUpdate) => void;
 }
 
 export type MinecraftTravelStatus =

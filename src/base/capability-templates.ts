@@ -370,7 +370,14 @@ function readTravelInput(
         })();
   const arrival =
     raw.arrival === undefined ? undefined : readArrival(raw.arrival, "inputs.arrival");
-  if ((target.kind === "reach-block") !== (arrival?.kind === "reach-block")) {
+  // Accept `{ target: { kind: "cell" }, arrival: { kind: "reach-block" } }` by
+  // normalizing the target kind to `"reach-block"` so block-interaction trips
+  // work seamlessly, while still rejecting mismatched reach-block targets.
+  const normalizedTargetKind =
+    target.kind === "cell" && arrival?.kind === "reach-block"
+      ? "reach-block"
+      : target.kind;
+  if ((normalizedTargetKind === "reach-block") !== (arrival?.kind === "reach-block")) {
     inputFail(
       "inputs.arrival.kind",
       "a reach-block target and arrival must be supplied together"
@@ -391,13 +398,13 @@ function readTravelInput(
   }
   return {
     target:
-      target.kind === "reach-block"
+      normalizedTargetKind === "reach-block"
         ? {
             kind: "reach-block",
             position,
             ...(expectedBlock === undefined ? {} : { expectedBlock }),
           }
-        : { kind: target.kind, position },
+        : { kind: normalizedTargetKind, position },
     ...(arrival === undefined ? {} : { arrival }),
     ...(raw.allowedModes === undefined
       ? {}
@@ -1210,11 +1217,13 @@ const NEAR_END_PERCENT = Math.round(NEAR_END_FRACTION * 100);
 function scheduleNearEnd(
   request: MinecraftBaseActionRequest,
   budgetMs: number,
-  delegation: string
+  delegation: string,
+  claimNearEnd?: () => boolean
 ): () => void {
   const report = request.reportProgress;
   if (report === undefined) return () => undefined;
   const timer = setTimeout(() => {
+    if (claimNearEnd !== undefined && !claimNearEnd()) return;
     // A late or rejected fact is already recorded by the ledger's diagnostic;
     // it must never surface as a delegation failure. No `fraction` here:
     // elapsed wall time is not measured route progress.
@@ -1240,6 +1249,48 @@ function withNearEnd<T>(
 ): Promise<T> {
   const stop = scheduleNearEnd(request, budgetMs, delegation);
   return settle.finally(stop);
+}
+
+/**
+ * Coordinates progress-based and wall-time fallback `near_end` reporting so a
+ * navigation delegation emits at most one `near_end` milestone fact.
+ */
+function withNavigationNearEnd<T>(
+  request: MinecraftBaseActionRequest,
+  budgetMs: number,
+  delegation: string,
+  run: (
+    onProgress:
+      | ((progress: { readonly stage: "near_end"; readonly fraction: number; readonly summary: string }) => void)
+      | undefined
+  ) => Promise<T>
+): Promise<T> {
+  const report = request.reportProgress;
+  if (report === undefined) {
+    return run(undefined);
+  }
+  let sent = false;
+  const claimNearEnd = (): boolean => {
+    if (sent) return false;
+    sent = true;
+    return true;
+  };
+  const stop = scheduleNearEnd(request, budgetMs, delegation, claimNearEnd);
+  const onProgress = (progress: {
+    readonly stage: "near_end";
+    readonly fraction: number;
+    readonly summary: string;
+  }): void => {
+    if (!claimNearEnd()) return;
+    stop();
+    void report({
+      important: true,
+      stage: progress.stage,
+      fraction: progress.fraction,
+      summary: progress.summary,
+    }).catch(() => undefined);
+  };
+  return run(onProgress).finally(stop);
 }
 
 export function createCapabilityTemplates(
@@ -1272,28 +1323,30 @@ export function createCapabilityTemplates(
       read: readTravelInput,
       run: async (surface, input, request) => {
         const navigation = (surface as MinecraftNavigation);
-        const result = await withNearEnd(
+        const result = await withNavigationNearEnd(
           request,
           input.budget?.maxWallTimeMs ??
             DEFAULT_NAVIGATION_LIMITS.maxWallTimeMs,
           "travel_to delegation",
-          navigation.travelTo({
-            delegationId: request.operationId,
-            target: input.target as never,
-            ...(input.arrival === undefined
-              ? {}
-              : { arrival: input.arrival as never }),
-            ...(input.allowedModes === undefined
-              ? {}
-              : { allowedModes: input.allowedModes as never }),
-            ...(input.targetSource === undefined
-              ? {}
-              : { targetSource: input.targetSource }),
-            ...(input.budget === undefined
-              ? {}
-              : { budget: input.budget as never }),
-            ...(request.signal === undefined ? {} : { signal: request.signal }),
-          })
+          (onProgress) =>
+            navigation.travelTo({
+              delegationId: request.operationId,
+              target: input.target as never,
+              ...(input.arrival === undefined
+                ? {}
+                : { arrival: input.arrival as never }),
+              ...(input.allowedModes === undefined
+                ? {}
+                : { allowedModes: input.allowedModes as never }),
+              ...(input.targetSource === undefined
+                ? {}
+                : { targetSource: input.targetSource }),
+              ...(input.budget === undefined
+                ? {}
+                : { budget: input.budget as never }),
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+              ...(onProgress === undefined ? {} : { onProgress }),
+            })
         );
         return {
           result: result as CapabilityResultView,
@@ -1340,35 +1393,37 @@ export function createCapabilityTemplates(
       read: readExploreInput,
       run: async (surface, input, request) => {
         const navigation = (surface as MinecraftNavigation);
-        const result = await withNearEnd(
+        const result = await withNavigationNearEnd(
           request,
           input.budget?.maxWallTimeMs ??
             DEFAULT_NAVIGATION_LIMITS.maxWallTimeMs,
           "explore_toward delegation",
-          navigation.exploreToward({
-            delegationId: request.operationId,
-            direction: input.direction as never,
-            distance: input.distance,
-            maxLateral: input.maxLateral,
-            ...(input.origin === undefined ? {} : { origin: input.origin }),
-            ...(input.maxDescent === undefined
-              ? {}
-              : { maxDescent: input.maxDescent }),
-            ...(input.stop === undefined ? {} : { stop: input.stop as never }),
-            ...(input.allowedModes === undefined
-              ? {}
-              : { allowedModes: input.allowedModes as never }),
-            ...(input.unknownFrontierPolicy === undefined
-              ? {}
-              : {
-                  unknownFrontierPolicy:
-                    input.unknownFrontierPolicy as never,
-                }),
-            ...(input.budget === undefined
-              ? {}
-              : { budget: input.budget as never }),
-            ...(request.signal === undefined ? {} : { signal: request.signal }),
-          })
+          (onProgress) =>
+            navigation.exploreToward({
+              delegationId: request.operationId,
+              direction: input.direction as never,
+              distance: input.distance,
+              maxLateral: input.maxLateral,
+              ...(input.origin === undefined ? {} : { origin: input.origin }),
+              ...(input.maxDescent === undefined
+                ? {}
+                : { maxDescent: input.maxDescent }),
+              ...(input.stop === undefined ? {} : { stop: input.stop as never }),
+              ...(input.allowedModes === undefined
+                ? {}
+                : { allowedModes: input.allowedModes as never }),
+              ...(input.unknownFrontierPolicy === undefined
+                ? {}
+                : {
+                    unknownFrontierPolicy:
+                      input.unknownFrontierPolicy as never,
+                  }),
+              ...(input.budget === undefined
+                ? {}
+                : { budget: input.budget as never }),
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+              ...(onProgress === undefined ? {} : { onProgress }),
+            })
         );
         return {
           result: result as CapabilityResultView,
@@ -1718,14 +1773,28 @@ export function createCapabilityTemplates(
           ...(input.tool === undefined ? {} : { tool: input.tool }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
+        const minedCells = Array.isArray(result.cells) ? result.cells : [];
+        const actionCount = result.actions?.length ?? 0;
+        const effectsKnown =
+          result.status === "completed" ||
+          result.status === "blocked" ||
+          result.status === "rejected" ||
+          (result.status === "partial" &&
+            (result.stopReason === "out_of_reach" ||
+              result.stopReason === "action_budget")) ||
+          (result.status !== "unknown" && actionCount === 0);
         return {
           result: result as CapabilityResultView,
           output: {
             ...(result.startCell === null ? {} : { startCell: result.startCell }),
             planned: result.planned,
             residual: result.residual,
+            cellsMined: minedCells.length,
+            ...(minedCells.length === 0
+              ? {}
+              : { lastCell: minedCells[minedCells.length - 1] }),
           },
-          effectsKnown: result.residual === 0,
+          effectsKnown,
         };
       },
     }),
@@ -1775,7 +1844,11 @@ export function createCapabilityTemplates(
             placed: result.placed,
             alreadySatisfied: result.alreadySatisfied,
           },
-          effectsKnown: result.alreadySatisfied || result.placed,
+          effectsKnown:
+            result.status !== "unknown" &&
+            (result.alreadySatisfied ||
+              result.placed ||
+              (result.actions?.length ?? 0) === 0),
         };
       },
     }),
@@ -1928,7 +2001,9 @@ export function createCapabilityTemplates(
               ? {}
               : { portalAfter: result.portalAfter }),
           },
-          effectsKnown: result.portalAfter !== null,
+          effectsKnown:
+            result.status !== "unknown" &&
+            (result.portalAfter !== null || (result.actions?.length ?? 0) === 0),
         };
       },
     }),

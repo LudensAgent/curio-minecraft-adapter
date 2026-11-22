@@ -116,20 +116,39 @@ test("F2: an interrupted preparation is not reported as a zero-effect not_invoke
   await adapter.shutdown();
 });
 
-test("F2: switching tools without an explicit slot is rejected before any equip", async () => {
-  const transport = mineTransport();
-  const adapter = createActionAdapter(transport);
-  const bot = await startActionAdapter(adapter, transport);
+test("F2: switching to a unique tool stack without an explicit slot succeeds, while ambiguous stacks require a slot", async () => {
+  const uniqueTransport = mineTransport();
+  const uniqueAdapter = createActionAdapter(uniqueTransport);
+  const uniqueBot = await startActionAdapter(uniqueAdapter, uniqueTransport);
 
-  const result = await adapter.actions.mineCell({
+  const uniqueResult = await uniqueAdapter.actions.mineCell({
     position: TARGET,
     tool: { item: "iron_pickaxe" },
   });
-  assert.equal(result.status, "rejected");
-  assert.equal(result.stopReason, "inventory_slot_required");
-  assert.equal(methods(bot).includes("equip"), false);
-  assert.equal(methods(bot).includes("dig"), false);
-  await adapter.shutdown();
+  assert.equal(uniqueResult.status, "completed");
+  assert.equal(methods(uniqueBot).includes("equip"), true);
+  assert.equal(methods(uniqueBot).includes("dig"), true);
+  await uniqueAdapter.shutdown();
+
+  const ambiguousTransport = createActionTransport({
+    blocks: [block("dirt", TARGET), block("stone", { x: 0, y: 63, z: 0 })],
+    items: [
+      { name: "iron_pickaxe", count: 1, slot: 38 },
+      { name: "iron_pickaxe", count: 1, slot: 39 },
+    ],
+  });
+  const ambiguousAdapter = createActionAdapter(ambiguousTransport);
+  const ambiguousBot = await startActionAdapter(ambiguousAdapter, ambiguousTransport);
+
+  const ambiguousResult = await ambiguousAdapter.actions.mineCell({
+    position: TARGET,
+    tool: { item: "iron_pickaxe" },
+  });
+  assert.equal(ambiguousResult.status, "rejected");
+  assert.equal(ambiguousResult.stopReason, "inventory_slot_required");
+  assert.equal(methods(ambiguousBot).includes("equip"), false);
+  assert.equal(methods(ambiguousBot).includes("dig"), false);
+  await ambiguousAdapter.shutdown();
 });
 
 test("F2: a held tool is used directly without an equip", async () => {

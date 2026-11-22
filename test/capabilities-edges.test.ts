@@ -380,7 +380,7 @@ test("excavate stops on gravity, headroom, unobserved cells and unknown effects"
   assert.equal(gravityResult.stopReason, "gravity_block");
   assert.equal(gravity.calls.length, 0);
 
-  const headroom = flat({
+  const tunnelColumn = flat({
     blockAt: (x, y, z) =>
       y === 64 && x === 1 && z === 0
         ? "dirt"
@@ -389,6 +389,30 @@ test("excavate stops on gravity, headroom, unobserved cells and unknown effects"
           : y <= 63
             ? "stone"
             : "air",
+  });
+  const tunnelResult = await capabilities(tunnelColumn).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true },
+  });
+  assert.equal(tunnelResult.status, "completed");
+  assert.deepEqual(tunnelResult.cells, [
+    { x: 1, y: 65, z: 0 },
+    { x: 1, y: 64, z: 0 },
+  ]);
+
+  const headroom = flat({
+    blockAt: (x, y, z) =>
+      y === 64 && x === 1 && z === 0
+        ? "dirt"
+        : y === 65 && x === 1 && z === 0
+          ? "stone"
+          : y === 66 && x === 1 && z === 0
+            ? "gravel"
+            : y <= 63
+              ? "stone"
+              : "air",
   });
   const headroomResult = await capabilities(headroom).excavate({
     direction: "E",
@@ -1122,4 +1146,139 @@ test("the bounded block reader maps transport faults to unknown, never air", () 
 
   const offline = readMinecraftBlocks({ ...base, onlineState: "offline", bot: null });
   assert.equal(offline.facts[0]?.status, "unknown");
+});
+
+test("excavate clears stairs 3-high top-down, skips passable steps, and enforces action_budget and out_of_reach", async () => {
+  // Stairs mode clears [y+2, y+1, y] top-down at step 1 (x=1, y=63 -> cells y=65,64,63).
+  const stairs = flat({
+    blockAt: (x, y, z) =>
+      x === 1 && z === 0 && (y === 65 || y === 64 || y === 63)
+        ? "stone"
+        : y <= 62
+          ? "stone"
+          : "air",
+  });
+  const stairsResult = await capabilities(stairs).excavate({
+    direction: "E",
+    mode: "stairs",
+    length: 1,
+    authorization: { edit: true },
+  });
+  assert.equal(stairsResult.status, "completed");
+  assert.equal(stairsResult.residual, 0);
+  assert.deepEqual(stairsResult.cells, [
+    { x: 1, y: 65, z: 0 },
+    { x: 1, y: 64, z: 0 },
+    { x: 1, y: 63, z: 0 },
+  ]);
+
+  // Step 1 is already air, step 2 has stone at y=64..65 -> skips step 1 and mines step 2.
+  const skipAir = flat({
+    blockAt: (x, y, z) =>
+      x === 2 && z === 0 && (y === 64 || y === 65)
+        ? "stone"
+        : y <= 63
+          ? "stone"
+          : "air",
+  });
+  const skipResult = await capabilities(skipAir).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 2,
+    authorization: { edit: true },
+  });
+  assert.equal(skipResult.status, "completed");
+  assert.equal(skipResult.residual, 0);
+  assert.deepEqual(skipResult.cells, [
+    { x: 2, y: 65, z: 0 },
+    { x: 2, y: 64, z: 0 },
+  ]);
+
+  // Tight maxActions stops mid-column with partial/action_budget.
+  const budgeted = flat({
+    blockAt: (x, y, z) =>
+      x === 1 && z === 0 && (y === 64 || y === 65)
+        ? "stone"
+        : y <= 63
+          ? "stone"
+          : "air",
+  });
+  const budgetResult = await capabilities(budgeted).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true, maxActions: 1 },
+  });
+  assert.equal(budgetResult.status, "partial");
+  assert.equal(budgetResult.stopReason, "action_budget");
+  assert.equal(budgetResult.cells.length, 1);
+
+  // Length exceeding EDIT_REACH reports factual progress and residual steps.
+  const longTunnel = flat({
+    blockAt: (x, y, z) =>
+      x >= 1 && x <= 6 && z === 0 && (y === 64 || y === 65)
+        ? "stone"
+        : y <= 63
+          ? "stone"
+          : "air",
+  });
+  const reachResult = await capabilities(longTunnel).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 6,
+    authorization: { edit: true, maxActions: 24 },
+  });
+  assert.equal(reachResult.status, "partial");
+  assert.equal(reachResult.stopReason, "out_of_reach");
+  assert.ok(reachResult.cells.length > 0);
+  assert.ok(reachResult.residual > 0);
+  assert.match(reachResult.summary, /excavated \d+ block\(s\)/);
+});
+
+test("pickup delegates 3D proximity arrival with step, drop, and jump modes", async () => {
+  let capturedRequest: Record<string, unknown> | null = null;
+  const drop = {
+    id: 21,
+    name: "item",
+    type: "object",
+    position: { x: 2.5, y: 63.1, z: 0.5 },
+    item: { name: "cobblestone", count: 1 },
+  };
+  const body = flat({ entities: [drop] });
+  const nav = {
+    ...stubNavigation(body, {
+      moveTo: { x: 2.5, y: 63, z: 0.5 },
+      after: () => {
+        body.removeEntity(21);
+        body.addItem("cobblestone", 1, 36);
+      },
+    }),
+    async travelTo(req: Record<string, unknown>) {
+      capturedRequest = req;
+      return stubNavigation(body, {
+        moveTo: { x: 2.5, y: 63, z: 0.5 },
+        after: () => {
+          body.removeEntity(21);
+          body.addItem("cobblestone", 1, 36);
+        },
+      }).travelTo(req as never);
+    },
+  };
+  const result = await capabilities(body, nav as never).pickup({
+    entityId: 21,
+    delegationId: "pickup-3d",
+    confirmMs: 1000,
+  });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(capturedRequest?.["arrival"], {
+    kind: "near",
+    radius: 0.85,
+    metric: "3d",
+  });
+  assert.deepEqual(capturedRequest?.["allowedModes"], [
+    "walk",
+    "step",
+    "drop",
+    "jump",
+  ]);
 });

@@ -110,6 +110,8 @@ export async function excavate(
   const diagnostics: string[] = [];
   const cells: MinecraftBlockPosition[] = [];
 
+  let stepsCleared = 0;
+
   function finish(
     status: MinecraftCapabilityStatus,
     stopReason: string | null,
@@ -136,7 +138,7 @@ export async function excavate(
       startCell: fields.startCell,
       cells: Object.freeze([...cells]),
       planned: fields.planned,
-      residual: Math.max(0, fields.planned - cells.length),
+      residual: Math.max(0, fields.planned - stepsCleared),
       lastBlock: fields.lastBlock,
     });
   }
@@ -155,9 +157,13 @@ export async function excavate(
         startCell: null, planned: length, lastBlock: null,
       }, null);
     }
-    const maxActions = Math.min(
-      length,
-      boundedInteger(request.authorization.maxActions, "authorization.maxActions", 1, 128, length)
+    const perStepCells = request.mode === "stairs" ? 3 : 2;
+    const maxActions = boundedInteger(
+      request.authorization.maxActions,
+      "authorization.maxActions",
+      1,
+      128,
+      Math.min(128, length * perStepCells)
     );
     before = deps.body.captureSnapshot();
     const start = feetOf(before);
@@ -171,10 +177,9 @@ export async function excavate(
       y: Math.floor(start.y + 0.05),
       z: Math.floor(start.z),
     };
-    let executed = 0;
     let lastBlock: string | null = null;
 
-    while (executed < maxActions) {
+    for (let step = 1; step <= length; step += 1) {
       if (request.signal?.aborted) {
         return finish("cancelled", "aborted", "excavate was cancelled", {
           startCell, planned: length, lastBlock,
@@ -185,13 +190,29 @@ export async function excavate(
           startCell, planned: length, lastBlock,
         }, null);
       }
-      const step = executed + 1;
       const cell: MinecraftBlockPosition = {
         x: Math.floor(startCell.x + unit.x * step),
         y: startCell.y - (request.mode === "stairs" ? step : 0),
         z: Math.floor(startCell.z + unit.z * step),
       };
-      const head = { x: cell.x, y: cell.y + 1, z: cell.z };
+      // Clear the full walkable vertical column top-down so tunnels (2-high)
+      // and descending stairs (3-high clearance) remain passable.
+      const columnOffsets = request.mode === "stairs" ? [2, 1, 0] : [1, 0];
+      const columnCells: readonly MinecraftBlockPosition[] = columnOffsets.map((dy) => ({
+        x: cell.x,
+        y: cell.y + dy,
+        z: cell.z,
+      }));
+      const ceiling: MinecraftBlockPosition = {
+        x: cell.x,
+        y: cell.y + (request.mode === "stairs" ? 3 : 2),
+        z: cell.z,
+      };
+      const support: MinecraftBlockPosition = {
+        x: cell.x,
+        y: cell.y - 1,
+        z: cell.z,
+      };
       const current = deps.body.captureSnapshot();
       const feet = feetOf(current);
       if (feet === null) {
@@ -200,48 +221,53 @@ export async function excavate(
         }, current);
       }
       const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
-      if (distance(eye, { x: cell.x + 0.5, y: cell.y + 0.5, z: cell.z + 0.5 }) > EDIT_REACH) {
-        return finish("partial", "out_of_reach", "the next excavation cell is outside the body's reach; the caller must advance", {
-          startCell, planned: length, lastBlock,
-        }, current);
-      }
-      const facts = deps.body.readBlocks([
-        cell,
-        head,
-        { x: cell.x, y: cell.y - 1, z: cell.z },
-      ]).facts;
-      const targetFact = facts[0];
-      const headFact = facts[1];
-      const supportFact = facts[2];
-      if (targetFact.status !== "observed" || headFact.status !== "observed") {
-        diagnostics.push(`cell evidence: target=${targetFact.status} head=${headFact.status}`);
+      const facts = deps.body.readBlocks([...columnCells, ceiling, support]).facts;
+      const columnFacts = facts.slice(0, columnCells.length);
+      const ceilingFact = facts[columnCells.length]!;
+      const supportFact = facts[columnCells.length + 1]!;
+
+      if (columnFacts.some((fact) => fact.status !== "observed")) {
+        diagnostics.push(
+          `cell evidence: column=${columnFacts.map((fact) => fact.status).join(",")}`
+        );
         return finish("blocked", "cell_not_observed", "the next cell or its headroom is not currently loaded", {
           startCell, planned: length, lastBlock,
         }, current);
       }
-      lastBlock = targetFact.block;
-      if (targetFact.block !== null && LIQUID_BLOCKS.has(targetFact.block)) {
-        return finish("blocked", "liquid_in_cell", `the next cell is ${targetFact.block}; excavation stops`, {
-          startCell, planned: length, lastBlock,
-        }, current);
+      const footFact = columnFacts[columnFacts.length - 1]!;
+      lastBlock = footFact.block;
+      for (const fact of columnFacts) {
+        if (fact.block !== null && LIQUID_BLOCKS.has(fact.block)) {
+          return finish("blocked", "liquid_in_cell", `the next cell is ${fact.block}; excavation stops`, {
+            startCell, planned: length, lastBlock: fact.block,
+          }, current);
+        }
+        if (fact.block !== null && GRAVITY_BLOCKS.has(fact.block)) {
+          return finish("blocked", "gravity_block", `the next cell is ${fact.block}; no collapse risk is taken`, {
+            startCell, planned: length, lastBlock: fact.block,
+          }, current);
+        }
       }
-      if (targetFact.block !== null && BODY_PASSABLE.has(targetFact.block)) {
-        return finish("blocked", "cell_already_passable", `the next cell is already ${targetFact.block}`, {
-          startCell, planned: length, lastBlock,
-        }, current);
+      if (ceilingFact.status !== "observed") {
+        return finish(
+          "blocked",
+          "headroom_not_observed",
+          "the ceiling above the excavation is not currently loaded",
+          { startCell, planned: length, lastBlock },
+          current
+        );
       }
       if (
-        targetFact.block !== null &&
-        GRAVITY_BLOCKS.has(targetFact.block)
+        ceilingFact.block !== null &&
+        (LIQUID_BLOCKS.has(ceilingFact.block) || GRAVITY_BLOCKS.has(ceilingFact.block))
       ) {
-        return finish("blocked", "gravity_block", `the next cell is ${targetFact.block}; no collapse risk is taken`, {
-          startCell, planned: length, lastBlock,
-        }, current);
-      }
-      if (!isPassableBlock(headFact)) {
-        return finish("blocked", "headroom_blocked", "the cell above the target is not safely passable", {
-          startCell, planned: length, lastBlock,
-        }, current);
+        return finish(
+          "blocked",
+          "headroom_blocked",
+          `the ceiling above the excavation is ${ceilingFact.block}; no collapse or fluid risk is taken`,
+          { startCell, planned: length, lastBlock: ceilingFact.block },
+          current
+        );
       }
       if (supportFact.status !== "observed") {
         return finish("blocked", "support_not_observed", "the cell below the target is not currently loaded", {
@@ -254,31 +280,87 @@ export async function excavate(
         }, current);
       }
 
-      const blockedBeforeDig = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
-      if (blockedBeforeDig !== null) {
-        return finish(blockedBeforeDig.status, blockedBeforeDig.stopReason, "excavate stopped before the dig dispatch", {
-          startCell, planned: length, lastBlock,
-        }, current);
+      const toMine: Array<{
+        readonly position: MinecraftBlockPosition;
+        readonly fact: MinecraftBlockReadFact;
+      }> = [];
+      for (let i = 0; i < columnCells.length; i += 1) {
+        const fact = columnFacts[i]!;
+        if (fact.block === null || !BODY_PASSABLE.has(fact.block)) {
+          toMine.push({ position: columnCells[i]!, fact });
+        }
       }
-      const receipt = await deps.body.actions.mineCell({
-        position: cell,
-        ...(targetFact.block === null ? {} : { expectedBlock: targetFact.block }),
-        ...(request.tool === undefined ? {} : { tool: request.tool }),
-        ...(request.signal === undefined ? {} : { signal: request.signal }),
-      });
-      actions.push(actionRef(receipt));
-      const mapped = mapActionReceiptStatus(receipt);
-      if (mapped.status !== "completed") {
-        return finish(mapped.status, mapped.stopReason, `excavate stopped at cell ${executed + 1}: ${mapped.stopReason}`, {
-          startCell, planned: length, lastBlock,
-        }, receipt.status === "unknown" ? null : deps.body.captureSnapshot());
+      if (toMine.length === 0) {
+        stepsCleared += 1;
+        continue;
       }
-      cells.push(cell);
-      executed += 1;
+
+      for (const target of toMine) {
+        if (request.signal?.aborted) {
+          return finish("cancelled", "aborted", "excavate was cancelled", {
+            startCell, planned: length, lastBlock,
+          }, deps.body.captureSnapshot());
+        }
+        if (cells.length >= maxActions) {
+          return finish(
+            "partial",
+            "action_budget",
+            "excavate stopped at its action budget with cells remaining",
+            { startCell, planned: length, lastBlock },
+            deps.body.captureSnapshot()
+          );
+        }
+        if (
+          distance(eye, {
+            x: target.position.x + 0.5,
+            y: target.position.y + 0.5,
+            z: target.position.z + 0.5,
+          }) > EDIT_REACH
+        ) {
+          return finish(
+            "partial",
+            "out_of_reach",
+            `excavated ${cells.length} block(s) across ${stepsCleared}/${length} step(s); next cell (${target.position.x},${target.position.y},${target.position.z}) is outside reach — advance forward to continue`,
+            { startCell, planned: length, lastBlock },
+            deps.body.captureSnapshot()
+          );
+        }
+        const blockedBeforeDig = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+        if (blockedBeforeDig !== null) {
+          return finish(blockedBeforeDig.status, blockedBeforeDig.stopReason, "excavate stopped before the dig dispatch", {
+            startCell, planned: length, lastBlock,
+          }, deps.body.captureSnapshot());
+        }
+        lastBlock = target.fact.block;
+        const receipt = await deps.body.actions.mineCell({
+          position: target.position,
+          ...(target.fact.block === null ? {} : { expectedBlock: target.fact.block }),
+          ...(request.tool === undefined ? {} : { tool: request.tool }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(receipt));
+        const mapped = mapActionReceiptStatus(receipt);
+        if (mapped.status !== "completed") {
+          return finish(mapped.status, mapped.stopReason, `excavate stopped at step ${step}: ${mapped.stopReason}`, {
+            startCell, planned: length, lastBlock,
+          }, receipt.status === "unknown" ? null : deps.body.captureSnapshot());
+        }
+        cells.push(target.position);
+      }
+      stepsCleared += 1;
     }
 
-    const done = executed >= length;
     const last = deps.body.captureSnapshot();
+    if (cells.length === 0) {
+      return finish(
+        "blocked",
+        "cell_already_passable",
+        `all ${length} requested excavation step(s) are already passable`,
+        { startCell, planned: length, lastBlock },
+        last
+      );
+    }
+    const done = stepsCleared >= length;
     return finish(
       done ? "completed" : "partial",
       done ? null : "action_budget",

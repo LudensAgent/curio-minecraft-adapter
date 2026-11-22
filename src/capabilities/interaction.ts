@@ -135,7 +135,11 @@ export async function pickup(
           z: Math.floor(entity.position.z),
         },
       },
-      arrival: { kind: "near", radius: 1, metric: "horizontal" },
+      // Minecraft item pickup checks a ~1-block 3D box around the player;
+      // horizontal-only arrival can stop on a ledge above/below or outside
+      // pickup reach. Require 3D proximity and allow step/drop/jump.
+      arrival: { kind: "near", radius: 0.85, metric: "3d" },
+      allowedModes: ["walk", "step", "drop", "jump"],
       ...(request.budget === undefined ? {} : { budget: request.budget }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
