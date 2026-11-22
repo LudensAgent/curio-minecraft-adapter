@@ -2261,6 +2261,9 @@ export async function executePlaceCell(
   ) {
     reject("invalid_input", "expectedPlacedBlock must be a non-empty block name");
   }
+  if (request.sneak !== undefined && typeof request.sneak !== "boolean") {
+    reject("invalid_input", "sneak must be a boolean when provided");
+  }
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
   const { bot } = execution;
   const solidSupportsHint = (): string => {
@@ -2440,6 +2443,8 @@ export async function executePlaceCell(
     });
   }
 
+  const sneakLease =
+    request.sneak === true ? execution.acquireControls(["sneak"]) : null;
   try {
     execution.checkContext();
     await raceWithSignal(
@@ -2463,6 +2468,8 @@ export async function executePlaceCell(
     } else {
       sdkError = error;
     }
+  } finally {
+    sneakLease?.release();
   }
 
   let after = readBlock(bot, position);
@@ -3186,10 +3193,12 @@ async function prepareHeldItem(
   }
   const itemToEquip = target as MinecraftActionBotItem;
   const itemIdentity = itemIdentityOf(itemToEquip);
+  // Two main-inventory stacks with identical name, metadata, durabilityUsed,
+  // maxDurability, and no custom NBT (sameItemIdentity + nbtHash === null) are
+  // interchangeable copies (e.g. two unused stone pickaxes); allowing them avoids
+  // deadlocking spare tools in the main inventory.
   const isFungibleStack =
     itemIdentity !== null &&
-    itemIdentity.durabilityUsed === null &&
-    itemIdentity.maxDurability === null &&
     itemIdentity.nbtHash === null;
   let allowFungibleMainInventoryCopy = false;
   let invoked = false;

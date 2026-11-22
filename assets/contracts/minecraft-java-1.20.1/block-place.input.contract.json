@@ -69,6 +69,9 @@
       "expectedPlacedBlock": {
         "type": "string"
       },
+      "sneak": {
+        "type": "boolean"
+      },
       "timeoutMs": {
         "type": "number",
         "integer": true,
@@ -82,6 +85,7 @@
       "support",
       "face",
       "expectedPlacedBlock",
+      "sneak",
       "timeoutMs"
     ]
   },

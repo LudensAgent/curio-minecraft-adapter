@@ -1564,6 +1564,19 @@ test("explore origin and stop predicates are validated and frozen", async () => 
   });
   assert.equal(mismatch.status, "FAILED");
   assert.equal(mismatch.stopReason, "intent_mismatch");
+  assert.match(mismatch.summary, /omit origin to start from current position/);
+
+  // Integer block cell matching the current feet stance (0.5, 64, 0.5) must not
+  // trigger a spurious intent_mismatch.
+  const integerCellNav = navigationFor(undefined, createScriptedSpatial());
+  const integerCellOrigin = await integerCellNav.exploreToward({
+    delegationId: "origin-integer-cell",
+    direction: "E",
+    distance: 2,
+    maxLateral: 1,
+    origin: { x: 0, y: 64, z: 0 },
+  });
+  assert.notEqual(integerCellOrigin.stopReason, "intent_mismatch", integerCellOrigin.summary);
 
   const matching = await navigation.exploreToward({
     delegationId: "origin-ok",
@@ -3315,6 +3328,7 @@ test("synthesis requires two same-height unit orthogonal walks", async () => {
     const result = await navigation.travelTo({
       delegationId: `synthesis-shape-${label}`,
       target: { kind: "feet", position: target },
+      budget: { maxSegments: 1 },
     });
     assert.equal(spatial.calls.search, 1, label);
     assert.equal(

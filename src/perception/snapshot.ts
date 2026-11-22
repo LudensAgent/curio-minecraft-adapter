@@ -2077,10 +2077,10 @@ export function captureMinecraftSnapshot(
       const feetY = Math.floor(position.y + 0.05);
       const baseX = Math.floor(position.x);
       const baseZ = Math.floor(position.z);
-      // Sample down to dy = -4 (maxDrop=3 plus the support block beneath it) so
-      // land-search columnSurfaces never hits an unobserved gap at ledges, tree
-      // canopies, cliffs, or descending staircases.
-      const dyMin = -4;
+      // Sample down to dy = -5 (land-search default maxDrop=4 plus the support
+      // block beneath it) so columnSurfaces never hits an unobserved gap at
+      // ledges, tree canopies, cliffs, caves, or descending staircases.
+      const dyMin = -5;
       const dyMax = sampleRadius >= 3 ? 3 : 2;
       const columnHeight = dyMax - dyMin + 1;
       let added = 0;

@@ -208,6 +208,8 @@ export interface MinecraftPlaceCellActionRequest extends MinecraftActionRequestB
   readonly face?: MinecraftBlockFace;
   /** When present the readback must match this block name. */
   readonly expectedPlacedBlock?: string;
+  /** When true, hold sneak for the duration of placement (released safely in finally) to prevent slipping off an edge. */
+  readonly sneak?: boolean;
 }
 
 export interface MinecraftPillarStepActionRequest extends MinecraftActionRequestBase {

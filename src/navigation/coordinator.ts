@@ -1902,7 +1902,7 @@ export function createMinecraftNavigation(
         // aborting immediately on a zero-progress failed receipt.
         stopReason = "blocked";
       } else if (action.stopReason === "not_grounded") {
-        stopReason = "landing_unconfirmed";
+        stopReason = "not_grounded";
       } else if (action.stopReason === "lateral_deviation") {
         stopReason = "deviation";
       } else if (action.stopReason === "position_unreadable") {
@@ -2615,7 +2615,8 @@ export function createMinecraftNavigation(
     request: MinecraftExploreRequest,
     intent: FrozenExploreIntent,
     status: MinecraftExploreStatus,
-    stopReason: string
+    stopReason: string,
+    detail?: string
   ): MinecraftExploreResult {
     let limits = DEFAULT_NAVIGATION_LIMITS;
     try {
@@ -2624,6 +2625,10 @@ export function createMinecraftNavigation(
       // Validation reports the bad budget separately.
     }
     const state = blankState(intentKeyOf(intent), null, limits, EMPTY_NAVIGATION_USAGE);
+    if (detail !== undefined && detail.length > 0) {
+      state.lastStopDetail = truncateDetail(detail);
+      state.diagnostics.push(detail);
+    }
     return buildExplore(intent, state, status, stopReason);
   }
 
@@ -3228,13 +3233,12 @@ export function createMinecraftNavigation(
           (execution.stopReason === "deviation" ||
             execution.stopReason === "blocked") &&
           execution.measure?.onGround === true &&
-          ((execution.receipt.movedHorizontal ?? 0) >= 0.25 ||
-            (intent.kind === "travel" && state.executionReplans === 0));
-        const canReplanLanding =
-          execution.stopReason === "landing_unconfirmed" &&
+          (execution.receipt.movedHorizontal ?? 0) >= 0.25;
+        const canReplanGrounded =
+          execution.stopReason === "not_grounded" &&
           execution.measure?.onGround === true;
         if (
-          (canReplanBlocked || canReplanLanding) &&
+          (canReplanBlocked || canReplanGrounded) &&
           state.executionReplans < 2 &&
           state.used.replans < state.limits.maxReplans
         ) {
@@ -3816,9 +3820,23 @@ export function createMinecraftNavigation(
       return offlineExplore(request, intent, "BLOCKED", "unknown_recovery_required");
     }
     if (request.origin !== undefined && start !== null) {
-      const drift = distance3d(request.origin, start.measure.feet!);
-      if (drift > 0.05 && request.continuation === undefined) {
-        return offlineExplore(request, intent, "FAILED", "intent_mismatch");
+      const feet = start.measure.feet!;
+      const drift = distance3d(request.origin, feet);
+      const sameFeetCell =
+        Number.isInteger(request.origin.x) &&
+        Number.isInteger(request.origin.y) &&
+        Number.isInteger(request.origin.z) &&
+        request.origin.x === Math.floor(feet.x) &&
+        request.origin.y === Math.floor(feet.y + 0.05) &&
+        request.origin.z === Math.floor(feet.z);
+      if (!sameFeetCell && drift > 1.0 && request.continuation === undefined) {
+        return offlineExplore(
+          request,
+          intent,
+          "FAILED",
+          "intent_mismatch",
+          `origin (${request.origin.x},${request.origin.y},${request.origin.z}) is ${drift.toFixed(1)}m from feet (${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}); omit origin to start from current position`
+        );
       }
     }
     const intentKey = intentKeyOf(intent);

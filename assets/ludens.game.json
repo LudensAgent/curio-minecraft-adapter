@@ -1341,8 +1341,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/block-place.input.contract.json",
-        "sha256": "sha256:169433d2553e1059f98aab0515f462dad56e48aba094509f325d431d079bddf5",
-        "bytes": 1894
+        "sha256": "sha256:408571470d1dd1d47888a573d7daf0f6840cf55e548f3b79e2f5dc042b7a3bf5",
+        "bytes": 1961
       },
       {
         "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json",
@@ -1906,8 +1906,8 @@
       },
       {
         "path": "skills/base/block-place.skill.json",
-        "sha256": "sha256:f0b045be1ab9753efa93f77338e25094ce22a13e81b56350fa8ad5bcfc4a0041",
-        "bytes": 1184
+        "sha256": "sha256:04624a6c6c4fa11d5af90726ac8258535fa6c7f5264b3a281f39b5b6ac9bf41c",
+        "bytes": 1212
       },
       {
         "path": "skills/base/craft.skill.json",

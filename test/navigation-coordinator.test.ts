@@ -1540,7 +1540,7 @@ test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and 
     let blockedOnce = false;
     const baseBody = createFakeBody({
       position: { x: 0.5, y: 64, z: 0.5 },
-      solid: (x, y, z) => y === 63 || (blockedOnce && x === 1 && y === 64 && z === 0),
+      solid: (x, y, z) => y === 63 || (blockedOnce && x === 2 && y === 64 && z === 0),
     });
     let walkCalls = 0;
     const body = {
@@ -1550,8 +1550,12 @@ test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and 
         walkWaypoints: async (request: Parameters<typeof baseBody.actions.walkWaypoints>[0]) => {
           walkCalls += 1;
           if (walkCalls === 1) {
-            // Simulate a newly-discovered solid obstacle at (1,64,0) causing a
-            // zero-displacement failed receipt with stopReason="blocked".
+            // Advance 1 block toward (1.5,64,0.5), then hit a newly-observed
+            // solid obstacle at (2,64,0) and return a failed+blocked receipt.
+            await baseBody.actions.walkWaypoints({
+              ...request,
+              waypoints: [{ x: 1.5, y: 64, z: 0.5 }],
+            });
             blockedOnce = true;
             return {
               actionId: "walk-blocked-1",
@@ -1577,8 +1581,8 @@ test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and 
               attribution: "no_effect",
               evidenceRefs: [],
               controlState: { releaseConfirmed: true, active: [] },
-              waypointProgress: { reached: 0, total: request.waypoints.length },
-              summary: "walk_waypoints blocked by stone at (1,64,0)",
+              waypointProgress: { reached: 1, total: request.waypoints.length },
+              summary: "walk_waypoints blocked by stone at (2,64,0)",
             } as never;
           }
           return baseBody.actions.walkWaypoints(request);

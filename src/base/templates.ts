@@ -76,6 +76,7 @@ export interface MinecraftBlockPlaceInput {
   readonly support?: MinecraftBasePosition;
   readonly face?: MinecraftBaseFace;
   readonly expectedPlacedBlock?: string;
+  readonly sneak?: boolean;
   readonly timeoutMs?: number;
 }
 
@@ -218,6 +219,7 @@ export function readMinecraftBlockPlaceInput(
       "support",
       "face",
       "expectedPlacedBlock",
+      "sneak",
       "timeoutMs",
     ],
     ["position", "item"]
@@ -250,6 +252,13 @@ export function readMinecraftBlockPlaceInput(
     raw.expectedPlacedBlock,
     "inputs.expectedPlacedBlock"
   );
+  let sneak: boolean | undefined;
+  if (raw.sneak !== undefined) {
+    if (typeof raw.sneak !== "boolean") {
+      inputFail("inputs.sneak", "must be a boolean");
+    }
+    sneak = raw.sneak;
+  }
   const timeoutMs = readOptionalInteger(
     raw.timeoutMs,
     "inputs.timeoutMs",
@@ -263,6 +272,7 @@ export function readMinecraftBlockPlaceInput(
     ...(face === undefined ? {} : { face }),
     ...(inventorySlot === undefined ? {} : { inventorySlot }),
     ...(expectedPlacedBlock === undefined ? {} : { expectedPlacedBlock }),
+    ...(sneak === undefined ? {} : { sneak }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   };
 }
@@ -518,6 +528,7 @@ export function createMinecraftBaseTemplates(
       support: "integer x/y/z",
       face: "up | down | north | south | east | west",
       expectedPlacedBlock: "observed block name",
+      sneak: "boolean (hold sneak while placing)",
       timeoutMs: "1–10000 ms",
     },
     authorization: GRANT_AUTHORIZATION,
@@ -587,6 +598,7 @@ export function createMinecraftBaseTemplates(
         ...(input.expectedPlacedBlock === undefined
           ? {}
           : { expectedPlacedBlock: input.expectedPlacedBlock }),
+        ...(input.sneak === undefined ? {} : { sneak: input.sneak }),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });

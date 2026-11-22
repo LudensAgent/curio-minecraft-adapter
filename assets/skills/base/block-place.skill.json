@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Place one exact item stack at the exact target cell, optionally specifying support block and face (omitting both attaches to an observed adjacent solid face). Performs one bounded placement and reports the observed block and measured item consumption; never gathers or chooses materials.",
+    "description": "Place one exact item stack at the exact target cell. Omit support and face to auto-attach to an observed adjacent solid face (floor first, then horizontal sides, then ceiling — works for ledge/side bridging and water replacement); set sneak=true to hold sneak during placement. Never gathers or chooses materials.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.place.input",
       "version": "1"

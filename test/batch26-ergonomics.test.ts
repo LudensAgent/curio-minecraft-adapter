@@ -2313,3 +2313,171 @@ test("Batch 36: block.gather prefers eye/torso-height oak_log over high canopy o
     `expected trunk-base logs (y<=65) before canopy y=68, got ${JSON.stringify(mined)}`
   );
 });
+
+test("Batch 37: navigationSampleRadius covers dy=-5, placeCell supports auto side-attach + sneak, and identical spare tools in main inventory equip cleanly", async () => {
+  // 1) navigationSampleRadius covers dy = -5 (land-search default maxDrop=4 + support below)
+  const snap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      isAlive: true,
+      entity: {
+        position: { x: 0.5, y: 41, z: 0.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+        yaw: 0,
+        pitch: 0,
+        eyeHeight: 1.62,
+        onGround: true,
+      },
+      blockAt: (p: { x: number; y: number; z: number }) =>
+        makeBlock(p.y <= 35 ? "stone" : "air", p.x, p.y, p.z),
+    } as never,
+    onlineState: "online",
+    capturedAt: 1_000,
+    captureId: "cap-dy5",
+    snapshotSeq: 1,
+    sourceId: "s",
+    sourceEpoch: 1,
+    environmentRevision: "rev-1",
+    worldIdentity: "w",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: 1,
+    options: { navigationSampleRadius: 2 },
+  });
+  assert.ok(
+    snap.observations.some(
+      (o) =>
+        o.subject.kind === "block" &&
+        o.subject.position.x === 1 &&
+        o.subject.position.y === 36 &&
+        o.subject.position.z === 0
+    ),
+    "navigationSampleRadius must include dy=-5 (y=36 for feetY=41) so columnSurfaces never reports false UNKNOWN on 4-block drops"
+  );
+
+  // 2) placeCell auto-attaches to horizontal side face over air AND holds/releases sneak when sneak=true,
+  //    AND equipping one of two identical unused stone_pickaxes in main inventory slots 17 & 18 succeeds.
+  const {
+    createActionAdapter,
+    createActionTransport,
+    startActionAdapter,
+  } = await import("./fixtures/action-owner.ts");
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  try {
+    const blocks = new Map<string, string>([
+      ["0,63,0", "stone"],
+      ["1,63,0", "air"],
+      ["1,62,0", "air"], // empty air below target (1,63,0) -> must side-attach to (0,63,0) face east!
+    ]);
+    let sneakSeenDuringPlace = false;
+    let sneakReleasedAfter = false;
+    const sneakStates: boolean[] = [];
+    const cobble = {
+      name: "cobblestone",
+      type: 4,
+      metadata: 0,
+      count: 16,
+      slot: 36,
+      nbt: null,
+      durabilityUsed: null,
+      maxDurability: null,
+    };
+    const pick17 = {
+      name: "stone_pickaxe",
+      type: 274,
+      metadata: 0,
+      count: 1,
+      slot: 17,
+      nbt: null,
+      durabilityUsed: 0,
+      maxDurability: 131,
+    };
+    const pick18 = {
+      name: "stone_pickaxe",
+      type: 274,
+      metadata: 0,
+      count: 1,
+      slot: 18,
+      nbt: null,
+      durabilityUsed: 0,
+      maxDurability: 131,
+    };
+    let held: unknown = cobble;
+    let invItems: Array<typeof cobble | typeof pick17> = [cobble, pick17, pick18];
+    let currentSneak = false;
+    Object.assign(bot, {
+      heldItem: held,
+      entity: {
+        id: 1,
+        position: { x: 0.5, y: 64, z: 0.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+        yaw: 0,
+        pitch: 0,
+        eyeHeight: 1.62,
+        onGround: true,
+      },
+      inventory: {
+        slots: Array.from({ length: 46 }, (_, i) => invItems.find((it) => it.slot === i) ?? null),
+        items: () => invItems,
+      },
+      setControlState: (key: string, val: boolean) => {
+        if (key === "sneak") {
+          currentSneak = val;
+          sneakStates.push(val);
+        }
+      },
+      getControlState: (key: string) => (key === "sneak" ? currentSneak : false),
+      blockAt: (p: { x: number; y: number; z: number }) =>
+        makeBlock(blocks.get(`${p.x},${p.y},${p.z}`) ?? "air", p.x, p.y, p.z),
+      equip: async (item: typeof pick17) => {
+        held = item;
+        (bot as unknown as { heldItem: unknown }).heldItem = item;
+        if (item.slot === 17) {
+          invItems = [cobble, { ...pick17, slot: 37 }, pick18];
+          (bot.inventory as { slots: unknown[] }).slots = Array.from(
+            { length: 46 },
+            (_, i) => invItems.find((it) => it.slot === i) ?? null
+          );
+        }
+      },
+      placeBlock: async (
+        refBlock: { position: { x: number; y: number; z: number } },
+        faceVec: { x: number; y: number; z: number }
+      ) => {
+        sneakSeenDuringPlace = currentSneak;
+        const tx = refBlock.position.x + faceVec.x;
+        const ty = refBlock.position.y + faceVec.y;
+        const tz = refBlock.position.z + faceVec.z;
+        blocks.set(`${tx},${ty},${tz}`, "cobblestone");
+        cobble.count -= 1;
+      },
+    });
+
+    const placed = await adapter.actions.placeCell({
+      position: { x: 1, y: 63, z: 0 },
+      item: "cobblestone",
+      sneak: true,
+    });
+    sneakReleasedAfter = !currentSneak;
+    assert.equal(placed.status, "completed", placed.summary);
+    assert.equal(sneakSeenDuringPlace, true, "sneak must be held while placing when sneak=true");
+    assert.equal(sneakReleasedAfter, true, "sneak must be released safely after placement");
+    assert.equal(blocks.get("1,63,0"), "cobblestone");
+
+    // Equip identical stone_pickaxe from main-inventory slot 17 while slot 18 holds an identical copy.
+    const equipped = await adapter.actions.equip({
+      item: "stone_pickaxe",
+      inventorySlot: 17,
+      destination: "hand",
+    });
+    assert.equal(equipped.status, "completed", equipped.summary);
+  } finally {
+    const closing = adapter.shutdown();
+    bot.emit("end");
+    await closing;
+  }
+});
