@@ -559,9 +559,10 @@ test("module options reach the durable operation ledger", async () => {
         dimension: "environment.dimension",
         health: "self.health",
         food: "self.food",
-        held: "self.held_item",
+        held: "self.held_item_summary",
         inventory: "inventory.summary",
         nearby: "nearby.summary",
+        status: "self.status_summary",
       },
     });
     await lease.gameAdapterPort.shutdown?.();

@@ -50,6 +50,8 @@ export interface MinecraftActionVec3 {
 export interface MinecraftActionBotView {
   readonly entity?: unknown;
   readonly entities?: unknown;
+  readonly health?: unknown;
+  readonly isAlive?: unknown;
   readonly inventory?: unknown;
   readonly heldItem?: unknown;
   readonly vehicle?: unknown;
@@ -58,6 +60,7 @@ export interface MinecraftActionBotView {
   /** Item registry seam used only to resolve a name to its numeric id. */
   readonly registry?: unknown;
   blockAt?(position: MinecraftBlockPosition): unknown;
+  blockAtCursor?(maxDistance?: number): unknown;
   look?(yaw: number, pitch: number, force?: boolean): Promise<void> | void;
   waitForTicks?(ticks: number): Promise<void>;
   setControlState?(key: MinecraftControlKey, state: boolean): void;
@@ -74,6 +77,7 @@ export interface MinecraftActionBotView {
   equip?(item: unknown, destination: string): Promise<void> | void;
   unequip?(destination: string): Promise<void> | void;
   dismount?(): void;
+  respawn?(): void;
   canDigBlock?(block: unknown): boolean;
   /** Window transaction seams. Only the bounded Adapter actions use them. */
   clickWindow?(
@@ -94,6 +98,11 @@ export interface MinecraftActionBotView {
     itemType: number,
     metadata: number | null,
     minResultCount: number,
+    craftingTable?: unknown
+  ): readonly unknown[];
+  recipesAll?(
+    itemType: number,
+    metadata: number | null,
     craftingTable?: unknown
   ): readonly unknown[];
   trade?(window: unknown, index: number, count: number): Promise<void>;

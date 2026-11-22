@@ -611,12 +611,6 @@ export async function openContainer(
   opener?: (block: unknown) => Promise<unknown>
 ): Promise<OpenContainerResult> {
   const bot = execution.bot;
-  if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
-    throw new MinecraftActionRejection(
-      "window_already_open",
-      "a window is already open; close it or address it explicitly"
-    );
-  }
   const open = opener ?? bot.openBlock?.bind(bot);
   if (typeof open !== "function") {
     throw new MinecraftActionRejection(
@@ -659,6 +653,19 @@ export async function openContainer(
       "out_of_reach",
       "the container is beyond the interaction reach"
     );
+  }
+
+  // If a prior container window is still open and the cursor is empty, close it
+  // cleanly before opening the caller's requested container so stale windows
+  // cannot trap subsequent station or crafting calls.
+  if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
+    const closed = await closeIfActive(execution, bot.currentWindow);
+    if (!closed && bot.currentWindow !== null && bot.currentWindow !== undefined) {
+      throw new MinecraftActionRejection(
+        "window_already_open",
+        "a window is already open and could not be closed"
+      );
+    }
   }
 
   await wrapperWithSignal(execution, () => open(read.block));

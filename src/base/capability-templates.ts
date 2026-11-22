@@ -462,7 +462,7 @@ function readExploreInput(
       "unknownFrontierPolicy",
       "budget",
     ],
-    ["direction", "distance", "maxLateral"]
+    ["direction", "distance"]
   );
   const distance = readFiniteNumber(
     raw.distance,
@@ -523,7 +523,10 @@ function readExploreInput(
       DIRECTIONS
     ),
     distance,
-    maxLateral: readFiniteNumber(raw.maxLateral, "inputs.maxLateral", 0, 128),
+    maxLateral:
+      raw.maxLateral === undefined
+        ? 8
+        : readFiniteNumber(raw.maxLateral, "inputs.maxLateral", 0, 128),
     ...(raw.origin === undefined
       ? {}
       : { origin: readVec3(raw.origin, "inputs.origin") }),
@@ -759,6 +762,82 @@ function readSwimInput(inputs: Readonly<Record<string, unknown>>): SwimInput {
   };
 }
 
+interface FindItemInput {
+  readonly item: string;
+  readonly count?: number;
+  readonly maxContainers?: number;
+}
+
+function readFindItemInput(
+  inputs: Readonly<Record<string, unknown>>
+): FindItemInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["item", "count", "maxContainers"],
+    ["item"]
+  );
+  const item = readRequiredString(raw.item, "inputs.item");
+  const count = readOptionalInteger(raw.count, "inputs.count", 1, 2_304);
+  const maxContainers = readOptionalInteger(
+    raw.maxContainers,
+    "inputs.maxContainers",
+    1,
+    32
+  );
+  return {
+    item,
+    ...(count === undefined ? {} : { count }),
+    ...(maxContainers === undefined ? {} : { maxContainers }),
+  };
+}
+
+const SPATIAL_CATEGORIES = [
+  "all",
+  "station",
+  "container",
+  "resource",
+  "place",
+] as const;
+
+interface SpatialQueryInput {
+  readonly category?: (typeof SPATIAL_CATEGORIES)[number];
+  readonly query?: string;
+  readonly maxDistance?: number;
+  readonly limit?: number;
+}
+
+function readSpatialQueryInput(
+  inputs: Readonly<Record<string, unknown>>
+): SpatialQueryInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["category", "query", "maxDistance", "limit"],
+    []
+  );
+  const category =
+    raw.category === undefined
+      ? undefined
+      : (readEnumString(
+          raw.category,
+          "inputs.category",
+          SPATIAL_CATEGORIES
+        ) as SpatialQueryInput["category"]);
+  const query = readOptionalString(raw.query, "inputs.query");
+  const maxDistance =
+    raw.maxDistance === undefined
+      ? undefined
+      : readFiniteNumber(raw.maxDistance, "inputs.maxDistance", 1, 512);
+  const limit = readOptionalInteger(raw.limit, "inputs.limit", 1, 32);
+  return {
+    ...(category === undefined ? {} : { category }),
+    ...(query === undefined ? {} : { query }),
+    ...(maxDistance === undefined ? {} : { maxDistance }),
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
+
 interface PickupInput {
   readonly entityId: number;
   readonly budget?: BudgetInput;
@@ -878,6 +957,7 @@ interface ExcavateInput {
   readonly length: number;
   readonly authorization: EditAuthorizationInput;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  readonly stopOnBlocks?: readonly string[];
 }
 
 function readExcavateInput(
@@ -886,8 +966,8 @@ function readExcavateInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["direction", "mode", "length", "authorization", "tool"],
-    ["direction", "mode", "length", "authorization"]
+    ["direction", "mode", "length", "authorization", "tool", "stopOnBlocks"],
+    ["direction", "mode", "length"]
   );
   if (raw.mode !== "tunnel" && raw.mode !== "stairs") {
     inputFail("inputs.mode", "must be tunnel or stairs");
@@ -916,6 +996,17 @@ function readExcavateInput(
                 }),
           };
         })();
+  const stopOnBlocks =
+    raw.stopOnBlocks === undefined
+      ? undefined
+      : (() => {
+          if (!Array.isArray(raw.stopOnBlocks) || raw.stopOnBlocks.length > 16) {
+            inputFail("inputs.stopOnBlocks", "must be an array of at most 16 block names");
+          }
+          return raw.stopOnBlocks.map((entry, idx) =>
+            readRequiredString(entry, `inputs.stopOnBlocks[${idx}]`)
+          );
+        })();
   return {
     direction: readEnumString(
       raw.direction,
@@ -924,11 +1015,103 @@ function readExcavateInput(
     ),
     mode: raw.mode,
     length: readInteger(raw.length, "inputs.length", 1, 16),
-    authorization: readEditAuthorization(
-      raw.authorization,
-      "inputs.authorization"
-    ),
+    authorization:
+      raw.authorization === undefined
+        ? { edit: true }
+        : readEditAuthorization(raw.authorization, "inputs.authorization"),
     ...(tool === undefined ? {} : { tool }),
+    ...(stopOnBlocks === undefined ? {} : { stopOnBlocks }),
+  };
+}
+
+interface PillarInput {
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly steps?: number;
+}
+
+function readPillarInput(
+  inputs: Readonly<Record<string, unknown>>
+): PillarInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["item", "inventorySlot", "steps"],
+    ["item"]
+  );
+  return {
+    item: readRequiredString(raw.item, "inputs.item"),
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+    ...(raw.steps === undefined
+      ? {}
+      : { steps: readInteger(raw.steps, "inputs.steps", 1, 4) }),
+  };
+}
+
+interface GatherInput {
+  readonly block: string;
+  readonly count?: number;
+  readonly maxRadius?: number;
+  readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  readonly collectDrops?: boolean;
+}
+
+function readGatherInput(
+  inputs: Readonly<Record<string, unknown>>
+): GatherInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["block", "count", "maxRadius", "tool", "collectDrops"],
+    ["block"]
+  );
+  const tool =
+    raw.tool === undefined
+      ? undefined
+      : (() => {
+          const value = readObject(
+            raw.tool,
+            "inputs.tool",
+            ["item", "inventorySlot"],
+            ["item"]
+          );
+          return {
+            item: readRequiredString(value.item, "inputs.tool.item"),
+            ...(value.inventorySlot === undefined
+              ? {}
+              : {
+                  inventorySlot: readInteger(
+                    value.inventorySlot,
+                    "inputs.tool.inventorySlot",
+                    0,
+                    45
+                  ),
+                }),
+          };
+        })();
+  const collectDrops = readOptionalBoolean(
+    raw.collectDrops,
+    "inputs.collectDrops"
+  );
+  return {
+    block: readRequiredString(raw.block, "inputs.block"),
+    ...(raw.count === undefined
+      ? {}
+      : { count: readInteger(raw.count, "inputs.count", 1, 16) }),
+    ...(raw.maxRadius === undefined
+      ? {}
+      : { maxRadius: readInteger(raw.maxRadius, "inputs.maxRadius", 1, 16) }),
+    ...(tool === undefined ? {} : { tool }),
+    ...(collectDrops === undefined ? {} : { collectDrops }),
   };
 }
 
@@ -1744,10 +1927,11 @@ export function createCapabilityTemplates(
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
-        mode: "tunnel | stairs",
+        mode: "tunnel (level 0 Y/step) | stairs (descending -1 Y/step; never ascends)",
         length: "1–16 cells",
         authorization: "edit=true with optional maxActions",
         tool: "item plus optional slot",
+        stopOnBlocks: "optional array of up to 16 block names; stops cleanly when any is physically exposed along the shaft",
       },
       effects: [
         {
@@ -1771,6 +1955,9 @@ export function createCapabilityTemplates(
           length: input.length,
           authorization: input.authorization,
           ...(input.tool === undefined ? {} : { tool: input.tool }),
+          ...(input.stopOnBlocks === undefined
+            ? {}
+            : { stopOnBlocks: input.stopOnBlocks }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         const minedCells = Array.isArray(result.cells) ? result.cells : [];
@@ -1779,9 +1966,8 @@ export function createCapabilityTemplates(
           result.status === "completed" ||
           result.status === "blocked" ||
           result.status === "rejected" ||
-          (result.status === "partial" &&
-            (result.stopReason === "out_of_reach" ||
-              result.stopReason === "action_budget")) ||
+          ((result.status === "partial" || result.status === "cancelled") &&
+            result.afterCaptureId !== null) ||
           (result.status !== "unknown" && actionCount === 0);
         return {
           result: result as CapabilityResultView,
@@ -1795,6 +1981,127 @@ export function createCapabilityTemplates(
               : { lastCell: minedCells[minedCells.length - 1] }),
           },
           effectsKnown,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/pillar",
+      implementationId: "minecraft.base.pillar",
+      operationName: "Pillar straight upward by jumping and placing under feet",
+      noun: "pillar ascent",
+      seam: "capabilities",
+      preconditions: [
+        "the exact placeable item is supplied by the caller and exists in inventory",
+        "the player is on solid ground with air headroom at y+2 before each step",
+      ],
+      inputConstraints: {
+        item: "exact inventory item name",
+        inventorySlot: "0–45",
+        steps: "1–4 vertical blocks (default 1)",
+      },
+      effects: [
+        {
+          effectKey: "block:edit",
+          description: "one block placed beneath feet per completed step",
+        },
+      ],
+      evidence: [
+        "per-step B05 pillar_step receipts with block and feet-height readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readPillarInput,
+      declareEffects: (input) => [
+        { effectKey: "block:edit", amount: input.steps ?? 1 },
+        { effectKey: `item:${input.item}`, amount: input.steps ?? 1 },
+      ],
+      run: async (surface, input, request) => {
+        const steps = input.steps ?? 1;
+        const result = await (surface as MinecraftCapabilities).pillar({
+          item: input.item,
+          steps,
+          authorization: { edit: true, maxActions: steps },
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            item: result.item,
+            requestedSteps: result.requestedSteps,
+            stepsCompleted: result.stepsCompleted,
+            ...(result.endPosition === null ? {} : { position: result.endPosition }),
+            ...(result.consumed === null ? {} : { consumed: result.consumed }),
+          },
+          effectsKnown:
+            result.status === "completed" ||
+            result.status === "blocked" ||
+            result.status === "rejected" ||
+            result.afterCaptureId !== null,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/gather",
+      implementationId: "minecraft.base.gather",
+      operationName: "Gather observed blocks of one exact type",
+      noun: "block gathering",
+      seam: "capabilities",
+      preconditions: [
+        "the exact target block name is supplied by the caller",
+        "only already-loaded blocks matching the exact name within maxRadius are targeted",
+        "when tool is supplied, only that exact tool is equipped",
+      ],
+      inputConstraints: {
+        block: "exact Minecraft block name (e.g. oak_log, birch_log, stone, iron_ore)",
+        count: "1–16 blocks (default 1)",
+        maxRadius: "1–16 blocks (default 10)",
+        tool: "item plus optional slot",
+        collectDrops: "boolean (default true)",
+      },
+      effects: [
+        {
+          effectKey: "block:edit",
+          description: "up to count observed target blocks mined",
+        },
+      ],
+      evidence: [
+        "per-block B05 mine_cell receipts and measured inventory deltas",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readGatherInput,
+      declareEffects: (input) => [
+        { effectKey: "block:edit", amount: input.count ?? 1 },
+      ],
+      run: async (surface, input, request) => {
+        const count = input.count ?? 1;
+        const result = await (surface as MinecraftCapabilities).gather({
+          block: input.block,
+          count,
+          ...(input.maxRadius === undefined ? {} : { maxRadius: input.maxRadius }),
+          ...(input.tool === undefined ? {} : { tool: input.tool }),
+          ...(input.collectDrops === undefined
+            ? {}
+            : { collectDrops: input.collectDrops }),
+          authorization: { edit: true, maxActions: Math.min(64, count * 4) },
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            block: result.block,
+            requestedCount: result.requestedCount,
+            minedCount: result.minedCount,
+            collected: Object.entries(result.collectedItems).map(
+              ([item, count]) => ({ item, count })
+            ),
+          },
+          effectsKnown:
+            result.status === "completed" ||
+            result.status === "blocked" ||
+            result.status === "rejected" ||
+            result.afterCaptureId !== null,
         };
       },
     }),
@@ -1848,6 +2155,7 @@ export function createCapabilityTemplates(
             result.status !== "unknown" &&
             (result.alreadySatisfied ||
               result.placed ||
+              result.afterCaptureId !== null ||
               (result.actions?.length ?? 0) === 0),
         };
       },
@@ -2003,7 +2311,9 @@ export function createCapabilityTemplates(
           },
           effectsKnown:
             result.status !== "unknown" &&
-            (result.portalAfter !== null || (result.actions?.length ?? 0) === 0),
+            (result.portalAfter !== null ||
+              result.afterCaptureId !== null ||
+              (result.actions?.length ?? 0) === 0),
         };
       },
     }),
@@ -2092,6 +2402,122 @@ export function createCapabilityTemplates(
               ? {}
               : { distanceToTarget: result.distanceToTarget }),
           },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/find_item",
+      implementationId: "minecraft.base.find_item",
+      operationName: "Locate an item across backpack and observed containers",
+      noun: "item lookup",
+      seam: "capabilities",
+      preconditions: [
+        "item is a non-empty item name or substring",
+        "only live backpack slots, previously opened/operated containers, and previously seen container anchors are queried",
+      ],
+      inputConstraints: {
+        item: "non-empty item name or substring (e.g. iron_ingot, coal, pickaxe)",
+        count: "optional target quantity 1–2304 for sufficiency reporting",
+        maxContainers: "optional max container matches 1–32 (default 10)",
+      },
+      evidence: [
+        "live backpack readback, host container ledger snapshots with stale flags, and observed container anchors",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readFindItemInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).findItem({
+          item: input.item,
+          ...(input.count === undefined ? {} : { count: input.count }),
+          ...(input.maxContainers === undefined
+            ? {}
+            : { maxContainers: input.maxContainers }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            query: result.query,
+            ...(result.requestedCount === null
+              ? {}
+              : { requestedCount: result.requestedCount }),
+            ...(result.backpackCount === null
+              ? {}
+              : { backpackCount: result.backpackCount }),
+            knownContainerTotal: result.knownContainerTotal,
+            otherDimensionContainerTotal: result.otherDimensionContainerTotal,
+            containers: result.containers.map((entry) => ({
+              blockName: entry.blockName,
+              position: entry.position,
+              dimension: entry.dimension,
+              ...(entry.distance === null ? {} : { distance: entry.distance }),
+              count: entry.count,
+              stale: entry.stale,
+              observedAt: entry.observedAt,
+              ...(entry.sufficient === undefined
+                ? {}
+                : { sufficient: entry.sufficient }),
+            })),
+            unopenedContainers: result.unopenedContainers.map((entry) => ({
+              label: entry.label,
+              position: entry.position,
+              ...(entry.distance === null ? {} : { distance: entry.distance }),
+              stale: entry.stale,
+              observedAt: entry.observedAt,
+            })),
+          },
+          effectsKnown: true,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/spatial_query",
+      implementationId: "minecraft.base.spatial_query",
+      operationName: "Query remembered observed stations, containers and resources",
+      noun: "spatial query",
+      seam: "capabilities",
+      preconditions: [
+        "spatial memory is initialized and open",
+        "only previously observed anchors persisted in spatial memory are returned (no unseen world scanning)",
+      ],
+      inputConstraints: {
+        category: "all | station | container | resource | place (default all)",
+        query: "optional non-empty substring filter on block/place label",
+        maxDistance: "optional maximum 3D distance 1–512 blocks",
+        limit: "optional maximum anchors 1–32 (default 16)",
+      },
+      evidence: [
+        "observed spatial anchor facts with coordinates, distances, timestamps and stale flags",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readSpatialQueryInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).querySpatial({
+          ...(input.category === undefined ? {} : { category: input.category }),
+          ...(input.query === undefined ? {} : { query: input.query }),
+          ...(input.maxDistance === undefined
+            ? {}
+            : { maxDistance: input.maxDistance }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            category: result.category,
+            ...(result.query === null ? {} : { query: result.query }),
+            dimension: result.dimension,
+            truncated: result.truncated,
+            anchors: result.anchors.map((anchor) => ({
+              category: anchor.category,
+              label: anchor.label,
+              position: anchor.position,
+              ...(anchor.distance === null ? {} : { distance: anchor.distance }),
+              observedAt: anchor.observedAt,
+              stale: anchor.stale,
+            })),
+          },
+          effectsKnown: true,
         };
       },
     }),

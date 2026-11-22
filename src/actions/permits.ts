@@ -15,8 +15,11 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import type { MinecraftActionType } from "./types.ts";
+
 export interface MinecraftActionWriteContext {
   readonly actionId: string;
+  readonly actionType: MinecraftActionType;
   /**
    * Packet names a bounded cleanup may still write. `null` means this is not
    * a cleanup context.
@@ -27,6 +30,7 @@ export interface MinecraftActionWriteContext {
 
 export interface MinecraftActionWritePermit {
   readonly actionId: string;
+  readonly actionType: MinecraftActionType;
   revoke(): void;
   /** Runs one SDK call (sync or async) in this action's permit context. */
   run<T>(task: () => T): T;
@@ -38,7 +42,10 @@ export interface MinecraftActionWritePermit {
 }
 
 export interface MinecraftActionWritePermitScope {
-  create(actionId: string): MinecraftActionWritePermit;
+  create(
+    actionId: string,
+    actionType: MinecraftActionType
+  ): MinecraftActionWritePermit;
   /** The permit for the SDK continuation currently running, if any. */
   current(): MinecraftActionWriteContext | null;
 }
@@ -46,20 +53,27 @@ export interface MinecraftActionWritePermitScope {
 export function createActionWritePermitScope(): MinecraftActionWritePermitScope {
   const storage = new AsyncLocalStorage<MinecraftActionWriteContext>();
   return {
-    create(actionId: string): MinecraftActionWritePermit {
+    create(
+      actionId: string,
+      actionType: MinecraftActionType
+    ): MinecraftActionWritePermit {
       let revoked = false;
       const isRevoked = (): boolean => revoked;
       const permit: MinecraftActionWritePermit = {
         actionId,
+        actionType,
         revoke(): void {
           revoked = true;
         },
         run<T>(task: () => T): T {
-          return storage.run({ actionId, cleanupPackets: null, isRevoked }, task);
+          return storage.run(
+            { actionId, actionType, cleanupPackets: null, isRevoked },
+            task
+          );
         },
         runCleanup<T>(packets: readonly string[], task: () => T): T {
           return storage.run(
-            { actionId, cleanupPackets: new Set(packets), isRevoked },
+            { actionId, actionType, cleanupPackets: new Set(packets), isRevoked },
             task
           );
         },

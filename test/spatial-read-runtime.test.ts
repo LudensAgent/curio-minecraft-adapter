@@ -660,3 +660,45 @@ test("readMetricWindow omits material on stale air cells while keeping fresh air
   assert.equal(byX.get(2)?.state, "partial");
   assert.equal(byX.get(2)?.material, "oak_log");
 });
+
+test("readMetricWindow prioritizes recorded sections nearest the window center when maxPartitions truncates", async () => {
+  // Bounds span cx=-2..2 (5 sections along X), only cx=0 (center) and cx=2 are recorded.
+  // With maxPartitions=2, both recorded sections must be read ahead of empty no_record corners,
+  // and cx=0 (center) must come before cx=2.
+  const centerSec = fakeSection(0, 0, 4, [[4, 64, 4]], "crafting_table");
+  const farSec = fakeSection(2, 0, 4, [[36, 64, 4]], "iron_ore");
+  const map = fakeMap({
+    residency: {
+      "0,0,4": "resident",
+      "2,0,4": "resident",
+    },
+    sections: {
+      "0,0,4": centerSec,
+      "2,0,4": farSec,
+    },
+  });
+  const prepared = runtime(map);
+  const frameRef = scope().frameRef;
+  const result = await readMetricWindow(
+    prepared.runtime,
+    scope(),
+    {
+      kind: "metric-window",
+      bounds: {
+        kind: "bounds-3d",
+        frameRef,
+        min: [-32, 64, 0],
+        max: [40, 64, 8],
+      },
+    },
+    ["occupancy", "material"],
+    { ...LIMITS, maxPartitions: 2 },
+    undefined
+  );
+  const materials = result.snapshot.elements.map((el) => el.material);
+  assert.deepEqual(materials, ["crafting_table", "iron_ore"]);
+  assert.equal(result.snapshot.truncated, true);
+  assert.ok(
+    result.snapshot.coverage.gaps.some((gap) => gap.reason === "budget-truncated")
+  );
+});

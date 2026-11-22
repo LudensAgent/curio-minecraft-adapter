@@ -34,6 +34,7 @@ import type {
 } from "@ludens/cognitive-resources/world/query";
 
 import type {
+  MinecraftContainerFact,
   MinecraftObservation,
   MinecraftObservationSnapshot,
 } from "../index.ts";
@@ -306,6 +307,121 @@ export function mapMinecraftSnapshotToBatches(
   }
   if (current.length > 0) {
     batches.push({ world: trusted.world, observations: current });
+  }
+  return batches;
+}
+
+/**
+ * Maps host-observed container facts (`readContainerFacts()`) into L5 World
+ * Model assertion batches so `resource__query({ source: "world" })`, live
+ * economic cognition, and live environment cognition can locate stored items
+ * and containers honestly with provenance and staleness metadata.
+ */
+export function mapContainerFactsToBatches(
+  facts: readonly MinecraftContainerFact[],
+  config: MinecraftL5MappingConfig
+): WorldObservationBatch[] {
+  if (facts.length === 0) return [];
+  const providerId = config.evidenceProviderId ?? config.world.adapterId;
+  const world: WorldIdentity = {
+    ...config.world,
+    generation: config.world.generation,
+  };
+  const assertions: WorldAssertionObservation[] = [];
+  for (const fact of facts) {
+    const { x, y, z } = fact.position;
+    const objectId = `minecraft:block:${x},${y},${z}`;
+    const items: Record<string, number> = {};
+    const slots: Array<{ readonly slot: number; readonly name: string; readonly count: number }> = [];
+    for (const slot of fact.slots) {
+      if (slot.item === null) continue;
+      items[slot.item.name] = (items[slot.item.name] ?? 0) + slot.item.count;
+      slots.push({
+        slot: slot.slot,
+        name: slot.item.name,
+        count: slot.item.count,
+      });
+    }
+    const observationId = `container:${fact.dimension}:${x},${y},${z}:${fact.observedAt}`;
+    const evidence: EvidenceRef = {
+      id: `container:${x},${y},${z}:${fact.observedAt}`,
+      source: {
+        providerId,
+        resourceType: "minecraft_container",
+        resourceId: objectId,
+        revision: String(fact.observedAt),
+      },
+      relation: "observed_at",
+    };
+    assertions.push({
+      kind: "assertion",
+      observationId,
+      world,
+      subject: {
+        kind: "object",
+        objectId,
+        worldId: world.worldId,
+        generation: config.world.generation,
+        locationRef: {
+          providerId,
+          resourceType: "block_position",
+          resourceId: objectId,
+        },
+      },
+      property: {
+        namespace: "minecraft",
+        name: "container.contents",
+      },
+      value: {
+        type: "json",
+        schemaId: "minecraft.container_contents.v1",
+        value: {
+          block: fact.blockName,
+          dimension: fact.dimension,
+          position: fact.position,
+          confirmedEmpty: fact.confirmedEmpty,
+          stale: fact.stale,
+          items,
+          slots,
+        },
+      },
+      origin: "observed",
+      observedAt: fact.observedAt,
+      assertedAt: fact.observedAt,
+      recordedAt: config.recordedAt,
+      source: {
+        kind: "direct_observation",
+        recordedAt: config.recordedAt,
+        sourceId: config.world.adapterId,
+        method: "window.container_readback",
+      },
+      evidenceRefs: [evidence],
+      sourceRevision: String(fact.observedAt),
+      idempotencyKey: observationId,
+    });
+  }
+  const batches: WorldObservationBatch[] = [];
+  let current: WorldAssertionObservation[] = [];
+  for (const assertion of assertions) {
+    if (current.length >= WORLD_BATCH_LIMITS.maxObservations) {
+      batches.push({ world, observations: current });
+      current = [];
+    }
+    const candidate = [...current, assertion];
+    if (
+      serializedBytes({ world, observations: candidate }) >
+      WORLD_BATCH_LIMITS.maxSerializedBytes
+    ) {
+      if (current.length > 0) {
+        batches.push({ world, observations: current });
+      }
+      current = [assertion];
+      continue;
+    }
+    current = candidate;
+  }
+  if (current.length > 0) {
+    batches.push({ world, observations: current });
   }
   return batches;
 }

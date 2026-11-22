@@ -125,30 +125,38 @@ export async function pickup(
       }, before);
     }
     navigationCalled = true;
+    const dropCell = {
+      x: Math.floor(entity.position.x),
+      y: Math.floor(entity.position.y),
+      z: Math.floor(entity.position.z),
+    };
+    const defaultPickupBudget = {
+      maxWallTimeMs: 12_000,
+      maxSearchNodes: 800,
+      maxSearchEdges: 3_200,
+    };
     const navigationResult = await navigation.travelTo({
       delegationId,
       target: {
         kind: "cell",
-        position: {
-          x: Math.floor(entity.position.x),
-          y: Math.floor(entity.position.y),
-          z: Math.floor(entity.position.z),
-        },
+        position: dropCell,
       },
       // Minecraft item pickup checks a ~1-block 3D box around the player;
       // horizontal-only arrival can stop on a ledge above/below or outside
       // pickup reach. Require 3D proximity and allow step/drop/jump.
       arrival: { kind: "near", radius: 0.85, metric: "3d" },
       allowedModes: ["walk", "step", "drop", "jump"],
-      ...(request.budget === undefined ? {} : { budget: request.budget }),
+      budget: request.budget ?? defaultPickupBudget,
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
     for (const action of navigationResult.actions) actions.push(actionRef(action));
     if (navigationResult.status !== "ARRIVED") {
+      const detailMatch = navigationResult.summary.match(/; detail=.+$/);
+      const navDetail = detailMatch === null ? "" : detailMatch[0];
       return finish(
         mapNavigationStatus(navigationResult.status),
         navigationResult.stopReason,
-        `pickup approach ${navigationResult.status}: ${navigationResult.stopReason}`,
+        `pickup approach ${navigationResult.status}: ${navigationResult.stopReason} (drop ${item} at (${dropCell.x},${dropCell.y},${dropCell.z}))${navDetail}`,
         {
           item,
           collected: null,

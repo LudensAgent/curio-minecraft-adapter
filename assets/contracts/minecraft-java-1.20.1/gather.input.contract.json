@@ -1,0 +1,59 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.block.gather.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "block": {
+        "type": "string",
+        "description": "exact Minecraft block name to gather (e.g. oak_log, birch_log, stone, coal_ore, iron_ore, diamond_ore)"
+      },
+      "count": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16,
+        "description": "number of matching observed blocks to mine (default 1)"
+      },
+      "maxRadius": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16,
+        "description": "search radius for already-loaded matching blocks (default 10)"
+      },
+      "tool": {
+        "type": "object",
+        "fields": {
+          "item": {
+            "type": "string"
+          },
+          "inventorySlot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 45
+          }
+        },
+        "optional": [
+          "inventorySlot"
+        ]
+      },
+      "collectDrops": {
+        "type": "boolean",
+        "description": "collect nearby item drops after each mined block (default true)"
+      }
+    },
+    "optional": [
+      "count",
+      "maxRadius",
+      "tool",
+      "collectDrops"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

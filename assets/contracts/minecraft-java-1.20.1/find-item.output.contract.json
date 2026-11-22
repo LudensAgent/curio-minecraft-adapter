@@ -1,0 +1,152 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.inventory.find_item.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "query": {
+        "type": "string"
+      },
+      "requestedCount": {
+        "type": "number"
+      },
+      "backpackCount": {
+        "type": "number"
+      },
+      "knownContainerTotal": {
+        "type": "number"
+      },
+      "otherDimensionContainerTotal": {
+        "type": "number"
+      },
+      "containers": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "blockName": {
+              "type": "string"
+            },
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "dimension": {
+              "type": "string"
+            },
+            "distance": {
+              "type": "number"
+            },
+            "count": {
+              "type": "number"
+            },
+            "stale": {
+              "type": "boolean"
+            },
+            "observedAt": {
+              "type": "number"
+            },
+            "sufficient": {
+              "type": "boolean"
+            }
+          },
+          "optional": [
+            "distance",
+            "sufficient"
+          ]
+        },
+        "maxItems": 32
+      },
+      "unopenedContainers": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "label": {
+              "type": "string"
+            },
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "distance": {
+              "type": "number"
+            },
+            "stale": {
+              "type": "boolean"
+            },
+            "observedAt": {
+              "type": "number"
+            }
+          },
+          "optional": [
+            "distance"
+          ]
+        },
+        "maxItems": 16
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "requestedCount",
+      "backpackCount",
+      "stopReason",
+      "summary"
+    ]
+  }
+}

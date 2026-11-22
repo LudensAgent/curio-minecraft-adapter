@@ -73,8 +73,8 @@ export interface MinecraftBlockPlaceInput {
   readonly position: MinecraftBasePosition;
   readonly item: string;
   readonly inventorySlot?: number;
-  readonly support: MinecraftBasePosition;
-  readonly face: MinecraftBaseFace;
+  readonly support?: MinecraftBasePosition;
+  readonly face?: MinecraftBaseFace;
   readonly expectedPlacedBlock?: string;
   readonly timeoutMs?: number;
 }
@@ -220,11 +220,25 @@ export function readMinecraftBlockPlaceInput(
       "expectedPlacedBlock",
       "timeoutMs",
     ],
-    ["position", "item", "support", "face"]
+    ["position", "item"]
   );
   const item = readRequiredString(raw.item, "inputs.item");
-  if (!FACES.includes(raw.face as MinecraftBaseFace)) {
-    inputFail("inputs.face", `must be one of ${FACES.join(", ")}`);
+  if ((raw.support === undefined) !== (raw.face === undefined)) {
+    inputFail(
+      raw.support === undefined ? "inputs.support" : "inputs.face",
+      "supply both support and face, or omit both to attach to an observed adjacent solid face"
+    );
+  }
+  const support =
+    raw.support === undefined
+      ? undefined
+      : readPosition(raw.support, "inputs.support");
+  let face: MinecraftBaseFace | undefined;
+  if (raw.face !== undefined) {
+    if (!FACES.includes(raw.face as MinecraftBaseFace)) {
+      inputFail("inputs.face", `must be one of ${FACES.join(", ")}`);
+    }
+    face = raw.face as MinecraftBaseFace;
   }
   const inventorySlot = readOptionalInteger(
     raw.inventorySlot,
@@ -245,8 +259,8 @@ export function readMinecraftBlockPlaceInput(
   return {
     position: readPosition(raw.position, "inputs.position"),
     item,
-    support: readPosition(raw.support, "inputs.support"),
-    face: raw.face as MinecraftBaseFace,
+    ...(support === undefined ? {} : { support }),
+    ...(face === undefined ? {} : { face }),
     ...(inventorySlot === undefined ? {} : { inventorySlot }),
     ...(expectedPlacedBlock === undefined ? {} : { expectedPlacedBlock }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -565,8 +579,8 @@ export function createMinecraftBaseTemplates(
       const receipt = await actions.placeCell({
         position: input.position,
         item: input.item,
-        support: input.support,
-        face: input.face,
+        ...(input.support === undefined ? {} : { support: input.support }),
+        ...(input.face === undefined ? {} : { face: input.face }),
         ...(input.inventorySlot === undefined
           ? {}
           : { inventorySlot: input.inventorySlot }),

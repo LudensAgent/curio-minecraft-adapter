@@ -23,12 +23,14 @@ export type MinecraftActionType =
   | "walk_waypoints"
   | "mine_cell"
   | "place_cell"
+  | "pillar_step"
   | "interact"
   | "use_item"
   | "use_item_hold"
   | "hit_entity"
   | "equip"
   | "dismount"
+  | "respawn"
   | "window_click"
   | "inventory_transfer"
   | "inventory_toss"
@@ -158,6 +160,16 @@ export interface MinecraftWalkWaypointsActionRequest extends MinecraftActionRequ
  * last verified waypoint, with input stopped before the wait.
  */
 export interface MinecraftWalkContinuationRequest extends MinecraftWalkWaypointsActionRequest {
+  /**
+   * When true, permits bounded 1-block step-down transitions along verified
+   * solid supports without stopping forward momentum.
+   */
+  readonly allowStepDown?: boolean;
+  /**
+   * When true, permits bounded 1-block step-up transitions by pulsing `jump`
+   * while keeping `forward` held along verified terrain stairs/slopes.
+   */
+  readonly allowStepUp?: boolean;
   readonly nextWindow?: () =>
     | Promise<readonly MinecraftWalkWaypoint[] | null>
     | readonly MinecraftWalkWaypoint[]
@@ -190,12 +202,19 @@ export interface MinecraftPlaceCellActionRequest extends MinecraftActionRequestB
   readonly item: string;
   /** Exact inventory slot containing `item`; required to disambiguate stacks. */
   readonly inventorySlot?: number;
-  /** Exact reference block the placed block is attached to. */
-  readonly support: MinecraftBlockPosition;
-  /** Face of `support` that touches `position`. */
-  readonly face: MinecraftBlockFace;
+  /** Exact reference block the placed block is attached to; omit with `face` to use an observed adjacent solid face. */
+  readonly support?: MinecraftBlockPosition;
+  /** Face of `support` that touches `position`; omit with `support` to use an observed adjacent solid face. */
+  readonly face?: MinecraftBlockFace;
   /** When present the readback must match this block name. */
   readonly expectedPlacedBlock?: string;
+}
+
+export interface MinecraftPillarStepActionRequest extends MinecraftActionRequestBase {
+  /** Exact placeable block item name to place beneath the player's feet after jumping. */
+  readonly item: string;
+  /** Exact inventory slot containing `item`; optional unless disambiguating stacks. */
+  readonly inventorySlot?: number;
 }
 
 export type MinecraftInteractTarget =
@@ -297,26 +316,30 @@ export interface MinecraftMergeActionRequest extends MinecraftActionRequestBase 
 export type MinecraftFurnaceStep =
   | {
       readonly kind: "put_input" | "put_fuel";
-      readonly source: MinecraftWindowSlotRef;
+      /** Exact source slot; omitted selects the first player inventory slot (9..44) matching `item`. */
+      readonly source?: MinecraftWindowSlotRef;
       readonly count: number;
       readonly item: MinecraftItemConstraint;
     }
   | {
       readonly kind: "wait_output";
-      readonly item: MinecraftItemConstraint;
-      readonly count: number;
-      readonly timeoutMs: number;
+      /** Optional expected output item; omitted waits for any item in the output slot. */
+      readonly item?: MinecraftItemConstraint;
+      readonly count?: number;
+      readonly timeoutMs?: number;
     }
   | {
       readonly kind: "take_output";
-      readonly destination: MinecraftWindowSlotRef;
-      readonly count: number;
+      /** Destination slot; omitted selects the first stackable or empty player inventory slot (9..44). */
+      readonly destination?: MinecraftWindowSlotRef;
+      /** Exact count to take; omitted takes the full currently observed output stack. */
+      readonly count?: number;
       readonly item?: MinecraftItemConstraint;
     };
 
 export interface MinecraftFurnaceActionRequest extends MinecraftActionRequestBase {
   readonly position: MinecraftBlockPosition;
-  readonly expectedBlock: "furnace" | "blast_furnace" | "smoker";
+  readonly expectedBlock?: "furnace" | "blast_furnace" | "smoker";
   readonly steps: readonly MinecraftFurnaceStep[];
   readonly closeContainer?: boolean;
 }
@@ -374,7 +397,8 @@ export interface MinecraftCraftActionRequest extends MinecraftActionRequestBase 
   readonly materials?: readonly MinecraftItemConstraint[];
   /** Explicit source slots for materials; omitted means the player inventory. */
   readonly sourceSlots?: readonly MinecraftWindowSlotRef[];
-  readonly destination: MinecraftWindowSlotRef;
+  /** Destination slot; omitted selects the first stackable or empty player inventory slot (9..44). */
+  readonly destination?: MinecraftWindowSlotRef;
   /** Required when several recipes produce the same result identity. */
   readonly recipeFingerprint?: string;
   readonly closeContainer?: boolean;
@@ -488,6 +512,8 @@ export interface MinecraftActionDiagnostic {
   readonly actionType?: MinecraftActionType;
 }
 
+export type MinecraftRespawnActionRequest = MinecraftActionRequestBase;
+
 export interface MinecraftActionPort {
   look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
@@ -497,6 +523,7 @@ export interface MinecraftActionPort {
   ): Promise<MinecraftActionResult>;
   mineCell(request: MinecraftMineCellActionRequest): Promise<MinecraftActionResult>;
   placeCell(request: MinecraftPlaceCellActionRequest): Promise<MinecraftActionResult>;
+  pillarStep?(request: MinecraftPillarStepActionRequest): Promise<MinecraftActionResult>;
   interact(request: MinecraftInteractActionRequest): Promise<MinecraftActionResult>;
   useItem(request: MinecraftUseItemActionRequest): Promise<MinecraftActionResult>;
   /** One bounded continuous use (shield/bow/fishing cast), never a policy loop. */
@@ -504,6 +531,7 @@ export interface MinecraftActionPort {
   hitEntity(request: MinecraftHitEntityActionRequest): Promise<MinecraftActionResult>;
   equip(request: MinecraftEquipActionRequest): Promise<MinecraftActionResult>;
   dismount(request: MinecraftDismountActionRequest): Promise<MinecraftActionResult>;
+  respawn?(request: MinecraftRespawnActionRequest): Promise<MinecraftActionResult>;
   windowClick(request: MinecraftWindowClickActionRequest): Promise<MinecraftActionResult>;
   transfer(request: MinecraftTransferActionRequest): Promise<MinecraftActionResult>;
   toss(request: MinecraftTossActionRequest): Promise<MinecraftActionResult>;

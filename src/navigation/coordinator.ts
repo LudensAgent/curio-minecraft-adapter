@@ -120,6 +120,7 @@ const DEFAULT_TRAVEL_MODES: readonly MinecraftNavigationMode[] = Object.freeze([
   "walk",
   "step",
   "drop",
+  "jump",
 ]);
 const SUPPORTED_MODES = new Set<MinecraftNavigationMode>([
   "walk",
@@ -127,7 +128,7 @@ const SUPPORTED_MODES = new Set<MinecraftNavigationMode>([
   "drop",
   "jump",
 ]);
-const DEFAULT_REACH_RADIUS = 4.5;
+const DEFAULT_REACH_RADIUS = 3.2;
 const PLAYER_EYE_HEIGHT = 1.62;
 const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
@@ -137,6 +138,53 @@ function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
     ? detail
     : `${detail.slice(0, MAX_STOP_DETAIL_CHARS - 3)}...`;
+}
+
+function selectBlockedBoundary(
+  search: MinecraftRouteSearchResult,
+  feet: MinecraftNavigationVec3
+): MinecraftRouteBoundary | undefined {
+  const blocked = search.boundaries.filter(
+    (boundary) => boundary.status === "BLOCKED"
+  );
+  if (blocked.length === 0) return undefined;
+  const endpoint = search.prefix?.endpoint ?? feet;
+  const ex = Math.floor(endpoint.x);
+  const ey = Math.floor(endpoint.y);
+  const ez = Math.floor(endpoint.z);
+  const atEndpoint = blocked.filter(
+    (boundary) =>
+      Math.floor(boundary.from.x) === ex &&
+      Math.floor(boundary.from.y) === ey &&
+      Math.floor(boundary.from.z) === ez
+  );
+  const candidates = atEndpoint.length > 0 ? atEndpoint : blocked;
+  const tx = Math.floor(search.target.x);
+  const ty = Math.floor(search.target.y);
+  const tz = Math.floor(search.target.z);
+  const score = (boundary: MinecraftRouteBoundary): number => {
+    const fx = Math.floor(boundary.from.x);
+    const fy = Math.floor(boundary.from.y);
+    const fz = Math.floor(boundary.from.z);
+    const bx = Math.floor(boundary.to.x);
+    const by = Math.floor(boundary.to.y);
+    const bz = Math.floor(boundary.to.z);
+    const base =
+      Math.abs(bx - tx) + Math.abs(bz - tz) + Math.abs(by - ty) * 2;
+    const dy = by - fy;
+    const wantUp = ty > fy;
+    let verticalBias = 0;
+    if (wantUp) {
+      if (dy > 0) verticalBias = -1;
+      else if (dy < 0) verticalBias = 4;
+    } else if (ty === fy && dy < 0) {
+      verticalBias = 2;
+    }
+    const horizontalBias =
+      fx === bx && fz === bz ? 0.5 : 0;
+    return base + verticalBias + horizontalBias;
+  };
+  return [...candidates].sort((a, b) => score(a) - score(b))[0];
 }
 
 function searchStopDetail(
@@ -156,11 +204,42 @@ function searchStopDetail(
           ))
         : search.status === "NO_PATH_IN_MEMORY"
           ? (search.prefix?.knownBlockerAhead ??
-            search.boundaries.find((boundary) => boundary.status === "BLOCKED"))
+            selectBlockedBoundary(search, feet))
           : undefined;
   primary ??= search.boundaries[0];
   if (primary !== undefined) {
-    return truncateDetail(`${primary.status}: ${primary.reason}`);
+    const formatCell = (cell: MinecraftNavigationVec3): string =>
+      `(${Math.floor(cell.x)},${Math.floor(cell.y)},${Math.floor(cell.z)})`;
+    const sampleCell = primary.evidenceCells?.[0];
+    let cellNote = "";
+    if (
+      sampleCell !== undefined &&
+      (primary.status === "UNKNOWN" ||
+        primary.status === "STALE" ||
+        primary.status === "INCOMPLETE")
+    ) {
+      cellNote = ` at ${formatCell(sampleCell)}`;
+    } else if (primary.status === "BLOCKED") {
+      const uniqueCells: string[] = [];
+      for (const cell of primary.evidenceCells ?? []) {
+        const label = formatCell(cell);
+        if (!uniqueCells.includes(label)) {
+          uniqueCells.push(label);
+          if (uniqueCells.length >= 2) break;
+        }
+      }
+      const stepNote = ` (${formatCell(primary.from)}->${formatCell(primary.to)})`;
+      cellNote =
+        uniqueCells.length > 0
+          ? ` at ${uniqueCells.join(",")}${stepNote}`
+          : ` on step${stepNote}`;
+    }
+    const modeNote =
+      primary.status === "UNSUPPORTED" &&
+      primary.reason.includes("outside the requested movement kinds")
+        ? " (omit allowedModes to allow walk/step/drop/jump by default)"
+        : "";
+    return truncateDetail(`${primary.status}: ${primary.reason}${cellNote}${modeNote}`);
   }
   return search.reason.length > 0 ? truncateDetail(search.reason) : null;
 }
@@ -243,7 +322,15 @@ function formatStopDetail(
       ? (budgetStopDetail(stopReason, state.limits, used) ??
         state.lastStopDetail)
       : state.lastStopDetail;
-  return detail === null ? "" : `; detail=${detail}`;
+  if (detail === null) {
+    return stopReason === "unsupported_continuous_feet_target"
+      ? '; detail=exact continuous feet target beyond 1 block (use arrival: { kind: "near", radius: 1 } or target.kind: "cell")'
+      : "";
+  }
+  const latticeTip = detail.includes("start-relative horizontal lattice")
+    ? " (use arrival: { kind: \"near\", radius: 1 } for non-grid targets)"
+    : "";
+  return `; detail=${detail}${latticeTip}`;
 }
 
 class NavigationStop extends Error {
@@ -730,6 +817,7 @@ export function createMinecraftNavigation(
   const spatial = dependencies.spatial;
   const now = dependencies.now ?? Date.now;
   const sleep = dependencies.sleep ?? ((ms: number) => defaultSleep(ms));
+  const continuousElevation = dependencies.continuousElevation === true;
   const rules = createMinecraftNavigationRules();
 
   const records = new Map<string, DelegationRecord>();
@@ -925,7 +1013,7 @@ export function createMinecraftNavigation(
     snapshot: MinecraftObservationSnapshot;
     measure: MinecraftNavigationMeasure;
   } | null {
-    const snapshot = body.captureSnapshot({ navigationSampleRadius: 1 });
+    const snapshot = body.captureSnapshot({ navigationSampleRadius: 4 });
     const measure = measureOf(snapshot);
     if (measure.onlineState !== "online" || measure.feet === null) return null;
     return { snapshot, measure };
@@ -1309,13 +1397,21 @@ export function createMinecraftNavigation(
   ): Promise<{ readonly ok: boolean; readonly reason: string; readonly detail: string }> {
     const checks: readonly TransitionCheck[] =
       plan.waypoints !== undefined
-        ? plan.waypoints.map((waypoint, index) =>
-            Object.freeze({
-              kind: "walk" as const,
+        ? plan.waypoints.map((waypoint, index) => {
+            const transition = plan.transitions[index];
+            const kind: MinecraftNavigationMode =
+              transition?.kind === "step" || transition?.kind === "drop"
+                ? transition.kind
+                : "walk";
+            return Object.freeze({
+              kind,
               from: index === 0 ? actual : plan.waypoints![index - 1]!,
               to: waypoint,
-            })
-          )
+              ...(kind === "step" || kind === "drop"
+                ? { plannedFrom: transition?.from }
+                : {}),
+            });
+          })
         : plan.kind === "walk"
           ? walkVerificationEndpoints(plan, actual).map((pair) =>
               Object.freeze({ kind: "walk" as const, ...pair })
@@ -1568,6 +1664,26 @@ export function createMinecraftNavigation(
       // Each B05 action has its own timeout bound; keep the per-segment
       // budget from producing a rejected action.
       const actionTimeoutMs = Math.max(100, Math.min(timeoutMs, 15_000));
+      const routeHasStepUp =
+        continuousElevation &&
+        (plan.hasStepUp === true ||
+          (intent.allowedModes.includes("step") &&
+            state.route !== null &&
+            state.route.transitions
+              .slice(state.route.nextIndex)
+              .some((t) => t.kind === "step")));
+      const routeHasStepDown =
+        continuousElevation &&
+        (plan.hasStepDown === true ||
+          (intent.allowedModes.includes("drop") &&
+            state.route !== null &&
+            state.route.transitions
+              .slice(state.route.nextIndex)
+              .some(
+                (t) =>
+                  t.kind === "drop" && Math.abs(t.to.y - t.from.y) <= 1.05
+              )));
+      const allowRollingElevation = routeHasStepUp || routeHasStepDown;
       if (plan.waypoints !== undefined) {
         const routeAtPlan = state.route;
         const planStart = routeAtPlan?.nextIndex ?? 0;
@@ -1616,9 +1732,15 @@ export function createMinecraftNavigation(
               state.limits.maxDistance - state.used.distance - rollingDistance;
             if (budget <= 0) return null;
             const first = route.transitions[cursor];
+            const firstAllowed =
+              first !== undefined &&
+              (first.kind === "walk" ||
+                (routeHasStepUp && first.kind === "step") ||
+                (routeHasStepDown &&
+                  first.kind === "drop" &&
+                  Math.abs(first.to.y - first.from.y) <= 1.05));
             if (
-              first === undefined ||
-              first.kind !== "walk" ||
+              !firstAllowed ||
               // The plan is re-anchored at the measured feet, so the next
               // route cell may sit within the re-anchor band rather than
               // exactly at the planned endpoint. Later windows chain from
@@ -1636,9 +1758,12 @@ export function createMinecraftNavigation(
               { transitions: route.transitions.slice(cursor) },
               chainEnd,
               Math.min(budget, MAX_SEGMENT_DISTANCE),
-              MAX_WALK_WINDOW_CELLS
+              MAX_WALK_WINDOW_CELLS,
+              ...(allowRollingElevation ? [{ allowElevationSteps: true }] : [])
             );
             if (window === null || window.cells === 0) return null;
+            if (window.hasStepUp && !routeHasStepUp) return null;
+            if (window.hasStepDown && !routeHasStepDown) return null;
             if (intent.kind === "explore") {
               const violation = explorePlanViolation(intent, window);
               if (violation !== null) {
@@ -1694,6 +1819,8 @@ export function createMinecraftNavigation(
         try {
           action = await body.actions.walkWaypoints({
             waypoints: plan.waypoints,
+            ...(routeHasStepUp ? { allowStepUp: true } : {}),
+            ...(routeHasStepDown ? { allowStepDown: true } : {}),
             maxDurationMs: actionMaxDurationMs,
             timeoutMs: actionTimeoutMs,
             signal,
@@ -2098,6 +2225,62 @@ export function createMinecraftNavigation(
     };
   }
 
+  function diagnoseStandingTargetCell(
+    targetPosition: MinecraftNavigationVec3
+  ): string | null {
+    const tx = Math.floor(targetPosition.x);
+    const ty = Math.floor(targetPosition.y);
+    const tz = Math.floor(targetPosition.z);
+    const feetCell = { x: tx, y: ty, z: tz };
+    const headCell = { x: tx, y: ty + 1, z: tz };
+    const supportCell = { x: tx, y: ty - 1, z: tz };
+    let snap: MinecraftObservationSnapshot;
+    try {
+      snap = body.captureSnapshot({
+        radius: 0,
+        maxEntities: 0,
+        sampleCells: [feetCell, headCell, supportCell],
+      });
+    } catch {
+      return null;
+    }
+    const blockAtCell = (cell: { x: number; y: number; z: number }): string | null => {
+      for (const obs of snap.observations) {
+        if (
+          obs.subject.kind === "block" &&
+          obs.subject.position.x === cell.x &&
+          obs.subject.position.y === cell.y &&
+          obs.subject.position.z === cell.z &&
+          obs.status === "observed" &&
+          obs.value !== undefined &&
+          obs.value.type === "json" &&
+          typeof obs.value.value === "object" &&
+          obs.value.value !== null &&
+          "name" in obs.value.value &&
+          typeof (obs.value.value as { name?: unknown }).name === "string"
+        ) {
+          return (obs.value.value as { name: string }).name;
+        }
+      }
+      return null;
+    };
+    const isAirLike = (name: string): boolean =>
+      name === "air" || name === "cave_air" || name === "void_air" || name === "grass" || name === "tall_grass" || name === "fern" || name === "snow" || name === "torch" || name === "wall_torch";
+    const feetBlock = blockAtCell(feetCell);
+    if (feetBlock !== null && !isAirLike(feetBlock)) {
+      return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${feetBlock}; standing feet require air at (${tx},${ty},${tz}) and (${tx},${ty + 1},${tz}) with solid support at (${tx},${ty - 1},${tz})`;
+    }
+    const headBlock = blockAtCell(headCell);
+    if (headBlock !== null && !isAirLike(headBlock)) {
+      return `TARGET_HEADROOM_BLOCKED: (${tx},${ty + 1},${tz}) is blocked by ${headBlock}; standing feet at (${tx},${ty},${tz}) require 2 air cells`;
+    }
+    const supportBlock = blockAtCell(supportCell);
+    if (supportBlock !== null && isAirLike(supportBlock)) {
+      return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${supportBlock}; no solid floor beneath target feet (${tx},${ty},${tz})`;
+    }
+    return null;
+  }
+
   function buildTravel(
     intent: FrozenTravelIntent,
     state: RunState,
@@ -2155,7 +2338,38 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${formatStopDetail(status, stopReason, state, used)}`,
+      summary: (() => {
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${formatStopDetail(status, stopReason, state, used)}`;
+        if (
+          status === "ARRIVED" &&
+          feet !== null &&
+          intent.arrival.kind === "near"
+        ) {
+          const notes: string[] = [];
+          if (
+            state.segments.length === 0 &&
+            remaining !== null &&
+            remaining > 0.25
+          ) {
+            notes.push(
+              'already within arrival radius (0 movement performed); use arrival.kind="exact" or a smaller radius to move onto the target cell'
+            );
+          }
+          if ((intent.arrival.metric ?? "horizontal") === "horizontal") {
+            const targetY = intent.target.position.y;
+            const dy = round2(targetY - feet.y);
+            if (Math.abs(dy) > 1.5) {
+              notes.push(
+                `horizontal metric satisfied while vertical offset to target.y=${targetY} is ${dy >= 0 ? "+" : ""}${dy} blocks — use arrival.metric="3d" or kind="exact" to require matching Y`
+              );
+            }
+          }
+          if (notes.length > 0) {
+            return `${base}; note: ${notes.join("; ")}`;
+          }
+        }
+        return base;
+      })(),
     });
   }
 
@@ -2848,6 +3062,16 @@ export function createMinecraftNavigation(
             continue;
           }
           const failure = stopFromSearch(search);
+          if (
+            failure.status === "NO_PATH" &&
+            intent.kind === "travel" &&
+            (intent.target.kind === "feet" || intent.target.kind === "cell")
+          ) {
+            const targetDiag = diagnoseStandingTargetCell(intent.target.position);
+            if (targetDiag !== null) {
+              state.lastStopDetail = truncateDetail(targetDiag);
+            }
+          }
           throw new NavigationStop(failure.status, failure.reason);
         }
         state.route = { transitions: executableTransitions, nextIndex: 0 };
@@ -2887,15 +3111,25 @@ export function createMinecraftNavigation(
         MAX_SEGMENT_DISTANCE,
         remainingDistance
       );
-      const windowPlan =
-        firstTransition.kind === "walk"
-          ? planWalkWindow(
-              { transitions: executableTransitions },
-              feet,
-              maxSegmentDistance,
-              MAX_WALK_WINDOW_CELLS
-            )
-          : null;
+      const firstCanChainWalk =
+        firstTransition.kind === "walk" ||
+        (continuousElevation &&
+          (firstTransition.kind === "step" ||
+            (firstTransition.kind === "drop" &&
+              Math.abs(firstTransition.to.y - firstTransition.from.y) <= 1.05)));
+      const allowElevationWindow =
+        continuousElevation &&
+        (intent.allowedModes.includes("step") ||
+          intent.allowedModes.includes("drop"));
+      const windowPlan = firstCanChainWalk
+        ? planWalkWindow(
+            { transitions: executableTransitions },
+            feet,
+            maxSegmentDistance,
+            MAX_WALK_WINDOW_CELLS,
+            ...(allowElevationWindow ? [{ allowElevationSteps: true }] : [])
+          )
+        : null;
       const plan =
         windowPlan !== null && windowPlan.cells >= 2
           ? windowPlan
@@ -2961,7 +3195,6 @@ export function createMinecraftNavigation(
           throw new NavigationStop("timeout", "action_timeout");
         }
         if (
-          intent.kind === "explore" &&
           (execution.stopReason === "deviation" ||
             execution.stopReason === "blocked") &&
           execution.measure?.onGround === true &&
@@ -2971,7 +3204,7 @@ export function createMinecraftNavigation(
         ) {
           state.executionReplans += 1;
           state.diagnostics.push(
-            `explore replanning after ${execution.stopReason} (moved=${execution.receipt.movedHorizontal})`
+            `${intent.kind} replanning after ${execution.stopReason} (moved=${execution.receipt.movedHorizontal})`
           );
           discardRoute(state);
           charge(state, { replans: 1 });
@@ -3181,8 +3414,9 @@ export function createMinecraftNavigation(
     const feet = state.lastMeasure?.feet;
     if (feet === null || feet === undefined) return false;
     // Travel never explores unobserved (UNKNOWN) terrain beyond the spatial
-    // map; it only filters and refreshes already-observed STALE boundaries,
-    // strictly limited to that stale edge's own cells.
+    // map; it only filters and refreshes already-observed STALE or INCOMPLETE
+    // boundaries (including observed cells lacking full block-state properties),
+    // strictly limited to that boundary's own cells.
     const selection =
       intent.kind === "travel"
         ? (() => {
@@ -3190,7 +3424,8 @@ export function createMinecraftNavigation(
               {
                 ...search,
                 boundaries: search.boundaries.filter(
-                  (entry) => entry.status === "STALE"
+                  (entry) =>
+                    entry.status === "STALE" || entry.status === "INCOMPLETE"
                 ),
               },
               feet,
@@ -3198,7 +3433,7 @@ export function createMinecraftNavigation(
             );
             return {
               boundary: staleBoundary,
-              missingDiagnostic: `no stale boundary at the reachable endpoint (${search.boundaries.length} boundaries)`,
+              missingDiagnostic: `no refreshable observed boundary at the reachable endpoint (${search.boundaries.length} boundaries)`,
               cells:
                 staleBoundary === undefined
                   ? []
@@ -3266,10 +3501,14 @@ export function createMinecraftNavigation(
     const summary = await ingest(state, snapshot);
     assertScopeAndSignal(state, signal);
     const changed = summary?.changedCells ?? 0;
+    const accepted = summary?.accepted ?? 0;
+    const refreshBoundary =
+      selection.boundary.status === "STALE" ||
+      selection.boundary.status === "INCOMPLETE";
     state.diagnostics.push(
-      `observed ${cells.length} boundary cells (${key}); changed=${changed}`
+      `observed ${cells.length} boundary cells (${key}); changed=${changed}; accepted=${accepted}`
     );
-    return changed > 0;
+    return changed > 0 || (refreshBoundary && accepted > 0);
   }
 
   async function handleExploreNoPath(

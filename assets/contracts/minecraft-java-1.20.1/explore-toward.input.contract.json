@@ -200,6 +200,7 @@
     },
     "optional": [
       "origin",
+      "maxLateral",
       "maxDescent",
       "stop",
       "allowedModes",

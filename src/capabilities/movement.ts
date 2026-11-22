@@ -346,10 +346,24 @@ export async function approach(
           : navigationResult.summary !== navigationResult.status
             ? navigationResult.summary
             : "";
+    const arrivedNote = (() => {
+      if (navigationResult.status !== "ARRIVED" || position === null) return "";
+      const posLabel = `position=${position.x.toFixed(1)},${position.y.toFixed(1)},${position.z.toFixed(1)}`;
+      const verticalOffset = frozenTarget.y - position.y;
+      if (
+        request.arrival?.kind !== "exact" &&
+        metric === "horizontal" &&
+        Math.abs(verticalOffset) > 1.5
+      ) {
+        const sign = verticalOffset >= 0 ? "+" : "";
+        return ` (${posLabel}; note: horizontal metric satisfied while vertical offset to target.y=${frozenTarget.y} is ${sign}${verticalOffset.toFixed(1)} blocks — use arrival.metric="3d" or kind="exact" to require matching Y)`;
+      }
+      return ` (${posLabel})`;
+    })();
     let summary =
       navDetail.length > 0
         ? `approach ${navigationResult.status}: ${navigationResult.stopReason}; ${navDetail}`
-        : `approach ${navigationResult.status}: ${navigationResult.stopReason}`;
+        : `approach ${navigationResult.status}: ${navigationResult.stopReason}${arrivedNote}`;
 
     if (targetEntityId !== null && navigationResult.status === "ARRIVED") {
       const current = after === null ? null : entityById(after, targetEntityId);
@@ -809,7 +823,102 @@ export async function descend(
 /* ---------------------------------------------------------------------- swim */
 
 const SWIM_BLOCK_MS = 300;
-const MAX_SWIM_DURATION = 20_000;
+const MAX_SWIM_DURATION = 45_000;
+
+/**
+ * Fact-only local scan around the body when a swim target is rejected or
+ * surface mode is already at the surface. Never chooses or dispatches movement;
+ * only reports observed coordinates from `body.readBlocks`.
+ */
+function scanNearbySwimTargets(
+  body: MinecraftCapabilityDependencies["body"],
+  center: MinecraftCapabilityVec3,
+  kind: "dry_shore" | "water_point",
+  radius = 4,
+  maxResults = 6
+): string {
+  const bx = Math.floor(center.x);
+  const by = Math.floor(center.y + 0.05);
+  const bz = Math.floor(center.z);
+  const positions: MinecraftBlockPosition[] = [];
+  const keyToIndex = new Map<string, number>();
+  const addPos = (x: number, y: number, z: number): number => {
+    const key = `${x},${y},${z}`;
+    const existing = keyToIndex.get(key);
+    if (existing !== undefined) return existing;
+    const idx = positions.length;
+    keyToIndex.set(key, idx);
+    positions.push({ x, y, z });
+    return idx;
+  };
+  for (let dy = -2; dy <= 5; dy += 1) {
+    for (let dx = -radius; dx <= radius; dx += 1) {
+      for (let dz = -radius; dz <= radius; dz += 1) {
+        addPos(bx + dx, by + dy, bz + dz);
+      }
+    }
+  }
+  // `body.readBlocks` accepts at most 32 positions per call; chunk the scan.
+  const CHUNK_SIZE = 32;
+  const facts: MinecraftBlockReadFact[] = [];
+  try {
+    for (let offset = 0; offset < positions.length; offset += CHUNK_SIZE) {
+      const chunk = positions.slice(offset, offset + CHUNK_SIZE);
+      facts.push(...body.readBlocks(chunk).facts);
+    }
+  } catch {
+    return "";
+  }
+  const factAt = (x: number, y: number, z: number): MinecraftBlockReadFact | undefined => {
+    const idx = keyToIndex.get(`${x},${y},${z}`);
+    return idx === undefined ? undefined : facts[idx];
+  };
+  const matches: Array<{ x: number; y: number; z: number; dist: number }> = [];
+  for (let dy = -1; dy <= 4; dy += 1) {
+    for (let dx = -radius; dx <= radius; dx += 1) {
+      for (let dz = -radius; dz <= radius; dz += 1) {
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        const x = bx + dx;
+        const y = by + dy;
+        const z = bz + dz;
+        const feet = factAt(x, y, z);
+        const head = factAt(x, y + 1, z);
+        if (feet === undefined || head === undefined) continue;
+        if (feet.status !== "observed" || head.status !== "observed") continue;
+        if (kind === "water_point") {
+          if (isWaterBlock(feet)) {
+            matches.push({ x, y, z, dist: Math.hypot(dx, dy, dz) });
+          }
+        } else {
+          const support = factAt(x, y - 1, z);
+          if (
+            support !== undefined &&
+            support.status === "observed" &&
+            isSupportBlock(support) &&
+            !isWaterBlock(feet) &&
+            !isLavaBlock(feet) &&
+            !isLavaBlock(head) &&
+            isPassableBlock(feet) &&
+            isPassableBlock(head)
+          ) {
+            matches.push({ x, y, z, dist: Math.hypot(dx, dy, dz) });
+          }
+        }
+      }
+    }
+  }
+  if (matches.length === 0) {
+    return kind === "dry_shore"
+      ? `; no dry_shore cell observed within ${radius} blocks (consider block.place to build dry footing or water_point to move along water)`
+      : `; no water_point cell observed within ${radius} blocks`;
+  }
+  matches.sort((a, b) => a.dist - b.dist || b.y - a.y);
+  const sample = matches
+    .slice(0, maxResults)
+    .map((m) => `(${m.x},${m.y},${m.z})`)
+    .join(", ");
+  return `; observed nearby ${kind} cells: ${sample}`;
+}
 
 function eyeCellOf(snapshot: MinecraftObservationSnapshot): MinecraftBlockPosition | null {
   const eye = finiteVec3(
@@ -897,10 +1006,10 @@ export async function swim(
       "maxDurationMs",
       1000,
       MAX_SWIM_DURATION,
-      10_000
+      15_000
     );
-    const maxActions = boundedInteger(request.maxActions, "maxActions", 1, 64, 40);
-    const maxDistance = boundedNumber(request.maxDistance, "maxDistance", 1, 64, 16);
+    const maxActions = boundedInteger(request.maxActions, "maxActions", 1, 128, 60);
+    const maxDistance = boundedNumber(request.maxDistance, "maxDistance", 1, 96, 24);
     const minOxygen =
       request.minOxygen === undefined
         ? null
@@ -955,10 +1064,11 @@ export async function swim(
         }, before);
       }
       if (request.mode === "water_point" && !isWaterBlock(feetFact)) {
+        const nearbyHint = scanNearbySwimTargets(deps.body, start, "water_point");
         return finish(
           "rejected",
           "target_not_water",
-          `the target cell is ${feetFact.block ?? "unknown"}, not water`,
+          `the target cell is ${feetFact.block ?? "unknown"}, not water${nearbyHint}`,
           { position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
             dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
             distanceToTarget: horizontalDistance(start, target) },
@@ -973,10 +1083,11 @@ export async function swim(
           !isPassableBlock(feetFact) ||
           !isPassableBlock(headFact)
         ) {
+          const nearbyHint = scanNearbySwimTargets(deps.body, start, "dry_shore");
           return finish(
             "rejected",
             "target_not_dry_shore",
-            `the target cell is ${feetFact.block ?? "unknown"} and is not a dry standing cell`,
+            `the target cell is ${feetFact.block ?? "unknown"} and is not a dry standing cell${nearbyHint}`,
             { position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
               dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
               distanceToTarget: horizontalDistance(start, target) },
@@ -987,7 +1098,8 @@ export async function swim(
           { x: targetCell.x, y: targetCell.y - 1, z: targetCell.z },
         ]).facts[0];
         if (support.status !== "observed" || !isSupportBlock(support)) {
-          return finish("blocked", "shore_support_missing", "the shore target has no observed solid support", {
+          const nearbyHint = scanNearbySwimTargets(deps.body, start, "dry_shore");
+          return finish("blocked", "shore_support_missing", `the shore target has no observed solid support${nearbyHint}`, {
             position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
             dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
             distanceToTarget: horizontalDistance(start, target),
@@ -1132,14 +1244,18 @@ export async function swim(
           continue;
         }
         if (context.now() - stableSince >= 600) {
+          const surfaceSummary =
+            request.mode === "surface"
+              ? actions.length === 0
+                ? `head is already above water at (${Math.floor(lastPosition.x)},${Math.floor(lastPosition.y)},${Math.floor(lastPosition.z)}) with oxygen ${lastOxygen ?? "unknown"}/20 (surface mode only treads vertically; use dry_shore or water_point with a target to leave water${scanNearbySwimTargets(deps.body, lastPosition, "dry_shore")})`
+                : "swim surfaced with measured oxygen recovery"
+              : request.mode === "water_point"
+                ? "swim reached the requested water point"
+                : "swim reached the requested dry shore";
           return finish(
             "completed",
             null,
-            request.mode === "surface"
-              ? "swim surfaced with measured oxygen recovery"
-              : request.mode === "water_point"
-                ? "swim reached the requested water point"
-                : "swim reached the requested dry shore",
+            surfaceSummary,
             {
               position: lastPosition, onGround: lastOnGround, inWater: waterFeet,
               surfaced, dryFooting, oxygen: lastOxygen, enteredWater,
@@ -1185,7 +1301,12 @@ export async function swim(
       }
 
       const wantRise =
-        request.mode === "surface" || (target !== null && target.y > lastPosition.y + 0.5);
+        request.mode === "surface" ||
+        (target !== null &&
+          (target.y > lastPosition.y + 0.2 ||
+            (request.mode === "dry_shore" &&
+              waterFeet &&
+              target.y >= lastPosition.y - 0.15)));
       if (actions.length >= maxActions) break;
       const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
       if (blockedBeforePress !== null) {

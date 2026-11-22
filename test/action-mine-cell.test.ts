@@ -292,3 +292,37 @@ test("mine_cell reports not_invoked when the connection ends after the tool equi
   assert.equal(bot.getBlock(TARGET)?.name, "stone");
   await adapter.shutdown();
 });
+
+test("mine_cell enforces natural 3.5-block reach and rejects occluded blocks behind solid walls", async (t) => {
+  await t.test("rejects a block beyond 3.5 blocks from eye", async () => {
+    const far = { x: 4, y: 65, z: 0 };
+    const transport = createActionTransport({
+      blocks: [block("stone", far)],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.mineCell({ position: far });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "out_of_reach");
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("rejects a block fully occluded by observed solid blocks", async () => {
+    const behindWall = { x: 2, y: 64, z: 0 };
+    const transport = createActionTransport({
+      blocks: [
+        block("stone", behindWall),
+        block("stone", { x: 1, y: 64, z: 0 }),
+        block("stone", { x: 1, y: 65, z: 0 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.mineCell({ position: behindWall });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "target_occluded");
+    assert.equal(methods(bot).includes("dig"), false);
+    await adapter.shutdown();
+  });
+});

@@ -1,0 +1,36 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.inventory.find_item.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "item": {
+        "type": "string",
+        "description": "item name or substring to search for in backpack and observed containers (e.g. iron_ingot, coal, pickaxe)"
+      },
+      "count": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 2304,
+        "description": "optional target quantity used to report sufficiency per container and overall"
+      },
+      "maxContainers": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 32,
+        "description": "maximum matching containers to return (default 10)"
+      }
+    },
+    "optional": [
+      "count",
+      "maxContainers"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

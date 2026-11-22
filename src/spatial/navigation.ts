@@ -1094,6 +1094,10 @@ export async function searchRouteCandidate(
     if (cells.length === 0) continue;
     gatedBoundaries[i] = {
       ...entry,
+      ...(entry.status === "UNKNOWN" &&
+      (gate.status === "STALE" || gate.status === "INCOMPLETE")
+        ? { status: gate.status }
+        : {}),
       evidenceCells: cells,
     };
   }
@@ -1364,12 +1368,20 @@ function evidenceGate(
 
   const staleCells: MinecraftRouteVec3[] = [];
   const staleKeys = new Set<string>();
+  const incompleteCells: MinecraftRouteVec3[] = [];
+  const incompleteKeys = new Set<string>();
   const unknownCells: MinecraftRouteVec3[] = [];
   const recordStale = (cell: MinecraftRouteVec3): void => {
     const key = `${cell.x},${cell.y},${cell.z}`;
     if (staleKeys.has(key)) return;
     staleKeys.add(key);
     staleCells.push(cell);
+  };
+  const recordIncomplete = (cell: MinecraftRouteVec3): void => {
+    const key = `${cell.x},${cell.y},${cell.z}`;
+    if (incompleteKeys.has(key)) return;
+    incompleteKeys.add(key);
+    incompleteCells.push(cell);
   };
   const copyState = (state: {
     readonly name: string;
@@ -1402,6 +1414,7 @@ function evidenceGate(
         recordStale(pos);
       }
       if (!evidence.observation.stateComplete) {
+        recordIncomplete(pos);
         return { pos, kind: "incomplete" };
       }
       if (!fresh) {
@@ -1430,7 +1443,11 @@ function evidenceGate(
       recordStale(cell);
       continue;
     }
-    if (shapeProvider !== undefined && evidence.observation.stateComplete) {
+    if (!evidence.observation.stateComplete) {
+      recordIncomplete(cell);
+      continue;
+    }
+    if (shapeProvider !== undefined) {
       shapeProvider.resolve(
         copyState(evidence.observation.state),
         cell,
@@ -1464,6 +1481,18 @@ function evidenceGate(
           kind: "unobserved",
           detail: "required body/edge evidence has not been observed",
           cells: Object.freeze(unknownCells.slice(0, 8)),
+        }),
+      ]),
+    });
+  }
+  if (incompleteCells.length > 0) {
+    return Object.freeze({
+      status: "INCOMPLETE" as const,
+      reasons: Object.freeze([
+        Object.freeze({
+          kind: "incomplete_state",
+          detail: "required body/edge evidence lacks complete block state",
+          cells: Object.freeze(incompleteCells.slice(0, 8)),
         }),
       ]),
     });

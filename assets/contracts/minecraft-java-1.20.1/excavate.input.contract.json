@@ -24,7 +24,8 @@
         "enum": [
           "tunnel",
           "stairs"
-        ]
+        ],
+        "description": "tunnel = level (0 Y/step); stairs = descending (-1 Y/step; never ascends)"
       },
       "length": {
         "type": "number",
@@ -66,10 +67,20 @@
         "optional": [
           "inventorySlot"
         ]
+      },
+      "stopOnBlocks": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 16,
+        "description": "optional caller-chosen block names; stops cleanly when any is physically exposed along the shaft"
       }
     },
     "optional": [
-      "tool"
+      "authorization",
+      "tool",
+      "stopOnBlocks"
     ]
   },
   "output": {

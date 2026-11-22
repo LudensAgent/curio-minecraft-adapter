@@ -673,3 +673,185 @@ test("transfer closes an already-open container window when closeContainer is tr
   assert.equal(bot.currentWindow, null);
   await adapter.shutdown();
 });
+
+test("failed 3x3 craft closes its opened crafting table so later 2x2 craft does not hit window_already_open", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("oak_planks", 4, 36, 100)],
+    blocks: [block("crafting_table", CHEST)],
+    containers: {
+      [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(10).fill(null),
+    },
+    recipes: [
+      {
+        inShape: [[{ id: 100 }], [{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+  });
+
+  // Trigger a post-open rejection (destination_mismatch) AFTER opening the 3x3 table.
+  // Because no grid click occurred and the crafting table is closed cleanly,
+  // executeCraft reports terminal status="failed" (effectsKnown=true) instead of
+  // leaking an unresolved "unknown" status into P6.
+  const failedTableCraft = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+    table: { position: CHEST, expectedBlock: "crafting_table" },
+    destination: { namespace: "player", slot: 36 },
+  });
+  assert.equal(failedTableCraft.status, "failed");
+  assert.equal(failedTableCraft.effectsKnown, true);
+  assert.equal(failedTableCraft.stopReason, "destination_mismatch");
+  assert.match(failedTableCraft.summary, /empty player slots:/);
+  assert.equal(bot.currentWindow, null, "crafting table must be closed after pre-dispatch rejection");
+
+  // Offhand slot 45 is rejected in 2x2 craft instead of attempting an invalid click.
+  const offhandRejected = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+    destination: { namespace: "player", slot: 45 },
+  });
+  assert.equal(offhandRejected.status, "rejected");
+  assert.equal(offhandRejected.stopReason, "destination_slot_unavailable");
+
+  // Subsequent 2x2 craft succeeds cleanly without window_already_open.
+  const craft2x2 = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.equal(craft2x2.status, "completed", craft2x2.summary);
+  await adapter.shutdown();
+});
+
+test("stale open container window with empty cursor is closed cleanly before furnace or 2x2 craft, while cursor_occupied still rejects", async () => {
+  const { adapter, bot } = await setup({
+    items: [
+      item("oak_planks", 4, 36, 100),
+      item("iron_ore", 2, 37, 110),
+      item("coal", 2, 38, 111),
+    ],
+    blocks: [block("furnace", FURNACE)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+  });
+
+  // Simulate a stale open container window (opened earlier via openBlock) with
+  // an empty cursor.
+  await bot.openBlock(block("furnace", FURNACE));
+  assert.ok(bot.currentWindow !== null);
+
+  // 1) 2x2 craft cleanly closes the stale window and completes.
+  const craftRes = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+  });
+  assert.equal(craftRes.status, "completed", craftRes.summary);
+  assert.equal(bot.currentWindow, null);
+
+  // 2) Leave a stale open window again, then operate furnace with omitted
+  // expectedBlock, source, destination, count, and timeoutMs.
+  await bot.openBlock(block("furnace", FURNACE));
+  assert.ok(bot.currentWindow !== null);
+
+  const smelt = setTimeout(() => {
+    const win = bot.currentWindow;
+    if (win === null) return;
+    win.slots[0] = null;
+    win.slots[1] = { name: "coal", count: 1, slot: 1, type: 111 };
+    win.slots[2] = { name: "iron_ingot", count: 2, slot: 2, type: 112 };
+  }, 300);
+
+  const furnaceRes = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [
+      { kind: "put_input", count: 2, item: { name: "iron_ore" } },
+      { kind: "put_fuel", count: 1, item: { name: "coal" } },
+      { kind: "wait_output", item: { name: "iron_ingot" }, count: 2 },
+      { kind: "take_output" },
+    ],
+  });
+  clearTimeout(smelt);
+  assert.equal(furnaceRes.status, "completed", furnaceRes.summary);
+  assert.equal(
+    furnaceRes.window?.after.playerSlots.find((s) => s.item?.name === "iron_ingot")?.item?.count,
+    2
+  );
+  assert.equal(bot.currentWindow, null);
+
+  // 3) If the stale open window's cursor holds an item, opening or 2x2 craft
+  // must still reject with cursor_occupied (never silently drop cursor items).
+  bot.currentWindow = {
+    id: 101,
+    type: "minecraft:generic_9x3",
+    title: "Chest",
+    slots: Array(63).fill(null),
+    inventoryStart: 27,
+    inventoryEnd: 63,
+    hotbarStart: 54,
+    selectedItem: item("coal", 1, -1, 111),
+  } as unknown as ActionFakeBot["currentWindow"];
+
+  const blockedCraft = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+  });
+  assert.equal(blockedCraft.status, "rejected");
+  assert.equal(blockedCraft.stopReason, "cursor_occupied");
+
+  const blockedFurnace = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [{ kind: "take_output" }],
+  });
+  assert.equal(blockedFurnace.status, "rejected");
+  assert.equal(blockedFurnace.stopReason, "cursor_occupied");
+
+  await adapter.shutdown();
+});
+
+test("craft respects maxStackSize=1 for non-stackable tools across multiple executions", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("oak_planks", 8, 36, 100)],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }]],
+        result: { id: 101, count: 1 },
+      },
+    ],
+  });
+  // Mark item 101 as non-stackable (stackSize: 1), like a pickaxe or sword.
+  (bot.registry.items as Record<number, { name: string; stackSize?: number }>)[101] = {
+    name: "stick",
+    stackSize: 1,
+  };
+
+  // Explicit single destination for executions=2 must reject before clicking.
+  const rejected = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 2,
+    destination: { namespace: "player", slot: 37 },
+  });
+  assert.equal(rejected.status, "rejected");
+  assert.equal(rejected.stopReason, "destination_capacity");
+  assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+
+  // Omitted destination spreads executions=2 cleanly across two distinct empty slots.
+  const crafted = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 2,
+  });
+  assert.equal(crafted.status, "completed", crafted.summary);
+  assert.equal(crafted.window?.cursorResidue, null);
+  const stickSlots = (crafted.window?.after.playerSlots ?? []).filter(
+    (s) => s.item?.name === "stick"
+  );
+  assert.equal(stickSlots.length, 2, "must allocate 2 distinct slots for stackSize=1");
+  assert.equal(stickSlots[0]?.item?.count, 1);
+  assert.equal(stickSlots[1]?.item?.count, 1);
+
+  await adapter.shutdown();
+});

@@ -87,7 +87,10 @@
           "expectedBlock": {
             "type": "string"
           }
-        }
+        },
+        "optional": [
+          "expectedBlock"
+        ]
       },
       "materials": {
         "type": "array",
@@ -198,9 +201,11 @@
       }
     },
     "optional": [
+      "executions",
       "table",
       "materials",
       "sourceSlots",
+      "destination",
       "recipeFingerprint",
       "closeContainer",
       "timeoutMs"

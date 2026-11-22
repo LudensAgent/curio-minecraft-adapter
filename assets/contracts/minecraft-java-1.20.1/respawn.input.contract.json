@@ -1,0 +1,24 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.player.respawn.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "timeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 15000,
+        "unit": "ms"
+      }
+    },
+    "optional": [
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

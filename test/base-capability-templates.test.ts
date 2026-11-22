@@ -1292,4 +1292,60 @@ test("travel_to normalizes cell+reach-block while rejecting feet+reach-block, an
   })) as { receipt: { status: string; effectsKnown: boolean } };
   assert.equal(portalRes.receipt.status, "rejected");
   assert.equal(portalRes.receipt.effectsKnown, true);
+
+  // When placeTorch or activatePortal dispatches an action that fails/doesn't read back
+  // but cleanly captures afterCaptureId, effectsKnown must stay true so no unknown_open
+  // execution leaks.
+  const failedAfterTemplates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    capabilities: () =>
+      ({
+        async placeTorch() {
+          return capabilityResult({
+            status: "failed",
+            stopReason: "torch_not_read_back",
+            placed: false,
+            alreadySatisfied: false,
+            actions: [{ actionId: "a-torch", status: "failed" }],
+            afterCaptureId: "cap-after",
+          });
+        },
+        async activatePortal() {
+          return capabilityResult({
+            status: "failed",
+            stopReason: "portal_not_activated",
+            portalAfter: null,
+            actions: [{ actionId: "a-portal", status: "failed" }],
+            afterCaptureId: "cap-after",
+          });
+        },
+      }) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const torchFailed = (await failedAfterTemplates
+    .find((entry) => entry.bindingKey === "minecraft-mineflayer/base/place_torch")!
+    .invoke({
+      operationId: "op-torch-fail-known",
+      inputs: { position, support: { x: 1, y: 63, z: 2 }, face: "up", authorization: { edit: true } },
+      reservedEffects: [],
+    })) as { receipt: { status: string; effectsKnown: boolean } };
+  assert.equal(torchFailed.receipt.status, "failed");
+  assert.equal(torchFailed.receipt.effectsKnown, true);
+
+  const portalFailed = (await failedAfterTemplates
+    .find((entry) => entry.bindingKey === "minecraft-mineflayer/base/activate_portal")!
+    .invoke({
+      operationId: "op-portal-fail-known",
+      inputs: {
+        frame: position,
+        expectedFrameBlock: "obsidian",
+        portalCell: { x: 1, y: 65, z: 2 },
+        expectedPortal: "nether_portal",
+        item: "flint_and_steel",
+      },
+      reservedEffects: [],
+    })) as { receipt: { status: string; effectsKnown: boolean } };
+  assert.equal(portalFailed.receipt.status, "failed");
+  assert.equal(portalFailed.receipt.effectsKnown, true);
 });

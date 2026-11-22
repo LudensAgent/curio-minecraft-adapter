@@ -13,9 +13,15 @@ import { approach, approachVisible, descend, swim } from "./movement.ts";
 import { driveVehicle, mountVehicle } from "./vehicle.ts";
 import { glide } from "./flight.ts";
 import { activatePortal, observePortal, traversePortal } from "./portal.ts";
-import { excavate, placeBlock, placeTorch, toolRequirement } from "./editing.ts";
+import { excavate, gather, pillar, placeBlock, placeTorch, toolRequirement } from "./editing.ts";
 import { fishOnce, holdItem, pickup } from "./interaction.ts";
-import { readDropFacts, readSupplyFacts, readVehicleFacts } from "./facts.ts";
+import {
+  findItem,
+  querySpatial,
+  readDropFacts,
+  readSupplyFacts,
+  readVehicleFacts,
+} from "./facts.ts";
 
 export type {
   MinecraftActivatePortalRequest,
@@ -45,8 +51,21 @@ export type {
   MinecraftExcavateRequest,
   MinecraftExcavateResult,
   MinecraftExcavationDirection,
+  MinecraftGatherRequest,
+  MinecraftGatherResult,
+  MinecraftPillarRequest,
+  MinecraftPillarResult,
+  MinecraftFindItemBackpackMatch,
+  MinecraftFindItemContainerMatch,
+  MinecraftFindItemRequest,
+  MinecraftFindItemResult,
+  MinecraftFindItemUnopenedContainer,
   MinecraftFishOnceRequest,
   MinecraftFishOnceResult,
+  MinecraftSpatialQueryAnchor,
+  MinecraftSpatialQueryCategory,
+  MinecraftSpatialQueryRequest,
+  MinecraftSpatialQueryResult,
   MinecraftGlideRequest,
   MinecraftGlideResult,
   MinecraftHoldItemRequest,
@@ -139,6 +158,8 @@ export function createMinecraftCapabilities(
     activatePortal: (request) => activatePortal(deps, asRequest(request)),
     traversePortal: (request) => traversePortal(deps, asRequest(request)),
     excavate: (request) => excavate(deps, asRequest(request)),
+    pillar: (request) => pillar(deps, asRequest(request)),
+    gather: (request) => gather(deps, asRequest(request)),
     placeBlock: (request) => placeBlock(deps, asRequest(request)),
     placeTorch: (request) => placeTorch(deps, asRequest(request)),
     toolRequirement: (request) => toolRequirement(deps, asRequest(request)),
@@ -148,6 +169,8 @@ export function createMinecraftCapabilities(
     pickup: (request) => pickup(deps, asRequest(request)),
     readSupplyFacts: (request) => readSupplyFacts(deps, asRequest(request)),
     readVehicleFacts: () => readVehicleFacts(deps),
+    findItem: (request) => findItem(deps, asRequest(request)),
+    querySpatial: (request) => querySpatial(deps, asRequest(request)),
   };
   return Object.freeze(capabilities);
 }

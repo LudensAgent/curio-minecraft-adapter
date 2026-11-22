@@ -32,10 +32,15 @@ export interface SegmentPlan {
   readonly expectedTo: MinecraftNavigationVec3;
   readonly transitions: readonly MinecraftRouteTransition[];
   /**
-   * Re-anchored absolute waypoints for a multi-cell same-height walk window,
-   * including turns. Absent for single move_step and non-walk plans.
+   * Re-anchored absolute waypoints for a multi-cell continuous walk window,
+   * including turns and (when enabled) 1-block step-up/step-down transitions.
+   * Absent for single move_step and non-walk plans.
    */
   readonly waypoints?: readonly MinecraftNavigationVec3[];
+  /** True when any transition in the waypoint window steps up 1 block. */
+  readonly hasStepUp?: boolean;
+  /** True when any transition in the waypoint window steps down 1 block. */
+  readonly hasStepDown?: boolean;
 }
 
 export interface TransitionDelta {
@@ -180,28 +185,51 @@ export function planSegment(
 }
 
 /**
- * Groups consecutive same-height unit walk transitions, including turns, into
- * one bounded window. Waypoints are re-anchored from the measured feet so the
- * window starts where the body actually is; the route's absolute connectivity
- * is still required between successive transitions.
+ * Groups consecutive unit walk transitions (and optionally 1-block step-up /
+ * step-down transitions), including turns, into one bounded window. Waypoints
+ * are re-anchored from the measured feet so the window starts where the body
+ * actually is; the route's absolute connectivity is still required between
+ * successive transitions.
  */
 export function planWalkWindow(
   route: Pick<MinecraftRouteSearchResult, "transitions">,
   actualFeet: MinecraftNavigationVec3,
   maxSegmentDistance: number,
-  maxCells: number
+  maxCells: number,
+  options?: { readonly allowElevationSteps?: boolean }
 ): SegmentPlan | null {
+  const allowElevation = options?.allowElevationSteps === true;
   const transitions: MinecraftRouteTransition[] = [];
   const waypoints: MinecraftNavigationVec3[] = [];
   let x = actualFeet.x;
+  let y = actualFeet.y;
   let z = actualFeet.z;
   let total = 0;
+  let hasStepUp = false;
+  let hasStepDown = false;
   for (const transition of route.transitions) {
     if (transitions.length >= maxCells) break;
-    if (transition.kind !== "walk") break;
+    const isSingleElevation =
+      allowElevation &&
+      (transition.kind === "step" ||
+        (transition.kind === "drop" &&
+          Math.abs(transition.to.y - transition.from.y) <= 1.05));
+    if (transition.kind !== "walk" && !isSingleElevation) break;
     if (segmentUnsupportedReason(transition) !== null) break;
     const delta = transitionDelta(transition);
     if (delta === null) break;
+    if (
+      transition.kind === "step" &&
+      (delta.dy <= 0 || delta.dy > 1.05)
+    ) {
+      break;
+    }
+    if (
+      transition.kind === "drop" &&
+      (delta.dy >= 0 || delta.dy < -1.05)
+    ) {
+      break;
+    }
     const previous = transitions[transitions.length - 1];
     if (
       previous !== undefined &&
@@ -214,10 +242,13 @@ export function planWalkWindow(
     const length = Math.hypot(delta.dx, delta.dz);
     if (total + length > maxSegmentDistance + 1e-9) break;
     x += delta.dx;
+    y += delta.dy;
     z += delta.dz;
     total += length;
+    if (transition.kind === "step") hasStepUp = true;
+    if (transition.kind === "drop") hasStepDown = true;
     transitions.push(transition);
-    waypoints.push(vec(x, actualFeet.y, z));
+    waypoints.push(vec(x, y, z));
   }
   if (transitions.length === 0) return null;
   return Object.freeze({
@@ -228,6 +259,8 @@ export function planWalkWindow(
     expectedTo: waypoints[waypoints.length - 1]!,
     transitions: Object.freeze(transitions),
     waypoints: Object.freeze(waypoints),
+    ...(hasStepUp ? { hasStepUp: true } : {}),
+    ...(hasStepDown ? { hasStepDown: true } : {}),
   });
 }
 

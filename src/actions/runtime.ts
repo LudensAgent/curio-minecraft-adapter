@@ -18,8 +18,10 @@ import {
   executeLook,
   executeMineCell,
   executeMoveStep,
+  executePillarStep,
   executePlaceCell,
   executePressKeys,
+  executeRespawn,
   executeUseItem,
   executeUseItemHold,
   executeWalkWaypoints,
@@ -65,6 +67,7 @@ import type {
   MinecraftEnchantActionRequest,
   MinecraftFurnaceActionRequest,
   MinecraftMergeActionRequest,
+  MinecraftRespawnActionRequest,
   MinecraftTossActionRequest,
   MinecraftTradeActionRequest,
   MinecraftTransferActionRequest,
@@ -126,7 +129,7 @@ export interface MinecraftActionRuntime {
   writeContext(): MinecraftActionWriteContext | null;
 }
 
-const MAX_TIMEOUT_MS = 60_000;
+const MAX_TIMEOUT_MS = 120_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_DIAGNOSTICS = 32;
 const MAX_EVENT_REFS = 32;
@@ -361,13 +364,30 @@ export function createMinecraftActionRuntime(
       );
     }
 
+    if (
+      request.actionType !== "respawn" &&
+      (bot.isAlive === false ||
+        (typeof bot.health === "number" &&
+          Number.isFinite(bot.health) &&
+          bot.health <= 0))
+    ) {
+      return baseReceipt(
+        actionId,
+        request,
+        contextAtCall,
+        "rejected",
+        "player_dead",
+        `${request.actionType} rejected: player is dead (health=0); call player.respawn first`
+      );
+    }
+
     const acceptedAt = options.now();
     const controller = new AbortController();
     const action: ActiveAction = {
       actionId,
       actionType: request.actionType,
       controller,
-      permit: permitScope.create(actionId),
+      permit: permitScope.create(actionId, request.actionType),
       cause: null,
       lease: null,
       environmentDiagnosticRecorded: false,
@@ -784,6 +804,19 @@ export function createMinecraftActionRuntime(
         ),
         (execution) => executePlaceCell(execution, request)
       ),
+    pillarStep: (request) =>
+      run(
+        requestFor(
+          "pillar_step",
+          null,
+          {
+            item: request.item,
+            inventorySlot: request.inventorySlot,
+          },
+          request
+        ),
+        (execution) => executePillarStep(execution, request)
+      ),
     interact: (request) =>
       run(
         requestFor(
@@ -850,6 +883,11 @@ export function createMinecraftActionRuntime(
       run(
         requestFor("dismount", null, {}, request),
         (execution) => executeDismount(execution)
+      ),
+    respawn: (request: MinecraftRespawnActionRequest) =>
+      run(
+        requestFor("respawn", null, {}, request),
+        (execution) => executeRespawn(execution)
       ),
     windowClick: (request: MinecraftWindowClickActionRequest) =>
       run(

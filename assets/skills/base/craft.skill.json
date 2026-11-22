@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Execute the caller-specified crafting recipe the requested number of times, optionally at an exact crafting table. Materials and slots are not chosen.",
+    "description": "Execute the caller-specified crafting recipe the requested number of times, optionally at an exact crafting table and optional destination slot (omitting destination uses the first empty/stackable player slot). Recipes and materials are never substituted.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.craft.recipe.input",
       "version": "1"

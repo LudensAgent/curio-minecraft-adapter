@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "spatial.query",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Read-only query over the Agent's own persisted 3D spatial memory of previously observed stations (crafting tables, furnaces), containers (chests), and resources (ores, logs) across distances, with distance and staleness facts. Never scans unseen blocks or chooses destinations.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.spatial.query.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.spatial.query.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.spatial_query",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/spatial_query",
+    "implementationId": "minecraft.base.spatial_query",
+    "implementationVersion": "1.0.0"
+  }
+}

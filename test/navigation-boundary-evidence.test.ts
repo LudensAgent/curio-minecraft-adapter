@@ -144,6 +144,19 @@ const CELL_CASES: readonly CellCase[] = [
     includes: ["-848,87,-150", "-848,88,-150", "-847,87,-149", "-847,88,-149"],
     length: 15,
   },
+  {
+    name: "fractional body footprint with supportColumn preserves minY across overhang columns",
+    boundary: boundary(
+      { x: -791.15, y: 99, z: -168.85 },
+      { x: -792.15, y: 99, z: -168.85 },
+      "UNKNOWN",
+      { minY: 95, maxY: 100 }
+    ),
+    bearing: { x: -1, z: 0 },
+    corridor: { origin: { x: -791.15, y: 99, z: -168.85 }, maxLateral: 4 },
+    includes: ["-793,95,-169", "-793,95,-170", "-792,95,-169", "-792,95,-170"],
+    length: MAX_BOUNDARY_OBSERVATION_CELLS,
+  },
 ];
 
 test("boundary observation cell sets are bounded and complete", () => {

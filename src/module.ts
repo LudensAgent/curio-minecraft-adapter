@@ -55,9 +55,18 @@ import {
   createMinecraftBaseTemplates,
   type MinecraftBaseTemplate,
 } from "./base/templates.ts";
-import type { MinecraftActionPort } from "./actions/types.ts";
-import type { MinecraftBaseActionImplementation } from "./operations/port.ts";
-import { mapMinecraftSnapshotToBatches } from "./observations/intake.ts";
+import type {
+  MinecraftActionPort,
+  MinecraftActionResult,
+} from "./actions/types.ts";
+import type {
+  MinecraftBaseActionImplementation,
+  MinecraftBaseActionOutcome,
+} from "./operations/port.ts";
+import {
+  mapContainerFactsToBatches,
+  mapMinecraftSnapshotToBatches,
+} from "./observations/intake.ts";
 import {
   createMinecraftSpatialMemory,
   MINECRAFT_SPATIAL_FRAME_ID,
@@ -106,6 +115,10 @@ import {
   type MinecraftSoundDistanceBand,
   type MinecraftSoundSignal,
 } from "./perception/sound.ts";
+import {
+  MinecraftProgressionTracker,
+  type MinecraftProgressionSummary,
+} from "./perception/progression.ts";
 import {
   bindSpatialSourceContext,
   ingestVisionBatch,
@@ -536,7 +549,7 @@ function templateFor(
 function bindImplementations(
   entries: readonly BaseSkillImplementation[],
   templates: readonly MinecraftBaseTemplate[],
-  onSettled?: () => void
+  onSettled?: (receipt?: MinecraftActionResult) => void
 ): readonly MinecraftBaseActionImplementation[] {
   return entries.map((entry) => {
     const template = templateFor(templates, entry.identity);
@@ -549,10 +562,12 @@ function bindImplementations(
         ? {}
         : { validateInputs: template.validateInputs }),
       async invoke(request) {
+        let outcome: MinecraftBaseActionOutcome | undefined;
         try {
-          return await template.invoke(request);
+          outcome = await template.invoke(request);
+          return outcome;
         } finally {
-          onSettled?.();
+          onSettled?.(outcome?.receipt);
         }
       },
     };
@@ -588,6 +603,8 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
   readPerceptionSummary(): MinecraftPerceptionSummary;
   /** Fresh, in-scope entity and sound evidence for one Run. */
   readRunObservations(): readonly AdapterRunObservation[];
+  /** Observed Minecraft milestone and advancement progress facts. */
+  readProgression(): MinecraftProgressionSummary;
   /** Entity scan and sound buffer diagnostics. */
   readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics;
 }
@@ -606,6 +623,7 @@ class Host implements MinecraftAdapterHost {
   private readonly spatialAnchors: Map<string, SpatialFeet>;
   private spatialFeet: SpatialFeet | null = null;
   private spatialKeys: string[] = [];
+  private readonly syncedContainerFacts = new Map<string, number>();
   private readonly clock: () => number;
   private spatial: MinecraftSpatialMemory | undefined;
   private readonly source: GameEventSource;
@@ -613,6 +631,7 @@ class Host implements MinecraftAdapterHost {
   private readonly observationListeners = new Set<
     (batch: WorldObservationBatch) => void
   >();
+  private readonly progression = new MinecraftProgressionTracker();
   private owner: MinecraftAdapter;
   private unsubscribeOwner: (() => void) | null = null;
   private initializeAttempt: Promise<void> | null = null;
@@ -827,6 +846,7 @@ class Host implements MinecraftAdapterHost {
         body: this.owner,
         spatial,
         now: this.clock,
+        continuousElevation: true,
       });
       return navigationValue;
     };
@@ -862,7 +882,15 @@ class Host implements MinecraftAdapterHost {
     const implementations = bindImplementations(
       this.input.baseImplementations.entries,
       templates,
-      () => {
+      (receipt) => {
+        if (
+          receipt !== undefined &&
+          this.spatial !== undefined &&
+          this.spatialReady &&
+          !this.closed
+        ) {
+          void this.spatial.ingestActionResult(receipt).catch(() => undefined);
+        }
         if (this.connected && !this.closed) {
           this.scheduleSnapshot();
         }
@@ -903,6 +931,7 @@ class Host implements MinecraftAdapterHost {
               }),
         },
         baseImplementations: implementations,
+        containerLedgerPath: join(this.input.dataDir, "container-ledger.json"),
         ...(this.options.containerFactStaleMs === undefined
           ? {}
           : { containerFactStaleMs: this.options.containerFactStaleMs }),
@@ -924,6 +953,26 @@ class Host implements MinecraftAdapterHost {
       }
       if (type === "connection.dimension_changed") {
         this.scheduleVisibilityRestart();
+        const facts =
+          typeof raw === "object" && raw !== null && "facts" in raw
+            ? (raw as { facts?: { to?: unknown } }).facts
+            : undefined;
+        if (typeof facts?.to === "string") {
+          this.progression.observeDimension(facts.to, this.clock());
+        }
+      }
+      if (type === "chat.message") {
+        const facts =
+          typeof raw === "object" && raw !== null && "facts" in raw
+            ? (raw as { facts?: { username?: unknown; text?: unknown } }).facts
+            : undefined;
+        if (facts?.username === null && typeof facts.text === "string") {
+          this.progression.observeSystemMessage(
+            facts.text,
+            this.connection.username,
+            this.clock()
+          );
+        }
       }
       for (const listener of this.listeners) {
         listener(raw);
@@ -942,7 +991,9 @@ class Host implements MinecraftAdapterHost {
     queueMicrotask(() => {
       this.snapshotScheduled = false;
       try {
-        this.publishSnapshot(this.owner.captureSnapshot());
+        this.publishSnapshot(
+          this.owner.captureSnapshot({ includeNotableBlockObservations: true })
+        );
       } catch {
         // Keep the event path and lifecycle intact; the next snapshot may
         // succeed once the connection state is readable again.
@@ -991,7 +1042,9 @@ class Host implements MinecraftAdapterHost {
         await this.attachOwnerEvents();
         this.connected = true;
         this.markHealth("ready");
-        const snapshot = owner.captureSnapshot();
+        const snapshot = owner.captureSnapshot({
+          includeNotableBlockObservations: true,
+        });
         if (this.spatial !== undefined && this.spatialReady) {
           await this.spatial.ingestSnapshot(snapshot);
         }
@@ -1600,6 +1653,10 @@ class Host implements MinecraftAdapterHost {
     return Object.freeze(observations);
   }
 
+  readProgression(): MinecraftProgressionSummary {
+    return this.progression.readSummary(this.clock());
+  }
+
   readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics {
     return Object.freeze({
       entitiesEnabled: this.entityOptions !== undefined,
@@ -1763,16 +1820,50 @@ class Host implements MinecraftAdapterHost {
   }
 
   private publishSnapshot(snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>): void {
+    this.progression.observeSnapshot(snapshot);
     this.updateSpatialAnchor(snapshot);
+    if (
+      this.spatial !== undefined &&
+      this.spatialReady &&
+      !this.closed &&
+      snapshot.onlineState === "online"
+    ) {
+      void this.spatial.ingestSnapshot(snapshot).catch(() => undefined);
+    }
+    const worldIdentity = {
+      worldId: this.input.worldIdentity.worldId,
+      generation: this.input.worldIdentity.generation,
+      adapterId: snapshot.sourceId,
+    };
+    const recordedAt = this.clock();
     const batches = mapMinecraftSnapshotToBatches(snapshot, {
-      world: {
-        worldId: this.input.worldIdentity.worldId,
-        generation: this.input.worldIdentity.generation,
-        adapterId: snapshot.sourceId,
-      },
-      recordedAt: this.clock(),
+      world: worldIdentity,
+      recordedAt,
     });
-    for (const batch of batches) {
+    const freshContainers = this.owner
+      .readContainerFacts()
+      .filter((fact) => {
+        const key = `${fact.dimension}:${fact.position.x},${fact.position.y},${fact.position.z}`;
+        const prev = this.syncedContainerFacts.get(key);
+        if (prev !== undefined && prev >= fact.observedAt) return false;
+        this.syncedContainerFacts.set(key, fact.observedAt);
+        if (this.spatial !== undefined && this.spatialReady && !this.closed) {
+          try {
+            this.spatial.ingestContainerFact(fact);
+          } catch {
+            // Keep WorldModel delivery intact if spatial anchor sync fails.
+          }
+        }
+        return true;
+      });
+    const containerBatches =
+      freshContainers.length === 0
+        ? []
+        : mapContainerFactsToBatches(freshContainers, {
+            world: worldIdentity,
+            recordedAt,
+          });
+    for (const batch of [...batches, ...containerBatches]) {
       for (const listener of this.observationListeners) {
         listener(batch);
       }
@@ -1842,15 +1933,18 @@ class Host implements MinecraftAdapterHost {
       // Core renders only these slots and omits any missing fact.
       stateSnapshot: {
         selfSubject: { kind: "object", id: "minecraft:player" },
-        fields: {
-          position: "self.position",
-          dimension: "environment.dimension",
-          health: "self.health",
-          food: "self.food",
-          held: "self.held_item",
-          inventory: "inventory.summary",
-          nearby: "nearby.summary",
-        },
+        fields: Object.assign(
+          {
+            position: "self.position",
+            dimension: "environment.dimension",
+            health: "self.health",
+            food: "self.food",
+            held: "self.held_item_summary",
+            inventory: "inventory.summary",
+            nearby: "nearby.summary",
+          },
+          { status: "self.status_summary" }
+        ),
       },
     };
   }

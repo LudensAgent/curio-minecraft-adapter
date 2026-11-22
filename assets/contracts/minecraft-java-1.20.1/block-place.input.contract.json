@@ -79,6 +79,8 @@
     },
     "optional": [
       "inventorySlot",
+      "support",
+      "face",
       "expectedPlacedBlock",
       "timeoutMs"
     ]

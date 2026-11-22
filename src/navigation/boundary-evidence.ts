@@ -214,8 +214,9 @@ export function boundaryObservationCells(
   // The far stance decides whether the searched edge is open at all.
   addStance(to);
 
-  // When the boundary carries fractional feet coordinates, the 0.6-wide body
-  // AABB can overhang into adjacent/diagonal corner columns beyond floor(to).
+  // Collect any overhanging footprint columns when the boundary carries
+  // fractional feet coordinates (0.6-wide body AABB overhangs adjacent cells).
+  const overhangColumns: { readonly x: number; readonly z: number }[] = [];
   if (!Number.isInteger(boundary.to.x) || !Number.isInteger(boundary.to.z)) {
     const halfWidth = 0.3;
     const eps = 1e-9;
@@ -226,9 +227,27 @@ export function boundaryObservationCells(
     for (let cx = minX; cx <= maxX; cx += 1) {
       for (let cz = minZ; cz <= maxZ; cz += 1) {
         if (cx === to.x && cz === to.z) continue;
-        addStance({ x: cx, y: to.y, z: cz });
+        overhangColumns.push({ x: cx, z: cz });
       }
     }
+  }
+
+  // A boundary without a support surface needs the scanned column bottom
+  // (minY = fromY - maxDrop - 1) across the body footprint before spending the
+  // remaining 16-cell budget on beyond/side probes.
+  if (boundary.supportColumn !== undefined) {
+    const { minY, maxY } = boundary.supportColumn;
+    add({ x: to.x, y: minY, z: to.z });
+    for (const col of overhangColumns) {
+      add({ x: col.x, y: minY, z: col.z });
+    }
+    for (let y = maxY; y > minY; y -= 1) {
+      add({ x: to.x, y, z: to.z });
+    }
+  }
+
+  for (const col of overhangColumns) {
+    addStance({ x: col.x, y: to.y, z: col.z });
   }
 
   // One stance beyond the boundary: this is the cell the old frontier probe
@@ -241,18 +260,6 @@ export function boundaryObservationCells(
     z: to.z + step.z,
   };
   if (withinCorridor(beyond, corridor, bearing)) addStance(beyond);
-
-  // A boundary without a support surface needs the entire scanned column,
-  // bounded to the remaining slots.
-  if (boundary.supportColumn !== undefined) {
-    for (
-      let y = boundary.supportColumn.maxY;
-      y >= boundary.supportColumn.minY;
-      y -= 1
-    ) {
-      add({ x: to.x, y, z: to.z });
-    }
-  }
 
   // Side columns catch a detour around a known blocker without changing the
   // delegated bearing.

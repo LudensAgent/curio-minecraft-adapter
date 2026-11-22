@@ -53,6 +53,7 @@ export const BASE_VALID_INPUTS: Readonly<
     length: 2,
     authorization: { edit: true, maxActions: 4 },
     tool: { item: "iron_pickaxe", inventorySlot: 0 },
+    stopOnBlocks: ["iron_ore"],
   },
   "minecraft-mineflayer/base/dig_block": {
     position: CELL,
@@ -248,6 +249,18 @@ export const BASE_VALID_INPUTS: Readonly<
     item: "flint_and_steel",
     inventorySlot: 0,
   },
+  "minecraft-mineflayer/base/pillar": {
+    item: "cobblestone",
+    inventorySlot: 36,
+    steps: 2,
+  },
+  "minecraft-mineflayer/base/gather": {
+    block: "oak_log",
+    count: 3,
+    maxRadius: 10,
+    tool: { item: "stone_axe", inventorySlot: 36 },
+    collectDrops: true,
+  },
   "minecraft-mineflayer/base/traverse_portal": {
     entrance: CELL,
     expectedBlock: "nether_portal",
@@ -274,6 +287,9 @@ export const BASE_VALID_INPUTS: Readonly<
   "minecraft-mineflayer/base/dismount": {
     timeoutMs: 1_000,
   },
+  "minecraft-mineflayer/base/respawn": {
+    timeoutMs: 1_000,
+  },
   "minecraft-mineflayer/base/drive_vehicle": {
     route: [FEET],
     arrivalRadius: 1,
@@ -297,5 +313,16 @@ export const BASE_VALID_INPUTS: Readonly<
     mode: 0,
     expectedItem: ITEM,
     timeoutMs: 1_000,
+  },
+  "minecraft-mineflayer/base/find_item": {
+    item: "iron_ingot",
+    count: 3,
+    maxContainers: 10,
+  },
+  "minecraft-mineflayer/base/spatial_query": {
+    category: "station",
+    query: "crafting_table",
+    maxDistance: 128,
+    limit: 16,
   },
 };

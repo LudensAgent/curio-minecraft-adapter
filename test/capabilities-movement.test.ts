@@ -464,3 +464,18 @@ test("surface never completes after leaving the water or drifting beyond the dis
   assert.equal(drifted.status, "partial");
   assert.equal(drifted.stopReason, "distance_budget");
 });
+
+test("approach notes vertical offset when horizontal near-arrival succeeds at a different Y", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+  });
+  const navigation = stubNavigation(body, { moveTo: { x: 0.5, y: 64, z: 0.5 } });
+  const result = await capabilities(body, { navigation }).approach({
+    delegationId: "approach-high",
+    target: { kind: "cell", position: { x: 0, y: 74, z: 0 } },
+    arrival: { kind: "near", radius: 2, metric: "horizontal" },
+  });
+  assert.equal(result.status, "completed");
+  assert.match(result.summary, /position=0\.5,64\.0,0\.5/);
+  assert.match(result.summary, /vertical offset to target\.y=74 is \+10\.0 blocks/);
+});

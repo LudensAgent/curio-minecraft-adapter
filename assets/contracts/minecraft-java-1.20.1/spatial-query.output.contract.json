@@ -1,0 +1,103 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.spatial.query.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "category": {
+        "type": "string"
+      },
+      "query": {
+        "type": "string"
+      },
+      "dimension": {
+        "type": "string"
+      },
+      "truncated": {
+        "type": "boolean"
+      },
+      "anchors": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "category": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "distance": {
+              "type": "number"
+            },
+            "observedAt": {
+              "type": "number"
+            },
+            "stale": {
+              "type": "boolean"
+            }
+          },
+          "optional": [
+            "distance"
+          ]
+        },
+        "maxItems": 32
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "query",
+      "stopReason",
+      "summary"
+    ]
+  }
+}

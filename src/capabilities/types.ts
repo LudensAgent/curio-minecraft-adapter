@@ -8,10 +8,16 @@
  * not a second navigation/operation system.
  */
 
+import type { MinecraftActionPort, MinecraftActionResult } from "../actions/types.ts";
+import type { MinecraftContainerFact } from "../inventory/types.ts";
 import type {
-  MinecraftActionPort,
-  MinecraftActionResult,
-} from "../actions/types.ts";
+  SpatialAnchorSearchQuery,
+  SpatialAnchorSearchResult,
+} from "../spatial/memory.ts";
+import type {
+  SpatialFactsContext,
+  SpatialScope,
+} from "@ludens/cognitive-resources/spatial/contracts";
 import type { MinecraftBlockReadResult } from "../perception/blocks.ts";
 import type {
   MinecraftBlockPosition,
@@ -87,7 +93,8 @@ export type MinecraftCapabilityActions = Pick<
   | "hitEntity"
   | "equip"
   | "dismount"
->;
+> &
+  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep">>;
 
 export interface MinecraftCapabilityIdentity {
   readonly worldIdentity: string;
@@ -103,6 +110,15 @@ export interface MinecraftCapabilityBody {
   captureSnapshot(options?: MinecraftSnapshotOptions): Snapshot;
   readEnvironmentIdentity(): MinecraftCapabilityIdentity;
   readBlocks(positions: readonly MinecraftBlockPosition[]): MinecraftBlockReadResult;
+  /** Optional bounded read-only scan of already-loaded blocks matching an exact name. */
+  findObservedBlocks?(request: {
+    readonly block: string;
+    readonly center: MinecraftBlockPosition;
+    readonly maxRadius: number;
+    readonly maxResults: number;
+  }): readonly MinecraftBlockPosition[];
+  /** Optional host-owned container contents ledger (only containers opened/operated by the Agent). */
+  readContainerFacts?(): readonly MinecraftContainerFact[];
 }
 
 /**
@@ -116,6 +132,11 @@ export interface MinecraftCapabilitySpatialPort {
     readonly accepted?: number;
     readonly gaps?: number;
   }>;
+  createScope?(spaceId: string): SpatialScope;
+  searchAnchors?(
+    query: SpatialAnchorSearchQuery,
+    context: SpatialFactsContext
+  ): Promise<SpatialAnchorSearchResult>;
 }
 
 /** The narrow B09 surface approach may delegate to. */
@@ -417,7 +438,18 @@ export interface MinecraftExcavateRequest {
   readonly authorization: MinecraftEditAuthorization;
   /** Exact tool; the adapter never selects a replacement. */
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  /**
+   * Optional caller-specified block names (e.g. `["iron_ore", "diamond_ore"]`).
+   * When any such block is physically exposed in or immediately adjacent to the
+   * excavated column, excavation stops cleanly and reports its coordinates.
+   */
+  readonly stopOnBlocks?: readonly string[];
   readonly signal?: AbortSignal;
+}
+
+export interface MinecraftExposedBlockFact {
+  readonly block: string;
+  readonly position: MinecraftBlockPosition;
 }
 
 export interface MinecraftExcavateResult extends MinecraftCapabilityResultBase {
@@ -428,6 +460,8 @@ export interface MinecraftExcavateResult extends MinecraftCapabilityResultBase {
   readonly planned: number;
   readonly residual: number;
   readonly lastBlock: string | null;
+  /** Notable physically exposed blocks observed adjacent to the excavated shaft. */
+  readonly exposedBlocks?: readonly MinecraftExposedBlockFact[];
 }
 
 export interface MinecraftPlaceBlockRequest {
@@ -464,6 +498,49 @@ export interface MinecraftPlaceTorchResult extends MinecraftCapabilityResultBase
   readonly alreadySatisfied: boolean;
   readonly placed: boolean;
   readonly consumed: number | null;
+}
+
+export interface MinecraftPillarRequest {
+  /** Exact placeable block item name; never auto-chosen by the adapter. */
+  readonly item: string;
+  /** Exact inventory slot containing `item`, optional unless disambiguating stacks. */
+  readonly inventorySlot?: number;
+  /** Number of vertical pillar steps to attempt (1-4, default 1). */
+  readonly steps?: number;
+  readonly authorization: MinecraftEditAuthorization;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftPillarResult extends MinecraftCapabilityResultBase {
+  readonly item: string;
+  readonly requestedSteps: number;
+  readonly stepsCompleted: number;
+  readonly placedCells: readonly MinecraftBlockPosition[];
+  readonly endPosition: MinecraftCapabilityVec3 | null;
+  readonly consumed: number | null;
+}
+
+export interface MinecraftGatherRequest {
+  /** Exact target block name (e.g. "birch_log", "stone", "iron_ore"); never auto-chosen. */
+  readonly block: string;
+  /** Target number of blocks to mine (1-16, default 1). */
+  readonly count?: number;
+  /** Horizontal/3D search radius of already-loaded blocks around the player (1-16, default 10). */
+  readonly maxRadius?: number;
+  /** Exact tool to equip before mining; never auto-chosen or substituted. */
+  readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  /** Whether to perform bounded pickup of drops near each mined block (default true). */
+  readonly collectDrops?: boolean;
+  readonly authorization: MinecraftEditAuthorization;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftGatherResult extends MinecraftCapabilityResultBase {
+  readonly block: string;
+  readonly requestedCount: number;
+  readonly minedCount: number;
+  readonly minedCells: readonly MinecraftBlockPosition[];
+  readonly collectedItems: Readonly<Record<string, number>>;
 }
 
 export type MinecraftToolClass = "pickaxe" | "axe" | "shovel" | "hoe" | "shears" | "none";
@@ -592,6 +669,85 @@ export interface MinecraftSupplyFactsResult {
   readonly facts: readonly MinecraftSupplyFact[];
 }
 
+export interface MinecraftFindItemRequest {
+  /** Item name or substring to match (case-insensitive). */
+  readonly item: string;
+  /** Optional target count used only to compute sufficiency facts. */
+  readonly count?: number;
+  /** Maximum matching containers to return (1-32, default 10). */
+  readonly maxContainers?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftFindItemBackpackMatch {
+  readonly item: string;
+  readonly count: number;
+  readonly slots: readonly number[];
+}
+
+export interface MinecraftFindItemContainerMatch {
+  readonly blockName: string;
+  readonly position: MinecraftBlockPosition;
+  readonly dimension: string;
+  readonly distance: number | null;
+  readonly count: number;
+  readonly items: readonly { readonly item: string; readonly count: number }[];
+  readonly stale: boolean;
+  readonly observedAt: number;
+  readonly sufficient?: boolean;
+}
+
+export interface MinecraftFindItemUnopenedContainer {
+  readonly label: string;
+  readonly position: MinecraftBlockPosition;
+  readonly distance: number | null;
+  readonly stale: boolean;
+  readonly observedAt: number;
+}
+
+export interface MinecraftFindItemResult extends MinecraftCapabilityResultBase {
+  readonly query: string;
+  readonly requestedCount: number | null;
+  readonly backpackCount: number | null;
+  readonly backpackMatches: readonly MinecraftFindItemBackpackMatch[];
+  readonly knownContainerTotal: number;
+  readonly otherDimensionContainerTotal: number;
+  readonly containers: readonly MinecraftFindItemContainerMatch[];
+  readonly unopenedContainers: readonly MinecraftFindItemUnopenedContainer[];
+}
+
+export type MinecraftSpatialQueryCategory =
+  | "all"
+  | "station"
+  | "container"
+  | "resource"
+  | "place";
+
+export interface MinecraftSpatialQueryRequest {
+  readonly category?: MinecraftSpatialQueryCategory;
+  readonly query?: string;
+  readonly maxDistance?: number;
+  readonly limit?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftSpatialQueryAnchor {
+  readonly category: "station" | "container" | "resource" | "place";
+  readonly label: string;
+  readonly position: MinecraftBlockPosition;
+  readonly distance: number | null;
+  readonly observedAt: number;
+  readonly stale: boolean;
+}
+
+export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBase {
+  readonly category: MinecraftSpatialQueryCategory;
+  readonly query: string | null;
+  readonly dimension: string;
+  readonly truncated: boolean;
+  readonly anchors: readonly MinecraftSpatialQueryAnchor[];
+}
+
 /* --------------------------------------------------------------- capability */
 
 export interface MinecraftCapabilities {
@@ -613,6 +769,8 @@ export interface MinecraftCapabilities {
     request: MinecraftTraversePortalRequest
   ) => Promise<MinecraftTraversePortalResult>;
   readonly excavate: (request: MinecraftExcavateRequest) => Promise<MinecraftExcavateResult>;
+  readonly pillar: (request: MinecraftPillarRequest) => Promise<MinecraftPillarResult>;
+  readonly gather: (request: MinecraftGatherRequest) => Promise<MinecraftGatherResult>;
   readonly placeBlock: (request: MinecraftPlaceBlockRequest) => Promise<MinecraftPlaceBlockResult>;
   readonly placeTorch: (request: MinecraftPlaceTorchRequest) => Promise<MinecraftPlaceTorchResult>;
   readonly toolRequirement: (
@@ -626,6 +784,10 @@ export interface MinecraftCapabilities {
     readonly needs: readonly { readonly item: string; readonly count: number }[];
   }) => MinecraftSupplyFactsResult;
   readonly readVehicleFacts: () => MinecraftVehicleResult;
+  readonly findItem: (request: MinecraftFindItemRequest) => Promise<MinecraftFindItemResult>;
+  readonly querySpatial: (
+    request: MinecraftSpatialQueryRequest
+  ) => Promise<MinecraftSpatialQueryResult>;
 }
 
 export type {

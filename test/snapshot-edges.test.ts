@@ -384,7 +384,7 @@ test("entity samples skip malformed ids and positions and keep unknown fields ex
 
 test("the observation budget bounds entity sampling before the L5 batch limit", () => {
   const entities: Record<string, unknown> = {};
-  for (let index = 0; index < 64; index += 1) {
+  for (let index = 0; index < 72; index += 1) {
     entities[String(index)] = {
       id: index,
       name: `mob_${index}`,
@@ -408,9 +408,7 @@ test("the observation budget bounds entity sampling before the L5 batch limit", 
         observation.subject.kind === "entity" ? observation.subject.entityId : ""
       )
   );
-  // B10 adds five fixed self facts (water/lava/elytra/vehicle/held item) before
-  // the entity budget, so each capture can hold one fewer entity.
-  assert.equal(entityIds.size, 43);
+  assert.equal(entityIds.size, 64);
   assert.equal(snapshot.scope.truncated, true);
   assert.equal(snapshot.completeness, "partial");
 });
@@ -721,4 +719,61 @@ test("missing cursor helpers stay unknown while the other cursor sample still wo
   );
   assert.equal(withoutEntityCursor.get("view.target_entity")?.status, "unknown");
   assert.equal(withoutEntityCursor.get("view.target_block")?.status, "observed");
+});
+
+test("cursor block hit does not suppress full block_state sampling in nav ring or sampleCells", () => {
+  const targetPos = { x: 1, y: 65, z: 0 };
+  const blockWithProps = (name: string, x: number, y: number, z: number) => ({
+    name,
+    position: { x, y, z },
+    getProperties: () => ({}),
+  });
+  const snapshot = captureMinecraftSnapshot(
+    baseInput({
+      bot: {
+        ...(baseInput().bot as object),
+        blockAt: (position) =>
+          blockWithProps("stone", position.x, position.y, position.z),
+        blockAtCursor: () => blockWithProps("stone", targetPos.x, targetPos.y, targetPos.z),
+      },
+      options: {
+        navigationSampleRadius: 1,
+        sampleCells: [targetPos],
+      },
+    })
+  );
+  const obs = byKey(snapshot.observations);
+  assert.equal(obs.get("view.target_block")?.value?.type, "json");
+  const navSample = obs.get(`world.nav_block.${targetPos.x},${targetPos.y},${targetPos.z}`);
+  assert.equal(navSample?.value?.type, "json");
+  if (navSample?.value?.type === "json") {
+    assert.equal(navSample.value.schemaId, "minecraft.block_state.v1");
+  }
+
+  // Also verify explicit sampleCells without navigationSampleRadius still emits block_state.v1
+  const exactOnly = byKey(
+    captureMinecraftSnapshot(
+      baseInput({
+        bot: {
+          ...(baseInput().bot as object),
+          blockAt: (position) =>
+            blockWithProps("stone", position.x, position.y, position.z),
+          blockAtCursor: () => blockWithProps("stone", targetPos.x, targetPos.y, targetPos.z),
+        },
+        options: {
+          sampleCells: [targetPos],
+        },
+      })
+    ).observations
+  );
+  const exactSample = exactOnly.get(`world.sample_block.${targetPos.x},${targetPos.y},${targetPos.z}`);
+  assert.equal(exactSample?.value?.type, "json");
+  if (exactSample?.value?.type === "json") {
+    assert.equal(exactSample.value.schemaId, "minecraft.block_state.v1");
+  }
+  const statusVal = exactOnly.get("self.status_summary")?.value;
+  assert.equal(statusVal?.type, "string");
+  if (statusVal?.type === "string") {
+    assert.match(statusVal.value, /looking_at=stone@\(1,65,0\)/);
+  }
 });

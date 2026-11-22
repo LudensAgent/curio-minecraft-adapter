@@ -735,7 +735,7 @@ test("swim and excavate stop on a lost position between iterations", async () =>
   const digBody = flat({
     blockAt: (x, y, z) =>
       y === 64 && x >= 1 && x <= 2 && z === 0 ? "dirt" : y <= 63 ? "stone" : "air",
-    positionUnknownAt: 3,
+    positionUnknownAt: 2,
   });
   const digResult = await capabilities(digBody).excavate({
     direction: "E",

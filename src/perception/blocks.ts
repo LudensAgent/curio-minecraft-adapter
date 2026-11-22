@@ -17,6 +17,221 @@ import type {
 
 export const MAX_BLOCK_READS = 32;
 
+const NON_OPAQUE_OCCLUSION_BLOCKS: ReadonlySet<string> = new Set([
+  "air",
+  "cave_air",
+  "void_air",
+  "water",
+  "flowing_water",
+  "torch",
+  "wall_torch",
+  "soul_torch",
+  "soul_wall_torch",
+  "redstone_torch",
+  "redstone_wall_torch",
+  "lantern",
+  "soul_lantern",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "dead_bush",
+  "vine",
+  "glow_lichen",
+  "snow",
+  "ladder",
+  "scaffolding",
+  "cobweb",
+  "rail",
+  "powered_rail",
+  "detector_rail",
+  "activator_rail",
+  "sugar_cane",
+  "kelp",
+  "kelp_plant",
+  "seagrass",
+  "tall_seagrass",
+  "tripwire",
+  "tripwire_hook",
+  "string",
+  "lever",
+  "glass",
+  "glass_pane",
+  "iron_bars",
+  "chain",
+  "bamboo",
+  "bamboo_sapling",
+  "dandelion",
+  "poppy",
+  "blue_orchid",
+  "allium",
+  "azure_bluet",
+  "oxeye_daisy",
+  "cornflower",
+  "lily_of_the_valley",
+  "sunflower",
+  "lilac",
+  "rose_bush",
+  "peony",
+  "red_mushroom",
+  "brown_mushroom",
+  "crimson_fungus",
+  "warped_fungus",
+  "torchflower",
+  "pitcher_plant",
+  "sweet_berry_bush",
+  "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
+  "nether_wart",
+  "redstone_wire",
+]);
+
+const FACE_NORMALS: ReadonlyArray<readonly [number, number, number]> = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+];
+
+/**
+ * Returns true when a block occludes physical line of sight (solid opaque
+ * terrain, rock, ores, wood, etc.). Non-opaque air, fluids, foliage, glass,
+ * torches, and thin attachments let sight pass through.
+ */
+export function isOpaqueOcclusionBlock(name: string): boolean {
+  if (NON_OPAQUE_OCCLUSION_BLOCKS.has(name)) return false;
+  if (name === "tinted_glass") return true;
+  if (
+    name.endsWith("_leaves") ||
+    name.endsWith("_glass") ||
+    name.endsWith("_glass_pane") ||
+    name.endsWith("_sapling") ||
+    name.endsWith("_carpet") ||
+    name.endsWith("_sign") ||
+    name.endsWith("_banner") ||
+    name.endsWith("_button") ||
+    name.endsWith("_pressure_plate") ||
+    name.endsWith("_fence") ||
+    name.endsWith("_fence_gate") ||
+    name.endsWith("_tulip")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function rayClearToBlock(
+  readName: (x: number, y: number, z: number) => string | null,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  targetPoint: { readonly x: number; readonly y: number; readonly z: number },
+  targetBlock: MinecraftBlockPosition
+): boolean {
+  const dx = targetPoint.x - eye.x;
+  const dy = targetPoint.y - eye.y;
+  const dz = targetPoint.z - eye.z;
+  const startX = Math.floor(eye.x);
+  const startY = Math.floor(eye.y);
+  const startZ = Math.floor(eye.z);
+  let vx = startX;
+  let vy = startY;
+  let vz = startZ;
+
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+
+  const tDeltaX = stepX === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dx);
+  const tDeltaY = stepY === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dy);
+  const tDeltaZ = stepZ === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dz);
+
+  let tMaxX =
+    stepX === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepX > 0 ? vx + 1 : vx) - eye.x) / dx;
+  let tMaxY =
+    stepY === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepY > 0 ? vy + 1 : vy) - eye.y) / dy;
+  let tMaxZ =
+    stepZ === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepZ > 0 ? vz + 1 : vz) - eye.z) / dz;
+
+  for (let steps = 0; steps < 64; steps += 1) {
+    if (vx === targetBlock.x && vy === targetBlock.y && vz === targetBlock.z) {
+      return true;
+    }
+    if (vx !== startX || vy !== startY || vz !== startZ) {
+      const name = readName(vx, vy, vz);
+      // Unloaded or opaque blocks fail closed: never see through solid rock
+      // or unverified chunks.
+      if (name === null || isOpaqueOcclusionBlock(name)) {
+        return false;
+      }
+    }
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    if (nextT > 1) return true;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      vx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      vy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      vz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+  }
+  return false;
+}
+
+/**
+ * Physical line-of-sight check that prevents x-ray perception through solid
+ * terrain. Uses an O(1) exposed-face prefilter followed by 3D DDA raycasts
+ * from the eye position to each exposed face (closest face first).
+ */
+export function isBlockVisuallyObserved(
+  readName: (x: number, y: number, z: number) => string | null,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  target: MinecraftBlockPosition
+): boolean {
+  if (
+    Math.floor(eye.x) === target.x &&
+    Math.floor(eye.y) === target.y &&
+    Math.floor(eye.z) === target.z
+  ) {
+    return true;
+  }
+  const exposedFaces: Array<{
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly distSq: number;
+  }> = [];
+  for (const [nx, ny, nz] of FACE_NORMALS) {
+    const neighbor = readName(target.x + nx, target.y + ny, target.z + nz);
+    if (neighbor === null || isOpaqueOcclusionBlock(neighbor)) continue;
+    const fx = target.x + 0.5 + nx * 0.48;
+    const fy = target.y + 0.5 + ny * 0.48;
+    const fz = target.z + 0.5 + nz * 0.48;
+    const distSq = (fx - eye.x) ** 2 + (fy - eye.y) ** 2 + (fz - eye.z) ** 2;
+    exposedFaces.push({ x: fx, y: fy, z: fz, distSq });
+  }
+  if (exposedFaces.length === 0) return false;
+  exposedFaces.sort((left, right) => left.distSq - right.distSq);
+  for (const face of exposedFaces) {
+    if (rayClearToBlock(readName, eye, face, target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export type MinecraftBlockReadStatus = "observed" | "not_loaded" | "unknown";
 
 export interface MinecraftBlockReadFact {

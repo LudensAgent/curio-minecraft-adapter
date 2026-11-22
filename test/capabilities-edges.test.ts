@@ -381,6 +381,7 @@ test("excavate stops on gravity, headroom, unobserved cells and unknown effects"
   assert.equal(gravity.calls.length, 0);
 
   const tunnelColumn = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
     blockAt: (x, y, z) =>
       y === 64 && x === 1 && z === 0
         ? "dirt"
@@ -1151,6 +1152,7 @@ test("the bounded block reader maps transport faults to unknown, never air", () 
 test("excavate clears stairs 3-high top-down, skips passable steps, and enforces action_budget and out_of_reach", async () => {
   // Stairs mode clears [y+2, y+1, y] top-down at step 1 (x=1, y=63 -> cells y=65,64,63).
   const stairs = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
     blockAt: (x, y, z) =>
       x === 1 && z === 0 && (y === 65 || y === 64 || y === 63)
         ? "stone"
@@ -1174,6 +1176,7 @@ test("excavate clears stairs 3-high top-down, skips passable steps, and enforces
 
   // Step 1 is already air, step 2 has stone at y=64..65 -> skips step 1 and mines step 2.
   const skipAir = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
     blockAt: (x, y, z) =>
       x === 2 && z === 0 && (y === 64 || y === 65)
         ? "stone"
@@ -1196,6 +1199,7 @@ test("excavate clears stairs 3-high top-down, skips passable steps, and enforces
 
   // Tight maxActions stops mid-column with partial/action_budget.
   const budgeted = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
     blockAt: (x, y, z) =>
       x === 1 && z === 0 && (y === 64 || y === 65)
         ? "stone"
@@ -1215,6 +1219,7 @@ test("excavate clears stairs 3-high top-down, skips passable steps, and enforces
 
   // Length exceeding EDIT_REACH reports factual progress and residual steps.
   const longTunnel = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
     blockAt: (x, y, z) =>
       x >= 1 && x <= 6 && z === 0 && (y === 64 || y === 65)
         ? "stone"
@@ -1281,4 +1286,197 @@ test("pickup delegates 3D proximity arrival with step, drop, and jump modes", as
     "drop",
     "jump",
   ]);
+});
+
+test("excavate advances step-by-step down stairs when moveStep is available and preserves failure summaries", async () => {
+  const world = new Map<string, string>();
+  const key = (x: number, y: number, z: number) => `${x},${y},${z}`;
+  for (let step = 1; step <= 4; step += 1) {
+    const y = 64 - step;
+    world.set(key(step, y + 2, 0), "stone");
+    world.set(key(step, y + 1, 0), "stone");
+    world.set(key(step, y, 0), "stone");
+    world.set(key(step, y - 1, 0), "stone");
+  }
+  const base = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
+    blockAt: (x, y, z) => {
+      const explicit = world.get(key(x, y, z));
+      if (explicit !== undefined) return explicit;
+      return y <= 63 ? "stone" : "air";
+    },
+  });
+  const baseMine = base.actions.mineCell.bind(base.actions);
+  const movedPositions: Array<{ x: number; y: number; z: number }> = [];
+  const stepBody = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+    actions: {
+      ...base.actions,
+      async mineCell(req: { position: { x: number; y: number; z: number } }) {
+        world.set(key(req.position.x, req.position.y, req.position.z), "air");
+        return baseMine(req as never);
+      },
+      async moveStep(req: { direction: string; distance: number }) {
+        const nextX = base.state.position.x + (req.direction === "E" ? 1 : 0);
+        const nextY = base.state.position.y - 1;
+        base.state.position = { x: nextX, y: nextY, z: base.state.position.z };
+        movedPositions.push({ ...base.state.position });
+        return {
+          actionId: `move-${movedPositions.length}`,
+          actionType: "move.step",
+          status: "completed",
+          stopReason: null,
+          summary: "stepped forward",
+          observedOutcome: "confirmed",
+          effectsKnown: true,
+          resourceChanges: [],
+        };
+      },
+    },
+  });
+
+  // 4-step descending staircase would exceed 3.5-block reach from a standstill,
+  // but completes cleanly because excavate advances into each cleared step.
+  const result = await capabilities(stepBody).excavate({
+    direction: "E",
+    mode: "stairs",
+    length: 4,
+    authorization: { edit: true },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.residual, 0);
+  assert.equal(result.cells.length, 12);
+  assert.equal(movedPositions.length, 4);
+  assert.deepEqual(movedPositions[3], { x: 4.5, y: 60, z: 0.5 });
+
+  // Failed mineCell preserves underlying receipt.summary details (e.g. slot hints).
+  const hintBody = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
+    blockAt: (x, y, z) => (x === 1 && z === 0 && (y === 64 || y === 65) ? "stone" : y <= 63 ? "stone" : "air"),
+  });
+  hintBody.actions.mineCell = async () =>
+    ({
+      actionId: "mine-hint",
+      actionType: "block.mine",
+      status: "rejected",
+      stopReason: "inventory_slot_empty",
+      summary: "slot 36 does not hold stone_pickaxe (matching stacks in slots: 38)",
+      observedOutcome: "not_observed",
+      effectsKnown: true,
+      resourceChanges: [],
+    }) as never;
+  const failed = await capabilities(hintBody).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true },
+  });
+  assert.equal(failed.status, "rejected");
+  assert.match(failed.summary, /matching stacks in slots: 38/);
+
+  // When walkWaypoints is available, excavate steers directly into each cleared
+  // stair cell with allowStepDown=true and ingests excavated cells into spatial.
+  const stairWorld = new Map<string, string>();
+  for (let step = 1; step <= 3; step += 1) {
+    const y = 64 - step;
+    stairWorld.set(key(step, y + 2, 0), "stone");
+    stairWorld.set(key(step, y + 1, 0), "stone");
+    stairWorld.set(key(step, y, 0), "stone");
+    stairWorld.set(key(step, y - 1, 0), "stone");
+  }
+  const wpBase = flat({
+    heldItem: { name: "stone_pickaxe", count: 1 },
+    position: { x: 0.84, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      const explicit = stairWorld.get(key(x, y, z));
+      if (explicit !== undefined) return explicit;
+      return y <= 63 ? "stone" : "air";
+    },
+  });
+  const wpMine = wpBase.actions.mineCell.bind(wpBase.actions);
+  const wpCalls: Array<{ x: number; y: number; z: number; allowStepDown?: boolean }> = [];
+  let spatialIngests = 0;
+  const wpBody = Object.assign(Object.create(Object.getPrototypeOf(wpBase)), wpBase, {
+    actions: {
+      ...wpBase.actions,
+      async mineCell(req: { position: { x: number; y: number; z: number } }) {
+        stairWorld.set(key(req.position.x, req.position.y, req.position.z), "air");
+        return wpMine(req as never);
+      },
+      async walkWaypoints(req: {
+        waypoints: readonly { x: number; y: number; z: number }[];
+        allowStepDown?: boolean;
+      }) {
+        const dest = req.waypoints[0]!;
+        wpCalls.push({ ...dest, allowStepDown: req.allowStepDown });
+        wpBase.state.position = { x: dest.x, y: dest.y, z: dest.z };
+        return {
+          actionId: `wp-${wpCalls.length}`,
+          actionType: "move.walk_waypoints",
+          status: "completed",
+          stopReason: null,
+          summary: "walked to stair center",
+          observedOutcome: "confirmed",
+          effectsKnown: true,
+          resourceChanges: [],
+        };
+      },
+    },
+  });
+  const wpCapabilities = createMinecraftCapabilities({
+    body: wpBody,
+    spatial: {
+      async ingestSnapshot() {
+        spatialIngests += 1;
+        return { ok: true, accepted: 4, gaps: 0 };
+      },
+    },
+    worldGeneration: "generation-1",
+  });
+  const wpResult = await wpCapabilities.excavate({
+    direction: "E",
+    mode: "stairs",
+    length: 3,
+    authorization: { edit: true },
+  });
+  assert.equal(wpResult.status, "completed", wpResult.summary);
+  assert.equal(wpCalls.length, 3);
+  assert.deepEqual(wpCalls[0], { x: 1.5, y: 63, z: 0.5, allowStepDown: true });
+  assert.deepEqual(wpCalls[2], { x: 3.5, y: 61, z: 0.5, allowStepDown: true });
+  assert.equal(spatialIngests, 1);
+
+  // Bare-handed excavation on stone stops immediately with tool_required_for_harvest
+  // without auto-equipping or calling mineCell.
+  let bareMineCalls = 0;
+  const bareBody = flat({
+    heldItem: null,
+    blockAt: (x, y, z) =>
+      x === 1 && z === 0 && (y === 64 || y === 65)
+        ? "stone"
+        : y <= 63
+          ? "stone"
+          : "air",
+  });
+  const bareMine = Object.assign(
+    Object.create(Object.getPrototypeOf(bareBody)),
+    bareBody,
+    {
+      actions: {
+        ...bareBody.actions,
+        async mineCell() {
+          bareMineCalls += 1;
+          throw new Error("should not dig stone bare-handed");
+        },
+      },
+    }
+  );
+  const bareResult = await capabilities(bareMine).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 2,
+    authorization: { edit: true },
+  });
+  assert.equal(bareResult.status, "blocked");
+  assert.equal(bareResult.stopReason, "tool_required_for_harvest");
+  assert.equal(bareMineCalls, 0);
+  assert.match(bareResult.summary, /empty hand/);
 });

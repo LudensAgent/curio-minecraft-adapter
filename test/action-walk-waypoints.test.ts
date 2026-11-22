@@ -849,3 +849,48 @@ test("walk_waypoints clamps safety lookahead on an intermediate turn before a dr
   assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
   await adapter.shutdown();
 });
+
+test("walk_waypoints pulses jump and holds forward across a verified 1-block step-up", async () => {
+  const transport = createActionTransport({
+    blocks: [
+      ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }, 63),
+      block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 65, z: 1 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 66, z: 1 }, { boundingBox: "empty", diggable: false }),
+      block("stone", { x: 0, y: 64, z: 2 }),
+      block("air", { x: 0, y: 65, z: 2 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 66, z: 2 }, { boundingBox: "empty", diggable: false }),
+      block("stone", { x: 0, y: 64, z: 3 }),
+      block("air", { x: 0, y: 65, z: 3 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 66, z: 3 }, { boundingBox: "empty", diggable: false }),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  const origSetControl = bot.setControlState.bind(bot);
+  bot.setControlState = (control: string, state: boolean) => {
+    origSetControl(control, state);
+    // Simulate stepping up onto the 1-block ledge when jump is pressed near z=2.
+    if (control === "jump" && state && bot.getPosition().y < 65) {
+      const pos = bot.getPosition();
+      bot.setPosition(pos.x, 65, pos.z);
+    }
+  };
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 0.5, y: 64, z: 1.5 },
+      { x: 0.5, y: 65, z: 2.5 },
+      { x: 0.5, y: 65, z: 3.5 },
+    ],
+    allowStepUp: true,
+    maxDurationMs: 4_000,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(result.waypointProgress, { reached: 3, total: 3 });
+  assert.equal(controlCalls(bot, "forward", true), 1);
+  assert.ok(controlCalls(bot, "jump", true) >= 1, "expected predictive step-up jump press");
+  assert.equal(bot.controls.jump, false);
+  await adapter.shutdown();
+});

@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "block.gather",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Gather up to count already-observed blocks of the exact caller-specified block name within maxRadius, walking into reach when needed and collecting nearby drops from mined blocks. Never substitutes blocks, crafts items, or chooses tools.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.block.gather.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.block.gather.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.gather",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/gather",
+    "implementationId": "minecraft.base.gather",
+    "implementationVersion": "1.0.0"
+  }
+}

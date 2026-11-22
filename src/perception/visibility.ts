@@ -82,17 +82,17 @@ export interface MinecraftVisibilityLimits {
 export const DEFAULT_VISIBILITY_LIMITS: MinecraftVisibilityLimits = Object.freeze({
   horizontalFovDegrees: 90,
   verticalFovDegrees: 60,
-  maxDistance: 16,
+  maxDistance: 28,
   gridColumns: 48,
   gridRows: 27,
   maxPlannedRays: 1296,
-  maxDdaSteps: 32_768,
-  maxSurfaceEvidence: 512,
-  maxAirCandidates: 256,
+  maxDdaSteps: 65_536,
+  maxSurfaceEvidence: 1024,
+  maxAirCandidates: 512,
   maxGaps: 128,
   maxDiagnostics: 128,
-  sliceBudgetMs: 4,
-  softDeadlineMs: 50,
+  sliceBudgetMs: 6,
+  softDeadlineMs: 80,
 });
 
 export interface MinecraftVisibilitySurface {

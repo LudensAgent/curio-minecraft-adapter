@@ -7,7 +7,10 @@
  * or continue after an unconfirmed effect.
  */
 
-import type { MinecraftActionResult } from "../actions/types.ts";
+import type {
+  MinecraftActionResult,
+  MinecraftMoveDirection,
+} from "../actions/types.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import type {
@@ -15,6 +18,10 @@ import type {
   MinecraftCapabilityVec3,
   MinecraftExcavateRequest,
   MinecraftExcavateResult,
+  MinecraftGatherRequest,
+  MinecraftGatherResult,
+  MinecraftPillarRequest,
+  MinecraftPillarResult,
   MinecraftPlaceBlockRequest,
   MinecraftPlaceBlockResult,
   MinecraftPlaceTorchRequest,
@@ -23,6 +30,8 @@ import type {
   MinecraftToolRequirementRequest,
   MinecraftToolRequirementResult,
 } from "./types.ts";
+import { readDropFacts } from "./facts.ts";
+import { pickup } from "./interaction.ts";
 import {
   actionIsUnknown,
   actionRef,
@@ -73,6 +82,51 @@ const GRAVITY_BLOCKS: ReadonlySet<string> = new Set([
 
 const LIQUID_BLOCKS: ReadonlySet<string> = new Set(["water", "lava", "bubble_column"]);
 
+/** Blocks that yield no drop and take >7s/block without a pickaxe. */
+const PICKAXE_REQUIRED_BLOCKS: ReadonlySet<string> = new Set([
+  "stone",
+  "cobblestone",
+  "mossy_cobblestone",
+  "deepslate",
+  "cobbled_deepslate",
+  "andesite",
+  "diorite",
+  "granite",
+  "tuff",
+  "calcite",
+  "dripstone_block",
+  "sandstone",
+  "red_sandstone",
+  "terracotta",
+  "bricks",
+  "stone_bricks",
+  "netherrack",
+  "basalt",
+  "blackstone",
+  "obsidian",
+  "crying_obsidian",
+  "furnace",
+  "blast_furnace",
+  "smoker",
+  "iron_block",
+  "gold_block",
+  "diamond_block",
+  "coal_block",
+  "raw_iron_block",
+  "raw_gold_block",
+  "raw_copper_block",
+  "amethyst_block",
+  "budding_amethyst",
+  "prismarine",
+  "end_stone",
+  "quartz_block",
+]);
+
+function requiresPickaxeToHarvest(blockName: string | null): boolean {
+  if (blockName === null) return false;
+  return PICKAXE_REQUIRED_BLOCKS.has(blockName) || blockName.endsWith("_ore");
+}
+
 const FACES: ReadonlySet<string> = new Set([
   "up",
   "down",
@@ -83,7 +137,18 @@ const FACES: ReadonlySet<string> = new Set([
 ]);
 
 const EYE_HEIGHT = 1.62;
-const EDIT_REACH = 4.5;
+const EDIT_REACH = 3.5;
+
+function stepDirectionFor(dx: number, dz: number): MinecraftMoveDirection {
+  const ax = Math.abs(dx);
+  const az = Math.abs(dz);
+  if (ax > 0.35 && az > 0.35) {
+    if (dx > 0) return dz > 0 ? "SE" : "NE";
+    return dz > 0 ? "SW" : "NW";
+  }
+  if (ax >= az) return dx >= 0 ? "E" : "W";
+  return dz >= 0 ? "S" : "N";
+}
 
 function authorizationChecked(authorization: unknown): boolean {
   return (
@@ -100,6 +165,64 @@ function consumedOf(receipt: MinecraftActionResult, item: string): number | null
   return change.delta < 0 ? -change.delta : 0;
 }
 
+const ORTHOGONAL_OFFSETS: ReadonlyArray<readonly [number, number, number]> = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+];
+
+function isNotableExposedBlock(name: string): boolean {
+  return (
+    name.endsWith("_ore") ||
+    name.endsWith("_log") ||
+    name.endsWith("_stem") ||
+    name === "ancient_debris" ||
+    name === "obsidian" ||
+    name === "spawner" ||
+    name === "chest" ||
+    name === "barrel" ||
+    name === "crafting_table" ||
+    name === "furnace" ||
+    name === "blast_furnace" ||
+    name === "smoker" ||
+    name === "lava" ||
+    name === "water" ||
+    name === "nether_portal"
+  );
+}
+
+function relativeDirectionLabel(
+  from: { readonly x: number; readonly y: number; readonly z: number },
+  to: MinecraftBlockPosition
+): string {
+  const dx = to.x + 0.5 - from.x;
+  const dz = to.z + 0.5 - from.z;
+  const dy = Math.round(to.y - from.y);
+  const horiz = Math.hypot(dx, dz);
+  let compass = "";
+  if (horiz >= 0.5) {
+    const ns = dz <= -horiz * 0.38 ? "N" : dz >= horiz * 0.38 ? "S" : "";
+    const ew = dx >= horiz * 0.38 ? "E" : dx <= -horiz * 0.38 ? "W" : "";
+    compass = `${ns}${ew}`;
+  }
+  const elev = dy === 0 ? "" : dy > 0 ? `+${dy}y` : `${dy}y`;
+  return [compass, elev].filter((part) => part.length > 0).join(" ");
+}
+
+function formatExposedBlock(
+  entry: { readonly block: string; readonly position: MinecraftBlockPosition },
+  from: { readonly x: number; readonly y: number; readonly z: number } | null
+): string {
+  const pos = entry.position;
+  if (from === null) return `${entry.block}@(${pos.x},${pos.y},${pos.z})`;
+  const dist = Math.hypot(pos.x + 0.5 - from.x, pos.y - from.y, pos.z + 0.5 - from.z);
+  const rel = relativeDirectionLabel(from, pos);
+  return `${entry.block}@(${pos.x},${pos.y},${pos.z}) ${dist.toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+}
+
 export async function excavate(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftExcavateRequest
@@ -109,8 +232,51 @@ export async function excavate(
   const actions: ReturnType<typeof actionRef>[] = [];
   const diagnostics: string[] = [];
   const cells: MinecraftBlockPosition[] = [];
+  const spatialCells: MinecraftBlockPosition[] = [];
+  const exposedByKey = new Map<
+    string,
+    { readonly block: string; readonly position: MinecraftBlockPosition }
+  >();
+  const stopOnSet = new Set<string>();
+  if (request.stopOnBlocks !== undefined) {
+    if (!Array.isArray(request.stopOnBlocks) || request.stopOnBlocks.length > 16) {
+      throw new TypeError("stopOnBlocks must be an array of at most 16 block names");
+    }
+    for (const rawName of request.stopOnBlocks) {
+      if (typeof rawName !== "string" || rawName.trim().length === 0) {
+        throw new TypeError("stopOnBlocks entries must be non-empty strings");
+      }
+      stopOnSet.add(rawName.trim());
+    }
+  }
 
   let stepsCleared = 0;
+  let activeTool = request.tool;
+  let mainInventoryToolMoved = false;
+
+  async function flushSpatial(): Promise<void> {
+    if (spatialCells.length === 0 || deps.spatial === undefined) return;
+    const drained = spatialCells.splice(0, spatialCells.length);
+    const seen = new Set<string>();
+    const unique: MinecraftBlockPosition[] = [];
+    for (const cell of drained) {
+      const key = `${cell.x},${cell.y},${cell.z}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(cell);
+    }
+    // `captureSnapshot({ sampleCells })` caps each batch at 16 cells; chunk
+    // updates so multi-step tunnels and staircases are never silently dropped.
+    for (let offset = 0; offset < unique.length; offset += 16) {
+      const chunk = unique.slice(offset, offset + 16);
+      try {
+        const sampled = deps.body.captureSnapshot({ sampleCells: chunk });
+        await deps.spatial.ingestSnapshot(sampled);
+      } catch {
+        // Best-effort spatial update; excavation evidence stays in the receipt.
+      }
+    }
+  }
 
   function finish(
     status: MinecraftCapabilityStatus,
@@ -123,11 +289,35 @@ export async function excavate(
     },
     after: MinecraftObservationSnapshot | null
   ): MinecraftExcavateResult {
+    const exposedList = [...exposedByKey.values()];
+    let fullSummary = summary;
+    if (exposedList.length > 0 && !summary.includes("exposed=[")) {
+      const refFeet = after === null ? null : feetOf(after);
+      const sorted =
+        refFeet === null
+          ? exposedList
+          : [...exposedList].sort((left, right) => {
+              const dl =
+                (left.position.x + 0.5 - refFeet.x) ** 2 +
+                (left.position.y - refFeet.y) ** 2 +
+                (left.position.z + 0.5 - refFeet.z) ** 2;
+              const dr =
+                (right.position.x + 0.5 - refFeet.x) ** 2 +
+                (right.position.y - refFeet.y) ** 2 +
+                (right.position.z + 0.5 - refFeet.z) ** 2;
+              return dl - dr;
+            });
+      const shown = sorted
+        .slice(0, 6)
+        .map((entry) => formatExposedBlock(entry, refFeet))
+        .join(", ");
+      fullSummary = `${summary}; exposed=[${shown}]`;
+    }
     return Object.freeze({
       ...capabilityResultBase(context, {
         status,
         stopReason,
-        summary,
+        summary: fullSummary,
         beforeCaptureId: before?.captureId ?? null,
         afterCaptureId: after?.captureId ?? null,
         actions,
@@ -140,6 +330,9 @@ export async function excavate(
       planned: fields.planned,
       residual: Math.max(0, fields.planned - stepsCleared),
       lastBlock: fields.lastBlock,
+      ...(exposedList.length === 0
+        ? {}
+        : { exposedBlocks: Object.freeze(exposedList) }),
     });
   }
 
@@ -151,7 +344,7 @@ export async function excavate(
     if (unit === undefined) {
       throw new TypeError("direction must be a compass direction");
     }
-    const length = boundedInteger(request.length, "length", 1, 16, 1);
+    const length = boundedInteger(request.length, "length", 1, 32, 1);
     if (!authorizationChecked(request.authorization)) {
       return finish("rejected", "edit_authorization_required", "excavate requires authorization.edit === true", {
         startCell: null, planned: length, lastBlock: null,
@@ -162,8 +355,8 @@ export async function excavate(
       request.authorization.maxActions,
       "authorization.maxActions",
       1,
-      128,
-      Math.min(128, length * perStepCells)
+      256,
+      Math.min(256, length * perStepCells)
     );
     before = deps.body.captureSnapshot();
     const start = feetOf(before);
@@ -178,9 +371,11 @@ export async function excavate(
       z: Math.floor(start.z),
     };
     let lastBlock: string | null = null;
+    let stepSnapshot: MinecraftObservationSnapshot | null = before;
 
     for (let step = 1; step <= length; step += 1) {
       if (request.signal?.aborted) {
+        await flushSpatial();
         return finish("cancelled", "aborted", "excavate was cancelled", {
           startCell, planned: length, lastBlock,
         }, deps.body.captureSnapshot());
@@ -213,9 +408,12 @@ export async function excavate(
         y: cell.y - 1,
         z: cell.z,
       };
-      const current = deps.body.captureSnapshot();
+      const current =
+        stepSnapshot ?? deps.body.captureSnapshot({ includeNotableBlocks: false });
+      stepSnapshot = null;
       const feet = feetOf(current);
       if (feet === null) {
+        await flushSpatial();
         return finish("unknown", "position_unreadable", "the body position became unreadable", {
           startCell, planned: length, lastBlock,
         }, current);
@@ -225,32 +423,56 @@ export async function excavate(
       const columnFacts = facts.slice(0, columnCells.length);
       const ceilingFact = facts[columnCells.length]!;
       const supportFact = facts[columnCells.length + 1]!;
+      const blockStopStatus: MinecraftCapabilityStatus =
+        cells.length > 0 ? "partial" : "blocked";
 
       if (columnFacts.some((fact) => fact.status !== "observed")) {
         diagnostics.push(
           `cell evidence: column=${columnFacts.map((fact) => fact.status).join(",")}`
         );
-        return finish("blocked", "cell_not_observed", "the next cell or its headroom is not currently loaded", {
+        await flushSpatial();
+        return finish(blockStopStatus, "cell_not_observed", "the next cell or its headroom is not currently loaded", {
           startCell, planned: length, lastBlock,
         }, current);
       }
       const footFact = columnFacts[columnFacts.length - 1]!;
       lastBlock = footFact.block;
-      for (const fact of columnFacts) {
+      for (let i = 0; i < columnFacts.length; i += 1) {
+        const fact = columnFacts[i]!;
+        const pos = columnCells[i]!;
         if (fact.block !== null && LIQUID_BLOCKS.has(fact.block)) {
-          return finish("blocked", "liquid_in_cell", `the next cell is ${fact.block}; excavation stops`, {
-            startCell, planned: length, lastBlock: fact.block,
-          }, current);
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "liquid_in_cell",
+            `cell (${pos.x},${pos.y},${pos.z}) is ${fact.block}; excavation stops (plug (${pos.x},${pos.y},${pos.z}) with block.place or traverse water with move.swim)`,
+            {
+              startCell,
+              planned: length,
+              lastBlock: fact.block,
+            },
+            current
+          );
         }
         if (fact.block !== null && GRAVITY_BLOCKS.has(fact.block)) {
-          return finish("blocked", "gravity_block", `the next cell is ${fact.block}; no collapse risk is taken`, {
-            startCell, planned: length, lastBlock: fact.block,
-          }, current);
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "gravity_block",
+            `cell (${pos.x},${pos.y},${pos.z}) is ${fact.block}; no collapse risk is taken`,
+            {
+              startCell,
+              planned: length,
+              lastBlock: fact.block,
+            },
+            current
+          );
         }
       }
       if (ceilingFact.status !== "observed") {
+        await flushSpatial();
         return finish(
-          "blocked",
+          blockStopStatus,
           "headroom_not_observed",
           "the ceiling above the excavation is not currently loaded",
           { startCell, planned: length, lastBlock },
@@ -261,23 +483,54 @@ export async function excavate(
         ceilingFact.block !== null &&
         (LIQUID_BLOCKS.has(ceilingFact.block) || GRAVITY_BLOCKS.has(ceilingFact.block))
       ) {
+        await flushSpatial();
         return finish(
-          "blocked",
+          blockStopStatus,
           "headroom_blocked",
-          `the ceiling above the excavation is ${ceilingFact.block}; no collapse or fluid risk is taken`,
+          `ceiling cell (${ceiling.x},${ceiling.y},${ceiling.z}) is ${ceilingFact.block}; no collapse or fluid risk is taken`,
           { startCell, planned: length, lastBlock: ceilingFact.block },
           current
         );
       }
       if (supportFact.status !== "observed") {
-        return finish("blocked", "support_not_observed", "the cell below the target is not currently loaded", {
+        await flushSpatial();
+        return finish(blockStopStatus, "support_not_observed", "the cell below the target is not currently loaded", {
           startCell, planned: length, lastBlock,
         }, current);
       }
-      if (request.mode === "stairs" && !isSupportBlock(supportFact)) {
-        return finish("blocked", "support_missing", "the stairs target has no observed solid support below", {
-          startCell, planned: length, lastBlock,
-        }, current);
+      if (!isSupportBlock(supportFact)) {
+        await flushSpatial();
+        return finish(
+          blockStopStatus,
+          "support_missing",
+          `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has no observed solid support at (${support.x},${support.y},${support.z}) (observed: ${supportFact.block ?? "unknown"})`,
+          {
+            startCell, planned: length, lastBlock,
+          },
+          current
+        );
+      }
+
+      if (stopOnSet.size > 0) {
+        for (let i = 0; i < columnFacts.length; i += 1) {
+          const fact = columnFacts[i]!;
+          const pos = columnCells[i]!;
+          if (fact.block !== null && stopOnSet.has(fact.block)) {
+            const key = `${pos.x},${pos.y},${pos.z}`;
+            if (!exposedByKey.has(key) && exposedByKey.size < 16) {
+              exposedByKey.set(key, Object.freeze({ block: fact.block, position: pos }));
+            }
+            await flushSpatial();
+            const label = formatExposedBlock({ block: fact.block, position: pos }, feet);
+            return finish(
+              cells.length > 0 ? "partial" : "completed",
+              "observed_stop_block",
+              `excavate stopped at step ${step}/${length}: observed requested stop block ${label} (${cells.length} block(s) mined; position=(${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}))`,
+              { startCell, planned: length, lastBlock: fact.block },
+              current
+            );
+          }
+        }
       }
 
       const toMine: Array<{
@@ -290,18 +543,63 @@ export async function excavate(
           toMine.push({ position: columnCells[i]!, fact });
         }
       }
-      if (toMine.length === 0) {
-        stepsCleared += 1;
-        continue;
+
+      // Guard against bare-handed or under-tiered excavation of rock/ore blocks
+      // that yield no drops (e.g. iron_ore with wooden_pickaxe, diamond_ore with
+      // stone_pickaxe). Never auto-equip; report the factual harvest tier rule
+      // so the Agent chooses an appropriate tool.
+      if (toMine.length > 0) {
+        let effectiveToolName: string | null | undefined;
+        if (activeTool !== undefined) {
+          effectiveToolName = activeTool.item;
+        } else {
+          const held = heldItemOf(current);
+          if (held.known) effectiveToolName = held.item?.name ?? null;
+        }
+        if (effectiveToolName !== undefined) {
+          for (const entry of toMine) {
+            const blockName = entry.fact.block;
+            if (blockName === null) continue;
+            const req = toolRequirementFor(blockName);
+            const hardNoPickaxe =
+              (req === null || req.toolClass === "none") &&
+              requiresPickaxeToHarvest(blockName) &&
+              (effectiveToolName === null ||
+                !effectiveToolName.endsWith("_pickaxe"));
+            const tierMismatch =
+              req !== null &&
+              req.toolClass === "pickaxe" &&
+              (effectiveToolName === null ||
+                !heldMatches(effectiveToolName, req));
+            if (hardNoPickaxe || tierMismatch) {
+              await flushSpatial();
+              const handLabel =
+                effectiveToolName === null ? "empty hand" : effectiveToolName;
+              const needLabel =
+                req !== null && req.toolClass === "pickaxe" && req.minimumTier !== "none"
+                  ? `${req.minimumTier} pickaxe or higher`
+                  : "a pickaxe";
+              return finish(
+                cells.length > 0 ? "partial" : "blocked",
+                "tool_required_for_harvest",
+                `cannot harvest ${blockName} at (${entry.position.x},${entry.position.y},${entry.position.z}) with ${handLabel} (requires ${needLabel} to drop) — pass tool: { item, inventorySlot } or equip the required pickaxe first`,
+                { startCell, planned: length, lastBlock: blockName },
+                current
+              );
+            }
+          }
+        }
       }
 
       for (const target of toMine) {
         if (request.signal?.aborted) {
+          await flushSpatial();
           return finish("cancelled", "aborted", "excavate was cancelled", {
             startCell, planned: length, lastBlock,
           }, deps.body.captureSnapshot());
         }
         if (cells.length >= maxActions) {
+          await flushSpatial();
           return finish(
             "partial",
             "action_budget",
@@ -317,6 +615,7 @@ export async function excavate(
             z: target.position.z + 0.5,
           }) > EDIT_REACH
         ) {
+          await flushSpatial();
           return finish(
             "partial",
             "out_of_reach",
@@ -327,29 +626,233 @@ export async function excavate(
         }
         const blockedBeforeDig = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
         if (blockedBeforeDig !== null) {
+          await flushSpatial();
           return finish(blockedBeforeDig.status, blockedBeforeDig.stopReason, "excavate stopped before the dig dispatch", {
             startCell, planned: length, lastBlock,
           }, deps.body.captureSnapshot());
+        }
+        if (mainInventoryToolMoved && activeTool !== undefined) {
+          const heldCheck = heldItemOf(deps.body.captureSnapshot());
+          if (heldCheck.known && heldCheck.item?.name !== activeTool.item) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "tool_no_longer_held",
+              `excavate stopped at step ${step}: delegated tool ${activeTool.item} is no longer in the main hand`,
+              { startCell, planned: length, lastBlock },
+              deps.body.captureSnapshot()
+            );
+          }
         }
         lastBlock = target.fact.block;
         const receipt = await deps.body.actions.mineCell({
           position: target.position,
           ...(target.fact.block === null ? {} : { expectedBlock: target.fact.block }),
-          ...(request.tool === undefined ? {} : { tool: request.tool }),
+          ...(activeTool === undefined ? {} : { tool: activeTool }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         actions.push(actionRef(receipt));
         const mapped = mapActionReceiptStatus(receipt);
         if (mapped.status !== "completed") {
-          return finish(mapped.status, mapped.stopReason, `excavate stopped at step ${step}: ${mapped.stopReason}`, {
+          await flushSpatial();
+          const detail = receipt.summary ? ` (${receipt.summary})` : "";
+          return finish(mapped.status, mapped.stopReason, `excavate stopped at step ${step}: ${mapped.stopReason}${detail}`, {
             startCell, planned: length, lastBlock,
           }, receipt.status === "unknown" ? null : deps.body.captureSnapshot());
+        }
+        if (
+          !mainInventoryToolMoved &&
+          activeTool?.inventorySlot !== undefined &&
+          (activeTool.inventorySlot < 36 || activeTool.inventorySlot > 44)
+        ) {
+          // Step 1 moved the delegated main-inventory tool into the hotbar and
+          // equipped it in hand; reuse the held tool on subsequent cells instead
+          // of re-querying the now-empty main-inventory source slot.
+          activeTool = { item: activeTool.item };
+          mainInventoryToolMoved = true;
         }
         cells.push(target.position);
       }
       stepsCleared += 1;
+
+      // Queue freshly excavated cells for a single batched spatial ingest on
+      // exit so dig -> walk -> dig cadence is never stalled by per-step SQLite I/O.
+      if (toMine.length > 0 && deps.spatial !== undefined) {
+        spatialCells.push(...columnCells, support);
+      }
+
+      // Inspect immediately face-adjacent blocks around the freshly cleared
+      // air column (100% physically exposed on the tunnel/stair walls, floor,
+      // and ceiling — never x-raying beyond adjacent faces).
+      let matchedStopBlock: {
+        readonly block: string;
+        readonly position: MinecraftBlockPosition;
+      } | null = null;
+      {
+        const columnKeys = new Set(columnCells.map((p) => `${p.x},${p.y},${p.z}`));
+        const adjSeen = new Set<string>();
+        const adjPositions: MinecraftBlockPosition[] = [];
+        for (const col of columnCells) {
+          for (const [ox, oy, oz] of ORTHOGONAL_OFFSETS) {
+            const ax = col.x + ox;
+            const ay = col.y + oy;
+            const az = col.z + oz;
+            const key = `${ax},${ay},${az}`;
+            if (columnKeys.has(key) || adjSeen.has(key)) continue;
+            adjSeen.add(key);
+            if (adjPositions.length < 24) {
+              adjPositions.push({ x: ax, y: ay, z: az });
+            }
+          }
+        }
+        if (adjPositions.length > 0) {
+          const adjFacts = deps.body.readBlocks(adjPositions).facts;
+          for (let i = 0; i < adjFacts.length; i += 1) {
+            const fact = adjFacts[i]!;
+            const pos = adjPositions[i]!;
+            if (fact.status !== "observed" || fact.block === null) continue;
+            const isStopMatch = stopOnSet.has(fact.block);
+            if (isStopMatch || isNotableExposedBlock(fact.block)) {
+              const key = `${pos.x},${pos.y},${pos.z}`;
+              if (!exposedByKey.has(key) && exposedByKey.size < 16) {
+                exposedByKey.set(key, Object.freeze({ block: fact.block, position: pos }));
+              }
+              if (isStopMatch && matchedStopBlock === null) {
+                matchedStopBlock = { block: fact.block, position: pos };
+              }
+            }
+          }
+        }
+      }
+
+      // Step forward into each cleared walkable cell so excavation stays
+      // close-range and natural (walking down stairs/tunnels step-by-step)
+      // instead of digging distant blocks from a standstill.
+      const canAdvance =
+        isSupportBlock(supportFact) &&
+        (typeof deps.body.actions.walkWaypoints === "function" ||
+          typeof deps.body.actions.moveStep === "function");
+      if (canAdvance) {
+        const afterDig =
+          toMine.length === 0
+            ? current
+            : deps.body.captureSnapshot({ includeNotableBlocks: false });
+        const liveFeet = feetOf(afterDig);
+        if (liveFeet !== null) {
+          const targetX = cell.x + 0.5;
+          const targetZ = cell.z + 0.5;
+          const dx = targetX - liveFeet.x;
+          const dz = targetZ - liveFeet.z;
+          const horiz = Math.hypot(dx, dz);
+          if (horiz >= 0.35 || Math.abs(cell.y - liveFeet.y) > 0.35) {
+            const blockedBeforeMove = dispatchBlocker(
+              context,
+              request.signal,
+              undefined,
+              actions.length > 0
+            );
+            if (blockedBeforeMove !== null) {
+              await flushSpatial();
+              return finish(
+                blockedBeforeMove.status,
+                blockedBeforeMove.stopReason,
+                "excavate stopped before advancing into the cleared cell",
+                { startCell, planned: length, lastBlock },
+                afterDig
+              );
+            }
+            const sameHeight = Math.abs(cell.y - liveFeet.y) <= 0.05;
+            const singleStepDown =
+              cell.y <= liveFeet.y + 0.05 && liveFeet.y - cell.y <= 1.05;
+            let moveReceipt: MinecraftActionResult | null = null;
+            if (
+              singleStepDown &&
+              typeof deps.body.actions.walkWaypoints === "function" &&
+              horiz >= 0.05 &&
+              horiz <= 2.0
+            ) {
+              // Continuous waypoint steering aims straight into the center of
+              // the cleared cell; when off-center perpendicular to a cardinal
+              // 1-wide shaft, center first so shoulders do not snag on corners.
+              const stepWaypoints: Array<{ x: number; y: number; z: number }> = [];
+              if (unit.x === 0 && Math.abs(targetX - liveFeet.x) > 0.15) {
+                stepWaypoints.push({ x: targetX, y: liveFeet.y, z: liveFeet.z });
+              } else if (unit.z === 0 && Math.abs(targetZ - liveFeet.z) > 0.15) {
+                stepWaypoints.push({ x: liveFeet.x, y: liveFeet.y, z: targetZ });
+              }
+              stepWaypoints.push({
+                x: targetX,
+                y: sameHeight ? liveFeet.y : cell.y,
+                z: targetZ,
+              });
+              moveReceipt = await deps.body.actions.walkWaypoints({
+                waypoints: stepWaypoints,
+                ...(sameHeight ? {} : { allowStepDown: true }),
+                maxDurationMs: 2_500,
+                ...(request.signal === undefined ? {} : { signal: request.signal }),
+              });
+              actions.push(actionRef(moveReceipt));
+            } else if (
+              typeof deps.body.actions.moveStep === "function" &&
+              horiz >= 0.25
+            ) {
+              moveReceipt = await deps.body.actions.moveStep({
+                direction: stepDirectionFor(dx, dz),
+                distance: Math.min(2.0, Math.max(0.25, horiz)),
+                maxDurationMs: 2_500,
+                ...(request.signal === undefined ? {} : { signal: request.signal }),
+              });
+              actions.push(actionRef(moveReceipt));
+            }
+            if (moveReceipt !== null) {
+              const mappedMove = mapActionReceiptStatus(moveReceipt);
+              if (mappedMove.status === "cancelled") {
+                await flushSpatial();
+                return finish("cancelled", mappedMove.stopReason ?? "aborted", "excavate was cancelled while advancing", {
+                  startCell, planned: length, lastBlock,
+                }, deps.body.captureSnapshot());
+              }
+              if (mappedMove.status !== "completed") {
+                const detail = moveReceipt.summary ? ` (${moveReceipt.summary})` : "";
+                if (step < length) {
+                  await flushSpatial();
+                  return finish(
+                    cells.length > 0 ? "partial" : "blocked",
+                    mappedMove.stopReason ?? "advance_blocked",
+                    `excavated ${cells.length} block(s) across ${stepsCleared}/${length} step(s); could not advance into (${cell.x},${cell.y},${cell.z})${detail}`,
+                    { startCell, planned: length, lastBlock },
+                    moveReceipt.status === "unknown" ? null : deps.body.captureSnapshot()
+                  );
+                }
+                diagnostics.push(
+                  `advance into final cell (${cell.x},${cell.y},${cell.z}) stopped: ${mappedMove.stopReason ?? "advance_blocked"}${detail}`
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (matchedStopBlock !== null) {
+        await flushSpatial();
+        const stopSnap = deps.body.captureSnapshot();
+        const stopFeet = feetOf(stopSnap);
+        const label = formatExposedBlock(matchedStopBlock, stopFeet);
+        const posText =
+          stopFeet === null
+            ? ""
+            : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
+        return finish(
+          step < length ? "partial" : "completed",
+          "observed_stop_block",
+          `excavate stopped at step ${stepsCleared}/${length}: observed requested stop block ${label} (${cells.length} block(s) mined${posText})`,
+          { startCell, planned: length, lastBlock: matchedStopBlock.block },
+          stopSnap
+        );
+      }
     }
 
+    await flushSpatial();
     const last = deps.body.captureSnapshot();
     if (cells.length === 0) {
       return finish(
@@ -361,12 +864,17 @@ export async function excavate(
       );
     }
     const done = stepsCleared >= length;
+    const endFeet = feetOf(last);
+    const endLabel =
+      endFeet === null
+        ? ""
+        : `; position=(${endFeet.x.toFixed(1)},${endFeet.y.toFixed(1)},${endFeet.z.toFixed(1)})`;
     return finish(
       done ? "completed" : "partial",
       done ? null : "action_budget",
       done
-        ? "excavate completed the requested bounded cells"
-        : "excavate stopped at its action budget with cells remaining",
+        ? `excavate completed ${stepsCleared}/${length} ${request.mode} step(s) ${request.direction} (${cells.length} block(s) mined${endLabel})`
+        : `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s) (${cells.length} block(s) mined${endLabel})`,
       { startCell, planned: length, lastBlock },
       last
     );
@@ -621,10 +1129,44 @@ export async function placeTorch(
         alreadySatisfied: false, placed: false, consumed: null,
       }, before);
     }
+    const torchSupportHint = (): string => {
+      const candidates: readonly {
+        readonly support: MinecraftBlockPosition;
+        readonly face: "up" | "north" | "south" | "east" | "west";
+      }[] = [
+        { support: { x: request.position.x, y: request.position.y - 1, z: request.position.z }, face: "up" },
+        { support: { x: request.position.x, y: request.position.y, z: request.position.z + 1 }, face: "north" },
+        { support: { x: request.position.x, y: request.position.y, z: request.position.z - 1 }, face: "south" },
+        { support: { x: request.position.x - 1, y: request.position.y, z: request.position.z }, face: "east" },
+        { support: { x: request.position.x + 1, y: request.position.y, z: request.position.z }, face: "west" },
+      ];
+      const neighborFacts = deps.body.readBlocks(candidates.map((c) => c.support)).facts;
+      const valid = candidates
+        .filter((_, idx) => {
+          const fact = neighborFacts[idx];
+          return fact !== undefined && isSupportBlock(fact);
+        })
+        .slice(0, 3)
+        .map((c) => `support=(${c.support.x},${c.support.y},${c.support.z}) face=${c.face}`);
+      return valid.length > 0 ? ` (valid solid supports: ${valid.join("; ")})` : "";
+    };
+    if (request.face === "down") {
+      return finish(
+        "blocked",
+        "support_missing",
+        `torches cannot attach to a ceiling (face "down"); use floor face "up" or a wall face${torchSupportHint()}`,
+        { alreadySatisfied: false, placed: false, consumed: null },
+        before
+      );
+    }
     if (!isSupportBlock(supportFact)) {
-      return finish("blocked", "support_missing", "the torch reference cell is not an observed solid support", {
-        alreadySatisfied: false, placed: false, consumed: null,
-      }, before);
+      return finish(
+        "blocked",
+        "support_missing",
+        `the torch reference cell (${request.support.x},${request.support.y},${request.support.z}) is ${supportFact.block ?? "not solid"}, not an observed solid support${torchSupportHint()}`,
+        { alreadySatisfied: false, placed: false, consumed: null },
+        before
+      );
     }
     const inventory = inventoryCounts(before);
     if (inventory === null) {
@@ -671,9 +1213,17 @@ export async function placeTorch(
       }, after);
     }
     if (!placed) {
-      return finish("partial", receipt.stopReason ?? "torch_not_read_back", "no torch was read back at the exact cell", {
-        alreadySatisfied: false, placed: false, consumed,
-      }, after);
+      return finish(
+        receipt.status === "rejected" ? "rejected" : "partial",
+        receipt.stopReason ?? "torch_not_read_back",
+        "no torch was read back at the exact cell",
+        {
+          alreadySatisfied: false,
+          placed: false,
+          consumed,
+        },
+        after
+      );
     }
     return finish("completed", null, "placeTorch read back a torch at the exact cell", {
       alreadySatisfied: false, placed: true, consumed,
@@ -999,5 +1549,641 @@ export function toolRequirement(
       heldItemKnown: false,
       satisfied: null,
     });
+  }
+}
+
+export async function pillar(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftPillarRequest
+): Promise<MinecraftPillarResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  let before: MinecraftObservationSnapshot | null = null;
+  const actions: ReturnType<typeof actionRef>[] = [];
+  const diagnostics: string[] = [];
+  const placedCells: MinecraftBlockPosition[] = [];
+  let totalConsumed: number | null = 0;
+
+  function finish(
+    status: MinecraftCapabilityStatus,
+    stopReason: string | null,
+    summary: string,
+    fields: {
+      item: string;
+      requestedSteps: number;
+      endPosition: MinecraftCapabilityVec3 | null;
+    },
+    after: MinecraftObservationSnapshot | null
+  ): MinecraftPillarResult {
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary,
+        beforeCaptureId: before?.captureId ?? null,
+        afterCaptureId: after?.captureId ?? null,
+        actions,
+        diagnostics,
+      }),
+      item: fields.item,
+      requestedSteps: fields.requestedSteps,
+      stepsCompleted: placedCells.length,
+      placedCells: Object.freeze([...placedCells]),
+      endPosition: fields.endPosition,
+      consumed: totalConsumed,
+    });
+  }
+
+  try {
+    const item = nonEmptyString(request.item, "item");
+    const steps = boundedInteger(request.steps, "steps", 1, 4, 1);
+    if (!authorizationChecked(request.authorization)) {
+      return finish(
+        "rejected",
+        "edit_authorization_required",
+        "pillar requires authorization.edit === true",
+        { item, requestedSteps: steps, endPosition: null },
+        null
+      );
+    }
+    const maxActions = boundedInteger(
+      request.authorization.maxActions,
+      "authorization.maxActions",
+      1,
+      16,
+      steps
+    );
+    if (typeof deps.body.actions.pillarStep !== "function") {
+      return finish(
+        "unavailable",
+        "pillar_unsupported",
+        "the action port does not expose pillarStep",
+        { item, requestedSteps: steps, endPosition: null },
+        null
+      );
+    }
+    before = deps.body.captureSnapshot();
+    const startFeet = feetOf(before);
+    if (startFeet === null) {
+      return finish(
+        "blocked",
+        "position_unreadable",
+        "pillar needs a measured start position",
+        { item, requestedSteps: steps, endPosition: null },
+        before
+      );
+    }
+    const inv = inventoryCounts(before);
+    if (inv === null) {
+      return finish(
+        "blocked",
+        "inventory_unreadable",
+        "the inventory cannot confirm the material budget",
+        { item, requestedSteps: steps, endPosition: startFeet },
+        before
+      );
+    }
+    if ((inv.get(item) ?? 0) < 1) {
+      return finish(
+        "blocked",
+        "missing_item",
+        `no ${item} is in the inventory; no crafting or substitution is attempted`,
+        { item, requestedSteps: steps, endPosition: startFeet },
+        before
+      );
+    }
+
+    let lastSnap: MinecraftObservationSnapshot = before;
+    for (let step = 1; step <= steps; step += 1) {
+      if (actions.length >= maxActions) {
+        return finish(
+          placedCells.length > 0 ? "partial" : "blocked",
+          "action_budget",
+          `pillar stopped at action budget after ${placedCells.length}/${steps} step(s)`,
+          { item, requestedSteps: steps, endPosition: feetOf(lastSnap) },
+          lastSnap
+        );
+      }
+      const blocked = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+      if (blocked !== null) {
+        return finish(
+          blocked.status,
+          blocked.stopReason,
+          `pillar stopped before step ${step}`,
+          { item, requestedSteps: steps, endPosition: feetOf(lastSnap) },
+          lastSnap
+        );
+      }
+      const stepFeet = feetOf(lastSnap);
+      const stepCell: MinecraftBlockPosition | null =
+        stepFeet === null
+          ? null
+          : {
+              x: Math.floor(stepFeet.x),
+              y: Math.floor(stepFeet.y + 0.05),
+              z: Math.floor(stepFeet.z),
+            };
+      const receipt = await deps.body.actions.pillarStep({
+        item,
+        ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(receipt));
+      const stepConsumed = consumedOf(receipt, item);
+      if (stepConsumed === null) totalConsumed = null;
+      else if (totalConsumed !== null) totalConsumed += stepConsumed;
+
+      lastSnap = receipt.status === "unknown" ? lastSnap : deps.body.captureSnapshot();
+      const endPos = feetOf(lastSnap);
+      if (receipt.status === "cancelled") {
+        return finish(
+          placedCells.length > 0 ? "partial" : "cancelled",
+          receipt.stopReason ?? "aborted",
+          `pillar was cancelled after ${placedCells.length}/${steps} step(s)`,
+          { item, requestedSteps: steps, endPosition: endPos },
+          lastSnap
+        );
+      }
+      if (receipt.status !== "completed") {
+        const failStatus: MinecraftCapabilityStatus =
+          placedCells.length > 0
+            ? "partial"
+            : mapActionReceiptStatus(receipt).status;
+        return finish(
+          failStatus,
+          receipt.stopReason ?? "pillar_failed",
+          receipt.summary || `pillar failed on step ${step}/${steps}`,
+          { item, requestedSteps: steps, endPosition: endPos },
+          lastSnap
+        );
+      }
+      if (stepCell !== null) {
+        placedCells.push(stepCell);
+        if (deps.spatial !== undefined) {
+          try {
+            const sampled = deps.body.captureSnapshot({ sampleCells: [stepCell] });
+            await deps.spatial.ingestSnapshot(sampled);
+          } catch {
+            // Best-effort spatial update.
+          }
+        }
+      }
+    }
+
+    const endPos = feetOf(lastSnap);
+    return finish(
+      "completed",
+      null,
+      `pillar completed ${placedCells.length}/${steps} step(s) with ${item}${endPos === null ? "" : `; position=(${endPos.x.toFixed(1)},${endPos.y.toFixed(1)},${endPos.z.toFixed(1)})`}`,
+      { item, requestedSteps: steps, endPosition: endPos },
+      lastSnap
+    );
+  } catch (error) {
+    const dispatched = actions.length > 0;
+    return finish(
+      dispatched ? "unknown" : "rejected",
+      dispatched ? "internal_error" : "invalid_input",
+      error instanceof Error ? error.message : String(error),
+      { item: typeof request.item === "string" ? request.item : "", requestedSteps: 1, endPosition: null },
+      before
+    );
+  }
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function diffPositiveInventory(
+  before: ReadonlyMap<string, number> | null,
+  after: ReadonlyMap<string, number> | null
+): Readonly<Record<string, number>> {
+  if (before === null || after === null) return Object.freeze({});
+  const gained: Record<string, number> = {};
+  for (const [item, count] of after.entries()) {
+    const delta = count - (before.get(item) ?? 0);
+    if (delta > 0) gained[item] = delta;
+  }
+  return Object.freeze(gained);
+}
+
+export async function gather(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftGatherRequest
+): Promise<MinecraftGatherResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  let before: MinecraftObservationSnapshot | null = null;
+  let beforeInv: ReadonlyMap<string, number> | null = null;
+  const actions: ReturnType<typeof actionRef>[] = [];
+  const diagnostics: string[] = [];
+  const minedCells: MinecraftBlockPosition[] = [];
+
+  function finish(
+    status: MinecraftCapabilityStatus,
+    stopReason: string | null,
+    summary: string,
+    fields: { block: string; requestedCount: number },
+    after: MinecraftObservationSnapshot | null
+  ): MinecraftGatherResult {
+    const afterInv = after === null ? null : inventoryCounts(after);
+    const collectedItems = diffPositiveInventory(beforeInv, afterInv);
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary,
+        beforeCaptureId: before?.captureId ?? null,
+        afterCaptureId: after?.captureId ?? null,
+        actions,
+        diagnostics,
+      }),
+      block: fields.block,
+      requestedCount: fields.requestedCount,
+      minedCount: minedCells.length,
+      minedCells: Object.freeze([...minedCells]),
+      collectedItems,
+    });
+  }
+
+  try {
+    const block = nonEmptyString(request.block, "block");
+    const count = boundedInteger(request.count, "count", 1, 16, 1);
+    const maxRadius = boundedInteger(request.maxRadius, "maxRadius", 1, 16, 10);
+    const collectDrops = request.collectDrops !== false;
+    if (!authorizationChecked(request.authorization)) {
+      return finish(
+        "rejected",
+        "edit_authorization_required",
+        "gather requires authorization.edit === true",
+        { block, requestedCount: count },
+        null
+      );
+    }
+    const maxActions = boundedInteger(
+      request.authorization.maxActions,
+      "authorization.maxActions",
+      1,
+      64,
+      Math.min(64, count * 4)
+    );
+
+    before = deps.body.captureSnapshot();
+    beforeInv = inventoryCounts(before);
+    const startFeet = feetOf(before);
+    if (startFeet === null) {
+      return finish(
+        "blocked",
+        "position_unreadable",
+        "gather needs a measured start position",
+        { block, requestedCount: count },
+        before
+      );
+    }
+
+    const findCandidates = (center: MinecraftBlockPosition): readonly MinecraftBlockPosition[] => {
+      if (typeof deps.body.findObservedBlocks === "function") {
+        return deps.body.findObservedBlocks({
+          block,
+          center,
+          maxRadius,
+          maxResults: 48,
+        });
+      }
+      // Fallback for unit-test mocks without findObservedBlocks: scan small local cube via readBlocks.
+      const scanR = Math.min(maxRadius, 3);
+      const positions: MinecraftBlockPosition[] = [];
+      for (let dy = -1; dy <= 2; dy += 1) {
+        for (let dx = -scanR; dx <= scanR; dx += 1) {
+          for (let dz = -scanR; dz <= scanR; dz += 1) {
+            positions.push({ x: center.x + dx, y: center.y + dy, z: center.z + dz });
+          }
+        }
+      }
+      const matches: { pos: MinecraftBlockPosition; distSq: number }[] = [];
+      for (let i = 0; i < positions.length; i += 32) {
+        const batch = positions.slice(i, i + 32);
+        const read = deps.body.readBlocks(batch).facts;
+        for (let j = 0; j < read.length; j += 1) {
+          const fact = read[j]!;
+          if (fact.status === "observed" && fact.block === block) {
+            const p = batch[j]!;
+            const dx = p.x - center.x;
+            const dy = p.y - center.y;
+            const dz = p.z - center.z;
+            matches.push({ pos: p, distSq: dx * dx + dy * dy + dz * dz });
+          }
+        }
+      }
+      matches.sort((a, b) => a.distSq - b.distSq);
+      return matches.map((m) => m.pos);
+    };
+
+    const skipped = new Set<string>();
+    const cellKeyOf = (c: MinecraftBlockPosition): string => `${c.x},${c.y},${c.z}`;
+    let lastSnap = before;
+    let activeTool = request.tool;
+    let lastBlockerReason: string | null = null;
+    let lastBlockerMessage: string | null = null;
+    let candidateFailures = 0;
+    const maxCandidateFailures = 8;
+    let travelSeq = 0;
+    let pickupSeq = 0;
+
+    while (minedCells.length < count) {
+      if (actions.length >= maxActions) {
+        return finish(
+          minedCells.length > 0 ? "partial" : "blocked",
+          "action_budget",
+          `gather stopped at action budget after mining ${minedCells.length}/${count} ${block}`,
+          { block, requestedCount: count },
+          lastSnap
+        );
+      }
+      if (request.signal?.aborted) {
+        return finish(
+          minedCells.length > 0 ? "partial" : "cancelled",
+          "aborted",
+          `gather was cancelled after mining ${minedCells.length}/${count} ${block}`,
+          { block, requestedCount: count },
+          deps.body.captureSnapshot()
+        );
+      }
+      if (!capabilityScopeCurrent(context)) {
+        return finish(
+          "unknown",
+          "scope_changed",
+          "the environment changed during gather",
+          { block, requestedCount: count },
+          null
+        );
+      }
+
+      const feet = feetOf(lastSnap);
+      if (feet === null) {
+        return finish(
+          minedCells.length > 0 ? "partial" : "unknown",
+          "position_unreadable",
+          "the body position became unreadable during gather",
+          { block, requestedCount: count },
+          lastSnap
+        );
+      }
+      const center: MinecraftBlockPosition = {
+        x: Math.floor(feet.x),
+        y: Math.floor(feet.y + 0.05),
+        z: Math.floor(feet.z),
+      };
+      const candidates = findCandidates(center).filter(
+        (pos) => !skipped.has(cellKeyOf(pos))
+      );
+      if (candidates.length === 0) {
+        const status: MinecraftCapabilityStatus =
+          minedCells.length > 0 ? "partial" : "blocked";
+        return finish(
+          status,
+          lastBlockerReason ?? "no_observed_target",
+          minedCells.length > 0
+            ? `gather mined ${minedCells.length}/${count} ${block}; no more reachable ${block} observed within ${maxRadius} blocks`
+            : lastBlockerMessage ?? `no observed ${block} found within ${maxRadius} blocks`,
+          { block, requestedCount: count },
+          lastSnap
+        );
+      }
+
+      const target = candidates[0]!;
+      const targetCenter: MinecraftCapabilityVec3 = {
+        x: target.x + 0.5,
+        y: target.y + 0.5,
+        z: target.z + 0.5,
+      };
+      const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
+
+      // Move within mining reach when the observed block is farther than EDIT_REACH.
+      if (distance(eye, targetCenter) > EDIT_REACH - 0.15) {
+        if (deps.navigation === undefined) {
+          skipped.add(cellKeyOf(target));
+          lastBlockerReason = "out_of_reach";
+          lastBlockerMessage = `${block} at (${cellKeyOf(target)}) is beyond reach and navigation is unavailable`;
+          candidateFailures += 1;
+          if (candidateFailures >= maxCandidateFailures) break;
+          continue;
+        }
+        travelSeq += 1;
+        const travel = await deps.navigation.travelTo({
+          delegationId: `gather-${context.startedAt}-${travelSeq}`,
+          target: { kind: "reach-block", position: target, expectedBlock: block },
+          arrival: { kind: "reach-block", radius: 3.2 },
+          budget: {
+            maxDistance: maxRadius + 8,
+            maxWallTimeMs: 12_000,
+            maxReplans: 3,
+          },
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        lastSnap = deps.body.captureSnapshot();
+        if (travel.status === "CANCELLED") {
+          return finish(
+            minedCells.length > 0 ? "partial" : "cancelled",
+            "aborted",
+            `gather was cancelled while approaching ${block}`,
+            { block, requestedCount: count },
+            lastSnap
+          );
+        }
+        const afterTravelFeet = feetOf(lastSnap);
+        const afterTravelEye =
+          afterTravelFeet === null
+            ? null
+            : { x: afterTravelFeet.x, y: afterTravelFeet.y + EYE_HEIGHT, z: afterTravelFeet.z };
+        if (
+          travel.status !== "ARRIVED" &&
+          (afterTravelEye === null || distance(afterTravelEye, targetCenter) > EDIT_REACH)
+        ) {
+          skipped.add(cellKeyOf(target));
+          lastBlockerReason = travel.stopReason || "unreachable";
+          lastBlockerMessage = `could not reach ${block} at (${cellKeyOf(target)}): ${travel.summary}`;
+          diagnostics.push(lastBlockerMessage);
+          candidateFailures += 1;
+          if (candidateFailures >= maxCandidateFailures) break;
+          continue;
+        }
+      }
+
+      // Verify block is still the requested block before mining.
+      const preFact = deps.body.readBlocks([target]).facts[0];
+      if (preFact === undefined || preFact.status !== "observed" || preFact.block !== block) {
+        skipped.add(cellKeyOf(target));
+        continue;
+      }
+
+      const mineReceipt = await deps.body.actions.mineCell({
+        position: target,
+        expectedBlock: block,
+        ...(activeTool === undefined ? {} : { tool: activeTool }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(mineReceipt));
+      lastSnap =
+        mineReceipt.status === "unknown" ? lastSnap : deps.body.captureSnapshot();
+
+      if (mineReceipt.status === "cancelled") {
+        return finish(
+          minedCells.length > 0 ? "partial" : "cancelled",
+          mineReceipt.stopReason ?? "aborted",
+          `gather was cancelled after mining ${minedCells.length}/${count} ${block}`,
+          { block, requestedCount: count },
+          lastSnap
+        );
+      }
+      if (mineReceipt.status !== "completed") {
+        // Fatal tool/harvest errors should stop immediately instead of retrying other blocks.
+        const stopReason = mineReceipt.stopReason ?? "mine_failed";
+        if (
+          stopReason === "missing_tool" ||
+          stopReason === "tool_slot_mismatch" ||
+          stopReason === "pickaxe_required" ||
+          stopReason === "unbreakable"
+        ) {
+          return finish(
+            minedCells.length > 0 ? "partial" : mapActionReceiptStatus(mineReceipt).status,
+            stopReason,
+            mineReceipt.summary || `gather stopped: ${stopReason}`,
+            { block, requestedCount: count },
+            lastSnap
+          );
+        }
+        skipped.add(cellKeyOf(target));
+        lastBlockerReason = stopReason;
+        lastBlockerMessage = mineReceipt.summary || `failed to mine ${block} at (${cellKeyOf(target)})`;
+        diagnostics.push(lastBlockerMessage);
+        candidateFailures += 1;
+        if (candidateFailures >= maxCandidateFailures) break;
+        continue;
+      }
+
+      // If caller passed a main-inventory slot for tool, mineCell moved it to hotbar;
+      // drop the pinned slot on subsequent digs while keeping the exact item name.
+      if (activeTool?.inventorySlot !== undefined && activeTool.inventorySlot < 36) {
+        activeTool = { item: activeTool.item };
+      }
+
+      minedCells.push(target);
+      skipped.add(cellKeyOf(target));
+      if (deps.spatial !== undefined) {
+        try {
+          const sampled = deps.body.captureSnapshot({ sampleCells: [target] });
+          await deps.spatial.ingestSnapshot(sampled);
+        } catch {
+          // Best-effort spatial update.
+        }
+      }
+
+      // Surface factual harvest-tier mismatch from mine_cell immediately so the
+      // caller does not waste actions breaking more blocks for zero drops. Never
+      // auto-selects or auto-equips a replacement tool.
+      const unsuitableTool = (() => {
+        const harvestEffect = mineReceipt.observedEffects?.find(
+          (effect) => effect.kind === "block.harvest"
+        );
+        if (
+          harvestEffect !== undefined &&
+          typeof harvestEffect.observed === "object" &&
+          harvestEffect.observed !== null &&
+          (harvestEffect.observed as { canHarvest?: unknown }).canHarvest === false
+        ) {
+          const held = (harvestEffect.observed as { heldItem?: unknown }).heldItem;
+          return typeof held === "string" && held.length > 0 ? held : "current held item";
+        }
+        const summaryMatch = /\(broke with ([^;]+); no item drop/i.exec(
+          mineReceipt.summary ?? ""
+        );
+        return summaryMatch?.[1]?.trim() ?? null;
+      })();
+      if (unsuitableTool !== null) {
+        const note = `broke ${block} at (${cellKeyOf(target)}) with ${unsuitableTool}; no item drop — requires proper pickaxe/tool tier to harvest`;
+        diagnostics.push(note);
+        lastSnap = deps.body.captureSnapshot();
+        const afterInv = inventoryCounts(lastSnap);
+        const gained = diffPositiveInventory(beforeInv, afterInv);
+        const gainedSummary = Object.entries(gained)
+          .map(([name, delta]) => `${name} +${delta}`)
+          .join(", ");
+        return finish(
+          "partial",
+          "tool_requirement_unmet",
+          `gather mined ${minedCells.length}/${count} ${block} (collected: ${gainedSummary.length > 0 ? gainedSummary : "none"}); stopped: ${note}`,
+          { block, requestedCount: count },
+          lastSnap
+        );
+      }
+
+      // Bounded drop collection for drops spawned near this mined block.
+      if (collectDrops && !request.signal?.aborted) {
+        await sleepAbortable(250, request.signal);
+        if (!request.signal?.aborted) {
+          const drops = readDropFacts(deps, { maxDistance: 5 });
+          const nearbyDrops = drops.drops.filter(
+            (drop) =>
+              drop.position !== null &&
+              distance(drop.position, targetCenter) <= 4.5
+          );
+          for (const drop of nearbyDrops.slice(0, 2)) {
+            if (request.signal?.aborted || actions.length >= maxActions) break;
+            const entityId = Number(drop.entityId);
+            if (!Number.isInteger(entityId) || entityId < 0) continue;
+            pickupSeq += 1;
+            const picked = await pickup(deps, {
+              entityId,
+              delegationId: `gather-pickup-${context.startedAt}-${pickupSeq}`,
+              budget: { maxDistance: 6, maxWallTimeMs: 3_500 },
+              confirmMs: 1_500,
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+            });
+            for (const act of picked.actions) actions.push(act);
+            lastSnap = deps.body.captureSnapshot();
+          }
+        }
+      }
+    }
+
+    lastSnap = deps.body.captureSnapshot();
+    const afterInv = inventoryCounts(lastSnap);
+    const gained = diffPositiveInventory(beforeInv, afterInv);
+    const gainedSummary = Object.entries(gained)
+      .map(([name, delta]) => `${name} +${delta}`)
+      .join(", ");
+    const done = minedCells.length >= count;
+    const collectedLabel =
+      minedCells.length > 0
+        ? ` (collected: ${gainedSummary.length > 0 ? gainedSummary : "none"})`
+        : "";
+    return finish(
+      done ? "completed" : minedCells.length > 0 ? "partial" : "blocked",
+      done ? null : lastBlockerReason ?? "no_observed_target",
+      done
+        ? `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}`
+        : `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}${lastBlockerMessage ? `; ${lastBlockerMessage}` : ""}`,
+      { block, requestedCount: count },
+      lastSnap
+    );
+  } catch (error) {
+    const dispatched = actions.length > 0;
+    return finish(
+      dispatched ? "unknown" : "rejected",
+      dispatched ? "internal_error" : "invalid_input",
+      error instanceof Error ? error.message : String(error),
+      { block: typeof request.block === "string" ? request.block : "", requestedCount: 1 },
+      before
+    );
   }
 }

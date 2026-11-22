@@ -1035,6 +1035,19 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     if (!this.failDismount) this.vehicle = null;
   }
 
+  failRespawn = false;
+
+  respawn(): void {
+    this.calls.push({ method: "respawn", args: [] });
+    this._client.write("client_command", { actionId: 0 });
+    if (!this.failRespawn) {
+      this.isAlive = true;
+      this.health = 20;
+      this.emit("respawn");
+      this.emit("spawn");
+    }
+  }
+
   mount(entity: FakeEntity): void {
     this.calls.push({ method: "mount", args: [entity] });
     this.vehicle = entity;

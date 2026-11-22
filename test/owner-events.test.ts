@@ -43,6 +43,7 @@ test("the owner manifest declares the implemented event surface", async () => {
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.respawn",
     "action.window_click",
     "action.inventory_transfer",
     "action.inventory_toss",
@@ -202,6 +203,24 @@ test("entity and hurt facts are bounded, self-excluding and radius-scoped", asyn
     id: 9,
     name: "item",
     type: "object",
+    position: { x: 1.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entitySpawn", {
+    id: 10,
+    name: "item",
+    type: "other",
+    position: { x: 1.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entityGone", {
+    id: 10,
+    name: "item",
+    type: "other",
+    position: { x: 1.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entitySpawn", {
+    id: 11,
+    name: "experience_orb",
+    type: "other",
     position: { x: 1.5, y: 64, z: 0.5 },
   });
   bot.emit("entityGone", {

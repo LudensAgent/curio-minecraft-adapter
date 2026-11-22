@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { createBot as createMineflayerBot } from "mineflayer";
+import { Vec3 } from "vec3";
 
 import type {
   GameEventNormalizer,
@@ -36,9 +37,11 @@ import {
   type MinecraftVec3,
 } from "./perception/snapshot.ts";
 import {
+  isBlockVisuallyObserved,
   readMinecraftBlocks,
   type MinecraftBlockReadResult,
 } from "./perception/blocks.ts";
+import { parseSelfAdvancementMessage } from "./perception/progression.ts";
 import type {
   MinecraftSoundSignal,
   MinecraftSoundWorldEvent,
@@ -90,6 +93,7 @@ import {
   containerFactOf,
   type MinecraftWindowContext,
 } from "./inventory/window.ts";
+import { createMinecraftContainerLedger } from "./inventory/ledger.ts";
 import type {
   MinecraftContainerFact,
   MinecraftContainerTarget,
@@ -264,6 +268,7 @@ export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.respawn",
     "action.window_click",
     "action.inventory_transfer",
     "action.inventory_toss",
@@ -380,6 +385,12 @@ export interface MinecraftAdapterOptions {
    */
   readonly containerFactStaleMs?: number;
   /**
+   * Optional JSON file path used to persist observed container contents across
+   * reconnects and restarts. Reloaded entries remain `stale: true` until
+   * re-observed in the current session.
+   */
+  readonly containerLedgerPath?: string;
+  /**
    * Test/composition wall clock for observation capture time and game-clock
    * sampling. It never fabricates game ticks.
    */
@@ -457,6 +468,16 @@ export interface MinecraftAdapter extends GameAdapterPort {
    * `unknown`. This is a read-only local sensor sample, not visibility.
    */
   readBlocks(positions: readonly MinecraftBlockPosition[]): MinecraftBlockReadResult;
+  /**
+   * Bounded read-only scan of already-loaded blocks matching an exact block
+   * name within `maxRadius` (capped at 16) around `center`, sorted nearest first.
+   */
+  findObservedBlocks(request: {
+    readonly block: string;
+    readonly center: MinecraftBlockPosition;
+    readonly maxRadius: number;
+    readonly maxResults: number;
+  }): readonly MinecraftBlockPosition[];
   /**
    * Samples wall time, world age, day time and online state as separate facts.
    * It never converts wall-clock duration or a pause into game ticks.
@@ -568,6 +589,7 @@ interface ConnectionHandlers {
   readonly entitySpawn: (entity?: unknown) => void;
   readonly entityGone: (entity?: unknown) => void;
   readonly chat: (username?: unknown, message?: unknown) => void;
+  readonly messagestr: (message?: unknown) => void;
   readonly move: () => void;
   readonly soundEffect: (
     name?: unknown,
@@ -638,7 +660,13 @@ function eventEntityFact(
   if (fact === null) return null;
   const selfId = selfEntityIdOf(bot);
   if (selfId !== null && fact.entityId === String(selfId)) return null;
-  if (fact.type === "object") return null;
+  if (
+    fact.type === "object" ||
+    fact.name === "item" ||
+    fact.name === "experience_orb"
+  ) {
+    return null;
+  }
   if (fact.distance === null || fact.distance > ENTITY_EVENT_RADIUS) return null;
   return fact;
 }
@@ -707,6 +735,7 @@ type WriteGuardDecision =
 function installConnectionWriteGuard(
   bot: MinecraftBot,
   decide: (packet: string) => WriteGuardDecision,
+  allowExplicitRespawn: () => boolean,
   onDrop: (
     packet: string,
     decision: Extract<WriteGuardDecision, { readonly allowed: false }>
@@ -717,6 +746,7 @@ function installConnectionWriteGuard(
   const write = client.write.bind(client);
   client.write = (name: string, params?: unknown) => {
     if (isImplicitRespawnWrite(name, params)) {
+      if (allowExplicitRespawn()) return write(name, params);
       onDrop(name, {
         allowed: false,
         kind: "implicit_respawn_blocked",
@@ -785,18 +815,22 @@ export function createMinecraftAdapter(
       ? null
       : createFileOperationStore({ directory: options.operationLedger.directory });
   const operationPorts = new Map<string, SkillAdapterPort>();
-  const containerFacts = new Map<
-    string,
-    { readonly fact: MinecraftContainerFact; readonly staleAfterMs: number }
-  >();
   const containerFactStaleMs = options.containerFactStaleMs ?? 300_000;
+  const containerLedger = createMinecraftContainerLedger({
+    ...(options.containerLedgerPath === undefined
+      ? {}
+      : { filePath: options.containerLedgerPath }),
+    staleAfterMs: containerFactStaleMs,
+    worldIdentity,
+    worldGeneration: options.worldGeneration ?? "",
+  });
   const actionRuntime: MinecraftActionRuntime = createMinecraftActionRuntime({
     adapterId: ADAPTER_ID,
     ownerId: ownerToken,
     now,
     readContext: () => actionContext(),
     isCurrent: (context) => actionContextIsCurrent(context),
-    captureSnapshot: () => captureSnapshot(),
+    captureSnapshot: () => captureSnapshot({ includeNotableBlocks: false }),
     subscribeEvents: (listener) =>
       ownerEventSource.subscribe((raw) => {
         if (isMinecraftRawEvent(raw, ADAPTER_ID)) listener(raw);
@@ -808,18 +842,7 @@ export function createMinecraftAdapter(
         input.blockName,
         input.context
       );
-      containerFacts.set(
-        [
-          input.context.worldIdentity,
-          input.context.worldGeneration,
-          input.context.dimension,
-          input.context.sourceEpoch,
-          input.target.position.x,
-          input.target.position.y,
-          input.target.position.z,
-        ].join(":"),
-        { fact, staleAfterMs: containerFactStaleMs }
-      );
+      containerLedger.record(fact);
     },
   });
 
@@ -1031,6 +1054,10 @@ export function createMinecraftAdapter(
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
           if (!isActive(connection) || state !== "ready") return;
+          actionRuntime.abortActive(
+            "environment_changed",
+            "player died during an action"
+          );
           ownerEventSource.record({ type: "player.death" });
         },
         respawn: () => {
@@ -1090,6 +1117,20 @@ export function createMinecraftAdapter(
             username: isNonEmptyString(username) ? username : null,
             text: String(message ?? "").slice(0, MAX_CHAT_CHARS),
           });
+        },
+        messagestr: (message?: unknown) => {
+          if (!isActive(connection) || state !== "ready") return;
+          const text = String(message ?? "").trim();
+          const selfName = isNonEmptyString(bot.username)
+            ? bot.username
+            : settings.username;
+          if (parseSelfAdvancementMessage(text, selfName) !== null) {
+            ownerEventSource.record({
+              type: "chat.message",
+              username: null,
+              text: text.slice(0, MAX_CHAT_CHARS),
+            });
+          }
         },
         move: () => {
           if (!isActive(connection) || state !== "ready") return;
@@ -1189,6 +1230,7 @@ export function createMinecraftAdapter(
     connection.bot.on("entitySpawn", connection.handlers.entitySpawn);
     connection.bot.on("entityGone", connection.handlers.entityGone);
     connection.bot.on("chat", connection.handlers.chat);
+    connection.bot.on("messagestr", connection.handlers.messagestr);
     connection.bot.on("move", connection.handlers.move);
     connection.bot.on("soundEffectHeard", connection.handlers.soundEffect);
     const client = (connection.bot as MinecraftBotWithClient)._client;
@@ -1316,6 +1358,67 @@ export function createMinecraftAdapter(
     });
   }
 
+  function findObservedBlocks(request: {
+    readonly block: string;
+    readonly center: MinecraftBlockPosition;
+    readonly maxRadius: number;
+    readonly maxResults: number;
+  }): readonly MinecraftBlockPosition[] {
+    const onlineState = snapshotOnlineState();
+    const bot = onlineState === "online" && active !== null ? active.bot : null;
+    if (bot === null || typeof bot.blockAt !== "function") return Object.freeze([]);
+    const radius = Math.max(1, Math.min(16, Math.floor(request.maxRadius)));
+    const maxResults = Math.max(1, Math.min(64, Math.floor(request.maxResults)));
+    const cx = Math.floor(request.center.x);
+    const cy = Math.floor(request.center.y);
+    const cz = Math.floor(request.center.z);
+    const entityPos = entityPositionOf(bot);
+    const eyeHeight = finiteOrNull(recordOrNull(bot.entity)?.eyeHeight) ?? 1.62;
+    const eye =
+      entityPos === null
+        ? { x: cx + 0.5, y: cy + eyeHeight, z: cz + 0.5 }
+        : { x: entityPos.x, y: entityPos.y + eyeHeight, z: entityPos.z };
+    const blockCache = new Map<string, string | null>();
+    const readCachedName = (x: number, y: number, z: number): string | null => {
+      const key = `${x},${y},${z}`;
+      if (blockCache.has(key)) return blockCache.get(key) ?? null;
+      let name: string | null = null;
+      try {
+        const block: unknown = bot.blockAt?.(new Vec3(x, y, z));
+        if (
+          typeof block === "object" &&
+          block !== null &&
+          "name" in block &&
+          typeof (block as { name?: unknown }).name === "string"
+        ) {
+          name = (block as { name: string }).name;
+        }
+      } catch {
+        name = null;
+      }
+      blockCache.set(key, name);
+      return name;
+    };
+    const matches: { readonly pos: MinecraftBlockPosition; readonly distSq: number }[] = [];
+    for (let dy = -radius; dy <= radius; dy += 1) {
+      const y = cy + dy;
+      for (let dx = -radius; dx <= radius; dx += 1) {
+        for (let dz = -radius; dz <= radius; dz += 1) {
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (distSq > radius * radius) continue;
+          const tx = cx + dx;
+          const tz = cz + dz;
+          if (readCachedName(tx, y, tz) !== request.block) continue;
+          const pos = Object.freeze({ x: tx, y, z: tz });
+          if (!isBlockVisuallyObserved(readCachedName, eye, pos)) continue;
+          matches.push({ pos, distSq });
+        }
+      }
+    }
+    matches.sort((left, right) => left.distSq - right.distSq);
+    return Object.freeze(matches.slice(0, maxResults).map((entry) => entry.pos));
+  }
+
   function readWindow(): MinecraftWindowSnapshot {
     const context = actionContext();
     const windowContext: MinecraftWindowContext = {
@@ -1334,15 +1437,7 @@ export function createMinecraftAdapter(
   }
 
   function readContainerFacts(): readonly MinecraftContainerFact[] {
-    const at = now();
-    return Object.freeze(
-      [...containerFacts.values()].map(({ fact, staleAfterMs }) =>
-        Object.freeze({
-          ...fact,
-          stale: at - fact.observedAt > staleAfterMs,
-        })
-      )
-    );
+    return containerLedger.readAll(now());
   }
 
   function environmentSnapshot(): AdapterEnvironmentSnapshot {
@@ -1503,7 +1598,15 @@ export function createMinecraftAdapter(
         _client?: { write?: (name: string, params?: unknown) => unknown };
         syncWindow?: (window: unknown) => Promise<void>;
         write?: (name: string, params?: unknown) => unknown;
+        physics?: { yawSpeed?: number; pitchSpeed?: number };
       };
+      // Tune smooth look speed to natural human mouse-flick pace (~90° in
+      // 160ms / 3 ticks) so vanilla clients interpolate bodyYaw naturally with
+      // headYaw instead of snapping head and torso out of alignment.
+      if (sdkInternals.physics && typeof sdkInternals.physics === "object") {
+        sdkInternals.physics.yawSpeed = 10;
+        sdkInternals.physics.pitchSpeed = 8;
+      }
       if (
         sdkInternals.syncWindow === undefined &&
         typeof sdkInternals._syncWindow === "function"
@@ -1572,6 +1675,16 @@ export function createMinecraftAdapter(
             return allowReadyOrLogin(packet) ?? notReady(packet);
           }
           return allowReadyOrLogin(packet) ?? notReady(packet);
+        },
+        () => {
+          if (!isActive(connection) || state !== "ready") return false;
+          const writeContext = actionRuntime.writeContext();
+          return (
+            writeContext !== null &&
+            !writeContext.isRevoked() &&
+            writeContext.cleanupPackets === null &&
+            writeContext.actionType === "respawn"
+          );
         },
         (packet, decision) => {
           actionRuntime.recordDiagnostic({
@@ -1736,6 +1849,7 @@ export function createMinecraftAdapter(
     readEnvironmentIdentity,
     captureSnapshot,
     readBlocks,
+    findObservedBlocks,
     sampleGameClock,
     actions: actionRuntime.port,
     readWindow,

@@ -319,7 +319,7 @@ function summaryOf(facts: MinecraftEventFacts): string {
       return `player was hurt${attacker}${health}`;
     }
     case "player.death":
-      return "player died";
+      return "player died (automatic respawn is disabled; manual respawn is available via player.respawn)";
     case "player.respawned":
       return `server respawned player in ${facts.dimension}`;
     case "chat.message": {

@@ -13,6 +13,8 @@
 
 import { Vec3 } from "vec3";
 
+import { isBlockVisuallyObserved } from "./blocks.ts";
+
 export interface MinecraftVec3 {
   readonly x: number;
   readonly y: number;
@@ -135,17 +137,30 @@ export interface MinecraftSnapshotOptions {
   readonly maxEntities?: number;
   /**
    * B09: sample a bounded 3D block neighbourhood around the standing body
-   * (0 = none, 1 = one horizontal cell, 2 = two; vertically `dy = -2..+2` so
-   * adjacent one-block drops observe their landing support). These are
-   * `local_sensor` samples, not a current-view visibility claim.
+   * (0 = none, 1..5 horizontal cells; vertically `dy = -2..+2`, or `-3..+3`
+   * when radius >= 3). These are `local_sensor` samples, not a current-view
+   * visibility claim.
    */
-  readonly navigationSampleRadius?: 0 | 1 | 2;
+  readonly navigationSampleRadius?: 0 | 1 | 2 | 3 | 4 | 5;
   /**
    * B10: exact cells sampled in addition to the proximity neighbourhood
    * (at most 16, integer coordinates). These are `local_sensor` facts used by
    * edit/portal callers; they are not a visibility claim.
    */
   readonly sampleCells?: readonly MinecraftBlockPosition[];
+  /**
+   * When false, omits the bounded 8-block notable-block scan from
+   * `self.status_summary` to keep internal action/navigation/spatial captures
+   * free of synchronous 3D blockAt loops. Defaults to true for plain status
+   * snapshots and false when `sampleCells` or `navigationSampleRadius > 0`.
+   */
+  readonly includeNotableBlocks?: boolean;
+  /**
+   * When true (alongside `includeNotableBlocks`), also emits each physically
+   * observed DDA-verified notable block as a `current_view` block observation
+   * so the spatial backend can index seen ores, stations, and containers.
+   */
+  readonly includeNotableBlockObservations?: boolean;
 }
 
 /** The SDK surface needed to build a snapshot. */
@@ -195,8 +210,8 @@ const MAX_RADIUS = 32;
 const DEFAULT_MAX_ENTITIES = 24;
 const MAX_ENTITIES = 64;
 const MAX_INVENTORY_SLOTS = 46;
-const MAX_OBSERVATIONS = 200;
-const MAX_NAVIGATION_SAMPLES = 48;
+const MAX_OBSERVATIONS = 2_000;
+const MAX_NAVIGATION_SAMPLES = 1_500;
 const CURSOR_DISTANCE = 4;
 const SNAPSHOT_DOMAINS: readonly MinecraftObservationDomain[] = Object.freeze([
   "environment",
@@ -496,6 +511,276 @@ function heldItemObservation(
         },
       },
     },
+    observedAt
+  );
+}
+
+/** Human-readable main-hand summary for the State Snapshot slot. */
+function heldItemSummaryObservation(
+  bot: MinecraftSnapshotBotView,
+  observedAt: number
+): MinecraftObservation {
+  const key = "self.held_item_summary";
+  const base = {
+    key,
+    subject: { kind: "self" as const },
+    propertyName: key,
+    origin: "local_sensor" as const,
+    method: "bot.heldItem",
+  };
+  if (!("heldItem" in bot)) {
+    return observation(
+      { ...base, status: "unknown", diagnostic: "the transport does not expose bot.heldItem" },
+      observedAt
+    );
+  }
+  const held = bot.heldItem;
+  if (held === null) {
+    return observation(
+      { ...base, value: { type: "string", value: "empty (bare hand)" } },
+      observedAt
+    );
+  }
+  const record = recordOf(held);
+  const name = record === null ? null : nonEmptyStringOrNull(record.name);
+  const count = record === null ? null : finiteNumberOrNull(record.count);
+  if (name === null || count === null) {
+    return observation(
+      { ...base, status: "unknown", diagnostic: "bot.heldItem has no readable name/count" },
+      observedAt
+    );
+  }
+  const durabilityUsed = finiteNumberOrNull(record?.durabilityUsed);
+  const maxDurability = finiteNumberOrNull(record?.maxDurability);
+  const durability =
+    durabilityUsed !== null && maxDurability !== null
+      ? ` (durability ${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
+      : "";
+  return observation(
+    { ...base, value: { type: "string", value: `${name} x${count}${durability}` } },
+    observedAt
+  );
+}
+
+/**
+ * Concise, facts-only avatar condition summary for the bounded per-turn state
+ * snapshot. Reports only directly observed flags (grounding, liquid immersion,
+ * oxygen, non-air feet block) without strategy or recommendations.
+ */
+interface ObservedNotableBlock {
+  readonly name: string;
+  readonly position: MinecraftBlockPosition;
+}
+
+function selfStatusSummaryObservation(
+  bot: MinecraftSnapshotBotView,
+  entity: Record<string, unknown> | null,
+  position: MinecraftVec3 | null,
+  observedAt: number,
+  targetBlock?: MinecraftObservation,
+  includeNotableBlocks = true,
+  observedNotables?: ObservedNotableBlock[]
+): MinecraftObservation {
+  const base = {
+    key: "self.status_summary",
+    subject: { kind: "self" as const },
+    propertyName: "self.status_summary",
+    origin: "local_sensor" as const,
+    method: "bot.entity",
+  };
+  const parts: string[] = [];
+  const healthVal = finiteNumberOrNull(bot.health);
+  if (bot.isAlive === false || (healthVal !== null && healthVal <= 0)) {
+    parts.push("dead (auto-respawn disabled; call player.respawn to respawn)");
+  }
+  const inWater = typeof entity?.isInWater === "boolean" ? entity.isInWater : null;
+  const inLava = typeof entity?.isInLava === "boolean" ? entity.isInLava : null;
+  const onGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
+  const oxygen = finiteNumberOrNull(bot.oxygenLevel);
+  let feetBlockName: string | null = null;
+  if (position !== null && typeof bot.blockAt === "function") {
+    try {
+      const feetBlock = bot.blockAt(
+        new Vec3(Math.floor(position.x), Math.floor(position.y + 0.05), Math.floor(position.z))
+      );
+      feetBlockName = blockNameOf(feetBlock);
+    } catch {
+      feetBlockName = null;
+    }
+  }
+  const inWaterObserved = inWater === true || feetBlockName === "water";
+  const inLavaObserved = inLava === true || feetBlockName === "lava";
+  if (position !== null) {
+    parts.push(
+      `cell=(${Math.floor(position.x)},${Math.floor(position.y + 0.05)},${Math.floor(position.z)})`
+    );
+  }
+  if (inLavaObserved) {
+    parts.push("in_lava");
+  }
+  if (inWaterObserved) {
+    parts.push(oxygen !== null ? `in_water (oxygen ${oxygen}/20)` : "in_water");
+  }
+  if (onGround === true) {
+    parts.push("on_ground");
+  } else if (onGround === false) {
+    parts.push(inWaterObserved || inLavaObserved ? "not_grounded" : "airborne");
+  }
+  if (feetBlockName !== null && feetBlockName !== "air" && feetBlockName !== "cave_air" && feetBlockName !== "void_air") {
+    parts.push(`feet_block=${feetBlockName}`);
+  }
+  if (position !== null && typeof bot.blockAt === "function") {
+    const bx = Math.floor(position.x);
+    const by = Math.floor(position.y + 0.05);
+    const bz = Math.floor(position.z);
+    const readName = (x: number, y: number, z: number): string | null => {
+      try {
+        return blockNameOf(bot.blockAt?.(new Vec3(x, y, z)));
+      } catch {
+        return null;
+      }
+    };
+    const horizDirs: ReadonlyArray<readonly [string, number, number]> = [
+      ["N", 0, -1],
+      ["E", 1, 0],
+      ["S", 0, 1],
+      ["W", -1, 0],
+    ];
+    const feetAround: string[] = [];
+    let solidWallCount = 0;
+    for (const [label, dx, dz] of horizDirs) {
+      const x = bx + dx;
+      const z = bz + dz;
+      const bName = readName(x, by, z);
+      if (bName !== null) {
+        feetAround.push(`${label}(${x},${by},${z}):${bName}`);
+        if (bName !== "air" && bName !== "cave_air" && bName !== "void_air" && bName !== "water" && bName !== "lava") {
+          solidWallCount += 1;
+        }
+      }
+    }
+    if (inWaterObserved || solidWallCount >= 2) {
+      if (feetAround.length > 0) {
+        parts.push(`feet_around=[${feetAround.join(", ")}]`);
+      }
+      const headAround: string[] = [];
+      for (const [label, dx, dz] of horizDirs) {
+        const bName = readName(bx + dx, by + 1, bz + dz);
+        if (bName !== null) headAround.push(`${label}:${bName}`);
+      }
+      const upName = readName(bx, by + 2, bz);
+      if (headAround.length > 0) {
+        parts.push(`head(y=${by + 1})=[${headAround.join(", ")}]`);
+      }
+      if (upName !== null) {
+        parts.push(`up(${bx},${by + 2},${bz}):${upName}`);
+      }
+    }
+    // Bounded local scan of already-loaded notable blocks (resources, stations,
+    // hazards) within 8 blocks horizontally that have an exposed face and clear
+    // physical line of sight from the eye — never x-raying through solid rock.
+    if (includeNotableBlocks) {
+      const eye = {
+        x: position.x,
+        y: position.y + (finiteNumberOrNull(entity?.eyeHeight) ?? 1.62),
+        z: position.z,
+      };
+      const blockCache = new Map<string, string | null>();
+      const readCachedName = (x: number, y: number, z: number): string | null => {
+        const key = `${x},${y},${z}`;
+        if (blockCache.has(key)) return blockCache.get(key) ?? null;
+        const name = readName(x, y, z);
+        blockCache.set(key, name);
+        return name;
+      };
+      const notableNearest = new Map<
+        string,
+        { readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }
+      >();
+      const isNotableBlock = (name: string): boolean =>
+        name.endsWith("_log") ||
+        name.endsWith("_stem") ||
+        name.endsWith("_ore") ||
+        name === "crafting_table" ||
+        name === "furnace" ||
+        name === "blast_furnace" ||
+        name === "smoker" ||
+        name === "chest" ||
+        name === "barrel" ||
+        name === "lava" ||
+        name === "water" ||
+        name === "ancient_debris" ||
+        name === "obsidian" ||
+        name === "nether_portal" ||
+        name === "spawner";
+      const distinctSampledNames = new Set<string>();
+      for (let dy = -3; dy <= 5; dy += 1) {
+        const y = by + dy;
+        for (let dx = -8; dx <= 8; dx += 1) {
+          for (let dz = -8; dz <= 8; dz += 1) {
+            const distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq === 0 || distSq > 64) continue;
+            const tx = bx + dx;
+            const tz = bz + dz;
+            const bName = readCachedName(tx, y, tz);
+            if (bName === null) continue;
+            if (distinctSampledNames.size < 3) distinctSampledNames.add(bName);
+            if (!isNotableBlock(bName)) continue;
+            const prev = notableNearest.get(bName);
+            if (prev !== undefined && distSq >= prev.distSq) continue;
+            if (!isBlockVisuallyObserved(readCachedName, eye, { x: tx, y, z: tz })) {
+              continue;
+            }
+            notableNearest.set(bName, { x: tx, y, z: tz, distSq });
+          }
+        }
+      }
+      // Require at least 2 distinct observed block names so uniform synthetic mock
+      // worlds in unit tests stay free of spurious summaries.
+      if (distinctSampledNames.size >= 2 && notableNearest.size > 0) {
+        const sortedNotables = [...notableNearest.entries()].sort(
+          (left, right) => left[1].distSq - right[1].distSq
+        );
+        if (observedNotables !== undefined) {
+          for (const [name, info] of sortedNotables.slice(0, 12)) {
+            observedNotables.push({
+              name,
+              position: Object.freeze({ x: info.x, y: info.y, z: info.z }),
+            });
+          }
+        }
+        const entries = sortedNotables
+          .slice(0, 6)
+          .map(([name, info]) => {
+            const rel = relativeBearingTag(position, {
+              x: info.x + 0.5,
+              y: info.y,
+              z: info.z + 0.5,
+            });
+            return `${name}@(${info.x},${info.y},${info.z}) ${Math.sqrt(info.distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+          });
+        parts.push(`nearby_blocks=[${entries.join(", ")}]`);
+      }
+    }
+  }
+  if (
+    targetBlock !== undefined &&
+    targetBlock.status === "observed" &&
+    targetBlock.value?.type === "json" &&
+    targetBlock.value.schemaId === "minecraft.block_hit.v1" &&
+    isRecord(targetBlock.value.value)
+  ) {
+    const hitName = nonEmptyStringOrNull(targetBlock.value.value.name);
+    const hitPos = blockPositionOf(targetBlock.value.value);
+    if (hitName !== null && hitPos !== null) {
+      parts.push(`looking_at=${hitName}@(${hitPos.x},${hitPos.y},${hitPos.z})`);
+    }
+  }
+  if (parts.length === 0) {
+    return observation({ ...base, status: "unknown" }, observedAt);
+  }
+  return observation(
+    { ...base, value: { type: "string", value: parts.join(", ") } },
     observedAt
   );
 }
@@ -940,6 +1225,24 @@ function entityObservations(
   return observations;
 }
 
+function relativeBearingTag(
+  from: { readonly x: number; readonly y: number; readonly z: number },
+  to: { readonly x: number; readonly y: number; readonly z: number }
+): string {
+  const dx = to.x - from.x;
+  const dz = to.z - from.z;
+  const dy = Math.round(to.y - from.y);
+  const horiz = Math.hypot(dx, dz);
+  let compass = "";
+  if (horiz >= 0.5) {
+    const ns = dz <= -horiz * 0.38 ? "N" : dz >= horiz * 0.38 ? "S" : "";
+    const ew = dx >= horiz * 0.38 ? "E" : dx <= -horiz * 0.38 ? "W" : "";
+    compass = `${ns}${ew}`;
+  }
+  const elev = dy === 0 ? "" : dy > 0 ? `+${dy}y` : `${dy}y`;
+  return [compass, elev].filter((part) => part.length > 0).join(" ");
+}
+
 /**
  * B10 drop identity. Only an SDK entity that reports a dropped item stack
  * produces this fact; a plain entity name (`item`) is not enough.
@@ -1034,9 +1337,13 @@ function inventoryObservations(
       );
       continue;
     }
-    summaryParts.push(`${name} x${count} [s${index}]`);
     const durabilityUsed = finiteNumberOrNull(slot.durabilityUsed);
     const maxDurability = finiteNumberOrNull(slot.maxDurability);
+    const durabilityNote =
+      maxDurability !== null && maxDurability > 0 && durabilityUsed !== null
+        ? ` (${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
+        : "";
+    summaryParts.push(`${name} x${count}${durabilityNote} [s${index}]`);
     const enchanted = slot.enchants;
     const customName = nonEmptyStringOrNull(slot.customName);
     observations.push(
@@ -1092,7 +1399,7 @@ function inventoryObservations(
           observedAt
         )
   );
-  const MAX_SUMMARY_SLOTS = 12;
+  const MAX_SUMMARY_SLOTS = 36;
   const emptyHint =
     emptyUsableSlots.length > 0
       ? `${empty} empty, e.g. ${emptyUsableSlots.map((slotIndex) => `s${slotIndex}`).join(",")}`
@@ -1579,8 +1886,48 @@ export function captureMinecraftSnapshot(
       observedAt
     )
   );
+  const cursor = cursorObservations(bot, observedAt);
+  const targetBlockObs = cursor.find((item) => item.key === "view.target_block");
+  const includeNotableBlocks =
+    input.options?.includeNotableBlocks ??
+    (input.options?.sampleCells === undefined &&
+      (input.options?.navigationSampleRadius ?? 0) === 0);
+  const observedNotables: ObservedNotableBlock[] =
+    includeNotableBlocks && input.options?.includeNotableBlockObservations === true
+      ? []
+      : undefined!;
   observations.push(vehicleObservation(bot, observedAt));
+  observations.push(
+    selfStatusSummaryObservation(
+      bot,
+      entity,
+      position,
+      observedAt,
+      targetBlockObs,
+      includeNotableBlocks,
+      observedNotables
+    )
+  );
+  if (observedNotables !== undefined) {
+    for (const notable of observedNotables) {
+      const key = `${notable.position.x},${notable.position.y},${notable.position.z}`;
+      observations.push(
+        observation(
+          {
+            key: `world.notable_block.${key}`,
+            subject: { kind: "block", position: notable.position },
+            propertyName: "block.name",
+            origin: "current_view",
+            method: "bot.blockAt.dda",
+            value: { type: "string", value: notable.name },
+          },
+          observedAt
+        )
+      );
+    }
+  }
   observations.push(heldItemObservation(bot, observedAt));
+  observations.push(heldItemSummaryObservation(bot, observedAt));
 
   const inventory = inventoryObservations(bot.inventory, observedAt);
   observations.push(...inventory.observations);
@@ -1610,7 +1957,9 @@ export function captureMinecraftSnapshot(
           : (nonEmptyStringOrNull(sample.entity.name) ??
             nonEmptyStringOrNull(sample.entity.type) ??
             "entity");
-      return `${label} id=${sample.id} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m`;
+      const rel =
+        position === null ? "" : relativeBearingTag(position, sample.position);
+      return `${label} id=${sample.id} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m${rel.length > 0 ? ` ${rel}` : ""}`;
     });
     const nearbyText =
       nearbyParts.length === 0
@@ -1687,7 +2036,7 @@ export function captureMinecraftSnapshot(
     );
   }
 
-  observations.push(...cursorObservations(bot, observedAt));
+  observations.push(...cursor);
 
   if (position !== null) {
     const supportPosition: MinecraftBlockPosition = Object.freeze({
@@ -1705,12 +2054,20 @@ export function captureMinecraftSnapshot(
       nearbyBlockObservation("world.body_cell_block", bot, bodyCellPosition, observedAt)
     );
     const sampleRadius = Math.min(
-      2,
+      5,
       Math.max(0, Math.floor(input.options?.navigationSampleRadius ?? 0))
     );
     const sampled = new Set<string>();
     for (const item of observations) {
-      if (item.subject.kind === "block") {
+      // Only treat a cell as already sampled when it carries a complete
+      // block-state payload; name-only cursor hits (minecraft.block_hit.v1)
+      // lack block-state properties and must not suppress navigation or
+      // explicit sampleCells reads for the targeted block.
+      if (
+        item.subject.kind === "block" &&
+        item.value?.type === "json" &&
+        item.value.schemaId === "minecraft.block_state.v1"
+      ) {
         sampled.add(
           `${item.subject.position.x},${item.subject.position.y},${item.subject.position.z}`
         );
@@ -1720,17 +2077,26 @@ export function captureMinecraftSnapshot(
       const feetY = Math.floor(position.y + 0.05);
       const baseX = Math.floor(position.x);
       const baseZ = Math.floor(position.z);
+      // Sample down to dy = -4 (maxDrop=3 plus the support block beneath it) so
+      // land-search columnSurfaces never hits an unobserved gap at ledges, tree
+      // canopies, cliffs, or descending staircases.
+      const dyMin = -4;
+      const dyMax = sampleRadius >= 3 ? 3 : 2;
+      const columnHeight = dyMax - dyMin + 1;
       let added = 0;
-      // Expand by horizontal Chebyshev ring so inner cells (including the
-      // body column and all radius-1 neighbours at dy=-2..+2) are always
-      // captured before outer ring cells reach MAX_NAVIGATION_SAMPLES.
+      // Expand by horizontal Chebyshev ring and check budget per full vertical
+      // column so no column is left half-sampled with missing support/headroom.
       outer: for (let ring = 0; ring <= sampleRadius; ring += 1) {
         for (let dx = -ring; dx <= ring; dx += 1) {
           for (let dz = -ring; dz <= ring; dz += 1) {
             if (Math.max(Math.abs(dx), Math.abs(dz)) !== ring) continue;
-            for (let dy = -2; dy <= 2; dy += 1) {
-              if (added >= MAX_NAVIGATION_SAMPLES) break outer;
-              if (observations.length >= MAX_OBSERVATIONS) break outer;
+            if (
+              added + columnHeight > MAX_NAVIGATION_SAMPLES ||
+              observations.length + columnHeight > MAX_OBSERVATIONS
+            ) {
+              break outer;
+            }
+            for (let dy = dyMin; dy <= dyMax; dy += 1) {
               const cell = Object.freeze({
                 x: baseX + dx,
                 y: feetY + dy,

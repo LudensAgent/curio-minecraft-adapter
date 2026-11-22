@@ -549,7 +549,7 @@ test("captureSnapshot emits bounded inventory.summary and nearby.summary aggrega
   assert.equal(nearbySummary?.status, "observed");
   assert.deepEqual(nearbySummary?.value, {
     type: "string",
-    value: "item:oak_planksx4 id=42 @(11,64,20) 1.0m; cow id=99 @(13,64,20) 3.0m",
+    value: "item:oak_planksx4 id=42 @(11,64,20) 1.0m E; cow id=99 @(13,64,20) 3.0m E",
   });
 
   const closing = adapter.shutdown();
@@ -595,7 +595,7 @@ test("nearby.summary still lists closest entities when a full inventory exhausts
   assert.equal(nearbySummary?.status, "observed");
   assert.deepEqual(nearbySummary?.value, {
     type: "string",
-    value: "item:oak_logx2 id=77 @(11,64,20) 1.0m",
+    value: "item:oak_logx2 id=77 @(11,64,20) 1.0m E",
   });
 
   const closing = adapter.shutdown();

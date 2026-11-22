@@ -1,0 +1,48 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.spatial.query.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "category": {
+        "type": "string",
+        "enum": [
+          "all",
+          "station",
+          "container",
+          "resource",
+          "place"
+        ],
+        "description": "anchor category filter (default all)"
+      },
+      "query": {
+        "type": "string",
+        "description": "optional substring filter on block or place label (e.g. crafting_table, furnace, iron_ore, chest)"
+      },
+      "maxDistance": {
+        "type": "number",
+        "minimum": 1,
+        "maximum": 512,
+        "description": "optional maximum 3D distance from current position"
+      },
+      "limit": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 32,
+        "description": "maximum anchors to return (default 16)"
+      }
+    },
+    "optional": [
+      "category",
+      "query",
+      "maxDistance",
+      "limit"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

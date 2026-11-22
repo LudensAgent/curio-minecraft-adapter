@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "block.pillar",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Jump and place the caller-specified block beneath your feet to ascend straight upward by 1-4 blocks. Requires air headroom at y+2 before each step; never chooses materials or moves horizontally.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.block.pillar.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.block.pillar.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.pillar",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/pillar",
+    "implementationId": "minecraft.base.pillar",
+    "implementationVersion": "1.0.0"
+  }
+}

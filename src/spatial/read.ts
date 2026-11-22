@@ -537,6 +537,42 @@ function assertFields(
   }
 }
 
+function orderSectionsForRead(
+  runtime: SpatialReadRuntime,
+  sections: readonly SectionKeyWithKey[],
+  bounds: Bounds3,
+  maxPartitions: number
+): readonly SectionKeyWithKey[] {
+  if (sections.length <= 1) return sections;
+  const centerX = (bounds.min[0] + bounds.max[0]) / 2;
+  const centerY = (bounds.min[1] + bounds.max[1]) / 2;
+  const centerZ = (bounds.min[2] + bounds.max[2]) / 2;
+  const prioritizeRecorded = sections.length > maxPartitions;
+  const distanceSq = (key: SectionKey): number => {
+    const dx = key.cx * SECTION_SIZE + SECTION_SIZE / 2 - 0.5 - centerX;
+    const dy = key.sy * SECTION_SIZE + SECTION_SIZE / 2 - 0.5 - centerY;
+    const dz = key.cz * SECTION_SIZE + SECTION_SIZE / 2 - 0.5 - centerZ;
+    return dx * dx + dy * dy + dz * dz;
+  };
+  return [...sections]
+    .map((entry) => ({
+      entry,
+      unrecorded:
+        prioritizeRecorded && residencyOf(runtime.map, entry.key) === "no_record"
+          ? 1
+          : 0,
+      distSq: distanceSq(entry.key),
+    }))
+    .sort((a, b) => {
+      if (a.unrecorded !== b.unrecorded) return a.unrecorded - b.unrecorded;
+      if (a.distSq !== b.distSq) return a.distSq - b.distSq;
+      if (a.entry.key.cx !== b.entry.key.cx) return a.entry.key.cx - b.entry.key.cx;
+      if (a.entry.key.cz !== b.entry.key.cz) return a.entry.key.cz - b.entry.key.cz;
+      return a.entry.key.sy - b.entry.key.sy;
+    })
+    .map((item) => item.entry);
+}
+
 /**
  * One bounded metric region read. The result is always an immutable snapshot
  * bounded by the caller's element, partition, byte and wall-time limits.
@@ -555,7 +591,12 @@ export async function readMetricWindow(
   const bounds = expandBounds(boundsFromTarget(target), target.halo ?? 0);
   assertBoundsSpan(bounds);
   const totalCells = cellCount(bounds);
-  const allSections = sectionsForBounds(runtime.map.worldId, scope.spaceId, bounds);
+  const allSections = orderSectionsForRead(
+    runtime,
+    sectionsForBounds(runtime.map.worldId, scope.spaceId, bounds),
+    bounds,
+    limits.maxPartitions
+  );
   const scannedKeys = allSections.slice(0, limits.maxPartitions);
   const skippedSections = allSections.slice(limits.maxPartitions);
 

@@ -564,6 +564,16 @@
         "path": "contracts/minecraft-java-1.20.1/excavate.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.block.gather.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/gather.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.gather.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/gather.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.block.mine.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/block-mine.input.contract.json"
@@ -572,6 +582,16 @@
         "id": "ludens.minecraft.java.contract.block.mine.output",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/block-mine.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.pillar.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/pillar.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.pillar.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/pillar.output.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.block.place_torch.input",
@@ -652,6 +672,16 @@
         "id": "ludens.minecraft.java.contract.interact.output",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/interact.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.inventory.find_item.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/find-item.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.inventory.find_item.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/find-item.output.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.item.equip.input",
@@ -814,6 +844,16 @@
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.player.respawn.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/respawn.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.player.respawn.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/respawn.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.portal.activate.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/activate-portal.input.contract.json"
@@ -842,6 +882,16 @@
         "id": "ludens.minecraft.java.contract.press.keys.output",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/press-keys.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.spatial.query.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.spatial.query.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.trade.offer.input",
@@ -923,11 +973,27 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/gather.skill.json",
+          "skillId": "block.gather",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/gather",
+          "implementationId": "minecraft.base.gather",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/block-mine.skill.json",
           "skillId": "block.mine",
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/dig_block",
           "implementationId": "minecraft.base.dig_block",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/pillar.skill.json",
+          "skillId": "block.pillar",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/pillar",
+          "implementationId": "minecraft.base.pillar",
           "implementationVersion": "1.0.0"
         },
         {
@@ -992,6 +1058,14 @@
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/interact",
           "implementationId": "minecraft.base.interact",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/find-item.skill.json",
+          "skillId": "inventory.find_item",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/find_item",
+          "implementationId": "minecraft.base.find_item",
           "implementationVersion": "1.0.0"
         },
         {
@@ -1123,6 +1197,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/respawn.skill.json",
+          "skillId": "player.respawn",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/respawn",
+          "implementationId": "minecraft.base.respawn",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/activate-portal.skill.json",
           "skillId": "portal.activate",
           "version": "1.0.0",
@@ -1144,6 +1226,14 @@
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/press_keys",
           "implementationId": "minecraft.base.press_keys",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/spatial-query.skill.json",
+          "skillId": "spatial.query",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/spatial_query",
+          "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
         },
         {
@@ -1251,8 +1341,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/block-place.input.contract.json",
-        "sha256": "sha256:94a7bef518e3759286fd94989ff804ee0fef12d4846af7246bda8f3ba5f3cd2a",
-        "bytes": 1863
+        "sha256": "sha256:169433d2553e1059f98aab0515f462dad56e48aba094509f325d431d079bddf5",
+        "bytes": 1894
       },
       {
         "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json",
@@ -1261,8 +1351,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/craft.input.contract.json",
-        "sha256": "sha256:1b78e72c999ca27d5496902297f0e4b715a9222dc445abddb05689ca8af1de49",
-        "bytes": 4917
+        "sha256": "sha256:832ab08a254d8110c7dfa11d587d2d9ecb46e22b754bed187cc3b8968a35a578",
+        "bytes": 5017
       },
       {
         "path": "contracts/minecraft-java-1.20.1/craft.output.contract.json",
@@ -1321,8 +1411,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.input.contract.json",
-        "sha256": "sha256:40d16d0d3d1e8cba90f5fc3e1e1e51934ed330ce42ae5e570dace7fb7e6fe77a",
-        "bytes": 1424
+        "sha256": "sha256:c099755139f4e2936ea79871704a85380182fa681b6da1f668776240a4ba5d67",
+        "bytes": 1830
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.output.contract.json",
@@ -1331,13 +1421,23 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:7228ca2628372b295ae41833b653629fff1eebbc2e5deb0e4404ef6cacb363e2",
-        "bytes": 4792
+        "sha256": "sha256:294ad5db9ebec3b63abd07ac1f3f306a2ced293b2ffc29c1624d613660e7ec61",
+        "bytes": 4812
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
         "sha256": "sha256:987bb708ecca9893a6ddc18a82f3f18b4c5a8086180857be7e261d14d6f10704",
         "bytes": 1433
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/find-item.input.contract.json",
+        "sha256": "sha256:db8afeac2b2b2f30ab2837ca03203676b6a49ad3bc8ad432bb1ec24b805cf3d0",
+        "bytes": 884
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/find-item.output.contract.json",
+        "sha256": "sha256:c0e63c47d7391138bbe18cf681a77c2793d0d787f579f6030f4f40757011fad4",
+        "bytes": 3185
       },
       {
         "path": "contracts/minecraft-java-1.20.1/fish-once.input.contract.json",
@@ -1351,13 +1451,23 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/furnace.input.contract.json",
-        "sha256": "sha256:0ae2a68ec4b9aba14003b5432fa871338347168224a1b7926ba1908280424036",
-        "bytes": 4465
+        "sha256": "sha256:85a695ccc89193db6337694588792b7c126082230698a2d20e53e35e914662b4",
+        "bytes": 4488
       },
       {
         "path": "contracts/minecraft-java-1.20.1/furnace.output.contract.json",
         "sha256": "sha256:b5f043779d9ddffe34a8c76ed30f9d5b747e50b347f363690d5148bab968f3bf",
         "bytes": 1129
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/gather.input.contract.json",
+        "sha256": "sha256:bf0f6628e443196f94070a903a94371ae3e5a8a9f5dc1c16e7495872447596ef",
+        "bytes": 1392
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/gather.output.contract.json",
+        "sha256": "sha256:2dadd3afaad868e7f7e02e42d7ae92600c2659ba28d352f46a436b9749153b70",
+        "bytes": 1339
       },
       {
         "path": "contracts/minecraft-java-1.20.1/glide.input.contract.json",
@@ -1450,6 +1560,16 @@
         "bytes": 1348
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/pillar.input.contract.json",
+        "sha256": "sha256:1693b4dd69057c49f6547b7da8aa5cad749a3e7ecddc8b010b4ca41e9a622933",
+        "bytes": 710
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/pillar.output.contract.json",
+        "sha256": "sha256:22e41404641d1238acdd4299d14c5e6da7cca7e09f0c79e1cbfceeccacb114e3",
+        "bytes": 1368
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/place-torch.input.contract.json",
         "sha256": "sha256:688714dddd3d219e466aac8a4600505e938515c9d505b54d9aa979ee2462dafa",
         "bytes": 1915
@@ -1473,6 +1593,26 @@
         "path": "contracts/minecraft-java-1.20.1/press-keys.output.contract.json",
         "sha256": "sha256:94f5d602fa838fb59c5367498e08ae813e115a4cac2db179c7c7a525f766ab79",
         "bytes": 1205
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/respawn.input.contract.json",
+        "sha256": "sha256:0fae0cb27534e51fb74a684760a64a899c52bba8db5edb2c0ab284cc4dad8a40",
+        "bytes": 395
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/respawn.output.contract.json",
+        "sha256": "sha256:4bad886428c35170536d410469078d970d707a83b13cdf9099dc3eabd4b56d2d",
+        "bytes": 1128
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
+        "sha256": "sha256:f876c899c9871dd45833d865be25ccf05ff27539fee2188553de6786f65c7aa6",
+        "bytes": 1082
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json",
+        "sha256": "sha256:25e87499c1a5676b5693743cc0e5065eed26f936c986fef174bf6abe4ed4c148",
+        "bytes": 2008
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
@@ -1766,13 +1906,13 @@
       },
       {
         "path": "skills/base/block-place.skill.json",
-        "sha256": "sha256:e376e8cc77992c40aa0b8f3f687e5704edbe5de86cb8d93d31ed5ef17e51ef9a",
-        "bytes": 1164
+        "sha256": "sha256:f0b045be1ab9753efa93f77338e25094ce22a13e81b56350fa8ad5bcfc4a0041",
+        "bytes": 1184
       },
       {
         "path": "skills/base/craft.skill.json",
-        "sha256": "sha256:76c7b0da5ffc6a1aa548292c596f474830b25fceceb67e2ef24842db20de6928",
-        "bytes": 1032
+        "sha256": "sha256:6ce7b4932f7edc2d9a51b96fa8e07e86cae35e8b34c12121bac7330d40b0d037",
+        "bytes": 1137
       },
       {
         "path": "skills/base/descend.skill.json",
@@ -1801,13 +1941,18 @@
       },
       {
         "path": "skills/base/excavate.skill.json",
-        "sha256": "sha256:567b9daeb643fc15da51b17b688d11e50da1512e419c119d937177dc64c35e5d",
-        "bytes": 1083
+        "sha256": "sha256:07b9c1c80d521b10f32081ca8f97ac25ecb3780ba6b67e1a3d6e8586319a1678",
+        "bytes": 1168
       },
       {
         "path": "skills/base/explore-toward.skill.json",
         "sha256": "sha256:e66b6339738580dc07aed05db22a23e694330b74c4b4b3475c9e88048780108c",
         "bytes": 1168
+      },
+      {
+        "path": "skills/base/find-item.skill.json",
+        "sha256": "sha256:8e944baba6841d8a38440434e1d8dcc67b6c8adbea78a5cbed3fe09822962041",
+        "bytes": 1171
       },
       {
         "path": "skills/base/fish-once.skill.json",
@@ -1818,6 +1963,11 @@
         "path": "skills/base/furnace.skill.json",
         "sha256": "sha256:b6c8b117665c71a9dd4ed0ae1aecf0e92ace756dd4bcdf1ce819945c677633a7",
         "bytes": 1032
+      },
+      {
+        "path": "skills/base/gather.skill.json",
+        "sha256": "sha256:a738524a9469a55b6ccc640073814019c03639af9fc0382d72c01a8618c52067",
+        "bytes": 1122
       },
       {
         "path": "skills/base/glide.skill.json",
@@ -1865,6 +2015,11 @@
         "bytes": 1041
       },
       {
+        "path": "skills/base/pillar.skill.json",
+        "sha256": "sha256:99fb5869a5c264b945fcd8ca8fdddfa100aa24636d62ff26add5f2761f06eedf",
+        "bytes": 1079
+      },
+      {
         "path": "skills/base/place-torch.skill.json",
         "sha256": "sha256:ec604243613f6fa0747178928599493be9f28e4d1e510ddc28c5e91bbc12ee1a",
         "bytes": 1085
@@ -1873,6 +2028,16 @@
         "path": "skills/base/press-keys.skill.json",
         "sha256": "sha256:8d0f3f982cd71e396059bc51490579f361befb0db2b9c42ad72bb9090c4895ab",
         "bytes": 1089
+      },
+      {
+        "path": "skills/base/respawn.skill.json",
+        "sha256": "sha256:dba7016144a12a1781c0a21a55e254d1872a2334399bfa5ffe20aa0c85c94d9d",
+        "bytes": 1044
+      },
+      {
+        "path": "skills/base/spatial-query.skill.json",
+        "sha256": "sha256:b16bfe938d905af507490298190d7878d4eeef46e6119e40497a24e4d065ce4f",
+        "bytes": 1186
       },
       {
         "path": "skills/base/swim.skill.json",

@@ -169,6 +169,7 @@
       }
     },
     "optional": [
+      "expectedBlock",
       "closeContainer",
       "timeoutMs"
     ]

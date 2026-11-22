@@ -575,6 +575,21 @@ function readDismountInput(
     : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 5_000) };
 }
 
+/* ---------------------------------------------------------------- respawn */
+
+interface RespawnInput {
+  readonly timeoutMs?: number;
+}
+
+function readRespawnInput(
+  inputs: Readonly<Record<string, unknown>>
+): RespawnInput {
+  const raw = readObject(inputs, "inputs", ["timeoutMs"], []);
+  return raw.timeoutMs === undefined
+    ? {}
+    : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 15_000) };
+}
+
 /* ----------------------------------------------------------- window click */
 
 interface WindowClickInput {
@@ -749,20 +764,20 @@ function readMergeInput(inputs: Readonly<Record<string, unknown>>): MergeInput {
 type FurnaceStepInput =
   | {
       readonly kind: "put_input" | "put_fuel";
-      readonly source: MinecraftSlotRefInput;
+      readonly source?: MinecraftSlotRefInput;
       readonly count: number;
       readonly item: MinecraftItemConstraintInput;
     }
   | {
       readonly kind: "wait_output";
-      readonly item: MinecraftItemConstraintInput;
-      readonly count: number;
-      readonly timeoutMs: number;
+      readonly item?: MinecraftItemConstraintInput;
+      readonly count?: number;
+      readonly timeoutMs?: number;
     }
   | {
       readonly kind: "take_output";
-      readonly destination: MinecraftSlotRefInput;
-      readonly count: number;
+      readonly destination?: MinecraftSlotRefInput;
+      readonly count?: number;
       readonly item?: MinecraftItemConstraintInput;
     };
 
@@ -785,9 +800,21 @@ function readFurnaceStep(
     ["kind"]
   );
   if (raw.kind === "put_input" || raw.kind === "put_fuel") {
+    if (
+      typeof raw.item !== "object" ||
+      raw.item === null ||
+      Array.isArray(raw.item)
+    ) {
+      return inputFail(
+        `${field}.item`,
+        'must be an object like { name: "raw_iron" } (with sibling field count and optional source: { namespace: "player", slot })'
+      );
+    }
     return {
       kind: raw.kind,
-      source: readSlotRef(raw.source, `${field}.source`),
+      ...(raw.source === undefined
+        ? {}
+        : { source: readSlotRef(raw.source, `${field}.source`) }),
       count: readInteger(raw.count, `${field}.count`, 1, 64 * 64),
       item: readItemConstraint(raw.item, `${field}.item`),
     };
@@ -795,16 +822,26 @@ function readFurnaceStep(
   if (raw.kind === "wait_output") {
     return {
       kind: "wait_output",
-      item: readItemConstraint(raw.item, `${field}.item`),
-      count: readInteger(raw.count, `${field}.count`, 1, 64 * 64),
-      timeoutMs: readInteger(raw.timeoutMs, `${field}.timeoutMs`, 1_000, 120_000),
+      ...(raw.item === undefined
+        ? {}
+        : { item: readItemConstraint(raw.item, `${field}.item`) }),
+      ...(raw.count === undefined
+        ? {}
+        : { count: readInteger(raw.count, `${field}.count`, 1, 64 * 64) }),
+      ...(raw.timeoutMs === undefined
+        ? {}
+        : { timeoutMs: readInteger(raw.timeoutMs, `${field}.timeoutMs`, 1_000, 120_000) }),
     };
   }
   if (raw.kind === "take_output") {
     return {
       kind: "take_output",
-      destination: readSlotRef(raw.destination, `${field}.destination`),
-      count: readInteger(raw.count, `${field}.count`, 1, 64 * 64),
+      ...(raw.destination === undefined
+        ? {}
+        : { destination: readSlotRef(raw.destination, `${field}.destination`) }),
+      ...(raw.count === undefined
+        ? {}
+        : { count: readInteger(raw.count, `${field}.count`, 1, 64 * 64) }),
       ...(raw.item === undefined
         ? {}
         : { item: readItemConstraint(raw.item, `${field}.item`) }),
@@ -820,15 +857,18 @@ function readFurnaceInput(
     inputs,
     "inputs",
     ["position", "expectedBlock", "steps", "closeContainer", "timeoutMs"],
-    ["position", "expectedBlock", "steps"]
+    ["position", "steps"]
   );
   return {
     position: readPosition(raw.position, "inputs.position"),
-    expectedBlock: readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
-      "furnace",
-      "blast_furnace",
-      "smoker",
-    ]),
+    expectedBlock:
+      raw.expectedBlock === undefined
+        ? "furnace"
+        : readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
+            "furnace",
+            "blast_furnace",
+            "smoker",
+          ]),
     steps: readArray(raw.steps, "inputs.steps", 1, 32).map((entry, index) =>
       readFurnaceStep(entry, `inputs.steps[${index}]`)
     ),
@@ -1061,7 +1101,7 @@ interface CraftInput {
   readonly table?: MinecraftContainerInput;
   readonly materials?: readonly MinecraftItemConstraintInput[];
   readonly sourceSlots?: readonly MinecraftSlotRefInput[];
-  readonly destination: MinecraftSlotRefInput;
+  readonly destination?: MinecraftSlotRefInput;
   readonly recipeFingerprint?: string;
   readonly closeContainer?: boolean;
   readonly timeoutMs?: number;
@@ -1082,15 +1122,36 @@ function readCraftInput(inputs: Readonly<Record<string, unknown>>): CraftInput {
       "closeContainer",
       "timeoutMs",
     ],
-    ["result", "executions", "destination"]
+    ["result"]
   );
+  const table =
+    raw.table === undefined
+      ? undefined
+      : (() => {
+          const t = readObject(
+            raw.table,
+            "inputs.table",
+            ["position", "expectedBlock"],
+            ["position"]
+          );
+          return {
+            position: readPosition(t.position, "inputs.table.position"),
+            expectedBlock:
+              t.expectedBlock === undefined
+                ? "crafting_table"
+                : readRequiredString(t.expectedBlock, "inputs.table.expectedBlock"),
+          };
+        })();
   return {
     result: readItemConstraint(raw.result, "inputs.result"),
-    executions: readInteger(raw.executions, "inputs.executions", 1, 64),
-    destination: readSlotRef(raw.destination, "inputs.destination"),
-    ...(raw.table === undefined
+    executions:
+      raw.executions === undefined
+        ? 1
+        : readInteger(raw.executions, "inputs.executions", 1, 64),
+    ...(raw.destination === undefined
       ? {}
-      : { table: readContainer(raw.table, "inputs.table") }),
+      : { destination: readSlotRef(raw.destination, "inputs.destination") }),
+    ...(table === undefined ? {} : { table }),
     ...(raw.materials === undefined
       ? {}
       : {
@@ -1452,6 +1513,29 @@ export function createActionTemplates(
       output: (_input, receipt) => POSITION_OF_SELF(receipt),
     }),
     actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/respawn",
+      implementationId: "minecraft.base.respawn",
+      operationName: "Respawn the player after death",
+      noun: "respawn",
+      preconditions: ["the player is dead (health=0)"],
+      inputConstraints: { timeoutMs: TIMEOUT(15_000) },
+      evidence: [
+        "the B05 action receipt with recovered health and respawn position readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readRespawnInput,
+      invoke: (input, request) => {
+        if (typeof actions.respawn !== "function") {
+          throw new Error("the action port does not support explicit respawn");
+        }
+        return actions.respawn({
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        });
+      },
+      output: (_input, receipt) => POSITION_OF_SELF(receipt),
+    }),
+    actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/window_click",
       implementationId: "minecraft.base.window_click",
       operationName: "Apply one exact window click",
@@ -1619,8 +1703,9 @@ export function createActionTemplates(
       ],
       inputConstraints: {
         position: "integer x/y/z",
-        expectedBlock: "furnace | blast_furnace | smoker",
-        steps: "1–32 explicit put/wait/take steps",
+        expectedBlock: "optional; furnace (default) | blast_furnace | smoker",
+        steps:
+          '1–32 steps: { kind: "put_input"|"put_fuel", item: { name }, count, source?: { namespace: "player", slot } } | { kind: "wait_output", item: { name }, count?, timeoutMs? } | { kind: "take_output", destination?: { namespace: "player", slot }, item?: { name }, count? }',
         closeContainer: "boolean",
         timeoutMs: TIMEOUT(120_000),
       },
@@ -1798,7 +1883,9 @@ export function createActionTemplates(
         actions.craft({
           result: input.result,
           executions: input.executions,
-          destination: input.destination,
+          ...(input.destination === undefined
+            ? {}
+            : { destination: input.destination }),
           ...(input.table === undefined ? {} : { table: input.table }),
           ...(input.materials === undefined
             ? {}

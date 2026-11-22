@@ -400,7 +400,10 @@ test("explore_toward observes a searched boundary and keeps advancing", async ()
       line.startsWith("observed ")
     );
     assert.ok(observed.length >= 2, result.diagnostics.join("\n"));
-    assert.match(observed[0]!, /^observed \d+ boundary cells \(.+\); changed=\d+$/);
+    assert.match(
+      observed[0]!,
+      /^observed \d+ boundary cells \(.+\); changed=\d+(?:; accepted=\d+)?$/
+    );
     assert.ok(
       result.evidence.spatialSearchRuns.length >= 3,
       `expected repeated searches after observation: ${result.evidence.spatialSearchRuns.length}`
@@ -1408,6 +1411,114 @@ test("explore_toward replans up to twice after grounded progress blocks then sto
     assert.equal(capped.status, "BLOCKED", capped.summary);
     assert.equal(capped.stopReason, "blocked", capped.summary);
     assert.equal(alwaysBlockCalls, 3);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("travelTo refreshes observed INCOMPLETE (stateComplete=false) boundary cells without exploring unknown terrain", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Seed a 3-block floor where floor support (y=63) is complete, while
+    // (1,64,0) holds a stale partial (stateComplete=false) observation of a
+    // property-dependent block (e.g. from cursor block_hit before mining),
+    // producing "UNKNOWN: required evidence lacks complete block state".
+    const partialObservations = flatWorldObservations({
+      minX: 0,
+      maxX: 2,
+      minZ: -1,
+      maxZ: 1,
+      floorY: 63,
+      airTop: 66,
+    }).map((item) => {
+      if (
+        item.subject.kind === "block" &&
+        item.subject.position.x === 1 &&
+        item.subject.position.y === 64 &&
+        item.subject.position.z === 0
+      ) {
+        return Object.freeze({
+          ...item,
+          observedAt: NAVIGATION_NOW - 1_000,
+          value: { type: "string" as const, value: "oak_stairs" },
+        });
+      }
+      return item;
+    });
+    await harness.observe(partialObservations);
+
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y) => x >= 0 && x <= 2 && y === 63,
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+
+    const refreshed = await navigation.travelTo({
+      delegationId: "travel-refresh-incomplete",
+      target: { kind: "feet", position: { x: 1.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(refreshed.status, "ARRIVED", refreshed.summary);
+    assert.ok(body.calls.sampledCells > 0, "expected incomplete boundary re-read");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("continuousElevation chains flat walk and 1-block step-up in one walkWaypoints lease", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe([
+      ...flatWorldObservations({
+        minX: -1,
+        maxX: 5,
+        minZ: -1,
+        maxZ: 1,
+        floorY: 63,
+        airTop: 67,
+      }),
+      blockStateObservation({ x: 2, y: 64, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 2, y: 65, z: 0 }, "air", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 2, y: 66, z: 0 }, "air", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 3, y: 64, z: 0 }, "stone", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 3, y: 65, z: 0 }, "air", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+      blockStateObservation({ x: 3, y: 66, z: 0 }, "air", {}, {
+        observedAt: NAVIGATION_NOW + 1,
+      }),
+    ]);
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) =>
+        y === 63 || ((x === 2 || x === 3) && y === 64 && z === 0),
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+      continuousElevation: true,
+    });
+    const result = await navigation.travelTo({
+      delegationId: "travel-continuous-elevation",
+      target: { kind: "feet", position: { x: 3.5, y: 65, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.equal(body.calls.walkWaypoints, 1);
+    assert.equal(body.calls.pressKeys, 0);
   } finally {
     await harness.dispose();
   }

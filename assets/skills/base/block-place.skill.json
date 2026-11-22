@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Place one exact item stack at the exact target cell against the exact support block and face supplied by the caller. The implementation performs one bounded placement and reports the observed block and measured item consumption; it never gathers or chooses materials.",
+    "description": "Place one exact item stack at the exact target cell, optionally specifying support block and face (omitting both attaches to an observed adjacent solid face). Performs one bounded placement and reports the observed block and measured item consumption; never gathers or chooses materials.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.place.input",
       "version": "1"

@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "player.respawn",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Respawn the player after death (health=0). Valid only while dead; confirms health recovery and new spawn position without choosing a follow-up action.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.player.respawn.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.player.respawn.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.respawn",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/respawn",
+    "implementationId": "minecraft.base.respawn",
+    "implementationVersion": "1.0.0"
+  }
+}

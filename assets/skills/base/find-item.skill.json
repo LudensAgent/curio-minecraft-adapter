@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "inventory.find_item",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Read-only lookup of an item across the player's live backpack, previously opened/operated containers (chests, furnaces, barrels) sorted by distance with staleness flags, and remembered unopened container anchors. Never fetches items or scans unseen blocks.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.inventory.find_item.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.inventory.find_item.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.find_item",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/find_item",
+    "implementationId": "minecraft.base.find_item",
+    "implementationVersion": "1.0.0"
+  }
+}

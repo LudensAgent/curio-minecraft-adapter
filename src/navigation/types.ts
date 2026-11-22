@@ -58,7 +58,7 @@ export interface MinecraftNavigationBody {
     readonly radius?: number;
     readonly maxEntities?: number;
     /** Bounded navigation-local block sample around the body; default 0. */
-    readonly navigationSampleRadius?: 0 | 1 | 2;
+    readonly navigationSampleRadius?: 0 | 1 | 2 | 3 | 4 | 5;
     /** Up to 16 exact cells sampled for navigation evidence (diagonal sweep or boundary re-read). */
     readonly sampleCells?: readonly MinecraftNavigationVec3[];
   }): MinecraftObservationSnapshot;
@@ -464,6 +464,13 @@ export interface MinecraftNavigationDependencies {
   readonly now?: () => number;
   /** Bounded sleep that observes the delegation signal. */
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /**
+   * When true, chain verified 1-block step-ups and 1-block step-downs inside
+   * continuous `walkWaypoints` windows instead of stopping per elevation change.
+   * Live Mineflayer sessions enable this; default false keeps strict flat-only
+   * behavior for mock test bodies.
+   */
+  readonly continuousElevation?: boolean;
   /**
    * Trusted composition/L4 reconciliation for an unresolved action. The
    * navigation owner cannot clear its recovery gate from a caller assertion.

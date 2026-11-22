@@ -26,6 +26,7 @@ import {
   cellKey,
   countDelta,
   countSignature,
+  describeError,
   distance,
   entityNameOf,
   finiteNumber,
@@ -64,6 +65,7 @@ import type {
   MinecraftMoveDirection,
   MinecraftMoveStepActionRequest,
   MinecraftMineCellActionRequest,
+  MinecraftPillarStepActionRequest,
   MinecraftPlaceCellActionRequest,
   MinecraftPressKeysActionRequest,
   MinecraftUseItemActionRequest,
@@ -122,20 +124,23 @@ const FACE_VECTORS: Readonly<Record<MinecraftBlockFace, { x: number; y: number; 
     west: { x: -1, y: 0, z: 0 },
   });
 
-const MINE_REACH = 4.5;
+const MINE_REACH = 3.5;
 const INTERACT_REACH = 4.5;
 const MELEE_REACH = 3.0;
 /** Allowed sideways drift while executing one bounded step. */
 const MOVE_LATERAL_TOLERANCE = 0.6;
+/** Slightly wider lateral tolerance when stepping up or down across 3D terrain. */
+const ELEVATION_LATERAL_TOLERANCE = 0.85;
 /** Allowed forward overshoot beyond the requested distance. */
 const MOVE_OVERSHOOT_TOLERANCE = 0.75;
 /** Bounded waypoint-following window for the `walk_waypoints` action. */
 const MAX_WALK_WAYPOINTS = 16;
 const MAX_WAYPOINT_STEP = 2;
 const WAYPOINT_REACH_TOLERANCE = 0.15;
-const WAYPOINT_POLL_MS = 50;
+const INTERMEDIATE_WAYPOINT_REACH_TOLERANCE = 0.2;
+const WAYPOINT_POLL_MS = 25;
 /** A re-aiming follower gets slightly longer than move_step before "blocked". */
-const WAYPOINT_STALL_MS = 400;
+const WAYPOINT_STALL_MS = 1_200;
 /** Bounded wait at a window end for a pending verified continuation. */
 const CONTINUATION_WAIT_MS = 500;
 /** Request the next window only when this few waypoints remain unread. */
@@ -298,7 +303,7 @@ export async function executeLook(
   let lookInvoked = false;
   try {
     await raceWithSignal(
-      () => execution.runSdk(() => Promise.resolve(bot.look?.(targetYaw, pitch, true))),
+      () => execution.runSdk(() => Promise.resolve(bot.look?.(targetYaw, pitch, false))),
       execution.signal,
       () => {
         lookInvoked = true;
@@ -381,6 +386,24 @@ export async function executeLook(
   const observedEffects = Object.freeze([
     readbackEffect(execution, "self.pose", "self", { yaw: rotation.yaw, pitch: rotation.pitch }),
   ]);
+  let lookingNote = "";
+  if (confirmed && typeof bot.blockAtCursor === "function") {
+    try {
+      const hit = bot.blockAtCursor(5);
+      if (hit === null) {
+        lookingNote = "; looking_at=none";
+      } else if (isRecord(hit) && typeof hit.name === "string" && hit.name.length > 0 && isRecord(hit.position)) {
+        const hx = finiteNumber(hit.position.x);
+        const hy = finiteNumber(hit.position.y);
+        const hz = finiteNumber(hit.position.z);
+        if (hx !== null && hy !== null && hz !== null) {
+          lookingNote = `; looking_at=${hit.name}@(${Math.floor(hx)},${Math.floor(hy)},${Math.floor(hz)})`;
+        }
+      }
+    } catch {
+      // Crosshair lookup is best-effort factual context; never fail a confirmed look.
+    }
+  }
   return Object.freeze({
     status: confirmed ? "completed" : "unknown",
     sdkOutcome: "returned",
@@ -392,7 +415,7 @@ export async function executeLook(
     attribution: confirmed ? "exact_target_effect" : "observed_but_unattributed",
     evidenceRefs: Object.freeze([`readback:${execution.actionId}:pose`]),
     summary: confirmed
-      ? `look completed at yaw ${rotation.yaw.toFixed(3)}, pitch ${rotation.pitch.toFixed(3)}`
+      ? `look completed at yaw ${rotation.yaw.toFixed(3)}, pitch ${rotation.pitch.toFixed(3)}${lookingNote}`
       : `look returned but the observed pose differs (yaw ${rotation.yaw.toFixed(3)}, pitch ${rotation.pitch.toFixed(3)})`,
   });
 }
@@ -546,7 +569,12 @@ export async function executeMoveStep(
   const start = selfPosition(bot);
   if (start === null) reject("invalid_input", "the body position is not readable");
   const onGround = isRecord(bot.entity) && bot.entity.onGround === true;
-  if (!onGround) reject("not_grounded", "move_step requires a grounded body");
+  if (!onGround) {
+    reject(
+      "not_grounded",
+      `move_step requires a grounded body${waterStopHint(bot, start)}`
+    );
+  }
   if (bot.vehicle !== null && bot.vehicle !== undefined) {
     reject("riding", "move_step does not control a vehicle");
   }
@@ -566,7 +594,7 @@ export async function executeMoveStep(
   execution.markStarted();
   execution.checkContext();
   await raceWithSignal(
-    () => execution.runSdk(() => Promise.resolve(bot.look?.(yaw, 0, true))),
+    () => execution.runSdk(() => Promise.resolve(bot.look?.(yaw, 0, false))),
     execution.signal
   );
   ensureNotAborted(execution);
@@ -618,7 +646,11 @@ export async function executeMoveStep(
         lastProgressAt = execution.now();
       }
       const feet = feetPositionOf(current);
-      const lookahead = clampWalkLookahead(requestedDistance - progress);
+      const remainingStep = requestedDistance - progress;
+      const lookahead =
+        requestedDistance <= 1.5
+          ? Math.min(0.45, Math.max(0.15, remainingStep))
+          : clampWalkLookahead(remainingStep);
       const ahead = {
         x: Math.floor(current.x + vector.x * lookahead),
         y: feet.y,
@@ -677,7 +709,7 @@ export async function executeMoveStep(
   let landed = false;
   if (interrupted === null) {
     try {
-      landed = await waitForGround(execution, 500);
+      landed = await waitForGround(execution, 800);
     } catch (error) {
       if (!(error instanceof MinecraftActionInterruption)) throw error;
       interrupted = interruptionCause(execution);
@@ -770,6 +802,22 @@ export async function executeMoveStep(
       observedAt: execution.now(),
     }),
   ]);
+  const stopFactsHint =
+    stopFacts === null
+      ? ""
+      : (() => {
+          const aboveHead = blockNameAt(bot, {
+            x: stopFacts.ahead.x,
+            y: stopFacts.ahead.y + 1,
+            z: stopFacts.ahead.z,
+          });
+          const pieces = [
+            `ahead(${cellKey(stopFacts.ahead)})=${stopFacts.headBlock ?? stopFacts.headStatus}`,
+            ...(aboveHead === null ? [] : [`ahead_head(${stopFacts.ahead.x},${stopFacts.ahead.y + 1},${stopFacts.ahead.z})=${aboveHead}`]),
+            `support(${stopFacts.ahead.x},${stopFacts.ahead.y - 1},${stopFacts.ahead.z})=${stopFacts.supportBlock ?? stopFacts.supportStatus}`,
+          ];
+          return `; ${pieces.join(", ")}`;
+        })();
   return Object.freeze({
     status,
     sdkOutcome: "returned",
@@ -782,7 +830,7 @@ export async function executeMoveStep(
     evidenceRefs: Object.freeze(evidenceRefs),
     controlState: release,
     ...(landed ? {} : { diagnostics: Object.freeze(["landing was not observed within 500ms"]) }),
-    summary: `move_step ${direction} requested ${requestedDistance.toFixed(2)}; observed ${travelled === null ? "unknown" : travelled.toFixed(2)}; lateral=${lateral === null ? "unknown" : lateral.toFixed(2)}${stopReason ? `; stop=${stopReason}` : ""}`,
+    summary: `move_step ${direction} requested ${requestedDistance.toFixed(2)}; observed ${travelled === null ? "unknown" : travelled.toFixed(2)}; lateral=${lateral === null ? "unknown" : lateral.toFixed(2)}${stopReason ? `; stop=${stopReason}${stopFactsHint}${waterStopHint(bot, end)}` : ""}`,
   });
 }
 
@@ -916,6 +964,24 @@ function clampWalkLookahead(remaining: number): number {
   return Math.min(0.7, Math.max(0.15, remaining + 0.2));
 }
 
+function safeSingleStepUp(
+  bot: MinecraftActionBotView,
+  feet: { x: number; y: number; z: number },
+  ahead: { x: number; y: number; z: number }
+): boolean {
+  const jumpHead = readBlock(bot, { x: feet.x, y: feet.y + 2, z: feet.z });
+  if (jumpHead.status !== "observed" || isSolid(jumpHead.block)) return false;
+  const jumpHeadName = blockNameOf(jumpHead.block);
+  if (jumpHeadName !== null && HAZARD_BLOCKS.has(jumpHeadName)) return false;
+  for (const dy of [1, 2]) {
+    const cell = readBlock(bot, { x: ahead.x, y: ahead.y + dy, z: ahead.z });
+    if (cell.status !== "observed" || isSolid(cell.block)) return false;
+    const name = blockNameOf(cell.block);
+    if (name !== null && (HAZARD_BLOCKS.has(name) || name === "water")) return false;
+  }
+  return true;
+}
+
 /**
  * Reads the feet, the next body cell and its support in the current heading.
  * Unreadable or unloaded cells are unknown, never air; a non-solid support is
@@ -927,7 +993,9 @@ function walkSafetyProblem(
   position: { x: number; y: number; z: number },
   ux: number,
   uz: number,
-  maxLookahead = 0.7
+  maxLookahead = 0.7,
+  allowStepDown = false,
+  allowStepUp = false
 ): string | null {
   const feet = feetPositionOf(position);
   const lookahead = Math.min(0.7, Math.max(0.15, maxLookahead));
@@ -944,9 +1012,21 @@ function walkSafetyProblem(
   if (aheadRead.status !== "observed") return "terrain_unknown";
   const aheadName = blockNameOf(aheadRead.block);
   if (aheadName !== null && HAZARD_BLOCKS.has(aheadName)) return "hazard";
+  if (allowStepUp && isSolid(aheadRead.block)) {
+    return safeSingleStepUp(bot, feet, ahead) ? null : "blocked";
+  }
   const support = readBlock(bot, { x: ahead.x, y: ahead.y - 1, z: ahead.z });
   if (support.status !== "observed") return "terrain_unknown";
-  if (!isSolid(support.block)) return "edge";
+  if (!isSolid(support.block)) {
+    if (
+      (allowStepDown ||
+        (allowStepUp && ahead.x === feet.x && ahead.z === feet.z)) &&
+      safeSingleStepDown(bot, ahead, feet.y, support)
+    ) {
+      return null;
+    }
+    return "edge";
+  }
   return null;
 }
 
@@ -1001,13 +1081,28 @@ export async function executeWalkWaypoints(
   if (start === null) reject("invalid_input", "the body position is not readable");
   const startY = start.y;
   const onGround = isRecord(bot.entity) && bot.entity.onGround === true;
-  if (!onGround) reject("not_grounded", "walk_waypoints requires a grounded body");
+  if (!onGround) {
+    reject(
+      "not_grounded",
+      `walk_waypoints requires a grounded body${waterStopHint(bot, start)}`
+    );
+  }
   if (bot.vehicle !== null && bot.vehicle !== undefined) {
     reject("riding", "walk_waypoints does not control a vehicle");
   }
+  const allowStepDown = request.allowStepDown === true;
+  const allowStepUp = request.allowStepUp === true;
   let previous: { x: number; y: number; z: number } = start;
   for (const waypoint of waypoints) {
-    if (Math.abs(waypoint.y - start.y) > 0.05) {
+    const dy = waypoint.y - previous.y;
+    if (allowStepDown || allowStepUp) {
+      if (dy > (allowStepUp ? 1.05 : 0.05) || dy < (allowStepDown ? -1.05 : -0.05)) {
+        reject(
+          "invalid_input",
+          "elevation waypoints may change by at most 1 block per step within enabled step directions"
+        );
+      }
+    } else if (Math.abs(waypoint.y - start.y) > 0.05) {
       reject("invalid_input", "waypoints must stay at the start height");
     }
     const step = horizontalDistance(previous, waypoint);
@@ -1024,12 +1119,19 @@ export async function executeWalkWaypoints(
     firstWaypoint.x - start.x,
     firstWaypoint.z - start.z
   );
+  const firstIsStepDown = allowStepDown && firstWaypoint.y < start.y - 0.05;
+  const firstIsStepUp = allowStepUp && firstWaypoint.y > start.y + 0.05;
+  const preflightLookahead = firstIsStepDown || firstIsStepUp
+    ? Math.min(0.45, Math.max(0.15, firstLength))
+    : clampWalkLookahead(firstLength);
   const preflightProblem = walkSafetyProblem(
     bot,
     start,
     (firstWaypoint.x - start.x) / firstLength,
     (firstWaypoint.z - start.z) / firstLength,
-    clampWalkLookahead(firstLength)
+    preflightLookahead,
+    firstIsStepDown,
+    firstIsStepUp
   );
   if (preflightProblem !== null) {
     reject(preflightProblem, `the first waypoint is not safely reachable: ${preflightProblem}`);
@@ -1056,15 +1158,37 @@ export async function executeWalkWaypoints(
   ];
   execution.markStarted();
   execution.checkContext();
-  await raceWithSignal(
-    () =>
-      execution.runSdk(() =>
-        Promise.resolve(bot.look?.(yawTo(start, waypoints[0]!), 0, true))
-      ),
-    execution.signal
-  );
+  const initialYaw = yawTo(start, waypoints[0]!);
+  const startYaw =
+    isRecord(bot.entity) &&
+    typeof bot.entity.yaw === "number" &&
+    Number.isFinite(bot.entity.yaw)
+      ? bot.entity.yaw
+      : null;
+  if (
+    startYaw !== null &&
+    Math.abs(normalizeYaw(initialYaw - startYaw)) <= 0.25
+  ) {
+    // Already closely aligned (~14 deg): turn smoothly in parallel while
+    // forward motion begins immediately; larger turns settle first so 1-wide
+    // tunnels and staircases never snag on side walls.
+    void Promise.resolve(
+      execution.runSdk(() => Promise.resolve(bot.look?.(initialYaw, 0, false)))
+    ).catch(() => undefined);
+  } else {
+    await raceWithSignal(
+      () =>
+        execution.runSdk(() =>
+          Promise.resolve(bot.look?.(initialYaw, 0, false))
+        ),
+      execution.signal
+    );
+  }
+  let lastLookYaw = initialYaw;
   ensureNotAborted(execution);
   const lease = execution.acquireControls(["forward"]);
+  let forwardHeld = true;
+  let jumpHeld = false;
   let reached = 0;
   let targetIndex = 0;
   let segmentStart: { x: number; y: number; z: number } = { ...start };
@@ -1101,7 +1225,14 @@ export async function executeWalkWaypoints(
     let previous = waypoints[waypoints.length - 1]!;
     for (const entry of value) {
       if (!isWalkWaypointValue(entry)) return null;
-      if (Math.abs(entry.y - startY) > 0.05) return null;
+      const dy = entry.y - previous.y;
+      if (allowStepDown || allowStepUp) {
+        if (dy > (allowStepUp ? 1.05 : 0.05) || dy < (allowStepDown ? -1.05 : -0.05)) {
+          return null;
+        }
+      } else if (Math.abs(entry.y - startY) > 0.05) {
+        return null;
+      }
       const step = horizontalDistance(previous, entry);
       if (step < 0.05 || step > MAX_WAYPOINT_STEP) return null;
       normalized.push({ x: entry.x, y: entry.y, z: entry.z });
@@ -1119,8 +1250,18 @@ export async function executeWalkWaypoints(
   }
 
   function holdForward(held: boolean): void {
+    if (forwardHeld === held) return;
+    forwardHeld = held;
     execution.runSdk(() => {
       bot.setControlState?.("forward", held);
+    });
+  }
+
+  function holdJump(held: boolean): void {
+    if (jumpHeld === held) return;
+    jumpHeld = held;
+    execution.runSdk(() => {
+      bot.setControlState?.("jump", held);
     });
   }
 
@@ -1215,16 +1356,32 @@ export async function executeWalkWaypoints(
         const pz = current.z - segmentStart.z;
         const along = px * ux + pz * uz;
         const lateral = Math.abs(px * uz - pz * ux);
-        if (lateral > MOVE_LATERAL_TOLERANCE) {
+        const lateralLimit =
+          allowStepUp || allowStepDown
+            ? ELEVATION_LATERAL_TOLERANCE
+            : MOVE_LATERAL_TOLERANCE;
+        if (lateral > lateralLimit) {
           stopReason = "lateral_deviation";
           break;
         }
         const distanceToTarget = Math.hypot(current.x - target.x, current.z - target.z);
         const crossedSection = along >= length / 2;
+        const isFinalWaypoint = targetIndex === waypoints.length - 1;
+        const heightSatisfied =
+          target.y > segmentStart.y + 0.35
+            ? current.y >= target.y - 0.15
+            : target.y < segmentStart.y - 0.35
+              ? current.y <= target.y + (isFinalWaypoint ? 0.15 : 0.35)
+              : true;
+        const reachTolerance =
+          targetIndex < waypoints.length - 1
+            ? INTERMEDIATE_WAYPOINT_REACH_TOLERANCE
+            : WAYPOINT_REACH_TOLERANCE;
         if (
           crossedSection &&
-          along >= length - WAYPOINT_REACH_TOLERANCE &&
-          distanceToTarget <= MOVE_LATERAL_TOLERANCE
+          heightSatisfied &&
+          along >= length - reachTolerance &&
+          distanceToTarget <= lateralLimit
         ) {
           reached += 1;
           reachedAt.push({ x: current.x, y: current.y, z: current.z });
@@ -1255,6 +1412,7 @@ export async function executeWalkWaypoints(
           remainingToEnd > WAYPOINT_REACH_TOLERANCE &&
           remainingToEnd <= brakingDistance
         ) {
+          holdJump(false);
           const outcome = await awaitContinuation();
           if (outcome === "ready") {
             if (targetIndex < waypoints.length || readRollingExtension() !== null) {
@@ -1274,6 +1432,7 @@ export async function executeWalkWaypoints(
           break;
         }
         if (rollingExhausted && !rollingPending) break;
+        holdJump(false);
         const outcome = await awaitContinuation();
         if (outcome === "ready") {
           // Re-press only for a real continuation. A null or invalid result
@@ -1285,23 +1444,80 @@ export async function executeWalkWaypoints(
         break;
       }
       const target = waypoints[targetIndex]!;
+      const segDx = target.x - segmentStart.x;
+      const segDz = target.z - segmentStart.z;
+      const segLength = Math.hypot(segDx, segDz);
+      const segUx = segLength === 0 ? 0 : segDx / segLength;
+      const segUz = segLength === 0 ? 0 : segDz / segLength;
       const vx = target.x - current.x;
       const vz = target.z - current.z;
       const remaining = Math.hypot(vx, vz);
-      const ux = remaining === 0 ? 0 : vx / remaining;
-      const uz = remaining === 0 ? 0 : vz / remaining;
+      const ux = remaining === 0 ? segUx : vx / remaining;
+      const uz = remaining === 0 ? segUz : vz / remaining;
+      const steppingDown = allowStepDown && current.y > target.y + 0.05;
+      const onStepUpSegment =
+        allowStepUp &&
+        (target.y > segmentStart.y + 0.35 || target.y > current.y + 0.35);
+      const steppingUp = allowStepUp && target.y > current.y + 0.35;
+      const segAlong =
+        (current.x - segmentStart.x) * segUx +
+        (current.z - segmentStart.z) * segUz;
+      const reachTolNow =
+        targetIndex < waypoints.length - 1
+          ? INTERMEDIATE_WAYPOINT_REACH_TOLERANCE
+          : WAYPOINT_REACH_TOLERANCE;
+      const settlingStepDown =
+        steppingDown &&
+        segAlong >= segLength / 2 &&
+        segAlong >= segLength - reachTolNow &&
+        remaining <=
+          (allowStepUp || allowStepDown
+            ? ELEVATION_LATERAL_TOLERANCE
+            : MOVE_LATERAL_TOLERANCE);
+      if (settlingStepDown) {
+        // Horizontally over the lower step while still airborne: stop pushing
+        // forward and hold yaw so gravity settles straight onto the step
+        // instead of overshooting into the far wall and reversing 180 deg.
+        holdForward(false);
+        if (jumpHeld) holdJump(false);
+        continue;
+      }
+      if (!forwardHeld) holdForward(true);
+      const stepLookahead =
+        steppingDown || onStepUpSegment
+          ? Math.min(0.45, Math.max(0.15, remaining))
+          : clampWalkLookahead(remaining);
       const safety = walkSafetyProblem(
         bot,
         current,
         ux,
         uz,
-        clampWalkLookahead(remaining)
+        stepLookahead,
+        steppingDown,
+        onStepUpSegment
       );
       if (safety !== null) {
         stopReason = safety;
         break;
       }
-      const progress = signedProgress(segmentStart, current, { x: ux, z: uz });
+      // Predictive step-up jump lead: jump ~4-5 ticks before reaching the
+      // target block column (or on horizontal collision) while keeping forward
+      // held so the body arcs cleanly onto 1-block steps without stalling.
+      if (steppingUp) {
+        const groundedNow = isRecord(bot.entity) && bot.entity.onGround === true;
+        const collidedHorizontally =
+          isRecord(bot.entity) && bot.entity.isCollidedHorizontally === true;
+        const tx = Math.floor(target.x);
+        const tz = Math.floor(target.z);
+        const dxBox = Math.max(tx - current.x, 0, current.x - (tx + 1));
+        const dzBox = Math.max(tz - current.z, 0, current.z - (tz + 1));
+        const aabbDist = Math.hypot(dxBox, dzBox);
+        const jumpLead = Math.max(0.65, 0.35 + 4.5 * (lastSpeed ?? 0.215));
+        holdJump(groundedNow && (aabbDist <= jumpLead || collidedHorizontally));
+      } else if (jumpHeld) {
+        holdJump(false);
+      }
+      const progress = signedProgress(segmentStart, current, { x: segUx, z: segUz });
       if (advanced) {
         lastProgressAt = execution.now();
         lastProgress = 0;
@@ -1314,13 +1530,15 @@ export async function executeWalkWaypoints(
         lastProgress = progress;
         lastProgressAt = execution.now();
       }
-      await raceWithSignal(
-        () =>
-          execution.runSdk(() =>
-            Promise.resolve(bot.look?.(Math.atan2(-vx, -vz), 0, true))
-          ),
-        execution.signal
-      );
+      const desiredYaw = Math.atan2(-vx, -vz);
+      if (Math.abs(normalizeYaw(desiredYaw - lastLookYaw)) > 0.08) {
+        lastLookYaw = desiredYaw;
+        // Non-blocking smooth steering keeps the 25ms waypoint loop responsive
+        // without freezing mid-turn or jittering on sub-degree offsets.
+        void Promise.resolve(
+          execution.runSdk(() => Promise.resolve(bot.look?.(desiredYaw, 0, false)))
+        ).catch(() => undefined);
+      }
     }
     if (stopReason === null) {
       if (targetIndex < waypoints.length) {
@@ -1344,6 +1562,14 @@ export async function executeWalkWaypoints(
     // A provider that settles after the control loop must not change the
     // receipt or append a window the body never walked.
     rollingClosed = true;
+    if (jumpHeld) {
+      jumpHeld = false;
+      try {
+        bot.setControlState?.("jump", false);
+      } catch {
+        // Best-effort cleanup of the jump pulse before releasing forward lease.
+      }
+    }
     lease.release();
   }
 
@@ -1351,7 +1577,7 @@ export async function executeWalkWaypoints(
   let landed = false;
   if (interrupted === null) {
     try {
-      landed = await waitForGround(execution, 500);
+      landed = await waitForGround(execution, 800);
     } catch (error) {
       if (!(error instanceof MinecraftActionInterruption)) throw error;
       interrupted = interruptionCause(execution);
@@ -1421,6 +1647,19 @@ export async function executeWalkWaypoints(
     allReached &&
     endedOnGround === true &&
     stopReason === null;
+  const blockedDetail =
+    stopReason === "blocked" && targetIndex < waypoints.length
+      ? (() => {
+          const t = waypoints[targetIndex]!;
+          const endStr =
+            end === null
+              ? "unknown"
+              : `(${end.x.toFixed(2)},${end.y.toFixed(2)},${end.z.toFixed(2)})`;
+          const collided =
+            isRecord(bot.entity) && bot.entity.isCollidedHorizontally === true;
+          return ` [start=(${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)}) end=${endStr} target=(${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}) ground=${String(endedOnGround)} collided=${String(collided)}]`;
+        })()
+      : "";
   return Object.freeze({
     status,
     sdkOutcome: "returned",
@@ -1444,8 +1683,23 @@ export async function executeWalkWaypoints(
       reached,
       total: waypoints.length,
     }),
-    summary: `walk_waypoints ${reached}/${waypoints.length} reached; travelled=${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}` : ""}`,
+    summary: `walk_waypoints ${reached}/${waypoints.length} reached; travelled=${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}${blockedDetail}${waterStopHint(bot, end)}` : ""}`,
   });
+}
+
+function waterStopHint(
+  bot: MinecraftActionBotView,
+  position: { readonly x: number; readonly y: number; readonly z: number } | null
+): string {
+  const inWaterEntity = isRecord(bot.entity) && bot.entity.isInWater === true;
+  let inWaterFeet = false;
+  if (!inWaterEntity && position !== null) {
+    const feetRead = readBlock(bot, feetPositionOf(position));
+    inWaterFeet = feetRead.status === "observed" && blockNameOf(feetRead.block) === "water";
+  }
+  return inWaterEntity || inWaterFeet
+    ? "; body is in water (land movement requires dry footing — use move.swim or place a solid block to block/bridge water)"
+    : "";
 }
 
 function isSolid(block: unknown): boolean {
@@ -1558,6 +1812,108 @@ function blockCenter(position: MinecraftBlockPosition) {
   return { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.5 };
 }
 
+interface RayOccluder {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly name: string;
+}
+
+function findRayOccluder(
+  bot: MinecraftActionBotView,
+  origin: { readonly x: number; readonly y: number; readonly z: number },
+  targetPoint: { readonly x: number; readonly y: number; readonly z: number },
+  targetCell: MinecraftBlockPosition
+): RayOccluder | null {
+  const dx = targetPoint.x - origin.x;
+  const dy = targetPoint.y - origin.y;
+  const dz = targetPoint.z - origin.z;
+  if (Math.hypot(dx, dy, dz) < 1e-6) return null;
+  let vx = Math.floor(origin.x);
+  let vy = Math.floor(origin.y);
+  let vz = Math.floor(origin.z);
+  const startX = vx;
+  const startY = vy;
+  const startZ = vz;
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+  const tDeltaX = stepX === 0 ? Infinity : Math.abs(1 / dx);
+  const tDeltaY = stepY === 0 ? Infinity : Math.abs(1 / dy);
+  const tDeltaZ = stepZ === 0 ? Infinity : Math.abs(1 / dz);
+  let tMaxX =
+    stepX > 0
+      ? (vx + 1 - origin.x) / dx
+      : stepX < 0
+        ? (origin.x - vx) / -dx
+        : Infinity;
+  let tMaxY =
+    stepY > 0
+      ? (vy + 1 - origin.y) / dy
+      : stepY < 0
+        ? (origin.y - vy) / -dy
+        : Infinity;
+  let tMaxZ =
+    stepZ > 0
+      ? (vz + 1 - origin.z) / dz
+      : stepZ < 0
+        ? (origin.z - vz) / -dz
+        : Infinity;
+
+  for (let step = 0; step < 32; step += 1) {
+    if (vx === targetCell.x && vy === targetCell.y && vz === targetCell.z) {
+      return null;
+    }
+    if (vx !== startX || vy !== startY || vz !== startZ) {
+      const cellRead = readBlock(bot, { x: vx, y: vy, z: vz });
+      if (cellRead.status === "observed" && isSolid(cellRead.block)) {
+        return {
+          x: vx,
+          y: vy,
+          z: vz,
+          name: blockNameOf(cellRead.block) ?? "solid_block",
+        };
+      }
+    }
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    if (nextT > 1) return null;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      vx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      vy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      vz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+  }
+  return null;
+}
+
+function findMineTargetOccluder(
+  bot: MinecraftActionBotView,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  position: MinecraftBlockPosition
+): RayOccluder | null {
+  const candidates = [
+    { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.5 },
+    { x: position.x + 0.02, y: position.y + 0.5, z: position.z + 0.5 },
+    { x: position.x + 0.98, y: position.y + 0.5, z: position.z + 0.5 },
+    { x: position.x + 0.5, y: position.y + 0.02, z: position.z + 0.5 },
+    { x: position.x + 0.5, y: position.y + 0.98, z: position.z + 0.5 },
+    { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.02 },
+    { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.98 },
+  ];
+  let firstOccluder: RayOccluder | null = null;
+  for (const point of candidates) {
+    const hit = findRayOccluder(bot, eye, point, position);
+    if (hit === null) return null;
+    if (firstOccluder === null) firstOccluder = hit;
+  }
+  return firstOccluder;
+}
+
 export async function executeMineCell(
   execution: MinecraftActionExecution,
   request: MinecraftMineCellActionRequest
@@ -1622,6 +1978,13 @@ export async function executeMineCell(
   const eye = selfEyePosition(bot);
   if (eye !== null && distance(eye, blockCenter(position)) > MINE_REACH) {
     reject("out_of_reach", `block (${cellKey(position)}) is beyond ${MINE_REACH} blocks`);
+  }
+  const occluder = eye === null ? null : findMineTargetOccluder(bot, eye, position);
+  if (occluder !== null) {
+    reject(
+      "target_occluded",
+      `block (${cellKey(position)}) is occluded by ${occluder.name} at (${occluder.x},${occluder.y},${occluder.z}) in the line of sight`
+    );
   }
 
   const expectedEffects = Object.freeze([
@@ -1704,6 +2067,8 @@ export async function executeMineCell(
 
   try {
     execution.checkContext();
+    // `bot.dig(block, true)` handles smooth head aim to the target face;
+    // avoid issuing a competing `bot.look` call immediately beforehand.
     await raceWithSignal(
       () => execution.runSdk(() => Promise.resolve(bot.dig?.(confirmedTarget.block, true))),
       execution.signal,
@@ -1729,6 +2094,9 @@ export async function executeMineCell(
   let after = readBlock(bot, position);
   if (interrupted === null && sdkError === null) {
     try {
+      const immediatelyRemoved =
+        after.status === "observed" &&
+        blockNameOf(after.block) !== beforeName;
       await waitForCondition(
         execution,
         () => {
@@ -1740,6 +2108,17 @@ export async function executeMineCell(
         },
         700
       );
+      // Mineflayer's `finishDigging()` optimistically sets the client block to
+      // air synchronously when sending `block_dig(status=2)`. On a live server
+      // connection, allow one server tick (~60ms) so any server block_change
+      // correction arrives and the cell is genuinely broken before returning.
+      if (
+        immediatelyRemoved &&
+        isRecord((bot as { readonly _client?: unknown })._client)
+      ) {
+        await execution.sleep(60);
+        after = readBlock(bot, position);
+      }
     } catch (error) {
       if (!(error instanceof MinecraftActionInterruption)) throw error;
       interrupted ??= interruptionCause(execution);
@@ -1808,13 +2187,40 @@ export async function executeMineCell(
     : changed
       ? "target_postcondition_unmet"
       : interrupted ?? (sdkError === null ? "target_unchanged" : "sdk_error");
+  let noDropNote = "";
+  let harvestEffect: MinecraftActionOutcome["observedEffects"][number] | null = null;
+  if (removed && isRecord(before.block) && typeof before.block.canHarvest === "function") {
+    const heldAfter = handReadback(bot);
+    const heldItem = heldAfter.known ? heldAfter.item : null;
+    const heldType = heldItem !== null ? finiteNumber(heldItem.type) : null;
+    try {
+      const canHarvest = (before.block.canHarvest as (t: number | null) => boolean)(heldType);
+      if (!canHarvest) {
+        const toolLabel = heldItem !== null ? heldItem.name : "empty hand";
+        noDropNote = ` (broke with ${toolLabel}; no item drop — requires proper pickaxe/tool tier to harvest)`;
+        harvestEffect = Object.freeze({
+          kind: "block.harvest",
+          target: cellKey(position),
+          observed: Object.freeze({ canHarvest: false, heldItem: toolLabel }),
+          source: "readback" as const,
+          observedAt: execution.now(),
+        });
+      }
+    } catch {
+      // Ignore if transport block does not implement canHarvest cleanly.
+    }
+  }
+  const finalObservedEffects =
+    harvestEffect === null
+      ? observedEffects
+      : Object.freeze([...observedEffects, harvestEffect]);
   return Object.freeze({
     status,
     sdkOutcome,
     observedOutcome: removed ? "confirmed" : "not_observed",
     stopReason,
     expectedEffects,
-    observedEffects,
+    observedEffects: finalObservedEffects,
     effectsKnown: true,
     attribution: removed
       ? "exact_target_effect"
@@ -1827,7 +2233,7 @@ export async function executeMineCell(
       `readback:${execution.actionId}:target_after`,
     ]),
     summary: removed
-      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})`
+      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}`
       : changed
         ? `mine_cell changed ${cellKey(position)} from ${beforeName} to ${afterName ?? "unknown"}, which is not the requested removal`
         : `mine_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}`,
@@ -1839,12 +2245,14 @@ export async function executePlaceCell(
   request: MinecraftPlaceCellActionRequest
 ): Promise<MinecraftActionOutcome> {
   const position = requirePosition(request.position, "position");
-  const support = requirePosition(request.support, "support");
   if (typeof request.item !== "string" || request.item.length === 0) {
     reject("invalid_input", "item must be a non-empty item name");
   }
-  if (!(typeof request.face === "string" && request.face in FACE_VECTORS)) {
-    reject("invalid_input", `face must be one of ${Object.keys(FACE_VECTORS).join(", ")}`);
+  if ((request.support === undefined) !== (request.face === undefined)) {
+    reject(
+      "invalid_input",
+      "supply both support and face, or omit both to attach to an observed adjacent solid face"
+    );
   }
   validateInventorySlot(request.inventorySlot);
   if (
@@ -1854,7 +2262,66 @@ export async function executePlaceCell(
     reject("invalid_input", "expectedPlacedBlock must be a non-empty block name");
   }
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
-  const faceVector = FACE_VECTORS[request.face];
+  const { bot } = execution;
+  const solidSupportsHint = (): string => {
+    const valid: string[] = [];
+    for (const [faceName, vec] of Object.entries(FACE_VECTORS)) {
+      const candidate = {
+        x: position.x - vec.x,
+        y: position.y - vec.y,
+        z: position.z - vec.z,
+      };
+      const read = readBlock(bot, candidate);
+      if (read.status === "observed" && isSolid(read.block)) {
+        valid.push(`support=(${cellKey(candidate)}) face="${faceName}"`);
+      }
+    }
+    return valid.length > 0
+      ? `; observed solid supports for (${cellKey(position)}): ${valid.slice(0, 4).join(", ")}`
+      : `; no adjacent solid support observed around (${cellKey(position)})`;
+  };
+  let support: MinecraftBlockPosition;
+  let face: MinecraftBlockFace;
+  if (request.support !== undefined && request.face !== undefined) {
+    support = requirePosition(request.support, "support");
+    if (!(typeof request.face === "string" && request.face in FACE_VECTORS)) {
+      reject("invalid_input", `face must be one of ${Object.keys(FACE_VECTORS).join(", ")}`);
+    }
+    face = request.face;
+  } else {
+    // Deterministic adjacent solid support resolution when omitted (prefer floor first).
+    const faceOrder: readonly MinecraftBlockFace[] = [
+      "up",
+      "north",
+      "south",
+      "east",
+      "west",
+      "down",
+    ];
+    let resolved: { support: MinecraftBlockPosition; face: MinecraftBlockFace } | null = null;
+    for (const candidateFace of faceOrder) {
+      const vec = FACE_VECTORS[candidateFace];
+      const candidateSupport = {
+        x: position.x - vec.x,
+        y: position.y - vec.y,
+        z: position.z - vec.z,
+      };
+      const read = readBlock(bot, candidateSupport);
+      if (read.status === "observed" && isSolid(read.block)) {
+        resolved = { support: candidateSupport, face: candidateFace };
+        break;
+      }
+    }
+    if (resolved === null) {
+      reject(
+        "support_not_solid",
+        `no observed adjacent solid support found for (${cellKey(position)})${solidSupportsHint()}`
+      );
+    }
+    support = resolved.support;
+    face = resolved.face;
+  }
+  const faceVector = FACE_VECTORS[face];
   const destination = {
     x: support.x + faceVector.x,
     y: support.y + faceVector.y,
@@ -1863,10 +2330,9 @@ export async function executePlaceCell(
   if (destination.x !== position.x || destination.y !== position.y || destination.z !== position.z) {
     reject(
       "support_face_mismatch",
-      `support (${cellKey(support)}) face ${request.face} does not touch target (${cellKey(position)})`
+      `support (${cellKey(support)}) face ${face} does not touch target (${cellKey(position)})${solidSupportsHint()}`
     );
   }
-  const { bot } = execution;
   if (typeof bot.placeBlock !== "function") {
     reject("unsupported", "the transport does not support placing blocks");
   }
@@ -1883,7 +2349,7 @@ export async function executePlaceCell(
   if (supportRead.status === "not_loaded") reject("support_not_loaded", `support (${cellKey(support)}) is not loaded`);
   if (supportRead.status === "unknown") reject("support_unreadable", supportRead.diagnostic);
   if (!isSolid(supportRead.block)) {
-    reject("support_not_solid", `support (${cellKey(support)}) is not a solid block`);
+    reject("support_not_solid", `support (${cellKey(support)}) is not a solid block${solidSupportsHint()}`);
   }
   const eye = selfEyePosition(bot);
   if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
@@ -1900,7 +2366,7 @@ export async function executePlaceCell(
       expected: {
         item: request.item,
         support: cellKey(support),
-        face: request.face,
+        face,
         block: request.expectedPlacedBlock ?? { not: targetBeforeName },
       },
     }),
@@ -2156,6 +2622,308 @@ export async function executePlaceCell(
   });
 }
 
+export async function executePillarStep(
+  execution: MinecraftActionExecution,
+  request: MinecraftPillarStepActionRequest
+): Promise<MinecraftActionOutcome> {
+  if (typeof request.item !== "string" || request.item.length === 0) {
+    reject("invalid_input", "item must be a non-empty item name");
+  }
+  validateInventorySlot(request.inventorySlot);
+  assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
+  const { bot } = execution;
+  if (typeof bot.placeBlock !== "function" || typeof bot.setControlState !== "function") {
+    reject("unsupported", "the transport does not support jumping and placing blocks");
+  }
+  const start = selfPosition(bot);
+  if (start === null) {
+    reject("position_unreadable", "the body position cannot be read");
+  }
+  const onGround = isRecord(bot.entity) && typeof bot.entity.onGround === "boolean"
+    ? bot.entity.onGround
+    : null;
+  if (onGround !== true) {
+    reject("not_grounded", "pillar_step requires standing on solid ground before jumping");
+  }
+  const feet: MinecraftBlockPosition = {
+    x: Math.floor(start.x),
+    y: Math.floor(start.y + 0.05),
+    z: Math.floor(start.z),
+  };
+  const support: MinecraftBlockPosition = { x: feet.x, y: feet.y - 1, z: feet.z };
+  const headroom: MinecraftBlockPosition = { x: feet.x, y: feet.y + 2, z: feet.z };
+  const targetBefore = readBlock(bot, feet);
+  if (targetBefore.status === "not_loaded") reject("target_not_loaded", `feet cell (${cellKey(feet)}) is not loaded`);
+  if (targetBefore.status === "unknown") reject("target_unreadable", targetBefore.diagnostic);
+  const targetBeforeName = blockNameOf(targetBefore.block);
+  if (targetBeforeName === null) reject("target_unreadable", "the feet cell block name is unknown");
+  if (!REPLACEABLE_BLOCKS.has(targetBeforeName)) {
+    reject("target_not_replaceable", `feet cell (${cellKey(feet)}) is occupied by ${targetBeforeName}`);
+  }
+  const supportRead = readBlock(bot, support);
+  if (supportRead.status !== "observed" || !isSolid(supportRead.block)) {
+    reject("support_not_solid", `cell below feet (${cellKey(support)}) is not an observed solid support`);
+  }
+  const headroomRead = readBlock(bot, headroom);
+  if (headroomRead.status !== "observed") {
+    reject("headroom_unreadable", `headroom cell (${cellKey(headroom)}) is ${headroomRead.status}`);
+  }
+  const headroomName = blockNameOf(headroomRead.block);
+  if (headroomName === null || !AIR_BLOCKS.has(headroomName)) {
+    reject(
+      "headroom_blocked",
+      `headroom cell (${cellKey(headroom)}) is blocked by ${headroomName ?? "unknown"}; mine it before pillaring up`
+    );
+  }
+
+  const expectedEffects = Object.freeze([
+    Object.freeze({
+      kind: "block.placed",
+      target: cellKey(feet),
+      expected: { item: request.item, support: cellKey(support), face: "up", pillar: true },
+    }),
+  ]);
+  const observedBefore = Object.freeze({
+    kind: "block.identity",
+    target: cellKey(feet),
+    observed: blockReadback(targetBefore.block),
+    source: "readback" as const,
+    observedAt: execution.now(),
+  });
+
+  execution.markStarted();
+  execution.checkContext();
+  const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
+  if (prepared.kind === "outcome") {
+    return Object.freeze({
+      ...prepared.outcome,
+      expectedEffects: Object.freeze([...expectedEffects, ...prepared.outcome.expectedEffects]),
+      observedEffects: Object.freeze([observedBefore, ...prepared.outcome.observedEffects]),
+    });
+  }
+  const beforeItems = prepared.resourceBefore;
+
+  let interrupted: string | null = null;
+  let sdkError: unknown = null;
+  let placeInvoked = false;
+  let apexReachedAny = false;
+  let after = readBlock(bot, feet);
+  let end = selfPosition(bot);
+  const lease = execution.acquireControls(["jump"]);
+  try {
+    execution.checkContext();
+    // Look straight down toward the support surface before jumping.
+    const currentRot = selfRotation(bot);
+    if (typeof bot.look === "function") {
+      await execution.runSdk(() =>
+        Promise.resolve(bot.look?.(currentRot?.yaw ?? 0, -Math.PI / 2, false))
+      ).catch(() => undefined);
+    }
+    // Retry up to twice inside this single pillar step: if the first placement
+    // packet collides with the player's hitbox or times out in 450ms, land and
+    // try one clean jump before reporting failure.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      execution.checkContext();
+      if (attempt > 0) {
+        await waitForGround(execution, 800);
+        const curPos = selfPosition(bot);
+        const curFeet = readBlock(bot, feet);
+        if (
+          curFeet.status === "observed" &&
+          blockNameOf(curFeet.block) !== targetBeforeName &&
+          curPos !== null &&
+          curPos.y >= feet.y + 0.85
+        ) {
+          after = curFeet;
+          end = curPos;
+          break;
+        }
+      }
+      const supportNow = readBlock(bot, support);
+      if (supportNow.status !== "observed" || !isSolid(supportNow.block)) {
+        lease.release();
+        return Object.freeze({
+          status: "failed",
+          sdkOutcome: "returned",
+          observedOutcome: "not_observed",
+          stopReason: "stale_support",
+          expectedEffects,
+          observedEffects: Object.freeze([observedBefore]),
+          effectsKnown: true,
+          attribution: "not_observed",
+          evidenceRefs: Object.freeze([`readback:${execution.actionId}:pillar_support`]),
+          summary: `pillar_step support at ${cellKey(support)} became invalid before placement`,
+        });
+      }
+      bot.setControlState("jump", true);
+      try {
+        const jumpDeadline = execution.now() + 850;
+        let apexReached = false;
+        while (execution.now() < jumpDeadline) {
+          execution.checkContext();
+          const pos = selfPosition(bot);
+          // Wait until feet strictly clear the target cell top (feet.y + 1.0)
+          // so the server does not reject placement for body overlap.
+          if (pos !== null && pos.y >= feet.y + 1.03) {
+            apexReached = true;
+            apexReachedAny = true;
+            break;
+          }
+          await execution.sleep(15);
+        }
+        if (apexReached) {
+          const placePromise = execution.runSdk(() =>
+            Promise.resolve(bot.placeBlock?.(supportNow.block, new Vec3(0, 1, 0)))
+          );
+          placeInvoked = true;
+          let attemptTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              raceWithSignal(() => placePromise, execution.signal, () => {}),
+              new Promise<void>((resolve) => {
+                attemptTimer = setTimeout(resolve, 450);
+              }),
+            ]);
+          } catch (error) {
+            if (error instanceof MinecraftActionInterruption) {
+              throw error;
+            }
+            sdkError = error;
+          } finally {
+            if (attemptTimer !== undefined) clearTimeout(attemptTimer);
+          }
+        }
+      } finally {
+        bot.setControlState?.("jump", false);
+      }
+      await waitForCondition(
+        execution,
+        () => {
+          after = readBlock(bot, feet);
+          return after.status === "observed" && blockNameOf(after.block) !== targetBeforeName;
+        },
+        450
+      );
+      await waitForGround(execution, 800);
+      after = readBlock(bot, feet);
+      end = selfPosition(bot);
+      const placedNow =
+        after.status === "observed" &&
+        blockNameOf(after.block) !== null &&
+        blockNameOf(after.block) !== targetBeforeName;
+      if (placedNow && end !== null && end.y >= feet.y + 0.85) {
+        sdkError = null;
+        break;
+      }
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = interruptionCause(execution);
+    } else {
+      sdkError = error;
+    }
+  } finally {
+    lease.release();
+  }
+  const release = lease.release();
+
+  if (interrupted === null && !apexReachedAny) {
+    return Object.freeze({
+      status: "failed",
+      sdkOutcome: "returned",
+      observedOutcome: "not_observed",
+      stopReason: "jump_clearance_not_reached",
+      expectedEffects,
+      observedEffects: Object.freeze([observedBefore]),
+      effectsKnown: true,
+      attribution: "not_observed",
+      controlState: release,
+      evidenceRefs: Object.freeze([`readback:${execution.actionId}:pillar_jump`]),
+      summary: `pillar_step could not reach jump apex above ${cellKey(feet)}`,
+    });
+  }
+  after = readBlock(bot, feet);
+  end = selfPosition(bot);
+  const afterName = after.status === "observed" ? blockNameOf(after.block) : null;
+  const changed = after.status === "observed" && afterName !== null && afterName !== targetBeforeName;
+  const ascended = end !== null && end.y >= feet.y + 0.85;
+  let afterItems = countSignature(bot);
+  if (changed && beforeItems !== null) {
+    const beforeEntries = inventorySignature(beforeItems);
+    try {
+      await waitForCondition(
+        execution,
+        () => {
+          afterItems = countSignature(bot);
+          return inventorySignature(afterItems) !== beforeEntries;
+        },
+        300
+      );
+    } catch {
+      // Best-effort inventory settle wait.
+    }
+  }
+  const resourceChanges = countDelta(beforeItems, afterItems);
+  const observedEffects = Object.freeze([
+    observedBefore,
+    ...(after.status === "observed"
+      ? [
+          Object.freeze({
+            kind: "block.identity",
+            target: cellKey(feet),
+            observed: blockReadback(after.block),
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
+      : []),
+    ...(end !== null
+      ? [readbackEffect(execution, "self.position", "self", { start, end })]
+      : []),
+    ...(resourceChanges.length > 0
+      ? [
+          Object.freeze({
+            kind: "inventory.delta",
+            target: request.item,
+            observed: resourceChanges,
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
+      : []),
+  ]);
+  const completed = changed && ascended && interrupted === null;
+  const status = completed
+    ? "completed"
+    : interrupted !== null
+      ? "cancelled"
+      : changed
+        ? "partial"
+        : "failed";
+  const stopReason = completed
+    ? null
+    : interrupted ?? (changed ? "pillar_not_ascended" : sdkError !== null ? "sdk_error" : "place_unconfirmed");
+  return Object.freeze({
+    status,
+    sdkOutcome: placeInvoked ? (sdkError !== null ? "threw" : "returned") : "not_invoked",
+    observedOutcome: completed ? "confirmed" : "not_observed",
+    stopReason,
+    expectedEffects,
+    observedEffects,
+    effectsKnown: after.status === "observed" && end !== null,
+    attribution: completed ? "exact_target_effect" : "not_observed",
+    controlState: release,
+    evidenceRefs: Object.freeze([
+      `readback:${execution.actionId}:pillar_before`,
+      `readback:${execution.actionId}:pillar_after`,
+    ]),
+    resourceChanges,
+    summary: completed
+      ? `pillar_step placed ${afterName ?? request.item} at (${cellKey(feet)}) and ascended to y=${end!.y.toFixed(2)}`
+      : `pillar_step failed at (${cellKey(feet)}) (block=${afterName ?? "unknown"}, y=${end === null ? "unknown" : end.y.toFixed(2)})${stopReason ? `; stop=${stopReason}` : ""}${sdkError !== null ? `; err=${describeError(sdkError)}` : ""}`,
+  });
+}
+
 function bodyOverlaps(bot: MinecraftActionBotView, position: MinecraftBlockPosition): boolean {
   const body = selfPosition(bot);
   if (body === null) return false;
@@ -2177,7 +2945,7 @@ async function waitForCondition(
   const until = execution.now() + timeoutMs;
   while (execution.now() < until) {
     if (check()) return true;
-    await execution.sleep(50);
+    await execution.sleep(25);
   }
   return check();
 }
@@ -2365,10 +3133,24 @@ async function prepareHeldItem(
     return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
   }
 
+  const matchingSlots = items
+    .filter((item) => item.name === itemName)
+    .map((item) => itemSlotOf(item))
+    .filter((s): s is number => s !== null);
+  const matchingHint =
+    matchingSlots.length > 0
+      ? ` (matching stacks in slots: ${matchingSlots.join(", ")})`
+      : "";
+
   let target: MinecraftActionBotItem | null = null;
   if (slot !== undefined) {
     const found = findInventoryItem(bot, itemName, slot);
-    if ("reason" in found) reject(found.reason, `cannot use ${itemName}: ${found.reason}`);
+    if ("reason" in found) {
+      reject(
+        found.reason,
+        `cannot use ${itemName}: ${found.reason}${matchingHint}`
+      );
+    }
     target = found.item;
   } else if (!items.some((item) => item.name === itemName)) {
     reject("missing_item", `the inventory does not contain ${itemName}`);
@@ -2394,7 +3176,7 @@ async function prepareHeldItem(
     if (candidate === null || candidateSlot === null) {
       reject(
         "inventory_slot_required",
-        `switching to ${itemName} requires an explicit inventorySlot`
+        `switching to ${itemName} requires an explicit inventorySlot${matchingHint}`
       );
     }
     target = candidate;
@@ -2403,20 +3185,41 @@ async function prepareHeldItem(
     resolvedSlot = slot;
   }
   const itemToEquip = target as MinecraftActionBotItem;
+  const itemIdentity = itemIdentityOf(itemToEquip);
+  const isFungibleStack =
+    itemIdentity !== null &&
+    itemIdentity.durabilityUsed === null &&
+    itemIdentity.maxDurability === null &&
+    itemIdentity.nbtHash === null;
+  let allowFungibleMainInventoryCopy = false;
   let invoked = false;
   try {
     if (!isHotbarSlot(resolvedSlot)) {
       // Equipping from the main inventory may move the requested stack into
-      // the hotbar. Require a unique identity so the observed hand can only be
-      // that stack, and let the SDK report the move.
+      // the hotbar. Require a unique identity for non-fungible items or when
+      // an identical stack already exists on the hotbar; allow identical
+      // fungible main-inventory stacks so the Agent is not deadlocked.
       const sameIdentity = items.filter((item) =>
         sameItemIdentity(item, itemToEquip)
       );
       if (sameIdentity.length > 1) {
-        reject(
-          "ambiguous_stack_identity",
-          `slot ${resolvedSlot} shares an identical stack with another inventory slot; the moved stack cannot be tracked`
-        );
+        const sameSlots = sameIdentity
+          .map((item) => itemSlotOf(item))
+          .filter((s): s is number => s !== null);
+        const hotbarMatches = sameSlots.filter((s) => isHotbarSlot(s));
+        if (!isFungibleStack || hotbarMatches.length > 0) {
+          const slotHint =
+            hotbarMatches.length > 0
+              ? ` (identical stack on hotbar at slot(s): ${hotbarMatches.join(", ")}; specify a hotbar inventorySlot directly)`
+              : sameSlots.length > 0
+                ? ` (identical stacks in slots: ${sameSlots.join(", ")})`
+                : "";
+          reject(
+            "ambiguous_stack_identity",
+            `slot ${resolvedSlot} shares an identical stack with another inventory slot; the moved stack cannot be tracked${slotHint}`
+          );
+        }
+        allowFungibleMainInventoryCopy = true;
       }
     }
     // For a hotbar source the locked SDK changes the selected slot and writes
@@ -2455,7 +3258,7 @@ async function prepareHeldItem(
     confirmed.known &&
     confirmedItem !== null &&
     sameItemIdentity(confirmedItem, itemToEquip) &&
-    countsAgree &&
+    (allowFungibleMainInventoryCopy || countsAgree) &&
     (!isHotbarSlot(resolvedSlot) || itemSlotOf(confirmedItem) === resolvedSlot);
   if (!correct) {
     return {
@@ -2470,7 +3273,7 @@ async function prepareHeldItem(
       ),
     };
   }
-  if (!isHotbarSlot(resolvedSlot)) {
+  if (!isHotbarSlot(resolvedSlot) && !allowFungibleMainInventoryCopy) {
     // The requested stack must have moved; a same-identity copy at the
     // original slot would make the binding ambiguous.
     const stillThere = findItemAtSlot(bot, resolvedSlot);
@@ -2588,6 +3391,11 @@ export async function executeInteract(
       });
     }
 
+    const botWindowView = bot as unknown as {
+      currentWindow?: unknown;
+      closeWindow?: (window: unknown) => unknown;
+    };
+    const beforeWindow = botWindowView.currentWindow ?? null;
     let interrupted: string | null = null;
     let sdkError: unknown = null;
     let activateInvoked = false;
@@ -2611,6 +3419,10 @@ export async function executeInteract(
         execution,
         () => {
           const current = readBlock(bot, position);
+          const currentWindow = botWindowView.currentWindow ?? null;
+          if (currentWindow !== null && currentWindow !== beforeWindow) {
+            return true;
+          }
           return (
             current.status === "observed" &&
             blockSignature(current.block) !== beforeSignature
@@ -2622,9 +3434,22 @@ export async function executeInteract(
       if (!(error instanceof MinecraftActionInterruption)) throw error;
       interrupted ??= interruptionCause(execution);
     }
+    const openedWindow = botWindowView.currentWindow ?? null;
+    const windowOpened = openedWindow !== null && openedWindow !== beforeWindow;
+    if (windowOpened && typeof botWindowView.closeWindow === "function") {
+      try {
+        execution.runCleanup(["close_window"], () =>
+          botWindowView.closeWindow?.(openedWindow)
+        );
+      } catch {
+        // Best-effort cleanup so subsequent craft/furnace/container calls are not blocked.
+      }
+    }
     const afterRead = readBlock(bot, position);
     const afterBlock = afterRead.status === "observed" ? afterRead.block : null;
-    const changed = afterRead.status === "observed" && blockSignature(afterBlock) !== beforeSignature;
+    const blockChanged =
+      afterRead.status === "observed" && blockSignature(afterBlock) !== beforeSignature;
+    const changed = blockChanged || windowOpened;
     const afterItems = countSignature(bot);
     const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
     const observedEffects = Object.freeze([
@@ -2683,9 +3508,11 @@ export async function executeInteract(
         `readback:${execution.actionId}:target_after`,
       ]),
       resourceChanges,
-      summary: changed
+      summary: blockChanged
         ? `interact changed ${name} at (${cellKey(position)})`
-        : `interact returned without an observed change at (${cellKey(position)})`,
+        : windowOpened
+          ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / container.transfer directly for station operations)`
+          : `interact returned without an observed change at (${cellKey(position)})`,
     });
   }
 
@@ -3714,5 +4541,161 @@ export async function executeDismount(
     summary: dismounted
       ? "dismount confirmed the body is no longer riding"
       : "dismount did not confirm that the body left the vehicle",
+  });
+}
+
+function isBotDead(bot: MinecraftActionBotView): boolean {
+  if (bot.isAlive === false) return true;
+  return (
+    typeof bot.health === "number" &&
+    Number.isFinite(bot.health) &&
+    bot.health <= 0
+  );
+}
+
+function isBotRespawned(bot: MinecraftActionBotView): boolean {
+  if (bot.isAlive === false) return false;
+  if (typeof bot.health === "number" && Number.isFinite(bot.health)) {
+    return bot.health > 0;
+  }
+  return bot.isAlive === true;
+}
+
+export async function executeRespawn(
+  execution: MinecraftActionExecution
+): Promise<MinecraftActionOutcome> {
+  const { bot } = execution;
+  if (typeof bot.respawn !== "function") {
+    reject("unsupported", "the transport does not support explicit respawn");
+  }
+  if (!isBotDead(bot)) {
+    reject(
+      "already_alive",
+      "the player is already alive; respawn is only valid after death"
+    );
+  }
+  const expectedEffects = Object.freeze([
+    Object.freeze({ kind: "self.health", target: "self", expected: ">0" }),
+  ]);
+  execution.markStarted();
+  execution.checkContext();
+  let sdkError: unknown = null;
+  try {
+    ensureNotAborted(execution);
+    execution.runSdk(() => bot.respawn?.());
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      return Object.freeze({
+        status: "cancelled",
+        sdkOutcome: "not_invoked",
+        observedOutcome: "unknown",
+        stopReason: error.cause,
+        expectedEffects,
+        observedEffects: Object.freeze([]),
+        effectsKnown: false,
+        attribution: "unknown",
+        evidenceRefs: Object.freeze([]),
+        summary: "respawn was cancelled before the SDK call",
+      });
+    }
+    sdkError = error;
+  }
+  let respawned = sdkError !== null && isBotRespawned(bot);
+  if (sdkError === null) {
+    const waitMs = Math.min(5_000, Math.max(100, execution.deadline - execution.now()));
+    try {
+      respawned = await waitForCondition(
+        execution,
+        () => isBotRespawned(bot),
+        waitMs
+      );
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) {
+        const aliveNow = isBotRespawned(bot);
+        const position = selfPosition(bot);
+        return Object.freeze({
+          status: aliveNow ? "completed" : "cancelled",
+          sdkOutcome: "returned",
+          observedOutcome: aliveNow ? "confirmed" : "not_observed",
+          stopReason: aliveNow ? null : interruptionCause(execution),
+          expectedEffects,
+          observedEffects: Object.freeze([
+            Object.freeze({
+              kind: "self.health",
+              target: "self",
+              observed: bot.health ?? null,
+              source: "readback" as const,
+              observedAt: execution.now(),
+            }),
+            ...(position === null
+              ? []
+              : [
+                  Object.freeze({
+                    kind: "self.position",
+                    target: "self",
+                    observed: { end: position },
+                    source: "readback" as const,
+                    observedAt: execution.now(),
+                  }),
+                ]),
+          ]),
+          effectsKnown: true,
+          attribution: aliveNow ? "exact_target_effect" : "not_observed",
+          evidenceRefs: Object.freeze([`readback:${execution.actionId}:respawn`]),
+          summary: aliveNow
+            ? "respawn was interrupted after health recovered"
+            : "respawn was interrupted while still dead",
+        });
+      }
+      throw error;
+    }
+  }
+  const position = selfPosition(bot);
+  const health =
+    typeof bot.health === "number" && Number.isFinite(bot.health)
+      ? bot.health
+      : null;
+  const observedEffects = Object.freeze([
+    Object.freeze({
+      kind: "self.health",
+      target: "self",
+      observed: health,
+      source: "readback" as const,
+      observedAt: execution.now(),
+    }),
+    ...(position === null
+      ? []
+      : [
+          Object.freeze({
+            kind: "self.position",
+            target: "self",
+            observed: { end: position },
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]),
+  ]);
+  const posText =
+    position === null
+      ? ""
+      : ` at (${position.x.toFixed(1)},${position.y.toFixed(1)},${position.z.toFixed(1)})`;
+  return Object.freeze({
+    status: respawned ? "completed" : "failed",
+    sdkOutcome: sdkError === null ? "returned" : "threw",
+    observedOutcome: respawned ? "confirmed" : "not_observed",
+    stopReason: respawned
+      ? null
+      : sdkError === null
+        ? "respawn_unconfirmed"
+        : "sdk_error",
+    expectedEffects,
+    observedEffects,
+    effectsKnown: true,
+    attribution: respawned ? "exact_target_effect" : "not_observed",
+    diagnostics: respawned ? afterEffectNote(null, sdkError) : undefined,
+    evidenceRefs: Object.freeze([`readback:${execution.actionId}:respawn`]),
+    summary: respawned
+      ? `respawn confirmed (health=${health ?? "alive"}${posText})`
+      : "respawn did not confirm health recovery within timeout",
   });
 }
