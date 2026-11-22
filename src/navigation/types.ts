@@ -472,6 +472,13 @@ export interface MinecraftNavigationDependencies {
    */
   readonly continuousElevation?: boolean;
   /**
+   * When true (alongside `reconcileUnknownAction`), run owner-verified
+   * reconciliation automatically before rejecting a new navigation delegation
+   * with `unknown_recovery_required`. Live Mineflayer sessions enable this;
+   * default false keeps explicit `acknowledgeUnknownAction` tests unchanged.
+   */
+  readonly autoReconcileUnknown?: boolean;
+  /**
    * Trusted composition/L4 reconciliation for an unresolved action. The
    * navigation owner cannot clear its recovery gate from a caller assertion.
    */

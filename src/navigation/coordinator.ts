@@ -818,6 +818,7 @@ export function createMinecraftNavigation(
   const now = dependencies.now ?? Date.now;
   const sleep = dependencies.sleep ?? ((ms: number) => defaultSleep(ms));
   const continuousElevation = dependencies.continuousElevation === true;
+  const autoReconcileUnknown = dependencies.autoReconcileUnknown === true;
   const rules = createMinecraftNavigationRules();
 
   const records = new Map<string, DelegationRecord>();
@@ -3640,6 +3641,12 @@ export function createMinecraftNavigation(
     if (request.signal?.aborted) {
       return offlineResult(request, intent, "CANCELLED", "cancelled");
     }
+    if (unresolved !== null && autoReconcileUnknown) {
+      await acknowledgeUnknownAction({
+        actionId: unresolved.actionId,
+        resolution: "confirmed_stopped",
+      });
+    }
     if (unresolved !== null) {
       return offlineResult(request, intent, "BLOCKED", "unknown_recovery_required");
     }
@@ -3814,6 +3821,12 @@ export function createMinecraftNavigation(
         ...result,
         diagnostics: Object.freeze([...result.diagnostics, intent]),
         summary: `explore_toward FAILED (invalid_request): ${intent}`,
+      });
+    }
+    if (unresolved !== null && autoReconcileUnknown) {
+      await acknowledgeUnknownAction({
+        actionId: unresolved.actionId,
+        resolution: "confirmed_stopped",
       });
     }
     if (unresolved !== null) {

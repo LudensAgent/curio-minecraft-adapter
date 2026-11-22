@@ -847,6 +847,29 @@ class Host implements MinecraftAdapterHost {
         spatial,
         now: this.clock,
         continuousElevation: true,
+        autoReconcileUnknown: true,
+        reconcileUnknownAction: async ({ actionId, reason }) => {
+          const snap = this.owner.captureSnapshot({ includeNotableBlocks: false });
+          if (snap.onlineState !== "online") return null;
+          const pos = snap.observations.find((o) => o.key === "self.position");
+          if (pos === undefined || pos.status !== "observed") return null;
+          if (reason === "release_unconfirmed") {
+            const vel = snap.observations.find((o) => o.key === "self.velocity");
+            const v =
+              vel?.status === "observed" && vel.value?.type === "json"
+                ? (vel.value.value as { x?: number; z?: number })
+                : null;
+            if (
+              v === null ||
+              typeof v.x !== "number" ||
+              typeof v.z !== "number" ||
+              Math.hypot(v.x, v.z) > 0.05
+            ) {
+              return null;
+            }
+          }
+          return { actionId, resolution: "confirmed_stopped" };
+        },
       });
       return navigationValue;
     };

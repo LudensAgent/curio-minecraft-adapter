@@ -2481,3 +2481,168 @@ test("Batch 37: navigationSampleRadius covers dy=-5, placeCell supports auto sid
     await closing;
   }
 });
+
+test("Batch 38: identical tools with Minecraft 1.20.1 Damage NBT equip cleanly and autoReconcileUnknown unblocks navigation via owner verification", async () => {
+  const {
+    createActionAdapter,
+    createActionTransport,
+    startActionAdapter,
+  } = await import("./fixtures/action-owner.ts");
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  try {
+    const damageZeroNbt = {
+      type: "compound",
+      name: "",
+      value: { Damage: { type: "int", value: 0 } },
+    };
+    const pick20 = {
+      name: "stone_pickaxe",
+      type: 274,
+      metadata: 0,
+      count: 1,
+      slot: 20,
+      nbt: damageZeroNbt,
+      durabilityUsed: 0,
+      maxDurability: 131,
+    };
+    const pick21 = {
+      name: "stone_pickaxe",
+      type: 274,
+      metadata: 0,
+      count: 1,
+      slot: 21,
+      nbt: damageZeroNbt,
+      durabilityUsed: 0,
+      maxDurability: 131,
+    };
+    let invItems = [pick20, pick21];
+    Object.assign(bot, {
+      heldItem: null,
+      entity: {
+        id: 1,
+        position: { x: 0.5, y: 64, z: 0.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+        yaw: 0,
+        pitch: 0,
+        eyeHeight: 1.62,
+        onGround: true,
+      },
+      inventory: {
+        slots: Array.from({ length: 46 }, (_, i) => invItems.find((it) => it.slot === i) ?? null),
+        items: () => invItems,
+      },
+      equip: async (item: typeof pick20) => {
+        (bot as unknown as { heldItem: unknown }).heldItem = item;
+        invItems = [{ ...pick20, slot: 36 }, pick21];
+        (bot.inventory as { slots: unknown[] }).slots = Array.from(
+          { length: 46 },
+          (_, i) => invItems.find((it) => it.slot === i) ?? null
+        );
+      },
+    });
+    const equipped = await adapter.actions.equip({
+      item: "stone_pickaxe",
+      inventorySlot: 20,
+      destination: "hand",
+    });
+    assert.equal(equipped.status, "completed", equipped.summary);
+  } finally {
+    const closing = adapter.shutdown();
+    bot.emit("end");
+    await closing;
+  }
+
+  // Verify autoReconcileUnknown clears an unresolved unknown action via owner reconciliation
+  // and fails closed when reconciliation returns null.
+  const { createMinecraftNavigation } = await import("../src/navigation/coordinator.ts");
+  const { createNavigationHarness, flatWorldObservations, NAVIGATION_NOW } =
+    await import("./fixtures/navigation-fixtures.ts");
+  const { createFakeBody } = await import("./fixtures/navigation-body.ts");
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({ minX: -1, maxX: 4, minZ: -1, maxZ: 1, floorY: 63, airTop: 66 })
+    );
+    const baseBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (_x: number, y: number) => y === 63,
+    });
+    let calls = 0;
+    const flakyBody = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        walkWaypoints: async (req: Parameters<typeof baseBody.actions.walkWaypoints>[0]) => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              actionId: "walk-unknown-1",
+              actionType: "walk_waypoints",
+              status: "unknown",
+              acceptedAt: NAVIGATION_NOW,
+              startedAt: NAVIGATION_NOW,
+              returnedAt: NAVIGATION_NOW + 50,
+              sourceEpoch: 1,
+              environmentRevision: "rev-1",
+              worldIdentity: "world-1",
+              worldGeneration: "gen-1",
+              ownerId: "owner-1",
+              dimension: "overworld",
+              target: { kind: "path" },
+              inputs: {},
+              sdkOutcome: "unknown",
+              observedOutcome: "unknown",
+              stopReason: "unknown",
+              expectedEffects: [],
+              observedEffects: [],
+              effectsKnown: false,
+              attribution: "unknown",
+              evidenceRefs: [],
+              controlState: { releaseConfirmed: true, active: [] },
+              summary: "transient unknown walk outcome",
+            } as never;
+          }
+          return baseBody.actions.walkWaypoints(req);
+        },
+      },
+    };
+    let allowReconcile = false;
+    const nav = createMinecraftNavigation({
+      body: flakyBody,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+      autoReconcileUnknown: true,
+      reconcileUnknownAction: async ({ actionId }) =>
+        allowReconcile ? { actionId, resolution: "confirmed_stopped" } : null,
+    });
+    const first = await nav.travelTo({
+      delegationId: "b38-first",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(first.status, "BLOCKED");
+    assert.equal(nav.readDiagnostics().unresolvedActionId, "walk-unknown-1");
+
+    // When owner cannot confirm stopped, stays fail-closed.
+    const stillLocked = await nav.travelTo({
+      delegationId: "b38-locked",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(stillLocked.stopReason, "unknown_recovery_required");
+
+    // Once owner confirms stopped, autoReconcileUnknown clears the gate and arrives.
+    allowReconcile = true;
+    const recovered = await nav.travelTo({
+      delegationId: "b38-recovered",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(recovered.status, "ARRIVED", recovered.summary);
+    assert.equal(nav.readDiagnostics().recoveredUnknownActions, 1);
+  } finally {
+    await harness.dispose();
+  }
+});

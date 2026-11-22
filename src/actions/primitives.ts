@@ -3193,13 +3193,12 @@ async function prepareHeldItem(
   }
   const itemToEquip = target as MinecraftActionBotItem;
   const itemIdentity = itemIdentityOf(itemToEquip);
-  // Two main-inventory stacks with identical name, metadata, durabilityUsed,
-  // maxDurability, and no custom NBT (sameItemIdentity + nbtHash === null) are
-  // interchangeable copies (e.g. two unused stone pickaxes); allowing them avoids
-  // deadlocking spare tools in the main inventory.
-  const isFungibleStack =
-    itemIdentity !== null &&
-    itemIdentity.nbtHash === null;
+  // `sameItemIdentity` already requires exact equality of name, type, metadata,
+  // nbtHash (including Damage/enchants/customName), durabilityUsed, and
+  // maxDurability. Two main-inventory stacks with identical itemIdentity (and
+  // no conflicting hotbar match) are bit-for-bit interchangeable copies (e.g.
+  // two unused 131/131 stone_pickaxes with { Damage: 0 } NBT).
+  const isFungibleStack = itemIdentity !== null;
   let allowFungibleMainInventoryCopy = false;
   let invoked = false;
   try {

@@ -1317,8 +1317,23 @@ export async function executeCraft(
       destinationPlan = planned;
     }
 
-    // Every grid slot must start empty; the adapter does not silently clear a
-    // previous crafting attempt.
+    // Clear any stale 2x2 player-inventory crafting grid residue back to the
+    // player's inventory (only when the cursor is empty). Unlike a 3x3 crafting
+    // table window, the 2x2 player inventory is never closed server-side, so
+    // residue from a prior interrupted craft would otherwise wedge all future
+    // 2x2 crafts with `grid_occupied`.
+    if (!table && transaction.cursor() === null) {
+      for (let index = 0; index < 4; index += 1) {
+        const occupant = transaction.itemAt(1 + index);
+        if (occupant !== undefined && occupant !== null) {
+          await transaction.click(1 + index, 0, 1).catch(() => undefined);
+        }
+      }
+      await transaction.sync().catch(() => false);
+    }
+
+    // Every grid slot must start empty; if residue could not be returned (e.g.
+    // full inventory), reject honestly instead of dropping items.
     for (let index = 0; index < (table ? 9 : 4); index += 1) {
       const occupant = transaction.itemAt(1 + index);
       if (occupant === undefined) reject("grid_unreadable", "the crafting grid cannot be read");
@@ -1404,6 +1419,14 @@ export async function executeCraft(
       );
       if (!result) {
         diagnostics.push("the crafting result did not appear; the grid contents are reported as residue");
+        if (!table && transaction.cursor() === null) {
+          for (let index = 0; index < 4; index += 1) {
+            const occupant = transaction.itemAt(1 + index);
+            if (occupant !== undefined && occupant !== null) {
+              await transaction.click(1 + index, 0, 1).catch(() => undefined);
+            }
+          }
+        }
         break;
       }
       await transaction.click(resultSlot, 0, 0);
@@ -1419,6 +1442,20 @@ export async function executeCraft(
     if (error instanceof MinecraftActionInterruption) {
       interrupted = true;
       await returnCursor(transaction, execution, activeDestinationIndex);
+      if (!table && transaction.cursor() === null && transaction.isActive()) {
+        for (let index = 0; index < 4; index += 1) {
+          const occupant = transaction.itemAt(1 + index);
+          if (occupant !== undefined && occupant !== null) {
+            try {
+              execution.runCleanup(["window_click"], () =>
+                execution.bot.clickWindow?.(1 + index, 0, 1)
+              );
+            } catch {
+              // Best-effort residue return; readback still reports remaining items honestly.
+            }
+          }
+        }
+      }
     } else {
       throw error;
     }
