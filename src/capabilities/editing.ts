@@ -49,6 +49,8 @@ import type { MinecraftCapabilityDependencies } from "./types.ts";
 import {
   AIR_BLOCKS,
   BODY_PASSABLE,
+  LAVA_BLOCKS,
+  booleanValue,
   feetOf,
   heldItemOf,
   inventoryCounts,
@@ -377,6 +379,8 @@ export async function excavate(
     };
     let lastBlock: string | null = null;
     let stepSnapshot: MinecraftObservationSnapshot | null = before;
+    let floorBlocksPlaced = 0;
+    let stepsAdvanced = 0;
 
     for (let step = 1; step <= length; step += 1) {
       if (request.signal?.aborted) {
@@ -452,9 +456,9 @@ export async function excavate(
       const facts = deps.body.readBlocks([...columnCells, ceiling, support]).facts;
       const columnFacts = facts.slice(0, columnCells.length);
       const ceilingFact = facts[columnCells.length]!;
-      const supportFact = facts[columnCells.length + 1]!;
+      let supportFact = facts[columnCells.length + 1]!;
       const blockStopStatus: MinecraftCapabilityStatus =
-        cells.length > 0 ? "partial" : "blocked";
+        cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked";
 
       if (columnFacts.some((fact) => fact.status !== "observed")) {
         diagnostics.push(
@@ -529,16 +533,107 @@ export async function excavate(
         }, current);
       }
       if (!isSupportBlock(supportFact)) {
-        await flushSpatial();
-        return finish(
-          blockStopStatus,
-          "support_missing",
-          `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has no observed solid support at (${support.x},${support.y},${support.z}) (observed: ${supportFact.block ?? "unknown"})`,
-          {
-            startCell, planned: length, lastBlock,
-          },
-          current
-        );
+        const canPlaceFloor =
+          request.floorBlock !== undefined &&
+          supportFact.block !== null &&
+          !LAVA_BLOCKS.has(supportFact.block) &&
+          BODY_PASSABLE.has(supportFact.block);
+        if (canPlaceFloor) {
+          if (cells.length + floorBlocksPlaced >= maxActions) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "action_budget",
+              "excavate stopped at its action budget before placing floor support",
+              { startCell, planned: length, lastBlock },
+              current
+            );
+          }
+          if (
+            distance(eye, {
+              x: support.x + 0.5,
+              y: support.y + 0.5,
+              z: support.z + 0.5,
+            }) > EDIT_REACH
+          ) {
+            await flushSpatial();
+            return finish(
+              blockStopStatus,
+              "out_of_reach",
+              `floor support cell (${support.x},${support.y},${support.z}) is outside reach`,
+              { startCell, planned: length, lastBlock },
+              current
+            );
+          }
+          const blockedBeforeFloor = dispatchBlocker(
+            context,
+            request.signal,
+            undefined,
+            actions.length > 0
+          );
+          if (blockedBeforeFloor !== null) {
+            await flushSpatial();
+            return finish(
+              blockedBeforeFloor.status,
+              blockedBeforeFloor.stopReason,
+              "excavate stopped before placing floor support",
+              { startCell, planned: length, lastBlock },
+              current
+            );
+          }
+          const floorReceipt = await deps.body.actions.placeCell({
+            position: support,
+            item: request.floorBlock!.item,
+            expectedPlacedBlock: request.floorBlock!.item,
+            ...(request.floorBlock!.inventorySlot === undefined
+              ? {}
+              : { inventorySlot: request.floorBlock!.inventorySlot }),
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          });
+          actions.push(actionRef(floorReceipt));
+          const mappedFloor = mapActionReceiptStatus(floorReceipt);
+          if (mappedFloor.status !== "completed") {
+            await flushSpatial();
+            const detail = floorReceipt.summary ? ` (${floorReceipt.summary})` : "";
+            return finish(
+              cells.length + floorBlocksPlaced > 0 ? "partial" : mappedFloor.status,
+              mappedFloor.stopReason ?? "support_missing",
+              `excavate stopped at step ${step}: could not place ${request.floorBlock!.item} floor support at (${support.x},${support.y},${support.z}): ${mappedFloor.stopReason ?? "place_failed"}${detail}`,
+              { startCell, planned: length, lastBlock },
+              floorReceipt.status === "unknown" ? null : deps.body.captureSnapshot()
+            );
+          }
+          floorBlocksPlaced += 1;
+          // Placing a floor block temporarily changes the held item; allow the
+          // next mineCell to re-equip activeTool cleanly from the hotbar.
+          mainInventoryToolMoved = false;
+          const refreshedSupport = deps.body.readBlocks([support]).facts[0];
+          if (refreshedSupport !== undefined) {
+            supportFact = refreshedSupport;
+          }
+          if (deps.spatial !== undefined) {
+            spatialCells.push(support);
+          }
+        }
+        if (!isSupportBlock(supportFact)) {
+          await flushSpatial();
+          const hint =
+            request.floorBlock === undefined &&
+            supportFact.block !== null &&
+            !LAVA_BLOCKS.has(supportFact.block) &&
+            BODY_PASSABLE.has(supportFact.block)
+              ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
+              : "";
+          return finish(
+            blockStopStatus,
+            "support_missing",
+            `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has no observed solid support at (${support.x},${support.y},${support.z}) (observed: ${supportFact.block ?? "unknown"})${hint}`,
+            {
+              startCell, planned: length, lastBlock,
+            },
+            current
+          );
+        }
       }
 
       if (stopOnSet.size > 0) {
@@ -628,7 +723,7 @@ export async function excavate(
             startCell, planned: length, lastBlock,
           }, deps.body.captureSnapshot());
         }
-        if (cells.length >= maxActions) {
+        if (cells.length + floorBlocksPlaced >= maxActions) {
           await flushSpatial();
           return finish(
             "partial",
@@ -763,10 +858,21 @@ export async function excavate(
         (typeof deps.body.actions.walkWaypoints === "function" ||
           typeof deps.body.actions.moveStep === "function");
       if (canAdvance) {
-        const afterDig =
+        let afterDig =
           toMine.length === 0
             ? current
             : deps.body.captureSnapshot({ includeNotableBlocks: false });
+        // After stepping down a stair, the body can remain briefly airborne
+        // for 1-3 ticks; settle briefly so walkWaypoints does not spuriously
+        // reject with `not_grounded`.
+        if (booleanValue(afterDig, "self.on_ground") === false) {
+          const settleDeadline = Date.now() + 350;
+          while (Date.now() < settleDeadline && !request.signal?.aborted) {
+            await sleepAbortable(50, request.signal);
+            afterDig = deps.body.captureSnapshot({ includeNotableBlocks: false });
+            if (booleanValue(afterDig, "self.on_ground") !== false) break;
+          }
+        }
         const liveFeet = feetOf(afterDig);
         if (liveFeet !== null) {
           const targetX = cell.x + 0.5;
@@ -848,12 +954,14 @@ export async function excavate(
                   startCell, planned: length, lastBlock,
                 }, deps.body.captureSnapshot());
               }
-              if (mappedMove.status !== "completed") {
+              if (mappedMove.status === "completed") {
+                stepsAdvanced += 1;
+              } else {
                 const detail = moveReceipt.summary ? ` (${moveReceipt.summary})` : "";
                 if (step < length) {
                   await flushSpatial();
                   return finish(
-                    cells.length > 0 ? "partial" : "blocked",
+                    cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked",
                     mappedMove.stopReason ?? "advance_blocked",
                     `excavated ${cells.length} block(s) across ${stepsCleared}/${length} step(s); could not advance into (${cell.x},${cell.y},${cell.z})${detail}`,
                     { startCell, planned: length, lastBlock },
@@ -890,7 +998,21 @@ export async function excavate(
 
     await flushSpatial();
     const last = deps.body.captureSnapshot();
-    if (cells.length === 0) {
+    const endFeet = feetOf(last);
+    const endLabel =
+      endFeet === null
+        ? ""
+        : `; position=(${endFeet.x.toFixed(1)},${endFeet.y.toFixed(1)},${endFeet.z.toFixed(1)})`;
+    if (cells.length === 0 && floorBlocksPlaced === 0) {
+      if (stepsAdvanced > 0) {
+        return finish(
+          "completed",
+          null,
+          `excavate traversed ${stepsCleared}/${length} already-passable ${request.mode} step(s) ${request.direction} (0 block(s) mined${endLabel})`,
+          { startCell, planned: length, lastBlock },
+          last
+        );
+      }
       return finish(
         "blocked",
         "cell_already_passable",
@@ -900,17 +1022,14 @@ export async function excavate(
       );
     }
     const done = stepsCleared >= length;
-    const endFeet = feetOf(last);
-    const endLabel =
-      endFeet === null
-        ? ""
-        : `; position=(${endFeet.x.toFixed(1)},${endFeet.y.toFixed(1)},${endFeet.z.toFixed(1)})`;
+    const floorNote =
+      floorBlocksPlaced > 0 ? `, ${floorBlocksPlaced} floor block(s) placed` : "";
     return finish(
       done ? "completed" : "partial",
       done ? null : "action_budget",
       done
-        ? `excavate completed ${stepsCleared}/${length} ${request.mode} step(s) ${request.direction} (${cells.length} block(s) mined${endLabel})`
-        : `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s) (${cells.length} block(s) mined${endLabel})`,
+        ? `excavate completed ${stepsCleared}/${length} ${request.mode} step(s) ${request.direction} (${cells.length} block(s) mined${floorNote}${endLabel})`
+        : `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s) (${cells.length} block(s) mined${floorNote}${endLabel})`,
       { startCell, planned: length, lastBlock },
       last
     );

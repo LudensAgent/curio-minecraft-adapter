@@ -676,3 +676,84 @@ test("toolRequirement reports requirement facts and keeps unknown tool state unk
   assert.equal(unknownResult.heldItemKnown, false);
   assert.equal(unknownResult.satisfied, null);
 });
+
+test("excavate never places floor blocks without floorBlock, places caller-authorized floorBlock over air/water (never lava), and completes traversal of already-passable steps", async () => {
+  // 1) Negative autonomy check: without floorBlock, excavate stops at support_missing
+  // and dispatches zero placeCell calls even when cobblestone is in inventory.
+  const noFloorBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "iron_pickaxe", count: 1 },
+    slots: [
+      { name: "iron_pickaxe", count: 1, slot: 36 },
+      { name: "cobblestone", count: 16, slot: 37 },
+    ],
+    blockAt: (x, y, z) => {
+      if (x === 1 && z === 0 && y === 63) return "air";
+      if (x === 1 && z === 0 && (y === 64 || y === 65)) return "stone";
+      return y <= 63 ? "stone" : "air";
+    },
+  });
+  const blocked = await capabilities(noFloorBody).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true, maxActions: 8 },
+  });
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.stopReason, "support_missing");
+  assert.match(blocked.summary, /floorBlock/);
+  assert.equal(noFloorBody.calls.filter((c) => c.startsWith("place:")).length, 0);
+
+  // 2) With explicit floorBlock: { item: "cobblestone" }, excavate places floor
+  // over an air support gap and mines the tunnel step cleanly.
+  const floorBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "iron_pickaxe", count: 1 },
+    slots: [
+      { name: "iron_pickaxe", count: 1, slot: 36 },
+      { name: "cobblestone", count: 16, slot: 37 },
+    ],
+    blockAt: (x, y, z) => {
+      if (x === 1 && z === 0 && y === 63) return "air";
+      if (x === 1 && z === 0 && (y === 64 || y === 65)) return "stone";
+      return y <= 63 ? "stone" : "air";
+    },
+  });
+  const bridged = await capabilities(floorBody).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true, maxActions: 8 },
+    tool: { item: "iron_pickaxe", inventorySlot: 36 },
+    floorBlock: { item: "cobblestone", inventorySlot: 37 },
+  });
+  assert.equal(bridged.status, "completed", bridged.summary);
+  assert.equal(floorBody.calls.filter((c) => c.startsWith("place:")).length, 1);
+  assert.equal(floorBody.calls.filter((c) => c.startsWith("mine:")).length, 2);
+  assert.match(bridged.summary, /1 floor block\(s\) placed/);
+
+  // 3) Lava support gaps are NEVER bridged even when floorBlock is supplied.
+  const lavaBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "iron_pickaxe", count: 1 },
+    slots: [
+      { name: "iron_pickaxe", count: 1, slot: 36 },
+      { name: "cobblestone", count: 16, slot: 37 },
+    ],
+    blockAt: (x, y, z) => {
+      if (x === 1 && z === 0 && y === 63) return "lava";
+      if (x === 1 && z === 0 && (y === 64 || y === 65)) return "stone";
+      return y <= 63 ? "stone" : "air";
+    },
+  });
+  const lavaBlocked = await capabilities(lavaBody).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true, maxActions: 8 },
+    floorBlock: { item: "cobblestone", inventorySlot: 37 },
+  });
+  assert.equal(lavaBlocked.status, "blocked");
+  assert.equal(lavaBlocked.stopReason, "support_missing");
+  assert.equal(lavaBody.calls.filter((c) => c.startsWith("place:")).length, 0);
+});

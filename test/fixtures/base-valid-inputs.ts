@@ -53,6 +53,7 @@ export const BASE_VALID_INPUTS: Readonly<
     length: 2,
     authorization: { edit: true, maxActions: 4 },
     tool: { item: "iron_pickaxe", inventorySlot: 0 },
+    floorBlock: { item: "cobblestone", inventorySlot: 1 },
     stopOnBlocks: ["iron_ore"],
   },
   "minecraft-mineflayer/base/dig_block": {

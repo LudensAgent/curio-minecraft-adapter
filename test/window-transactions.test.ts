@@ -908,3 +908,54 @@ test("2x2 craft insufficient_material returns terminal rejected/failed (never un
 
   await adapter.shutdown();
 });
+
+test("furnace put_input/put_fuel accepts echoed item.count matching step.count on a larger stack and reports exact counts on true mismatch", async () => {
+  const { adapter, bot } = await setup({
+    items: [
+      item("raw_iron", 3, 36, 110),
+      item("coal", 4, 37, 111),
+    ],
+    blocks: [block("furnace", FURNACE)],
+  });
+
+  // Echoing `{ count: 1, item: { name: "coal", count: 1 } }` against a stack
+  // of 4 coal in slot 37 must succeed instead of failing source_item_mismatch.
+  const putRes = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [
+      {
+        kind: "put_input",
+        count: 1,
+        item: { name: "raw_iron", count: 1 },
+        source: { namespace: "player", slot: 36 },
+      },
+      {
+        kind: "put_fuel",
+        count: 1,
+        item: { name: "coal", count: 1 },
+        source: { namespace: "player", slot: 37 },
+      },
+    ],
+  });
+  assert.equal(putRes.status, "completed", putRes.summary);
+
+  // A genuine item mismatch on an explicit slot reports exact observed/expected
+  // counts and mentions omitting source.
+  const mismatch = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [
+      {
+        kind: "put_fuel",
+        count: 1,
+        item: { name: "coal" },
+        source: { namespace: "player", slot: 36 },
+      },
+    ],
+  });
+  assert.equal(mismatch.status, "partial");
+  assert.equal(mismatch.stopReason, "source_item_mismatch");
+  assert.match(mismatch.summary, /raw_iron x2/);
+  assert.match(mismatch.summary, /omit source/i);
+
+  await adapter.shutdown();
+});

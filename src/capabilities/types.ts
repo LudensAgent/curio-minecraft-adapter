@@ -439,6 +439,12 @@ export interface MinecraftExcavateRequest {
   /** Exact tool; the adapter never selects a replacement. */
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   /**
+   * Optional caller-authorized solid block item to place beneath a step when
+   * support is air or water (never lava). Omitted by default: without it,
+   * excavation never places blocks and stops with `support_missing`.
+   */
+  readonly floorBlock?: { readonly item: string; readonly inventorySlot?: number };
+  /**
    * Optional caller-specified block names (e.g. `["iron_ore", "diamond_ore"]`).
    * When any such block is physically exposed in or immediately adjacent to the
    * excavated column, excavation stops cleanly and reports its coordinates.

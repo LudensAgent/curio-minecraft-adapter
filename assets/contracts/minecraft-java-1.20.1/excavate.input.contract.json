@@ -69,6 +69,24 @@
           "inventorySlot"
         ]
       },
+      "floorBlock": {
+        "type": "object",
+        "fields": {
+          "item": {
+            "type": "string"
+          },
+          "inventorySlot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 45
+          }
+        },
+        "optional": [
+          "inventorySlot"
+        ],
+        "description": "optional caller-authorized solid block to place under air or water support gaps (never lava)"
+      },
       "stopOnBlocks": {
         "type": "array",
         "items": {
@@ -81,6 +99,7 @@
     "optional": [
       "authorization",
       "tool",
+      "floorBlock",
       "stopOnBlocks"
     ]
   },

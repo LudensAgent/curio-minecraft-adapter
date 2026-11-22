@@ -1738,6 +1738,14 @@ export async function executeFurnace(
     for (const step of request.steps) {
       if (step.kind === "put_input" || step.kind === "put_fuel") {
         const target = step.kind === "put_input" ? inputRef : fuelRef;
+        // When the caller echoes step.count inside step.item.count (e.g.
+        // `{ count: 1, item: { name: "coal", count: 1 } }`), match stack
+        // identity without requiring the entire player slot to hold exactly
+        // step.count items; `step.count <= item.count` is still enforced below.
+        const stackConstraint =
+          step.item.count !== undefined && step.item.count === step.count
+            ? { ...step.item, count: undefined }
+            : step.item;
         let sourceIndex: number | null;
         if (step.source !== undefined) {
           sourceIndex = transaction.resolve(step.source);
@@ -1752,7 +1760,7 @@ export async function executeFurnace(
           let fallbackInsufficientIndex: number | null = null;
           for (const entry of snap.playerSlots) {
             if (entry.slot < 9 || entry.slot > 44 || entry.item === null) continue;
-            if (!itemMatchesConstraint(entry.item, step.item)) continue;
+            if (!itemMatchesConstraint(entry.item, stackConstraint)) continue;
             const idx = transaction.resolve({ namespace: "player", slot: entry.slot });
             if (idx === null) continue;
             if (entry.item.count >= step.count) {
@@ -1777,10 +1785,16 @@ export async function executeFurnace(
           stopAtStep("source_slot_empty", "the furnace source is empty");
           break;
         }
-        if (!itemMatchesConstraint(item, step.item)) {
+        if (!itemMatchesConstraint(item, stackConstraint)) {
+          const expectedCountNote =
+            stackConstraint.count === undefined ? "" : ` x${stackConstraint.count}`;
+          const omitHint =
+            step.source === undefined
+              ? ""
+              : " (omit source to select any matching player slot)";
           stopAtStep(
             "source_item_mismatch",
-            `the furnace source slot holds ${item.name}, expected ${step.item.name}`
+            `the furnace source slot holds ${item.name} x${item.count}, expected ${step.item.name}${expectedCountNote}${omitHint}`
           );
           break;
         }

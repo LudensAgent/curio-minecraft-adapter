@@ -957,6 +957,7 @@ interface ExcavateInput {
   readonly length: number;
   readonly authorization: EditAuthorizationInput;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  readonly floorBlock?: { readonly item: string; readonly inventorySlot?: number };
   readonly stopOnBlocks?: readonly string[];
 }
 
@@ -966,7 +967,7 @@ function readExcavateInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["direction", "mode", "length", "authorization", "tool", "stopOnBlocks"],
+    ["direction", "mode", "length", "authorization", "tool", "floorBlock", "stopOnBlocks"],
     ["direction", "mode", "length"]
   );
   if (raw.mode !== "tunnel" && raw.mode !== "stairs" && raw.mode !== "stairs_up") {
@@ -990,6 +991,30 @@ function readExcavateInput(
                   inventorySlot: readInteger(
                     value.inventorySlot,
                     "inputs.tool.inventorySlot",
+                    0,
+                    45
+                  ),
+                }),
+          };
+        })();
+  const floorBlock =
+    raw.floorBlock === undefined
+      ? undefined
+      : (() => {
+          const value = readObject(
+            raw.floorBlock,
+            "inputs.floorBlock",
+            ["item", "inventorySlot"],
+            ["item"]
+          );
+          return {
+            item: readRequiredString(value.item, "inputs.floorBlock.item"),
+            ...(value.inventorySlot === undefined
+              ? {}
+              : {
+                  inventorySlot: readInteger(
+                    value.inventorySlot,
+                    "inputs.floorBlock.inventorySlot",
                     0,
                     45
                   ),
@@ -1020,6 +1045,7 @@ function readExcavateInput(
         ? { edit: true }
         : readEditAuthorization(raw.authorization, "inputs.authorization"),
     ...(tool === undefined ? {} : { tool }),
+    ...(floorBlock === undefined ? {} : { floorBlock }),
     ...(stopOnBlocks === undefined ? {} : { stopOnBlocks }),
   };
 }
@@ -1931,6 +1957,7 @@ export function createCapabilityTemplates(
         length: "1–16 cells",
         authorization: "edit=true with optional maxActions",
         tool: "item plus optional slot",
+        floorBlock: "optional caller-authorized block { item, inventorySlot? } placed under air/water gaps (never lava)",
         stopOnBlocks: "optional array of up to 16 block names; stops cleanly when any is physically exposed along the shaft",
       },
       effects: [
@@ -1955,6 +1982,7 @@ export function createCapabilityTemplates(
           length: input.length,
           authorization: input.authorization,
           ...(input.tool === undefined ? {} : { tool: input.tool }),
+          ...(input.floorBlock === undefined ? {} : { floorBlock: input.floorBlock }),
           ...(input.stopOnBlocks === undefined
             ? {}
             : { stopOnBlocks: input.stopOnBlocks }),
