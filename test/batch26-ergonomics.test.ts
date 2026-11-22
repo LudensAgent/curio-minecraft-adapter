@@ -2030,3 +2030,286 @@ test("Batch 35: inventory.find_item and spatial.query return observed facts acro
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("Batch 36: non-DDA local_sensor navigation scans never index buried ores as spatial anchors", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { createMinecraftSpatialMemory } = await import("../src/spatial/memory.ts");
+
+  const dir = await mkdtemp(join(tmpdir(), "curio-no-xray-anchors-"));
+  const spatial = createMinecraftSpatialMemory({
+    databasePath: join(dir, "spatial.sqlite"),
+    world: {
+      worldId: "w-1",
+      generation: "g-1",
+      worldKey: "wk-1",
+      adapterWorldIdentity: "127.0.0.1:25565",
+    },
+    sourceEpoch: 1,
+    environmentRevision: "rev-1",
+  });
+  await spatial.initialize();
+  try {
+    // 1) Ingest buried iron_ore and diamond_ore via local_sensor (navigation cube scan, non-DDA).
+    await spatial.ingestSnapshot({
+      captureId: "cap-nav-cube",
+      snapshotSeq: 1,
+      capturedAt: 1_000,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      worldIdentity: "127.0.0.1:25565",
+      dimension: "overworld",
+      onlineState: "online",
+      scope: {
+        radius: 16,
+        maxEntities: 16,
+        maxInventorySlots: 46,
+        observations: 3,
+        truncated: false,
+        domains: [],
+      },
+      completeness: "complete",
+      observations: [
+        {
+          key: "world.sample_block.10,50,-4",
+          subject: { kind: "block", position: { x: 10, y: 50, z: -4 } },
+          property: { namespace: "minecraft", name: "block.name" },
+          status: "observed",
+          value: { type: "string", value: "iron_ore" },
+          origin: "local_sensor",
+          observedAt: 1_000,
+          method: "bot.blockAt",
+          evidenceRef: "e1",
+        },
+        {
+          key: "world.sample_block.10,12,-4",
+          subject: { kind: "block", position: { x: 10, y: 12, z: -4 } },
+          property: { namespace: "minecraft", name: "block.name" },
+          status: "observed",
+          value: { type: "string", value: "diamond_ore" },
+          origin: "local_sensor",
+          observedAt: 1_000,
+          method: "bot.blockAt",
+          evidenceRef: "e2",
+        },
+        {
+          key: "world.notable_block.5,64,-4",
+          subject: { kind: "block", position: { x: 5, y: 64, z: -4 } },
+          property: { namespace: "minecraft", name: "block.name" },
+          status: "observed",
+          value: { type: "string", value: "coal_ore" },
+          origin: "current_view",
+          observedAt: 1_000,
+          method: "los_dda",
+          evidenceRef: "e3",
+        },
+      ],
+    });
+    const scope = spatial.createScope("overworld");
+    const callCtx = {
+      scope: { type: "agent" as const, agentId: "agent-1" },
+      spatialScope: scope,
+    };
+    const found = await spatial.searchAnchors(
+      { scope, center: [5, 64, -4], limit: 20 },
+      callCtx
+    );
+    assert.deepEqual(
+      found.anchors.map((a) => a.label),
+      ["coal_ore"],
+      "only physically line-of-sight current_view ores may be indexed as anchors"
+    );
+
+    // 2) Mining the visible coal_ore (local_sensor air readback) still revokes the tracked anchor.
+    await spatial.ingestSnapshot({
+      captureId: "cap-revoke",
+      snapshotSeq: 2,
+      capturedAt: 2_000,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      worldIdentity: "127.0.0.1:25565",
+      dimension: "overworld",
+      onlineState: "online",
+      scope: {
+        radius: 16,
+        maxEntities: 16,
+        maxInventorySlots: 46,
+        observations: 1,
+        truncated: false,
+        domains: [],
+      },
+      completeness: "complete",
+      observations: [
+        {
+          key: "world.sample_block.5,64,-4",
+          subject: { kind: "block", position: { x: 5, y: 64, z: -4 } },
+          property: { namespace: "minecraft", name: "block.name" },
+          status: "observed",
+          value: { type: "string", value: "air" },
+          origin: "local_sensor",
+          observedAt: 2_000,
+          method: "bot.blockAt",
+          evidenceRef: "e4",
+        },
+      ],
+    });
+    const afterRevoke = await spatial.searchAnchors(
+      { scope, center: [5, 64, -4], limit: 20 },
+      callCtx
+    );
+    assert.equal(afterRevoke.anchors.length, 0);
+  } finally {
+    await spatial.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("Batch 36: block.gather prefers eye/torso-height oak_log over high canopy oak_log without substituting leaves", async () => {
+  const mined: Array<{ x: number; y: number; z: number }> = [];
+  const world = new Map<string, string>([
+    ["2,68,0", "oak_log"], // canopy height (dy = +4)
+    ["2,65,0", "oak_log"], // eye height (dy = +1)
+    ["2,64,0", "oak_log"], // foot height (dy = 0)
+  ]);
+  const snapshot = (): MinecraftObservationSnapshot =>
+    ({
+      captureId: "cap-trunk",
+      snapshotSeq: 1,
+      capturedAt: 1000,
+      sourceId: "s",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      worldIdentity: "w",
+      dimension: "overworld",
+      onlineState: "online",
+      scope: {
+        radius: 8,
+        maxEntities: 8,
+        maxInventorySlots: 46,
+        observations: 0,
+        truncated: false,
+        domains: ["self", "inventory"],
+      },
+      completeness: "complete",
+      observations: [
+        {
+          key: "self.position",
+          subject: { kind: "self" },
+          property: { namespace: "minecraft", name: "self.position" },
+          status: "observed",
+          value: { type: "json", schemaId: "minecraft.vec3.v1", value: { x: 0.5, y: 64, z: 0.5 } },
+          origin: "local_sensor",
+          observedAt: 1000,
+          method: "test",
+          evidenceRef: "self.position",
+        },
+        {
+          key: "inventory.empty_slots",
+          subject: { kind: "self" },
+          property: { namespace: "minecraft", name: "inventory.empty_slots" },
+          status: "observed",
+          value: { type: "number", value: 35 },
+          origin: "local_sensor",
+          observedAt: 1000,
+          method: "test",
+          evidenceRef: "inventory.empty_slots",
+        },
+      ],
+    }) as MinecraftObservationSnapshot;
+
+  const caps = createMinecraftCapabilities({
+    body: {
+      captureSnapshot: snapshot,
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "w",
+        dimension: "overworld",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+      }),
+      readBlocks: (positions) => ({
+        capturedAt: 1000,
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "w",
+        dimension: "overworld",
+        onlineState: "online",
+        facts: positions.map((p) => {
+          const name = world.get(`${p.x},${p.y},${p.z}`) ?? "air";
+          return {
+            position: p,
+            status: "observed" as const,
+            block: name,
+            stateId: name === "air" ? 0 : 1,
+            diggable: name !== "air",
+            properties: null,
+            origin: "local_sensor" as const,
+            method: "bot.blockAt" as const,
+            observedAt: 1000,
+          };
+        }),
+      }),
+      // Deliberately return the canopy block first to confirm gather re-ranks it.
+      findObservedBlocks: () => [
+        { x: 2, y: 68, z: 0 },
+        { x: 2, y: 64, z: 0 },
+        { x: 2, y: 65, z: 0 },
+      ],
+      actions: {
+        look: async () => { throw new Error("unused"); },
+        pressKeys: async () => { throw new Error("unused"); },
+        placeCell: async () => { throw new Error("unused"); },
+        interact: async () => { throw new Error("unused"); },
+        useItem: async () => { throw new Error("unused"); },
+        useItemHold: async () => { throw new Error("unused"); },
+        hitEntity: async () => { throw new Error("unused"); },
+        equip: async () => { throw new Error("unused"); },
+        dismount: async () => { throw new Error("unused"); },
+        mineCell: async (req) => {
+          mined.push(req.position);
+          world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+          return {
+            actionId: `mine-${mined.length}`,
+            actionType: "mine_cell",
+            status: "completed",
+            acceptedAt: 1000,
+            startedAt: 1000,
+            returnedAt: 1050,
+            sourceEpoch: 1,
+            environmentRevision: "rev-1",
+            worldIdentity: "w",
+            worldGeneration: "",
+            ownerId: "o",
+            dimension: "overworld",
+            target: { kind: "block", position: req.position },
+            inputs: {},
+            sdkOutcome: "returned",
+            observedOutcome: "confirmed",
+            stopReason: null,
+            expectedEffects: [],
+            observedEffects: [],
+            effectsKnown: true,
+            attribution: "exact_target_effect",
+            evidenceRefs: [],
+            summary: "mined oak_log",
+          } as never;
+        },
+      },
+    },
+  });
+
+  const res = await caps.gather({
+    block: "oak_log",
+    count: 2,
+    maxRadius: 8,
+    authorization: { edit: true, maxActions: 5 },
+  });
+  assert.equal(res.status, "completed");
+  assert.equal(mined.length, 2);
+  assert.ok(
+    mined.every((p) => p.y <= 65),
+    `expected trunk-base logs (y<=65) before canopy y=68, got ${JSON.stringify(mined)}`
+  );
+});

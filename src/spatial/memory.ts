@@ -846,12 +846,19 @@ export function createMinecraftSpatialMemory(
       const rawName = obs.state.name.replace(/^minecraft:/, "");
       const cellKey = `${obs.dim}:${obs.pos.x},${obs.pos.y},${obs.pos.z}`;
       const provenance = { source: obs.source, sessionId };
+      // Strict zero-x-ray boundary: only DDA-verified vision observations and
+      // direct agent actions may create or refresh semantic anchors. Navigation
+      // cube samples (`local_rescan`) read behind solid walls for collision
+      // planning and must NEVER index unseen ores, stations, or containers;
+      // they may only revoke already-tracked anchors when a cell changes.
+      const mayIndexAnchor =
+        obs.source === "vision" || obs.source === "agent_action";
       const isStation = STATION_BLOCKS.has(rawName);
       const isResource = isResourceAnchorBlock(rawName);
       const isContainer = isContainerAnchorBlock(rawName);
 
       const existingPlaceId = trackedPlaceCells.get(cellKey);
-      if (isStation) {
+      if (isStation && mayIndexAnchor) {
         const placeId = existingPlaceId ?? `station:${cellKey}`;
         try {
           active.facts.upsertPlace({
@@ -872,7 +879,7 @@ export function createMinecraftSpatialMemory(
         } catch {
           // Semantic indexing must never break voxel ingestion.
         }
-      } else if (existingPlaceId !== undefined) {
+      } else if (!isStation && existingPlaceId !== undefined) {
         try {
           active.facts.markPlaceGone(existingPlaceId, {
             observedAt: obs.observedAt,
@@ -885,7 +892,7 @@ export function createMinecraftSpatialMemory(
       }
 
       const existingResourceId = trackedResourceCells.get(cellKey);
-      if (isResource) {
+      if (isResource && mayIndexAnchor) {
         const resourceId = existingResourceId ?? `resource:${cellKey}`;
         try {
           active.facts.upsertResource({
@@ -902,7 +909,7 @@ export function createMinecraftSpatialMemory(
         } catch {
           // Semantic indexing must never break voxel ingestion.
         }
-      } else if (existingResourceId !== undefined) {
+      } else if (!isResource && existingResourceId !== undefined) {
         try {
           active.facts.revokeResource(existingResourceId, {
             observedAt: obs.observedAt,
@@ -915,7 +922,7 @@ export function createMinecraftSpatialMemory(
       }
 
       const existingContainerId = trackedContainerCells.get(cellKey);
-      if (isContainer) {
+      if (isContainer && mayIndexAnchor) {
         const containerId = existingContainerId ?? `container:${cellKey}`;
         try {
           active.facts.upsertContainer({
@@ -932,14 +939,14 @@ export function createMinecraftSpatialMemory(
         } catch {
           // Semantic indexing must never break voxel ingestion.
         }
-      } else if (existingContainerId !== undefined) {
+      } else if (!isContainer && existingContainerId !== undefined) {
         try {
           active.facts.markContainerGone(existingContainerId, {
             observedAt: obs.observedAt,
             source: provenance,
           });
         } catch {
-          // Ignore already-gone records.
+          // Ignore already-gone or mismatched records.
         }
         trackedContainerCells.delete(cellKey);
       }

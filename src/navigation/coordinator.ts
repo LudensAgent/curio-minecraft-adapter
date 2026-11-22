@@ -1814,6 +1814,22 @@ export function createMinecraftNavigation(
           };
         }
       }
+      // Allow a brief ground-settle wait when the body is momentarily airborne
+      // after a preceding drop/step-up so walk_waypoints/move_step does not
+      // immediately reject with not_grounded on segment boundaries.
+      if (state.lastMeasure?.onGround !== true && !signal.aborted) {
+        const settleDeadline = now() + Math.min(350, scheduleRemaining(state));
+        let settleChecks = 0;
+        while (settleChecks < 7 && now() < settleDeadline && !signal.aborted) {
+          settleChecks += 1;
+          const check = measureOf(body.captureSnapshot({}));
+          if (check.onGround === true) {
+            state.lastMeasure = check;
+            break;
+          }
+          await sleep(50, signal);
+        }
+      }
       let action: MinecraftActionResult;
       if (plan.waypoints !== undefined) {
         try {
@@ -1870,8 +1886,6 @@ export function createMinecraftNavigation(
         // A connection/environment cause is more specific than the generic
         // cancelled status the primitive reports for a zero-displacement stop.
         stopReason = action.stopReason;
-      } else if (action.status === "rejected" || action.status === "failed") {
-        stopReason = "action_failed";
       } else if (action.status === "unknown") {
         stopReason = "action_unknown";
       } else if (action.status === "cancelled") {
@@ -1883,7 +1897,12 @@ export function createMinecraftNavigation(
         action.stopReason === "terrain_unknown" ||
         action.stopReason === "landing_unconfirmed"
       ) {
+        // Classify terrain/edge/blockage stops before generic action_failed so
+        // the coordinator can replan around newly-observed obstacles instead of
+        // aborting immediately on a zero-progress failed receipt.
         stopReason = "blocked";
+      } else if (action.stopReason === "not_grounded") {
+        stopReason = "landing_unconfirmed";
       } else if (action.stopReason === "lateral_deviation") {
         stopReason = "deviation";
       } else if (action.stopReason === "position_unreadable") {
@@ -1893,6 +1912,17 @@ export function createMinecraftNavigation(
       } else if (action.stopReason === "timeout") {
         // A bounded action timeout is not a user cancellation.
         stopReason = "timeout";
+      } else if (action.status === "rejected" || action.status === "failed") {
+        stopReason = "action_failed";
+      }
+      if (stopReason !== null && state.lastStopDetail === null) {
+        const detail =
+          typeof action.summary === "string" && action.summary.length > 0
+            ? action.summary
+            : action.stopReason;
+        if (detail !== null && detail.length > 0) {
+          state.lastStopDetail = detail;
+        }
       }
     } else {
       if (state.used.actions + 2 > state.limits.maxActions) {
@@ -3194,11 +3224,17 @@ export function createMinecraftNavigation(
         if (execution.stopReason === "timeout") {
           throw new NavigationStop("timeout", "action_timeout");
         }
-        if (
+        const canReplanBlocked =
           (execution.stopReason === "deviation" ||
             execution.stopReason === "blocked") &&
           execution.measure?.onGround === true &&
-          (execution.receipt.movedHorizontal ?? 0) >= 0.25 &&
+          ((execution.receipt.movedHorizontal ?? 0) >= 0.25 ||
+            (intent.kind === "travel" && state.executionReplans === 0));
+        const canReplanLanding =
+          execution.stopReason === "landing_unconfirmed" &&
+          execution.measure?.onGround === true;
+        if (
+          (canReplanBlocked || canReplanLanding) &&
           state.executionReplans < 2 &&
           state.used.replans < state.limits.maxReplans
         ) {

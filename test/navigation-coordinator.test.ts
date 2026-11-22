@@ -1318,7 +1318,7 @@ test("coordinator centers an off-center body when overhang blocks movement and n
       `failed centering must not claim success: ${JSON.stringify(stopped.diagnostics)}`
     );
     assert.ok(
-      stopped.diagnostics.some((line) => line.includes("cell centering stopped (action_failed)")),
+      stopped.diagnostics.some((line) => line.includes("cell centering stopped (blocked)")),
       `expected failed centering diagnostic: ${JSON.stringify(stopped.diagnostics)}`
     );
   } finally {
@@ -1519,6 +1519,84 @@ test("continuousElevation chains flat walk and 1-block step-up in one walkWaypoi
     assert.equal(result.status, "ARRIVED", result.summary);
     assert.equal(body.calls.walkWaypoints, 1);
     assert.equal(body.calls.pressKeys, 0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and replans around an obstacle", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -1,
+        maxX: 4,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 63,
+        airTop: 66,
+      })
+    );
+    let blockedOnce = false;
+    const baseBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => y === 63 || (blockedOnce && x === 1 && y === 64 && z === 0),
+    });
+    let walkCalls = 0;
+    const body = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        walkWaypoints: async (request: Parameters<typeof baseBody.actions.walkWaypoints>[0]) => {
+          walkCalls += 1;
+          if (walkCalls === 1) {
+            // Simulate a newly-discovered solid obstacle at (1,64,0) causing a
+            // zero-displacement failed receipt with stopReason="blocked".
+            blockedOnce = true;
+            return {
+              actionId: "walk-blocked-1",
+              actionType: "walk_waypoints",
+              status: "failed",
+              acceptedAt: NAVIGATION_NOW,
+              startedAt: NAVIGATION_NOW,
+              returnedAt: NAVIGATION_NOW + 50,
+              sourceEpoch: 1,
+              environmentRevision: "rev-1",
+              worldIdentity: "world-1",
+              worldGeneration: "gen-1",
+              ownerId: "owner-1",
+              dimension: "overworld",
+              target: { kind: "path" },
+              inputs: {},
+              sdkOutcome: "returned",
+              observedOutcome: "not_confirmed",
+              stopReason: "blocked",
+              expectedEffects: [],
+              observedEffects: [],
+              effectsKnown: true,
+              attribution: "no_effect",
+              evidenceRefs: [],
+              controlState: { releaseConfirmed: true, active: [] },
+              waypointProgress: { reached: 0, total: request.waypoints.length },
+              summary: "walk_waypoints blocked by stone at (1,64,0)",
+            } as never;
+          }
+          return baseBody.actions.walkWaypoints(request);
+        },
+      },
+    };
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const result = await navigation.travelTo({
+      delegationId: "travel-replan-failed-blocked",
+      target: { kind: "feet", position: { x: 3.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.ok(walkCalls >= 2, `expected replan after failed+blocked walk (walkCalls=${walkCalls})`);
   } finally {
     await harness.dispose();
   }

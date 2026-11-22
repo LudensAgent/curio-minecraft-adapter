@@ -1943,9 +1943,27 @@ export async function gather(
         y: Math.floor(feet.y + 0.05),
         z: Math.floor(feet.z),
       };
-      const candidates = findCandidates(center).filter(
-        (pos) => !skipped.has(cellKeyOf(pos))
-      );
+      const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
+      const candidates = findCandidates(center)
+        .filter((pos) => !skipped.has(cellKeyOf(pos)))
+        .sort((left, right) => {
+          const leftCenter = { x: left.x + 0.5, y: left.y + 0.5, z: left.z + 0.5 };
+          const rightCenter = { x: right.x + 0.5, y: right.y + 0.5, z: right.z + 0.5 };
+          const leftDist = distance(eye, leftCenter);
+          const rightDist = distance(eye, rightCenter);
+          const leftInReach = leftDist <= EDIT_REACH - 0.15 ? 0 : 1;
+          const rightInReach = rightDist <= EDIT_REACH - 0.15 ? 0 : 1;
+          if (leftInReach !== rightInReach) return leftInReach - rightInReach;
+          // Prefer trunk-base / eye-height targets (dy in 0..2) over high canopy
+          // or deep pit blocks that tend to be occluded once walked beneath.
+          const leftDy = left.y - center.y;
+          const rightDy = right.y - center.y;
+          const leftPenalty =
+            leftDy >= 0 && leftDy <= 2 ? 0 : Math.abs(leftDy - 1) * 4;
+          const rightPenalty =
+            rightDy >= 0 && rightDy <= 2 ? 0 : Math.abs(rightDy - 1) * 4;
+          return leftDist + leftPenalty - (rightDist + rightPenalty);
+        });
       if (candidates.length === 0) {
         const status: MinecraftCapabilityStatus =
           minedCells.length > 0 ? "partial" : "blocked";
@@ -1966,7 +1984,6 @@ export async function gather(
         y: target.y + 0.5,
         z: target.z + 0.5,
       };
-      const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
 
       // Move within mining reach when the observed block is farther than EDIT_REACH.
       if (distance(eye, targetCenter) > EDIT_REACH - 0.15) {
