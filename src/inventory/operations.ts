@@ -1222,6 +1222,7 @@ export async function executeCraft(
   let destinationPlan: { readonly ref: MinecraftWindowSlotRef; readonly index: number }[];
   let resultCount: number;
   let sources: CraftMaterialSource[];
+  let clearedResidue = false;
   const maxStackSize = itemMaxStackSize(bot, shape.result.id);
   try {
     const snapshot = transaction.observe();
@@ -1321,15 +1322,20 @@ export async function executeCraft(
     // player's inventory (only when the cursor is empty). Unlike a 3x3 crafting
     // table window, the 2x2 player inventory is never closed server-side, so
     // residue from a prior interrupted craft would otherwise wedge all future
-    // 2x2 crafts with `grid_occupied`.
+    // 2x2 crafts with `grid_occupied`. Only call `transaction.sync()` when a
+    // grid slot actually had residue so a clean pre-craft rejection never marks
+    // `sdkInvoked = true` and turns into an unresolved `unknown` execution.
     if (!table && transaction.cursor() === null) {
       for (let index = 0; index < 4; index += 1) {
         const occupant = transaction.itemAt(1 + index);
         if (occupant !== undefined && occupant !== null) {
+          clearedResidue = true;
           await transaction.click(1 + index, 0, 1).catch(() => undefined);
         }
       }
-      await transaction.sync().catch(() => false);
+      if (clearedResidue) {
+        await transaction.sync().catch(() => false);
+      }
     }
 
     // Every grid slot must start empty; if residue could not be returned (e.g.
@@ -1340,10 +1346,16 @@ export async function executeCraft(
       if (occupant !== null) reject("grid_occupied", "the crafting grid is not empty");
     }
     sources = materialSources(transaction, request, snapshot);
+    const neededById = new Map<number, number>();
     for (const ingredient of shape.required) {
-      const needed = ingredient.count * request.executions;
+      neededById.set(
+        ingredient.id,
+        (neededById.get(ingredient.id) ?? 0) + ingredient.count * request.executions
+      );
+    }
+    for (const [ingredientId, needed] of neededById) {
       const available = sources
-        .filter((entry) => entry.item.type === ingredient.id)
+        .filter((entry) => entry.item.type === ingredientId)
         .reduce((sum, entry) => sum + entry.item.count, 0);
       if (available < needed) reject("insufficient_material", `missing ${needed - available} items for the recipe`);
     }
@@ -1351,10 +1363,10 @@ export async function executeCraft(
     if (opened !== null && request.closeContainer !== false && transaction.cursor() === null) {
       await closeIfActive(execution, transaction.window).catch(() => false);
     }
-    if (opened !== null && error instanceof MinecraftActionRejection) {
-      // No grid click or inventory mutation occurred; return a clean rejected
-      // outcome instead of letting runtime.ts turn a post-open rejection into
-      // an unresolved unknown execution.
+    if ((opened !== null || clearedResidue) && error instanceof MinecraftActionRejection) {
+      // No craft grid click occurred; return a clean terminal failed outcome
+      // instead of letting runtime.ts turn a post-open or post-residue-sync
+      // rejection into an unresolved unknown execution.
       return outcome({
         status: "failed",
         sdkOutcome: "returned",
@@ -1398,17 +1410,16 @@ export async function executeCraft(
   const usedTotal = new Map<number, number>();
   let crafted = 0;
   let interrupted = false;
+  let midCraftRejectionReason: string | null = null;
   const diagnostics: string[] = [];
   let activeDestinationIndex = primaryDestination.index;
   try {
     for (let executionIndex = 0; executionIndex < request.executions; executionIndex += 1) {
       const stepDest = destinationPlan[executionIndex]!;
       activeDestinationIndex = stepDest.index;
-      const used = new Map<number, number>();
-      await placeGrid(transaction, execution, shape, table, request, sources, used);
-      for (const [index, count] of used) {
-        usedTotal.set(index, (usedTotal.get(index) ?? 0) + count);
-      }
+      // Track cumulative usage across executions so split material stacks
+      // exhausted in earlier iterations are not clicked again on later ones.
+      await placeGrid(transaction, execution, shape, table, request, sources, usedTotal);
       const result = await waitForState(
         execution,
         () => {
@@ -1453,6 +1464,18 @@ export async function executeCraft(
             } catch {
               // Best-effort residue return; readback still reports remaining items honestly.
             }
+          }
+        }
+      }
+    } else if (error instanceof MinecraftActionRejection) {
+      midCraftRejectionReason = error.stopReason;
+      diagnostics.push(error.message);
+      await returnCursor(transaction, execution, activeDestinationIndex);
+      if (!table && transaction.cursor() === null && transaction.isActive()) {
+        for (let index = 0; index < 4; index += 1) {
+          const occupant = transaction.itemAt(1 + index);
+          if (occupant !== undefined && occupant !== null) {
+            await transaction.click(1 + index, 0, 1).catch(() => undefined);
           }
         }
       }
@@ -1603,17 +1626,19 @@ export async function executeCraft(
         ? execution.abortCause() ?? "aborted"
         : !synced
           ? "craft_sync_unconfirmed"
-          : crafted === 0
-            ? "craft_result_unconfirmed"
-            : !gridOk
-              ? "craft_grid_residue"
-              : !destinationOk
-                ? "craft_readback_mismatch"
-                : !materialsOk
-                  ? "craft_materials_mismatch"
-                  : !cursorOk
-                    ? "craft_cursor_unconfirmed"
-                    : "craft_unconfirmed",
+          : midCraftRejectionReason !== null
+            ? midCraftRejectionReason
+            : crafted === 0
+              ? "craft_result_unconfirmed"
+              : !gridOk
+                ? "craft_grid_residue"
+                : !destinationOk
+                  ? "craft_readback_mismatch"
+                  : !materialsOk
+                    ? "craft_materials_mismatch"
+                    : !cursorOk
+                      ? "craft_cursor_unconfirmed"
+                      : "craft_unconfirmed",
     expectedEffects: Object.freeze(expectedSlotEffects),
     observedEffects: Object.freeze(observedSlotEffects),
     effectsKnown: completed,

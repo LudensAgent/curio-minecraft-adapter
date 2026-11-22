@@ -855,3 +855,56 @@ test("craft respects maxStackSize=1 for non-stackable tools across multiple exec
 
   await adapter.shutdown();
 });
+
+test("2x2 craft insufficient_material returns terminal rejected/failed (never unknown), and multi-execution craft tracks cumulative exhaustion across split stacks", async () => {
+  const { adapter, bot } = await setup({
+    items: [
+      item("oak_planks", 1, 36, 100),
+      item("oak_planks", 3, 37, 100),
+    ],
+    recipes: [
+      {
+        inShape: [[{ id: 100 }], [{ id: 100 }]],
+        result: { id: 101, count: 4 },
+      },
+    ],
+  });
+
+  // 1) Clean 2x2 grid + insufficient materials must reject cleanly (never unknown).
+  const cleanInsufficient = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 3,
+  });
+  assert.equal(cleanInsufficient.status, "rejected");
+  assert.equal(cleanInsufficient.stopReason, "insufficient_material");
+
+  // 2) Stale 2x2 grid residue cleared before insufficient_material must still
+  // return terminal failed (effectsKnown=true), never unresolved unknown.
+  bot.inventory.slots[1] = item("coal", 1, 1, 111);
+  const residueInsufficient = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 3,
+  });
+  assert.equal(residueInsufficient.status, "failed");
+  assert.equal(residueInsufficient.effectsKnown, true);
+  assert.equal(residueInsufficient.stopReason, "insufficient_material");
+  assert.equal(bot.inventory.slots[1], null, "stale 2x2 grid residue must be returned");
+
+  // 3) Multi-execution craft consuming across split stacks (1 in slot 36 + 3 in
+  // slot 37 = 4 planks for 2 stick crafts) must track cumulative usage across
+  // executions instead of trying to pick up from the exhausted slot 36 again.
+  const multiSplit = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 2,
+  });
+  assert.equal(multiSplit.status, "completed", multiSplit.summary);
+  assert.equal(bot.inventory.slots[36], null);
+  assert.equal(bot.inventory.slots[37], null);
+  const sticks = (multiSplit.window?.after.playerSlots ?? []).reduce(
+    (sum, s) => sum + (s.item?.name === "stick" ? s.item.count : 0),
+    0
+  );
+  assert.equal(sticks, 8);
+
+  await adapter.shutdown();
+});

@@ -632,6 +632,20 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
         if (button === 0 || cursor.count <= 1) target.selectedItem = null;
         else cursor.count -= 1;
       }
+    } else if (mode === 1) {
+      const item = target.slots[slot] ?? null;
+      if (item !== null) {
+        const destStart = target.inventoryStart;
+        const destEnd = target.inventoryEnd;
+        const emptySlot = Array.from(
+          { length: Math.max(0, destEnd - destStart) },
+          (_, offset) => destStart + offset
+        ).find((candidate) => candidate !== slot && (target.slots[candidate] ?? null) === null);
+        if (emptySlot !== undefined) {
+          target.slots[emptySlot] = { ...item, slot: emptySlot };
+          target.slots[slot] = null;
+        }
+      }
     } else if (mode === 4) {
       const item = target.slots[slot];
       if (item !== null && item !== undefined) {
