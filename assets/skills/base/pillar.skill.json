@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Jump and place the caller-specified block beneath your feet to ascend straight upward by 1-4 blocks. Requires air headroom at y+2 before each step; never chooses materials or moves horizontally.",
+    "description": "Jump and place the caller-specified block beneath your feet to ascend/climb straight upward by 1-4 blocks (e.g. escaping a pit or shaft). Requires air headroom at y+2 before each step; never chooses materials or moves horizontally.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.pillar.input",
       "version": "1"

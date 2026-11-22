@@ -337,8 +337,12 @@ export async function excavate(
   }
 
   try {
-    if (request.mode !== "tunnel" && request.mode !== "stairs") {
-      throw new TypeError("mode must be tunnel or stairs");
+    if (
+      request.mode !== "tunnel" &&
+      request.mode !== "stairs" &&
+      request.mode !== "stairs_up"
+    ) {
+      throw new TypeError("mode must be tunnel, stairs, or stairs_up");
     }
     const unit = DIRECTIONS[request.direction];
     if (unit === undefined) {
@@ -350,7 +354,8 @@ export async function excavate(
         startCell: null, planned: length, lastBlock: null,
       }, null);
     }
-    const perStepCells = request.mode === "stairs" ? 3 : 2;
+    const perStepCells =
+      request.mode === "stairs" || request.mode === "stairs_up" ? 3 : 2;
     const maxActions = boundedInteger(
       request.authorization.maxActions,
       "authorization.maxActions",
@@ -385,19 +390,44 @@ export async function excavate(
           startCell, planned: length, lastBlock,
         }, null);
       }
+      const yDelta =
+        request.mode === "stairs"
+          ? -step
+          : request.mode === "stairs_up"
+            ? step
+            : 0;
       const cell: MinecraftBlockPosition = {
         x: Math.floor(startCell.x + unit.x * step),
-        y: startCell.y - (request.mode === "stairs" ? step : 0),
+        y: startCell.y + yDelta,
         z: Math.floor(startCell.z + unit.z * step),
       };
-      // Clear the full walkable vertical column top-down so tunnels (2-high)
-      // and descending stairs (3-high clearance) remain passable.
-      const columnOffsets = request.mode === "stairs" ? [2, 1, 0] : [1, 0];
-      const columnCells: readonly MinecraftBlockPosition[] = columnOffsets.map((dy) => ({
-        x: cell.x,
-        y: cell.y + dy,
-        z: cell.z,
-      }));
+      // Clear the full walkable vertical column top-down so tunnels (2-high),
+      // descending stairs (3-high clearance), and ascending stairs (jump
+      // headroom above previous stance + destination head + destination feet)
+      // remain passable without bonking the ceiling.
+      const prevCell: MinecraftBlockPosition = {
+        x: Math.floor(startCell.x + unit.x * (step - 1)),
+        y:
+          startCell.y +
+          (request.mode === "stairs"
+            ? -(step - 1)
+            : request.mode === "stairs_up"
+              ? step - 1
+              : 0),
+        z: Math.floor(startCell.z + unit.z * (step - 1)),
+      };
+      const columnCells: readonly MinecraftBlockPosition[] =
+        request.mode === "stairs_up"
+          ? [
+              { x: prevCell.x, y: prevCell.y + 2, z: prevCell.z },
+              { x: cell.x, y: cell.y + 1, z: cell.z },
+              { x: cell.x, y: cell.y, z: cell.z },
+            ]
+          : (request.mode === "stairs" ? [2, 1, 0] : [1, 0]).map((dy) => ({
+              x: cell.x,
+              y: cell.y + dy,
+              z: cell.z,
+            }));
       const ceiling: MinecraftBlockPosition = {
         x: cell.x,
         y: cell.y + (request.mode === "stairs" ? 3 : 2),
@@ -764,9 +794,11 @@ export async function excavate(
             const sameHeight = Math.abs(cell.y - liveFeet.y) <= 0.05;
             const singleStepDown =
               cell.y <= liveFeet.y + 0.05 && liveFeet.y - cell.y <= 1.05;
+            const singleStepUp =
+              cell.y > liveFeet.y + 0.05 && cell.y - liveFeet.y <= 1.05;
             let moveReceipt: MinecraftActionResult | null = null;
             if (
-              singleStepDown &&
+              (singleStepDown || singleStepUp) &&
               typeof deps.body.actions.walkWaypoints === "function" &&
               horiz >= 0.05 &&
               horiz <= 2.0
@@ -787,7 +819,11 @@ export async function excavate(
               });
               moveReceipt = await deps.body.actions.walkWaypoints({
                 waypoints: stepWaypoints,
-                ...(sameHeight ? {} : { allowStepDown: true }),
+                ...(sameHeight
+                  ? {}
+                  : singleStepUp
+                    ? { allowStepUp: true }
+                    : { allowStepDown: true }),
                 maxDurationMs: 2_500,
                 ...(request.signal === undefined ? {} : { signal: request.signal }),
               });

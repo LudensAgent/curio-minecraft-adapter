@@ -953,7 +953,7 @@ function readEditAuthorization(value: unknown, field: string): EditAuthorization
 
 interface ExcavateInput {
   readonly direction: string;
-  readonly mode: "tunnel" | "stairs";
+  readonly mode: "tunnel" | "stairs" | "stairs_up";
   readonly length: number;
   readonly authorization: EditAuthorizationInput;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
@@ -969,8 +969,8 @@ function readExcavateInput(
     ["direction", "mode", "length", "authorization", "tool", "stopOnBlocks"],
     ["direction", "mode", "length"]
   );
-  if (raw.mode !== "tunnel" && raw.mode !== "stairs") {
-    inputFail("inputs.mode", "must be tunnel or stairs");
+  if (raw.mode !== "tunnel" && raw.mode !== "stairs" && raw.mode !== "stairs_up") {
+    inputFail("inputs.mode", "must be tunnel, stairs, or stairs_up");
   }
   const tool =
     raw.tool === undefined
@@ -1927,7 +1927,7 @@ export function createCapabilityTemplates(
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
-        mode: "tunnel (level 0 Y/step) | stairs (descending -1 Y/step; never ascends)",
+        mode: "tunnel (level 0 Y/step) | stairs (descending -1 Y/step) | stairs_up (ascending +1 Y/step)",
         length: "1–16 cells",
         authorization: "edit=true with optional maxActions",
         tool: "item plus optional slot",

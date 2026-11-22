@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Excavate a bounded level tunnel (mode: \"tunnel\") or descending staircase (mode: \"stairs\", -1 Y per step; never ascends) along a caller-chosen direction and length with an explicit edit authorization. It never extends the run, replaces tools, or re-plans after a stop.",
+    "description": "Excavate a bounded level tunnel (mode: \"tunnel\", 0 Y/step), descending staircase (mode: \"stairs\", -1 Y/step), or ascending staircase (mode: \"stairs_up\", +1 Y/step) along a caller-chosen direction and length with an explicit edit authorization. Never extends the run, replaces tools, or re-plans after a stop.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.excavate.input",
       "version": "1"

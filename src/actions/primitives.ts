@@ -2359,7 +2359,10 @@ export async function executePlaceCell(
     reject("out_of_reach", `target (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
   }
   if (bodyOverlaps(bot, position)) {
-    reject("body_in_target", `the body overlaps target (${cellKey(position)})`);
+    reject(
+      "body_in_target",
+      `the body overlaps target (${cellKey(position)}); to jump and place a block beneath your feet use block.pillar`
+    );
   }
 
   const expectedEffects = Object.freeze([
@@ -3215,7 +3218,7 @@ async function prepareHeldItem(
           .map((item) => itemSlotOf(item))
           .filter((s): s is number => s !== null);
         const hotbarMatches = sameSlots.filter((s) => isHotbarSlot(s));
-        if (!isFungibleStack || hotbarMatches.length > 0) {
+        if (!isFungibleStack) {
           const slotHint =
             hotbarMatches.length > 0
               ? ` (identical stack on hotbar at slot(s): ${hotbarMatches.join(", ")}; specify a hotbar inventorySlot directly)`

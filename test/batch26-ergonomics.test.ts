@@ -2646,3 +2646,183 @@ test("Batch 38: identical tools with Minecraft 1.20.1 Damage NBT equip cleanly a
     await harness.dispose();
   }
 });
+
+test("Batch 39: excavate mode stairs_up climbs +1 Y/step with jump headroom and allowStepUp, and body_in_target references block.pillar", async () => {
+  const world = new Map<string, string>();
+  for (let x = -2; x <= 6; x += 1) {
+    for (let y = 38; y <= 50; y += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        world.set(`${x},${y},${z}`, "stone");
+      }
+    }
+  }
+  // Start standing at (0, 40, 0) in a 2-high pocket.
+  world.set("0,40,0", "air");
+  world.set("0,41,0", "air");
+  let pos = { x: 0.5, y: 40, z: 0.5 };
+  let stepUpCalls = 0;
+  const minedOrder: string[] = [];
+
+  const caps = createMinecraftCapabilities({
+    body: {
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "w",
+        dimension: "overworld",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+      }),
+      captureSnapshot: () =>
+        ({
+          captureId: `cap-up-${minedOrder.length}`,
+          observations: [
+            {
+              key: "self.position",
+              status: "observed",
+              value: { type: "json", schemaId: "minecraft.vec3.v1", value: { ...pos } },
+            },
+            {
+              key: "self.held_item",
+              status: "observed",
+              value: {
+                type: "json",
+                schemaId: "minecraft.inventory_slot.v1",
+                value: { name: "stone_pickaxe", count: 1 },
+              },
+            },
+          ],
+        }) as never,
+      readBlocks: (positions) => ({
+        onlineState: "online" as const,
+        capturedAt: 1000,
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "w",
+        dimension: "overworld",
+        facts: positions.map((p) => {
+          const name = world.get(`${p.x},${p.y},${p.z}`) ?? "stone";
+          return {
+            position: p,
+            status: "observed" as const,
+            block: name,
+            stateId: name === "air" ? 0 : 1,
+            diggable: name !== "air",
+            properties: null,
+            origin: "local_sensor" as const,
+            method: "bot.blockAt" as const,
+            observedAt: 1000,
+          };
+        }),
+      }),
+      actions: {
+        look: async () => { throw new Error("unused"); },
+        pressKeys: async () => { throw new Error("unused"); },
+        placeCell: async () => { throw new Error("unused"); },
+        interact: async () => { throw new Error("unused"); },
+        useItem: async () => { throw new Error("unused"); },
+        useItemHold: async () => { throw new Error("unused"); },
+        hitEntity: async () => { throw new Error("unused"); },
+        equip: async () => { throw new Error("unused"); },
+        dismount: async () => { throw new Error("unused"); },
+        walkWaypoints: async (req) => {
+          assert.equal(
+            (req as { allowStepUp?: boolean }).allowStepUp,
+            true,
+            "stairs_up must pass allowStepUp: true"
+          );
+          stepUpCalls += 1;
+          const wp = req.waypoints[req.waypoints.length - 1]!;
+          pos = { x: wp.x, y: wp.y, z: wp.z };
+          return {
+            actionId: `walk-up-${stepUpCalls}`,
+            actionType: "walk_waypoints",
+            status: "completed",
+            sdkOutcome: "returned",
+            observedOutcome: "confirmed",
+            stopReason: null,
+            expectedEffects: [],
+            observedEffects: [],
+            effectsKnown: true,
+            attribution: "exact_target_effect",
+            evidenceRefs: [],
+            resourceChanges: [],
+            summary: "stepped up",
+          } as never;
+        },
+        mineCell: async (req) => {
+          const key = `${req.position.x},${req.position.y},${req.position.z}`;
+          minedOrder.push(key);
+          world.set(key, "air");
+          return {
+            actionId: `mine-up-${minedOrder.length}`,
+            actionType: "mine_cell",
+            status: "completed",
+            sdkOutcome: "returned",
+            observedOutcome: "confirmed",
+            stopReason: null,
+            expectedEffects: [],
+            observedEffects: [],
+            effectsKnown: true,
+            attribution: "exact_target_effect",
+            evidenceRefs: [],
+            resourceChanges: [],
+            summary: `mined ${key}`,
+          } as never;
+        },
+      },
+    },
+  });
+
+  const res = await caps.excavate({
+    direction: "E",
+    mode: "stairs_up",
+    length: 3,
+    authorization: { edit: true, maxActions: 12 },
+  });
+  assert.equal(res.status, "completed", res.summary);
+  assert.equal(stepUpCalls, 3);
+  assert.equal(pos.x, 3.5);
+  assert.equal(pos.y, 43);
+  assert.equal(minedOrder[0], "0,42,0", "step 1 must clear jump headroom above current stance first");
+  assert.equal(minedOrder[1], "1,42,0", "step 1 must clear destination head");
+  assert.equal(minedOrder[2], "1,41,0", "step 1 must clear destination feet");
+
+  // Also verify identical main-inventory stack + hotbar copy equips cleanly, and body_in_target mentions block.pillar.
+  const { createActionAdapter, createActionTransport, startActionAdapter } =
+    await import("./fixtures/action-owner.ts");
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  try {
+    const cobble10 = { name: "cobblestone", type: 4, metadata: 0, count: 64, slot: 10, nbt: null, durabilityUsed: null, maxDurability: null };
+    const cobble37 = { name: "cobblestone", type: 4, metadata: 0, count: 64, slot: 37, nbt: null, durabilityUsed: null, maxDurability: null };
+    const invItems = [cobble10, cobble37];
+    Object.assign(bot, {
+      heldItem: null,
+      entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, velocity: { x: 0, y: 0, z: 0 }, yaw: 0, pitch: 0, eyeHeight: 1.62, onGround: true },
+      inventory: {
+        slots: Array.from({ length: 46 }, (_, i) => invItems.find((it) => it.slot === i) ?? null),
+        items: () => invItems,
+      },
+      blockAt: (p: { x: number; y: number; z: number }) =>
+        makeBlock(p.y <= 63 ? "stone" : "air", p.x, p.y, p.z),
+      equip: async () => {
+        (bot as unknown as { heldItem: unknown }).heldItem = cobble37;
+      },
+    });
+    const equipped = await adapter.actions.equip({ item: "cobblestone", inventorySlot: 10, destination: "hand" });
+    assert.equal(equipped.status, "completed", equipped.summary);
+
+    const overlap = await adapter.actions.placeCell({
+      position: { x: 0, y: 64, z: 0 },
+      item: "cobblestone",
+      inventorySlot: 37,
+    });
+    assert.equal(overlap.status, "rejected");
+    assert.equal(overlap.stopReason, "body_in_target");
+    assert.match(overlap.summary, /block\.pillar/);
+  } finally {
+    const closing = adapter.shutdown();
+    bot.emit("end");
+    await closing;
+  }
+});
