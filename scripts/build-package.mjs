@@ -121,6 +121,8 @@ for (const file of [
   "index.d.ts",
   "module.js",
   "module.d.ts",
+  "observer.js",
+  "observer.d.ts",
   "spatial/index.js",
   "spatial/index.d.ts",
   "navigation/index.js",

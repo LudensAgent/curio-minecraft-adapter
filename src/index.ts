@@ -94,12 +94,26 @@ import {
   type MinecraftWindowContext,
 } from "./inventory/window.ts";
 import { createMinecraftContainerLedger } from "./inventory/ledger.ts";
+import {
+  findSafeSurfaceSpot,
+  type MinecraftBotLifecycleEvent,
+  type MinecraftSurfaceSpot,
+} from "./observer.ts";
 import type {
   MinecraftContainerFact,
   MinecraftContainerTarget,
   MinecraftObservedItem,
   MinecraftWindowSnapshot,
 } from "./inventory/types.ts";
+
+export type {
+  MinecraftBotLifecycleEvent,
+  MinecraftObserverBridge,
+  MinecraftObserverBridgeContext,
+  MinecraftObserverBridgeFactory,
+  MinecraftObserverConfig,
+  MinecraftSurfaceSpot,
+} from "./observer.ts";
 
 export type {
   MinecraftBaseActionImplementation,
@@ -395,6 +409,12 @@ export interface MinecraftAdapterOptions {
    * sampling. It never fabricates game ticks.
    */
   readonly now?: () => number;
+  /**
+   * Optional read-only Mineflayer bot lifecycle hook for external observers
+   * (such as CurioObserver). Invoked inside try/catch so observer errors never
+   * affect gameplay or connection lifecycle.
+   */
+  readonly onBotLifecycle?: (event: MinecraftBotLifecycleEvent) => void;
 }
 
 export type MinecraftAdapterErrorCode =
@@ -503,6 +523,14 @@ export interface MinecraftAdapter extends GameAdapterPort {
    * unconfirmed control releases and environment changes during an action.
    */
   readActionDiagnostics(): readonly MinecraftActionDiagnostic[];
+  /**
+   * Bounded read-only scan of already-loaded chunks around the bot for the
+   * nearest open-sky surface position (overworld only). Returns null when
+   * offline, outside the overworld, or no safe surface spot is loaded.
+   */
+  readSurfaceSpot(options?: {
+    readonly maxRadius?: number;
+  }): MinecraftSurfaceSpot | null;
   /**
    * Builds the L4 view for composition-supplied `portId`/`scopeId`. The view
    * reads the same connection and environment state as the Core view.
@@ -874,6 +902,8 @@ export function createMinecraftAdapter(
   let active: Connection | null = null;
   let retiredToken: object | null = null;
   let ownedBot: MinecraftOwnedBot | null = null;
+  let notifiedBot: MinecraftOwnedBot | null = null;
+  let readyNotifiedBot: MinecraftOwnedBot | null = null;
   let eventsClosing = false;
   let terminationRequested = false;
   let terminationError: unknown = null;
@@ -919,7 +949,37 @@ export function createMinecraftAdapter(
     settle(error);
   }
 
+  function notifyBotLifecycle(
+    kind: "attached" | "ready" | "detached",
+    bot: MinecraftOwnedBot
+  ): void {
+    if (kind === "attached") {
+      notifiedBot = bot;
+      readyNotifiedBot = null;
+    } else if (kind === "ready") {
+      if (notifiedBot !== bot || readyNotifiedBot === bot) return;
+      readyNotifiedBot = bot;
+    } else {
+      if (notifiedBot !== bot) return;
+      notifiedBot = null;
+      readyNotifiedBot = null;
+    }
+    if (options.onBotLifecycle === undefined) return;
+    try {
+      options.onBotLifecycle({
+        kind,
+        bot,
+        connection: { ...settings },
+        ownerId: ownerToken,
+        sourceEpoch,
+      });
+    } catch {
+      // Observer lifecycle errors must never disrupt connection management.
+    }
+  }
+
   function retireConnection(connection: Connection): void {
+    notifyBotLifecycle("detached", connection.bot);
     active = null;
     retiredToken = connection.token;
     sourceEpoch += 1;
@@ -1007,6 +1067,7 @@ export function createMinecraftAdapter(
             dimension: observedDimension,
             gameVersion: observedVersion,
           });
+          notifyBotLifecycle("ready", bot);
           settle(null);
         },
         game: () => {
@@ -1070,6 +1131,7 @@ export function createMinecraftAdapter(
               gameVersion: observedVersion,
             });
             ownerEventSource.record({ type: "player.death" });
+            notifyBotLifecycle("ready", bot);
             settle(null);
             return;
           }
@@ -1103,6 +1165,7 @@ export function createMinecraftAdapter(
               gameVersion: observedVersion,
             });
             ownerEventSource.record({ type: "player.death" });
+            notifyBotLifecycle("ready", bot);
             settle(null);
             return;
           }
@@ -1732,6 +1795,7 @@ export function createMinecraftAdapter(
         }
       );
       attach(connection);
+      notifyBotLifecycle("attached", created);
 
       // A transport that spawns synchronously during attach may have settled
       // this attempt already; do not leave a ref'd timer behind in that case.
@@ -1763,6 +1827,7 @@ export function createMinecraftAdapter(
       return Promise.resolve();
     }
     if (connectionEnded || !ownedBot) {
+      if (notifiedBot !== null) notifyBotLifecycle("detached", notifiedBot);
       state = "ended";
       ownerEventSource.shutdown();
       return Promise.resolve();
@@ -1783,6 +1848,7 @@ export function createMinecraftAdapter(
     const wait = waitForEnd();
     requestTermination("disconnect.quitting");
     shutdownAttempt = wait.finally(() => {
+      if (notifiedBot !== null) notifyBotLifecycle("detached", notifiedBot);
       ownerEventSource.shutdown();
       shutdownAttempt = null;
     });
@@ -1892,6 +1958,10 @@ export function createMinecraftAdapter(
     readWindow,
     readContainerFacts,
     readActionDiagnostics: () => actionRuntime.diagnostics(),
+    readSurfaceSpot: (spotOptions) =>
+      state === "ready" && active !== null
+        ? findSafeSurfaceSpot(active.bot, spotOptions)
+        : null,
     eventSource,
     createEventNormalizer,
     getSkillAdapterPort,

@@ -20,6 +20,10 @@
       "types": "./dist/module.d.ts",
       "import": "./dist/module.js"
     },
+    "./observer": {
+      "types": "./dist/observer.d.ts",
+      "import": "./dist/observer.js"
+    },
     "./assets/ludens.game.json": "./assets/ludens.game.json",
     "./assets/knowledge/*": "./assets/knowledge/*",
     "./assets/contracts/*": "./assets/contracts/*",

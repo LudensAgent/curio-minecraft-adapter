@@ -125,6 +125,15 @@ import {
 } from "./spatial/memory.ts";
 import type { MinecraftSpatialVisionIngestReport } from "./spatial/types.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "./blueprint-design.ts";
+import {
+  DEFAULT_OBSERVER_HOST,
+  isLoopbackHost,
+  type MinecraftBotLifecycleEvent,
+  type MinecraftObserverBridge,
+  type MinecraftObserverBridgeFactory,
+  type MinecraftObserverConfig,
+  type MinecraftSurfaceSpot,
+} from "./observer.ts";
 
 export const MINECRAFT_MODULE_ID = "@ludens/minecraft-adapter";
 export const MINECRAFT_RUNTIME_VERSION = minecraftAdapterManifest.extensionVersion;
@@ -136,9 +145,23 @@ export interface MinecraftModuleConnection {
   readonly port: number;
   readonly username: string;
   readonly version: string;
+  /** Opt-in per-Session switch to expose the read-only Mineflayer observer seam. */
+  readonly observerEnabled?: boolean;
+  /** Optional loopback bind host for an observer bridge (defaults to 127.0.0.1). */
+  readonly observerHost?: string;
+  /** Optional local TCP port (1..65535) for an observer bridge. */
+  readonly observerPort?: number;
 }
 
-const CONNECTION_KEYS = new Set(["host", "port", "username", "version"]);
+const CONNECTION_KEYS = new Set([
+  "host",
+  "port",
+  "username",
+  "version",
+  "observerEnabled",
+  "observerHost",
+  "observerPort",
+]);
 
 function nonEmptyString(value: unknown, field: string): string {
   if (typeof value !== "string" || value.length === 0) {
@@ -169,11 +192,45 @@ export function readMinecraftModuleConnection(
   ) {
     throw new TypeError("minecraft connection.port must be an integer 1..65535");
   }
+  let observerEnabled: boolean | undefined;
+  if (record.observerEnabled !== undefined) {
+    if (typeof record.observerEnabled !== "boolean") {
+      throw new TypeError("minecraft connection.observerEnabled must be a boolean");
+    }
+    observerEnabled = record.observerEnabled;
+  }
+  let observerHost: string | undefined;
+  if (record.observerHost !== undefined) {
+    observerHost = nonEmptyString(record.observerHost, "observerHost");
+    if (!isLoopbackHost(observerHost)) {
+      throw new TypeError(
+        "minecraft connection.observerHost must be a loopback address (127.0.0.1, localhost, or ::1)"
+      );
+    }
+  }
+  let observerPort: number | undefined;
+  if (record.observerPort !== undefined) {
+    const rawPort = record.observerPort;
+    if (
+      typeof rawPort !== "number" ||
+      !Number.isSafeInteger(rawPort) ||
+      rawPort < 1 ||
+      rawPort > 65_535
+    ) {
+      throw new TypeError(
+        "minecraft connection.observerPort must be an integer 1..65535"
+      );
+    }
+    observerPort = rawPort;
+  }
   return {
     host: nonEmptyString(record.host, "host"),
     port,
     username: nonEmptyString(record.username, "username"),
     version: nonEmptyString(record.version, "version"),
+    ...(observerEnabled === undefined ? {} : { observerEnabled }),
+    ...(observerHost === undefined ? {} : { observerHost }),
+    ...(observerPort === undefined ? {} : { observerPort }),
   };
 }
 
@@ -349,6 +406,26 @@ export interface MinecraftAdapterModuleOptions {
   readonly entities?: MinecraftEntityPerceptionModuleOptions;
   /** Opt-in short-lived protocol sound clues; disabled when absent. */
   readonly sound?: MinecraftSoundPerceptionModuleOptions;
+  /**
+   * Optional deployment-level read-only Mineflayer bot lifecycle hook.
+   * Only invoked for Sessions that opt in with `connection.observerEnabled: true`.
+   */
+  readonly onBotLifecycle?: (event: MinecraftHostBotLifecycleEvent) => void;
+  /**
+   * Optional per-Host read-only observer bridge factory (e.g. CurioObserver).
+   * Instantiated only for Sessions with `connection.observerEnabled: true` and
+   * closed automatically when the Host shuts down.
+   */
+  readonly observerBridgeFactory?: MinecraftObserverBridgeFactory;
+}
+
+export interface MinecraftHostBotLifecycleEvent
+  extends MinecraftBotLifecycleEvent {
+  readonly hostEpoch: number;
+  readonly sessionConnection: MinecraftModuleConnection;
+  readonly worldIdentity: AdapterHostInput["worldIdentity"];
+  readonly dataDir: string;
+  readonly observer: MinecraftObserverConfig;
 }
 
 const GLOBAL_VISIBILITY_TIMERS: MinecraftVisibilitySchedulerTimers = {
@@ -608,6 +685,12 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
   readProgression(): MinecraftProgressionSummary;
   /** Entity scan and sound buffer diagnostics. */
   readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics;
+  /** Resolved per-Session read-only observer settings from connection config. */
+  readObserverConfig(): MinecraftObserverConfig;
+  /** Read-only nearest open-sky surface spot around the bot (overworld only). */
+  readSurfaceSpot(options?: {
+    readonly maxRadius?: number;
+  }): MinecraftSurfaceSpot | null;
 }
 
 type SnapshotMode = "light" | "full";
@@ -677,6 +760,7 @@ class Host implements MinecraftAdapterHost {
   private lastEntityError: string | null = null;
   private lastSoundError: string | null = null;
   private soundScopeKey: string | null = null;
+  private observerBridge: MinecraftObserverBridge | null = null;
 
   constructor(
     input: AdapterHostInput,
@@ -797,6 +881,22 @@ class Host implements MinecraftAdapterHost {
 
   get hostEpoch(): number {
     return this.currentEpoch;
+  }
+
+  readObserverConfig(): MinecraftObserverConfig {
+    return {
+      enabled: this.connection.observerEnabled === true,
+      host: this.connection.observerHost ?? DEFAULT_OBSERVER_HOST,
+      ...(this.connection.observerPort === undefined
+        ? {}
+        : { port: this.connection.observerPort }),
+    };
+  }
+
+  readSurfaceSpot(options?: {
+    readonly maxRadius?: number;
+  }): MinecraftSurfaceSpot | null {
+    return this.owner.readSurfaceSpot(options);
   }
 
   get spatialFacts(): SpatialFactsPort | undefined {
@@ -964,6 +1064,33 @@ class Host implements MinecraftAdapterHost {
         ...(this.options.containerFactStaleMs === undefined
           ? {}
           : { containerFactStaleMs: this.options.containerFactStaleMs }),
+        ...(this.connection.observerEnabled === true &&
+        (this.options.onBotLifecycle !== undefined ||
+          this.options.observerBridgeFactory !== undefined)
+          ? {
+              onBotLifecycle: (event: MinecraftBotLifecycleEvent) => {
+                try {
+                  this.observerBridge?.onBotLifecycle(event);
+                } catch {
+                  // Observer bridge failures must never affect the adapter.
+                }
+                if (this.options.onBotLifecycle !== undefined) {
+                  try {
+                    this.options.onBotLifecycle({
+                      ...event,
+                      hostEpoch: this.currentEpoch,
+                      sessionConnection: this.connection,
+                      worldIdentity: this.input.worldIdentity,
+                      dataDir: this.input.dataDir,
+                      observer: this.readObserverConfig(),
+                    });
+                  } catch {
+                    // Observer hook failures must never affect the adapter.
+                  }
+                }
+              },
+            }
+          : {}),
       }
     );
     this.owner = adapter;
@@ -1114,6 +1241,28 @@ class Host implements MinecraftAdapterHost {
         // directory; composition passes the path but does not create it, and
         // the ledger/spatial backend need it before their first write.
         mkdirSync(this.input.dataDir, { recursive: true });
+        if (
+          this.connection.observerEnabled === true &&
+          this.options.observerBridgeFactory !== undefined &&
+          this.observerBridge === null
+        ) {
+          try {
+            this.observerBridge = await this.options.observerBridgeFactory({
+              observer: this.readObserverConfig(),
+              connection: {
+                host: this.connection.host,
+                port: this.connection.port,
+                username: this.connection.username,
+                version: this.connection.version,
+              },
+              worldIdentity: this.input.worldIdentity,
+              dataDir: this.input.dataDir,
+            });
+          } catch {
+            // Observer bridge creation failure must never prevent gameplay connection.
+            this.observerBridge = null;
+          }
+        }
         await owner.initialize();
         if (this.spatial !== undefined) {
           if (!this.spatialReady) {
@@ -1226,6 +1375,15 @@ class Host implements MinecraftAdapterHost {
     try {
       await this.owner.shutdown();
     } finally {
+      const bridge = this.observerBridge;
+      this.observerBridge = null;
+      if (bridge !== null) {
+        try {
+          await bridge.close();
+        } catch {
+          // Observer cleanup failure must not block adapter shutdown.
+        }
+      }
       try {
         await this.closeSpatial();
       } finally {
@@ -2108,6 +2266,28 @@ function connectionSchema(): Readonly<Record<string, unknown>> {
       port: { type: "integer", minimum: 1, maximum: 65_535 },
       username: { type: "string", minLength: 1 },
       version: { type: "string", minLength: 1 },
+      observerEnabled: {
+        type: "boolean",
+        title: "Observer Enabled",
+        description:
+          "Opt-in switch to expose the read-only Mineflayer observer seam (e.g. CurioObserver / live bridge).",
+        default: false,
+      },
+      observerHost: {
+        type: "string",
+        title: "Observer Host",
+        description:
+          "Optional loopback bind host for the observer endpoint (127.0.0.1, localhost, or ::1).",
+        minLength: 1,
+      },
+      observerPort: {
+        type: "integer",
+        title: "Observer Port",
+        description:
+          "Optional local TCP port (1..65535) for the read-only observer endpoint.",
+        minimum: 1,
+        maximum: 65_535,
+      },
     },
     required: ["host", "port", "username", "version"],
     additionalProperties: false,
