@@ -8,6 +8,8 @@
  */
 
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
+import type { MinecraftBlockFace } from "../actions/types.ts";
 import { DEFAULT_DRIVE_MAX_DURATION_MS } from "../capabilities/vehicle.ts";
 import type {
   MinecraftBuildBatchStep,
@@ -1354,15 +1356,25 @@ function readPlaceTorchInput(
     ["position", "support", "face", "authorization", "inventorySlot"],
     ["position", "authorization"]
   );
-  const hasSupport = raw.support !== undefined;
-  const hasFace = raw.face !== undefined;
-  if (hasSupport !== hasFace) {
-    throw new TypeError("inputs.support and inputs.face must both be provided or both be omitted");
+  const position = readPosition(raw.position, "inputs.position");
+  const rawSupport =
+    raw.support === undefined
+      ? undefined
+      : readPosition(raw.support, "inputs.support");
+  const rawFace =
+    raw.face === undefined
+      ? undefined
+      : (readEnumString(raw.face, "inputs.face", FACES) as MinecraftBlockFace);
+  const resolvedPair = resolveOptionalSupportAndFace(position, rawSupport, rawFace);
+  if (!resolvedPair.ok) {
+    throw new TypeError(`inputs.support ${resolvedPair.reason}`);
   }
+  const support = resolvedPair.hasPair ? resolvedPair.support : undefined;
+  const face = resolvedPair.hasPair ? resolvedPair.face : undefined;
   return {
-    position: readPosition(raw.position, "inputs.position"),
-    ...(hasSupport ? { support: readPosition(raw.support, "inputs.support") } : {}),
-    ...(hasFace ? { face: readEnumString(raw.face, "inputs.face", FACES) } : {}),
+    position,
+    ...(support !== undefined ? { support } : {}),
+    ...(face !== undefined ? { face } : {}),
     authorization: readEditAuthorization(
       raw.authorization,
       "inputs.authorization"
@@ -2454,8 +2466,8 @@ export function createCapabilityTemplates(
       ],
       inputConstraints: {
         position: "integer x/y/z",
-        support: "integer x/y/z",
-        face: "up/down/north/south/east/west",
+        support: "optional integer x/y/z (omit both support and face to auto-select a visible floor/wall support, or supply either one to derive the orthogonal partner)",
+        face: "optional up/down/north/south/east/west",
         authorization: "edit=true with optional maxActions",
         inventorySlot: "0–45",
       },
@@ -2970,7 +2982,7 @@ export function createCapabilityTemplates(
         "stops immediately on the first blocker, out-of-reach cell, missing item/tool, timeout, or cancellation",
       ],
       inputConstraints: {
-        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, expectedBlock?, tool? }",
+        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, sneak?, expectedBlock?, tool? } (omit support/face on place to auto-select any visible adjacent solid face; omit expectedBlock on mine/use_item unless strict block-type guarding is required)",
         maxDurationMs: "optional integer 500–60000 ms (default 20000)",
       },
       effects: [

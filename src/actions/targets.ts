@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { Vec3 } from "vec3";
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import type { MinecraftBlockFace } from "./types.ts";
 import type {
   MinecraftActionBotBlock,
   MinecraftActionBotEntity,
@@ -83,6 +84,76 @@ export function isIntegerCell(position: unknown): position is MinecraftBlockPosi
 
 export function cellKey(position: MinecraftBlockPosition): string {
   return `${position.x},${position.y},${position.z}`;
+}
+
+export const FACE_VECTORS: Readonly<
+  Record<MinecraftBlockFace, { readonly x: number; readonly y: number; readonly z: number }>
+> = Object.freeze({
+  up: { x: 0, y: 1, z: 0 },
+  down: { x: 0, y: -1, z: 0 },
+  north: { x: 0, y: 0, z: -1 },
+  south: { x: 0, y: 0, z: 1 },
+  east: { x: 1, y: 0, z: 0 },
+  west: { x: -1, y: 0, z: 0 },
+});
+
+/**
+ * Resolves an optional `(support, face)` pair against `position`.
+ *
+ * When both are omitted, returns `{ ok: true, hasPair: false }`. When both are
+ * supplied or only one is supplied, returns `{ ok: true, hasPair: true, support, face }`
+ * by deriving the mathematically unique orthogonal partner, or returns
+ * `{ ok: false }` if a lone `support` is not orthogonally adjacent by an
+ * integer unit step.
+ */
+export function resolveOptionalSupportAndFace(
+  position: MinecraftBlockPosition,
+  support: MinecraftBlockPosition | undefined,
+  face: MinecraftBlockFace | undefined
+):
+  | { readonly ok: true; readonly hasPair: false }
+  | {
+      readonly ok: true;
+      readonly hasPair: true;
+      readonly support: MinecraftBlockPosition;
+      readonly face: MinecraftBlockFace;
+    }
+  | { readonly ok: false; readonly reason: string } {
+  if (support === undefined && face === undefined) {
+    return { ok: true, hasPair: false };
+  }
+  if (support !== undefined && face !== undefined) {
+    return { ok: true, hasPair: true, support, face };
+  }
+  if (face !== undefined) {
+    const vec = FACE_VECTORS[face];
+    return {
+      ok: true,
+      hasPair: true,
+      support: { x: position.x - vec.x, y: position.y - vec.y, z: position.z - vec.z },
+      face,
+    };
+  }
+  const dx = position.x - support!.x;
+  const dy = position.y - support!.y;
+  const dz = position.z - support!.z;
+  if (
+    !Number.isInteger(dx) ||
+    !Number.isInteger(dy) ||
+    !Number.isInteger(dz) ||
+    Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1
+  ) {
+    return {
+      ok: false,
+      reason: "must be orthogonally adjacent to position when face is omitted",
+    };
+  }
+  const match = (
+    Object.entries(FACE_VECTORS) as Array<
+      [MinecraftBlockFace, { readonly x: number; readonly y: number; readonly z: number }]
+    >
+  ).find(([, vec]) => vec.x === dx && vec.y === dy && vec.z === dz);
+  return { ok: true, hasPair: true, support: support!, face: match![0] };
 }
 
 export function blockNameOf(block: unknown): string | null {

@@ -3739,3 +3739,39 @@ test("an exact continuous feet target without an integral offset is refused expl
   assert.equal(near.status, "ARRIVED", near.summary);
   assert.ok(spatial.calls.search >= 1);
 });
+
+test("feet near travel uses cell coordinates in route search to match floored arrivalSatisfied on negative fractional feet", async () => {
+  const spatial = createScriptedSpatial();
+  const seenArrivals: unknown[] = [];
+  spatial.setSearch((request) => {
+    seenArrivals.push(request.arrival);
+    return Object.freeze({
+      ...walkRoute(request.body.feet, 0, request.target),
+      transitions: Object.freeze([
+        transition(
+          "walk",
+          { x: -1167.46, y: 64, z: 384.7 },
+          { x: -1167.46, y: 64, z: 385.7 }
+        ),
+      ]),
+      points: Object.freeze([
+        { x: -1167.46, y: 64, z: 384.7 },
+        { x: -1167.46, y: 64, z: 385.7 },
+      ]),
+      cost: 1,
+    });
+  });
+  const body = createFakeBody({ position: { x: -1167.46, y: 64, z: 384.7 } });
+  const navigation = navigationFor(body, spatial);
+  const result = await navigation.travelTo({
+    delegationId: "feet-near-negative-cell-alignment",
+    target: { kind: "feet", position: { x: -1167, y: 64, z: 386 } },
+    arrival: { kind: "near", radius: 2, metric: "3d" },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.deepEqual(seenArrivals[0], {
+    kind: "near",
+    radius: 2,
+    coordinates: "cell",
+  });
+});

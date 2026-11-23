@@ -9,8 +9,10 @@
 
 import type {
   MinecraftActionResult,
+  MinecraftBlockFace,
   MinecraftMoveDirection,
 } from "../actions/types.ts";
+import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import type {
@@ -1368,17 +1370,26 @@ export async function placeTorch(
 
   try {
     assertBlockPosition(request.position, "position");
-    const hasSupport = request.support !== undefined;
-    const hasFace = request.face !== undefined;
-    if (hasSupport !== hasFace) {
-      throw new TypeError("support and face must both be provided or both be omitted");
+    const rawSupport = request.support;
+    const rawFace = request.face;
+    if (rawSupport !== undefined) {
+      assertBlockPosition(rawSupport, "support");
     }
-    if (hasSupport) {
-      assertBlockPosition(request.support, "support");
-    }
-    if (hasFace && !FACES.has(request.face!)) {
+    if (rawFace !== undefined && !FACES.has(rawFace)) {
       throw new TypeError("face must be up, down, north, south, east or west");
     }
+    const resolvedPair = resolveOptionalSupportAndFace(
+      request.position,
+      rawSupport,
+      rawFace as MinecraftBlockFace | undefined
+    );
+    if (!resolvedPair.ok) {
+      throw new TypeError(`support ${resolvedPair.reason}`);
+    }
+    const support = resolvedPair.hasPair ? resolvedPair.support : undefined;
+    const face = resolvedPair.hasPair ? resolvedPair.face : undefined;
+    const hasSupport = resolvedPair.hasPair;
+    const hasFace = resolvedPair.hasPair;
     if (!authorizationChecked(request.authorization)) {
       return finish("rejected", "edit_authorization_required", "placeTorch requires authorization.edit === true", {
         alreadySatisfied: false, placed: false, consumed: null,
@@ -1399,7 +1410,7 @@ export async function placeTorch(
       { support: { x: request.position.x + 1, y: request.position.y, z: request.position.z }, face: "west" },
     ];
     const targetFact = hasSupport
-      ? deps.body.readBlocks([request.position, request.support!]).facts[0]
+      ? deps.body.readBlocks([request.position, support!]).facts[0]
       : deps.body.readBlocks([request.position]).facts[0];
     if (targetFact.status !== "observed") {
       return finish("blocked", "cell_not_observed", "the torch cell or support is not currently loaded", {
@@ -1433,13 +1444,13 @@ export async function placeTorch(
       readonly face: "up" | "down" | "north" | "south" | "east" | "west";
     }> = [];
     if (hasSupport && hasFace) {
-      const supportFact = deps.body.readBlocks([request.support!]).facts[0];
+      const supportFact = deps.body.readBlocks([support!]).facts[0];
       if (supportFact.status !== "observed") {
         return finish("blocked", "cell_not_observed", "the torch cell or support is not currently loaded", {
           alreadySatisfied: false, placed: false, consumed: null,
         }, before);
       }
-      if (request.face === "down") {
+      if (face === "down") {
         return finish(
           "blocked",
           "support_missing",
@@ -1452,12 +1463,12 @@ export async function placeTorch(
         return finish(
           "blocked",
           "support_missing",
-          `the torch reference cell (${request.support!.x},${request.support!.y},${request.support!.z}) is ${supportFact.block ?? "not solid"}, not an observed solid support${torchSupportHint()}`,
+          `the torch reference cell (${support!.x},${support!.y},${support!.z}) is ${supportFact.block ?? "not solid"}, not an observed solid support${torchSupportHint()}`,
           { alreadySatisfied: false, placed: false, consumed: null },
           before
         );
       }
-      attempts.push({ support: request.support!, face: request.face! });
+      attempts.push({ support: support!, face: face! });
     } else {
       const neighborFacts = deps.body.readBlocks(torchCandidates.map((c) => c.support)).facts;
       for (let idx = 0; idx < torchCandidates.length; idx += 1) {
@@ -1540,10 +1551,14 @@ export async function placeTorch(
       }, after);
     }
     if (!placed) {
+      const detail =
+        typeof receipt.summary === "string" && receipt.summary.trim().length > 0
+          ? `${receipt.summary.trim()} (no torch was read back at the exact cell)`
+          : "no torch was read back at the exact cell";
       return finish(
         receipt.status === "rejected" ? "rejected" : "partial",
         receipt.stopReason ?? "torch_not_read_back",
-        "no torch was read back at the exact cell",
+        detail,
         {
           alreadySatisfied: false,
           placed: false,
@@ -2630,58 +2645,24 @@ export async function applyBuildBatch(
           raw.inventorySlot === undefined
             ? undefined
             : boundedInteger(raw.inventorySlot, `steps[${i}].inventorySlot`, 0, 45, 0);
-        let support =
+        const rawSupport =
           raw.support === undefined
             ? undefined
             : readPos(raw.support, `steps[${i}].support`);
-        let face =
+        const rawFace =
           raw.face === undefined
             ? undefined
             : typeof raw.face === "string" && FACES.has(raw.face)
-              ? (raw.face as "up" | "down" | "north" | "south" | "east" | "west")
+              ? (raw.face as MinecraftBlockFace)
               : (() => {
                   throw new Error(`steps[${i}].face must be a valid block face`);
                 })();
-        if (support === undefined && face !== undefined) {
-          const offset =
-            face === "up"
-              ? [0, 1, 0]
-              : face === "down"
-                ? [0, -1, 0]
-                : face === "east"
-                  ? [1, 0, 0]
-                  : face === "west"
-                    ? [-1, 0, 0]
-                    : face === "south"
-                      ? [0, 0, 1]
-                      : [0, 0, -1];
-          support = {
-            x: position.x - offset[0]!,
-            y: position.y - offset[1]!,
-            z: position.z - offset[2]!,
-          };
-        } else if (support !== undefined && face === undefined) {
-          const dx = position.x - support.x;
-          const dy = position.y - support.y;
-          const dz = position.z - support.z;
-          if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1) {
-            throw new Error(
-              `steps[${i}].support must be orthogonally adjacent to position when face is omitted`
-            );
-          }
-          face =
-            dy === 1
-              ? "up"
-              : dy === -1
-                ? "down"
-                : dx === 1
-                  ? "east"
-                  : dx === -1
-                    ? "west"
-                    : dz === 1
-                      ? "south"
-                      : "north";
+        const resolvedPair = resolveOptionalSupportAndFace(position, rawSupport, rawFace);
+        if (!resolvedPair.ok) {
+          throw new Error(`steps[${i}].support ${resolvedPair.reason}`);
         }
+        const support = resolvedPair.hasPair ? resolvedPair.support : undefined;
+        const face = resolvedPair.hasPair ? resolvedPair.face : undefined;
         const expectedPlacedBlock =
           raw.expectedPlacedBlock === undefined
             ? undefined

@@ -17,6 +17,7 @@ import type {
   MinecraftActionPort,
   MinecraftActionResult,
 } from "../actions/types.ts";
+import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type {
   MinecraftBaseActionOutcome,
   MinecraftBaseActionRequest,
@@ -224,24 +225,25 @@ export function readMinecraftBlockPlaceInput(
     ],
     ["position", "item"]
   );
+  const position = readPosition(raw.position, "inputs.position");
   const item = readRequiredString(raw.item, "inputs.item");
-  if ((raw.support === undefined) !== (raw.face === undefined)) {
-    inputFail(
-      raw.support === undefined ? "inputs.support" : "inputs.face",
-      "supply both support and face, or omit both to attach to an observed adjacent solid face"
-    );
-  }
-  const support =
+  const rawSupport =
     raw.support === undefined
       ? undefined
       : readPosition(raw.support, "inputs.support");
-  let face: MinecraftBaseFace | undefined;
+  let rawFace: MinecraftBaseFace | undefined;
   if (raw.face !== undefined) {
     if (!FACES.includes(raw.face as MinecraftBaseFace)) {
       inputFail("inputs.face", `must be one of ${FACES.join(", ")}`);
     }
-    face = raw.face as MinecraftBaseFace;
+    rawFace = raw.face as MinecraftBaseFace;
   }
+  const resolvedPair = resolveOptionalSupportAndFace(position, rawSupport, rawFace);
+  if (!resolvedPair.ok) {
+    inputFail("inputs.support", resolvedPair.reason);
+  }
+  const support = resolvedPair.hasPair ? resolvedPair.support : undefined;
+  const face = resolvedPair.hasPair ? resolvedPair.face : undefined;
   const inventorySlot = readOptionalInteger(
     raw.inventorySlot,
     "inputs.inventorySlot",
@@ -266,7 +268,7 @@ export function readMinecraftBlockPlaceInput(
     10_000
   );
   return {
-    position: readPosition(raw.position, "inputs.position"),
+    position,
     item,
     ...(support === undefined ? {} : { support }),
     ...(face === undefined ? {} : { face }),
@@ -525,8 +527,8 @@ export function createMinecraftBaseTemplates(
       position: "integer x/y/z",
       item: "inventory item name",
       inventorySlot: "0–45",
-      support: "integer x/y/z",
-      face: "up | down | north | south | east | west",
+      support: "optional integer x/y/z (omit both support and face to auto-select a visible adjacent solid face, or supply either one to derive the orthogonal partner)",
+      face: "optional up | down | north | south | east | west",
       expectedPlacedBlock: "observed block name",
       sneak: "boolean (hold sneak while placing)",
       timeoutMs: "1–10000 ms",

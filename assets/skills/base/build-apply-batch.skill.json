@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Batch-build 1 to 16 explicit caller-selected block/blueprint/farm edits (place blocks, mine/clear blocks, or use_item to till farmland with a hoe, pour/scoop water or lava with a bucket, or plant wheat seeds) continuously in ONE call from the current position with per-step readback. Avoids per-block pauses during construction; stops immediately on the first blocker, out-of-reach cell, missing item/tool, or cancellation; never auto-navigates, gathers, or substitutes materials.",
+    "description": "Batch-build 1 to 16 explicit caller-selected block/blueprint/farm edits (place blocks, mine/clear blocks, or use_item to till farmland with a hoe, pour/scoop water or lava with a bucket, or plant wheat seeds) continuously in ONE call within reach (mine 3.5 blocks; place/use_item 4.5 blocks) with per-step readback. Omit support and face on place steps to auto-select any visible adjacent solid face; omit expectedBlock on mine/use_item unless strict type-guarding is required (any mismatch stops the batch). Never auto-navigates, gathers, or substitutes materials.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.build.apply_batch.input",
       "version": "1"

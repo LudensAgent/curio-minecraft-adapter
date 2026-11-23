@@ -33,6 +33,7 @@ import {
   describeError,
   distance,
   entityNameOf,
+  FACE_VECTORS,
   finiteNumber,
   findEntity,
   findInventoryItem,
@@ -52,6 +53,7 @@ import {
   readBlock,
   readEquipmentSlot,
   REPLACEABLE_BLOCKS,
+  resolveOptionalSupportAndFace,
   sameItemIdentity,
   selfEyePosition,
   selfHorizontalSpeed,
@@ -118,19 +120,53 @@ const DIRECTION_VECTORS: Readonly<Record<MinecraftMoveDirection, { x: number; z:
     NW: { x: -Math.SQRT1_2, z: -Math.SQRT1_2 },
   });
 
-const FACE_VECTORS: Readonly<Record<MinecraftBlockFace, { x: number; y: number; z: number }>> =
-  Object.freeze({
-    up: { x: 0, y: 1, z: 0 },
-    down: { x: 0, y: -1, z: 0 },
-    north: { x: 0, y: 0, z: -1 },
-    south: { x: 0, y: 0, z: 1 },
-    east: { x: 1, y: 0, z: 0 },
-    west: { x: -1, y: 0, z: 0 },
-  });
-
 const MINE_REACH = 3.5;
 const INTERACT_REACH = 4.5;
 const MELEE_REACH = 3.0;
+
+const NON_COLLIDING_PLACE_ITEMS: ReadonlySet<string> = new Set([
+  "torch",
+  "lever",
+  "rail",
+  "powered_rail",
+  "detector_rail",
+  "activator_rail",
+  "redstone",
+  "string",
+  "tripwire_hook",
+  "ladder",
+  "vine",
+  "glow_lichen",
+  "wheat_seeds",
+  "beetroot_seeds",
+  "melon_seeds",
+  "pumpkin_seeds",
+  "torchflower_seeds",
+  "pitcher_pod",
+  "carrot",
+  "potato",
+  "nether_wart",
+  "sugar_cane",
+  "brown_mushroom",
+  "red_mushroom",
+  "crimson_fungus",
+  "warped_fungus",
+  "cobweb",
+  "sculk_vein",
+]);
+
+function isNonCollidingPlaceItem(item: string): boolean {
+  return (
+    NON_COLLIDING_PLACE_ITEMS.has(item) ||
+    item.endsWith("_button") ||
+    item.endsWith("_pressure_plate") ||
+    item.endsWith("_sign") ||
+    item.endsWith("_banner") ||
+    item.endsWith("_sapling") ||
+    item.endsWith("_carpet") ||
+    item.endsWith("_torch")
+  );
+}
 /** Allowed sideways drift while executing one bounded step. */
 const MOVE_LATERAL_TOLERANCE = 0.6;
 /** Slightly wider lateral tolerance when stepping up or down across 3D terrain. */
@@ -2388,12 +2424,6 @@ export async function executePlaceCell(
   if (typeof request.item !== "string" || request.item.length === 0) {
     reject("invalid_input", "item must be a non-empty item name");
   }
-  if ((request.support === undefined) !== (request.face === undefined)) {
-    reject(
-      "invalid_input",
-      "supply both support and face, or omit both to attach to an observed adjacent solid face"
-    );
-  }
   validateInventorySlot(request.inventorySlot);
   if (
     request.expectedPlacedBlock !== undefined &&
@@ -2477,12 +2507,33 @@ export async function executePlaceCell(
   };
   let support: MinecraftBlockPosition;
   let face: MinecraftBlockFace;
-  if (request.support !== undefined && request.face !== undefined) {
-    support = requirePosition(request.support, "support");
-    if (!(typeof request.face === "string" && request.face in FACE_VECTORS)) {
+  if (request.support !== undefined || request.face !== undefined) {
+    const rawSupport =
+      request.support === undefined
+        ? undefined
+        : requirePosition(request.support, "support");
+    if (
+      request.face !== undefined &&
+      !(typeof request.face === "string" && request.face in FACE_VECTORS)
+    ) {
       reject("invalid_input", `face must be one of ${Object.keys(FACE_VECTORS).join(", ")}`);
     }
-    face = request.face;
+    const resolvedPair = resolveOptionalSupportAndFace(
+      position,
+      rawSupport,
+      request.face
+    );
+    if (!resolvedPair.ok) {
+      reject(
+        "support_face_mismatch",
+        `support (${cellKey(rawSupport!)}) is not orthogonally adjacent to (${cellKey(position)}) (omit both support and face to auto-attach to any visible adjacent solid face)${solidSupportsHint()}`
+      );
+    }
+    if (!resolvedPair.hasPair) {
+      reject("invalid_input", "unable to resolve support and face");
+    }
+    support = resolvedPair.support;
+    face = resolvedPair.face;
   } else {
     // Deterministic adjacent solid support resolution when omitted (prefer
     // visible floor face first, then visible walls/ceiling — never pick a
@@ -2565,7 +2616,7 @@ export async function executePlaceCell(
   if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
     reject("out_of_reach", `target (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
   }
-  if (bodyOverlaps(bot, position)) {
+  if (!isNonCollidingPlaceItem(request.item) && bodyOverlaps(bot, position)) {
     const feet = selfPosition(bot);
     const feetLabel =
       feet === null

@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Take one bounded ground step in an exact direction and distance supplied by the caller. The implementation holds forward for a bounded time, stops on hazards or unconfirmed support and reports the measured displacement; it never plans a route or chooses a destination.",
+    "description": "Take one bounded straight-line ground step in an exact direction and distance without pathfinding or jumping. Stops and fails (blocked/edge) on any 1-block obstacle, low overhang, or drop; use move.approach or move.travel_to when terrain has height changes or obstacles.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.move.step.input",
       "version": "1"

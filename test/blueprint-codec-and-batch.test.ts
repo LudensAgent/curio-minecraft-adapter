@@ -254,3 +254,65 @@ test("applyBuildBatch executes explicit mine/place/use_item steps in order, skip
   assert.equal(cancelled.completedCount, 0);
   assert.deepEqual(calls, []);
 });
+
+test("build.apply_batch derives lone support/face via shared helper and keeps explicit contract reach/descriptions", async () => {
+  const calls: Array<{ kind: string; support?: unknown; face?: string }> = [];
+  const deps = {
+    body: {
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "world:test",
+        worldGeneration: "gen-1",
+        ownerId: "owner-1",
+        dimension: "overworld",
+        sourceEpoch: "epoch-1",
+        environmentRevision: "rev-1",
+      }),
+      captureSnapshot: () => ({ captureId: "cap_b1", observations: [] }) as never,
+      readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+        facts: positions.map((p) => ({
+          status: "observed" as const,
+          position: p,
+          block: p.x === 4 ? "stone" : "air",
+        })),
+      }),
+      actions: {
+        placeCell: async (req: { support?: unknown; face?: string }) => {
+          calls.push({ kind: "place", support: req.support, face: req.face });
+          return {
+            actionId: "a1",
+            status: "completed",
+            stopReason: null,
+            summary: "placed",
+            observedOutcome: "confirmed",
+            effectsKnown: true,
+          } as never;
+        },
+        mineCell: async () =>
+          ({
+            actionId: "a2",
+            status: "rejected",
+            stopReason: "out_of_reach",
+            summary: "block (4,65,0) is beyond 3.5 blocks",
+            observedOutcome: "not_observed",
+            effectsKnown: true,
+          }) as never,
+      },
+    },
+  } as never;
+
+  const result = await applyBuildBatch(deps, {
+    steps: [
+      { kind: "place", position: { x: 1, y: 64, z: 0 }, item: "torch", face: "up" },
+      { kind: "place", position: { x: 2, y: 64, z: 0 }, item: "dirt", support: { x: 2, y: 63, z: 0 } },
+      { kind: "mine", position: { x: 4, y: 65, z: 0 } },
+    ],
+  });
+  assert.equal(result.status, "partial");
+  assert.equal(result.completedCount, 2);
+  assert.equal(result.failedIndex, 2);
+  assert.equal(result.stopReason, "out_of_reach");
+  assert.deepEqual(calls, [
+    { kind: "place", support: { x: 1, y: 63, z: 0 }, face: "up" },
+    { kind: "place", support: { x: 2, y: 63, z: 0 }, face: "up" },
+  ]);
+});

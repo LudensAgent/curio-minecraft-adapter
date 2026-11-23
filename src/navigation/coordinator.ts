@@ -2256,7 +2256,7 @@ export function createMinecraftNavigation(
           ? {
               kind: "near",
               radius: intent.arrival.radius,
-              coordinates: "continuous",
+              coordinates: "cell",
             }
           : { kind: "exact" },
       goalMetric: intent.arrival.kind === "near" ? (intent.arrival.metric ?? "3d") : "3d",

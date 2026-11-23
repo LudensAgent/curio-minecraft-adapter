@@ -959,3 +959,139 @@ test("furnace put_input/put_fuel accepts echoed item.count matching step.count o
 
   await adapter.shutdown();
 });
+
+test("craft insufficient_material reports up to 3 deduplicated recipe alternatives", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("oak_log", 2, 36, 17)],
+    blocks: [block("furnace", FURNACE)],
+  });
+  bot.registry.itemsByName["coal"] = { id: 263 };
+  bot.registry.itemsByName["charcoal"] = { id: 264 };
+  bot.registry.itemsByName["blaze_powder"] = { id: 377 };
+  bot.registry.itemsByName["glowstone_dust"] = { id: 348 };
+  bot.registry.itemsByName["stick"] = { id: 280 };
+  bot.registry.itemsByName["torch"] = { id: 50 };
+  bot.registry.items[263] = { name: "coal" };
+  bot.registry.items[264] = { name: "charcoal" };
+  bot.registry.items[377] = { name: "blaze_powder" };
+  bot.registry.items[348] = { name: "glowstone_dust" };
+  bot.registry.items[280] = { name: "stick" };
+  bot.registry.items[50] = { name: "torch" };
+  const torchRecipes = [
+    {
+      result: { id: 50, count: 4, metadata: null },
+      inShape: [[{ id: 263, count: 1 }], [{ id: 280, count: 1 }]],
+      requiresTable: false,
+    },
+    // Duplicate of the first recipe (must be deduplicated).
+    {
+      result: { id: 50, count: 4, metadata: null },
+      inShape: [[{ id: 263, count: 1 }], [{ id: 280, count: 1 }]],
+      requiresTable: false,
+    },
+    {
+      result: { id: 50, count: 4, metadata: null },
+      inShape: [[{ id: 264, count: 1 }], [{ id: 280, count: 1 }]],
+      requiresTable: false,
+    },
+    {
+      result: { id: 50, count: 4, metadata: null },
+      inShape: [[{ id: 377, count: 1 }], [{ id: 280, count: 1 }]],
+      requiresTable: false,
+    },
+    // Fourth distinct alternative (must be capped at 3).
+    {
+      result: { id: 50, count: 4, metadata: null },
+      inShape: [[{ id: 348, count: 1 }], [{ id: 280, count: 1 }]],
+      requiresTable: false,
+    },
+  ];
+  bot.recipesFor = () => [];
+  (
+    bot as unknown as { recipesAll: (itemId: number) => readonly unknown[] }
+  ).recipesAll = (itemId: number) => (itemId === 50 ? torchRecipes : []);
+
+  const craftMissing = await adapter.actions.craft({
+    result: { name: "torch", count: 4 },
+    executions: 1,
+  });
+  assert.equal(craftMissing.status, "rejected");
+  assert.equal(craftMissing.stopReason, "insufficient_material");
+  assert.match(
+    craftMissing.summary,
+    /1x coal, 1x stick OR 1x charcoal, 1x stick OR 1x blaze_powder, 1x stick$/
+  );
+  assert.doesNotMatch(craftMissing.summary, /glowstone_dust/);
+
+  await adapter.shutdown();
+});
+
+test("furnace wait_output infers compatible take_output count while keeping explicit count and item guard authoritative", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("oak_log", 2, 36, 17)],
+    blocks: [block("furnace", FURNACE)],
+  });
+
+  // Case 1: omitted wait_output.count infers immediate compatible take_output.count (2).
+  const t1 = setTimeout(() => {
+    if (bot.currentWindow !== null) {
+      bot.currentWindow.slots[2] = item("charcoal", 1, 2, 264);
+    }
+  }, 30);
+  const t2 = setTimeout(() => {
+    if (bot.currentWindow !== null) {
+      bot.currentWindow.slots[2] = item("charcoal", 2, 2, 264);
+    }
+  }, 110);
+  const smelted = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [
+      { kind: "wait_output", timeoutMs: 2_000 },
+      { kind: "take_output", count: 2 },
+    ],
+  });
+  clearTimeout(t1);
+  clearTimeout(t2);
+  assert.equal(smelted.status, "completed", smelted.summary);
+  const charcoalCount = (smelted.window?.after.playerSlots ?? []).reduce(
+    (sum, s) => sum + (s.item?.name === "charcoal" ? s.item.count : 0),
+    0
+  );
+  assert.equal(charcoalCount, 2);
+
+  // Case 2: explicit wait_output.count=1 stays authoritative (wakes at 1; take_output count=2 fails insufficient_item).
+  const t3 = setTimeout(() => {
+    if (bot.currentWindow !== null) {
+      bot.currentWindow.slots[2] = item("charcoal", 1, 2, 264);
+    }
+  }, 30);
+  const explicitWait = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [
+      { kind: "wait_output", count: 1, timeoutMs: 2_000 },
+      { kind: "take_output", count: 2 },
+    ],
+  });
+  clearTimeout(t3);
+  assert.equal(explicitWait.status, "partial");
+  assert.equal(explicitWait.stopReason, "insufficient_item");
+
+  // Case 3: incompatible item names between wait_output and take_output do not infer count (defaults to 1).
+  const t4 = setTimeout(() => {
+    if (bot.currentWindow !== null) {
+      bot.currentWindow.slots[2] = item("charcoal", 1, 2, 264);
+    }
+  }, 30);
+  const mismatchedItem = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [
+      { kind: "wait_output", item: { name: "charcoal" }, timeoutMs: 2_000 },
+      { kind: "take_output", item: { name: "iron_ingot" }, count: 2 },
+    ],
+  });
+  clearTimeout(t4);
+  assert.equal(mismatchedItem.status, "partial");
+  assert.equal(mismatchedItem.stopReason, "furnace_output_mismatch");
+
+  await adapter.shutdown();
+});

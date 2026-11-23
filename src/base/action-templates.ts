@@ -1705,7 +1705,7 @@ export function createActionTemplates(
         position: "integer x/y/z",
         expectedBlock: "optional; furnace (default) | blast_furnace | smoker",
         steps:
-          '1–32 steps: { kind: "put_input"|"put_fuel", item: { name }, count, source?: { namespace: "player", slot } } | { kind: "wait_output", item: { name }, count?, timeoutMs? } | { kind: "take_output", destination?: { namespace: "player", slot }, item?: { name }, count? }',
+          '1–32 steps: { kind: "put_input"|"put_fuel", item: { name }, count, source?: { namespace: "player", slot } } | { kind: "wait_output", item?: { name }, count? (defaults to immediate next take_output count, or 1), timeoutMs? } | { kind: "take_output", destination?: { namespace: "player", slot }, item?: { name }, count? }',
         closeContainer: "boolean",
         timeoutMs: TIMEOUT(120_000),
       },

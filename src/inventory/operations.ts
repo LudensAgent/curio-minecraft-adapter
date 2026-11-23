@@ -1043,7 +1043,15 @@ function chooseRecipe(
         bot.recipesAll(itemId, metadata, tableBlock)
       );
       if (inCurrentGrid.length > 0) {
-        const requiredSummary = summarizeRecipeIngredients(bot, inCurrentGrid[0]!);
+        const alternatives: string[] = [];
+        for (const shape of inCurrentGrid) {
+          const summary = summarizeRecipeIngredients(bot, shape);
+          if (!alternatives.includes(summary)) {
+            alternatives.push(summary);
+            if (alternatives.length >= 3) break;
+          }
+        }
+        const requiredSummary = alternatives.join(" OR ");
         reject(
           "insufficient_material",
           `missing required materials in player inventory (slots 9..44) for ${request.result.name}; recipe requires ${requiredSummary}`
@@ -1735,7 +1743,8 @@ export async function executeFurnace(
   };
   const placed = new Map<string, number>();
   try {
-    for (const step of request.steps) {
+    for (let stepIndex = 0; stepIndex < request.steps.length; stepIndex += 1) {
+      const step = request.steps[stepIndex]!;
       if (step.kind === "put_input" || step.kind === "put_fuel") {
         const target = step.kind === "put_input" ? inputRef : fuelRef;
         // When the caller echoes step.count inside step.item.count (e.g.
@@ -1845,7 +1854,16 @@ export async function executeFurnace(
         placed.set(item.name, (placed.get(item.name) ?? 0) + step.count);
       } else if (step.kind === "wait_output") {
         const waitTimeout = step.timeoutMs ?? 30_000;
-        const waitCount = step.count ?? 1;
+        const nextStep = request.steps[stepIndex + 1];
+        const waitCount =
+          step.count ??
+          (nextStep?.kind === "take_output" &&
+          nextStep.count !== undefined &&
+          (step.item === undefined ||
+            nextStep.item === undefined ||
+            step.item.name === nextStep.item.name)
+            ? nextStep.count
+            : 1);
         const deadline = execution.now() + waitTimeout;
         const ready = await waitForState(
           execution,

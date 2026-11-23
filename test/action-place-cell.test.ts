@@ -483,4 +483,64 @@ test("place_cell enforces vanilla visible-face physics: rejects hidden underside
     );
     await adapter.shutdown();
   });
+
+  await t.test("allows non-colliding items in the player's cell while rejecting solid blocks, and derives lone support/face", async () => {
+    const overlapCases = [
+      { label: "torch in player's own cell", item: "torch", expectedStatus: "completed" as const },
+      { label: "oak_button in player's own cell", item: "oak_button", expectedStatus: "completed" as const },
+      { label: "wheat_seeds in player's own cell", item: "wheat_seeds", expectedStatus: "completed" as const },
+      { label: "solid dirt in player's own cell", item: "dirt", expectedStatus: "rejected" as const },
+    ];
+    for (const c of overlapCases) {
+      const transport = placeTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: [
+          block("stone", { x: 0, y: 63, z: 0 }),
+          block("stone", { x: 0, y: 65, z: 1 }),
+          block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+        ],
+        items: [{ name: c.item, count: 4, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      const res = await adapter.actions.placeCell({
+        position: { x: 0, y: 65, z: 0 },
+        item: c.item,
+        support: { x: 0, y: 65, z: 1 },
+        face: "north",
+      });
+      assert.equal(res.status, c.expectedStatus, `${c.label}: ${res.summary}`);
+      if (c.expectedStatus === "rejected") {
+        assert.equal(res.stopReason, "body_in_target", c.label);
+      }
+      await adapter.shutdown();
+    }
+
+    // Lone face or lone adjacent support derives its unique orthogonal partner;
+    // non-adjacent lone support rejects with support_face_mismatch.
+    const transport = placeTransport({
+      position: { x: 2.5, y: 64, z: 0.5 },
+      blocks: [
+        block("stone", { x: 0, y: 64, z: 0 }),
+        block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    await startActionAdapter(adapter, transport);
+    const badSupport = await adapter.actions.placeCell({
+      position: { x: 1, y: 64, z: 0 },
+      item: "stone",
+      support: { x: 0, y: 62, z: 0 },
+    });
+    assert.equal(badSupport.status, "rejected");
+    assert.equal(badSupport.stopReason, "support_face_mismatch");
+
+    const loneFace = await adapter.actions.placeCell({
+      position: { x: 1, y: 64, z: 0 },
+      item: "stone",
+      face: "east",
+    });
+    assert.equal(loneFace.status, "completed", loneFace.summary);
+    await adapter.shutdown();
+  });
 });

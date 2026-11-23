@@ -111,21 +111,53 @@ test("block.place_torch auto-selects a visible non-ceiling support when support/
   await startActionAdapter(adapter, transport);
   const capabilities = createMinecraftCapabilities({ body: adapter });
 
-  const partialInput = await capabilities.placeTorch({
+  const nonAdjacentSupport = await capabilities.placeTorch({
     position: { x: 2, y: 64, z: 0 },
-    support: { x: 2, y: 63, z: 0 },
+    support: { x: 2, y: 61, z: 0 },
     authorization: { edit: true },
   });
-  assert.equal(partialInput.status, "rejected");
-  assert.equal(partialInput.stopReason, "invalid_input");
+  assert.equal(nonAdjacentSupport.status, "rejected");
+  assert.equal(nonAdjacentSupport.stopReason, "invalid_input");
+
+  // Mismatched explicit support/face preserves the underlying action hint summary.
+  const mismatch = await capabilities.placeTorch({
+    position: { x: 2, y: 64, z: 0 },
+    support: { x: 2, y: 63, z: 0 },
+    face: "north",
+    authorization: { edit: true },
+    inventorySlot: 36,
+  });
+  assert.equal(mismatch.status, "rejected");
+  assert.equal(mismatch.stopReason, "support_face_mismatch");
+  assert.match(mismatch.summary, /visible clickable supports/i);
 
   const placed = await capabilities.placeTorch({
     position: { x: 2, y: 64, z: 0 },
     authorization: { edit: true },
     inventorySlot: 36,
   });
-  assert.equal(placed.status, "completed");
+  assert.equal(placed.status, "completed", placed.summary);
   assert.equal(placed.placed, true);
+
+  // Lone face derives the unique orthogonal floor support and places cleanly.
+  const loneFace = await capabilities.placeTorch({
+    position: { x: 1, y: 64, z: 0 },
+    face: "up",
+    authorization: { edit: true },
+    inventorySlot: 36,
+  });
+  assert.equal(loneFace.status, "completed", loneFace.summary);
+  assert.equal(loneFace.placed, true);
+
+  // Placing a torch inside the player's own 1-wide cell (body overlap) succeeds.
+  const inOwnCell = await capabilities.placeTorch({
+    position: { x: 0, y: 64, z: 0 },
+    support: { x: 0, y: 63, z: 0 },
+    authorization: { edit: true },
+    inventorySlot: 36,
+  });
+  assert.equal(inOwnCell.status, "completed", inOwnCell.summary);
+  assert.equal(inOwnCell.placed, true);
 
   await adapter.shutdown();
 });

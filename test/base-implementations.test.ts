@@ -705,11 +705,10 @@ test("strict input readers reject every malformed field and bound", () => {
       face: "east",
       timeoutMs: 10_001,
     },
-    { position: { x: 1, y: 64, z: 0 }, item: "dirt", face: "east" },
     {
       position: { x: 1, y: 64, z: 0 },
       item: "dirt",
-      support: { x: 0, y: 64, z: 0 },
+      support: { x: 0, y: 61, z: 0 },
     },
   ] as const;
   const step = [
@@ -743,6 +742,33 @@ test("strict input readers reject every malformed field and bound", () => {
       tool: { item: "pickaxe" },
     }),
     { position: { x: 0, y: 0, z: 0 }, tool: { item: "pickaxe" } }
+  );
+  // block.place derives the unique orthogonal partner when only face or only adjacent support is given.
+  assert.deepEqual(
+    readMinecraftBlockPlaceInput({
+      position: { x: 1, y: 64, z: 0 },
+      item: "dirt",
+      face: "east",
+    }),
+    {
+      position: { x: 1, y: 64, z: 0 },
+      item: "dirt",
+      support: { x: 0, y: 64, z: 0 },
+      face: "east",
+    }
+  );
+  assert.deepEqual(
+    readMinecraftBlockPlaceInput({
+      position: { x: 1, y: 64, z: 0 },
+      item: "dirt",
+      support: { x: 0, y: 64, z: 0 },
+    }),
+    {
+      position: { x: 1, y: 64, z: 0 },
+      item: "dirt",
+      support: { x: 0, y: 64, z: 0 },
+      face: "east",
+    }
   );
   assert.throws(() =>
     readMinecraftMoveStepInput({ direction: "N", distance: 0.1 })

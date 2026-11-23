@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Place an exact torch at the caller-supplied cell and support face with an explicit edit authorization. It does not choose the position or substitute another light source.",
+    "description": "Place an exact torch at the caller-supplied cell with explicit edit authorization. Omit support and face to auto-attach to a visible floor or wall support (or supply only one to derive the orthogonal partner); torches are non-colliding and may be placed in the player's own 1-wide cell. Never chooses the position or substitutes another light source.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.place_torch.input",
       "version": "1"

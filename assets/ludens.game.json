@@ -1995,8 +1995,8 @@
       },
       {
         "path": "skills/base/build-apply-batch.skill.json",
-        "sha256": "sha256:6642b2c0e46a8fe56beca5f92221ab048d233726c3461a95cf86fee30210c7ac",
-        "bytes": 1413
+        "sha256": "sha256:2979a98a90883c2e46e64eba06fc4512aab4b4db817229e119541d1a61bcb091",
+        "bytes": 1498
       },
       {
         "path": "skills/base/craft.skill.json",
@@ -2055,8 +2055,8 @@
       },
       {
         "path": "skills/base/furnace.skill.json",
-        "sha256": "sha256:b6c8b117665c71a9dd4ed0ae1aecf0e92ace756dd4bcdf1ce819945c677633a7",
-        "bytes": 1032
+        "sha256": "sha256:8047f0523bc7d1e46f7f20fcb45a70d6cb485148adf7e50b9e0b3c151f46ad10",
+        "bytes": 1168
       },
       {
         "path": "skills/base/gather.skill.json",
@@ -2105,8 +2105,8 @@
       },
       {
         "path": "skills/base/move-step.skill.json",
-        "sha256": "sha256:f9a6d95828d1c55bc0aabae5d4aeb17f92a900ab72b120c0fa8343cc514a3c36",
-        "bytes": 1138
+        "sha256": "sha256:5e6a5ef01d814983e09af452ca8161a4696c74c2cbde289e9d1d999c3ff9655a",
+        "bytes": 1140
       },
       {
         "path": "skills/base/pickup.skill.json",
@@ -2120,8 +2120,8 @@
       },
       {
         "path": "skills/base/place-torch.skill.json",
-        "sha256": "sha256:ec604243613f6fa0747178928599493be9f28e4d1e510ddc28c5e91bbc12ee1a",
-        "bytes": 1085
+        "sha256": "sha256:b4f71b0d72950058a805cf2eaa7fc0fb42ee79a7cc0c0fb8fde5864de660497a",
+        "bytes": 1265
       },
       {
         "path": "skills/base/press-keys.skill.json",
