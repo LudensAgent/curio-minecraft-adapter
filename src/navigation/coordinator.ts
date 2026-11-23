@@ -180,6 +180,9 @@ function selectBlockedBoundary(
     } else if (ty === fy && dy < 0) {
       verticalBias = 2;
     }
+    if (Math.abs(dy) > 1) {
+      verticalBias += Math.abs(dy) * 3;
+    }
     const horizontalBias =
       fx === bx && fz === bz ? 0.5 : 0;
     return base + verticalBias + horizontalBias;

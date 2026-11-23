@@ -672,3 +672,55 @@ test("oxygenLevel raw Minecraft air ticks (>20..300) normalize cleanly to 0..20 
   transport.bots[0].emit("end", "client");
   await closing;
 });
+
+test("self.status_summary reports food/20, saturation, and natural_regen=inactive when injured with food<18", async (t) => {
+  const cases = [
+    {
+      label: "injured with food 17/20 reports natural_regen=inactive(food<18)",
+      health: 2,
+      food: 17,
+      foodSaturation: 0,
+      expectFood: /food=17\/20, sat=0\.0, natural_regen=inactive\(food<18\)/,
+      expectInactive: true,
+    },
+    {
+      label: "injured with food 18/20 does not report natural_regen=inactive",
+      health: 10,
+      food: 18,
+      foodSaturation: 2.5,
+      expectFood: /food=18\/20, sat=2\.5/,
+      expectInactive: false,
+    },
+    {
+      label: "full health with food 15/20 does not report natural_regen=inactive",
+      health: 20,
+      food: 15,
+      foodSaturation: 0,
+      expectFood: /food=15\/20, sat=0\.0/,
+      expectInactive: false,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        health: item.health,
+        food: item.food,
+        foodSaturation: item.foodSaturation,
+      });
+      const snapshot = adapter.captureSnapshot();
+      const map = byKey(snapshot);
+      const summary = map.get("self.status_summary")?.value;
+      assert.equal(summary?.type, "string", item.label);
+      const text = summary?.type === "string" ? summary.value : "";
+      assert.match(text, item.expectFood, item.label);
+      assert.equal(text.includes("natural_regen=inactive"), item.expectInactive, item.label);
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

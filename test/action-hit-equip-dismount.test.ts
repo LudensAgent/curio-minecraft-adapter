@@ -84,6 +84,11 @@ test("hit_entity sends exactly one attack and does not claim the disappearance a
   assert.equal(result.attribution, "observed_but_unattributed");
   assert.equal(result.stopReason, "effect_unattributed");
   assert.equal(bot.calls.filter((call) => call.method === "attack").length, 1);
+  const lookIndex = bot.calls.findIndex((call) => call.method === "look");
+  const attackIndex = bot.calls.findIndex((call) => call.method === "attack");
+  assert.ok(lookIndex >= 0 && lookIndex < attackIndex, "hit_entity must aim with bot.look before bot.attack");
+  const lookArgs = bot.calls[lookIndex]!.args as [number, number, boolean];
+  assert.equal(lookArgs[2], false, "hit_entity must use non-force look so the server receives look before swing");
   assert.equal(methods(bot).includes("mount"), false);
   assert.equal(methods(bot).includes("setControlState"), false);
   assert.equal(methods(bot).includes("clearControlStates"), false);
@@ -204,6 +209,50 @@ test("hit_entity reports an SDK error without inventing a hit", async () => {
   assert.equal(result.sdkOutcome, "threw");
   assert.equal(bot.calls.filter((call) => call.method === "attack").length, 1);
   await adapter.shutdown();
+});
+
+test("hit_entity fails or cancels cleanly if aiming throws or is aborted before attack", async (t) => {
+  await t.test("bot.look SDK error fails without invoking bot.attack", async () => {
+    const transport = createActionTransport({
+      entities: [{ ...COW }],
+      blocks: [block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false })],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.lookThrows = true;
+    const beforeListeners = bot.listenerCount("entityHurt");
+
+    const result = await adapter.actions.hitEntity({ entityId: 7 });
+    assert.equal(result.status, "failed");
+    assert.equal(result.stopReason, "sdk_error");
+    assert.equal(result.sdkOutcome, "threw");
+    assert.equal(bot.calls.filter((call) => call.method === "attack").length, 0);
+    assert.equal(bot.listenerCount("entityHurt"), beforeListeners);
+    await adapter.shutdown();
+  });
+
+  await t.test("abort during pending bot.look cancels without invoking bot.attack", async () => {
+    const transport = createActionTransport({
+      entities: [{ ...COW }],
+      blocks: [block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false })],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const controller = new AbortController();
+    bot.look = async () => {
+      controller.abort();
+      await new Promise(() => undefined);
+    };
+    const beforeListeners = bot.listenerCount("entityHurt");
+
+    const result = await adapter.actions.hitEntity({ entityId: 7, signal: controller.signal });
+    assert.equal(result.status, "cancelled");
+    assert.equal(result.stopReason, "aborted");
+    assert.equal(result.sdkOutcome, "not_invoked");
+    assert.equal(bot.calls.filter((call) => call.method === "attack").length, 0);
+    assert.equal(bot.listenerCount("entityHurt"), beforeListeners);
+    await adapter.shutdown();
+  });
 });
 
 test("equip places only the requested item in the exact destination", async (t) => {

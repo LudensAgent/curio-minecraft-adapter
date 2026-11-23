@@ -240,6 +240,10 @@ function raceWithSignal<T>(
       rejectPromise(error);
       return;
     }
+    if (signal.aborted) {
+      rejectPromise(new MinecraftActionInterruption("aborted", "the action was interrupted"));
+      return;
+    }
     const onAbort = (): void => {
       rejectPromise(new MinecraftActionInterruption("aborted", "the action was interrupted"));
     };
@@ -685,6 +689,7 @@ export async function executeMoveStep(
   const lease = execution.acquireControls(["forward"]);
   let stopReason: string | null = null;
   let stopFacts: MinecraftMoveStopFacts | null = null;
+  let cornerBlockerHint = "";
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
@@ -723,6 +728,33 @@ export async function executeMoveStep(
               z: blockedAhead.z,
             })
           );
+          const centerFeetRead = readBlock(bot, blockedAhead);
+          const centerHeadRead = readBlock(bot, {
+            x: blockedAhead.x,
+            y: blockedAhead.y + 1,
+            z: blockedAhead.z,
+          });
+          const centerBlocked =
+            (centerFeetRead.status === "observed" && isSolid(centerFeetRead.block)) ||
+            (centerHeadRead.status === "observed" && isSolid(centerHeadRead.block));
+          if (!centerBlocked) {
+            const perpX = -vector.z;
+            const perpZ = vector.x;
+            outerCorner: for (const sideOffset of [-0.3, 0.3]) {
+              const cx = Math.floor(current.x + vector.x * 0.45 + perpX * sideOffset);
+              const cz = Math.floor(current.z + vector.z * 0.45 + perpZ * sideOffset);
+              if (cx === blockedAhead.x && cz === blockedAhead.z) continue;
+              for (const cy of [blockedAhead.y, blockedAhead.y + 1]) {
+                const candidate = { x: cx, y: cy, z: cz };
+                const cornerRead = readBlock(bot, candidate);
+                if (cornerRead.status === "observed" && isSolid(cornerRead.block)) {
+                  const cornerName = blockNameOf(cornerRead.block) ?? "solid";
+                  cornerBlockerHint = `; corner_blocker=(${cellKey(candidate)}):${cornerName} (body hitbox +-0.30 clips adjacent cell; center in cell or step laterally)`;
+                  break outerCorner;
+                }
+              }
+            }
+          }
           stopReason = "blocked";
           break;
         }
@@ -900,7 +932,7 @@ export async function executeMoveStep(
             ...(aboveHead === null ? [] : [`ahead_head(${stopFacts.ahead.x},${stopFacts.ahead.y + 1},${stopFacts.ahead.z})=${aboveHead}`]),
             `support(${stopFacts.ahead.x},${stopFacts.ahead.y - 1},${stopFacts.ahead.z})=${stopFacts.supportBlock ?? stopFacts.supportStatus}`,
           ];
-          return `; ${pieces.join(", ")}`;
+          return `; ${pieces.join(", ")}${cornerBlockerHint}`;
         })();
   return Object.freeze({
     status,
@@ -2969,6 +3001,29 @@ export async function executePillarStep(
   }
   const supportRead = readBlock(bot, support);
   if (supportRead.status !== "observed" || !isSolid(supportRead.block)) {
+    let ledgeCell: MinecraftBlockPosition | null = null;
+    for (const dx of [-0.3, 0.3]) {
+      for (const dz of [-0.3, 0.3]) {
+        const cx = Math.floor(start.x + dx);
+        const cz = Math.floor(start.z + dz);
+        if (cx === support.x && cz === support.z) continue;
+        const candidate = { x: cx, y: support.y, z: cz };
+        const candidateRead = readBlock(bot, candidate);
+        if (candidateRead.status === "observed" && isSolid(candidateRead.block)) {
+          ledgeCell = candidate;
+          break;
+        }
+      }
+      if (ledgeCell !== null) break;
+    }
+    if (ledgeCell !== null) {
+      const supportName =
+        supportRead.status === "observed" ? blockNameOf(supportRead.block) : null;
+      reject(
+        "support_not_solid",
+        `cell below feet (${cellKey(support)}) is ${supportName ?? supportRead.status} (body at (${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)}) is perched on the edge of solid (${cellKey(ledgeCell)})); move onto the center of a solid cell before pillaring`
+      );
+    }
     reject("support_not_solid", `cell below feet (${cellKey(support)}) is not an observed solid support`);
   }
   const headroomRead = readBlock(bot, headroom);
@@ -4881,6 +4936,28 @@ export async function executeHitEntity(
   let hurtObservedAt: number | null = null;
   let hurtSourceEntityId: number | null = null;
   let hurtAttributedToSelf = false;
+  const dx = aim.x - eye.x;
+  const dy = aim.y - eye.y;
+  const dz = aim.z - eye.z;
+  if (typeof bot.look === "function" && Math.hypot(dx, dy, dz) > 1e-6) {
+    const aimYaw = normalizeYaw(Math.atan2(-dx, -dz));
+    const aimPitch = Math.atan2(dy, Math.hypot(dx, dz));
+    try {
+      await raceWithSignal(
+        () =>
+          execution.runSdk(() =>
+            Promise.resolve(bot.look?.(aimYaw, aimPitch, false))
+          ),
+        execution.signal
+      );
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) {
+        interrupted = error.cause;
+      } else {
+        sdkError = error;
+      }
+    }
+  }
   const onEntityHurt = (hurtEntity: unknown, hurtSource?: unknown) => {
     if (!isRecord(hurtEntity) || hurtEntity.id !== request.entityId) {
       return;
@@ -4907,40 +4984,42 @@ export async function executeHitEntity(
       }
     }
   };
-  bot.on?.("entityHurt", onEntityHurt);
-  try {
+  if (interrupted === null && sdkError === null) {
+    bot.on?.("entityHurt", onEntityHurt);
     try {
-      ensureNotAborted(execution);
-      attackInvoked = true;
-      execution.runSdk(() => bot.attack?.(entity));
-    } catch (error) {
-      if (error instanceof MinecraftActionInterruption) {
-        interrupted = error.cause;
-      } else {
-        sdkError = error;
-      }
-    }
-    if (sdkError === null && interrupted === null) {
       try {
-        await waitForCondition(
-          execution,
-          () => {
-            const current = findEntity(bot, request.entityId);
-            if (current === null || current.isValid === false) {
-              disappeared = true;
-              return true;
-            }
-            return hurtObserved;
-          },
-          600
-        );
+        ensureNotAborted(execution);
+        attackInvoked = true;
+        execution.runSdk(() => bot.attack?.(entity));
       } catch (error) {
-        if (!(error instanceof MinecraftActionInterruption)) throw error;
-        interrupted = interruptionCause(execution);
+        if (error instanceof MinecraftActionInterruption) {
+          interrupted = error.cause;
+        } else {
+          sdkError = error;
+        }
       }
+      if (sdkError === null && interrupted === null) {
+        try {
+          await waitForCondition(
+            execution,
+            () => {
+              const current = findEntity(bot, request.entityId);
+              if (current === null || current.isValid === false) {
+                disappeared = true;
+                return true;
+              }
+              return hurtObserved;
+            },
+            600
+          );
+        } catch (error) {
+          if (!(error instanceof MinecraftActionInterruption)) throw error;
+          interrupted = interruptionCause(execution);
+        }
+      }
+    } finally {
+      bot.removeListener?.("entityHurt", onEntityHurt);
     }
-  } finally {
-    bot.removeListener?.("entityHurt", onEntityHurt);
   }
   const stillPresent = findEntity(bot, request.entityId);
   if (
@@ -5004,11 +5083,12 @@ export async function executeHitEntity(
       : "not_observed";
   return Object.freeze({
     status,
-    sdkOutcome: attackInvoked
-      ? sdkError === null
-        ? "returned"
-        : "threw"
-      : "not_invoked",
+    sdkOutcome:
+      sdkError !== null
+        ? "threw"
+        : attackInvoked
+          ? "returned"
+          : "not_invoked",
     observedOutcome: hurtObserved || disappeared ? "confirmed" : "not_observed",
     stopReason:
       interrupted ??

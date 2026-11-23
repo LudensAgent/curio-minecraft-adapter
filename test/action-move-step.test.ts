@@ -446,3 +446,53 @@ test("a connection end during movement stops the segment without a replay", asyn
   assert.equal(transport.calls.length, 1);
   await adapter.shutdown();
 });
+
+test("move_step reports corner_blocker when center ahead is air but hitbox clips an adjacent solid block", async () => {
+  const blocks = [
+    block("stone", { x: 0, y: 63, z: 0 }),
+    block("stone", { x: 0, y: 63, z: -1 }),
+    block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+    block("air", { x: 0, y: 65, z: -1 }, { boundingBox: "empty", diggable: false }),
+    block("sand", { x: 1, y: 64, z: -1 }),
+  ];
+  const transport = createActionTransport({
+    position: { x: 0.85, y: 64, z: 0.3 },
+    blocks,
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.autoMove = false;
+
+  const result = await adapter.actions.moveStep({
+    direction: "N",
+    distance: 1.2,
+    maxDurationMs: 1200,
+  });
+
+  assert.equal(result.stopReason, "blocked");
+  assert.match(result.summary, /corner_blocker=\(1,64,-1\):sand/);
+  await adapter.shutdown();
+});
+
+test("pillar_step explains ledge perching when cell directly below feet is air but footprint overlaps solid block", async () => {
+  const blocks = [
+    block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
+    block("air", { x: 0, y: 63, z: 0 }, { boundingBox: "empty", diggable: false }),
+    block("stone", { x: 1, y: 63, z: 0 }),
+    block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty", diggable: false }),
+  ];
+  const transport = createActionTransport({
+    position: { x: 0.85, y: 64, z: 0.3 },
+    blocks,
+    items: [{ name: "dirt", count: 4, slot: 36 }],
+  });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+
+  const result = await adapter.actions.pillarStep!({ item: "dirt" });
+
+  assert.equal(result.status, "rejected");
+  assert.equal(result.stopReason, "support_not_solid");
+  assert.match(result.summary, /perched on the edge of solid \(1,63,0\)/);
+  await adapter.shutdown();
+});

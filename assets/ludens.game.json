@@ -2170,13 +2170,13 @@
       },
       {
         "path": "skills/base/use-item-hold.skill.json",
-        "sha256": "sha256:4979c0869886c845ac8d69cc5ca9a0acc807e44c9c147a2ce8d53cf0865ea93d",
-        "bytes": 1014
+        "sha256": "sha256:fc2d91d9196b12369c78561255fcd300e9bd9e3e0e9956c0478325f1b3804eeb",
+        "bytes": 1139
       },
       {
         "path": "skills/base/use-item.skill.json",
-        "sha256": "sha256:afe61013f39ffac5ca04142b05c4b18f06a785e2a70c4a9d4032a3662689bd7e",
-        "bytes": 991
+        "sha256": "sha256:cf80b6b5db4bc3066e6067c5526cb4228cdf4cc65c42f8750a80f34435eb5859",
+        "bytes": 1154
       },
       {
         "path": "skills/base/walk-waypoints.skill.json",

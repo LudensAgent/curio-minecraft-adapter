@@ -601,8 +601,22 @@ function selfStatusSummaryObservation(
   };
   const parts: string[] = [];
   const healthVal = finiteNumberOrNull(bot.health);
+  const foodVal = finiteNumberOrNull(bot.food);
+  const satVal = finiteNumberOrNull(bot.foodSaturation);
   if (bot.isAlive === false || (healthVal !== null && healthVal <= 0)) {
     parts.push("dead (auto-respawn disabled; call player.respawn to respawn)");
+  }
+  if (foodVal !== null) {
+    const satPart = satVal !== null ? `, sat=${satVal.toFixed(1)}` : "";
+    const regenPart =
+      bot.isAlive !== false &&
+      healthVal !== null &&
+      healthVal > 0 &&
+      healthVal < 20 &&
+      foodVal < 18
+        ? ", natural_regen=inactive(food<18)"
+        : "";
+    parts.push(`food=${foodVal}/20${satPart}${regenPart}`);
   }
   const inWater = typeof entity?.isInWater === "boolean" ? entity.isInWater : null;
   const inLava = typeof entity?.isInLava === "boolean" ? entity.isInLava : null;

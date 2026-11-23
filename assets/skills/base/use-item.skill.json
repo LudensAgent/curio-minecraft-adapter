@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Use the exact item from the exact slot on the caller-supplied target. No target, item, or replacement is chosen.",
+    "description": "Perform one brief item use from the exact slot on the caller-supplied target (e.g. bucket, hoe, flint_and_steel, or throwing an item). For eating food, drinking potions, drawing a bow, or raising a shield, use item.use_hold instead. No target, item, or replacement is chosen.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.item.use.input",
       "version": "1"
