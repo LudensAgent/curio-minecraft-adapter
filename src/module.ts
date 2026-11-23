@@ -609,6 +609,8 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
   readPerceptionDiagnostics(): MinecraftPerceptionDiagnostics;
 }
 
+type SnapshotMode = "light" | "full";
+
 class Host implements MinecraftAdapterHost {
   readonly eventSource: {
     readonly source: GameEventSource;
@@ -640,7 +642,10 @@ class Host implements MinecraftAdapterHost {
   private connected = false;
   private leaseCount = 0;
   private spatialReady = false;
-  private snapshotScheduled = false;
+  private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private snapshotDueAt: number | null = null;
+  private pendingSnapshotMode: SnapshotMode | null = null;
+  private lastFullSnapshotAt = 0;
   private currentEpoch = 0;
   private visibilityScheduler: MinecraftVisibilityScheduler | null = null;
   private entityScheduler: MinecraftVisibilityScheduler | null = null;
@@ -915,7 +920,7 @@ class Host implements MinecraftAdapterHost {
           void this.spatial.ingestActionResult(receipt).catch(() => undefined);
         }
         if (this.connected && !this.closed) {
-          this.scheduleSnapshot();
+          this.scheduleSnapshot("full");
         }
       }
     );
@@ -1000,28 +1005,94 @@ class Host implements MinecraftAdapterHost {
       for (const listener of this.listeners) {
         listener(raw);
       }
-      this.scheduleSnapshot();
+      // Keep Mineflayer's 50ms physics tick loop completely free of synchronous
+      // 3D notable-block DDA scans and SQLite spatial writes on high-frequency
+      // non-structural events (hurt, health regen, entity spawn/gone, chat).
+      if (
+        type === "player.hurt" ||
+        type === "player.death" ||
+        type === "connection.spawned" ||
+        type === "connection.ended" ||
+        type === "connection.kicked"
+      ) {
+        this.scheduleSnapshot("light", 20);
+      } else if (
+        type === "connection.dimension_changed" ||
+        type === "player.respawned"
+      ) {
+        this.scheduleSnapshot("full", 0);
+      } else {
+        // Coalesce frequent health-regen, entity spawn/despawn, and chat bursts.
+        this.scheduleSnapshot("light", 200);
+      }
     });
   }
 
+  private clearScheduledSnapshot(): void {
+    if (this.snapshotTimer !== null) {
+      clearTimeout(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
+    this.snapshotDueAt = null;
+    this.pendingSnapshotMode = null;
+  }
+
   /**
-   * Refreshes the observation stream once per event-loop turn. Mapping is
-   * diagnostic: a malformed snapshot must not break event delivery.
+   * Refreshes the observation stream asynchronously via `setTimeout` instead of
+   * `queueMicrotask` so Mineflayer's 50ms physics/knockback loop is never
+   * stalled on the main thread. Light snapshots skip the 8-block 3D DDA scan
+   * and SQLite spatial ingest; full snapshots are throttled to >=500ms.
    */
-  private scheduleSnapshot(): void {
-    if (this.snapshotScheduled) return;
-    this.snapshotScheduled = true;
-    queueMicrotask(() => {
-      this.snapshotScheduled = false;
+  private scheduleSnapshot(
+    mode: SnapshotMode = "light",
+    delayMs = 0
+  ): void {
+    if (this.closed) return;
+    if (mode === "full" || this.pendingSnapshotMode === null) {
+      this.pendingSnapshotMode = mode;
+    }
+    const targetDueAt = Date.now() + delayMs;
+    if (this.snapshotTimer !== null) {
+      if (this.snapshotDueAt !== null && targetDueAt < this.snapshotDueAt) {
+        clearTimeout(this.snapshotTimer);
+        this.snapshotTimer = null;
+        this.snapshotDueAt = null;
+      } else {
+        return;
+      }
+    }
+    this.snapshotDueAt = targetDueAt;
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = null;
+      this.snapshotDueAt = null;
+      const requestedMode = this.pendingSnapshotMode ?? "light";
+      this.pendingSnapshotMode = null;
+      if (this.closed) return;
       try {
-        this.publishSnapshot(
-          this.owner.captureSnapshot({ includeNotableBlockObservations: true })
+        const now = Date.now();
+        const elapsedSinceFull = now - this.lastFullSnapshotAt;
+        const runFull = requestedMode === "full" && elapsedSinceFull >= 500;
+        if (runFull) {
+          this.lastFullSnapshotAt = now;
+        }
+        const snapshot = this.owner.captureSnapshot(
+          runFull
+            ? { includeNotableBlockObservations: true }
+            : { includeNotableBlocks: false }
         );
+        this.publishSnapshot(snapshot, {
+          skipSpatialIngest: !runFull,
+        });
+        if (requestedMode === "full" && !runFull) {
+          // Defer rather than drop a throttled full snapshot so structural
+          // events and action completions always get their full scan & ingest.
+          this.scheduleSnapshot("full", Math.max(1, 500 - elapsedSinceFull));
+        }
       } catch {
         // Keep the event path and lifecycle intact; the next snapshot may
         // succeed once the connection state is readable again.
       }
-    });
+    }, delayMs);
   }
 
   private markHealth(state: AdapterHealth["state"], detail?: string): void {
@@ -1071,7 +1142,8 @@ class Host implements MinecraftAdapterHost {
         if (this.spatial !== undefined && this.spatialReady) {
           await this.spatial.ingestSnapshot(snapshot);
         }
-        this.publishSnapshot(snapshot);
+        this.lastFullSnapshotAt = Date.now();
+        this.publishSnapshot(snapshot, { skipSpatialIngest: true });
         if (!this.closed) {
           this.visibilityScheduler?.start();
           this.entityScheduler?.start();
@@ -1093,6 +1165,7 @@ class Host implements MinecraftAdapterHost {
   }
 
   async reconnect(): Promise<void> {
+    this.clearScheduledSnapshot();
     this.unsubscribeOwner?.();
     this.unsubscribeOwner = null;
     this.connected = false;
@@ -1131,6 +1204,7 @@ class Host implements MinecraftAdapterHost {
   async shutdown(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.clearScheduledSnapshot();
     this.leaseCount = 0;
     this.connected = false;
     for (const key of this.spatialKeys) {
@@ -1842,10 +1916,14 @@ class Host implements MinecraftAdapterHost {
     }
   }
 
-  private publishSnapshot(snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>): void {
+  private publishSnapshot(
+    snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>,
+    options?: { readonly skipSpatialIngest?: boolean }
+  ): void {
     this.progression.observeSnapshot(snapshot);
     this.updateSpatialAnchor(snapshot);
     if (
+      options?.skipSpatialIngest !== true &&
       this.spatial !== undefined &&
       this.spatialReady &&
       !this.closed &&
@@ -1923,7 +2001,9 @@ class Host implements MinecraftAdapterHost {
     }
     this.spatialKeys = [...new Set(nextKeys)];
     if (this.spatialFeet === null && this.connected) {
-      this.updateSpatialAnchor(this.owner.captureSnapshot());
+      this.updateSpatialAnchor(
+        this.owner.captureSnapshot({ includeNotableBlocks: false })
+      );
     }
     if (this.spatialFeet !== null) {
       for (const key of this.spatialKeys) {

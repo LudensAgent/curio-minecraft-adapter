@@ -545,6 +545,50 @@ export async function executePressKeys(
 
 // ------------------------------------------------------------------ move_step
 
+interface Point3D {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+/**
+ * Allows brief knockback or step-down airborne settling (up to 350ms) when
+ * vertical velocity is active, then re-reads the landed position so movement
+ * starts from grounded coordinates instead of rejecting mid-arc.
+ */
+async function settleGroundedStart(
+  execution: MinecraftActionExecution,
+  initialStart: Point3D
+): Promise<{
+  readonly onGround: boolean;
+  readonly start: Point3D;
+}> {
+  const { bot } = execution;
+  if (isRecord(bot.entity) && bot.entity.onGround === true) {
+    return { onGround: true, start: initialStart };
+  }
+  const vy =
+    isRecord(bot.entity) &&
+    isRecord(bot.entity.velocity) &&
+    typeof bot.entity.velocity.y === "number"
+      ? bot.entity.velocity.y
+      : 0;
+  const feetCell = readBlock(bot, {
+    x: Math.floor(initialStart.x),
+    y: Math.floor(initialStart.y),
+    z: Math.floor(initialStart.z),
+  });
+  const inLiquid =
+    feetCell.status === "observed" &&
+    (blockNameOf(feetCell.block) === "water" || blockNameOf(feetCell.block) === "lava");
+  if (inLiquid || Math.abs(vy) <= 0.01) {
+    return { onGround: false, start: initialStart };
+  }
+  const onGround = await waitForGround(execution, 350);
+  const landed = selfPosition(bot) ?? initialStart;
+  return { onGround, start: landed };
+}
+
 export async function executeMoveStep(
   execution: MinecraftActionExecution,
   request: MinecraftMoveStepActionRequest
@@ -566,9 +610,9 @@ export async function executeMoveStep(
   if (typeof bot.look !== "function") {
     reject("unsupported", "the transport does not support bounded movement");
   }
-  const start = selfPosition(bot);
-  if (start === null) reject("invalid_input", "the body position is not readable");
-  const onGround = isRecord(bot.entity) && bot.entity.onGround === true;
+  const initialStart = selfPosition(bot);
+  if (initialStart === null) reject("invalid_input", "the body position is not readable");
+  const { onGround, start } = await settleGroundedStart(execution, initialStart);
   if (!onGround) {
     reject(
       "not_grounded",
@@ -1077,10 +1121,10 @@ export async function executeWalkWaypoints(
   if (typeof bot.look !== "function") {
     reject("unsupported", "the transport does not support bounded movement");
   }
-  const start = selfPosition(bot);
-  if (start === null) reject("invalid_input", "the body position is not readable");
+  const initialStart = selfPosition(bot);
+  if (initialStart === null) reject("invalid_input", "the body position is not readable");
+  const { onGround, start } = await settleGroundedStart(execution, initialStart);
   const startY = start.y;
-  const onGround = isRecord(bot.entity) && bot.entity.onGround === true;
   if (!onGround) {
     reject(
       "not_grounded",
@@ -2039,6 +2083,24 @@ export async function executeMineCell(
   }
   if (!blockIsDiggable(before.block)) {
     reject("unbreakable", `block (${cellKey(position)}) is not diggable`);
+  }
+  if (beforeName === "obsidian" || beforeName === "crying_obsidian") {
+    const effectiveTool =
+      request.tool?.item ??
+      (isRecord(bot.heldItem) && typeof bot.heldItem.name === "string"
+        ? bot.heldItem.name
+        : null);
+    const remainingTimeoutMs = Math.max(1, execution.deadline - execution.now());
+    if (
+      effectiveTool !== "diamond_pickaxe" &&
+      effectiveTool !== "netherite_pickaxe" &&
+      remainingTimeoutMs < 50_000
+    ) {
+      reject(
+        "dig_exceeds_timeout",
+        `breaking ${beforeName} at (${cellKey(position)}) with ${effectiveTool ?? "empty hand"} takes >=50000ms, exceeding the ${remainingTimeoutMs}ms mine_cell timeout bound (diamond_pickaxe or netherite_pickaxe breaks it in <10s and harvests the block)`
+      );
+    }
   }
   if (typeof bot.canDigBlock === "function") {
     let reachable: boolean;

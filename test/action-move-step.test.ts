@@ -59,6 +59,65 @@ test("move_step refuses an ungrounded body instead of inventing a jump", async (
   await adapter.shutdown();
 });
 
+test("move_step airborne settling handles knockback landing and rejects liquid or unsettled states", async (t) => {
+  for (const entry of [
+    {
+      name: "knockback arc lands within 350ms",
+      inWater: false,
+      vy: 0.35,
+      landAfterMs: 60,
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      name: "in liquid rejects immediately without settling",
+      inWater: true,
+      vy: -0.2,
+      landAfterMs: null,
+      expectStatus: "rejected",
+      expectStopReason: "not_grounded",
+    },
+    {
+      name: "unsettled airborne body rejects after 350ms",
+      inWater: false,
+      vy: 0.35,
+      landAfterMs: null,
+      expectStatus: "rejected",
+      expectStopReason: "not_grounded",
+    },
+  ]) {
+    await t.test(entry.name, async () => {
+      const blocks = [
+        ...floor({ x: 0, z: -4 }, { x: 0, z: 1 }),
+        ...(entry.inWater
+          ? [block("water", { x: 0, y: 64, z: 0 }, { boundingBox: "empty", diggable: false })]
+          : []),
+      ];
+      const transport = createActionTransport({ blocks });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.entity.onGround = false;
+      bot.entity.velocity = { x: 0, y: entry.vy, z: 0 };
+      if (entry.landAfterMs !== null) {
+        setTimeout(() => {
+          bot.entity.onGround = true;
+          bot.entity.velocity = { x: 0, y: 0, z: 0 };
+        }, entry.landAfterMs);
+      }
+
+      const result = await adapter.actions.moveStep({
+        direction: "N",
+        distance: 1,
+        maxDurationMs: 2000,
+      });
+
+      assert.equal(result.status, entry.expectStatus);
+      assert.equal(result.stopReason, entry.expectStopReason);
+      await adapter.shutdown();
+    });
+  }
+});
+
 test("move_step completes only with measured displacement and a read support", async () => {
   const transport = createActionTransport({
     blocks: floor({ x: 0, z: -4 }, { x: 0, z: 1 }),

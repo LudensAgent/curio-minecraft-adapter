@@ -122,6 +122,23 @@ test("walk_waypoints refuses an ungrounded or riding body", async () => {
   assert.equal(ungroundedBot.controls.forward, false);
   await ungroundedAdapter.shutdown();
 
+  const knockback = createActionTransport({
+    blocks: floor({ x: 0, z: 0 }, { x: 0, z: 2 }),
+  });
+  const knockbackAdapter = createActionAdapter(knockback);
+  const knockbackBot = await startActionAdapter(knockbackAdapter, knockback);
+  knockbackBot.entity.onGround = false;
+  knockbackBot.entity.velocity = { x: 0, y: 0.3, z: 0 };
+  setTimeout(() => {
+    knockbackBot.entity.onGround = true;
+    knockbackBot.entity.velocity = { x: 0, y: 0, z: 0 };
+  }, 60);
+  const settled = await knockbackAdapter.actions.walkWaypoints({
+    waypoints: feet,
+  });
+  assert.equal(settled.status, "completed");
+  await knockbackAdapter.shutdown();
+
   const riding = createActionTransport({
     blocks: floor({ x: 0, z: 0 }, { x: 0, z: 2 }),
   });

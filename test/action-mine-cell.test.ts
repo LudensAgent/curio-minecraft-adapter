@@ -326,3 +326,39 @@ test("mine_cell enforces natural 3.5-block reach and rejects occluded blocks beh
     await adapter.shutdown();
   });
 });
+
+test("mine_cell rejects obsidian breaking that exceeds the 30s action timeout bound", async (t) => {
+  for (const entry of [
+    { name: "empty hand on obsidian", blockName: "obsidian", tool: undefined, expectRejected: true },
+    { name: "stone_pickaxe on obsidian", blockName: "obsidian", tool: "stone_pickaxe", expectRejected: true },
+    { name: "iron_pickaxe on crying_obsidian", blockName: "crying_obsidian", tool: "iron_pickaxe", expectRejected: true },
+    { name: "diamond_pickaxe on obsidian", blockName: "obsidian", tool: "diamond_pickaxe", expectRejected: false },
+    { name: "netherite_pickaxe on crying_obsidian", blockName: "crying_obsidian", tool: "netherite_pickaxe", expectRejected: false },
+  ]) {
+    await t.test(entry.name, async () => {
+      const transport = createActionTransport({
+        blocks: [block(entry.blockName, TARGET)],
+        ...(entry.tool === undefined
+          ? {}
+          : { items: [{ name: entry.tool, count: 1, slot: 36 }] }),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.mineCell({
+        position: TARGET,
+        ...(entry.tool === undefined
+          ? {}
+          : { tool: { item: entry.tool, inventorySlot: 36 } }),
+      });
+      if (entry.expectRejected) {
+        assert.equal(result.status, "rejected");
+        assert.equal(result.stopReason, "dig_exceeds_timeout");
+        assert.equal(methods(bot).includes("dig"), false);
+      } else {
+        assert.equal(result.status, "completed");
+        assert.equal(methods(bot).includes("dig"), true);
+      }
+      await adapter.shutdown();
+    });
+  }
+});

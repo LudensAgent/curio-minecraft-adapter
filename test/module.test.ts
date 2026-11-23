@@ -571,3 +571,88 @@ test("module options reach the durable operation ledger", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("hurt and health bursts schedule throttled light snapshots without microtask 3D block scans", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-hurt-throttle-"));
+  const transport = createActionTransport();
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const manager = createLeaseManager(host);
+    const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+
+    let blockAtCalls = 0;
+    const originalBlockAt = bot.blockAt.bind(bot);
+    bot.blockAt = (position: { x: number; y: number; z: number }) => {
+      blockAtCalls += 1;
+      return originalBlockAt(position);
+    };
+
+    const batches: WorldObservationBatch[] = [];
+    const unsubscribe = host.subscribeObservations?.((batch) => {
+      batches.push(batch);
+    });
+    assert.ok(unsubscribe);
+    const batchesBefore = batches.length;
+    blockAtCalls = 0;
+
+    // Emit a burst of hurt + health ticks as occurs during combat knockback.
+    bot.health = 16;
+    bot.emit("entityHurt", bot.entity);
+    for (let i = 0; i < 6; i += 1) {
+      bot.health = 16 + i * 0.5;
+      bot.emit("health");
+    }
+
+    // Must not run synchronously or in a microtask before the event loop ticks.
+    await Promise.resolve();
+    assert.equal(blockAtCalls, 0, "no synchronous/microtask 3D scan on hurt/health");
+
+    await waitFor(
+      () => batches.length > batchesBefore,
+      "coalesced light snapshot after hurt burst"
+    );
+    // Light snapshots skip the 17x17x9 notable-block scan (thousands of blockAt calls).
+    assert.ok(
+      blockAtCalls < 50,
+      `expected light snapshot without 3D notable-block scan, saw ${blockAtCalls} blockAt calls`
+    );
+
+    // A full snapshot requested within the 500ms throttle window defers rather
+    // than dropping its full notable-block scan.
+    blockAtCalls = 0;
+    const lookIdentity = MODULE_IMPLEMENTATIONS.find(
+      (entry) => entry.identity.bindingKey === "minecraft-mineflayer/base/look"
+    )?.identity;
+    assert.ok(lookIdentity);
+    const lookImpl = await lease.skillAdapterPort.getBaseImplementation(
+      lookIdentity
+    );
+    assert.ok(lookImpl);
+    const lookResult = await lookImpl.invoke({
+      operationId: "op-look-deferred-full",
+      implementation: lookIdentity,
+      inputs: { yaw: 0.5, pitch: 0 },
+      reservedEffects: [],
+    });
+    assert.equal(lookResult.status, "completed");
+    await waitFor(
+      () => blockAtCalls >= 500,
+      "deferred full notable-block snapshot after action completion"
+    );
+
+    unsubscribe();
+    await lease.gameAdapterPort.shutdown?.();
+    await manager.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
