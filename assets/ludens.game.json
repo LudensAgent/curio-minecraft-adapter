@@ -2110,8 +2110,8 @@
       },
       {
         "path": "skills/base/pickup.skill.json",
-        "sha256": "sha256:0131b0140412dfeccfce504532dbd6f7016d2b970ddfa84fdbefda112bd0c9b4",
-        "bytes": 1041
+        "sha256": "sha256:9f68758c9c3723274f5e868a7359ba517c81ee3c6cdd8ab9d0d0a09dc0f95414",
+        "bytes": 1206
       },
       {
         "path": "skills/base/pillar.skill.json",

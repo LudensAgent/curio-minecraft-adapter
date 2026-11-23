@@ -3775,3 +3775,48 @@ test("feet near travel uses cell coordinates in route search to match floored ar
     coordinates: "cell",
   });
 });
+
+test("NO_PATH diagnostics report closed doors and start jump-headroom blockers", async () => {
+  // 1) Closed door blocker includes an actionable door hint.
+  const doorSpatial = createScriptedSpatial();
+  doorSpatial.setSearch(() =>
+    Object.freeze({
+      ...searchStatus("NO_PATH_IN_MEMORY"),
+      boundaries: Object.freeze([
+        {
+          from: { x: 0, y: 64, z: 0 },
+          to: { x: 1, y: 64, z: 0 },
+          status: "BLOCKED" as const,
+          reason: "collision with oak_door",
+          evidenceCells: Object.freeze([{ x: 1, y: 64, z: 0 }]),
+        },
+      ]),
+    })
+  );
+  const doorBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const doorNav = navigationFor(doorBody, doorSpatial);
+  const doorRes = await doorNav.travelTo({
+    delegationId: "door-blocked-diag",
+    target: { kind: "feet", position: { x: 3, y: 64, z: 0 } },
+    arrival: { kind: "near", radius: 1, metric: "3d" },
+  });
+  assert.equal(doorRes.status, "NO_PATH");
+  assert.match(doorRes.summary, /oak_door/);
+  assert.match(doorRes.summary, /closed door\/gate blocks walking/i);
+
+  // 2) Climbing target (target.y > feet.y) with solid ceiling at feet.y + 2 reports START_HEADROOM_BLOCKED.
+  const pitSpatial = createScriptedSpatial();
+  pitSpatial.setSearch(() => searchStatus("NO_PATH_IN_MEMORY"));
+  const pitBody = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    solid: (x, y, z) => (y <= 63) || (x === 0 && y === 66 && z === 0) || (x === 2 && y === 64 && z === 0),
+  });
+  const pitNav = navigationFor(pitBody, pitSpatial);
+  const pitRes = await pitNav.travelTo({
+    delegationId: "pit-headroom-diag",
+    target: { kind: "feet", position: { x: 2, y: 65, z: 0 } },
+    arrival: { kind: "near", radius: 1, metric: "3d" },
+  });
+  assert.equal(pitRes.status, "NO_PATH");
+  assert.match(pitRes.summary, /START_HEADROOM_BLOCKED: \(0,66,0\)/);
+});

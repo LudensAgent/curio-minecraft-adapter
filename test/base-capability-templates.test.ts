@@ -976,7 +976,7 @@ test("navigation readers mirror the coordinator's request rules", () => {
     ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, stop: { kind: "until-visible" } }, "inputs.stop.target"],
     ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, stop: { kind: "until-visible", target: "cow", maxDistance: 200 } }, "inputs.stop.maxDistance"],
     ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, unknownFrontierPolicy: "bogus" }, "inputs.unknownFrontierPolicy"],
-    ["minecraft-mineflayer/base/travel_to", { target: { kind: "reach-block", position }, arrival: { kind: "near", radius: 1 } }, "inputs.arrival.kind"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "reach-block", position }, arrival: { kind: "exact" } }, "inputs.arrival.kind"],
     ["minecraft-mineflayer/base/travel_to", { target: { kind: "reach-block", position }, arrival: { kind: "reach-block", radius: 0 } }, "inputs.arrival.radius"],
     ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "near" } }, "inputs.arrival.radius"],
     ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "exact", radius: 1 } }, "inputs.arrival.radius"],
@@ -1348,4 +1348,64 @@ test("travel_to normalizes cell+reach-block while rejecting feet+reach-block, an
     })) as { receipt: { status: string; effectsKnown: boolean } };
   assert.equal(portalFailed.receipt.status, "failed");
   assert.equal(portalFailed.receipt.effectsKnown, true);
+});
+
+test("move.travel_to normalizes reach-block target with omitted or near arrival while rejecting reach-block with exact arrival", async () => {
+  const seenRequests: Array<{ target: { kind: string }; arrival?: { kind: string; radius?: number } }> = [];
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    navigation: () =>
+      ({
+        async travelTo(req: { target: { kind: string }; arrival?: { kind: string; radius?: number } }) {
+          seenRequests.push(req);
+          return capabilityResult({
+            status: "ARRIVED",
+            stopReason: null,
+            actions: [],
+            progress: { travelledDistance: 0, remainingDistance: 0 },
+            segments: [],
+            position: { x: 0.5, y: 64, z: 0.5 },
+          });
+        },
+      }) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const travel = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to"
+  )!;
+
+  for (const tc of [
+    {
+      label: "reach-block with near arrival normalizes to reach-block arrival preserving radius",
+      inputs: {
+        target: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
+        arrival: { kind: "near", radius: 3 },
+      },
+      expectedArrival: { kind: "reach-block", radius: 3 },
+    },
+    {
+      label: "reach-block with omitted arrival defaults to reach-block arrival",
+      inputs: {
+        target: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
+      },
+      expectedArrival: { kind: "reach-block" },
+    },
+  ]) {
+    seenRequests.length = 0;
+    const res = (await travel.invoke({
+      operationId: `op-${tc.label}`,
+      inputs: tc.inputs,
+      reservedEffects: [],
+    })) as { receipt: { status: string } };
+    assert.equal(res.receipt.status, "completed", tc.label);
+    assert.equal(seenRequests[0]?.target.kind, "reach-block", tc.label);
+    assert.deepEqual(seenRequests[0]?.arrival, tc.expectedArrival, tc.label);
+  }
+
+  const badValidation = travel.validateInputs!({
+    target: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
+    arrival: { kind: "exact" },
+  });
+  assert.equal(badValidation.ok, false);
 });

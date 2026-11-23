@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Approach the exact dropped-item entity and report whether the inventory change was observed. It never chooses a different item or performs an extra collection.",
+    "description": "Approach one exact currently observed dropped-item entity and report whether the inventory change was observed. Nearby drops often auto-collect before this runs (returning drop_not_observed, which stops a skill__sequence if placed first); check inventory or run pickup standalone when needed. Never chooses a different item.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.item.pickup.input",
       "version": "1"

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { isBlockVisuallyObserved } from "../src/perception/blocks.ts";
 import {
   block,
   createActionAdapter,
@@ -482,4 +483,87 @@ test("excavate resolves a hotbar slot for fungible multi-stack floorBlock and fa
     });
     assert.equal(observedPlaceSlot, tc.expectedSlot, tc.label);
   }
+});
+
+test("gather no_observed_target reports direct-LOS scope and remembered spatial anchors, and pickup explains vanished drops", async () => {
+  const transport = createActionTransport({
+    blocks: [block("stone", { x: 0, y: 63, z: 0 })],
+  });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+  const capabilities = createMinecraftCapabilities({
+    body: adapter,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      createScope: (spaceId: string) => ({ spaceId } as never),
+      searchAnchors: async () => ({
+        anchors: [
+          {
+            category: "resource",
+            label: "coal_ore",
+            coordinates: [4, 63, 0],
+            observedAt: 1_000,
+          } as never,
+        ],
+        truncated: false,
+        diagnostics: {} as never,
+      }),
+    },
+  });
+
+  const gathered = await capabilities.gather({
+    block: "coal_ore",
+    count: 1,
+    maxRadius: 16,
+    authorization: { edit: true, maxActions: 8 },
+  });
+  assert.equal(gathered.status, "blocked");
+  assert.equal(gathered.stopReason, "no_observed_target");
+  assert.match(gathered.summary, /direct line of sight/i);
+  assert.match(gathered.summary, /previously observed in spatial memory.*\(4,63,0\)/i);
+
+  const picked = await capabilities.pickup({
+    delegationId: "pickup-vanished-1",
+    entityId: 999,
+  });
+  assert.equal(picked.status, "blocked");
+  assert.equal(picked.stopReason, "drop_not_observed");
+  assert.match(picked.summary, /auto-collected into inventory or despawned/i);
+
+  // Direct test of isBlockVisuallyObserved inset-corner sampling vs zero-xray solid wall:
+  // Eye at (1.65, 65.62, 2.5), target stone at (2, 65, 0) has dirt at (1, 65, 1) and (1, 65, 0)
+  // blocking the west face and south-face center ray (at z=2, x=1.93 hits dirt), while the
+  // south-east inset corner (2.8, 65.5, 0.98) passes through air at (2, 65, 2) -> (2, 65, 1).
+  const partialWorld = new Map<string, string>([
+    ["2,65,0", "stone"],
+    ["1,65,0", "dirt"],
+    ["1,65,1", "dirt"],
+  ]);
+  assert.equal(
+    isBlockVisuallyObserved(
+      (x, y, z) => partialWorld.get(`${x},${y},${z}`) ?? "air",
+      { x: 1.65, y: 65.62, z: 2.5 },
+      { x: 2, y: 65, z: 0 }
+    ),
+    true
+  );
+  const walledWorld = new Map<string, string>([
+    ["3,65,0", "diamond_ore"],
+    ["2,65,0", "stone"],
+    ["4,65,0", "stone"],
+    ["3,64,0", "stone"],
+    ["3,66,0", "stone"],
+    ["3,65,-1", "stone"],
+    ["3,65,1", "stone"],
+  ]);
+  assert.equal(
+    isBlockVisuallyObserved(
+      (x, y, z) => walledWorld.get(`${x},${y},${z}`) ?? "air",
+      { x: 0.5, y: 65.62, z: 0.5 },
+      { x: 3, y: 65, z: 0 }
+    ),
+    false
+  );
+
+  await adapter.shutdown();
 });

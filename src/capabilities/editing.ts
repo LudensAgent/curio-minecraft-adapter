@@ -2313,12 +2313,61 @@ export async function gather(
       if (candidates.length === 0) {
         const status: MinecraftCapabilityStatus =
           minedCells.length > 0 ? "partial" : "blocked";
+        let spatialHint = "";
+        if (
+          minedCells.length === 0 &&
+          lastBlockerMessage === null &&
+          deps.spatial?.createScope !== undefined &&
+          deps.spatial?.searchAnchors !== undefined
+        ) {
+          try {
+            const scope = deps.spatial.createScope(context.scope.dimension);
+            const remembered = await deps.spatial.searchAnchors(
+              {
+                scope,
+                query: block,
+                center: [feet.x, feet.y, feet.z],
+                limit: 24,
+              },
+              {
+                scope: {
+                  type: "agent",
+                  agentId: context.scope.ownerId ?? "minecraft-adapter",
+                },
+                spatialScope: scope,
+                ...(request.signal === undefined ? {} : { signal: request.signal }),
+              }
+            );
+            const nearby = remembered.anchors
+              .filter(
+                (anchor) =>
+                  anchor.label === block &&
+                  anchor.coordinates.length >= 3 &&
+                  distance(eye, {
+                    x: anchor.coordinates[0]!,
+                    y: anchor.coordinates[1]!,
+                    z: anchor.coordinates[2]!,
+                  }) <= maxRadius
+              )
+              .slice(0, 2)
+              .map(
+                (anchor) =>
+                  `(${Math.floor(anchor.coordinates[0]!)},${Math.floor(anchor.coordinates[1]!)},${Math.floor(anchor.coordinates[2]!)})`
+              );
+            if (nearby.length > 0) {
+              spatialHint = `; previously observed in spatial memory (not currently in direct line of sight): ${nearby.join(", ")}`;
+            }
+          } catch {
+            // Best-effort diagnostic hint only.
+          }
+        }
         return finish(
           status,
           lastBlockerReason ?? "no_observed_target",
           minedCells.length > 0
-            ? `gather mined ${minedCells.length}/${count} ${block}; no more reachable ${block} observed within ${maxRadius} blocks`
-            : lastBlockerMessage ?? `no observed ${block} found within ${maxRadius} blocks`,
+            ? `gather mined ${minedCells.length}/${count} ${block}; no more reachable ${block} in direct line of sight within ${maxRadius} blocks`
+            : lastBlockerMessage ??
+                `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${spatialHint})`,
           { block, requestedCount: count },
           lastSnap
         );

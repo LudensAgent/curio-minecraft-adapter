@@ -1980,15 +1980,34 @@ function findMineTargetOccluder(
   eye: { readonly x: number; readonly y: number; readonly z: number },
   position: MinecraftBlockPosition
 ): RayOccluder | null {
-  const candidates = [
+  const candidates: Array<{ readonly x: number; readonly y: number; readonly z: number }> = [
     { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.5 },
-    { x: position.x + 0.02, y: position.y + 0.5, z: position.z + 0.5 },
-    { x: position.x + 0.98, y: position.y + 0.5, z: position.z + 0.5 },
-    { x: position.x + 0.5, y: position.y + 0.02, z: position.z + 0.5 },
-    { x: position.x + 0.5, y: position.y + 0.98, z: position.z + 0.5 },
-    { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.02 },
-    { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.98 },
   ];
+  for (const [faceName, vec] of Object.entries(FACE_VECTORS) as Array<
+    [MinecraftBlockFace, { readonly x: number; readonly y: number; readonly z: number }]
+  >) {
+    const faceCenterX = position.x + 0.5 + 0.5 * vec.x;
+    const faceCenterY = position.y + 0.5 + 0.5 * vec.y;
+    const faceCenterZ = position.z + 0.5 + 0.5 * vec.z;
+    const signedDistance =
+      (eye.x - faceCenterX) * vec.x +
+      (eye.y - faceCenterY) * vec.y +
+      (eye.z - faceCenterZ) * vec.z;
+    // Always include the face center; also include the 4 inset face corners on
+    // faces oriented toward the eye so a grazing leaf/corner does not falsely
+    // reject an otherwise clickable block face.
+    const uvSamples =
+      signedDistance > 1e-4 ? FACE_SAMPLE_UV : ([FACE_SAMPLE_UV[0]!] as const);
+    for (const [u, w] of uvSamples) {
+      candidates.push(
+        faceName === "east" || faceName === "west"
+          ? { x: position.x + (vec.x > 0 ? 0.98 : 0.02), y: position.y + u, z: position.z + w }
+          : faceName === "up" || faceName === "down"
+            ? { x: position.x + u, y: position.y + (vec.y > 0 ? 0.98 : 0.02), z: position.z + w }
+            : { x: position.x + u, y: position.y + w, z: position.z + (vec.z > 0 ? 0.98 : 0.02) }
+      );
+    }
+  }
   let firstOccluder: RayOccluder | null = null;
   for (const point of candidates) {
     const hit = findRayOccluder(bot, eye, point, position);

@@ -190,10 +190,19 @@ function rayClearToBlock(
   return false;
 }
 
+const FACE_SAMPLE_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [0.5, 0.5],
+  [0.2, 0.2],
+  [0.2, 0.8],
+  [0.8, 0.2],
+  [0.8, 0.8],
+];
+
 /**
  * Physical line-of-sight check that prevents x-ray perception through solid
  * terrain. Uses an O(1) exposed-face prefilter followed by 3D DDA raycasts
- * from the eye position to each exposed face (closest face first).
+ * from the eye position to each exposed face (center and four inset corners,
+ * closest face first).
  */
 export function isBlockVisuallyObserved(
   readName: (x: number, y: number, z: number) => string | null,
@@ -208,9 +217,9 @@ export function isBlockVisuallyObserved(
     return true;
   }
   const exposedFaces: Array<{
-    readonly x: number;
-    readonly y: number;
-    readonly z: number;
+    readonly nx: number;
+    readonly ny: number;
+    readonly nz: number;
     readonly distSq: number;
   }> = [];
   for (const [nx, ny, nz] of FACE_NORMALS) {
@@ -220,13 +229,21 @@ export function isBlockVisuallyObserved(
     const fy = target.y + 0.5 + ny * 0.48;
     const fz = target.z + 0.5 + nz * 0.48;
     const distSq = (fx - eye.x) ** 2 + (fy - eye.y) ** 2 + (fz - eye.z) ** 2;
-    exposedFaces.push({ x: fx, y: fy, z: fz, distSq });
+    exposedFaces.push({ nx, ny, nz, distSq });
   }
   if (exposedFaces.length === 0) return false;
   exposedFaces.sort((left, right) => left.distSq - right.distSq);
   for (const face of exposedFaces) {
-    if (rayClearToBlock(readName, eye, face, target)) {
-      return true;
+    for (const [u, w] of FACE_SAMPLE_OFFSETS) {
+      const point =
+        face.nx !== 0
+          ? { x: target.x + 0.5 + face.nx * 0.48, y: target.y + u, z: target.z + w }
+          : face.ny !== 0
+            ? { x: target.x + u, y: target.y + 0.5 + face.ny * 0.48, z: target.z + w }
+            : { x: target.x + u, y: target.y + w, z: target.z + 0.5 + face.nz * 0.48 };
+      if (rayClearToBlock(readName, eye, point, target)) {
+        return true;
+      }
     }
   }
   return false;

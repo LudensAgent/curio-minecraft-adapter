@@ -100,10 +100,18 @@ export async function pickup(
     before = deps.body.captureSnapshot();
     const entity = entityById(before, request.entityId);
     if (entity === null || entity.position === null) {
-      return finish("blocked", "drop_not_observed", "the drop entity is not observed in the current capture", {
-        item: null, collected: null, pickupObserved: null,
-        position: finiteVec3(entity?.position),
-      }, before);
+      return finish(
+        "blocked",
+        "drop_not_observed",
+        `drop entity ${request.entityId} is not observed in the current capture (it may already have been auto-collected into inventory or despawned; check inventory before retrying)`,
+        {
+          item: null,
+          collected: null,
+          pickupObserved: null,
+          position: finiteVec3(entity?.position),
+        },
+        before
+      );
     }
     if (entity.item === null) {
       return finish("blocked", "drop_identity_unknown", "the observed entity has no readable dropped-item identity", {

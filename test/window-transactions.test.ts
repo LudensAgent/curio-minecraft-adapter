@@ -1095,3 +1095,20 @@ test("furnace wait_output infers compatible take_output count while keeping expl
 
   await adapter.shutdown();
 });
+
+test("out-of-reach container reports coordinates, eye distance, and 4.5-block reach limit", async () => {
+  const farFurnace = { x: 8, y: 64, z: 0 };
+  const { adapter } = await setup({
+    items: [item("oak_log", 2, 36, 17)],
+    blocks: [block("furnace", farFurnace)],
+  });
+  const res = await adapter.actions.furnace({
+    position: farFurnace,
+    steps: [{ kind: "take_output" }],
+  });
+  assert.equal(res.status, "rejected");
+  assert.equal(res.stopReason, "out_of_reach");
+  assert.match(res.summary, /furnace at \(8,64,0\)/);
+  assert.match(res.summary, /blocks from eye, beyond the 4\.5-block interaction reach/);
+  await adapter.shutdown();
+});

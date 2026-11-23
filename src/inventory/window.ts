@@ -648,10 +648,11 @@ export async function openContainer(
     y: target.position.y + 0.5,
     z: target.position.z + 0.5,
   };
-  if (eye !== null && distance(eye, center) > 4.5) {
+  const dist = eye === null ? null : distance(eye, center);
+  if (dist !== null && dist > 4.5) {
     throw new MinecraftActionRejection(
       "out_of_reach",
-      "the container is beyond the interaction reach"
+      `the ${target.expectedBlock} at (${target.position.x},${target.position.y},${target.position.z}) is ${dist.toFixed(2)} blocks from eye, beyond the 4.5-block interaction reach`
     );
   }
 

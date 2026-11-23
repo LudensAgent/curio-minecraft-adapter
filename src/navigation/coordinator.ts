@@ -132,7 +132,7 @@ const DEFAULT_REACH_RADIUS = 3.2;
 const PLAYER_EYE_HEIGHT = 1.62;
 const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
-const MAX_STOP_DETAIL_CHARS = 160;
+const MAX_STOP_DETAIL_CHARS = 220;
 
 function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
@@ -238,7 +238,12 @@ function searchStopDetail(
       primary.status === "UNSUPPORTED" &&
       primary.reason.includes("outside the requested movement kinds")
         ? " (omit allowedModes to allow walk/step/drop/jump by default)"
-        : "";
+        : primary.status === "BLOCKED" &&
+            /_(?:door|fence_gate)\b/.test(primary.reason)
+          ? primary.reason.includes("iron_door")
+            ? " (closed iron_door blocks walking; requires redstone power to open, or mine/route around)"
+            : " (closed door/gate blocks walking; interact to open it, or mine/route around)"
+          : "";
     return truncateDetail(`${primary.status}: ${primary.reason}${cellNote}${modeNote}`);
   }
   return search.reason.length > 0 ? truncateDetail(search.reason) : null;
@@ -2264,7 +2269,8 @@ export function createMinecraftNavigation(
   }
 
   function diagnoseStandingTargetCell(
-    targetPosition: MinecraftNavigationVec3
+    targetPosition: MinecraftNavigationVec3,
+    startFeet?: MinecraftNavigationVec3
   ): string | null {
     const tx = Math.floor(targetPosition.x);
     const ty = Math.floor(targetPosition.y);
@@ -2272,12 +2278,25 @@ export function createMinecraftNavigation(
     const feetCell = { x: tx, y: ty, z: tz };
     const headCell = { x: tx, y: ty + 1, z: tz };
     const supportCell = { x: tx, y: ty - 1, z: tz };
+    const checkStartJumpHeadroom =
+      startFeet !== undefined && ty > Math.floor(startFeet.y);
+    const startJumpHeadCell = checkStartJumpHeadroom
+      ? {
+          x: Math.floor(startFeet!.x),
+          y: Math.floor(startFeet!.y) + 2,
+          z: Math.floor(startFeet!.z),
+        }
+      : null;
+    const sampleCells =
+      startJumpHeadCell === null
+        ? [feetCell, headCell, supportCell]
+        : [feetCell, headCell, supportCell, startJumpHeadCell];
     let snap: MinecraftObservationSnapshot;
     try {
       snap = body.captureSnapshot({
         radius: 0,
         maxEntities: 0,
-        sampleCells: [feetCell, headCell, supportCell],
+        sampleCells,
       });
     } catch {
       return null;
@@ -2315,6 +2334,12 @@ export function createMinecraftNavigation(
     const supportBlock = blockAtCell(supportCell);
     if (supportBlock !== null && isAirLike(supportBlock)) {
       return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${supportBlock}; no solid floor beneath target feet (${tx},${ty},${tz})`;
+    }
+    if (startJumpHeadCell !== null) {
+      const jumpHeadBlock = blockAtCell(startJumpHeadCell);
+      if (jumpHeadBlock !== null && !isAirLike(jumpHeadBlock)) {
+        return `START_HEADROOM_BLOCKED: (${startJumpHeadCell.x},${startJumpHeadCell.y},${startJumpHeadCell.z}) is blocked by ${jumpHeadBlock}; climbing/jumping up from y=${Math.floor(startFeet!.y)} requires air at y=${startJumpHeadCell.y}`;
+      }
     }
     return null;
   }
@@ -3110,7 +3135,7 @@ export function createMinecraftNavigation(
             intent.kind === "travel" &&
             (intent.target.kind === "feet" || intent.target.kind === "cell")
           ) {
-            const targetDiag = diagnoseStandingTargetCell(intent.target.position);
+            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet);
             if (targetDiag !== null) {
               state.lastStopDetail = truncateDetail(targetDiag);
             }

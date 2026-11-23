@@ -325,6 +325,25 @@ test("mine_cell enforces natural 3.5-block reach and rejects occluded blocks beh
     assert.equal(methods(bot).includes("dig"), false);
     await adapter.shutdown();
   });
+
+  await t.test("allows mining a partially visible block whose face center is grazed by an adjacent leaf", async () => {
+    // Eye is at (0.5, 65.62, 0.5). Target trunk at (2, 66, 0) has a leaf at
+    // (1, 66, 0) covering its west face, while its bottom face (y=66.02) and
+    // front-lower corner are unobstructed.
+    const trunk = { x: 2, y: 66, z: 0 };
+    const transport = createActionTransport({
+      blocks: [
+        block("oak_log", trunk),
+        block("oak_leaves", { x: 1, y: 66, z: 0 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.mineCell({ position: trunk });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(methods(bot).includes("dig"), true);
+    await adapter.shutdown();
+  });
 });
 
 test("mine_cell rejects obsidian breaking that exceeds the 30s action timeout bound", async (t) => {

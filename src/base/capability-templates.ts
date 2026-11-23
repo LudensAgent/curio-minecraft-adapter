@@ -373,15 +373,24 @@ function readTravelInput(
                 }),
           };
         })();
-  const arrival =
+  const rawArrival =
     raw.arrival === undefined ? undefined : readArrival(raw.arrival, "inputs.arrival");
-  // Accept `{ target: { kind: "cell" }, arrival: { kind: "reach-block" } }` by
-  // normalizing the target kind to `"reach-block"` so block-interaction trips
-  // work seamlessly, while still rejecting mismatched reach-block targets.
+  // Normalize compatible block-interaction pairings so callers do not trip on
+  // redundant pair syntax:
+  //   - `{ target: { kind: "cell" }, arrival: { kind: "reach-block" } }` -> target.kind = "reach-block"
+  //   - `{ target: { kind: "reach-block" }, arrival: undefined | { kind: "near", radius } }` -> arrival.kind = "reach-block"
   const normalizedTargetKind =
-    target.kind === "cell" && arrival?.kind === "reach-block"
+    target.kind === "cell" && rawArrival?.kind === "reach-block"
       ? "reach-block"
       : target.kind;
+  const arrival: ArrivalInput | undefined =
+    normalizedTargetKind === "reach-block" &&
+    (rawArrival === undefined || rawArrival.kind === "near")
+      ? {
+          kind: "reach-block",
+          ...(rawArrival?.radius === undefined ? {} : { radius: rawArrival.radius }),
+        }
+      : rawArrival;
   if ((normalizedTargetKind === "reach-block") !== (arrival?.kind === "reach-block")) {
     inputFail(
       "inputs.arrival.kind",
