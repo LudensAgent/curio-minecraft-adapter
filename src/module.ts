@@ -124,6 +124,7 @@ import {
   ingestVisionBatch,
 } from "./spatial/memory.ts";
 import type { MinecraftSpatialVisionIngestReport } from "./spatial/types.ts";
+import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "./blueprint-design.ts";
 
 export const MINECRAFT_MODULE_ID = "@ludens/minecraft-adapter";
 export const MINECRAFT_RUNTIME_VERSION = minecraftAdapterManifest.extensionVersion;
@@ -2161,6 +2162,7 @@ export function createMinecraftAdapterModule(
     ],
     ...(spatial
       ? {
+          blueprintDesign: MINECRAFT_BLUEPRINT_DESIGN_SPEC,
           spatialFor: ({
             environment,
             dimension,
