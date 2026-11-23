@@ -691,7 +691,8 @@ function eventEntityFact(
   if (
     fact.type === "object" ||
     fact.name === "item" ||
-    fact.name === "experience_orb"
+    fact.name === "experience_orb" ||
+    fact.name === "falling_block"
   ) {
     return null;
   }

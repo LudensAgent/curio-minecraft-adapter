@@ -223,6 +223,18 @@ test("entity and hurt facts are bounded, self-excluding and radius-scoped", asyn
     type: "other",
     position: { x: 1.5, y: 64, z: 0.5 },
   });
+  bot.emit("entitySpawn", {
+    id: 12,
+    name: "falling_block",
+    type: "other",
+    position: { x: 1.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entityGone", {
+    id: 12,
+    name: "falling_block",
+    type: "other",
+    position: { x: 1.5, y: 64, z: 0.5 },
+  });
   bot.emit("entityGone", {
     id: 7,
     name: "zombie",
