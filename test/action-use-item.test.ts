@@ -272,3 +272,71 @@ test("use_item_hold reports completed when consuming the last item in a stack", 
   ]);
   await adapter.shutdown();
 });
+
+test("use_item and interact confirm crop planted in cell above farmland", async () => {
+  const farmlandPos = { x: 2, y: 63, z: 0 };
+  const cropPos = { x: 2, y: 64, z: 0 };
+  const transport = useTransport({
+    items: [{ name: "wheat_seeds", count: 4, slot: 36 }],
+    blocks: [
+      {
+        name: "farmland",
+        position: farmlandPos,
+        stateId: 10,
+        diggable: true,
+        boundingBox: "block",
+        props: { moisture: 7 },
+      },
+      {
+        name: "air",
+        position: cropPos,
+        stateId: 0,
+        diggable: false,
+        boundingBox: "empty",
+        props: {},
+      },
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.activateBlock = async (block: { position: { x: number; y: number; z: number } }) => {
+    bot.calls.push({ method: "activateBlock", args: [block.position] });
+    // Planting wheat_seeds on farmland leaves farmland unchanged and places wheat at y+1.
+    bot.setBlock({
+      name: "wheat",
+      position: cropPos,
+      stateId: 20,
+      diggable: true,
+      boundingBox: "empty",
+      props: { age: 0 },
+    });
+    const stack = bot.items.find((entry) => entry.name === "wheat_seeds");
+    if (stack) stack.count -= 1;
+  };
+
+  const useResult = await adapter.actions.useItem({
+    item: "wheat_seeds",
+    inventorySlot: 36,
+    target: { kind: "block", position: farmlandPos },
+  });
+  assert.equal(useResult.status, "completed", useResult.summary);
+  assert.equal(useResult.observedOutcome, "confirmed");
+
+  // Reset crop cell and confirm block interact also detects y+1 crop placement.
+  bot.setBlock({
+    name: "air",
+    position: cropPos,
+    stateId: 0,
+    diggable: false,
+    boundingBox: "empty",
+    props: {},
+  });
+  const interactResult = await adapter.actions.interact({
+    item: "wheat_seeds",
+    inventorySlot: 36,
+    target: { kind: "block", position: farmlandPos },
+  });
+  assert.equal(interactResult.status, "completed", interactResult.summary);
+  assert.equal(interactResult.observedOutcome, "confirmed");
+  await adapter.shutdown();
+});

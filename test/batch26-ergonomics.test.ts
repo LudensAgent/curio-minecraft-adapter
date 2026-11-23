@@ -2121,6 +2121,9 @@ test("Batch 36: non-DDA local_sensor navigation scans never index buried ores as
       ["coal_ore"],
       "only physically line-of-sight current_view ores may be indexed as anchors"
     );
+    const summary = spatial.readSummary("overworld");
+    assert.equal(summary.initialized, true);
+    assert.equal(summary.resources, 1);
 
     // 2) Mining the visible coal_ore (local_sensor air readback) still revokes the tracked anchor.
     await spatial.ingestSnapshot({

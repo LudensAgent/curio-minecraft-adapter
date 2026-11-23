@@ -3595,6 +3595,12 @@ export async function executeInteract(
       expected: target.expectedBlock ?? name,
     });
     const beforeSignature = blockSignature(read.block);
+    const abovePosition = { x: position.x, y: position.y + 1, z: position.z };
+    const aboveBeforeRead = readBlock(bot, abovePosition);
+    const aboveBeforeSignature =
+      aboveBeforeRead.status === "observed"
+        ? blockSignature(aboveBeforeRead.block)
+        : null;
     const observedBefore = Object.freeze({
       kind: "block.identity",
       target: cellKey(position),
@@ -3660,10 +3666,22 @@ export async function executeInteract(
           if (currentWindow !== null && currentWindow !== beforeWindow) {
             return true;
           }
-          return (
+          if (
             current.status === "observed" &&
             blockSignature(current.block) !== beforeSignature
-          );
+          ) {
+            return true;
+          }
+          if (aboveBeforeSignature !== null) {
+            const aboveNow = readBlock(bot, abovePosition);
+            if (
+              aboveNow.status === "observed" &&
+              blockSignature(aboveNow.block) !== aboveBeforeSignature
+            ) {
+              return true;
+            }
+          }
+          return false;
         },
         700
       );
@@ -3684,8 +3702,16 @@ export async function executeInteract(
     }
     const afterRead = readBlock(bot, position);
     const afterBlock = afterRead.status === "observed" ? afterRead.block : null;
+    const aboveAfterRead =
+      aboveBeforeSignature !== null ? readBlock(bot, abovePosition) : null;
+    const aboveBlockChanged =
+      aboveBeforeSignature !== null &&
+      aboveAfterRead !== null &&
+      aboveAfterRead.status === "observed" &&
+      blockSignature(aboveAfterRead.block) !== aboveBeforeSignature;
     const blockChanged =
-      afterRead.status === "observed" && blockSignature(afterBlock) !== beforeSignature;
+      (afterRead.status === "observed" && blockSignature(afterBlock) !== beforeSignature) ||
+      aboveBlockChanged;
     const changed = blockChanged || windowOpened;
     const afterItems = countSignature(bot);
     const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
@@ -3975,6 +4001,16 @@ export async function executeUseItem(
   }
 
   const beforeSignature = block === null ? null : blockSignature(block);
+  const abovePosition =
+    blockPosition === null
+      ? null
+      : { x: blockPosition.x, y: blockPosition.y + 1, z: blockPosition.z };
+  const aboveBeforeRead =
+    abovePosition === null ? null : readBlock(bot, abovePosition);
+  const aboveBeforeSignature =
+    aboveBeforeRead !== null && aboveBeforeRead.status === "observed"
+      ? blockSignature(aboveBeforeRead.block)
+      : null;
   execution.markStarted();
   execution.checkContext();
   const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
@@ -4068,7 +4104,19 @@ export async function executeUseItem(
         execution,
         () => {
           const read = readBlock(bot, useTargetPosition);
-          return read.status === "observed" && blockSignature(read.block) !== beforeSignature;
+          if (read.status === "observed" && blockSignature(read.block) !== beforeSignature) {
+            return true;
+          }
+          if (abovePosition !== null && aboveBeforeSignature !== null) {
+            const aboveNow = readBlock(bot, abovePosition);
+            if (
+              aboveNow.status === "observed" &&
+              blockSignature(aboveNow.block) !== aboveBeforeSignature
+            ) {
+              return true;
+            }
+          }
+          return false;
         },
         700
       );

@@ -68,6 +68,17 @@ export interface SpatialAnchorSearchResult {
   readonly truncated: boolean;
   readonly diagnostics: ResourceDiagnostics;
 }
+
+export interface MinecraftSpatialMemorySummary {
+  readonly initialized: boolean;
+  readonly dim: string;
+  readonly residentSections: number;
+  readonly restoredVoxelBaseline: boolean;
+  readonly stationsAndPlaces: number;
+  readonly containers: number;
+  readonly resources: number;
+  readonly hasRestoredFacts: boolean;
+}
 import { SPATIAL_FACTS_LIMITS } from "@ludens/cognitive-resources/spatial/contracts";
 
 import type { MinecraftActionResult } from "../actions/types.ts";
@@ -183,6 +194,8 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
     readonly after?: string;
   }): MinecraftSpatialContainerAnchorPage;
   readDiagnostics(): MinecraftSpatialDiagnostics;
+  /** Lightweight synchronous summary of recorded spatial memory for one dimension. */
+  readSummary(dim: string): MinecraftSpatialMemorySummary;
   /** B09: bounded candidate search on this owner's map; never executable. */
   searchRouteCandidate(
     request: MinecraftRouteSearchRequest
@@ -1960,6 +1973,41 @@ export function createMinecraftSpatialMemory(
     });
   }
 
+  function readSummary(dim: string): MinecraftSpatialMemorySummary {
+    if (lifecycle !== "open" || session === null) {
+      return Object.freeze({
+        initialized: false,
+        dim,
+        residentSections: 0,
+        restoredVoxelBaseline: false,
+        stationsAndPlaces: 0,
+        containers: 0,
+        resources: 0,
+        hasRestoredFacts: false,
+      });
+    }
+    const persistence = session.getPersistenceState();
+    const residentSections = session.voxel.residentSize().sections;
+    const restoredVoxelBaseline = persistence.voxelBaselineCheckpointId !== null;
+    const places = session.facts.places({ dim, includeGone: false, limit: 500 }).items;
+    const containers = session.facts.containers({ dim, includeGone: false, limit: 500 }).items;
+    const resources = session.facts.resources({ dim, includeGone: false, limit: 500 }).items;
+    const hasRestoredFacts =
+      places.some((item) => item.source.sessionId !== sessionId) ||
+      containers.some((item) => item.source.sessionId !== sessionId) ||
+      resources.some((item) => item.source.sessionId !== sessionId);
+    return Object.freeze({
+      initialized: true,
+      dim,
+      residentSections,
+      restoredVoxelBaseline,
+      stationsAndPlaces: places.length,
+      containers: containers.length,
+      resources: resources.length,
+      hasRestoredFacts,
+    });
+  }
+
   const memory: MinecraftSpatialMemory = {
     initialize,
     checkpoint,
@@ -1970,6 +2018,7 @@ export function createMinecraftSpatialMemory(
     ingestContainerFact,
     readContainerAnchors,
     readDiagnostics,
+    readSummary,
     searchRouteCandidate: (request) => searchRouteCandidate(runtime(), request),
     verifyRouteTransition: (request) =>
       verifyRouteTransition(runtime(), request),
@@ -2106,13 +2155,10 @@ export function createMinecraftSpatialMemory(
           diagnostics: EMPTY_DIAGNOSTICS,
         });
       }
+      const activeSession = session;
       const dim = query.scope.spaceId;
       const limit = clampi(query.limit ?? 24, 1, 64);
       const tokens = anchorTokens(query.query);
-      const candidates: Array<{
-        readonly fact: SpatialAnchorFact;
-        readonly distSq: number;
-      }> = [];
       const center =
         query.center !== undefined && query.center.length >= 3
           ? query.center
@@ -2129,77 +2175,89 @@ export function createMinecraftSpatialMemory(
         const haystack = `${label} ${category}`.toLowerCase();
         return tokens.some((token) => haystack.includes(token));
       };
-      const containerPosKeys = new Set<string>();
-      for (const container of session.facts.containers({
-        dim,
-        includeGone: false,
-        limit: 500,
-      }).items) {
-        const label = container.externalRef.split("@")[0] || "container";
-        containerPosKeys.add(`${container.pos.x},${container.pos.y},${container.pos.z}`);
-        if (!matchesTokens(`${label} ${container.externalRef}`, "container")) {
-          continue;
+      const collectCandidates = (filterByTokens: boolean) => {
+        const list: Array<{
+          readonly fact: SpatialAnchorFact;
+          readonly distSq: number;
+          readonly priority: number;
+        }> = [];
+        const containerPosKeys = new Set<string>();
+        for (const container of activeSession.facts.containers({
+          dim,
+          includeGone: false,
+          limit: 500,
+        }).items) {
+          const label = container.externalRef.split("@")[0] || "container";
+          containerPosKeys.add(`${container.pos.x},${container.pos.y},${container.pos.z}`);
+          if (filterByTokens && !matchesTokens(`${label} ${container.externalRef}`, "container")) {
+            continue;
+          }
+          list.push({
+            fact: Object.freeze({
+              id: container.id,
+              category: "container" as const,
+              label,
+              coordinates: Object.freeze([
+                container.pos.x,
+                container.pos.y,
+                container.pos.z,
+              ]),
+              observedAt: container.observedAt,
+              stale: container.source.sessionId !== sessionId,
+            }),
+            distSq: distSqTo(container.pos.x, container.pos.y, container.pos.z),
+            priority: 0,
+          });
         }
-        candidates.push({
-          fact: Object.freeze({
-            id: container.id,
-            category: "container" as const,
-            label,
-            coordinates: Object.freeze([
-              container.pos.x,
-              container.pos.y,
-              container.pos.z,
-            ]),
-            observedAt: container.observedAt,
-            stale: container.source.sessionId !== sessionId,
-          }),
-          distSq: distSqTo(container.pos.x, container.pos.y, container.pos.z),
-        });
-      }
-      for (const place of session.facts.places({
-        dim,
-        includeGone: false,
-        limit: 500,
-      }).items) {
-        if (place.location.kind !== "exact") continue;
-        const { x, y, z } = place.location.pos;
-        const category = place.kind === "station" ? "station" : "place";
-        if (containerPosKeys.has(`${x},${y},${z}`) && STATION_BLOCKS.has(place.label) && isContainerAnchorBlock(place.label)) {
-          // Already surfaced as a container anchor (e.g. furnace); avoid duplicate row.
-          continue;
+        for (const place of activeSession.facts.places({
+          dim,
+          includeGone: false,
+          limit: 500,
+        }).items) {
+          if (place.location.kind !== "exact") continue;
+          const { x, y, z } = place.location.pos;
+          const category = place.kind === "station" ? "station" : "place";
+          if (containerPosKeys.has(`${x},${y},${z}`) && STATION_BLOCKS.has(place.label) && isContainerAnchorBlock(place.label)) {
+            // Already surfaced as a container anchor (e.g. furnace); avoid duplicate row.
+            continue;
+          }
+          if (filterByTokens && !matchesTokens(place.label, `${category} ${place.kind}`)) continue;
+          list.push({
+            fact: Object.freeze({
+              id: place.id,
+              category,
+              label: place.label,
+              coordinates: Object.freeze([x, y, z]),
+              observedAt: place.observedAt,
+              stale: place.source.sessionId !== sessionId,
+            }),
+            distSq: distSqTo(x, y, z),
+            priority: 0,
+          });
         }
-        if (!matchesTokens(place.label, `${category} ${place.kind}`)) continue;
-        candidates.push({
-          fact: Object.freeze({
-            id: place.id,
-            category,
-            label: place.label,
-            coordinates: Object.freeze([x, y, z]),
-            observedAt: place.observedAt,
-            stale: place.source.sessionId !== sessionId,
-          }),
-          distSq: distSqTo(x, y, z),
-        });
-      }
-      for (const resource of session.facts.resources({
-        dim,
-        includeGone: false,
-        limit: 500,
-      }).items) {
-        if (!matchesTokens(resource.label, "resource")) continue;
-        const { x, y, z } = resource.sourceCell;
-        candidates.push({
-          fact: Object.freeze({
-            id: resource.id,
-            category: "resource" as const,
-            label: resource.label,
-            coordinates: Object.freeze([x, y, z]),
-            observedAt: resource.observedAt,
-            stale: resource.source.sessionId !== sessionId,
-          }),
-          distSq: distSqTo(x, y, z),
-        });
-      }
+        for (const resource of activeSession.facts.resources({
+          dim,
+          includeGone: false,
+          limit: 500,
+        }).items) {
+          if (filterByTokens && !matchesTokens(resource.label, "resource")) continue;
+          const { x, y, z } = resource.sourceCell;
+          list.push({
+            fact: Object.freeze({
+              id: resource.id,
+              category: "resource" as const,
+              label: resource.label,
+              coordinates: Object.freeze([x, y, z]),
+              observedAt: resource.observedAt,
+              stale: resource.source.sessionId !== sessionId,
+            }),
+            distSq: distSqTo(x, y, z),
+            priority: 1,
+          });
+        }
+        return list;
+      };
+      let candidates = collectCandidates(true);
       candidates.sort((left, right) => {
         if (left.fact.stale !== right.fact.stale) {
           return left.fact.stale ? 1 : -1;

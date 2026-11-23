@@ -1711,41 +1711,83 @@ class Host implements MinecraftAdapterHost {
    */
   readRunObservations(): readonly AdapterRunObservation[] {
     const summary = this.readPerceptionSummary();
-    if (!summary.enabled) return [];
     const observations: AdapterRunObservation[] = [];
-    if (
-      (summary.entityStatus === "fresh" ||
-        summary.entityStatus === "partial") &&
-      summary.entities.length > 0
-    ) {
-      const coverage =
-        summary.entityStatus === "partial" ? " (partial coverage)" : "";
-      observations.push(
-        Object.freeze({
-          id: `minecraft:entities:${summary.capturedAt}`,
-          summary: `Seen entities${coverage}: ${summary.entities
-            .map(formatEntityObservation)
-            .join("; ")}`,
-          observedAt: Math.min(
-            ...summary.entities.map((entity) => entity.observedAt)
-          ),
-          source: MINECRAFT_ADAPTER_ID,
-        })
-      );
+    if (summary.enabled) {
+      if (
+        (summary.entityStatus === "fresh" ||
+          summary.entityStatus === "partial") &&
+        summary.entities.length > 0
+      ) {
+        const coverage =
+          summary.entityStatus === "partial" ? " (partial coverage)" : "";
+        observations.push(
+          Object.freeze({
+            id: `minecraft:entities:${summary.capturedAt}`,
+            summary: `Seen entities${coverage}: ${summary.entities
+              .map(formatEntityObservation)
+              .join("; ")}`,
+            observedAt: Math.min(
+              ...summary.entities.map((entity) => entity.observedAt)
+            ),
+            source: MINECRAFT_ADAPTER_ID,
+          })
+        );
+      }
+      if (summary.soundStatus === "fresh" && summary.sounds.length > 0) {
+        observations.push(
+          Object.freeze({
+            id: `minecraft:sounds:${summary.capturedAt}`,
+            summary: `Heard protocol sounds: ${summary.sounds
+              .map(formatSoundObservation)
+              .join("; ")}`,
+            observedAt:
+              summary.capturedAt -
+              Math.min(...summary.sounds.map((sound) => sound.ageMs)),
+            source: MINECRAFT_ADAPTER_ID,
+          })
+        );
+      }
     }
-    if (summary.soundStatus === "fresh" && summary.sounds.length > 0) {
-      observations.push(
-        Object.freeze({
-          id: `minecraft:sounds:${summary.capturedAt}`,
-          summary: `Heard protocol sounds: ${summary.sounds
-            .map(formatSoundObservation)
-            .join("; ")}`,
-          observedAt:
-            summary.capturedAt -
-            Math.min(...summary.sounds.map((sound) => sound.ageMs)),
-          source: MINECRAFT_ADAPTER_ID,
-        })
-      );
+    if (this.spatial !== undefined && this.spatialReady && this.connected) {
+      const dim = this.owner.readEnvironmentIdentity().dimension;
+      if (dim !== "unknown") {
+        const spatialSummary = this.spatial.readSummary(dim);
+        const hasRecordedMemory =
+          spatialSummary.restoredVoxelBaseline ||
+          spatialSummary.stationsAndPlaces > 0 ||
+          spatialSummary.containers > 0 ||
+          spatialSummary.resources > 0;
+        if (spatialSummary.initialized && hasRecordedMemory) {
+          const parts: string[] = [];
+          if (spatialSummary.restoredVoxelBaseline) {
+            parts.push("persisted voxel map restored");
+          }
+          if (spatialSummary.residentSections > 0) {
+            parts.push(`${spatialSummary.residentSections} resident sections`);
+          }
+          if (spatialSummary.stationsAndPlaces > 0) {
+            parts.push(`${spatialSummary.stationsAndPlaces} stations/places`);
+          }
+          if (spatialSummary.containers > 0) {
+            parts.push(`${spatialSummary.containers} containers`);
+          }
+          if (spatialSummary.resources > 0) {
+            parts.push(`${spatialSummary.resources} resources`);
+          }
+          const freshnessNote =
+            spatialSummary.restoredVoxelBaseline || spatialSummary.hasRestoredFacts
+              ? "remembered/restored facts may be stale until re-observed; "
+              : "";
+          observations.push(
+            Object.freeze({
+              id: `minecraft:spatial_memory:${dim}`,
+              summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/voxels on demand via resource__query source="spatial" or spatial.query)`,
+              observedAt: this.clock(),
+              source: MINECRAFT_ADAPTER_ID,
+            })
+          );
+        }
+      }
     }
     return Object.freeze(observations);
   }

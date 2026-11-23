@@ -720,6 +720,20 @@ function selfStatusSummaryObservation(
         name === "barrel" ||
         name === "lava" ||
         name === "water" ||
+        name === "grass" ||
+        name === "short_grass" ||
+        name === "tall_grass" ||
+        name === "fern" ||
+        name === "large_fern" ||
+        name === "farmland" ||
+        name === "wheat" ||
+        name === "carrots" ||
+        name === "potatoes" ||
+        name === "beetroots" ||
+        name === "sugar_cane" ||
+        name === "pumpkin" ||
+        name === "melon" ||
+        name === "hay_block" ||
         name === "ancient_debris" ||
         name === "obsidian" ||
         name === "nether_portal" ||
@@ -761,7 +775,7 @@ function selfStatusSummaryObservation(
           }
         }
         const entries = sortedNotables
-          .slice(0, 6)
+          .slice(0, 8)
           .map(([name, info]) => {
             const rel = relativeBearingTag(position, {
               x: info.x + 0.5,
