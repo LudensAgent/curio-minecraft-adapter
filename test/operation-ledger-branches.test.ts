@@ -780,7 +780,8 @@ test("a result write conflict with no competing result stays unknown", async () 
   let updates = 0;
   store.update = async (record, expectedVersion) => {
     updates += 1;
-    if (updates === 2) return { kind: "conflict" as const };
+    // Every terminal-write attempt conflicts while no competing result exists.
+    if (updates >= 2) return { kind: "conflict" as const };
     return originalUpdate(record, expectedVersion);
   };
   const result = await subject.invoke({ operationId: "op-lost", ...INVOKE }, async () =>
@@ -788,6 +789,24 @@ test("a result write conflict with no competing result stays unknown", async () 
   );
   assert.equal(result.status, "unknown");
   assert.equal(result.error?.code, "ledger_write_failed");
+  assert.equal(updates, 4);
+});
+
+test("a transient result write conflict retries without losing the receipt", async () => {
+  const store = new MemoryStore();
+  const subject = ledger(store);
+  const originalUpdate = store.update.bind(store);
+  let updates = 0;
+  store.update = async (record, expectedVersion) => {
+    updates += 1;
+    if (updates === 2) return { kind: "conflict" as const };
+    return originalUpdate(record, expectedVersion);
+  };
+  const result = await subject.invoke({ operationId: "op-retry", ...INVOKE }, async () =>
+    receipt()
+  );
+  assert.equal(result.status, "completed");
+  assert.equal(updates, 3);
 });
 
 test("long summaries and rich evidence stay bounded and attributed", async () => {

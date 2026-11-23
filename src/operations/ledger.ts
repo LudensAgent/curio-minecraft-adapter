@@ -15,6 +15,9 @@ import type {
   AdapterEffectSettleRequest,
   AdapterOperationEvidence,
   AdapterOperationLookup,
+  AdapterOperationProgress,
+  AdapterOperationProgressReplay,
+  AdapterOperationProgressReplayRequest,
   AdapterOperationResult,
   AdapterOperationStatus,
   BaseImplementationIdentity,
@@ -31,10 +34,16 @@ import {
   type NormalizedOperationInputs,
 } from "./identity.ts";
 import {
+  MAX_ACCEPTED_PROGRESS_EVENTS,
+  MAX_ACCEPTED_PROGRESS_STAGE_BYTES,
+  MAX_ACCEPTED_PROGRESS_SUMMARY_BYTES,
   OPERATION_LEDGER_FORMAT,
   OPERATION_LEDGER_SCHEMA_VERSION,
   type MinecraftOperationConsumption,
   type MinecraftOperationEvidenceRef,
+  type MinecraftOperationPhase,
+  type MinecraftOperationProgressEvent,
+  type MinecraftOperationProgressHistory,
   type MinecraftOperationRecord,
   type MinecraftOperationStore,
   type MinecraftOperationWorld,
@@ -44,6 +53,90 @@ export const BLOCK_EDIT_EFFECT_KEY = "block:edit";
 
 const MAX_DIAGNOSTICS = 16;
 const MAX_SUMMARY_CHARS = 1_024;
+const MAX_KNOWN_OPERATIONS = 1_024;
+const DEFAULT_PROGRESS_REPLAY_LIMIT = 32;
+const MAX_PROGRESS_REPLAY_LIMIT = 64;
+// A cursor embeds the operation id. Raw bytes alone do not bound it (JSON
+// escaping can expand them), so operationIdTooLong also checks the encoded
+// worst-case cursor against this limit.
+const MAX_PROGRESS_REPLAY_CURSOR_BYTES = 512;
+const MAX_OPERATION_ID_BYTES = 256;
+const PROGRESS_REPLAY_CURSOR_VERSION = 1;
+
+interface ProgressReplayCursor {
+  readonly operationId: string;
+  readonly afterSequence: number;
+}
+
+/** Opaque, operation-bound continuation cursor for progress replay. */
+function encodeProgressReplayCursor(
+  operationId: string,
+  afterSequence: number
+): string {
+  return Buffer.from(
+    JSON.stringify({
+      v: PROGRESS_REPLAY_CURSOR_VERSION,
+      operationId,
+      afterSequence,
+    }),
+    "utf8"
+  ).toString("base64url");
+}
+
+function decodeProgressReplayCursor(
+  cursor: string
+): ProgressReplayCursor | { readonly error: string } {
+  // Bound the input before decoding: an oversized cursor must not allocate a
+  // large buffer just to be rejected.
+  if (
+    Buffer.byteLength(cursor, "utf8") > MAX_PROGRESS_REPLAY_CURSOR_BYTES
+  ) {
+    return { error: "the cursor is too long" };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+  } catch {
+    return { error: "the cursor is malformed" };
+  }
+  if (typeof value !== "object" || value === null) {
+    return { error: "the cursor is malformed" };
+  }
+  const record = value as Record<string, unknown>;
+  if (record.v !== PROGRESS_REPLAY_CURSOR_VERSION) {
+    return { error: "the cursor uses an unsupported version" };
+  }
+  if (
+    typeof record.operationId !== "string" ||
+    record.operationId.length === 0 ||
+    operationIdTooLong(record.operationId) ||
+    !Number.isInteger(record.afterSequence) ||
+    (record.afterSequence as number) < 0
+  ) {
+    return { error: "the cursor is malformed" };
+  }
+  return {
+    operationId: record.operationId,
+    afterSequence: record.afterSequence as number,
+  };
+}
+
+/** Contract-shaped projection shared by subscription and replay. */
+export function toAdapterProgress(
+  operationId: string,
+  event: MinecraftOperationProgressEvent
+): AdapterOperationProgress {
+  return {
+    operationId,
+    sequence: event.sequence,
+    eventId: event.eventId,
+    occurredAt: event.occurredAt,
+    environmentRevision: event.environmentRevision,
+    ...(event.stage === undefined ? {} : { stage: event.stage }),
+    ...(event.fraction === undefined ? {} : { fraction: event.fraction }),
+    summary: event.summary,
+  };
+}
 
 export interface MinecraftOperationLedgerOptions {
   readonly store: MinecraftOperationStore;
@@ -60,7 +153,10 @@ export interface MinecraftOperationLedgerOptions {
   /**
    * Trusted composition context. `null` means the composition did not supply
    * a verifiable cross-process world identity and generation; persistent L4
-   * dispatch then fails closed while local B05 actions keep working.
+   * dispatch then fails closed while local B05 actions keep working. A reader
+   * that throws is treated as unavailable: dispatch/lookup calls propagate a
+   * failure, while a progress report converts it into the same unverifiable
+   * rejection and records a diagnostic.
    */
   readonly readWorld: () => MinecraftOperationWorld | null;
   readonly now: () => number;
@@ -69,6 +165,22 @@ export interface MinecraftOperationLedgerOptions {
    * binding-scoped dispatch budget, not an inventory lock.
    */
   readonly effectLimits?: readonly AdapterEffectDeclaration[];
+  /**
+   * Per-operation progress history cap. Defaults to 32 and is clamped to the
+   * store's accepted maximum.
+   */
+  readonly progressHistoryLimit?: number;
+  /**
+   * Per-event summary cap in UTF-8 bytes. Defaults to 512 and is clamped to
+   * the store's accepted maximum.
+   */
+  readonly maxProgressSummaryBytes?: number;
+}
+
+export interface MinecraftOperationReportProgressInput {
+  readonly stage?: string;
+  readonly fraction?: number;
+  readonly summary: string;
 }
 
 export interface MinecraftOperationInvokeInput {
@@ -83,6 +195,13 @@ export interface MinecraftOperationInvokeInput {
 export interface MinecraftOperationRunSnapshot {
   readonly inputs: Readonly<Record<string, MinecraftOperationJson>>;
   readonly reservedEffects: readonly AdapterEffectDeclaration[];
+  /**
+   * Report one genuinely completed sub-step for the current operation. The
+   * ledger assigns sequence/eventId and persists before notifying.
+   */
+  readonly reportProgress: (
+    input: MinecraftOperationReportProgressInput,
+  ) => Promise<MinecraftOperationProgressEvent>;
 }
 
 /**
@@ -111,10 +230,79 @@ export interface MinecraftOperationLedger {
   ): Promise<AdapterOperationResult>;
   lookup(operationId: string, signal?: AbortSignal): Promise<AdapterOperationLookup>;
   settle(request: AdapterEffectSettleRequest): Promise<void>;
+  /** Operation-scoped ordinary progress. Unsubscribe is idempotent. */
+  subscribeProgress(
+    operationId: string,
+    listener: (event: MinecraftOperationProgressEvent) => void
+  ): () => void;
+  /**
+   * Bounded, read-only replay of persisted progress. It never dispatches,
+   * changes the record, or synthesizes events; retention gaps are reported.
+   */
+  readProgress(
+    request: AdapterOperationProgressReplayRequest,
+    signal?: AbortSignal
+  ): Promise<AdapterOperationProgressReplay>;
+}
+
+/**
+ * An id must be bounded in two ways: a raw sanity bound, and the serialized
+ * form of its worst-case replay cursor. JSON escaping (quotes, backslashes,
+ * control characters, lone surrogates) can expand a 256-byte id far beyond
+ * 512 cursor bytes, so checking raw bytes alone could emit a nextCursor that
+ * the decoder then rejects.
+ */
+function operationIdTooLong(operationId: string): boolean {
+  return (
+    Buffer.byteLength(operationId, "utf8") > MAX_OPERATION_ID_BYTES ||
+    Buffer.byteLength(
+      encodeProgressReplayCursor(operationId, Number.MAX_SAFE_INTEGER),
+      "utf8"
+    ) > MAX_PROGRESS_REPLAY_CURSOR_BYTES
+  );
 }
 
 function truncate(text: string, max = MAX_SUMMARY_CHARS): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** Byte-bounded truncation that never splits a surrogate pair. */
+function truncateBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let kept = "";
+  let used = 0;
+  for (const character of text) {
+    const size = Buffer.byteLength(character, "utf8");
+    if (used + size + 3 > maxBytes) break;
+    kept += character;
+    used += size;
+  }
+  return `${kept}…`;
+}
+
+/**
+ * A configured bound outside `[min, max]` falls back instead of producing a
+ * record the reader would reject or a truncation that cannot fit its marker.
+ */
+function boundedCount(
+  value: number | undefined,
+  fallback: number,
+  max: number,
+  min = 1
+): number {
+  return value !== undefined && Number.isInteger(value) && value >= min
+    ? Math.min(value, max)
+    : fallback;
+}
+
+function isTerminalPhase(phase: MinecraftOperationPhase): boolean {
+  return (
+    phase === "completed" ||
+    phase === "rejected" ||
+    phase === "failed" ||
+    phase === "cancelled" ||
+    phase === "unknown"
+  );
 }
 
 function sameWorld(
@@ -133,6 +321,25 @@ function sameBinding(
   right: ExecutionBindingRef
 ): boolean {
   return left.portId === right.portId && left.scopeId === right.scopeId;
+}
+
+/**
+ * The full environment snapshot a progress event may be attributed to. A
+ * progress report is accepted only while the process still observes exactly
+ * the world the operation was admitted into; a world identity, generation,
+ * character, dimension, epoch, revision or owner change closes the stream.
+ */
+function sameProgressEnvironment(
+  admitted: MinecraftOperationWorld,
+  current: MinecraftOperationWorld
+): boolean {
+  return (
+    sameWorld(admitted, current) &&
+    admitted.dimension === current.dimension &&
+    admitted.sourceEpoch === current.sourceEpoch &&
+    admitted.environmentRevision === current.environmentRevision &&
+    admitted.ownerId === current.ownerId
+  );
 }
 
 function deepFreezeJson<T>(value: T): T {
@@ -319,6 +526,236 @@ export function createMinecraftOperationLedger(
       (candidate) => candidate !== namespace
     )
   );
+  const progressHistoryLimit = boundedCount(
+    options.progressHistoryLimit,
+    32,
+    MAX_ACCEPTED_PROGRESS_EVENTS
+  );
+  const maxProgressSummaryBytes = boundedCount(
+    options.maxProgressSummaryBytes,
+    512,
+    MAX_ACCEPTED_PROGRESS_SUMMARY_BYTES,
+    4
+  );
+  const progressListeners = new Map<
+    string,
+    Set<(event: MinecraftOperationProgressEvent) => void>
+  >();
+  /**
+   * Synchronous view of operations this process has read. It lets a
+   * subscription reject a known terminal or environment-stale operation
+   * without an async read. A not-yet-dispatched operation is absent and its
+   * subscription stays pending until admission.
+   */
+  const knownOperations = new Map<
+    string,
+    { readonly environmentRevision: string; readonly phase: MinecraftOperationPhase }
+  >();
+
+  function remember(record: MinecraftOperationRecord): void {
+    // Re-insert so eviction is least-recently-read rather than first-inserted.
+    knownOperations.delete(record.operationId);
+    knownOperations.set(record.operationId, {
+      environmentRevision: record.world.environmentRevision,
+      phase: record.phase,
+    });
+    // The synchronous view only improves subscription rejection. Keep it
+    // bounded so a long-lived process cannot accumulate every operation.
+    while (knownOperations.size > MAX_KNOWN_OPERATIONS) {
+      const oldest = knownOperations.keys().next().value;
+      if (oldest === undefined) break;
+      knownOperations.delete(oldest);
+    }
+  }
+
+  function progressOf(
+    record: MinecraftOperationRecord
+  ): MinecraftOperationProgressHistory {
+    return (
+      record.progress ?? {
+        lastSequence: 0,
+        events: [],
+        truncated: false,
+      }
+    );
+  }
+
+  function notifyProgress(
+    operationId: string,
+    event: MinecraftOperationProgressEvent
+  ): void {
+    const listeners = progressListeners.get(operationId);
+    if (listeners === undefined) return;
+    for (const listener of [...listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // A progress observer must never break the operation.
+      }
+    }
+  }
+
+  /**
+   * The only reporter allowed to append progress for an operation. A retry
+   * installs a fresh token, so a reporter captured by an implementation that
+   * already returned (including after a throw whose persisted phase stays
+   * `dispatching`) can never write into the retry.
+   */
+  const activeInvocations = new Map<string, symbol>();
+
+  function closeProgress(operationId: string): void {
+    activeInvocations.delete(operationId);
+    progressListeners.delete(operationId);
+  }
+
+  /**
+   * Record a progress rejection on the operation's bounded diagnostics. This
+   * is best effort: a concurrent writer may win the CAS, and that must never
+   * change the rejection itself.
+   */
+  async function rejectProgressWithDiagnostic(
+    record: MinecraftOperationRecord,
+    line: string
+  ): Promise<void> {
+    try {
+      await options.store.update(withDiagnostic(record, line), record.version);
+    } catch {
+      // A diagnostic write failure cannot change the rejection.
+    }
+  }
+
+  /**
+   * Persist one genuine sub-step for the current operation before notifying.
+   * The ledger owns sequence/eventId; callers cannot choose another
+   * operation or the terminal result.
+   */
+  async function reportProgress(
+    operationId: string,
+    invocation: symbol,
+    input: MinecraftOperationReportProgressInput
+  ): Promise<MinecraftOperationProgressEvent> {
+    if (
+      typeof input.summary !== "string" ||
+      input.summary.length === 0
+    ) {
+      throw new Error("progress summary must be a non-empty string");
+    }
+    if (
+      input.stage !== undefined &&
+      (typeof input.stage !== "string" || input.stage.length === 0)
+    ) {
+      throw new Error("progress stage must be a non-empty string");
+    }
+    if (
+      input.fraction !== undefined &&
+      (!Number.isFinite(input.fraction) ||
+        input.fraction < 0 ||
+        input.fraction > 1)
+    ) {
+      throw new Error("progress fraction must be within [0, 1]");
+    }
+    if (activeInvocations.get(operationId) !== invocation) {
+      try {
+        const record = await readOwned(operationId, false);
+        if (record !== null) {
+          await rejectProgressWithDiagnostic(
+            record,
+            "late progress rejected after the invocation ended"
+          );
+        }
+      } catch {
+        // A diagnostic read failure cannot change the rejection.
+      }
+      throw new Error("the operation is not accepting progress");
+    }
+    const occurredAt = options.now();
+    if (!Number.isFinite(occurredAt) || occurredAt < 0) {
+      throw new Error(
+        "progress occurredAt must be a finite non-negative timestamp"
+      );
+    }
+    const record = await readOwned(operationId, false);
+    if (record === null) {
+      throw new Error("the operation is not in the ledger");
+    }
+    if (record.phase !== "dispatching") {
+      // The report is rejected, but the fact that an implementation tried to
+      // report after the terminal boundary stays diagnosable.
+      await rejectProgressWithDiagnostic(
+        record,
+        `late progress rejected after the operation became ${record.phase}`
+      );
+      throw new Error("the operation is not accepting progress");
+    }
+    // Environment fence: the record's world is the admission snapshot (from
+    // reserve or the first invoke), and progress may only describe work in
+    // the world this process still observes. A drift between reserve and
+    // invoke therefore still dispatches under B06's identity check but every
+    // report here is fenced. The read is repeated immediately before the CAS so a
+    // reconnect, dimension change, generation change or owner takeover between
+    // dispatch and this report is caught. It cannot be atomic with the game's
+    // own environment change; the strongest guarantee is that every accepted
+    // event carries the revision observed at this fence, and the next report
+    // re-checks it. A reader that throws is treated like an unverifiable
+    // environment, never like an accepted report.
+    let currentWorld: MinecraftOperationWorld | null;
+    try {
+      currentWorld = options.readWorld();
+    } catch {
+      currentWorld = null;
+    }
+    if (
+      currentWorld === null ||
+      !sameProgressEnvironment(record.world, currentWorld)
+    ) {
+      await rejectProgressWithDiagnostic(
+        record,
+        currentWorld === null
+          ? "progress rejected because the current environment is unverifiable"
+          : "progress rejected because the operation environment changed"
+      );
+      throw new Error(
+        "the operation environment does not match the current environment"
+      );
+    }
+    const current = progressOf(record);
+    const sequence = current.lastSequence + 1;
+    const event: MinecraftOperationProgressEvent = Object.freeze({
+      eventId: `${operationId}:${sequence}`,
+      sequence,
+      occurredAt,
+      environmentRevision: record.world.environmentRevision,
+      ...(input.stage === undefined
+        ? {}
+        : {
+            stage: truncateBytes(
+              input.stage,
+              MAX_ACCEPTED_PROGRESS_STAGE_BYTES
+            ),
+          }),
+      ...(input.fraction === undefined ? {} : { fraction: input.fraction }),
+      summary: truncateBytes(input.summary, maxProgressSummaryBytes),
+    });
+    const events = [...current.events, event];
+    const history: MinecraftOperationProgressHistory = Object.freeze({
+      lastSequence: sequence,
+      events: Object.freeze(
+        events.length > progressHistoryLimit
+          ? events.slice(-progressHistoryLimit)
+          : events
+      ),
+      truncated: current.truncated || events.length > progressHistoryLimit,
+    });
+    const updated = await options.store.update(
+      { ...record, progress: history },
+      record.version
+    );
+    if (updated.kind !== "updated") {
+      throw new Error("the progress write conflicted with a newer record");
+    }
+    notifyProgress(operationId, event);
+    return event;
+  }
 
   /**
    * Reads a record that belongs to this binding. `migrate` upgrades a B06
@@ -335,12 +772,14 @@ export function createMinecraftOperationLedger(
       if (!sameBinding(current.binding, binding)) {
         throw new MinecraftOperationBindingError();
       }
+      remember(current);
       return current;
     }
     for (const legacy of legacyNamespaces) {
       const old = await options.store.read(legacy, operationId);
       if (old === null) continue;
       if (!sameBinding(old.binding, binding)) continue;
+      remember(old);
       if (!migrate) return old;
       const migrated: MinecraftOperationRecord = {
         ...old,
@@ -352,6 +791,7 @@ export function createMinecraftOperationLedger(
       if (!sameBinding(created.record.binding, binding)) {
         throw new MinecraftOperationBindingError();
       }
+      remember(created.record);
       return created.record;
     }
     return null;
@@ -513,6 +953,18 @@ export function createMinecraftOperationLedger(
     request: AdapterEffectReserveRequest
   ): Promise<AdapterEffectReserveReply> {
     request.signal?.throwIfAborted();
+    if (
+      typeof request.operationId !== "string" ||
+      request.operationId.length === 0
+    ) {
+      return {
+        kind: "rejected",
+        reason: "the operation id must be a non-empty string",
+      };
+    }
+    if (operationIdTooLong(request.operationId)) {
+      return { kind: "rejected", reason: "the operation id is too long" };
+    }
     const world = options.readWorld();
     if (world === null) {
       return {
@@ -636,6 +1088,25 @@ export function createMinecraftOperationLedger(
         input.operationId,
         "aborted_before_dispatch",
         "the request was aborted before the adapter could dispatch it"
+      );
+    }
+    if (
+      typeof input.operationId !== "string" ||
+      input.operationId.length === 0
+    ) {
+      return unknownResult(
+        input.operationId,
+        "invalid_operation_id",
+        "the operation id must be a non-empty string",
+        "rejected"
+      );
+    }
+    if (operationIdTooLong(input.operationId)) {
+      return unknownResult(
+        input.operationId,
+        "invalid_operation_id",
+        "the operation id is too long",
+        "rejected"
       );
     }
     const world = options.readWorld();
@@ -772,8 +1243,10 @@ export function createMinecraftOperationLedger(
 
       switch (claim.kind) {
         case "result":
+          closeProgress(input.operationId);
           return claim.result;
         case "conflict":
+          // Another invocation may own the live operation; keep its stream.
           return conflictResult(input.operationId, claim.message);
         case "world_changed":
           return unknownResult(
@@ -782,6 +1255,7 @@ export function createMinecraftOperationLedger(
             "the operation belongs to a different world generation or character; its evidence is isolated"
           );
         case "inflight":
+          // Another invocation owns the live operation; its stream stays open.
           return unknownResult(
             input.operationId,
             "dispatch_result_unknown",
@@ -794,6 +1268,7 @@ export function createMinecraftOperationLedger(
             "the ledger lock was reclaimed before this caller could dispatch"
           );
         case "budget":
+          closeProgress(input.operationId);
           return unknownResult(
             input.operationId,
             "effect_budget_exhausted",
@@ -801,6 +1276,7 @@ export function createMinecraftOperationLedger(
             "rejected"
           );
         case "unavailable":
+          closeProgress(input.operationId);
           return unknownResult(
             input.operationId,
             "ledger_unavailable",
@@ -810,6 +1286,7 @@ export function createMinecraftOperationLedger(
           return await dispatch(claim.record, input, effects, run);
       }
     } catch (error) {
+      closeProgress(input.operationId);
       if (error instanceof MinecraftOperationBindingError) {
         return conflictResult(input.operationId, error.message);
       }
@@ -853,11 +1330,15 @@ export function createMinecraftOperationLedger(
     // The persisted, normalized record is the only input the real
     // implementation may execute. Freeze it so a late mutation of the caller's
     // original objects cannot change what was fingerprinted and reserved.
+    const invocation = Symbol(input.operationId);
+    activeInvocations.set(input.operationId, invocation);
     const snapshot: MinecraftOperationRunSnapshot = Object.freeze({
       inputs: deepFreezeJson(
         record.inputs ?? ({} as Readonly<Record<string, MinecraftOperationJson>>)
       ),
       reservedEffects: deepFreezeJson([...record.reservedEffects]),
+      reportProgress: (progress: MinecraftOperationReportProgressInput) =>
+        reportProgress(input.operationId, invocation, progress),
     });
     let receipt: MinecraftActionResult;
     let output: unknown;
@@ -870,17 +1351,21 @@ export function createMinecraftOperationLedger(
         receipt = completed;
       }
     } catch (error) {
+      closeProgress(input.operationId);
       // The dispatch mark is already durable. The operation must stay unknown
       // and must never be replayed.
       try {
+        // Progress writes may have advanced the record since dispatch began.
+        const latest =
+          (await options.store.read(namespace, input.operationId)) ?? record;
         await options.store.update(
           withDiagnostic(
-            record,
+            latest,
             `operation dispatch threw: ${
               error instanceof Error ? error.message : String(error)
             }`
           ),
-          record.version
+          latest.version
         );
       } catch {
         // A diagnostic write failure cannot change the dispatch fact.
@@ -930,26 +1415,46 @@ export function createMinecraftOperationLedger(
       settlementOutcome: noSideEffect ? status : null,
       conflict: false,
     });
-    const next: MinecraftOperationRecord = {
-      ...record,
-      phase: status,
-      actionId: receipt.actionId,
-      finishedAt: receipt.returnedAt,
-      result,
-      evidence,
-      consumption,
-    };
+    // Progress writes advance the record version while the operation runs.
+    // The terminal write rebuilds on the latest persisted record and retries
+    // a lost CAS, so a concurrent progress append cannot turn a completed
+    // receipt into unknown.
+    let latestRecord =
+      (await options.store.read(namespace, input.operationId)) ?? record;
     try {
-      const updated = await options.store.update(next, record.version);
-      if (updated.kind === "updated") return result;
-      const latest = await options.store.read(namespace, input.operationId);
-      if (latest?.result !== null && latest?.result !== undefined) return latest.result;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const next: MinecraftOperationRecord = {
+          ...latestRecord,
+          phase: status,
+          actionId: receipt.actionId,
+          finishedAt: receipt.returnedAt,
+          result,
+          evidence,
+          consumption,
+        };
+        const updated = await options.store.update(next, latestRecord.version);
+        if (updated.kind === "updated") {
+          remember(updated.record);
+          closeProgress(input.operationId);
+          return result;
+        }
+        const latest = await options.store.read(namespace, input.operationId);
+        if (latest?.result !== null && latest?.result !== undefined) {
+          remember(latest);
+          closeProgress(input.operationId);
+          return latest.result;
+        }
+        if (latest === null) break;
+        latestRecord = latest;
+      }
+      closeProgress(input.operationId);
       return unknownResult(
         input.operationId,
         "ledger_write_failed",
         "the operation receipt could not be persisted"
       );
     } catch (error) {
+      closeProgress(input.operationId);
       return unknownResult(
         input.operationId,
         "ledger_write_failed",
@@ -965,6 +1470,13 @@ export function createMinecraftOperationLedger(
     signal?: AbortSignal
   ): Promise<AdapterOperationLookup> {
     signal?.throwIfAborted();
+    if (
+      typeof operationId !== "string" ||
+      operationId.length === 0 ||
+      operationIdTooLong(operationId)
+    ) {
+      return { status: "unknown", reason: "invalid_operation_id" };
+    }
     let record: MinecraftOperationRecord | null;
     try {
       // A lookup is read-only: it never migrates a record or writes a file.
@@ -1114,5 +1626,190 @@ export function createMinecraftOperationLedger(
     }
   }
 
-  return { reserve, invoke, lookup, settle };
+  /**
+   * Read one bounded page of persisted progress. This is a pure read: it does
+   * not dispatch, mutate the record, synthesize events, or reinterpret a
+   * retention gap as continuity. A cursor is opaque and bound to the exact
+   * operation, so it can never be used to page another operation's history.
+   */
+  async function readProgress(
+    request: AdapterOperationProgressReplayRequest,
+    signal?: AbortSignal
+  ): Promise<AdapterOperationProgressReplay> {
+    signal?.throwIfAborted();
+    const operationId = request.operationId;
+    if (typeof operationId !== "string" || operationId.length === 0) {
+      return {
+        kind: "invalid_request",
+        operationId: typeof operationId === "string" ? operationId : "",
+        reason: "the operation id must be a non-empty string",
+      };
+    }
+    if (operationIdTooLong(operationId)) {
+      return {
+        kind: "invalid_request",
+        operationId,
+        reason: "the operation id is too long",
+      };
+    }
+    if (request.cursor !== undefined && request.afterSequence !== undefined) {
+      return {
+        kind: "invalid_request",
+        operationId,
+        reason: "provide either afterSequence or cursor, not both",
+      };
+    }
+    let afterSequence = 0;
+    if (request.cursor !== undefined) {
+      // A malformed runtime value reaches the same decoder, which reports
+      // `invalid_cursor` rather than pretending the request is valid.
+      const decoded = decodeProgressReplayCursor(String(request.cursor));
+      if ("error" in decoded) {
+        return { kind: "invalid_cursor", operationId, reason: decoded.error };
+      }
+      if (decoded.operationId !== operationId) {
+        return {
+          kind: "invalid_cursor",
+          operationId,
+          reason: "the cursor belongs to another operation",
+        };
+      }
+      afterSequence = decoded.afterSequence;
+    } else if (request.afterSequence !== undefined) {
+      if (
+        !Number.isInteger(request.afterSequence) ||
+        request.afterSequence < 0
+      ) {
+        return {
+          kind: "invalid_request",
+          operationId,
+          reason: "afterSequence must be a non-negative integer",
+        };
+      }
+      afterSequence = request.afterSequence;
+    }
+    let limit = DEFAULT_PROGRESS_REPLAY_LIMIT;
+    if (request.limit !== undefined) {
+      if (!Number.isInteger(request.limit) || request.limit < 1) {
+        return {
+          kind: "invalid_request",
+          operationId,
+          reason: "limit must be a positive integer",
+        };
+      }
+      limit = Math.min(request.limit, MAX_PROGRESS_REPLAY_LIMIT);
+    }
+    let record: MinecraftOperationRecord | null;
+    try {
+      record = await readOwned(operationId, false);
+    } catch (error) {
+      // A read failure is not proof that the operation is absent, and a
+      // foreign-binding record must stay hidden. Both are `unavailable`, with
+      // a reason that never discloses another binding's record.
+      return {
+        kind: "unavailable",
+        operationId,
+        reason:
+          error instanceof MinecraftOperationBindingError
+            ? "the operation record is not available to this binding"
+            : `the operation record could not be read: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+      };
+    }
+    if (record === null) {
+      return {
+        kind: "unknown_operation",
+        operationId,
+        reason: "the operation is not in the ledger",
+      };
+    }
+    const history = progressOf(record);
+    const firstRetainedSequence = history.events[0]?.sequence ?? null;
+    const candidates = history.events.filter(
+      (event) => event.sequence > afterSequence
+    );
+    const pageEvents = candidates.slice(0, limit);
+    const hasMore = candidates.length > pageEvents.length;
+    const retentionGap =
+      firstRetainedSequence !== null &&
+      afterSequence < firstRetainedSequence - 1;
+    const lastReturned = pageEvents[pageEvents.length - 1];
+    return {
+      kind: "page",
+      page: {
+        operationId,
+        environmentRevision: record.world.environmentRevision,
+        latestSequence: history.lastSequence,
+        firstRetainedSequence,
+        events: pageEvents.map((event) =>
+          toAdapterProgress(operationId, event)
+        ),
+        retentionGap,
+        hasMore,
+        nextCursor:
+          hasMore && lastReturned !== undefined
+            ? encodeProgressReplayCursor(operationId, lastReturned.sequence)
+            : null,
+      },
+    };
+  }
+
+  /**
+   * Subscriptions are operation-scoped. L4 subscribes before it dispatches,
+   * so an unknown id is accepted as pending and starts receiving only when
+   * that exact operation is admitted. A known operation with a terminal phase
+   * or a different admission environment is rejected synchronously: the
+   * stored environment is the operation's admission snapshot, and the current
+   * world is the only context this process can still report progress for.
+   */
+  function subscribeProgress(
+    operationId: string,
+    listener: (event: MinecraftOperationProgressEvent) => void
+  ): () => void {
+    if (typeof operationId !== "string" || operationId.length === 0) {
+      throw new Error("the operation id must be a non-empty string");
+    }
+    if (operationIdTooLong(operationId)) {
+      throw new Error("the operation id is too long");
+    }
+    if (typeof listener !== "function") {
+      throw new Error("the progress listener must be a function");
+    }
+    const known = knownOperations.get(operationId);
+    if (known !== undefined) {
+      if (isTerminalPhase(known.phase)) {
+        throw new Error("the operation is already terminal");
+      }
+      const world = options.readWorld();
+      if (
+        world === null ||
+        world.environmentRevision !== known.environmentRevision
+      ) {
+        throw new Error(
+          "the operation environment does not match the current environment"
+        );
+      }
+    }
+    const listeners = progressListeners.get(operationId) ?? new Set();
+    listeners.add(listener);
+    progressListeners.set(operationId, listeners);
+    return () => {
+      const current = progressListeners.get(operationId);
+      if (current === undefined) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        progressListeners.delete(operationId);
+      }
+    };
+  }
+
+  return {
+    reserve,
+    invoke,
+    lookup,
+    settle,
+    subscribeProgress,
+    readProgress,
+  };
 }

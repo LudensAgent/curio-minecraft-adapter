@@ -318,6 +318,10 @@ export interface MinecraftOperationLedgerConfig {
    * makes every declared effect `unsupported` (L4 records `estimated`).
    */
   readonly effectLimits?: readonly AdapterEffectDeclaration[];
+  /** Per-operation bounded progress history. Defaults to 32 events. */
+  readonly progressHistoryLimit?: number;
+  /** Per-progress summary cap in UTF-8 bytes. Defaults to 512. */
+  readonly maxProgressSummaryBytes?: number;
 }
 
 export interface MinecraftAdapterOptions {
@@ -1310,6 +1314,18 @@ export function createMinecraftAdapter(
         ...(options.operationLedger.effectLimits === undefined
           ? {}
           : { effectLimits: options.operationLedger.effectLimits }),
+        ...(options.operationLedger.progressHistoryLimit === undefined
+          ? {}
+          : {
+              progressHistoryLimit:
+                options.operationLedger.progressHistoryLimit,
+            }),
+        ...(options.operationLedger.maxProgressSummaryBytes === undefined
+          ? {}
+          : {
+              maxProgressSummaryBytes:
+                options.operationLedger.maxProgressSummaryBytes,
+            }),
       });
       port = createMinecraftOperationPort({
         binding: frozenBinding,
