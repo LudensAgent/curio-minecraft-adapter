@@ -365,6 +365,7 @@ test("place_cell enforces vanilla visible-face physics: rejects hidden underside
     });
     assert.equal(explicit.status, "rejected");
     assert.equal(explicit.stopReason, "support_face_not_visible");
+    assert.match(explicit.summary, /bottom face is at y=63\.00 below eye y=65\.62/);
     assert.equal(methods(bot).includes("placeBlock"), false);
 
     const auto = await adapter.actions.placeCell({
@@ -373,7 +374,30 @@ test("place_cell enforces vanilla visible-face physics: rejects hidden underside
     });
     assert.equal(auto.status, "rejected");
     assert.equal(auto.stopReason, "support_face_not_visible");
+    assert.match(auto.summary, /bottom face is at y=63\.00 below eye y=65\.62/);
     assert.equal(methods(bot).includes("placeBlock"), false);
+
+    // Also verify upward face above eye level reports exact y elevation fact (not misleading sneak advice).
+    const highTransport = placeTransport({
+      position: { x: 0.5, y: 64, z: 2.5 },
+      blocks: [
+        block("stone", { x: 0, y: 65, z: 0 }),
+        block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const highAdapter = createActionAdapter(highTransport);
+    await startActionAdapter(highAdapter, highTransport);
+    const highUp = await highAdapter.actions.placeCell({
+      position: { x: 0, y: 66, z: 0 },
+      item: "stone",
+      support: { x: 0, y: 65, z: 0 },
+      face: "up",
+    });
+    assert.equal(highUp.status, "rejected");
+    assert.equal(highUp.stopReason, "support_face_not_visible");
+    assert.match(highUp.summary, /top face is at y=66\.00 above eye y=65\.62/);
+    assert.doesNotMatch(highUp.summary, /move or sneak/i);
+    await highAdapter.shutdown();
     await adapter.shutdown();
   });
 

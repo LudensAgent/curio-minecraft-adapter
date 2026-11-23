@@ -2403,6 +2403,34 @@ export async function executePlaceCell(
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
   const { bot } = execution;
   const eye = selfEyePosition(bot);
+  const describeFaceAwayGeometry = (
+    eyePoint: Point3D,
+    supportCell: MinecraftBlockPosition,
+    faceName: MinecraftBlockFace
+  ): string => {
+    if (faceName === "up") {
+      const plane = supportCell.y + 1;
+      return `top face is at y=${plane.toFixed(2)} above eye y=${eyePoint.y.toFixed(2)} (requires eye y > ${plane.toFixed(2)}, e.g. standing higher, or placing against a visible adjacent side face)`;
+    }
+    if (faceName === "down") {
+      const plane = supportCell.y;
+      return `bottom face is at y=${plane.toFixed(2)} below eye y=${eyePoint.y.toFixed(2)} (requires eye y < ${plane.toFixed(2)})`;
+    }
+    if (faceName === "east") {
+      const plane = supportCell.x + 1;
+      return `east face is at x=${plane.toFixed(2)} vs eye x=${eyePoint.x.toFixed(2)} (requires eye x > ${plane.toFixed(2)})`;
+    }
+    if (faceName === "west") {
+      const plane = supportCell.x;
+      return `west face is at x=${plane.toFixed(2)} vs eye x=${eyePoint.x.toFixed(2)} (requires eye x < ${plane.toFixed(2)})`;
+    }
+    if (faceName === "south") {
+      const plane = supportCell.z + 1;
+      return `south face is at z=${plane.toFixed(2)} vs eye z=${eyePoint.z.toFixed(2)} (requires eye z > ${plane.toFixed(2)})`;
+    }
+    const plane = supportCell.z;
+    return `north face is at z=${plane.toFixed(2)} vs eye z=${eyePoint.z.toFixed(2)} (requires eye z < ${plane.toFixed(2)})`;
+  };
   const solidSupportsHint = (): string => {
     const visibleValid: string[] = [];
     const hiddenValid: string[] = [];
@@ -2417,13 +2445,21 @@ export async function executePlaceCell(
       const read = readBlock(bot, candidate);
       if (read.status === "observed" && isSolid(read.block)) {
         const entry = `support=(${cellKey(candidate)}) face="${faceName}"`;
-        if (
-          eye === null ||
-          checkPlaceFaceVisibility(bot, eye, candidate, faceName, position).visible
-        ) {
+        if (eye === null) {
           visibleValid.push(entry);
         } else {
-          hiddenValid.push(entry);
+          const vis = checkPlaceFaceVisibility(bot, eye, candidate, faceName, position);
+          if (vis.visible) {
+            visibleValid.push(entry);
+          } else if (vis.reason === "face_away") {
+            hiddenValid.push(
+              `${entry} [${describeFaceAwayGeometry(eye, candidate, faceName)}]`
+            );
+          } else {
+            hiddenValid.push(
+              `${entry} [blocked by ${vis.occluder.name} at (${vis.occluder.x},${vis.occluder.y},${vis.occluder.z})]`
+            );
+          }
         }
       }
     }
@@ -2431,7 +2467,7 @@ export async function executePlaceCell(
       return `; visible clickable supports for (${cellKey(position)}): ${visibleValid.slice(0, 4).join(", ")}`;
     }
     if (hiddenValid.length > 0) {
-      return `; adjacent solid faces exist around (${cellKey(position)}) but none are visible from your current eye position (${hiddenValid.slice(0, 2).join(", ")})`;
+      return `; adjacent solid faces exist around (${cellKey(position)}) but none are visible from your current eye position (${hiddenValid.slice(0, 2).join("; ")})`;
     }
     return `; no adjacent solid support observed around (${cellKey(position)})`;
   };
@@ -2501,7 +2537,7 @@ export async function executePlaceCell(
   if (destination.x !== position.x || destination.y !== position.y || destination.z !== position.z) {
     reject(
       "support_face_mismatch",
-      `support (${cellKey(support)}) face ${face} does not touch target (${cellKey(position)})${solidSupportsHint()}`
+      `support (${cellKey(support)}) face ${face} targets (${cellKey(destination)}), not (${cellKey(position)}) (omit both support and face to auto-attach to any visible adjacent solid face)${solidSupportsHint()}`
     );
   }
   if (typeof bot.placeBlock !== "function") {
@@ -2526,9 +2562,14 @@ export async function executePlaceCell(
     reject("out_of_reach", `target (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
   }
   if (bodyOverlaps(bot, position)) {
+    const feet = selfPosition(bot);
+    const feetLabel =
+      feet === null
+        ? "current position"
+        : `(${feet.x.toFixed(2)},${feet.y.toFixed(2)},${feet.z.toFixed(2)})`;
     reject(
       "body_in_target",
-      `the body overlaps target (${cellKey(position)}); to jump and place a block beneath your feet use block.pillar`
+      `the body at ${feetLabel} overlaps target (${cellKey(position)}) (horizontal bbox ±0.30, height 1.80); step outside (${cellKey(position)}) or use block.pillar to jump-place beneath your feet`
     );
   }
   if (eye !== null) {
@@ -2537,7 +2578,7 @@ export async function executePlaceCell(
       if (visibility.reason === "face_away") {
         reject(
           "support_face_not_visible",
-          `support (${cellKey(support)}) face ${face} faces away from your eyes and cannot be clicked; move or sneak to expose a visible support face${solidSupportsHint()}`
+          `support (${cellKey(support)}) face ${face} faces away from your eyes: ${describeFaceAwayGeometry(eye, support, face)}${solidSupportsHint()}`
         );
       }
       reject(

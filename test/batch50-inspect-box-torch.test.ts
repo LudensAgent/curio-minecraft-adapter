@@ -129,3 +129,325 @@ test("block.place_torch auto-selects a visible non-ceiling support when support/
 
   await adapter.shutdown();
 });
+
+test("excavate stairs_up steps back slightly when floorBlock placement hits body_in_target", async () => {
+  const world = new Map<string, string>();
+  for (let x = -2; x <= 2; x += 1) {
+    for (let z = -3; z <= 2; z += 1) {
+      world.set(`${x},63,${z}`, "stone");
+      for (let y = 64; y <= 67; y += 1) {
+        world.set(`${x},${y},${z}`, "air");
+      }
+    }
+  }
+  const calls: string[] = [];
+  let placeAttempts = 0;
+  let playerZ = -0.95; // Toe overlaps z=-1 cell boundary when moving north.
+  const body = {
+    captureSnapshot: () =>
+      ({
+        captureId: "cap-exc",
+        snapshotSeq: 1,
+        capturedAt: 1_000,
+        sourceId: "s",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "w",
+        dimension: "overworld",
+        onlineState: "online",
+        scope: {
+          radius: 8,
+          maxEntities: 0,
+          maxInventorySlots: 0,
+          observations: 0,
+          truncated: false,
+          domains: ["self"],
+        },
+        completeness: "complete",
+        observations: [
+          {
+            key: "self.position",
+            subject: { kind: "self" },
+            property: { namespace: "minecraft", name: "self.position" },
+            status: "observed",
+            value: {
+              type: "json",
+              schemaId: "minecraft.vec3.v1",
+              value: { x: 0.5, y: 64, z: playerZ },
+            },
+            origin: "local_sensor",
+            observedAt: 1_000,
+            method: "test",
+            evidenceRef: "self.position",
+          },
+          {
+            key: "inventory.slot:36",
+            subject: { kind: "self" },
+            property: { namespace: "minecraft", name: "inventory.slot" },
+            status: "observed",
+            value: {
+              type: "json",
+              schemaId: "minecraft.inventory_slot.v1",
+              value: { slot: 36, name: "cobblestone", count: 8 },
+            },
+            origin: "local_sensor",
+            observedAt: 1_000,
+            method: "test",
+            evidenceRef: "inventory.slot:36",
+          },
+        ],
+      }) as never,
+    readEnvironmentIdentity: () => ({
+      worldIdentity: "w",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+    }),
+    readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+      capturedAt: 1_000,
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      worldIdentity: "w",
+      dimension: "overworld",
+      onlineState: "online",
+      facts: positions.map((p) => {
+        const name = world.get(`${p.x},${p.y},${p.z}`) ?? "air";
+        return {
+          position: p,
+          status: "observed" as const,
+          block: name,
+          stateId: name === "air" ? 0 : 1,
+          diggable: name !== "air",
+          properties: null,
+          origin: "local_sensor" as const,
+          method: "bot.blockAt" as const,
+          observedAt: 1_000,
+        };
+      }),
+    }),
+    actions: {
+      async placeCell(req: { position: { x: number; y: number; z: number }; item: string }) {
+        placeAttempts += 1;
+        calls.push(`place:${req.position.x},${req.position.y},${req.position.z}`);
+        if (placeAttempts === 1) {
+          return {
+            actionId: "a-place-1",
+            kind: "place_cell",
+            status: "rejected",
+            sdkOutcome: "not_invoked",
+            observedOutcome: "not_observed",
+            stopReason: "body_in_target",
+            effectsKnown: true,
+            attribution: "not_observed",
+            evidenceRefs: [],
+            summary: "body overlaps target",
+          };
+        }
+        world.set(`${req.position.x},${req.position.y},${req.position.z}`, req.item);
+        return {
+          actionId: "a-place-2",
+          kind: "place_cell",
+          status: "completed",
+          sdkOutcome: "returned",
+          observedOutcome: "confirmed",
+          stopReason: null,
+          effectsKnown: true,
+          attribution: "exact_target_effect",
+          evidenceRefs: [],
+          summary: "placed floor support",
+        };
+      },
+      async moveStep(req: { direction: string; distance: number }) {
+        calls.push(`move:${req.direction}:${req.distance}`);
+        if (req.direction === "S") {
+          playerZ += req.distance;
+        }
+        return {
+          actionId: "a-move-1",
+          kind: "move_step",
+          status: "completed",
+          sdkOutcome: "returned",
+          observedOutcome: "confirmed",
+          stopReason: null,
+          effectsKnown: true,
+          attribution: "exact_target_effect",
+          evidenceRefs: [],
+          summary: "moved",
+        };
+      },
+    },
+  };
+  const capabilities = createMinecraftCapabilities({ body: body as never });
+  const result = await capabilities.excavate({
+    direction: "N",
+    mode: "stairs_up",
+    length: 1,
+    floorBlock: { item: "cobblestone", inventorySlot: 36 },
+    authorization: { edit: true, maxActions: 12 },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(calls.slice(0, 3), [
+    "place:0,64,-2",
+    "move:S:0.45",
+    "place:0,64,-2",
+  ]);
+  assert.equal(world.get("0,64,-2"), "cobblestone");
+});
+
+test("excavate resolves a hotbar slot for fungible multi-stack floorBlock and fails closed on non-fungible stacks", async () => {
+  const cases = [
+    {
+      label: "fungible multi-stack prefers hotbar slot 41 over main-inventory slot 27",
+      slotObservations: [
+        {
+          key: "inventory.slot.27",
+          value: { name: "cobblestone", count: 64 },
+        },
+        {
+          key: "inventory.slot.41",
+          value: { name: "cobblestone", count: 32 },
+        },
+      ],
+      expectedSlot: 41,
+    },
+    {
+      label: "non-fungible stack with customName fails closed (omits inventorySlot)",
+      slotObservations: [
+        {
+          key: "inventory.slot.27",
+          value: { name: "cobblestone", count: 16, customName: "Lucky Cobble" },
+        },
+        {
+          key: "inventory.slot.41",
+          value: { name: "cobblestone", count: 32 },
+        },
+      ],
+      expectedSlot: undefined,
+    },
+  ];
+
+  for (const tc of cases) {
+    const world = new Map<string, string>([
+      ["0,63,0", "stone"],
+      ["0,63,-1", "air"],
+      ["0,64,-1", "air"],
+      ["0,65,-1", "air"],
+      ["0,66,-1", "stone"],
+    ]);
+    let observedPlaceSlot: number | undefined = -1;
+    const body = {
+      captureSnapshot: () =>
+        ({
+          captureId: "cap-floor-slot",
+          snapshotSeq: 1,
+          capturedAt: 1_000,
+          sourceId: "s",
+          sourceEpoch: 1,
+          environmentRevision: "rev-1",
+          worldIdentity: "w",
+          dimension: "overworld",
+          onlineState: "online",
+          scope: {
+            radius: 8,
+            maxEntities: 0,
+            maxInventorySlots: 0,
+            observations: 0,
+            truncated: false,
+            domains: ["self", "inventory"],
+          },
+          completeness: "complete",
+          observations: [
+            {
+              key: "self.position",
+              subject: { kind: "self" },
+              property: { namespace: "minecraft", name: "self.position" },
+              status: "observed",
+              value: {
+                type: "json",
+                schemaId: "minecraft.vec3.v1",
+                value: { x: 0.5, y: 64, z: 0.5 },
+              },
+              origin: "local_sensor",
+              observedAt: 1_000,
+              method: "test",
+              evidenceRef: "self.position",
+            },
+            ...tc.slotObservations.map((entry) => ({
+              key: entry.key,
+              subject: { kind: "self" },
+              property: { namespace: "minecraft", name: entry.key },
+              status: "observed",
+              value: {
+                type: "json",
+                schemaId: "minecraft.inventory_slot.v1",
+                value: entry.value,
+              },
+              origin: "local_sensor",
+              observedAt: 1_000,
+              method: "test",
+              evidenceRef: entry.key,
+            })),
+          ],
+        }) as never,
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "w",
+        dimension: "overworld",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+      }),
+      readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+        capturedAt: 1_000,
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "w",
+        dimension: "overworld",
+        onlineState: "online",
+        facts: positions.map((p) => {
+          const name = world.get(`${p.x},${p.y},${p.z}`) ?? "air";
+          return {
+            position: p,
+            status: "observed" as const,
+            block: name,
+            stateId: name === "air" ? 0 : 1,
+            diggable: name !== "air",
+            properties: null,
+            origin: "local_sensor" as const,
+            method: "bot.blockAt" as const,
+            observedAt: 1_000,
+          };
+        }),
+      }),
+      actions: {
+        async placeCell(req: {
+          position: { x: number; y: number; z: number };
+          item: string;
+          inventorySlot?: number;
+        }) {
+          observedPlaceSlot = req.inventorySlot;
+          world.set(`${req.position.x},${req.position.y},${req.position.z}`, req.item);
+          return {
+            actionId: "a-place-slot",
+            kind: "place_cell",
+            status: "completed",
+            sdkOutcome: "returned",
+            observedOutcome: "confirmed",
+            stopReason: null,
+            effectsKnown: true,
+            attribution: "exact_target_effect",
+            evidenceRefs: [],
+            summary: "placed floor support",
+          };
+        },
+      },
+    };
+    const capabilities = createMinecraftCapabilities({ body: body as never });
+    await capabilities.excavate({
+      direction: "N",
+      mode: "tunnel",
+      length: 1,
+      floorBlock: { item: "cobblestone" },
+      authorization: { edit: true, maxActions: 8 },
+    });
+    assert.equal(observedPlaceSlot, tc.expectedSlot, tc.label);
+  }
+});

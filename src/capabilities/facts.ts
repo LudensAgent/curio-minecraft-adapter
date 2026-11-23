@@ -835,7 +835,7 @@ export function inspectBox(
     let emptyCount = 0;
     let occludedCount = 0;
     let notLoadedCount = 0;
-    const solidTally = new Map<string, number>();
+    const solidCoordsByBlock = new Map<string, string[]>();
 
     for (const pos of positions) {
       const fact = cache.get(boxKey(pos.x, pos.y, pos.z));
@@ -858,7 +858,13 @@ export function inspectBox(
       if (empty) {
         emptyCount += 1;
       } else {
-        solidTally.set(fact.block, (solidTally.get(fact.block) ?? 0) + 1);
+        const list = solidCoordsByBlock.get(fact.block);
+        const coordLabel = `(${pos.x},${pos.y},${pos.z})`;
+        if (list === undefined) {
+          solidCoordsByBlock.set(fact.block, [coordLabel]);
+        } else {
+          list.push(coordLabel);
+        }
       }
       if (!includeEmpty && empty) {
         continue;
@@ -877,11 +883,26 @@ export function inspectBox(
       );
     }
 
-    const topSolids = [...solidTally.entries()]
-      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+    const totalSolidCoords = [...solidCoordsByBlock.values()].reduce(
+      (sum, coords) => sum + coords.length,
+      0
+    );
+    const maxCoordsPerBlock = totalSolidCoords <= 18 ? 18 : 4;
+    const topSolids = [...solidCoordsByBlock.entries()]
+      .sort(
+        (left, right) =>
+          right[1].length - left[1].length || left[0].localeCompare(right[0])
+      )
       .slice(0, 6)
-      .map(([name, count]) => `${name}x${count}`)
-      .join(", ");
+      .map(([name, coords]) => {
+        const shown = coords.slice(0, maxCoordsPerBlock).join(",");
+        const more =
+          coords.length > maxCoordsPerBlock
+            ? `,+${coords.length - maxCoordsPerBlock}`
+            : "";
+        return `${name}x${coords.length}@${shown}${more}`;
+      })
+      .join("; ");
     const summary =
       `inspect_box (${request.min.x},${request.min.y},${request.min.z})..(${request.max.x},${request.max.y},${request.max.z}): ` +
       `${observedCount}/${total} visible (${emptyCount} empty, ${occludedCount} occluded, ${notLoadedCount} not_loaded)` +

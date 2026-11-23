@@ -71,6 +71,17 @@ const DIRECTIONS: Readonly<Record<string, { readonly x: number; readonly z: numb
     NW: { x: -Math.SQRT1_2, z: -Math.SQRT1_2 },
   });
 
+const OPPOSITE_DIRECTION: Readonly<Record<string, MinecraftMoveDirection>> = Object.freeze({
+  N: "S",
+  S: "N",
+  E: "W",
+  W: "E",
+  NE: "SW",
+  SW: "NE",
+  NW: "SE",
+  SE: "NW",
+});
+
 const GRAVITY_BLOCKS: ReadonlySet<string> = new Set([
   "sand",
   "red_sand",
@@ -224,6 +235,50 @@ function formatExposedBlock(
   const dist = Math.hypot(pos.x + 0.5 - from.x, pos.y - from.y, pos.z + 0.5 - from.z);
   const rel = relativeDirectionLabel(from, pos);
   return `${entry.block}@(${pos.x},${pos.y},${pos.z}) ${dist.toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+}
+
+function resolveFungibleFloorSlot(
+  snapshot: MinecraftObservationSnapshot,
+  itemName: string
+): number | undefined {
+  const matchingSlots: number[] = [];
+  for (const observation of snapshot.observations) {
+    const match = /^inventory\.slot\.(\d+)$/.exec(observation.key);
+    if (match === null) continue;
+    if (
+      observation.status !== "observed" ||
+      observation.value?.type !== "json" ||
+      observation.value.schemaId !== "minecraft.inventory_slot.v1"
+    ) {
+      continue;
+    }
+    const raw = observation.value.value;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const record = raw as Record<string, unknown>;
+    if (
+      record.name !== itemName ||
+      typeof record.count !== "number" ||
+      record.count <= 0
+    ) {
+      continue;
+    }
+    // Fail closed when any matching stack carries durability, enchants, or
+    // custom naming so non-fungible items always require an explicit slot.
+    if (
+      record.durabilityUsed !== undefined ||
+      record.maxDurability !== undefined ||
+      record.enchanted !== undefined ||
+      record.customName !== undefined
+    ) {
+      return undefined;
+    }
+    matchingSlots.push(Number(match[1]));
+  }
+  if (matchingSlots.length === 0) return undefined;
+  matchingSlots.sort((a, b) => a - b);
+  return (
+    matchingSlots.find((slot) => slot >= 36 && slot <= 44) ?? matchingSlots[0]
+  );
 }
 
 export async function excavate(
@@ -584,16 +639,59 @@ export async function excavate(
               current
             );
           }
-          const floorReceipt = await deps.body.actions.placeCell({
+          const resolvedFloorSlot =
+            activeFloorBlock.inventorySlot ??
+            resolveFungibleFloorSlot(current, activeFloorBlock.item);
+          let floorReceipt = await deps.body.actions.placeCell({
             position: support,
             item: activeFloorBlock.item,
             expectedPlacedBlock: activeFloorBlock.item,
-            ...(activeFloorBlock.inventorySlot === undefined
+            ...(resolvedFloorSlot === undefined
               ? {}
-              : { inventorySlot: activeFloorBlock.inventorySlot }),
+              : { inventorySlot: resolvedFloorSlot }),
             ...(request.signal === undefined ? {} : { signal: request.signal }),
           });
           actions.push(actionRef(floorReceipt));
+          // If the player's horizontal bounding box slightly straddles the
+          // forward support cell (common at stairs_up cell edges), step back
+          // 0.45m within budget and retry placement once before failing.
+          const retreatDir = OPPOSITE_DIRECTION[request.direction];
+          if (
+            floorReceipt.status === "rejected" &&
+            floorReceipt.sdkOutcome === "not_invoked" &&
+            floorReceipt.stopReason === "body_in_target" &&
+            retreatDir !== undefined &&
+            deps.body.actions.moveStep !== undefined &&
+            actions.length + 2 <= maxActions
+          ) {
+            const stepBack = await deps.body.actions.moveStep({
+              direction: retreatDir,
+              distance: 0.45,
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+            });
+            actions.push(actionRef(stepBack));
+            if (stepBack.status === "completed") {
+              floorReceipt = await deps.body.actions.placeCell({
+                position: support,
+                item: activeFloorBlock.item,
+                expectedPlacedBlock: activeFloorBlock.item,
+                ...(resolvedFloorSlot === undefined
+                  ? {}
+                  : { inventorySlot: resolvedFloorSlot }),
+                ...(request.signal === undefined ? {} : { signal: request.signal }),
+              });
+              actions.push(actionRef(floorReceipt));
+            } else if (stepBack.status === "cancelled") {
+              await flushSpatial();
+              return finish(
+                "cancelled",
+                stepBack.stopReason ?? "aborted",
+                `excavate was cancelled while stepping back from floor support (${support.x},${support.y},${support.z})`,
+                { startCell, planned: length, lastBlock },
+                deps.body.captureSnapshot()
+              );
+            }
+          }
           const mappedFloor = mapActionReceiptStatus(floorReceipt);
           if (mappedFloor.status !== "completed") {
             await flushSpatial();
