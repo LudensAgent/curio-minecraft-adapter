@@ -108,6 +108,87 @@ test("hit_entity reports an unconfirmed effect when the target stays tracked", a
   await adapter.shutdown();
 });
 
+test("hit_entity confirms observed entityHurt events and ignores unrelated hurt attribution", async (t) => {
+  const cases = [
+    {
+      label: "self-attributed entityHurt completes with exact attribution",
+      emitEvent: (bot: Awaited<ReturnType<typeof startActionAdapter>>) => {
+        bot.emit("entityHurt", bot.entities[7], bot.entity);
+      },
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedObservedOutcome: "confirmed",
+      expectedAttribution: "exact_target_effect",
+      expectHurtEffect: true,
+    },
+    {
+      label: "unattributed 1-arg entityHurt completes with observed_but_unattributed",
+      emitEvent: (bot: Awaited<ReturnType<typeof startActionAdapter>>) => {
+        bot.emit("entityHurt", bot.entities[7]);
+      },
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedObservedOutcome: "confirmed",
+      expectedAttribution: "observed_but_unattributed",
+      expectHurtEffect: true,
+    },
+    {
+      label: "entityHurt attributed to another attacker is ignored",
+      emitEvent: (bot: Awaited<ReturnType<typeof startActionAdapter>>) => {
+        bot.emit("entityHurt", bot.entities[7], { id: 999 });
+      },
+      expectedStatus: "unknown",
+      expectedStopReason: "effect_unconfirmed",
+      expectedObservedOutcome: "not_observed",
+      expectedAttribution: "not_observed",
+      expectHurtEffect: false,
+    },
+    {
+      label: "entityHurt for a different target entity id is ignored",
+      emitEvent: (bot: Awaited<ReturnType<typeof startActionAdapter>>) => {
+        bot.emit("entityHurt", { id: 888 }, bot.entity);
+      },
+      expectedStatus: "unknown",
+      expectedStopReason: "effect_unconfirmed",
+      expectedObservedOutcome: "not_observed",
+      expectedAttribution: "not_observed",
+      expectHurtEffect: false,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createActionTransport({
+        entities: [{ ...COW }],
+        blocks: [block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false })],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.attackHasNoEffect = true;
+      const originalAttack = bot.attack.bind(bot);
+      bot.attack = (entity) => {
+        originalAttack(entity);
+        queueMicrotask(() => item.emitEvent(bot));
+      };
+      const beforeListeners = bot.listenerCount("entityHurt");
+
+      const result = await adapter.actions.hitEntity({ entityId: 7, expectedName: "cow" });
+
+      assert.equal(result.status, item.expectedStatus, item.label);
+      assert.equal(result.stopReason, item.expectedStopReason, item.label);
+      assert.equal(result.observedOutcome, item.expectedObservedOutcome, item.label);
+      assert.equal(result.attribution, item.expectedAttribution, item.label);
+      assert.equal(
+        result.observedEffects.some((effect) => effect.kind === "entity.hurt"),
+        item.expectHurtEffect,
+        item.label
+      );
+      assert.equal(bot.listenerCount("entityHurt"), beforeListeners, "entityHurt listener must be cleaned up");
+      await adapter.shutdown();
+    });
+  }
+});
+
 test("hit_entity reports an SDK error without inventing a hit", async () => {
   const transport = createActionTransport({
     entities: [{ ...COW }],

@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Send one attack at the exact entity id, optionally checking its observed name first. Damage or removal is only reported when observed.",
+    "description": "Send one single melee attack at an exact in-range entity id (within 3.0m), optionally checking its observed name first. Confirms hurt/damage or removal only when observed; use entity.engage to close distance and perform bounded multi-swing attacks.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.entity.hit.input",
       "version": "1"

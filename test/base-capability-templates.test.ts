@@ -299,7 +299,17 @@ test("every capability template delegates its exact request", async () => {
     },
     async approach(request) {
       calls.push({ method: "approach", request });
-      return capabilityResult({ distanceToTarget: 1, position });
+      const target = (request as { target?: { kind?: string; entityId?: number } }).target;
+      return capabilityResult({
+        distanceToTarget: 1,
+        position,
+        ...(target?.kind === "entity"
+          ? {
+              targetEntityId: target.entityId ?? null,
+              targetEvidence: "local_sensor",
+            }
+          : {}),
+      });
     },
     async descend(request) {
       calls.push({ method: "descend", request });
@@ -389,9 +399,9 @@ test("every capability template delegates its exact request", async () => {
   }> = [
     {
       binding: "minecraft-mineflayer/base/approach",
-      method: "approachVisible",
+      method: "approach",
       inputs: { target: { kind: "entity", entityId: 7 } },
-      output: { targetEntityId: 7, targetEvidence: "current_view" },
+      output: { targetEntityId: 7, targetEvidence: "local_sensor" },
     },
     {
       binding: "minecraft-mineflayer/base/approach",

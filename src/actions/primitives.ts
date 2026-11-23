@@ -4869,37 +4869,87 @@ export async function executeHitEntity(
 
   execution.markStarted();
   execution.checkContext();
+  const selfEntityId =
+    isRecord(bot.entity) && typeof bot.entity.id === "number"
+      ? bot.entity.id
+      : null;
   let sdkError: unknown = null;
   let interrupted: string | null = null;
   let attackInvoked = false;
-  try {
-    ensureNotAborted(execution);
-    attackInvoked = true;
-    execution.runSdk(() => bot.attack?.(entity));
-  } catch (error) {
-    if (error instanceof MinecraftActionInterruption) {
-      interrupted = error.cause;
-    } else {
-      sdkError = error;
-    }
-  }
   let disappeared = false;
-  if (sdkError === null) {
-    try {
-      disappeared = await waitForCondition(
-        execution,
-        () => {
-          const current = findEntity(bot, request.entityId);
-          return current === null || current.isValid === false;
-        },
-        600
-      );
-    } catch (error) {
-      if (!(error instanceof MinecraftActionInterruption)) throw error;
-      interrupted = interruptionCause(execution);
+  let hurtObserved = false;
+  let hurtObservedAt: number | null = null;
+  let hurtSourceEntityId: number | null = null;
+  let hurtAttributedToSelf = false;
+  const onEntityHurt = (hurtEntity: unknown, hurtSource?: unknown) => {
+    if (!isRecord(hurtEntity) || hurtEntity.id !== request.entityId) {
+      return;
     }
+    const sourceId =
+      isRecord(hurtSource) && typeof hurtSource.id === "number"
+        ? hurtSource.id
+        : null;
+    if (
+      sourceId !== null &&
+      selfEntityId !== null &&
+      sourceId !== selfEntityId
+    ) {
+      return;
+    }
+    hurtObserved = true;
+    if (hurtObservedAt === null) {
+      hurtObservedAt = execution.now();
+    }
+    if (sourceId !== null) {
+      hurtSourceEntityId = sourceId;
+      if (selfEntityId !== null && sourceId === selfEntityId) {
+        hurtAttributedToSelf = true;
+      }
+    }
+  };
+  bot.on?.("entityHurt", onEntityHurt);
+  try {
+    try {
+      ensureNotAborted(execution);
+      attackInvoked = true;
+      execution.runSdk(() => bot.attack?.(entity));
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) {
+        interrupted = error.cause;
+      } else {
+        sdkError = error;
+      }
+    }
+    if (sdkError === null && interrupted === null) {
+      try {
+        await waitForCondition(
+          execution,
+          () => {
+            const current = findEntity(bot, request.entityId);
+            if (current === null || current.isValid === false) {
+              disappeared = true;
+              return true;
+            }
+            return hurtObserved;
+          },
+          600
+        );
+      } catch (error) {
+        if (!(error instanceof MinecraftActionInterruption)) throw error;
+        interrupted = interruptionCause(execution);
+      }
+    }
+  } finally {
+    bot.removeListener?.("entityHurt", onEntityHurt);
   }
   const stillPresent = findEntity(bot, request.entityId);
+  if (
+    sdkError === null &&
+    interrupted === null &&
+    (stillPresent === null || stillPresent.isValid === false)
+  ) {
+    disappeared = true;
+  }
   const observedEffects = Object.freeze([
     observedBefore,
     Object.freeze({
@@ -4909,6 +4959,24 @@ export async function executeHitEntity(
       source: "sdk" as const,
       observedAt: execution.now(),
     }),
+    ...(hurtObserved
+      ? [
+          Object.freeze({
+            kind: "entity.hurt",
+            target: `entity:${request.entityId}`,
+            observed: {
+              hurt: true,
+              entityPresentAfter: !disappeared,
+              attributedToSelf: hurtAttributedToSelf,
+              ...(hurtSourceEntityId === null
+                ? {}
+                : { sourceEntityId: hurtSourceEntityId }),
+            },
+            source: "readback" as const,
+            observedAt: hurtObservedAt ?? execution.now(),
+          }),
+        ]
+      : []),
     ...(disappeared
       ? [
           Object.freeze({
@@ -4926,7 +4994,14 @@ export async function executeHitEntity(
       ? "cancelled"
       : sdkError !== null
         ? "failed"
-        : "unknown";
+        : hurtObserved
+          ? "completed"
+          : "unknown";
+  const attribution = hurtAttributedToSelf
+    ? "exact_target_effect"
+    : hurtObserved || disappeared
+      ? "observed_but_unattributed"
+      : "not_observed";
   return Object.freeze({
     status,
     sdkOutcome: attackInvoked
@@ -4934,25 +5009,31 @@ export async function executeHitEntity(
         ? "returned"
         : "threw"
       : "not_invoked",
-    observedOutcome: disappeared ? "confirmed" : "not_observed",
+    observedOutcome: hurtObserved || disappeared ? "confirmed" : "not_observed",
     stopReason:
       interrupted ??
       (sdkError !== null
         ? "sdk_error"
-        : disappeared
-          ? "effect_unattributed"
-          : "effect_unconfirmed"),
+        : hurtObserved
+          ? null
+          : disappeared
+            ? "effect_unattributed"
+            : "effect_unconfirmed"),
     expectedEffects,
     observedEffects,
     effectsKnown: true,
-    attribution: disappeared ? "observed_but_unattributed" : "not_observed",
+    attribution,
     evidenceRefs: Object.freeze([
       `readback:${execution.actionId}:entity_before`,
       `readback:${execution.actionId}:entity_after`,
     ]),
-    summary: disappeared
-      ? `hit_entity sent one attack to entity ${request.entityId}; the entity is no longer tracked, cause unattributed`
-      : `hit_entity sent ${sdkError === null ? "one" : "no confirmed"} attack to entity ${request.entityId}; ${stillPresent === null ? "entity absent" : "entity still tracked"}`,
+    summary: hurtObserved
+      ? disappeared
+        ? `hit_entity confirmed hurt on entity ${request.entityId}; the entity is no longer tracked`
+        : `hit_entity confirmed hurt on entity ${request.entityId}`
+      : disappeared
+        ? `hit_entity sent one attack to entity ${request.entityId}; the entity is no longer tracked, cause unattributed`
+        : `hit_entity sent ${sdkError === null ? "one" : "no confirmed"} attack to entity ${request.entityId}; ${stillPresent === null ? "entity absent" : "entity still tracked"}`,
   });
 }
 

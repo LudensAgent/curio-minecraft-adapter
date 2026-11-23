@@ -2001,34 +2001,19 @@ export function createCapabilityTemplates(
       read: readApproachInput,
       run: async (surface, input, request) => {
         const capabilities = (surface as MinecraftCapabilities);
-        const result =
-          input.target.kind === "entity"
-            ? await capabilities.approachVisible({
-                delegationId: request.operationId,
-                target: input.target as never,
-                ...(input.arrival === undefined
-                  ? {}
-                  : { arrival: input.arrival as never }),
-                ...(input.budget === undefined
-                  ? {}
-                  : { budget: input.budget as never }),
-                ...(request.signal === undefined
-                  ? {}
-                  : { signal: request.signal }),
-              })
-            : await capabilities.approach({
-                delegationId: request.operationId,
-                target: input.target as never,
-                ...(input.arrival === undefined
-                  ? {}
-                  : { arrival: input.arrival as never }),
-                ...(input.budget === undefined
-                  ? {}
-                  : { budget: input.budget as never }),
-                ...(request.signal === undefined
-                  ? {}
-                  : { signal: request.signal }),
-              });
+        const result = await capabilities.approach({
+          delegationId: request.operationId,
+          target: input.target as never,
+          ...(input.arrival === undefined
+            ? {}
+            : { arrival: input.arrival as never }),
+          ...(input.budget === undefined
+            ? {}
+            : { budget: input.budget as never }),
+          ...(request.signal === undefined
+            ? {}
+            : { signal: request.signal }),
+        });
         return {
           result: result as CapabilityResultView,
           output: {

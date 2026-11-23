@@ -2025,8 +2025,8 @@
       },
       {
         "path": "skills/base/engage-entity.skill.json",
-        "sha256": "sha256:fe446b260b3cd64e0614d5238e590f17e76eb3204283b82d9ec453d6a056b41e",
-        "bytes": 1270
+        "sha256": "sha256:f7c56ad7c2064584f9d1164bc9a8480220aec36bc2754dec6fbf37b13160a8c1",
+        "bytes": 1284
       },
       {
         "path": "skills/base/equip.skill.json",
@@ -2070,8 +2070,8 @@
       },
       {
         "path": "skills/base/hit-entity.skill.json",
-        "sha256": "sha256:b96bc51735c069ee58fc5fd843c44cf7adc12b0fd5951c6a497cc7ec5af69aed",
-        "bytes": 1025
+        "sha256": "sha256:bb90ca2b5df363d9208b3ab919d737a5eed420f11912fede98f250428d1bced3",
+        "bytes": 1139
       },
       {
         "path": "skills/base/hold-item.skill.json",
