@@ -2361,13 +2361,19 @@ export async function gather(
             // Best-effort diagnostic hint only.
           }
         }
+        const versionNameHint =
+          minedCells.length === 0 &&
+          lastBlockerMessage === null &&
+          block === "short_grass"
+            ? '; note: in Minecraft Java 1.20.1 this block is named "grass", not "short_grass"'
+            : "";
         return finish(
           status,
           lastBlockerReason ?? "no_observed_target",
           minedCells.length > 0
             ? `gather mined ${minedCells.length}/${count} ${block}; no more reachable ${block} in direct line of sight within ${maxRadius} blocks`
             : lastBlockerMessage ??
-                `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${spatialHint})`,
+                `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${spatialHint}${versionNameHint})`,
           { block, requestedCount: count },
           lastSnap
         );
@@ -2924,7 +2930,13 @@ export async function applyBuildBatch(
       }
 
       actions.push(actionRef(receipt));
-      const unknownOutcome = actionIsUnknown(receipt);
+      const settledNoEffect =
+        receipt.status === "unknown" &&
+        receipt.stopReason === "effect_unconfirmed" &&
+        receipt.sdkOutcome === "returned" &&
+        receipt.effectsKnown === true &&
+        receipt.observedOutcome === "not_observed";
+      const unknownOutcome = !settledNoEffect && actionIsUnknown(receipt);
       const postFact = unknownOutcome
         ? undefined
         : deps.body.readBlocks([step.position]).facts[0];
@@ -2972,7 +2984,9 @@ export async function applyBuildBatch(
         ? "unknown"
         : completedCount > 0
           ? "partial"
-          : mapActionReceiptStatus(receipt).status;
+          : settledNoEffect
+            ? "blocked"
+            : mapActionReceiptStatus(receipt).status;
       return finish(
         overallStatus,
         stopReason,

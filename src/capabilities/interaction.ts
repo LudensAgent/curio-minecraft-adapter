@@ -161,8 +161,8 @@ export async function pickup(
     };
     const defaultPickupBudget = {
       maxWallTimeMs: 12_000,
-      maxSearchNodes: 800,
-      maxSearchEdges: 3_200,
+      maxSearchNodes: 1_200,
+      maxSearchEdges: 6_400,
     };
     const navigationResult = await navigation.travelTo({
       delegationId,
@@ -170,16 +170,38 @@ export async function pickup(
         kind: "cell",
         position: dropCell,
       },
-      // Minecraft item pickup checks a ~1-block 3D box around the player;
-      // horizontal-only arrival can stop on a ledge above/below or outside
-      // pickup reach. Require 3D proximity and allow step/drop/jump.
-      arrival: { kind: "near", radius: 0.85, metric: "3d" },
+      // Minecraft item pickup expands the player hitbox by +1.0 horizontally
+      // and +0.5 vertically (~1.3m 3D). Using 1.25m 3D lets navigation stop
+      // in any standable adjacent cell instead of exhausting search edges
+      // when a drop rests on a non-standable ledge or corner.
+      arrival: { kind: "near", radius: 1.25, metric: "3d" },
       allowedModes: ["walk", "step", "drop", "jump"],
       budget: request.budget ?? defaultPickupBudget,
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
     for (const action of navigationResult.actions) actions.push(actionRef(action));
     if (navigationResult.status !== "ARRIVED") {
+      const afterNav = deps.body.captureSnapshot();
+      if (entityById(afterNav, request.entityId) === null) {
+        const inventoryAfterNav = inventoryCounts(afterNav);
+        if (inventoryAfterNav !== null) {
+          const delta = (inventoryAfterNav.get(item) ?? 0) - beforeCount;
+          if (delta > 0) {
+            return finish(
+              "completed",
+              null,
+              `pickup observed the ${item} drop disappear and ${delta} item(s) appear in the inventory during approach`,
+              {
+                item,
+                collected: delta,
+                pickupObserved: true,
+                position: feetOf(afterNav) ?? finiteVec3(navigationResult.lastPosition),
+              },
+              afterNav
+            );
+          }
+        }
+      }
       const detailMatch = navigationResult.summary.match(/; detail=.+$/);
       const navDetail = detailMatch === null ? "" : detailMatch[0];
       return finish(
@@ -192,7 +214,7 @@ export async function pickup(
           pickupObserved: null,
           position: finiteVec3(navigationResult.lastPosition),
         },
-        deps.body.captureSnapshot()
+        afterNav
       );
     }
 

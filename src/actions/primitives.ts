@@ -931,8 +931,13 @@ export async function executeMoveStep(
             `ahead(${cellKey(stopFacts.ahead)})=${stopFacts.headBlock ?? stopFacts.headStatus}`,
             ...(aboveHead === null ? [] : [`ahead_head(${stopFacts.ahead.x},${stopFacts.ahead.y + 1},${stopFacts.ahead.z})=${aboveHead}`]),
             `support(${stopFacts.ahead.x},${stopFacts.ahead.y - 1},${stopFacts.ahead.z})=${stopFacts.supportBlock ?? stopFacts.supportStatus}`,
+            ...(stopFacts.drop === undefined ? [] : [`drop=${stopFacts.drop}`]),
           ];
-          return `; ${pieces.join(", ")}${cornerBlockerHint}`;
+          const edgeHint =
+            stopReason === "edge"
+              ? " (move.step stops at >1-block drops or hazards; move.travel_to or move.descend supports multi-block drops)"
+              : "";
+          return `; ${pieces.join(", ")}${edgeHint}${cornerBlockerHint}`;
         })();
   return Object.freeze({
     status,

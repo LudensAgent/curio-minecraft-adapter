@@ -1277,8 +1277,13 @@ test("pickup delegates 3D proximity arrival with step, drop, and jump modes", as
   assert.equal(result.status, "completed");
   assert.deepEqual(capturedRequest?.["arrival"], {
     kind: "near",
-    radius: 0.85,
+    radius: 1.25,
     metric: "3d",
+  });
+  assert.deepEqual(capturedRequest?.["budget"], {
+    maxWallTimeMs: 12_000,
+    maxSearchNodes: 1_200,
+    maxSearchEdges: 6_400,
   });
   assert.deepEqual(capturedRequest?.["allowedModes"], [
     "walk",
@@ -1286,6 +1291,83 @@ test("pickup delegates 3D proximity arrival with step, drop, and jump modes", as
     "drop",
     "jump",
   ]);
+});
+
+test("pickup completes when drop is auto-collected during a blocked approach without fabricating gain", async (t) => {
+  await t.test("mid-approach auto-collection completes despite BLOCKED navigation", async () => {
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      entities: [
+        {
+          id: 22,
+          name: "item",
+          type: "object",
+          position: { x: 2.5, y: 64, z: 0.5 },
+          item: { name: "cobblestone", count: 1 },
+        },
+      ],
+    });
+    const nav = stubNavigation(body, {
+      status: "BLOCKED",
+      stopReason: "blocked",
+      after: () => {
+        body.removeEntity(22);
+        body.addItem("cobblestone", 1, 36);
+      },
+    });
+    const result = await capabilities(body, nav).pickup({
+      entityId: 22,
+      delegationId: "pickup-mid-approach",
+      confirmMs: 500,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.pickupObserved, true);
+    assert.equal(result.collected, 1);
+  });
+
+  await t.test("drop disappearing mid-approach without inventory gain stays blocked", async () => {
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      entities: [
+        {
+          id: 23,
+          name: "item",
+          type: "object",
+          position: { x: 2.5, y: 64, z: 0.5 },
+          item: { name: "apple", count: 1 },
+        },
+      ],
+    });
+    const nav = stubNavigation(body, {
+      status: "BLOCKED",
+      stopReason: "blocked",
+      after: () => {
+        body.removeEntity(23);
+      },
+    });
+    const result = await capabilities(body, nav).pickup({
+      entityId: 23,
+      delegationId: "pickup-despawn-mid-approach",
+      confirmMs: 500,
+    });
+    assert.equal(result.status, "blocked");
+    assert.equal(result.pickupObserved, null);
+  });
+});
+
+test("gather emits a factual Minecraft 1.20.1 block-name note when short_grass has no observed target", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+  });
+  const result = await capabilities(body).gather({
+    block: "short_grass",
+    count: 2,
+    maxRadius: 3,
+    authorization: { edit: true },
+  });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.stopReason, "no_observed_target");
+  assert.match(result.summary, /Minecraft Java 1\.20\.1 this block is named "grass"/);
 });
 
 test("excavate advances step-by-step down stairs when moveStep is available and preserves failure summaries", async () => {

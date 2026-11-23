@@ -496,3 +496,27 @@ test("pillar_step explains ledge perching when cell directly below feet is air b
   assert.match(result.summary, /perched on the edge of solid \(1,63,0\)/);
   await adapter.shutdown();
 });
+
+test("move_step stop=edge includes verified drop depth and multi-block drop guidance in summary", async () => {
+  const blocks = [
+    ...floor({ x: 0, z: 0 }, { x: 0, z: 0 }),
+    block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+    block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
+    block("air", { x: 0, y: 62, z: -1 }, { boundingBox: "empty", diggable: false }),
+    block("stone", { x: 0, y: 61, z: -1 }),
+  ];
+  const transport = createActionTransport({ blocks });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+
+  const result = await adapter.actions.moveStep({
+    direction: "N",
+    distance: 1,
+    maxDurationMs: 1200,
+  });
+
+  assert.equal(result.stopReason, "edge");
+  assert.match(result.summary, /drop=2/);
+  assert.match(result.summary, /move\.travel_to or move\.descend/);
+  await adapter.shutdown();
+});

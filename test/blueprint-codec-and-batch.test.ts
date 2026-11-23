@@ -316,3 +316,98 @@ test("build.apply_batch derives lone support/face via shared helper and keeps ex
     { kind: "place", support: { x: 2, y: 63, z: 0 }, face: "up" },
   ]);
 });
+
+test("build.apply_batch settles returned effect_unconfirmed use_item as terminal blocked/partial while preserving genuine unknown", async (t) => {
+  const cases = [
+    {
+      label: "settled effect_unconfirmed at step 0 maps to terminal blocked (not unknown)",
+      steps: [{ kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "apple" }],
+      useItemReceipt: {
+        actionId: "a-unconf",
+        status: "unknown",
+        sdkOutcome: "returned",
+        observedOutcome: "not_observed",
+        effectsKnown: true,
+        stopReason: "effect_unconfirmed",
+        summary: "use_item apple returned without an observed effect",
+      },
+      expectedStatus: "blocked",
+      expectedStopReason: "effect_unconfirmed",
+    },
+    {
+      label: "settled effect_unconfirmed after completed step maps to partial",
+      steps: [
+        { kind: "place" as const, position: { x: 1, y: 64, z: 0 }, item: "dirt", support: { x: 1, y: 63, z: 0 }, face: "up" as const },
+        { kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "apple" },
+      ],
+      useItemReceipt: {
+        actionId: "a-unconf2",
+        status: "unknown",
+        sdkOutcome: "returned",
+        observedOutcome: "not_observed",
+        effectsKnown: true,
+        stopReason: "effect_unconfirmed",
+        summary: "use_item apple returned without an observed effect",
+      },
+      expectedStatus: "partial",
+      expectedStopReason: "effect_unconfirmed",
+    },
+    {
+      label: "unreadable effectsKnown=false stays unknown",
+      steps: [{ kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "apple" }],
+      useItemReceipt: {
+        actionId: "a-unknown",
+        status: "unknown",
+        sdkOutcome: "unknown",
+        observedOutcome: "unknown",
+        effectsKnown: false,
+        stopReason: "readback_unknown",
+        summary: "use_item apple readback unavailable",
+      },
+      expectedStatus: "unknown",
+      expectedStopReason: "readback_unknown",
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const deps = {
+        body: {
+          readEnvironmentIdentity: () => ({
+            worldIdentity: "world:test",
+            worldGeneration: "gen-1",
+            ownerId: "owner-1",
+            dimension: "overworld",
+            sourceEpoch: "epoch-1",
+            environmentRevision: "rev-1",
+          }),
+          captureSnapshot: () => ({ captureId: "cap_u1", observations: [] }) as never,
+          readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+            facts: positions.map((p) => ({
+              status: "observed" as const,
+              position: p,
+              block: "air",
+            })),
+          }),
+          actions: {
+            placeCell: async () =>
+              ({
+                actionId: "a-place",
+                status: "completed",
+                sdkOutcome: "returned",
+                observedOutcome: "confirmed",
+                effectsKnown: true,
+                stopReason: null,
+                summary: "placed",
+              }) as never,
+            useItem: async () => item.useItemReceipt as never,
+          },
+        },
+      } as never;
+
+      const result = await applyBuildBatch(deps, { steps: [...item.steps] });
+      assert.equal(result.status, item.expectedStatus, item.label);
+      assert.equal(result.stopReason, item.expectedStopReason, item.label);
+    });
+  }
+});
