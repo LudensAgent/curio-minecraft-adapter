@@ -12,6 +12,7 @@
  */
 
 import type {
+  EventHandling,
   EventUrgency,
   GameEventNormalizer,
   GameEventSource,
@@ -255,7 +256,7 @@ const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object
   "entity.spawned": "low",
   "entity.removed": "low",
   "player.health_changed": "normal",
-  "player.hurt": "normal",
+  "player.hurt": "high",
   "player.death": "high",
   "player.respawned": "low",
   "chat.message": "normal",
@@ -312,8 +313,15 @@ function summaryOf(facts: MinecraftEventFacts): string {
       return "player health update had no reported values";
     }
     case "player.hurt": {
-      const attacker =
-        facts.sourceName === null ? "" : ` by ${facts.sourceName}`;
+      const sourceLabel =
+        facts.sourceName !== null && facts.sourceEntityId !== null
+          ? `${facts.sourceName} (id=${facts.sourceEntityId})`
+          : facts.sourceName !== null
+            ? facts.sourceName
+            : facts.sourceEntityId !== null
+              ? `entity id=${facts.sourceEntityId}`
+              : null;
+      const attacker = sourceLabel === null ? "" : ` by ${sourceLabel}`;
       const health =
         facts.health === null ? "" : `; health is ${facts.health}`;
       return `player was hurt${attacker}${health}`;
@@ -489,6 +497,9 @@ export function createMinecraftEventNormalizer(
     normalize(raw: unknown): GameSignal | null {
       if (!isMinecraftRawEvent(raw, options.sourceId)) return null;
       const facts = raw.facts;
+      const urgency = urgencyOf(facts.type);
+      const handlingHint: EventHandling =
+        urgency === "high" ? "fast_wakeup" : "passive";
       const signal: GameSignal = {
         id: raw.sourceEventId,
         sessionId: options.sessionId,
@@ -496,14 +507,17 @@ export function createMinecraftEventNormalizer(
         source: raw.sourceId,
         category: facts.type.slice(0, facts.type.indexOf(".")),
         type: facts.type,
-        urgency: urgencyOf(facts.type),
+        urgency,
         summary: summaryOf(facts),
         timestamp: raw.receivedAt,
         payload: payloadOf(facts),
         sourceEpoch: raw.sourceEpoch,
         sourceEventId: raw.sourceEventId,
         sequence: raw.sequence,
-        handlingHint: "passive",
+        handlingHint,
+        ...(facts.type === "player.hurt"
+          ? { coalesceKey: "player.hurt" }
+          : {}),
         evidence: {
           source: "game_event",
           observedAt: raw.receivedAt,

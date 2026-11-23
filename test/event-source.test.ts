@@ -156,15 +156,24 @@ const FACT_CASES: ReadonlyArray<{
   },
   {
     facts: { type: "player.hurt", health: 16, sourceEntityId: "9", sourceName: "zombie" },
-    summary: "player was hurt by zombie; health is 16",
-    urgency: "normal",
+    summary: "player was hurt by zombie (id=9); health is 16",
+    urgency: "high",
+  },
+  {
+    facts: { type: "player.hurt", health: 12, sourceEntityId: "14", sourceName: null },
+    summary: "player was hurt by entity id=14; health is 12",
+    urgency: "high",
   },
   {
     facts: { type: "player.hurt", health: null, sourceEntityId: null, sourceName: null },
     summary: "player was hurt",
-    urgency: "normal",
+    urgency: "high",
   },
-  { facts: { type: "player.death" }, summary: "player died", urgency: "high" },
+  {
+    facts: { type: "player.death" },
+    summary: "player died (automatic respawn is disabled; manual respawn is available via player.respawn)",
+    urgency: "high",
+  },
   {
     facts: { type: "player.respawned", dimension: "overworld" },
     summary: "server respawned player in overworld",
@@ -344,7 +353,14 @@ test("the normalizer binds the trusted session and maps every fact type", async 
     assert.equal(signal.timestamp, 5_000);
     assert.equal(signal.sourceEpoch, `${SOURCE_ID}:owner-1:epoch:1`);
     assert.equal(signal.sequence, index + 1);
-    assert.equal(signal.handlingHint, "passive");
+    assert.equal(
+      signal.handlingHint,
+      entry.urgency === "high" ? "fast_wakeup" : "passive"
+    );
+    assert.equal(
+      signal.coalesceKey,
+      entry.facts.type === "player.hurt" ? "player.hurt" : undefined
+    );
     assert.equal(signal.evidence?.source, "game_event");
     assert.equal(signal.environmentBindingId, undefined);
   });
