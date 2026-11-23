@@ -1478,10 +1478,15 @@ export async function placeTorch(
         }
       }
       if (attempts.length === 0) {
+        const belowFact = neighborFacts[0];
+        const belowNote =
+          belowFact?.status === "observed"
+            ? ` (below (${request.position.x},${request.position.y - 1},${request.position.z}) is ${belowFact.block ?? "unknown"})`
+            : "";
         return finish(
           "blocked",
           "support_missing",
-          `no observed solid floor or wall support adjacent to (${request.position.x},${request.position.y},${request.position.z})`,
+          `no observed solid floor or wall support adjacent to (${request.position.x},${request.position.y},${request.position.z})${belowNote}`,
           { alreadySatisfied: false, placed: false, consumed: null },
           before
         );
@@ -2930,18 +2935,38 @@ export async function applyBuildBatch(
       }
 
       actions.push(actionRef(receipt));
+      // `executeUseItem` only marks `effectsKnown: true` when inventory itself
+      // changes, so a confirmed no-effect return has `effectsKnown: false`
+      // alongside `sdkOutcome: "returned"` and `observedOutcome: "not_observed"`.
+      // Genuine readback/transport failures carry `readback_unknown` or
+      // `observedOutcome: "unknown"` / `sdkOutcome !== "returned"` and stay unknown.
       const settledNoEffect =
         receipt.status === "unknown" &&
         receipt.stopReason === "effect_unconfirmed" &&
         receipt.sdkOutcome === "returned" &&
-        receipt.effectsKnown === true &&
-        receipt.observedOutcome === "not_observed";
+        receipt.observedOutcome === "not_observed" &&
+        (receipt.effectsKnown === true || step.kind === "use_item");
       const unknownOutcome = !settledNoEffect && actionIsUnknown(receipt);
-      const postFact = unknownOutcome
+      const readPositions =
+        !unknownOutcome && settledNoEffect && step.kind === "use_item"
+          ? [
+              step.position,
+              {
+                x: step.position.x,
+                y: step.position.y + 1,
+                z: step.position.z,
+              },
+            ]
+          : [step.position];
+      const postFacts = unknownOutcome
         ? undefined
-        : deps.body.readBlocks([step.position]).facts[0];
+        : deps.body.readBlocks(readPositions).facts;
+      const postFact = postFacts?.[0];
+      const aboveFact = postFacts?.[1];
       const observedBlock =
         postFact?.status === "observed" ? postFact.block : null;
+      const aboveBlock =
+        aboveFact?.status === "observed" ? aboveFact.block : null;
 
       if (receipt.status === "completed") {
         stepOutcomes.push({
@@ -2976,8 +3001,13 @@ export async function applyBuildBatch(
         stopReason,
         observedBlock,
       });
+      const noEffectObservation =
+        settledNoEffect && step.kind === "use_item" && observedBlock !== null
+          ? ` (observed at ${step.position.x},${step.position.y},${step.position.z}: ${observedBlock}${aboveBlock !== null ? `, above: ${aboveBlock}` : ""})`
+          : "";
+      const stepDetail = `${receipt.summary || stopReason}${noEffectObservation}`;
       diagnostics.push(
-        `step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}) stopped: ${receipt.summary || stopReason}`
+        `step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}) stopped: ${stepDetail}`
       );
       lastSnap = unknownOutcome ? lastSnap : await captureAndFlushSpatial();
       const overallStatus: MinecraftCapabilityStatus = unknownOutcome
@@ -2990,7 +3020,7 @@ export async function applyBuildBatch(
       return finish(
         overallStatus,
         stopReason,
-        `build.apply_batch completed ${completedCount}/${requestedSteps} steps; stopped at step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}): ${receipt.summary || stopReason}`,
+        `build.apply_batch completed ${completedCount}/${requestedSteps} steps; stopped at step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}): ${stepDetail}`,
         completedCount,
         i,
         unknownOutcome ? null : lastSnap

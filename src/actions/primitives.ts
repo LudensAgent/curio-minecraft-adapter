@@ -1078,11 +1078,12 @@ function safeSingleStepDown(
 }
 
 /**
- * Clamps horizontal walk safety lookahead to `[0.15, 0.7]` based on remaining
- * segment distance so short waypoints do not probe past the turn or drop edge.
+ * Clamps horizontal walk safety lookahead to `[0.05, 0.7]` without probing
+ * past the remaining distance to the current waypoint, so short segments do
+ * not look past a turn or drop edge.
  */
 function clampWalkLookahead(remaining: number): number {
-  return Math.min(0.7, Math.max(0.15, remaining + 0.2));
+  return Math.min(0.7, Math.max(0.05, remaining));
 }
 
 function safeSingleStepUp(
@@ -1241,6 +1242,10 @@ export async function executeWalkWaypoints(
     firstWaypoint.z - start.z
   );
   const firstIsStepDown = allowStepDown && firstWaypoint.y < start.y - 0.05;
+  const nextIsStepDown =
+    allowStepDown &&
+    waypoints.length > 1 &&
+    waypoints[1]!.y < firstWaypoint.y - 0.05;
   const firstIsStepUp = allowStepUp && firstWaypoint.y > start.y + 0.05;
   const preflightLookahead = firstIsStepDown || firstIsStepUp
     ? Math.min(0.45, Math.max(0.15, firstLength))
@@ -1251,7 +1256,7 @@ export async function executeWalkWaypoints(
     (firstWaypoint.x - start.x) / firstLength,
     (firstWaypoint.z - start.z) / firstLength,
     preflightLookahead,
-    firstIsStepDown,
+    firstIsStepDown || nextIsStepDown,
     firstIsStepUp
   );
   if (preflightProblem !== null) {
@@ -1576,6 +1581,12 @@ export async function executeWalkWaypoints(
       const ux = remaining === 0 ? segUx : vx / remaining;
       const uz = remaining === 0 ? segUz : vz / remaining;
       const steppingDown = allowStepDown && current.y > target.y + 0.05;
+      const nextTarget =
+        targetIndex + 1 < waypoints.length ? waypoints[targetIndex + 1] : undefined;
+      const approachingStepDown =
+        allowStepDown &&
+        nextTarget !== undefined &&
+        nextTarget.y < target.y - 0.05;
       const onStepUpSegment =
         allowStepUp &&
         (target.y > segmentStart.y + 0.35 || target.y > current.y + 0.35);
@@ -1614,7 +1625,7 @@ export async function executeWalkWaypoints(
         ux,
         uz,
         stepLookahead,
-        steppingDown,
+        steppingDown || approachingStepDown,
         onStepUpSegment
       );
       if (safety !== null) {

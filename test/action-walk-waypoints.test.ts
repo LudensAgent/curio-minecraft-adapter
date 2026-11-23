@@ -867,6 +867,100 @@ test("walk_waypoints clamps safety lookahead on an intermediate turn before a dr
   await adapter.shutdown();
 });
 
+test("walk_waypoints preflight does not probe past a short first waypoint into a drop-off and preserves deep-cliff edge rejection", async (t) => {
+  await t.test("off-center short approach to turn before drop-off completes", async () => {
+    // Bot starts at z=1.15 heading 0.35 blocks to (0.5,64,1.5) before turning east;
+    // air drop-off sits at z=2. Preflight lookahead must not probe past 0.35 into z=2.
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 1.15 },
+      blocks: [
+        ...floor({ x: 0, z: 1 }, { x: 1, z: 1 }),
+        block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [
+        { x: 0.5, y: 64, z: 1.5 },
+        { x: 1.5, y: 64, z: 1.5 },
+      ],
+      maxDurationMs: 3_000,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+    await adapter.shutdown();
+  });
+
+  await t.test("crest approach before verified 1-block step-down completes with allowStepDown", async () => {
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 1.15 },
+      blocks: [
+        ...floor({ x: 0, z: 1 }, { x: 0, z: 1 }, 63),
+        block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 62, z: 2 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const origSetControl = bot.setControlState.bind(bot);
+    bot.setControlState = (control: string, state: boolean) => {
+      origSetControl(control, state);
+    };
+    // Drop y to 63 once crossing z >= 2.0 into the lower landing cell.
+    const stepTimer = setInterval(() => {
+      const pos = bot.getPosition();
+      if (pos.z >= 2.0 && pos.y > 63) {
+        bot.setPosition(pos.x, 63, pos.z);
+      }
+    }, 10);
+    try {
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [
+          { x: 0.5, y: 64, z: 1.5 },
+          { x: 0.5, y: 63, z: 2.5 },
+        ],
+        allowStepDown: true,
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+    } finally {
+      clearInterval(stepTimer);
+      await adapter.shutdown();
+    }
+  });
+
+  await t.test("negative safety: 2-block cliff ahead still stops with edge before falling even with allowStepDown", async () => {
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 1.5 },
+      blocks: [
+        ...floor({ x: 0, z: 1 }, { x: 0, z: 1 }, 63),
+        block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 62, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 61, z: 2 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [{ x: 0.5, y: 63, z: 2.5 }],
+      allowStepDown: true,
+      maxDurationMs: 2_000,
+    });
+    assert.notEqual(result.status, "completed");
+    assert.equal(result.stopReason, "edge");
+    assert.ok(bot.getPosition().z < 2.0, JSON.stringify(bot.getPosition()));
+    await adapter.shutdown();
+  });
+});
+
 test("walk_waypoints pulses jump and holds forward across a verified 1-block step-up", async () => {
   const transport = createActionTransport({
     blocks: [

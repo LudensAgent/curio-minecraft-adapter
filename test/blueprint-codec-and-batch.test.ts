@@ -320,40 +320,44 @@ test("build.apply_batch derives lone support/face via shared helper and keeps ex
 test("build.apply_batch settles returned effect_unconfirmed use_item as terminal blocked/partial while preserving genuine unknown", async (t) => {
   const cases = [
     {
-      label: "settled effect_unconfirmed at step 0 maps to terminal blocked (not unknown)",
-      steps: [{ kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "apple" }],
+      label: "real executeUseItem shape (effectsKnown=false, returned, not_observed) at step 0 settles to blocked with observed block",
+      steps: [{ kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "wooden_hoe" }],
       useItemReceipt: {
-        actionId: "a-unconf",
+        actionId: "a-unconf-real",
         status: "unknown",
         sdkOutcome: "returned",
         observedOutcome: "not_observed",
-        effectsKnown: true,
+        effectsKnown: false,
         stopReason: "effect_unconfirmed",
-        summary: "use_item apple returned without an observed effect",
+        summary: "use_item wooden_hoe returned without an observed effect on 1,64,0",
       },
+      blocks: { "1,64,0": "stone", "1,65,0": "air" } as Record<string, string>,
       expectedStatus: "blocked",
       expectedStopReason: "effect_unconfirmed",
+      expectedSummaryMatch: /observed at 1,64,0: stone, above: air/,
     },
     {
       label: "settled effect_unconfirmed after completed step maps to partial",
       steps: [
         { kind: "place" as const, position: { x: 1, y: 64, z: 0 }, item: "dirt", support: { x: 1, y: 63, z: 0 }, face: "up" as const },
-        { kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "apple" },
+        { kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "wheat_seeds" },
       ],
       useItemReceipt: {
         actionId: "a-unconf2",
         status: "unknown",
         sdkOutcome: "returned",
         observedOutcome: "not_observed",
-        effectsKnown: true,
+        effectsKnown: false,
         stopReason: "effect_unconfirmed",
-        summary: "use_item apple returned without an observed effect",
+        summary: "use_item wheat_seeds returned without an observed effect on 1,64,0",
       },
+      blocks: { "1,64,0": "dirt", "1,65,0": "air" } as Record<string, string>,
       expectedStatus: "partial",
       expectedStopReason: "effect_unconfirmed",
+      expectedSummaryMatch: /observed at 1,64,0: dirt, above: air/,
     },
     {
-      label: "unreadable effectsKnown=false stays unknown",
+      label: "unreadable readback_unknown stays unknown",
       steps: [{ kind: "use_item" as const, position: { x: 1, y: 64, z: 0 }, item: "apple" }],
       useItemReceipt: {
         actionId: "a-unknown",
@@ -364,8 +368,10 @@ test("build.apply_batch settles returned effect_unconfirmed use_item as terminal
         stopReason: "readback_unknown",
         summary: "use_item apple readback unavailable",
       },
+      blocks: {} as Record<string, string>,
       expectedStatus: "unknown",
       expectedStopReason: "readback_unknown",
+      expectedSummaryMatch: /readback unavailable/,
     },
   ] as const;
 
@@ -386,7 +392,7 @@ test("build.apply_batch settles returned effect_unconfirmed use_item as terminal
             facts: positions.map((p) => ({
               status: "observed" as const,
               position: p,
-              block: "air",
+              block: item.blocks[`${p.x},${p.y},${p.z}`] ?? "air",
             })),
           }),
           actions: {
@@ -408,6 +414,7 @@ test("build.apply_batch settles returned effect_unconfirmed use_item as terminal
       const result = await applyBuildBatch(deps, { steps: [...item.steps] });
       assert.equal(result.status, item.expectedStatus, item.label);
       assert.equal(result.stopReason, item.expectedStopReason, item.label);
+      assert.match(result.summary, item.expectedSummaryMatch, item.label);
     });
   }
 });
