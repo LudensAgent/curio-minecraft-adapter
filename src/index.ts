@@ -1053,7 +1053,27 @@ export function createMinecraftAdapter(
         },
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
-          if (!isActive(connection) || state !== "ready") return;
+          if (!isActive(connection) || eventsClosing) return;
+          if (state === "starting") {
+            // Logging in while already dead (health === 0) with respawn:false
+            // never emits `spawn` until the Agent explicitly calls player.respawn.
+            // Transition to ready honestly so the Agent observes health=0 and
+            // can invoke player.respawn instead of timing out at initialize().
+            refreshObservedDimension(connection, false);
+            if (isNonEmptyString(bot.version)) observedVersion = bot.version;
+            state = "ready";
+            lastHealth = finiteOrNull(bot.health) ?? 0;
+            ownerEventSource.record({
+              type: "connection.spawned",
+              username: isNonEmptyString(bot.username) ? bot.username : settings.username,
+              dimension: observedDimension,
+              gameVersion: observedVersion,
+            });
+            ownerEventSource.record({ type: "player.death" });
+            settle(null);
+            return;
+          }
+          if (state !== "ready") return;
           actionRuntime.abortActive(
             "environment_changed",
             "player died during an action"
@@ -1068,8 +1088,25 @@ export function createMinecraftAdapter(
           });
         },
         health: () => {
-          if (!isActive(connection) || state !== "ready") return;
+          if (!isActive(connection) || eventsClosing) return;
           const health = finiteOrNull(bot.health);
+          if (state === "starting" && health !== null && health <= 0) {
+            refreshObservedDimension(connection, false);
+            if (isNonEmptyString(bot.version)) observedVersion = bot.version;
+            state = "ready";
+            lastHealth = health;
+            lastFood = finiteOrNull(bot.food);
+            ownerEventSource.record({
+              type: "connection.spawned",
+              username: isNonEmptyString(bot.username) ? bot.username : settings.username,
+              dimension: observedDimension,
+              gameVersion: observedVersion,
+            });
+            ownerEventSource.record({ type: "player.death" });
+            settle(null);
+            return;
+          }
+          if (state !== "ready") return;
           const food = finiteOrNull(bot.food);
           ownerEventSource.record({
             type: "player.health_changed",
