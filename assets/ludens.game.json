@@ -2170,8 +2170,8 @@
       },
       {
         "path": "skills/base/use-item-hold.skill.json",
-        "sha256": "sha256:fc2d91d9196b12369c78561255fcd300e9bd9e3e0e9956c0478325f1b3804eeb",
-        "bytes": 1139
+        "sha256": "sha256:56b0034c0dc14822e5fddfcf0b7fb11d9621c93f857c05d3c321534aaad77ccb",
+        "bytes": 1147
       },
       {
         "path": "skills/base/use-item.skill.json",

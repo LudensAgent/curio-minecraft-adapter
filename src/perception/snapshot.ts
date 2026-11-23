@@ -13,7 +13,11 @@
 
 import { Vec3 } from "vec3";
 
-import { isBlockVisuallyObserved } from "./blocks.ts";
+import {
+  isBlockVisuallyObserved,
+  isEntityOccludedByTerrain,
+  isOpaqueOcclusionBlock,
+} from "./blocks.ts";
 
 export interface MinecraftVec3 {
   readonly x: number;
@@ -1984,7 +1988,54 @@ export function captureMinecraftSnapshot(
     input.selfEntityId ?? selfEntityIdOf(bot),
     radius
   );
-  const samples = entities.samples;
+  const vehicleId =
+    isRecord(bot.vehicle) && isFiniteNumber(bot.vehicle.id)
+      ? Math.trunc(bot.vehicle.id)
+      : null;
+  const samples =
+    position !== null && typeof bot.blockAt === "function"
+      ? (() => {
+          const blockAt = bot.blockAt.bind(bot);
+          const eye = {
+            x: position.x,
+            y: position.y + (finiteNumberOrNull(entity?.eyeHeight) ?? 1.62),
+            z: position.z,
+          };
+          const occlusionBlockCache = new Map<string, string | null>();
+          const readBlockName = (x: number, y: number, z: number): string | null => {
+            const key = `${x},${y},${z}`;
+            if (occlusionBlockCache.has(key)) {
+              return occlusionBlockCache.get(key) ?? null;
+            }
+            let name: string | null = null;
+            try {
+              name = blockNameOf(blockAt(new Vec3(x, y, z)));
+            } catch {
+              name = null;
+            }
+            occlusionBlockCache.set(key, name);
+            return name;
+          };
+          const eyeBlockName = readBlockName(
+            Math.floor(eye.x),
+            Math.floor(eye.y),
+            Math.floor(eye.z)
+          );
+          if (eyeBlockName === null || isOpaqueOcclusionBlock(eyeBlockName)) {
+            return entities.samples;
+          }
+          return entities.samples.filter((sample) => {
+            if (vehicleId !== null && sample.id === vehicleId) return true;
+            const height = finiteNumberOrNull(sample.entity.height);
+            return !isEntityOccludedByTerrain(
+              readBlockName,
+              eye,
+              sample.position,
+              height
+            );
+          });
+        })()
+      : entities.samples;
   const boundedEntities = Math.min(maxEntities, Math.floor(entityBudget / 4));
   const selected = samples.slice(0, boundedEntities);
   for (const sample of selected) {

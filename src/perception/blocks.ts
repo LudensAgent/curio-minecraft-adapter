@@ -249,6 +249,116 @@ export function isBlockVisuallyObserved(
   return false;
 }
 
+function rayBlockedByObservedOpaqueBlock(
+  readName: (x: number, y: number, z: number) => string | null,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  targetPoint: { readonly x: number; readonly y: number; readonly z: number }
+): boolean {
+  const dx = targetPoint.x - eye.x;
+  const dy = targetPoint.y - eye.y;
+  const dz = targetPoint.z - eye.z;
+  const startX = Math.floor(eye.x);
+  const startY = Math.floor(eye.y);
+  const startZ = Math.floor(eye.z);
+  const targetX = Math.floor(targetPoint.x);
+  const targetY = Math.floor(targetPoint.y);
+  const targetZ = Math.floor(targetPoint.z);
+
+  let vx = startX;
+  let vy = startY;
+  let vz = startZ;
+
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+
+  const tDeltaX = stepX === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dx);
+  const tDeltaY = stepY === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dy);
+  const tDeltaZ = stepZ === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dz);
+
+  let tMaxX =
+    stepX === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepX > 0 ? vx + 1 : vx) - eye.x) / dx;
+  let tMaxY =
+    stepY === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepY > 0 ? vy + 1 : vy) - eye.y) / dy;
+  let tMaxZ =
+    stepZ === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepZ > 0 ? vz + 1 : vz) - eye.z) / dz;
+
+  const maxSteps = Math.min(
+    256,
+    Math.abs(targetX - startX) +
+      Math.abs(targetY - startY) +
+      Math.abs(targetZ - startZ) +
+      2
+  );
+  for (let steps = 0; steps < maxSteps; steps += 1) {
+    if (vx === targetX && vy === targetY && vz === targetZ) {
+      return false;
+    }
+    if (vx !== startX || vy !== startY || vz !== startZ) {
+      const name = readName(vx, vy, vz);
+      if (name !== null && isOpaqueOcclusionBlock(name)) {
+        return true;
+      }
+    }
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    if (nextT > 1) return false;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      vx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      vy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      vz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true only when every line-of-sight ray from the player's eye to the
+ * entity's body (feet, center, head, and head-level horizontal edges) hits an
+ * observed opaque block (solid rock, dirt, walls, ceilings). Unloaded cells
+ * (`null`) do not count as confirmed occlusion so partial/mocked worlds stay
+ * non-destructive while solid cave ceilings and walls prevent entity x-ray.
+ */
+export function isEntityOccludedByTerrain(
+  readName: (x: number, y: number, z: number) => string | null,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  entityPosition: { readonly x: number; readonly y: number; readonly z: number },
+  entityHeight: number | null
+): boolean {
+  const height =
+    entityHeight !== null && Number.isFinite(entityHeight) && entityHeight > 0.1
+      ? Math.min(entityHeight, 4)
+      : 1.6;
+  const headY = entityPosition.y + height * 0.85;
+  const midY = entityPosition.y + height * 0.5;
+  const feetY = entityPosition.y + Math.min(0.25, height * 0.25);
+  const dx = entityPosition.x - eye.x;
+  const dz = entityPosition.z - eye.z;
+  const horiz = Math.hypot(dx, dz);
+  const perpX = horiz > 1e-4 ? (-dz / horiz) * 0.25 : 0.25;
+  const perpZ = horiz > 1e-4 ? (dx / horiz) * 0.25 : 0;
+  const samplePoints = [
+    { x: entityPosition.x, y: headY, z: entityPosition.z },
+    { x: entityPosition.x, y: midY, z: entityPosition.z },
+    { x: entityPosition.x, y: feetY, z: entityPosition.z },
+    { x: entityPosition.x + perpX, y: headY, z: entityPosition.z + perpZ },
+    { x: entityPosition.x - perpX, y: headY, z: entityPosition.z - perpZ },
+  ];
+  return samplePoints.every((point) =>
+    rayBlockedByObservedOpaqueBlock(readName, eye, point)
+  );
+}
+
 export type MinecraftBlockReadStatus = "observed" | "not_loaded" | "unknown";
 
 export interface MinecraftBlockReadFact {

@@ -51,6 +51,7 @@ export interface MinecraftActionBotView {
   readonly entity?: unknown;
   readonly entities?: unknown;
   readonly health?: unknown;
+  readonly food?: unknown;
   readonly isAlive?: unknown;
   readonly inventory?: unknown;
   readonly heldItem?: unknown;

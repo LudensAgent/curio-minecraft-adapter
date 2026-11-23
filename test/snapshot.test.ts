@@ -724,3 +724,138 @@ test("self.status_summary reports food/20, saturation, and natural_regen=inactiv
     });
   }
 });
+
+test("anti-x-ray entity occlusion excludes underground and wall-sealed mobs while keeping visible and glass-adjacent mobs", async (t) => {
+  const cases = [
+    {
+      label: "underground creeper beneath solid floor is omitted",
+      entityPos: { x: 0.5, y: 58, z: 3.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        y === 63 || y === 62
+          ? { name: "stone", type: 1, position: { x, y, z } }
+          : { name: "air", type: 0, position: { x, y, z } },
+      expectVisible: false,
+      asVehicle: false,
+    },
+    {
+      label: "surface creeper in open air is included",
+      entityPos: { x: 0.5, y: 64, z: 5.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        y === 63
+          ? { name: "grass_block", type: 2, position: { x, y, z } }
+          : { name: "air", type: 0, position: { x, y, z } },
+      expectVisible: true,
+      asVehicle: false,
+    },
+    {
+      label: "creeper behind 1-block low wall (head visible) is included",
+      entityPos: { x: 0.5, y: 64, z: 4.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        y === 63 || (z === 2 && y === 64)
+          ? { name: "stone", type: 1, position: { x, y, z } }
+          : { name: "air", type: 0, position: { x, y, z } },
+      expectVisible: true,
+      asVehicle: false,
+    },
+    {
+      label: "creeper behind transparent glass wall is included",
+      entityPos: { x: 0.5, y: 64, z: 4.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        y === 63
+          ? { name: "stone", type: 1, position: { x, y, z } }
+          : z === 2 && y >= 64 && y <= 66
+            ? { name: "glass", type: 20, position: { x, y, z } }
+            : { name: "air", type: 0, position: { x, y, z } },
+      expectVisible: true,
+      asVehicle: false,
+    },
+    {
+      label: "own vehicle remains included even when occluded by stone",
+      entityPos: { x: 0.5, y: 58, z: 3.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        y === 63 || y === 62
+          ? { name: "stone", type: 1, position: { x, y, z } }
+          : { name: "air", type: 0, position: { x, y, z } },
+      expectVisible: true,
+      asVehicle: true,
+    },
+    {
+      label: "unloaded mid-ray blockAt returning null keeps entity visible",
+      entityPos: { x: 0.5, y: 64, z: 4.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        x === 0 && y === 65 && z === 0
+          ? { name: "air", type: 0, position: { x, y, z } }
+          : null,
+      expectVisible: true,
+      asVehicle: false,
+    },
+    {
+      label: "unloaded eye cell returning null keeps entity visible",
+      entityPos: { x: 0.5, y: 58, z: 3.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        x === 0 && y === 65 && z === 0
+          ? null
+          : { name: "stone", type: 1, position: { x, y, z } },
+      expectVisible: true,
+      asVehicle: false,
+    },
+    {
+      label: "opaque eye cell fails open and keeps entity visible",
+      entityPos: { x: 0.5, y: 58, z: 3.5 },
+      blockAt: (x: number, y: number, z: number) => ({
+        name: "stone",
+        type: 1,
+        position: { x, y, z },
+      }),
+      expectVisible: true,
+      asVehicle: false,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      const targetEntity = {
+        id: 99,
+        name: "creeper",
+        type: "mob",
+        position: item.entityPos,
+        height: 1.7,
+      };
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 64, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          eyeHeight: 1.62,
+        },
+        vehicle: item.asVehicle ? targetEntity : null,
+        entities: {
+          1: { id: 1, name: "curio", type: "player", position: { x: 0.5, y: 64, z: 0.5 }, height: 1.8 },
+          99: targetEntity,
+        },
+        blockAt: (pos: { x: number; y: number; z: number }) =>
+          item.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
+      });
+      const snapshot = adapter.captureSnapshot();
+      const map = byKey(snapshot);
+      const nearby = map.get("nearby.summary")?.value;
+      const nearbyText = nearby?.type === "string" ? nearby.value : "";
+      const entityCount = map.get("world.entities.count")?.value;
+      assert.equal(nearbyText.includes("creeper"), item.expectVisible, item.label);
+      assert.deepEqual(
+        entityCount,
+        { type: "number", value: item.expectVisible ? 1 : 0 },
+        item.label
+      );
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

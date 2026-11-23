@@ -247,17 +247,19 @@ test("use_item_hold validates the duration and releases the item when cancelled"
   await adapter.shutdown();
 });
 
-test("use_item_hold reports completed when consuming the last item in a stack", async () => {
+test("use_item_hold reports completed when consuming the last item in a stack and records food delta", async () => {
   const transport = useTransport({ items: [{ name: "apple", count: 1, slot: 36 }] });
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
+  bot.food = 16;
   const originalActivate = bot.activateItem.bind(bot);
   bot.activateItem = () => {
     originalActivate();
-    // Simulate server clearing the now-empty hotbar stack during the hold.
+    // Simulate server clearing the now-empty hotbar stack and restoring food during the hold.
     bot.items.splice(0, bot.items.length);
     bot.inventory.slots[36] = null;
     bot.heldItem = null;
+    bot.food = 20;
   };
 
   const result = await adapter.actions.useItemHold({
@@ -270,7 +272,90 @@ test("use_item_hold reports completed when consuming the last item in a stack", 
   assert.deepEqual(result.resourceChanges, [
     { item: "apple", before: 1, after: 0, delta: -1 },
   ]);
+  assert.match(result.summary, /consumed, food 16->20/);
+  assert.ok(
+    result.observedEffects.some((effect) => effect.kind === "self.food"),
+    "expected self.food readback effect when food changes"
+  );
   await adapter.shutdown();
+});
+
+test("use_item on a block with a consumable food hints item.use_hold when no effect is observed", async () => {
+  const transport = useTransport({
+    items: [{ name: "apple", count: 1, slot: 36 }],
+    blocks: [block("grass_block", { x: 2, y: 63, z: 0 })],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.activateBlockConsumes = false;
+
+  const result = await adapter.actions.useItem({
+    item: "apple",
+    inventorySlot: 36,
+    target: { kind: "block", position: { x: 2, y: 63, z: 0 } },
+  });
+
+  assert.equal(result.status, "unknown");
+  assert.equal(result.stopReason, "effect_unconfirmed");
+  assert.match(result.summary, /item\.use_hold\(\{ item: "apple", durationMs: 1800 \}\)/);
+  await adapter.shutdown();
+});
+
+test("use_item on a consumable with observed effect omits use_hold hint and use_item_hold omits self.food when food is unchanged", async (t) => {
+  await t.test("use_item with carrot that plants/consumes omits item.use_hold hint", async () => {
+    const farmlandPos = { x: 2, y: 63, z: 0 };
+    const cropPos = { x: 2, y: 64, z: 0 };
+    const transport = useTransport({
+      items: [{ name: "carrot", count: 2, slot: 36 }],
+      blocks: [
+        block("farmland", farmlandPos),
+        block("air", cropPos, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const origActivateBlock = bot.activateBlock.bind(bot);
+    bot.activateBlock = async (targetBlock) => {
+      await origActivateBlock(targetBlock);
+      bot.blocks.set("2,64,0", block("carrots", cropPos, { boundingBox: "empty" }));
+    };
+
+    const result = await adapter.actions.useItem({
+      item: "carrot",
+      inventorySlot: 36,
+      target: { kind: "block", position: farmlandPos },
+    });
+
+    assert.equal(result.status, "completed");
+    assert.equal(result.summary.includes("item.use_hold"), false);
+    assert.equal(
+      (result.diagnostics ?? []).some((line) => line.includes("item.use_hold")),
+      false
+    );
+    await adapter.shutdown();
+  });
+
+  await t.test("use_item_hold with unchanged food emits no self.food effect or food delta summary", async () => {
+    const transport = useTransport({ items: [{ name: "apple", count: 1, slot: 36 }] });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.food = 20;
+    bot.useItemConsumes = false;
+
+    const result = await adapter.actions.useItemHold({
+      item: "apple",
+      inventorySlot: 36,
+      durationMs: 120,
+    });
+
+    assert.equal(result.status, "completed");
+    assert.equal(
+      result.observedEffects.some((effect) => effect.kind === "self.food"),
+      false
+    );
+    assert.equal(result.summary.includes("food 20->20"), false);
+    await adapter.shutdown();
+  });
 });
 
 test("use_item and interact confirm crop planted in cell above farmland", async () => {

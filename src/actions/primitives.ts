@@ -4256,6 +4256,18 @@ function resolveFluidPourTarget(
   return openFaces[0]!;
 }
 
+const CONSUMABLE_FOOD_OR_DRINK_ITEMS: ReadonlySet<string> = new Set([
+  "apple", "baked_potato", "beef", "beetroot", "beetroot_soup", "bread",
+  "carrot", "chicken", "chorus_fruit", "cod", "cooked_beef", "cooked_chicken",
+  "cooked_cod", "cooked_mutton", "cooked_porkchop", "cooked_rabbit",
+  "cooked_salmon", "cookie", "dried_kelp", "enchanted_golden_apple",
+  "glow_berries", "golden_apple", "golden_carrot", "honey_bottle",
+  "melon_slice", "milk_bucket", "mushroom_stew", "mutton", "poisonous_potato",
+  "porkchop", "potato", "potion", "pufferfish", "pumpkin_pie", "rabbit",
+  "rabbit_stew", "rotten_flesh", "salmon", "spider_eye", "suspicious_stew",
+  "sweet_berries", "tropical_fish",
+]);
+
 export async function executeUseItem(
   execution: MinecraftActionExecution,
   request: MinecraftUseItemActionRequest
@@ -4637,6 +4649,13 @@ export async function executeUseItem(
         ]
       : []),
   ];
+  const consumableHoldHint =
+    !changed && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(request.item)
+      ? `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief use_item does not consume it (continuous hold is supported by item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
+      : null;
+  if (consumableHoldHint !== null) {
+    diagnostics.push(consumableHoldHint);
+  }
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -4673,7 +4692,9 @@ export async function executeUseItem(
     resourceChanges,
     summary: changed
       ? `use_item ${request.item} had an observed effect on ${targetKey}`
-      : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
+      : consumableHoldHint !== null
+        ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${consumableHoldHint})`
+        : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
   });
 }
 
@@ -4720,6 +4741,7 @@ export async function executeUseItemHold(
       expected: { item: request.item, durationMs: request.durationMs },
     }),
   ]);
+  const foodBefore = finiteNumber(bot.food);
   let interrupted: string | null = null;
   let sdkError: unknown = null;
   let activated = false;
@@ -4749,6 +4771,9 @@ export async function executeUseItemHold(
     }
   }
   const heldForMs = Math.max(0, execution.now() - holdStartedAt);
+  const foodAfter = finiteNumber(bot.food);
+  const foodChanged =
+    foodBefore !== null && foodAfter !== null && foodAfter !== foodBefore;
   const heldAfter = heldItemName(bot);
   const afterItems = countSignature(bot);
   const inventoryKnown = prepared.resourceBefore !== null && afterItems !== null;
@@ -4767,6 +4792,17 @@ export async function executeUseItemHold(
       source: "readback" as const,
       observedAt: execution.now(),
     }),
+    ...(foodChanged
+      ? [
+          Object.freeze({
+            kind: "self.food",
+            target: "self",
+            observed: { before: foodBefore, after: foodAfter },
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
+      : []),
     ...(resourceChanges.length > 0
       ? [
           Object.freeze({
@@ -4790,6 +4826,13 @@ export async function executeUseItemHold(
         : heldConfirmed
           ? "completed"
           : "unknown";
+  const consumptionNote =
+    itemConsumed || foodChanged
+      ? ` (${[
+          ...(itemConsumed ? ["consumed"] : []),
+          ...(foodChanged ? [`food ${foodBefore}->${foodAfter}`] : []),
+        ].join(", ")})`
+      : "";
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -4832,7 +4875,7 @@ export async function executeUseItemHold(
           : undefined,
     summary:
       status === "completed"
-        ? `use_item_hold held ${request.item} for ${heldForMs}ms and released it`
+        ? `use_item_hold held ${request.item} for ${heldForMs}ms and released it${consumptionNote}`
         : `use_item_hold ${request.item} ended as ${status}`,
   });
 }
