@@ -572,6 +572,17 @@ interface ObservedNotableBlock {
   readonly position: MinecraftBlockPosition;
 }
 
+function normalizeOxygenLevel(raw: unknown): number | null {
+  const value = finiteNumberOrNull(raw);
+  if (value === null) return null;
+  if (value > 20 && value <= 300) {
+    return Math.min(20, Math.round((value / 300) * 20));
+  }
+  if (value > 300) return 20;
+  if (value < 0) return 0;
+  return value;
+}
+
 function selfStatusSummaryObservation(
   bot: MinecraftSnapshotBotView,
   entity: Record<string, unknown> | null,
@@ -596,7 +607,7 @@ function selfStatusSummaryObservation(
   const inWater = typeof entity?.isInWater === "boolean" ? entity.isInWater : null;
   const inLava = typeof entity?.isInLava === "boolean" ? entity.isInLava : null;
   const onGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
-  const oxygen = finiteNumberOrNull(bot.oxygenLevel);
+  const oxygen = normalizeOxygenLevel(bot.oxygenLevel);
   let feetBlockName: string | null = null;
   if (position !== null && typeof bot.blockAt === "function") {
     try {
@@ -1849,7 +1860,7 @@ export function captureMinecraftSnapshot(
     numberObservation("self.food_saturation", { kind: "self" }, "self.food_saturation", "reported", "update_health", bot.foodSaturation, undefined, observedAt)
   );
   observations.push(
-    numberObservation("self.oxygen", { kind: "self" }, "self.oxygen", "reported", "bot.oxygenLevel", bot.oxygenLevel, undefined, observedAt)
+    numberObservation("self.oxygen", { kind: "self" }, "self.oxygen", "reported", "bot.oxygenLevel", normalizeOxygenLevel(bot.oxygenLevel), undefined, observedAt)
   );
   observations.push(
     booleanObservation("self.alive", { kind: "self" }, "self.alive", "reported", "bot.isAlive", bot.isAlive, observedAt)

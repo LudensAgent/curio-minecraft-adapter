@@ -2680,9 +2680,12 @@ export async function executePillarStep(
   }
   const headroomName = blockNameOf(headroomRead.block);
   if (headroomName === null || !AIR_BLOCKS.has(headroomName)) {
+    const isFluidHeadroom = headroomName === "water" || headroomName === "lava";
     reject(
       "headroom_blocked",
-      `headroom cell (${cellKey(headroom)}) is blocked by ${headroomName ?? "unknown"}; mine it before pillaring up`
+      isFluidHeadroom
+        ? `headroom cell (${cellKey(headroom)}) is ${headroomName} (fluid overhead — seal it with block.place or move laterally before pillaring up)`
+        : `headroom cell (${cellKey(headroom)}) is blocked by ${headroomName ?? "unknown"}; mine it before pillaring up`
     );
   }
 

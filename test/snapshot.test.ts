@@ -640,3 +640,35 @@ test("inventory.summary reports INVENTORY FULL when usable slots 9..44 are full 
   transport.bots[0].emit("end", "client");
   await closing;
 });
+
+test("oxygenLevel raw Minecraft air ticks (>20..300) normalize cleanly to 0..20 scale", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 0.5, y: 34, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      isInWater: true,
+      eyeHeight: 1.62,
+    },
+    oxygenLevel: 283,
+  });
+  const snapshot = adapter.captureSnapshot();
+  const map = byKey(snapshot);
+  assert.deepEqual(map.get("self.oxygen")?.value, {
+    type: "number",
+    value: 19,
+  });
+  const summary = map.get("self.status_summary")?.value;
+  assert.equal(summary?.type, "string");
+  assert.match(summary?.type === "string" ? summary.value : "", /in_water \(oxygen 19\/20\)/);
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
