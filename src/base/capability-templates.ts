@@ -992,6 +992,7 @@ function readBuildApplyBatchInput(
         "support",
         "face",
         "expectedPlacedBlock",
+        "sneak",
         "expectedBlock",
         "tool",
       ],
@@ -1007,11 +1008,11 @@ function readBuildApplyBatchInput(
         0,
         45
       );
-      const support =
+      let support =
         obj.support === undefined
           ? undefined
           : readPosition(obj.support, `${field}.support`);
-      const face =
+      let face =
         obj.face === undefined
           ? undefined
           : (readEnumString(obj.face, `${field}.face`, FACES) as
@@ -1021,16 +1022,52 @@ function readBuildApplyBatchInput(
               | "south"
               | "east"
               | "west");
-      if ((support === undefined) !== (face === undefined)) {
-        inputFail(
-          `${field}.support`,
-          "support and face must be supplied together or both omitted"
-        );
+      if (support === undefined && face !== undefined) {
+        const offset =
+          face === "up"
+            ? [0, 1, 0]
+            : face === "down"
+              ? [0, -1, 0]
+              : face === "east"
+                ? [1, 0, 0]
+                : face === "west"
+                  ? [-1, 0, 0]
+                  : face === "south"
+                    ? [0, 0, 1]
+                    : [0, 0, -1];
+        support = {
+          x: position.x - offset[0]!,
+          y: position.y - offset[1]!,
+          z: position.z - offset[2]!,
+        };
+      } else if (support !== undefined && face === undefined) {
+        const dx = position.x - support.x;
+        const dy = position.y - support.y;
+        const dz = position.z - support.z;
+        if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1) {
+          inputFail(
+            `${field}.support`,
+            "support must be orthogonally adjacent to position when face is omitted"
+          );
+        }
+        face =
+          dy === 1
+            ? "up"
+            : dy === -1
+              ? "down"
+              : dx === 1
+                ? "east"
+                : dx === -1
+                  ? "west"
+                  : dz === 1
+                    ? "south"
+                    : "north";
       }
       const expectedPlacedBlock = readOptionalString(
         obj.expectedPlacedBlock,
         `${field}.expectedPlacedBlock`
       );
+      const sneak = readOptionalBoolean(obj.sneak, `${field}.sneak`);
       return {
         kind: "place",
         position,
@@ -1039,6 +1076,7 @@ function readBuildApplyBatchInput(
         ...(support === undefined ? {} : { support }),
         ...(face === undefined ? {} : { face }),
         ...(expectedPlacedBlock === undefined ? {} : { expectedPlacedBlock }),
+        ...(sneak === undefined ? {} : { sneak }),
       };
     }
     if (kind === "mine") {

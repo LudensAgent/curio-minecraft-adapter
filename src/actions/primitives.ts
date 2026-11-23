@@ -3593,14 +3593,49 @@ export async function executeInteract(
     if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
       reject("out_of_reach", `block (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
     }
+    // Delegate fluid bucket interactions (water_bucket/lava_bucket pour or bucket scoop)
+    // to executeUseItem so interact never hangs in activateBlock on fluid containers.
+    if (
+      request.item !== null &&
+      (FLUID_POUR_BUCKETS[request.item] !== undefined ||
+        (request.item === "bucket" && FLUID_BLOCKS.has(name)))
+    ) {
+      return executeUseItem(execution, {
+        item: request.item,
+        ...(request.inventorySlot === undefined
+          ? {}
+          : { inventorySlot: request.inventorySlot }),
+        target: {
+          kind: "block",
+          position,
+          ...(target.expectedBlock === undefined
+            ? {}
+            : { expectedBlock: target.expectedBlock }),
+        },
+        ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+    }
+    const abovePosition = { x: position.x, y: position.y + 1, z: position.z };
+    const aboveBeforeRead = readBlock(bot, abovePosition);
+    if (
+      request.item !== null &&
+      request.item.endsWith("_hoe") &&
+      (name === "dirt" || name === "grass_block" || name === "dirt_path") &&
+      aboveBeforeRead.status === "observed" &&
+      isSolidFluidSupport(aboveBeforeRead)
+    ) {
+      reject(
+        "blocked_above",
+        `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePosition)}) is occupied by ${blockNameOf(aboveBeforeRead.block) ?? "solid"}; clear it first`
+      );
+    }
     expectedEffects.push({
       kind: "block.identity",
       target: cellKey(position),
       expected: target.expectedBlock ?? name,
     });
     const beforeSignature = blockSignature(read.block);
-    const abovePosition = { x: position.x, y: position.y + 1, z: position.z };
-    const aboveBeforeRead = readBlock(bot, abovePosition);
     const aboveBeforeSignature =
       aboveBeforeRead.status === "observed"
         ? blockSignature(aboveBeforeRead.block)
@@ -4180,6 +4215,19 @@ export async function executeUseItem(
       }
       if (typeof bot.activateBlock !== "function") {
         reject("unsupported", "the transport does not support block use");
+      }
+      if (
+        request.item.endsWith("_hoe") &&
+        (name === "dirt" || name === "grass_block" || name === "dirt_path")
+      ) {
+        const abovePos = { x: position.x, y: position.y + 1, z: position.z };
+        const aboveRead = readBlock(bot, abovePos);
+        if (aboveRead.status === "observed" && isSolidFluidSupport(aboveRead)) {
+          reject(
+            "blocked_above",
+            `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${blockNameOf(aboveRead.block) ?? "solid"}; clear it first`
+          );
+        }
       }
     }
     block = read.block;

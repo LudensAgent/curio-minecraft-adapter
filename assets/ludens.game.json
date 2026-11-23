@@ -1405,8 +1405,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json",
-        "sha256": "sha256:7470abe89a7d57cf70b01e90524ab82692bbe321514510eb8c91632d9c8a11e9",
-        "bytes": 3278
+        "sha256": "sha256:0287bb495078bfe992796498961a6bc36fe00b41e07564b778053e257559f503",
+        "bytes": 3369
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json",

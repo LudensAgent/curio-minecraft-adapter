@@ -2630,11 +2630,11 @@ export async function applyBuildBatch(
           raw.inventorySlot === undefined
             ? undefined
             : boundedInteger(raw.inventorySlot, `steps[${i}].inventorySlot`, 0, 45, 0);
-        const support =
+        let support =
           raw.support === undefined
             ? undefined
             : readPos(raw.support, `steps[${i}].support`);
-        const face =
+        let face =
           raw.face === undefined
             ? undefined
             : typeof raw.face === "string" && FACES.has(raw.face)
@@ -2642,13 +2642,58 @@ export async function applyBuildBatch(
               : (() => {
                   throw new Error(`steps[${i}].face must be a valid block face`);
                 })();
-        if ((support === undefined) !== (face === undefined)) {
-          throw new Error(`steps[${i}].support and face must be supplied together or both omitted`);
+        if (support === undefined && face !== undefined) {
+          const offset =
+            face === "up"
+              ? [0, 1, 0]
+              : face === "down"
+                ? [0, -1, 0]
+                : face === "east"
+                  ? [1, 0, 0]
+                  : face === "west"
+                    ? [-1, 0, 0]
+                    : face === "south"
+                      ? [0, 0, 1]
+                      : [0, 0, -1];
+          support = {
+            x: position.x - offset[0]!,
+            y: position.y - offset[1]!,
+            z: position.z - offset[2]!,
+          };
+        } else if (support !== undefined && face === undefined) {
+          const dx = position.x - support.x;
+          const dy = position.y - support.y;
+          const dz = position.z - support.z;
+          if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1) {
+            throw new Error(
+              `steps[${i}].support must be orthogonally adjacent to position when face is omitted`
+            );
+          }
+          face =
+            dy === 1
+              ? "up"
+              : dy === -1
+                ? "down"
+                : dx === 1
+                  ? "east"
+                  : dx === -1
+                    ? "west"
+                    : dz === 1
+                      ? "south"
+                      : "north";
         }
         const expectedPlacedBlock =
           raw.expectedPlacedBlock === undefined
             ? undefined
             : nonEmptyString(raw.expectedPlacedBlock, `steps[${i}].expectedPlacedBlock`);
+        const sneak =
+          raw.sneak === undefined
+            ? undefined
+            : typeof raw.sneak === "boolean"
+              ? raw.sneak
+              : (() => {
+                  throw new Error(`steps[${i}].sneak must be a boolean`);
+                })();
         validatedSteps.push({
           kind: "place",
           position,
@@ -2657,6 +2702,7 @@ export async function applyBuildBatch(
           ...(support === undefined ? {} : { support }),
           ...(face === undefined ? {} : { face }),
           ...(expectedPlacedBlock === undefined ? {} : { expectedPlacedBlock }),
+          ...(sneak === undefined ? {} : { sneak }),
         });
       } else if (kind === "mine") {
         const expectedBlock =
@@ -2824,6 +2870,7 @@ export async function applyBuildBatch(
           ...(step.expectedPlacedBlock === undefined
             ? {}
             : { expectedPlacedBlock: step.expectedPlacedBlock }),
+          ...(step.sneak === undefined ? {} : { sneak: step.sneak }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
       } else if (step.kind === "mine") {

@@ -83,6 +83,9 @@
             "expectedPlacedBlock": {
               "type": "string"
             },
+            "sneak": {
+              "type": "boolean"
+            },
             "expectedBlock": {
               "type": "string"
             },
@@ -110,6 +113,7 @@
             "support",
             "face",
             "expectedPlacedBlock",
+            "sneak",
             "expectedBlock",
             "tool"
           ]

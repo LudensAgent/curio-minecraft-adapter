@@ -350,6 +350,7 @@ export const BASE_VALID_INPUTS: Readonly<
         support: { x: 1, y: 63, z: 0 },
         face: "up",
         expectedPlacedBlock: "cobblestone",
+        sneak: true,
         // place ignores tool; included here only so the shared step schema probe covers tool.inventorySlot.
         tool: { item: "iron_shovel", inventorySlot: 37 },
       },

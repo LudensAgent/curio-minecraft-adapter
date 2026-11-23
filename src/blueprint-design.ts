@@ -104,6 +104,18 @@ function validateMinecraftBlueprintDesign(input: {
   const cropCells: SpatialBlueprintCell[] = [];
 
   for (const cell of input.cells) {
+    if (
+      cell.expect === "material" ||
+      cell.expect === "override_material" ||
+      cell.expect.startsWith("<")
+    ) {
+      issues.push({
+        code: "invalid_block_placeholder",
+        severity: "error",
+        message: `cell (${cell.x},${cell.y},${cell.z}) uses placeholder label "${cell.expect}"; use an exact lowercase Minecraft block id (e.g. dirt, cobblestone, farmland, water) or "empty".`,
+        cell: { x: cell.x, y: cell.y, z: cell.z },
+      });
+    }
     plannedByKey.set(keyOf(cell.x, cell.y, cell.z), cell);
     if (cell.expect === "water") {
       waterPositions.push({ x: cell.x, y: cell.y, z: cell.z });

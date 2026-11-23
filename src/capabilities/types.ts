@@ -822,6 +822,7 @@ export type MinecraftBuildBatchStep =
       readonly support?: MinecraftBlockPosition;
       readonly face?: "up" | "down" | "north" | "south" | "east" | "west";
       readonly expectedPlacedBlock?: string;
+      readonly sneak?: boolean;
     }
   | {
       readonly kind: "mine";
