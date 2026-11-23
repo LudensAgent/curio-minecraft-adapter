@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftNavigation } from "../src/navigation/index.ts";
+import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import { captureMinecraftSnapshot } from "../src/perception/snapshot.ts";
 import {
   NAVIGATION_NOW,
@@ -631,19 +632,31 @@ test("fractional feet offset near cell boundary stops with insufficient evidence
 
 test("travelTo refreshes stale observed boundary cells without exploring unknown terrain", async () => {
   const harness = await createNavigationHarness();
+  let reopened: ReturnType<typeof createMinecraftSpatialMemory> | undefined;
   try {
-    // Seed a 3-block floor observed 120 seconds before the travel clock so the
-    // cells exist in memory but have passed their 60s freshness horizon.
-    const staleAt = NAVIGATION_NOW - 120_000;
-    const staleObservations = flatWorldObservations({
-      minX: 0,
-      maxX: 2,
-      minZ: -1,
-      maxZ: 1,
-      floorY: 63,
-      airTop: 66,
-    }).map((item) => Object.freeze({ ...item, observedAt: staleAt }));
-    await harness.observe(staleObservations);
+    // Seed a 3-block floor in an earlier session, checkpoint, and reopen under
+    // a new session id so restored cells are honestly marked STALE until
+    // re-observed live.
+    const priorAt = NAVIGATION_NOW - 10_000;
+    await harness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 2,
+        minZ: -1,
+        maxZ: 1,
+        floorY: 63,
+        airTop: 66,
+      }).map((item) => Object.freeze({ ...item, observedAt: priorAt }))
+    );
+    await harness.memory.checkpoint();
+    await harness.memory.close();
+
+    reopened = createMinecraftSpatialMemory({
+      ...harness.config,
+      sessionId: "session-reopened-refresh-stale",
+      staleRestoredEvidence: true,
+    });
+    await reopened.initialize();
 
     const body = createFakeBody({
       position: { x: 0.5, y: 64, z: 0.5 },
@@ -651,7 +664,7 @@ test("travelTo refreshes stale observed boundary cells without exploring unknown
     });
     const navigation = createMinecraftNavigation({
       body,
-      spatial: harness.memory,
+      spatial: reopened,
       now: () => NAVIGATION_NOW,
     });
 
@@ -694,25 +707,37 @@ test("travelTo refreshes stale observed boundary cells without exploring unknown
       "travelTo must not probe unobserved UNKNOWN cells"
     );
   } finally {
+    await reopened?.close().catch(() => undefined);
     await harness.dispose();
   }
 });
 
 test("travelTo selects a STALE boundary ahead of UNKNOWN boundaries and samples only stale cells", async () => {
   const harness = await createNavigationHarness();
+  let reopened: ReturnType<typeof createMinecraftSpatialMemory> | undefined;
   try {
-    // Only (0,63..66,0) and (1,63..66,0) are observed, and stale (120s old).
-    // (2,*,0) and side columns z=+-1 are completely unobserved (UNKNOWN).
-    const staleAt = NAVIGATION_NOW - 120_000;
-    const staleObservations = flatWorldObservations({
-      minX: 0,
-      maxX: 1,
-      minZ: 0,
-      maxZ: 0,
-      floorY: 63,
-      airTop: 66,
-    }).map((item) => Object.freeze({ ...item, observedAt: staleAt }));
-    await harness.observe(staleObservations);
+    // Only (0,63..66,0) and (1,63..66,0) are observed in an earlier session
+    // (restored as STALE); (2,*,0) and side columns z=+-1 are UNKNOWN.
+    const priorAt = NAVIGATION_NOW - 10_000;
+    await harness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 1,
+        minZ: 0,
+        maxZ: 0,
+        floorY: 63,
+        airTop: 66,
+      }).map((item) => Object.freeze({ ...item, observedAt: priorAt }))
+    );
+    await harness.memory.checkpoint();
+    await harness.memory.close();
+
+    reopened = createMinecraftSpatialMemory({
+      ...harness.config,
+      sessionId: "session-reopened-stale-priority",
+      staleRestoredEvidence: true,
+    });
+    await reopened.initialize();
 
     const sampledCoords: { x: number; y: number; z: number }[] = [];
     const base = createFakeBody({
@@ -732,7 +757,7 @@ test("travelTo selects a STALE boundary ahead of UNKNOWN boundaries and samples 
     };
     const navigation = createMinecraftNavigation({
       body,
-      spatial: harness.memory,
+      spatial: reopened,
       now: () => NAVIGATION_NOW,
     });
 
@@ -750,6 +775,7 @@ test("travelTo selects a STALE boundary ahead of UNKNOWN boundaries and samples 
       );
     }
   } finally {
+    await reopened?.close().catch(() => undefined);
     await harness.dispose();
   }
 });

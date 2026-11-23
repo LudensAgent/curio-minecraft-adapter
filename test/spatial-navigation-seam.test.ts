@@ -7,6 +7,7 @@ import {
   snapshotOf,
 } from "./fixtures/spatial-fixtures.ts";
 import { createMinecraftNavigationRules } from "../src/navigation/rules.ts";
+import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import {
   NAVIGATION_BODY,
   NAVIGATION_DIM,
@@ -735,40 +736,144 @@ test("evidence gate handles jump apex, ladder, capacity overflow, and shapeProvi
     assert.equal(overflow.status, "INCOMPLETE", JSON.stringify(overflow.reasons));
     assert.equal(overflow.reasons[0]?.kind, "capacity");
 
-    // A shapeProvider that consults a neighbor via NeighborRead catches an
-    // expired neighbor without double-counting required cells.
+    // A shapeProvider that consults a neighbor via NeighborRead catches a
+    // cross-session stale restored neighbor without double-counting required cells.
     await harness.observe([
       blockStateObservation({ x: 0, y: 64, z: 1 }, "stone", {}, {
-        observedAt: NAVIGATION_NOW - 120_000,
+        observedAt: NAVIGATION_NOW - 10_000,
       }),
     ]);
-    const neighborRules = {
-      ...harness.rules,
-      shapeProvider: {
-        version: "test-neighbor-reader/v1",
-        resolve(
-          state: { readonly name: string; readonly properties: Record<string, string> },
-          cell: { readonly x: number; readonly y: number; readonly z: number },
-          read: { cell(x: number, y: number, z: number): unknown }
-        ) {
-          read.cell(cell.x, cell.y, cell.z); // already in required; must not double-count
-          read.cell(0, 64, 1); // expired side neighbor
-          return harness.rules.shapeProvider.resolve(state, cell, read as never);
-        },
-      },
-    };
-    const neighborStale = await harness.memory.verifyRouteTransition({
-      dim: NAVIGATION_DIM,
-      kind: "walk",
-      from: { x: 0.5, y: 64, z: 0.5 },
-      to: { x: 1.5, y: 64, z: 0.5 },
-      body: NAVIGATION_BODY,
-      rules: neighborRules,
-      clock: () => NAVIGATION_NOW + 1,
+    await harness.memory.checkpoint();
+    await harness.memory.close();
+    const reopened = createMinecraftSpatialMemory({
+      ...harness.config,
+      sessionId: "session-neighbor-stale-check",
+      staleRestoredEvidence: true,
     });
-    assert.equal(neighborStale.status, "STALE", JSON.stringify(neighborStale.reasons));
-    assert.deepEqual(neighborStale.reasons[0]?.cells, [{ x: 0, y: 64, z: 1 }]);
+    await reopened.initialize();
+    try {
+      // Refresh only the body path cells at a newer timestamp so (0,64,1) remains restored-STALE.
+      const refreshAt = NAVIGATION_NOW + 1_000;
+      const refreshReport = await reopened.ingestSnapshot(
+        snapshotOf(
+          flatWorldObservations({
+            minX: 0,
+            maxX: 1,
+            minZ: 0,
+            maxZ: 0,
+            floorY: 63,
+            airTop: 66,
+          }).map((item) => Object.freeze({ ...item, observedAt: refreshAt })),
+          { capturedAt: refreshAt }
+        )
+      );
+      assert.equal(refreshReport.ok, true);
+      const neighborRules = {
+        ...harness.rules,
+        shapeProvider: {
+          version: "test-neighbor-reader/v1",
+          resolve(
+            state: { readonly name: string; readonly properties: Record<string, string> },
+            cell: { readonly x: number; readonly y: number; readonly z: number },
+            read: { cell(x: number, y: number, z: number): unknown }
+          ) {
+            read.cell(cell.x, cell.y, cell.z); // already in required; must not double-count
+            read.cell(0, 64, 1); // restored stale side neighbor from prior session
+            return harness.rules.shapeProvider.resolve(state, cell, read as never);
+          },
+        },
+      };
+      const neighborStale = await reopened.verifyRouteTransition({
+        dim: NAVIGATION_DIM,
+        kind: "walk",
+        from: { x: 0.5, y: 64, z: 0.5 },
+        to: { x: 1.5, y: 64, z: 0.5 },
+        body: NAVIGATION_BODY,
+        rules: neighborRules,
+        clock: () => NAVIGATION_NOW + 1,
+      });
+      assert.equal(neighborStale.status, "STALE", JSON.stringify(neighborStale.reasons));
+      assert.deepEqual(neighborStale.reasons[0]?.cells, [{ x: 0, y: 64, z: 1 }]);
+    } finally {
+      await reopened.close();
+    }
   } finally {
+    await harness.dispose();
+  }
+});
+
+test("multi-section routes prepare all required sections across passes and do not age out same-session cells after 60s", async () => {
+  const harness = await createNavigationHarness();
+  let reopened: ReturnType<typeof createMinecraftSpatialMemory> | undefined;
+  try {
+    // Build a 52-block corridor spanning 4 X-sections (cx = 0, 1, 2, 3), observed 180s ago.
+    const oldAt = NAVIGATION_NOW - 180_000;
+    const corridor = flatWorldObservations({
+      minX: 0,
+      maxX: 52,
+      minZ: 0,
+      maxZ: 0,
+      floorY: 63,
+      airTop: 66,
+    }).map((item) => Object.freeze({ ...item, observedAt: oldAt }));
+    await harness.observe(corridor);
+
+    // Same-session cells observed >60s ago remain usable without artificial time expiry.
+    const sameSession = await harness.memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 50.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      arrival: { kind: "near", radius: 1 },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(sameSession.status, "FOUND", JSON.stringify(sameSession));
+    assert.equal(sameSession.transitions.length, 49);
+
+    // Checkpoint and reopen with cold residency so all 4 sections are non-resident on disk.
+    await harness.memory.checkpoint();
+    await harness.memory.close();
+    reopened = createMinecraftSpatialMemory({
+      ...harness.config,
+      sessionId: "session-multi-section-reopen",
+      staleRestoredEvidence: true,
+    });
+    await reopened.initialize();
+    // Refresh only the immediate start zone (x=0..4) as current-session live vision.
+    const startFresh = await reopened.ingestSnapshot(
+      snapshotOf(
+        flatWorldObservations({
+          minX: 0,
+          maxX: 4,
+          minZ: 0,
+          maxZ: 0,
+          floorY: 63,
+          airTop: 66,
+        }),
+        { capturedAt: NAVIGATION_NOW }
+      )
+    );
+    assert.equal(startFresh.ok, true);
+
+    const inherited = await reopened.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 50.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      arrival: { kind: "near", radius: 1 },
+      clock: () => NAVIGATION_NOW,
+    });
+    // Multi-pass prepare loads all 4 sections (unavailableSections=0) and
+    // evidenceGate truncates honestly at the live-vision edge (prefix >= 3)
+    // instead of wiping the prefix on unavailable sections.
+    assert.equal(inherited.unavailableSections.length, 0, JSON.stringify(inherited));
+    assert.equal(inherited.status, "INSUFFICIENT_EVIDENCE", JSON.stringify(inherited));
+    assert.ok(
+      (inherited.prefix?.transitions.length ?? 0) >= 3,
+      `expected usable live prefix toward multi-section target, got ${JSON.stringify(inherited.prefix)}`
+    );
+  } finally {
+    await reopened?.close().catch(() => undefined);
     await harness.dispose();
   }
 });

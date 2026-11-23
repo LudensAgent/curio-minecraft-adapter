@@ -54,7 +54,7 @@ import type {
   MinecraftRouteVec3,
 } from "./navigation-types.ts";
 
-const DEFAULT_MAX_PREPARE_SECTIONS = 32;
+const DEFAULT_MAX_PREPARE_SECTIONS = 128;
 const DEFAULT_FRONTIER_COLUMNS = 128;
 const DEFAULT_FRONTIER_CELLS = 4096;
 const FRONTIER_FOOT_RANGE = 16;
@@ -864,37 +864,69 @@ export async function searchRouteCandidate(
 
   let result = await run();
   let preparation: MinecraftRoutePreparation | null = null;
-  if (
-    !uniqueBudgetExhausted &&
-    !concurrentInvalidated &&
-    result.status !== "FOUND" &&
-    result.unavailableSections.length > 0 &&
-    maxPrepareSections > 0 &&
-    (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
-  ) {
-    const keys = new Map<string, MinecraftRouteSectionKey>();
-    for (const section of result.unavailableSections) {
-      const key: MinecraftRouteSectionKey = Object.freeze({
-        dim: section.dim,
-        cx: section.cx,
-        cz: section.cz,
-        sy: section.sy,
-      });
-      keys.set(sectionId(key), key);
-      if (keys.size >= maxPrepareSections) break;
-    }
-    const selected = [...keys.values()];
-    const entries = selected.map((key) =>
-      toBackendKey(runtime.map.worldId, key)
-    );
-    const prepared = await prepareSections(runtime, entries, request.signal);
-    preparation = preparationOf(prepared, entries.length);
-    try {
-      if (prepared.resident.size > 0) {
-        result = await run();
+  const allLeaseTokens: string[] = [];
+  const attemptedSectionIds = new Set<string>();
+  let totalPreparedRequested = 0;
+  let totalPreparedResident = 0;
+  let totalPreparedAlreadyResident = 0;
+  let totalPreparedNoRecord = 0;
+  let totalPreparedNotReady = 0;
+  let totalPreparedEvicted = 0;
+  let anyPreparationFailed = false;
+  try {
+    while (
+      !uniqueBudgetExhausted &&
+      !concurrentInvalidated &&
+      result.status !== "FOUND" &&
+      result.unavailableSections.length > 0 &&
+      totalPreparedRequested < maxPrepareSections &&
+      (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
+    ) {
+      const remainingCap = maxPrepareSections - totalPreparedRequested;
+      const keys = new Map<string, MinecraftRouteSectionKey>();
+      for (const section of result.unavailableSections) {
+        const key: MinecraftRouteSectionKey = Object.freeze({
+          dim: section.dim,
+          cx: section.cx,
+          cz: section.cz,
+          sy: section.sy,
+        });
+        const id = sectionId(key);
+        if (attemptedSectionIds.has(id)) continue;
+        attemptedSectionIds.add(id);
+        keys.set(id, key);
+        if (keys.size >= remainingCap) break;
       }
-    } finally {
-      releaseLeases(runtime, prepared.leaseTokens);
+      if (keys.size === 0) break;
+      const selected = [...keys.values()];
+      const entries = selected.map((key) =>
+        toBackendKey(runtime.map.worldId, key)
+      );
+      totalPreparedRequested += entries.length;
+      const prepared = await prepareSections(runtime, entries, request.signal);
+      allLeaseTokens.push(...prepared.leaseTokens);
+      totalPreparedResident += prepared.resident.size;
+      totalPreparedAlreadyResident += prepared.alreadyResident;
+      totalPreparedNoRecord += prepared.absent.size;
+      totalPreparedNotReady += prepared.loading.size;
+      totalPreparedEvicted += prepared.evicted;
+      if (prepared.unreadable.size > 0) anyPreparationFailed = true;
+      preparation = Object.freeze({
+        requested: totalPreparedRequested,
+        prepared: totalPreparedResident,
+        alreadyResident: totalPreparedAlreadyResident,
+        noRecord: totalPreparedNoRecord,
+        notReady: totalPreparedNotReady,
+        evicted: totalPreparedEvicted,
+        failed: anyPreparationFailed,
+        capacity: null,
+      });
+      if (prepared.resident.size === 0) break;
+      result = await run();
+    }
+  } finally {
+    if (allLeaseTokens.length > 0) {
+      releaseLeases(runtime, allLeaseTokens);
     }
   }
 
@@ -1409,8 +1441,7 @@ function evidenceGate(
       }
       const { evidence } = view;
       const fresh = evidenceFresh(runtime, evidence);
-      const expired = evidence.validUntil < now;
-      if (!fresh || expired) {
+      if (!fresh) {
         recordStale(pos);
       }
       if (!evidence.observation.stateComplete) {
@@ -1418,10 +1449,11 @@ function evidenceGate(
         return { pos, kind: "incomplete" };
       }
       if (!fresh) {
-        return { pos, kind: "stale", reason: "session" };
-      }
-      if (expired) {
-        return { pos, kind: "stale", reason: "expired" };
+        return {
+          pos,
+          kind: "stale",
+          reason: evidence.freshness === "STALE" ? "stale" : "session",
+        };
       }
       return {
         pos,
@@ -1439,7 +1471,7 @@ function evidenceGate(
       continue;
     }
     const { evidence } = view;
-    if (!evidenceFresh(runtime, evidence) || evidence.validUntil < now) {
+    if (!evidenceFresh(runtime, evidence)) {
       recordStale(cell);
       continue;
     }
