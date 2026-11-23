@@ -520,3 +520,80 @@ test("move_step stop=edge includes verified drop depth and multi-block drop guid
   assert.match(result.summary, /move\.travel_to or move\.descend/);
   await adapter.shutdown();
 });
+
+test("move_step grounded overhang recovery unsticks ledge stances without weakening pit/cliff/wall safety", async (t) => {
+  await t.test("grounded player sliding south along a solid west ledge completes instead of failing with edge", async () => {
+    // Reproduces live failure #195: position (-1163.94, 66, 386.21) has 2-deep air
+    // under feet (-1164, 66, 386) while hitbox west edge (-1164.22) rides solid
+    // stone at (-1165, 65, 386) into solid floor at (-1164, 65, 387).
+    const transport = createActionTransport({
+      position: { x: -1163.94, y: 66, z: 386.21 },
+      blocks: [
+        block("stone", { x: -1165, y: 65, z: 386 }),
+        block("stone", { x: -1165, y: 65, z: 387 }),
+        block("stone", { x: -1164, y: 65, z: 387 }),
+        block("stone", { x: -1164, y: 65, z: 388 }),
+        block("air", { x: -1164, y: 66, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 65, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 66, z: 387 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 66, z: 388 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.moveStep({
+      direction: "S",
+      distance: 1,
+      maxDurationMs: 2_000,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    await adapter.shutdown();
+  });
+
+  await t.test("negative safety: grounded overhang still stops with edge when walking east across the 2-deep pit", async () => {
+    const transport = createActionTransport({
+      position: { x: -1163.94, y: 66, z: 386.21 },
+      blocks: [
+        block("stone", { x: -1165, y: 65, z: 386 }),
+        block("stone", { x: -1163, y: 65, z: 386 }),
+        block("air", { x: -1164, y: 66, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 65, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1163, y: 66, z: 386 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.moveStep({
+      direction: "E",
+      distance: 1,
+      maxDurationMs: 1_200,
+    });
+    assert.equal(result.stopReason, "edge", result.summary);
+    await adapter.shutdown();
+  });
+
+  await t.test("negative safety: grounded overhang still stops with blocked when exitCell is a solid wall", async () => {
+    const transport = createActionTransport({
+      position: { x: -1163.94, y: 66, z: 386.21 },
+      blocks: [
+        block("stone", { x: -1165, y: 65, z: 386 }),
+        block("stone", { x: -1164, y: 66, z: 387 }),
+        block("stone", { x: -1164, y: 65, z: 387 }),
+        block("air", { x: -1164, y: 66, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 65, z: 386 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 386 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.moveStep({
+      direction: "S",
+      distance: 1,
+      maxDurationMs: 1_200,
+    });
+    assert.equal(result.stopReason, "blocked", result.summary);
+    await adapter.shutdown();
+  });
+});

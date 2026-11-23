@@ -1005,3 +1005,153 @@ test("walk_waypoints pulses jump and holds forward across a verified 1-block ste
   assert.equal(bot.controls.jump, false);
   await adapter.shutdown();
 });
+
+test("walk_waypoints grounded overhang recovery unsticks ledge stances without weakening cliff safety", async (t) => {
+  await t.test("grounded player overhanging an unsupported feet cell walks back onto solid adjacent cell", async () => {
+    // Player center at x=-1163.76 (feet cell -1164 has 2-deep air beneath it),
+    // grounded via 0.6-wide hitbox on solid sand at (-1165, 64, 391), 0.24 blocks west.
+    const transport = createActionTransport({
+      position: { x: -1163.76, y: 65, z: 391.52 },
+      blocks: [
+        block("sand", { x: -1165, y: 64, z: 391 }),
+        block("sand", { x: -1166, y: 64, z: 391 }),
+        block("air", { x: -1165, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1166, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    // Short first waypoint (0.30 blocks west) keeps preflight lookahead inside feet (-1164)
+    // unless grounded overhang recovery probes exitCell (-1165, 65, 391).
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [
+        { x: -1164.06, y: 65, z: 391.52 },
+        { x: -1165.06, y: 65, z: 391.52 },
+      ],
+      maxDurationMs: 3_000,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+    await adapter.shutdown();
+  });
+
+  await t.test("negative safety: grounded overhang still rejects walking east across the 2-deep pit (tExit > 0.35)", async () => {
+    const transport = createActionTransport({
+      position: { x: -1163.76, y: 65, z: 391.52 },
+      blocks: [
+        block("sand", { x: -1165, y: 64, z: 391 }),
+        block("sand", { x: -1163, y: 64, z: 391 }),
+        block("air", { x: -1164, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1163, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [{ x: -1162.76, y: 65, z: 391.52 }],
+      maxDurationMs: 2_000,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "edge");
+    await adapter.shutdown();
+  });
+
+  await t.test("negative safety: grounded overhang still rejects stepping into another 2-deep cliff (exitCell unsupported)", async () => {
+    const transport = createActionTransport({
+      position: { x: -1163.76, y: 65, z: 391.52 },
+      blocks: [
+        block("air", { x: -1165, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1165, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1165, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [{ x: -1164.06, y: 65, z: 391.52 }],
+      maxDurationMs: 2_000,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "edge");
+    await adapter.shutdown();
+  });
+
+  await t.test("grounded overhang steps down south along solid ledge when preflightLookahead stays inside feet", async () => {
+    // Player center at (-1163.76, 65, 391.52): feet (-1164, 65, 391) has 2-deep air
+    // beneath it, while hitbox west edge (-1164.06) rests on solid sand at (-1165, 64, 391).
+    // Stepping down south (dy=-1) clamps preflightLookahead to 0.45 (391.97, still in z=391),
+    // so grounded overhang recovery must verify midpoint hitbox support and exitCell (-1164, 65, 392).
+    const transport = createActionTransport({
+      position: { x: -1163.76, y: 65, z: 391.52 },
+      blocks: [
+        block("sand", { x: -1165, y: 64, z: 391 }),
+        block("sand", { x: -1165, y: 64, z: 392 }),
+        block("air", { x: -1164, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 65, z: 392 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 392 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: -1164, y: 63, z: 392 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const stepTimer = setInterval(() => {
+      const pos = bot.getPosition();
+      if (pos.z >= 392.0 && pos.y > 64) {
+        bot.setPosition(pos.x, 64, pos.z);
+      }
+    }, 10);
+    try {
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [{ x: -1163.76, y: 64, z: 392.52 }],
+        allowStepDown: true,
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.waypointProgress, { reached: 1, total: 1 });
+    } finally {
+      clearInterval(stepTimer);
+      await adapter.shutdown();
+    }
+  });
+
+  await t.test("negative safety: grounded overhang rejects walking into a solid wall at exitCell when allowStepUp is false", async () => {
+    // Preflight lookahead (0.45 for step-down) lands at z=391.97 (still in feet z=391),
+    // exercising the overhang exitCell check against solid stone at (-1164, 65, 392).
+    const transport = createActionTransport({
+      position: { x: -1163.76, y: 65, z: 391.52 },
+      blocks: [
+        block("sand", { x: -1165, y: 64, z: 391 }),
+        block("stone", { x: -1164, y: 65, z: 392 }),
+        block("stone", { x: -1164, y: 64, z: 392 }),
+        block("air", { x: -1164, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1164, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [{ x: -1163.76, y: 64, z: 392.52 }],
+      allowStepDown: true,
+      maxDurationMs: 2_000,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "blocked");
+    await adapter.shutdown();
+  });
+});

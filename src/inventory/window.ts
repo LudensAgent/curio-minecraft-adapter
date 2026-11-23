@@ -620,9 +620,11 @@ export async function openContainer(
   }
   const current = activeWindowObject(bot);
   if (isRecord(current) && "selectedItem" in current && current.selectedItem !== null) {
+    const held = observedItemOf(current.selectedItem);
+    const heldText = held === null ? "items" : `${held.name} x${held.count}`;
     throw new MinecraftActionRejection(
       "cursor_occupied",
-      "the window cursor holds items; opening another window could move them"
+      `the window cursor holds ${heldText}; clear the cursor via window.click onto an empty player slot before opening another window`
     );
   }
   const read = readBlock(bot, target.position);

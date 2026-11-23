@@ -1112,3 +1112,216 @@ test("out-of-reach container reports coordinates, eye distance, and 4.5-block re
   assert.match(res.summary, /blocks from eye, beyond the 4\.5-block interaction reach/);
   await adapter.shutdown();
 });
+
+test("furnace take_output rejects partial count before clicking without stranding cursor, and surfaces cursor facts on click/rejection", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("coal", 2, 36, 111)],
+    blocks: [block("furnace", FURNACE)],
+  });
+
+  // Pre-seed the furnace window opener so slot 2 holds 4 iron_ingot when opened.
+  const origOpenBlock = bot.openBlock.bind(bot);
+  bot.openBlock = async (target) => {
+    const win = await origOpenBlock(target);
+    if (bot.currentWindow !== null) {
+      bot.currentWindow.slots[2] = item("iron_ingot", 4, 2, 112);
+    }
+    return win;
+  };
+
+  // 1) Partial take_output (count=1 < output=4) stops cleanly before clicking:
+  // cursor remains empty and the furnace window is closed.
+  const partial = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [{ kind: "take_output", count: 1 }],
+  });
+  assert.equal(partial.status, "partial", partial.summary);
+  assert.equal(partial.stopReason, "partial_output_unsupported");
+  assert.match(partial.summary, /iron_ingot x4/);
+  assert.equal(bot.currentWindow, null);
+  assert.equal(bot.inventory.selectedItem, null);
+
+  // 2) Full-stack take_output (omitted count) succeeds immediately right after.
+  const full = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [{ kind: "take_output" }],
+  });
+  assert.equal(full.status, "completed", full.summary);
+  assert.equal(bot.currentWindow, null);
+  assert.equal(
+    full.window?.after.playerSlots.find((s) => s.item?.name === "iron_ingot")?.item?.count,
+    4
+  );
+
+  // 3) If a transfer fails and leaves items on the cursor, executeFurnace must
+  // NOT report completed and subsequent cursor_occupied/window.click report the cursor item.
+  const origClick = bot.clickWindow.bind(bot);
+  let blockDeposit = true;
+  bot.clickWindow = async (slot: number, mouseButton: number, mode: number) => {
+    if (blockDeposit && slot !== 2) {
+      // Simulate server refusing the deposit while cursor still holds the picked stack.
+      return;
+    }
+    return origClick(slot, mouseButton, mode);
+  };
+  const stranded = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [{ kind: "take_output" }],
+  });
+  assert.equal(stranded.status, "partial", stranded.summary);
+  assert.equal(stranded.stopReason, "furnace_transfer_unconfirmed");
+  assert.match(stranded.summary, /iron_ingot x4/);
+
+  const blocked = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [{ kind: "take_output" }],
+  });
+  assert.equal(blocked.status, "rejected");
+  assert.equal(blocked.stopReason, "cursor_occupied");
+  assert.match(blocked.summary, /iron_ingot x4/);
+
+  blockDeposit = false;
+  const clickClear = await adapter.actions.windowClick({
+    slot: { namespace: "player", slot: 38 },
+    button: 0,
+    mode: 0,
+  });
+  assert.equal(clickClear.status, "completed", clickClear.summary);
+  assert.match(clickClear.summary, /\(cursor: empty\)/);
+
+  await adapter.shutdown();
+});
+
+test("item.toss waits for delayed cursor clear on -999 click instead of returning toss_unconfirmed", async () => {
+  const { adapter, bot } = await setup({
+    items: [item("stone_pickaxe", 1, 41, 274)],
+  });
+  const origClick = bot.clickWindow.bind(bot);
+  bot.clickWindow = async (slot: number, mouseButton: number, mode: number) => {
+    if (slot === -999) {
+      // Simulate 40ms server tick delay before cursor clears after drop click.
+      setTimeout(() => {
+        bot.inventory.selectedItem = null;
+      }, 40);
+      return;
+    }
+    return origClick(slot, mouseButton, mode);
+  };
+
+  const result = await adapter.actions.toss({
+    slot: { namespace: "player", slot: 41 },
+    count: 1,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.stopReason, null);
+  assert.equal(bot.inventory.selectedItem, null);
+  assert.equal(bot.inventory.slots[41], null);
+
+  await adapter.shutdown();
+});
+
+test("item.merge rejects destination_full and no_matching_sources cleanly before any click", async () => {
+  const { adapter, bot } = await setup({
+    items: [
+      item("cobblestone", 64, 25, 4),
+      item("cobblestone", 12, 28, 4),
+      item("dirt", 8, 29, 3),
+    ],
+  });
+
+  const cases = [
+    {
+      name: "destination already holds a full stack (64/64)",
+      request: {
+        sources: [{ namespace: "player" as const, slot: 28 }],
+        destination: { namespace: "player" as const, slot: 25 },
+        item: { name: "cobblestone" },
+      },
+      expectedStopReason: "destination_full",
+      expectedSummary: /already full \(cobblestone x64\)/,
+    },
+    {
+      name: "no requested source slot holds the requested item",
+      request: {
+        sources: [{ namespace: "player" as const, slot: 29 }],
+        destination: { namespace: "player" as const, slot: 28 },
+        item: { name: "cobblestone" },
+      },
+      expectedStopReason: "no_matching_sources",
+      expectedSummary: /none of the requested source slots hold cobblestone/,
+    },
+  ] as const;
+
+  let clicks = 0;
+  const origClick = bot.clickWindow.bind(bot);
+  bot.clickWindow = async (slot, mouseButton, mode) => {
+    clicks += 1;
+    return origClick(slot, mouseButton, mode);
+  };
+
+  for (const entry of cases) {
+    const result = await adapter.actions.merge(entry.request);
+    assert.equal(result.status, "rejected", entry.name);
+    assert.equal(result.stopReason, entry.expectedStopReason, entry.name);
+    assert.match(result.summary, entry.expectedSummary, entry.name);
+  }
+  assert.equal(clicks, 0, "no window clicks should be issued on preflight rejection");
+
+  await adapter.shutdown();
+});
+
+test("item.toss reports terminal slot_refilled/failed on synced refill instead of leaking unknown, and keeps genuine sync/cursor failures unknown", async (t) => {
+  await t.test("synced ground-drop refill returns failed + slot_refilled with factual slot summary and no fake consumption", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("diorite", 18, 30, 1)],
+    });
+    const origClick = bot.clickWindow.bind(bot);
+    bot.clickWindow = async (slot, mouseButton, mode) => {
+      await origClick(slot, mouseButton, mode);
+      if (slot === -999) {
+        // Simulate a nearby ground drop immediately refilling player:30 after toss.
+        bot.inventory.slots[30] = item("diorite", 18, 30, 1);
+      }
+    };
+    const result = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 30 },
+      count: 18,
+      item: { name: "diorite" },
+    });
+    assert.equal(result.status, "failed", result.summary);
+    assert.equal(result.stopReason, "slot_refilled");
+    assert.equal(result.effectsKnown, true);
+    assert.equal(result.observedOutcome, "not_observed");
+    assert.deepEqual(result.effectAccounting?.consumed ?? [], []);
+    assert.match(result.summary, /did not free the slot: player:30 now holds diorite x18/);
+    assert.match(result.summary, /step away from item drops before tossing/);
+    await adapter.shutdown();
+  });
+
+  await t.test("genuine sync failure keeps status unknown with honest unconfirmed summary and empty consumption", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("granite", 8, 15, 1)],
+    });
+    const origClick = bot.clickWindow.bind(bot);
+    bot.clickWindow = async (slot, mouseButton, mode) => {
+      await origClick(slot, mouseButton, mode);
+      if (slot === -999) {
+        bot.inventory.slots[15] = item("granite", 8, 15, 1);
+      }
+    };
+    bot.syncWindow = async () => {
+      throw new Error("sync timeout");
+    };
+    const result = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 15 },
+      count: 8,
+      item: { name: "granite" },
+    });
+    assert.equal(result.status, "unknown", result.summary);
+    assert.equal(result.stopReason, "toss_unconfirmed");
+    assert.equal(result.effectsKnown, false);
+    assert.deepEqual(result.effectAccounting?.consumed ?? [], []);
+    assert.match(result.summary, /is unconfirmed \(window sync did not complete\)/);
+    await adapter.shutdown();
+  });
+});

@@ -794,9 +794,24 @@ export async function executeMoveStep(
         onGround &&
         !safeSingleStepDown(bot, ahead, feet.y, aheadSupport)
       ) {
-        stopFacts = moveStopFacts(bot, feet, ahead, aheadSupport);
-        stopReason = "edge";
-        break;
+        const overhangProblem =
+          ahead.x === feet.x && ahead.z === feet.z
+            ? groundedOverhangExitProblem(
+                bot,
+                current,
+                feet,
+                vector.x,
+                vector.z,
+                remainingStep,
+                true,
+                false
+              )
+            : "edge";
+        if (overhangProblem !== null) {
+          stopFacts = moveStopFacts(bot, feet, ahead, aheadSupport);
+          stopReason = overhangProblem;
+          break;
+        }
       }
     }
     if (stopReason === null) {
@@ -1105,6 +1120,126 @@ function safeSingleStepUp(
 }
 
 /**
+ * Returns true when at least one corner of the 0.6-wide player hitbox at
+ * `(x, z)` rests on an observed solid block at `feetY - 1`.
+ */
+function hasHitboxSupport(
+  bot: MinecraftActionBotView,
+  x: number,
+  feetY: number,
+  z: number
+): boolean {
+  const half = 0.28;
+  const xs = [Math.floor(x - half), Math.floor(x + half)];
+  const zs = [Math.floor(z - half), Math.floor(z + half)];
+  for (const bx of xs) {
+    for (const bz of zs) {
+      const cell = readBlock(bot, { x: bx, y: feetY - 1, z: bz });
+      if (cell.status === "observed" && isSolid(cell.block)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Distance along unit horizontal heading `(ux, uz)` to exit integer cell `(cx, cz)`.
+ */
+function cellExitDistance(
+  position: { readonly x: number; readonly z: number },
+  cx: number,
+  cz: number,
+  ux: number,
+  uz: number
+): number {
+  const tx =
+    ux > 1e-6
+      ? (cx + 1 - position.x) / ux
+      : ux < -1e-6
+        ? (cx - position.x) / ux
+        : Infinity;
+  const tz =
+    uz > 1e-6
+      ? (cz + 1 - position.z) / uz
+      : uz < -1e-6
+        ? (cz - position.z) / uz
+        : Infinity;
+  return Math.min(tx, tz);
+}
+
+/**
+ * Evaluates whether a grounded body whose center sits inside an unsupported
+ * `feet` cell (supported by an adjacent ledge via its 0.6-wide hitbox) can
+ * safely step across the `feet` cell boundary along `(ux, uz)`.
+ *
+ * Requires `tExit <= 1.0`, `tExit < remainingDistance`, solid hitbox support
+ * at both trisection points (`tExit / 3` and `2 * tExit / 3`, spacing <= 0.333
+ * < 0.56 hitbox width), and a verified safe `exitCell` across the boundary.
+ * Returns `null` when safe, or the factual stop reason otherwise.
+ */
+function groundedOverhangExitProblem(
+  bot: MinecraftActionBotView,
+  position: { readonly x: number; readonly y: number; readonly z: number },
+  feet: { readonly x: number; readonly y: number; readonly z: number },
+  ux: number,
+  uz: number,
+  remainingDistance: number,
+  allowStepDown: boolean,
+  allowStepUp: boolean
+): string | null {
+  const tExit = cellExitDistance(position, feet.x, feet.z, ux, uz);
+  if (
+    !(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance) ||
+    !hasHitboxSupport(
+      bot,
+      position.x + ux * (tExit / 3),
+      feet.y,
+      position.z + uz * (tExit / 3)
+    ) ||
+    !hasHitboxSupport(
+      bot,
+      position.x + ux * ((2 * tExit) / 3),
+      feet.y,
+      position.z + uz * ((2 * tExit) / 3)
+    )
+  ) {
+    return "edge";
+  }
+  const exitCell = {
+    x: Math.floor(position.x + ux * (tExit + 0.05)),
+    y: feet.y,
+    z: Math.floor(position.z + uz * (tExit + 0.05)),
+  };
+  if (exitCell.x === feet.x && exitCell.z === feet.z) {
+    return "edge";
+  }
+  const exitRead = readBlock(bot, exitCell);
+  if (exitRead.status !== "observed") return "terrain_unknown";
+  const exitName = blockNameOf(exitRead.block);
+  if (exitName !== null && HAZARD_BLOCKS.has(exitName)) return "hazard";
+  if (isSolid(exitRead.block)) {
+    return allowStepUp && safeSingleStepUp(bot, feet, exitCell)
+      ? null
+      : "blocked";
+  }
+  const exitSupport = readBlock(bot, {
+    x: exitCell.x,
+    y: exitCell.y - 1,
+    z: exitCell.z,
+  });
+  if (exitSupport.status !== "observed") return "terrain_unknown";
+  if (
+    isSolid(exitSupport.block) ||
+    (allowStepDown &&
+      safeSingleStepDown(bot, exitCell, feet.y, exitSupport))
+  ) {
+    return null;
+  }
+  return "edge";
+}
+
+/**
  * Reads the feet, the next body cell and its support in the current heading.
  * Unreadable or unloaded cells are unknown, never air; a non-solid support is
  * an edge. This is the bounded fall-prevention read shared by the preflight
@@ -1117,7 +1252,8 @@ function walkSafetyProblem(
   uz: number,
   maxLookahead = 0.7,
   allowStepDown = false,
-  allowStepUp = false
+  allowStepUp = false,
+  remainingDistance = maxLookahead
 ): string | null {
   const feet = feetPositionOf(position);
   const lookahead = Math.min(0.7, Math.max(0.15, maxLookahead));
@@ -1146,6 +1282,23 @@ function walkSafetyProblem(
       safeSingleStepDown(bot, ahead, feet.y, support)
     ) {
       return null;
+    }
+    if (
+      ahead.x === feet.x &&
+      ahead.z === feet.z &&
+      isRecord(bot.entity) &&
+      bot.entity.onGround === true
+    ) {
+      return groundedOverhangExitProblem(
+        bot,
+        position,
+        feet,
+        ux,
+        uz,
+        remainingDistance,
+        allowStepDown,
+        allowStepUp
+      );
     }
     return "edge";
   }
@@ -1257,7 +1410,8 @@ export async function executeWalkWaypoints(
     (firstWaypoint.z - start.z) / firstLength,
     preflightLookahead,
     firstIsStepDown || nextIsStepDown,
-    firstIsStepUp
+    firstIsStepUp,
+    firstLength
   );
   if (preflightProblem !== null) {
     reject(preflightProblem, `the first waypoint is not safely reachable: ${preflightProblem}`);
@@ -1626,7 +1780,8 @@ export async function executeWalkWaypoints(
         uz,
         stepLookahead,
         steppingDown || approachingStepDown,
-        onStepUpSegment
+        onStepUpSegment,
+        remaining
       );
       if (safety !== null) {
         stopReason = safety;

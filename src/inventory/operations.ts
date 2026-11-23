@@ -170,6 +170,10 @@ function playerTotals(
   return totals;
 }
 
+function describeCursor(item: MinecraftObservedItem | null): string {
+  return item === null ? "empty" : `${item.name} x${item.count}`;
+}
+
 function slotCountExact(
   item: MinecraftObservedItem | null,
   expected: number,
@@ -408,7 +412,7 @@ export async function executeWindowClick(
     ]),
     evidenceRefs: Object.freeze([`window:${transaction.initial.sessionId}:click`]),
     window: transaction.evidence(synced),
-    summary: `clicked ${slotRefKey(request.slot)} with button ${request.button} mode ${request.mode}`,
+    summary: `clicked ${slotRefKey(request.slot)} with button ${request.button} mode ${request.mode} (cursor: ${cursor === undefined ? "unknown" : describeCursor(cursor)})`,
   });
 }
 
@@ -453,7 +457,12 @@ export async function executeTransfer(
     if (resolvedSource === resolvedDestination) reject("invalid_input", "source and destination are the same slot");
     const cursor = transaction.cursor();
     if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
-    if (cursor !== null) reject("cursor_occupied", "the cursor must be empty before a transfer");
+    if (cursor !== null) {
+      reject(
+        "cursor_occupied",
+        `the cursor must be empty before a transfer (cursor holds ${describeCursor(cursor)})`
+      );
+    }
     const resolvedSourceItem = transaction.itemAt(resolvedSource);
     if (resolvedSourceItem === undefined) reject("source_slot_unreadable", "the source slot cannot be read");
     if (resolvedSourceItem === null) reject("source_slot_empty", "the source slot is empty");
@@ -639,7 +648,12 @@ export async function executeToss(
   if (index === null) reject("slot_unavailable", "the slot is not addressable");
   const cursor = transaction.cursor();
   if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
-  if (cursor !== null) reject("cursor_occupied", "the cursor must be empty before a toss");
+  if (cursor !== null) {
+    reject(
+      "cursor_occupied",
+      `the cursor must be empty before a toss (cursor holds ${describeCursor(cursor)})`
+    );
+  }
   const item = transaction.itemAt(index);
   if (item === undefined) reject("slot_unreadable", "the slot cannot be read");
   if (item === null) reject("slot_empty", "the slot is empty");
@@ -674,6 +688,7 @@ export async function executeToss(
         summary: "toss did not confirm the source pickup",
       });
     }
+    const expectedResidue = item.count - request.count;
     if (request.count === item.count) {
       await transaction.click(-999, 0, 0);
     } else {
@@ -681,6 +696,22 @@ export async function executeToss(
         await transaction.click(-999, 1, 0);
       }
     }
+    // Wait for the server's cursor update after tossing outside the window so
+    // a slight tick lag does not trigger a spurious returnCursor or false
+    // toss_unconfirmed status.
+    await waitForState(
+      execution,
+      () => {
+        const held = transaction.cursor();
+        return expectedResidue === 0
+          ? held === null
+          : held !== undefined &&
+              held !== null &&
+              sameItemState(held, item) &&
+              held.count === expectedResidue;
+      },
+      400
+    );
     const residue = transaction.cursor();
     if (residue !== undefined && residue !== null) {
       await returnCursor(transaction, execution, index);
@@ -704,33 +735,98 @@ export async function executeToss(
     (afterItem === null
       ? request.count === item.count
       : sameItemState(afterItem, item) && afterItem.count === item.count - request.count);
+  const observedUnchangedOrRefilled =
+    !interrupted &&
+    !confirmed &&
+    synced &&
+    afterItem !== undefined &&
+    afterCursor === null;
+  const slotRefilled =
+    observedUnchangedOrRefilled &&
+    afterItem !== null &&
+    (request.count === item.count ||
+      !sameItemState(afterItem, item) ||
+      afterItem.count > item.count - request.count);
+  const measuredConsumed = totalDeltas(before, after)
+    .filter((entry) => (entry.delta ?? 0) < 0)
+    .map((entry) => Object.freeze({ ...entry }));
   const accounting: MinecraftActionEffectAccounting = Object.freeze({
-    consumed: Object.freeze([
-      change(item.name, item.count, item.count - request.count),
-    ]),
+    consumed: Object.freeze(
+      confirmed
+        ? [change(item.name, item.count, item.count - request.count)]
+        : observedUnchangedOrRefilled
+          ? measuredConsumed
+          : []
+    ),
     produced: Object.freeze([]),
     moved: Object.freeze([]),
     transformed: Object.freeze([]),
-    residual: Object.freeze(afterCursor === null ? [] : [change(item.name, item.count, afterCursor?.count ?? null)]),
+    residual: Object.freeze(
+      afterCursor === null || afterCursor === undefined
+        ? []
+        : [change(afterCursor.name, item.count, afterCursor.count)]
+    ),
   });
+  const status = interrupted
+    ? "unknown"
+    : confirmed
+      ? "completed"
+      : observedUnchangedOrRefilled
+        ? "failed"
+        : "unknown";
+  const stopReason = confirmed
+    ? null
+    : interrupted
+      ? execution.abortCause() ?? "aborted"
+      : slotRefilled
+        ? "slot_refilled"
+        : "toss_unconfirmed";
+  const observedSlotText =
+    afterItem === undefined
+      ? "unreadable"
+      : afterItem === null
+        ? "empty"
+        : `${afterItem.name} x${afterItem.count}`;
+  const summary = confirmed
+    ? `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)}`
+    : slotRefilled && afterItem !== null
+      ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} did not free the slot: ${slotRefKey(request.slot)} now holds ${afterItem.name} x${afterItem.count} (a nearby ground drop may have auto-collected into the freed slot; step away from item drops before tossing)`
+      : observedUnchangedOrRefilled
+        ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} did not match expected remainder (${slotRefKey(request.slot)} is now ${observedSlotText})`
+        : `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} is unconfirmed (${
+            interrupted
+              ? "interrupted"
+              : afterCursor !== null && afterCursor !== undefined
+                ? `cursor still holds ${describeCursor(afterCursor)}`
+                : !synced
+                  ? "window sync did not complete"
+                  : "slot or cursor unreadable"
+          })`;
+  const diagnostic = confirmed
+    ? "the inventory decrease is confirmed; the dropped ground entity was not observed"
+    : observedUnchangedOrRefilled
+      ? `post-toss server readback observed ${slotRefKey(request.slot)} holding ${observedSlotText} with an empty cursor`
+      : "post-toss inventory state could not be confirmed";
   return outcome({
-    status: interrupted ? "unknown" : confirmed ? "completed" : "unknown",
+    status,
     sdkOutcome: interrupted ? "unknown" : "returned",
-    observedOutcome: confirmed ? "confirmed" : "unknown",
-    stopReason: confirmed ? null : interrupted ? execution.abortCause() ?? "aborted" : "toss_unconfirmed",
+    observedOutcome: confirmed
+      ? "confirmed"
+      : observedUnchangedOrRefilled
+        ? "not_observed"
+        : "unknown",
+    stopReason,
     expectedEffects: Object.freeze([
       expectedSlotEffect(request.slot, { item: item.name, delta: -request.count }),
     ]),
     observedEffects: Object.freeze([observedSlotEffect(request.slot, afterItem, execution.now())]),
-    effectsKnown: confirmed,
+    effectsKnown: confirmed || observedUnchangedOrRefilled,
     attribution: confirmed ? "exact_target_effect" : "unknown",
     evidenceRefs: Object.freeze([`window:${before.sessionId}:toss`]),
     window: transaction.evidence(synced),
     effectAccounting: accounting,
-    diagnostics: Object.freeze([
-      "the inventory decrease is confirmed; the dropped ground entity was not observed",
-    ]),
-    summary: `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)}`,
+    diagnostics: Object.freeze([diagnostic]),
+    summary,
   });
 }
 
@@ -752,16 +848,54 @@ export async function executeMerge(
     });
   }
   const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
-  const destinationIndex = transaction.resolve(request.destination);
-  if (destinationIndex === null) reject("destination_slot_unavailable", "the destination slot is not addressable");
-  const destination = transaction.itemAt(destinationIndex);
-  if (destination === undefined) reject("destination_slot_unreadable", "the destination cannot be read");
-  if (destination !== null && !itemMatchesConstraint(destination, request.item)) {
-    reject("destination_mismatch", "the destination does not hold the requested identity");
+  let destinationIndex: number;
+  let destination: MinecraftObservedItem | null;
+  try {
+    const resolvedDestination = transaction.resolve(request.destination);
+    if (resolvedDestination === null) {
+      reject("destination_slot_unavailable", "the destination slot is not addressable");
+    }
+    const resolvedDestItem = transaction.itemAt(resolvedDestination);
+    if (resolvedDestItem === undefined) {
+      reject("destination_slot_unreadable", "the destination cannot be read");
+    }
+    if (resolvedDestItem !== null && !itemMatchesConstraint(resolvedDestItem, request.item)) {
+      reject("destination_mismatch", "the destination does not hold the requested identity");
+    }
+    const cursor = transaction.cursor();
+    if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
+    if (cursor !== null) {
+      reject(
+        "cursor_occupied",
+        `the cursor must be empty before merging (cursor holds ${describeCursor(cursor)})`
+      );
+    }
+    if (resolvedDestItem !== null && resolvedDestItem.count >= 64) {
+      reject(
+        "destination_full",
+        `destination slot ${slotRefKey(request.destination)} is already full (${resolvedDestItem.name} x${resolvedDestItem.count})`
+      );
+    }
+    const hasMatchingSource = request.sources.some((sourceRef) => {
+      const idx = transaction.resolve(sourceRef);
+      if (idx === null || idx === resolvedDestination) return false;
+      const item = transaction.itemAt(idx);
+      return item !== undefined && item !== null && itemMatchesConstraint(item, request.item);
+    });
+    if (!hasMatchingSource) {
+      reject(
+        "no_matching_sources",
+        `none of the requested source slots hold ${request.item.name} to merge into ${slotRefKey(request.destination)}`
+      );
+    }
+    destinationIndex = resolvedDestination;
+    destination = resolvedDestItem;
+  } catch (error) {
+    if (opened !== null && request.closeContainer !== false && transaction.cursor() === null) {
+      await closeIfActive(execution, transaction.window).catch(() => false);
+    }
+    throw error;
   }
-  const cursor = transaction.cursor();
-  if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
-  if (cursor !== null) reject("cursor_occupied", "the cursor must be empty before merging");
 
   execution.markStarted();
   const before = transaction.observe();
@@ -1205,7 +1339,11 @@ export async function executeCraft(
   } else if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
     const openRaw = isRecord(bot.currentWindow) ? bot.currentWindow : null;
     if (openRaw !== null && "selectedItem" in openRaw && openRaw.selectedItem !== null) {
-      reject("cursor_occupied", "the open window cursor holds items; cannot close it for 2x2 craft");
+      const held = observedItemOf(openRaw.selectedItem);
+      reject(
+        "cursor_occupied",
+        `the open window cursor holds ${held === null ? "items" : describeCursor(held)}; cannot close it for 2x2 craft`
+      );
     }
     const closed = await closeIfActive(execution, bot.currentWindow);
     if (!closed && bot.currentWindow !== null && bot.currentWindow !== undefined) {
@@ -1902,6 +2040,16 @@ export async function executeFurnace(
           stopAtStep("insufficient_item", "the furnace output has fewer items than requested");
           break;
         }
+        if (takeCount < output.count) {
+          // Minecraft furnace output slot 2 is output-only: clicking always picks
+          // up the entire stack and remainder items cannot be returned to slot 2.
+          // Reject before clicking so the cursor is never stranded with items.
+          stopAtStep(
+            "partial_output_unsupported",
+            `furnace output slot holds ${output.name} x${output.count}; Minecraft furnace output can only be taken as a whole stack (omit count or pass count: ${output.count})`
+          );
+          break;
+        }
         let destinationIndex: number | null;
         if (step.destination !== undefined) {
           destinationIndex = transaction.resolve(step.destination);
@@ -1939,7 +2087,30 @@ export async function executeFurnace(
           stopAtStep("destination_capacity", "the furnace output destination is full");
           break;
         }
-        await moveExact(transaction, execution, sourceIndex, destinationIndex, takeCount, output, sourceIndex);
+        const moved = await moveExact(
+          transaction,
+          execution,
+          sourceIndex,
+          destinationIndex,
+          takeCount,
+          output,
+          null
+        );
+        if (moved.interrupted) {
+          interrupted = true;
+          break;
+        }
+        const cursorResidue = transaction.cursor();
+        if (!moved.verified || moved.moved !== takeCount || cursorResidue !== null) {
+          const residueText =
+            cursorResidue === undefined
+              ? "cursor unreadable"
+              : cursorResidue === null
+                ? "output transfer did not match requested count"
+                : `cursor still holds ${describeCursor(cursorResidue)}`;
+          stopAtStep("furnace_transfer_unconfirmed", `furnace take_output was not confirmed (${residueText})`);
+          break;
+        }
       }
     }
   } catch (error) {
@@ -1974,14 +2145,23 @@ export async function executeFurnace(
     .filter((entry) => (entry.delta ?? 0) > 0)
     .map((entry) => Object.freeze({ ...entry }));
   const windowEvidenceFurnace = transaction.evidence(synced);
-  if (request.closeContainer !== false && transaction.cursor() === null) {
+  const cursorAfter = transaction.cursor();
+  if (request.closeContainer !== false && cursorAfter === null) {
     await closeIfActive(execution, transaction.window);
+  }
+  if (!interrupted && failedStep === null && cursorAfter !== null) {
+    stopAtStep(
+      "cursor_occupied",
+      cursorAfter === undefined
+        ? "the window cursor state is unreadable after furnace operation"
+        : `cursor still holds ${describeCursor(cursorAfter)} after furnace operation`
+    );
   }
   const progress =
     isRecord(transaction.window) ? finiteNumber((transaction.window as { progress?: unknown }).progress) : null;
   const slotsReadable =
     inputAfter !== undefined && fuelAfter !== undefined && outputAfter !== undefined;
-  const completed = !interrupted && failedStep === null && slotsReadable;
+  const completed = !interrupted && failedStep === null && slotsReadable && cursorAfter === null;
   const stateKnown =
     !interrupted && slotsReadable && failedStep !== "furnace_transfer_unconfirmed";
   const stepNames = request.steps.map((step) => step.kind).join(", ");
@@ -2140,7 +2320,11 @@ export async function executeTrade(
   if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
     const openRaw = isRecord(bot.currentWindow) ? bot.currentWindow : null;
     if (openRaw !== null && "selectedItem" in openRaw && openRaw.selectedItem !== null) {
-      reject("cursor_occupied", "the open window cursor holds items; cannot open merchant window");
+      const held = observedItemOf(openRaw.selectedItem);
+      reject(
+        "cursor_occupied",
+        `the open window cursor holds ${held === null ? "items" : describeCursor(held)}; cannot open merchant window`
+      );
     }
     const closed = await closeIfActive(execution, bot.currentWindow);
     if (!closed && bot.currentWindow !== null && bot.currentWindow !== undefined) {
