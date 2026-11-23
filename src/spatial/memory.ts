@@ -966,7 +966,10 @@ export function createMinecraftSpatialMemory(
         (prev.source === "vision" || prev.source === "agent_action") &&
         prev.state.name === obs.state.name
       ) {
-        return { ...obs, source: prev.source };
+        // A later `local_rescan` carries `evidence: "seen"` (not `confirmed_effect`),
+        // so preserve visible material provenance as `"vision"` — never `"agent_action"`,
+        // which `validateObservation` rejects unless paired with `confirmed_effect` + `actionId`.
+        return { ...obs, source: "vision" };
       }
       return obs;
     });

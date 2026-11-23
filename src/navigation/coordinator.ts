@@ -1182,6 +1182,13 @@ export function createMinecraftNavigation(
     state.lastIngestedCaptureId = snapshot.captureId;
     try {
       const report = await spatial.ingestSnapshot(snapshot);
+      if (!report.ok && report.rejections.length > 0) {
+        const detail = report.rejections
+          .slice(0, 3)
+          .map((item) => `${item.code}: ${item.detail}`)
+          .join("; ");
+        state.diagnostics.push(`spatial ingestion rejected (${report.rejected}): ${detail}`);
+      }
       state.changedCells += report.changedCells;
       state.changedSections += report.changedSections;
       return Object.freeze({

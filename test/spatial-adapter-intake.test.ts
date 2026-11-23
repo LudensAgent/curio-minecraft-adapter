@@ -200,6 +200,97 @@ test("navigation cube samples from captureSnapshot never expose buried ore mater
   }
 });
 
+test("re-observing a cell after a confirmed agent_action mine_cell via navigationSampleRadius succeeds without backend_rejected", async () => {
+  const transport = createTransport();
+  let clock = NOW;
+  const adapter = createAdapter(transport, {
+    now: () => clock,
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    closeTimeoutMs: 50,
+  });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    entity: {
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+      height: 1.8,
+    },
+    health: 20,
+    food: 20,
+    foodSaturation: 5,
+    oxygenLevel: 20,
+    isAlive: true,
+    inventory: { slots: Array.from({ length: 46 }, () => null) },
+    entities: {},
+    blockAt: (position: { x: number; y: number; z: number }) =>
+      position.y <= 63 && !(position.x === 1 && position.y === 63 && position.z === 0)
+        ? block("stone", position.x, position.y, position.z)
+        : block("air", position.x, position.y, position.z),
+    blockAtCursor: () => null,
+    entityAtCursor: () => null,
+  });
+
+  const initial = adapter.captureSnapshot();
+  const harness = await createSpatialHarness({
+    sourceEpoch: initial.sourceEpoch,
+    sessionId: "adapter-session",
+  });
+  try {
+    await harness.memory.initialize();
+    const actionReport = await harness.memory.ingestActionResult({
+      actionId: "mine-1",
+      actionType: "mine_cell",
+      status: "completed",
+      accepted: true,
+      started: true,
+      observedOutcome: "confirmed",
+      attribution: "confirmed",
+      effectsKnown: true,
+      summary: "mined stone at 1,63,0",
+      startedAt: clock,
+      endedAt: clock,
+      sourceEpoch: initial.sourceEpoch,
+      environmentRevision: initial.environmentRevision,
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+      worldGeneration: "gen-1",
+      dimension: "overworld",
+      ownerId: initial.sourceId,
+      evidenceRefs: [],
+      expectedEffects: [],
+      observedEffects: [
+        {
+          kind: "block.identity",
+          target: "1,63,0",
+          observed: { name: "air", properties: {} },
+          source: "readback",
+          observedAt: clock,
+        },
+      ],
+    } as never);
+    assert.equal(actionReport.ok, true, JSON.stringify(actionReport));
+    assert.equal(actionReport.accepted, 1);
+
+    clock += 1000;
+    const navSnapshot = adapter.captureSnapshot({ navigationSampleRadius: 2 });
+    const navReport = await harness.memory.ingestSnapshot(navSnapshot);
+    assert.equal(navReport.ok, true, JSON.stringify(navReport));
+    assert.equal(navReport.rejected, 0);
+    assert.ok(navReport.accepted > 10, `expected nav cube accepted, got ${navReport.accepted}`);
+  } finally {
+    try {
+      await adapter.shutdown();
+    } catch {
+      // ignore
+    }
+    await harness.dispose();
+  }
+});
+
 test("a snapshot from another trusted adapter world is refused", async () => {
   const harness = await createSpatialHarness({
     world: {
