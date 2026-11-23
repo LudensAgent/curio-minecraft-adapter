@@ -757,3 +757,78 @@ test("excavate never places floor blocks without floorBlock, places caller-autho
   assert.equal(lavaBlocked.stopReason, "support_missing");
   assert.equal(lavaBody.calls.filter((c) => c.startsWith("place:")).length, 0);
 });
+
+test("excavate stairs with floorBlock never ghost-places beneath standing block and drops main-inventory slot after first visible placement", async () => {
+  // 1) Negative realism check: descending stairs into an open mid-air void must
+  // NEVER attempt to place an anchor on the hidden underside (0,62,0) beneath
+  // the standing block (0,63,0).
+  const voidPlacements: string[] = [];
+  const voidBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "iron_pickaxe", count: 1 },
+    slots: [
+      { name: "iron_pickaxe", count: 1, slot: 36 },
+      { name: "cobblestone", count: 32, slot: 20 },
+    ],
+    blockAt: (x, y, z) => {
+      if (x === 0 && y === 63 && z === 0) return "stone";
+      return "air";
+    },
+  });
+  const origVoidPlace = voidBody.actions.placeCell.bind(voidBody.actions);
+  voidBody.actions.placeCell = async (req) => {
+    voidPlacements.push(`${req.position.x},${req.position.y},${req.position.z}`);
+    return origVoidPlace(req);
+  };
+  await capabilities(voidBody).excavate({
+    direction: "E",
+    mode: "stairs",
+    length: 1,
+    authorization: { edit: true, maxActions: 8 },
+    tool: { item: "iron_pickaxe", inventorySlot: 36 },
+    floorBlock: { item: "cobblestone", inventorySlot: 20 },
+  });
+  assert.equal(
+    voidPlacements.includes("0,62,0"),
+    false,
+    "excavate must never attempt to ghost-place beneath the standing block"
+  );
+
+  // 2) Main-inventory floorBlock slot (< 36) is dropped after first placement
+  // so step 2 reuses the hotbar stack cleanly instead of hitting inventory_slot_empty.
+  const placedSlots: Array<{ pos: string; slot: number | undefined }> = [];
+  const tunnelBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "iron_pickaxe", count: 1 },
+    slots: [
+      { name: "iron_pickaxe", count: 1, slot: 36 },
+      { name: "cobblestone", count: 32, slot: 20 },
+    ],
+    blockAt: (x, y, z) => {
+      if ((x === 1 || x === 2) && z === 0 && y === 63) return "air";
+      return y <= 63 ? "stone" : "air";
+    },
+  });
+  const origTunnelPlace = tunnelBody.actions.placeCell.bind(tunnelBody.actions);
+  tunnelBody.actions.placeCell = async (req) => {
+    placedSlots.push({
+      pos: `${req.position.x},${req.position.y},${req.position.z}`,
+      slot: req.inventorySlot,
+    });
+    return origTunnelPlace(req);
+  };
+  const result = await capabilities(tunnelBody).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 2,
+    authorization: { edit: true, maxActions: 8 },
+    tool: { item: "iron_pickaxe", inventorySlot: 36 },
+    floorBlock: { item: "cobblestone", inventorySlot: 20 },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(placedSlots, [
+    { pos: "1,63,0", slot: 20 },
+    { pos: "2,63,0", slot: undefined },
+  ]);
+  assert.match(result.summary, /2 floor block\(s\) placed/);
+});

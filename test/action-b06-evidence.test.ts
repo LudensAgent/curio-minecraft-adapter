@@ -316,6 +316,7 @@ test("F3: self-use is confirmed only by consuming the requested item", async () 
 
 test("F3: an interrupted inventory wait after placement keeps the observed target effect", async () => {
   const transport = createActionTransport({
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [
       block("stone", { x: 0, y: 64, z: 0 }),
       block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
@@ -348,6 +349,7 @@ test("F3: an interrupted inventory wait after placement keeps the observed targe
 
 test("F3: an unreadable inventory after placement does not become zero consumption", async () => {
   const transport = createActionTransport({
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [
       block("stone", { x: 0, y: 64, z: 0 }),
       block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),

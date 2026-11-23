@@ -382,6 +382,8 @@ export async function excavate(
     let stepSnapshot: MinecraftObservationSnapshot | null = before;
     let floorBlocksPlaced = 0;
     let stepsAdvanced = 0;
+    let activeFloorBlock =
+      request.floorBlock === undefined ? undefined : { ...request.floorBlock };
 
     for (let step = 1; step <= length; step += 1) {
       if (request.signal?.aborted) {
@@ -535,11 +537,11 @@ export async function excavate(
       }
       if (!isSupportBlock(supportFact)) {
         const canPlaceFloor =
-          request.floorBlock !== undefined &&
+          activeFloorBlock !== undefined &&
           supportFact.block !== null &&
           !LAVA_BLOCKS.has(supportFact.block) &&
           BODY_PASSABLE.has(supportFact.block);
-        if (canPlaceFloor) {
+        if (canPlaceFloor && activeFloorBlock !== undefined) {
           if (cells.length + floorBlocksPlaced >= maxActions) {
             await flushSpatial();
             return finish(
@@ -584,11 +586,11 @@ export async function excavate(
           }
           const floorReceipt = await deps.body.actions.placeCell({
             position: support,
-            item: request.floorBlock!.item,
-            expectedPlacedBlock: request.floorBlock!.item,
-            ...(request.floorBlock!.inventorySlot === undefined
+            item: activeFloorBlock.item,
+            expectedPlacedBlock: activeFloorBlock.item,
+            ...(activeFloorBlock.inventorySlot === undefined
               ? {}
-              : { inventorySlot: request.floorBlock!.inventorySlot }),
+              : { inventorySlot: activeFloorBlock.inventorySlot }),
             ...(request.signal === undefined ? {} : { signal: request.signal }),
           });
           actions.push(actionRef(floorReceipt));
@@ -599,12 +601,22 @@ export async function excavate(
             return finish(
               cells.length + floorBlocksPlaced > 0 ? "partial" : mappedFloor.status,
               mappedFloor.stopReason ?? "support_missing",
-              `excavate stopped at step ${step}: could not place ${request.floorBlock!.item} floor support at (${support.x},${support.y},${support.z}): ${mappedFloor.stopReason ?? "place_failed"}${detail}`,
+              `excavate stopped at step ${step}: could not place ${activeFloorBlock.item} floor support at (${support.x},${support.y},${support.z}): ${mappedFloor.stopReason ?? "place_failed"}${detail}`,
               { startCell, planned: length, lastBlock },
               floorReceipt.status === "unknown" ? null : deps.body.captureSnapshot()
             );
           }
           floorBlocksPlaced += 1;
+          if (
+            activeFloorBlock.inventorySlot !== undefined &&
+            (activeFloorBlock.inventorySlot < 36 ||
+              activeFloorBlock.inventorySlot > 44)
+          ) {
+            // Step 1 moved the delegated main-inventory floor stack into the
+            // hotbar; reuse the item by name on subsequent placements instead
+            // of re-querying the now-empty main-inventory source slot.
+            activeFloorBlock = { item: activeFloorBlock.item };
+          }
           // Placing a floor block temporarily changes the held item; allow the
           // next mineCell to re-equip activeTool cleanly from the hotbar.
           mainInventoryToolMoved = false;

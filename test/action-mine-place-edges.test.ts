@@ -123,6 +123,7 @@ test("mine_cell reports SDK errors and unreadable aftermath without claiming suc
 
 function placeTransport() {
   return createActionTransport({
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [block("stone", SUPPORT), block("air", PLACE_TARGET, { boundingBox: "empty", diggable: false })],
     items: [{ name: "stone", count: 4, slot: 36 }],
   });
@@ -257,6 +258,7 @@ test("place_cell reports equip and placement failures as failures, not success",
     await uniqueAdapter.shutdown();
 
     const dupTransport = createActionTransport({
+      position: { x: 2.5, y: 64, z: 0.5 },
       blocks: [
         block("stone", SUPPORT),
         block("air", PLACE_TARGET, { boundingBox: "empty" }),
@@ -306,15 +308,14 @@ test("place_cell reports equip and placement failures as failures, not success",
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
     const original = bot.blockAt.bind(bot);
-    let targetReads = 0;
     bot.blockAt = (position: { x: number; y: number; z: number }) => {
       if (
         position.x === PLACE_TARGET.x &&
         position.y === PLACE_TARGET.y &&
-        position.z === PLACE_TARGET.z
+        position.z === PLACE_TARGET.z &&
+        methods(bot).includes("placeBlock")
       ) {
-        targetReads += 1;
-        if (targetReads > 2) throw new Error("world gone");
+        throw new Error("world gone");
       }
       return original(position);
     };

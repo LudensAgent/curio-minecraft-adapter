@@ -1914,6 +1914,80 @@ function findMineTargetOccluder(
   return firstOccluder;
 }
 
+type PlaceFaceVisibility =
+  | { readonly visible: true }
+  | { readonly visible: false; readonly reason: "face_away" }
+  | { readonly visible: false; readonly reason: "occluded"; readonly occluder: RayOccluder };
+
+const FACE_SAMPLE_UV: readonly (readonly [number, number])[] = Object.freeze([
+  [0.5, 0.5],
+  [0.15, 0.15],
+  [0.15, 0.85],
+  [0.85, 0.15],
+  [0.85, 0.85],
+]);
+
+/**
+ * Checks whether a real Minecraft player can physically see and right-click
+ * `face` of `support` from `eye`:
+ *   1. The eye must lie strictly on the front (+normal) side of the face plane
+ *      (preventing ghost-placing on the hidden underside or far side of a block).
+ *   2. At least one unobstructed line-of-sight ray must reach the face inside
+ *      the adjacent replaceable `target` cell without passing through a solid
+ *      occluder.
+ */
+function checkPlaceFaceVisibility(
+  bot: MinecraftActionBotView,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  support: MinecraftBlockPosition,
+  face: MinecraftBlockFace,
+  target: MinecraftBlockPosition
+): PlaceFaceVisibility {
+  const vec = FACE_VECTORS[face];
+  const faceCenterX = support.x + 0.5 + 0.5 * vec.x;
+  const faceCenterY = support.y + 0.5 + 0.5 * vec.y;
+  const faceCenterZ = support.z + 0.5 + 0.5 * vec.z;
+  const signedDistance =
+    (eye.x - faceCenterX) * vec.x +
+    (eye.y - faceCenterY) * vec.y +
+    (eye.z - faceCenterZ) * vec.z;
+  if (signedDistance <= 1e-4) {
+    return { visible: false, reason: "face_away" };
+  }
+  const eps = 0.01;
+  let firstOccluder: RayOccluder | null = null;
+  for (const [u, w] of FACE_SAMPLE_UV) {
+    const point =
+      vec.x !== 0
+        ? {
+            x: support.x + (vec.x > 0 ? 1 + eps : -eps),
+            y: support.y + u,
+            z: support.z + w,
+          }
+        : vec.y !== 0
+          ? {
+              x: support.x + u,
+              y: support.y + (vec.y > 0 ? 1 + eps : -eps),
+              z: support.z + w,
+            }
+          : {
+              x: support.x + u,
+              y: support.y + w,
+              z: support.z + (vec.z > 0 ? 1 + eps : -eps),
+            };
+    const hit = findRayOccluder(bot, eye, point, target);
+    if (hit === null) {
+      return { visible: true };
+    }
+    if (firstOccluder === null) {
+      firstOccluder = hit;
+    }
+  }
+  return firstOccluder === null
+    ? { visible: true }
+    : { visible: false, reason: "occluded", occluder: firstOccluder };
+}
+
 export async function executeMineCell(
   execution: MinecraftActionExecution,
   request: MinecraftMineCellActionRequest
@@ -2266,9 +2340,13 @@ export async function executePlaceCell(
   }
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
   const { bot } = execution;
+  const eye = selfEyePosition(bot);
   const solidSupportsHint = (): string => {
-    const valid: string[] = [];
-    for (const [faceName, vec] of Object.entries(FACE_VECTORS)) {
+    const visibleValid: string[] = [];
+    const hiddenValid: string[] = [];
+    for (const [faceName, vec] of Object.entries(FACE_VECTORS) as Array<
+      [MinecraftBlockFace, { x: number; y: number; z: number }]
+    >) {
       const candidate = {
         x: position.x - vec.x,
         y: position.y - vec.y,
@@ -2276,12 +2354,24 @@ export async function executePlaceCell(
       };
       const read = readBlock(bot, candidate);
       if (read.status === "observed" && isSolid(read.block)) {
-        valid.push(`support=(${cellKey(candidate)}) face="${faceName}"`);
+        const entry = `support=(${cellKey(candidate)}) face="${faceName}"`;
+        if (
+          eye === null ||
+          checkPlaceFaceVisibility(bot, eye, candidate, faceName, position).visible
+        ) {
+          visibleValid.push(entry);
+        } else {
+          hiddenValid.push(entry);
+        }
       }
     }
-    return valid.length > 0
-      ? `; observed solid supports for (${cellKey(position)}): ${valid.slice(0, 4).join(", ")}`
-      : `; no adjacent solid support observed around (${cellKey(position)})`;
+    if (visibleValid.length > 0) {
+      return `; visible clickable supports for (${cellKey(position)}): ${visibleValid.slice(0, 4).join(", ")}`;
+    }
+    if (hiddenValid.length > 0) {
+      return `; adjacent solid faces exist around (${cellKey(position)}) but none are visible from your current eye position (${hiddenValid.slice(0, 2).join(", ")})`;
+    }
+    return `; no adjacent solid support observed around (${cellKey(position)})`;
   };
   let support: MinecraftBlockPosition;
   let face: MinecraftBlockFace;
@@ -2292,7 +2382,9 @@ export async function executePlaceCell(
     }
     face = request.face;
   } else {
-    // Deterministic adjacent solid support resolution when omitted (prefer floor first).
+    // Deterministic adjacent solid support resolution when omitted (prefer
+    // visible floor face first, then visible walls/ceiling — never pick a
+    // hidden backface a vanilla player could not click).
     const faceOrder: readonly MinecraftBlockFace[] = [
       "up",
       "north",
@@ -2302,6 +2394,7 @@ export async function executePlaceCell(
       "down",
     ];
     let resolved: { support: MinecraftBlockPosition; face: MinecraftBlockFace } | null = null;
+    let foundHiddenSolid = false;
     for (const candidateFace of faceOrder) {
       const vec = FACE_VECTORS[candidateFace];
       const candidateSupport = {
@@ -2311,11 +2404,24 @@ export async function executePlaceCell(
       };
       const read = readBlock(bot, candidateSupport);
       if (read.status === "observed" && isSolid(read.block)) {
+        if (
+          eye !== null &&
+          !checkPlaceFaceVisibility(bot, eye, candidateSupport, candidateFace, position).visible
+        ) {
+          foundHiddenSolid = true;
+          continue;
+        }
         resolved = { support: candidateSupport, face: candidateFace };
         break;
       }
     }
     if (resolved === null) {
+      if (foundHiddenSolid) {
+        reject(
+          "support_face_not_visible",
+          `no visible clickable support face found for (${cellKey(position)}) from your current eye position${solidSupportsHint()}`
+        );
+      }
       reject(
         "support_not_solid",
         `no observed adjacent solid support found for (${cellKey(position)})${solidSupportsHint()}`
@@ -2354,7 +2460,6 @@ export async function executePlaceCell(
   if (!isSolid(supportRead.block)) {
     reject("support_not_solid", `support (${cellKey(support)}) is not a solid block${solidSupportsHint()}`);
   }
-  const eye = selfEyePosition(bot);
   if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
     reject("out_of_reach", `target (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
   }
@@ -2363,6 +2468,21 @@ export async function executePlaceCell(
       "body_in_target",
       `the body overlaps target (${cellKey(position)}); to jump and place a block beneath your feet use block.pillar`
     );
+  }
+  if (eye !== null) {
+    const visibility = checkPlaceFaceVisibility(bot, eye, support, face, position);
+    if (!visibility.visible) {
+      if (visibility.reason === "face_away") {
+        reject(
+          "support_face_not_visible",
+          `support (${cellKey(support)}) face ${face} faces away from your eyes and cannot be clicked; move or sneak to expose a visible support face${solidSupportsHint()}`
+        );
+      }
+      reject(
+        "support_face_not_visible",
+        `support (${cellKey(support)}) face ${face} is blocked from view by ${visibility.occluder.name} at (${visibility.occluder.x},${visibility.occluder.y},${visibility.occluder.z})${solidSupportsHint()}`
+      );
+    }
   }
 
   const expectedEffects = Object.freeze([

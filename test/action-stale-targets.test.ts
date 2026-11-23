@@ -38,6 +38,7 @@ test("mine_cell rechecks the exact cell after an explicit tool equip", async () 
 test("place_cell rechecks the target and the support after the item equip", async (t) => {
   await t.test("target changed", async () => {
     const transport = createActionTransport({
+      position: { x: 2.5, y: 64, z: 0.5 },
       blocks: [
         block("stone", SUPPORT),
         block("air", PLACE_TARGET, { boundingBox: "empty", diggable: false }),
@@ -63,6 +64,7 @@ test("place_cell rechecks the target and the support after the item equip", asyn
 
   await t.test("support changed", async () => {
     const transport = createActionTransport({
+      position: { x: 2.5, y: 64, z: 0.5 },
       blocks: [
         block("stone", SUPPORT),
         block("air", PLACE_TARGET, { boundingBox: "empty", diggable: false }),
@@ -218,6 +220,7 @@ test("stale rechecks keep unreadable targets and supports unknown", async (t) =>
 
   await t.test("place target readback fails after equip", async () => {
     const transport = createActionTransport({
+      position: { x: 2.5, y: 64, z: 0.5 },
       blocks: [
         block("stone", SUPPORT),
         block("air", PLACE_TARGET, { boundingBox: "empty", diggable: false }),
@@ -248,6 +251,7 @@ test("stale rechecks keep unreadable targets and supports unknown", async (t) =>
 
   await t.test("place support readback fails after equip", async () => {
     const transport = createActionTransport({
+      position: { x: 2.5, y: 64, z: 0.5 },
       blocks: [
         block("stone", SUPPORT),
         block("air", PLACE_TARGET, { boundingBox: "empty", diggable: false }),

@@ -2413,7 +2413,8 @@ test("Batch 37: navigationSampleRadius covers dy=-5, placeCell supports auto sid
       heldItem: held,
       entity: {
         id: 1,
-        position: { x: 0.5, y: 64, z: 0.5 },
+        // Sneaking past the east edge of (0,63,0) so the east face is physically visible to the eye.
+        position: { x: 1.15, y: 64, z: 0.5 },
         velocity: { x: 0, y: 0, z: 0 },
         yaw: 0,
         pitch: 0,

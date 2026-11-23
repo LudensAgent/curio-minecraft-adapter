@@ -40,6 +40,7 @@ test("mine cancellation survives an SDK stopDigging failure", async () => {
 
 test("place cancellation during the item equip does not place", async () => {
   const transport = createActionTransport({
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [
       block("stone", { x: 0, y: 64, z: 0 }),
       block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
@@ -414,6 +415,7 @@ test("an effect completed just before cancellation is reported as completed", as
 
 test("cancellation during the placement readback keeps the observed target", async () => {
   const transport = createActionTransport({
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [
       block("stone", { x: 0, y: 64, z: 0 }),
       block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
@@ -446,6 +448,7 @@ test("cancellation during the placement readback keeps the observed target", asy
 
 test("an SDK error while equipping for placement does not place", async () => {
   const transport = createActionTransport({
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [
       block("stone", { x: 0, y: 64, z: 0 }),
       block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),

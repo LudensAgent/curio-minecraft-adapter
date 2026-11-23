@@ -16,6 +16,7 @@ function placeTransport(
   options: Parameters<typeof createActionTransport>[0] = {}
 ) {
   const base = createActionTransport({
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [
       block("stone", SUPPORT),
       block("air", TARGET, { boundingBox: "empty", diggable: false }),
@@ -343,4 +344,119 @@ test("place_cell waits briefly for the server inventory update before reporting 
     { item: "stone", before: 4, after: 3, delta: -1 },
   ]);
   await adapter.shutdown();
+});
+
+test("place_cell enforces vanilla visible-face physics: rejects hidden underside/backfaces and occluded faces, and auto-selects visible faces", async (t) => {
+  await t.test("rejects placing on the bottom face of the block you are standing on", async () => {
+    const transport = placeTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: [
+        block("stone", { x: 0, y: 63, z: 0 }),
+        block("air", { x: 0, y: 62, z: 0 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const explicit = await adapter.actions.placeCell({
+      position: { x: 0, y: 62, z: 0 },
+      item: "stone",
+      support: { x: 0, y: 63, z: 0 },
+      face: "down",
+    });
+    assert.equal(explicit.status, "rejected");
+    assert.equal(explicit.stopReason, "support_face_not_visible");
+    assert.equal(methods(bot).includes("placeBlock"), false);
+
+    const auto = await adapter.actions.placeCell({
+      position: { x: 0, y: 62, z: 0 },
+      item: "stone",
+    });
+    assert.equal(auto.status, "rejected");
+    assert.equal(auto.stopReason, "support_face_not_visible");
+    assert.equal(methods(bot).includes("placeBlock"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("rejects side face of standing block from block center, allows when sneaking past edge", async () => {
+    const transport = placeTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: [
+        block("stone", { x: 0, y: 63, z: 0 }),
+        block("air", { x: 1, y: 63, z: 0 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const blocked = await adapter.actions.placeCell({
+      position: { x: 1, y: 63, z: 0 },
+      item: "stone",
+      support: { x: 0, y: 63, z: 0 },
+      face: "east",
+    });
+    assert.equal(blocked.status, "rejected");
+    assert.equal(blocked.stopReason, "support_face_not_visible");
+    assert.equal(methods(bot).includes("placeBlock"), false);
+
+    // Leaning/sneaking past x=1.0 exposes the east face of (0,63,0) naturally.
+    bot.entity.position = { x: 1.15, y: 64, z: 0.5 };
+    const allowed = await adapter.actions.placeCell({
+      position: { x: 1, y: 63, z: 0 },
+      item: "stone",
+      support: { x: 0, y: 63, z: 0 },
+      face: "east",
+    });
+    assert.equal(allowed.status, "completed", allowed.summary);
+    await adapter.shutdown();
+  });
+
+  await t.test("rejects placing through an occluding solid wall", async () => {
+    const transport = placeTransport({
+      position: { x: 3.5, y: 64, z: 0.5 },
+      blocks: [
+        block("stone", { x: 0, y: 65, z: 0 }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+        // Solid wall completely separating eye (3.5, 65.62, 0.5) from east face of (0,65,0)
+        block("cobblestone", { x: 2, y: 64, z: 0 }),
+        block("cobblestone", { x: 2, y: 65, z: 0 }),
+        block("cobblestone", { x: 2, y: 66, z: 0 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.placeCell({
+      position: { x: 1, y: 65, z: 0 },
+      item: "stone",
+      support: { x: 0, y: 65, z: 0 },
+      face: "east",
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "support_face_not_visible");
+    assert.match(result.summary, /blocked from view by cobblestone/);
+    assert.equal(methods(bot).includes("placeBlock"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("auto-support skips hidden standing-block face and attaches to a visible far-wall face across a 1-block gap", async () => {
+    const transport = placeTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: [
+        block("stone", { x: 0, y: 63, z: 0 }), // standing block: east face is hidden from x=0.5
+        block("air", { x: 1, y: 63, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 2, y: 63, z: 0 }), // far wall: west face IS visible from x=0.5!
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const placed = await adapter.actions.placeCell({
+      position: { x: 1, y: 63, z: 0 },
+      item: "stone",
+    });
+    assert.equal(placed.status, "completed", placed.summary);
+    const effect = placed.expectedEffects.find((e) => e.kind === "block.placed");
+    assert.deepEqual(
+      (effect?.expected as { support: string; face: string } | undefined),
+      { item: "stone", support: "2,63,0", face: "west", block: { not: "air" } }
+    );
+    await adapter.shutdown();
+  });
 });
