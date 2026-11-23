@@ -614,6 +614,16 @@
         "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.build.apply_batch.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.build.apply_batch.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.craft.recipe.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/craft.input.contract.json"
@@ -1033,6 +1043,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/build-apply-batch.skill.json",
+          "skillId": "build.apply_batch",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/build_apply_batch",
+          "implementationId": "minecraft.base.build_apply_batch",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/craft.skill.json",
           "skillId": "craft.recipe",
           "version": "1.0.0",
@@ -1384,6 +1402,16 @@
         "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json",
         "sha256": "sha256:fd092b8476fec96162cc0fc2a1977f2d14c747961b46028b8c8ce3d92a831105",
         "bytes": 983
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json",
+        "sha256": "sha256:7470abe89a7d57cf70b01e90524ab82692bbe321514510eb8c91632d9c8a11e9",
+        "bytes": 3278
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json",
+        "sha256": "sha256:023bc998bc544f4a5f2c9452a9e7b9375755195c06ea1aa466358f056a8e25cf",
+        "bytes": 2402
       },
       {
         "path": "contracts/minecraft-java-1.20.1/craft.input.contract.json",
@@ -1964,6 +1992,11 @@
         "path": "skills/base/block-place.skill.json",
         "sha256": "sha256:04624a6c6c4fa11d5af90726ac8258535fa6c7f5264b3a281f39b5b6ac9bf41c",
         "bytes": 1212
+      },
+      {
+        "path": "skills/base/build-apply-batch.skill.json",
+        "sha256": "sha256:6642b2c0e46a8fe56beca5f92221ab048d233726c3461a95cf86fee30210c7ac",
+        "bytes": 1413
       },
       {
         "path": "skills/base/craft.skill.json",

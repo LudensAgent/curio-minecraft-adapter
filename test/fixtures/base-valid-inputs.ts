@@ -340,4 +340,34 @@ export const BASE_VALID_INPUTS: Readonly<
     maxDurationMs: 6_000,
     minHealth: 8,
   },
+  "minecraft-mineflayer/base/build_apply_batch": {
+    steps: [
+      {
+        kind: "place",
+        position: CELL,
+        item: "cobblestone",
+        inventorySlot: 36,
+        support: { x: 1, y: 63, z: 0 },
+        face: "up",
+        expectedPlacedBlock: "cobblestone",
+        // place ignores tool; included here only so the shared step schema probe covers tool.inventorySlot.
+        tool: { item: "iron_shovel", inventorySlot: 37 },
+      },
+      {
+        kind: "mine",
+        position: { x: 2, y: 64, z: 0 },
+        expectedBlock: "dirt",
+        tool: { item: "iron_shovel", inventorySlot: 37 },
+      },
+      {
+        kind: "use_item",
+        position: { x: 0, y: 64, z: 0 },
+        item: "wooden_hoe",
+        inventorySlot: 38,
+        expectedBlock: "dirt",
+        face: "up",
+      },
+    ],
+    maxDurationMs: 5_000,
+  },
 };

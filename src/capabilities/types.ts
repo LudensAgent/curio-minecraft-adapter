@@ -811,6 +811,60 @@ export interface MinecraftEngageEntityResult extends MinecraftCapabilityResultBa
   readonly finalHealth: number | null;
 }
 
+/* --------------------------------------------------------------- build batch */
+
+export type MinecraftBuildBatchStep =
+  | {
+      readonly kind: "place";
+      readonly position: MinecraftBlockPosition;
+      readonly item: string;
+      readonly inventorySlot?: number;
+      readonly support?: MinecraftBlockPosition;
+      readonly face?: "up" | "down" | "north" | "south" | "east" | "west";
+      readonly expectedPlacedBlock?: string;
+    }
+  | {
+      readonly kind: "mine";
+      readonly position: MinecraftBlockPosition;
+      readonly expectedBlock?: string;
+      readonly tool?: {
+        readonly item: string;
+        readonly inventorySlot?: number;
+      };
+    }
+  | {
+      readonly kind: "use_item";
+      readonly position: MinecraftBlockPosition;
+      readonly item: string;
+      readonly inventorySlot?: number;
+      readonly expectedBlock?: string;
+      readonly face?: "up" | "down" | "north" | "south" | "east" | "west";
+    };
+
+export interface MinecraftBuildBatchRequest {
+  /** Ordered caller-selected edits (1..16). Executed strictly in order with no auto-navigation or item substitution. */
+  readonly steps: readonly MinecraftBuildBatchStep[];
+  readonly maxDurationMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftBuildBatchStepOutcome {
+  readonly index: number;
+  readonly kind: MinecraftBuildBatchStep["kind"];
+  readonly position: MinecraftBlockPosition;
+  readonly status: "completed" | "failed" | "blocked" | "rejected" | "cancelled" | "unknown";
+  readonly alreadySatisfied: boolean;
+  readonly stopReason: string | null;
+  readonly observedBlock: string | null;
+}
+
+export interface MinecraftBuildBatchResult extends MinecraftCapabilityResultBase {
+  readonly requestedSteps: number;
+  readonly completedCount: number;
+  readonly failedIndex: number | null;
+  readonly stepOutcomes: readonly MinecraftBuildBatchStepOutcome[];
+}
+
 /* --------------------------------------------------------------- capability */
 
 export interface MinecraftCapabilities {
@@ -857,6 +911,9 @@ export interface MinecraftCapabilities {
   readonly engageEntity: (
     request: MinecraftEngageEntityRequest
   ) => Promise<MinecraftEngageEntityResult>;
+  readonly applyBuildBatch: (
+    request: MinecraftBuildBatchRequest
+  ) => Promise<MinecraftBuildBatchResult>;
 }
 
 export type {

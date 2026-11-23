@@ -9,7 +9,10 @@
 
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 import { DEFAULT_DRIVE_MAX_DURATION_MS } from "../capabilities/vehicle.ts";
-import type { MinecraftCapabilities } from "../capabilities/types.ts";
+import type {
+  MinecraftBuildBatchStep,
+  MinecraftCapabilities,
+} from "../capabilities/types.ts";
 import { DEFAULT_NAVIGATION_LIMITS } from "../navigation/budget.ts";
 import type { MinecraftNavigation } from "../navigation/types.ts";
 import type {
@@ -959,6 +962,161 @@ interface ExcavateInput {
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   readonly floorBlock?: { readonly item: string; readonly inventorySlot?: number };
   readonly stopOnBlocks?: readonly string[];
+}
+
+interface BuildApplyBatchInput {
+  readonly steps: readonly MinecraftBuildBatchStep[];
+  readonly maxDurationMs?: number;
+}
+
+function readBuildApplyBatchInput(
+  inputs: Readonly<Record<string, unknown>>
+): BuildApplyBatchInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["steps", "maxDurationMs"],
+    ["steps"]
+  );
+  const rawSteps = readArray(raw.steps, "inputs.steps", 1, 16);
+  const steps: MinecraftBuildBatchStep[] = rawSteps.map((entry, idx) => {
+    const field = `inputs.steps[${idx}]`;
+    const obj = readObject(
+      entry,
+      field,
+      [
+        "kind",
+        "position",
+        "item",
+        "inventorySlot",
+        "support",
+        "face",
+        "expectedPlacedBlock",
+        "expectedBlock",
+        "tool",
+      ],
+      ["kind", "position"]
+    );
+    const position = readPosition(obj.position, `${field}.position`);
+    const kind = obj.kind;
+    if (kind === "place") {
+      const item = readRequiredString(obj.item, `${field}.item`);
+      const inventorySlot = readOptionalInteger(
+        obj.inventorySlot,
+        `${field}.inventorySlot`,
+        0,
+        45
+      );
+      const support =
+        obj.support === undefined
+          ? undefined
+          : readPosition(obj.support, `${field}.support`);
+      const face =
+        obj.face === undefined
+          ? undefined
+          : (readEnumString(obj.face, `${field}.face`, FACES) as
+              | "up"
+              | "down"
+              | "north"
+              | "south"
+              | "east"
+              | "west");
+      if ((support === undefined) !== (face === undefined)) {
+        inputFail(
+          `${field}.support`,
+          "support and face must be supplied together or both omitted"
+        );
+      }
+      const expectedPlacedBlock = readOptionalString(
+        obj.expectedPlacedBlock,
+        `${field}.expectedPlacedBlock`
+      );
+      return {
+        kind: "place",
+        position,
+        item,
+        ...(inventorySlot === undefined ? {} : { inventorySlot }),
+        ...(support === undefined ? {} : { support }),
+        ...(face === undefined ? {} : { face }),
+        ...(expectedPlacedBlock === undefined ? {} : { expectedPlacedBlock }),
+      };
+    }
+    if (kind === "mine") {
+      const expectedBlock = readOptionalString(
+        obj.expectedBlock,
+        `${field}.expectedBlock`
+      );
+      const tool =
+        obj.tool === undefined
+          ? undefined
+          : (() => {
+              const t = readObject(
+                obj.tool,
+                `${field}.tool`,
+                ["item", "inventorySlot"],
+                ["item"]
+              );
+              const tSlot = readOptionalInteger(
+                t.inventorySlot,
+                `${field}.tool.inventorySlot`,
+                0,
+                45
+              );
+              return {
+                item: readRequiredString(t.item, `${field}.tool.item`),
+                ...(tSlot === undefined ? {} : { inventorySlot: tSlot }),
+              };
+            })();
+      return {
+        kind: "mine",
+        position,
+        ...(expectedBlock === undefined ? {} : { expectedBlock }),
+        ...(tool === undefined ? {} : { tool }),
+      };
+    }
+    if (kind === "use_item") {
+      const item = readRequiredString(obj.item, `${field}.item`);
+      const inventorySlot = readOptionalInteger(
+        obj.inventorySlot,
+        `${field}.inventorySlot`,
+        0,
+        45
+      );
+      const expectedBlock = readOptionalString(
+        obj.expectedBlock,
+        `${field}.expectedBlock`
+      );
+      const face =
+        obj.face === undefined
+          ? undefined
+          : (readEnumString(obj.face, `${field}.face`, FACES) as
+              | "up"
+              | "down"
+              | "north"
+              | "south"
+              | "east"
+              | "west");
+      return {
+        kind: "use_item",
+        position,
+        item,
+        ...(inventorySlot === undefined ? {} : { inventorySlot }),
+        ...(expectedBlock === undefined ? {} : { expectedBlock }),
+        ...(face === undefined ? {} : { face }),
+      };
+    }
+    inputFail(`${field}.kind`, "must be place, mine, or use_item");
+  });
+  const maxDurationMs = readOptionalInteger(
+    raw.maxDurationMs,
+    "inputs.maxDurationMs",
+    500,
+    60_000
+  );
+  return {
+    steps,
+    ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
+  };
 }
 
 function readExcavateInput(
@@ -2757,6 +2915,63 @@ export function createCapabilityTemplates(
             targetRemoved: result.targetRemoved,
             ...(result.finalDistance === null ? {} : { finalDistance: result.finalDistance }),
             ...(result.finalHealth === null ? {} : { finalHealth: result.finalHealth }),
+          },
+          effectsKnown: result.status !== "unknown",
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/build_apply_batch",
+      implementationId: "minecraft.base.build_apply_batch",
+      operationName: "Execute a bounded caller-selected batch of cell edits",
+      noun: "build batch",
+      seam: "capabilities",
+      preconditions: [
+        "1 to 16 explicit steps (place, mine, or use_item) are supplied in order by the caller",
+        "all target cells are expected to be within reach from the current standing position; never auto-navigates, gathers, or substitutes materials",
+        "stops immediately on the first blocker, out-of-reach cell, missing item/tool, timeout, or cancellation",
+      ],
+      inputConstraints: {
+        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, expectedBlock?, tool? }",
+        maxDurationMs: "optional integer 500–60000 ms (default 20000)",
+      },
+      effects: [
+        {
+          effectKey: "block:edit",
+          description: "up to steps.length explicit cell edits executed in order",
+        },
+      ],
+      evidence: [
+        "per-step action receipts, readback block names, completedCount, failedIndex, and stepOutcomes[]",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readBuildApplyBatchInput,
+      declareEffects: (input) => [
+        { effectKey: "block:edit", amount: input.steps.length },
+      ],
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).applyBuildBatch({
+          steps: input.steps,
+          ...(input.maxDurationMs === undefined
+            ? {}
+            : { maxDurationMs: input.maxDurationMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            requestedSteps: result.requestedSteps,
+            completedCount: result.completedCount,
+            ...(result.failedIndex === null ? {} : { failedIndex: result.failedIndex }),
+            stepOutcomes: result.stepOutcomes.map((step) => ({
+              index: step.index,
+              kind: step.kind,
+              position: step.position,
+              status: step.status,
+              alreadySatisfied: step.alreadySatisfied,
+              ...(step.stopReason === null ? {} : { stopReason: step.stopReason }),
+              ...(step.observedBlock === null ? {} : { observedBlock: step.observedBlock }),
+            })),
           },
           effectsKnown: result.status !== "unknown",
         };

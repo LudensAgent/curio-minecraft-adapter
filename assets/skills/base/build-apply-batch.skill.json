@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "build.apply_batch",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Batch-build 1 to 16 explicit caller-selected block/blueprint/farm edits (place blocks, mine/clear blocks, or use_item to till farmland with a hoe, pour/scoop water or lava with a bucket, or plant wheat seeds) continuously in ONE call from the current position with per-step readback. Avoids per-block pauses during construction; stops immediately on the first blocker, out-of-reach cell, missing item/tool, or cancellation; never auto-navigates, gathers, or substitutes materials.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.build.apply_batch.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.build.apply_batch.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.build_apply_batch",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/build_apply_batch",
+    "implementationId": "minecraft.base.build_apply_batch",
+    "implementationVersion": "1.0.0"
+  }
+}

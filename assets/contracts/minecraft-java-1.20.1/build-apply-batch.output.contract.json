@@ -1,0 +1,115 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.build.apply_batch.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "requestedSteps": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0
+      },
+      "completedCount": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0
+      },
+      "failedIndex": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0
+      },
+      "stepOutcomes": {
+        "type": "array",
+        "maxItems": 16,
+        "items": {
+          "type": "object",
+          "fields": {
+            "index": {
+              "type": "number",
+              "integer": true,
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string"
+            },
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number",
+                  "integer": true
+                },
+                "y": {
+                  "type": "number",
+                  "integer": true
+                },
+                "z": {
+                  "type": "number",
+                  "integer": true
+                }
+              }
+            },
+            "status": {
+              "type": "string"
+            },
+            "alreadySatisfied": {
+              "type": "boolean"
+            },
+            "stopReason": {
+              "type": "string"
+            },
+            "observedBlock": {
+              "type": "string"
+            }
+          },
+          "optional": [
+            "stopReason",
+            "observedBlock"
+          ]
+        }
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "stopReason",
+      "summary",
+      "failedIndex"
+    ]
+  }
+}

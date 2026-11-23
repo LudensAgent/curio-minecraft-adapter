@@ -13,7 +13,15 @@ import { approach, approachVisible, descend, swim } from "./movement.ts";
 import { driveVehicle, mountVehicle } from "./vehicle.ts";
 import { glide } from "./flight.ts";
 import { activatePortal, observePortal, traversePortal } from "./portal.ts";
-import { excavate, gather, pillar, placeBlock, placeTorch, toolRequirement } from "./editing.ts";
+import {
+  applyBuildBatch,
+  excavate,
+  gather,
+  pillar,
+  placeBlock,
+  placeTorch,
+  toolRequirement,
+} from "./editing.ts";
 import { engageEntity, fishOnce, holdItem, pickup } from "./interaction.ts";
 import {
   findItem,
@@ -31,6 +39,10 @@ export type {
   MinecraftApproachRequest,
   MinecraftApproachResult,
   MinecraftApproachTarget,
+  MinecraftBuildBatchRequest,
+  MinecraftBuildBatchResult,
+  MinecraftBuildBatchStep,
+  MinecraftBuildBatchStepOutcome,
   MinecraftCapabilities,
   MinecraftCapabilityActionRef,
   MinecraftCapabilityActions,
@@ -180,6 +192,7 @@ export function createMinecraftCapabilities(
     querySpatial: (request) => querySpatial(deps, asRequest(request)),
     inspectBox: (request) => inspectBox(deps, asRequest(request)),
     engageEntity: (request) => engageEntity(deps, asRequest(request)),
+    applyBuildBatch: (request) => applyBuildBatch(deps, asRequest(request)),
   };
   return Object.freeze(capabilities);
 }

@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  MINECRAFT_BLUEPRINT_CODEC,
+  type SpatialBlueprintCell,
+} from "../src/blueprint-codec.ts";
+import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";
+import { applyBuildBatch } from "../src/capabilities/editing.ts";
+import type {
+  MinecraftCapabilityBody,
+  MinecraftCapabilityDependencies,
+} from "../src/capabilities/types.ts";
+import type { MinecraftActionResult } from "../src/actions/types.ts";
+import type { MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
+
+function fakeSnapshot(id: string): MinecraftObservationSnapshot {
+  return {
+    captureId: id,
+    capturedAt: 1_000,
+    worldIdentity: "world-1",
+    dimension: "overworld",
+    sourceEpoch: 1,
+    environmentRevision: "rev-1",
+    observations: [],
+    diagnostics: [],
+  } as unknown as MinecraftObservationSnapshot;
+}
+
+function fakeReceipt(
+  actionId: string,
+  actionType: MinecraftActionResult["actionType"],
+  status: MinecraftActionResult["status"],
+  stopReason: string | null = null,
+  summary = ""
+): MinecraftActionResult {
+  return {
+    actionId,
+    actionType,
+    status,
+    stopReason,
+    summary,
+    sdkOutcome: status === "rejected" ? "not_invoked" : "returned",
+    observedOutcome: status === "completed" ? "confirmed" : "not_observed",
+    attribution: status === "completed" ? "exact_target_effect" : "not_observed",
+    effectsKnown: status !== "unknown",
+    acceptedAt: 1_000,
+    startedAt: 1_000,
+    completedAt: 1_010,
+    beforeCaptureId: "b",
+    afterCaptureId: status === "unknown" ? null : "a",
+    resourceChanges: [],
+    observedEffects: [],
+    diagnostics: [],
+  } as unknown as MinecraftActionResult;
+}
+
+test("MINECRAFT_BLUEPRINT_CODEC round-trips a 16x16x8 (2,048-cell) building with properties compactly", () => {
+  assert.equal(MINECRAFT_BLUEPRINT_DESIGN_SPEC.codec, MINECRAFT_BLUEPRINT_CODEC);
+  assert.equal(MINECRAFT_BLUEPRINT_CODEC.formatId, "minecraft.palette-rle.v1");
+  assert.equal(MINECRAFT_BLUEPRINT_CODEC.fileExtension, "mcschem.json");
+
+  const cells: SpatialBlueprintCell[] = [];
+  for (let y = 64; y < 72; y += 1) {
+    for (let z = 100; z < 116; z += 1) {
+      for (let x = -16; x < 0; x += 1) {
+        const edge = x === -16 || x === -1 || z === 100 || z === 115;
+        if (y === 64) {
+          cells.push({ x, y, z, expect: "stone_bricks" });
+        } else if (edge) {
+          if (x === -8 && z === 100 && y === 65) {
+            cells.push({
+              x,
+              y,
+              z,
+              expect: "oak_door",
+              properties: { facing: "north", half: "lower", open: false },
+            });
+          } else if (x === -8 && z === 100 && y === 66) {
+            cells.push({
+              x,
+              y,
+              z,
+              expect: "oak_door",
+              properties: { facing: "north", half: "upper", open: false },
+            });
+          } else {
+            cells.push({ x, y, z, expect: "oak_planks" });
+          }
+        } else {
+          cells.push({ x, y, z, expect: "empty" });
+        }
+      }
+    }
+  }
+  assert.equal(cells.length, 2048);
+
+  const encoded = MINECRAFT_BLUEPRINT_CODEC.encode({
+    blueprintId: "barn_16x16",
+    title: "16x16x8 Barn",
+    bounds: {
+      min: { x: -16, y: 64, z: 100 },
+      max: { x: -1, y: 71, z: 115 },
+    },
+    cells,
+  });
+
+  // 2,048 cells compress via Palette + Y-layer RLE to under 4 KB!
+  assert.ok(
+    encoded.byteLength < 4_096,
+    `expected compact minecraft.palette-rle.v1 < 4KB, got ${encoded.byteLength} bytes`
+  );
+
+  const decoded = MINECRAFT_BLUEPRINT_CODEC.decode(encoded);
+  assert.equal(decoded.blueprintId, "barn_16x16");
+  assert.equal(decoded.cells.length, 2048);
+
+  const lowerDoor = decoded.cells.find((c) => c.x === -8 && c.y === 65 && c.z === 100);
+  assert.deepEqual(lowerDoor, {
+    x: -8,
+    y: 65,
+    z: 100,
+    expect: "oak_door",
+    properties: { facing: "north", half: "lower", open: false },
+  });
+  const interior = decoded.cells.find((c) => c.x === -5 && c.y === 66 && c.z === 105);
+  assert.equal(interior?.expect, "empty");
+});
+
+test("applyBuildBatch executes explicit mine/place/use_item steps in order, skips alreadySatisfied, and stops on first blocker without unauthorized actions", async () => {
+  const world = new Map<string, string>([
+    ["0,64,0", "tall_grass"],
+    ["1,64,0", "cobblestone"], // already satisfied for place cobblestone
+    ["2,64,0", "air"],
+    ["3,64,0", "dirt"],
+    ["4,64,0", "dirt"],
+  ]);
+  const calls: string[] = [];
+  let seq = 0;
+
+  const body: MinecraftCapabilityBody = {
+    actions: {
+      look: async () => assert.fail("unexpected look"),
+      pressKeys: async () => assert.fail("unexpected pressKeys"),
+      interact: async () => assert.fail("unexpected interact"),
+      useItemHold: async () => assert.fail("unexpected useItemHold"),
+      hitEntity: async () => assert.fail("unexpected hitEntity"),
+      equip: async () => assert.fail("unexpected equip"),
+      dismount: async () => assert.fail("unexpected dismount"),
+      mineCell: async (req) => {
+        seq += 1;
+        const k = `${req.position.x},${req.position.y},${req.position.z}`;
+        calls.push(`mine:${k}`);
+        world.set(k, "air");
+        return fakeReceipt(`a${seq}`, "mine_cell", "completed");
+      },
+      placeCell: async (req) => {
+        seq += 1;
+        const k = `${req.position.x},${req.position.y},${req.position.z}`;
+        calls.push(`place:${k}:${req.item}`);
+        world.set(k, req.item);
+        return fakeReceipt(`a${seq}`, "place_cell", "completed");
+      },
+      useItem: async (req) => {
+        seq += 1;
+        if (req.target.kind !== "block") {
+          return fakeReceipt(`a${seq}`, "use_item", "rejected", "invalid_target");
+        }
+        const k = `${req.target.position.x},${req.target.position.y},${req.target.position.z}`;
+        calls.push(`use:${k}:${req.item}`);
+        if (k === "4,64,0") {
+          return fakeReceipt(`a${seq}`, "use_item", "failed", "out_of_reach", "target out of reach");
+        }
+        world.set(k, "farmland");
+        return fakeReceipt(`a${seq}`, "use_item", "completed");
+      },
+    },
+    captureSnapshot: () => fakeSnapshot(`cap-${seq}`),
+    readEnvironmentIdentity: () => ({
+      worldIdentity: "world-1",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      ownerId: "owner-1",
+    }),
+    readBlocks: (positions) => ({
+      onlineState: "online" as const,
+      capturedAt: 1_000,
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      worldIdentity: "world-1",
+      dimension: "overworld",
+      facts: positions.map((pos) => ({
+        position: pos,
+        status: "observed" as const,
+        block: world.get(`${pos.x},${pos.y},${pos.z}`) ?? "air",
+        stateId: 0,
+        properties: {},
+        origin: "local_sensor" as const,
+        method: "bot.blockAt" as const,
+        observedAt: 1_000,
+      })),
+    }),
+  };
+
+  const deps: MinecraftCapabilityDependencies = {
+    body,
+    now: () => 1_000,
+  };
+
+  // 1. Happy batch with idempotent skip on step 1 (already cobblestone).
+  const ok = await applyBuildBatch(deps, {
+    steps: [
+      { kind: "mine", position: { x: 0, y: 64, z: 0 }, expectedBlock: "tall_grass" },
+      { kind: "place", position: { x: 1, y: 64, z: 0 }, item: "cobblestone" },
+      { kind: "place", position: { x: 2, y: 64, z: 0 }, item: "dirt" },
+      { kind: "use_item", position: { x: 3, y: 64, z: 0 }, item: "wooden_hoe" },
+    ],
+  });
+  assert.equal(ok.status, "completed");
+  assert.equal(ok.completedCount, 4);
+  assert.equal(ok.failedIndex, null);
+  assert.equal(ok.stepOutcomes[1]?.alreadySatisfied, true);
+  assert.deepEqual(calls, [
+    "mine:0,64,0",
+    "place:2,64,0:dirt",
+    "use:3,64,0:wooden_hoe",
+  ]);
+
+  // 2. Stops immediately on blocker (out_of_reach at step 1) and never executes step 2.
+  calls.length = 0;
+  const partial = await applyBuildBatch(deps, {
+    steps: [
+      { kind: "place", position: { x: 0, y: 64, z: 0 }, item: "dirt" },
+      { kind: "use_item", position: { x: 4, y: 64, z: 0 }, item: "wooden_hoe" },
+      { kind: "place", position: { x: 5, y: 64, z: 0 }, item: "cobblestone" },
+    ],
+  });
+  assert.equal(partial.status, "partial");
+  assert.equal(partial.completedCount, 1);
+  assert.equal(partial.failedIndex, 1);
+  assert.equal(partial.stopReason, "out_of_reach");
+  assert.deepEqual(calls, ["place:0,64,0:dirt", "use:4,64,0:wooden_hoe"]);
+
+  // 3. Respects cancellation cleanly before dispatching any action.
+  calls.length = 0;
+  const abort = new AbortController();
+  abort.abort();
+  const cancelled = await applyBuildBatch(deps, {
+    steps: [{ kind: "place", position: { x: 5, y: 64, z: 0 }, item: "cobblestone" }],
+    signal: abort.signal,
+  });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.completedCount, 0);
+  assert.deepEqual(calls, []);
+});

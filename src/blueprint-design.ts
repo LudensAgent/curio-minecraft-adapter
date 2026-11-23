@@ -7,15 +7,12 @@
  * a mandatory strategy, fixed walkthrough, or automatic action queue.
  */
 
-interface SpatialCellCoord {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-}
-
-interface SpatialBlueprintCell extends SpatialCellCoord {
-  readonly expect: string;
-}
+import {
+  MINECRAFT_BLUEPRINT_CODEC,
+  type BlueprintFormatCodec,
+  type SpatialBlueprintCell,
+  type SpatialCellCoord,
+} from "./blueprint-codec.ts";
 
 interface SpatialBlueprintObservedCell extends SpatialCellCoord {
   readonly status: string;
@@ -46,6 +43,7 @@ export interface BlueprintDesignDomainSpec {
     readonly phases?: readonly SpatialConstructionPhase[];
     readonly observedCells?: readonly SpatialBlueprintObservedCell[];
   }) => readonly BlueprintDesignValidationIssue[];
+  readonly codec?: BlueprintFormatCodec;
 }
 
 const CROP_BLOCKS: ReadonlySet<string> = new Set([
@@ -79,7 +77,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "1. Block vocabulary: use exact lowercase Minecraft block ids (e.g., dirt, grass_block, farmland, water, lava, wheat, cobblestone, oak_planks, oak_log, oak_fence, oak_door, torch, glass, obsidian) or \"empty\" for required-empty air/clearance cells.",
   "2. Farm & Irrigation mechanics:",
   "   - Every `farmland` cell MUST be within Chebyshev horizontal distance <= 4 (max(|dx|,|dz|) <= 4) of a `water` block at the SAME y level (or y+1), otherwise dry farmland decays back to dirt.",
-  "   - A single central `water` source cell at (cx, y, cz) irrigates up to a 9x9 farmland area around it; compact 5x5 or 7x7 plots with 1 center `water` cell (or natural shoreline edge water at the same y) fit comfortably within the 128-cell blueprint limit.",
+  "   - A single central `water` source cell at (cx, y, cz) irrigates up to a 9x9 farmland area around it; larger farms or buildings (up to 16x16x16 / 16,384 cells) are fully supported via compact box `regions[]` + point `cells[]` overrides and optional block `properties` (e.g. `facing`, `half`, `axis`, `waterlogged`).",
   "   - Include solid containment around any placed `water` (and a solid block below `water` and `farmland` so water never spills out or floats over a pit).",
   "   - Every `farmland` cell MUST have \"empty\" or a crop (`wheat`, `carrots`, `potatoes`, `beetroots`) directly above it at y+1; a solid block directly above farmland turns it back to dirt.",
   "   - Water/lava placement uses `item.use` with `water_bucket` / `lava_bucket` (after scooping a source block with an empty `bucket`). If `water_bucket` is not in availableMaterials and no natural water is observed at the chosen y level, list `water_bucket` (or `bucket` + water source) in `route.prerequisites` OR place the plot at observed natural water shoreline y.",
@@ -244,4 +242,5 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   representation: "voxel-3d",
   designPrompt: MINECRAFT_BLUEPRINT_DESIGN_PROMPT,
   validateDesign: validateMinecraftBlueprintDesign,
+  codec: MINECRAFT_BLUEPRINT_CODEC,
 });

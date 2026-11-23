@@ -1,0 +1,132 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.build.apply_batch.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "steps": {
+        "type": "array",
+        "maxItems": 16,
+        "items": {
+          "type": "object",
+          "fields": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "place",
+                "mine",
+                "use_item"
+              ]
+            },
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number",
+                  "integer": true,
+                  "description": "integer block cell"
+                },
+                "y": {
+                  "type": "number",
+                  "integer": true,
+                  "description": "integer block cell"
+                },
+                "z": {
+                  "type": "number",
+                  "integer": true,
+                  "description": "integer block cell"
+                }
+              }
+            },
+            "item": {
+              "type": "string"
+            },
+            "inventorySlot": {
+              "type": "number",
+              "integer": true,
+              "minimum": 0,
+              "maximum": 45
+            },
+            "support": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number",
+                  "integer": true,
+                  "description": "integer block cell"
+                },
+                "y": {
+                  "type": "number",
+                  "integer": true,
+                  "description": "integer block cell"
+                },
+                "z": {
+                  "type": "number",
+                  "integer": true,
+                  "description": "integer block cell"
+                }
+              }
+            },
+            "face": {
+              "type": "string",
+              "enum": [
+                "up",
+                "down",
+                "north",
+                "south",
+                "east",
+                "west"
+              ]
+            },
+            "expectedPlacedBlock": {
+              "type": "string"
+            },
+            "expectedBlock": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "object",
+              "fields": {
+                "item": {
+                  "type": "string"
+                },
+                "inventorySlot": {
+                  "type": "number",
+                  "integer": true,
+                  "minimum": 0,
+                  "maximum": 45
+                }
+              },
+              "optional": [
+                "inventorySlot"
+              ]
+            }
+          },
+          "optional": [
+            "item",
+            "inventorySlot",
+            "support",
+            "face",
+            "expectedPlacedBlock",
+            "expectedBlock",
+            "tool"
+          ]
+        }
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 500,
+        "maximum": 60000
+      }
+    },
+    "optional": [
+      "maxDurationMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

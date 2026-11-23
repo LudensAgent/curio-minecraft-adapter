@@ -78,6 +78,12 @@ const EXCLUSIONS: Readonly<Record<string, string>> = {
     "an exact arrival takes no radius",
   "minecraft-mineflayer/base/approach:target.kind:enum-member":
     "an entity target requires an entityId",
+  "minecraft-mineflayer/base/build_apply_batch:steps.0.kind:enum-member":
+    "each build batch step kind validates its own required fields",
+  "minecraft-mineflayer/base/build_apply_batch:steps.0.tool.inventorySlot:minimum":
+    "place ignores tool; mine steps cover tool.inventorySlot validation",
+  "minecraft-mineflayer/base/build_apply_batch:steps.0.tool.inventorySlot:maximum":
+    "place ignores tool; mine steps cover tool.inventorySlot validation",
   "minecraft-mineflayer/base/explore_toward:distance:minimum":
     "distance must be greater than 0; the DSL has no exclusive bound",
   "minecraft-mineflayer/base/explore_toward:stop.maxDistance:minimum":
@@ -301,7 +307,7 @@ test("every committed contract parses under the constraint DSL", async () => {
   const manifest = await readJson<{
     assets: { contracts: Array<{ id: string; version: string; path: string }> };
   }>("assets/ludens.game.json");
-  assert.equal(manifest.assets.contracts.length, 86);
+  assert.equal(manifest.assets.contracts.length, 88);
   for (const asset of manifest.assets.contracts) {
     const value = await readJson(`assets/${asset.path}`);
     assert.doesNotThrow(
@@ -313,7 +319,7 @@ test("every committed contract parses under the constraint DSL", async () => {
       asset.path
     );
   }
-  assert.equal(assets.declarations.length, 43);
+  assert.equal(assets.declarations.length, 44);
 });
 
 test("every Base template enforces its contract constraints", async () => {

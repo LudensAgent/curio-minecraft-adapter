@@ -14,6 +14,10 @@ import type {
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import type {
+  MinecraftBuildBatchRequest,
+  MinecraftBuildBatchResult,
+  MinecraftBuildBatchStep,
+  MinecraftBuildBatchStepOutcome,
   MinecraftCapabilityStatus,
   MinecraftCapabilityVec3,
   MinecraftExcavateRequest,
@@ -2545,6 +2549,381 @@ export async function gather(
       error instanceof Error ? error.message : String(error),
       { block: typeof request.block === "string" ? request.block : "", requestedCount: 1 },
       before
+    );
+  }
+}
+
+const DEFAULT_BUILD_BATCH_MAX_DURATION_MS = 20_000;
+
+export async function applyBuildBatch(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftBuildBatchRequest
+): Promise<MinecraftBuildBatchResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  let before: MinecraftObservationSnapshot | null = null;
+  const actions: ReturnType<typeof actionRef>[] = [];
+  const diagnostics: string[] = [];
+  const stepOutcomes: MinecraftBuildBatchStepOutcome[] = [];
+  let requestedSteps = 0;
+
+  const finish = (
+    status: MinecraftCapabilityStatus,
+    stopReason: string | null,
+    summary: string,
+    completedCount: number,
+    failedIndex: number | null,
+    after: MinecraftObservationSnapshot | null
+  ): MinecraftBuildBatchResult => ({
+    ...capabilityResultBase(context, {
+      status,
+      stopReason,
+      summary,
+      beforeCaptureId: before?.captureId ?? null,
+      afterCaptureId: after?.captureId ?? null,
+      actions,
+      diagnostics,
+    }),
+    requestedSteps,
+    completedCount,
+    failedIndex,
+    stepOutcomes,
+  });
+
+  try {
+    if (!Array.isArray(request.steps) || request.steps.length < 1 || request.steps.length > 16) {
+      return finish(
+        "rejected",
+        "invalid_input",
+        "steps must be an array of 1 to 16 caller-selected edit steps",
+        0,
+        null,
+        null
+      );
+    }
+    requestedSteps = request.steps.length;
+    const maxDurationMs = boundedInteger(
+      request.maxDurationMs,
+      "maxDurationMs",
+      500,
+      60_000,
+      DEFAULT_BUILD_BATCH_MAX_DURATION_MS
+    );
+
+    const readPos = (value: unknown, name: string): MinecraftBlockPosition => {
+      assertBlockPosition(value, name);
+      const rec = value as MinecraftBlockPosition;
+      return { x: rec.x, y: rec.y, z: rec.z };
+    };
+
+    // Validate all steps before dispatching any side effect.
+    const validatedSteps: MinecraftBuildBatchStep[] = [];
+    for (let i = 0; i < request.steps.length; i += 1) {
+      const raw = request.steps[i] as Record<string, unknown> | undefined;
+      if (raw === undefined || raw === null || typeof raw !== "object") {
+        throw new Error(`steps[${i}] must be an object`);
+      }
+      const position = readPos(raw.position, `steps[${i}].position`);
+      const kind = raw.kind;
+      if (kind === "place") {
+        const item = nonEmptyString(raw.item, `steps[${i}].item`);
+        const inventorySlot =
+          raw.inventorySlot === undefined
+            ? undefined
+            : boundedInteger(raw.inventorySlot, `steps[${i}].inventorySlot`, 0, 45, 0);
+        const support =
+          raw.support === undefined
+            ? undefined
+            : readPos(raw.support, `steps[${i}].support`);
+        const face =
+          raw.face === undefined
+            ? undefined
+            : typeof raw.face === "string" && FACES.has(raw.face)
+              ? (raw.face as "up" | "down" | "north" | "south" | "east" | "west")
+              : (() => {
+                  throw new Error(`steps[${i}].face must be a valid block face`);
+                })();
+        if ((support === undefined) !== (face === undefined)) {
+          throw new Error(`steps[${i}].support and face must be supplied together or both omitted`);
+        }
+        const expectedPlacedBlock =
+          raw.expectedPlacedBlock === undefined
+            ? undefined
+            : nonEmptyString(raw.expectedPlacedBlock, `steps[${i}].expectedPlacedBlock`);
+        validatedSteps.push({
+          kind: "place",
+          position,
+          item,
+          ...(inventorySlot === undefined ? {} : { inventorySlot }),
+          ...(support === undefined ? {} : { support }),
+          ...(face === undefined ? {} : { face }),
+          ...(expectedPlacedBlock === undefined ? {} : { expectedPlacedBlock }),
+        });
+      } else if (kind === "mine") {
+        const expectedBlock =
+          raw.expectedBlock === undefined
+            ? undefined
+            : nonEmptyString(raw.expectedBlock, `steps[${i}].expectedBlock`);
+        let tool: { readonly item: string; readonly inventorySlot?: number } | undefined;
+        if (raw.tool !== undefined) {
+          if (typeof raw.tool !== "object" || raw.tool === null) {
+            throw new Error(`steps[${i}].tool must be an object`);
+          }
+          const rawTool = raw.tool as Record<string, unknown>;
+          const toolItem = nonEmptyString(rawTool.item, `steps[${i}].tool.item`);
+          const toolSlot =
+            rawTool.inventorySlot === undefined
+              ? undefined
+              : boundedInteger(rawTool.inventorySlot, `steps[${i}].tool.inventorySlot`, 0, 45, 0);
+          tool = {
+            item: toolItem,
+            ...(toolSlot === undefined ? {} : { inventorySlot: toolSlot }),
+          };
+        }
+        validatedSteps.push({
+          kind: "mine",
+          position,
+          ...(expectedBlock === undefined ? {} : { expectedBlock }),
+          ...(tool === undefined ? {} : { tool }),
+        });
+      } else if (kind === "use_item") {
+        const item = nonEmptyString(raw.item, `steps[${i}].item`);
+        const inventorySlot =
+          raw.inventorySlot === undefined
+            ? undefined
+            : boundedInteger(raw.inventorySlot, `steps[${i}].inventorySlot`, 0, 45, 0);
+        const expectedBlock =
+          raw.expectedBlock === undefined
+            ? undefined
+            : nonEmptyString(raw.expectedBlock, `steps[${i}].expectedBlock`);
+        const face =
+          raw.face === undefined
+            ? undefined
+            : typeof raw.face === "string" && FACES.has(raw.face)
+              ? (raw.face as "up" | "down" | "north" | "south" | "east" | "west")
+              : (() => {
+                  throw new Error(`steps[${i}].face must be a valid block face`);
+                })();
+        validatedSteps.push({
+          kind: "use_item",
+          position,
+          item,
+          ...(inventorySlot === undefined ? {} : { inventorySlot }),
+          ...(expectedBlock === undefined ? {} : { expectedBlock }),
+          ...(face === undefined ? {} : { face }),
+        });
+      } else {
+        throw new Error(`steps[${i}].kind must be place, mine, or use_item`);
+      }
+    }
+
+    before = deps.body.captureSnapshot();
+    let lastSnap: MinecraftObservationSnapshot = before;
+    let completedCount = 0;
+    const touchedCells: MinecraftBlockPosition[] = [];
+    const touchedKeys = new Set<string>();
+    const recordTouched = (pos: MinecraftBlockPosition, includeAbove = false): void => {
+      const k = `${pos.x},${pos.y},${pos.z}`;
+      if (!touchedKeys.has(k)) {
+        touchedKeys.add(k);
+        touchedCells.push(pos);
+      }
+      if (includeAbove) {
+        const above = { x: pos.x, y: pos.y + 1, z: pos.z };
+        const ak = `${above.x},${above.y},${above.z}`;
+        if (!touchedKeys.has(ak)) {
+          touchedKeys.add(ak);
+          touchedCells.push(above);
+        }
+      }
+    };
+    const captureAndFlushSpatial = async (): Promise<MinecraftObservationSnapshot> => {
+      const snap =
+        touchedCells.length > 0
+          ? deps.body.captureSnapshot({ sampleCells: touchedCells })
+          : deps.body.captureSnapshot();
+      if (deps.spatial !== undefined && touchedCells.length > 0) {
+        try {
+          await deps.spatial.ingestSnapshot(snap);
+        } catch {
+          // Best-effort batched spatial update.
+        }
+      }
+      return snap;
+    };
+
+    for (let i = 0; i < validatedSteps.length; i += 1) {
+      const step = validatedSteps[i]!;
+      if (request.signal?.aborted) {
+        lastSnap = await captureAndFlushSpatial();
+        return finish(
+          completedCount > 0 ? "partial" : "cancelled",
+          "aborted",
+          `build.apply_batch cancelled after ${completedCount}/${requestedSteps} steps`,
+          completedCount,
+          i,
+          lastSnap
+        );
+      }
+      const elapsedMs = context.now() - context.startedAt;
+      if (elapsedMs >= maxDurationMs) {
+        lastSnap = await captureAndFlushSpatial();
+        return finish(
+          completedCount > 0 ? "partial" : "blocked",
+          "timeout",
+          `build.apply_batch reached maxDurationMs (${maxDurationMs}ms) after ${completedCount}/${requestedSteps} steps`,
+          completedCount,
+          i,
+          lastSnap
+        );
+      }
+
+      const preFact = deps.body.readBlocks([step.position]).facts[0];
+      if (step.kind === "place") {
+        const expected = step.expectedPlacedBlock ?? step.item;
+        if (preFact?.status === "observed" && preFact.block === expected) {
+          stepOutcomes.push({
+            index: i,
+            kind: "place",
+            position: step.position,
+            status: "completed",
+            alreadySatisfied: true,
+            stopReason: null,
+            observedBlock: preFact.block,
+          });
+          completedCount += 1;
+          continue;
+        }
+      } else if (step.kind === "mine") {
+        if (
+          preFact?.status === "observed" &&
+          preFact.block !== null &&
+          AIR_BLOCKS.has(preFact.block)
+        ) {
+          stepOutcomes.push({
+            index: i,
+            kind: "mine",
+            position: step.position,
+            status: "completed",
+            alreadySatisfied: true,
+            stopReason: null,
+            observedBlock: preFact.block,
+          });
+          completedCount += 1;
+          continue;
+        }
+      }
+
+      let receipt: MinecraftActionResult;
+      if (step.kind === "place") {
+        receipt = await deps.body.actions.placeCell({
+          position: step.position,
+          item: step.item,
+          ...(step.inventorySlot === undefined ? {} : { inventorySlot: step.inventorySlot }),
+          ...(step.support === undefined ? {} : { support: step.support }),
+          ...(step.face === undefined ? {} : { face: step.face }),
+          ...(step.expectedPlacedBlock === undefined
+            ? {}
+            : { expectedPlacedBlock: step.expectedPlacedBlock }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+      } else if (step.kind === "mine") {
+        receipt = await deps.body.actions.mineCell({
+          position: step.position,
+          ...(step.expectedBlock === undefined ? {} : { expectedBlock: step.expectedBlock }),
+          ...(step.tool === undefined ? {} : { tool: step.tool }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+      } else {
+        receipt = await deps.body.actions.useItem({
+          item: step.item,
+          ...(step.inventorySlot === undefined ? {} : { inventorySlot: step.inventorySlot }),
+          target: {
+            kind: "block",
+            position: step.position,
+            ...(step.expectedBlock === undefined ? {} : { expectedBlock: step.expectedBlock }),
+          },
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+      }
+
+      actions.push(actionRef(receipt));
+      const unknownOutcome = actionIsUnknown(receipt);
+      const postFact = unknownOutcome
+        ? undefined
+        : deps.body.readBlocks([step.position]).facts[0];
+      const observedBlock =
+        postFact?.status === "observed" ? postFact.block : null;
+
+      if (receipt.status === "completed") {
+        stepOutcomes.push({
+          index: i,
+          kind: step.kind,
+          position: step.position,
+          status: "completed",
+          alreadySatisfied: false,
+          stopReason: null,
+          observedBlock,
+        });
+        completedCount += 1;
+        recordTouched(step.position, step.kind === "use_item");
+        continue;
+      }
+
+      const stopReason = receipt.stopReason ?? receipt.status;
+      const mappedOutcomeStatus: MinecraftBuildBatchStepOutcome["status"] =
+        receipt.status === "cancelled"
+          ? "cancelled"
+          : receipt.status === "rejected"
+            ? "rejected"
+            : unknownOutcome
+              ? "unknown"
+              : "failed";
+      stepOutcomes.push({
+        index: i,
+        kind: step.kind,
+        position: step.position,
+        status: mappedOutcomeStatus,
+        alreadySatisfied: false,
+        stopReason,
+        observedBlock,
+      });
+      diagnostics.push(
+        `step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}) stopped: ${receipt.summary || stopReason}`
+      );
+      lastSnap = unknownOutcome ? lastSnap : await captureAndFlushSpatial();
+      const overallStatus: MinecraftCapabilityStatus = unknownOutcome
+        ? "unknown"
+        : completedCount > 0
+          ? "partial"
+          : mapActionReceiptStatus(receipt).status;
+      return finish(
+        overallStatus,
+        stopReason,
+        `build.apply_batch completed ${completedCount}/${requestedSteps} steps; stopped at step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}): ${receipt.summary || stopReason}`,
+        completedCount,
+        i,
+        unknownOutcome ? null : lastSnap
+      );
+    }
+
+    lastSnap = await captureAndFlushSpatial();
+    return finish(
+      "completed",
+      null,
+      `build.apply_batch completed all ${completedCount}/${requestedSteps} steps`,
+      completedCount,
+      null,
+      lastSnap
+    );
+  } catch (error) {
+    const dispatched = actions.length > 0;
+    return finish(
+      dispatched ? "unknown" : "rejected",
+      dispatched ? "internal_error" : "invalid_input",
+      error instanceof Error ? error.message : String(error),
+      stepOutcomes.filter((s) => s.status === "completed").length,
+      stepOutcomes.length,
+      dispatched ? null : before
     );
   }
 }
