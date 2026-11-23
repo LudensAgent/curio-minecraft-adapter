@@ -543,7 +543,7 @@ test("captureSnapshot emits bounded inventory.summary and nearby.summary aggrega
   assert.equal(invSummary?.status, "observed");
   assert.deepEqual(invSummary?.value, {
     type: "string",
-    value: "oak_log x3 [s36], rotten_flesh x1 [s40] (44 empty, e.g. s9,s10)",
+    value: "oak_log x3 [s36], rotten_flesh x1 [s40] (34 empty, e.g. s9,s10)",
   });
   const nearbySummary = map.get("nearby.summary");
   assert.equal(nearbySummary?.status, "observed");
@@ -596,6 +596,44 @@ test("nearby.summary still lists closest entities when a full inventory exhausts
   assert.deepEqual(nearbySummary?.value, {
     type: "string",
     value: "item:oak_logx2 id=77 @(11,64,20) 1.0m E",
+  });
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
+
+test("inventory.summary reports INVENTORY FULL when usable slots 9..44 are full even if slots 0..8 and 45 are empty", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const slots: unknown[] = Array.from({ length: 46 }, (_, slot) =>
+    slot >= 9 && slot <= 44 ? { name: "cobbled_deepslate", count: 64, slot } : null
+  );
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 0.5, y: -56, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    inventory: { slots },
+  });
+  const snapshot = adapter.captureSnapshot();
+  const map = byKey(snapshot);
+  const invSummary = map.get("inventory.summary");
+  assert.equal(invSummary?.status, "observed");
+  assert.equal(invSummary?.value?.type, "string");
+  assert.match(
+    invSummary?.value?.type === "string" ? invSummary.value.value : "",
+    /\(0 empty — INVENTORY FULL \(slots 9\.\.44\)/
+  );
+  assert.deepEqual(map.get("inventory.empty_slots")?.value, {
+    type: "number",
+    value: 10,
   });
 
   const closing = adapter.shutdown();

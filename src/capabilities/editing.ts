@@ -56,6 +56,7 @@ import {
   inventoryCounts,
   isPassableBlock,
   isSupportBlock,
+  usableInventoryCapacityFor,
 } from "./observe.ts";
 
 const DIRECTIONS: Readonly<Record<string, { readonly x: number; readonly z: number }>> =
@@ -2323,6 +2324,11 @@ export async function gather(
             });
             for (const act of picked.actions) actions.push(act);
             lastSnap = deps.body.captureSnapshot();
+            if (picked.stopReason === "inventory_full") {
+              lastBlockerReason = lastBlockerReason ?? "inventory_full";
+              lastBlockerMessage = lastBlockerMessage ?? picked.summary;
+              break;
+            }
           }
         }
       }
@@ -2339,12 +2345,24 @@ export async function gather(
       minedCells.length > 0
         ? ` (collected: ${gainedSummary.length > 0 ? gainedSummary : "none"})`
         : "";
+    let inventoryFullNote = "";
+    if (minedCells.length > 0 && gainedSummary.length === 0) {
+      if (lastBlockerReason === "inventory_full" && lastBlockerMessage !== null) {
+        inventoryFullNote = `; ${lastBlockerMessage}`;
+      } else {
+        const cap = usableInventoryCapacityFor(lastSnap, block);
+        if (cap !== null && cap.emptyUsable === 0) {
+          inventoryFullNote =
+            "; note: player inventory (slots 9..44) has 0 empty slots — toss or store an unwanted stack if the drop cannot stack";
+        }
+      }
+    }
     return finish(
       done ? "completed" : minedCells.length > 0 ? "partial" : "blocked",
       done ? null : lastBlockerReason ?? "no_observed_target",
       done
-        ? `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}`
-        : `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}${lastBlockerMessage ? `; ${lastBlockerMessage}` : ""}`,
+        ? `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}${inventoryFullNote}`
+        : `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}${lastBlockerMessage ? `; ${lastBlockerMessage}` : inventoryFullNote}`,
       { block, requestedCount: count },
       lastSnap
     );

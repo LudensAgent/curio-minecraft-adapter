@@ -101,6 +101,105 @@ test("a real B04 snapshot is ingested without inventing cells or promoting unkno
   }
 });
 
+test("navigation cube samples from captureSnapshot never expose buried ore material through readWindow", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, {
+    now: () => NOW,
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    closeTimeoutMs: 50,
+  });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    entity: {
+      position: { x: 0.5, y: -56, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+      height: 1.8,
+    },
+    health: 20,
+    food: 20,
+    foodSaturation: 5,
+    oxygenLevel: 20,
+    isAlive: true,
+    inventory: { slots: Array.from({ length: 46 }, () => null) },
+    entities: {},
+    blockAt: (position: { x: number; y: number; z: number }) => {
+      if (position.x === 3 && position.y === -56 && position.z === 0) {
+        return block("deepslate_diamond_ore", position.x, position.y, position.z);
+      }
+      if (position.x === 0 && (position.y === -56 || position.y === -55) && position.z === 0) {
+        return block("air", position.x, position.y, position.z);
+      }
+      return block("deepslate", position.x, position.y, position.z);
+    },
+    blockAtCursor: () => block("deepslate", 1, -55, 0),
+    entityAtCursor: () => null,
+  });
+
+  const snapshot = adapter.captureSnapshot({ navigationSampleRadius: 4 });
+  const harness = await createSpatialHarness({
+    sourceEpoch: snapshot.sourceEpoch,
+    sessionId: "adapter-session",
+  });
+  try {
+    await harness.memory.initialize();
+    const report = await harness.memory.ingestSnapshot(snapshot);
+    assert.equal(report.ok, true, JSON.stringify(report));
+
+    const context = contextFor(harness.memory);
+    const read = await harness.memory.readWindow(
+      {
+        scope: context.spatialScope,
+        target: {
+          kind: "metric-window",
+          bounds: {
+            kind: "bounds-3d",
+            frameRef: context.spatialScope.frameRef,
+            min: [-4, -58, -4],
+            max: [4, -54, 4],
+          },
+        },
+        fields: ["occupancy", "material"],
+        limits: {
+          maxElements: 2000,
+          maxPartitions: 16,
+          maxSnapshotBytes: 1_000_000,
+          maxResultBytes: 1_000_000,
+          timeoutMs: 5_000,
+        },
+      },
+      context
+    );
+    const buried = read.snapshot.elements.find(
+      (el) =>
+        el.coordinates[0] === 3 &&
+        el.coordinates[1] === -56 &&
+        el.coordinates[2] === 0
+    );
+    assert.equal(buried?.state, "occupied");
+    assert.equal(
+      buried?.material,
+      undefined,
+      "buried deepslate_diamond_ore behind solid deepslate must never leak via readWindow"
+    );
+    assert.equal(
+      read.snapshot.elements.some((el) => el.material === "deepslate_diamond_ore"),
+      false
+    );
+  } finally {
+    try {
+      await adapter.shutdown();
+    } catch {
+      // ignore
+    }
+    await harness.dispose();
+  }
+});
+
 test("a snapshot from another trusted adapter world is refused", async () => {
   const harness = await createSpatialHarness({
     world: {

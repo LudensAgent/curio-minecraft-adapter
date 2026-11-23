@@ -1290,14 +1290,18 @@ function inventoryObservations(
   const summaryParts: string[] = [];
   const emptyUsableSlots: number[] = [];
   let empty = 0;
+  let emptyUsable = 0;
   let unreadable = 0;
   const sampleCount = Math.min(slots.length, MAX_INVENTORY_SLOTS);
   for (let index = 0; index < sampleCount; index += 1) {
     const slot = slots[index];
     if (slot === null || slot === undefined) {
       empty += 1;
-      if (index >= 9 && index <= 44 && emptyUsableSlots.length < 2) {
-        emptyUsableSlots.push(index);
+      if (index >= 9 && index <= 44) {
+        emptyUsable += 1;
+        if (emptyUsableSlots.length < 2) {
+          emptyUsableSlots.push(index);
+        }
       }
       continue;
     }
@@ -1401,9 +1405,9 @@ function inventoryObservations(
   );
   const MAX_SUMMARY_SLOTS = 36;
   const emptyHint =
-    emptyUsableSlots.length > 0
-      ? `${empty} empty, e.g. ${emptyUsableSlots.map((slotIndex) => `s${slotIndex}`).join(",")}`
-      : `${empty} empty`;
+    emptyUsable > 0
+      ? `${emptyUsable} empty, e.g. ${emptyUsableSlots.map((slotIndex) => `s${slotIndex}`).join(",")}`
+      : "0 empty — INVENTORY FULL (slots 9..44); toss or store an unwanted stack before picking up drops or crafting";
   const summaryText =
     summaryParts.length === 0
       ? `empty (${emptyHint})`

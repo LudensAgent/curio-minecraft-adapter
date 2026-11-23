@@ -702,3 +702,50 @@ test("readMetricWindow prioritizes recorded sections nearest the window center w
     result.snapshot.coverage.gaps.some((gap) => gap.reason === "budget-truncated")
   );
 });
+
+test("readMetricWindow never exposes material on local_rescan occupied cells (zero x-ray)", async () => {
+  const sec = fakeSection(0, 0, -4, [[2, -56, 2]], "deepslate_diamond_ore");
+  const idx = (8 * 16 + 2) * 16 + 2;
+  const entry = sec.evidence.get(idx);
+  assert.ok(entry !== undefined);
+  sec.evidence.set(idx, {
+    ...entry,
+    observation: {
+      ...entry.observation,
+      source: "local_rescan" as unknown as "vision",
+    },
+  });
+  const seenIdx = (8 * 16 + 2) * 16 + 3;
+  sec.evidence.set(seenIdx, evidenceAt(3, -56, 2, "deepslate"));
+  const map = fakeMap({
+    residency: { "0,0,-4": "resident" },
+    sections: { "0,0,-4": sec },
+  });
+  const prepared = runtime(map);
+  const frameRef = scope().frameRef;
+  const result = await readMetricWindow(
+    prepared.runtime,
+    scope(),
+    {
+      kind: "metric-window",
+      bounds: {
+        kind: "bounds-3d",
+        frameRef,
+        min: [0, -56, 0],
+        max: [4, -56, 4],
+      },
+    },
+    ["occupancy", "material"],
+    LIMITS,
+    undefined
+  );
+  const byX = new Map(result.snapshot.elements.map((el) => [el.coordinates[0], el]));
+  assert.equal(byX.get(2)?.state, "occupied");
+  assert.equal(
+    byX.get(2)?.material,
+    undefined,
+    "local_rescan behind-wall cell must never leak its ore material"
+  );
+  assert.equal(byX.get(3)?.state, "occupied");
+  assert.equal(byX.get(3)?.material, "deepslate");
+});

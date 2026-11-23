@@ -41,6 +41,7 @@ import {
   heldItemOf,
   inventoryCounts,
   isWaterBlock,
+  usableInventoryCapacityFor,
 } from "./observe.ts";
 
 
@@ -117,6 +118,20 @@ export async function pickup(
       }, before);
     }
     const beforeCount = inventoryBefore.get(item) ?? 0;
+    const capacityBefore = usableInventoryCapacityFor(before, item);
+    if (
+      capacityBefore !== null &&
+      capacityBefore.emptyUsable === 0 &&
+      !capacityBefore.hasPartialStack
+    ) {
+      return finish(
+        "blocked",
+        "inventory_full",
+        `cannot pick up ${item}: player inventory (slots 9..44) is full (0 empty slots and no partial ${item} stack) — toss or store an unwanted stack first`,
+        { item, collected: 0, pickupObserved: false, position: entity.position },
+        before
+      );
+    }
 
     const blockedBeforeNavigation = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
     if (blockedBeforeNavigation !== null) {
@@ -216,6 +231,20 @@ export async function pickup(
       return finish("partial", "no_inventory_gain", "the drop entity is no longer observed but the inventory did not increase", {
         item, collected: delta, pickupObserved: false, position: lastPositionVec,
       }, last);
+    }
+    const capacityAfter = usableInventoryCapacityFor(last, item);
+    if (
+      capacityAfter !== null &&
+      capacityAfter.emptyUsable === 0 &&
+      !capacityAfter.hasPartialStack
+    ) {
+      return finish(
+        "blocked",
+        "inventory_full",
+        `cannot pick up ${item}: player inventory (slots 9..44) is full (0 empty slots and no partial ${item} stack) — toss or store an unwanted stack first`,
+        { item, collected: 0, pickupObserved: false, position: lastPositionVec },
+        last
+      );
     }
     return finish("partial", "pickup_not_observed", "the drop entity was still observed at the end of the confirmation window", {
       item, collected: 0, pickupObserved: false, position: lastPositionVec,

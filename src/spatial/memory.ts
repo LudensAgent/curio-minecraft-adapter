@@ -953,6 +953,25 @@ export function createMinecraftSpatialMemory(
     }
   }
 
+  function preserveVisibleSource(
+    active: SpatialSession,
+    observations: readonly Observation[]
+  ): readonly Observation[] {
+    return observations.map((obs) => {
+      if (obs.source !== "local_rescan") return obs;
+      const existing = active.voxel.cellAt(obs.dim, obs.pos.x, obs.pos.y, obs.pos.z);
+      if (!existing.observed) return obs;
+      const prev = existing.evidence.observation;
+      if (
+        (prev.source === "vision" || prev.source === "agent_action") &&
+        prev.state.name === obs.state.name
+      ) {
+        return { ...obs, source: prev.source };
+      }
+      return obs;
+    });
+  }
+
   async function applyObservations(
     observations: readonly Observation[],
     gaps: readonly ObservationGap[],
@@ -968,7 +987,10 @@ export function createMinecraftSpatialMemory(
         prepared.detail ?? "section unavailable",
         prepared.blocked.length
       );
-      const accepted = observations.filter((observation) => !blocked.has(observation));
+      const accepted = preserveVisibleSource(
+        active,
+        observations.filter((observation) => !blocked.has(observation))
+      );
       if (accepted.length === 0) return { change: null, accepted: 0 };
       try {
         const result = active.voxel.observeBatch({
@@ -982,13 +1004,14 @@ export function createMinecraftSpatialMemory(
         return { change: null, accepted: 0 };
       }
     }
+    const preserved = preserveVisibleSource(active, observations);
     try {
       const result = active.voxel.observeBatch({
-        observations: [...observations],
+        observations: [...preserved],
         unobserved: [...gaps],
       });
-      syncSemanticAnchors(active, observations);
-      return { change: result, accepted: observations.length };
+      syncSemanticAnchors(active, preserved);
+      return { change: result, accepted: preserved.length };
     } catch (error) {
       rejections.add("backend_rejected", String(error));
       return { change: null, accepted: 0 };

@@ -307,13 +307,25 @@ export function mapSnapshotObservations(
       rejections.add("malformed", `block sample ${sample.key} has no usable block state`);
       continue;
     }
+    // Direct current-view observations and physical body-contact cells
+    // (`world.support_block`, `world.body_cell_block`) carry visible material
+    // provenance ("vision"). Behind-wall navigation collision samples
+    // (`world.nav_block.*`, `world.sample_block.*`, or generic `local_sensor`)
+    // stay `local_rescan` so they supply pathfinding occupancy without ever
+    // leaking unseen materials or semantic anchors.
+    const isDirectContact =
+      sample.key === "world.support_block" ||
+      sample.key === "world.body_cell_block";
     const observation: Observation = {
       pos: position,
       state: parsed.state,
       stateComplete: parsed.stateComplete,
       evidence: "seen",
       observedAt,
-      source: sample.origin === "current_view" ? "vision" : "local_rescan",
+      source:
+        sample.origin === "current_view" || isDirectContact
+          ? "vision"
+          : "local_rescan",
       sessionId: context.sessionId,
       sequence: context.nextSequence(),
       dim: snapshot.dimension,

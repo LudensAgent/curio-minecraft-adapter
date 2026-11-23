@@ -257,6 +257,56 @@ export function inventoryCounts(
   return counts;
 }
 
+export interface MinecraftUsableInventoryCapacity {
+  readonly emptyUsable: number;
+  readonly hasPartialStack: boolean;
+}
+
+/**
+ * Inspect player-usable inventory slots (9..44 for empty slots, plus 45
+ * offhand for an existing partial stack) to determine whether a dropped item
+ * can fit. Returns null when the inventory listing or any usable slot is
+ * unreadable so unknown is never mistaken for full.
+ */
+export function usableInventoryCapacityFor(
+  snapshot: MinecraftObservationSnapshot,
+  itemName: string
+): MinecraftUsableInventoryCapacity | null {
+  const readable = observationOf(snapshot, "inventory.empty_slots");
+  if (readable === null || readable.status !== "observed") return null;
+  const bySlot = new Map<number, MinecraftObservation>();
+  for (const observation of snapshot.observations) {
+    const match = /^inventory\.slot\.(\d+)$/.exec(observation.key);
+    if (match === null) continue;
+    bySlot.set(Number(match[1]), observation);
+  }
+  let emptyUsable = 0;
+  let hasPartialStack = false;
+  for (let slot = 9; slot <= 45; slot += 1) {
+    const obs = bySlot.get(slot);
+    if (obs === undefined) {
+      if (slot <= 44) emptyUsable += 1;
+      continue;
+    }
+    if (
+      obs.status !== "observed" ||
+      obs.value?.type !== "json" ||
+      obs.value.schemaId !== "minecraft.inventory_slot.v1"
+    ) {
+      return null;
+    }
+    const raw = obs.value.value;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+    const record = raw as Record<string, unknown>;
+    if (typeof record.name !== "string" || typeof record.count !== "number") return null;
+    if (record.name === itemName) {
+      const maxStack = typeof record.maxDurability === "number" ? 1 : 64;
+      if (record.count < maxStack) hasPartialStack = true;
+    }
+  }
+  return Object.freeze({ emptyUsable, hasPartialStack });
+}
+
 export interface MinecraftInventorySlotView {
   readonly known: boolean;
   readonly item: { readonly name: string; readonly count: number } | null;

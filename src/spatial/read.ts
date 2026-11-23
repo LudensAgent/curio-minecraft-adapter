@@ -335,11 +335,21 @@ function elementOf(
   runtime: SpatialReadRuntime,
   includeMaterial: boolean
 ): SpatialElementFact {
+  // Strict zero-x-ray boundary: `local_rescan` observations come from the
+  // bounded navigation collision cube and can sample behind solid walls. Keep
+  // their occupancy available for pathfinding, but only expose `material` when
+  // the block identity was genuinely observed via DDA vision or a direct agent
+  // action (or when the cell is empty air).
+  const materialVisible =
+    includeMaterial &&
+    (state === "empty" ||
+      observation.source === "vision" ||
+      observation.source === "agent_action");
   return {
     partitionId,
     coordinates: [observation.pos.x, observation.pos.y, observation.pos.z],
     state,
-    ...(includeMaterial ? { material: observation.state.name } : {}),
+    ...(materialVisible ? { material: observation.state.name } : {}),
     version: elementVersionOf(evidence, runtime),
   };
 }

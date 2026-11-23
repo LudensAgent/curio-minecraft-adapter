@@ -273,6 +273,67 @@ test("pickup refuses an unobserved drop or one without item identity", async () 
   assert.equal(unknown.stopReason, "drop_identity_unknown");
 });
 
+test("pickup fails fast with inventory_full when usable slots 9..44 are full and no partial stack exists, but allows stacking into a partial stack", async () => {
+  const fullSlots: { slot: number; name: string; count: number }[] = [];
+  for (let slot = 9; slot <= 44; slot += 1) {
+    fullSlots.push({ slot, name: "cobbled_deepslate", count: 64 });
+  }
+  const fullBody = createCapabilityBody({
+    position: { x: 0.5, y: -56, z: 0.5 },
+    slots: fullSlots,
+    entities: [
+      {
+        id: 11,
+        name: "item",
+        type: "object",
+        position: { x: 1.0, y: -56, z: 0.5 },
+        item: { name: "diamond", count: 3 },
+      },
+    ],
+  });
+  const fullNav = stubNavigation(fullBody, { moveTo: { x: 1.0, y: -56, z: 0.5 } });
+  const blocked = await capabilities(fullBody, fullNav).pickup({
+    entityId: 11,
+    delegationId: "pickup-full",
+    confirmMs: 500,
+  });
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.stopReason, "inventory_full");
+  assert.match(blocked.summary, /slots 9\.\.44/);
+  assert.equal(fullNav.requests.length, 0, "must not waste navigation when inventory is full");
+
+  const partialSlots = fullSlots.map((entry) =>
+    entry.slot === 36 ? { slot: 36, name: "diamond", count: 1 } : entry
+  );
+  const partialBody = createCapabilityBody({
+    position: { x: 0.5, y: -56, z: 0.5 },
+    slots: partialSlots,
+    entities: [
+      {
+        id: 12,
+        name: "item",
+        type: "object",
+        position: { x: 1.0, y: -56, z: 0.5 },
+        item: { name: "diamond", count: 2 },
+      },
+    ],
+  });
+  const partialNav = stubNavigation(partialBody, {
+    moveTo: { x: 1.0, y: -56, z: 0.5 },
+    after: () => {
+      partialBody.removeEntity(12);
+      partialBody.addItem("diamond", 2);
+    },
+  });
+  const stacked = await capabilities(partialBody, partialNav).pickup({
+    entityId: 12,
+    delegationId: "pickup-partial-stack",
+    confirmMs: 1000,
+  });
+  assert.equal(stacked.status, "completed", stacked.summary);
+  assert.equal(stacked.collected, 2);
+});
+
 test("a drop without a measured distance is incomplete, not silently absent", () => {
   const snapshot = {
     captureId: "drop-unmeasured",
