@@ -332,4 +332,12 @@ export const BASE_VALID_INPUTS: Readonly<
     includeEmpty: true,
     includeProperties: true,
   },
+  "minecraft-mineflayer/base/engage_entity": {
+    entityId: "minecraft:entity:7",
+    expectedName: "skeleton",
+    tool: { item: "iron_sword", inventorySlot: 36 },
+    maxSwings: 4,
+    maxDurationMs: 6_000,
+    minHealth: 8,
+  },
 };

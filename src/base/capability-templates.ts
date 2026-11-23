@@ -1225,6 +1225,73 @@ function readInspectBoxInput(
   };
 }
 
+interface EngageEntityInput {
+  readonly entityId: number;
+  readonly expectedName?: string;
+  readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  readonly maxSwings?: number;
+  readonly maxDurationMs?: number;
+  readonly minHealth?: number;
+}
+
+function readEngageEntityInput(
+  inputs: Readonly<Record<string, unknown>>
+): EngageEntityInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["entityId", "expectedName", "tool", "maxSwings", "maxDurationMs", "minHealth"],
+    ["entityId"]
+  );
+  const tool =
+    raw.tool === undefined
+      ? undefined
+      : (() => {
+          const value = readObject(
+            raw.tool,
+            "inputs.tool",
+            ["item", "inventorySlot"],
+            ["item"]
+          );
+          return {
+            item: readRequiredString(value.item, "inputs.tool.item"),
+            ...(value.inventorySlot === undefined
+              ? {}
+              : {
+                  inventorySlot: readInteger(
+                    value.inventorySlot,
+                    "inputs.tool.inventorySlot",
+                    0,
+                    45
+                  ),
+                }),
+          };
+        })();
+  const expectedName =
+    raw.expectedName === undefined
+      ? undefined
+      : readRequiredString(raw.expectedName, "inputs.expectedName");
+  const maxSwings = readOptionalInteger(raw.maxSwings, "inputs.maxSwings", 1, 12);
+  const maxDurationMs = readOptionalInteger(
+    raw.maxDurationMs,
+    "inputs.maxDurationMs",
+    1_000,
+    15_000
+  );
+  const minHealth =
+    raw.minHealth === undefined
+      ? undefined
+      : readFiniteNumber(raw.minHealth, "inputs.minHealth", 0, 19);
+  return {
+    entityId: readEntityId(raw.entityId, "inputs.entityId"),
+    ...(expectedName === undefined ? {} : { expectedName }),
+    ...(tool === undefined ? {} : { tool }),
+    ...(maxSwings === undefined ? {} : { maxSwings }),
+    ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
+    ...(minHealth === undefined ? {} : { minHealth }),
+  };
+}
+
 interface MountInput {
   readonly entityId: number;
   readonly expectedName?: string;
@@ -2642,6 +2709,56 @@ export function createCapabilityTemplates(
             })),
           },
           effectsKnown: true,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/engage_entity",
+      implementationId: "minecraft.base.engage_entity",
+      operationName: "Close distance and strike one caller-selected entity",
+      noun: "melee engagement",
+      seam: "capabilities",
+      preconditions: [
+        "entityId is explicitly selected by the caller and currently observed",
+        "optional tool is equipped only when explicitly requested (never auto-selected)",
+        "never selects or switches to another target and stops on target loss, navigation block, minHealth, maxSwings, timeout or cancellation",
+      ],
+      inputConstraints: {
+        entityId: "non-negative integer or minecraft:entity:<id>",
+        expectedName: "optional non-empty entity name guard",
+        tool: "optional { item, inventorySlot? }",
+        maxSwings: "optional integer 1–12 (default 4)",
+        maxDurationMs: "optional integer 1000–15000 (default 8000)",
+        minHealth: "optional number 0–19 early-stop safety floor",
+      },
+      evidence: [
+        "swings, hitsConfirmed, targetRemoved, finalDistance, finalHealth and action receipts",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readEngageEntityInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).engageEntity({
+          delegationId: request.operationId,
+          entityId: input.entityId,
+          ...(input.expectedName === undefined ? {} : { expectedName: input.expectedName }),
+          ...(input.tool === undefined ? {} : { tool: input.tool }),
+          ...(input.maxSwings === undefined ? {} : { maxSwings: input.maxSwings }),
+          ...(input.maxDurationMs === undefined ? {} : { maxDurationMs: input.maxDurationMs }),
+          ...(input.minHealth === undefined ? {} : { minHealth: input.minHealth }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            entityId: result.entityId,
+            ...(result.expectedName === null ? {} : { expectedName: result.expectedName }),
+            swings: result.swings,
+            hitsConfirmed: result.hitsConfirmed,
+            targetRemoved: result.targetRemoved,
+            ...(result.finalDistance === null ? {} : { finalDistance: result.finalDistance }),
+            ...(result.finalHealth === null ? {} : { finalHealth: result.finalHealth }),
+          },
+          effectsKnown: result.status !== "unknown",
         };
       },
     }),

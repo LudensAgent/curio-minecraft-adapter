@@ -634,6 +634,16 @@
         "path": "contracts/minecraft-java-1.20.1/enchant.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.entity.engage.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/engage-entity.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.entity.engage.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/engage-entity.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.entity.hit.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/hit-entity.input.contract.json"
@@ -1039,6 +1049,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/engage-entity.skill.json",
+          "skillId": "entity.engage",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/engage_entity",
+          "implementationId": "minecraft.base.engage_entity",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/hit-entity.skill.json",
           "skillId": "entity.hit",
           "version": "1.0.0",
@@ -1416,6 +1434,16 @@
         "path": "contracts/minecraft-java-1.20.1/enchant.output.contract.json",
         "sha256": "sha256:5015b339670410237418a9063d634dfe0c99de59c06dcb8e7cc3280d1f4cb265",
         "bytes": 1129
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/engage-entity.input.contract.json",
+        "sha256": "sha256:da7ee6e4346e300b29aaf1413dd410324fc9e1e8e23d7129e380652707385923",
+        "bytes": 1643
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/engage-entity.output.contract.json",
+        "sha256": "sha256:5546d9577a53dac40ac201cb43a92d14f1cba30d486e82c7c901ba18587309dc",
+        "bytes": 1313
       },
       {
         "path": "contracts/minecraft-java-1.20.1/equip.input.contract.json",
@@ -1961,6 +1989,11 @@
         "path": "skills/base/enchant.skill.json",
         "sha256": "sha256:50c99be38707a9f6ef20ef86c340cac2108a013fbaaca2fcec901da6f1697ec3",
         "bytes": 1008
+      },
+      {
+        "path": "skills/base/engage-entity.skill.json",
+        "sha256": "sha256:fe446b260b3cd64e0614d5238e590f17e76eb3204283b82d9ec453d6a056b41e",
+        "bytes": 1270
       },
       {
         "path": "skills/base/equip.skill.json",

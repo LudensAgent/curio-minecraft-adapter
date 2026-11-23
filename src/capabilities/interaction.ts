@@ -11,6 +11,8 @@ import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
   MinecraftCapabilityStatus,
   MinecraftCapabilityVec3,
+  MinecraftEngageEntityRequest,
+  MinecraftEngageEntityResult,
   MinecraftFishOnceRequest,
   MinecraftFishOnceResult,
   MinecraftHoldItemRequest,
@@ -25,10 +27,12 @@ import {
   mapNavigationStatus,
   assertBlockPosition,
   boundedInteger,
+  boundedNumber,
   capabilityResultBase,
   capabilityScopeCurrent,
   createCapabilityContext,
   dispatchBlocker,
+  distance,
   finiteVec3,
   nonEmptyString,
   sleep,
@@ -37,7 +41,9 @@ import {
 import type { MinecraftCapabilityDependencies } from "./types.ts";
 import {
   entityById,
+  entityMatchesName,
   feetOf,
+  healthOf,
   heldItemOf,
   inventoryCounts,
   isWaterBlock,
@@ -483,6 +489,485 @@ export async function fishOnce(
       dispatched ? "internal_error" : "invalid_input",
       error instanceof Error ? error.message : String(error),
       { usePerformed: false, heldBefore: null, heldAfter: null, maxWaitMs: null },
+      before
+    );
+  }
+}
+
+const MELEE_ENGAGE_REACH = 2.85;
+const MELEE_SWING_COOLDOWN_MS = 600;
+const MAX_ENGAGE_APPROACH_ATTEMPTS = 6;
+
+/**
+ * Controlled, Agent-delegated melee engagement against one exact entity ID.
+ *
+ * Execution assistance only: acts strictly on the caller-selected `entityId`
+ * and optional explicit `tool`. Never selects or switches targets, never
+ * equips an unrequested weapon, and never runs a flee/eat/rescue strategy.
+ * Stops early on target disappearance, navigation block, caller `minHealth`,
+ * `maxSwings`, `maxDurationMs`, or abort signal.
+ */
+export async function engageEntity(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftEngageEntityRequest
+): Promise<MinecraftEngageEntityResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  const clock = deps.now ?? Date.now;
+  let before: MinecraftObservationSnapshot | null = null;
+  const actions: ReturnType<typeof actionRef>[] = [];
+  const diagnostics: string[] = [];
+  let swings = 0;
+  let hitsConfirmed = 0;
+
+  const finish = (
+    status: MinecraftCapabilityStatus,
+    stopReason: string | null,
+    summary: string,
+    targetRemoved: boolean,
+    after: MinecraftObservationSnapshot | null
+  ): MinecraftEngageEntityResult => {
+    const snap = after ?? before;
+    const finalHealth = snap === null ? null : healthOf(snap);
+    const feet = snap === null ? null : feetOf(snap);
+    const entity = snap === null ? null : entityById(snap, request.entityId);
+    const finalDistance =
+      feet !== null && entity?.position !== null && entity?.position !== undefined
+        ? Math.round(distance(feet, entity.position) * 100) / 100
+        : null;
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary,
+        beforeCaptureId: before?.captureId ?? null,
+        afterCaptureId: after?.captureId ?? null,
+        actions,
+        diagnostics,
+      }),
+      entityId: request.entityId,
+      expectedName: request.expectedName ?? null,
+      swings,
+      hitsConfirmed,
+      targetRemoved,
+      finalDistance,
+      finalHealth,
+    });
+  };
+
+  try {
+    if (!Number.isInteger(request.entityId) || request.entityId < 0) {
+      throw new TypeError("entityId must be a non-negative integer");
+    }
+    const delegationId = nonEmptyString(request.delegationId, "delegationId");
+    const expectedName =
+      request.expectedName === undefined
+        ? undefined
+        : nonEmptyString(request.expectedName, "expectedName");
+    const maxSwings = boundedInteger(request.maxSwings, "maxSwings", 1, 12, 4);
+    const maxDurationMs = boundedInteger(
+      request.maxDurationMs,
+      "maxDurationMs",
+      1_000,
+      15_000,
+      8_000
+    );
+    const minHealth =
+      request.minHealth === undefined
+        ? undefined
+        : boundedNumber(request.minHealth, "minHealth", 0, 19, 0);
+    if (request.tool !== undefined) {
+      nonEmptyString(request.tool.item, "tool.item");
+      if (request.tool.inventorySlot !== undefined) {
+        boundedInteger(request.tool.inventorySlot, "tool.inventorySlot", 0, 45, 0);
+      }
+    }
+
+    before = deps.body.captureSnapshot({ includeNotableBlocks: false });
+    const initialHealth = healthOf(before);
+    if (
+      minHealth !== undefined &&
+      initialHealth !== null &&
+      initialHealth <= minHealth
+    ) {
+      return finish(
+        "blocked",
+        "min_health_reached",
+        `health ${initialHealth} is at or below minHealth ${minHealth} before engaging`,
+        false,
+        before
+      );
+    }
+
+    const initialEntity = entityById(before, request.entityId);
+    if (initialEntity === null || initialEntity.position === null) {
+      return finish(
+        "blocked",
+        "target_not_observed",
+        `entity ${request.entityId} is not currently observed`,
+        false,
+        before
+      );
+    }
+    if (
+      expectedName !== undefined &&
+      !entityMatchesName(initialEntity, expectedName)
+    ) {
+      return finish(
+        "blocked",
+        "target_mismatch",
+        `entity ${request.entityId} is ${initialEntity.name ?? "unknown"}, expected ${expectedName}`,
+        false,
+        before
+      );
+    }
+
+    const blockedBefore = dispatchBlocker(
+      context,
+      request.signal,
+      undefined,
+      false
+    );
+    if (blockedBefore !== null) {
+      return finish(
+        blockedBefore.status,
+        blockedBefore.stopReason,
+        "engageEntity stopped before starting",
+        false,
+        before
+      );
+    }
+
+    if (request.tool !== undefined) {
+      const held = heldItemOf(before);
+      if (held.item?.name !== request.tool.item) {
+        const equipReceipt = await deps.body.actions.equip({
+          item: request.tool.item,
+          destination: "hand",
+          ...(request.tool.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: request.tool.inventorySlot }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(equipReceipt));
+        if (equipReceipt.status !== "completed") {
+          const afterEquip = deps.body.captureSnapshot({
+            includeNotableBlocks: false,
+          });
+          const mapped = mapActionReceiptStatus(equipReceipt);
+          return finish(
+            mapped.status,
+            equipReceipt.stopReason ?? "tool_equip_failed",
+            `failed to equip requested weapon ${request.tool.item}: ${equipReceipt.summary}`,
+            false,
+            afterEquip
+          );
+        }
+      }
+    }
+
+    const unfinishedStatus = () =>
+      hitsConfirmed > 0 ? "partial" : swings > 0 ? "unknown" : "blocked";
+    const finishTargetNotObserved = (
+      snap: MinecraftObservationSnapshot,
+      causeDetail: string
+    ): MinecraftEngageEntityResult => {
+      if (hitsConfirmed > 0) {
+        return finish(
+          "completed",
+          null,
+          `entity ${request.entityId} is no longer observed after ${hitsConfirmed} confirmed hit(s) in ${swings} swing(s) (${causeDetail})`,
+          true,
+          snap
+        );
+      }
+      if (swings > 0) {
+        return finish(
+          "unknown",
+          "target_no_longer_observed",
+          `entity ${request.entityId} is no longer observed after ${swings} unverified swing(s) (${causeDetail}); cause unattributed`,
+          false,
+          snap
+        );
+      }
+      return finish(
+        "blocked",
+        "target_lost",
+        `entity ${request.entityId} is no longer observed before any swing (${causeDetail})`,
+        false,
+        snap
+      );
+    };
+
+    const deadline = clock() + maxDurationMs;
+    let approachAttempts = 0;
+
+    while (swings < maxSwings && clock() < deadline) {
+      const blocker = dispatchBlocker(
+        context,
+        request.signal,
+        deadline,
+        actions.length > 0
+      );
+      if (blocker !== null) {
+        const snap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        return finish(
+          blocker.status,
+          blocker.stopReason,
+          `engageEntity stopped (${blocker.stopReason}) after ${hitsConfirmed} confirmed hit(s)`,
+          false,
+          snap
+        );
+      }
+
+      const current = deps.body.captureSnapshot({ includeNotableBlocks: false });
+      const currentHealth = healthOf(current);
+      if (
+        minHealth !== undefined &&
+        currentHealth !== null &&
+        currentHealth <= minHealth
+      ) {
+        return finish(
+          unfinishedStatus(),
+          "min_health_reached",
+          `stopped at health ${currentHealth} (<= minHealth ${minHealth}) after ${hitsConfirmed} hit(s)`,
+          false,
+          current
+        );
+      }
+
+      const target = entityById(current, request.entityId);
+      if (target === null || target.position === null) {
+        return finishTargetNotObserved(current, "absent from observation snapshot");
+      }
+      if (expectedName !== undefined && !entityMatchesName(target, expectedName)) {
+        return finish(
+          unfinishedStatus(),
+          "target_mismatch",
+          `entity ${request.entityId} changed identity to ${target.name ?? "unknown"}`,
+          false,
+          current
+        );
+      }
+
+      const feet = feetOf(current);
+      if (feet === null) {
+        return finish(
+          unfinishedStatus(),
+          "position_unreadable",
+          "cannot measure distance to target because player position is unreadable",
+          false,
+          current
+        );
+      }
+      const dist = distance(feet, target.position);
+      if (dist > MELEE_ENGAGE_REACH) {
+        if (deps.navigation === undefined) {
+          return finish(
+            unfinishedStatus(),
+            "out_of_reach",
+            `entity ${request.entityId} is ${dist.toFixed(1)}m away (> ${MELEE_ENGAGE_REACH}m melee reach) and navigation is unavailable`,
+            false,
+            current
+          );
+        }
+        if (approachAttempts >= MAX_ENGAGE_APPROACH_ATTEMPTS) {
+          return finish(
+            unfinishedStatus(),
+            "out_of_reach",
+            `entity ${request.entityId} remained ${dist.toFixed(1)}m away after ${approachAttempts} approach step(s)`,
+            false,
+            current
+          );
+        }
+        approachAttempts += 1;
+        const remainingMs = Math.max(500, deadline - clock());
+        const navResult = await deps.navigation.travelTo({
+          delegationId: `${delegationId}:approach-${approachAttempts}`,
+          target: {
+            kind: "cell",
+            position: {
+              x: Math.floor(target.position.x),
+              y: Math.floor(target.position.y),
+              z: Math.floor(target.position.z),
+            },
+          },
+          arrival: { kind: "near", radius: 2.2, metric: "horizontal" },
+          allowedModes: ["walk"],
+          targetSource: { kind: "agent", ref: delegationId, revision: "1" },
+          budget: {
+            maxWallTimeMs: Math.min(2_500, remainingMs),
+            maxSearchNodes: 400,
+            maxSearchEdges: 1_600,
+          },
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        if (navResult.status === "CANCELLED") {
+          const afterCancel = deps.body.captureSnapshot({
+            includeNotableBlocks: false,
+          });
+          return finish(
+            "cancelled",
+            navResult.stopReason ?? "aborted",
+            "engageEntity was cancelled while closing distance",
+            false,
+            afterCancel
+          );
+        }
+        const postNav = deps.body.captureSnapshot({
+          includeNotableBlocks: false,
+        });
+        const postTarget = entityById(postNav, request.entityId);
+        const postFeet = feetOf(postNav);
+        if (postTarget === null || postTarget.position === null) {
+          return finishTargetNotObserved(postNav, "absent after approaching");
+        }
+        const postDist =
+          postFeet === null
+            ? Number.POSITIVE_INFINITY
+            : distance(postFeet, postTarget.position);
+        if (
+          postDist > MELEE_ENGAGE_REACH &&
+          navResult.status !== "ARRIVED" &&
+          navResult.status !== "PARTIAL"
+        ) {
+          const mappedNavStatus = mapNavigationStatus(navResult.status);
+          diagnostics.push(`approach failed: ${navResult.stopReason ?? navResult.status}`);
+          return finish(
+            hitsConfirmed > 0
+              ? "partial"
+              : swings > 0
+                ? "unknown"
+                : mappedNavStatus,
+            navResult.stopReason ?? "navigation_blocked",
+            `could not close to melee range (${postDist.toFixed(1)}m away): ${navResult.summary}`,
+            false,
+            postNav
+          );
+        }
+        if (postDist > MELEE_ENGAGE_REACH) {
+          continue;
+        }
+      }
+
+      const swingStartedAt = clock();
+      const hitReceipt = await deps.body.actions.hitEntity({
+        entityId: request.entityId,
+        ...(expectedName === undefined ? {} : { expectedName }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(hitReceipt));
+      if (hitReceipt.sdkOutcome !== "not_invoked") {
+        swings += 1;
+      }
+
+      if (hitReceipt.status === "cancelled") {
+        const afterCancel = deps.body.captureSnapshot({
+          includeNotableBlocks: false,
+        });
+        return finish(
+          "cancelled",
+          hitReceipt.stopReason ?? "aborted",
+          "engageEntity was cancelled during a strike",
+          false,
+          afterCancel
+        );
+      }
+      if (hitReceipt.status === "completed") {
+        hitsConfirmed += 1;
+      } else if (
+        hitReceipt.stopReason === "entity_gone" ||
+        hitReceipt.stopReason === "target_not_observed"
+      ) {
+        const afterGone = deps.body.captureSnapshot({
+          includeNotableBlocks: false,
+        });
+        return finishTargetNotObserved(afterGone, "reported absent by hit_entity");
+      } else if (
+        hitReceipt.status === "unknown" &&
+        hitReceipt.sdkOutcome === "returned"
+      ) {
+        // Mineflayer cannot always observe mob HP changes on non-lethal hits;
+        // continue the bounded engagement loop without fabricating a confirmed hit.
+        diagnostics.push(
+          `swing ${swings}: ${hitReceipt.stopReason ?? "damage_not_observable"}`
+        );
+      } else if (hitReceipt.stopReason !== "out_of_reach") {
+        const afterErr = deps.body.captureSnapshot({
+          includeNotableBlocks: false,
+        });
+        return finish(
+          hitsConfirmed > 0
+            ? "partial"
+            : swings > 0
+              ? "unknown"
+              : mapActionReceiptStatus(hitReceipt).status,
+          hitReceipt.stopReason ?? "hit_failed",
+          `strike stopped (${hitReceipt.stopReason ?? hitReceipt.status}): ${hitReceipt.summary}`,
+          false,
+          afterErr
+        );
+      }
+
+      const postHit = deps.body.captureSnapshot({ includeNotableBlocks: false });
+      if (entityById(postHit, request.entityId) === null) {
+        return finishTargetNotObserved(postHit, "absent after strike");
+      }
+
+      if (swings < maxSwings && clock() < deadline) {
+        const remainingCooldownMs = Math.max(
+          0,
+          MELEE_SWING_COOLDOWN_MS - (clock() - swingStartedAt)
+        );
+        const waitMs = Math.min(
+          remainingCooldownMs,
+          Math.max(0, deadline - clock())
+        );
+        if (waitMs > 0) {
+          const slept = await sleep(waitMs, request.signal);
+          if (!slept || request.signal?.aborted === true) {
+            const afterAbort = deps.body.captureSnapshot({
+              includeNotableBlocks: false,
+            });
+            return finish(
+              "cancelled",
+              "aborted",
+              `engageEntity was cancelled during swing cooldown after ${swings} swing(s) (${hitsConfirmed} confirmed hit(s))`,
+              false,
+              afterAbort
+            );
+          }
+        }
+      }
+    }
+
+    const after = deps.body.captureSnapshot({ includeNotableBlocks: false });
+    if (request.signal?.aborted === true) {
+      return finish(
+        "cancelled",
+        "aborted",
+        `engageEntity was cancelled after ${swings} swing(s) (${hitsConfirmed} confirmed hit(s))`,
+        false,
+        after
+      );
+    }
+    if (entityById(after, request.entityId) === null) {
+      return finishTargetNotObserved(after, "absent at engagement end");
+    }
+    const stopReason = swings >= maxSwings ? "max_swings_reached" : "timeout";
+    return finish(
+      unfinishedStatus(),
+      stopReason,
+      `engaged entity ${request.entityId} (${hitsConfirmed}/${swings} hits confirmed; stopped: ${stopReason})`,
+      false,
+      after
+    );
+  } catch (error) {
+    const dispatched = actions.length > 0;
+    return finish(
+      dispatched ? "unknown" : "rejected",
+      dispatched ? "internal_error" : "invalid_input",
+      error instanceof Error ? error.message : String(error),
+      false,
       before
     );
   }

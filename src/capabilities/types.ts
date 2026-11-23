@@ -787,6 +787,30 @@ export interface MinecraftInspectBoxResult extends MinecraftCapabilityResultBase
   readonly cells: readonly MinecraftInspectBoxCell[];
 }
 
+export interface MinecraftEngageEntityRequest {
+  readonly entityId: number;
+  readonly delegationId: string;
+  readonly expectedName?: string;
+  readonly tool?: {
+    readonly item: string;
+    readonly inventorySlot?: number;
+  };
+  readonly maxSwings?: number;
+  readonly maxDurationMs?: number;
+  readonly minHealth?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftEngageEntityResult extends MinecraftCapabilityResultBase {
+  readonly entityId: number;
+  readonly expectedName: string | null;
+  readonly swings: number;
+  readonly hitsConfirmed: number;
+  readonly targetRemoved: boolean;
+  readonly finalDistance: number | null;
+  readonly finalHealth: number | null;
+}
+
 /* --------------------------------------------------------------- capability */
 
 export interface MinecraftCapabilities {
@@ -830,6 +854,9 @@ export interface MinecraftCapabilities {
   readonly inspectBox: (
     request: MinecraftInspectBoxRequest
   ) => MinecraftInspectBoxResult;
+  readonly engageEntity: (
+    request: MinecraftEngageEntityRequest
+  ) => Promise<MinecraftEngageEntityResult>;
 }
 
 export type {

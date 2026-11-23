@@ -14,7 +14,7 @@ import { driveVehicle, mountVehicle } from "./vehicle.ts";
 import { glide } from "./flight.ts";
 import { activatePortal, observePortal, traversePortal } from "./portal.ts";
 import { excavate, gather, pillar, placeBlock, placeTorch, toolRequirement } from "./editing.ts";
-import { fishOnce, holdItem, pickup } from "./interaction.ts";
+import { engageEntity, fishOnce, holdItem, pickup } from "./interaction.ts";
 import {
   findItem,
   inspectBox,
@@ -49,6 +49,8 @@ export type {
   MinecraftDropFact,
   MinecraftDropFactsResult,
   MinecraftEditAuthorization,
+  MinecraftEngageEntityRequest,
+  MinecraftEngageEntityResult,
   MinecraftExcavateRequest,
   MinecraftExcavateResult,
   MinecraftExcavationDirection,
@@ -177,6 +179,7 @@ export function createMinecraftCapabilities(
     findItem: (request) => findItem(deps, asRequest(request)),
     querySpatial: (request) => querySpatial(deps, asRequest(request)),
     inspectBox: (request) => inspectBox(deps, asRequest(request)),
+    engageEntity: (request) => engageEntity(deps, asRequest(request)),
   };
   return Object.freeze(capabilities);
 }

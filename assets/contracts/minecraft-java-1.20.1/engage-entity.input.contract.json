@@ -1,0 +1,67 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.entity.engage.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "entityId": {
+        "type": "string",
+        "description": "non-negative integer or minecraft:entity:<id> explicitly chosen by the Agent"
+      },
+      "expectedName": {
+        "type": "string",
+        "description": "optional entity name check (e.g. skeleton, zombie)"
+      },
+      "tool": {
+        "type": "object",
+        "fields": {
+          "item": {
+            "type": "string",
+            "description": "exact weapon item name to equip before engaging"
+          },
+          "inventorySlot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 45
+          }
+        },
+        "optional": [
+          "inventorySlot"
+        ]
+      },
+      "maxSwings": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 12,
+        "description": "maximum melee swings before returning control (default 4)"
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 15000,
+        "description": "maximum total engagement duration in ms (default 8000)"
+      },
+      "minHealth": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 19,
+        "description": "optional Agent-chosen early-stop health floor"
+      }
+    },
+    "optional": [
+      "expectedName",
+      "tool",
+      "maxSwings",
+      "maxDurationMs",
+      "minHealth"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}
