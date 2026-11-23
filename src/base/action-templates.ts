@@ -1370,12 +1370,12 @@ export function createActionTemplates(
       noun: "item use",
       preconditions: [
         "the supplied item and optional slot exist",
-        "the target is self or a loaded, readable block",
+        "the target is self or a loaded, readable block (supports bucket scoop on water/lava source blocks and water_bucket/lava_bucket pour onto a solid face or into an empty cell with adjacent solid support)",
       ],
       inputConstraints: {
-        item: "inventory item name",
+        item: "inventory item name (including bucket, water_bucket, lava_bucket)",
         inventorySlot: "0–45",
-        target: "self or exact block position",
+        target: "self or exact block position (water/lava source cell for bucket; solid surface or empty cell with adjacent support for water_bucket/lava_bucket)",
         timeoutMs: TIMEOUT(10_000),
       },
       evidence: [

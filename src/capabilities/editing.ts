@@ -2031,10 +2031,14 @@ export async function pillar(
           placedCells.length > 0
             ? "partial"
             : mapActionReceiptStatus(receipt).status;
+        const waterPillarNote =
+          booleanValue(lastSnap, "player.in_water") === true
+            ? '; note: player is currently in water — block.pillar requires solid footing; use move.swim (mode: "surface" | "dry_shore") to surface'
+            : "";
         return finish(
           failStatus,
           receipt.stopReason ?? "pillar_failed",
-          receipt.summary || `pillar failed on step ${step}/${steps}`,
+          `${receipt.summary || `pillar failed on step ${step}/${steps}`}${waterPillarNote}`,
           { item, requestedSteps: steps, endPosition: endPos },
           lastSnap
         );

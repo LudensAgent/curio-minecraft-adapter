@@ -360,10 +360,15 @@ export async function approach(
       }
       return ` (${posLabel})`;
     })();
+    const waterNavNote =
+      navigationResult.status !== "ARRIVED" &&
+      booleanValue(after ?? before, "player.in_water") === true
+        ? '; note: player is currently in water — land navigation does not swim; use move.swim (mode: "surface" | "dry_shore" | "water_point") to surface or swim'
+        : "";
     let summary =
       navDetail.length > 0
-        ? `approach ${navigationResult.status}: ${navigationResult.stopReason}; ${navDetail}`
-        : `approach ${navigationResult.status}: ${navigationResult.stopReason}${arrivedNote}`;
+        ? `approach ${navigationResult.status}: ${navigationResult.stopReason}; ${navDetail}${waterNavNote}`
+        : `approach ${navigationResult.status}: ${navigationResult.stopReason}${arrivedNote}${waterNavNote}`;
 
     if (targetEntityId !== null && navigationResult.status === "ARRIVED") {
       const current = after === null ? null : entityById(after, targetEntityId);
@@ -822,8 +827,49 @@ export async function descend(
 
 /* ---------------------------------------------------------------------- swim */
 
-const SWIM_BLOCK_MS = 300;
+const SWIM_BLOCK_MS = 450;
 const MAX_SWIM_DURATION = 45_000;
+
+function isSolidCeilingAbove(
+  body: MinecraftCapabilityDependencies["body"],
+  feetCell: MinecraftBlockPosition
+): boolean {
+  const ceiling = body.readBlocks([
+    { x: feetCell.x, y: feetCell.y + 2, z: feetCell.z },
+  ]).facts[0];
+  return (
+    ceiling !== undefined &&
+    ceiling.status === "observed" &&
+    !isPassableBlock(ceiling) &&
+    !isWaterBlock(ceiling)
+  );
+}
+
+function isWallAheadInWater(
+  body: MinecraftCapabilityDependencies["body"],
+  position: MinecraftCapabilityVec3,
+  feetCell: MinecraftBlockPosition,
+  target: MinecraftCapabilityVec3
+): boolean {
+  const dx = target.x - position.x;
+  const dz = target.z - position.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.15) return false;
+  const aheadX = Math.floor(position.x + (dx / dist) * 0.65);
+  const aheadZ = Math.floor(position.z + (dz / dist) * 0.65);
+  if (aheadX === feetCell.x && aheadZ === feetCell.z) return false;
+  const facts = body.readBlocks([
+    { x: aheadX, y: feetCell.y, z: aheadZ },
+    { x: aheadX, y: feetCell.y + 1, z: aheadZ },
+  ]).facts;
+  return facts.some(
+    (fact) =>
+      fact !== undefined &&
+      fact.status === "observed" &&
+      !isPassableBlock(fact) &&
+      !isWaterBlock(fact)
+  );
+}
 
 /**
  * Fact-only local scan around the body when a swim target is rejected or
@@ -1237,13 +1283,61 @@ export async function swim(
       }
       if (reached) {
         stableSince ??= context.now();
-        if (context.now() - stableSince < 600) {
+        const elapsed = context.now() - stableSince;
+        if (elapsed < 600) {
           // Stay in place for one more sample; the completed status requires
           // a stable target state, not a single passing frame.
-          await sleep(SWIM_BLOCK_MS, request.signal);
+          // While surfacing in water, keep pulsing jump instead of sleeping
+          // idle, otherwise the body sinks back underwater before confirmation.
+          if (request.mode === "surface" && waterFeet && actions.length < maxActions) {
+            const blockedBeforeTread = dispatchBlocker(
+              context,
+              request.signal,
+              deadline,
+              actions.length > 0
+            );
+            if (blockedBeforeTread !== null) {
+              return finish(
+                blockedBeforeTread.status,
+                blockedBeforeTread.stopReason,
+                "swim stopped while confirming surface stability",
+                {
+                  position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+                  dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+                },
+                last
+              );
+            }
+            const stepMs = Math.max(50, Math.min(SWIM_BLOCK_MS, 600 - elapsed));
+            const treadStartedAt = context.now();
+            const tread = await deps.body.actions.pressKeys({
+              keys: { jump: true },
+              durationMs: stepMs,
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+            });
+            actions.push(actionRef(tread));
+            if (tread.status === "cancelled") {
+              return finish("cancelled", tread.stopReason ?? "aborted", "swim was cancelled while confirming surface stability", {
+                position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+                dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+              }, null);
+            }
+            if (actionIsUnknown(tread)) {
+              return finish("unknown", tread.stopReason ?? "movement_unknown", "the swim surface-tread result is unknown", {
+                position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+                dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+              }, null);
+            }
+            const treadElapsed = context.now() - treadStartedAt;
+            if (treadElapsed < stepMs) {
+              await sleep(stepMs - treadElapsed, request.signal);
+            }
+          } else {
+            await sleep(SWIM_BLOCK_MS, request.signal);
+          }
           continue;
         }
-        if (context.now() - stableSince >= 600) {
+        if (elapsed >= 600) {
           const surfaceSummary =
             request.mode === "surface"
               ? actions.length === 0
@@ -1266,6 +1360,21 @@ export async function swim(
         }
       } else {
         stableSince = null;
+      }
+
+      const ceilingBlocked =
+        waterFeet && headOut !== true && isSolidCeilingAbove(deps.body, feetCell);
+      if (request.mode === "surface" && ceilingBlocked) {
+        return finish(
+          "blocked",
+          "ceiling_blocked",
+          `solid ceiling directly above (${feetCell.x},${feetCell.y + 2},${feetCell.z}) blocks surfacing; move horizontally to open water first`,
+          {
+            position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+            dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+          },
+          last
+        );
       }
 
       if (target !== null) {
@@ -1301,12 +1410,19 @@ export async function swim(
       }
 
       const wantRise =
-        request.mode === "surface" ||
-        (target !== null &&
-          (target.y > lastPosition.y + 0.2 ||
-            (request.mode === "dry_shore" &&
-              waterFeet &&
-              target.y >= lastPosition.y - 0.15)));
+        !ceilingBlocked &&
+        (request.mode === "surface" ||
+          (target !== null &&
+            (target.y > lastPosition.y + 0.2 ||
+              (request.mode === "dry_shore" &&
+                waterFeet &&
+                target.y >= lastPosition.y - 0.15))));
+      const riseFirst =
+        target !== null &&
+        waterFeet &&
+        !ceilingBlocked &&
+        target.y > lastPosition.y + 0.8 &&
+        isWallAheadInWater(deps.body, lastPosition, feetCell, target);
       if (actions.length >= maxActions) break;
       const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
       if (blockedBeforePress !== null) {
@@ -1318,7 +1434,7 @@ export async function swim(
       }
       const press = await deps.body.actions.pressKeys({
         keys:
-          target === null
+          target === null || riseFirst
             ? { jump: true }
             : { forward: true, ...(wantRise ? { jump: true } : {}) },
         durationMs: SWIM_BLOCK_MS,

@@ -283,6 +283,71 @@ test("swim covers unreadable starts, scope changes, target classes and look fail
   assert.equal(surfacing.status, "completed", surfacing.summary);
   assert.equal(surfacing.surfaced, true);
   assert.equal(surfacing.oxygen, 18);
+
+  // Surface mode stops early with ceiling_blocked when a solid block is directly overhead.
+  const ceilingResult = await capabilities(
+    createCapabilityBody({
+      position: { x: 0.5, y: 60, z: 0.5 },
+      inWater: true,
+      oxygen: 10,
+      blockAt: (_x, y) => (y === 62 ? "stone" : y <= 61 ? "water" : "air"),
+    })
+  ).swim({ mode: "surface", maxActions: 10, maxDurationMs: 3000 });
+  assert.equal(ceilingResult.status, "blocked");
+  assert.equal(ceilingResult.stopReason, "ceiling_blocked");
+  assert.equal(ceilingResult.actions.length, 0);
+
+  // Surface mode keeps pressing jump during stability confirmation instead of sinking idle.
+  const treadKeys: Array<Record<string, boolean>> = [];
+  const treading = await capabilities(
+    createCapabilityBody({
+      position: { x: 0.5, y: 62, z: 0.5 },
+      inWater: true,
+      oxygen: 14,
+      blockAt: (_x, y) => (y === 62 ? "water" : y <= 61 ? "stone" : "air"),
+      press: (keys, _duration, state) => {
+        treadKeys.push({ ...keys });
+        state.oxygen = 19;
+      },
+    })
+  ).swim({ mode: "surface", maxActions: 6, maxDurationMs: 4000 });
+  assert.equal(treading.status, "completed", treading.summary);
+  assert.ok(treadKeys.length >= 2, `expected active jump treading during confirmation, got ${treadKeys.length}`);
+  assert.ok(treadKeys.every((keys) => keys.jump === true && keys.forward !== true));
+
+  // dry_shore rises vertically first (jump only, no forward) when deep underwater facing a solid shore wall.
+  const climbKeys: Array<Record<string, boolean>> = [];
+  const wallClimb = await capabilities(
+    createCapabilityBody({
+      position: { x: 0.5, y: 60, z: 0.5 },
+      inWater: true,
+      oxygen: 18,
+      blockAt: (x, y) => {
+        if (x >= 1 && y <= 62) return "stone";
+        if (x <= 0 && y <= 62 && y >= 60) return "water";
+        return y <= 59 ? "stone" : "air";
+      },
+      press: (keys, _duration, state) => {
+        climbKeys.push({ ...keys });
+        if (keys.jump && !keys.forward) {
+          state.position = { x: 0.5, y: 62.5, z: 0.5 };
+        } else if (keys.forward) {
+          state.position = { x: 1.5, y: 63, z: 0.5 };
+          state.inWater = false;
+          state.onGround = true;
+        }
+      },
+    })
+  ).swim({
+    mode: "dry_shore",
+    target: { x: 1.5, y: 63, z: 0.5 },
+    maxActions: 8,
+    maxDurationMs: 5000,
+  });
+  assert.equal(wallClimb.status, "completed", wallClimb.summary);
+  assert.ok(climbKeys.length >= 2);
+  assert.deepEqual(climbKeys[0], { jump: true });
+  assert.equal(climbKeys[1]?.forward, true);
 });
 
 test("mount reports already-mounted, out-of-reach, waiting cancellation and another vehicle", async () => {

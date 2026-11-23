@@ -9,7 +9,11 @@
 import { Vec3 } from "vec3";
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
-import type { MinecraftActionBotItem, MinecraftActionBotView } from "./bot.ts";
+import type {
+  MinecraftActionBotItem,
+  MinecraftActionBotView,
+  MinecraftActionVec3,
+} from "./bot.ts";
 import {
   MinecraftActionInterruption,
   MinecraftActionRejection,
@@ -3952,6 +3956,146 @@ export async function executeInteract(
   });
 }
 
+const FLUID_BLOCKS: ReadonlySet<string> = new Set(["water", "lava"]);
+const FLUID_POUR_BUCKETS: Readonly<Record<string, "water" | "lava">> = Object.freeze({
+  water_bucket: "water",
+  lava_bucket: "lava",
+});
+const FLUID_SCOOP_RESULT: Readonly<Record<string, "water_bucket" | "lava_bucket">> = Object.freeze({
+  water: "water_bucket",
+  lava: "lava_bucket",
+});
+
+function readHeldDurability(bot: MinecraftActionBotView): number | null {
+  const held = bot.heldItem;
+  if (!isRecord(held)) return null;
+  if (typeof held.durabilityUsed === "number" && Number.isFinite(held.durabilityUsed)) {
+    return held.durabilityUsed;
+  }
+  const nbt = held.nbt;
+  if (isRecord(nbt) && isRecord(nbt.value) && isRecord(nbt.value.Damage)) {
+    const damage = nbt.value.Damage.value;
+    if (typeof damage === "number" && Number.isFinite(damage)) {
+      return damage;
+    }
+  }
+  return null;
+}
+
+function isFluidSourceBlock(block: unknown): boolean {
+  if (!isRecord(block)) return true;
+  if (typeof block.getProperties === "function") {
+    try {
+      const props = (block as { getProperties(): unknown }).getProperties();
+      if (isRecord(props) && props.level !== undefined) {
+        const level = Number(props.level);
+        if (Number.isFinite(level)) return level === 0;
+      }
+    } catch {
+      // Fall through to metadata inspection.
+    }
+  }
+  if (typeof block.metadata === "number" && Number.isFinite(block.metadata)) {
+    return block.metadata === 0;
+  }
+  return true;
+}
+
+function isSolidFluidSupport(read: ReturnType<typeof readBlock>): boolean {
+  if (read.status !== "observed") return false;
+  const name = blockNameOf(read.block);
+  if (name === null || AIR_BLOCKS.has(name) || FLUID_BLOCKS.has(name)) return false;
+  if (isRecord(read.block) && read.block.boundingBox === "empty") return false;
+  return true;
+}
+
+function resolveFluidPourTarget(
+  bot: MinecraftActionBotView,
+  position: MinecraftBlockPosition,
+  targetRead: ReturnType<typeof readBlock>,
+  eye: MinecraftActionVec3 | null
+): { readonly aimPoint: MinecraftActionVec3; readonly pourCell: MinecraftBlockPosition } | null {
+  if (!isSolidFluidSupport(targetRead)) {
+    const candidates: Array<{
+      neighbor: MinecraftBlockPosition;
+      aimPoint: MinecraftActionVec3;
+    }> = [
+      {
+        neighbor: { x: position.x, y: position.y - 1, z: position.z },
+        aimPoint: { x: position.x + 0.5, y: position.y, z: position.z + 0.5 },
+      },
+      {
+        neighbor: { x: position.x, y: position.y, z: position.z - 1 },
+        aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z },
+      },
+      {
+        neighbor: { x: position.x, y: position.y, z: position.z + 1 },
+        aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 1 },
+      },
+      {
+        neighbor: { x: position.x - 1, y: position.y, z: position.z },
+        aimPoint: { x: position.x, y: position.y + 0.5, z: position.z + 0.5 },
+      },
+      {
+        neighbor: { x: position.x + 1, y: position.y, z: position.z },
+        aimPoint: { x: position.x + 1, y: position.y + 0.5, z: position.z + 0.5 },
+      },
+      {
+        neighbor: { x: position.x, y: position.y + 1, z: position.z },
+        aimPoint: { x: position.x + 0.5, y: position.y + 1, z: position.z + 0.5 },
+      },
+    ];
+    for (const candidate of candidates) {
+      if (!isSolidFluidSupport(readBlock(bot, candidate.neighbor))) continue;
+      if (eye !== null && distance(eye, candidate.aimPoint) > INTERACT_REACH) continue;
+      return { aimPoint: candidate.aimPoint, pourCell: position };
+    }
+    return null;
+  }
+
+  const faceCandidates: Array<{
+    pourCell: MinecraftBlockPosition;
+    aimPoint: MinecraftActionVec3;
+  }> = [
+    {
+      pourCell: { x: position.x, y: position.y + 1, z: position.z },
+      aimPoint: { x: position.x + 0.5, y: position.y + 0.99, z: position.z + 0.5 },
+    },
+    {
+      pourCell: { x: position.x, y: position.y, z: position.z - 1 },
+      aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.01 },
+    },
+    {
+      pourCell: { x: position.x, y: position.y, z: position.z + 1 },
+      aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.99 },
+    },
+    {
+      pourCell: { x: position.x - 1, y: position.y, z: position.z },
+      aimPoint: { x: position.x + 0.01, y: position.y + 0.5, z: position.z + 0.5 },
+    },
+    {
+      pourCell: { x: position.x + 1, y: position.y, z: position.z },
+      aimPoint: { x: position.x + 0.99, y: position.y + 0.5, z: position.z + 0.5 },
+    },
+    {
+      pourCell: { x: position.x, y: position.y - 1, z: position.z },
+      aimPoint: { x: position.x + 0.5, y: position.y + 0.01, z: position.z + 0.5 },
+    },
+  ];
+  const openFaces = faceCandidates.filter(
+    (candidate) =>
+      !isSolidFluidSupport(readBlock(bot, candidate.pourCell)) &&
+      (eye === null || distance(eye, candidate.aimPoint) <= INTERACT_REACH)
+  );
+  if (openFaces.length === 0) return null;
+  // Prefer top face when open; otherwise pick the exposed face closest to the eye.
+  if (openFaces[0]!.pourCell.y === position.y + 1) return openFaces[0]!;
+  if (eye !== null) {
+    openFaces.sort((a, b) => distance(eye, a.aimPoint) - distance(eye, b.aimPoint));
+  }
+  return openFaces[0]!;
+}
+
 export async function executeUseItem(
   execution: MinecraftActionExecution,
   request: MinecraftUseItemActionRequest
@@ -3969,26 +4113,74 @@ export async function executeUseItem(
   let block: unknown = null;
   let blockPosition: MinecraftBlockPosition | null = null;
   let targetKey = "self";
+  let fluidInteraction:
+    | {
+        readonly kind: "scoop";
+        readonly fluid: "water" | "lava";
+        readonly aimPoint: MinecraftActionVec3;
+        readonly expectedItem: "water_bucket" | "lava_bucket";
+        readonly observeCell: MinecraftBlockPosition;
+      }
+    | {
+        readonly kind: "pour";
+        readonly fluid: "water" | "lava";
+        readonly aimPoint: MinecraftActionVec3;
+        readonly expectedItem: "bucket";
+        readonly observeCell: MinecraftBlockPosition;
+      }
+    | null = null;
   if (target.kind === "block") {
     const position = requirePosition(target.position, "target.position");
     blockPosition = position;
-    if (typeof bot.activateBlock !== "function") {
-      reject("unsupported", "the transport does not support block use");
-    }
     const read = readBlock(bot, position);
     if (read.status === "not_loaded") reject("target_not_loaded", `block (${cellKey(position)}) is not loaded`);
     if (read.status === "unknown") reject("target_unreadable", read.diagnostic);
     const name = blockNameOf(read.block);
     if (name === null) reject("target_unreadable", "the target block name is unknown");
-    if (name === "water" || name === "lava") {
-      reject("unsupported_fluid_target", "fluid container use belongs to a dedicated interaction contract");
-    }
     if (target.expectedBlock !== undefined && name !== target.expectedBlock) {
       reject("target_mismatch", `block (${cellKey(position)}) is ${name}, expected ${target.expectedBlock}`);
     }
     const eye = selfEyePosition(bot);
     if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
       reject("out_of_reach", `block (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
+    }
+    const pourFluid = FLUID_POUR_BUCKETS[request.item];
+    if (request.item === "bucket" && FLUID_BLOCKS.has(name)) {
+      if (!isFluidSourceBlock(read.block)) {
+        reject(
+          "not_fluid_source",
+          `cannot scoop flowing ${name} at (${cellKey(position)}); target a source block (level 0)`
+        );
+      }
+      fluidInteraction = {
+        kind: "scoop",
+        fluid: name as "water" | "lava",
+        aimPoint: blockCenter(position),
+        expectedItem: FLUID_SCOOP_RESULT[name]!,
+        observeCell: position,
+      };
+    } else if (pourFluid !== undefined) {
+      const pourTarget = resolveFluidPourTarget(bot, position, read, eye);
+      if (pourTarget === null) {
+        reject(
+          "no_adjacent_support",
+          `cannot pour ${request.item} at (${cellKey(position)}) without a reachable solid block face and open destination cell`
+        );
+      }
+      fluidInteraction = {
+        kind: "pour",
+        fluid: pourFluid,
+        aimPoint: pourTarget.aimPoint,
+        expectedItem: "bucket",
+        observeCell: pourTarget.pourCell,
+      };
+    } else {
+      if (FLUID_BLOCKS.has(name)) {
+        reject("unsupported_fluid_target", "fluid container use requires bucket, water_bucket, or lava_bucket");
+      }
+      if (typeof bot.activateBlock !== "function") {
+        reject("unsupported", "the transport does not support block use");
+      }
     }
     block = read.block;
     targetKey = cellKey(position);
@@ -4000,9 +4192,19 @@ export async function executeUseItem(
     reject("unsupported", "the transport does not support item use");
   }
 
-  const beforeSignature = block === null ? null : blockSignature(block);
+  const observePosition = fluidInteraction !== null ? fluidInteraction.observeCell : blockPosition;
+  const observeBeforeRead =
+    fluidInteraction === null ? null : readBlock(bot, fluidInteraction.observeCell);
+  const beforeSignature =
+    fluidInteraction !== null
+      ? observeBeforeRead !== null && observeBeforeRead.status === "observed"
+        ? blockSignature(observeBeforeRead.block)
+        : null
+      : block === null
+        ? null
+        : blockSignature(block);
   const abovePosition =
-    blockPosition === null
+    fluidInteraction !== null || blockPosition === null
       ? null
       : { x: blockPosition.x, y: blockPosition.y + 1, z: blockPosition.z };
   const aboveBeforeRead =
@@ -4015,6 +4217,7 @@ export async function executeUseItem(
   execution.checkContext();
   const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
   if (prepared.kind === "outcome") return prepared.outcome;
+  const heldDurabilityBefore = readHeldDurability(bot);
 
   if (block !== null && blockPosition !== null) {
     const originalName = blockNameOf(block);
@@ -4054,7 +4257,16 @@ export async function executeUseItem(
     Object.freeze({
       kind: block === null ? "self.use_item" : "block.identity",
       target: targetKey,
-      expected: { item: request.item },
+      expected: {
+        item: request.item,
+        ...(fluidInteraction === null
+          ? {}
+          : {
+              fluidOperation: fluidInteraction.kind,
+              fluid: fluidInteraction.fluid,
+              observeCell: cellKey(fluidInteraction.observeCell),
+            }),
+      },
     }),
   ]);
 
@@ -4064,7 +4276,24 @@ export async function executeUseItem(
   let useInvoked = false;
   try {
     execution.checkContext();
-    if (block === null) {
+    if (fluidInteraction !== null) {
+      ensureNotAborted(execution);
+      const eyeNow = selfEyePosition(bot);
+      if (eyeNow !== null && typeof bot.look === "function") {
+        const dx = fluidInteraction.aimPoint.x - eyeNow.x;
+        const dy = fluidInteraction.aimPoint.y - eyeNow.y;
+        const dz = fluidInteraction.aimPoint.z - eyeNow.z;
+        const yaw = normalizeYaw(Math.atan2(-dx, -dz));
+        const pitch = Math.atan2(dy, Math.hypot(dx, dz));
+        await raceWithSignal(
+          () => execution.runSdk(() => Promise.resolve(bot.look?.(yaw, pitch, true))),
+          execution.signal
+        );
+      }
+      ensureNotAborted(execution);
+      useInvoked = true;
+      execution.runSdk(activateItem);
+    } else if (block === null) {
       ensureNotAborted(execution);
       useInvoked = true;
       execution.runSdk(activateItem);
@@ -4096,7 +4325,7 @@ export async function executeUseItem(
     }
   }
 
-  const useTargetPosition = block === null ? null : blockPosition;
+  const useTargetPosition = block === null ? null : observePosition;
   let targetChanged = false;
   if (useTargetPosition !== null) {
     try {
@@ -4104,8 +4333,14 @@ export async function executeUseItem(
         execution,
         () => {
           const read = readBlock(bot, useTargetPosition);
-          if (read.status === "observed" && blockSignature(read.block) !== beforeSignature) {
-            return true;
+          if (read.status === "observed") {
+            if (fluidInteraction?.kind === "pour") {
+              if (blockNameOf(read.block) === fluidInteraction.fluid) {
+                return true;
+              }
+            } else if (blockSignature(read.block) !== beforeSignature) {
+              return true;
+            }
           }
           if (abovePosition !== null && aboveBeforeSignature !== null) {
             const aboveNow = readBlock(bot, abovePosition);
@@ -4113,6 +4348,19 @@ export async function executeUseItem(
               aboveNow.status === "observed" &&
               blockSignature(aboveNow.block) !== aboveBeforeSignature
             ) {
+              return true;
+            }
+          }
+          // For fluid bucket actions (e.g., scooping from an infinite 2x2 water
+          // spring or pouring into existing fluid), the container swap in inventory
+          // may be the first or only observable change.
+          if (fluidInteraction !== null && prepared.resourceBefore !== null) {
+            const delta = countDelta(prepared.resourceBefore, countSignature(bot));
+            const consumed = delta.find((c) => c.item === request.item && (c.delta ?? 0) < 0);
+            const gained = delta.find(
+              (c) => c.item === fluidInteraction.expectedItem && (c.delta ?? 0) > 0
+            );
+            if (consumed !== undefined && gained !== undefined) {
               return true;
             }
           }
@@ -4127,14 +4375,16 @@ export async function executeUseItem(
   }
   // The inventory update can arrive after the target effect. A readable model
   // is not proof that the consumption is settled until a post-effect change
-  // (or a stable observation window) has been observed.
+  // (count or held-item durability) has been observed.
   let inventoryFresh = false;
   if (prepared.resourceBefore !== null) {
     const beforeEntries = inventorySignature(prepared.resourceBefore);
     try {
       inventoryFresh = await waitForCondition(
         execution,
-        () => inventorySignature(countSignature(bot)) !== beforeEntries,
+        () =>
+          inventorySignature(countSignature(bot)) !== beforeEntries ||
+          (heldDurabilityBefore !== null && readHeldDurability(bot) !== heldDurabilityBefore),
         500
       );
     } catch (error) {
@@ -4156,7 +4406,18 @@ export async function executeUseItem(
   // for this operation and belongs to whatever caused it.
   const requestedDelta = resourceChanges.find((change) => change.item === request.item);
   const itemConsumed = requestedDelta !== undefined && (requestedDelta.delta ?? 0) < 0;
-  const changed = block === null ? itemConsumed : targetChanged;
+  const fluidContainerSwapped =
+    fluidInteraction !== null &&
+    itemConsumed &&
+    resourceChanges.some(
+      (change) => change.item === fluidInteraction.expectedItem && (change.delta ?? 0) > 0
+    );
+  const changed =
+    block === null
+      ? itemConsumed
+      : fluidInteraction !== null
+        ? fluidContainerSwapped || targetChanged
+        : targetChanged;
   const observedEffects = Object.freeze([
     observedBefore,
     ...(finalBlockRead === null || finalBlockRead.status !== "observed"

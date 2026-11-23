@@ -228,11 +228,15 @@ test("use_item reports SDK failures and unreadable effects", async (t) => {
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
     const original = bot.blockAt.bind(bot);
-    let targetReads = 0;
+    const originalActivateBlock = bot.activateBlock.bind(bot);
+    let afterUse = false;
+    bot.activateBlock = async (targetBlock: Parameters<typeof originalActivateBlock>[0]) => {
+      await originalActivateBlock(targetBlock);
+      afterUse = true;
+    };
     bot.blockAt = (position: { x: number; y: number; z: number }) => {
-      if (position.x === DOOR.x && position.y === DOOR.y && position.z === DOOR.z) {
-        targetReads += 1;
-        if (targetReads > 2) throw new Error("world gone");
+      if (afterUse && position.x === DOOR.x && position.y === DOOR.y && position.z === DOOR.z) {
+        throw new Error("world gone");
       }
       return original(position);
     };

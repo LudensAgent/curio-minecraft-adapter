@@ -340,3 +340,166 @@ test("use_item and interact confirm crop planted in cell above farmland", async 
   assert.equal(interactResult.observedOutcome, "confirmed");
   await adapter.shutdown();
 });
+
+test("use_item settles durable tool use via durabilityUsed without waiting for item count loss", async () => {
+  const dirtPos = { x: 2, y: 63, z: 0 };
+  const transport = useTransport({
+    items: [{ name: "wooden_hoe", count: 1, slot: 36, durabilityUsed: 0, maxDurability: 59 } as never],
+    blocks: [
+      block("grass_block", dirtPos),
+      block("air", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" }),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.activateBlock = async (targetBlock: { position: { x: number; y: number; z: number } }) => {
+    bot.calls.push({ method: "activateBlock", args: [targetBlock.position] });
+    bot.setBlock(block("farmland", dirtPos));
+    if (bot.heldItem) {
+      (bot.heldItem as { durabilityUsed?: number }).durabilityUsed = 1;
+    }
+  };
+
+  const startedAt = Date.now();
+  const result = await adapter.actions.useItem({
+    item: "wooden_hoe",
+    inventorySlot: 36,
+    target: { kind: "block", position: dirtPos, expectedBlock: "grass_block" },
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.observedOutcome, "confirmed");
+  assert.equal(result.effectsKnown, true);
+  assert.deepEqual(result.diagnostics, []);
+  assert.ok(elapsedMs < 350, `expected fast durability settle, got ${elapsedMs}ms`);
+  await adapter.shutdown();
+});
+
+test("use_item supports water and lava fluid scoop/pour and enforces fluid preconditions", async (t) => {
+  await t.test("scoop water and lava source blocks with bucket", async () => {
+    for (const fluid of ["water", "lava"] as const) {
+      const fluidPos = { x: 2, y: 64, z: 0 };
+      const expectedBucket = fluid === "water" ? "water_bucket" : "lava_bucket";
+      const transport = useTransport({
+        items: [{ name: "bucket", count: 1, slot: 36 }],
+        blocks: [
+          block(fluid, fluidPos, { boundingBox: "empty", props: { level: 0 } }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.activateItem = () => {
+        bot.calls.push({ method: "activateItem", args: [] });
+        bot.setBlock(block("air", fluidPos, { boundingBox: "empty" }));
+        bot.items.splice(0, bot.items.length, { name: expectedBucket, count: 1, slot: 36 });
+        bot.inventory.slots[36] = { name: expectedBucket, count: 1, slot: 36 };
+        bot.heldItem = bot.inventory.slots[36];
+      };
+
+      const result = await adapter.actions.useItem({
+        item: "bucket",
+        inventorySlot: 36,
+        target: { kind: "block", position: fluidPos, expectedBlock: fluid },
+      });
+      assert.equal(result.status, "completed", `${fluid}: ${result.summary}`);
+      assert.equal(result.observedOutcome, "confirmed");
+      assert.equal(methods(bot).includes("look"), true);
+      assert.equal(methods(bot).includes("activateItem"), true);
+      assert.equal(methods(bot).includes("activateBlock"), false);
+      assert.deepEqual(result.resourceChanges, [
+        { item: "bucket", before: 1, after: 0, delta: -1 },
+        { item: expectedBucket, before: 0, after: 1, delta: 1 },
+      ]);
+      await adapter.shutdown();
+    }
+  });
+
+  await t.test("reject flowing water or lava scoop with not_fluid_source", async () => {
+    for (const fluid of ["water", "lava"] as const) {
+      const fluidPos = { x: 2, y: 64, z: 0 };
+      const transport = useTransport({
+        items: [{ name: "bucket", count: 1, slot: 36 }],
+        blocks: [
+          block(fluid, fluidPos, { boundingBox: "empty", props: { level: 4 } }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.useItem({
+        item: "bucket",
+        inventorySlot: 36,
+        target: { kind: "block", position: fluidPos },
+      });
+      assert.equal(result.status, "rejected");
+      assert.equal(result.stopReason, "not_fluid_source");
+      assert.equal(methods(bot).includes("activateItem"), false);
+      await adapter.shutdown();
+    }
+  });
+
+  await t.test("pour water_bucket and lava_bucket into empty cell with floor support and onto solid block", async () => {
+    for (const entry of [
+      { bucket: "water_bucket", fluid: "water", targetCell: { x: 2, y: 64, z: 0 }, placeCell: { x: 2, y: 64, z: 0 } },
+      { bucket: "lava_bucket", fluid: "lava", targetCell: { x: 2, y: 63, z: 0 }, placeCell: { x: 2, y: 64, z: 0 } },
+    ] as const) {
+      const transport = useTransport({
+        items: [{ name: entry.bucket, count: 1, slot: 36 }],
+        blocks: [
+          block("stone", { x: 2, y: 63, z: 0 }),
+          block("air", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.activateItem = () => {
+        bot.calls.push({ method: "activateItem", args: [] });
+        bot.setBlock(block(entry.fluid, entry.placeCell, { boundingBox: "empty", props: { level: 0 } }));
+        bot.items.splice(0, bot.items.length, { name: "bucket", count: 1, slot: 36 });
+        bot.inventory.slots[36] = { name: "bucket", count: 1, slot: 36 };
+        bot.heldItem = bot.inventory.slots[36];
+      };
+
+      const result = await adapter.actions.useItem({
+        item: entry.bucket,
+        inventorySlot: 36,
+        target: { kind: "block", position: entry.targetCell },
+      });
+      assert.equal(result.status, "completed", `${entry.bucket}: ${result.summary}`);
+      assert.equal(result.observedOutcome, "confirmed");
+      assert.equal(bot.getBlock(entry.placeCell)?.name, entry.fluid);
+      assert.deepEqual(result.resourceChanges, [
+        { item: "bucket", before: 0, after: 1, delta: 1 },
+        { item: entry.bucket, before: 1, after: 0, delta: -1 },
+      ]);
+      await adapter.shutdown();
+    }
+  });
+
+  await t.test("reject fluid pour in mid-air with no_adjacent_support", async () => {
+    const airCell = { x: 2, y: 66, z: 0 };
+    const transport = useTransport({
+      items: [{ name: "water_bucket", count: 1, slot: 36 }],
+      blocks: [
+        block("air", airCell, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 67, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 1, y: 66, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 3, y: 66, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 66, z: -1 }, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 66, z: 1 }, { boundingBox: "empty" }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.useItem({
+      item: "water_bucket",
+      inventorySlot: 36,
+      target: { kind: "block", position: airCell },
+    });
+    assert.equal(result.status, "rejected");
+    assert.equal(result.stopReason, "no_adjacent_support");
+    assert.equal(methods(bot).includes("activateItem"), false);
+    await adapter.shutdown();
+  });
+});
