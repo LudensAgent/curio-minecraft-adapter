@@ -17,6 +17,7 @@ import { excavate, gather, pillar, placeBlock, placeTorch, toolRequirement } fro
 import { fishOnce, holdItem, pickup } from "./interaction.ts";
 import {
   findItem,
+  inspectBox,
   querySpatial,
   readDropFacts,
   readSupplyFacts,
@@ -60,6 +61,10 @@ export type {
   MinecraftFindItemRequest,
   MinecraftFindItemResult,
   MinecraftFindItemUnopenedContainer,
+  MinecraftInspectBoxCell,
+  MinecraftInspectBoxCounts,
+  MinecraftInspectBoxRequest,
+  MinecraftInspectBoxResult,
   MinecraftFishOnceRequest,
   MinecraftFishOnceResult,
   MinecraftSpatialQueryAnchor,
@@ -171,6 +176,7 @@ export function createMinecraftCapabilities(
     readVehicleFacts: () => readVehicleFacts(deps),
     findItem: (request) => findItem(deps, asRequest(request)),
     querySpatial: (request) => querySpatial(deps, asRequest(request)),
+    inspectBox: (request) => inspectBox(deps, asRequest(request)),
   };
   return Object.freeze(capabilities);
 }

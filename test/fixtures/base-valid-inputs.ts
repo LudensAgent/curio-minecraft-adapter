@@ -326,4 +326,10 @@ export const BASE_VALID_INPUTS: Readonly<
     maxDistance: 128,
     limit: 16,
   },
+  "minecraft-mineflayer/base/inspect_box": {
+    min: { x: 0, y: 63, z: 0 },
+    max: { x: 2, y: 65, z: 2 },
+    includeEmpty: true,
+    includeProperties: true,
+  },
 };

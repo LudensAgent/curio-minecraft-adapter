@@ -952,6 +952,16 @@
         "id": "ludens.minecraft.java.contract.window.click.output",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/window-click.output.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.world.inspect_box.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/inspect-box.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.world.inspect_box.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/inspect-box.output.contract.json"
       }
     ],
     "skills": {
@@ -1283,6 +1293,14 @@
           "bindingKey": "minecraft-mineflayer/base/window_click",
           "implementationId": "minecraft.base.window_click",
           "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/inspect-box.skill.json",
+          "skillId": "world.inspect_box",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/inspect_box",
+          "implementationId": "minecraft.base.inspect_box",
+          "implementationVersion": "1.0.0"
         }
       ],
       "derived": []
@@ -1500,6 +1518,16 @@
         "bytes": 984
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/inspect-box.input.contract.json",
+        "sha256": "sha256:855807e7cc1f0e39e9164ab9b63045cedd812f1091064e8fbdcec1caa2ac0d39",
+        "bytes": 1679
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/inspect-box.output.contract.json",
+        "sha256": "sha256:20bb868266129729068ea45dbc8a10b4556f2be60e65f58395780b3c0c2fc0a1",
+        "bytes": 3491
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/interact.input.contract.json",
         "sha256": "sha256:36309b5b753e3ca7353551710837fc8209b37d7b5c2d8852327c6884fbbe5e93",
         "bytes": 1961
@@ -1571,8 +1599,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/place-torch.input.contract.json",
-        "sha256": "sha256:688714dddd3d219e466aac8a4600505e938515c9d505b54d9aa979ee2462dafa",
-        "bytes": 1915
+        "sha256": "sha256:e6d9f556274fd20a803c405480f06dfc0d91664c0f46d2801c4519457fc58553",
+        "bytes": 1946
       },
       {
         "path": "contracts/minecraft-java-1.20.1/place-torch.output.contract.json",
@@ -1983,6 +2011,11 @@
         "path": "skills/base/hold-item.skill.json",
         "sha256": "sha256:efff5e20ecd8a5d28b7e5c19a05cdd9d1a975047b668cbd679976f6d34bd27d5",
         "bytes": 1003
+      },
+      {
+        "path": "skills/base/inspect-box.skill.json",
+        "sha256": "sha256:f8a71869ec624876edebdf28407534fe689dafcc44cb9a2b0637fd69026edee6",
+        "bytes": 1285
       },
       {
         "path": "skills/base/interact.skill.json",

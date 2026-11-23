@@ -1,0 +1,144 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.world.inspect_box.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "min": {
+        "type": "object",
+        "fields": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        }
+      },
+      "max": {
+        "type": "object",
+        "fields": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        }
+      },
+      "dimension": {
+        "type": "string"
+      },
+      "counts": {
+        "type": "object",
+        "fields": {
+          "total": { "type": "number" },
+          "observed": { "type": "number" },
+          "empty": { "type": "number" },
+          "occluded": { "type": "number" },
+          "notLoaded": { "type": "number" }
+        }
+      },
+      "cells": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "z": { "type": "number" }
+              }
+            },
+            "status": {
+              "type": "string"
+            },
+            "block": {
+              "type": "string"
+            },
+            "empty": {
+              "type": "boolean"
+            },
+            "properties": {
+              "type": "object",
+              "fields": {
+                "age": { "type": "number" },
+                "moisture": { "type": "number" },
+                "lit": { "type": "boolean" },
+                "open": { "type": "boolean" },
+                "facing": { "type": "string" },
+                "half": { "type": "string" },
+                "axis": { "type": "string" },
+                "level": { "type": "number" },
+                "waterlogged": { "type": "boolean" },
+                "occupied": { "type": "boolean" },
+                "powered": { "type": "boolean" },
+                "part": { "type": "string" },
+                "type": { "type": "string" },
+                "shape": { "type": "string" }
+              },
+              "optional": [
+                "age",
+                "moisture",
+                "lit",
+                "open",
+                "facing",
+                "half",
+                "axis",
+                "level",
+                "waterlogged",
+                "occupied",
+                "powered",
+                "part",
+                "type",
+                "shape"
+              ]
+            }
+          },
+          "optional": [
+            "block",
+            "empty",
+            "properties"
+          ]
+        },
+        "maxItems": 125
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "stopReason",
+      "summary"
+    ]
+  }
+}

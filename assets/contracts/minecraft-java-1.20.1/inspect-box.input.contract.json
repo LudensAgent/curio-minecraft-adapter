@@ -1,0 +1,66 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.world.inspect_box.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "min": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number",
+            "integer": true,
+            "description": "lower integer x bound"
+          },
+          "y": {
+            "type": "number",
+            "integer": true,
+            "description": "lower integer y bound"
+          },
+          "z": {
+            "type": "number",
+            "integer": true,
+            "description": "lower integer z bound"
+          }
+        }
+      },
+      "max": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number",
+            "integer": true,
+            "description": "upper integer x bound (box volume <= 125 cells)"
+          },
+          "y": {
+            "type": "number",
+            "integer": true,
+            "description": "upper integer y bound (box volume <= 125 cells)"
+          },
+          "z": {
+            "type": "number",
+            "integer": true,
+            "description": "upper integer z bound (box volume <= 125 cells)"
+          }
+        }
+      },
+      "includeEmpty": {
+        "type": "boolean",
+        "description": "include observed air/empty cells in cells[] (default true)"
+      },
+      "includeProperties": {
+        "type": "boolean",
+        "description": "include key block properties such as age, moisture, lit, open, facing, axis (default true)"
+      }
+    },
+    "optional": [
+      "includeEmpty",
+      "includeProperties"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

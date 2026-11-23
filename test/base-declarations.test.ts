@@ -94,12 +94,12 @@ const CONTEXT = {
 test("committed Base declarations parse and match the manifest summary", async () => {
   const { manifest, assets } = await readBaseAssets();
 
-  assert.equal(manifest.assets.contracts.length, 82);
-  assert.equal(manifest.assets.skills.base.length, 41);
+  assert.equal(manifest.assets.contracts.length, 84);
+  assert.equal(manifest.assets.skills.base.length, 42);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.equal(
     new Set(assets.map((asset) => asset.declaration.definition.skillId)).size,
-    41
+    42
   );
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");

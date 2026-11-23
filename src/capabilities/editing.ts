@@ -1266,8 +1266,15 @@ export async function placeTorch(
 
   try {
     assertBlockPosition(request.position, "position");
-    assertBlockPosition(request.support, "support");
-    if (!FACES.has(request.face)) {
+    const hasSupport = request.support !== undefined;
+    const hasFace = request.face !== undefined;
+    if (hasSupport !== hasFace) {
+      throw new TypeError("support and face must both be provided or both be omitted");
+    }
+    if (hasSupport) {
+      assertBlockPosition(request.support, "support");
+    }
+    if (hasFace && !FACES.has(request.face!)) {
       throw new TypeError("face must be up, down, north, south, east or west");
     }
     if (!authorizationChecked(request.authorization)) {
@@ -1279,10 +1286,20 @@ export async function placeTorch(
       boundedInteger(request.authorization.maxActions, "authorization.maxActions", 1, 128, 1);
     }
     before = deps.body.captureSnapshot();
-    const facts = deps.body.readBlocks([request.position, request.support]).facts;
-    const targetFact = facts[0];
-    const supportFact = facts[1];
-    if (targetFact.status !== "observed" || supportFact.status !== "observed") {
+    const torchCandidates: readonly {
+      readonly support: MinecraftBlockPosition;
+      readonly face: "up" | "north" | "south" | "east" | "west";
+    }[] = [
+      { support: { x: request.position.x, y: request.position.y - 1, z: request.position.z }, face: "up" },
+      { support: { x: request.position.x, y: request.position.y, z: request.position.z + 1 }, face: "north" },
+      { support: { x: request.position.x, y: request.position.y, z: request.position.z - 1 }, face: "south" },
+      { support: { x: request.position.x - 1, y: request.position.y, z: request.position.z }, face: "east" },
+      { support: { x: request.position.x + 1, y: request.position.y, z: request.position.z }, face: "west" },
+    ];
+    const targetFact = hasSupport
+      ? deps.body.readBlocks([request.position, request.support!]).facts[0]
+      : deps.body.readBlocks([request.position]).facts[0];
+    if (targetFact.status !== "observed") {
       return finish("blocked", "cell_not_observed", "the torch cell or support is not currently loaded", {
         alreadySatisfied: false, placed: false, consumed: null,
       }, before);
@@ -1298,18 +1315,8 @@ export async function placeTorch(
       }, before);
     }
     const torchSupportHint = (): string => {
-      const candidates: readonly {
-        readonly support: MinecraftBlockPosition;
-        readonly face: "up" | "north" | "south" | "east" | "west";
-      }[] = [
-        { support: { x: request.position.x, y: request.position.y - 1, z: request.position.z }, face: "up" },
-        { support: { x: request.position.x, y: request.position.y, z: request.position.z + 1 }, face: "north" },
-        { support: { x: request.position.x, y: request.position.y, z: request.position.z - 1 }, face: "south" },
-        { support: { x: request.position.x - 1, y: request.position.y, z: request.position.z }, face: "east" },
-        { support: { x: request.position.x + 1, y: request.position.y, z: request.position.z }, face: "west" },
-      ];
-      const neighborFacts = deps.body.readBlocks(candidates.map((c) => c.support)).facts;
-      const valid = candidates
+      const neighborFacts = deps.body.readBlocks(torchCandidates.map((c) => c.support)).facts;
+      const valid = torchCandidates
         .filter((_, idx) => {
           const fact = neighborFacts[idx];
           return fact !== undefined && isSupportBlock(fact);
@@ -1318,23 +1325,54 @@ export async function placeTorch(
         .map((c) => `support=(${c.support.x},${c.support.y},${c.support.z}) face=${c.face}`);
       return valid.length > 0 ? ` (valid solid supports: ${valid.join("; ")})` : "";
     };
-    if (request.face === "down") {
-      return finish(
-        "blocked",
-        "support_missing",
-        `torches cannot attach to a ceiling (face "down"); use floor face "up" or a wall face${torchSupportHint()}`,
-        { alreadySatisfied: false, placed: false, consumed: null },
-        before
-      );
-    }
-    if (!isSupportBlock(supportFact)) {
-      return finish(
-        "blocked",
-        "support_missing",
-        `the torch reference cell (${request.support.x},${request.support.y},${request.support.z}) is ${supportFact.block ?? "not solid"}, not an observed solid support${torchSupportHint()}`,
-        { alreadySatisfied: false, placed: false, consumed: null },
-        before
-      );
+
+    const attempts: Array<{
+      readonly support: MinecraftBlockPosition;
+      readonly face: "up" | "down" | "north" | "south" | "east" | "west";
+    }> = [];
+    if (hasSupport && hasFace) {
+      const supportFact = deps.body.readBlocks([request.support!]).facts[0];
+      if (supportFact.status !== "observed") {
+        return finish("blocked", "cell_not_observed", "the torch cell or support is not currently loaded", {
+          alreadySatisfied: false, placed: false, consumed: null,
+        }, before);
+      }
+      if (request.face === "down") {
+        return finish(
+          "blocked",
+          "support_missing",
+          `torches cannot attach to a ceiling (face "down"); use floor face "up" or a wall face${torchSupportHint()}`,
+          { alreadySatisfied: false, placed: false, consumed: null },
+          before
+        );
+      }
+      if (!isSupportBlock(supportFact)) {
+        return finish(
+          "blocked",
+          "support_missing",
+          `the torch reference cell (${request.support!.x},${request.support!.y},${request.support!.z}) is ${supportFact.block ?? "not solid"}, not an observed solid support${torchSupportHint()}`,
+          { alreadySatisfied: false, placed: false, consumed: null },
+          before
+        );
+      }
+      attempts.push({ support: request.support!, face: request.face! });
+    } else {
+      const neighborFacts = deps.body.readBlocks(torchCandidates.map((c) => c.support)).facts;
+      for (let idx = 0; idx < torchCandidates.length; idx += 1) {
+        const fact = neighborFacts[idx];
+        if (fact !== undefined && isSupportBlock(fact)) {
+          attempts.push(torchCandidates[idx]!);
+        }
+      }
+      if (attempts.length === 0) {
+        return finish(
+          "blocked",
+          "support_missing",
+          `no observed solid floor or wall support adjacent to (${request.position.x},${request.position.y},${request.position.z})`,
+          { alreadySatisfied: false, placed: false, consumed: null },
+          before
+        );
+      }
     }
     const inventory = inventoryCounts(before);
     if (inventory === null) {
@@ -1353,16 +1391,35 @@ export async function placeTorch(
         alreadySatisfied: false, placed: false, consumed: null,
       }, before);
     }
-    const receipt = await deps.body.actions.placeCell({
+    let receipt = await deps.body.actions.placeCell({
       position: request.position,
       item: "torch",
-      support: request.support,
-      face: request.face,
+      support: attempts[0]!.support,
+      face: attempts[0]!.face,
       expectedPlacedBlock: "torch",
       ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
     actions.push(actionRef(receipt));
+    for (let idx = 1; idx < attempts.length; idx += 1) {
+      if (
+        receipt.status !== "rejected" ||
+        receipt.sdkOutcome !== "not_invoked" ||
+        receipt.stopReason !== "support_face_not_visible"
+      ) {
+        break;
+      }
+      receipt = await deps.body.actions.placeCell({
+        position: request.position,
+        item: "torch",
+        support: attempts[idx]!.support,
+        face: attempts[idx]!.face,
+        expectedPlacedBlock: "torch",
+        ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(receipt));
+    }
     const after = receipt.status === "unknown" ? null : deps.body.captureSnapshot();
     const readback = after === null ? null : deps.body.readBlocks([request.position]).facts[0];
     const placed =

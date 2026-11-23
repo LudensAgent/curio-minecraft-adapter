@@ -491,8 +491,8 @@ export interface MinecraftPlaceBlockResult extends MinecraftCapabilityResultBase
 
 export interface MinecraftPlaceTorchRequest {
   readonly position: MinecraftBlockPosition;
-  readonly support: MinecraftBlockPosition;
-  readonly face: "up" | "down" | "north" | "south" | "east" | "west";
+  readonly support?: MinecraftBlockPosition;
+  readonly face?: "up" | "down" | "north" | "south" | "east" | "west";
   readonly authorization: MinecraftEditAuthorization;
   /** Exact slot; required by B05 unless a torch is already held. */
   readonly inventorySlot?: number;
@@ -754,6 +754,39 @@ export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBa
   readonly anchors: readonly MinecraftSpatialQueryAnchor[];
 }
 
+export interface MinecraftInspectBoxRequest {
+  readonly min: MinecraftBlockPosition;
+  readonly max: MinecraftBlockPosition;
+  /** Include observed air/empty cells in `cells` (default true). */
+  readonly includeEmpty?: boolean;
+  /** Include filtered block-state properties such as age/moisture/lit/open (default true). */
+  readonly includeProperties?: boolean;
+}
+
+export interface MinecraftInspectBoxCell {
+  readonly position: MinecraftBlockPosition;
+  readonly status: "observed" | "occluded" | "not_loaded" | "unknown";
+  readonly block?: string;
+  readonly empty?: boolean;
+  readonly properties?: Readonly<Record<string, string | number | boolean>>;
+}
+
+export interface MinecraftInspectBoxCounts {
+  readonly total: number;
+  readonly observed: number;
+  readonly empty: number;
+  readonly occluded: number;
+  readonly notLoaded: number;
+}
+
+export interface MinecraftInspectBoxResult extends MinecraftCapabilityResultBase {
+  readonly min: MinecraftBlockPosition;
+  readonly max: MinecraftBlockPosition;
+  readonly dimension: string;
+  readonly counts: MinecraftInspectBoxCounts;
+  readonly cells: readonly MinecraftInspectBoxCell[];
+}
+
 /* --------------------------------------------------------------- capability */
 
 export interface MinecraftCapabilities {
@@ -794,6 +827,9 @@ export interface MinecraftCapabilities {
   readonly querySpatial: (
     request: MinecraftSpatialQueryRequest
   ) => Promise<MinecraftSpatialQueryResult>;
+  readonly inspectBox: (
+    request: MinecraftInspectBoxRequest
+  ) => MinecraftInspectBoxResult;
 }
 
 export type {

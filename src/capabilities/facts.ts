@@ -15,6 +15,9 @@ import type {
   MinecraftFindItemRequest,
   MinecraftFindItemResult,
   MinecraftFindItemUnopenedContainer,
+  MinecraftInspectBoxCell,
+  MinecraftInspectBoxRequest,
+  MinecraftInspectBoxResult,
   MinecraftReadDropsRequest,
   MinecraftSpatialQueryAnchor,
   MinecraftSpatialQueryCategory,
@@ -24,6 +27,7 @@ import type {
   MinecraftVehicleResult,
 } from "./types.ts";
 import {
+  assertBlockPosition,
   boundedInteger,
   boundedNumber,
   capabilityResultBase,
@@ -31,6 +35,12 @@ import {
   distance,
   nonEmptyString,
 } from "./common.ts";
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import {
+  isBlockVisuallyObserved,
+  MAX_BLOCK_READS,
+  type MinecraftBlockReadFact,
+} from "../perception/blocks.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
 import {
   AIR_BLOCKS,
@@ -637,6 +647,288 @@ export async function querySpatial(
       dimension: snapshot?.dimension ?? context.scope.dimension,
       truncated: false,
       anchors: Object.freeze([]),
+    });
+  }
+}
+
+const MAX_INSPECT_BOX_CELLS = 125;
+const MAX_INSPECT_BOX_DISTANCE = 16;
+const INSPECT_PROPERTY_KEYS: ReadonlySet<string> = new Set([
+  "age",
+  "moisture",
+  "lit",
+  "open",
+  "facing",
+  "half",
+  "axis",
+  "level",
+  "waterlogged",
+  "occupied",
+  "powered",
+  "part",
+  "type",
+  "shape",
+]);
+
+function filterInspectProperties(
+  raw: Readonly<Record<string, unknown>> | null
+): Readonly<Record<string, string | number | boolean>> | undefined {
+  if (raw === null) return undefined;
+  const out: Record<string, string | number | boolean> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!INSPECT_PROPERTY_KEYS.has(key)) continue;
+    if (
+      typeof value === "string" ||
+      typeof value === "boolean" ||
+      (typeof value === "number" && Number.isFinite(value))
+    ) {
+      out[key] = value;
+      count += 1;
+    }
+  }
+  return count > 0 ? Object.freeze(out) : undefined;
+}
+
+function boxKey(x: number, y: number, z: number): string {
+  return `${x},${y},${z}`;
+}
+
+/**
+ * Bounded, strictly zero-x-ray region inspection.
+ *
+ * Reads at most 125 integer cells within 16 blocks of the player's eyes and
+ * verifies physical line of sight via 3D DDA (`isBlockVisuallyObserved`).
+ * Loaded cells blocked behind opaque terrain are reported honestly as
+ * `occluded` with no block name or properties.
+ */
+export function inspectBox(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftInspectBoxRequest
+): MinecraftInspectBoxResult {
+  const context = createCapabilityContext(deps.body, deps);
+  let snapshot: ReturnType<MinecraftCapabilityDependencies["body"]["captureSnapshot"]> | null = null;
+  const fallbackCoord: MinecraftBlockPosition = Object.freeze({ x: 0, y: 0, z: 0 });
+  try {
+    assertBlockPosition(request.min, "min");
+    assertBlockPosition(request.max, "max");
+    if (
+      request.min.x > request.max.x ||
+      request.min.y > request.max.y ||
+      request.min.z > request.max.z
+    ) {
+      throw new TypeError("min coordinates must be <= max coordinates on every axis");
+    }
+    const dx = request.max.x - request.min.x + 1;
+    const dy = request.max.y - request.min.y + 1;
+    const dz = request.max.z - request.min.z + 1;
+    const total = dx * dy * dz;
+    if (total > MAX_INSPECT_BOX_CELLS) {
+      throw new TypeError(
+        `inspect box volume ${total} (${dx}x${dy}x${dz}) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells`
+      );
+    }
+    if (
+      request.includeEmpty !== undefined &&
+      typeof request.includeEmpty !== "boolean"
+    ) {
+      throw new TypeError("includeEmpty must be a boolean");
+    }
+    if (
+      request.includeProperties !== undefined &&
+      typeof request.includeProperties !== "boolean"
+    ) {
+      throw new TypeError("includeProperties must be a boolean");
+    }
+    const includeEmpty = request.includeEmpty ?? true;
+    const includeProperties = request.includeProperties ?? true;
+
+    snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+    const feet = feetOf(snapshot);
+    if (feet === null) {
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "blocked",
+          stopReason: "position_unreadable",
+          summary: "cannot inspect box because player position is unreadable",
+          beforeCaptureId: snapshot.captureId,
+          afterCaptureId: snapshot.captureId,
+          actions: [],
+        }),
+        min: request.min,
+        max: request.max,
+        dimension: snapshot.dimension,
+        counts: Object.freeze({
+          total,
+          observed: 0,
+          empty: 0,
+          occluded: 0,
+          notLoaded: 0,
+        }),
+        cells: Object.freeze([]),
+      });
+    }
+    const eye = { x: feet.x, y: feet.y + 1.62, z: feet.z };
+    const center = {
+      x: (request.min.x + request.max.x + 1) / 2,
+      y: (request.min.y + request.max.y + 1) / 2,
+      z: (request.min.z + request.max.z + 1) / 2,
+    };
+    const centerDistance = distance(eye, center);
+    if (centerDistance > MAX_INSPECT_BOX_DISTANCE) {
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "blocked",
+          stopReason: "out_of_range",
+          summary: `inspect box center is ${centerDistance.toFixed(1)}m away (limit ${MAX_INSPECT_BOX_DISTANCE}m)`,
+          beforeCaptureId: snapshot.captureId,
+          afterCaptureId: snapshot.captureId,
+          actions: [],
+        }),
+        min: request.min,
+        max: request.max,
+        dimension: snapshot.dimension,
+        counts: Object.freeze({
+          total,
+          observed: 0,
+          empty: 0,
+          occluded: 0,
+          notLoaded: 0,
+        }),
+        cells: Object.freeze([]),
+      });
+    }
+
+    const positions: MinecraftBlockPosition[] = [];
+    for (let y = request.min.y; y <= request.max.y; y += 1) {
+      for (let x = request.min.x; x <= request.max.x; x += 1) {
+        for (let z = request.min.z; z <= request.max.z; z += 1) {
+          positions.push(Object.freeze({ x, y, z }));
+        }
+      }
+    }
+
+    const cache = new Map<string, MinecraftBlockReadFact>();
+    for (let offset = 0; offset < positions.length; offset += MAX_BLOCK_READS) {
+      const batch = positions.slice(offset, offset + MAX_BLOCK_READS);
+      const read = deps.body.readBlocks(batch);
+      for (const fact of read.facts) {
+        cache.set(boxKey(fact.position.x, fact.position.y, fact.position.z), fact);
+      }
+    }
+
+    const readName = (x: number, y: number, z: number): string | null => {
+      const key = boxKey(x, y, z);
+      let fact = cache.get(key);
+      if (fact === undefined) {
+        const fetched = deps.body.readBlocks([{ x, y, z }]).facts[0];
+        if (fetched !== undefined) {
+          cache.set(key, fetched);
+          fact = fetched;
+        }
+      }
+      return fact !== undefined && fact.status === "observed" ? fact.block : null;
+    };
+
+    const cells: MinecraftInspectBoxCell[] = [];
+    let observedCount = 0;
+    let emptyCount = 0;
+    let occludedCount = 0;
+    let notLoadedCount = 0;
+    const solidTally = new Map<string, number>();
+
+    for (const pos of positions) {
+      const fact = cache.get(boxKey(pos.x, pos.y, pos.z));
+      if (fact === undefined || fact.status === "not_loaded") {
+        notLoadedCount += 1;
+        cells.push(Object.freeze({ position: pos, status: "not_loaded" as const }));
+        continue;
+      }
+      if (fact.status !== "observed" || fact.block === null) {
+        cells.push(Object.freeze({ position: pos, status: "unknown" as const }));
+        continue;
+      }
+      if (!isBlockVisuallyObserved(readName, eye, pos)) {
+        occludedCount += 1;
+        cells.push(Object.freeze({ position: pos, status: "occluded" as const }));
+        continue;
+      }
+      observedCount += 1;
+      const empty = AIR_BLOCKS.has(fact.block);
+      if (empty) {
+        emptyCount += 1;
+      } else {
+        solidTally.set(fact.block, (solidTally.get(fact.block) ?? 0) + 1);
+      }
+      if (!includeEmpty && empty) {
+        continue;
+      }
+      const properties = includeProperties
+        ? filterInspectProperties(fact.properties)
+        : undefined;
+      cells.push(
+        Object.freeze({
+          position: pos,
+          status: "observed" as const,
+          block: fact.block,
+          empty,
+          ...(properties === undefined ? {} : { properties }),
+        })
+      );
+    }
+
+    const topSolids = [...solidTally.entries()]
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .slice(0, 6)
+      .map(([name, count]) => `${name}x${count}`)
+      .join(", ");
+    const summary =
+      `inspect_box (${request.min.x},${request.min.y},${request.min.z})..(${request.max.x},${request.max.y},${request.max.z}): ` +
+      `${observedCount}/${total} visible (${emptyCount} empty, ${occludedCount} occluded, ${notLoadedCount} not_loaded)` +
+      (topSolids.length > 0 ? ` [${topSolids}]` : "");
+
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status: "completed",
+        stopReason: null,
+        summary,
+        beforeCaptureId: snapshot.captureId,
+        afterCaptureId: snapshot.captureId,
+        actions: [],
+      }),
+      min: request.min,
+      max: request.max,
+      dimension: snapshot.dimension,
+      counts: Object.freeze({
+        total,
+        observed: observedCount,
+        empty: emptyCount,
+        occluded: occludedCount,
+        notLoaded: notLoadedCount,
+      }),
+      cells: Object.freeze(cells),
+    });
+  } catch (error) {
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status: "rejected",
+        stopReason: "invalid_input",
+        summary: error instanceof Error ? error.message : String(error),
+        beforeCaptureId: snapshot?.captureId ?? null,
+        afterCaptureId: snapshot?.captureId ?? null,
+        actions: [],
+      }),
+      min: fallbackCoord,
+      max: fallbackCoord,
+      dimension: snapshot?.dimension ?? context.scope.dimension,
+      counts: Object.freeze({
+        total: 0,
+        observed: 0,
+        empty: 0,
+        occluded: 0,
+        notLoaded: 0,
+      }),
+      cells: Object.freeze([]),
     });
   }
 }

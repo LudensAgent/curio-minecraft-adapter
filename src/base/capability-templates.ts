@@ -1143,8 +1143,8 @@ function readGatherInput(
 
 interface PlaceTorchInput {
   readonly position: MinecraftBasePosition;
-  readonly support: MinecraftBasePosition;
-  readonly face: string;
+  readonly support?: MinecraftBasePosition;
+  readonly face?: string;
   readonly authorization: EditAuthorizationInput;
   readonly inventorySlot?: number;
 }
@@ -1156,12 +1156,17 @@ function readPlaceTorchInput(
     inputs,
     "inputs",
     ["position", "support", "face", "authorization", "inventorySlot"],
-    ["position", "support", "face", "authorization"]
+    ["position", "authorization"]
   );
+  const hasSupport = raw.support !== undefined;
+  const hasFace = raw.face !== undefined;
+  if (hasSupport !== hasFace) {
+    throw new TypeError("inputs.support and inputs.face must both be provided or both be omitted");
+  }
   return {
     position: readPosition(raw.position, "inputs.position"),
-    support: readPosition(raw.support, "inputs.support"),
-    face: readEnumString(raw.face, "inputs.face", FACES),
+    ...(hasSupport ? { support: readPosition(raw.support, "inputs.support") } : {}),
+    ...(hasFace ? { face: readEnumString(raw.face, "inputs.face", FACES) } : {}),
     authorization: readEditAuthorization(
       raw.authorization,
       "inputs.authorization"
@@ -1176,6 +1181,47 @@ function readPlaceTorchInput(
             45
           ),
         }),
+  };
+}
+
+interface InspectBoxInput {
+  readonly min: MinecraftBasePosition;
+  readonly max: MinecraftBasePosition;
+  readonly includeEmpty?: boolean;
+  readonly includeProperties?: boolean;
+}
+
+function readInspectBoxInput(
+  inputs: Readonly<Record<string, unknown>>
+): InspectBoxInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["min", "max", "includeEmpty", "includeProperties"],
+    ["min", "max"]
+  );
+  const min = readPosition(raw.min, "inputs.min");
+  const max = readPosition(raw.max, "inputs.max");
+  if (min.x > max.x || min.y > max.y || min.z > max.z) {
+    throw new TypeError("inputs.min must be <= inputs.max on every axis");
+  }
+  const volume =
+    (max.x - min.x + 1) * (max.y - min.y + 1) * (max.z - min.z + 1);
+  if (volume > 125) {
+    throw new TypeError(
+      `inputs box volume ${volume} exceeds maximum 125 cells`
+    );
+  }
+  const includeEmpty = readOptionalBoolean(raw.includeEmpty, "inputs.includeEmpty");
+  const includeProperties = readOptionalBoolean(
+    raw.includeProperties,
+    "inputs.includeProperties"
+  );
+  return {
+    min,
+    max,
+    ...(includeEmpty === undefined ? {} : { includeEmpty }),
+    ...(includeProperties === undefined ? {} : { includeProperties }),
   };
 }
 
@@ -2165,8 +2211,8 @@ export function createCapabilityTemplates(
       run: async (surface, input, request) => {
         const result = await (surface as MinecraftCapabilities).placeTorch({
           position: input.position,
-          support: input.support,
-          face: input.face as never,
+          ...(input.support === undefined ? {} : { support: input.support }),
+          ...(input.face === undefined ? {} : { face: input.face as never }),
           authorization: input.authorization,
           ...(input.inventorySlot === undefined
             ? {}
@@ -2543,6 +2589,56 @@ export function createCapabilityTemplates(
               ...(anchor.distance === null ? {} : { distance: anchor.distance }),
               observedAt: anchor.observedAt,
               stale: anchor.stale,
+            })),
+          },
+          effectsKnown: true,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/inspect_box",
+      implementationId: "minecraft.base.inspect_box",
+      operationName: "Inspect physically visible blocks in a bounded 3D box",
+      noun: "box inspection",
+      seam: "capabilities",
+      preconditions: [
+        "min <= max on every axis and total volume is at most 125 cells",
+        "box center is within 16 blocks of the player's eyes",
+        "physical 3D line of sight is enforced; occluded cells never reveal block identity",
+      ],
+      inputConstraints: {
+        min: "integer x/y/z lower corner",
+        max: "integer x/y/z upper corner (volume <= 125)",
+        includeEmpty: "optional boolean (default true)",
+        includeProperties: "optional boolean for age/moisture/lit/open/etc. (default true)",
+      },
+      evidence: [
+        "per-cell visibility status (observed, occluded, not_loaded), block name, empty flag and filtered properties",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readInspectBoxInput,
+      run: async (surface, input) => {
+        const result = (surface as MinecraftCapabilities).inspectBox({
+          min: input.min,
+          max: input.max,
+          ...(input.includeEmpty === undefined ? {} : { includeEmpty: input.includeEmpty }),
+          ...(input.includeProperties === undefined
+            ? {}
+            : { includeProperties: input.includeProperties }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            min: result.min,
+            max: result.max,
+            dimension: result.dimension,
+            counts: result.counts,
+            cells: result.cells.map((cell) => ({
+              position: cell.position,
+              status: cell.status,
+              ...(cell.block === undefined ? {} : { block: cell.block }),
+              ...(cell.empty === undefined ? {} : { empty: cell.empty }),
+              ...(cell.properties === undefined ? {} : { properties: cell.properties }),
             })),
           },
           effectsKnown: true,

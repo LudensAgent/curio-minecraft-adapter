@@ -82,6 +82,8 @@
       }
     },
     "optional": [
+      "support",
+      "face",
       "inventorySlot"
     ]
   },

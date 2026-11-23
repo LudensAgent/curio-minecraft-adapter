@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "world.inspect_box",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Read-only inspection of physically visible blocks inside a bounded 3D box (<=125 cells, center <=16m from eyes). Enforces strict 3D line-of-sight: occluded cells never reveal block names (zero x-ray). Returns block names, empty flags, and key properties (age, moisture, lit, open, facing, axis) suitable for construction blueprint reconciliation or crop/facility checks.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.world.inspect_box.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.world.inspect_box.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.inspect_box",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/inspect_box",
+    "implementationId": "minecraft.base.inspect_box",
+    "implementationVersion": "1.0.0"
+  }
+}
