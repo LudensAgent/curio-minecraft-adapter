@@ -2455,7 +2455,7 @@ export function captureMinecraftSnapshot(
       5,
       Math.max(0, Math.floor(input.options?.navigationSampleRadius ?? 0))
     );
-    const sampled = new Set<string>();
+    const sampled = new Map<string, string | null>();
     for (const item of observations) {
       // Only treat a cell as already sampled when it carries a complete
       // block-state payload; name-only cursor hits (minecraft.block_hit.v1)
@@ -2466,8 +2466,15 @@ export function captureMinecraftSnapshot(
         item.value?.type === "json" &&
         item.value.schemaId === "minecraft.block_state.v1"
       ) {
-        sampled.add(
-          `${item.subject.position.x},${item.subject.position.y},${item.subject.position.z}`
+        const blockName =
+          item.status === "observed" &&
+          isRecord(item.value.value) &&
+          typeof item.value.value.name === "string"
+            ? item.value.value.name
+            : null;
+        sampled.set(
+          `${item.subject.position.x},${item.subject.position.y},${item.subject.position.z}`,
+          blockName
         );
       }
     }
@@ -2480,40 +2487,103 @@ export function captureMinecraftSnapshot(
       // ledges, tree canopies, cliffs, caves, or descending staircases.
       const dyMin = -5;
       const dyMax = sampleRadius >= 3 ? 3 : 2;
-      const columnHeight = dyMax - dyMin + 1;
+      const minX = baseX - sampleRadius;
+      const maxX = baseX + sampleRadius;
+      const minY = feetY + dyMin;
+      const maxY = feetY + dyMax;
+      const minZ = baseZ - sampleRadius;
+      const maxZ = baseZ + sampleRadius;
+      // Strict zero-x-ray navigation sampling: flood-fill (6-neighbor BFS)
+      // from the player's body cells through non-opaque space only. Exposed
+      // opaque boundary surfaces (walls, floors, ceilings) are recorded once
+      // and never penetrated, so behind-wall rock, ores, and disconnected
+      // caves are never read or written into spatial memory.
+      const visited = new Set<string>();
+      const queue: Array<{
+        readonly x: number;
+        readonly y: number;
+        readonly z: number;
+        readonly forceExpand: boolean;
+      }> = [];
+      const enqueue = (
+        x: number,
+        y: number,
+        z: number,
+        forceExpand: boolean
+      ): void => {
+        if (
+          x < minX ||
+          x > maxX ||
+          y < minY ||
+          y > maxY ||
+          z < minZ ||
+          z > maxZ
+        ) {
+          return;
+        }
+        const key = `${x},${y},${z}`;
+        if (visited.has(key)) return;
+        visited.add(key);
+        queue.push({ x, y, z, forceExpand });
+      };
+      // Always seed the player's feet and head cells with forceExpand=true so
+      // direct physical contact neighbors around the body are observed even
+      // when standing inside a partial or synthetic block.
+      enqueue(baseX, feetY, baseZ, true);
+      enqueue(baseX, feetY + 1, baseZ, true);
+      const NEIGHBORS: ReadonlyArray<readonly [number, number, number]> = [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+        [0, -1, 0],
+        [0, 1, 0],
+      ];
       let added = 0;
-      // Expand by horizontal Chebyshev ring and check budget per full vertical
-      // column so no column is left half-sampled with missing support/headroom.
-      outer: for (let ring = 0; ring <= sampleRadius; ring += 1) {
-        for (let dx = -ring; dx <= ring; dx += 1) {
-          for (let dz = -ring; dz <= ring; dz += 1) {
-            if (Math.max(Math.abs(dx), Math.abs(dz)) !== ring) continue;
-            if (
-              added + columnHeight > MAX_NAVIGATION_SAMPLES ||
-              observations.length + columnHeight > MAX_OBSERVATIONS
-            ) {
-              break outer;
-            }
-            for (let dy = dyMin; dy <= dyMax; dy += 1) {
-              const cell = Object.freeze({
-                x: baseX + dx,
-                y: feetY + dy,
-                z: baseZ + dz,
-              });
-              const key = `${cell.x},${cell.y},${cell.z}`;
-              if (sampled.has(key)) continue;
-              observations.push(
-                nearbyBlockObservation(
-                  `world.nav_block.${key}`,
-                  bot,
-                  cell,
-                  observedAt
-                )
-              );
-              sampled.add(key);
-              added += 1;
-            }
+      let head = 0;
+      while (head < queue.length) {
+        const current = queue[head++]!;
+        const key = `${current.x},${current.y},${current.z}`;
+        let blockName: string | null = null;
+        if (sampled.has(key)) {
+          blockName = sampled.get(key) ?? null;
+        } else {
+          if (
+            added >= MAX_NAVIGATION_SAMPLES ||
+            observations.length >= MAX_OBSERVATIONS
+          ) {
+            break;
           }
+          const cell = Object.freeze({
+            x: current.x,
+            y: current.y,
+            z: current.z,
+          });
+          const obs = nearbyBlockObservation(
+            `world.nav_block.${key}`,
+            bot,
+            cell,
+            observedAt
+          );
+          observations.push(obs);
+          if (
+            obs.status === "observed" &&
+            obs.value?.type === "json" &&
+            obs.value.schemaId === "minecraft.block_state.v1" &&
+            isRecord(obs.value.value) &&
+            typeof obs.value.value.name === "string"
+          ) {
+            blockName = obs.value.value.name;
+          }
+          sampled.set(key, blockName);
+          added += 1;
+        }
+        const canExpand =
+          current.forceExpand ||
+          (blockName !== null && !isOpaqueOcclusionBlock(blockName));
+        if (!canExpand) continue;
+        for (const [nx, ny, nz] of NEIGHBORS) {
+          enqueue(current.x + nx, current.y + ny, current.z + nz, false);
         }
       }
     }
@@ -2530,7 +2600,7 @@ export function captureMinecraftSnapshot(
           observedAt
         )
       );
-      sampled.add(key);
+      sampled.set(key, null);
     }
   } else {
     observations.push(

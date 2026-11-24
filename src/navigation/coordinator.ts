@@ -3465,6 +3465,7 @@ export function createMinecraftNavigation(
       return [];
     }
     const matches: MinecraftRouteBoundary[] = [];
+    const seen = new Set<string>();
     for (const boundary of search.boundaries) {
       if (boundary.status !== "BLOCKED") continue;
       if (
@@ -3477,8 +3478,23 @@ export function createMinecraftNavigation(
       if (horizontalDistance(boundary.from, boundary.to) <= 0.05) {
         continue;
       }
+      const key = `${Math.floor(boundary.to.x)},${Math.floor(boundary.to.y)},${Math.floor(boundary.to.z)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       matches.push(boundary);
     }
+    // Prioritize 1-block orthogonal transitions (walk / 1-block step / 1-block drop)
+    // before diagonals and multi-block drops so narrow 1-wide corridors and staircases
+    // are always checked ahead of solid side walls.
+    const rankOf = (boundary: MinecraftRouteBoundary): number => {
+      const dx = Math.abs(Math.floor(boundary.to.x) - cellX);
+      const dz = Math.abs(Math.floor(boundary.to.z) - cellZ);
+      const dy = Math.abs(Math.floor(boundary.to.y) - cellY);
+      if (dx + dz === 1 && dy <= 1) return dy;
+      if (dx + dz === 1) return 2 + dy;
+      return 10 + dx + dz + dy;
+    };
+    matches.sort((left, right) => rankOf(left) - rankOf(right));
     return matches;
   }
 
@@ -3498,11 +3514,89 @@ export function createMinecraftNavigation(
   ): Promise<boolean> {
     if (!intent.allowedModes.includes("walk")) return false;
     if (state.lastMeasure?.onGround !== true) return false;
-    const overhangCandidates = overhangBlockedBoundaries(search, feet);
-    if (overhangCandidates.length === 0) return false;
     const cellX = Math.floor(feet.x);
     const cellY = Math.floor(feet.y);
     const cellZ = Math.floor(feet.z);
+    const offCenter =
+      Math.abs(feet.x - (cellX + 0.5)) > 0.2 + 1e-6 ||
+      Math.abs(feet.z - (cellZ + 0.5)) > 0.2 + 1e-6;
+    if (!offCenter) return false;
+    const overhangCandidates = overhangBlockedBoundaries(search, feet);
+    const candidateTargets: Array<{
+      readonly tx: number;
+      readonly ty: number;
+      readonly tz: number;
+      readonly toCenter: MinecraftNavigationVec3;
+      readonly kind: MinecraftNavigationMode;
+      readonly confirmedBlockedFromFeet: boolean;
+    }> = [];
+    const seenTargets = new Set<string>();
+    const addCandidate = (
+      tx: number,
+      ty: number,
+      tz: number,
+      confirmedBlockedFromFeet: boolean
+    ): void => {
+      const key = `${tx},${Math.floor(ty)},${tz}`;
+      if (seenTargets.has(key)) return;
+      seenTargets.add(key);
+      const dy = ty - feet.y;
+      const kind: MinecraftNavigationMode =
+        dy > 0.05 ? "step" : dy < -0.05 ? "drop" : "walk";
+      if (!intent.allowedModes.includes(kind)) return;
+      candidateTargets.push({
+        tx,
+        ty,
+        tz,
+        toCenter: vec(tx + 0.5, ty, tz + 0.5),
+        kind,
+        confirmedBlockedFromFeet,
+      });
+    };
+    for (const candidate of overhangCandidates) {
+      addCandidate(
+        Math.floor(candidate.to.x),
+        candidate.to.y,
+        Math.floor(candidate.to.z),
+        true
+      );
+    }
+    // When NO_PATH_IN_MEMORY occurred while off-center in a narrow tunnel or
+    // staircase, search.boundaries may have truncated or prioritized side walls
+    // ahead of the open orthogonal exit. Append remaining 1-block orthogonal
+    // walk/step/drop neighbours so centering never misses a genuinely open exit,
+    // verifying below that each fallback neighbour was actually BLOCKED from
+    // `feet` before treating centering as an unblock.
+    if (search.status === "NO_PATH_IN_MEMORY") {
+      for (const [dx, dz] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const) {
+        for (const dy of [0, 1, -1] as const) {
+          addCandidate(cellX + dx, cellY + dy, cellZ + dz, false);
+        }
+      }
+    }
+    if (candidateTargets.length === 0) return false;
+    // Rank all 1-block orthogonal walk/step/drop candidates (both from
+    // overhangCandidates and the NO_PATH_IN_MEMORY fallback) ahead of
+    // multi-block drops and diagonals so fallback orthogonal exits are never
+    // truncated behind lower-priority boundaries.
+    const targetRank = (entry: (typeof candidateTargets)[number]): number => {
+      const dx = Math.abs(entry.tx - cellX);
+      const dz = Math.abs(entry.tz - cellZ);
+      const dy = Math.abs(Math.floor(entry.ty) - cellY);
+      const base =
+        dx + dz === 1 && dy <= 1
+          ? dy * 2
+          : dx + dz === 1
+            ? 10 + dy * 2
+            : 30 + (dx + dz + dy) * 2;
+      return base + (entry.confirmedBlockedFromFeet ? 0 : 1);
+    };
+    candidateTargets.sort((left, right) => targetRank(left) - targetRank(right));
     const cellKey = `${cellX},${cellY},${cellZ}`;
     if (state.centeredCells.has(cellKey)) return false;
     const center = vec(cellX + 0.5, feet.y, cellZ + 0.5);
@@ -3525,18 +3619,12 @@ export function createMinecraftNavigation(
     // an unnecessary centering move.
     const dim = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
     let clearsBlocker = false;
-    for (const candidate of overhangCandidates.slice(0, 4)) {
-      const toCenter = vec(
-        Math.floor(candidate.to.x) + 0.5,
-        candidate.to.y,
-        Math.floor(candidate.to.z) + 0.5
-      );
-      const dy = toCenter.y - center.y;
-      const kind: MinecraftNavigationMode =
-        dy > 0.05 ? "step" : dy < -0.05 ? "drop" : "walk";
-      if (!intent.allowedModes.includes(kind)) continue;
+    for (const { toCenter, kind, confirmedBlockedFromFeet } of candidateTargets.slice(0, 16)) {
       // Reserve at least one verification for `verifyPlan` below.
-      if (state.used.verifications + 1 >= state.limits.maxVerifications) break;
+      const neededVerifications = confirmedBlockedFromFeet ? 1 : 2;
+      if (state.used.verifications + neededVerifications >= state.limits.maxVerifications) {
+        break;
+      }
       const check = await spatial.verifyRouteTransition({
         dim,
         kind,
@@ -3549,10 +3637,29 @@ export function createMinecraftNavigation(
         clock: now,
       });
       charge(state, { verifications: 1 });
-      if (check.status === "OPEN") {
-        clearsBlocker = true;
-        break;
+      if (check.status !== "OPEN") continue;
+      if (!confirmedBlockedFromFeet) {
+        const toFromFeet = vec(
+          feet.x + (toCenter.x - center.x),
+          toCenter.y,
+          feet.z + (toCenter.z - center.z)
+        );
+        const beforeCheck = await spatial.verifyRouteTransition({
+          dim,
+          kind,
+          from: feet,
+          to: toFromFeet,
+          body: { feet, width: 0.6, height: 1.8, pose: "standing" },
+          rules,
+          maxPrepareSections: 0,
+          signal,
+          clock: now,
+        });
+        charge(state, { verifications: 1 });
+        if (beforeCheck.status !== "BLOCKED") continue;
       }
+      clearsBlocker = true;
+      break;
     }
     if (!clearsBlocker) {
       return false;

@@ -11,9 +11,10 @@ import {
 import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody } from "./fixtures/navigation-body.ts";
 
-function coldBot() {
-  const world = (x: number, y: number, z: number) =>
-    y === 63 ? "stone" : "air";
+function coldBot(
+  world: (x: number, y: number, z: number) => string = (_x, y, _z) =>
+    y === 63 ? "stone" : "air"
+) {
   return {
     entity: {
       id: 1,
@@ -49,9 +50,12 @@ function coldBot() {
   };
 }
 
-function capture(radius: 0 | 1 | 2) {
+function capture(
+  radius: 0 | 1 | 2,
+  world?: (x: number, y: number, z: number) => string
+) {
   return captureMinecraftSnapshot({
-    bot: coldBot(),
+    bot: coldBot(world),
     onlineState: "online",
     capturedAt: NAVIGATION_NOW,
     captureId: `cold-${radius}`,
@@ -80,9 +84,17 @@ function observedKeys(snapshot: ReturnType<typeof capture>) {
 }
 
 test("navigation-local sampling adds head, support, one-block drop floor and next-step cells", () => {
-  const without = capture(0);
-  const withSample = capture(1);
-  const withRadiusTwo = capture(2);
+  // Standing on stone at (0,63,0) surrounded by 1-block ledge drops (floor at y=62)
+  // so BFS samples adjacent drop floors without x-raying beneath the solid block at (0,63,0).
+  const ledgeWorld = (x: number, y: number, z: number) => {
+    if (Math.abs(x) + Math.abs(z) === 1) {
+      return y === 62 ? "stone" : "air";
+    }
+    return y === 63 ? "stone" : "air";
+  };
+  const without = capture(0, ledgeWorld);
+  const withSample = capture(1, ledgeWorld);
+  const withRadiusTwo = capture(2, ledgeWorld);
   const cold = observedKeys(without);
   assert.equal(cold.has("1,64,0"), false);
   const sampled = observedKeys(withSample);
@@ -102,6 +114,11 @@ test("navigation-local sampling adds head, support, one-block drop floor and nex
     assert.equal(sampled.has(cell), true, `radius=1 missing ${cell}`);
     assert.equal(sampledTwo.has(cell), true, `radius=2 missing ${cell}`);
   }
+  assert.equal(
+    sampled.has("0,62,0"),
+    false,
+    "must not x-ray underneath the solid support block at (0,63,0)"
+  );
   assert.ok(
     withSample.observations.length > without.observations.length,
     "the sample must add observations"

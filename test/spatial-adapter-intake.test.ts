@@ -131,6 +131,9 @@ test("navigation cube samples from captureSnapshot never expose buried ore mater
       if (position.x === 3 && position.y === -56 && position.z === 0) {
         return block("deepslate_diamond_ore", position.x, position.y, position.z);
       }
+      if (position.x === -3 && position.y === -56 && position.z === 0) {
+        return block("air", position.x, position.y, position.z);
+      }
       if (position.x === 0 && (position.y === -56 || position.y === -55) && position.z === 0) {
         return block("air", position.x, position.y, position.z);
       }
@@ -174,17 +177,38 @@ test("navigation cube samples from captureSnapshot never expose buried ore mater
       },
       context
     );
+    const exposedWall = read.snapshot.elements.find(
+      (el) =>
+        el.coordinates[0] === 1 &&
+        el.coordinates[1] === -56 &&
+        el.coordinates[2] === 0
+    );
+    assert.equal(
+      exposedWall?.state,
+      "occupied",
+      "adjacent exposed deepslate wall next to open body cell must still be observed"
+    );
     const buried = read.snapshot.elements.find(
       (el) =>
         el.coordinates[0] === 3 &&
         el.coordinates[1] === -56 &&
         el.coordinates[2] === 0
     );
-    assert.equal(buried?.state, "occupied");
     assert.equal(
-      buried?.material,
+      buried,
       undefined,
-      "buried deepslate_diamond_ore behind solid deepslate must never leak via readWindow"
+      "buried deepslate_diamond_ore behind solid deepslate must never be written into spatial memory"
+    );
+    const hiddenCave = read.snapshot.elements.find(
+      (el) =>
+        el.coordinates[0] === -3 &&
+        el.coordinates[1] === -56 &&
+        el.coordinates[2] === 0
+    );
+    assert.equal(
+      hiddenCave,
+      undefined,
+      "disconnected air cave behind solid deepslate must never be written into spatial memory"
     );
     assert.equal(
       read.snapshot.elements.some((el) => el.material === "deepslate_diamond_ore"),

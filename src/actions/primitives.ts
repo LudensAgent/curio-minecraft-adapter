@@ -3395,7 +3395,7 @@ export async function executePillarStep(
         const cornerName = blockNameOf(cornerRead.block) ?? "solid";
         reject(
           "headroom_blocked",
-          `headroom corner (${cellKey(cornerCell)}) is blocked by ${cornerName} (body hitbox +-0.30 clips adjacent ceiling; center in (${cellKey(feet)}) or mine ${cellKey(cornerCell)})`
+          `headroom corner (${cellKey(cornerCell)}) is blocked by ${cornerName} (body hitbox +-0.30 clips adjacent ceiling; center at (${(feet.x + 0.5).toFixed(1)},${feet.y},${(feet.z + 0.5).toFixed(1)}) inside cell (${cellKey(feet)}) or mine ${cellKey(cornerCell)})`
         );
       }
     }

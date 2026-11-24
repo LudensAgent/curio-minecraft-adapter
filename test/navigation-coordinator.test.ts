@@ -1741,3 +1741,51 @@ test("travelTo TARGET_OCCUPIED distinguishes standable top from wall and treats 
     await harness.dispose();
   }
 });
+
+test("travelTo auto-centers an off-center body in a 1-wide dead-end stone tunnel when 3 walls plus drops exceed 4 blocked boundaries", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Reproduces the exact 1-wide underground tunnel geometry:
+    // open 1x2 corridor at (-1177, 40..41, 403..404), solid stone everywhere else
+    // (including walls at x=-1178, x=-1176, z=402, z=405, floor y=39, ceiling y=42).
+    // Standing off-center at (-1176.59, 40, 403.73), stepping South to z=404 projects
+    // hitbox z=404.73+0.30=405.03 into wall z=405; centering to (-1176.5, 40, 403.5)
+    // clears the overhang so travelTo reaches (-1177, 40, 404).
+    const isOpen = (x: number, y: number, z: number) =>
+      x === -1177 && (y === 40 || y === 41) && (z === 403 || z === 404);
+    const obs: ReturnType<typeof blockStateObservation>[] = [];
+    for (let x = -1179; x <= -1175; x += 1) {
+      for (let y = 39; y <= 42; y += 1) {
+        for (let z = 401; z <= 406; z += 1) {
+          obs.push(
+            blockStateObservation(
+              { x, y, z },
+              isOpen(x, y, z) ? "air" : "stone",
+              {},
+              { observedAt: NAVIGATION_NOW }
+            )
+          );
+        }
+      }
+    }
+    await harness.observe(obs);
+    const body = createFakeBody({
+      position: { x: -1176.59, y: 40, z: 403.73 },
+      solid: (x, y, z) => !isOpen(x, y, z),
+    });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const res = await nav.travelTo({
+      delegationId: "travel-1wide-tunnel-offcenter",
+      target: { kind: "cell", position: { x: -1177, y: 40, z: 404 } },
+      arrival: { kind: "near", radius: 0.25 },
+      budget: { maxActions: 15, maxWallTimeMs: 5_000 },
+    });
+    assert.equal(res.status, "ARRIVED", res.summary);
+  } finally {
+    await harness.dispose();
+  }
+});
