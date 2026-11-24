@@ -2056,7 +2056,7 @@ export async function pillar(
             ? "partial"
             : mapActionReceiptStatus(receipt).status;
         const waterPillarNote =
-          booleanValue(lastSnap, "player.in_water") === true
+          booleanValue(lastSnap, "self.in_water") === true
             ? '; note: player is currently in water — block.pillar requires solid footing; use move.swim (mode: "surface" | "dry_shore") to surface'
             : "";
         return finish(

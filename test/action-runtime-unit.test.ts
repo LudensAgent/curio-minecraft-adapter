@@ -195,3 +195,57 @@ test("a failed outcome also keeps the events observed in its window", async () =
   assert.deepEqual(failed.eventSequences, [1]);
   assert.ok(failed.evidenceRefs.includes("event:event-1"));
 });
+
+test("runtime auto-closes lingering container windows on non-window actions and idle timeout when cursor is empty", async () => {
+  let closeCalls = 0;
+  const openWin: { id: number; selectedItem: unknown } = { id: 2, selectedItem: null };
+  const botWithWindow: {
+    entity: { position: { x: number; y: number; z: number } };
+    currentWindow: { id: number; selectedItem: unknown } | null;
+    closeWindow: (win?: unknown) => void;
+  } = {
+    entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+    currentWindow: openWin,
+    closeWindow: () => {
+      closeCalls += 1;
+      botWithWindow.currentWindow = null;
+    },
+  };
+  const ctx: MinecraftActionContext = { ...CONTEXT, bot: botWithWindow };
+  const instance = runtime({
+    readContext: () => ctx,
+    idleWindowCloseMs: 30,
+  });
+
+  // Case 1: Non-window action ("move_step") immediately closes an open window with an empty cursor.
+  const moveResult = await instance.run(
+    { actionType: "move_step", target: null, inputs: {} },
+    async () => OUTCOME
+  );
+  assert.equal(moveResult.status, "completed");
+  assert.equal(closeCalls, 1);
+  assert.equal(botWithWindow.currentWindow, null);
+
+  // Case 2: Window action ("inventory_transfer") leaves window open while active/followed by another action,
+  // then idle timer auto-closes it when cursor is empty.
+  botWithWindow.currentWindow = openWin;
+  await instance.run(
+    { actionType: "inventory_transfer", target: null, inputs: {} },
+    async () => OUTCOME
+  );
+  assert.equal(botWithWindow.currentWindow, openWin);
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(closeCalls, 2);
+  assert.equal(botWithWindow.currentWindow, null);
+
+  // Case 3: Never auto-close when cursor still holds an item (would drop item in Minecraft).
+  const heldWin = { id: 3, selectedItem: { name: "oak_planks", count: 4 } };
+  botWithWindow.currentWindow = heldWin;
+  await instance.run(
+    { actionType: "look", target: null, inputs: {} },
+    async () => OUTCOME
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(closeCalls, 2);
+  assert.equal(botWithWindow.currentWindow, heldWin);
+});

@@ -362,7 +362,7 @@ export async function approach(
     })();
     const waterNavNote =
       navigationResult.status !== "ARRIVED" &&
-      booleanValue(after ?? before, "player.in_water") === true
+      booleanValue(after ?? before, "self.in_water") === true
         ? '; note: player is currently in water — land navigation does not swim; use move.swim (mode: "surface" | "dry_shore" | "water_point") to surface or swim'
         : "";
     let summary =
@@ -834,14 +834,16 @@ function isSolidCeilingAbove(
   body: MinecraftCapabilityDependencies["body"],
   feetCell: MinecraftBlockPosition
 ): boolean {
-  const ceiling = body.readBlocks([
+  const facts = body.readBlocks([
+    { x: feetCell.x, y: feetCell.y + 1, z: feetCell.z },
     { x: feetCell.x, y: feetCell.y + 2, z: feetCell.z },
-  ]).facts[0];
-  return (
-    ceiling !== undefined &&
-    ceiling.status === "observed" &&
-    !isPassableBlock(ceiling) &&
-    !isWaterBlock(ceiling)
+  ]).facts;
+  return facts.some(
+    (ceiling) =>
+      ceiling !== undefined &&
+      ceiling.status === "observed" &&
+      !isPassableBlock(ceiling) &&
+      !isWaterBlock(ceiling)
   );
 }
 
@@ -1041,7 +1043,17 @@ export async function swim(
       throw new TypeError("surface mode does not accept a target");
     }
     if (request.mode !== "surface" && request.target === undefined) {
-      throw new TypeError(`${request.mode} requires a target`);
+      let nearbyHint = "";
+      try {
+        const snap = deps.body.captureSnapshot();
+        const startPos = feetOf(snap);
+        if (startPos !== null) {
+          nearbyHint = scanNearbySwimTargets(deps.body, startPos, request.mode);
+        }
+      } catch {
+        // Keep validation failure clean if snapshot is unavailable.
+      }
+      throw new TypeError(`${request.mode} requires a target${nearbyHint}`);
     }
     const target = request.target === undefined ? null : finiteVec3(request.target);
     if (request.mode !== "surface" && target === null) {
@@ -1284,7 +1296,8 @@ export async function swim(
       if (reached) {
         stableSince ??= context.now();
         const elapsed = context.now() - stableSince;
-        if (elapsed < 600) {
+        const confirmMs = request.mode === "surface" ? 300 : 600;
+        if (elapsed < confirmMs) {
           // Stay in place for one more sample; the completed status requires
           // a stable target state, not a single passing frame.
           // While surfacing in water, keep pulsing jump instead of sleeping
@@ -1308,7 +1321,7 @@ export async function swim(
                 last
               );
             }
-            const stepMs = Math.max(50, Math.min(SWIM_BLOCK_MS, 600 - elapsed));
+            const stepMs = Math.max(50, Math.min(SWIM_BLOCK_MS, confirmMs - elapsed));
             const treadStartedAt = context.now();
             const tread = await deps.body.actions.pressKeys({
               keys: { jump: true },
@@ -1337,7 +1350,7 @@ export async function swim(
           }
           continue;
         }
-        if (elapsed >= 600) {
+        if (elapsed >= confirmMs) {
           const surfaceSummary =
             request.mode === "surface"
               ? actions.length === 0

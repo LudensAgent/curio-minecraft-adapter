@@ -613,6 +613,7 @@ interface ConnectionHandlers {
   readonly death: () => void;
   readonly respawn: () => void;
   readonly health: () => void;
+  readonly breath: () => void;
   readonly entityHurt: (entity?: unknown, source?: unknown) => void;
   readonly entitySpawn: (entity?: unknown) => void;
   readonly entityGone: (entity?: unknown) => void;
@@ -632,6 +633,15 @@ interface Connection {
   readonly token: object;
   readonly bot: MinecraftOwnedBot;
   readonly handlers: ConnectionHandlers;
+}
+
+function normalizedOxygenOf(bot: unknown): number | null {
+  const raw = finiteOrNull((bot as { oxygenLevel?: unknown }).oxygenLevel);
+  if (raw === null) return null;
+  if (raw > 20 && raw <= 300) {
+    return Math.min(20, Math.round((raw / 300) * 20));
+  }
+  return Math.max(0, Math.min(20, raw));
 }
 
 function describeReason(reason: unknown): string {
@@ -922,6 +932,7 @@ export function createMinecraftAdapter(
   let observedVersion: string | null = null;
   let lastHealth: number | null = null;
   let lastFood: number | null = null;
+  let lastOxygen: number | null = null;
   let snapshotSeq = 0;
   const endWaiters = new Set<() => void>();
   // Package-internal wakeups for the Host visibility sampler. The callback
@@ -1062,6 +1073,9 @@ export function createMinecraftAdapter(
           refreshObservedDimension(connection, false);
           if (isNonEmptyString(bot.version)) observedVersion = bot.version;
           state = "ready";
+          lastHealth = finiteOrNull(bot.health);
+          lastFood = finiteOrNull(bot.food);
+          lastOxygen = normalizedOxygenOf(bot);
           ownerEventSource.record({
             type: "connection.spawned",
             username: isNonEmptyString(bot.username) ? bot.username : settings.username,
@@ -1145,6 +1159,7 @@ export function createMinecraftAdapter(
         },
         respawn: () => {
           if (!isActive(connection) || state !== "ready") return;
+          lastOxygen = null;
           ownerEventSource.record({
             type: "player.respawned",
             dimension: observedDimension,
@@ -1172,15 +1187,43 @@ export function createMinecraftAdapter(
           }
           if (state !== "ready") return;
           const food = finiteOrNull(bot.food);
+          const oxygen = normalizedOxygenOf(bot);
           ownerEventSource.record({
             type: "player.health_changed",
             health,
             food,
             previousHealth: lastHealth,
             previousFood: lastFood,
+            ...(oxygen !== null && oxygen <= 10
+              ? { oxygen, previousOxygen: lastOxygen }
+              : {}),
           });
           lastHealth = health;
           lastFood = food;
+          if (oxygen !== null) lastOxygen = oxygen;
+        },
+        breath: () => {
+          if (!isActive(connection) || state !== "ready" || eventsClosing) return;
+          const oxygen = normalizedOxygenOf(bot);
+          const prevOxy = lastOxygen;
+          lastOxygen = oxygen;
+          if (
+            oxygen !== null &&
+            oxygen <= 10 &&
+            (prevOxy === null || oxygen < prevOxy)
+          ) {
+            const health = finiteOrNull(bot.health);
+            const food = finiteOrNull(bot.food);
+            ownerEventSource.record({
+              type: "player.health_changed",
+              health,
+              food,
+              previousHealth: health,
+              previousFood: food,
+              oxygen,
+              previousOxygen: prevOxy,
+            });
+          }
         },
         entityHurt: (entity?: unknown, source?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;
@@ -1327,6 +1370,7 @@ export function createMinecraftAdapter(
     connection.bot.on("death", connection.handlers.death);
     connection.bot.on("respawn", connection.handlers.respawn);
     connection.bot.on("health", connection.handlers.health);
+    connection.bot.on("breath", connection.handlers.breath);
     connection.bot.on("entityHurt", connection.handlers.entityHurt);
     connection.bot.on("entitySpawn", connection.handlers.entitySpawn);
     connection.bot.on("entityGone", connection.handlers.entityGone);

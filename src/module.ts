@@ -951,13 +951,30 @@ class Host implements MinecraftAdapterHost {
     // Navigation and capabilities are owner-scoped and may depend on the
     // spatial backend created right after the owner; keep them lazy. This
     // closure is recreated with every owner, so its cache is owner-scoped.
+    // Internal navigation and capability loops read self state frequently and
+    // never consume the 8-block notable-block summary; skip that 3D DDA scan
+    // by default so Mineflayer's 50ms physics loop stays responsive.
+    const internalBody = (): MinecraftAdapter =>
+      new Proxy(this.owner, {
+        get: (target, prop, receiver) => {
+          if (prop === "captureSnapshot") {
+            return (options?: { readonly includeNotableBlocks?: boolean }) =>
+              target.captureSnapshot({
+                includeNotableBlocks: false,
+                ...options,
+              });
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
     let navigationValue: MinecraftNavigation | undefined;
     const navigation = (): MinecraftNavigation | undefined => {
       if (navigationValue !== undefined) return navigationValue;
       const spatial = this.spatial;
       if (spatial === undefined) return undefined;
       navigationValue = createMinecraftNavigation({
-        body: this.owner,
+        body: internalBody(),
         spatial,
         now: this.clock,
         continuousElevation: true,
@@ -992,7 +1009,7 @@ class Host implements MinecraftAdapterHost {
       if (capabilityValue !== undefined) return capabilityValue;
       const nav = navigation();
       capabilityValue = createMinecraftCapabilities({
-        body: this.owner,
+        body: internalBody(),
         ...(nav === undefined ? {} : { navigation: nav }),
         ...(this.spatial === undefined ? {} : { spatial: this.spatial }),
         now: this.clock,
@@ -1144,9 +1161,34 @@ class Host implements MinecraftAdapterHost {
       // Keep Mineflayer's 50ms physics tick loop completely free of synchronous
       // 3D notable-block DDA scans and SQLite spatial writes on high-frequency
       // non-structural events (hurt, health regen, entity spawn/gone, chat).
+      const isUrgentHealthDrop = (() => {
+        if (type !== "player.health_changed" || typeof raw !== "object" || raw === null || !("facts" in raw)) {
+          return false;
+        }
+        const facts = (raw as {
+          facts?: {
+            health?: unknown;
+            previousHealth?: unknown;
+            oxygen?: unknown;
+            previousOxygen?: unknown;
+          };
+        }).facts;
+        if (facts === undefined) return false;
+        const healthDropped =
+          typeof facts.health === "number" &&
+          typeof facts.previousHealth === "number" &&
+          facts.health < facts.previousHealth;
+        const lowOxygenDropped =
+          typeof facts.oxygen === "number" &&
+          facts.oxygen <= 10 &&
+          (facts.previousOxygen == null ||
+            (typeof facts.previousOxygen === "number" && facts.oxygen < facts.previousOxygen));
+        return healthDropped || lowOxygenDropped;
+      })();
       if (
         type === "player.hurt" ||
         type === "player.death" ||
+        isUrgentHealthDrop ||
         type === "connection.spawned" ||
         type === "connection.ended" ||
         type === "connection.kicked"

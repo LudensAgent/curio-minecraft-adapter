@@ -107,6 +107,12 @@ export interface MinecraftActionRuntimeOptions {
   ) => Promise<() => void>;
   /** B07: records the container contents observed by a window transaction. */
   readonly recordContainerFact?: MinecraftContainerFactSink;
+  /**
+   * Automatically close an open container window with an empty cursor after
+   * this many milliseconds of idle time (no active action). Set to `0` to
+   * disable idle auto-close. Defaults to 4000ms.
+   */
+  readonly idleWindowCloseMs?: number;
 }
 
 export interface MinecraftActionRuntime {
@@ -131,9 +137,53 @@ export interface MinecraftActionRuntime {
 
 const MAX_TIMEOUT_MS = 120_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_IDLE_WINDOW_CLOSE_MS = 4_000;
 const MAX_DIAGNOSTICS = 32;
 const MAX_EVENT_REFS = 32;
 const MAX_DIAGNOSTIC_TEXT = 512;
+
+/**
+ * Non-window actions that should automatically close a lingering container
+ * window (when the cursor is empty) before executing so the player and any
+ * observer HUD do not remain stuck inside a chest after organizing items.
+ */
+const AUTO_CLOSE_BEFORE_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
+  "look",
+  "press_keys",
+  "move_step",
+  "walk_waypoints",
+  "pillar_step",
+  "hit_entity",
+  "dismount",
+  "respawn",
+]);
+
+function isWindowCursorEmpty(window: unknown): boolean {
+  if (typeof window !== "object" || window === null) return true;
+  const selected = (window as { readonly selectedItem?: unknown }).selectedItem;
+  return selected === null || selected === undefined;
+}
+
+async function tryCloseIdleContainerWindow(
+  bot: MinecraftActionBotView
+): Promise<void> {
+  const open = bot.currentWindow;
+  if (open === null || open === undefined || !isWindowCursorEmpty(open)) return;
+  try {
+    if (typeof bot.closeWindow === "function") {
+      await Promise.resolve(bot.closeWindow(open));
+    } else if (
+      typeof open === "object" &&
+      open !== null &&
+      "close" in open &&
+      typeof (open as { close?: unknown }).close === "function"
+    ) {
+      await Promise.resolve((open as { close: () => unknown }).close());
+    }
+  } catch {
+    // Best-effort cleanup of an idle container window; never disrupt gameplay.
+  }
+}
 
 function truncateText(value: string, max = MAX_DIAGNOSTIC_TEXT): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
@@ -229,9 +279,42 @@ export function createMinecraftActionRuntime(
   const diagnostics: MinecraftActionDiagnostic[] = [];
   const abortListeners = new Set<(cause: MinecraftActionAbortCause, detail: string) => void>();
   const permitScope = createActionWritePermitScope();
+  const idleWindowCloseMs =
+    options.idleWindowCloseMs ?? DEFAULT_IDLE_WINDOW_CLOSE_MS;
   let active: ActiveAction | null = null;
+  let idleWindowTimer: NodeJS.Timeout | null = null;
   let stopping = false;
   let sequence = 0;
+
+  function clearIdleWindowTimer(): void {
+    if (idleWindowTimer !== null) {
+      clearTimeout(idleWindowTimer);
+      idleWindowTimer = null;
+    }
+  }
+
+  function scheduleIdleWindowClose(): void {
+    clearIdleWindowTimer();
+    if (stopping || idleWindowCloseMs <= 0) return;
+    const current = options.readContext();
+    if (
+      current.state !== "ready" ||
+      current.bot === null ||
+      current.bot.currentWindow === null ||
+      current.bot.currentWindow === undefined ||
+      !isWindowCursorEmpty(current.bot.currentWindow)
+    ) {
+      return;
+    }
+    idleWindowTimer = setTimeout(() => {
+      idleWindowTimer = null;
+      if (stopping || active !== null) return;
+      const live = options.readContext();
+      if (live.state !== "ready" || live.bot === null) return;
+      void tryCloseIdleContainerWindow(live.bot);
+    }, idleWindowCloseMs);
+    idleWindowTimer.unref?.();
+  }
 
   function recordDiagnostic(entry: Omit<MinecraftActionDiagnostic, "at">): void {
     diagnostics.push(Object.freeze({ at: options.now(), ...entry }));
@@ -393,6 +476,7 @@ export function createMinecraftActionRuntime(
       environmentDiagnosticRecorded: false,
     };
     active = action;
+    clearIdleWindowTimer();
 
     let startedAt: number | null = null;
     let sdkInvoked = false;
@@ -498,6 +582,16 @@ export function createMinecraftActionRuntime(
       });
 
       try {
+        if (
+          AUTO_CLOSE_BEFORE_ACTIONS.has(request.actionType) &&
+          bot.currentWindow !== null &&
+          bot.currentWindow !== undefined &&
+          isWindowCursorEmpty(bot.currentWindow)
+        ) {
+          await action.permit.runCleanup(["close_window"], () =>
+            tryCloseIdleContainerWindow(bot)
+          );
+        }
         raw = { kind: "outcome", outcome: await execute(execution) };
       } catch (error) {
         raw =
@@ -533,6 +627,7 @@ export function createMinecraftActionRuntime(
       action.permit.revoke();
       action.lease?.release();
       active = null;
+      scheduleIdleWindowClose();
     }
 
     const evidenceRefs = (extra: readonly string[] = []): string[] => {
@@ -676,6 +771,9 @@ export function createMinecraftActionRuntime(
   }
 
   function abortActive(cause: MinecraftActionAbortCause, detail: string): void {
+    if (cause === "shutdown" || cause === "environment_changed") {
+      clearIdleWindowTimer();
+    }
     if (active === null) return;
     if (cause === "environment_changed" && !active.environmentDiagnosticRecorded) {
       active.environmentDiagnosticRecorded = true;
@@ -697,6 +795,7 @@ export function createMinecraftActionRuntime(
 
   function stop(detail: string): void {
     stopping = true;
+    clearIdleWindowTimer();
     abortActive("shutdown", detail);
   }
 

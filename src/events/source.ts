@@ -71,6 +71,8 @@ export type MinecraftEventFacts =
       readonly food: number | null;
       readonly previousHealth: number | null;
       readonly previousFood: number | null;
+      readonly oxygen?: number | null;
+      readonly previousOxygen?: number | null;
     }
   | {
       readonly type: "player.hurt";
@@ -205,7 +207,9 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         isNullableFinite(value.health) &&
         isNullableFinite(value.food) &&
         isNullableFinite(value.previousHealth) &&
-        isNullableFinite(value.previousFood)
+        isNullableFinite(value.previousFood) &&
+        (value.oxygen === undefined || isNullableFinite(value.oxygen)) &&
+        (value.previousOxygen === undefined || isNullableFinite(value.previousOxygen))
       );
     case "player.hurt":
       return (
@@ -262,8 +266,46 @@ const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object
   "chat.message": "normal",
 });
 
-function urgencyOf(type: MinecraftEventType): EventUrgency {
-  return EVENT_URGENCY[type];
+function isHealthDecrease(
+  facts: Extract<MinecraftEventFacts, { readonly type: "player.health_changed" }>
+): boolean {
+  return (
+    facts.health !== null &&
+    facts.previousHealth !== null &&
+    facts.health < facts.previousHealth
+  );
+}
+
+function isLowOxygenDrop(
+  facts: Extract<MinecraftEventFacts, { readonly type: "player.health_changed" }>
+): boolean {
+  return (
+    typeof facts.oxygen === "number" &&
+    Number.isFinite(facts.oxygen) &&
+    facts.oxygen <= 10 &&
+    (facts.previousOxygen === undefined ||
+      facts.previousOxygen === null ||
+      facts.oxygen < facts.previousOxygen)
+  );
+}
+
+function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
+  if (facts.type === "player.health_changed") {
+    if (isHealthDecrease(facts) || isLowOxygenDrop(facts)) {
+      return "high";
+    }
+    return "normal";
+  }
+  return EVENT_URGENCY[facts.type];
+}
+
+function coalesceKeyOf(facts: MinecraftEventFacts): string | undefined {
+  if (facts.type === "player.hurt") return "player.hurt";
+  if (facts.type === "player.health_changed") {
+    if (isHealthDecrease(facts)) return "player.health_decreased";
+    if (isLowOxygenDrop(facts)) return "player.oxygen_low";
+  }
+  return undefined;
 }
 
 function summaryOf(facts: MinecraftEventFacts): string {
@@ -295,7 +337,16 @@ function summaryOf(facts: MinecraftEventFacts): string {
         facts.previousHealth !== null &&
         facts.health !== facts.previousHealth
       ) {
-        return `player health changed from ${facts.previousHealth} to ${facts.health}`;
+        const oxygenSuffix =
+          typeof facts.oxygen === "number" && facts.oxygen <= 10
+            ? ` (oxygen ${facts.oxygen}/20)`
+            : "";
+        return `player health changed from ${facts.previousHealth} to ${facts.health}${oxygenSuffix}`;
+      }
+      if (isLowOxygenDrop(facts)) {
+        return facts.previousOxygen !== undefined && facts.previousOxygen !== null
+          ? `player oxygen dropped from ${facts.previousOxygen} to ${facts.oxygen}/20`
+          : `player oxygen is low (${facts.oxygen}/20)`;
       }
       if (
         facts.food !== null &&
@@ -497,9 +548,10 @@ export function createMinecraftEventNormalizer(
     normalize(raw: unknown): GameSignal | null {
       if (!isMinecraftRawEvent(raw, options.sourceId)) return null;
       const facts = raw.facts;
-      const urgency = urgencyOf(facts.type);
+      const urgency = urgencyOf(facts);
       const handlingHint: EventHandling =
         urgency === "high" ? "fast_wakeup" : "passive";
+      const coalesceKey = coalesceKeyOf(facts);
       const signal: GameSignal = {
         id: raw.sourceEventId,
         sessionId: options.sessionId,
@@ -515,9 +567,7 @@ export function createMinecraftEventNormalizer(
         sourceEventId: raw.sourceEventId,
         sequence: raw.sequence,
         handlingHint,
-        ...(facts.type === "player.hurt"
-          ? { coalesceKey: "player.hurt" }
-          : {}),
+        ...(coalesceKey === undefined ? {} : { coalesceKey }),
         evidence: {
           source: "game_event",
           observedAt: raw.receivedAt,

@@ -28,6 +28,7 @@ const FACT_CASES: ReadonlyArray<{
   readonly facts: MinecraftEventFacts;
   readonly summary: string;
   readonly urgency: string;
+  readonly coalesceKey?: string;
 }> = [
   {
     facts: {
@@ -108,6 +109,59 @@ const FACT_CASES: ReadonlyArray<{
       previousFood: 18,
     },
     summary: "player health changed from 20 to 14",
+    urgency: "high",
+    coalesceKey: "player.health_decreased",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: 16,
+      food: 18,
+      previousHealth: 14,
+      previousFood: 18,
+    },
+    summary: "player health changed from 14 to 16",
+    urgency: "normal",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: 12,
+      food: 18,
+      previousHealth: 14,
+      previousFood: 18,
+      oxygen: 0,
+      previousOxygen: 0,
+    },
+    summary: "player health changed from 14 to 12 (oxygen 0/20)",
+    urgency: "high",
+    coalesceKey: "player.health_decreased",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: 20,
+      food: 18,
+      previousHealth: 20,
+      previousFood: 18,
+      oxygen: 8,
+      previousOxygen: 10,
+    },
+    summary: "player oxygen dropped from 10 to 8/20",
+    urgency: "high",
+    coalesceKey: "player.oxygen_low",
+  },
+  {
+    facts: {
+      type: "player.health_changed",
+      health: 20,
+      food: 18,
+      previousHealth: 20,
+      previousFood: 18,
+      oxygen: 15,
+      previousOxygen: 16,
+    },
+    summary: "player health is 20",
     urgency: "normal",
   },
   {
@@ -359,7 +413,8 @@ test("the normalizer binds the trusted session and maps every fact type", async 
     );
     assert.equal(
       signal.coalesceKey,
-      entry.facts.type === "player.hurt" ? "player.hurt" : undefined
+      entry.coalesceKey ??
+        (entry.facts.type === "player.hurt" ? "player.hurt" : undefined)
     );
     assert.equal(signal.evidence?.source, "game_event");
     assert.equal(signal.environmentBindingId, undefined);

@@ -865,17 +865,39 @@ function selfStatusSummaryObservation(
         y: position.y + (finiteNumberOrNull(entity?.eyeHeight) ?? 1.62),
         z: position.z,
       };
-      const blockCache = new Map<string, string | null>();
+      // Flat integer-indexed cache covering the scan cube plus eye-ray margin
+      // (dx,dz in [-9..9], dy in [-4..6]) to avoid per-cell string allocations.
+      const minX = bx - 9;
+      const minY = by - 4;
+      const minZ = bz - 9;
+      const spanXZ = 19;
+      const spanY = 11;
+      const strideY = spanXZ * spanXZ;
+      const blockCache = new Array<string | null | undefined>(spanXZ * spanXZ * spanY);
       const readCachedName = (x: number, y: number, z: number): string | null => {
-        const key = `${x},${y},${z}`;
-        if (blockCache.has(key)) return blockCache.get(key) ?? null;
-        const name = readName(x, y, z);
-        blockCache.set(key, name);
-        return name;
+        const ix = x - minX;
+        const iy = y - minY;
+        const iz = z - minZ;
+        if (
+          ix >= 0 &&
+          ix < spanXZ &&
+          iz >= 0 &&
+          iz < spanXZ &&
+          iy >= 0 &&
+          iy < spanY
+        ) {
+          const idx = ix + iz * spanXZ + iy * strideY;
+          const cached = blockCache[idx];
+          if (cached !== undefined) return cached;
+          const name = readName(x, y, z);
+          blockCache[idx] = name;
+          return name;
+        }
+        return readName(x, y, z);
       };
-      const notableNearest = new Map<
+      const notableCandidates = new Map<
         string,
-        { readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }
+        Array<{ readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }>
       >();
       const isNotableBlock = (name: string): boolean =>
         name.endsWith("_log") ||
@@ -920,40 +942,58 @@ function selfStatusSummaryObservation(
             if (bName === null) continue;
             if (distinctSampledNames.size < 3) distinctSampledNames.add(bName);
             if (!isNotableBlock(bName)) continue;
-            const prev = notableNearest.get(bName);
-            if (prev !== undefined && distSq >= prev.distSq) continue;
-            if (!isBlockVisuallyObserved(readCachedName, eye, { x: tx, y, z: tz })) {
-              continue;
+            let list = notableCandidates.get(bName);
+            if (list === undefined) {
+              list = [];
+              notableCandidates.set(bName, list);
             }
-            notableNearest.set(bName, { x: tx, y, z: tz, distSq });
+            list.push({ x: tx, y, z: tz, distSq });
           }
         }
       }
       // Require at least 2 distinct observed block names so uniform synthetic mock
       // worlds in unit tests stay free of spurious summaries.
-      if (distinctSampledNames.size >= 2 && notableNearest.size > 0) {
-        const sortedNotables = [...notableNearest.entries()].sort(
-          (left, right) => left[1].distSq - right[1].distSq
-        );
-        if (observedNotables !== undefined) {
-          for (const [name, info] of sortedNotables.slice(0, 12)) {
-            observedNotables.push({
-              name,
-              position: Object.freeze({ x: info.x, y: info.y, z: info.z }),
-            });
+      if (distinctSampledNames.size >= 2 && notableCandidates.size > 0) {
+        const notableNearest = new Map<
+          string,
+          { readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }
+        >();
+        const MAX_LOS_CHECKS_PER_TYPE = 8;
+        for (const [bName, candidates] of notableCandidates) {
+          candidates.sort((left, right) => left.distSq - right.distSq);
+          const limit = Math.min(candidates.length, MAX_LOS_CHECKS_PER_TYPE);
+          for (let i = 0; i < limit; i += 1) {
+            const candidate = candidates[i]!;
+            if (isBlockVisuallyObserved(readCachedName, eye, candidate)) {
+              notableNearest.set(bName, candidate);
+              break;
+            }
           }
         }
-        const entries = sortedNotables
-          .slice(0, 8)
-          .map(([name, info]) => {
-            const rel = relativeBearingTag(position, {
-              x: info.x + 0.5,
-              y: info.y,
-              z: info.z + 0.5,
+        if (notableNearest.size > 0) {
+          const sortedNotables = [...notableNearest.entries()].sort(
+            (left, right) => left[1].distSq - right[1].distSq
+          );
+          if (observedNotables !== undefined) {
+            for (const [name, info] of sortedNotables.slice(0, 12)) {
+              observedNotables.push({
+                name,
+                position: Object.freeze({ x: info.x, y: info.y, z: info.z }),
+              });
+            }
+          }
+          const entries = sortedNotables
+            .slice(0, 8)
+            .map(([name, info]) => {
+              const rel = relativeBearingTag(position, {
+                x: info.x + 0.5,
+                y: info.y,
+                z: info.z + 0.5,
+              });
+              return `${name}@(${info.x},${info.y},${info.z}) ${Math.sqrt(info.distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
             });
-            return `${name}@(${info.x},${info.y},${info.z}) ${Math.sqrt(info.distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
-          });
-        parts.push(`nearby_blocks=[${entries.join(", ")}]`);
+          parts.push(`nearby_blocks=[${entries.join(", ")}]`);
+        }
       }
     }
   }

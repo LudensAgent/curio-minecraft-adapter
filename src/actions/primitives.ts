@@ -347,7 +347,7 @@ export async function executeLook(
   let lookInvoked = false;
   try {
     await raceWithSignal(
-      () => execution.runSdk(() => Promise.resolve(bot.look?.(targetYaw, pitch, false))),
+      () => execution.runSdk(() => Promise.resolve(bot.look?.(targetYaw, pitch, true))),
       execution.signal,
       () => {
         lookInvoked = true;
@@ -1441,7 +1441,21 @@ export async function executeWalkWaypoints(
     firstLength
   );
   if (preflightProblem !== null) {
-    reject(preflightProblem, `the first waypoint is not safely reachable: ${preflightProblem}`);
+    const feetBlock = blockNameAt(bot, {
+      x: Math.floor(start.x),
+      y: Math.floor(start.y + 0.05),
+      z: Math.floor(start.z),
+    });
+    const inWater =
+      (isRecord(bot.entity) && bot.entity.isInWater === true) ||
+      feetBlock === "water";
+    const waterNote = inWater
+      ? '; body is in water (land movement requires dry footing — use move.swim with mode "surface", "water_point", or "dry_shore")'
+      : "";
+    reject(
+      preflightProblem,
+      `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}`
+    );
   }
 
   const requestedWaypoints = Object.freeze(
@@ -1847,10 +1861,10 @@ export async function executeWalkWaypoints(
       const desiredYaw = Math.atan2(-vx, -vz);
       if (Math.abs(normalizeYaw(desiredYaw - lastLookYaw)) > 0.08) {
         lastLookYaw = desiredYaw;
-        // Non-blocking smooth steering keeps the 25ms waypoint loop responsive
-        // without freezing mid-turn or jittering on sub-degree offsets.
+        // Instant steering avoids Mineflayer's multi-tick smooth-look loop
+        // fighting the 25ms waypoint loop or stalling physics ticks.
         void Promise.resolve(
-          execution.runSdk(() => Promise.resolve(bot.look?.(desiredYaw, 0, false)))
+          execution.runSdk(() => Promise.resolve(bot.look?.(desiredYaw, 0, true)))
         ).catch(() => undefined);
       }
     }

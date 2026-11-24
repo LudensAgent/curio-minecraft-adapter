@@ -435,3 +435,67 @@ test("malformed event inputs are dropped and missing metadata stays null", async
   bot.emit("end");
   await closing;
 });
+
+test("breath emits low-oxygen health_changed fast_wakeup facts while high oxygen stays silent", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  const initialized = adapter.initialize();
+  const bot = transport.bots[0];
+  Object.assign(bot, { health: 20, food: 20, oxygenLevel: 20 });
+  bot.emit("spawn");
+  await initialized;
+
+  // High oxygen drops (> 10) must not spam events.
+  Object.assign(bot, { oxygenLevel: 15 });
+  bot.emit("breath");
+  assert.equal(source.events.length, 1);
+
+  // Entering low oxygen (<= 10) emits a high-urgency health_changed signal.
+  Object.assign(bot, { oxygenLevel: 9 });
+  bot.emit("breath");
+  // Duplicate oxygen value does not spam.
+  bot.emit("breath");
+  assert.equal(source.events.length, 2);
+  assert.deepEqual(source.events[1]?.facts, {
+    type: "player.health_changed",
+    health: 20,
+    food: 20,
+    previousHealth: 20,
+    previousFood: 20,
+    oxygen: 9,
+    previousOxygen: 15,
+  });
+
+  // First health drop after spawn carries previousHealth from spawn baseline.
+  Object.assign(bot, { health: 18, oxygenLevel: 0 });
+  bot.emit("health");
+  assert.equal(source.events.length, 3);
+  assert.deepEqual(source.events[2]?.facts, {
+    type: "player.health_changed",
+    health: 18,
+    food: 20,
+    previousHealth: 20,
+    previousFood: 20,
+    oxygen: 0,
+    previousOxygen: 9,
+  });
+
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const lowO2Signal = normalizer.normalize(source.events[1]);
+  assert.ok(lowO2Signal && !Array.isArray(lowO2Signal));
+  assert.equal(lowO2Signal.urgency, "high");
+  assert.equal(lowO2Signal.handlingHint, "fast_wakeup");
+  assert.equal(lowO2Signal.coalesceKey, "player.oxygen_low");
+
+  const hpDropSignal = normalizer.normalize(source.events[2]);
+  assert.ok(hpDropSignal && !Array.isArray(hpDropSignal));
+  assert.equal(hpDropSignal.urgency, "high");
+  assert.equal(hpDropSignal.handlingHint, "fast_wakeup");
+  assert.equal(hpDropSignal.coalesceKey, "player.health_decreased");
+
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});

@@ -479,3 +479,55 @@ test("approach notes vertical offset when horizontal near-arrival succeeds at a 
   assert.match(result.summary, /position=0\.5,64\.0,0\.5/);
   assert.match(result.summary, /vertical offset to target\.y=74 is \+10\.0 blocks/);
 });
+
+test("approach water hint reads self.in_water and swim detects y+1 ceiling & hints nearby targets", async () => {
+  const wetBody = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    blockAt: (_x, y) => (y === 62 ? "water" : y <= 61 ? "stone" : "air"),
+  });
+  const failedApproach = await capabilities(wetBody, {
+    navigation: stubNavigation(wetBody, {
+      status: "NO_PATH",
+      stopReason: "no_path",
+    }),
+  }).approach({
+    delegationId: "approach-wet",
+    target: { kind: "cell", position: { x: 5, y: 64, z: 0 } },
+  });
+  assert.match(failedApproach.summary, /move\.swim/);
+
+  const ceilingBody = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    oxygen: 8,
+    blockAt: (x, y, z) => {
+      if (x === 0 && y === 62 && z === 0) return "water";
+      if (x === 0 && y === 63 && z === 0) return "stone";
+      return y <= 61 ? "stone" : "air";
+    },
+  });
+  const ceilingResult = await capabilities(ceilingBody).swim({
+    mode: "surface",
+    maxActions: 2,
+    maxDurationMs: 1000,
+  });
+  assert.equal(ceilingResult.status, "blocked");
+  assert.equal(ceilingResult.stopReason, "ceiling_blocked");
+
+  const shoreBody = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    blockAt: (x, y) => {
+      if (x === 0 && y === 62) return "water";
+      if (x === 2 && y === 62) return "stone";
+      return y <= 61 ? "stone" : "air";
+    },
+  });
+  const missingTarget = await capabilities(shoreBody).swim({
+    mode: "dry_shore",
+  } as Parameters<ReturnType<typeof capabilities>["swim"]>[0]);
+  assert.equal(missingTarget.status, "rejected");
+  assert.match(missingTarget.summary, /requires a target/);
+  assert.match(missingTarget.summary, /observed nearby dry_shore/);
+});
