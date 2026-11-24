@@ -665,3 +665,88 @@ test("use_item_hold closes a stale open window when cursor is empty and rejects 
     await adapter.shutdown();
   });
 });
+
+test("use_item rejects pickaxes/swords on blocks, hoes on non-tillable blocks, and consumables on self before markStarted, and hints block.mine/block.place on no-effect block use", async (t) => {
+  for (const tc of [
+    {
+      label: "iron_pickaxe on stone rejects not_block_usable",
+      item: "iron_pickaxe",
+      blockName: "stone",
+      expectedStopReason: "not_block_usable",
+      expectedHint: /block\.mine/,
+    },
+    {
+      label: "iron_sword on cobblestone rejects not_block_usable",
+      item: "iron_sword",
+      blockName: "cobblestone",
+      expectedStopReason: "not_block_usable",
+      expectedHint: /block\.mine/,
+    },
+    {
+      label: "wooden_hoe on stone rejects not_tillable",
+      item: "wooden_hoe",
+      blockName: "stone",
+      expectedStopReason: "not_tillable",
+      expectedHint: /dirt, grass_block/,
+    },
+  ] as const) {
+    await t.test(tc.label, async () => {
+      const targetPos = { x: 2, y: 63, z: 0 };
+      const transport = useTransport({
+        items: [{ name: tc.item, count: 1, slot: 36 }],
+        blocks: [block(tc.blockName, targetPos)],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.useItem({
+        item: tc.item,
+        inventorySlot: 36,
+        target: { kind: "block", position: targetPos },
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, tc.expectedStopReason);
+      assert.match(result.summary, tc.expectedHint);
+      assert.equal(methods(bot).includes("activateBlock"), false);
+      await adapter.shutdown();
+    });
+  }
+
+  await t.test("apple on self rejects requires_continuous_hold before activateItem", async () => {
+    const transport = useTransport({
+      items: [{ name: "apple", count: 2, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.useItem({
+      item: "apple",
+      inventorySlot: 36,
+      target: { kind: "self" },
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "requires_continuous_hold");
+    assert.match(result.summary, /item\.use_hold/);
+    assert.equal(methods(bot).includes("activateItem"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("cobblestone on stone with no effect observed includes block.mine and block.place hint", async () => {
+    const targetPos = { x: 2, y: 63, z: 0 };
+    const transport = useTransport({
+      items: [{ name: "cobblestone", count: 4, slot: 36 }],
+      blocks: [block("stone", targetPos)],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.activateBlockConsumes = false;
+    const result = await adapter.actions.useItem({
+      item: "cobblestone",
+      inventorySlot: 36,
+      target: { kind: "block", position: targetPos },
+    });
+    assert.equal(result.status, "unknown", result.summary);
+    assert.equal(result.stopReason, "effect_unconfirmed");
+    assert.match(result.summary, /block\.mine/);
+    assert.match(result.summary, /block\.place/);
+    await adapter.shutdown();
+  });
+});

@@ -4602,6 +4602,14 @@ function resolveFluidPourTarget(
   return openFaces[0]!;
 }
 
+const TILLABLE_BLOCKS: ReadonlySet<string> = new Set([
+  "dirt",
+  "grass_block",
+  "dirt_path",
+  "coarse_dirt",
+  "rooted_dirt",
+]);
+
 const CONSUMABLE_FOOD_OR_DRINK_ITEMS: ReadonlySet<string> = new Set([
   "apple", "baked_potato", "beef", "beetroot", "beetroot_soup", "bread",
   "carrot", "chicken", "chorus_fruit", "cod", "cooked_beef", "cooked_chicken",
@@ -4626,6 +4634,12 @@ export async function executeUseItem(
   const target = request.target;
   if (!isRecord(target) || (target.kind !== "self" && target.kind !== "block")) {
     reject("invalid_input", "target must be self or a block target");
+  }
+  if (target.kind === "self" && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(request.item)) {
+    reject(
+      "requires_continuous_hold",
+      `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief item.use does not consume it (use item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
+    );
   }
   const { bot } = execution;
   let block: unknown = null;
@@ -4700,16 +4714,30 @@ export async function executeUseItem(
         reject("unsupported", "the transport does not support block use");
       }
       if (
-        request.item.endsWith("_hoe") &&
-        (name === "dirt" || name === "grass_block" || name === "dirt_path")
+        request.item.endsWith("_pickaxe") ||
+        request.item.endsWith("_sword")
       ) {
-        const abovePos = { x: position.x, y: position.y + 1, z: position.z };
-        const aboveRead = readBlock(bot, abovePos);
-        if (aboveRead.status === "observed" && isSolidFluidSupport(aboveRead)) {
+        reject(
+          "not_block_usable",
+          `${request.item} does not break or alter blocks via item.use (right-click); use block.mine to break blocks or interact for interactive blocks`
+        );
+      }
+      if (request.item.endsWith("_hoe")) {
+        if (!TILLABLE_BLOCKS.has(name)) {
           reject(
-            "blocked_above",
-            `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${blockNameOf(aboveRead.block) ?? "solid"}; clear it first`
+            "not_tillable",
+            `cannot till ${name} at (${cellKey(position)}) with ${request.item}: hoes only till dirt, grass_block, dirt_path, coarse_dirt, or rooted_dirt (use block.mine to break blocks)`
           );
+        }
+        if (name === "dirt" || name === "grass_block" || name === "dirt_path") {
+          const abovePos = { x: position.x, y: position.y + 1, z: position.z };
+          const aboveRead = readBlock(bot, abovePos);
+          if (aboveRead.status === "observed" && isSolidFluidSupport(aboveRead)) {
+            reject(
+              "blocked_above",
+              `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${blockNameOf(aboveRead.block) ?? "solid"}; clear it first`
+            );
+          }
         }
       }
     }
@@ -4999,8 +5027,14 @@ export async function executeUseItem(
     !changed && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(request.item)
       ? `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief use_item does not consume it (continuous hold is supported by item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
       : null;
+  const blockActivationHint =
+    !changed && consumableHoldHint === null && block !== null && targetKnown && interrupted === null && sdkError === null
+      ? "item.use performs right-click activation on an existing block; to break a block use block.mine, and to place a block use block.place"
+      : null;
   if (consumableHoldHint !== null) {
     diagnostics.push(consumableHoldHint);
+  } else if (blockActivationHint !== null) {
+    diagnostics.push(blockActivationHint);
   }
   return Object.freeze({
     status,
@@ -5040,7 +5074,9 @@ export async function executeUseItem(
       ? `use_item ${request.item} had an observed effect on ${targetKey}`
       : consumableHoldHint !== null
         ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${consumableHoldHint})`
-        : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
+        : blockActivationHint !== null
+          ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${blockActivationHint})`
+          : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
   });
 }
 
