@@ -1325,3 +1325,163 @@ test("item.toss reports terminal slot_refilled/failed on synced refill instead o
     await adapter.shutdown();
   });
 });
+
+test("item.toss closes a stale open merchant window for player-slot tosses and rejects cursor_occupied without closing", async (t) => {
+  await t.test("stale open merchant window with empty cursor is closed before tossing from player inventory", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("gravel", 15, 30, 13)],
+      entities: [
+        {
+          id: 19,
+          name: "wandering_trader",
+          type: "mob",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+          height: 1.95,
+        },
+      ],
+    });
+    await bot.openEntity(bot.entities[19]!);
+    assert.equal(bot.currentWindow?.type, "minecraft:merchant");
+    const origClick = bot.clickWindow.bind(bot);
+    bot.clickWindow = async (slot, mouseButton, mode) => {
+      if (bot.currentWindow?.type === "minecraft:merchant") {
+        throw new TypeError("Cannot read properties of undefined (reading 'tradeDisabled')");
+      }
+      return origClick(slot, mouseButton, mode);
+    };
+
+    const result = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 30 },
+      count: 15,
+      item: { name: "gravel" },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.currentWindow, null);
+    assert.equal(bot.inventory.slots[30], null);
+    await adapter.shutdown();
+  });
+
+  await t.test("open merchant window with occupied cursor rejects cursor_occupied and preserves window", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("gravel", 15, 30, 13)],
+      entities: [
+        {
+          id: 19,
+          name: "wandering_trader",
+          type: "mob",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+          height: 1.95,
+        },
+      ],
+    });
+    const win = await bot.openEntity(bot.entities[19]!);
+    win.selectedItem = item("emerald", 4, -1, 388);
+
+    const result = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 30 },
+      count: 15,
+      item: { name: "gravel" },
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "cursor_occupied");
+    assert.match(result.summary, /emerald x4/);
+    assert.equal(bot.currentWindow, win, "must not close window while cursor holds items");
+    assert.equal(win.selectedItem?.name, "emerald");
+    await adapter.shutdown();
+  });
+});
+
+test("item.transfer and item.merge reject window-namespace calls without an open container and invalid player crafting/result destinations before clicking", async (t) => {
+  await t.test("item.transfer with window:0 and no open container rejects no_container_open with zero clicks", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("cobblestone", 64, 41, 4)],
+    });
+    const result = await adapter.actions.transfer({
+      source: { namespace: "player", slot: 41 },
+      destination: { namespace: "window", slot: 0 },
+      count: 64,
+      item: { name: "cobblestone" },
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "no_container_open");
+    assert.match(result.summary, /container: \{ position, expectedBlock \}/);
+    assert.equal(bot.inventory.selectedItem, null);
+    assert.equal(bot.calls.filter((c) => c.method === "clickWindow").length, 0);
+    await adapter.shutdown();
+  });
+
+  await t.test("item.transfer into player inventory crafting result (player:0) or grid/armor (player:1..8) rejects before clicking", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("cobblestone", 64, 41, 4)],
+    });
+    const toResult = await adapter.actions.transfer({
+      source: { namespace: "player", slot: 41 },
+      destination: { namespace: "player", slot: 0 },
+      count: 64,
+    });
+    assert.equal(toResult.status, "rejected", toResult.summary);
+    assert.equal(toResult.stopReason, "output_only_slot");
+    assert.equal(bot.inventory.selectedItem, null);
+
+    const toGrid = await adapter.actions.transfer({
+      source: { namespace: "player", slot: 41 },
+      destination: { namespace: "player", slot: 1 },
+      count: 64,
+    });
+    assert.equal(toGrid.status, "rejected", toGrid.summary);
+    assert.equal(toGrid.stopReason, "invalid_destination_slot");
+    assert.equal(bot.inventory.selectedItem, null);
+    assert.equal(bot.calls.filter((c) => c.method === "clickWindow").length, 0);
+    await adapter.shutdown();
+  });
+
+  await t.test("item.merge with window-namespace destination and no open container rejects no_container_open before clicking", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("dirt", 16, 20, 3)],
+    });
+    const result = await adapter.actions.merge({
+      sources: [{ namespace: "player", slot: 20 }],
+      destination: { namespace: "window", slot: 0 },
+      item: { name: "dirt" },
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "no_container_open");
+    assert.equal(bot.calls.filter((c) => c.method === "clickWindow").length, 0);
+    await adapter.shutdown();
+  });
+});
+
+test("window.click rejects unsupported mode 3 before clicking and surfaces empty-cursor guidance on mode 4 with occupied cursor", async (t) => {
+  await t.test("mode 3 rejects unsupported_click_mode without invoking clickWindow", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("gravel", 15, 19, 13)],
+    });
+    const result = await adapter.actions.windowClick({
+      slot: { namespace: "player", slot: 19 },
+      button: 0,
+      mode: 3,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "unsupported_click_mode");
+    assert.match(result.summary, /mode 3/);
+    assert.equal(bot.calls.filter((c) => c.method === "clickWindow").length, 0);
+    await adapter.shutdown();
+  });
+
+  await t.test("mode 4 with occupied cursor notes that mode 4 requires an empty cursor", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("dirt", 4, 12, 3)],
+    });
+    (bot.inventory as { selectedItem: FakeItem | null }).selectedItem = item("dirt", 4, -1, 3);
+    const result = await adapter.actions.windowClick({
+      slot: { namespace: "player", slot: 12 },
+      button: 0,
+      mode: 4,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.match(result.summary, /mode 4 drop does not act while cursor is occupied/);
+    await adapter.shutdown();
+  });
+});

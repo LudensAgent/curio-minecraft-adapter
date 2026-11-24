@@ -407,3 +407,73 @@ test("equip waits briefly for the destination slot to catch up", async () => {
   assert.equal((bot.inventory.slots[45] as { name?: string } | null)?.name, "shield");
   await adapter.shutdown();
 });
+
+test("equip closes a stale open window when cursor is empty and rejects cursor_occupied when cursor holds an item", async (t) => {
+  await t.test("stale open merchant window with empty cursor is closed before equip", async () => {
+    const transport = createActionTransport({
+      items: [{ name: "wheat", count: 8, slot: 25 }],
+      entities: [
+        {
+          id: 19,
+          name: "wandering_trader",
+          type: "mob",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+          height: 1.95,
+        },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    await bot.openEntity(bot.entities[19]!);
+    assert.notEqual(bot.currentWindow, null);
+    const origEquip = bot.equip.bind(bot);
+    bot.equip = async (targetItem, destination) => {
+      assert.equal(bot.currentWindow, null, "equip must close stale currentWindow first");
+      return origEquip(targetItem, destination);
+    };
+
+    const result = await adapter.actions.equip({
+      item: "wheat",
+      destination: "hand",
+      inventorySlot: 25,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.currentWindow, null);
+    assert.equal(bot.heldItem?.name, "wheat");
+    await adapter.shutdown();
+  });
+
+  await t.test("open window with occupied cursor rejects cursor_occupied and preserves window and cursor", async () => {
+    const transport = createActionTransport({
+      items: [{ name: "wheat", count: 8, slot: 25 }],
+      entities: [
+        {
+          id: 19,
+          name: "wandering_trader",
+          type: "mob",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+          height: 1.95,
+        },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const win = await bot.openEntity(bot.entities[19]!);
+    win.selectedItem = { name: "emerald", count: 3, slot: -1 };
+
+    const result = await adapter.actions.equip({
+      item: "wheat",
+      destination: "hand",
+      inventorySlot: 25,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "cursor_occupied");
+    assert.match(result.summary, /emerald x3/);
+    assert.equal(bot.currentWindow, win, "must not close window while cursor holds items");
+    assert.equal(win.selectedItem?.name, "emerald");
+    assert.equal(methods(bot).includes("equip"), false);
+    await adapter.shutdown();
+  });
+});

@@ -3601,6 +3601,77 @@ function reusableHeld(
   return true;
 }
 
+async function ensureNoOpenContainerWindow(
+  execution: MinecraftActionExecution,
+  operation: string
+): Promise<boolean> {
+  const bot = execution.bot;
+  const active = bot.currentWindow ?? bot.inventory;
+  if (
+    isRecord(active) &&
+    "selectedItem" in active &&
+    active.selectedItem !== null &&
+    active.selectedItem !== undefined
+  ) {
+    const held = active.selectedItem;
+    const heldName =
+      isRecord(held) && typeof held.name === "string" && held.name.length > 0
+        ? held.name
+        : null;
+    const heldCount =
+      isRecord(held) && typeof held.count === "number" && Number.isFinite(held.count)
+        ? held.count
+        : null;
+    const heldText =
+      heldName !== null
+        ? `${heldName}${heldCount !== null ? ` x${heldCount}` : ""}`
+        : "items";
+    reject(
+      "cursor_occupied",
+      `the window cursor holds ${heldText}; clear the cursor via window.click onto an empty player slot before ${operation}`
+    );
+  }
+  const open = bot.currentWindow;
+  if (open === null || open === undefined) return false;
+  let invoked = false;
+  let closeError: unknown = null;
+  if (typeof bot.closeWindow === "function") {
+    try {
+      await raceWithSignal(
+        () => execution.runSdk(() => Promise.resolve(bot.closeWindow?.(open))),
+        execution.signal,
+        () => {
+          invoked = true;
+        }
+      );
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) throw error;
+      closeError = error;
+    }
+  } else if (isRecord(open) && typeof open.close === "function") {
+    try {
+      await raceWithSignal(
+        () => execution.runSdk(() => Promise.resolve((open.close as () => unknown)())),
+        execution.signal,
+        () => {
+          invoked = true;
+        }
+      );
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) throw error;
+      closeError = error;
+    }
+  }
+  if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
+    const detail = closeError === null ? "" : ` (${describeError(closeError)})`;
+    reject(
+      "window_already_open",
+      `a container window is already open and could not be closed before ${operation}${detail}`
+    );
+  }
+  return invoked;
+}
+
 async function prepareHeldItem(
   execution: MinecraftActionExecution,
   itemName: string | null,
@@ -3624,10 +3695,33 @@ async function prepareHeldItem(
   if (itemName === null) {
     const before = handReadback(bot);
     if (!before.known) reject("hand_unreadable", "the main hand cannot be read");
-    if (before.item !== null) {
-      if (typeof bot.unequip !== "function") {
-        reject("empty_hand_unavailable", "the transport cannot empty the main hand");
+    if (before.item !== null && typeof bot.unequip !== "function") {
+      reject("empty_hand_unavailable", "the transport cannot empty the main hand");
+    }
+    try {
+      if (
+        await ensureNoOpenContainerWindow(
+          execution,
+          before.item !== null ? "emptying the main hand" : "preparing the main hand"
+        )
+      ) {
+        preparedWrite = true;
       }
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) {
+        return {
+          kind: "outcome",
+          outcome: preparationInterrupted(
+            execution,
+            null,
+            true,
+            "the interaction was interrupted while closing an open window"
+          ),
+        };
+      }
+      throw error;
+    }
+    if (before.item !== null) {
       let invoked = false;
       try {
         await raceWithSignal(
@@ -3644,7 +3738,7 @@ async function prepareHeldItem(
             outcome: preparationInterrupted(
               execution,
               null,
-              invoked,
+              preparedWrite || invoked,
               "the interaction was interrupted while the hand was being emptied"
             ),
           };
@@ -3659,12 +3753,12 @@ async function prepareHeldItem(
             execution,
             null,
             after.known,
-            invoked,
+            preparedWrite || invoked,
             "the main hand could not be confirmed empty"
           ),
         };
       }
-      preparedWrite = invoked;
+      preparedWrite = preparedWrite || invoked;
     }
     return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
   }
@@ -3694,6 +3788,24 @@ async function prepareHeldItem(
 
   const read = handReadback(bot);
   if (!read.known) reject("hand_unreadable", "the main hand cannot be read");
+  try {
+    if (await ensureNoOpenContainerWindow(execution, "preparing the held item")) {
+      preparedWrite = true;
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      return {
+        kind: "outcome",
+        outcome: preparationInterrupted(
+          execution,
+          itemName,
+          true,
+          "the interaction was interrupted while closing an open window"
+        ),
+      };
+    }
+    throw error;
+  }
   const held = read.item;
   if (held !== null && held.name === itemName) {
     if (slot === undefined || target === null) {
@@ -3775,7 +3887,7 @@ async function prepareHeldItem(
         outcome: preparationInterrupted(
           execution,
           itemName,
-          invoked,
+          preparedWrite || invoked,
           "the interaction was interrupted while the item was being equipped"
         ),
       };
@@ -3804,7 +3916,7 @@ async function prepareHeldItem(
         execution,
         itemName,
         confirmed.known,
-        invoked,
+        preparedWrite || invoked,
         `${itemName} was not confirmed in the main hand`,
         unconfirmedStopReason
       ),
@@ -3821,7 +3933,7 @@ async function prepareHeldItem(
           execution,
           itemName,
           true,
-          invoked,
+          preparedWrite || invoked,
           `${itemName} was confirmed in the hand but the source slot still reports it`,
           unconfirmedStopReason
         ),
@@ -3831,7 +3943,7 @@ async function prepareHeldItem(
   return {
     kind: "ready",
     resourceBefore: countSignature(bot),
-    preparedWrite: invoked,
+    preparedWrite: preparedWrite || invoked,
   };
 }
 
@@ -4109,7 +4221,7 @@ export async function executeInteract(
       summary: blockChanged
         ? `interact changed ${name} at (${cellKey(position)})`
         : windowOpened
-          ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / container.transfer directly for station operations)`
+          ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with container: { position, expectedBlock } directly for station operations)`
           : `interact returned without an observed change at (${cellKey(position)})`,
     });
   }
@@ -4187,6 +4299,7 @@ export async function executeInteract(
     });
   }
 
+  const beforeWindow = bot.currentWindow ?? null;
   let interrupted: string | null = null;
   let sdkError: unknown = null;
   let activateEntityInvoked = false;
@@ -4204,11 +4317,14 @@ export async function executeInteract(
     else sdkError = error;
   }
 
-  let inventoryChanged = false;
   try {
-    inventoryChanged = await waitForCondition(
+    await waitForCondition(
       execution,
       () => {
+        const currentWindow = bot.currentWindow ?? null;
+        if (currentWindow !== null && currentWindow !== beforeWindow) {
+          return true;
+        }
         const now = countSignature(bot);
         return inventorySignature(now) !== inventorySignature(prepared.resourceBefore);
       },
@@ -4218,8 +4334,42 @@ export async function executeInteract(
     if (!(error instanceof MinecraftActionInterruption)) throw error;
     interrupted ??= interruptionCause(execution);
   }
+  const openedWindow = bot.currentWindow ?? null;
+  const windowOpened = openedWindow !== null && openedWindow !== beforeWindow;
+  const openedWindowType =
+    windowOpened &&
+    isRecord(openedWindow) &&
+    typeof openedWindow.type === "string" &&
+    openedWindow.type.length > 0
+      ? openedWindow.type
+      : null;
+  let windowClosed = false;
+  if (
+    windowOpened &&
+    !(
+      isRecord(openedWindow) &&
+      "selectedItem" in openedWindow &&
+      openedWindow.selectedItem !== null &&
+      openedWindow.selectedItem !== undefined
+    ) &&
+    typeof bot.closeWindow === "function"
+  ) {
+    try {
+      execution.runCleanup(["close_window"], () =>
+        bot.closeWindow?.(openedWindow)
+      );
+      windowClosed = bot.currentWindow === null || bot.currentWindow === undefined;
+    } catch {
+      // Best-effort cleanup so subsequent equip/toss/station calls are not blocked.
+    }
+  }
   const afterItems = countSignature(bot);
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
+  const inventoryChanged =
+    prepared.resourceBefore !== null &&
+    afterItems !== null &&
+    inventorySignature(afterItems) !== inventorySignature(prepared.resourceBefore);
+  const changed = inventoryChanged || windowOpened;
   const stillPresent = findEntity(bot, entityId);
   const observedEffects = Object.freeze([
     observedBefore,
@@ -4229,6 +4379,17 @@ export async function executeInteract(
             kind: "entity.present",
             target: `entity:${entityId}`,
             observed: null,
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
+      : []),
+    ...(windowOpened
+      ? [
+          Object.freeze({
+            kind: "window.opened",
+            target: `entity:${entityId}`,
+            observed: openedWindowType ?? "window",
             source: "readback" as const,
             observedAt: execution.now(),
           }),
@@ -4246,16 +4407,20 @@ export async function executeInteract(
         ]
       : []),
   ]);
-  const effectsKnown = prepared.resourceBefore !== null && afterItems !== null;
+  const effectsKnown = windowOpened || (prepared.resourceBefore !== null && afterItems !== null);
   const status = !effectsKnown
     ? "unknown"
-    : inventoryChanged
+    : changed
       ? "completed"
       : interrupted !== null
         ? "cancelled"
         : sdkError !== null
           ? "failed"
           : "unknown";
+  const isMerchant =
+    openedWindowType === "minecraft:merchant" ||
+    name === "villager" ||
+    name === "wandering_trader";
   return Object.freeze({
     status,
     sdkOutcome: activateEntityInvoked
@@ -4265,25 +4430,35 @@ export async function executeInteract(
           ? "returned"
           : "unknown"
       : "not_invoked",
-    observedOutcome: !effectsKnown ? "unknown" : inventoryChanged ? "confirmed" : "not_observed",
+    observedOutcome: !effectsKnown ? "unknown" : changed ? "confirmed" : "not_observed",
     stopReason: !effectsKnown
       ? "readback_unknown"
-      : inventoryChanged
+      : changed
         ? null
         : interrupted ?? (sdkError === null ? "effect_unconfirmed" : "sdk_error"),
     expectedEffects: Object.freeze(expectedEffects),
     observedEffects,
     effectsKnown,
-    attribution: inventoryChanged ? "observed_but_unattributed" : "not_observed",
-    diagnostics: inventoryChanged ? afterEffectNote(interrupted, sdkError) : undefined,
+    attribution:
+      windowOpened && !inventoryChanged
+        ? "exact_target_effect"
+        : inventoryChanged
+          ? "observed_but_unattributed"
+          : "not_observed",
+    diagnostics: changed ? afterEffectNote(interrupted, sdkError) : undefined,
     evidenceRefs: Object.freeze([
       `readback:${execution.actionId}:entity_before`,
       `readback:${execution.actionId}:inventory_after`,
+      ...(windowOpened ? [`readback:${execution.actionId}:window_after`] : []),
     ]),
     resourceChanges,
-    summary: inventoryChanged
-      ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}`
-      : `interact returned without an observed effect on entity ${entityId}`,
+    summary: windowOpened
+      ? `interact opened ${openedWindowType ?? "entity"} window on entity ${entityId} ${
+          windowClosed ? "and closed it" : "(window remains open)"
+        }${isMerchant ? " (use trade.offer directly to inspect or execute trades)" : ""}`
+      : inventoryChanged
+        ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}`
+        : `interact returned without an observed effect on entity ${entityId}`,
   });
 }
 
@@ -5370,6 +5545,7 @@ export async function executeEquip(
   let interrupted: string | null = null;
   let equipInvoked = false;
   try {
+    await ensureNoOpenContainerWindow(execution, "equipping");
     await raceWithSignal(
       () =>
         execution.runSdk(() =>
@@ -5381,6 +5557,9 @@ export async function executeEquip(
       }
     );
   } catch (error) {
+    if (error instanceof MinecraftActionRejection) {
+      throw error;
+    }
     if (error instanceof MinecraftActionInterruption) {
       interrupted = interruptionCause(execution);
     } else {

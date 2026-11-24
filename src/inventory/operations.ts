@@ -361,6 +361,49 @@ function containerAccepts(type: string): boolean {
   return CONTAINER_WINDOW_TYPES.has(type);
 }
 
+function validateContainerWindowNeeded(
+  execution: MinecraftActionExecution,
+  hasContainerArg: boolean,
+  refs: readonly MinecraftWindowSlotRef[]
+): void {
+  if (
+    !hasContainerArg &&
+    (execution.bot.currentWindow === null || execution.bot.currentWindow === undefined) &&
+    refs.some((ref) => ref.namespace === "window")
+  ) {
+    reject(
+      "no_container_open",
+      'no container window is currently open for namespace "window" slots; pass container: { position, expectedBlock } to open a chest/barrel/station, or use namespace "player" for player inventory slots'
+    );
+  }
+}
+
+function validateTransferDestination(
+  execution: MinecraftActionExecution,
+  transaction: WindowTransaction,
+  resolvedDestination: number
+): void {
+  if (
+    transaction.initial.craftingResultSlot >= 0 &&
+    resolvedDestination === transaction.initial.craftingResultSlot
+  ) {
+    reject(
+      "output_only_slot",
+      "the destination slot is an output-only crafting/result slot and cannot accept items"
+    );
+  }
+  if (
+    transaction.window === execution.bot.inventory &&
+    resolvedDestination < transaction.initial.inventoryStart
+  ) {
+    const end = Math.max(transaction.initial.inventoryStart, transaction.initial.inventoryEnd - 1);
+    reject(
+      "invalid_destination_slot",
+      `destination slot ${resolvedDestination} is a crafting or armor slot on the player inventory; use player slots ${transaction.initial.inventoryStart}-${end} for storage, item.equip for armor, or pass container: { position, expectedBlock } for a container`
+    );
+  }
+}
+
 // ------------------------------------------------------------------ transfer
 
 export async function executeWindowClick(
@@ -368,6 +411,18 @@ export async function executeWindowClick(
   request: MinecraftWindowClickActionRequest,
   context: MinecraftWindowContext
 ): Promise<MinecraftActionOutcome> {
+  if (request.mode === 3) {
+    reject(
+      "unsupported_click_mode",
+      "window.click mode 3 (middle-click clone) is not supported with button 0/1 in survival mode; use mode 0 (pickup/place), 1 (shift-click), 2 (hotbar swap), or 4 (drop with empty cursor: button 0=one, button 1=stack, or use item.toss)"
+    );
+  }
+  if (request.mode !== 0 && request.mode !== 1 && request.mode !== 2 && request.mode !== 4) {
+    reject("invalid_input", "window.click mode must be 0, 1, 2, or 4");
+  }
+  if (request.button !== 0 && request.button !== 1) {
+    reject("invalid_input", "window.click button must be 0 or 1");
+  }
   const transaction = requireWindowTransaction(execution, context);
   const index = transaction.resolve(request.slot);
   if (index === null) reject("slot_unavailable", "the slot is not addressable in this window");
@@ -399,6 +454,10 @@ export async function executeWindowClick(
   const after = transaction.itemAt(index);
   const cursor = transaction.cursor();
   const known = synced && after !== undefined && cursor !== undefined;
+  const mode4CursorNote =
+    request.mode === 4 && cursor !== undefined && cursor !== null
+      ? "; note: mode 4 drop does not act while cursor is occupied — click an empty slot with mode 0 first"
+      : "";
   return outcome({
     status: known ? "completed" : "unknown",
     sdkOutcome: "returned",
@@ -412,7 +471,7 @@ export async function executeWindowClick(
     ]),
     evidenceRefs: Object.freeze([`window:${transaction.initial.sessionId}:click`]),
     window: transaction.evidence(synced),
-    summary: `clicked ${slotRefKey(request.slot)} with button ${request.button} mode ${request.mode} (cursor: ${cursor === undefined ? "unknown" : describeCursor(cursor)})`,
+    summary: `clicked ${slotRefKey(request.slot)} with button ${request.button} mode ${request.mode} (cursor: ${cursor === undefined ? "unknown" : describeCursor(cursor)}${mode4CursorNote})`,
   });
 }
 
@@ -432,6 +491,10 @@ export async function executeTransfer(
   if (request.item !== undefined && (typeof request.item.name !== "string" || request.item.name.length === 0)) {
     reject("invalid_input", "item.name must be a non-empty string");
   }
+  validateContainerWindowNeeded(execution, request.container !== undefined, [
+    request.source,
+    request.destination,
+  ]);
   let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
   if (request.container !== undefined) {
     opened = await openContainer(execution, context, request.container, containerAccepts);
@@ -455,6 +518,7 @@ export async function executeTransfer(
       reject("destination_slot_unavailable", "the destination slot is not addressable");
     }
     if (resolvedSource === resolvedDestination) reject("invalid_input", "source and destination are the same slot");
+    validateTransferDestination(execution, transaction, resolvedDestination);
     const cursor = transaction.cursor();
     if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
     if (cursor !== null) {
@@ -643,6 +707,37 @@ export async function executeToss(
   if (!Number.isInteger(request.count) || request.count < 1 || request.count > MAX_TRANSFER_COUNT) {
     reject("invalid_input", `count must be an integer between 1 and ${MAX_TRANSFER_COUNT}`);
   }
+  // When tossing from the player inventory while a stale container/merchant
+  // window is open with an empty cursor, close that window first so the toss
+  // runs on window 0 instead of crashing inside a merchant/container window's
+  // clickWindow handler.
+  const bot = execution.bot;
+  if (
+    request.slot.namespace === "player" &&
+    bot.currentWindow !== null &&
+    bot.currentWindow !== undefined
+  ) {
+    const open = bot.currentWindow;
+    if (
+      isRecord(open) &&
+      "selectedItem" in open &&
+      open.selectedItem !== null &&
+      open.selectedItem !== undefined
+    ) {
+      const held = observedItemOf(open.selectedItem);
+      reject(
+        "cursor_occupied",
+        `the cursor must be empty before a toss (cursor holds ${describeCursor(held)})`
+      );
+    }
+    const closed = await closeIfActive(execution, open);
+    if (!closed && bot.currentWindow !== null && bot.currentWindow !== undefined) {
+      reject(
+        "window_already_open",
+        "a window is already open and could not be closed before tossing from player inventory"
+      );
+    }
+  }
   const transaction = requireWindowTransaction(execution, context);
   const index = transaction.resolve(request.slot);
   if (index === null) reject("slot_unavailable", "the slot is not addressable");
@@ -767,10 +862,10 @@ export async function executeToss(
         : [change(afterCursor.name, item.count, afterCursor.count)]
     ),
   });
-  const status = interrupted
-    ? "unknown"
-    : confirmed
-      ? "completed"
+  const status = confirmed
+    ? "completed"
+    : interrupted
+      ? "unknown"
       : observedUnchangedOrRefilled
         ? "failed"
         : "unknown";
@@ -837,6 +932,10 @@ export async function executeMerge(
   recordFact?: MinecraftContainerFactSink
 ): Promise<MinecraftActionOutcome> {
   if (request.sources.length === 0) reject("invalid_input", "at least one source slot is required");
+  validateContainerWindowNeeded(execution, request.container !== undefined, [
+    request.destination,
+    ...request.sources,
+  ]);
   let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
   if (request.container !== undefined) {
     opened = await openContainer(execution, context, request.container, containerAccepts);
@@ -855,6 +954,7 @@ export async function executeMerge(
     if (resolvedDestination === null) {
       reject("destination_slot_unavailable", "the destination slot is not addressable");
     }
+    validateTransferDestination(execution, transaction, resolvedDestination);
     const resolvedDestItem = transaction.itemAt(resolvedDestination);
     if (resolvedDestItem === undefined) {
       reject("destination_slot_unreadable", "the destination cannot be read");

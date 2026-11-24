@@ -588,3 +588,80 @@ test("use_item supports water and lava fluid scoop/pour and enforces fluid preco
     await adapter.shutdown();
   });
 });
+
+test("use_item_hold closes a stale open window when cursor is empty and rejects cursor_occupied when cursor holds an item", async (t) => {
+  await t.test("stale open merchant window with empty cursor is closed before equipping and holding item", async () => {
+    const transport = useTransport({
+      items: [{ name: "apple", count: 2, slot: 25 }],
+      entities: [
+        {
+          id: 19,
+          name: "wandering_trader",
+          type: "mob",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+          height: 1.95,
+        },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    await bot.openEntity(bot.entities[19]!);
+    assert.notEqual(bot.currentWindow, null);
+    const origEquip = bot.equip.bind(bot);
+    bot.equip = async (targetItem, destination) => {
+      assert.equal(bot.currentWindow, null, "prepareHeldItem must close stale currentWindow before equip");
+      await origEquip(targetItem, destination);
+      // Mirror real Mineflayer moving a main-inventory stack into a hotbar slot.
+      const moved = bot.items.find((entry) => entry.slot === targetItem.slot);
+      if (moved) {
+        bot.inventory.slots[targetItem.slot] = null;
+        moved.slot = 36;
+        bot.inventory.slots[36] = moved;
+        bot.heldItem = moved;
+      }
+    };
+
+    const result = await adapter.actions.useItemHold({
+      item: "apple",
+      inventorySlot: 25,
+      durationMs: 120,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.currentWindow, null);
+    await adapter.shutdown();
+  });
+
+  await t.test("open window with occupied cursor rejects cursor_occupied without closing window", async () => {
+    const transport = useTransport({
+      items: [{ name: "apple", count: 2, slot: 25 }],
+      entities: [
+        {
+          id: 19,
+          name: "wandering_trader",
+          type: "mob",
+          isValid: true,
+          position: { x: 1, y: 64, z: 0 },
+          height: 1.95,
+        },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const win = await bot.openEntity(bot.entities[19]!);
+    win.selectedItem = { name: "bread", count: 2, slot: -1 };
+
+    const result = await adapter.actions.useItemHold({
+      item: "apple",
+      inventorySlot: 25,
+      durationMs: 120,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "cursor_occupied");
+    assert.match(result.summary, /bread x2/);
+    assert.equal(bot.currentWindow, win);
+    assert.equal(methods(bot).includes("equip"), false);
+    assert.equal(methods(bot).includes("activateItem"), false);
+    await adapter.shutdown();
+  });
+});
