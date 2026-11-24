@@ -794,6 +794,18 @@ export async function executeMoveStep(
         onGround &&
         !safeSingleStepDown(bot, ahead, feet.y, aheadSupport)
       ) {
+        const aheadRead = readBlock(bot, ahead);
+        if (
+          (ahead.x !== feet.x || ahead.z !== feet.z) &&
+          aheadRead.status === "observed" &&
+          isSolid(aheadRead.block)
+        ) {
+          // A solid wall or 1-block step-up sitting above air (e.g. bridge
+          // curb or overhanging ledge block) is a solid obstacle, not a cliff.
+          stopFacts = moveStopFacts(bot, feet, ahead, aheadSupport);
+          stopReason = "blocked";
+          break;
+        }
         const overhangProblem =
           ahead.x === feet.x && ahead.z === feet.z
             ? groundedOverhangExitProblem(
@@ -1342,6 +1354,13 @@ function walkSafetyProblem(
   const support = readBlock(bot, { x: ahead.x, y: ahead.y - 1, z: ahead.z });
   if (support.status !== "observed") return "terrain_unknown";
   if (!isSolid(support.block)) {
+    if (
+      (ahead.x !== feet.x || ahead.z !== feet.z) &&
+      isSolid(aheadRead.block)
+    ) {
+      // A solid block ahead with air underneath is a wall/step obstacle, not a drop.
+      return "blocked";
+    }
     if (
       (allowStepDown ||
         (allowStepUp && ahead.x === feet.x && ahead.z === feet.z)) &&

@@ -1223,4 +1223,26 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     assert.equal(overshootRejected.stopReason, "edge");
     await cliffAdapter.shutdown();
   });
+
+  await t.test("flat walk toward a solid wall above air rejects with blocked rather than edge", async () => {
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 55, z: 0.5 },
+      blocks: [
+        block("stone", { x: 0, y: 54, z: 0 }),
+        block("air", { x: 0, y: 55, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("cobblestone", { x: 0, y: 55, z: 1 }),
+        block("air", { x: 0, y: 54, z: 1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 53, z: 1 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    await startActionAdapter(adapter, transport);
+    const result = await walkContinuation(adapter.actions, {
+      waypoints: [{ x: 0.5, y: 55, z: 1.5 }],
+      maxDurationMs: 2_000,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "blocked", result.summary);
+    await adapter.shutdown();
+  });
 });

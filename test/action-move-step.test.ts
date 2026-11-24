@@ -690,3 +690,31 @@ test("pillar_step and place_cell explain non-replaceable feet/target occupancy c
   assert.match(place.summary, /occupied by non-replaceable stone/);
   await adapter.shutdown();
 });
+
+test("move_step reports blocked (not edge) when ahead is a solid step or wall above air", async () => {
+  const transport = createActionTransport({
+    position: { x: -1164.5, y: 55, z: 391.5 },
+    blocks: [
+      block("stone", { x: -1165, y: 54, z: 391 }),
+      block("air", { x: -1165, y: 55, z: 391 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: -1165, y: 56, z: 391 }, { boundingBox: "empty", diggable: false }),
+      // Solid 1-block cobblestone step at (-1165, 55, 392) with air underneath at y=54
+      block("cobblestone", { x: -1165, y: 55, z: 392 }),
+      block("air", { x: -1165, y: 56, z: 392 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: -1165, y: 57, z: 392 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: -1165, y: 54, z: 392 }, { boundingBox: "empty", diggable: false }),
+      block("stone", { x: -1165, y: 53, z: 392 }),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.autoMove = false;
+  const result = await adapter.actions.moveStep({
+    direction: "S",
+    distance: 0.6,
+    maxDurationMs: 1_000,
+  });
+  assert.equal(result.stopReason, "blocked", result.summary);
+  assert.match(result.summary, /1-block step-up; move\.step is flat-only/, result.summary);
+  await adapter.shutdown();
+});
