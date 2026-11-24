@@ -628,6 +628,118 @@ interface Prismarine118LightColumn {
   getSkyLight?(pos: Vec3): unknown;
 }
 
+const PRISMARINE_118_SWAPPED_LIGHT_FN = new WeakMap<Function, boolean>();
+
+function isSwappedPrismarine118LightLoader(fn: Function): boolean {
+  const cached = PRISMARINE_118_SWAPPED_LIGHT_FN.get(fn);
+  if (cached !== undefined) return cached;
+  const swapped = String(fn).includes("readBuffer");
+  PRISMARINE_118_SWAPPED_LIGHT_FN.set(fn, swapped);
+  return swapped;
+}
+
+const BLOCK_CACHE_UNSET = Symbol("unset");
+
+interface SnapshotBlockCache {
+  readonly readRaw: (x: number, y: number, z: number) => unknown;
+  readonly readName: (x: number, y: number, z: number) => string | null;
+}
+
+/**
+ * Per-snapshot flat integer-indexed block cache centered at `(originX, originY, originZ)`.
+ * Covers dx/dz in [-9..9] and dy in [-4..6] with O(1) array indexing and zero
+ * string-key allocations, falling back to a packed-integer Map for farther
+ * entity-occlusion ray cells.
+ */
+function createSnapshotBlockCache(
+  bot: MinecraftSnapshotBotView,
+  originX: number,
+  originY: number,
+  originZ: number
+): SnapshotBlockCache {
+  const minX = originX - 9;
+  const minY = originY - 4;
+  const minZ = originZ - 9;
+  const spanXZ = 19;
+  const spanY = 11;
+  const strideY = spanXZ * spanXZ;
+  const rawGrid = new Array<unknown>(spanXZ * spanXZ * spanY).fill(BLOCK_CACHE_UNSET);
+  const nameGrid = new Array<string | null | undefined>(spanXZ * spanXZ * spanY);
+  const farRawCache = new Map<number, unknown>();
+  const farNameCache = new Map<number, string | null>();
+  const hasBlockAt = typeof bot.blockAt === "function";
+
+  const packFarKey = (x: number, y: number, z: number): number | null => {
+    const dx = x - originX + 512;
+    const dy = y - originY + 512;
+    const dz = z - originZ + 512;
+    if (dx < 0 || dx >= 1024 || dy < 0 || dy >= 1024 || dz < 0 || dz >= 1024) {
+      return null;
+    }
+    return dx + dz * 1024 + dy * 1_048_576;
+  };
+
+  const readRaw = (x: number, y: number, z: number): unknown => {
+    if (!hasBlockAt) return null;
+    const ix = x - minX;
+    const iy = y - minY;
+    const iz = z - minZ;
+    if (ix >= 0 && ix < spanXZ && iz >= 0 && iz < spanXZ && iy >= 0 && iy < spanY) {
+      const idx = ix + iz * spanXZ + iy * strideY;
+      const cached = rawGrid[idx];
+      if (cached !== BLOCK_CACHE_UNSET) return cached;
+      let raw: unknown = null;
+      try {
+        raw = bot.blockAt!(new Vec3(x, y, z));
+      } catch {
+        raw = null;
+      }
+      rawGrid[idx] = raw;
+      return raw;
+    }
+    const farKey = packFarKey(x, y, z);
+    if (farKey !== null && farRawCache.has(farKey)) {
+      return farRawCache.get(farKey);
+    }
+    let raw: unknown = null;
+    try {
+      raw = bot.blockAt!(new Vec3(x, y, z));
+    } catch {
+      raw = null;
+    }
+    if (farKey !== null) {
+      farRawCache.set(farKey, raw);
+    }
+    return raw;
+  };
+
+  const readName = (x: number, y: number, z: number): string | null => {
+    if (!hasBlockAt) return null;
+    const ix = x - minX;
+    const iy = y - minY;
+    const iz = z - minZ;
+    if (ix >= 0 && ix < spanXZ && iz >= 0 && iz < spanXZ && iy >= 0 && iy < spanY) {
+      const idx = ix + iz * spanXZ + iy * strideY;
+      const cached = nameGrid[idx];
+      if (cached !== undefined) return cached;
+      const name = blockNameOf(readRaw(x, y, z));
+      nameGrid[idx] = name;
+      return name;
+    }
+    const farKey = packFarKey(x, y, z);
+    if (farKey !== null && farNameCache.has(farKey)) {
+      return farNameCache.get(farKey) ?? null;
+    }
+    const name = blockNameOf(readRaw(x, y, z));
+    if (farKey !== null) {
+      farNameCache.set(farKey, name);
+    }
+    return name;
+  };
+
+  return { readRaw, readName };
+}
+
 /**
  * Work around prismarine-chunk 1.18+ `loadParsedLight`, which reads raw
  * 2048-byte Minecraft light nibble sections via `BitArray.readBuffer`
@@ -660,7 +772,7 @@ function readPrismarine118Light(
     !Array.isArray(c.blockLightSections) ||
     !Array.isArray(c.skyLightSections) ||
     typeof c.loadParsedLight !== "function" ||
-    !String(c.loadParsedLight).includes("readBuffer") ||
+    !isSwappedPrismarine118LightLoader(c.loadParsedLight) ||
     typeof c.getBlockLight !== "function" ||
     typeof c.getSkyLight !== "function"
   ) {
@@ -727,16 +839,21 @@ function readRawCellLight(
   bot: MinecraftSnapshotBotView,
   x: number,
   y: number,
-  z: number
+  z: number,
+  blockCache?: SnapshotBlockCache
 ): { readonly blockLight: number | null; readonly skyLight: number | null } | null {
   const unswapped = readPrismarine118Light(bot, x, y, z);
   if (unswapped !== null) return unswapped;
   if (typeof bot.blockAt !== "function") return null;
   let raw: unknown;
-  try {
-    raw = bot.blockAt(new Vec3(x, y, z));
-  } catch {
-    return null;
+  if (blockCache !== undefined) {
+    raw = blockCache.readRaw(x, y, z);
+  } else {
+    try {
+      raw = bot.blockAt(new Vec3(x, y, z));
+    } catch {
+      return null;
+    }
   }
   if (!isRecord(raw)) return null;
   return {
@@ -769,14 +886,20 @@ function reconcileStaleZeroLight(
   originY: number,
   originZ: number,
   blockLight: number | null,
-  skyLight: number | null
+  skyLight: number | null,
+  reconcileNeighbors: boolean,
+  blockCache?: SnapshotBlockCache
 ): { readonly blockLight: number | null; readonly skyLight: number | null } {
   if (typeof bot.blockAt !== "function") return { blockLight, skyLight };
   let selfRaw: unknown;
-  try {
-    selfRaw = bot.blockAt(new Vec3(originX, originY, originZ));
-  } catch {
-    return { blockLight, skyLight };
+  if (blockCache !== undefined) {
+    selfRaw = blockCache.readRaw(originX, originY, originZ);
+  } else {
+    try {
+      selfRaw = bot.blockAt(new Vec3(originX, originY, originZ));
+    } catch {
+      return { blockLight, skyLight };
+    }
   }
   const selfName = blockNameOf(selfRaw);
   if (selfName === null) return { blockLight, skyLight };
@@ -784,6 +907,10 @@ function reconcileStaleZeroLight(
   let resolvedBlock =
     selfEmission > 0 ? Math.max(blockLight ?? 0, selfEmission) : blockLight;
   let resolvedSky = skyLight;
+
+  if (!reconcileNeighbors) {
+    return { blockLight: resolvedBlock, skyLight: resolvedSky };
+  }
 
   const needsBlock = resolvedBlock === null || resolvedBlock === 0;
   const needsSky = resolvedSky === null || resolvedSky === 0;
@@ -800,7 +927,9 @@ function reconcileStaleZeroLight(
     [0, 0, 1],
     [0, 0, -1],
   ];
-  const visited = new Set<string>([`${originX},${originY},${originZ}`]);
+  // 7x7x7 flat visited bitmap covering [-3..3] in each axis without string keys.
+  const visited = new Uint8Array(343);
+  visited[3 + 3 * 7 + 3 * 49] = 1;
   const queue: Array<{
     readonly x: number;
     readonly y: number;
@@ -812,21 +941,26 @@ function reconcileStaleZeroLight(
   let inferredBlock = resolvedBlock ?? 0;
   let inferredSky = resolvedSky ?? 0;
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
+  for (let head = 0; head < queue.length; head += 1) {
+    const current = queue[head]!;
     if (current.depth >= MAX_DEPTH) continue;
     for (const [dx, dy, dz] of dirs) {
       const nx = current.x + dx;
       const ny = current.y + dy;
       const nz = current.z + dz;
-      const key = `${nx},${ny},${nz}`;
-      if (visited.has(key)) continue;
-      visited.add(key);
+      const visitIdx =
+        nx - originX + 3 + (nz - originZ + 3) * 7 + (ny - originY + 3) * 49;
+      if (visited[visitIdx] !== 0) continue;
+      visited[visitIdx] = 1;
       let neighborRaw: unknown;
-      try {
-        neighborRaw = bot.blockAt(new Vec3(nx, ny, nz));
-      } catch {
-        continue;
+      if (blockCache !== undefined) {
+        neighborRaw = blockCache.readRaw(nx, ny, nz);
+      } else {
+        try {
+          neighborRaw = bot.blockAt(new Vec3(nx, ny, nz));
+        } catch {
+          continue;
+        }
       }
       const neighborName = blockNameOf(neighborRaw);
       if (neighborName === null) continue;
@@ -838,7 +972,7 @@ function reconcileStaleZeroLight(
       if (isOpaqueOcclusionBlock(neighborName)) continue;
       const nextDirectAbove = current.directAbove && dx === 0 && dz === 0 && dy === 1;
       if (nextDepth === 1 && needsBlock && needsSky) {
-        const rawLight = readRawCellLight(bot, nx, ny, nz);
+        const rawLight = readRawCellLight(bot, nx, ny, nz, blockCache);
         if (rawLight !== null) {
           // A newly-mined block with stale 0/0 light immediately adjacent to a
           // brightly lit open cell (>= 8) violates Minecraft's 1-per-block decay;
@@ -876,9 +1010,11 @@ function readCellLight(
   x: number,
   y: number,
   z: number,
-  skyInfo: { readonly darken: number; readonly isNight: boolean } | null
+  skyInfo: { readonly darken: number; readonly isNight: boolean } | null,
+  reconcileNeighbors = true,
+  blockCache?: SnapshotBlockCache
 ): ObservedCellLight | null {
-  const raw = readRawCellLight(bot, x, y, z);
+  const raw = readRawCellLight(bot, x, y, z, blockCache);
   if (raw === null) return null;
   let { blockLight, skyLight } = raw;
   if (blockLight === null && skyLight === null) return null;
@@ -888,7 +1024,16 @@ function readCellLight(
     skyLight === 0 ||
     skyLight === null
   ) {
-    const reconciled = reconcileStaleZeroLight(bot, x, y, z, blockLight, skyLight);
+    const reconciled = reconcileStaleZeroLight(
+      bot,
+      x,
+      y,
+      z,
+      blockLight,
+      skyLight,
+      reconcileNeighbors,
+      blockCache
+    );
     blockLight = reconciled.blockLight;
     skyLight = reconciled.skyLight;
   }
@@ -943,7 +1088,10 @@ function selfStatusSummaryObservation(
   observedAt: number,
   targetBlock?: MinecraftObservation,
   includeNotableBlocks = true,
-  observedNotables?: ObservedNotableBlock[]
+  observedNotables?: ObservedNotableBlock[],
+  precomputedSkyInfo?: { readonly darken: number; readonly isNight: boolean } | null,
+  precomputedFeetLight?: ObservedCellLight | null,
+  blockCache?: SnapshotBlockCache
 ): MinecraftObservation {
   const base = {
     key: "self.status_summary",
@@ -985,7 +1133,10 @@ function selfStatusSummaryObservation(
       return name;
     }
     try {
-      const raw = bot.blockAt(new Vec3(x, y, z));
+      const raw =
+        blockCache !== undefined
+          ? blockCache.readRaw(x, y, z)
+          : bot.blockAt(new Vec3(x, y, z));
       return formatBlockLabelWithState(name, readBlockPropsSafe(raw));
     } catch {
       return name;
@@ -995,9 +1146,13 @@ function selfStatusSummaryObservation(
   let feetBlockLabel: string | null = null;
   if (position !== null && typeof bot.blockAt === "function") {
     try {
-      const feetBlock = bot.blockAt(
-        new Vec3(Math.floor(position.x), Math.floor(position.y + 0.05), Math.floor(position.z))
-      );
+      const fbx = Math.floor(position.x);
+      const fby = Math.floor(position.y + 0.05);
+      const fbz = Math.floor(position.z);
+      const feetBlock =
+        blockCache !== undefined
+          ? blockCache.readRaw(fbx, fby, fbz)
+          : bot.blockAt(new Vec3(fbx, fby, fbz));
       feetBlockName = blockNameOf(feetBlock);
       if (feetBlockName !== null) {
         feetBlockLabel = hasStateLabelAnnotation(feetBlockName)
@@ -1035,6 +1190,9 @@ function selfStatusSummaryObservation(
     const by = Math.floor(position.y + 0.05);
     const bz = Math.floor(position.z);
     const readName = (x: number, y: number, z: number): string | null => {
+      if (blockCache !== undefined) {
+        return blockCache.readName(x, y, z);
+      }
       try {
         return blockNameOf(bot.blockAt?.(new Vec3(x, y, z)));
       } catch {
@@ -1123,8 +1281,12 @@ function selfStatusSummaryObservation(
     // Local brightness fact: combine block light (torches/lava) and time-adjusted
     // sky light without fabricating values for unloaded chunks. Also report
     // zero-x-ray directional light contrast along open N/E/S/W air sightlines.
-    const skyInfo = computeSkyDarken(bot);
-    const feetLight = readCellLight(bot, bx, by, bz, skyInfo);
+    const skyInfo =
+      precomputedSkyInfo !== undefined ? precomputedSkyInfo : computeSkyDarken(bot);
+    const feetLight =
+      precomputedFeetLight !== undefined
+        ? precomputedFeetLight
+        : readCellLight(bot, bx, by, bz, skyInfo, true, blockCache);
     if (feetLight !== null) {
       if (feetLight.effective !== null) {
         const nightTag =
@@ -1149,7 +1311,9 @@ function selfStatusSummaryObservation(
             if (bName !== "air" && bName !== "cave_air" && bName !== "void_air") {
               break;
             }
-            const cellLight = readCellLight(bot, nx, by, nz, skyInfo);
+            // Do not run 24 overlapping depth-3 BFS crawls for directional light_around
+            // contrast cells; use chunk light (unswapped 1.18+) plus direct cell emission.
+            const cellLight = readCellLight(bot, nx, by, nz, skyInfo, false, blockCache);
             const val = cellLight?.effective ?? cellLight?.blockLight ?? null;
             if (val !== null) {
               furthestLight = val;
@@ -1173,36 +1337,43 @@ function selfStatusSummaryObservation(
         y: position.y + (finiteNumberOrNull(entity?.eyeHeight) ?? 1.62),
         z: position.z,
       };
-      // Flat integer-indexed cache covering the scan cube plus eye-ray margin
-      // (dx,dz in [-9..9], dy in [-4..6]) to avoid per-cell string allocations.
-      const minX = bx - 9;
-      const minY = by - 4;
-      const minZ = bz - 9;
-      const spanXZ = 19;
-      const spanY = 11;
-      const strideY = spanXZ * spanXZ;
-      const blockCache = new Array<string | null | undefined>(spanXZ * spanXZ * spanY);
-      const readCachedName = (x: number, y: number, z: number): string | null => {
-        const ix = x - minX;
-        const iy = y - minY;
-        const iz = z - minZ;
-        if (
-          ix >= 0 &&
-          ix < spanXZ &&
-          iz >= 0 &&
-          iz < spanXZ &&
-          iy >= 0 &&
-          iy < spanY
-        ) {
-          const idx = ix + iz * spanXZ + iy * strideY;
-          const cached = blockCache[idx];
-          if (cached !== undefined) return cached;
-          const name = readName(x, y, z);
-          blockCache[idx] = name;
-          return name;
-        }
-        return readName(x, y, z);
-      };
+      // Reuse the shared per-snapshot flat block cache when available so cells
+      // already read by feet/light checks are never queried twice.
+      const readCachedName =
+        blockCache !== undefined
+          ? blockCache.readName
+          : (() => {
+              const minX = bx - 9;
+              const minY = by - 4;
+              const minZ = bz - 9;
+              const spanXZ = 19;
+              const spanY = 11;
+              const strideY = spanXZ * spanXZ;
+              const localBlockCache = new Array<string | null | undefined>(
+                spanXZ * spanXZ * spanY
+              );
+              return (x: number, y: number, z: number): string | null => {
+                const ix = x - minX;
+                const iy = y - minY;
+                const iz = z - minZ;
+                if (
+                  ix >= 0 &&
+                  ix < spanXZ &&
+                  iz >= 0 &&
+                  iz < spanXZ &&
+                  iy >= 0 &&
+                  iy < spanY
+                ) {
+                  const idx = ix + iz * spanXZ + iy * strideY;
+                  const cached = localBlockCache[idx];
+                  if (cached !== undefined) return cached;
+                  const name = readName(x, y, z);
+                  localBlockCache[idx] = name;
+                  return name;
+                }
+                return readName(x, y, z);
+              };
+            })();
       const notableCandidates = new Map<
         string,
         Array<{ readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }>
@@ -2445,13 +2616,18 @@ export function captureMinecraftSnapshot(
       ? []
       : undefined!;
   observations.push(vehicleObservation(bot, observedAt));
+  let snapshotBlockCache: SnapshotBlockCache | undefined;
+  let skyInfo: { readonly darken: number; readonly isNight: boolean } | null | undefined;
+  let feetLight: ObservedCellLight | null | undefined;
   if (position !== null) {
     const bx = Math.floor(position.x);
     const by = Math.floor(position.y + 0.05);
     const bz = Math.floor(position.z);
-    const cellLight = readCellLight(bot, bx, by, bz, computeSkyDarken(bot));
-    if (cellLight !== null) {
-      if (cellLight.blockLight !== null) {
+    snapshotBlockCache = createSnapshotBlockCache(bot, bx, by, bz);
+    skyInfo = computeSkyDarken(bot);
+    feetLight = readCellLight(bot, bx, by, bz, skyInfo, true, snapshotBlockCache);
+    if (feetLight !== null) {
+      if (feetLight.blockLight !== null) {
         observations.push(
           numberObservation(
             "self.block_light",
@@ -2459,13 +2635,13 @@ export function captureMinecraftSnapshot(
             "self.block_light",
             "local_sensor",
             "bot.blockAt.light",
-            cellLight.blockLight,
+            feetLight.blockLight,
             undefined,
             observedAt
           )
         );
       }
-      if (cellLight.skyLight !== null) {
+      if (feetLight.skyLight !== null) {
         observations.push(
           numberObservation(
             "self.sky_light",
@@ -2473,13 +2649,13 @@ export function captureMinecraftSnapshot(
             "self.sky_light",
             "local_sensor",
             "bot.blockAt.skyLight",
-            cellLight.skyLight,
+            feetLight.skyLight,
             undefined,
             observedAt
           )
         );
       }
-      if (cellLight.effective !== null) {
+      if (feetLight.effective !== null) {
         observations.push(
           numberObservation(
             "self.light_level",
@@ -2487,7 +2663,7 @@ export function captureMinecraftSnapshot(
             "self.light_level",
             "local_sensor",
             "bot.blockAt.light",
-            cellLight.effective,
+            feetLight.effective,
             undefined,
             observedAt
           )
@@ -2503,7 +2679,10 @@ export function captureMinecraftSnapshot(
       observedAt,
       targetBlockObs,
       includeNotableBlocks,
-      observedNotables
+      observedNotables,
+      skyInfo,
+      feetLight,
+      snapshotBlockCache
     )
   );
   if (observedNotables !== undefined) {
@@ -2544,29 +2723,14 @@ export function captureMinecraftSnapshot(
       ? Math.trunc(bot.vehicle.id)
       : null;
   const samples =
-    position !== null && typeof bot.blockAt === "function"
+    position !== null && typeof bot.blockAt === "function" && snapshotBlockCache !== undefined
       ? (() => {
-          const blockAt = bot.blockAt.bind(bot);
           const eye = {
             x: position.x,
             y: position.y + (finiteNumberOrNull(entity?.eyeHeight) ?? 1.62),
             z: position.z,
           };
-          const occlusionBlockCache = new Map<string, string | null>();
-          const readBlockName = (x: number, y: number, z: number): string | null => {
-            const key = `${x},${y},${z}`;
-            if (occlusionBlockCache.has(key)) {
-              return occlusionBlockCache.get(key) ?? null;
-            }
-            let name: string | null = null;
-            try {
-              name = blockNameOf(blockAt(new Vec3(x, y, z)));
-            } catch {
-              name = null;
-            }
-            occlusionBlockCache.set(key, name);
-            return name;
-          };
+          const readBlockName = snapshotBlockCache.readName;
           const eyeBlockName = readBlockName(
             Math.floor(eye.x),
             Math.floor(eye.y),

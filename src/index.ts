@@ -1519,10 +1519,54 @@ export function createMinecraftAdapter(
       entityPos === null
         ? { x: cx + 0.5, y: cy + eyeHeight, z: cz + 0.5 }
         : { x: entityPos.x, y: entityPos.y + eyeHeight, z: entityPos.z };
-    const blockCache = new Map<string, string | null>();
+    // Flat integer-indexed cache covering the search sphere and eye position
+    // to avoid tens of thousands of template-string allocations on radius-16 scans.
+    const minX = Math.min(cx - radius - 1, Math.floor(eye.x) - 1);
+    const maxX = Math.max(cx + radius + 1, Math.floor(eye.x) + 1);
+    const minY = Math.min(cy - radius - 1, Math.floor(eye.y) - 1);
+    const maxY = Math.max(cy + radius + 1, Math.floor(eye.y) + 1);
+    const minZ = Math.min(cz - radius - 1, Math.floor(eye.z) - 1);
+    const maxZ = Math.max(cz + radius + 1, Math.floor(eye.z) + 1);
+    const spanX = maxX - minX + 1;
+    const spanY = maxY - minY + 1;
+    const spanZ = maxZ - minZ + 1;
+    const useFlatCache = spanX * spanY * spanZ <= 65_536;
+    const flatCache = useFlatCache
+      ? new Array<string | null | undefined>(spanX * spanY * spanZ)
+      : null;
+    const strideY = spanX * spanZ;
+    const overflowCache = useFlatCache ? null : new Map<string, string | null>();
     const readCachedName = (x: number, y: number, z: number): string | null => {
+      if (flatCache !== null) {
+        const ix = x - minX;
+        const iy = y - minY;
+        const iz = z - minZ;
+        if (ix >= 0 && ix < spanX && iy >= 0 && iy < spanY && iz >= 0 && iz < spanZ) {
+          const idx = ix + iz * spanX + iy * strideY;
+          const cached = flatCache[idx];
+          if (cached !== undefined) return cached;
+          let name: string | null = null;
+          try {
+            const block: unknown = bot.blockAt?.(new Vec3(x, y, z));
+            if (
+              typeof block === "object" &&
+              block !== null &&
+              "name" in block &&
+              typeof (block as { name?: unknown }).name === "string"
+            ) {
+              name = (block as { name: string }).name;
+            }
+          } catch {
+            name = null;
+          }
+          flatCache[idx] = name;
+          return name;
+        }
+      }
       const key = `${x},${y},${z}`;
-      if (blockCache.has(key)) return blockCache.get(key) ?? null;
+      if (overflowCache !== null && overflowCache.has(key)) {
+        return overflowCache.get(key) ?? null;
+      }
       let name: string | null = null;
       try {
         const block: unknown = bot.blockAt?.(new Vec3(x, y, z));
@@ -1537,7 +1581,7 @@ export function createMinecraftAdapter(
       } catch {
         name = null;
       }
-      blockCache.set(key, name);
+      overflowCache?.set(key, name);
       return name;
     };
     const matches: { readonly pos: MinecraftBlockPosition; readonly distSq: number }[] = [];

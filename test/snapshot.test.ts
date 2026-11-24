@@ -1256,3 +1256,86 @@ test("readCellLight reconciles stale-zero chunk light from nearby unoccluded tor
   transport.bots[0].emit("end", "client");
   await closing;
 });
+
+test("light snapshot bounds bot.blockAt calls via shared flat block cache and caches prismarine-chunk light loader detection", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+
+  let blockAtCalls = 0;
+  let loadParsedLightToStringCalls = 0;
+  function fakeLoadParsedLight() {
+    return "readBuffer";
+  }
+  fakeLoadParsedLight.toString = () => {
+    loadParsedLightToStringCalls += 1;
+    return "function loadParsedLight() { readBuffer(); }";
+  };
+
+  const fakeColumn = {
+    minY: -64,
+    blockLightSections: [],
+    skyLightSections: [],
+    loadParsedLight: fakeLoadParsedLight,
+    getBlockLight: () => 0,
+    getSkyLight: () => 0,
+  };
+
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 0.5, y: 40, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    time: { timeOfDay: 6_000 },
+    world: {
+      getColumn: () => fakeColumn,
+    },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      blockAtCalls += 1;
+      const y = Math.floor(pos.y);
+      return {
+        name: y < 40 ? "stone" : "air",
+        type: y < 40 ? 1 : 0,
+        light: 0,
+        skyLight: 0,
+        position: { x: Math.floor(pos.x), y, z: Math.floor(pos.z) },
+      };
+    },
+  });
+
+  const first = adapter.captureSnapshot({ includeNotableBlocks: false });
+  const firstBlockAtCalls = blockAtCalls;
+  assert.ok(first.observations.length > 0);
+  // Bounded well below the pre-optimization ~1400 calls caused by duplicate
+  // feet-light BFS and 24 overlapping light_around depth-3 BFS crawls.
+  assert.ok(
+    firstBlockAtCalls <= 150,
+    `expected light snapshot blockAt calls <= 150, got ${firstBlockAtCalls}`
+  );
+  assert.equal(
+    loadParsedLightToStringCalls,
+    1,
+    "prismarine-chunk 1.18+ readBuffer detection must be cached per function reference"
+  );
+
+  blockAtCalls = 0;
+  adapter.captureSnapshot({ includeNotableBlocks: false });
+  assert.ok(
+    blockAtCalls <= 150,
+    `expected second light snapshot blockAt calls <= 150, got ${blockAtCalls}`
+  );
+  assert.equal(
+    loadParsedLightToStringCalls,
+    1,
+    "subsequent snapshots must reuse cached readBuffer detection without calling toString()"
+  );
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
