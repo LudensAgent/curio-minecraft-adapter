@@ -1095,3 +1095,64 @@ test("light snapshot bounds bot.blockAt calls via shared flat block cache", asyn
   transport.bots[0].emit("end", "client");
   await closing;
 });
+
+test("self.status_summary reports compact adjacent step-up, low ceiling, drop>=2, and overhead stone without needing 2 walls", async (t) => {
+  const cases = [
+    {
+      label: "1-block step-up, low ceiling, >=2 drop, and overhead stone are reported",
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && y === 55 && z === 0) return { name: "stone", type: 1, position: { x, y, z } };
+        if (x === 0 && y === 53 && z === -1) return { name: "cobblestone", type: 4, position: { x, y, z } };
+        if (x === 1 && y === 54 && z === 0) return { name: "stone", type: 1, position: { x, y, z } };
+        if (x === 0 && (y === 52 || y === 51) && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        return y <= 52 ? { name: "grass_block", type: 2, position: { x, y, z } } : { name: "air", type: 0, position: { x, y, z } };
+      },
+      expectIncludes: [
+        "N(0,53,-1):step_up(cobblestone)",
+        "E(1,54,0):low_ceiling(stone)",
+        "S(0,52,1):drop>=2",
+        "up(0,55,0):stone",
+      ],
+      expectExcludes: ["feet_around=", "W("],
+    },
+    {
+      label: "completely flat open surface emits neither adjacent= nor up(",
+      blockAt: (x: number, y: number, z: number) =>
+        y <= 52 ? { name: "grass_block", type: 2, position: { x, y, z } } : { name: "air", type: 0, position: { x, y, z } },
+      expectIncludes: [],
+      expectExcludes: ["adjacent=", "up("],
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 53, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          eyeHeight: 1.62,
+        },
+        blockAt: (pos: { x: number; y: number; z: number }) =>
+          item.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
+      });
+      const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      for (const expected of item.expectIncludes) {
+        assert.equal(text.includes(expected), true, `expected ${expected} in ${text}`);
+      }
+      for (const excluded of item.expectExcludes) {
+        assert.equal(text.includes(excluded), false, `did not expect ${excluded} in ${text}`);
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

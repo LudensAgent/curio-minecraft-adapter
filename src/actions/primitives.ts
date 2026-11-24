@@ -973,6 +973,10 @@ export async function executeMoveStep(
               if (stepUpClear !== null && AIR_BLOCKS.has(stepUpClear)) {
                 return " (1-block step-up; move.step is flat-only — use move.travel_to or mine ahead)";
               }
+              return ` (1-block step-up with ceiling blocked at (${stopFacts.ahead.x},${stopFacts.ahead.y + 2},${stopFacts.ahead.z})=${stepUpClear ?? "unknown"} — mine clearance or choose another direction)`;
+            }
+            if (aheadSolid && headSolid) {
+              return " (solid wall at ahead and ahead_head — mine both cells or use move.travel_to around it)";
             }
             if (aheadRead.status === "observed" && !aheadSolid && headSolid) {
               return " (low ceiling at ahead_head — mine ahead_head to pass)";
@@ -2899,7 +2903,10 @@ export async function executePlaceCell(
   const targetBeforeName = blockNameOf(targetBefore.block);
   if (targetBeforeName === null) reject("target_unreadable", "the target block name is unknown");
   if (!REPLACEABLE_BLOCKS.has(targetBeforeName)) {
-    reject("target_not_replaceable", `target (${cellKey(position)}) is occupied by ${targetBeforeName}`);
+    reject(
+      "target_not_replaceable",
+      `target (${cellKey(position)}) is occupied by non-replaceable ${targetBeforeName} (mine it first or choose an adjacent air/replaceable cell)`
+    );
   }
   const supportRead = readBlock(bot, support);
   if (supportRead.status === "not_loaded") reject("support_not_loaded", `support (${cellKey(support)}) is not loaded`);
@@ -3240,7 +3247,10 @@ export async function executePillarStep(
   const targetBeforeName = blockNameOf(targetBefore.block);
   if (targetBeforeName === null) reject("target_unreadable", "the feet cell block name is unknown");
   if (!REPLACEABLE_BLOCKS.has(targetBeforeName)) {
-    reject("target_not_replaceable", `feet cell (${cellKey(feet)}) is occupied by ${targetBeforeName}`);
+    reject(
+      "target_not_replaceable",
+      `feet cell (${cellKey(feet)}) is occupied by non-replaceable ${targetBeforeName} (cannot place pillar block into ${targetBeforeName}; mine ${targetBeforeName} at (${cellKey(feet)}) or step onto an empty cell first)`
+    );
   }
   const supportRead = readBlock(bot, support);
   if (supportRead.status !== "observed" || !isSolid(supportRead.block)) {

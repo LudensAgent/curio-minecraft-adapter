@@ -923,6 +923,49 @@ function selfStatusSummaryObservation(
       if (openFloor.length > 0) {
         parts.push(`open_floor=[${openFloor.join(", ")}]`);
       }
+    } else {
+      const isAirLike = (name: string | null): boolean =>
+        name === "air" || name === "cave_air" || name === "void_air";
+      const isSolidLike = (name: string | null): boolean =>
+        name !== null && !isAirLike(name) && name !== "water" && name !== "lava";
+      const adjacent: string[] = [];
+      for (const [label, dx, dz] of horizDirs) {
+        const x = bx + dx;
+        const z = bz + dz;
+        const feetName = readName(x, by, z);
+        const headName = readName(x, by + 1, z);
+        if (isSolidLike(feetName)) {
+          const display = readAnnotatedLabel(feetName!, x, by, z);
+          const stepUpTop = readName(x, by + 2, z);
+          if (isAirLike(headName) && isAirLike(stepUpTop)) {
+            adjacent.push(`${label}(${x},${by},${z}):step_up(${display})`);
+          } else {
+            adjacent.push(`${label}(${x},${by},${z}):wall(${display})`);
+          }
+        } else if (isAirLike(feetName)) {
+          if (isSolidLike(headName)) {
+            adjacent.push(`${label}(${x},${by + 1},${z}):low_ceiling(${headName})`);
+          }
+          const floorName = readName(x, by - 1, z);
+          if (isAirLike(floorName)) {
+            const belowName = readName(x, by - 2, z);
+            if (belowName === null) {
+              adjacent.push(`${label}(${x},${by - 1},${z}):drop=unknown`);
+            } else if (isAirLike(belowName)) {
+              adjacent.push(`${label}(${x},${by - 1},${z}):drop>=2`);
+            }
+          } else if (floorName === "lava" || floorName === "water") {
+            adjacent.push(`${label}(${x},${by - 1},${z}):${floorName}`);
+          }
+        }
+      }
+      if (adjacent.length > 0) {
+        parts.push(`adjacent=[${adjacent.join(", ")}]`);
+      }
+      const upName = readName(bx, by + 2, bz);
+      if (isSolidLike(upName)) {
+        parts.push(`up(${bx},${by + 2},${bz}):${upName}`);
+      }
     }
     // Bounded local scan of already-loaded notable blocks (resources, stations,
     // hazards) within 8 blocks horizontally that have an exposed face and clear

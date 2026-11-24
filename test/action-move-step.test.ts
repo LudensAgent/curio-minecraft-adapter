@@ -619,6 +619,25 @@ test("move_step blocked summary reports 1-block step-up and low-ceiling geometry
       ],
       expectPattern: /low ceiling at ahead_head — mine ahead_head to pass/,
     },
+    {
+      label: "1-block step-up with ceiling blocked at y+2",
+      blocks: [
+        ...floor({ x: 0, z: -2 }, { x: 0, z: 1 }, 63),
+        block("cobblestone", { x: 0, y: 64, z: -1 }),
+        block("air", { x: 0, y: 65, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 66, z: -1 }),
+      ],
+      expectPattern: /1-block step-up with ceiling blocked at \(0,66,-1\)=stone/,
+    },
+    {
+      label: "2-block solid wall at ahead and ahead_head",
+      blocks: [
+        ...floor({ x: 0, z: -2 }, { x: 0, z: 1 }, 63),
+        block("stone", { x: 0, y: 64, z: -1 }),
+        block("stone", { x: 0, y: 65, z: -1 }),
+      ],
+      expectPattern: /solid wall at ahead and ahead_head/,
+    },
   ] as const;
 
   for (const item of cases) {
@@ -640,4 +659,34 @@ test("move_step blocked summary reports 1-block step-up and low-ceiling geometry
       await adapter.shutdown();
     });
   }
+});
+
+test("pillar_step and place_cell explain non-replaceable feet/target occupancy clearly", async () => {
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    items: [{ name: "cobblestone", count: 8, slot: 36 }],
+    blocks: [
+      ...floor({ x: -1, z: -1 }, { x: 1, z: 1 }, 63),
+      block("torch", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
+      block("stone", { x: 1, y: 64, z: 0 }),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+  assert.ok(adapter.actions.pillarStep !== undefined);
+  const pillar = await adapter.actions.pillarStep({ item: "cobblestone", inventorySlot: 36 });
+  assert.equal(pillar.stopReason, "target_not_replaceable");
+  assert.match(pillar.summary, /occupied by non-replaceable torch/);
+  assert.match(pillar.summary, /mine torch at \(0,64,0\) or step onto an empty cell first/);
+
+  const place = await adapter.actions.placeCell({
+    position: { x: 1, y: 64, z: 0 },
+    support: { x: 1, y: 63, z: 0 },
+    face: "up",
+    item: "cobblestone",
+    inventorySlot: 36,
+  });
+  assert.equal(place.stopReason, "target_not_replaceable");
+  assert.match(place.summary, /occupied by non-replaceable stone/);
+  await adapter.shutdown();
 });
