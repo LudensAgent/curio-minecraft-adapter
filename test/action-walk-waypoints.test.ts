@@ -1154,4 +1154,73 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     assert.equal(result.stopReason, "blocked");
     await adapter.shutdown();
   });
+
+  await t.test("parallel walk along a solid ledge edge succeeds with continuous hitbox support and still stops before a cliff", async () => {
+    // Player center at (-1167.02, 64, 407.32) sits 0.02m inside unsupported air
+    // column x=-1168 while hitbox east edge (-1166.74) rests solidly on x=-1167
+    // along z=405..407. Walking north to z=406.32 must succeed cleanly.
+    const transport = createActionTransport({
+      position: { x: -1167.02, y: 64, z: 407.32 },
+      blocks: [
+        block("stone", { x: -1167, y: 63, z: 407 }),
+        block("stone", { x: -1167, y: 63, z: 406 }),
+        block("stone", { x: -1167, y: 63, z: 405 }),
+        block("air", { x: -1168, y: 64, z: 407 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 63, z: 407 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 62, z: 407 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 64, z: 406 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 63, z: 406 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 62, z: 406 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 64, z: 405 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 63, z: 405 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 62, z: 405 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.moveSpeed = 0.2;
+    const ok = await walkContinuation(adapter.actions, {
+      waypoints: [{ x: -1167.02, y: 64, z: 406.32 }],
+      maxDurationMs: 3_000,
+    });
+    assert.equal(ok.status, "completed", ok.summary);
+    assert.deepEqual(ok.waypointProgress, { reached: 1, total: 1 });
+    await adapter.shutdown();
+
+    // Negative safety: when the adjacent solid strip terminates at z=407 (z=406 is air),
+    // walking north across the end of the ledge must still reject with edge.
+    const cliffTransport = createActionTransport({
+      position: { x: -1167.02, y: 64, z: 407.32 },
+      blocks: [
+        block("stone", { x: -1167, y: 63, z: 407 }),
+        block("air", { x: -1167, y: 63, z: 406 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1167, y: 62, z: 406 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 64, z: 407 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 63, z: 407 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 62, z: 407 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 64, z: 406 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 63, z: 406 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1168, y: 62, z: 406 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const cliffAdapter = createActionAdapter(cliffTransport);
+    await startActionAdapter(cliffAdapter, cliffTransport);
+    const rejected = await walkContinuation(cliffAdapter.actions, {
+      waypoints: [{ x: -1167.02, y: 64, z: 406.32 }],
+      maxDurationMs: 2_000,
+    });
+    assert.equal(rejected.status, "rejected", rejected.summary);
+    assert.equal(rejected.stopReason, "edge");
+
+    // Negative safety: a short waypoint sitting 0.20m past the cliff edge (still
+    // within the 0.28m hitbox overhang) must ALSO reject with edge so momentum
+    // cannot carry the player off the ledge.
+    const overshootRejected = await walkContinuation(cliffAdapter.actions, {
+      waypoints: [{ x: -1167.02, y: 64, z: 406.80 }],
+      maxDurationMs: 2_000,
+    });
+    assert.equal(overshootRejected.status, "rejected", overshootRejected.summary);
+    assert.equal(overshootRejected.stopReason, "edge");
+    await cliffAdapter.shutdown();
+  });
 });

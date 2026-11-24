@@ -569,3 +569,369 @@ test("gather no_observed_target reports direct-LOS scope and remembered spatial 
 
   await adapter.shutdown();
 });
+
+test("excavate stairs_up clears final landing headroom, flushes ceiling/support to spatial, skips overhang sideways centering, and reports action_budget sizing", async () => {
+  const world = new Map<string, string>();
+  for (let x = -2; x <= 5; x += 1) {
+    for (let y = 38; y <= 48; y += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        world.set(`${x},${y},${z}`, "stone");
+      }
+    }
+  }
+  world.set("0,40,0", "air");
+  world.set("0,41,0", "air");
+  let pos = { x: 0.5, y: 40, z: 0.5 };
+  const minedKeys: string[] = [];
+  const sampledSpatialKeys = new Set<string>();
+
+  const makeBody = () => ({
+    readEnvironmentIdentity: () => ({
+      worldIdentity: "w",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+    }),
+    captureSnapshot: (opts?: { sampleCells?: readonly { x: number; y: number; z: number }[] }) => {
+      for (const c of opts?.sampleCells ?? []) {
+        sampledSpatialKeys.add(`${c.x},${c.y},${c.z}`);
+      }
+      return {
+        captureId: `cap-${minedKeys.length}`,
+        observations: [
+          {
+            key: "self.position",
+            status: "observed",
+            value: { type: "json", schemaId: "minecraft.vec3.v1", value: { ...pos } },
+          },
+          {
+            key: "self.held_item",
+            status: "observed",
+            value: {
+              type: "json",
+              schemaId: "minecraft.inventory_slot.v1",
+              value: { name: "iron_pickaxe", count: 1 },
+            },
+          },
+        ],
+      } as never;
+    },
+    readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+      onlineState: "online" as const,
+      capturedAt: 1000,
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      worldIdentity: "w",
+      dimension: "overworld",
+      facts: positions.map((p) => {
+        const name = world.get(`${p.x},${p.y},${p.z}`) ?? "stone";
+        return {
+          position: p,
+          status: "observed" as const,
+          block: name,
+          stateId: name === "air" ? 0 : 1,
+          diggable: name !== "air",
+          properties: null,
+          origin: "local_sensor" as const,
+          method: "bot.blockAt" as const,
+          observedAt: 1000,
+        };
+      }),
+    }),
+    actions: {
+      look: async () => { throw new Error("unused"); },
+      pressKeys: async () => { throw new Error("unused"); },
+      placeCell: async () => { throw new Error("unused"); },
+      interact: async () => { throw new Error("unused"); },
+      useItem: async () => { throw new Error("unused"); },
+      useItemHold: async () => { throw new Error("unused"); },
+      hitEntity: async () => { throw new Error("unused"); },
+      equip: async () => { throw new Error("unused"); },
+      dismount: async () => { throw new Error("unused"); },
+      walkWaypoints: async (req: { waypoints: readonly { x: number; y: number; z: number }[] }) => {
+        const wp = req.waypoints[req.waypoints.length - 1]!;
+        pos = { x: wp.x, y: wp.y, z: wp.z };
+        return {
+          actionId: "walk-1",
+          actionType: "walk_waypoints",
+          status: "completed",
+          sdkOutcome: "returned",
+          observedOutcome: "confirmed",
+          stopReason: null,
+          expectedEffects: [],
+          observedEffects: [],
+          effectsKnown: true,
+          attribution: "exact_target_effect",
+          evidenceRefs: [],
+          resourceChanges: [],
+          summary: "stepped",
+        } as never;
+      },
+      mineCell: async (req: { position: { x: number; y: number; z: number } }) => {
+        const key = `${req.position.x},${req.position.y},${req.position.z}`;
+        minedKeys.push(key);
+        world.set(key, "air");
+        return {
+          actionId: `mine-${minedKeys.length}`,
+          actionType: "mine_cell",
+          status: "completed",
+          sdkOutcome: "returned",
+          observedOutcome: "confirmed",
+          stopReason: null,
+          expectedEffects: [],
+          observedEffects: [],
+          effectsKnown: true,
+          attribution: "exact_target_effect",
+          evidenceRefs: [],
+          resourceChanges: [],
+          summary: `mined ${key}`,
+        } as never;
+      },
+    },
+  });
+
+  const caps = createMinecraftCapabilities({
+    body: makeBody() as never,
+    spatial: {
+      ingestSnapshot: async () => undefined,
+    } as never,
+  });
+
+  const up = await caps.excavate({
+    direction: "E",
+    mode: "stairs_up",
+    length: 2,
+    authorization: { edit: true, maxActions: 12 },
+  });
+  assert.equal(up.status, "completed", up.summary);
+  assert.equal(world.get("2,44,0"), "air", "final stairs_up step must clear landing cell.y + 2 headroom");
+  assert.equal(sampledSpatialKeys.has("2,44,0"), true, "spatial flush must include landing headroom");
+  assert.equal(sampledSpatialKeys.has("2,45,0"), true, "spatial flush must include ceiling above landing headroom");
+  assert.equal(sampledSpatialKeys.has("0,39,0"), true, "spatial flush must include prior-step support");
+
+  // Negative safety cases for final landing `cell.y + 2` headroom clearing:
+  // (a) gravity block above (`y+3` is sand), (b) adjacent liquid next to `y+2`,
+  // (c) `y+2` matches caller `stopOnBlocks`, (d) budget exactly consumed by main steps.
+  const headroomNegativeCases: ReadonlyArray<{
+    readonly label: string;
+    readonly mutate: (w: Map<string, string>) => void;
+    readonly maxActions: number;
+    readonly stopOnBlocks?: readonly string[];
+    readonly expectedBlock: string;
+  }> = [
+    {
+      label: "sand at y+3 above landing headroom",
+      mutate: (w) => { w.set("1,44,0", "sand"); },
+      maxActions: 10,
+      expectedBlock: "stone",
+    },
+    {
+      label: "water adjacent to landing headroom",
+      mutate: (w) => { w.set("1,43,1", "water"); },
+      maxActions: 10,
+      expectedBlock: "stone",
+    },
+    {
+      label: "landing headroom matches stopOnBlocks",
+      mutate: (w) => { w.set("1,43,0", "iron_ore"); },
+      maxActions: 10,
+      stopOnBlocks: ["iron_ore"],
+      expectedBlock: "iron_ore",
+    },
+    {
+      label: "action budget exhausted on main 3 cells",
+      mutate: () => {},
+      maxActions: 3,
+      expectedBlock: "stone",
+    },
+  ];
+  for (const tc of headroomNegativeCases) {
+    world.clear();
+    for (let x = -1; x <= 3; x += 1) {
+      for (let y = 39; y <= 46; y += 1) {
+        for (let z = -2; z <= 2; z += 1) {
+          world.set(`${x},${y},${z}`, "stone");
+        }
+      }
+    }
+    world.set("0,40,0", "air");
+    world.set("0,41,0", "air");
+    tc.mutate(world);
+    pos = { x: 0.5, y: 40, z: 0.5 };
+    const negRes = await caps.excavate({
+      direction: "E",
+      mode: "stairs_up",
+      length: 1,
+      ...(tc.stopOnBlocks === undefined ? {} : { stopOnBlocks: tc.stopOnBlocks }),
+      authorization: { edit: true, maxActions: tc.maxActions },
+    });
+    assert.equal(negRes.status, "completed", `${tc.label}: ${negRes.summary}`);
+    assert.equal(
+      world.get("1,43,0"),
+      tc.expectedBlock,
+      `${tc.label}: landing headroom (1,43,0) must remain untouched`
+    );
+  }
+
+  // Under-budgeted stairs_up reports clear per-step action budget guidance.
+  pos = { x: 0.5, y: 40, z: 0.5 };
+  world.set("1,41,0", "stone");
+  world.set("1,42,0", "stone");
+  world.set("2,42,0", "stone");
+  world.set("2,43,0", "stone");
+  const underBudget = await caps.excavate({
+    direction: "E",
+    mode: "stairs_up",
+    length: 4,
+    authorization: { edit: true, maxActions: 2 },
+  });
+  assert.equal(underBudget.stopReason, "action_budget");
+  assert.match(underBudget.summary, /each stairs_up step uses up to 3 block actions/);
+  assert.match(underBudget.summary, /pass >= 12/);
+
+  // Overhang start skips perpendicular centering waypoint over air.
+  const capturedWaypoints: Array<readonly { x: number; y: number; z: number }[]> = [];
+  const overhangWorld = new Map<string, string>([
+    ["0,40,0", "air"],
+    ["0,41,0", "air"],
+    ["0,39,0", "air"],
+    ["-1,39,0", "stone"],
+    ["-1,40,0", "stone"],
+    ["-1,41,0", "stone"],
+    ["-1,42,0", "stone"],
+  ]);
+  const overhangCaps = createMinecraftCapabilities({
+    body: {
+      ...makeBody(),
+      captureSnapshot: () =>
+        ({
+          captureId: "cap-ov",
+          observations: [
+            {
+              key: "self.position",
+              status: "observed",
+              value: { type: "json", schemaId: "minecraft.vec3.v1", value: { x: 0.5, y: 40, z: 0.16 } },
+            },
+            {
+              key: "self.held_item",
+              status: "observed",
+              value: {
+                type: "json",
+                schemaId: "minecraft.inventory_slot.v1",
+                value: { name: "iron_pickaxe", count: 1 },
+              },
+            },
+          ],
+        }) as never,
+      readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+        onlineState: "online" as const,
+        capturedAt: 1000,
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "w",
+        dimension: "overworld",
+        facts: positions.map((p) => {
+          const name = overhangWorld.get(`${p.x},${p.y},${p.z}`) ?? "air";
+          return {
+            position: p,
+            status: "observed" as const,
+            block: name,
+            stateId: name === "air" ? 0 : 1,
+            diggable: name !== "air",
+            properties: null,
+            origin: "local_sensor" as const,
+            method: "bot.blockAt" as const,
+            observedAt: 1000,
+          };
+        }),
+      }),
+      actions: {
+        ...makeBody().actions,
+        mineCell: async (req: { position: { x: number; y: number; z: number } }) => {
+          overhangWorld.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+          return {
+            actionId: "m-ov",
+            actionType: "mine_cell",
+            status: "completed",
+            sdkOutcome: "returned",
+            observedOutcome: "confirmed",
+            stopReason: null,
+            expectedEffects: [],
+            observedEffects: [],
+            effectsKnown: true,
+            attribution: "exact_target_effect",
+            evidenceRefs: [],
+            resourceChanges: [],
+            summary: "mined",
+          } as never;
+        },
+        walkWaypoints: async (req: { waypoints: readonly { x: number; y: number; z: number }[] }) => {
+          capturedWaypoints.push(req.waypoints);
+          return {
+            actionId: "w-ov",
+            actionType: "walk_waypoints",
+            status: "completed",
+            sdkOutcome: "returned",
+            observedOutcome: "confirmed",
+            stopReason: null,
+            expectedEffects: [],
+            observedEffects: [],
+            effectsKnown: true,
+            attribution: "exact_target_effect",
+            evidenceRefs: [],
+            resourceChanges: [],
+            summary: "moved",
+          } as never;
+        },
+      },
+    } as never,
+  });
+  const ovRes = await overhangCaps.excavate({
+    direction: "W",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true, maxActions: 6 },
+  });
+  assert.equal(ovRes.status, "completed", ovRes.summary);
+  assert.equal(capturedWaypoints.length, 1);
+  assert.equal(
+    capturedWaypoints[0]!.length,
+    1,
+    "perched overhang excavate must aim directly at solid cleared cell instead of inserting a sideways centering waypoint over air"
+  );
+  assert.deepEqual(capturedWaypoints[0]![0], { x: -0.5, y: 40, z: 0.5 });
+});
+
+test("block.pillar rejects non-placeable tools upfront without dispatching pillarStep", async () => {
+  let dispatched = 0;
+  const caps = createMinecraftCapabilities({
+    body: {
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "w",
+        dimension: "overworld",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+      }),
+      captureSnapshot: () => { throw new Error("should not capture for non-placeable tool"); },
+      readBlocks: () => { throw new Error("unused"); },
+      actions: {
+        pillarStep: async () => {
+          dispatched += 1;
+          throw new Error("should not dispatch pillarStep");
+        },
+      },
+    } as never,
+  });
+
+  for (const tool of ["iron_pickaxe", "stone_pickaxe", "minecraft:diamond_sword", "bow", "flint_and_steel"]) {
+    const res = await caps.pillar({
+      item: tool,
+      steps: 2,
+      authorization: { edit: true, maxActions: 2 },
+    });
+    assert.equal(res.status, "rejected", `${tool}: ${res.summary}`);
+    assert.equal(res.stopReason, "non_placeable_item", tool);
+    assert.match(res.summary, /does not mine upward/i, tool);
+  }
+  assert.equal(dispatched, 0);
+});

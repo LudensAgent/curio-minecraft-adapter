@@ -847,10 +847,10 @@ test("Run observations surface nearby recent excavated passages in the current d
     for (let z = -2; z <= 2; z += 1) {
       blocks.push(WALL(x, 62, z));
       blocks.push(
-        x >= 1 && x <= 2 && z === 0 ? WALL(x, 63, z) : AIR(x, 63, z)
+        x >= 1 && x <= 4 && z === 0 ? WALL(x, 63, z) : AIR(x, 63, z)
       );
       blocks.push(
-        x >= 1 && x <= 2 && z === 0 ? WALL(x, 64, z) : AIR(x, 64, z)
+        x >= 1 && x <= 4 && z === 0 ? WALL(x, 64, z) : AIR(x, 64, z)
       );
       blocks.push(AIR(x, 65, z));
     }
@@ -893,6 +893,31 @@ test("Run observations surface nearby recent excavated passages in the current d
       /Recent excavated passages \(overworld\): tunnel E from \(0,63,0\) to \(2,63,0\) \(2 steps, 4 blocks\)/
     );
 
+    // A contiguous second tunnel segment E from (2,63,0) to (4,63,0) coalesces
+    // into one continuous chain instead of fragmenting passage memory.
+    run.bots[0]!.entity.position = { x: 2.5, y: 63, z: 0.5 };
+    const second = await impl.invoke({
+      operationId: "op-excavate-passage-2",
+      implementation: excavateIdentity,
+      inputs: {
+        direction: "E",
+        mode: "tunnel",
+        length: 2,
+        tool: { item: "iron_pickaxe", inventorySlot: 36 },
+        authorization: { edit: true, maxActions: 8 },
+      },
+      reservedEffects: [],
+    });
+    assert.equal(second.status, "completed", JSON.stringify(second));
+    const mergedObs = host
+      .readRunObservations()
+      .find((entry) => entry.id === "minecraft:excavated_passages:overworld");
+    assert.ok(mergedObs, "expected coalesced excavated passage observation");
+    assert.match(
+      mergedObs.summary,
+      /tunnel E from \(0,63,0\) to \(4,63,0\) \(4 steps, 8 blocks\)/
+    );
+
     run.bots[0]!.entity.position = { x: 60.5, y: 63, z: 0.5 };
     assert.equal(
       host
@@ -925,6 +950,93 @@ test("Run observations surface nearby recent excavated passages in the current d
         .some((entry) => entry.id.startsWith("minecraft:excavated_passages:")),
       false
     );
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Run observations preserve the highest-reaching staircase in Recent excavated passages even when >5 closer horizontal tunnels exist", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-best-stairs-"));
+  const blocks: Block[] = [];
+  // Build a solid volume covering a descending staircase at z=0 (x=0..2, y=65->63)
+  // and 6 horizontal tunnels at z=2..7 (x=0..2, y=60).
+  for (let x = -1; x <= 4; x += 1) {
+    for (let z = -1; z <= 8; z += 1) {
+      for (let y = 58; y <= 68; y += 1) {
+        blocks.push(WALL(x, y, z));
+      }
+    }
+  }
+  // Open standing pockets for the staircase start at (0,65,0) and each tunnel start at (0,60,z).
+  const replaceBlock = (b: Block) => {
+    const idx = blocks.findIndex(
+      (e) => e.position.x === b.position.x && e.position.y === b.position.y && e.position.z === b.position.z
+    );
+    if (idx !== -1) blocks[idx] = b;
+    else blocks.push(b);
+  };
+  replaceBlock(AIR(0, 65, 0));
+  replaceBlock(AIR(0, 66, 0));
+  for (let z = 2; z <= 7; z += 1) {
+    replaceBlock(AIR(0, 60, z));
+    replaceBlock(AIR(0, 61, z));
+  }
+  const run = createActionTransport({
+    ...botOptions(blocks),
+    position: { x: 0.5, y: 65, z: 0.5 },
+    items: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+  });
+  try {
+    const { host, lease } = await startHost(directory, run, {});
+    const excavateIdentity = MODULE_IMPLEMENTATIONS.find(
+      (entry) => entry.identity.bindingKey === "minecraft-mineflayer/base/excavate"
+    )?.identity;
+    assert.ok(excavateIdentity);
+    const impl = await lease.skillAdapterPort.getBaseImplementation(excavateIdentity);
+    assert.ok(impl);
+
+    // 1) Excavate high-elevation descending staircase at z=0 (y=65 -> y=64, 3 blocks mined).
+    const stairRes = await impl.invoke({
+      operationId: "op-stairs-high",
+      implementation: excavateIdentity,
+      inputs: {
+        direction: "E",
+        mode: "stairs",
+        length: 1,
+        tool: { item: "iron_pickaxe", inventorySlot: 36 },
+        authorization: { edit: true, maxActions: 10 },
+      },
+      reservedEffects: [],
+    });
+    assert.equal(stairRes.status, "completed", JSON.stringify(stairRes));
+
+    // 2) Excavate 6 closer horizontal tunnels at z=2..7, y=60.
+    for (let z = 2; z <= 7; z += 1) {
+      run.bots[0]!.entity.position = { x: 0.5, y: 60, z: z + 0.5 };
+      const tunnelResult: { readonly status: string } = await impl.invoke({
+        operationId: `op-tunnel-z${z}`,
+        implementation: excavateIdentity,
+        inputs: {
+          direction: "E",
+          mode: "tunnel",
+          length: 2,
+          tool: { item: "iron_pickaxe", inventorySlot: 36 },
+          authorization: { edit: true, maxActions: 8 },
+        },
+        reservedEffects: [],
+      });
+      assert.equal(tunnelResult.status, "completed", JSON.stringify(tunnelResult));
+    }
+
+    // Stand near z=7 (farther from z=0 staircase than all 6 tunnels at z=2..7):
+    // bestStaircase preservation must keep the z=0 staircase in the 5 shown passages.
+    run.bots[0]!.entity.position = { x: 2.5, y: 60, z: 7.5 };
+    const obs = host
+      .readRunObservations()
+      .find((entry) => entry.id === "minecraft:excavated_passages:overworld");
+    assert.ok(obs, "expected excavated passages observation");
+    assert.match(obs.summary, /stairs E from \(0,65,0\) to \(1,64,0\)/);
     await lease.gameAdapterPort.shutdown?.();
   } finally {
     await rm(directory, { recursive: true, force: true });

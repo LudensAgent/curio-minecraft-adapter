@@ -2499,7 +2499,9 @@ export function createMinecraftNavigation(
             remaining > 0.25
           ) {
             notes.push(
-              'already within arrival radius (0 movement performed); use arrival.kind="exact" or a smaller radius to move onto the target cell'
+              intent.target.kind === "feet"
+                ? 'already within arrival radius (0 movement performed); use target.kind="cell" with arrival.kind="exact" (or a smaller near radius) to move onto the target cell'
+                : 'already within arrival radius (0 movement performed); use arrival.kind="exact" or a smaller radius to move onto the target cell'
             );
           }
           if ((intent.arrival.metric ?? "horizontal") === "horizontal") {

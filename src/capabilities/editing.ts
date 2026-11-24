@@ -142,6 +142,33 @@ const PICKAXE_REQUIRED_BLOCKS: ReadonlySet<string> = new Set([
   "quartz_block",
 ]);
 
+const NON_PLACEABLE_TOOL_SUFFIXES = [
+  "_pickaxe",
+  "_axe",
+  "_shovel",
+  "_hoe",
+  "_sword",
+] as const;
+
+const NON_PLACEABLE_TOOLS: ReadonlySet<string> = new Set([
+  "bow",
+  "crossbow",
+  "shield",
+  "shears",
+  "flint_and_steel",
+  "fishing_rod",
+  "trident",
+]);
+
+function isNonPlaceableToolItem(item: string): boolean {
+  const lower = item.toLowerCase();
+  const bare = lower.startsWith("minecraft:") ? lower.slice("minecraft:".length) : lower;
+  return (
+    NON_PLACEABLE_TOOLS.has(bare) ||
+    NON_PLACEABLE_TOOL_SUFFIXES.some((suffix) => bare.endsWith(suffix))
+  );
+}
+
 function requiresPickaxeToHarvest(blockName: string | null): boolean {
   if (blockName === null) return false;
   return PICKAXE_REQUIRED_BLOCKS.has(blockName) || blockName.endsWith("_ore");
@@ -868,7 +895,7 @@ export async function excavate(
           return finish(
             "partial",
             "action_budget",
-            "excavate stopped at its action budget with cells remaining",
+            `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s) (${cells.length} block(s) mined; each ${request.mode} step uses up to ${perStepCells} block actions — omit maxActions or pass >= ${length * perStepCells} to cover all ${length} steps)`,
             { startCell, planned: length, lastBlock },
             deps.body.captureSnapshot()
           );
@@ -942,10 +969,17 @@ export async function excavate(
       stepsCleared += 1;
       lastClearedCell = cell;
 
-      // Queue freshly excavated cells for a single batched spatial ingest on
-      // exit so dig -> walk -> dig cadence is never stalled by per-step SQLite I/O.
-      if (toMine.length > 0 && deps.spatial !== undefined) {
-        spatialCells.push(...columnCells, support);
+      // Queue freshly excavated (or traversed) cells plus ceiling and prior-step
+      // support for a single batched spatial ingest on exit so dig -> walk ->
+      // travel_to never hits unobserved support-surface gaps.
+      if (deps.spatial !== undefined) {
+        spatialCells.push(
+          ...columnCells,
+          ceiling,
+          support,
+          prevCell,
+          { x: prevCell.x, y: prevCell.y - 1, z: prevCell.z }
+        );
       }
 
       // Inspect immediately face-adjacent blocks around the freshly cleared
@@ -1101,11 +1135,22 @@ export async function excavate(
             ) {
               // Continuous waypoint steering aims straight into the center of
               // the cleared cell; when off-center perpendicular to a cardinal
-              // 1-wide shaft, center first so shoulders do not snag on corners.
+              // 1-wide shaft AND standing on solid footing, center first so
+              // shoulders do not snag on corners. Skip sideways centering when
+              // perched on an overhang edge so we step directly onto solid floor.
               const stepWaypoints: Array<{ x: number; y: number; z: number }> = [];
-              if (unit.x === 0 && Math.abs(targetX - liveFeet.x) > 0.15) {
+              const liveFootSupport = deps.body.readBlocks([
+                {
+                  x: Math.floor(liveFeet.x),
+                  y: Math.floor(liveFeet.y + 0.05) - 1,
+                  z: Math.floor(liveFeet.z),
+                },
+              ]).facts[0];
+              const liveFootSolid =
+                liveFootSupport !== undefined && isSupportBlock(liveFootSupport);
+              if (liveFootSolid && unit.x === 0 && Math.abs(targetX - liveFeet.x) > 0.15) {
                 stepWaypoints.push({ x: targetX, y: liveFeet.y, z: liveFeet.z });
-              } else if (unit.z === 0 && Math.abs(targetZ - liveFeet.z) > 0.15) {
+              } else if (liveFootSolid && unit.z === 0 && Math.abs(targetZ - liveFeet.z) > 0.15) {
                 stepWaypoints.push({ x: liveFeet.x, y: liveFeet.y, z: targetZ });
               }
               stepWaypoints.push({
@@ -1161,6 +1206,116 @@ export async function excavate(
                 diagnostics.push(
                   `advance into final cell (${cell.x},${cell.y},${cell.z}) stopped: ${mappedMove.stopReason ?? "advance_blocked"}${detail}`
                 );
+              }
+            }
+          }
+        }
+      }
+
+      // On the final step of an ascending staircase, clear `cell.y + 2` when
+      // safe and within budget so the landing stair step has full 3-block jump
+      // headroom for subsequent `move.travel_to` step-ups instead of leaving a
+      // low stone block directly overhead.
+      if (
+        request.mode === "stairs_up" &&
+        step === length &&
+        matchedStopBlock === null &&
+        !request.signal?.aborted &&
+        cells.length + floorBlocksPlaced < maxActions
+      ) {
+        const landingHeadroom: MinecraftBlockPosition = {
+          x: cell.x,
+          y: cell.y + 2,
+          z: cell.z,
+        };
+        const aboveHeadroom: MinecraftBlockPosition = {
+          x: cell.x,
+          y: cell.y + 3,
+          z: cell.z,
+        };
+        const headNeighbors: readonly MinecraftBlockPosition[] = [
+          { x: landingHeadroom.x + 1, y: landingHeadroom.y, z: landingHeadroom.z },
+          { x: landingHeadroom.x - 1, y: landingHeadroom.y, z: landingHeadroom.z },
+          { x: landingHeadroom.x, y: landingHeadroom.y, z: landingHeadroom.z + 1 },
+          { x: landingHeadroom.x, y: landingHeadroom.y, z: landingHeadroom.z - 1 },
+        ];
+        const headRead = deps.body.readBlocks([
+          landingHeadroom,
+          aboveHeadroom,
+          ...headNeighbors,
+        ]).facts;
+        const headFact = headRead[0];
+        const aboveFact = headRead[1];
+        const sideFacts = headRead.slice(2);
+        const headSafe =
+          headFact?.status === "observed" &&
+          headFact.block !== null &&
+          headFact.block !== "bedrock" &&
+          headFact.block !== "barrier" &&
+          headFact.block !== "end_portal_frame" &&
+          !stopOnSet.has(headFact.block) &&
+          !BODY_PASSABLE.has(headFact.block) &&
+          !LIQUID_BLOCKS.has(headFact.block) &&
+          !GRAVITY_BLOCKS.has(headFact.block) &&
+          aboveFact?.status === "observed" &&
+          (aboveFact.block === null ||
+            (!LIQUID_BLOCKS.has(aboveFact.block) &&
+              !GRAVITY_BLOCKS.has(aboveFact.block))) &&
+          sideFacts.every(
+            (fact) =>
+              fact.status === "observed" &&
+              (fact.block === null || !LIQUID_BLOCKS.has(fact.block))
+          );
+        if (headSafe && headFact !== undefined) {
+          const postSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const postFeet = feetOf(postSnap);
+          const postEye =
+            postFeet === null
+              ? null
+              : { x: postFeet.x, y: postFeet.y + EYE_HEIGHT, z: postFeet.z };
+          let toolAllowed = true;
+          if (headFact.block !== null) {
+            const effTool =
+              activeTool !== undefined
+                ? activeTool.item
+                : (() => {
+                    const held = heldItemOf(postSnap);
+                    return held.known ? (held.item?.name ?? null) : undefined;
+                  })();
+            if (effTool !== undefined) {
+              const req = toolRequirementFor(headFact.block);
+              const noPick =
+                (req === null || req.toolClass === "none") &&
+                requiresPickaxeToHarvest(headFact.block) &&
+                (effTool === null || !effTool.endsWith("_pickaxe"));
+              const tierBad =
+                req !== null &&
+                req.toolClass === "pickaxe" &&
+                (effTool === null || !heldMatches(effTool, req));
+              if (noPick || tierBad) toolAllowed = false;
+            }
+          }
+          if (
+            toolAllowed &&
+            postEye !== null &&
+            distance(postEye, {
+              x: landingHeadroom.x + 0.5,
+              y: landingHeadroom.y + 0.5,
+              z: landingHeadroom.z + 0.5,
+            }) <= EDIT_REACH &&
+            dispatchBlocker(context, request.signal, undefined, actions.length > 0) === null
+          ) {
+            const headReceipt = await deps.body.actions.mineCell({
+              position: landingHeadroom,
+              ...(headFact.block === null ? {} : { expectedBlock: headFact.block }),
+              ...(activeTool === undefined ? {} : { tool: activeTool }),
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+            });
+            actions.push(actionRef(headReceipt));
+            if (mapActionReceiptStatus(headReceipt).status === "completed") {
+              cells.push(landingHeadroom);
+              if (deps.spatial !== undefined) {
+                spatialCells.push(landingHeadroom, aboveHeadroom);
               }
             }
           }
@@ -2038,6 +2193,15 @@ export async function pillar(
   try {
     const item = nonEmptyString(request.item, "item");
     const steps = boundedInteger(request.steps, "steps", 1, 4, 1);
+    if (isNonPlaceableToolItem(item)) {
+      return finish(
+        "rejected",
+        "non_placeable_item",
+        `${item} is a tool/equipment item, not a placeable solid block; block.pillar places solid blocks under your feet to elevate you (it does not mine upward — pass a solid block such as cobblestone/dirt, or use block.mine/block.excavate to dig upward)`,
+        { item, requestedSteps: steps, endPosition: null },
+        null
+      );
+    }
     if (!authorizationChecked(request.authorization)) {
       return finish(
         "rejected",

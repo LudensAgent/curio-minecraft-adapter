@@ -490,6 +490,11 @@ test("travel_to diagnoses occupied target cell on NO_PATH and flags 0-movement A
     });
     assert.equal(arrived.status, "ARRIVED", arrived.summary);
     assert.match(arrived.summary, /already within arrival radius \(0 movement performed\)/);
+    assert.match(
+      arrived.summary,
+      /use target\.kind="cell" with arrival\.kind="exact"/,
+      "feet target zero-move note must recommend target.kind=cell with exact to avoid unsupported_continuous_feet_target"
+    );
 
     // 2) Occupied target cell diagnosis on NO_PATH instead of unrelated side wall
     const blocked = await nav.travelTo({

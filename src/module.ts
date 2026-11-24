@@ -574,8 +574,8 @@ function formatSoundObservation(
 }
 
 const DEFAULT_SPATIAL_MAX_RESIDENT_BYTES = 128 * 1024 * 1024;
-const MAX_RECENT_EXCAVATED_PASSAGES = 8;
-const EXCAVATED_PASSAGE_NEARBY_RADIUS = 24;
+const MAX_RECENT_EXCAVATED_PASSAGES = 24;
+const EXCAVATED_PASSAGE_NEARBY_RADIUS = 48;
 
 function minDistanceToPassage(
   point: { readonly x: number; readonly y: number; readonly z: number },
@@ -2251,6 +2251,36 @@ class Host implements MinecraftAdapterHost {
   private recordExcavatedPassage(passage: MinecraftExcavatedPassageFact): void {
     const scopeKey = this.perceptionScopeKey();
     if (scopeKey === null) return;
+    // Coalesce contiguous same-mode, same-direction segments into one chain so
+    // multi-call return staircases stay intact instead of fragmenting.
+    const contiguousIndex = this.recentExcavatedPassages.findIndex(
+      (entry) =>
+        entry.scopeKey === scopeKey &&
+        entry.passage.dimension === passage.dimension &&
+        entry.passage.mode === passage.mode &&
+        entry.passage.direction === passage.direction &&
+        entry.passage.endCell.x === passage.startCell.x &&
+        entry.passage.endCell.y === passage.startCell.y &&
+        entry.passage.endCell.z === passage.startCell.z &&
+        (entry.passage.endCell.x !== passage.endCell.x ||
+          entry.passage.endCell.y !== passage.endCell.y ||
+          entry.passage.endCell.z !== passage.endCell.z)
+    );
+    if (contiguousIndex !== -1) {
+      const prior = this.recentExcavatedPassages[contiguousIndex]!.passage;
+      this.recentExcavatedPassages.splice(contiguousIndex, 1);
+      this.recentExcavatedPassages.push({
+        scopeKey,
+        passage: Object.freeze({
+          ...prior,
+          endCell: Object.freeze({ ...passage.endCell }),
+          stepsCleared: prior.stepsCleared + passage.stepsCleared,
+          cellsMined: prior.cellsMined + passage.cellsMined,
+          observedAt: passage.observedAt,
+        }),
+      });
+      return;
+    }
     const existingIndex = this.recentExcavatedPassages.findIndex(
       (entry) =>
         entry.scopeKey === scopeKey &&
@@ -2336,7 +2366,7 @@ class Host implements MinecraftAdapterHost {
           pose === null
             ? null
             : { x: pose.eye.x, y: pose.eye.y - 1.62, z: pose.eye.z };
-        const nearby = this.recentExcavatedPassages
+        const matching = this.recentExcavatedPassages
           .filter((entry) => {
             if (entry.scopeKey !== currentKey || entry.passage.dimension !== dim) {
               return false;
@@ -2355,8 +2385,24 @@ class Host implements MinecraftAdapterHost {
               if (Math.abs(dl - dr) > 1e-6) return dl - dr;
             }
             return right.observedAt - left.observedAt;
-          })
-          .slice(0, 3);
+          });
+        const nearby = matching.slice(0, 5);
+        // Preserve the highest-reaching staircase in range so short horizontal
+        // side tunnels never evict the main return staircase from observations.
+        const bestStaircase = matching
+          .filter((entry) => entry.mode === "stairs" || entry.mode === "stairs_up")
+          .sort(
+            (left, right) =>
+              Math.max(right.startCell.y, right.endCell.y) -
+              Math.max(left.startCell.y, left.endCell.y)
+          )[0];
+        if (
+          bestStaircase !== undefined &&
+          !nearby.includes(bestStaircase) &&
+          nearby.length > 0
+        ) {
+          nearby[nearby.length - 1] = bestStaircase;
+        }
         if (nearby.length > 0) {
           observations.push(
             Object.freeze({

@@ -1220,6 +1220,41 @@ function groundedOverhangExitProblem(
   allowStepUp: boolean
 ): string | null {
   const tExit = cellExitDistance(position, feet.x, feet.z, ux, uz);
+  // Short move staying inside the current `feet` cell while remaining solidly
+  // supported by an adjacent ledge via the 0.6-wide player hitbox. Require
+  // support 0.35m past the destination (> 0.28m hitbox overhang) so a short
+  // step toward a cliff edge cannot overshoot into a fall.
+  if (remainingDistance > 0 && remainingDistance <= tExit && remainingDistance <= 1.0) {
+    if (
+      hasHitboxSupport(
+        bot,
+        position.x + ux * (remainingDistance / 3),
+        feet.y,
+        position.z + uz * (remainingDistance / 3)
+      ) &&
+      hasHitboxSupport(
+        bot,
+        position.x + ux * ((2 * remainingDistance) / 3),
+        feet.y,
+        position.z + uz * ((2 * remainingDistance) / 3)
+      ) &&
+      hasHitboxSupport(
+        bot,
+        position.x + ux * remainingDistance,
+        feet.y,
+        position.z + uz * remainingDistance
+      ) &&
+      hasHitboxSupport(
+        bot,
+        position.x + ux * (remainingDistance + 0.35),
+        feet.y,
+        position.z + uz * (remainingDistance + 0.35)
+      )
+    ) {
+      return null;
+    }
+    return "edge";
+  }
   if (
     !(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance) ||
     !hasHitboxSupport(
@@ -1330,6 +1365,37 @@ function walkSafetyProblem(
         allowStepDown,
         allowStepUp
       );
+    }
+    // Walking parallel along a solid ledge edge: the body's center coordinate
+    // can sit just across the cell seam in an air column while the 0.6-wide
+    // player hitbox stays continuously supported on the adjacent solid strip
+    // (matching the planner's AABB support check). Require solid hitbox support
+    // at midpoint, lookahead, and 0.35m beyond lookahead (past the 0.28m hitbox
+    // overhang) so approaching a cliff still stops cleanly at `"edge"`.
+    if (isRecord(bot.entity) && bot.entity.onGround === true) {
+      const checkFar = lookahead + 0.35;
+      if (
+        hasHitboxSupport(
+          bot,
+          position.x + ux * (lookahead / 2),
+          feet.y,
+          position.z + uz * (lookahead / 2)
+        ) &&
+        hasHitboxSupport(
+          bot,
+          position.x + ux * lookahead,
+          feet.y,
+          position.z + uz * lookahead
+        ) &&
+        hasHitboxSupport(
+          bot,
+          position.x + ux * checkFar,
+          feet.y,
+          position.z + uz * checkFar
+        )
+      ) {
+        return null;
+      }
     }
     return "edge";
   }

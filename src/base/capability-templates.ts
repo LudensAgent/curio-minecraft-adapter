@@ -1224,7 +1224,10 @@ function readExcavateInput(
     ["direction", "mode", "length"]
   );
   if (raw.mode !== "tunnel" && raw.mode !== "stairs" && raw.mode !== "stairs_up") {
-    inputFail("inputs.mode", "must be tunnel, stairs, or stairs_up");
+    inputFail(
+      "inputs.mode",
+      'must be tunnel, stairs (descending -1 Y/step), or stairs_up (ascending +1 Y/step)'
+    );
   }
   const tool =
     raw.tool === undefined
