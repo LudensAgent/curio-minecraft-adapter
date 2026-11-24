@@ -56,7 +56,10 @@ import {
   selectBoundaryForObservation,
 } from "./boundary-evidence.ts";
 import { findVisibleEntity, measureOf } from "./observation.ts";
-import { createMinecraftNavigationRules } from "./rules.ts";
+import {
+  createMinecraftNavigationRules,
+  minecraftCollisionShapeProvider,
+} from "./rules.ts";
 import {
   planSegment,
   planWalkWindow,
@@ -2285,6 +2288,7 @@ export function createMinecraftNavigation(
     const tz = Math.floor(targetPosition.z);
     const feetCell = { x: tx, y: ty, z: tz };
     const headCell = { x: tx, y: ty + 1, z: tz };
+    const aboveHeadCell = { x: tx, y: ty + 2, z: tz };
     const supportCell = { x: tx, y: ty - 1, z: tz };
     const checkStartJumpHeadroom =
       startFeet !== undefined && ty > Math.floor(startFeet.y);
@@ -2297,8 +2301,8 @@ export function createMinecraftNavigation(
       : null;
     const sampleCells =
       startJumpHeadCell === null
-        ? [feetCell, headCell, supportCell]
-        : [feetCell, headCell, supportCell, startJumpHeadCell];
+        ? [feetCell, headCell, aboveHeadCell, supportCell]
+        : [feetCell, headCell, aboveHeadCell, supportCell, startJumpHeadCell];
     let snap: MinecraftObservationSnapshot;
     try {
       snap = body.captureSnapshot({
@@ -2309,7 +2313,13 @@ export function createMinecraftNavigation(
     } catch {
       return null;
     }
-    const blockAtCell = (cell: { x: number; y: number; z: number }): string | null => {
+    type SampledBlock = {
+      readonly name: string;
+      readonly properties: Record<string, string>;
+    };
+    const blockAtCell = (
+      cell: { x: number; y: number; z: number }
+    ): SampledBlock | null => {
       for (const obs of snap.observations) {
         if (
           obs.subject.kind === "block" &&
@@ -2324,29 +2334,95 @@ export function createMinecraftNavigation(
           "name" in obs.value.value &&
           typeof (obs.value.value as { name?: unknown }).name === "string"
         ) {
-          return (obs.value.value as { name: string }).name;
+          const record = obs.value.value as {
+            name: string;
+            properties?: unknown;
+          };
+          const props: Record<string, string> = {};
+          if (
+            typeof record.properties === "object" &&
+            record.properties !== null &&
+            !Array.isArray(record.properties)
+          ) {
+            for (const [k, v] of Object.entries(record.properties)) {
+              props[k] = String(v);
+            }
+          }
+          return { name: record.name, properties: props };
         }
       }
       return null;
     };
-    const isAirLike = (name: string): boolean =>
-      name === "air" || name === "cave_air" || name === "void_air" || name === "grass" || name === "tall_grass" || name === "fern" || name === "snow" || name === "torch" || name === "wall_torch";
+    const isLiquid = (name: string): boolean => {
+      const normalized = name.replace(/^minecraft:/, "");
+      return (
+        normalized === "water" ||
+        normalized === "lava" ||
+        normalized === "bubble_column"
+      );
+    };
+    const resolveStandingShape = (
+      block: SampledBlock,
+      cell: { x: number; y: number; z: number }
+    ) =>
+      minecraftCollisionShapeProvider.resolve(block, cell, {
+        cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
+      });
+    const isPassableStandingCell = (
+      block: SampledBlock,
+      cell: { x: number; y: number; z: number }
+    ): boolean => {
+      if (isLiquid(block.name)) return false;
+      const resolution = resolveStandingShape(block, cell);
+      if (resolution.kind !== "shape") return false;
+      if (resolution.shape.boxes.length === 0) return true;
+      // Centered 0.6-wide standing body spans [0.2, 0.8] on X and Z; thin
+      // wall-mounted shapes (e.g. ladder) or carpet-thin floors do not block it.
+      return resolution.shape.boxes.every(
+        (box) =>
+          box.maxY <= 0.0625 ||
+          box.maxX <= 0.2 ||
+          box.minX >= 0.8 ||
+          box.maxZ <= 0.2 ||
+          box.minZ >= 0.8
+      );
+    };
     const feetBlock = blockAtCell(feetCell);
-    if (feetBlock !== null && !isAirLike(feetBlock)) {
-      return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${feetBlock}; standing feet require air at (${tx},${ty},${tz}) and (${tx},${ty + 1},${tz}) with solid support at (${tx},${ty - 1},${tz})`;
-    }
     const headBlock = blockAtCell(headCell);
-    if (headBlock !== null && !isAirLike(headBlock)) {
-      return `TARGET_HEADROOM_BLOCKED: (${tx},${ty + 1},${tz}) is blocked by ${headBlock}; standing feet at (${tx},${ty},${tz}) require 2 air cells`;
+    const aboveHeadBlock = blockAtCell(aboveHeadCell);
+    if (feetBlock !== null && !isPassableStandingCell(feetBlock, feetCell)) {
+      const feetShape = resolveStandingShape(feetBlock, feetCell);
+      const canStandOnTop =
+        !isLiquid(feetBlock.name) &&
+        feetShape.kind === "shape" &&
+        feetShape.shape.supportFaces.length > 0 &&
+        headBlock !== null &&
+        isPassableStandingCell(headBlock, headCell) &&
+        aboveHeadBlock !== null &&
+        isPassableStandingCell(aboveHeadBlock, aboveHeadCell);
+      if (canStandOnTop) {
+        return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${feetBlock.name}; to stand on top of (${tx},${ty},${tz}), target (${tx},${ty + 1},${tz})`;
+      }
+      return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${feetBlock.name}; standing feet require air at (${tx},${ty},${tz}) and (${tx},${ty + 1},${tz}) with solid support at (${tx},${ty - 1},${tz})`;
+    }
+    if (headBlock !== null && !isPassableStandingCell(headBlock, headCell)) {
+      return `TARGET_HEADROOM_BLOCKED: (${tx},${ty + 1},${tz}) is blocked by ${headBlock.name}; standing feet at (${tx},${ty},${tz}) require 2 air cells`;
     }
     const supportBlock = blockAtCell(supportCell);
-    if (supportBlock !== null && isAirLike(supportBlock)) {
-      return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${supportBlock}; no solid floor beneath target feet (${tx},${ty},${tz})`;
+    if (
+      supportBlock !== null &&
+      (isPassableStandingCell(supportBlock, supportCell) ||
+        isLiquid(supportBlock.name))
+    ) {
+      return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${supportBlock.name}; no solid floor beneath target feet (${tx},${ty},${tz})`;
     }
     if (startJumpHeadCell !== null) {
       const jumpHeadBlock = blockAtCell(startJumpHeadCell);
-      if (jumpHeadBlock !== null && !isAirLike(jumpHeadBlock)) {
-        return `START_HEADROOM_BLOCKED: (${startJumpHeadCell.x},${startJumpHeadCell.y},${startJumpHeadCell.z}) is blocked by ${jumpHeadBlock}; climbing/jumping up from y=${Math.floor(startFeet!.y)} requires air at y=${startJumpHeadCell.y}`;
+      if (
+        jumpHeadBlock !== null &&
+        !isPassableStandingCell(jumpHeadBlock, startJumpHeadCell)
+      ) {
+        return `START_HEADROOM_BLOCKED: (${startJumpHeadCell.x},${startJumpHeadCell.y},${startJumpHeadCell.z}) is blocked by ${jumpHeadBlock.name}; climbing/jumping up from y=${Math.floor(startFeet!.y)} requires air at y=${startJumpHeadCell.y}`;
       }
     }
     return null;
@@ -2969,6 +3045,18 @@ export function createMinecraftNavigation(
           if (execution.stopReason === "timeout") {
             throw new NavigationStop("timeout", "action_timeout");
           }
+          if (
+            intent.kind === "travel" &&
+            (intent.target.kind === "feet" || intent.target.kind === "cell")
+          ) {
+            const targetDiag = diagnoseStandingTargetCell(
+              intent.target.position,
+              execution.measure?.feet ?? feet
+            );
+            if (targetDiag !== null) {
+              state.lastStopDetail = truncateDetail(targetDiag);
+            }
+          }
           throw new NavigationStop("blocked", execution.stopReason);
         }
         if (execution.measure !== null) {
@@ -3148,7 +3236,9 @@ export function createMinecraftNavigation(
           }
           const failure = stopFromSearch(search);
           if (
-            (failure.status === "NO_PATH" || failure.status === "BUDGET_EXHAUSTED") &&
+            (failure.status === "NO_PATH" ||
+              failure.status === "BUDGET_EXHAUSTED" ||
+              failure.status === "BLOCKED") &&
             intent.kind === "travel" &&
             (intent.target.kind === "feet" || intent.target.kind === "cell")
           ) {
@@ -3168,6 +3258,13 @@ export function createMinecraftNavigation(
               );
             }
             if (diagParts.length > 0) {
+              if (
+                failure.status === "BLOCKED" &&
+                state.lastStopDetail !== null &&
+                state.lastStopDetail.length > 0
+              ) {
+                diagParts.push(state.lastStopDetail);
+              }
               state.lastStopDetail = truncateDetail(diagParts.join("; "));
             }
           }
@@ -3240,6 +3337,10 @@ export function createMinecraftNavigation(
       if (plan === null) {
         const unsupported = segmentUnsupportedReason(firstTransition);
         if (unsupported !== null) {
+          if (unsupported === "ladder_not_supported") {
+            state.lastStopDetail =
+              "route requires climbing a ladder, which travel_to segment execution does not currently support";
+          }
           throw new NavigationStop("blocked", `unsupported_segment:${unsupported}`);
         }
         discardRoute(state);
@@ -3314,6 +3415,18 @@ export function createMinecraftNavigation(
           charge(state, { replans: 1 });
           state.lastMeasure = execution.measure;
           continue;
+        }
+        if (
+          intent.kind === "travel" &&
+          (intent.target.kind === "feet" || intent.target.kind === "cell")
+        ) {
+          const targetDiag = diagnoseStandingTargetCell(
+            intent.target.position,
+            execution.measure?.feet ?? feet
+          );
+          if (targetDiag !== null) {
+            state.lastStopDetail = truncateDetail(targetDiag);
+          }
         }
         throw new NavigationStop("blocked", execution.stopReason);
       }

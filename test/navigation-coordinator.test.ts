@@ -1663,7 +1663,80 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves target occupancy and 
     });
     assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
     assert.match(result.summary, /searchEdges=/);
-    assert.match(result.summary, /TARGET_OCCUPIED: target cell \(6,64,0\) is occupied by stone/);
+    assert.match(result.summary, /TARGET_OCCUPIED: target cell \(6,64,0\) is occupied by stone; to stand on top of \(6,64,0\), target \(6,65,0\)/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("travelTo TARGET_OCCUPIED distinguishes standable top from wall and treats non-blocking passables accurately", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Wall at (6,64,0) and (6,65,0) -> cannot stand on top of (6,64,0).
+    await harness.observe([
+      ...flatWorldObservations({
+        minX: -4,
+        maxX: 8,
+        minZ: -4,
+        maxZ: 4,
+        floorY: 63,
+        airTop: 66,
+      }),
+      blockStateObservation({ x: 6, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 6, y: 65, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    ]);
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => y === 63 || (x === 6 && (y === 64 || y === 65) && z === 0),
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const wallRes = await navigation.travelTo({
+      delegationId: "travel-wall-target-diag",
+      target: { kind: "cell", position: { x: 6, y: 64, z: 0 } },
+      arrival: { kind: "exact" },
+      budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
+    });
+    assert.match(wallRes.summary, /TARGET_OCCUPIED: target cell \(6,64,0\) is occupied by stone; standing feet require air/);
+    assert.doesNotMatch(wallRes.summary, /to stand on top of/);
+
+    // Passable blocks (soul_torch, ladder, rail) at target feet/head are walkable and never trigger TARGET_OCCUPIED.
+    const passableHarness = await createNavigationHarness();
+    try {
+      await passableHarness.observe([
+        ...flatWorldObservations({
+          minX: -2,
+          maxX: 5,
+          minZ: -2,
+          maxZ: 2,
+          floorY: 63,
+          airTop: 66,
+        }),
+        blockStateObservation({ x: 1, y: 64, z: 0 }, "soul_torch", {}, { observedAt: NAVIGATION_NOW + 2 }),
+        blockStateObservation({ x: 2, y: 64, z: 0 }, "ladder", { facing: "north" }, { observedAt: NAVIGATION_NOW + 2 }),
+        blockStateObservation({ x: 3, y: 64, z: 0 }, "rail", { shape: "east_west" }, { observedAt: NAVIGATION_NOW + 2 }),
+      ]);
+      const passableBody = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        solid: (_x, y) => y === 63,
+      });
+      const passableNav = createMinecraftNavigation({
+        body: passableBody,
+        spatial: passableHarness.memory,
+        now: () => NAVIGATION_NOW,
+      });
+      const walkRes = await passableNav.travelTo({
+        delegationId: "travel-through-torch-ladder-rail",
+        target: { kind: "cell", position: { x: 3, y: 64, z: 0 } },
+        arrival: { kind: "exact" },
+      });
+      assert.equal(walkRes.status, "ARRIVED", walkRes.summary);
+    } finally {
+      await passableHarness.dispose();
+    }
   } finally {
     await harness.dispose();
   }
