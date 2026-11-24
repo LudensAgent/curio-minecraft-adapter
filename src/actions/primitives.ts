@@ -4710,6 +4710,17 @@ const CONSUMABLE_FOOD_OR_DRINK_ITEMS: ReadonlySet<string> = new Set([
   "sweet_berries", "tropical_fish",
 ]);
 
+const NON_CONSUMABLE_HOLD_TOOLS: ReadonlySet<string> = new Set([
+  "bow",
+  "brush",
+  "crossbow",
+  "fishing_rod",
+  "goat_horn",
+  "shield",
+  "spyglass",
+  "trident",
+]);
+
 export async function executeUseItem(
   execution: MinecraftActionExecution,
   request: MinecraftUseItemActionRequest
@@ -5296,13 +5307,35 @@ export async function executeUseItemHold(
         : heldConfirmed
           ? "completed"
           : "unknown";
+  const botRegistry = isRecord(bot.registry) ? bot.registry : null;
+  const foodsByName =
+    botRegistry !== null && isRecord(botRegistry.foodsByName)
+      ? botRegistry.foodsByName
+      : null;
+  const normalizedHoldItem = request.item.replace(/^minecraft:/, "");
+  const isConsumableItem =
+    CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(normalizedHoldItem) ||
+    normalizedHoldItem.endsWith("_potion") ||
+    (foodsByName !== null &&
+      Object.prototype.hasOwnProperty.call(foodsByName, normalizedHoldItem));
+  const nonEdibleNotice =
+    status === "completed" &&
+    inventoryKnown &&
+    !itemConsumed &&
+    !foodChanged &&
+    !isConsumableItem &&
+    !NON_CONSUMABLE_HOLD_TOOLS.has(normalizedHoldItem)
+      ? `no consumption or food change observed; ${request.item} is not a directly edible food/drink item`
+      : null;
   const consumptionNote =
     itemConsumed || foodChanged
       ? ` (${[
           ...(itemConsumed ? ["consumed"] : []),
           ...(foodChanged ? [`food ${foodBefore}->${foodAfter}`] : []),
         ].join(", ")})`
-      : "";
+      : nonEdibleNotice !== null
+        ? ` (${nonEdibleNotice})`
+        : "";
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -5342,7 +5375,9 @@ export async function executeUseItemHold(
         ? Object.freeze(["the SDK item release could not be confirmed"])
         : interrupted !== null
           ? Object.freeze([`the hold was interrupted after ${heldForMs}ms`])
-          : undefined,
+          : nonEdibleNotice !== null
+            ? Object.freeze([nonEdibleNotice])
+            : undefined,
     summary:
       status === "completed"
         ? `use_item_hold held ${request.item} for ${heldForMs}ms and released it${consumptionNote}`

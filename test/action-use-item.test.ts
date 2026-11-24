@@ -354,6 +354,42 @@ test("use_item on a consumable with observed effect omits use_hold hint and use_
       false
     );
     assert.equal(result.summary.includes("food 20->20"), false);
+    assert.equal(result.summary.includes("not a directly edible"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("use_item_hold with non-edible item like wheat reports factual non-edible notice while shield stays clean", async () => {
+    const transport = useTransport({
+      items: [
+        { name: "wheat", count: 2, slot: 36 },
+        { name: "shield", count: 1, slot: 37 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.food = 15;
+    bot.useItemConsumes = false;
+
+    const wheatResult = await adapter.actions.useItemHold({
+      item: "wheat",
+      inventorySlot: 36,
+      durationMs: 120,
+    });
+    assert.equal(wheatResult.status, "completed");
+    assert.match(wheatResult.summary, /no consumption or food change observed; wheat is not a directly edible food\/drink item/);
+    assert.ok(
+      (wheatResult.diagnostics ?? []).some((line) =>
+        line.includes("wheat is not a directly edible food/drink item")
+      )
+    );
+
+    const shieldResult = await adapter.actions.useItemHold({
+      item: "shield",
+      inventorySlot: 37,
+      durationMs: 120,
+    });
+    assert.equal(shieldResult.status, "completed");
+    assert.equal(shieldResult.summary.includes("not a directly edible"), false);
     await adapter.shutdown();
   });
 });
