@@ -424,3 +424,50 @@ test("mine_cell reports exposed adjacent water or lava factually without auto-pl
     });
   }
 });
+
+test("mine_cell reports observed harvest-capable inventory tools on no-drop breaks without auto-equipping", async (t) => {
+  for (const entry of [
+    {
+      name: "inventory has stone_pickaxe in hotbar and iron_pickaxe in main inventory",
+      items: [
+        { name: "iron_pickaxe", count: 1, slot: 12, type: 702 },
+        { name: "stone_pickaxe", count: 1, slot: 36, type: 701 },
+        { name: "dirt", count: 8, slot: 37, type: 10 },
+      ],
+      harvestTypes: new Set([701, 702]),
+      expectHint:
+        /no item drop.*harvest-capable tool\(s\) observed in inventory: stone_pickaxe slot 36, iron_pickaxe slot 12.*pass tool:/,
+    },
+    {
+      name: "inventory has no harvest-capable tool",
+      items: [{ name: "dirt", count: 8, slot: 37, type: 10 }],
+      harvestTypes: new Set([701]),
+      expectHint: null,
+    },
+  ]) {
+    await t.test(entry.name, async () => {
+      const stoneBlock = {
+        ...block("stone", TARGET),
+        canHarvest: (toolType: number | null) =>
+          toolType !== null && entry.harvestTypes.has(toolType),
+      };
+      const transport = createActionTransport({
+        blocks: [stoneBlock],
+        items: entry.items,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.mineCell({ position: TARGET });
+      assert.equal(result.status, "completed", result.summary);
+      // Autonomy invariant: mine_cell never auto-switches or equips an omitted tool.
+      assert.equal(methods(bot).includes("equip"), false);
+      assert.match(result.summary, /no item drop/);
+      if (entry.expectHint !== null) {
+        assert.match(result.summary, entry.expectHint);
+      } else {
+        assert.doesNotMatch(result.summary, /harvest-capable tool/);
+      }
+      await adapter.shutdown();
+    });
+  }
+});

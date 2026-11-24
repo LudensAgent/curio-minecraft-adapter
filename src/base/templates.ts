@@ -427,7 +427,7 @@ export function createMinecraftBaseTemplates(
       position: "integer x/y/z",
       expectedBlock: "observed block name",
       expectedStateId: "non-negative integer",
-      tool: "item name plus optional 0–45 slot",
+      tool: "optional { item, inventorySlot? (0–45) } to equip before digging; omitted digs with the currently held item (never auto-switches; stone/ore without a proper tool takes longer and yields no drop)",
       timeoutMs: "1–30000 ms",
     },
     authorization: GRANT_AUTHORIZATION,

@@ -2668,14 +2668,67 @@ export async function executeMineCell(
     const heldItem = heldAfter.known ? heldAfter.item : null;
     const heldType = heldItem !== null ? finiteNumber(heldItem.type) : null;
     try {
-      const canHarvest = (before.block.canHarvest as (t: number | null) => boolean)(heldType);
+      const canHarvestFn = before.block.canHarvest as (t: number | null) => boolean;
+      const canHarvest = canHarvestFn(heldType);
       if (!canHarvest) {
         const toolLabel = heldItem !== null ? heldItem.name : "empty hand";
-        noDropNote = ` (broke with ${toolLabel}; no item drop — requires proper pickaxe/tool tier to harvest)`;
+        const observedHarvestTools: Array<{ readonly name: string; readonly slot: number | null }> = [];
+        const items = inventoryItems(bot);
+        if (items !== null) {
+          const seenKeys = new Set<string>();
+          const sorted = [...items].sort((left, right) => {
+            const ls = finiteNumber(left.slot);
+            const rs = finiteNumber(right.slot);
+            const lHotbar = ls !== null && ls >= 36 && ls <= 44 ? 0 : 1;
+            const rHotbar = rs !== null && rs >= 36 && rs <= 44 ? 0 : 1;
+            if (lHotbar !== rHotbar) return lHotbar - rHotbar;
+            return (ls ?? 999) - (rs ?? 999);
+          });
+          for (const candidate of sorted) {
+            const candidateType = finiteNumber(candidate.type);
+            if (candidateType === null || typeof candidate.name !== "string" || candidate.name.length === 0) {
+              continue;
+            }
+            let usable = false;
+            try {
+              usable = canHarvestFn(candidateType);
+            } catch {
+              usable = false;
+            }
+            if (!usable) continue;
+            const slot = finiteNumber(candidate.slot);
+            const key = `${candidate.name}:${slot ?? "?"}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            observedHarvestTools.push({ name: candidate.name, slot });
+            if (observedHarvestTools.length >= 3) break;
+          }
+        }
+        const toolHint =
+          observedHarvestTools.length > 0
+            ? `; harvest-capable tool(s) observed in inventory: ${observedHarvestTools
+                .map((entry) =>
+                  entry.slot === null ? entry.name : `${entry.name} slot ${entry.slot}`
+                )
+                .join(", ")} — pass tool: { item, inventorySlot } to block.mine or call item.equip first`
+            : "";
+        noDropNote = ` (broke with ${toolLabel}; no item drop — requires proper pickaxe/tool tier to harvest${toolHint})`;
         harvestEffect = Object.freeze({
           kind: "block.harvest",
           target: cellKey(position),
-          observed: Object.freeze({ canHarvest: false, heldItem: toolLabel }),
+          observed: Object.freeze({
+            canHarvest: false,
+            heldItem: toolLabel,
+            ...(observedHarvestTools.length === 0
+              ? {}
+              : {
+                  observedHarvestTools: Object.freeze(
+                    observedHarvestTools.map((entry) =>
+                      Object.freeze({ name: entry.name, slot: entry.slot })
+                    )
+                  ),
+                }),
+          }),
           source: "readback" as const,
           observedAt: execution.now(),
         });
