@@ -325,10 +325,15 @@ function formatStopDetail(
   ) {
     return "";
   }
-  const detail =
+  const budgetDetail =
     status === "BUDGET_EXHAUSTED" || status === "TIMEOUT"
-      ? (budgetStopDetail(stopReason, state.limits, used) ??
-        state.lastStopDetail)
+      ? budgetStopDetail(stopReason, state.limits, used)
+      : null;
+  const detail =
+    budgetDetail !== null
+      ? state.lastStopDetail !== null && !state.lastStopDetail.includes(budgetDetail)
+        ? `${budgetDetail}; ${state.lastStopDetail}`
+        : budgetDetail
       : state.lastStopDetail;
   if (detail === null) {
     return stopReason === "unsupported_continuous_feet_target"
@@ -3034,6 +3039,15 @@ export function createMinecraftNavigation(
         assertDispatchAllowed(state, signal);
         const searchField = exhaustedSearchField(state.limits, state.used);
         if (searchField !== null) {
+          if (
+            intent.kind === "travel" &&
+            (intent.target.kind === "feet" || intent.target.kind === "cell")
+          ) {
+            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet);
+            if (targetDiag !== null) {
+              state.lastStopDetail = truncateDetail(targetDiag);
+            }
+          }
           throw new NavigationStop("budget", searchField);
         }
         const search = await searchOnce(
@@ -3134,13 +3148,27 @@ export function createMinecraftNavigation(
           }
           const failure = stopFromSearch(search);
           if (
-            failure.status === "NO_PATH" &&
+            (failure.status === "NO_PATH" || failure.status === "BUDGET_EXHAUSTED") &&
             intent.kind === "travel" &&
             (intent.target.kind === "feet" || intent.target.kind === "cell")
           ) {
+            const diagParts: string[] = [];
             const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet);
             if (targetDiag !== null) {
-              state.lastStopDetail = truncateDetail(targetDiag);
+              diagParts.push(targetDiag);
+            }
+            if (
+              failure.status === "BUDGET_EXHAUSTED" &&
+              search.prefix !== null &&
+              !search.prefix.atStart
+            ) {
+              const ep = search.prefix.endpoint;
+              diagParts.push(
+                `closestReachable=(${round2(ep.x)},${round2(ep.y)},${round2(ep.z)}) rem=${round2(search.prefix.distanceToTarget)}`
+              );
+            }
+            if (diagParts.length > 0) {
+              state.lastStopDetail = truncateDetail(diagParts.join("; "));
             }
           }
           throw new NavigationStop(failure.status, failure.reason);

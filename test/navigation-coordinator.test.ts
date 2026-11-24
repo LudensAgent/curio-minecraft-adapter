@@ -1631,3 +1631,40 @@ test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and 
     await harness.dispose();
   }
 });
+
+test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves target occupancy and closestReachable diagnostics", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe([
+      ...flatWorldObservations({
+        minX: -4,
+        maxX: 8,
+        minZ: -4,
+        maxZ: 4,
+        floorY: 63,
+        airTop: 66,
+      }),
+      blockStateObservation({ x: 6, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    ]);
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => y === 63 || (x === 6 && y === 64 && z === 0),
+    });
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const result = await navigation.travelTo({
+      delegationId: "travel-budget-target-diag",
+      target: { kind: "cell", position: { x: 6, y: 64, z: 0 } },
+      arrival: { kind: "exact" },
+      budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
+    });
+    assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+    assert.match(result.summary, /searchEdges=/);
+    assert.match(result.summary, /TARGET_OCCUPIED: target cell \(6,64,0\) is occupied by stone/);
+  } finally {
+    await harness.dispose();
+  }
+});
