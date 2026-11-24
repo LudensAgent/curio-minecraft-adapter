@@ -542,3 +542,54 @@ test("breath ignores cross-entity bot.oxygenLevel pollution when player entity.m
   bot.emit("end");
   await closing;
 });
+
+test("player.death carries observed factual context and clears stale hurt source on respawn", async () => {
+  let clockMs = NOW;
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => clockMs });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    health: 4,
+    food: 0,
+    oxygenLevel: 0,
+    entity: { id: 1, position: { x: -1160.2, y: 61.1, z: 399.8 }, eyeHeight: 1.62 },
+  });
+
+  bot.emit("entityHurt", bot.entity, { id: 99, name: "zombie" });
+  clockMs += 3_000;
+  bot.emit("death");
+
+  const firstDeath = source.events.find((e) => e.facts.type === "player.death");
+  assert.deepEqual(firstDeath?.facts, {
+    type: "player.death",
+    position: "(-1161,61,399)",
+    lastHurtSource: "zombie",
+    oxygen: 0,
+    food: 0,
+  });
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const signal = normalizer.normalize(firstDeath!);
+  assert.ok(signal && !Array.isArray(signal));
+  assert.match(signal.summary, /at \(-1161,61,399\)/);
+  assert.match(signal.summary, /last_hurt_by=zombie/);
+  assert.match(signal.summary, /oxygen=0\/20/);
+  assert.match(signal.summary, /food=0\/20/);
+
+  // Respawn clears stale lastHurtSource and oxygen.
+  bot.emit("respawn");
+  Object.assign(bot, { health: 20, food: 20, oxygenLevel: 20 });
+  clockMs += 2_000;
+  bot.emit("death");
+  const secondDeath = source.events.filter((e) => e.facts.type === "player.death")[1];
+  assert.deepEqual(secondDeath?.facts, {
+    type: "player.death",
+    position: "(-1161,61,399)",
+  });
+
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});

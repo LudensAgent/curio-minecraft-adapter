@@ -929,6 +929,8 @@ export function createMinecraftAdapter(
   let lastHealth: number | null = null;
   let lastFood: number | null = null;
   let lastOxygen: number | null = null;
+  let lastHurtSource: string | null = null;
+  let lastHurtAt = 0;
   let snapshotSeq = 0;
   const endWaiters = new Set<() => void>();
   // Package-internal wakeups for the Host visibility sampler. The callback
@@ -1126,6 +1128,30 @@ export function createMinecraftAdapter(
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
           if (!isActive(connection) || eventsClosing) return;
+          const buildDeathFacts = () => {
+            const entity = recordOrNull(bot.entity);
+            const pos = recordOrNull(entity?.position);
+            const px = finiteOrNull(pos?.x);
+            const py = finiteOrNull(pos?.y);
+            const pz = finiteOrNull(pos?.z);
+            const position =
+              px !== null && py !== null && pz !== null
+                ? `(${Math.floor(px)},${Math.floor(py)},${Math.floor(pz)})`
+                : undefined;
+            const recentHurt =
+              lastHurtSource !== null && now() - lastHurtAt <= 15_000
+                ? lastHurtSource
+                : undefined;
+            const oxygen = normalizedOxygenOf(bot) ?? lastOxygen;
+            const food = finiteOrNull(bot.food);
+            return {
+              type: "player.death" as const,
+              ...(position === undefined ? {} : { position }),
+              ...(recentHurt === undefined ? {} : { lastHurtSource: recentHurt }),
+              ...(oxygen !== null && oxygen <= 10 ? { oxygen } : {}),
+              ...(food !== null && food <= 0 ? { food } : {}),
+            };
+          };
           if (state === "starting") {
             // Logging in while already dead (health === 0) with respawn:false
             // never emits `spawn` until the Agent explicitly calls player.respawn.
@@ -1141,7 +1167,7 @@ export function createMinecraftAdapter(
               dimension: observedDimension,
               gameVersion: observedVersion,
             });
-            ownerEventSource.record({ type: "player.death" });
+            ownerEventSource.record(buildDeathFacts());
             notifyBotLifecycle("ready", bot);
             settle(null);
             return;
@@ -1151,11 +1177,13 @@ export function createMinecraftAdapter(
             "environment_changed",
             "player died during an action"
           );
-          ownerEventSource.record({ type: "player.death" });
+          ownerEventSource.record(buildDeathFacts());
         },
         respawn: () => {
           if (!isActive(connection) || state !== "ready") return;
           lastOxygen = null;
+          lastHurtSource = null;
+          lastHurtAt = 0;
           ownerEventSource.record({
             type: "player.respawned",
             dimension: observedDimension,
@@ -1232,12 +1260,19 @@ export function createMinecraftAdapter(
           if (!isSelf) return;
           const sourceRecord = recordOrNull(source);
           const sourceId = finiteOrNull(sourceRecord?.id);
+          const sourceName = isNonEmptyString(sourceRecord?.name)
+            ? sourceRecord.name
+            : null;
+          if (sourceName !== null) {
+            lastHurtSource = sourceName;
+            lastHurtAt = now();
+          }
           ownerEventSource.record({
             type: "player.hurt",
             health: finiteOrNull(bot.health),
             sourceEntityId:
               sourceId !== null && Number.isInteger(sourceId) ? String(sourceId) : null,
-            sourceName: isNonEmptyString(sourceRecord?.name) ? sourceRecord.name : null,
+            sourceName,
           });
         },
         entitySpawn: (entity?: unknown) => {

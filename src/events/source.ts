@@ -80,7 +80,13 @@ export type MinecraftEventFacts =
       readonly sourceEntityId: string | null;
       readonly sourceName: string | null;
     }
-  | { readonly type: "player.death" }
+  | {
+      readonly type: "player.death";
+      readonly position?: string;
+      readonly lastHurtSource?: string;
+      readonly oxygen?: number;
+      readonly food?: number;
+    }
   | { readonly type: "player.respawned"; readonly dimension: string }
   | {
       readonly type: "chat.message";
@@ -218,7 +224,15 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         isNullableString(value.sourceName)
       );
     case "player.death":
-      return true;
+      return (
+        (value.position === undefined || isNonEmptyString(value.position)) &&
+        (value.lastHurtSource === undefined ||
+          isNonEmptyString(value.lastHurtSource)) &&
+        (value.oxygen === undefined ||
+          (typeof value.oxygen === "number" && Number.isFinite(value.oxygen))) &&
+        (value.food === undefined ||
+          (typeof value.food === "number" && Number.isFinite(value.food)))
+      );
     case "player.respawned":
       return typeof value.dimension === "string";
     case "chat.message":
@@ -377,8 +391,17 @@ function summaryOf(facts: MinecraftEventFacts): string {
         facts.health === null ? "" : `; health is ${facts.health}`;
       return `player was hurt${attacker}${health}`;
     }
-    case "player.death":
-      return "player died (automatic respawn is disabled; manual respawn is available via player.respawn)";
+    case "player.death": {
+      const details: string[] = [];
+      if (facts.position !== undefined) details.push(`at ${facts.position}`);
+      if (facts.lastHurtSource !== undefined) {
+        details.push(`last_hurt_by=${facts.lastHurtSource}`);
+      }
+      if (facts.oxygen !== undefined) details.push(`oxygen=${facts.oxygen}/20`);
+      if (facts.food !== undefined) details.push(`food=${facts.food}/20`);
+      const suffix = details.length === 0 ? "" : ` [${details.join("; ")}]`;
+      return `player died${suffix} (automatic respawn is disabled; manual respawn is available via player.respawn)`;
+    }
     case "player.respawned":
       return `server respawned player in ${facts.dimension}`;
     case "chat.message": {
