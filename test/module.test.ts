@@ -656,3 +656,84 @@ test("hurt and health bursts schedule throttled light snapshots without microtas
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("publishSnapshot delta-filters unchanged observations, emits online_state heartbeat on idle refresh, and re-emits cleared-then-refilled slots", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-delta-obs-"));
+  const transport = createActionTransport({
+    items: [{ name: "cobblestone", count: 8, slot: 36 }],
+  });
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    const manager = createLeaseManager(host);
+    const lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+
+    const batches: WorldObservationBatch[] = [];
+    const unsubscribe = host.subscribeObservations?.((batch) => {
+      batches.push(batch);
+    });
+    assert.ok(unsubscribe);
+    const baselineProps = new Set(
+      batches.flatMap((batch) => batch.observations.map((obs) => obs.property.name))
+    );
+    assert.equal(baselineProps.has("environment.game_version"), true);
+    assert.equal(baselineProps.has("environment.game_version_source"), true);
+    assert.equal(baselineProps.has("self.position"), true);
+    assert.equal(baselineProps.has("inventory.slot.36"), true);
+
+    // 1. Idle refresh (chat with no state change) emits only the 1-row online_state heartbeat.
+    const beforeIdle = batches.length;
+    bot.emit("chat", "operator", "ping");
+    await waitFor(() => batches.length > beforeIdle, "idle heartbeat batch");
+    const idleObs = batches.slice(beforeIdle).flatMap((batch) => batch.observations);
+    assert.deepEqual(
+      idleObs.map((obs) => obs.property.name),
+      ["environment.online_state"]
+    );
+
+    // 2. Position change emits changed position facts but omits static unchanged facts.
+    const beforeMove = batches.length;
+    const entityPosition = bot.entity.position as { x: number; y: number; z: number };
+    entityPosition.x = 14.5;
+    bot.emit("chat", "operator", "moved");
+    await waitFor(() => batches.length > beforeMove, "position delta batch");
+    const moveProps = new Set(
+      batches.slice(beforeMove).flatMap((batch) => batch.observations.map((obs) => obs.property.name))
+    );
+    assert.equal(moveProps.has("self.position"), true);
+    assert.equal(moveProps.has("environment.game_version"), false);
+    assert.equal(moveProps.has("environment.game_version_source"), false);
+    assert.equal(moveProps.has("inventory.slot.36"), false);
+
+    // 3. Clearing an inventory slot and later refilling it with the identical item re-emits it.
+    const originalSlot36 = bot.inventory.slots[36];
+    assert.ok(originalSlot36);
+    const beforeEmpty = batches.length;
+    bot.inventory.slots[36] = null;
+    bot.emit("chat", "operator", "emptied");
+    await waitFor(() => batches.length > beforeEmpty, "slot emptied batch");
+
+    const beforeRefill = batches.length;
+    bot.inventory.slots[36] = { ...originalSlot36 };
+    bot.emit("chat", "operator", "refilled");
+    await waitFor(() => batches.length > beforeRefill, "slot refilled batch");
+    const refillProps = new Set(
+      batches.slice(beforeRefill).flatMap((batch) => batch.observations.map((obs) => obs.property.name))
+    );
+    assert.equal(refillProps.has("inventory.slot.36"), true);
+
+    unsubscribe();
+    await lease.gameAdapterPort.shutdown?.();
+    await manager.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

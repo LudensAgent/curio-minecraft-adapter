@@ -50,6 +50,7 @@ import {
   minecraftAdapterManifest,
   type MinecraftAdapter,
   type MinecraftBotFactory,
+  type MinecraftObservation,
 } from "./index.ts";
 import {
   createMinecraftBaseTemplates,
@@ -710,6 +711,7 @@ class Host implements MinecraftAdapterHost {
   private spatialFeet: SpatialFeet | null = null;
   private spatialKeys: string[] = [];
   private readonly syncedContainerFacts = new Map<string, number>();
+  private readonly publishedObservationSignatures = new Map<string, string>();
   private readonly clock: () => number;
   private spatial: MinecraftSpatialMemory | undefined;
   private readonly source: GameEventSource;
@@ -1210,6 +1212,7 @@ class Host implements MinecraftAdapterHost {
         );
         this.publishSnapshot(snapshot, {
           skipSpatialIngest: !runFull,
+          fullBlockScan: runFull,
         });
         if (requestedMode === "full" && !runFull) {
           // Defer rather than drop a throttled full snapshot so structural
@@ -1293,7 +1296,10 @@ class Host implements MinecraftAdapterHost {
           await this.spatial.ingestSnapshot(snapshot);
         }
         this.lastFullSnapshotAt = Date.now();
-        this.publishSnapshot(snapshot, { skipSpatialIngest: true });
+        this.publishSnapshot(snapshot, {
+          skipSpatialIngest: true,
+          fullBlockScan: true,
+        });
         if (!this.closed) {
           this.visibilityScheduler?.start();
           this.entityScheduler?.start();
@@ -1316,6 +1322,7 @@ class Host implements MinecraftAdapterHost {
 
   async reconnect(): Promise<void> {
     this.clearScheduledSnapshot();
+    this.publishedObservationSignatures.clear();
     this.unsubscribeOwner?.();
     this.unsubscribeOwner = null;
     this.connected = false;
@@ -1355,6 +1362,7 @@ class Host implements MinecraftAdapterHost {
     if (this.closed) return;
     this.closed = true;
     this.clearScheduledSnapshot();
+    this.publishedObservationSignatures.clear();
     this.leaseCount = 0;
     this.connected = false;
     for (const key of this.spatialKeys) {
@@ -2069,6 +2077,8 @@ class Host implements MinecraftAdapterHost {
     listener: (batch: WorldObservationBatch) => void
   ): () => void {
     this.observationListeners.add(listener);
+    // Reset delta cache so a newly attached subscriber receives the complete baseline snapshot.
+    this.publishedObservationSignatures.clear();
     this.publishSnapshot(this.owner.captureSnapshot());
     return () => {
       this.observationListeners.delete(listener);
@@ -2117,9 +2127,77 @@ class Host implements MinecraftAdapterHost {
     }
   }
 
+  /**
+   * Filters a snapshot down to observations whose value or provenance changed
+   * since the last emission so WorldModel does not ingest dozens of identical
+   * assertions on every periodic refresh. Emits a single `environment.online_state`
+   * heartbeat when an explicit refresh finds zero changed facts.
+   */
+  private selectDeltaObservations(
+    snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>,
+    fullBlockScan: boolean
+  ): readonly MinecraftObservation[] {
+    const currentObservedKeys = new Set<string>();
+    const changed: MinecraftObservation[] = [];
+    for (const obs of snapshot.observations) {
+      if (obs.status !== "observed" || obs.value === undefined) continue;
+      const subject = obs.subject;
+      const subjectKey =
+        subject.kind === "self"
+          ? "self"
+          : subject.kind === "world"
+            ? "world"
+            : subject.kind === "entity"
+              ? `entity:${subject.entityId}`
+              : `block:${subject.position.x},${subject.position.y},${subject.position.z}`;
+      const factKey = `${subjectKey}\0${obs.property.namespace}\0${obs.property.name}`;
+      currentObservedKeys.add(factKey);
+      const signature = JSON.stringify([
+        obs.origin,
+        obs.method,
+        obs.value,
+        obs.derivation ?? null,
+      ]);
+      if (this.publishedObservationSignatures.get(factKey) !== signature) {
+        this.publishedObservationSignatures.set(factKey, signature);
+        changed.push(obs);
+      }
+    }
+    if (snapshot.onlineState === "online") {
+      for (const key of this.publishedObservationSignatures.keys()) {
+        if (currentObservedKeys.has(key)) continue;
+        if (
+          key.startsWith("self\0minecraft\0inventory.slot.") ||
+          key.startsWith("entity:") ||
+          (fullBlockScan && key.startsWith("block:"))
+        ) {
+          this.publishedObservationSignatures.delete(key);
+        }
+      }
+    }
+    if (this.publishedObservationSignatures.size > 4_096) {
+      for (const key of this.publishedObservationSignatures.keys()) {
+        if (!currentObservedKeys.has(key)) {
+          this.publishedObservationSignatures.delete(key);
+        }
+      }
+    }
+    if (changed.length > 0) return changed;
+    const heartbeat = snapshot.observations.find(
+      (obs) =>
+        obs.status === "observed" &&
+        obs.value !== undefined &&
+        obs.property.name === "environment.online_state"
+    );
+    return heartbeat === undefined ? [] : [heartbeat];
+  }
+
   private publishSnapshot(
     snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>,
-    options?: { readonly skipSpatialIngest?: boolean }
+    options?: {
+      readonly skipSpatialIngest?: boolean;
+      readonly fullBlockScan?: boolean;
+    }
   ): void {
     this.progression.observeSnapshot(snapshot);
     this.updateSpatialAnchor(snapshot);
@@ -2138,10 +2216,6 @@ class Host implements MinecraftAdapterHost {
       adapterId: snapshot.sourceId,
     };
     const recordedAt = this.clock();
-    const batches = mapMinecraftSnapshotToBatches(snapshot, {
-      world: worldIdentity,
-      recordedAt,
-    });
     const freshContainers = this.owner
       .readContainerFacts()
       .filter((fact) => {
@@ -2158,6 +2232,21 @@ class Host implements MinecraftAdapterHost {
         }
         return true;
       });
+    if (this.observationListeners.size === 0) return;
+    const deltaObservations = this.selectDeltaObservations(
+      snapshot,
+      options?.fullBlockScan === true
+    );
+    const batches =
+      deltaObservations.length === 0
+        ? []
+        : mapMinecraftSnapshotToBatches(
+            { ...snapshot, observations: deltaObservations },
+            {
+              world: worldIdentity,
+              recordedAt,
+            }
+          );
     const containerBatches =
       freshContainers.length === 0
         ? []
