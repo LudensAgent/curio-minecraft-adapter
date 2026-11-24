@@ -1485,3 +1485,43 @@ test("window.click rejects unsupported mode 3 before clicking and surfaces empty
     await adapter.shutdown();
   });
 });
+
+
+test("item.transfer rejects unaddressable or mismatched player source slots before opening container", async (t) => {
+  await t.test("armor slot 5 with container rejects source_slot_unavailable before opening chest", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("iron_helmet", 1, 5, 306)],
+      blocks: [block("chest", CHEST)],
+    });
+    const result = await adapter.actions.transfer({
+      container: { position: CHEST, expectedBlock: "chest" },
+      source: { namespace: "player", slot: 5 },
+      destination: { namespace: "window", slot: 1 },
+      item: { name: "iron_helmet", count: 1 },
+      count: 1,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "source_slot_unavailable");
+    assert.match(result.summary, /9\.\.44/);
+    assert.equal(bot.calls.filter((c) => c.method === "openContainer").length, 0);
+    await adapter.shutdown();
+  });
+
+  await t.test("stale player source slot mismatch rejects before opening chest with zero writes", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("cobblestone", 12, 42, 4)],
+      blocks: [block("chest", CHEST)],
+    });
+    const result = await adapter.actions.transfer({
+      container: { position: CHEST, expectedBlock: "chest" },
+      source: { namespace: "player", slot: 42 },
+      destination: { namespace: "window", slot: 2 },
+      item: { name: "raw_copper", count: 12 },
+      count: 12,
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "source_item_mismatch");
+    assert.equal(bot.calls.filter((c) => c.method === "openContainer").length, 0);
+    await adapter.shutdown();
+  });
+});

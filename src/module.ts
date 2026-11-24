@@ -530,13 +530,19 @@ function resolveSoundModuleOptions(
 }
 
 /**
- * Offsets around the most recently observed feet. Composition binds the
- * spatial target before a connection may have a pose; until the first
- * observation the bounds stay absolute (the legacy behavior).
+ * Default spatial read windows. Before a pose exists the window keeps its
+ * absolute world bounds; once feet are observed, the default relative window
+ * is vertically symmetric around feet so read-window midpoint ranking does not
+ * bias toward the surface when the agent is underground.
  */
 const DEFAULT_SPATIAL_READ_WINDOW = {
   min: [-16, -64, -16] as const,
   max: [16, 128, 16] as const,
+};
+
+const DEFAULT_RELATIVE_SPATIAL_READ_WINDOW = {
+  min: [-16, -24, -16] as const,
+  max: [16, 24, 16] as const,
 };
 
 type SpatialFeet = { readonly x: number; readonly y: number; readonly z: number };
@@ -2446,8 +2452,12 @@ export function createMinecraftAdapterModule(
           }): AdapterSpatialOptions | undefined => {
             if (dimension === undefined) return undefined;
             const frameRef = spatialFrameRef();
+            const feet = spatialAnchors.get(spatialAnchorKey(environment)) ?? null;
             const window =
-              options.spatialReadWindow ?? DEFAULT_SPATIAL_READ_WINDOW;
+              options.spatialReadWindow ??
+              (feet === null
+                ? DEFAULT_SPATIAL_READ_WINDOW
+                : DEFAULT_RELATIVE_SPATIAL_READ_WINDOW);
             return {
               space: {
                 spaceId: dimension,
@@ -2458,7 +2468,7 @@ export function createMinecraftAdapterModule(
                 kind: "metric-window",
                 bounds: spatialWindowBounds(
                   window,
-                  spatialAnchors.get(spatialAnchorKey(environment)) ?? null,
+                  feet,
                   frameRef
                 ),
               },

@@ -241,7 +241,7 @@ test("place_cell reports equip and placement failures as failures, not success",
     await adapter.shutdown();
   });
 
-  await t.test("a unique stack switch succeeds without explicit slot, while duplicate stacks are rejected", async () => {
+  await t.test("fungible identical stacks succeed without explicit slot, while distinct stacks require inventorySlot", async () => {
     const uniqueTransport = placeTransport();
     const uniqueAdapter = createActionAdapter(uniqueTransport);
     const uniqueBot = await startActionAdapter(uniqueAdapter, uniqueTransport);
@@ -257,7 +257,7 @@ test("place_cell reports equip and placement failures as failures, not success",
     assert.equal(methods(uniqueBot).includes("placeBlock"), true);
     await uniqueAdapter.shutdown();
 
-    const dupTransport = createActionTransport({
+    const fungibleTransport = createActionTransport({
       position: { x: 2.5, y: 64, z: 0.5 },
       blocks: [
         block("stone", SUPPORT),
@@ -269,20 +269,45 @@ test("place_cell reports equip and placement failures as failures, not success",
         { name: "stone", count: 8, slot: 37 },
       ],
     });
-    const dupAdapter = createActionAdapter(dupTransport);
-    const dupBot = await startActionAdapter(dupAdapter, dupTransport);
-    dupBot.heldItem = null;
-    const dupResult = await dupAdapter.actions.placeCell({
+    const fungibleAdapter = createActionAdapter(fungibleTransport);
+    const fungibleBot = await startActionAdapter(fungibleAdapter, fungibleTransport);
+    fungibleBot.heldItem = null;
+    const fungibleResult = await fungibleAdapter.actions.placeCell({
       position: PLACE_TARGET,
       item: "stone",
       support: SUPPORT,
       face: "east",
     });
-    assert.equal(dupResult.status, "rejected");
-    assert.equal(dupResult.stopReason, "inventory_slot_required");
-    assert.equal(methods(dupBot).includes("equip"), false);
-    assert.equal(methods(dupBot).includes("placeBlock"), false);
-    await dupAdapter.shutdown();
+    assert.equal(fungibleResult.status, "completed", fungibleResult.summary);
+    assert.equal(methods(fungibleBot).includes("placeBlock"), true);
+    await fungibleAdapter.shutdown();
+
+    const distinctTransport = createActionTransport({
+      position: { x: 2.5, y: 64, z: 0.5 },
+      blocks: [
+        block("stone", SUPPORT),
+        block("air", PLACE_TARGET, { boundingBox: "empty" }),
+        block("stone", { x: 0, y: 63, z: 0 }),
+      ],
+      items: [
+        { name: "stone", count: 8, slot: 36, metadata: 1 },
+        { name: "stone", count: 8, slot: 37, metadata: 2 },
+      ],
+    });
+    const distinctAdapter = createActionAdapter(distinctTransport);
+    const distinctBot = await startActionAdapter(distinctAdapter, distinctTransport);
+    distinctBot.heldItem = null;
+    const distinctResult = await distinctAdapter.actions.placeCell({
+      position: PLACE_TARGET,
+      item: "stone",
+      support: SUPPORT,
+      face: "east",
+    });
+    assert.equal(distinctResult.status, "rejected");
+    assert.equal(distinctResult.stopReason, "inventory_slot_required");
+    assert.equal(methods(distinctBot).includes("equip"), false);
+    assert.equal(methods(distinctBot).includes("placeBlock"), false);
+    await distinctAdapter.shutdown();
   });
 
   await t.test("place throws", async () => {

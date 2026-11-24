@@ -185,6 +185,9 @@ export interface MinecraftSnapshotBotView {
   readonly vehicle?: unknown;
   /** The main-hand item stack, read directly from the SDK hand view. */
   readonly heldItem?: unknown;
+  readonly time?: unknown;
+  readonly isRaining?: unknown;
+  readonly thunderState?: unknown;
   blockAt?(position: MinecraftBlockPosition): unknown;
   blockAtCursor?(maxDistance?: number): unknown;
   entityAtCursor?(maxDistance?: number): unknown;
@@ -576,6 +579,70 @@ interface ObservedNotableBlock {
   readonly position: MinecraftBlockPosition;
 }
 
+function finiteLightOrNull(value: unknown): number | null {
+  if (!isFiniteNumber(value)) return null;
+  const rounded = Math.trunc(value);
+  return rounded >= 0 && rounded <= 15 ? rounded : null;
+}
+
+function computeSkyDarken(
+  bot: MinecraftSnapshotBotView
+): { readonly darken: number; readonly isNight: boolean } | null {
+  if (!isRecord(bot.time)) return null;
+  const rawTime = finiteNumberOrNull(bot.time.timeOfDay);
+  if (rawTime === null) return null;
+  const t = ((rawTime % 24_000) + 24_000) % 24_000;
+  let darken = 0;
+  if (t >= 12_000 && t < 13_000) {
+    darken = Math.round(((t - 12_000) / 1_000) * 11);
+  } else if (t >= 13_000 && t < 23_000) {
+    darken = 11;
+  } else if (t >= 23_000 && t < 23_500) {
+    darken = Math.round(((23_500 - t) / 500) * 11);
+  }
+  const thunder = finiteNumberOrNull(bot.thunderState);
+  const raining = bot.isRaining === true;
+  if (thunder !== null && thunder > 0) {
+    darken = Math.min(11, darken + 2);
+  } else if (raining) {
+    darken = Math.min(11, darken + 1);
+  }
+  return { darken, isNight: t >= 13_000 && t < 23_000 };
+}
+
+interface ObservedCellLight {
+  readonly blockLight: number | null;
+  readonly skyLight: number | null;
+  readonly effective: number | null;
+}
+
+function readCellLight(
+  bot: MinecraftSnapshotBotView,
+  x: number,
+  y: number,
+  z: number,
+  skyInfo: { readonly darken: number; readonly isNight: boolean } | null
+): ObservedCellLight | null {
+  if (typeof bot.blockAt !== "function") return null;
+  let raw: unknown;
+  try {
+    raw = bot.blockAt(new Vec3(x, y, z));
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw)) return null;
+  const blockLight = finiteLightOrNull(raw.light);
+  const skyLight = finiteLightOrNull(raw.skyLight);
+  if (blockLight === null && skyLight === null) return null;
+  let effective: number | null = null;
+  if (blockLight !== null && skyLight === 0) {
+    effective = blockLight;
+  } else if (blockLight !== null && skyLight !== null && skyInfo !== null) {
+    effective = Math.max(blockLight, Math.max(0, skyLight - skyInfo.darken));
+  }
+  return { blockLight, skyLight, effective };
+}
+
 function normalizeOxygenLevel(raw: unknown): number | null {
   const value = finiteNumberOrNull(raw);
   if (value === null) return null;
@@ -743,6 +810,50 @@ function selfStatusSummaryObservation(
       }
       if (openFloor.length > 0) {
         parts.push(`open_floor=[${openFloor.join(", ")}]`);
+      }
+    }
+    // Local brightness fact: combine block light (torches/lava) and time-adjusted
+    // sky light without fabricating values for unloaded chunks. Also report
+    // zero-x-ray directional light contrast along open N/E/S/W air sightlines.
+    const skyInfo = computeSkyDarken(bot);
+    const feetLight = readCellLight(bot, bx, by, bz, skyInfo);
+    if (feetLight !== null) {
+      if (feetLight.effective !== null) {
+        const nightTag =
+          skyInfo?.isNight && (feetLight.skyLight ?? 0) > 0 ? ", night" : "";
+        parts.push(
+          `light=${feetLight.effective}/15 (block=${feetLight.blockLight ?? "?"}, sky=${feetLight.skyLight ?? "?"}${nightTag})`
+        );
+      } else {
+        parts.push(
+          `light=(block=${feetLight.blockLight ?? "?"}, sky_exposure=${feetLight.skyLight ?? "?"})`
+        );
+      }
+      const selfRefLight = feetLight.effective ?? feetLight.blockLight;
+      if (selfRefLight !== null) {
+        const contrasts: string[] = [];
+        for (const [label, dx, dz] of horizDirs) {
+          let furthestLight: number | null = null;
+          for (let step = 1; step <= 6; step += 1) {
+            const nx = bx + dx * step;
+            const nz = bz + dz * step;
+            const bName = readName(nx, by, nz);
+            if (bName !== "air" && bName !== "cave_air" && bName !== "void_air") {
+              break;
+            }
+            const cellLight = readCellLight(bot, nx, by, nz, skyInfo);
+            const val = cellLight?.effective ?? cellLight?.blockLight ?? null;
+            if (val !== null) {
+              furthestLight = val;
+            }
+          }
+          if (furthestLight !== null && Math.abs(furthestLight - selfRefLight) >= 3) {
+            contrasts.push(`${label}:${furthestLight}`);
+          }
+        }
+        if (contrasts.length > 0) {
+          parts.push(`light_around=[${contrasts.join(", ")}]`);
+        }
       }
     }
     // Bounded local scan of already-loaded notable blocks (resources, stations,
@@ -1984,6 +2095,56 @@ export function captureMinecraftSnapshot(
       ? []
       : undefined!;
   observations.push(vehicleObservation(bot, observedAt));
+  if (position !== null) {
+    const bx = Math.floor(position.x);
+    const by = Math.floor(position.y + 0.05);
+    const bz = Math.floor(position.z);
+    const cellLight = readCellLight(bot, bx, by, bz, computeSkyDarken(bot));
+    if (cellLight !== null) {
+      if (cellLight.blockLight !== null) {
+        observations.push(
+          numberObservation(
+            "self.block_light",
+            { kind: "self" },
+            "self.block_light",
+            "local_sensor",
+            "bot.blockAt.light",
+            cellLight.blockLight,
+            undefined,
+            observedAt
+          )
+        );
+      }
+      if (cellLight.skyLight !== null) {
+        observations.push(
+          numberObservation(
+            "self.sky_light",
+            { kind: "self" },
+            "self.sky_light",
+            "local_sensor",
+            "bot.blockAt.skyLight",
+            cellLight.skyLight,
+            undefined,
+            observedAt
+          )
+        );
+      }
+      if (cellLight.effective !== null) {
+        observations.push(
+          numberObservation(
+            "self.light_level",
+            { kind: "self" },
+            "self.light_level",
+            "local_sensor",
+            "bot.blockAt.light",
+            cellLight.effective,
+            undefined,
+            observedAt
+          )
+        );
+      }
+    }
+  }
   observations.push(
     selfStatusSummaryObservation(
       bot,

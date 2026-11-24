@@ -297,6 +297,23 @@ test("equip places only the requested item in the exact destination", async (t) 
     assert.equal((bot.inventory.slots[45] as { name?: string } | null)?.name, "shield");
     await adapter.shutdown();
   });
+
+  await t.test("already equipped in destination completes without SDK write", async () => {
+    const transport = createActionTransport({
+      items: [{ name: "iron_helmet", count: 1, slot: 5 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.equip({
+      item: "iron_helmet",
+      destination: "head",
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.sdkOutcome, "not_invoked");
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(bot.calls.filter((call) => call.method === "equip").length, 0);
+    await adapter.shutdown();
+  });
 });
 
 test("equip rejects missing, mismatched and unconfirmed items", async (t) => {

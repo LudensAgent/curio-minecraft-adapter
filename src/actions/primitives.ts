@@ -682,7 +682,7 @@ export async function executeMoveStep(
   execution.markStarted();
   execution.checkContext();
   await raceWithSignal(
-    () => execution.runSdk(() => Promise.resolve(bot.look?.(yaw, 0, false))),
+    () => execution.runSdk(() => Promise.resolve(bot.look?.(yaw, 0, true))),
     execution.signal
   );
   ensureNotAborted(execution);
@@ -1480,13 +1480,13 @@ export async function executeWalkWaypoints(
     // forward motion begins immediately; larger turns settle first so 1-wide
     // tunnels and staircases never snag on side walls.
     void Promise.resolve(
-      execution.runSdk(() => Promise.resolve(bot.look?.(initialYaw, 0, false)))
+      execution.runSdk(() => Promise.resolve(bot.look?.(initialYaw, 0, true)))
     ).catch(() => undefined);
   } else {
     await raceWithSignal(
       () =>
         execution.runSdk(() =>
-          Promise.resolve(bot.look?.(initialYaw, 0, false))
+          Promise.resolve(bot.look?.(initialYaw, 0, true))
         ),
       execution.signal
     );
@@ -2087,6 +2087,35 @@ function validateInventorySlot(value: number | undefined): number | undefined {
   return value;
 }
 
+/**
+ * Picks a deterministic stack when `inventorySlot` is omitted.
+ *
+ * Multiple stacks are accepted only when every matching stack shares the exact
+ * same `itemIdentity` (name, type, metadata, NBT hash, durability — e.g. two
+ * plain cobblestone or dirt stacks). Stacks with differing durability,
+ * enchantments, custom names, or NBT still require an explicit `inventorySlot`.
+ */
+function selectUnambiguousStack(
+  matching: readonly MinecraftActionBotItem[]
+): MinecraftActionBotItem | null {
+  if (matching.length === 0) return null;
+  if (matching.length === 1) return matching[0]!;
+  const first = matching[0]!;
+  if (itemIdentityOf(first) === null) return null;
+  if (!matching.every((item) => sameItemIdentity(item, first))) return null;
+  const withSlots = matching
+    .map((item) => ({ item, slot: itemSlotOf(item) }))
+    .filter((entry): entry is { readonly item: MinecraftActionBotItem; readonly slot: number } =>
+      entry.slot !== null
+    )
+    .sort((a, b) => {
+      const aHotbar = isHotbarSlot(a.slot) ? 0 : 1;
+      const bHotbar = isHotbarSlot(b.slot) ? 0 : 1;
+      return aHotbar - bHotbar || a.slot - b.slot;
+    });
+  return withSlots[0]?.item ?? null;
+}
+
 function resolveInventoryItem(
   bot: MinecraftActionBotView,
   itemName: string,
@@ -2099,12 +2128,14 @@ function resolveInventoryItem(
     if (matching.length === 0) {
       reject("missing_item", `the inventory does not contain ${itemName}`);
     }
-    if (matching.length > 1) {
+    const selected = selectUnambiguousStack(matching);
+    if (selected === null) {
       reject(
         "inventory_slot_required",
-        `multiple ${itemName} stacks exist; specify inventorySlot`
+        `multiple distinct ${itemName} stacks exist; specify inventorySlot`
       );
     }
+    return selected;
   }
   const found = findInventoryItem(bot, itemName, inventorySlot);
   if ("reason" in found) reject(found.reason, `cannot use ${itemName}: ${found.reason}`);
@@ -3295,7 +3326,7 @@ export async function executePillarStep(
     const currentRot = selfRotation(bot);
     if (typeof bot.look === "function") {
       await execution.runSdk(() =>
-        Promise.resolve(bot.look?.(currentRot?.yaw ?? 0, -Math.PI / 2, false))
+        Promise.resolve(bot.look?.(currentRot?.yaw ?? 0, -Math.PI / 2, true))
       ).catch(() => undefined);
     }
     // Retry up to twice inside this single pillar step: if the first placement
@@ -3862,7 +3893,7 @@ async function prepareHeldItem(
   let resolvedSlot: number;
   if (slot === undefined) {
     const matching = items.filter((item) => item.name === itemName);
-    const candidate = matching.length === 1 ? matching[0]! : null;
+    const candidate = selectUnambiguousStack(matching);
     const candidateSlot = candidate === null ? null : itemSlotOf(candidate);
     if (candidate === null || candidateSlot === null) {
       reject(
@@ -5609,8 +5640,10 @@ export async function executeEquip(
   if (typeof bot.equip !== "function") {
     reject("unsupported", "the transport does not support equipping");
   }
-  const itemToEquip = resolveInventoryItem(bot, request.item, request.inventorySlot);
-
+  const readDestination = (): unknown =>
+    request.destination === "hand"
+      ? bot.heldItem
+      : readEquipmentSlot(bot, request.destination);
   const expectedEffects = Object.freeze([
     Object.freeze({
       kind: "equipment.destination",
@@ -5618,6 +5651,37 @@ export async function executeEquip(
       expected: request.item,
     }),
   ]);
+  if (request.inventorySlot === undefined) {
+    const alreadyEquipped = readDestination();
+    const alreadyName =
+      isRecord(alreadyEquipped) && typeof alreadyEquipped.name === "string"
+        ? alreadyEquipped.name
+        : null;
+    if (alreadyName === request.item) {
+      return Object.freeze({
+        status: "completed",
+        sdkOutcome: "not_invoked",
+        observedOutcome: "confirmed",
+        stopReason: null,
+        expectedEffects,
+        observedEffects: Object.freeze([
+          Object.freeze({
+            kind: "equipment.destination",
+            target: request.destination,
+            observed: alreadyName,
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]),
+        effectsKnown: true,
+        attribution: "exact_target_effect",
+        evidenceRefs: Object.freeze([`readback:${execution.actionId}:equipment`]),
+        summary: `${request.item} is already equipped in ${request.destination}`,
+      });
+    }
+  }
+  const itemToEquip = resolveInventoryItem(bot, request.item, request.inventorySlot);
+
   execution.markStarted();
   execution.checkContext();
   let sdkError: unknown = null;
@@ -5645,10 +5709,6 @@ export async function executeEquip(
       sdkError = error;
     }
   }
-  const readDestination = (): unknown =>
-    request.destination === "hand"
-      ? bot.heldItem
-      : readEquipmentSlot(bot, request.destination);
   let observedItem = readDestination();
   let observedName =
     isRecord(observedItem) && typeof observedItem.name === "string"

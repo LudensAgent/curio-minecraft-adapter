@@ -1324,6 +1324,29 @@ test("L5 spatial searchAnchors remembers distant observed stations, containers, 
     assert.ok(allRes.anchors.some((a) => a.category === "container" && a.label === "chest"));
     assert.ok(allRes.anchors.some((a) => a.category === "resource" && a.label === "iron_ore"));
 
+    // Window-shell container facts store externalRef as "overworld:x,y,z" with blockName in hostData;
+    // searchAnchors must still surface blockName ("barrel") as the label and match query "barrel".
+    spatial.ingestContainerFact({
+      worldIdentity: "127.0.0.1:25565",
+      worldGeneration: "g-1",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      position: { x: 14, y: 64, z: -5 },
+      blockName: "barrel",
+      observedAt: 2_500,
+      stale: false,
+      confirmedEmpty: true,
+      slots: [],
+    });
+    const barrelRes = await spatial.searchAnchors(
+      { scope, query: "barrel", center: [110, 10, -5], limit: 10 },
+      callCtx
+    );
+    assert.ok(
+      barrelRes.anchors.some((a) => a.category === "container" && a.label === "barrel"),
+      `expected barrel container anchor label, got: ${JSON.stringify(barrelRes.anchors)}`
+    );
+
     // Mining iron_ore (observing air at 12,40,-5) revokes the resource anchor automatically.
     await spatial.ingestSnapshot({
       captureId: "cap-2",

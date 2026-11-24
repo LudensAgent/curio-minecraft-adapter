@@ -949,3 +949,99 @@ test("self.status_summary includes down and open_floor drop facts in confined sp
     });
   }
 });
+
+
+test("brightness observations report effective light, block/sky light, night attenuation, and zero-x-ray directional light_around", async (t) => {
+  const cases = [
+    {
+      label: "underground cave with block=0 sky=0 reports 0/15 and detects lit tunnel to south without x-raying behind north wall",
+      timeOfDay: 6_000,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && y === 40 && z === 0) return { name: "air", type: 0, light: 0, skyLight: 0, position: { x, y, z } };
+        if (x === 0 && y === 40 && z === -1) return { name: "stone", type: 1, light: 0, skyLight: 0, position: { x, y, z } };
+        if (x === 0 && y === 40 && z === -2) return { name: "air", type: 0, light: 14, skyLight: 0, position: { x, y, z } };
+        if (x === 0 && y === 40 && z >= 1 && z <= 3) return { name: "air", type: 0, light: z === 3 ? 11 : 4, skyLight: 0, position: { x, y, z } };
+        return { name: "stone", type: 1, light: 0, skyLight: 0, position: { x, y, z } };
+      },
+      expectSummary: /light=0\/15 \(block=0, sky=0\)/,
+      expectAround: "light_around=[S:11]",
+      expectNoNorth: true,
+      expectLightLevel: 0,
+      expectBlockLight: 0,
+      expectSkyLight: 0,
+    },
+    {
+      label: "surface at midnight attenuates skyLight=15 down to 4/15 with night tag",
+      timeOfDay: 18_000,
+      blockAt: (x: number, y: number, z: number) =>
+        y < 40
+          ? { name: "grass_block", type: 2, light: 0, skyLight: 0, position: { x, y, z } }
+          : { name: "air", type: 0, light: 0, skyLight: 15, position: { x, y, z } },
+      expectSummary: /light=4\/15 \(block=0, sky=15, night\)/,
+      expectAround: null,
+      expectNoNorth: false,
+      expectLightLevel: 4,
+      expectBlockLight: 0,
+      expectSkyLight: 15,
+    },
+    {
+      label: "missing timeOfDay with skyLight>0 does not fabricate effective light",
+      timeOfDay: undefined,
+      blockAt: (x: number, y: number, z: number) =>
+        y < 40
+          ? { name: "grass_block", type: 2, light: 0, skyLight: 0, position: { x, y, z } }
+          : { name: "air", type: 0, light: 2, skyLight: 15, position: { x, y, z } },
+      expectSummary: /light=\(block=2, sky_exposure=15\)/,
+      expectAround: null,
+      expectNoNorth: false,
+      expectLightLevel: null,
+      expectBlockLight: 2,
+      expectSkyLight: 15,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 40, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          eyeHeight: 1.62,
+        },
+        ...(item.timeOfDay === undefined ? {} : { time: { timeOfDay: item.timeOfDay } }),
+        blockAt: (pos: { x: number; y: number; z: number }) =>
+          item.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
+      });
+      const snapshot = adapter.captureSnapshot();
+      const map = byKey(snapshot);
+      const summary = map.get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      assert.match(text, item.expectSummary, text);
+      if (item.expectAround === null) {
+        assert.equal(text.includes("light_around="), false, text);
+      } else {
+        assert.equal(text.includes(item.expectAround), true, text);
+      }
+      if (item.expectNoNorth) {
+        assert.equal(text.includes("N:14"), false, "must not x-ray light behind solid stone wall");
+      }
+      assert.deepEqual(map.get("self.block_light")?.value, { type: "number", value: item.expectBlockLight });
+      assert.deepEqual(map.get("self.sky_light")?.value, { type: "number", value: item.expectSkyLight });
+      if (item.expectLightLevel === null) {
+        assert.equal(map.get("self.light_level"), undefined);
+      } else {
+        assert.deepEqual(map.get("self.light_level")?.value, { type: "number", value: item.expectLightLevel });
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

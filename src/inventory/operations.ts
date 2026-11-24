@@ -495,6 +495,46 @@ export async function executeTransfer(
     request.source,
     request.destination,
   ]);
+  if (request.container !== undefined) {
+    if (
+      request.source.namespace === "player" &&
+      (request.source.slot < 9 || request.source.slot > 44)
+    ) {
+      reject(
+        "source_slot_unavailable",
+        `player slot ${request.source.slot} (armor/offhand/crafting) is not addressable while a container window is open; move the item to inventory slots 9..44 first`
+      );
+    }
+    if (
+      request.destination.namespace === "player" &&
+      (request.destination.slot < 9 || request.destination.slot > 44)
+    ) {
+      reject(
+        "destination_slot_unavailable",
+        `player slot ${request.destination.slot} (armor/offhand/crafting) is not addressable while a container window is open; use inventory slots 9..44`
+      );
+    }
+    // Validate player-side source slot identity and count before opening the
+    // container so mismatches reject with zero writes instead of leaking an
+    // ambiguous post-open `unknown` outcome.
+    if (
+      request.source.namespace === "player" &&
+      execution.bot.currentWindow == null &&
+      isRecord(execution.bot.inventory) &&
+      Array.isArray(execution.bot.inventory.slots)
+    ) {
+      const preSourceItem = observedItemOf(execution.bot.inventory.slots[request.source.slot]);
+      if (preSourceItem === null) {
+        reject("source_slot_empty", "the source slot is empty");
+      }
+      if (request.item !== undefined && !itemMatchesConstraint(preSourceItem, request.item)) {
+        reject("source_item_mismatch", "the source slot does not hold the requested item identity");
+      }
+      if (request.count > preSourceItem.count) {
+        reject("insufficient_item", `the source holds ${preSourceItem.count}, not ${request.count}`);
+      }
+    }
+  }
   let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
   if (request.container !== undefined) {
     opened = await openContainer(execution, context, request.container, containerAccepts);
@@ -547,6 +587,11 @@ export async function executeTransfer(
     if (request.count > capacity) {
       reject("destination_capacity", `the destination can accept at most ${capacity} items`);
     }
+    if (request.cursorReturnSlot !== undefined) {
+      if (transaction.resolve(request.cursorReturnSlot) === null) {
+        reject("cursor_return_slot_unavailable", "the cursor return slot is not addressable");
+      }
+    }
     sourceIndex = resolvedSource;
     destinationIndex = resolvedDestination;
     sourceItem = resolvedSourceItem;
@@ -556,11 +601,6 @@ export async function executeTransfer(
       await closeIfActive(execution, transaction.window).catch(() => false);
     }
     throw error;
-  }
-  if (request.cursorReturnSlot !== undefined) {
-    if (transaction.resolve(request.cursorReturnSlot) === null) {
-      reject("cursor_return_slot_unavailable", "the cursor return slot is not addressable");
-    }
   }
 
   execution.markStarted();

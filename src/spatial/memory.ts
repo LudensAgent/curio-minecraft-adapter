@@ -404,7 +404,7 @@ function anchorTokens(rawQuery: string | undefined): readonly string[] {
     ...new Set(
       rawQuery
         .toLowerCase()
-        .split(/[^a-z0-9_]+/)
+        .split(/[^\p{L}\p{N}_]+/u)
         .filter((token) => token.length >= 2)
     ),
   ];
@@ -2187,7 +2187,16 @@ export function createMinecraftSpatialMemory(
           includeGone: false,
           limit: 500,
         }).items) {
-          const label = container.externalRef.split("@")[0] || "container";
+          const hostBlockName =
+            container.hostData !== undefined &&
+            typeof container.hostData.blockName === "string" &&
+            container.hostData.blockName.length > 0
+              ? container.hostData.blockName
+              : null;
+          const refLabel = container.externalRef.includes("@")
+            ? container.externalRef.split("@")[0] || null
+            : null;
+          const label = hostBlockName ?? refLabel ?? "container";
           containerPosKeys.add(`${container.pos.x},${container.pos.y},${container.pos.z}`);
           if (filterByTokens && !matchesTokens(`${label} ${container.externalRef}`, "container")) {
             continue;

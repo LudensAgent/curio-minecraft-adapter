@@ -330,12 +330,12 @@ test("spatial is exposed only when enabled and declared supported", async () => 
     if (centered.target.kind === "metric-window") {
       assert.deepEqual(centered.target.bounds.min, [
         Math.floor(feet.x - 16),
-        Math.floor(feet.y - 64),
+        Math.floor(feet.y - 24),
         Math.floor(feet.z - 16),
       ]);
       assert.deepEqual(centered.target.bounds.max, [
         Math.ceil(feet.x + 16),
-        Math.ceil(feet.y + 128),
+        Math.ceil(feet.y + 24),
         Math.ceil(feet.z + 16),
       ]);
     }
@@ -363,12 +363,12 @@ test("spatial is exposed only when enabled and declared supported", async () => 
     if (numericCentered.target.kind === "metric-window") {
       assert.deepEqual(numericCentered.target.bounds.min, [
         Math.floor(feet.x - 16),
-        Math.floor(feet.y - 64),
+        Math.floor(feet.y - 24),
         Math.floor(feet.z - 16),
       ]);
       assert.deepEqual(numericCentered.target.bounds.max, [
         Math.ceil(feet.x + 16),
-        Math.ceil(feet.y + 128),
+        Math.ceil(feet.y + 24),
         Math.ceil(feet.z + 16),
       ]);
     }
