@@ -250,7 +250,21 @@ function searchStopDetail(
             ? " (closed iron_door blocks walking; requires redstone power to open, or mine/route around)"
             : " (closed door/gate blocks walking; interact to open it, or mine/route around)"
           : "";
-    return truncateDetail(`${primary.status}: ${primary.reason}${cellNote}${modeNote}`);
+    const endpointGap =
+      search.status === "INSUFFICIENT_EVIDENCE"
+        ? selectBoundaryForObservation(search, feet)
+        : undefined;
+    const nearbyBlockerNote =
+      search.status === "INSUFFICIENT_EVIDENCE" && endpointGap === undefined
+        ? (() => {
+            const blocked = selectBlockedBoundary(search, feet);
+            if (blocked === undefined) return "";
+            return `; nearby blocker: ${blocked.reason} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
+          })()
+        : "";
+    return truncateDetail(
+      `${primary.status}: ${primary.reason}${cellNote}${modeNote}${nearbyBlockerNote}`
+    );
   }
   return search.reason.length > 0 ? truncateDetail(search.reason) : null;
 }

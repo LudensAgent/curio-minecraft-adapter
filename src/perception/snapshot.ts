@@ -1900,6 +1900,31 @@ function cursorObservations(
       );
     } else {
       observations.push(blockObservation("view.target_block", "view.target_block", target, observedAt));
+      const targetName = blockNameOf(target);
+      const targetPos = blockPositionOf(target);
+      const targetProps = blockPropertiesOf(target);
+      if (targetName !== null && targetPos !== null && targetProps !== null) {
+        // Companion complete block-state observation so spatial ingestion
+        // records cursor-viewed blocks with full properties instead of
+        // poisoning them as state-incomplete (`minecraft.block_hit.v1`).
+        observations.push(
+          observation(
+            {
+              key: "view.target_block_state",
+              subject: { kind: "block", position: targetPos },
+              propertyName: "view.target_block_state",
+              origin: "current_view",
+              method: "bot.blockAtCursor",
+              value: {
+                type: "json",
+                schemaId: "minecraft.block_state.v1",
+                value: { name: targetName, properties: targetProps },
+              },
+            },
+            observedAt
+          )
+        );
+      }
     }
   }
 

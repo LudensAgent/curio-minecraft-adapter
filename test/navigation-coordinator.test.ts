@@ -1789,3 +1789,75 @@ test("travelTo auto-centers an off-center body in a 1-wide dead-end stone tunnel
     await harness.dispose();
   }
 });
+
+test("travelTo surfaces nearby blocker when INSUFFICIENT_EVIDENCE comes from a distant incomplete cell", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Player at (0.5, 43, 0.5) in a stone-walled corridor running west to x=-5,
+    // walled off at x=1 (blocking target at x=4). At x=-6, y=44 is air and
+    // (-6, 43, 0) is stored with stateComplete=false (remote incomplete cell).
+    const obs: Array<ReturnType<typeof blockStateObservation> | {
+      key: string;
+      subject: { kind: "block"; position: { x: number; y: number; z: number } };
+      property: { namespace: "minecraft"; name: string };
+      origin: "current_view";
+      method: "bot.blockAtCursor";
+      status: "observed";
+      value: { type: "json"; schemaId: "minecraft.block_hit.v1"; value: { name: string; position: { x: number; y: number; z: number } } };
+      observedAt: number;
+    }> = [];
+    for (let x = -7; x <= 5; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 42; y <= 45; y += 1) {
+          const corridor =
+            z === 0 &&
+            ((y === 43 || y === 44) && x >= -5 && x <= 0 ||
+              (x === -6 && y === 44));
+          obs.push(
+            blockStateObservation(
+              { x, y, z },
+              corridor ? "air" : "stone",
+              {},
+              { observedAt: NAVIGATION_NOW }
+            )
+          );
+        }
+      }
+    }
+    // Overwrite (-6, 43, 0) with a name-only incomplete block_hit for a different block
+    obs.push({
+      key: "view.target_block",
+      subject: { kind: "block", position: { x: -6, y: 43, z: 0 } },
+      property: { namespace: "minecraft", name: "view.target_block" },
+      origin: "current_view",
+      method: "bot.blockAtCursor",
+      status: "observed",
+      value: {
+        type: "json",
+        schemaId: "minecraft.block_hit.v1",
+        value: { name: "water", position: { x: -6, y: 43, z: 0 } },
+      },
+      observedAt: NAVIGATION_NOW + 1,
+    });
+    await harness.observe(obs as never);
+    const body = createFakeBody({
+      position: { x: 0.5, y: 43, z: 0.5 },
+      solid: (x, y, z) => !(z === 0 && (y === 43 || y === 44) && x >= -5 && x <= 0),
+      ignoreSampleCells: true,
+    });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 2,
+    });
+    const res = await nav.travelTo({
+      delegationId: "travel-distant-incomplete-surfaces-blocker",
+      target: { kind: "cell", position: { x: 4, y: 43, z: 0 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(res.status, "INSUFFICIENT_EVIDENCE", res.summary);
+    assert.match(res.summary, /nearby blocker: collision with stone/i, res.summary);
+  } finally {
+    await harness.dispose();
+  }
+});

@@ -1338,20 +1338,42 @@ export function createMinecraftSpatialMemory(
     observations: readonly Observation[]
   ): readonly Observation[] {
     return observations.map((obs) => {
-      if (obs.source !== "local_rescan") return obs;
+      const needsSourceCheck = obs.source === "local_rescan";
+      const needsStateCheck = !obs.stateComplete;
+      if (!needsSourceCheck && !needsStateCheck) return obs;
       const existing = active.voxel.cellAt(obs.dim, obs.pos.x, obs.pos.y, obs.pos.z);
       if (!existing.observed) return obs;
       const prev = existing.evidence.observation;
+      if (prev.state.name !== obs.state.name) return obs;
+
+      let next = obs;
       if (
-        (prev.source === "vision" || prev.source === "agent_action") &&
-        prev.state.name === obs.state.name
+        needsSourceCheck &&
+        (prev.source === "vision" || prev.source === "agent_action")
       ) {
         // A later `local_rescan` carries `evidence: "seen"` (not `confirmed_effect`),
         // so preserve visible material provenance as `"vision"` — never `"agent_action"`,
         // which `validateObservation` rejects unless paired with `confirmed_effect` + `actionId`.
-        return { ...obs, source: "vision" };
+        next = { ...next, source: "vision" };
       }
-      return obs;
+      if (
+        needsStateCheck &&
+        prev.stateComplete &&
+        prev.sessionId === obs.sessionId
+      ) {
+        // A name-only cursor hit or property-less readback for the same block
+        // must not downgrade a current-session complete block state into
+        // `stateComplete: false` (which poisons distant cells as INCOMPLETE).
+        next = {
+          ...next,
+          state: {
+            name: prev.state.name,
+            properties: { ...prev.state.properties },
+          },
+          stateComplete: true,
+        };
+      }
+      return next;
     });
   }
 

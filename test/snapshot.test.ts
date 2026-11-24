@@ -1156,3 +1156,43 @@ test("self.status_summary reports compact adjacent step-up, low ceiling, drop>=2
     });
   }
 });
+
+test("cursor block emits companion view.target_block_state when block exposes properties", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: -1201.5, y: 43, z: 395.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0.5,
+      pitch: -0.2,
+      height: 1.8,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    world: { raycast: () => null },
+    blockAtCursor: () => ({
+      name: "water",
+      position: { x: -1203, y: 43, z: 395 },
+      getProperties: () => ({ level: 0 }),
+    }),
+    entityAtCursor: () => null,
+  });
+  const obs = byKey(adapter.captureSnapshot());
+  assert.deepEqual(obs.get("view.target_block")?.value, {
+    type: "json",
+    schemaId: "minecraft.block_hit.v1",
+    value: { name: "water", position: { x: -1203, y: 43, z: 395 } },
+  });
+  assert.deepEqual(obs.get("view.target_block_state")?.value, {
+    type: "json",
+    schemaId: "minecraft.block_state.v1",
+    value: { name: "water", properties: { level: "0" } },
+  });
+  assert.equal(obs.get("view.target_block_state")?.origin, "current_view");
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});

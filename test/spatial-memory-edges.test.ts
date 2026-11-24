@@ -8,6 +8,7 @@ import type {
 } from "@ludens/cognitive-resources/spatial/contracts";
 
 import { MinecraftSpatialError } from "../src/spatial/index.ts";
+import { readSpatialVisionCell } from "../src/spatial/memory.ts";
 import {
   actionResult,
   blockObservation,
@@ -367,6 +368,92 @@ test("envelope validation runs before epoch advance and rejects empty operation 
     );
     assert.equal(fractionalEpoch.rejections[0]?.code, "stale_epoch");
     assert.equal(harness.memory.readDiagnostics().sourceEpoch, EPOCH);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("name-only cursor hit does not downgrade a current-session complete block state to stateComplete=false", async () => {
+  const harness = await createSpatialHarness();
+  try {
+    await harness.memory.initialize();
+    const pos = { x: -1203, y: 43, z: 395 };
+    const complete = await harness.memory.ingestSnapshot(
+      snapshotOf([
+        {
+          ...blockObservation(pos, "water", {
+            key: "world.body_cell_block",
+            origin: "local_sensor",
+            observedAt: BASE_TIME + 1000,
+          }),
+          method: "bot.blockAt",
+          value: {
+            type: "json",
+            schemaId: "minecraft.block_state.v1",
+            value: { name: "water", properties: { level: "0" } },
+          },
+        },
+      ])
+    );
+    assert.equal(complete.accepted, 1);
+    const before = readSpatialVisionCell(harness.memory, "overworld", pos);
+    assert.equal(before.observed, true);
+    if (before.observed) {
+      assert.equal(before.stateComplete, true);
+      assert.deepEqual(before.state, { name: "water", properties: { level: "0" } });
+    }
+
+    // Later name-only cursor hit for the same block must preserve properties and stateComplete
+    const sameNameHit = await harness.memory.ingestSnapshot(
+      snapshotOf([
+        {
+          ...blockObservation(pos, "water", {
+            key: "view.target_block",
+            origin: "current_view",
+            observedAt: BASE_TIME + 2000,
+          }),
+          method: "bot.blockAtCursor",
+          value: {
+            type: "json",
+            schemaId: "minecraft.block_hit.v1",
+            value: { name: "water", position: pos },
+          },
+        },
+      ])
+    );
+    assert.equal(sameNameHit.accepted, 1);
+    const afterSame = readSpatialVisionCell(harness.memory, "overworld", pos);
+    assert.equal(afterSame.observed, true);
+    if (afterSame.observed) {
+      assert.equal(afterSame.stateComplete, true);
+      assert.deepEqual(afterSame.state, { name: "water", properties: { level: "0" } });
+    }
+
+    // A name-only hit with a DIFFERENT block name must NOT carry over old properties
+    const diffNameHit = await harness.memory.ingestSnapshot(
+      snapshotOf([
+        {
+          ...blockObservation(pos, "stone", {
+            key: "view.target_block",
+            origin: "current_view",
+            observedAt: BASE_TIME + 3000,
+          }),
+          method: "bot.blockAtCursor",
+          value: {
+            type: "json",
+            schemaId: "minecraft.block_hit.v1",
+            value: { name: "stone", position: pos },
+          },
+        },
+      ])
+    );
+    assert.equal(diffNameHit.accepted, 1);
+    const afterDiff = readSpatialVisionCell(harness.memory, "overworld", pos);
+    assert.equal(afterDiff.observed, true);
+    if (afterDiff.observed) {
+      assert.equal(afterDiff.stateComplete, false);
+      assert.equal(afterDiff.state.name, "stone");
+    }
   } finally {
     await harness.dispose();
   }
