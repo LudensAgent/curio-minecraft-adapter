@@ -1525,3 +1525,85 @@ test("item.transfer rejects unaddressable or mismatched player source slots befo
     await adapter.shutdown();
   });
 });
+
+test("item.toss recovers post-sync cursor residue without wedging cursor_occupied", async (t) => {
+  await t.test("server-rejected full toss with cursor residue returns item to source slot and reports failed instead of wedging cursor", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("glass", 2, 31, 20)],
+    });
+    let syncCount = 0;
+    bot.syncWindow = async () => {
+      syncCount += 1;
+      if (syncCount === 1) {
+        // Simulate server resync revealing -999 drop was rejected and glass x2 stayed on cursor.
+        bot.inventory.slots[31] = null;
+        (bot.inventory as { selectedItem: FakeItem | null }).selectedItem = item("glass", 2, -1, 20);
+      }
+    };
+    const result = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 31 },
+      count: 2,
+      item: { name: "glass" },
+    });
+    assert.equal(result.status, "failed", result.summary);
+    assert.equal(result.stopReason, "toss_unconfirmed");
+    assert.equal(result.effectsKnown, true);
+    assert.equal(bot.inventory.selectedItem, null, "cursor must be empty after post-sync recovery");
+    assert.equal(bot.inventory.slots[31]?.name, "glass");
+    assert.equal(bot.inventory.slots[31]?.count, 2);
+    assert.match(result.summary, /cursor residue was returned to inventory/);
+    await adapter.shutdown();
+  });
+
+  await t.test("partial toss with post-sync cursor residue returns remainder to source slot and completes cleanly", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("raw_copper", 24, 26, 700)],
+    });
+    let syncCount = 0;
+    bot.syncWindow = async () => {
+      syncCount += 1;
+      if (syncCount === 1) {
+        // Simulate server resync showing 8 dropped and remaining 16 still held on cursor.
+        bot.inventory.slots[26] = null;
+        (bot.inventory as { selectedItem: FakeItem | null }).selectedItem = item("raw_copper", 16, -1, 700);
+      }
+    };
+    const result = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 26 },
+      count: 8,
+      item: { name: "raw_copper" },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.stopReason, null);
+    assert.equal(bot.inventory.selectedItem, null);
+    assert.equal(bot.inventory.slots[26]?.count, 16);
+    assert.match(result.summary, /stepping toward the drop may re-collect it/);
+    await adapter.shutdown();
+  });
+
+  await t.test("partial toss when source slot is refilled by another item parks cursor residue in an empty player slot without swapping", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("raw_copper", 24, 26, 700)],
+    });
+    let syncCount = 0;
+    bot.syncWindow = async () => {
+      syncCount += 1;
+      if (syncCount === 1) {
+        // Source slot 26 was refilled by dirt while remaining 16 raw_copper stayed on cursor.
+        bot.inventory.slots[26] = item("dirt", 1, 26, 3);
+        (bot.inventory as { selectedItem: FakeItem | null }).selectedItem = item("raw_copper", 16, -1, 700);
+      }
+    };
+    const result = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 26 },
+      count: 8,
+      item: { name: "raw_copper" },
+    });
+    assert.equal(result.status, "failed", result.summary);
+    assert.equal(bot.inventory.selectedItem, null, "cursor must be empty after parking residue in empty player slot");
+    assert.equal(bot.inventory.slots[26]?.name, "dirt", "original refilled slot must not be swapped onto cursor");
+    const parked = bot.inventory.slots.find((s) => s !== null && s !== undefined && s.name === "raw_copper");
+    assert.equal(parked?.count, 16, "cursor residue must be preserved in an empty player slot");
+    await adapter.shutdown();
+  });
+});

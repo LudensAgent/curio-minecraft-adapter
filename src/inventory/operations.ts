@@ -223,6 +223,28 @@ interface CursorReturn {
   readonly returned: boolean;
 }
 
+function canSafelyPlaceCursorInSlot(
+  slotItem: MinecraftObservedItem | null | undefined,
+  cursor: MinecraftObservedItem
+): boolean {
+  if (slotItem === undefined) return false;
+  if (slotItem === null) return true;
+  return sameItemState(slotItem, cursor);
+}
+
+async function clickAndWaitCursorClear(
+  transaction: WindowTransaction,
+  execution: MinecraftActionExecution,
+  slotIndex: number
+): Promise<boolean> {
+  try {
+    await transaction.click(slotIndex, 0, 0);
+  } catch {
+    return false;
+  }
+  return waitForState(execution, () => transaction.cursor() === null, 300);
+}
+
 async function returnCursor(
   transaction: WindowTransaction,
   execution: MinecraftActionExecution,
@@ -245,17 +267,36 @@ async function returnCursor(
     }
     return { attempted: true, returned: transaction.cursor() === null };
   }
-  try {
-    await transaction.click(returnIndex, 0, 0);
-  } catch {
-    return { attempted: true, returned: false };
+  let attempted = false;
+  if (canSafelyPlaceCursorInSlot(transaction.itemAt(returnIndex), cursor)) {
+    attempted = true;
+    const cleared = await clickAndWaitCursorClear(transaction, execution, returnIndex);
+    if (cleared) return { attempted: true, returned: true };
   }
-  const returned = await waitForState(
-    execution,
-    () => transaction.cursor() === null,
-    300
-  );
-  return { attempted: true, returned };
+  // If the original slot was refilled by another item or could not absorb the
+  // full cursor stack, park the residue in an empty player slot so subsequent
+  // window actions are not wedged by cursor_occupied.
+  const remaining = transaction.cursor();
+  if (remaining !== null && remaining !== undefined) {
+    const snapshot = transaction.observe();
+    for (const entry of snapshot.playerSlots) {
+      if (entry.slot < 9 || entry.slot > 44 || entry.item !== null) continue;
+      const fallbackIndex = transaction.resolve({
+        namespace: "player",
+        slot: entry.slot,
+      });
+      if (fallbackIndex === null || fallbackIndex === returnIndex) continue;
+      attempted = true;
+      const cleared = await clickAndWaitCursorClear(
+        transaction,
+        execution,
+        fallbackIndex
+      );
+      if (cleared) return { attempted: true, returned: true };
+      break;
+    }
+  }
+  return { attempted, returned: transaction.cursor() === null };
 }
 
 interface MoveResult {
@@ -859,7 +900,18 @@ export async function executeToss(
       throw error;
     }
   }
-  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  let synced = interrupted ? false : await transaction.sync().catch(() => false);
+  let postSyncCursorReturned = false;
+  if (!interrupted) {
+    const syncedCursor = transaction.cursor();
+    if (syncedCursor !== null && syncedCursor !== undefined) {
+      const recovered = await returnCursor(transaction, execution, index);
+      if (recovered.attempted) {
+        synced = await transaction.sync().catch(() => false);
+        postSyncCursorReturned = transaction.cursor() === null;
+      }
+    }
+  }
   const after = transaction.observe();
   const afterItem = transaction.itemAt(index);
   const afterCursor = transaction.cursor();
@@ -878,6 +930,7 @@ export async function executeToss(
     afterCursor === null;
   const slotRefilled =
     observedUnchangedOrRefilled &&
+    !postSyncCursorReturned &&
     afterItem !== null &&
     (request.count === item.count ||
       !sameItemState(afterItem, item) ||
@@ -923,20 +976,22 @@ export async function executeToss(
         ? "empty"
         : `${afterItem.name} x${afterItem.count}`;
   const summary = confirmed
-    ? `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)}`
-    : slotRefilled && afterItem !== null
-      ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} did not free the slot: ${slotRefKey(request.slot)} now holds ${afterItem.name} x${afterItem.count} (a nearby ground drop may have auto-collected into the freed slot; step away from item drops before tossing)`
-      : observedUnchangedOrRefilled
-        ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} did not match expected remainder (${slotRefKey(request.slot)} is now ${observedSlotText})`
-        : `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} is unconfirmed (${
-            interrupted
-              ? "interrupted"
-              : afterCursor !== null && afterCursor !== undefined
-                ? `cursor still holds ${describeCursor(afterCursor)}`
-                : !synced
-                  ? "window sync did not complete"
-                  : "slot or cursor unreadable"
-          })`;
+    ? `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)} (dropped in front of player; stepping toward the drop may re-collect it)`
+    : postSyncCursorReturned && observedUnchangedOrRefilled
+      ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} was not confirmed on server readback; cursor residue was returned to inventory (${slotRefKey(request.slot)} now holds ${observedSlotText})`
+      : slotRefilled && afterItem !== null
+        ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} did not free the slot: ${slotRefKey(request.slot)} now holds ${afterItem.name} x${afterItem.count} (a nearby ground drop may have auto-collected into the freed slot; step away from item drops before tossing)`
+        : observedUnchangedOrRefilled
+          ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} did not match expected remainder (${slotRefKey(request.slot)} is now ${observedSlotText})`
+          : `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} is unconfirmed (${
+              interrupted
+                ? "interrupted"
+                : afterCursor !== null && afterCursor !== undefined
+                  ? `cursor still holds ${describeCursor(afterCursor)}`
+                  : !synced
+                    ? "window sync did not complete"
+                    : "slot or cursor unreadable"
+            })`;
   const diagnostic = confirmed
     ? "the inventory decrease is confirmed; the dropped ground entity was not observed"
     : observedUnchangedOrRefilled
