@@ -852,3 +852,156 @@ test("excavate tool_required_for_harvest clarifies stone is still breakable with
   assert.match(result.summary, /still breaks the block slowly with no drop/);
   assert.match(result.summary, /block\.mine/);
 });
+
+test("excavate stops immediately with exposed_fluid before advancing when mining exposes adjacent water or lava", async (t) => {
+  for (const entry of [
+    {
+      name: "adjacent water exposed on tunnel wall",
+      blocks: (x: number, y: number, z: number) => {
+        if (x === 1 && y === 64 && z === 1) return "water";
+        if (x >= 1 && x <= 3 && (y === 64 || y === 65) && z === 0) return "stone";
+        return y <= 63 ? "stone" : "air";
+      },
+      expectedFluid: "water",
+      expectedFluidCoord: "(1,64,1)",
+      expectReplaceableNote: true,
+    },
+    {
+      name: "adjacent lava prioritized over adjacent water",
+      blocks: (x: number, y: number, z: number) => {
+        if (x === 1 && y === 64 && z === 1) return "water";
+        if (x === 1 && y === 64 && z === -1) return "lava";
+        if (x >= 1 && x <= 3 && (y === 64 || y === 65) && z === 0) return "stone";
+        return y <= 63 ? "stone" : "air";
+      },
+      expectedFluid: "lava",
+      expectedFluidCoord: "(1,64,-1)",
+      expectReplaceableNote: true,
+    },
+    {
+      name: "adjacent bubble_column stops without claiming bubble_column is replaceable",
+      blocks: (x: number, y: number, z: number) => {
+        if (x === 1 && y === 64 && z === 1) return "bubble_column";
+        if (x >= 1 && x <= 3 && (y === 64 || y === 65) && z === 0) return "stone";
+        return y <= 63 ? "stone" : "air";
+      },
+      expectedFluid: "bubble_column",
+      expectedFluidCoord: "(1,64,1)",
+      expectReplaceableNote: false,
+    },
+  ]) {
+    await t.test(entry.name, async () => {
+      let walked = false;
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        heldItem: { name: "iron_pickaxe", count: 1 },
+        slots: [
+          { name: "iron_pickaxe", count: 1, slot: 36 },
+          { name: "cobblestone", count: 16, slot: 37 },
+        ],
+        blockAt: entry.blocks,
+      });
+      body.actions.walkWaypoints = async () => {
+        walked = true;
+        throw new Error("excavate must not advance after exposing fluid");
+      };
+      body.actions.moveStep = async () => {
+        walked = true;
+        throw new Error("excavate must not step forward after exposing fluid");
+      };
+      const result = await capabilities(body).excavate({
+        direction: "E",
+        mode: "tunnel",
+        length: 3,
+        authorization: { edit: true, maxActions: 12 },
+        tool: { item: "iron_pickaxe", inventorySlot: 36 },
+      });
+      assert.equal(result.status, "partial", result.summary);
+      assert.equal(result.stopReason, "exposed_fluid");
+      assert.equal(result.lastBlock, entry.expectedFluid);
+      assert.equal(walked, false, "must not advance into breached cell");
+      assert.equal(
+        body.calls.filter((call) => call.startsWith("place:")).length,
+        0,
+        "must never auto-plug fluid"
+      );
+      assert.ok(
+        result.summary.includes(entry.expectedFluidCoord),
+        `expected fluid coord ${entry.expectedFluidCoord} in: ${result.summary}`
+      );
+      assert.ok(result.summary.includes("block.place"), result.summary);
+      assert.equal(
+        result.summary.includes(`replaceable ${entry.expectedFluid}`),
+        entry.expectReplaceableNote,
+        result.summary
+      );
+    });
+  }
+});
+
+test("excavate emits factual passage metadata to onExcavatedPassage only when at least 3 blocks are mined", async () => {
+  const passages: Array<Record<string, unknown>> = [];
+
+  // 1) Two-step tunnel (4 blocks mined) emits passage metadata.
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "iron_pickaxe", count: 1 },
+    slots: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+    blockAt: (x, y, z) =>
+      x >= 1 && x <= 2 && (y === 64 || y === 65) && z === 0
+        ? "stone"
+        : y <= 63
+          ? "stone"
+          : "air",
+  });
+  const tunnelResult = await createMinecraftCapabilities({
+    body,
+    onExcavatedPassage: (passage) => {
+      passages.push(passage as unknown as Record<string, unknown>);
+    },
+    worldGeneration: "generation-1",
+  }).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 2,
+    authorization: { edit: true, maxActions: 8 },
+    tool: { item: "iron_pickaxe", inventorySlot: 36 },
+  });
+  assert.equal(tunnelResult.status, "completed", tunnelResult.summary);
+  assert.equal(passages.length, 1);
+  assert.equal(passages[0]?.mode, "tunnel");
+  assert.equal(passages[0]?.direction, "E");
+  assert.equal(passages[0]?.dimension, "overworld");
+  assert.deepEqual(passages[0]?.startCell, { x: 0, y: 64, z: 0 });
+  assert.deepEqual(passages[0]?.endCell, { x: 2, y: 64, z: 0 });
+  assert.equal(passages[0]?.stepsCleared, 2);
+  assert.equal(passages[0]?.cellsMined, 4);
+
+  // 2) Single-step 2-block tunnel (< 3 blocks mined) does not emit a passage.
+  const smallBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "iron_pickaxe", count: 1 },
+    slots: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+    blockAt: (x, y, z) =>
+      x === 1 && (y === 64 || y === 65) && z === 0
+        ? "stone"
+        : y <= 63
+          ? "stone"
+          : "air",
+  });
+  const smallResult = await createMinecraftCapabilities({
+    body: smallBody,
+    onExcavatedPassage: (passage) => {
+      passages.push(passage as unknown as Record<string, unknown>);
+    },
+    worldGeneration: "generation-1",
+  }).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true, maxActions: 4 },
+    tool: { item: "iron_pickaxe", inventorySlot: 36 },
+  });
+  assert.equal(smallResult.status, "completed", smallResult.summary);
+  assert.equal(passages.length, 1);
+});

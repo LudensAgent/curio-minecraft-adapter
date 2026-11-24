@@ -474,6 +474,7 @@ export function createMinecraftSpatialMemory(
   let sessionId = sessionIdFor(currentEpoch);
   let sequence = 0;
   let lastCheckpointId: string | null = null;
+  let inFlightCheckpoint: Promise<SpatialCheckpointResult> | null = null;
   let unsubscribeMap: (() => void) | null = null;
   let pendingIngestions = 0;
   let ingestChain: Promise<unknown> = Promise.resolve();
@@ -703,13 +704,267 @@ export function createMinecraftSpatialMemory(
     });
   }
 
+  const PRESSURE_HIGH_WATER_RATIO = 0.8;
+  const PRESSURE_TARGET_RATIO = 0.6;
+  const BYTES_PER_OBSERVATION_ESTIMATE = 1_200;
+  const WORKING_SET_BUSY_RETRIES = 2;
+  const WORKING_SET_BUSY_DELAY_MS = 5;
+
+  function isResidencyCapacityError(error: unknown): boolean {
+    const text = String(error);
+    return (
+      text.includes("maxResidentBytes") ||
+      text.includes("maxResidentSections")
+    );
+  }
+
+  function isWorkingSetBusyError(error: unknown): boolean {
+    if (error instanceof Error) {
+      if ((error as { readonly code?: unknown }).code === "busy") return true;
+      if (error.message.toLowerCase().includes("busy")) return true;
+    }
+    return false;
+  }
+
+  function releasePinTokensSafely(
+    active: SpatialSession,
+    tokens: readonly string[]
+  ): void {
+    if (tokens.length === 0) return;
+    try {
+      active.releasePins(tokens);
+    } catch {
+      // Best-effort pin cleanup; a closed session already dropped its leases.
+    }
+  }
+
+  function observationSectionKeys(
+    active: SpatialSession,
+    observations: readonly Observation[]
+  ): SectionKey[] {
+    const keys = new Map<string, SectionKey>();
+    for (const observation of observations) {
+      const { cx, cz, sy } = blockToSection(
+        observation.pos.x,
+        observation.pos.y,
+        observation.pos.z
+      );
+      const id = `${observation.dim}|${cx},${cz},${sy}`;
+      if (!keys.has(id)) {
+        keys.set(id, {
+          worldId: active.voxel.worldId,
+          dim: observation.dim,
+          cx,
+          cz,
+          sy,
+        });
+      }
+    }
+    return [...keys.values()];
+  }
+
+  async function safeCheckpointForEviction(): Promise<boolean> {
+    if (
+      lifecycle !== "open" ||
+      session === null ||
+      !session.voxel.hasPendingChanges()
+    ) {
+      return false;
+    }
+    try {
+      await checkpoint();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function freeWithResidentPins(
+    active: SpatialSession,
+    activeManager: WorkingSetManager,
+    incomingKeys: readonly SectionKey[],
+    targetBytes: number,
+    targetSections: number
+  ): Promise<void> {
+    for (let attempt = 0; attempt <= WORKING_SET_BUSY_RETRIES; attempt += 1) {
+      if (lifecycle !== "open" || session !== active || manager !== activeManager) {
+        return;
+      }
+      const protectedKeys = incomingKeys.filter(
+        (key) => active.voxel.sectionResidency(key).residency === "resident"
+      );
+      let leaseToken = "";
+      try {
+        if (protectedKeys.length > 0) {
+          leaseToken = active.pinSections(protectedKeys).token;
+        }
+        activeManager.free({
+          bytes: targetBytes,
+          sections: targetSections,
+        });
+        return;
+      } catch (error) {
+        if (isWorkingSetBusyError(error) && attempt < WORKING_SET_BUSY_RETRIES) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, WORKING_SET_BUSY_DELAY_MS)
+          );
+          continue;
+        }
+        // Unrecoverable or persistent busy gate: let the caller's write path
+        // report any remaining backend rejection accurately.
+        return;
+      } finally {
+        if (leaseToken.length > 0) {
+          releasePinTokensSafely(active, [leaseToken]);
+        }
+      }
+    }
+  }
+
+  async function relieveResidencyPressure(
+    active: SpatialSession,
+    observations: readonly Observation[],
+    force: boolean
+  ): Promise<void> {
+    const activeManager = manager;
+    if (
+      activeManager === null ||
+      lifecycle !== "open" ||
+      session !== active
+    ) {
+      return;
+    }
+    const limits = active.residencyLimits;
+    const size = active.voxel.residentSize();
+    const incomingKeys = observationSectionKeys(active, observations);
+    const incomingNewSections = incomingKeys.filter(
+      (key) => active.voxel.sectionResidency(key).residency !== "resident"
+    ).length;
+    const estimatedBytes = observations.length * BYTES_PER_OBSERVATION_ESTIMATE;
+    const needsBytes =
+      force ||
+      size.bytes + estimatedBytes >
+        limits.maxResidentBytes * PRESSURE_HIGH_WATER_RATIO;
+    const needsSections =
+      force ||
+      size.sections + incomingNewSections >
+        limits.maxResidentSections * PRESSURE_HIGH_WATER_RATIO;
+    if (!needsBytes && !needsSections) {
+      return;
+    }
+    const targetBytes = Math.max(
+      0,
+      Math.min(
+        Math.floor(limits.maxResidentBytes * PRESSURE_TARGET_RATIO),
+        limits.maxResidentBytes - estimatedBytes
+      )
+    );
+    const targetSections = Math.max(
+      0,
+      Math.min(
+        Math.floor(limits.maxResidentSections * PRESSURE_TARGET_RATIO),
+        limits.maxResidentSections - incomingNewSections
+      )
+    );
+    await freeWithResidentPins(
+      active,
+      activeManager,
+      incomingKeys,
+      targetBytes,
+      targetSections
+    );
+    if (lifecycle !== "open" || session !== active || manager !== activeManager) {
+      return;
+    }
+    const afterCleanFree = active.voxel.residentSize();
+    if (
+      (afterCleanFree.bytes > targetBytes ||
+        afterCleanFree.sections > targetSections) &&
+      active.voxel.hasPendingChanges()
+    ) {
+      const checkpointed = await safeCheckpointForEviction();
+      if (
+        checkpointed &&
+        lifecycle === "open" &&
+        session === active &&
+        manager === activeManager
+      ) {
+        await freeWithResidentPins(
+          active,
+          activeManager,
+          incomingKeys,
+          targetBytes,
+          targetSections
+        );
+      }
+    }
+  }
+
+  async function observeBatchWithEviction(
+    active: SpatialSession,
+    observations: readonly Observation[],
+    gaps: readonly ObservationGap[]
+  ): Promise<ChangeReport> {
+    await relieveResidencyPressure(active, observations, false);
+    if (lifecycle !== "open" || session !== active) {
+      throw new Error("spatial memory closed before observation write");
+    }
+    try {
+      return active.voxel.observeBatch({
+        observations: [...observations],
+        unobserved: [...gaps],
+      });
+    } catch (error) {
+      if (!isResidencyCapacityError(error)) {
+        throw error;
+      }
+      await relieveResidencyPressure(active, observations, true);
+      if (lifecycle !== "open" || session !== active) {
+        throw new Error("spatial memory closed before observation retry");
+      }
+      return active.voxel.observeBatch({
+        observations: [...observations],
+        unobserved: [...gaps],
+      });
+    }
+  }
+
+  async function prepareBatchWithRetry(
+    active: SpatialSession,
+    activeManager: WorkingSetManager,
+    batch: readonly SectionKey[]
+  ) {
+    for (let attempt = 0; attempt <= WORKING_SET_BUSY_RETRIES; attempt += 1) {
+      if (lifecycle !== "open" || session !== active || manager !== activeManager) {
+        return null;
+      }
+      try {
+        return await activeManager.prepare(batch);
+      } catch (error) {
+        if (isWorkingSetBusyError(error) && attempt < WORKING_SET_BUSY_RETRIES) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, WORKING_SET_BUSY_DELAY_MS)
+          );
+          continue;
+        }
+        throw error;
+      }
+    }
+    return null;
+  }
+
   async function ensureResident(observations: readonly Observation[]): Promise<{
     readonly blocked: readonly Observation[];
     readonly detail: string | null;
+    readonly release: () => void;
   }> {
     const active = session;
-    if (active === null) {
-      return { blocked: [...observations], detail: "session is not open" };
+    if (lifecycle !== "open" || active === null) {
+      return {
+        blocked: [...observations],
+        detail: "session is not open",
+        release: () => undefined,
+      };
     }
     const keys = new Map<string, SectionKey>();
     for (const observation of observations) {
@@ -730,27 +985,138 @@ export function createMinecraftSpatialMemory(
         keys.set(`${observation.dim}|${cx},${cz},${sy}`, key);
       }
     }
+    const leaseTokens: string[] = [];
+    const releaseAll = (): void => {
+      if (leaseTokens.length === 0) return;
+      const toRelease = leaseTokens.splice(0, leaseTokens.length);
+      releasePinTokensSafely(active, toRelease);
+    };
     const failedKeys = new Set<string>();
     if (keys.size > 0) {
       const batchSize = active.residencyLimits.maxLoadBatchSections;
       const all = [...keys.values()];
+      const activeManager = manager;
       try {
         for (let index = 0; index < all.length; index += batchSize) {
+          if (lifecycle !== "open" || session !== active) {
+            releaseAll();
+            return {
+              blocked: [...observations],
+              detail: "spatial memory closed during section preparation",
+              release: () => undefined,
+            };
+          }
           const batch = all.slice(index, index + batchSize);
           try {
-            await active.loadSections(batch);
+            if (activeManager !== null) {
+              let prepared = await prepareBatchWithRetry(
+                active,
+                activeManager,
+                batch
+              );
+              if (prepared === null || lifecycle !== "open" || session !== active) {
+                if (prepared !== null && prepared.lease.token.length > 0) {
+                  releasePinTokensSafely(active, [prepared.lease.token]);
+                }
+                releaseAll();
+                return {
+                  blocked: [...observations],
+                  detail: "spatial memory closed during section preparation",
+                  release: () => undefined,
+                };
+              }
+              if (prepared.lease.token.length > 0) {
+                leaseTokens.push(prepared.lease.token);
+              }
+              const retryableCapacity =
+                prepared.status === "failed" &&
+                prepared.capacity !== null &&
+                (prepared.capacity.kind === "no_eligible_candidates" ||
+                  prepared.capacity.kind === "byte_capacity" ||
+                  prepared.capacity.kind === "count_capacity" ||
+                  prepared.capacity.kind === "unload_budget_exhausted");
+              if (retryableCapacity && active.voxel.hasPendingChanges()) {
+                const checkpointed = await safeCheckpointForEviction();
+                if (lifecycle !== "open" || session !== active) {
+                  releaseAll();
+                  return {
+                    blocked: [...observations],
+                    detail: "spatial memory closed during section preparation",
+                    release: () => undefined,
+                  };
+                }
+                if (checkpointed) {
+                  prepared = await prepareBatchWithRetry(
+                    active,
+                    activeManager,
+                    batch
+                  );
+                  if (prepared === null || lifecycle !== "open" || session !== active) {
+                    if (prepared !== null && prepared.lease.token.length > 0) {
+                      releasePinTokensSafely(active, [prepared.lease.token]);
+                    }
+                    releaseAll();
+                    return {
+                      blocked: [...observations],
+                      detail: "spatial memory closed during section preparation",
+                      release: () => undefined,
+                    };
+                  }
+                  if (prepared.lease.token.length > 0) {
+                    leaseTokens.push(prepared.lease.token);
+                  }
+                }
+              }
+              if (prepared.status === "failed") {
+                for (const key of batch) {
+                  if (active.voxel.sectionResidency(key).residency !== "resident") {
+                    failedKeys.add(`${key.dim}|${key.cx},${key.cz},${key.sy}`);
+                  }
+                }
+              }
+            } else {
+              await active.loadSections(batch);
+              if (lifecycle !== "open" || session !== active) {
+                releaseAll();
+                return {
+                  blocked: [...observations],
+                  detail: "spatial memory closed during section preparation",
+                  release: () => undefined,
+                };
+              }
+            }
           } catch {
+            if (lifecycle !== "open" || session !== active) {
+              releaseAll();
+              return {
+                blocked: [...observations],
+                detail: "spatial memory closed during section preparation",
+                release: () => undefined,
+              };
+            }
             for (const key of batch) {
-              failedKeys.add(`${key.dim}|${key.cx},${key.cz},${key.sy}`);
+              if (active.voxel.sectionResidency(key).residency !== "resident") {
+                failedKeys.add(`${key.dim}|${key.cx},${key.cz},${key.sy}`);
+              }
             }
           }
         }
       } catch (error) {
+        releaseAll();
         return {
           blocked: [...observations],
           detail: `failed to prepare observation sections: ${String(error)}`,
+          release: () => undefined,
         };
       }
+    }
+    if (lifecycle !== "open" || session !== active) {
+      releaseAll();
+      return {
+        blocked: [...observations],
+        detail: "spatial memory closed during section preparation",
+        release: () => undefined,
+      };
     }
     const blocked: Observation[] = [];
     for (const observation of observations) {
@@ -779,6 +1145,7 @@ export function createMinecraftSpatialMemory(
     return {
       blocked,
       detail: blocked.length === 0 ? null : "observation sections are not resident",
+      release: releaseAll,
     };
   }
 
@@ -996,41 +1363,39 @@ export function createMinecraftSpatialMemory(
     const active = session;
     if (active === null) return { change: null, accepted: 0 };
     const prepared = await ensureResident(observations);
-    if (prepared.blocked.length > 0) {
-      const blocked = new Set(prepared.blocked);
-      rejections.add(
-        "residency_unavailable",
-        prepared.detail ?? "section unavailable",
-        prepared.blocked.length
-      );
-      const accepted = preserveVisibleSource(
-        active,
-        observations.filter((observation) => !blocked.has(observation))
-      );
-      if (accepted.length === 0) return { change: null, accepted: 0 };
+    try {
+      if (prepared.blocked.length > 0) {
+        const blocked = new Set(prepared.blocked);
+        rejections.add(
+          "residency_unavailable",
+          prepared.detail ?? "section unavailable",
+          prepared.blocked.length
+        );
+        const accepted = preserveVisibleSource(
+          active,
+          observations.filter((observation) => !blocked.has(observation))
+        );
+        if (accepted.length === 0) return { change: null, accepted: 0 };
+        try {
+          const result = await observeBatchWithEviction(active, accepted, gaps);
+          syncSemanticAnchors(active, accepted);
+          return { change: result, accepted: accepted.length };
+        } catch (error) {
+          rejections.add("backend_rejected", String(error));
+          return { change: null, accepted: 0 };
+        }
+      }
+      const preserved = preserveVisibleSource(active, observations);
       try {
-        const result = active.voxel.observeBatch({
-          observations: [...accepted],
-          unobserved: [...gaps],
-        });
-        syncSemanticAnchors(active, accepted);
-        return { change: result, accepted: accepted.length };
+        const result = await observeBatchWithEviction(active, preserved, gaps);
+        syncSemanticAnchors(active, preserved);
+        return { change: result, accepted: preserved.length };
       } catch (error) {
         rejections.add("backend_rejected", String(error));
         return { change: null, accepted: 0 };
       }
-    }
-    const preserved = preserveVisibleSource(active, observations);
-    try {
-      const result = active.voxel.observeBatch({
-        observations: [...preserved],
-        unobserved: [...gaps],
-      });
-      syncSemanticAnchors(active, preserved);
-      return { change: result, accepted: preserved.length };
-    } catch (error) {
-      rejections.add("backend_rejected", String(error));
-      return { change: null, accepted: 0 };
+    } finally {
+      prepared.release();
     }
   }
 
@@ -1554,53 +1919,56 @@ export function createMinecraftSpatialMemory(
         );
 
         let acceptedSurfaces = surfaceObservations;
-        if (surfaceObservations.length > 0) {
-          const prepared = await ensureResident(surfaceObservations);
-          const afterLoad = visionEnvelopeProblem(batch);
-          if (afterLoad !== null) {
-            return visionRejection(afterLoad.code, afterLoad.detail);
+        let releasePrepared: (() => void) | null = null;
+        try {
+          if (surfaceObservations.length > 0) {
+            const prepared = await ensureResident(surfaceObservations);
+            releasePrepared = prepared.release;
+            const afterLoad = visionEnvelopeProblem(batch);
+            if (afterLoad !== null) {
+              return visionRejection(afterLoad.code, afterLoad.detail);
+            }
+            if (prepared.blocked.length > 0) {
+              rejections.add(
+                "residency_unavailable",
+                prepared.detail ?? "observation sections are not resident",
+                prepared.blocked.length
+              );
+              const blocked = new Set(prepared.blocked);
+              acceptedSurfaces = surfaceObservations.filter(
+                (observation) => !blocked.has(observation)
+              );
+            }
           }
-          if (prepared.blocked.length > 0) {
-            rejections.add(
-              "residency_unavailable",
-              prepared.detail ?? "observation sections are not resident",
-              prepared.blocked.length
-            );
-            const blocked = new Set(prepared.blocked);
-            acceptedSurfaces = surfaceObservations.filter(
-              (observation) => !blocked.has(observation)
-            );
-          }
-        }
 
-        const submitted = [...air.observations, ...acceptedSurfaces];
-        const superseded = countSuperseded(submitted);
-        let change: ChangeReport | null = null;
-        if (submitted.length > 0) {
-          if (session === null) {
-            return visionRejection("closed", "spatial memory is not open");
+          const submitted = [...air.observations, ...acceptedSurfaces];
+          const superseded = countSuperseded(submitted);
+          let change: ChangeReport | null = null;
+          if (submitted.length > 0) {
+            if (session === null) {
+              return visionRejection("closed", "spatial memory is not open");
+            }
+            try {
+              change = await observeBatchWithEviction(session, submitted, []);
+            } catch (error) {
+              rejections.add("backend_rejected", String(error));
+            }
           }
-          try {
-            change = session.voxel.observeBatch({
-              observations: submitted,
-              unobserved: [],
-            });
-          } catch (error) {
-            rejections.add("backend_rejected", String(error));
-          }
+          return visionReport({
+            attempted: collected.attempted,
+            gaps: batch.gaps,
+            rejections,
+            change,
+            superseded,
+            surfacesAccepted: change === null ? 0 : acceptedSurfaces.length,
+            airAccepted: change === null ? 0 : air.observations.length,
+            airSkipped: air.skipped,
+            surfaceOverflow,
+            airOverflow: air.overflow,
+          });
+        } finally {
+          releasePrepared?.();
         }
-        return visionReport({
-          attempted: collected.attempted,
-          gaps: batch.gaps,
-          rejections,
-          change,
-          superseded,
-          surfacesAccepted: change === null ? 0 : acceptedSurfaces.length,
-          airAccepted: change === null ? 0 : air.observations.length,
-          airSkipped: air.skipped,
-          surfaceOverflow,
-          airOverflow: air.overflow,
-        });
       });
     } catch (error) {
       if (
@@ -1886,9 +2254,25 @@ export function createMinecraftSpatialMemory(
         "spatial memory is not open"
       );
     }
-    const result = await session.checkpoint();
-    lastCheckpointId = result.checkpointId;
-    return result;
+    if (inFlightCheckpoint !== null) {
+      return inFlightCheckpoint;
+    }
+    const active = session;
+    const pending = active
+      .checkpoint()
+      .then((result) => {
+        if (session === active) {
+          lastCheckpointId = result.checkpointId;
+        }
+        return result;
+      })
+      .finally(() => {
+        if (inFlightCheckpoint === pending) {
+          inFlightCheckpoint = null;
+        }
+      });
+    inFlightCheckpoint = pending;
+    return pending;
   }
 
   function beginClose(): Promise<CloseResult> {
@@ -1916,9 +2300,10 @@ export function createMinecraftSpatialMemory(
     closeAttempt = (async () => {
       clearSubscriptions();
       changeQueue.length = 0;
-      // Wait for admitted ingestions before closing the persistence channel so
-      // a late observation cannot write after the database is shut down.
+      // Wait for admitted ingestions and any in-flight checkpoint before
+      // closing the persistence channel so late writes cannot race shutdown.
       await ingestChain.catch(() => undefined);
+      await inFlightCheckpoint?.catch(() => undefined);
       try {
         unsubscribeMap?.();
       } catch {

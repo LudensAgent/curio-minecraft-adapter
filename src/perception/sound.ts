@@ -131,6 +131,8 @@ export interface MinecraftSoundClue {
   readonly scope: string | null;
   readonly position: { readonly x: number; readonly y: number; readonly z: number } | null;
   readonly distance: number | null;
+  /** Signed vertical offset (source.y - eye.y); null when unknown. */
+  readonly verticalDelta: number | null;
   readonly distanceBand: MinecraftSoundDistanceBand;
   /** Mineflayer yaw convention for the source direction. */
   readonly bearingRadians: number | null;
@@ -214,6 +216,7 @@ function compassSector(
 ): {
   readonly bearingRadians: number | null;
   readonly distance: number | null;
+  readonly verticalDelta: number | null;
   readonly sector: number | null;
   readonly sectorLabel: string | null;
 } {
@@ -221,6 +224,7 @@ function compassSector(
     return {
       bearingRadians: null,
       distance: null,
+      verticalDelta: null,
       sector: null,
       sectorLabel: null,
     };
@@ -233,6 +237,7 @@ function compassSector(
     return {
       bearingRadians: null,
       distance: null,
+      verticalDelta: null,
       sector: null,
       sectorLabel: null,
     };
@@ -244,6 +249,7 @@ function compassSector(
   return {
     bearingRadians,
     distance,
+    verticalDelta: dy,
     sector,
     sectorLabel: SECTOR_LABELS[sector],
   };
@@ -305,6 +311,7 @@ export class MinecraftSoundBuffer {
           ...existing,
           position: null,
           distance: null,
+          verticalDelta: null,
           distanceBand: "unknown",
           bearingRadians: null,
           sector: null,
@@ -342,6 +349,7 @@ export class MinecraftSoundBuffer {
         ...existing,
         position,
         distance: geometry.distance,
+        verticalDelta: geometry.verticalDelta,
         distanceBand: soundDistanceBand(geometry.distance),
         bearingRadians: geometry.bearingRadians,
         sector: geometry.sector,
@@ -394,6 +402,7 @@ export class MinecraftSoundBuffer {
     geometry: {
       readonly bearingRadians: number | null;
       readonly distance: number | null;
+      readonly verticalDelta: number | null;
       readonly sector: number | null;
       readonly sectorLabel: string | null;
     } | null,
@@ -415,6 +424,7 @@ export class MinecraftSoundBuffer {
       scope,
       position,
       distance: geometry?.distance ?? null,
+      verticalDelta: geometry?.verticalDelta ?? null,
       distanceBand: soundDistanceBand(geometry?.distance ?? null),
       bearingRadians: geometry?.bearingRadians ?? null,
       sector: geometry?.sector ?? null,

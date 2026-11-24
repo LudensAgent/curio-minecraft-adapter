@@ -315,6 +315,7 @@ export async function excavate(
   }
 
   let stepsCleared = 0;
+  let lastClearedCell: MinecraftBlockPosition | null = null;
   let activeTool = request.tool;
   let mainInventoryToolMoved = false;
 
@@ -377,16 +378,37 @@ export async function excavate(
         .join(", ");
       fullSummary = `${summary}; exposed=[${shown}]`;
     }
+    const resultBase = capabilityResultBase(context, {
+      status,
+      stopReason,
+      summary: fullSummary,
+      beforeCaptureId: before?.captureId ?? null,
+      afterCaptureId: after?.captureId ?? null,
+      actions,
+      diagnostics,
+    });
+    if (
+      deps.onExcavatedPassage !== undefined &&
+      cells.length >= 3 &&
+      fields.startCell !== null &&
+      lastClearedCell !== null &&
+      context.scope.dimension !== "unknown"
+    ) {
+      deps.onExcavatedPassage(
+        Object.freeze({
+          mode: request.mode,
+          direction: request.direction,
+          dimension: context.scope.dimension,
+          startCell: Object.freeze({ ...fields.startCell }),
+          endCell: Object.freeze({ ...lastClearedCell }),
+          stepsCleared,
+          cellsMined: cells.length,
+          observedAt: resultBase.returnedAt,
+        })
+      );
+    }
     return Object.freeze({
-      ...capabilityResultBase(context, {
-        status,
-        stopReason,
-        summary: fullSummary,
-        beforeCaptureId: before?.captureId ?? null,
-        afterCaptureId: after?.captureId ?? null,
-        actions,
-        diagnostics,
-      }),
+      ...resultBase,
       direction: request.direction,
       mode: request.mode,
       startCell: fields.startCell,
@@ -833,6 +855,7 @@ export async function excavate(
         }
       }
 
+      const minedThisStep: MinecraftBlockPosition[] = [];
       for (const target of toMine) {
         if (request.signal?.aborted) {
           await flushSpatial();
@@ -914,8 +937,10 @@ export async function excavate(
           mainInventoryToolMoved = true;
         }
         cells.push(target.position);
+        minedThisStep.push(target.position);
       }
       stepsCleared += 1;
+      lastClearedCell = cell;
 
       // Queue freshly excavated cells for a single batched spatial ingest on
       // exit so dig -> walk -> dig cadence is never stalled by per-step SQLite I/O.
@@ -930,17 +955,29 @@ export async function excavate(
         readonly block: string;
         readonly position: MinecraftBlockPosition;
       } | null = null;
+      let exposedFluid: {
+        readonly fluid: string;
+        readonly fluidPosition: MinecraftBlockPosition;
+        readonly breachPosition: MinecraftBlockPosition;
+      } | null = null;
       {
         const columnKeys = new Set(columnCells.map((p) => `${p.x},${p.y},${p.z}`));
+        const minedKeys = new Set(minedThisStep.map((p) => `${p.x},${p.y},${p.z}`));
         const adjSeen = new Set<string>();
         const adjPositions: MinecraftBlockPosition[] = [];
+        const breachByAdjKey = new Map<string, MinecraftBlockPosition>();
         for (const col of columnCells) {
+          const colWasMined = minedKeys.has(`${col.x},${col.y},${col.z}`);
           for (const [ox, oy, oz] of ORTHOGONAL_OFFSETS) {
             const ax = col.x + ox;
             const ay = col.y + oy;
             const az = col.z + oz;
             const key = `${ax},${ay},${az}`;
-            if (columnKeys.has(key) || adjSeen.has(key)) continue;
+            if (columnKeys.has(key)) continue;
+            if (colWasMined && !breachByAdjKey.has(key)) {
+              breachByAdjKey.set(key, col);
+            }
+            if (adjSeen.has(key)) continue;
             adjSeen.add(key);
             if (adjPositions.length < 24) {
               adjPositions.push({ x: ax, y: ay, z: az });
@@ -953,9 +990,22 @@ export async function excavate(
             const fact = adjFacts[i]!;
             const pos = adjPositions[i]!;
             if (fact.status !== "observed" || fact.block === null) continue;
+            const key = `${pos.x},${pos.y},${pos.z}`;
+            const breachCell = breachByAdjKey.get(key);
+            if (
+              breachCell !== undefined &&
+              LIQUID_BLOCKS.has(fact.block) &&
+              (exposedFluid === null ||
+                (fact.block === "lava" && exposedFluid.fluid !== "lava"))
+            ) {
+              exposedFluid = {
+                fluid: fact.block,
+                fluidPosition: pos,
+                breachPosition: breachCell,
+              };
+            }
             const isStopMatch = stopOnSet.has(fact.block);
             if (isStopMatch || isNotableExposedBlock(fact.block)) {
-              const key = `${pos.x},${pos.y},${pos.z}`;
               if (!exposedByKey.has(key) && exposedByKey.size < 16) {
                 exposedByKey.set(key, Object.freeze({ block: fact.block, position: pos }));
               }
@@ -965,6 +1015,29 @@ export async function excavate(
             }
           }
         }
+      }
+
+      if (exposedFluid !== null) {
+        await flushSpatial();
+        const stopSnap = deps.body.captureSnapshot();
+        const stopFeet = feetOf(stopSnap);
+        const posText =
+          stopFeet === null
+            ? ""
+            : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
+        const bp = exposedFluid.breachPosition;
+        const fp = exposedFluid.fluidPosition;
+        const sealHint =
+          exposedFluid.fluid === "water" || exposedFluid.fluid === "lava"
+            ? `cell (${bp.x},${bp.y},${bp.z}) or replaceable ${exposedFluid.fluid} at (${fp.x},${fp.y},${fp.z}) can be sealed with block.place`
+            : `cell (${bp.x},${bp.y},${bp.z}) can be sealed with block.place`;
+        return finish(
+          "partial",
+          "exposed_fluid",
+          `excavate stopped at step ${stepsCleared}/${length}: mining (${bp.x},${bp.y},${bp.z}) exposed adjacent ${exposedFluid.fluid} at (${fp.x},${fp.y},${fp.z}) (${cells.length} block(s) mined${posText}; ${sealHint})`,
+          { startCell, planned: length, lastBlock: exposedFluid.fluid },
+          stopSnap
+        );
       }
 
       // Step forward into each cleared walkable cell so excavation stays

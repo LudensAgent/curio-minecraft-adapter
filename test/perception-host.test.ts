@@ -713,3 +713,164 @@ test("the Host reports the observed dimension and spatial epoch", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Run observations filter faint distant/subterranean step noise while formatting salient sounds with elevation, faintness and sound-only cues", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-sound-filter-"));
+  const run = createActionTransport(botOptions());
+  try {
+    const { host, lease } = await startHost(directory, run, {
+      sound: { buffer: { capacity: 8, validForMs: 10_000, dedupeWindowMs: 100 } },
+    });
+    const bot = run.bots[0]!;
+    bot.emit(
+      "soundEffectHeard",
+      "minecraft:entity.silverfish.step",
+      { x: 1.5, y: 56, z: 0.5 },
+      0.15,
+      1
+    );
+    bot.emit(
+      "soundEffectHeard",
+      "minecraft:entity.silverfish.step",
+      { x: -10.5, y: 64.62, z: 0.5 },
+      0.2,
+      1
+    );
+    await waitFor(
+      () => host.readPerceptionSummary().sounds.length === 2,
+      "faint step sounds buffered"
+    );
+    const rawSummary = host.readPerceptionSummary();
+    assert.equal(rawSummary.sounds.length, 2);
+    assert.ok(rawSummary.sounds.some((s) => s.verticalDelta !== null && s.verticalDelta < -4));
+    assert.equal(
+      host
+        .readRunObservations()
+        .some((obs) => obs.summary.startsWith("Heard protocol sounds")),
+      false
+    );
+
+    bot.emit(
+      "soundEffectHeard",
+      "minecraft:entity.zombie.ambient",
+      { x: 3.5, y: 59.62, z: 0.5 },
+      0.3,
+      1
+    );
+    bot.emit(
+      "soundEffectHeard",
+      "minecraft:entity.silverfish.step",
+      { x: 0.5, y: 64.62, z: -3.5 },
+      0.2,
+      1
+    );
+    await waitFor(
+      () =>
+        host
+          .readRunObservations()
+          .some((obs) => obs.summary.startsWith("Heard protocol sounds")),
+      "salient sounds surfaced"
+    );
+    const heard = host
+      .readRunObservations()
+      .find((obs) => obs.summary.startsWith("Heard protocol sounds"));
+    assert.ok(heard);
+    assert.match(heard.summary, /minecraft:entity\.zombie\.ambient \(named_sound, faint, sound only\)/);
+    assert.match(heard.summary, /5m below/);
+    assert.match(heard.summary, /minecraft:entity\.silverfish\.step \(named_sound, faint, sound only\), N, ~4m/);
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Run observations surface nearby recent excavated passages in the current dimension and omit distant ones", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-passages-"));
+  const blocks: Block[] = [];
+  for (let x = -2; x <= 4; x += 1) {
+    for (let z = -2; z <= 2; z += 1) {
+      blocks.push(WALL(x, 62, z));
+      blocks.push(
+        x >= 1 && x <= 2 && z === 0 ? WALL(x, 63, z) : AIR(x, 63, z)
+      );
+      blocks.push(
+        x >= 1 && x <= 2 && z === 0 ? WALL(x, 64, z) : AIR(x, 64, z)
+      );
+      blocks.push(AIR(x, 65, z));
+    }
+  }
+  const run = createActionTransport({
+    ...botOptions(blocks),
+    position: { x: 0.5, y: 63, z: 0.5 },
+    items: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+  });
+  try {
+    const { host, lease } = await startHost(directory, run, {});
+    const excavateIdentity = MODULE_IMPLEMENTATIONS.find(
+      (entry) => entry.identity.bindingKey === "minecraft-mineflayer/base/excavate"
+    )?.identity;
+    assert.ok(excavateIdentity, "block.excavate identity must exist");
+    const impl = await lease.skillAdapterPort.getBaseImplementation(
+      excavateIdentity
+    );
+    assert.ok(impl, "excavate implementation must be bound");
+    const response = await impl.invoke({
+      operationId: "op-excavate-passage",
+      implementation: excavateIdentity,
+      inputs: {
+        direction: "E",
+        mode: "tunnel",
+        length: 2,
+        tool: { item: "iron_pickaxe", inventorySlot: 36 },
+        authorization: { edit: true, maxActions: 8 },
+      },
+      reservedEffects: [],
+    });
+    assert.equal(response.status, "completed", JSON.stringify(response));
+
+    const nearbyObs = host
+      .readRunObservations()
+      .find((entry) => entry.id === "minecraft:excavated_passages:overworld");
+    assert.ok(nearbyObs, "expected nearby excavated passage observation");
+    assert.match(
+      nearbyObs.summary,
+      /Recent excavated passages \(overworld\): tunnel E from \(0,63,0\) to \(2,63,0\) \(2 steps, 4 blocks\)/
+    );
+
+    run.bots[0]!.entity.position = { x: 60.5, y: 63, z: 0.5 };
+    assert.equal(
+      host
+        .readRunObservations()
+        .some((entry) => entry.id.startsWith("minecraft:excavated_passages:")),
+      false
+    );
+
+    // Move back near the passage, then disconnect/reconnect and verify stale
+    // epoch passages are cleared and never leak across reconnects.
+    run.bots[0]!.entity.position = { x: 0.5, y: 63, z: 0.5 };
+    assert.equal(
+      host
+        .readRunObservations()
+        .some((entry) => entry.id === "minecraft:excavated_passages:overworld"),
+      true
+    );
+    run.bots[0]!.emit("end", "test-disconnect");
+    await waitFor(
+      () => host.readHealth().state === "disconnected",
+      "disconnect clears excavated passages"
+    );
+    const reconnecting = host.reconnect();
+    await waitFor(() => run.bots.length === 2, "replacement bot for passages");
+    run.bots[1]!.emit("spawn");
+    await reconnecting;
+    assert.equal(
+      host
+        .readRunObservations()
+        .some((entry) => entry.id.startsWith("minecraft:excavated_passages:")),
+      false
+    );
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

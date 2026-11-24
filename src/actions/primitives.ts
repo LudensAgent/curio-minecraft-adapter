@@ -2684,6 +2684,44 @@ export async function executeMineCell(
       // Ignore if transport block does not implement canHarvest cleanly.
     }
   }
+  let exposedFluidNote = "";
+  if (removed) {
+    const exposedFluids: Array<{ readonly fluid: string; readonly pos: MinecraftBlockPosition }> = [];
+    for (const vec of Object.values(FACE_VECTORS)) {
+      const neighborPos = {
+        x: position.x + vec.x,
+        y: position.y + vec.y,
+        z: position.z + vec.z,
+      };
+      const neighborRead = readBlock(bot, neighborPos);
+      if (neighborRead.status !== "observed") continue;
+      const neighborName = blockNameOf(neighborRead.block);
+      if (
+        neighborName === "water" ||
+        neighborName === "lava" ||
+        neighborName === "bubble_column"
+      ) {
+        exposedFluids.push({ fluid: neighborName, pos: neighborPos });
+      }
+    }
+    if (exposedFluids.length > 0) {
+      exposedFluids.sort((left, right) => {
+        if (left.fluid === "lava" && right.fluid !== "lava") return -1;
+        if (right.fluid === "lava" && left.fluid !== "lava") return 1;
+        return 0;
+      });
+      const shown = exposedFluids
+        .slice(0, 2)
+        .map((entry) => `${entry.fluid} at (${cellKey(entry.pos)})`)
+        .join(", ");
+      const primary = exposedFluids[0]!;
+      const sealHint =
+        primary.fluid === "water" || primary.fluid === "lava"
+          ? `cell (${cellKey(position)}) or replaceable ${primary.fluid} at (${cellKey(primary.pos)}) can be sealed with block.place`
+          : `cell (${cellKey(position)}) can be sealed with block.place`;
+      exposedFluidNote = ` (exposed adjacent ${shown} — ${sealHint})`;
+    }
+  }
   const finalObservedEffects =
     harvestEffect === null
       ? observedEffects
@@ -2707,7 +2745,7 @@ export async function executeMineCell(
       `readback:${execution.actionId}:target_after`,
     ]),
     summary: removed
-      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}`
+      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}${exposedFluidNote}`
       : changed
         ? `mine_cell changed ${cellKey(position)} from ${beforeName} to ${afterName ?? "unknown"}, which is not the requested removal`
         : `mine_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}`,

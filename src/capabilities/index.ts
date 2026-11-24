@@ -63,6 +63,7 @@ export type {
   MinecraftEditAuthorization,
   MinecraftEngageEntityRequest,
   MinecraftEngageEntityResult,
+  MinecraftExcavatedPassageFact,
   MinecraftExcavateRequest,
   MinecraftExcavateResult,
   MinecraftExcavationDirection,
@@ -150,10 +151,19 @@ export function createMinecraftCapabilities(
   ) {
     throw new TypeError("spatial must expose ingestSnapshot(snapshot) when provided");
   }
+  if (
+    dependencies.onExcavatedPassage !== undefined &&
+    typeof dependencies.onExcavatedPassage !== "function"
+  ) {
+    throw new TypeError("onExcavatedPassage must be a function when provided");
+  }
   const deps = Object.freeze({
     body,
     ...(dependencies.navigation === undefined ? {} : { navigation: dependencies.navigation }),
     ...(dependencies.spatial === undefined ? {} : { spatial: dependencies.spatial }),
+    ...(dependencies.onExcavatedPassage === undefined
+      ? {}
+      : { onExcavatedPassage: dependencies.onExcavatedPassage }),
     ...(dependencies.worldGeneration === undefined
       ? {}
       : { worldGeneration: dependencies.worldGeneration }),

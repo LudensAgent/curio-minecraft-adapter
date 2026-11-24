@@ -277,3 +277,22 @@ test("duplicate world events merge in the same sector and bad positions keep one
   assert.equal(first.count, 1);
   assert.equal(second.count, 2);
 });
+
+test("verticalDelta records signed vertical offset from eye and stays null when unknown", () => {
+  const run = buffer({ capacity: 8 });
+  const cases = [
+    { name: "below eye", pos: { x: 3, y: 58, z: 0 }, eye: EYE, expected: -6 },
+    { name: "above eye", pos: { x: 0, y: 69, z: -2 }, eye: EYE, expected: 5 },
+    { name: "same height", pos: { x: 4, y: 64, z: 0 }, eye: EYE, expected: 0 },
+    { name: "unknown pos", pos: null, eye: EYE, expected: null },
+    { name: "at eye", pos: { x: 0, y: 64, z: 0 }, eye: EYE, expected: null },
+  ] as const;
+  for (let i = 0; i < cases.length; i += 1) {
+    const entry = cases[i]!;
+    const clue = run.instance.push(
+      named(`minecraft:test.${i}`, entry.pos ? { ...entry.pos } : null, 1_000 + i),
+      entry.eye
+    );
+    assert.equal(clue.verticalDelta, entry.expected, entry.name);
+  }
+});

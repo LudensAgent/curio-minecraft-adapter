@@ -381,3 +381,46 @@ test("mine_cell rejects obsidian breaking that exceeds the 30s action timeout bo
     });
   }
 });
+
+test("mine_cell reports exposed adjacent water or lava factually without auto-placing", async (t) => {
+  for (const entry of [
+    {
+      name: "adjacent water reported with seal hint",
+      neighbors: [block("water", { x: TARGET.x + 1, y: TARGET.y, z: TARGET.z })],
+      expectExposed: true,
+      expectMatch: /exposed adjacent water at \(3,63,0\).*cell \(2,63,0\) or replaceable water at \(3,63,0\).*block\.place/,
+    },
+    {
+      name: "adjacent lava prioritized over water",
+      neighbors: [
+        block("water", { x: TARGET.x + 1, y: TARGET.y, z: TARGET.z }),
+        block("lava", { x: TARGET.x, y: TARGET.y + 1, z: TARGET.z }),
+      ],
+      expectExposed: true,
+      expectMatch: /exposed adjacent lava at \(2,64,0\), water at \(3,63,0\)/,
+    },
+    {
+      name: "no adjacent fluid emits no fluid note",
+      neighbors: [],
+      expectExposed: false,
+      expectMatch: /exposed adjacent/,
+    },
+  ]) {
+    await t.test(entry.name, async () => {
+      const transport = createActionTransport({
+        blocks: [block("stone", TARGET), ...entry.neighbors],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.mineCell({ position: TARGET });
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(methods(bot).includes("placeBlock"), false);
+      if (entry.expectExposed) {
+        assert.match(result.summary, entry.expectMatch);
+      } else {
+        assert.doesNotMatch(result.summary, entry.expectMatch);
+      }
+      await adapter.shutdown();
+    });
+  }
+});

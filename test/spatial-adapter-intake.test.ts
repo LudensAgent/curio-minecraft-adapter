@@ -344,3 +344,88 @@ test("a snapshot from another trusted adapter world is refused", async () => {
     await harness.dispose();
   }
 });
+
+test("ingestSnapshot automatically checkpoints and evicts cold LRU sections under tight maxResidentBytes instead of freezing with backend_rejected", async () => {
+  const transport = createTransport();
+  let clock = NOW;
+  const adapter = createAdapter(transport, {
+    now: () => clock,
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    closeTimeoutMs: 50,
+  });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  let currentX = 8.5;
+  Object.assign(bot, {
+    entity: {
+      get position() {
+        return { x: currentX, y: 70, z: 8.5 };
+      },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+      height: 1.8,
+    },
+    health: 20,
+    food: 20,
+    foodSaturation: 5,
+    oxygenLevel: 20,
+    isAlive: true,
+    inventory: { slots: Array.from({ length: 46 }, () => null) },
+    entities: {},
+    blockAt: (position: { x: number; y: number; z: number }) =>
+      position.y <= 69
+        ? block("stone", position.x, position.y, position.z)
+        : block("air", position.x, position.y, position.z),
+    blockAtCursor: () => null,
+    entityAtCursor: () => null,
+  });
+
+  const initial = adapter.captureSnapshot();
+  const harness = await createSpatialHarness({
+    sourceEpoch: initial.sourceEpoch,
+    sessionId: "eviction-session",
+    residency: {
+      maxResidentBytes: 512 * 1024,
+      maxResidentSections: 4,
+    },
+  });
+  try {
+    await harness.memory.initialize();
+    for (let step = 0; step < 8; step += 1) {
+      currentX = step * 32 + 8.5;
+      clock += 1_000;
+      const snap = adapter.captureSnapshot({ navigationSampleRadius: 2 });
+      const report = await harness.memory.ingestSnapshot(snap);
+      assert.equal(
+        report.ok,
+        true,
+        `step ${step} rejected: ${JSON.stringify(report.rejections)}`
+      );
+      assert.equal(report.rejected, 0, `step ${step} had rejections`);
+      assert.ok(report.accepted > 10, `step ${step} expected accepted > 10, got ${report.accepted}`);
+    }
+
+    currentX = 8.5;
+    clock += 1_000;
+    const revisitSnap = adapter.captureSnapshot({ navigationSampleRadius: 2 });
+    const revisitReport = await harness.memory.ingestSnapshot(revisitSnap);
+    assert.equal(
+      revisitReport.ok,
+      true,
+      `revisit rejected: ${JSON.stringify(revisitReport.rejections)}`
+    );
+    assert.equal(revisitReport.rejected, 0);
+    assert.ok(revisitReport.accepted > 10);
+    assert.equal(harness.memory.readDiagnostics().ingestionRejections, 0);
+  } finally {
+    try {
+      await adapter.shutdown();
+    } catch {
+      // ignore
+    }
+    await harness.dispose();
+  }
+});
