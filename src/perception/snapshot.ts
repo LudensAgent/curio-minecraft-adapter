@@ -704,6 +704,46 @@ function selfStatusSummaryObservation(
       if (upName !== null) {
         parts.push(`up(${bx},${by + 2},${bz}):${upName}`);
       }
+      const downName = readName(bx, by - 1, bz);
+      if (downName !== null) {
+        parts.push(`down(${bx},${by - 1},${bz}):${downName}`);
+      }
+      const openFloor: string[] = [];
+      for (const [label, dx, dz] of horizDirs) {
+        const x = bx + dx;
+        const z = bz + dz;
+        const feetNeighbor = readName(x, by, z);
+        if (
+          feetNeighbor === "air" ||
+          feetNeighbor === "cave_air" ||
+          feetNeighbor === "void_air"
+        ) {
+          const floorName = readName(x, by - 1, z);
+          if (floorName !== null) {
+            if (
+              floorName === "air" ||
+              floorName === "cave_air" ||
+              floorName === "void_air"
+            ) {
+              const belowName = readName(x, by - 2, z);
+              const dropTag =
+                belowName === null
+                  ? "drop=unknown"
+                  : belowName === "air" ||
+                      belowName === "cave_air" ||
+                      belowName === "void_air"
+                    ? "drop>=2"
+                    : "drop=1";
+              openFloor.push(`${label}(${x},${by - 1},${z}):${floorName}(${dropTag})`);
+            } else {
+              openFloor.push(`${label}(${x},${by - 1},${z}):${floorName}`);
+            }
+          }
+        }
+      }
+      if (openFloor.length > 0) {
+        parts.push(`open_floor=[${openFloor.join(", ")}]`);
+      }
     }
     // Bounded local scan of already-loaded notable blocks (resources, stations,
     // hazards) within 8 blocks horizontally that have an exposed face and clear

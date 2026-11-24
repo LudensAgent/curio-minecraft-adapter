@@ -597,3 +597,47 @@ test("move_step grounded overhang recovery unsticks ledge stances without weaken
     await adapter.shutdown();
   });
 });
+
+test("move_step blocked summary reports 1-block step-up and low-ceiling geometry hints", async (t) => {
+  const cases = [
+    {
+      label: "1-block step-up (ahead solid, ahead_head and ahead+2 air)",
+      blocks: [
+        ...floor({ x: 0, z: -2 }, { x: 0, z: 1 }, 63),
+        block("cobblestone", { x: 0, y: 64, z: -1 }),
+        block("air", { x: 0, y: 65, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 66, z: -1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectPattern: /1-block step-up; move\.step is flat-only/,
+    },
+    {
+      label: "low ceiling (ahead air, ahead_head solid)",
+      blocks: [
+        ...floor({ x: 0, z: -2 }, { x: 0, z: 1 }, 63),
+        block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("diorite", { x: 0, y: 65, z: -1 }),
+      ],
+      expectPattern: /low ceiling at ahead_head — mine ahead_head to pass/,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: item.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.autoMove = false;
+      const result = await adapter.actions.moveStep({
+        direction: "N",
+        distance: 1,
+        maxDurationMs: 1_000,
+      });
+      assert.equal(result.stopReason, "blocked", result.summary);
+      assert.match(result.summary, item.expectPattern, item.label);
+      await adapter.shutdown();
+    });
+  }
+});

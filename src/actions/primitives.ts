@@ -952,7 +952,34 @@ export async function executeMoveStep(
             stopReason === "edge"
               ? " (move.step stops at >1-block drops or hazards; move.travel_to or move.descend supports multi-block drops)"
               : "";
-          return `; ${pieces.join(", ")}${edgeHint}${cornerBlockerHint}`;
+          const blockedHint = (() => {
+            if (stopReason !== "blocked") return "";
+            const aheadRead = readBlock(bot, stopFacts.ahead);
+            const aheadSolid =
+              aheadRead.status === "observed" && isSolid(aheadRead.block);
+            const aboveHeadRead = readBlock(bot, {
+              x: stopFacts.ahead.x,
+              y: stopFacts.ahead.y + 1,
+              z: stopFacts.ahead.z,
+            });
+            const headSolid =
+              aboveHeadRead.status === "observed" && isSolid(aboveHeadRead.block);
+            if (aheadSolid && !headSolid && aboveHead !== null && AIR_BLOCKS.has(aboveHead)) {
+              const stepUpClear = blockNameAt(bot, {
+                x: stopFacts.ahead.x,
+                y: stopFacts.ahead.y + 2,
+                z: stopFacts.ahead.z,
+              });
+              if (stepUpClear !== null && AIR_BLOCKS.has(stepUpClear)) {
+                return " (1-block step-up; move.step is flat-only — use move.travel_to or mine ahead)";
+              }
+            }
+            if (aheadRead.status === "observed" && !aheadSolid && headSolid) {
+              return " (low ceiling at ahead_head — mine ahead_head to pass)";
+            }
+            return "";
+          })();
+          return `; ${pieces.join(", ")}${edgeHint}${blockedHint}${cornerBlockerHint}`;
         })();
   return Object.freeze({
     status,
@@ -3210,6 +3237,22 @@ export async function executePillarStep(
         ? `headroom cell (${cellKey(headroom)}) is ${headroomName} (fluid overhead — seal it with block.place or move laterally before pillaring up)`
         : `headroom cell (${cellKey(headroom)}) is blocked by ${headroomName ?? "unknown"}; mine it before pillaring up`
     );
+  }
+  for (const dx of [-0.28, 0.28]) {
+    for (const dz of [-0.28, 0.28]) {
+      const cx = Math.floor(start.x + dx);
+      const cz = Math.floor(start.z + dz);
+      if (cx === headroom.x && cz === headroom.z) continue;
+      const cornerCell = { x: cx, y: headroom.y, z: cz };
+      const cornerRead = readBlock(bot, cornerCell);
+      if (cornerRead.status === "observed" && isSolid(cornerRead.block)) {
+        const cornerName = blockNameOf(cornerRead.block) ?? "solid";
+        reject(
+          "headroom_blocked",
+          `headroom corner (${cellKey(cornerCell)}) is blocked by ${cornerName} (body hitbox +-0.30 clips adjacent ceiling; center in (${cellKey(feet)}) or mine ${cellKey(cornerCell)})`
+        );
+      }
+    }
   }
 
   const expectedEffects = Object.freeze([

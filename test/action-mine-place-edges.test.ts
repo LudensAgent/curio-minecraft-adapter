@@ -331,3 +331,30 @@ test("place_cell reports equip and placement failures as failures, not success",
     await adapter.shutdown();
   });
 });
+
+test("pillar_step rejects adjacent corner ceiling overhang before jumping", async () => {
+  const transport = createActionTransport({
+    position: { x: 0.85, y: 64, z: 0.5 },
+    blocks: [
+      block("stone", { x: 0, y: 63, z: 0 }),
+      block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
+      block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty" }),
+      block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty" }),
+      // Adjacent corner ceiling at (1, 66, 0) clipped by +-0.28 hitbox from x=0.85.
+      block("diorite", { x: 1, y: 66, z: 0 }),
+    ],
+    items: [{ name: "cobblestone", count: 8, slot: 36 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  assert.ok(adapter.actions.pillarStep);
+  const result = await adapter.actions.pillarStep({
+    item: "cobblestone",
+    inventorySlot: 36,
+  });
+  assert.equal(result.status, "rejected");
+  assert.equal(result.stopReason, "headroom_blocked");
+  assert.match(result.summary, /headroom corner \(1,66,0\) is blocked by diorite/);
+  assert.equal(methods(bot).includes("placeBlock"), false);
+  await adapter.shutdown();
+});

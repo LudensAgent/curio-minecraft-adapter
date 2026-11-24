@@ -859,3 +859,93 @@ test("anti-x-ray entity occlusion excludes underground and wall-sealed mobs whil
     });
   }
 });
+
+test("self.status_summary includes down and open_floor drop facts in confined spaces and omits them in open terrain", async (t) => {
+  const cases = [
+    {
+      label: "confined crack with 3 solid walls reports down and open_floor drop>=2",
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && y === 52 && z === 0) return { name: "cobblestone", type: 4, position: { x, y, z } };
+        if (x === 0 && y === 53 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 52 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 51 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 53 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 54 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
+        return { name: "diorite", type: 1, position: { x, y, z } };
+      },
+      expectDown: "down(0,52,0):cobblestone",
+      expectOpenFloor: "open_floor=[S(0,52,1):air(drop>=2)]",
+    },
+    {
+      label: "confined crack with 1-block drop reports drop=1",
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && y === 52 && z === 0) return { name: "cobblestone", type: 4, position: { x, y, z } };
+        if (x === 0 && y === 53 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 52 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 51 && z === 1) return { name: "stone", type: 1, position: { x, y, z } };
+        if (x === 0 && y === 53 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 54 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
+        return { name: "diorite", type: 1, position: { x, y, z } };
+      },
+      expectDown: "down(0,52,0):cobblestone",
+      expectOpenFloor: "open_floor=[S(0,52,1):air(drop=1)]",
+    },
+    {
+      label: "confined crack with unloaded y-2 cell reports drop=unknown (never fabricates drop=1)",
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && y === 52 && z === 0) return { name: "cobblestone", type: 4, position: { x, y, z } };
+        if (x === 0 && y === 53 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 52 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 51 && z === 1) return null;
+        if (x === 0 && y === 53 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
+        if (x === 0 && y === 54 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
+        return { name: "diorite", type: 1, position: { x, y, z } };
+      },
+      expectDown: "down(0,52,0):cobblestone",
+      expectOpenFloor: "open_floor=[S(0,52,1):air(drop=unknown)]",
+    },
+    {
+      label: "open surface omits feet_around, down, and open_floor",
+      blockAt: (x: number, y: number, z: number) =>
+        y <= 52
+          ? { name: "grass_block", type: 2, position: { x, y, z } }
+          : { name: "air", type: 0, position: { x, y, z } },
+      expectDown: null,
+      expectOpenFloor: null,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 53, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          eyeHeight: 1.62,
+        },
+        blockAt: (pos: { x: number; y: number; z: number }) =>
+          item.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
+      });
+      const snapshot = adapter.captureSnapshot();
+      const summary = byKey(snapshot).get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      if (item.expectDown === null) {
+        assert.equal(text.includes("down("), false, text);
+        assert.equal(text.includes("open_floor="), false, text);
+      } else {
+        assert.equal(text.includes(item.expectDown), true, text);
+        assert.equal(text.includes(item.expectOpenFloor), true, text);
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});
