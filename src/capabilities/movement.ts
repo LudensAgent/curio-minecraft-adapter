@@ -623,7 +623,7 @@ export async function descend(
       return finish(
         "blocked",
         "landing_body_blocked",
-        "the landing cell or headroom is occupied by a solid block",
+        `the landing cell (${target.x},${target.y},${target.z})=${feet?.block ?? "unknown"} or headroom (${target.x},${target.y + 1},${target.z})=${head?.block ?? "unknown"} is occupied by a solid block`,
         { startPosition: start, position: start, onGround: onGroundOf(before) },
         before
       );
@@ -723,6 +723,8 @@ export async function descend(
     let last: MinecraftObservationSnapshot | null = null;
     let lastPosition: MinecraftCapabilityVec3 | null = null;
     let lastOnGround: boolean | null = null;
+    let prevPolledPosition: MinecraftCapabilityVec3 | null = null;
+    let stationaryGroundPolls = 0;
     while (context.now() < deadline) {
       if (request.signal?.aborted) {
         last = deps.body.captureSnapshot();
@@ -805,11 +807,30 @@ export async function descend(
           last
         );
       }
+      if (
+        lastOnGround === true &&
+        prevPolledPosition !== null &&
+        Math.hypot(
+          lastPosition.x - prevPolledPosition.x,
+          lastPosition.y - prevPolledPosition.y,
+          lastPosition.z - prevPolledPosition.z
+        ) < 0.05
+      ) {
+        stationaryGroundPolls += 1;
+        if (stationaryGroundPolls >= 2) break;
+      } else {
+        stationaryGroundPolls = 0;
+      }
+      prevPolledPosition = lastPosition;
     }
+    const posSummary =
+      lastPosition === null
+        ? "position=unknown"
+        : `position=(${lastPosition.x.toFixed(1)},${lastPosition.y.toFixed(1)},${lastPosition.z.toFixed(1)})`;
     return finish(
       lastOnGround === true ? "partial" : "unknown",
       "landing_not_confirmed",
-      "the descent ended without a measured landing on the target",
+      `the descent ended without a measured landing on target (${target.x},${target.y},${target.z}) (${posSummary}, onGround=${String(lastOnGround)})`,
       { startPosition: start, position: lastPosition, onGround: lastOnGround },
       last
     );

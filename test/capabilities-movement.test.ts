@@ -531,3 +531,41 @@ test("approach water hint reads self.in_water and swim detects y+1 ceiling & hin
   assert.match(missingTarget.summary, /requires a target/);
   assert.match(missingTarget.summary, /observed nearby dry_shore/);
 });
+
+test("descend reports exact blocking cells on landing_body_blocked and exits early when stationary on ground", async () => {
+  const blockedBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blockAt: (x, y) => {
+      if (x === 2 && y === 63) return "stone";
+      if (x === 2 && y <= 61) return "stone";
+      return y <= 63 && x <= 1 ? "stone" : "air";
+    },
+  });
+  const blocked = await capabilities(blockedBody).descend({
+    target: { x: 2, y: 62, z: 0 },
+    maxDrop: 3,
+  });
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.stopReason, "landing_body_blocked");
+  assert.match(blocked.summary, /\(2,62,0\)=air/);
+  assert.match(blocked.summary, /\(2,63,0\)=stone/);
+
+  const stuckBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    onGround: true,
+    press: () => undefined,
+    blockAt: (x, y) => (x === 2 && y <= 61 ? "stone" : y <= 63 && x <= 1 ? "stone" : "air"),
+  });
+  const startedAt = Date.now();
+  const stuck = await capabilities(stuckBody).descend({
+    target: { x: 2, y: 62, z: 0 },
+    maxDrop: 3,
+    maxDurationMs: 6_000,
+  });
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(stuck.status, "partial");
+  assert.equal(stuck.stopReason, "landing_not_confirmed");
+  assert.match(stuck.summary, /target \(2,62,0\)/);
+  assert.match(stuck.summary, /position=\(0\.5,64\.0,0\.5\)/);
+  assert.ok(elapsedMs < 2_500, `expected early stationary exit <2500ms, got ${elapsedMs}ms`);
+});

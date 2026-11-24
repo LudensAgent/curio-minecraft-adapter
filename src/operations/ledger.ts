@@ -1188,7 +1188,10 @@ export function createMinecraftOperationLedger(
           if (!sameWorld(current.world, world)) return { kind: "world_changed" };
           if (current.result !== null) return { kind: "result", result: current.result };
           if (current.phase !== "received") return { kind: "inflight" };
-          if (effects.length > 0) {
+          if (
+            limits !== null &&
+            effects.some((effect) => limits.has(effect.effectKey))
+          ) {
             const records = await listOwned();
             const reason = budgetReason(records, world, input.operationId, effects);
             if (reason !== null) {

@@ -519,3 +519,95 @@ test("corrupt ledger data fails closed without dispatching", async () => {
   assert.equal(dispatched, false);
   await rm(directory, { recursive: true, force: true });
 });
+
+test("invoke skips O(N) store.list scans when no configured effect limit matches reservedEffects", async (t) => {
+  const cases = [
+    {
+      name: "no effectLimits configured",
+      effectLimits: undefined,
+      effects: [{ effectKey: "block:edit", amount: 1 }],
+      expectListCalls: 0,
+      expectSecondStatus: "completed",
+    },
+    {
+      name: "effectLimits configured only for unrelated effect keys",
+      effectLimits: [{ effectKey: "item:torch", amount: 1 }],
+      effects: [{ effectKey: "block:edit", amount: 1 }],
+      expectListCalls: 0,
+      expectSecondStatus: "completed",
+    },
+    {
+      name: "effectLimits covers reserved effect key and enforces budget",
+      effectLimits: [{ effectKey: "block:edit", amount: 1 }],
+      effects: [{ effectKey: "block:edit", amount: 1 }],
+      expectListCalls: 2,
+      expectSecondStatus: "rejected",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.name, async () => {
+      const directory = await mkdtemp(join(tmpdir(), "b06-list-skip-"));
+      try {
+        const backing = createFileOperationStore({ directory });
+        let listCalls = 0;
+        const store = {
+          ...backing,
+          list: async (ns: string) => {
+            listCalls += 1;
+            return backing.list(ns);
+          },
+        };
+        let now = 1_000;
+        const ledger = createMinecraftOperationLedger({
+          store,
+          namespace: NAMESPACE,
+          binding: BINDING,
+          ...(tc.effectLimits === undefined ? {} : { effectLimits: tc.effectLimits }),
+          readWorld: () => ({
+            worldIdentity: WORLD.worldIdentity,
+            worldGeneration: WORLD.worldGeneration,
+            characterId: "Ludens",
+            dimension: "overworld",
+            sourceEpoch: 1,
+            environmentRevision: "env",
+            ownerId: "owner",
+          }),
+          now: () => (now += 10),
+        });
+        const harness = await createHarness({
+          directory: await mkdtemp(join(tmpdir(), "b06-receipt-")),
+        });
+        const runSuccess = async () => harness.adapter.actions.look({ yaw: 0.25, pitch: 0.125 });
+        try {
+          const first = await ledger.invoke(
+            {
+              operationId: "op-1",
+              implementation: IDENTITY,
+              inputs: {},
+              reservedEffects: tc.effects,
+            },
+            runSuccess
+          );
+          assert.equal(first.status, "completed");
+          const second = await ledger.invoke(
+            {
+              operationId: "op-2",
+              implementation: IDENTITY,
+              inputs: {},
+              reservedEffects: tc.effects,
+            },
+            runSuccess
+          );
+          assert.equal(second.status, tc.expectSecondStatus);
+          assert.equal(listCalls, tc.expectListCalls);
+        } finally {
+          await harness.adapter.shutdown();
+          await rm(harness.directory, { recursive: true, force: true });
+        }
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+});
