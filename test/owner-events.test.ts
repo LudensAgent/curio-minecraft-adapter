@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 
 import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
 import { MINECRAFT_EVENT_TYPES, type MinecraftRawEvent } from "../src/events/source.ts";
+import { readMinecraftVisibilitySeam } from "../src/perception/visibility-seam.ts";
 import type { GameSignal } from "@ludens/core/events";
 
 const NOW = 1_700_000_000_000;
@@ -734,4 +736,143 @@ test("entity.fuse emits on visible creeper swelling and audible entity.creeper.p
   const closing = adapter.shutdown();
   bot.emit("end");
   await closing;
+});
+
+test("1-based minecraft-data sound registry corrects 0-based sound_effect IDs for sound signals and creeper fuse", async () => {
+  const sounds: Record<number, { readonly name: string }> = {
+    1: { name: "entity.allay.ambient_with_item" },
+    318: { name: "entity.creeper.hurt" },
+    319: { name: "entity.creeper.primed" },
+    1451: { name: "entity.zoglin.step" },
+    1452: { name: "entity.zombie.ambient" },
+  };
+  const runScenario = async (registrySounds: Record<number, { readonly name: string }>) => {
+    const baseTransport = createTransport();
+    const client = new EventEmitter();
+    const customTransport: typeof baseTransport = {
+      calls: baseTransport.calls,
+      bots: baseTransport.bots,
+      createBot: (options) => {
+        const bot = baseTransport.createBot(options) as (typeof baseTransport.bots)[number] & {
+          _client?: EventEmitter;
+          registry?: { sounds: Record<number, { readonly name: string }> };
+        };
+        bot._client = client;
+        bot.registry = { sounds: registrySounds };
+        // Simulate Mineflayer's sound.js plugin listener registered BEFORE adapter.attach().
+        client.on(
+          "sound_effect",
+          (packet: {
+            sound?: { soundId?: number; data?: { soundName?: string } };
+            soundId?: number;
+            x: number;
+            y: number;
+            z: number;
+            volume: number;
+            pitch: number;
+          }) => {
+            const inlineName = packet.sound?.data?.soundName;
+            const rawId = packet.sound ? packet.sound.soundId : packet.soundId;
+            const resolved =
+              inlineName ?? (rawId !== undefined ? registrySounds[rawId]?.name : undefined);
+            if (resolved) {
+              bot.emit(
+                "soundEffectHeard",
+                resolved,
+                { x: packet.x / 8, y: packet.y / 8, z: packet.z / 8 },
+                packet.volume,
+                packet.pitch
+              );
+            }
+          }
+        );
+        return bot;
+      },
+    };
+    const wired = createAdapter(customTransport, { now: () => NOW });
+    const wiredEvents = rawEvents();
+    await wiredEvents.subscribe(wired);
+    const heardNames: string[] = [];
+    const seam = readMinecraftVisibilitySeam(wired);
+    assert.ok(seam);
+    seam.subscribeSound((signal) => {
+      if (signal.kind === "named_sound") {
+        heardNames.push(signal.name);
+      }
+    });
+
+    await start(wired, customTransport);
+    const bot = customTransport.bots.at(-1)!;
+    Object.assign(bot, {
+      entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+      entities: {},
+    });
+
+    // 0-based ID 1451 -> Mineflayer mislabels as entity.zoglin.step when 1-based -> corrected to entity.zombie.ambient.
+    client.emit("sound_effect", {
+      sound: { soundId: 1451 },
+      x: 40,
+      y: 512,
+      z: 8,
+      volume: 1,
+      pitch: 1,
+    });
+    // 0-based ID 318 -> Mineflayer mislabels as entity.creeper.hurt when 1-based -> corrected to entity.creeper.primed and emits entity.fuse.
+    client.emit("sound_effect", {
+      sound: { soundId: 318 },
+      x: 32,
+      y: 512,
+      z: 4,
+      volume: 1,
+      pitch: 0.5,
+    });
+    // 0-based ID 0 -> sounds[0] is undefined in 1-based registry -> directly dispatched as sounds[1].name.
+    client.emit("sound_effect", {
+      sound: { soundId: 0 },
+      x: 16,
+      y: 512,
+      z: 4,
+      volume: 1,
+      pitch: 1,
+    });
+    // Inline named sound passes through untouched.
+    client.emit("sound_effect", {
+      sound: { data: { soundName: "minecraft:custom.bell" } },
+      x: 16,
+      y: 512,
+      z: 4,
+      volume: 1,
+      pitch: 1,
+    });
+
+    const fuseEvents = wiredEvents.events.filter((e) => e.facts.type === "entity.fuse");
+    const closing = wired.shutdown();
+    bot.emit("end");
+    await closing;
+    return { heardNames, fuseEvents };
+  };
+
+  // 1-based registry (Minecraft 1.20.1 minecraft-data layout): shifts +1 cleanly.
+  const shifted = await runScenario(sounds);
+  assert.deepEqual(shifted.heardNames, [
+    "entity.zombie.ambient",
+    "entity.creeper.primed",
+    "entity.allay.ambient_with_item",
+    "minecraft:custom.bell",
+  ]);
+  assert.equal(shifted.fuseEvents.length, 1);
+  assert.equal(
+    shifted.fuseEvents[0]?.facts.type === "entity.fuse" && shifted.fuseEvents[0].facts.source,
+    "sound"
+  );
+
+  // 0-based registry (sounds[0] defined): no +1 shift applied.
+  const zeroBased = await runScenario({ 0: { name: "entity.zero.sound" }, ...sounds });
+  assert.deepEqual(zeroBased.heardNames, [
+    "entity.zoglin.step",
+    "entity.creeper.hurt",
+    "entity.zero.sound",
+    "minecraft:custom.bell",
+  ]);
+  assert.equal(zeroBased.fuseEvents.length, 0);
 });

@@ -336,10 +336,16 @@ type MinecraftOwnedBot = MinecraftBot &
 interface MinecraftClientWrite {
   write?: (name: string, params?: unknown) => unknown;
   on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  prependListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   readonly socket?: { destroy?: () => void };
 }
 
-type MinecraftBotWithClient = MinecraftBot & { readonly _client?: MinecraftClientWrite };
+type MinecraftBotWithClient = MinecraftBot & {
+  readonly _client?: MinecraftClientWrite;
+  readonly registry?: {
+    readonly sounds?: Readonly<Record<number, { readonly name?: unknown } | undefined>>;
+  };
+};
 
 export interface MinecraftOperationLedgerConfig {
   /**
@@ -630,6 +636,7 @@ interface ConnectionHandlers {
     volume?: unknown,
     pitch?: unknown
   ) => void;
+  readonly soundEffectPacket: (packet?: unknown) => void;
   readonly worldEvent: (packet?: unknown) => void;
 }
 
@@ -1274,6 +1281,52 @@ export function createMinecraftAdapter(
 
   function createConnection(bot: MinecraftOwnedBot): Connection {
     const token = {};
+    // Mineflayer 1.20.1 looks up 0-based `sound_effect` registry IDs directly
+    // in `minecraft-data("1.20.1").sounds` (which is 1-based: sounds[0] is
+    // undefined, sounds[1] is ID 0), shifting every numeric sound name by -1.
+    // A `sound_effect` pre-listener captures the corrected registry name
+    // synchronously before Mineflayer emits `soundEffectHeard`.
+    let pendingSoundCorrection: {
+      readonly wrongName: string;
+      readonly correctedName: string;
+    } | null = null;
+    const dispatchNamedSound = (
+      name: string,
+      position: unknown,
+      volume: unknown,
+      pitch: unknown
+    ): void => {
+      const point = recordOrNull(position);
+      const located =
+        point !== null &&
+        finiteOrNull(point.x) !== null &&
+        finiteOrNull(point.y) !== null &&
+        finiteOrNull(point.z) !== null;
+      const signal: MinecraftSoundSignal = {
+        kind: "named_sound",
+        name,
+        // A missing or unreadable position keeps the clue but not a
+        // direction; it is never guessed from another field.
+        position: located
+          ? {
+              x: point.x as number,
+              y: point.y as number,
+              z: point.z as number,
+            }
+          : null,
+        volume: finiteOrNull(volume),
+        pitch: finiteOrNull(pitch),
+        receivedAt: now(),
+      };
+      for (const listener of soundListeners) {
+        try {
+          listener(signal);
+        } catch {
+          // A protocol sound must not break the SDK event path.
+        }
+      }
+      maybeRecordSoundCreeperFuse(bot, name, signal.position);
+    };
     const connection: Connection = {
       token,
       bot,
@@ -1558,39 +1611,50 @@ export function createMinecraftAdapter(
             }
           }
         },
+        soundEffectPacket: (packet) => {
+          pendingSoundCorrection = null;
+          if (!isActive(connection) || state !== "ready") return;
+          const sounds = (bot as MinecraftBotWithClient).registry?.sounds;
+          if (!sounds || sounds[0] !== undefined || typeof sounds[1]?.name !== "string") return;
+          const record = recordOrNull(packet);
+          if (record === null) return;
+          const holder = recordOrNull(record.sound);
+          let rawId: number | null;
+          if (holder !== null) {
+            if (holder.data !== undefined && holder.data !== null) return;
+            rawId = finiteOrNull(holder.soundId);
+          } else {
+            rawId = finiteOrNull(record.soundId);
+          }
+          if (rawId === null || !Number.isInteger(rawId) || rawId < 0) return;
+          const wrongName = sounds[rawId]?.name;
+          const correctedName = sounds[rawId + 1]?.name;
+          if (typeof correctedName !== "string" || correctedName.length === 0) return;
+          if (typeof wrongName === "string" && wrongName.length > 0) {
+            pendingSoundCorrection = { wrongName, correctedName };
+            return;
+          }
+          // When rawId === 0, Mineflayer finds sounds[0] === undefined and only
+          // emits `hardcodedSoundEffectHeard`; dispatch the 1-based entry directly.
+          const px = finiteOrNull(record.x);
+          const py = finiteOrNull(record.y);
+          const pz = finiteOrNull(record.z);
+          const position =
+            px !== null && py !== null && pz !== null
+              ? { x: px / 8, y: py / 8, z: pz / 8 }
+              : null;
+          dispatchNamedSound(correctedName, position, record.volume, record.pitch);
+        },
         soundEffect: (name, position, volume, pitch) => {
+          const correction = pendingSoundCorrection;
+          pendingSoundCorrection = null;
           if (!isActive(connection) || state !== "ready") return;
           if (typeof name !== "string" || name.length === 0) return;
-          const point = recordOrNull(position);
-          const located =
-            point !== null &&
-            finiteOrNull(point.x) !== null &&
-            finiteOrNull(point.y) !== null &&
-            finiteOrNull(point.z) !== null;
-          const signal: MinecraftSoundSignal = {
-            kind: "named_sound",
-            name,
-            // A missing or unreadable position keeps the clue but not a
-            // direction; it is never guessed from another field.
-            position: located
-              ? {
-                  x: point.x as number,
-                  y: point.y as number,
-                  z: point.z as number,
-                }
-              : null,
-            volume: finiteOrNull(volume),
-            pitch: finiteOrNull(pitch),
-            receivedAt: now(),
-          };
-          for (const listener of soundListeners) {
-            try {
-              listener(signal);
-            } catch {
-              // A protocol sound must not break the SDK event path.
-            }
-          }
-          maybeRecordSoundCreeperFuse(bot, name, signal.position);
+          const resolvedName =
+            correction !== null && name === correction.wrongName
+              ? correction.correctedName
+              : name;
+          dispatchNamedSound(resolvedName, position, volume, pitch);
         },
         worldEvent: (packet) => {
           if (!isActive(connection) || state !== "ready") return;
@@ -1653,6 +1717,9 @@ export function createMinecraftAdapter(
     connection.bot.on("move", connection.handlers.move);
     connection.bot.on("soundEffectHeard", connection.handlers.soundEffect);
     const client = (connection.bot as MinecraftBotWithClient)._client;
+    if (typeof client?.prependListener === "function") {
+      client.prependListener("sound_effect", connection.handlers.soundEffectPacket);
+    }
     if (typeof client?.on === "function") {
       client.on("world_event", connection.handlers.worldEvent);
     }

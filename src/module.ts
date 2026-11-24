@@ -486,23 +486,71 @@ function toPerceptionSummarySound(
   });
 }
 
-function isLowSalienceStepSound(
+const SALIENT_BLOCK_SOUND_PREFIXES = [
+  "block.portal.",
+  "block.end_portal.",
+  "block.respawn_anchor.",
+  "block.sculk_shrieker.",
+  "block.sculk_sensor.",
+  "block.bell.",
+] as const;
+
+function isLowSalienceSound(
   sound: Pick<
     MinecraftSoundClue,
     "kind" | "label" | "distance" | "verticalDelta" | "volume"
   >
 ): boolean {
-  if (sound.kind !== "named_sound" || !sound.label.endsWith(".step")) {
+  if (sound.kind !== "named_sound") {
     return false;
   }
-  const volume = sound.volume ?? null;
-  if (volume === null || volume > 0.25) {
-    return false;
+  const bare = sound.label.startsWith("minecraft:")
+    ? sound.label.slice("minecraft:".length)
+    : sound.label;
+  // Suppress routine UI, music, item, cave-ambient, and ordinary block
+  // interaction clutter (e.g. chest open/close, door/fence clicks, footstep
+  // blocks) while keeping salient hazard/landmark block sounds.
+  if (
+    bare.startsWith("ui.") ||
+    bare.startsWith("music.") ||
+    bare.startsWith("music_disc.") ||
+    bare.startsWith("item.") ||
+    bare === "ambient.cave" ||
+    bare.startsWith("ambient.underwater.")
+  ) {
+    return true;
   }
+  if (bare.startsWith("block.")) {
+    if (SALIENT_BLOCK_SOUND_PREFIXES.some((prefix) => bare.startsWith(prefix))) {
+      return false;
+    }
+    if (bare.startsWith("block.lava.")) {
+      return sound.distance !== null && sound.distance > 8;
+    }
+    return true;
+  }
+  const absVertical =
+    sound.verticalDelta === null ? null : Math.abs(sound.verticalDelta);
   const far = sound.distance !== null && sound.distance > 8;
-  const verticallySeparated =
-    sound.verticalDelta !== null && Math.abs(sound.verticalDelta) >= 4;
-  return far || verticallySeparated;
+  if (bare.endsWith(".step")) {
+    if (absVertical !== null && absVertical >= 6) return true;
+    if (sound.distance !== null && sound.distance > 12) return true;
+    const volume = sound.volume ?? null;
+    if (volume === null || volume > 0.25) {
+      return false;
+    }
+    const verticallySeparated = absVertical !== null && absVertical >= 4;
+    return far || verticallySeparated;
+  }
+  // Suppress deeply separated underground cave ambient mob noises that sit
+  // behind thick rock layers while keeping nearby/same-level ambient cues.
+  if (bare.endsWith(".ambient") || bare.endsWith(".ambient_water")) {
+    if (absVertical !== null && absVertical >= 6) return true;
+    if (absVertical !== null && absVertical >= 4 && sound.distance !== null && sound.distance >= 8) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function formatSoundObservation(
@@ -2259,7 +2307,7 @@ class Host implements MinecraftAdapterHost {
           .filter(
             (clue) =>
               (currentKey === null || clue.scope === currentKey) &&
-              !isLowSalienceStepSound(clue)
+              !isLowSalienceSound(clue)
           )
           .slice(0, 3)
           .map((clue) => toPerceptionSummarySound(clue, summary.capturedAt));

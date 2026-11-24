@@ -784,6 +784,62 @@ test("Run observations filter faint distant/subterranean step noise while format
   }
 });
 
+test("Run observations suppress routine block, cave-ambient, UI, and deeply buried cave mob sounds while keeping salient hazard/landmark sounds", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "perception-host-sound-salience-"));
+  const run = createActionTransport(botOptions());
+  try {
+    const { host, lease } = await startHost(directory, run, {
+      sound: { buffer: { capacity: 16, validForMs: 5_000, dedupeWindowMs: 50 } },
+    });
+    const bot = run.bots[0]!;
+    // All of these are routine clutter or deep underground cave mob noises and must stay out of RunObservations:
+    bot.emit("soundEffectHeard", "block.chest.open", { x: 1.5, y: 64, z: 0.5 }, 0.5, 1);
+    bot.emit("soundEffectHeard", "block.cherry_wood_fence_gate.open", { x: 1.5, y: 64, z: 0.5 }, 0.5, 1);
+    bot.emit("soundEffectHeard", "ambient.cave", { x: 2.5, y: 64, z: 0.5 }, 1, 1);
+    bot.emit("soundEffectHeard", "ui.button.click", { x: 0.5, y: 64, z: 0.5 }, 1, 1);
+    bot.emit("soundEffectHeard", "block.lava.ambient", { x: 13.5, y: 64, z: 0.5 }, 0.4, 1);
+    bot.emit("soundEffectHeard", "entity.zombie.ambient", { x: 2.5, y: 55.62, z: 0.5 }, 1, 1);
+    bot.emit("soundEffectHeard", "entity.skeleton.ambient", { x: 8.5, y: 59.62, z: 0.5 }, 1, 1);
+
+    await waitFor(
+      () =>
+        host.readPerceptionSummary().soundStatus === "fresh" &&
+        host.readPerceptionSummary().sounds.length > 0,
+      "low-salience sounds buffered in raw summary"
+    );
+    assert.equal(
+      host.readRunObservations().some((obs) => obs.summary.startsWith("Heard protocol sounds")),
+      false
+    );
+
+    // Salient sounds (portal landmark, close lava hazard <= 8m, nearby same-level zombie) must surface:
+    bot.emit("soundEffectHeard", "block.portal.ambient", { x: 6.5, y: 64, z: 0.5 }, 0.5, 1);
+    bot.emit("soundEffectHeard", "block.lava.ambient", { x: 4.5, y: 64, z: 0.5 }, 0.5, 1);
+    bot.emit("soundEffectHeard", "entity.zombie.ambient", { x: 3.5, y: 64.62, z: 0.5 }, 1, 1);
+
+    await waitFor(
+      () =>
+        host
+          .readRunObservations()
+          .some((obs) => obs.summary.startsWith("Heard protocol sounds")),
+      "salient sounds surfaced in run observations"
+    );
+    const heard = host
+      .readRunObservations()
+      .find((obs) => obs.summary.startsWith("Heard protocol sounds"));
+    assert.ok(heard);
+    assert.match(heard.summary, /block\.portal\.ambient/);
+    assert.match(heard.summary, /block\.lava\.ambient/);
+    assert.match(heard.summary, /entity\.zombie\.ambient/);
+    assert.doesNotMatch(heard.summary, /block\.chest\.open/);
+    assert.doesNotMatch(heard.summary, /ambient\.cave/);
+    assert.doesNotMatch(heard.summary, /entity\.skeleton\.ambient/);
+    await lease.gameAdapterPort.shutdown?.();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("Run observations surface nearby recent excavated passages in the current dimension and omit distant ones", async () => {
   const directory = await mkdtemp(join(tmpdir(), "perception-host-passages-"));
   const blocks: Block[] = [];
