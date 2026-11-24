@@ -1607,3 +1607,161 @@ test("item.toss recovers post-sync cursor residue without wedging cursor_occupie
     await adapter.shutdown();
   });
 });
+
+test("item.transfer includes bounded observed container slot summaries only when confirmed on a container window", async (t) => {
+  await t.test("post-open rejections include non-empty container slots or empty marker while closing container", async () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly containerSlots: (FakeItem | null)[];
+      readonly request: Parameters<MinecraftAdapter["actions"]["transfer"]>[0];
+      readonly expectedStopReason: string;
+      readonly expectedPattern: RegExp;
+    }[] = [
+      {
+        label: "source_slot_empty reports occupied container slots",
+        containerSlots: [
+          item("cobblestone", 57, 0, 4),
+          item("cobblestone", 54, 1, 4),
+          ...Array<null>(25).fill(null),
+        ],
+        request: {
+          container: { position: CHEST, expectedBlock: "chest" },
+          source: { namespace: "window", slot: 3 },
+          destination: { namespace: "player", slot: 36 },
+          count: 1,
+        },
+        expectedStopReason: "source_slot_empty",
+        expectedPattern: /\(container slots: w0:cobblestone x57, w1:cobblestone x54\)$/,
+      },
+      {
+        label: "source_item_mismatch reports actual container slots",
+        containerSlots: [
+          item("cobblestone", 20, 0, 4),
+          ...Array<null>(26).fill(null),
+        ],
+        request: {
+          container: { position: CHEST, expectedBlock: "chest" },
+          source: { namespace: "window", slot: 0 },
+          destination: { namespace: "player", slot: 36 },
+          item: { name: "bread" },
+          count: 1,
+        },
+        expectedStopReason: "source_item_mismatch",
+        expectedPattern: /\(container slots: w0:cobblestone x20\)$/,
+      },
+      {
+        label: "completely empty chest reports empty",
+        containerSlots: Array<null>(27).fill(null),
+        request: {
+          container: { position: CHEST, expectedBlock: "chest" },
+          source: { namespace: "window", slot: 0 },
+          destination: { namespace: "player", slot: 36 },
+          count: 1,
+        },
+        expectedStopReason: "source_slot_empty",
+        expectedPattern: /\(container slots: empty\)$/,
+      },
+      {
+        label: "more than 16 non-empty slots are bounded with +N more",
+        containerSlots: Array.from({ length: 27 }, (_, slot) =>
+          slot < 18 ? item("cobblestone", slot + 1, slot, 4) : null
+        ),
+        request: {
+          container: { position: CHEST, expectedBlock: "chest" },
+          source: { namespace: "window", slot: 20 },
+          destination: { namespace: "player", slot: 36 },
+          count: 1,
+        },
+        expectedStopReason: "source_slot_empty",
+        expectedPattern: /w15:cobblestone x16, \+2 more\)$/,
+      },
+    ];
+
+    for (const entry of cases) {
+      const { adapter, bot } = await setup({
+        blocks: [block("chest", CHEST)],
+        containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: entry.containerSlots },
+      });
+      const result = await adapter.actions.transfer(entry.request);
+      assert.equal(result.status, "unknown", `${entry.label}: ${result.summary}`);
+      assert.equal(result.stopReason, entry.expectedStopReason, entry.label);
+      assert.match(result.summary, entry.expectedPattern, entry.label);
+      assert.equal(bot.currentWindow, null, `${entry.label}: container should close on rejection`);
+      await adapter.shutdown();
+    }
+  });
+
+  await t.test("completed container transfer appends post-transfer remaining container slots", async () => {
+    const { adapter } = await setup({
+      blocks: [block("chest", CHEST)],
+      containers: {
+        [`${CHEST.x},${CHEST.y},${CHEST.z}`]: [
+          item("cobblestone", 10, 0, 4),
+          null,
+          item("bread", 3, 2, 297),
+          ...Array<null>(24).fill(null),
+        ],
+      },
+    });
+    const taken = await adapter.actions.transfer({
+      container: { position: CHEST, expectedBlock: "chest" },
+      source: { namespace: "window", slot: 0 },
+      destination: { namespace: "player", slot: 36 },
+      count: 10,
+      closeContainer: false,
+    });
+    assert.equal(taken.status, "completed", taken.summary);
+    assert.match(taken.summary, /; container slots: w2:bread x3$/);
+
+    const emptied = await adapter.actions.transfer({
+      source: { namespace: "window", slot: 2 },
+      destination: { namespace: "player", slot: 37 },
+      count: 3,
+      closeContainer: true,
+    });
+    assert.equal(emptied.status, "completed", emptied.summary);
+    assert.match(emptied.summary, /; container slots: empty$/);
+    await adapter.shutdown();
+  });
+
+  await t.test("player-only transfer and unsynced container transfer omit container slot summaries", async () => {
+    const playerOnly = await setup({
+      items: [item("stone", 4, 36, 103)],
+    });
+    const moved = await playerOnly.adapter.actions.transfer({
+      source: { namespace: "player", slot: 36 },
+      destination: { namespace: "player", slot: 37 },
+      count: 2,
+    });
+    assert.equal(moved.status, "completed", moved.summary);
+    assert.doesNotMatch(moved.summary, /container slots:/);
+    await playerOnly.adapter.shutdown();
+
+    const unsynced = await setup({
+      blocks: [block("chest", CHEST)],
+      containers: {
+        [`${CHEST.x},${CHEST.y},${CHEST.z}`]: [
+          item("cobblestone", 8, 0, 4),
+          ...Array<null>(26).fill(null),
+        ],
+      },
+    });
+    unsynced.bot.syncWindow = async () => {
+      throw new Error("sync timeout");
+    };
+    const unknown = await unsynced.adapter.actions.transfer({
+      container: { position: CHEST, expectedBlock: "chest" },
+      source: { namespace: "window", slot: 0 },
+      destination: { namespace: "player", slot: 36 },
+      count: 4,
+      closeContainer: true,
+    });
+    assert.equal(unknown.status, "unknown", unknown.summary);
+    assert.doesNotMatch(
+      unknown.summary,
+      /container slots:/,
+      "unsynced transfer must not claim confirmed container slots"
+    );
+    await unsynced.adapter.shutdown();
+  });
+});

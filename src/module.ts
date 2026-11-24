@@ -814,7 +814,8 @@ class Host implements MinecraftAdapterHost {
   private lastSpatialCorridorCell: string | null = null;
   private spatialCheckpointTimer: ReturnType<typeof setInterval> | null = null;
   private spatialCheckpointInFlight: Promise<void> | null = null;
-  private readonly syncedContainerFacts = new Map<string, number>();
+  private readonly syncedSpatialContainerFacts = new Map<string, number>();
+  private readonly syncedWorldContainerFacts = new Map<string, number>();
   private readonly publishedObservationSignatures = new Map<string, string>();
   private readonly clock: () => number;
   private spatial: MinecraftSpatialMemory | undefined;
@@ -1499,6 +1500,8 @@ class Host implements MinecraftAdapterHost {
     this.stopSpatialCheckpointTimer();
     this.lastSpatialCorridorCell = null;
     this.publishedObservationSignatures.clear();
+    this.syncedSpatialContainerFacts.clear();
+    this.syncedWorldContainerFacts.clear();
     this.unsubscribeOwner?.();
     this.unsubscribeOwner = null;
     this.connected = false;
@@ -1539,6 +1542,8 @@ class Host implements MinecraftAdapterHost {
     this.closed = true;
     this.clearScheduledSnapshot();
     this.publishedObservationSignatures.clear();
+    this.syncedSpatialContainerFacts.clear();
+    this.syncedWorldContainerFacts.clear();
     this.leaseCount = 0;
     this.connected = false;
     for (const key of this.spatialKeys) {
@@ -2480,8 +2485,10 @@ class Host implements MinecraftAdapterHost {
     listener: (batch: WorldObservationBatch) => void
   ): () => void {
     this.observationListeners.add(listener);
-    // Reset delta cache so a newly attached subscriber receives the complete baseline snapshot.
+    // Reset delta caches so a newly attached subscriber receives the complete
+    // baseline snapshot and all known container ledger facts.
     this.publishedObservationSignatures.clear();
+    this.syncedWorldContainerFacts.clear();
     this.publishSnapshot(this.owner.captureSnapshot());
     return () => {
       this.observationListeners.delete(listener);
@@ -2619,23 +2626,30 @@ class Host implements MinecraftAdapterHost {
       adapterId: snapshot.sourceId,
     };
     const recordedAt = this.clock();
-    const freshContainers = this.owner
-      .readContainerFacts()
-      .filter((fact) => {
+    const containerFacts = this.owner.readContainerFacts();
+    if (this.spatial !== undefined && this.spatialReady && !this.closed) {
+      for (const fact of containerFacts) {
         const key = `${fact.dimension}:${fact.position.x},${fact.position.y},${fact.position.z}`;
-        const prev = this.syncedContainerFacts.get(key);
-        if (prev !== undefined && prev >= fact.observedAt) return false;
-        this.syncedContainerFacts.set(key, fact.observedAt);
-        if (this.spatial !== undefined && this.spatialReady && !this.closed) {
-          try {
-            this.spatial.ingestContainerFact(fact);
-          } catch {
-            // Keep WorldModel delivery intact if spatial anchor sync fails.
+        const prev = this.syncedSpatialContainerFacts.get(key);
+        if (prev !== undefined && prev >= fact.observedAt) continue;
+        try {
+          const report = this.spatial.ingestContainerFact(fact);
+          if (report.outcome !== "rejected") {
+            this.syncedSpatialContainerFacts.set(key, fact.observedAt);
           }
+        } catch {
+          // Keep WorldModel delivery intact if spatial anchor sync fails.
         }
-        return true;
-      });
+      }
+    }
     if (this.observationListeners.size === 0) return;
+    const freshContainers = containerFacts.filter((fact) => {
+      const key = `${fact.dimension}:${fact.position.x},${fact.position.y},${fact.position.z}`;
+      const prev = this.syncedWorldContainerFacts.get(key);
+      if (prev !== undefined && prev >= fact.observedAt) return false;
+      this.syncedWorldContainerFacts.set(key, fact.observedAt);
+      return true;
+    });
     const deltaObservations = this.selectDeltaObservations(
       snapshot,
       options?.fullBlockScan === true

@@ -445,6 +445,32 @@ function validateTransferDestination(
   }
 }
 
+const MAX_CONTAINER_SUMMARY_SLOTS = 16;
+
+function summarizeContainerSlots(
+  snapshot: MinecraftWindowSnapshot
+): string | null {
+  if (snapshot.inventoryStart <= 0) return null;
+  const containerSlots = snapshot.slots.filter(
+    (slot) => slot.slot < snapshot.inventoryStart
+  );
+  if (containerSlots.length === 0) return null;
+  const nonEmpty = containerSlots.filter(
+    (slot): slot is typeof slot & { readonly item: MinecraftObservedItem } =>
+      slot.item !== null
+  );
+  if (nonEmpty.length === 0) {
+    return "container slots: empty";
+  }
+  const shown = nonEmpty
+    .slice(0, MAX_CONTAINER_SUMMARY_SLOTS)
+    .map((slot) => `w${slot.slot}:${slot.item.name} x${slot.item.count}`);
+  const remaining = nonEmpty.length - shown.length;
+  return remaining > 0
+    ? `container slots: ${shown.join(", ")}, +${remaining} more`
+    : `container slots: ${shown.join(", ")}`;
+}
+
 // ------------------------------------------------------------------ transfer
 
 export async function executeWindowClick(
@@ -577,16 +603,23 @@ export async function executeTransfer(
     }
   }
   let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
+  let openedSnapshot: MinecraftWindowSnapshot | null = null;
   if (request.container !== undefined) {
     opened = await openContainer(execution, context, request.container, containerAccepts);
+    openedSnapshot = opened.transaction.observe();
     recordFact?.({
-      snapshot: opened.transaction.observe(),
+      snapshot: openedSnapshot,
       target: request.container,
       blockName: request.container.expectedBlock,
       context,
     });
   }
   const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
+  const isContainerWindow =
+    opened !== null || transaction.window !== execution.bot.inventory;
+  if (openedSnapshot === null && isContainerWindow) {
+    openedSnapshot = transaction.observe();
+  }
   let sourceIndex: number;
   let destinationIndex: number;
   let sourceItem: MinecraftObservedItem;
@@ -640,6 +673,15 @@ export async function executeTransfer(
   } catch (error) {
     if (opened !== null && request.closeContainer !== false && transaction.cursor() === null) {
       await closeIfActive(execution, transaction.window).catch(() => false);
+    }
+    if (error instanceof MinecraftActionRejection && openedSnapshot !== null) {
+      const containerSummary = summarizeContainerSlots(openedSnapshot);
+      if (containerSummary !== null) {
+        throw new MinecraftActionRejection(
+          error.stopReason,
+          `${error.message} (${containerSummary})`
+        );
+      }
     }
     throw error;
   }
@@ -727,14 +769,18 @@ export async function executeTransfer(
   // and would otherwise turn the transaction evidence into the player window.
   const windowEvidence = transaction.evidence(synced);
 
-  const canCloseWindow =
-    opened !== null || transaction.window !== execution.bot.inventory;
+  const canCloseWindow = isContainerWindow;
   if (canCloseWindow && request.closeContainer === true && afterCursor === null) {
     const closed = await closeIfActive(execution, transaction.window);
     if (!closed) diagnostics.push("the container close was requested but not confirmed");
   } else if (canCloseWindow && request.closeContainer === true) {
     diagnostics.push("the container was left open because the cursor still holds items");
   }
+
+  const afterContainerSummary =
+    isContainerWindow && synced && !interrupted
+      ? summarizeContainerSlots(after)
+      : null;
 
   const status =
     interrupted || !synced
@@ -744,6 +790,7 @@ export async function executeTransfer(
         : moved > 0
           ? "partial"
           : "failed";
+  const baseSummary = `transfer ${request.count} x ${sourceItem.name} from ${slotRefKey(request.source)} to ${slotRefKey(request.destination)}`;
   return outcome({
     status,
     sdkOutcome: interrupted ? "unknown" : "returned",
@@ -776,7 +823,10 @@ export async function executeTransfer(
     window: windowEvidence,
     effectAccounting: accounting,
     diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
-    summary: `transfer ${request.count} x ${sourceItem.name} from ${slotRefKey(request.source)} to ${slotRefKey(request.destination)}`,
+    summary:
+      afterContainerSummary === null
+        ? baseSummary
+        : `${baseSummary}; ${afterContainerSummary}`,
   });
 }
 

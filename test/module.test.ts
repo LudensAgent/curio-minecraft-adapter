@@ -7,7 +7,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -828,6 +828,141 @@ test("host ingests immediate zero-xray corridor into spatial memory and checkpoi
       undefined,
       "cell buried behind opaque north wall must stay unobserved (zero x-ray)"
     );
+  } finally {
+    await lease?.gameAdapterPort.shutdown?.();
+    await manager?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("persisted container ledger facts are published to observation subscribers after startup and reconnect", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-container-sync-"));
+  const persistedLedger = {
+    version: 1,
+    entries: [
+      {
+        worldIdentity: MODULE_WORLD.worldId,
+        worldGeneration: MODULE_WORLD.generation,
+        dimension: "overworld",
+        sourceEpoch: 0,
+        position: { x: 2, y: 64, z: 0 },
+        blockName: "chest",
+        observedAt: 1_699_999_000_000,
+        stale: false,
+        confirmedEmpty: false,
+        slots: [
+          {
+            namespace: "window",
+            slot: 0,
+            item: {
+              name: "cobblestone",
+              count: 57,
+              type: 4,
+              metadata: null,
+              nbtHash: null,
+              durabilityUsed: null,
+              maxDurability: null,
+              customName: null,
+              enchants: null,
+              slot: 0,
+            },
+          },
+        ],
+      },
+    ],
+  };
+  await writeFile(
+    join(directory, "container-ledger.json"),
+    JSON.stringify(persistedLedger),
+    "utf8"
+  );
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    onGround: true,
+    blocks: [block("chest", { x: 2, y: 64, z: 0 })],
+  });
+  let manager: ReturnType<typeof createLeaseManager> | undefined;
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | undefined;
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = (await module.createHost(
+      await moduleHostInput(directory, transport)
+    )) as MinecraftAdapterHost;
+    manager = createLeaseManager(host);
+    lease = manager.acquire({ portId: "port", scopeId: "scope" });
+
+    // Initialize runs publishSnapshot() before any observation subscriber attaches.
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    const firstSubscriberBatches: WorldObservationBatch[] = [];
+    const unsubscribeFirst = host.subscribeObservations?.((batch) => {
+      firstSubscriberBatches.push(batch);
+    });
+    assert.ok(unsubscribeFirst);
+    const firstContainerObs = firstSubscriberBatches
+      .flatMap((batch) => batch.observations)
+      .find(
+        (obs) =>
+          obs.kind === "assertion" &&
+          obs.property.namespace === "minecraft" &&
+          obs.property.name === "container.contents"
+      );
+    assert.ok(
+      firstContainerObs !== undefined && "value" in firstContainerObs,
+      "persisted container ledger facts must still be published when subscribeObservations attaches after initialize"
+    );
+    assert.deepEqual(
+      (firstContainerObs.value as { value?: { items?: Record<string, number> } }).value?.items,
+      { cobblestone: 57 }
+    );
+
+    // A later subscriber must also receive the baseline container ledger facts.
+    const secondSubscriberBatches: WorldObservationBatch[] = [];
+    const unsubscribeSecond = host.subscribeObservations?.((batch) => {
+      secondSubscriberBatches.push(batch);
+    });
+    assert.ok(unsubscribeSecond);
+    const secondContainerObs = secondSubscriberBatches
+      .flatMap((batch) => batch.observations)
+      .find(
+        (obs) =>
+          obs.kind === "assertion" &&
+          obs.property.namespace === "minecraft" &&
+          obs.property.name === "container.contents"
+      );
+    assert.ok(
+      secondContainerObs !== undefined,
+      "newly attached subscriber must receive baseline container.contents facts"
+    );
+
+    // Reconnect clears dedupe caches and re-publishes container facts to active subscribers.
+    const countBeforeReconnect = firstSubscriberBatches.length;
+    const reconnecting = host.reconnect();
+    await waitFor(() => transport.bots.length === 2, "the replacement bot");
+    transport.bots[1]!.emit("spawn");
+    await reconnecting;
+    const postReconnectContainerObs = firstSubscriberBatches
+      .slice(countBeforeReconnect)
+      .flatMap((batch) => batch.observations)
+      .find(
+        (obs) =>
+          obs.kind === "assertion" &&
+          obs.property.namespace === "minecraft" &&
+          obs.property.name === "container.contents"
+      );
+    assert.ok(
+      postReconnectContainerObs !== undefined,
+      "reconnect must re-publish container.contents facts to active subscribers"
+    );
+
+    unsubscribeFirst();
+    unsubscribeSecond();
   } finally {
     await lease?.gameAdapterPort.shutdown?.();
     await manager?.close();
