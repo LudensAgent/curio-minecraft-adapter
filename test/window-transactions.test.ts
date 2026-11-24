@@ -129,11 +129,14 @@ test("a transfer that exceeds destination capacity is rejected before any click"
     count: 3,
     container: { position: CHEST, expectedBlock: "chest" },
   });
-  // Opening the container is itself a write; the capacity refusal is not a
-  // zero-effect pre-dispatch rejection.
-  assert.equal(result.status, "unknown");
+  // Opening the container already dispatched a window open (so status is
+  // terminal "failed", not pre-dispatch "rejected" or unresolved "unknown"),
+  // while no slot click occurred and the container was closed cleanly.
+  assert.equal(result.status, "failed");
+  assert.equal(result.effectsKnown, true);
   assert.equal(result.stopReason, "destination_capacity");
   assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+  assert.equal(bot.currentWindow, null);
   await adapter.shutdown();
 });
 
@@ -1683,12 +1686,30 @@ test("item.transfer includes bounded observed container slot summaries only when
         containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: entry.containerSlots },
       });
       const result = await adapter.actions.transfer(entry.request);
-      assert.equal(result.status, "unknown", `${entry.label}: ${result.summary}`);
+      assert.equal(result.status, "failed", `${entry.label}: ${result.summary}`);
+      assert.equal(result.effectsKnown, true, entry.label);
       assert.equal(result.stopReason, entry.expectedStopReason, entry.label);
       assert.match(result.summary, entry.expectedPattern, entry.label);
       assert.equal(bot.currentWindow, null, `${entry.label}: container should close on rejection`);
       await adapter.shutdown();
     }
+
+    // item.merge post-open zero-click rejection must also return terminal failed (not unknown)
+    const { adapter: mergeAdapter, bot: mergeBot } = await setup({
+      blocks: [block("chest", CHEST)],
+      containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array<null>(27).fill(null) },
+    });
+    const mergeResult = await mergeAdapter.actions.merge({
+      container: { position: CHEST, expectedBlock: "chest" },
+      destination: { namespace: "window", slot: 0 },
+      sources: [{ namespace: "window", slot: 1 }],
+      item: { name: "cobblestone" },
+    });
+    assert.equal(mergeResult.status, "failed", mergeResult.summary);
+    assert.equal(mergeResult.effectsKnown, true);
+    assert.equal(mergeResult.stopReason, "no_matching_sources");
+    assert.equal(mergeBot.currentWindow, null);
+    await mergeAdapter.shutdown();
   });
 
   await t.test("completed container transfer appends post-transfer remaining container slots", async () => {
@@ -1763,5 +1784,86 @@ test("item.transfer includes bounded observed container slot summaries only when
       "unsynced transfer must not claim confirmed container slots"
     );
     await unsynced.adapter.shutdown();
+  });
+
+  await t.test("transfer and merge reject non-container station targets pre-dispatch and return terminal failed on post-open unexpected_window", async () => {
+    // 1. Pre-dispatch rejection for furnace / crafting_table with zero openBlock calls.
+    const stationCases = [
+      { label: "furnace transfer", blockName: "furnace", expectedHint: /furnace\.operate/ },
+      { label: "crafting_table transfer", blockName: "crafting_table", expectedHint: /craft\.recipe/ },
+    ] as const;
+    for (const tc of stationCases) {
+      const { adapter, bot } = await setup({
+        items: [item("coal", 8, 36, 263)],
+        blocks: [block(tc.blockName, CHEST)],
+      });
+      const res = await adapter.actions.transfer({
+        source: { namespace: "player", slot: 36 },
+        destination: { namespace: "window", slot: 1 },
+        count: 4,
+        item: { name: "coal" },
+        container: { position: CHEST, expectedBlock: tc.blockName },
+      });
+      assert.equal(res.status, "rejected", `${tc.label}: ${res.summary}`);
+      assert.equal(res.stopReason, "unexpected_window");
+      assert.match(res.summary, tc.expectedHint);
+      assert.equal(bot.calls.filter((c) => c.method === "openBlock").length, 0);
+      await adapter.shutdown();
+    }
+
+    // 2. Merge pre-dispatch rejection for blast_furnace.
+    const mergeStation = await setup({
+      items: [item("coal", 8, 36, 263)],
+      blocks: [block("blast_furnace", CHEST)],
+    });
+    const mergeRes = await mergeStation.adapter.actions.merge({
+      sources: [{ namespace: "player", slot: 36 }],
+      destination: { namespace: "window", slot: 1 },
+      item: { name: "coal" },
+      container: { position: CHEST, expectedBlock: "blast_furnace" },
+    });
+    assert.equal(mergeRes.status, "rejected", mergeRes.summary);
+    assert.equal(mergeRes.stopReason, "unexpected_window");
+    assert.match(mergeRes.summary, /furnace\.operate/);
+    assert.equal(mergeStation.bot.calls.filter((c) => c.method === "openBlock").length, 0);
+    await mergeStation.adapter.shutdown();
+
+    // 3. Post-open unexpected_window (e.g. server opens a non-storage window for a chest block)
+    // returns terminal failed with effectsKnown: true and closes the window cleanly instead of leaking unknown.
+    const mismatch = await setup({
+      items: [item("coal", 8, 36, 263)],
+      blocks: [block("chest", CHEST)],
+    });
+    mismatch.bot.openBlock = async () => {
+      mismatch.bot.calls.push({ method: "openBlock", args: [] });
+      mismatch.bot.currentWindow = {
+        id: 77,
+        type: "minecraft:furnace",
+        title: "Furnace",
+        slots: Array(39).fill(null),
+        inventoryStart: 3,
+        inventoryEnd: 39,
+        hotbarStart: 30,
+        craftingResultSlot: -1,
+        selectedItem: null,
+        close: () => {
+          mismatch.bot.currentWindow = null;
+        },
+      };
+      return mismatch.bot.currentWindow;
+    };
+    const postOpen = await mismatch.adapter.actions.transfer({
+      source: { namespace: "player", slot: 36 },
+      destination: { namespace: "window", slot: 0 },
+      count: 4,
+      container: { position: CHEST, expectedBlock: "chest" },
+    });
+    assert.equal(postOpen.status, "failed", postOpen.summary);
+    assert.equal(postOpen.effectsKnown, true);
+    assert.equal(postOpen.stopReason, "unexpected_window");
+    assert.match(postOpen.summary, /furnace\.operate/);
+    assert.equal(mismatch.bot.currentWindow, null);
+    assert.equal(mismatch.bot.calls.filter((c) => c.method === "clickWindow").length, 0);
+    await mismatch.adapter.shutdown();
   });
 });

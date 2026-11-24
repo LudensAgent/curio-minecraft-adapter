@@ -683,9 +683,15 @@ export async function openContainer(
   if (type === null || !acceptsType(type)) {
     // Close only the window this action opened; a later holder is unaffected.
     await closeIfActive(execution, opened);
+    const stationHint =
+      type === "minecraft:furnace" ||
+      type === "minecraft:blast_furnace" ||
+      type === "minecraft:smoker"
+        ? " (use furnace.operate for furnaces)"
+        : "";
     throw new MinecraftActionRejection(
       "unexpected_window",
-      `opened window type ${type ?? "unknown"} is not the requested container`
+      `opened window type ${type ?? "unknown"} is not the requested container${stationHint}`
     );
   }
   const transaction = requireWindowTransaction(execution, context);

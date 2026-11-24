@@ -784,7 +784,10 @@ function readSwimInput(inputs: Readonly<Record<string, unknown>>): SwimInput {
     inputFail("inputs.target", "surface mode does not accept a target");
   }
   if (raw.mode !== "surface" && target === undefined) {
-    inputFail("inputs.target", "water_point and dry_shore require a target");
+    inputFail(
+      "inputs.target",
+      'water_point and dry_shore require a target: { x, y, z } (for dry_shore, pass the dry air standing cell above solid ground, not the solid block itself; use mode: "surface" without a target to rise to air)'
+    );
   }
   return {
     mode: raw.mode,

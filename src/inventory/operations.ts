@@ -398,6 +398,53 @@ async function moveExact(
   return { moved: count, verified, interrupted, diagnostics };
 }
 
+const NON_CONTAINER_STATION_HINTS: Readonly<Record<string, string>> = Object.freeze({
+  furnace:
+    "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output",
+  blast_furnace:
+    "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output",
+  smoker:
+    "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output",
+  crafting_table: "is a crafting station, not a storage container; use craft.recipe",
+  anvil: "is a repair/rename station, not a storage container; use anvil.operate",
+  chipped_anvil: "is a repair/rename station, not a storage container; use anvil.operate",
+  damaged_anvil: "is a repair/rename station, not a storage container; use anvil.operate",
+  enchanting_table: "is an enchanting station, not a storage container; use enchant.operate",
+  brewing_stand: "is a workstation, not a storage container",
+  grindstone: "is a workstation, not a storage container",
+  loom: "is a workstation, not a storage container",
+  smithing_table: "is a workstation, not a storage container",
+  stonecutter: "is a workstation, not a storage container",
+  cartography_table: "is a workstation, not a storage container",
+  beacon: "is a workstation, not a storage container",
+});
+
+function validateStorageContainerTarget(target: MinecraftContainerTarget): void {
+  const hint = NON_CONTAINER_STATION_HINTS[target.expectedBlock];
+  if (hint !== undefined) {
+    reject("unexpected_window", `${target.expectedBlock} ${hint}`);
+  }
+}
+
+function postOpenZeroClickFailure(
+  stopReason: string,
+  message: string
+): MinecraftActionOutcome {
+  return outcome({
+    status: "failed",
+    sdkOutcome: "returned",
+    observedOutcome: "not_observed",
+    stopReason,
+    expectedEffects: Object.freeze([]),
+    observedEffects: Object.freeze([]),
+    effectsKnown: true,
+    attribution: "not_observed",
+    evidenceRefs: Object.freeze([]),
+    diagnostics: Object.freeze([message]),
+    summary: message,
+  });
+}
+
 function containerAccepts(type: string): boolean {
   return CONTAINER_WINDOW_TYPES.has(type);
 }
@@ -414,7 +461,7 @@ function validateContainerWindowNeeded(
   ) {
     reject(
       "no_container_open",
-      'no container window is currently open for namespace "window" slots; pass container: { position, expectedBlock } to open a chest/barrel/station, or use namespace "player" for player inventory slots'
+      'no container window is currently open for namespace "window" slots; pass top-level container: { position, expectedBlock } (sibling of source/destination, not inside source or destination) to open a storage container (chest/barrel/shulker_box/hopper/dispenser/dropper; for furnaces use furnace.operate, for crafting tables use craft.recipe), or use namespace "player" for player inventory slots'
     );
   }
 }
@@ -563,6 +610,7 @@ export async function executeTransfer(
     request.destination,
   ]);
   if (request.container !== undefined) {
+    validateStorageContainerTarget(request.container);
     if (
       request.source.namespace === "player" &&
       (request.source.slot < 9 || request.source.slot > 44)
@@ -605,7 +653,17 @@ export async function executeTransfer(
   let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
   let openedSnapshot: MinecraftWindowSnapshot | null = null;
   if (request.container !== undefined) {
-    opened = await openContainer(execution, context, request.container, containerAccepts);
+    try {
+      opened = await openContainer(execution, context, request.container, containerAccepts);
+    } catch (error) {
+      if (
+        error instanceof MinecraftActionRejection &&
+        (error.stopReason === "unexpected_window" || error.stopReason === "window_unavailable")
+      ) {
+        return postOpenZeroClickFailure(error.stopReason, error.message);
+      }
+      throw error;
+    }
     openedSnapshot = opened.transaction.observe();
     recordFact?.({
       snapshot: openedSnapshot,
@@ -674,13 +732,21 @@ export async function executeTransfer(
     if (opened !== null && request.closeContainer !== false && transaction.cursor() === null) {
       await closeIfActive(execution, transaction.window).catch(() => false);
     }
-    if (error instanceof MinecraftActionRejection && openedSnapshot !== null) {
-      const containerSummary = summarizeContainerSlots(openedSnapshot);
+    if (error instanceof MinecraftActionRejection) {
+      const containerSummary =
+        openedSnapshot !== null ? summarizeContainerSlots(openedSnapshot) : null;
+      const message =
+        containerSummary !== null
+          ? `${error.message} (${containerSummary})`
+          : error.message;
+      if (opened !== null) {
+        // No slot click occurred; return a clean terminal failed outcome instead
+        // of letting runtime.ts turn a post-open rejection into an unresolved
+        // unknown execution.
+        return postOpenZeroClickFailure(error.stopReason, message);
+      }
       if (containerSummary !== null) {
-        throw new MinecraftActionRejection(
-          error.stopReason,
-          `${error.message} (${containerSummary})`
-        );
+        throw new MinecraftActionRejection(error.stopReason, message);
       }
     }
     throw error;
@@ -1083,7 +1149,18 @@ export async function executeMerge(
   ]);
   let opened: Awaited<ReturnType<typeof openContainer>> | null = null;
   if (request.container !== undefined) {
-    opened = await openContainer(execution, context, request.container, containerAccepts);
+    validateStorageContainerTarget(request.container);
+    try {
+      opened = await openContainer(execution, context, request.container, containerAccepts);
+    } catch (error) {
+      if (
+        error instanceof MinecraftActionRejection &&
+        (error.stopReason === "unexpected_window" || error.stopReason === "window_unavailable")
+      ) {
+        return postOpenZeroClickFailure(error.stopReason, error.message);
+      }
+      throw error;
+    }
     recordFact?.({
       snapshot: opened.transaction.observe(),
       target: request.container,
@@ -1138,6 +1215,11 @@ export async function executeMerge(
   } catch (error) {
     if (opened !== null && request.closeContainer !== false && transaction.cursor() === null) {
       await closeIfActive(execution, transaction.window).catch(() => false);
+    }
+    if (opened !== null && error instanceof MinecraftActionRejection) {
+      // No merge click occurred; return a clean terminal failed outcome instead
+      // of letting runtime.ts turn a post-open rejection into unknown.
+      return postOpenZeroClickFailure(error.stopReason, error.message);
     }
     throw error;
   }

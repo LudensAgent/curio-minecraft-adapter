@@ -4495,7 +4495,7 @@ export async function executeInteract(
       summary: blockChanged
         ? `interact changed ${name} at (${cellKey(position)})`
         : windowOpened
-          ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with container: { position, expectedBlock } directly for station operations)`
+          ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
           : `interact returned without an observed change at (${cellKey(position)})`,
     });
   }
