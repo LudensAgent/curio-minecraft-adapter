@@ -824,7 +824,7 @@ export async function excavate(
               return finish(
                 cells.length > 0 ? "partial" : "blocked",
                 "tool_required_for_harvest",
-                `cannot harvest ${blockName} at (${entry.position.x},${entry.position.y},${entry.position.z}) with ${handLabel} (requires ${needLabel} to drop) — pass tool: { item, inventorySlot } or equip the required pickaxe first`,
+                `excavate stopped before breaking ${blockName} at (${entry.position.x},${entry.position.y},${entry.position.z}) with ${handLabel}: ${blockName} requires ${needLabel} for item drops (breaking without one still breaks the block slowly with no drop) — pass tool: { item, inventorySlot } or equip the required pickaxe for drops, or call block.mine directly if you intentionally want to break ${blockName} without drops`,
                 { startCell, planned: length, lastBlock: blockName },
                 current
               );

@@ -951,125 +951,14 @@ test("self.status_summary includes down and open_floor drop facts in confined sp
 });
 
 
-test("brightness observations report effective light, block/sky light, night attenuation, and zero-x-ray directional light_around", async (t) => {
-  const cases = [
-    {
-      label: "underground cave with block=0 sky=0 reports 0/15 and detects lit tunnel to south without x-raying behind north wall",
-      timeOfDay: 6_000,
-      blockAt: (x: number, y: number, z: number) => {
-        if (x === 0 && y === 40 && z === 0) return { name: "air", type: 0, light: 0, skyLight: 0, position: { x, y, z } };
-        if (x === 0 && y === 40 && z === -1) return { name: "stone", type: 1, light: 0, skyLight: 0, position: { x, y, z } };
-        if (x === 0 && y === 40 && z === -2) return { name: "air", type: 0, light: 14, skyLight: 0, position: { x, y, z } };
-        if (x === 0 && y === 40 && z >= 1 && z <= 3) return { name: "air", type: 0, light: z === 3 ? 11 : 4, skyLight: 0, position: { x, y, z } };
-        return { name: "stone", type: 1, light: 0, skyLight: 0, position: { x, y, z } };
-      },
-      expectSummary: /light=0\/15 \(block=0, sky=0\)/,
-      expectAround: "light_around=[S:11]",
-      expectNoNorth: true,
-      expectLightLevel: 0,
-      expectBlockLight: 0,
-      expectSkyLight: 0,
-    },
-    {
-      label: "surface at midnight attenuates skyLight=15 down to 4/15 with night tag",
-      timeOfDay: 18_000,
-      blockAt: (x: number, y: number, z: number) =>
-        y < 40
-          ? { name: "grass_block", type: 2, light: 0, skyLight: 0, position: { x, y, z } }
-          : { name: "air", type: 0, light: 0, skyLight: 15, position: { x, y, z } },
-      expectSummary: /light=4\/15 \(block=0, sky=15, night\)/,
-      expectAround: null,
-      expectNoNorth: false,
-      expectLightLevel: 4,
-      expectBlockLight: 0,
-      expectSkyLight: 15,
-    },
-    {
-      label: "missing timeOfDay with skyLight>0 does not fabricate effective light",
-      timeOfDay: undefined,
-      blockAt: (x: number, y: number, z: number) =>
-        y < 40
-          ? { name: "grass_block", type: 2, light: 0, skyLight: 0, position: { x, y, z } }
-          : { name: "air", type: 0, light: 2, skyLight: 15, position: { x, y, z } },
-      expectSummary: /light=\(block=2, sky_exposure=15\)/,
-      expectAround: null,
-      expectNoNorth: false,
-      expectLightLevel: null,
-      expectBlockLight: 2,
-      expectSkyLight: 15,
-    },
-  ] as const;
-
-  for (const item of cases) {
-    await t.test(item.label, async () => {
-      const transport = createTransport();
-      const adapter = createAdapter(transport, { now: () => NOW });
-      await start(adapter, transport);
-      Object.assign(transport.bots[0], {
-        entity: {
-          id: 1,
-          position: { x: 0.5, y: 40, z: 0.5 },
-          velocity: { x: 0, y: 0, z: 0 },
-          yaw: 0,
-          pitch: 0,
-          onGround: true,
-          eyeHeight: 1.62,
-        },
-        ...(item.timeOfDay === undefined ? {} : { time: { timeOfDay: item.timeOfDay } }),
-        blockAt: (pos: { x: number; y: number; z: number }) =>
-          item.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
-      });
-      const snapshot = adapter.captureSnapshot();
-      const map = byKey(snapshot);
-      const summary = map.get("self.status_summary")?.value;
-      const text = summary?.type === "string" ? summary.value : "";
-      assert.match(text, item.expectSummary, text);
-      if (item.expectAround === null) {
-        assert.equal(text.includes("light_around="), false, text);
-      } else {
-        assert.equal(text.includes(item.expectAround), true, text);
-      }
-      if (item.expectNoNorth) {
-        assert.equal(text.includes("N:14"), false, "must not x-ray light behind solid stone wall");
-      }
-      assert.deepEqual(map.get("self.block_light")?.value, { type: "number", value: item.expectBlockLight });
-      assert.deepEqual(map.get("self.sky_light")?.value, { type: "number", value: item.expectSkyLight });
-      if (item.expectLightLevel === null) {
-        assert.equal(map.get("self.light_level"), undefined);
-      } else {
-        assert.deepEqual(map.get("self.light_level")?.value, { type: "number", value: item.expectLightLevel });
-      }
-      const closing = adapter.shutdown();
-      transport.bots[0].emit("end", "client");
-      await closing;
-    });
-  }
-});
-
-test("readCellLight unswaps prismarine-chunk 1.18+ byte-swapped light nibbles at negative coordinates", async () => {
+test("snapshot omits numeric block/sky light observations and light summary fields", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
   await start(adapter, transport);
-  // Simulate prismarine-chunk 1.18+ ChunkColumn where loadParsedLight uses
-  // BitArray.readBuffer, placing true light for local x=13 (-1171 & 15) at x^14=3.
-  const fakeColumn = {
-    minY: -64,
-    blockLightSections: [],
-    skyLightSections: [],
-    loadParsedLight() {
-      return "readBuffer";
-    },
-    getBlockLight(pos: { x: number; y: number; z: number }) {
-      return pos.x === 3 && pos.y === 63 && pos.z === 14 ? 14 : 0;
-    },
-    getSkyLight(pos: { x: number; y: number; z: number }) {
-      return pos.x === 3 && pos.y === 63 && pos.z === 14 ? 15 : 0;
-    },
-  };
   Object.assign(transport.bots[0], {
     entity: {
       id: 1,
-      position: { x: -1170.5, y: 63, z: 398.5 },
+      position: { x: 0.5, y: 40, z: 0.5 },
       velocity: { x: 0, y: 0, z: 0 },
       yaw: 0,
       pitch: 0,
@@ -1077,36 +966,23 @@ test("readCellLight unswaps prismarine-chunk 1.18+ byte-swapped light nibbles at
       eyeHeight: 1.62,
     },
     time: { timeOfDay: 18_000 },
-    world: {
-      getColumn: (cx: number, cz: number) =>
-        cx === (-1171 >> 4) && cz === (398 >> 4) ? fakeColumn : null,
-    },
     blockAt: (pos: { x: number; y: number; z: number }) => ({
-      name:
-        Math.floor(pos.x) === -1171 &&
-        Math.floor(pos.y) === 63 &&
-        Math.floor(pos.z) === 398
-          ? "torch"
-          : "air",
-      type: 0,
-      // Raw blockAt mirrors the buggy 0/0 read before our unswap workaround.
-      light: 0,
-      skyLight: 0,
-      position: {
-        x: Math.floor(pos.x),
-        y: Math.floor(pos.y),
-        z: Math.floor(pos.z),
-      },
+      name: Math.floor(pos.y) < 40 ? "grass_block" : "air",
+      type: Math.floor(pos.y) < 40 ? 2 : 0,
+      light: 12,
+      skyLight: 15,
+      position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
     }),
   });
   const snapshot = adapter.captureSnapshot();
   const map = byKey(snapshot);
   const summary = map.get("self.status_summary")?.value;
   const text = summary?.type === "string" ? summary.value : "";
-  assert.match(text, /light=14\/15 \(block=14, sky=15, night\)/, text);
-  assert.deepEqual(map.get("self.light_level")?.value, { type: "number", value: 14 });
-  assert.deepEqual(map.get("self.block_light")?.value, { type: "number", value: 14 });
-  assert.deepEqual(map.get("self.sky_light")?.value, { type: "number", value: 15 });
+  assert.equal(map.get("self.block_light"), undefined);
+  assert.equal(map.get("self.sky_light"), undefined);
+  assert.equal(map.get("self.light_level"), undefined);
+  assert.equal(text.includes("light="), false, text);
+  assert.equal(text.includes("light_around="), false, text);
 
   const closing = adapter.shutdown();
   transport.bots[0].emit("end", "client");
@@ -1173,114 +1049,12 @@ test("self.status_summary annotates crop maturity age and farmland moisture in f
   await closing;
 });
 
-test("readCellLight reconciles stale-zero chunk light from nearby unoccluded torches without x-raying through walls", async () => {
-  const transport = createTransport();
-  const adapter = createAdapter(transport, { now: () => NOW });
-  await start(adapter, transport);
-
-  const runCase = (
-    blocks: ReadonlyMap<string, { readonly name: string; readonly light?: number; readonly skyLight?: number }>,
-    pos: { readonly x: number; readonly y: number; readonly z: number }
-  ) => {
-    Object.assign(transport.bots[0], {
-      entity: {
-        id: 1,
-        position: { x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 },
-        velocity: { x: 0, y: 0, z: 0 },
-        yaw: 0,
-        pitch: 0,
-        onGround: true,
-        eyeHeight: 1.62,
-      },
-      time: { timeOfDay: 18_000 },
-      blockAt: (p: { x: number; y: number; z: number }) => {
-        const entry = blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? {
-          name: "air",
-          light: 0,
-          skyLight: 0,
-        };
-        return {
-          name: entry.name,
-          type: entry.name === "air" ? 0 : 1,
-          light: entry.light ?? 0,
-          skyLight: entry.skyLight ?? 0,
-          position: { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) },
-        };
-      },
-    });
-    const map = byKey(adapter.captureSnapshot());
-    return {
-      block: map.get("self.block_light")?.value,
-      sky: map.get("self.sky_light")?.value,
-      eff: map.get("self.light_level")?.value,
-    };
-  };
-
-  // 1. Standing directly on a newly placed wall_torch whose chunk light is stale 0/0 -> 14.
-  const onTorch = runCase(
-    new Map([["-1173,59,396", { name: "wall_torch", light: 0, skyLight: 0 }]]),
-    { x: -1173, y: 59, z: 396 }
-  );
-  assert.deepEqual(onTorch.block, { type: "number", value: 14 });
-  assert.deepEqual(onTorch.eff, { type: "number", value: 14 });
-
-  // 2. Standing in air with stale 0/0 next to a torch at S and lit open sky above -> block=13, sky=14.
-  const nextToTorch = runCase(
-    new Map([
-      ["-1172,60,396", { name: "air", light: 0, skyLight: 0 }],
-      ["-1172,60,397", { name: "torch", light: 0, skyLight: 0 }],
-      ["-1172,61,396", { name: "air", light: 14, skyLight: 14 }],
-    ]),
-    { x: -1172, y: 60, z: 396 }
-  );
-  assert.deepEqual(nextToTorch.block, { type: "number", value: 13 });
-  assert.deepEqual(nextToTorch.sky, { type: "number", value: 13 });
-
-  // 3. Sealed dark cave with a torch behind an opaque stone wall -> stays 0/0 (zero x-ray).
-  const sealedCave = new Map<string, { readonly name: string; readonly light?: number; readonly skyLight?: number }>();
-  for (let dx = -3; dx <= 3; dx += 1) {
-    for (let dy = -3; dy <= 3; dy += 1) {
-      for (let dz = -3; dz <= 3; dz += 1) {
-        sealedCave.set(`${dx},${30 + dy},${dz}`, { name: "stone", light: 0, skyLight: 0 });
-      }
-    }
-  }
-  sealedCave.set("0,30,0", { name: "air", light: 0, skyLight: 0 });
-  sealedCave.set("2,30,0", { name: "torch", light: 14, skyLight: 0 });
-  const inDark = runCase(sealedCave, { x: 0, y: 30, z: 0 });
-  assert.deepEqual(inDark.block, { type: "number", value: 0 });
-  assert.deepEqual(inDark.sky, { type: "number", value: 0 });
-  assert.deepEqual(inDark.eff, { type: "number", value: 0 });
-
-  const closing = adapter.shutdown();
-  transport.bots[0].emit("end", "client");
-  await closing;
-});
-
-test("light snapshot bounds bot.blockAt calls via shared flat block cache and caches prismarine-chunk light loader detection", async () => {
+test("light snapshot bounds bot.blockAt calls via shared flat block cache", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
   await start(adapter, transport);
 
   let blockAtCalls = 0;
-  let loadParsedLightToStringCalls = 0;
-  function fakeLoadParsedLight() {
-    return "readBuffer";
-  }
-  fakeLoadParsedLight.toString = () => {
-    loadParsedLightToStringCalls += 1;
-    return "function loadParsedLight() { readBuffer(); }";
-  };
-
-  const fakeColumn = {
-    minY: -64,
-    blockLightSections: [],
-    skyLightSections: [],
-    loadParsedLight: fakeLoadParsedLight,
-    getBlockLight: () => 0,
-    getSkyLight: () => 0,
-  };
-
   Object.assign(transport.bots[0], {
     entity: {
       id: 1,
@@ -1292,47 +1066,29 @@ test("light snapshot bounds bot.blockAt calls via shared flat block cache and ca
       eyeHeight: 1.62,
     },
     time: { timeOfDay: 6_000 },
-    world: {
-      getColumn: () => fakeColumn,
-    },
     blockAt: (pos: { x: number; y: number; z: number }) => {
       blockAtCalls += 1;
       const y = Math.floor(pos.y);
       return {
         name: y < 40 ? "stone" : "air",
         type: y < 40 ? 1 : 0,
-        light: 0,
-        skyLight: 0,
         position: { x: Math.floor(pos.x), y, z: Math.floor(pos.z) },
       };
     },
   });
 
   const first = adapter.captureSnapshot({ includeNotableBlocks: false });
-  const firstBlockAtCalls = blockAtCalls;
   assert.ok(first.observations.length > 0);
-  // Bounded well below the pre-optimization ~1400 calls caused by duplicate
-  // feet-light BFS and 24 overlapping light_around depth-3 BFS crawls.
   assert.ok(
-    firstBlockAtCalls <= 150,
-    `expected light snapshot blockAt calls <= 150, got ${firstBlockAtCalls}`
-  );
-  assert.equal(
-    loadParsedLightToStringCalls,
-    1,
-    "prismarine-chunk 1.18+ readBuffer detection must be cached per function reference"
+    blockAtCalls <= 100,
+    `expected light snapshot blockAt calls <= 100, got ${blockAtCalls}`
   );
 
   blockAtCalls = 0;
   adapter.captureSnapshot({ includeNotableBlocks: false });
   assert.ok(
-    blockAtCalls <= 150,
-    `expected second light snapshot blockAt calls <= 150, got ${blockAtCalls}`
-  );
-  assert.equal(
-    loadParsedLightToStringCalls,
-    1,
-    "subsequent snapshots must reuse cached readBuffer detection without calling toString()"
+    blockAtCalls <= 100,
+    `expected second light snapshot blockAt calls <= 100, got ${blockAtCalls}`
   );
 
   const closing = adapter.shutdown();

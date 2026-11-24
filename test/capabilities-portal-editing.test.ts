@@ -832,3 +832,23 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
   ]);
   assert.match(result.summary, /2 floor block\(s\) placed/);
 });
+
+test("excavate tool_required_for_harvest clarifies stone is still breakable without drops via block.mine", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    heldItem: { name: "wheat", count: 2 },
+    slots: [{ name: "wheat", count: 2, slot: 36 }],
+    blockAt: (x, y, z) => (x === 1 && y >= 64 && y <= 65 && z === 0 ? "stone" : y <= 63 ? "stone" : "air"),
+  });
+  const result = await capabilities(body).excavate({
+    direction: "E",
+    mode: "tunnel",
+    length: 1,
+    authorization: { edit: true, maxActions: 8 },
+  });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.stopReason, "tool_required_for_harvest");
+  assert.match(result.summary, /requires wooden pickaxe or higher for item drops/);
+  assert.match(result.summary, /still breaks the block slowly with no drop/);
+  assert.match(result.summary, /block\.mine/);
+});
