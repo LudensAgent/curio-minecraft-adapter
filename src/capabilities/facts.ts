@@ -57,6 +57,19 @@ import {
 
 const DEFAULT_DROP_DISTANCE = 16;
 const MAX_DROP_DISTANCE = 64;
+const CONTAINER_BLOCK_QUERY_NAMES = new Set([
+  "chest",
+  "trapped_chest",
+  "barrel",
+  "furnace",
+  "blast_furnace",
+  "smoker",
+  "shulker_box",
+  "hopper",
+  "dispenser",
+  "dropper",
+  "ender_chest",
+]);
 
 export function readDropFacts(
   deps: MinecraftCapabilityDependencies,
@@ -446,6 +459,11 @@ export async function findItem(
       }
     }
 
+    const bareQuery = normalizedQuery.replace(/^minecraft:/, "");
+    const isContainerBlockQuery =
+      CONTAINER_BLOCK_QUERY_NAMES.has(bareQuery) ||
+      bareQuery.endsWith("_shulker_box");
+
     const backpackText = backpack.readable ? `${backpack.total}` : "unknown";
     const containerList = shownContainers
       .slice(0, 4)
@@ -456,9 +474,16 @@ export async function findItem(
         return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${staleText}`;
       })
       .join(", ");
+    const checkedRememberedCount = observedContainerKeys.size;
+    const knownContainerDetail =
+      containerList.length > 0
+        ? ` [${containerList}]`
+        : checkedRememberedCount > 0
+          ? ` (checked ${checkedRememberedCount} remembered container(s))`
+          : "";
     const summaryParts = [
       `find_item "${query}": backpack=${backpackText}`,
-      `known_containers=${knownContainerTotal}${otherDimensionContainerTotal > 0 ? ` (+${otherDimensionContainerTotal} other-dim)` : ""}${containerList.length > 0 ? ` [${containerList}]` : ""}`,
+      `known_containers=${knownContainerTotal}${otherDimensionContainerTotal > 0 ? ` (+${otherDimensionContainerTotal} other-dim)` : ""}${knownContainerDetail}`,
     ];
     if (requestedCount !== null) {
       const totalCurrent = (backpack.readable ? backpack.total : 0) + knownContainerTotal;
@@ -467,7 +492,22 @@ export async function findItem(
       );
     }
     if (unopenedContainers.length > 0) {
-      summaryParts.push(`unopened_containers=${unopenedContainers.length}`);
+      const unopenedList = unopenedContainers
+        .slice(0, 4)
+        .map((entry) => {
+          const distText = entry.distance === null ? "" : ` ${entry.distance}m`;
+          const staleText = entry.stale ? " (stale)" : "";
+          return `${entry.label}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText}${staleText}`;
+        })
+        .join(", ");
+      summaryParts.push(
+        `unopened_containers=${unopenedContainers.length} [${unopenedList}]`
+      );
+    }
+    if (isContainerBlockQuery) {
+      summaryParts.push(
+        'note: find_item searches carried/stored items; use spatial.query(category="container") to locate placed container blocks'
+      );
     }
 
     return Object.freeze({
