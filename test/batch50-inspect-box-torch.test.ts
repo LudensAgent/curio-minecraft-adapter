@@ -71,6 +71,8 @@ test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block
     assert.equal(hiddenOre.status, "occluded");
     assert.equal(hiddenOre.block, undefined, "occluded cell must NEVER leak diamond_ore");
     assert.equal(hiddenOre.properties, undefined);
+    assert.match(result.summary, /wheat\(age=7\/7,mature\)x1@\(2,64,0\)/, result.summary);
+    assert.match(result.summary, /farmland\(moisture=7\/7\)x1@\(2,63,0\)/, result.summary);
   });
 
   await t.test("rejects oversized volume and blocks out-of-range boxes", () => {

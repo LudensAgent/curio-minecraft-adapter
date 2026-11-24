@@ -28,6 +28,7 @@ import type { MinecraftOperationWorld } from "./operations/types.ts";
 
 import {
   captureMinecraftSnapshot,
+  readOwnOxygenLevel,
   type CaptureMinecraftSnapshotInput,
   type MinecraftBlockPosition,
   type MinecraftObservationSnapshot,
@@ -636,12 +637,7 @@ interface Connection {
 }
 
 function normalizedOxygenOf(bot: unknown): number | null {
-  const raw = finiteOrNull((bot as { oxygenLevel?: unknown }).oxygenLevel);
-  if (raw === null) return null;
-  if (raw > 20 && raw <= 300) {
-    return Math.min(20, Math.round((raw / 300) * 20));
-  }
-  return Math.max(0, Math.min(20, raw));
+  return readOwnOxygenLevel(bot);
 }
 
 function describeReason(reason: unknown): string {

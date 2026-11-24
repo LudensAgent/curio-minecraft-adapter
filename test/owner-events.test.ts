@@ -499,3 +499,46 @@ test("breath emits low-oxygen health_changed fast_wakeup facts while high oxygen
   bot.emit("end");
   await closing;
 });
+
+test("breath ignores cross-entity bot.oxygenLevel pollution when player entity.metadata has full air_supply", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  const initialized = adapter.initialize();
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    oxygenLevel: 20,
+    entity: { ...(bot.entity as Record<string, unknown>), metadata: [0] },
+  });
+  bot.emit("spawn");
+  await initialized;
+
+  // Simulate upstream mineflayer bug: another entity's air_supply overwrites bot.oxygenLevel
+  // and fires `breath`, while the player's own entity.metadata[1] remains omitted (full 300 ticks).
+  Object.assign(bot, { oxygenLevel: 8 });
+  bot.emit("breath");
+  Object.assign(bot, { oxygenLevel: 7 });
+  bot.emit("breath");
+  assert.equal(source.events.length, 1, "polluted bot.oxygenLevel must not emit false low-oxygen events");
+
+  // When the player's own entity.metadata[1] actually drops to 105 ticks (7/20), emit low oxygen.
+  (bot.entity as { metadata: unknown[] }).metadata[1] = 105;
+  bot.emit("breath");
+  assert.equal(source.events.length, 2);
+  assert.deepEqual(source.events[1]?.facts, {
+    type: "player.health_changed",
+    health: 20,
+    food: 20,
+    previousHealth: 20,
+    previousFood: 20,
+    oxygen: 7,
+    previousOxygen: 20,
+  });
+
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});

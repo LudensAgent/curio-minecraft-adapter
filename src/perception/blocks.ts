@@ -125,6 +125,64 @@ export function isOpaqueOcclusionBlock(name: string): boolean {
   return true;
 }
 
+const CROP_MAX_AGE: Readonly<Record<string, number>> = Object.freeze({
+  wheat: 7,
+  carrots: 7,
+  potatoes: 7,
+  melon_stem: 7,
+  pumpkin_stem: 7,
+  beetroots: 3,
+  nether_wart: 3,
+  sweet_berry_bush: 3,
+  cocoa: 2,
+});
+
+function nonNegativeIntProperty(
+  properties: Readonly<Record<string, unknown>> | null | undefined,
+  key: string
+): number | null {
+  if (properties === null || properties === undefined) return null;
+  const raw = properties[key];
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Formats a concise block label with observable growth or moisture state for
+ * crops and farmland so summaries expose maturity facts directly without
+ * fabricating values when properties are unavailable.
+ */
+export function formatBlockLabelWithState(
+  name: string,
+  properties: Readonly<Record<string, unknown>> | null | undefined
+): string {
+  const maxAge = CROP_MAX_AGE[name];
+  if (maxAge !== undefined) {
+    const age = nonNegativeIntProperty(properties, "age");
+    if (age !== null && age <= maxAge) {
+      return `${name}(age=${age}/${maxAge}${age >= maxAge ? ",mature" : ""})`;
+    }
+  }
+  if (name === "farmland") {
+    const moisture = nonNegativeIntProperty(properties, "moisture");
+    if (moisture !== null && moisture <= 7) {
+      return `farmland(moisture=${moisture}/7${moisture === 0 ? ",dry" : ""})`;
+    }
+  }
+  return name;
+}
+
+/** Returns true when a block name has state annotations formatted by `formatBlockLabelWithState`. */
+export function hasStateLabelAnnotation(name: string): boolean {
+  return name === "farmland" || CROP_MAX_AGE[name] !== undefined;
+}
+
 function rayClearToBlock(
   readName: (x: number, y: number, z: number) => string | null,
   eye: { readonly x: number; readonly y: number; readonly z: number },

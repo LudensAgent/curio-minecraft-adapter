@@ -95,6 +95,7 @@ import {
   type MinecraftVisibilitySchedulerTimers,
 } from "./perception/visibility-scheduler.ts";
 import { readMinecraftVisibilitySeam } from "./perception/visibility-seam.ts";
+import { isOpaqueOcclusionBlock } from "./perception/blocks.ts";
 import {
   resolveEntityVisibilityConfig,
   scanMinecraftEntities,
@@ -390,6 +391,12 @@ export interface MinecraftAdapterModuleOptions {
    * to the unsupported list instead of fabricating the capability.
    */
   readonly spatial?: boolean;
+  /**
+   * Periodic SQLite checkpoint interval in milliseconds for persisting live
+   * voxel/spatial updates to disk while connected. Defaults to 30_000 ms;
+   * pass `0` to disable periodic checkpoints.
+   */
+  readonly spatialCheckpointIntervalMs?: number;
   /**
    * Static spatial read window for the L5 spatial resource provider. The
    * provider is configured per Session and the current L5.4 provider has no
@@ -702,6 +709,8 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
 
 type SnapshotMode = "light" | "full";
 
+const DEFAULT_SPATIAL_CHECKPOINT_INTERVAL_MS = 30_000;
+
 class Host implements MinecraftAdapterHost {
   readonly eventSource: {
     readonly source: GameEventSource;
@@ -714,8 +723,12 @@ class Host implements MinecraftAdapterHost {
   private readonly entityOptions: ResolvedEntityOptions | undefined;
   private readonly soundOptions: ResolvedSoundOptions | undefined;
   private readonly spatialAnchors: Map<string, SpatialFeet>;
+  private readonly spatialCheckpointIntervalMs: number;
   private spatialFeet: SpatialFeet | null = null;
   private spatialKeys: string[] = [];
+  private lastSpatialCorridorCell: string | null = null;
+  private spatialCheckpointTimer: ReturnType<typeof setInterval> | null = null;
+  private spatialCheckpointInFlight: Promise<void> | null = null;
   private readonly syncedContainerFacts = new Map<string, number>();
   private readonly publishedObservationSignatures = new Map<string, string>();
   private readonly clock: () => number;
@@ -786,6 +799,18 @@ class Host implements MinecraftAdapterHost {
     this.entityOptions = entities;
     this.soundOptions = sound;
     this.spatialAnchors = spatialAnchors;
+    const checkpointMs =
+      options.spatialCheckpointIntervalMs ?? DEFAULT_SPATIAL_CHECKPOINT_INTERVAL_MS;
+    if (
+      typeof checkpointMs !== "number" ||
+      !Number.isFinite(checkpointMs) ||
+      checkpointMs < 0
+    ) {
+      throw new TypeError(
+        "spatialCheckpointIntervalMs must be a finite non-negative number"
+      );
+    }
+    this.spatialCheckpointIntervalMs = checkpointMs;
     this.clock = input.clock ?? options.now ?? Date.now;
     this.health = { state: "connecting", since: this.clock() };
     const host = this;
@@ -1262,6 +1287,9 @@ class Host implements MinecraftAdapterHost {
           skipSpatialIngest: !runFull,
           fullBlockScan: runFull,
         });
+        if (runFull) {
+          void this.ingestImmediateCorridor(snapshot);
+        }
         if (requestedMode === "full" && !runFull) {
           // Defer rather than drop a throttled full snapshot so structural
           // events and action completions always get their full scan & ingest.
@@ -1340,8 +1368,11 @@ class Host implements MinecraftAdapterHost {
         const snapshot = owner.captureSnapshot({
           includeNotableBlockObservations: true,
         });
+        this.lastSpatialCorridorCell = null;
         if (this.spatial !== undefined && this.spatialReady) {
           await this.spatial.ingestSnapshot(snapshot);
+          await this.ingestImmediateCorridor(snapshot);
+          this.startSpatialCheckpointTimer();
         }
         this.lastFullSnapshotAt = Date.now();
         this.publishSnapshot(snapshot, {
@@ -1370,6 +1401,8 @@ class Host implements MinecraftAdapterHost {
 
   async reconnect(): Promise<void> {
     this.clearScheduledSnapshot();
+    this.stopSpatialCheckpointTimer();
+    this.lastSpatialCorridorCell = null;
     this.publishedObservationSignatures.clear();
     this.unsubscribeOwner?.();
     this.unsubscribeOwner = null;
@@ -1632,7 +1665,161 @@ class Host implements MinecraftAdapterHost {
     for (const scheduler of schedulers) await scheduler.stop();
   }
 
+  private startSpatialCheckpointTimer(): void {
+    this.stopSpatialCheckpointTimer();
+    if (
+      this.closed ||
+      this.spatialCheckpointIntervalMs <= 0 ||
+      this.spatial === undefined ||
+      !this.spatialReady
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void this.runPeriodicSpatialCheckpoint();
+    }, this.spatialCheckpointIntervalMs);
+    timer.unref?.();
+    this.spatialCheckpointTimer = timer;
+  }
+
+  private stopSpatialCheckpointTimer(): void {
+    if (this.spatialCheckpointTimer !== null) {
+      clearInterval(this.spatialCheckpointTimer);
+      this.spatialCheckpointTimer = null;
+    }
+  }
+
+  private runPeriodicSpatialCheckpoint(): Promise<void> {
+    const spatial = this.spatial;
+    if (
+      this.closed ||
+      !this.connected ||
+      spatial === undefined ||
+      !this.spatialReady ||
+      this.spatialCheckpointInFlight !== null
+    ) {
+      return this.spatialCheckpointInFlight ?? Promise.resolve();
+    }
+    if (!spatial.readDiagnostics().pendingChanges) {
+      return Promise.resolve();
+    }
+    const task = spatial
+      .checkpoint()
+      .then((result) => {
+        if (this.visibilityOptions !== undefined) {
+          this.lastVisibilityCheckpoint = result;
+        }
+      })
+      .catch((error) => {
+        if (this.visibilityOptions !== undefined) {
+          this.lastVisibilityPersistenceError = describeVisibilityError(error);
+        }
+      })
+      .finally(() => {
+        if (this.spatialCheckpointInFlight === task) {
+          this.spatialCheckpointInFlight = null;
+        }
+      });
+    this.spatialCheckpointInFlight = task;
+    return task;
+  }
+
+  /**
+   * Samples the immediate physical contact corridor around the player's 1x2
+   * body column (head, ceiling, 4 cardinal feet/head neighbors, plus visible
+   * open-step floors) into spatial memory whenever the player enters a new
+   * integer cell. Never reads through opaque walls and never publishes these
+   * cells into WorldModel projection.
+   */
+  private async ingestImmediateCorridor(
+    snapshot: ReturnType<MinecraftAdapter["captureSnapshot"]>
+  ): Promise<void> {
+    const spatial = this.spatial;
+    if (
+      spatial === undefined ||
+      !this.spatialReady ||
+      this.closed ||
+      snapshot.onlineState !== "online"
+    ) {
+      return;
+    }
+    let pos: { readonly x: number; readonly y: number; readonly z: number } | null = null;
+    for (const obs of snapshot.observations) {
+      if (
+        obs.subject.kind === "self" &&
+        obs.property.name === "self.position" &&
+        obs.status === "observed" &&
+        isPlainRecord(obs.value) &&
+        obs.value.type === "json" &&
+        isPlainRecord(obs.value.value)
+      ) {
+        const { x, y, z } = obs.value.value;
+        if (
+          typeof x === "number" &&
+          Number.isFinite(x) &&
+          typeof y === "number" &&
+          Number.isFinite(y) &&
+          typeof z === "number" &&
+          Number.isFinite(z)
+        ) {
+          pos = { x, y, z };
+          break;
+        }
+      }
+    }
+    if (pos === null) return;
+    const bx = Math.floor(pos.x);
+    const by = Math.floor(pos.y + 0.05);
+    const bz = Math.floor(pos.z);
+    const cellKey = `${bx},${by},${bz}`;
+    if (cellKey === this.lastSpatialCorridorCell) return;
+    this.lastSpatialCorridorCell = cellKey;
+
+    const cardinalFeet = [
+      { x: bx, y: by, z: bz - 1 },
+      { x: bx + 1, y: by, z: bz },
+      { x: bx, y: by, z: bz + 1 },
+      { x: bx - 1, y: by, z: bz },
+    ];
+    const sampleCells: { readonly x: number; readonly y: number; readonly z: number }[] = [
+      { x: bx, y: by + 1, z: bz },
+      { x: bx, y: by + 2, z: bz },
+      ...cardinalFeet,
+      { x: bx, y: by + 1, z: bz - 1 },
+      { x: bx + 1, y: by + 1, z: bz },
+      { x: bx, y: by + 1, z: bz + 1 },
+      { x: bx - 1, y: by + 1, z: bz },
+    ];
+    try {
+      const feetFacts = this.owner.readBlocks(cardinalFeet).facts;
+      for (let i = 0; i < cardinalFeet.length; i += 1) {
+        const fact = feetFacts[i];
+        const cell = cardinalFeet[i]!;
+        if (
+          fact !== undefined &&
+          fact.status === "observed" &&
+          fact.block !== null &&
+          !isOpaqueOcclusionBlock(fact.block)
+        ) {
+          sampleCells.push({ x: cell.x, y: by - 1, z: cell.z });
+        }
+      }
+      const corridor = this.owner.captureSnapshot({
+        includeNotableBlocks: false,
+        sampleCells,
+      });
+      await spatial.ingestSnapshot(corridor);
+    } catch {
+      // Best-effort corridor sample; must not interrupt snapshot scheduling.
+    }
+  }
+
   private async closeSpatial(): Promise<void> {
+    this.stopSpatialCheckpointTimer();
+    this.lastSpatialCorridorCell = null;
+    if (this.spatialCheckpointInFlight !== null) {
+      await this.spatialCheckpointInFlight.catch(() => undefined);
+    }
     const spatial = this.spatial;
     if (spatial === undefined) return;
     const visibility = this.visibilityOptions !== undefined;
@@ -1640,11 +1827,16 @@ class Host implements MinecraftAdapterHost {
       this.lastVisibilityPersistenceError = null;
       this.lastVisibilityClose = null;
     }
-    if (visibility && this.spatialReady) {
+    if (this.spatialReady && (visibility || spatial.readDiagnostics().pendingChanges)) {
       try {
-        this.lastVisibilityCheckpoint = await spatial.checkpoint();
+        const checkpointed = await spatial.checkpoint();
+        if (visibility) {
+          this.lastVisibilityCheckpoint = checkpointed;
+        }
       } catch (error) {
-        this.lastVisibilityPersistenceError = describeVisibilityError(error);
+        if (visibility) {
+          this.lastVisibilityPersistenceError = describeVisibilityError(error);
+        }
       }
     }
     try {

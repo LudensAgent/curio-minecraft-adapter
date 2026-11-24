@@ -21,7 +21,8 @@ import {
   readMinecraftModuleConnection,
   type MinecraftAdapterHost,
 } from "../src/module.ts";
-import { createActionTransport } from "./fixtures/action-owner.ts";
+import type { MinecraftSpatialMemory } from "../src/spatial/index.ts";
+import { block, createActionTransport } from "./fixtures/action-owner.ts";
 import {
   MODULE_CONNECTION,
   MODULE_IMPLEMENTATIONS,
@@ -734,6 +735,102 @@ test("publishSnapshot delta-filters unchanged observations, emits online_state h
     await lease.gameAdapterPort.shutdown?.();
     await manager.close();
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("host ingests immediate zero-xray corridor into spatial memory and checkpoints periodically to disk", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-spatial-corridor-"));
+  const blocks = [
+    // Standing at (0,40,0) inside a 1x2 mine tunnel heading east to (1,40,0) with step down at (1,39,0)
+    block("stone", { x: 0, y: 39, z: 0 }),
+    block("air", { x: 0, y: 40, z: 0 }, { boundingBox: "empty", diggable: false }),
+    block("air", { x: 0, y: 41, z: 0 }, { boundingBox: "empty", diggable: false }),
+    block("stone", { x: 0, y: 42, z: 0 }),
+    block("stone", { x: 0, y: 40, z: -1 }),
+    block("stone", { x: 0, y: 41, z: -1 }),
+    block("stone", { x: 0, y: 40, z: 1 }),
+    block("stone", { x: 0, y: 41, z: 1 }),
+    block("stone", { x: -1, y: 40, z: 0 }),
+    block("stone", { x: -1, y: 41, z: 0 }),
+    // Open east step with visible floor cell (1,39,0)
+    block("air", { x: 1, y: 40, z: 0 }, { boundingBox: "empty", diggable: false }),
+    block("air", { x: 1, y: 41, z: 0 }, { boundingBox: "empty", diggable: false }),
+    block("cobblestone", { x: 1, y: 39, z: 0 }),
+    // Buried ore behind the solid north wall must NOT be sampled
+    block("diamond_ore", { x: 0, y: 39, z: -1 }),
+  ];
+  const transport = createActionTransport({
+    blocks,
+    position: { x: 0.5, y: 40, z: 0.5 },
+  });
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | null = null;
+  let manager: ReturnType<typeof createLeaseManager> | null = null;
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatialCheckpointIntervalMs: 40,
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    manager = createLeaseManager(host);
+    lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    const spatial = host.spatialFacts as MinecraftSpatialMemory | undefined;
+    assert.ok(spatial);
+    await waitFor(
+      () =>
+        spatial.readDiagnostics().lastCheckpointId !== null &&
+        !spatial.readDiagnostics().pendingChanges,
+      "periodic spatial checkpoint flushed to sqlite"
+    );
+
+    const identity = host.readSpatialIdentity?.("overworld");
+    assert.ok(identity);
+    const corridorRead = await spatial.readWindow(
+      {
+        scope: identity.scope,
+        target: {
+          kind: "metric-window",
+          bounds: {
+            kind: "bounds-3d",
+            frameRef: identity.scope.frameRef,
+            min: [0, 39, -1],
+            max: [1, 42, 0],
+          },
+        },
+        fields: ["occupancy", "material"],
+        limits: {
+          maxElements: 100,
+          maxPartitions: 10,
+          maxSnapshotBytes: 1_000_000,
+          maxResultBytes: 1_000_000,
+          timeoutMs: 5_000,
+        },
+      },
+      {
+        scope: { type: "world", worldId: MODULE_WORLD.worldId },
+        spatialScope: identity.scope,
+      }
+    );
+    const cellMap = new Map(
+      corridorRead.snapshot.elements.map((el) => [el.coordinates.join(","), el])
+    );
+    assert.equal(cellMap.get("0,41,0")?.state, "empty", "head air cell should be observed");
+    assert.equal(cellMap.get("0,42,0")?.state, "occupied", "ceiling cell should be observed");
+    assert.equal(cellMap.get("1,40,0")?.state, "empty", "east tunnel air should be observed");
+    assert.equal(cellMap.get("1,39,0")?.state, "occupied", "visible east step floor should be observed");
+    assert.equal(
+      cellMap.get("0,39,-1"),
+      undefined,
+      "cell buried behind opaque north wall must stay unobserved (zero x-ray)"
+    );
+  } finally {
+    await lease?.gameAdapterPort.shutdown?.();
+    await manager?.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

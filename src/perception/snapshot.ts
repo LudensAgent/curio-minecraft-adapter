@@ -14,6 +14,8 @@
 import { Vec3 } from "vec3";
 
 import {
+  formatBlockLabelWithState,
+  hasStateLabelAnnotation,
   isBlockVisuallyObserved,
   isEntityOccludedByTerrain,
   isOpaqueOcclusionBlock,
@@ -188,6 +190,7 @@ export interface MinecraftSnapshotBotView {
   readonly time?: unknown;
   readonly isRaining?: unknown;
   readonly thunderState?: unknown;
+  readonly world?: unknown;
   blockAt?(position: MinecraftBlockPosition): unknown;
   blockAtCursor?(maxDistance?: number): unknown;
   entityAtCursor?(maxDistance?: number): unknown;
@@ -616,13 +619,118 @@ interface ObservedCellLight {
   readonly effective: number | null;
 }
 
-function readCellLight(
+interface Prismarine118LightColumn {
+  readonly minY?: unknown;
+  readonly blockLightSections?: unknown;
+  readonly skyLightSections?: unknown;
+  readonly loadParsedLight?: unknown;
+  getBlockLight?(pos: Vec3): unknown;
+  getSkyLight?(pos: Vec3): unknown;
+}
+
+/**
+ * Work around prismarine-chunk 1.18+ `loadParsedLight`, which reads raw
+ * 2048-byte Minecraft light nibble sections via `BitArray.readBuffer`
+ * (big-endian 64-bit longs), byte-swapping every 8-byte (16-block X) row so
+ * the light for chunk-local `x` is stored at `x ^ 14`.
+ * Self-disables automatically if an upstream chunk column stops using
+ * `readBuffer` or on synthetic test bots without `bot.world.getColumn`.
+ */
+function readPrismarine118Light(
   bot: MinecraftSnapshotBotView,
   x: number,
   y: number,
-  z: number,
-  skyInfo: { readonly darken: number; readonly isNight: boolean } | null
-): ObservedCellLight | null {
+  z: number
+): { readonly blockLight: number | null; readonly skyLight: number | null } | null {
+  const world = bot.world;
+  if (!isRecord(world) || typeof world.getColumn !== "function") return null;
+  let column: unknown;
+  try {
+    column = (world.getColumn as (cx: number, cz: number) => unknown)(
+      x >> 4,
+      z >> 4
+    );
+  } catch {
+    return null;
+  }
+  if (!isRecord(column)) return null;
+  const c = column as Prismarine118LightColumn;
+  if (
+    typeof c.minY !== "number" ||
+    !Array.isArray(c.blockLightSections) ||
+    !Array.isArray(c.skyLightSections) ||
+    typeof c.loadParsedLight !== "function" ||
+    !String(c.loadParsedLight).includes("readBuffer") ||
+    typeof c.getBlockLight !== "function" ||
+    typeof c.getSkyLight !== "function"
+  ) {
+    return null;
+  }
+  const pos = new Vec3((x & 15) ^ 14, y, z & 15);
+  try {
+    return {
+      blockLight: finiteLightOrNull(c.getBlockLight(pos)),
+      skyLight: finiteLightOrNull(c.getSkyLight(pos)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function blockLightEmission(
+  name: string | null,
+  properties: Readonly<Record<string, unknown>> | null
+): number {
+  if (name === null) return 0;
+  switch (name) {
+    case "torch":
+    case "wall_torch":
+      return 14;
+    case "soul_torch":
+    case "soul_wall_torch":
+    case "soul_lantern":
+    case "soul_campfire":
+      return 10;
+    case "lantern":
+    case "glowstone":
+    case "sea_lantern":
+    case "shroomlight":
+    case "jack_o_lantern":
+    case "lava":
+    case "fire":
+    case "campfire":
+    case "beacon":
+    case "end_rod":
+    case "ochre_froglight":
+    case "verdant_froglight":
+    case "pearlescent_froglight":
+      return 15;
+    case "redstone_torch":
+    case "redstone_wall_torch":
+      return 7;
+    case "furnace":
+    case "blast_furnace":
+    case "smoker": {
+      const lit = properties?.lit;
+      return lit === true || lit === "true" ? 13 : 0;
+    }
+    case "redstone_lamp": {
+      const lit = properties?.lit;
+      return lit === true || lit === "true" ? 15 : 0;
+    }
+    default:
+      return 0;
+  }
+}
+
+function readRawCellLight(
+  bot: MinecraftSnapshotBotView,
+  x: number,
+  y: number,
+  z: number
+): { readonly blockLight: number | null; readonly skyLight: number | null } | null {
+  const unswapped = readPrismarine118Light(bot, x, y, z);
+  if (unswapped !== null) return unswapped;
   if (typeof bot.blockAt !== "function") return null;
   let raw: unknown;
   try {
@@ -631,9 +739,159 @@ function readCellLight(
     return null;
   }
   if (!isRecord(raw)) return null;
-  const blockLight = finiteLightOrNull(raw.light);
-  const skyLight = finiteLightOrNull(raw.skyLight);
+  return {
+    blockLight: finiteLightOrNull(raw.light),
+    skyLight: finiteLightOrNull(raw.skyLight),
+  };
+}
+
+function readBlockPropsSafe(block: unknown): Readonly<Record<string, unknown>> | null {
+  if (!isRecord(block) || typeof block.getProperties !== "function") return null;
+  try {
+    const props: unknown = (block.getProperties as () => unknown)();
+    return isRecord(props) ? props : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Bounded zero-x-ray local light reconciliation for non-opaque cells whose
+ * chunk light nibble is stale 0 (for example, a newly mined cell or newly
+ * placed torch before a server `update_light` refresh lands). Traverses only
+ * non-opaque air/passable cells within Manhattan distance 3, applying standard
+ * Minecraft light emission and 1-per-block falloff axioms without ever reading
+ * through opaque walls.
+ */
+function reconcileStaleZeroLight(
+  bot: MinecraftSnapshotBotView,
+  originX: number,
+  originY: number,
+  originZ: number,
+  blockLight: number | null,
+  skyLight: number | null
+): { readonly blockLight: number | null; readonly skyLight: number | null } {
+  if (typeof bot.blockAt !== "function") return { blockLight, skyLight };
+  let selfRaw: unknown;
+  try {
+    selfRaw = bot.blockAt(new Vec3(originX, originY, originZ));
+  } catch {
+    return { blockLight, skyLight };
+  }
+  const selfName = blockNameOf(selfRaw);
+  if (selfName === null) return { blockLight, skyLight };
+  const selfEmission = blockLightEmission(selfName, readBlockPropsSafe(selfRaw));
+  let resolvedBlock =
+    selfEmission > 0 ? Math.max(blockLight ?? 0, selfEmission) : blockLight;
+  let resolvedSky = skyLight;
+
+  const needsBlock = resolvedBlock === null || resolvedBlock === 0;
+  const needsSky = resolvedSky === null || resolvedSky === 0;
+  if ((!needsBlock && !needsSky) || isOpaqueOcclusionBlock(selfName)) {
+    return { blockLight: resolvedBlock, skyLight: resolvedSky };
+  }
+
+  const MAX_DEPTH = 3;
+  const dirs: ReadonlyArray<readonly [number, number, number]> = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ];
+  const visited = new Set<string>([`${originX},${originY},${originZ}`]);
+  const queue: Array<{
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly depth: number;
+    readonly directAbove: boolean;
+  }> = [{ x: originX, y: originY, z: originZ, depth: 0, directAbove: true }];
+
+  let inferredBlock = resolvedBlock ?? 0;
+  let inferredSky = resolvedSky ?? 0;
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current.depth >= MAX_DEPTH) continue;
+    for (const [dx, dy, dz] of dirs) {
+      const nx = current.x + dx;
+      const ny = current.y + dy;
+      const nz = current.z + dz;
+      const key = `${nx},${ny},${nz}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      let neighborRaw: unknown;
+      try {
+        neighborRaw = bot.blockAt(new Vec3(nx, ny, nz));
+      } catch {
+        continue;
+      }
+      const neighborName = blockNameOf(neighborRaw);
+      if (neighborName === null) continue;
+      const nextDepth = current.depth + 1;
+      const emission = blockLightEmission(neighborName, readBlockPropsSafe(neighborRaw));
+      if (emission > 0) {
+        inferredBlock = Math.max(inferredBlock, emission - nextDepth);
+      }
+      if (isOpaqueOcclusionBlock(neighborName)) continue;
+      const nextDirectAbove = current.directAbove && dx === 0 && dz === 0 && dy === 1;
+      if (nextDepth === 1 && needsBlock && needsSky) {
+        const rawLight = readRawCellLight(bot, nx, ny, nz);
+        if (rawLight !== null) {
+          // A newly-mined block with stale 0/0 light immediately adjacent to a
+          // brightly lit open cell (>= 8) violates Minecraft's 1-per-block decay;
+          // reconcile from that immediate unoccluded neighbor.
+          if (rawLight.blockLight !== null && rawLight.blockLight >= 8) {
+            inferredBlock = Math.max(inferredBlock, rawLight.blockLight - 1);
+          }
+          if (rawLight.skyLight !== null && rawLight.skyLight >= 8) {
+            const skyDecay = nextDirectAbove && rawLight.skyLight === 15 ? 0 : 1;
+            inferredSky = Math.max(inferredSky, rawLight.skyLight - skyDecay);
+          }
+        }
+      }
+      queue.push({
+        x: nx,
+        y: ny,
+        z: nz,
+        depth: nextDepth,
+        directAbove: nextDirectAbove,
+      });
+    }
+  }
+
+  if (needsBlock && inferredBlock > (resolvedBlock ?? 0)) {
+    resolvedBlock = inferredBlock;
+  }
+  if (needsSky && inferredSky > (resolvedSky ?? 0)) {
+    resolvedSky = inferredSky;
+  }
+  return { blockLight: resolvedBlock, skyLight: resolvedSky };
+}
+
+function readCellLight(
+  bot: MinecraftSnapshotBotView,
+  x: number,
+  y: number,
+  z: number,
+  skyInfo: { readonly darken: number; readonly isNight: boolean } | null
+): ObservedCellLight | null {
+  const raw = readRawCellLight(bot, x, y, z);
+  if (raw === null) return null;
+  let { blockLight, skyLight } = raw;
   if (blockLight === null && skyLight === null) return null;
+  if (
+    blockLight === 0 ||
+    blockLight === null ||
+    skyLight === 0 ||
+    skyLight === null
+  ) {
+    const reconciled = reconcileStaleZeroLight(bot, x, y, z, blockLight, skyLight);
+    blockLight = reconciled.blockLight;
+    skyLight = reconciled.skyLight;
+  }
   let effective: number | null = null;
   if (blockLight !== null && skyLight === 0) {
     effective = blockLight;
@@ -652,6 +910,30 @@ function normalizeOxygenLevel(raw: unknown): number | null {
   if (value > 300) return 20;
   if (value < 0) return 0;
   return value;
+}
+
+/**
+ * Reads the player's own normalized oxygen level (0..20).
+ *
+ * Upstream `mineflayer/lib/plugins/entities.js` copies any entity's
+ * `air_supply` metadata into `bot.oxygenLevel` without verifying
+ * `entity === bot.entity`, causing nearby squids/mobs in water to trigger
+ * false drowning alerts on dry land. When `bot.entity.metadata` is an array
+ * (real Mineflayer entity), read the player's own metadata slot 1
+ * (`air_supply`, 0..300 ticks, defaulting to 300 when omitted by the server).
+ */
+export function readOwnOxygenLevel(bot: unknown): number | null {
+  const botRecord = recordOf(bot);
+  if (botRecord === null) return null;
+  const entity = recordOf(botRecord.entity);
+  if (entity !== null && Array.isArray(entity.metadata)) {
+    const airSupply = finiteNumberOrNull(entity.metadata[1]);
+    if (airSupply === null) {
+      return 20;
+    }
+    return Math.max(0, Math.min(20, Math.round(airSupply / 15)));
+  }
+  return normalizeOxygenLevel(botRecord.oxygenLevel);
 }
 
 function selfStatusSummaryObservation(
@@ -692,16 +974,39 @@ function selfStatusSummaryObservation(
   const inWater = typeof entity?.isInWater === "boolean" ? entity.isInWater : null;
   const inLava = typeof entity?.isInLava === "boolean" ? entity.isInLava : null;
   const onGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
-  const oxygen = normalizeOxygenLevel(bot.oxygenLevel);
+  const oxygen = readOwnOxygenLevel(bot);
+  const readAnnotatedLabel = (
+    name: string,
+    x: number,
+    y: number,
+    z: number
+  ): string => {
+    if (!hasStateLabelAnnotation(name) || typeof bot.blockAt !== "function") {
+      return name;
+    }
+    try {
+      const raw = bot.blockAt(new Vec3(x, y, z));
+      return formatBlockLabelWithState(name, readBlockPropsSafe(raw));
+    } catch {
+      return name;
+    }
+  };
   let feetBlockName: string | null = null;
+  let feetBlockLabel: string | null = null;
   if (position !== null && typeof bot.blockAt === "function") {
     try {
       const feetBlock = bot.blockAt(
         new Vec3(Math.floor(position.x), Math.floor(position.y + 0.05), Math.floor(position.z))
       );
       feetBlockName = blockNameOf(feetBlock);
+      if (feetBlockName !== null) {
+        feetBlockLabel = hasStateLabelAnnotation(feetBlockName)
+          ? formatBlockLabelWithState(feetBlockName, readBlockPropsSafe(feetBlock))
+          : feetBlockName;
+      }
     } catch {
       feetBlockName = null;
+      feetBlockLabel = null;
     }
   }
   const inWaterObserved = inWater === true || feetBlockName === "water";
@@ -723,7 +1028,7 @@ function selfStatusSummaryObservation(
     parts.push(inWaterObserved || inLavaObserved ? "not_grounded" : "airborne");
   }
   if (feetBlockName !== null && feetBlockName !== "air" && feetBlockName !== "cave_air" && feetBlockName !== "void_air") {
-    parts.push(`feet_block=${feetBlockName}`);
+    parts.push(`feet_block=${feetBlockLabel ?? feetBlockName}`);
   }
   if (position !== null && typeof bot.blockAt === "function") {
     const bx = Math.floor(position.x);
@@ -749,7 +1054,8 @@ function selfStatusSummaryObservation(
       const z = bz + dz;
       const bName = readName(x, by, z);
       if (bName !== null) {
-        feetAround.push(`${label}(${x},${by},${z}):${bName}`);
+        const display = readAnnotatedLabel(bName, x, by, z);
+        feetAround.push(`${label}(${x},${by},${z}):${display}`);
         if (bName !== "air" && bName !== "cave_air" && bName !== "void_air" && bName !== "water" && bName !== "lava") {
           solidWallCount += 1;
         }
@@ -773,7 +1079,7 @@ function selfStatusSummaryObservation(
       }
       const downName = readName(bx, by - 1, bz);
       if (downName !== null) {
-        parts.push(`down(${bx},${by - 1},${bz}):${downName}`);
+        parts.push(`down(${bx},${by - 1},${bz}):${readAnnotatedLabel(downName, bx, by - 1, bz)}`);
       }
       const openFloor: string[] = [];
       for (const [label, dx, dz] of horizDirs) {
@@ -803,7 +1109,9 @@ function selfStatusSummaryObservation(
                     : "drop=1";
               openFloor.push(`${label}(${x},${by - 1},${z}):${floorName}(${dropTag})`);
             } else {
-              openFloor.push(`${label}(${x},${by - 1},${z}):${floorName}`);
+              openFloor.push(
+                `${label}(${x},${by - 1},${z}):${readAnnotatedLabel(floorName, x, by - 1, z)}`
+              );
             }
           }
         }
@@ -990,7 +1298,8 @@ function selfStatusSummaryObservation(
                 y: info.y,
                 z: info.z + 0.5,
               });
-              return `${name}@(${info.x},${info.y},${info.z}) ${Math.sqrt(info.distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+              const display = readAnnotatedLabel(name, info.x, info.y, info.z);
+              return `${display}@(${info.x},${info.y},${info.z}) ${Math.sqrt(info.distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
             });
           parts.push(`nearby_blocks=[${entries.join(", ")}]`);
         }
@@ -1007,7 +1316,8 @@ function selfStatusSummaryObservation(
     const hitName = nonEmptyStringOrNull(targetBlock.value.value.name);
     const hitPos = blockPositionOf(targetBlock.value.value);
     if (hitName !== null && hitPos !== null) {
-      parts.push(`looking_at=${hitName}@(${hitPos.x},${hitPos.y},${hitPos.z})`);
+      const hitLabel = readAnnotatedLabel(hitName, hitPos.x, hitPos.y, hitPos.z);
+      parts.push(`looking_at=${hitLabel}@(${hitPos.x},${hitPos.y},${hitPos.z})`);
     }
   }
   if (parts.length === 0) {
@@ -2083,7 +2393,7 @@ export function captureMinecraftSnapshot(
     numberObservation("self.food_saturation", { kind: "self" }, "self.food_saturation", "reported", "update_health", bot.foodSaturation, undefined, observedAt)
   );
   observations.push(
-    numberObservation("self.oxygen", { kind: "self" }, "self.oxygen", "reported", "bot.oxygenLevel", normalizeOxygenLevel(bot.oxygenLevel), undefined, observedAt)
+    numberObservation("self.oxygen", { kind: "self" }, "self.oxygen", "reported", "bot.oxygenLevel", readOwnOxygenLevel(bot), undefined, observedAt)
   );
   observations.push(
     booleanObservation("self.alive", { kind: "self" }, "self.alive", "reported", "bot.isAlive", bot.isAlive, observedAt)

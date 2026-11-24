@@ -557,7 +557,7 @@ export async function excavate(
           return finish(
             blockStopStatus,
             "gravity_block",
-            `cell (${pos.x},${pos.y},${pos.z}) is ${fact.block}; no collapse risk is taken`,
+            `cell (${pos.x},${pos.y},${pos.z}) is ${fact.block}; no collapse risk is taken (use block.mine on individual ${fact.block} cells if you intentionally want to clear them)`,
             {
               startCell,
               planned: length,
@@ -1318,6 +1318,16 @@ export async function placeBlock(
         after
       );
     }
+    if (deps.spatial !== undefined) {
+      try {
+        const sampled = deps.body.captureSnapshot({
+          sampleCells: [request.position, request.support],
+        });
+        await deps.spatial.ingestSnapshot(sampled);
+      } catch {
+        // Best-effort spatial update.
+      }
+    }
     return finish("completed", null, "placeBlock read back the requested block at the exact target", {
       beforeBlock: targetFact.block, placedBlock: item, consumed,
     }, after);
@@ -1509,10 +1519,11 @@ export async function placeTorch(
         alreadySatisfied: false, placed: false, consumed: null,
       }, before);
     }
+    let usedSupport = attempts[0]!.support;
     let receipt = await deps.body.actions.placeCell({
       position: request.position,
       item: "torch",
-      support: attempts[0]!.support,
+      support: usedSupport,
       face: attempts[0]!.face,
       expectedPlacedBlock: "torch",
       ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
@@ -1527,10 +1538,11 @@ export async function placeTorch(
       ) {
         break;
       }
+      usedSupport = attempts[idx]!.support;
       receipt = await deps.body.actions.placeCell({
         position: request.position,
         item: "torch",
-        support: attempts[idx]!.support,
+        support: usedSupport,
         face: attempts[idx]!.face,
         expectedPlacedBlock: "torch",
         ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
@@ -1571,6 +1583,16 @@ export async function placeTorch(
         },
         after
       );
+    }
+    if (deps.spatial !== undefined) {
+      try {
+        const sampled = deps.body.captureSnapshot({
+          sampleCells: [request.position, usedSupport],
+        });
+        await deps.spatial.ingestSnapshot(sampled);
+      } catch {
+        // Best-effort spatial update.
+      }
     }
     return finish("completed", null, "placeTorch read back a torch at the exact cell", {
       alreadySatisfied: false, placed: true, consumed,

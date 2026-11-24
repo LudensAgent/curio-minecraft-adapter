@@ -37,6 +37,7 @@ import {
 } from "./common.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import {
+  formatBlockLabelWithState,
   isBlockVisuallyObserved,
   MAX_BLOCK_READS,
   type MinecraftBlockReadFact,
@@ -858,10 +859,11 @@ export function inspectBox(
       if (empty) {
         emptyCount += 1;
       } else {
-        const list = solidCoordsByBlock.get(fact.block);
+        const blockLabel = formatBlockLabelWithState(fact.block, fact.properties);
+        const list = solidCoordsByBlock.get(blockLabel);
         const coordLabel = `(${pos.x},${pos.y},${pos.z})`;
         if (list === undefined) {
-          solidCoordsByBlock.set(fact.block, [coordLabel]);
+          solidCoordsByBlock.set(blockLabel, [coordLabel]);
         } else {
           list.push(coordLabel);
         }
