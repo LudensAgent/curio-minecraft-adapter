@@ -9,7 +9,7 @@
  */
 
 import type { MinecraftCapabilityDependencies, MinecraftCapabilities } from "./types.ts";
-import { approach, approachVisible, descend, swim } from "./movement.ts";
+import { approach, approachVisible, descend, retreat, swim } from "./movement.ts";
 import { driveVehicle, mountVehicle } from "./vehicle.ts";
 import { glide } from "./flight.ts";
 import { activatePortal, observePortal, traversePortal } from "./portal.ts";
@@ -56,6 +56,8 @@ export type {
   MinecraftCapabilityVec3,
   MinecraftDescendRequest,
   MinecraftDescendResult,
+  MinecraftRetreatRequest,
+  MinecraftRetreatResult,
   MinecraftDriveVehicleRequest,
   MinecraftDriveVehicleResult,
   MinecraftDropFact,
@@ -179,6 +181,7 @@ export function createMinecraftCapabilities(
     approach: (request) => approach(deps, asRequest(request)),
     approachVisible: (request) => approachVisible(deps, asRequest(request)),
     descend: (request) => descend(deps, asRequest(request)),
+    retreat: (request) => retreat(deps, asRequest(request)),
     swim: (request) => swim(deps, asRequest(request)),
     mountVehicle: (request) => mountVehicle(deps, asRequest(request)),
     driveVehicle: (request) => driveVehicle(deps, asRequest(request)),

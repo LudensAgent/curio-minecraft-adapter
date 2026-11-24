@@ -1,0 +1,55 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.retreat.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "fromEntityId": {
+        "type": "string",
+        "description": "optional entity reference to move away from: minecraft:entity:<id> or <id>"
+      },
+      "fromPosition": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "distance": {
+        "type": "number",
+        "minimum": 2,
+        "maximum": 16,
+        "unit": "block"
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 400,
+        "maximum": 15000,
+        "unit": "ms"
+      },
+      "sprint": {
+        "type": "boolean"
+      }
+    },
+    "optional": [
+      "fromEntityId",
+      "fromPosition",
+      "distance",
+      "maxDurationMs",
+      "sprint"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

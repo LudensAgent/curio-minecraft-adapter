@@ -39,6 +39,7 @@ import {
 } from "./perception/snapshot.ts";
 import {
   isBlockVisuallyObserved,
+  isEntityOccludedByTerrain,
   readMinecraftBlocks,
   type MinecraftBlockReadResult,
 } from "./perception/blocks.ts";
@@ -617,6 +618,8 @@ interface ConnectionHandlers {
   readonly breath: () => void;
   readonly entityHurt: (entity?: unknown, source?: unknown) => void;
   readonly entitySpawn: (entity?: unknown) => void;
+  readonly entityMoved: (entity?: unknown) => void;
+  readonly entityUpdate: (entity?: unknown) => void;
   readonly entityGone: (entity?: unknown) => void;
   readonly chat: (username?: unknown, message?: unknown) => void;
   readonly messagestr: (message?: unknown) => void;
@@ -683,6 +686,63 @@ function entityPositionOf(bot: MinecraftSnapshotBotView): MinecraftVec3 | null {
 function selfEntityIdOf(bot: MinecraftSnapshotBotView): number | null {
   const id = finiteOrNull(recordOrNull(bot.entity)?.id);
   return id !== null && Number.isInteger(id) ? id : null;
+}
+
+const ENTITY_APPROACH_ENTER_RADIUS = 6;
+const ENTITY_APPROACH_EXIT_RADIUS = 8;
+const ENTITY_APPROACH_COOLDOWN_MS = 4_000;
+const ENTITY_APPROACH_TRACKER_MAX = 64;
+const ENTITY_APPROACH_MOVE_SCAN_MS = 250;
+const CREEPER_FUSE_VISUAL_MAX_DISTANCE = 12;
+const CREEPER_FUSE_SOUND_MAX_DISTANCE = 10;
+const CREEPER_FUSE_COOLDOWN_MS = 1_500;
+const CREEPER_FUSE_METADATA_INDEX = 16;
+const PLAYER_EYE_HEIGHT = 1.62;
+
+function readBlockNameAt(
+  bot: MinecraftSnapshotBotView,
+  x: number,
+  y: number,
+  z: number
+): string | null {
+  if (typeof bot.blockAt !== "function") return null;
+  try {
+    const block = recordOrNull(bot.blockAt(new Vec3(x, y, z)));
+    return typeof block?.name === "string" && block.name.length > 0 ? block.name : null;
+  } catch {
+    return null;
+  }
+}
+
+function isEntityVisuallyUnoccluded(
+  bot: MinecraftSnapshotBotView,
+  entity: unknown,
+  entityPosition: MinecraftVec3
+): boolean {
+  if (typeof bot.blockAt !== "function") return false;
+  const selfPos = entityPositionOf(bot);
+  if (selfPos === null) return false;
+  const eye = {
+    x: selfPos.x,
+    y: selfPos.y + PLAYER_EYE_HEIGHT,
+    z: selfPos.z,
+  };
+  const entityRecord = recordOrNull(entity);
+  const height = finiteOrNull(entityRecord?.height);
+  return !isEntityOccludedByTerrain(
+    (x, y, z) => readBlockNameAt(bot, x, y, z),
+    eye,
+    entityPosition,
+    height
+  );
+}
+
+function creeperFuseStateOf(entity: unknown): number | null {
+  const rec = recordOrNull(entity);
+  if (rec === null || rec.name !== "creeper") return null;
+  const metadata = rec.metadata;
+  if (!Array.isArray(metadata)) return null;
+  return finiteOrNull(metadata[CREEPER_FUSE_METADATA_INDEX]);
 }
 
 /** Bounded entity fact for events; excludes self, objects and distant entities. */
@@ -931,6 +991,10 @@ export function createMinecraftAdapter(
   let lastOxygen: number | null = null;
   let lastHurtSource: string | null = null;
   let lastHurtAt = 0;
+  let lastApproachMoveScanAt = 0;
+  const approachedEntities = new Map<string, { inside: boolean; lastEmittedAt: number }>();
+  const ignitedCreepers = new Map<string, number>();
+  const lastCreeperSwellState = new Map<string, number>();
   let snapshotSeq = 0;
   const endWaiters = new Set<() => void>();
   // Package-internal wakeups for the Host visibility sampler. The callback
@@ -988,8 +1052,16 @@ export function createMinecraftAdapter(
     }
   }
 
+  function clearProximityTracking(): void {
+    approachedEntities.clear();
+    ignitedCreepers.clear();
+    lastCreeperSwellState.clear();
+    lastApproachMoveScanAt = 0;
+  }
+
   function retireConnection(connection: Connection): void {
     notifyBotLifecycle("detached", connection.bot);
+    clearProximityTracking();
     active = null;
     retiredToken = connection.token;
     sourceEpoch += 1;
@@ -1060,6 +1132,146 @@ export function createMinecraftAdapter(
     resolveEndWaiters();
   }
 
+  function pruneBoundedMap<K, V>(map: Map<K, V>, maxSize: number): void {
+    while (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function maybeRecordEntityApproached(bot: MinecraftSnapshotBotView, entity: unknown): void {
+    const fact = eventEntityFact(bot, entity);
+    if (fact === null || fact.position === null || fact.distance === null) return;
+    const prev = approachedEntities.get(fact.entityId);
+    if (fact.distance > ENTITY_APPROACH_EXIT_RADIUS) {
+      if (prev !== undefined) {
+        approachedEntities.delete(fact.entityId);
+      }
+      return;
+    }
+    if (fact.distance > ENTITY_APPROACH_ENTER_RADIUS) return;
+    if (!isEntityVisuallyUnoccluded(bot, entity, fact.position)) return;
+    const ts = now();
+    if (prev !== undefined && prev.inside && ts - prev.lastEmittedAt < ENTITY_APPROACH_COOLDOWN_MS) {
+      return;
+    }
+    if (prev === undefined) {
+      pruneBoundedMap(approachedEntities, ENTITY_APPROACH_TRACKER_MAX);
+    }
+    approachedEntities.set(fact.entityId, { inside: true, lastEmittedAt: ts });
+    ownerEventSource.record({
+      type: "entity.approached",
+      entity: fact,
+      entityId: fact.entityId,
+      entityName: fact.name,
+      entityType: fact.type,
+      distance: fact.distance,
+      position: fact.position,
+    });
+  }
+
+  function maybeRecordVisualCreeperFuse(bot: MinecraftSnapshotBotView, entity: unknown): void {
+    const fuseState = creeperFuseStateOf(entity);
+    if (fuseState === null) return;
+    const fact = eventEntityFact(bot, entity);
+    if (fact === null) return;
+    const prevState = lastCreeperSwellState.get(fact.entityId);
+    if (prevState === undefined) {
+      pruneBoundedMap(lastCreeperSwellState, ENTITY_APPROACH_TRACKER_MAX);
+    }
+    lastCreeperSwellState.set(fact.entityId, fuseState);
+    if (fuseState <= 0) return;
+    if (
+      fact.position === null ||
+      fact.distance === null ||
+      fact.distance > CREEPER_FUSE_VISUAL_MAX_DISTANCE
+    ) {
+      return;
+    }
+    if (!isEntityVisuallyUnoccluded(bot, entity, fact.position)) return;
+    const ts = now();
+    const lastEmitted = ignitedCreepers.get(fact.entityId);
+    if (lastEmitted !== undefined && ts - lastEmitted < CREEPER_FUSE_COOLDOWN_MS) {
+      return;
+    }
+    if (lastEmitted === undefined) {
+      pruneBoundedMap(ignitedCreepers, ENTITY_APPROACH_TRACKER_MAX);
+    }
+    ignitedCreepers.set(fact.entityId, ts);
+    ownerEventSource.record({
+      type: "entity.fuse",
+      source: "visual",
+      entityId: fact.entityId,
+      entityName: fact.name,
+      position: fact.position,
+      distance: fact.distance,
+    });
+  }
+
+  function maybeRecordSoundCreeperFuse(
+    bot: MinecraftSnapshotBotView,
+    soundName: string,
+    soundPos: MinecraftVec3 | null
+  ): void {
+    if (soundName.replace(/^minecraft:/, "") !== "entity.creeper.primed") return;
+    const selfPos = entityPositionOf(bot);
+    const soundDistance =
+      soundPos !== null && selfPos !== null
+        ? Math.hypot(soundPos.x - selfPos.x, soundPos.y - selfPos.y, soundPos.z - selfPos.z)
+        : null;
+    if (soundDistance !== null && soundDistance > CREEPER_FUSE_SOUND_MAX_DISTANCE) return;
+
+    let matchedId: string | null = null;
+    let matchedPos: MinecraftVec3 | null = soundPos;
+    let matchedDist: number | null = soundDistance;
+    const entities = recordOrNull(bot.entities);
+    if (entities !== null && soundPos !== null) {
+      let bestDelta = 2.5;
+      for (const candidate of Object.values(entities)) {
+        const rec = recordOrNull(candidate);
+        if (rec === null || rec.name !== "creeper") continue;
+        const fact = eventEntityFact(bot, rec);
+        if (fact === null || fact.position === null) continue;
+        // Zero x-ray: only attribute entityId/exact entity coordinates when the creeper is visually unoccluded.
+        if (!isEntityVisuallyUnoccluded(bot, rec, fact.position)) continue;
+        const delta = Math.hypot(
+          fact.position.x - soundPos.x,
+          fact.position.y - soundPos.y,
+          fact.position.z - soundPos.z
+        );
+        if (delta <= bestDelta) {
+          bestDelta = delta;
+          matchedId = fact.entityId;
+          matchedPos = fact.position;
+          matchedDist = fact.distance;
+        }
+      }
+    }
+
+    const ts = now();
+    const dedupeKey = matchedId ?? "sound";
+    const lastEmitted = ignitedCreepers.get(dedupeKey);
+    if (lastEmitted !== undefined && ts - lastEmitted < CREEPER_FUSE_COOLDOWN_MS) return;
+    if (matchedId === null) {
+      for (const emittedAt of ignitedCreepers.values()) {
+        if (ts - emittedAt < CREEPER_FUSE_COOLDOWN_MS) return;
+      }
+    }
+    if (lastEmitted === undefined) {
+      pruneBoundedMap(ignitedCreepers, ENTITY_APPROACH_TRACKER_MAX);
+    }
+    ignitedCreepers.set(dedupeKey, ts);
+    ownerEventSource.record({
+      type: "entity.fuse",
+      source: "sound",
+      entityId: matchedId,
+      entityName: "creeper",
+      position: matchedPos,
+      distance: matchedDist,
+    });
+  }
+
   function createConnection(bot: MinecraftOwnedBot): Connection {
     const token = {};
     const connection: Connection = {
@@ -1093,6 +1305,7 @@ export function createMinecraftAdapter(
             previous !== UNKNOWN_DIMENSION &&
             observedDimension !== previous
           ) {
+            clearProximityTracking();
             actionRuntime.abortActive(
               "environment_changed",
               "the dimension changed during an action"
@@ -1184,6 +1397,7 @@ export function createMinecraftAdapter(
           lastOxygen = null;
           lastHurtSource = null;
           lastHurtAt = 0;
+          clearProximityTracking();
           ownerEventSource.record({
             type: "player.respawned",
             dimension: observedDimension,
@@ -1279,9 +1493,25 @@ export function createMinecraftAdapter(
           if (!isActive(connection) || state !== "ready") return;
           const fact = eventEntityFact(bot, entity);
           if (fact !== null) ownerEventSource.record({ type: "entity.spawned", entity: fact });
+          maybeRecordEntityApproached(bot, entity);
+        },
+        entityMoved: (entity?: unknown) => {
+          if (!isActive(connection) || state !== "ready") return;
+          maybeRecordEntityApproached(bot, entity);
+        },
+        entityUpdate: (entity?: unknown) => {
+          if (!isActive(connection) || state !== "ready") return;
+          maybeRecordVisualCreeperFuse(bot, entity);
         },
         entityGone: (entity?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;
+          const rawId = finiteOrNull(recordOrNull(entity)?.id);
+          if (rawId !== null && Number.isInteger(rawId)) {
+            const key = String(rawId);
+            approachedEntities.delete(key);
+            ignitedCreepers.delete(key);
+            lastCreeperSwellState.delete(key);
+          }
           const fact = eventEntityFact(bot, entity);
           if (fact !== null) ownerEventSource.record({ type: "entity.removed", entity: fact });
         },
@@ -1309,6 +1539,16 @@ export function createMinecraftAdapter(
         },
         move: () => {
           if (!isActive(connection) || state !== "ready") return;
+          const ts = now();
+          if (ts - lastApproachMoveScanAt >= ENTITY_APPROACH_MOVE_SCAN_MS) {
+            lastApproachMoveScanAt = ts;
+            const entities = recordOrNull(bot.entities);
+            if (entities !== null) {
+              for (const candidate of Object.values(entities)) {
+                maybeRecordEntityApproached(bot, candidate);
+              }
+            }
+          }
           for (const listener of visibilityPoseListeners) {
             try {
               listener();
@@ -1350,6 +1590,7 @@ export function createMinecraftAdapter(
               // A protocol sound must not break the SDK event path.
             }
           }
+          maybeRecordSoundCreeperFuse(bot, name, signal.position);
         },
         worldEvent: (packet) => {
           if (!isActive(connection) || state !== "ready") return;
@@ -1404,6 +1645,8 @@ export function createMinecraftAdapter(
     connection.bot.on("breath", connection.handlers.breath);
     connection.bot.on("entityHurt", connection.handlers.entityHurt);
     connection.bot.on("entitySpawn", connection.handlers.entitySpawn);
+    connection.bot.on("entityMoved", connection.handlers.entityMoved);
+    connection.bot.on("entityUpdate", connection.handlers.entityUpdate);
     connection.bot.on("entityGone", connection.handlers.entityGone);
     connection.bot.on("chat", connection.handlers.chat);
     connection.bot.on("messagestr", connection.handlers.messagestr);

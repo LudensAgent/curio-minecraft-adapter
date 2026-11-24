@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "move.retreat",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Move away horizontally from a caller-supplied entity id or position up to a bounded distance using look and control primitives, stopping on arrival, lava/cliff hazard, wall, timeout, or cancellation. Compatible with reflex $event bindings; never triggers itself or chooses a goal.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.move.retreat.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.move.retreat.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.retreat",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/retreat",
+    "implementationId": "minecraft.base.retreat",
+    "implementationVersion": "1.0.0"
+  }
+}

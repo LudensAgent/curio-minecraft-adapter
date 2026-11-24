@@ -593,3 +593,145 @@ test("player.death carries observed factual context and clears stale hurt source
   bot.emit("end");
   await closing;
 });
+
+test("entity.approached emits for visible close-range mobs, suppresses occluded mobs, and applies hysteresis/cooldown", async () => {
+  let clockMs = NOW;
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => clockMs });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  let wallAtX2 = true;
+  Object.assign(bot, {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      if (wallAtX2 && Math.floor(pos.x) === 2 && Math.floor(pos.z) === 0 && Math.floor(pos.y) >= 64 && Math.floor(pos.y) <= 66) {
+        return { name: "stone" };
+      }
+      return { name: "air" };
+    },
+  });
+
+  const creeper = {
+    id: 42,
+    name: "creeper",
+    type: "hostile",
+    height: 1.7,
+    position: { x: 4.5, y: 64, z: 0.5 },
+  };
+  // Behind a stone wall -> zero x-ray: no entity.approached emitted.
+  bot.emit("entityMoved", creeper);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 0);
+
+  // Wall removed -> visible at 4.0 blocks -> emits high-urgency entity.approached with flat reflex fields.
+  wallAtX2 = false;
+  bot.emit("entityMoved", creeper);
+  const approached = source.events.filter((e) => e.facts.type === "entity.approached");
+  assert.equal(approached.length, 1);
+  assert.equal(approached[0]?.facts.type === "entity.approached" && approached[0].facts.entityId, "42");
+  assert.equal(approached[0]?.facts.type === "entity.approached" && approached[0].facts.entityName, "creeper");
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const signal = normalizer.normalize(approached[0]!);
+  assert.ok(signal && !Array.isArray(signal));
+  assert.equal(signal.urgency, "high");
+  assert.equal(signal.handlingHint, "fast_wakeup");
+  assert.equal(signal.coalesceKey, "entity.approached:42");
+
+  // Within cooldown -> suppressed.
+  clockMs += 1_000;
+  bot.emit("entityMoved", creeper);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 1);
+
+  // Moves outside exit radius (> 8m) then re-enters -> re-armed even before cooldown expires.
+  bot.emit("entityMoved", { ...creeper, position: { x: 10.5, y: 64, z: 0.5 } });
+  bot.emit("entityMoved", { ...creeper, position: { x: 3.5, y: 64, z: 0.5 } });
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 2);
+
+  // Cleanup on entityGone removes tracker entry.
+  bot.emit("entityGone", creeper);
+  bot.emit("entityMoved", { ...creeper, position: { x: 3.5, y: 64, z: 0.5 } });
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 3);
+
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});
+
+test("entity.fuse emits on visible creeper swelling and audible entity.creeper.primed sound with deduplication", async () => {
+  let clockMs = NOW;
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => clockMs });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  let wallBetween = true;
+  const creeper: Record<string, unknown> = {
+    id: 77,
+    name: "creeper",
+    type: "hostile",
+    height: 1.7,
+    position: { x: 4.5, y: 64, z: 0.5 },
+    metadata: new Array(17).fill(null),
+  };
+  (creeper.metadata as unknown[])[16] = 1;
+  Object.assign(bot, {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    entities: { 77: creeper },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      if (wallBetween && Math.floor(pos.x) === 2 && Math.floor(pos.z) === 0 && Math.floor(pos.y) >= 64 && Math.floor(pos.y) <= 66) {
+        return { name: "stone" };
+      }
+      return { name: "air" };
+    },
+  });
+
+  // Occluded creeper metadata update does NOT emit visual fuse (zero x-ray).
+  bot.emit("entityUpdate", creeper);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.fuse").length, 0);
+
+  // Audible entity.creeper.primed sound DOES emit even around a wall (sound is audible),
+  // but MUST NOT leak occluded entityId from bot.entities (zero x-ray).
+  bot.emit("soundEffectHeard", "minecraft:entity.creeper.primed", { x: 4.5, y: 64, z: 0.5 }, 1, 0.5);
+  const fuseEvents = () => source.events.filter((e) => e.facts.type === "entity.fuse");
+  assert.equal(fuseEvents().length, 1);
+  const firstFuse = fuseEvents()[0]?.facts;
+  assert.equal(firstFuse?.type === "entity.fuse" && firstFuse.source, "sound");
+  assert.equal(firstFuse?.type === "entity.fuse" && firstFuse.entityId, null);
+
+  // Distant (>10m) sound is ignored.
+  clockMs += 2_000;
+  bot.emit("soundEffectHeard", "minecraft:entity.creeper.primed", { x: 20.5, y: 64, z: 0.5 }, 1, 0.5);
+  assert.equal(fuseEvents().length, 1);
+
+  // When unoccluded, audible sound correlates the visible creeper entityId and deduplicates visual update within 1500ms.
+  wallBetween = false;
+  bot.emit("soundEffectHeard", "minecraft:entity.creeper.primed", { x: 4.5, y: 64, z: 0.5 }, 1, 0.5);
+  assert.equal(fuseEvents().length, 2);
+  const visibleSoundFuse = fuseEvents()[1]?.facts;
+  assert.equal(visibleSoundFuse?.type === "entity.fuse" && visibleSoundFuse.source, "sound");
+  assert.equal(visibleSoundFuse?.type === "entity.fuse" && visibleSoundFuse.entityId, "77");
+  bot.emit("entityUpdate", creeper);
+  assert.equal(fuseEvents().length, 2);
+
+  // After cooldown and defuse -> re-ignition emits visual fuse with high urgency.
+  (creeper.metadata as unknown[])[16] = -1;
+  bot.emit("entityUpdate", creeper);
+  clockMs += 2_000;
+  (creeper.metadata as unknown[])[16] = 1;
+  bot.emit("entityUpdate", creeper);
+  assert.equal(fuseEvents().length, 3);
+  const visualFuse = fuseEvents()[2]?.facts;
+  assert.equal(visualFuse?.type === "entity.fuse" && visualFuse.source, "visual");
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const signal = normalizer.normalize(fuseEvents()[2]!);
+  assert.ok(signal && !Array.isArray(signal));
+  assert.equal(signal.urgency, "high");
+  assert.equal(signal.handlingHint, "fast_wakeup");
+  assert.equal(signal.coalesceKey, "entity.fuse:77");
+
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});

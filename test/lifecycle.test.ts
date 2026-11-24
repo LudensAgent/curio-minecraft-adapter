@@ -53,6 +53,8 @@ const EXPECTED_MANIFEST = {
     "connection.dimension_changed",
     "entity.spawned",
     "entity.removed",
+    "entity.approached",
+    "entity.fuse",
     "player.health_changed",
     "player.hurt",
     "player.death",

@@ -238,6 +238,33 @@ export interface MinecraftDescendResult extends MinecraftCapabilityResultBase {
   readonly landingCell: MinecraftBlockPosition | null;
 }
 
+/* ------------------------------------------------------------------- retreat */
+
+export interface MinecraftRetreatRequest {
+  /** Optional observed entity id to move away from. */
+  readonly fromEntityId?: number;
+  /** Optional explicit 3D origin position to move away from. */
+  readonly fromPosition?: MinecraftCapabilityVec3;
+  /** Requested horizontal separation distance in blocks (2-16, default 6). */
+  readonly distance?: number;
+  /** Maximum wall-clock duration in milliseconds (400-15000, default 4000). */
+  readonly maxDurationMs?: number;
+  /** Whether to sprint during the retreat step (default true). */
+  readonly sprint?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftRetreatResult extends MinecraftCapabilityResultBase {
+  readonly fromEntityId: number | null;
+  readonly fromPosition: MinecraftCapabilityVec3 | null;
+  readonly targetDistance: number;
+  readonly startPosition: MinecraftCapabilityVec3 | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly onGround: boolean | null;
+  readonly distanceAchieved: number | null;
+  readonly distanceFromOrigin: number | null;
+}
+
 /* ---------------------------------------------------------------------- swim */
 
 export type MinecraftSwimMode = "water_point" | "dry_shore" | "surface";
@@ -895,6 +922,7 @@ export interface MinecraftCapabilities {
     request: MinecraftApproachRequest
   ) => Promise<MinecraftApproachResult>;
   readonly descend: (request: MinecraftDescendRequest) => Promise<MinecraftDescendResult>;
+  readonly retreat: (request: MinecraftRetreatRequest) => Promise<MinecraftRetreatResult>;
   readonly swim: (request: MinecraftSwimRequest) => Promise<MinecraftSwimResult>;
   readonly mountVehicle: (request: MinecraftMountVehicleRequest) => Promise<MinecraftVehicleResult>;
   readonly driveVehicle: (request: MinecraftDriveVehicleRequest) => Promise<MinecraftDriveVehicleResult>;

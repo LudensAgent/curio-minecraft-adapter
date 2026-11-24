@@ -1,0 +1,72 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.move.retreat.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "distanceAchieved": {
+        "type": "number"
+      },
+      "distanceFromOrigin": {
+        "type": "number"
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "stopReason",
+      "summary",
+      "position",
+      "distanceAchieved",
+      "distanceFromOrigin"
+    ]
+  }
+}

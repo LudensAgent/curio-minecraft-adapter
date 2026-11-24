@@ -702,6 +702,52 @@ function readDescendInput(
   };
 }
 
+interface RetreatInput {
+  readonly fromEntityId?: number;
+  readonly fromPosition?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly distance?: number;
+  readonly maxDurationMs?: number;
+  readonly sprint?: boolean;
+}
+
+function readRetreatInput(
+  inputs: Readonly<Record<string, unknown>>
+): RetreatInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["fromEntityId", "fromPosition", "distance", "maxDurationMs", "sprint"],
+    []
+  );
+  if (raw.fromEntityId === undefined && raw.fromPosition === undefined) {
+    inputFail("inputs", "fromEntityId or fromPosition is required");
+  }
+  return {
+    ...(raw.fromEntityId === undefined
+      ? {}
+      : { fromEntityId: readEntityId(raw.fromEntityId, "inputs.fromEntityId") }),
+    ...(raw.fromPosition === undefined
+      ? {}
+      : { fromPosition: readVec3(raw.fromPosition, "inputs.fromPosition") }),
+    ...(raw.distance === undefined
+      ? {}
+      : { distance: readFiniteNumber(raw.distance, "inputs.distance", 2, 16) }),
+    ...(raw.maxDurationMs === undefined
+      ? {}
+      : {
+          maxDurationMs: readInteger(
+            raw.maxDurationMs,
+            "inputs.maxDurationMs",
+            400,
+            15_000
+          ),
+        }),
+    ...(raw.sprint === undefined
+      ? {}
+      : { sprint: readOptionalBoolean(raw.sprint, "inputs.sprint") }),
+  };
+}
+
 interface SwimInput {
   readonly mode: string;
   readonly target?: { readonly x: number; readonly y: number; readonly z: number };
@@ -2070,6 +2116,57 @@ export function createCapabilityTemplates(
             ...(result.landingCell === null
               ? {}
               : { landingCell: result.landingCell }),
+          },
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/retreat",
+      implementationId: "minecraft.base.retreat",
+      operationName: "Retreat horizontally away from an entity or position",
+      noun: "retreat",
+      seam: "capabilities",
+      preconditions: [
+        "at least one of fromEntityId or fromPosition is caller-supplied",
+        "the body is online and its position is measurable",
+      ],
+      inputConstraints: {
+        fromEntityId: "optional entity id (compatible with reflex $event payload.entityId)",
+        fromPosition: "optional {x,y,z} position (compatible with reflex $event payload.position)",
+        distance: "2–16 blocks (default 6)",
+        maxDurationMs: "400–15000 ms (default 4000)",
+        sprint: "boolean (default true)",
+      },
+      evidence: [
+        "the measured start/end position, distance achieved, and distance from origin",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readRetreatInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).retreat({
+          ...(input.fromEntityId === undefined
+            ? {}
+            : { fromEntityId: input.fromEntityId }),
+          ...(input.fromPosition === undefined
+            ? {}
+            : { fromPosition: input.fromPosition }),
+          ...(input.distance === undefined ? {} : { distance: input.distance }),
+          ...(input.maxDurationMs === undefined
+            ? {}
+            : { maxDurationMs: input.maxDurationMs }),
+          ...(input.sprint === undefined ? {} : { sprint: input.sprint }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            ...selfPosition(result),
+            ...(result.distanceAchieved === null
+              ? {}
+              : { distanceAchieved: result.distanceAchieved }),
+            ...(result.distanceFromOrigin === null
+              ? {}
+              : { distanceFromOrigin: result.distanceFromOrigin }),
           },
         };
       },

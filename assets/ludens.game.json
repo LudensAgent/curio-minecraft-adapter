@@ -834,6 +834,16 @@
         "path": "contracts/minecraft-java-1.20.1/glide.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.move.retreat.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/retreat.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.move.retreat.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/retreat.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.move.step.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/move-step.input.contract.json"
@@ -1216,6 +1226,14 @@
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/glide",
           "implementationId": "minecraft.base.glide",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/retreat.skill.json",
+          "skillId": "move.retreat",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/retreat",
+          "implementationId": "minecraft.base.retreat",
           "implementationVersion": "1.0.0"
         },
         {
@@ -1689,6 +1707,16 @@
         "bytes": 1128
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/retreat.input.contract.json",
+        "sha256": "sha256:7fd8afd133cef0c771ead76030d34f3232d25e232c0b571092fd7bbdc12e0b0e",
+        "bytes": 1082
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/retreat.output.contract.json",
+        "sha256": "sha256:a6f5454a723d7e41a43a1a491f5ae410c7e9e58e89cc8e16b411e964628864ce",
+        "bytes": 1306
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
         "sha256": "sha256:f876c899c9871dd45833d865be25ccf05ff27539fee2188553de6786f65c7aa6",
         "bytes": 1082
@@ -2132,6 +2160,11 @@
         "path": "skills/base/respawn.skill.json",
         "sha256": "sha256:dba7016144a12a1781c0a21a55e254d1872a2334399bfa5ffe20aa0c85c94d9d",
         "bytes": 1044
+      },
+      {
+        "path": "skills/base/retreat.skill.json",
+        "sha256": "sha256:e8317debff5fb8b61a35ddea0f73af493850a15ca14ec133a7d643eae235a907",
+        "bytes": 1168
       },
       {
         "path": "skills/base/spatial-query.skill.json",

@@ -1306,6 +1306,8 @@ class Host implements MinecraftAdapterHost {
       if (
         type === "player.hurt" ||
         type === "player.death" ||
+        type === "entity.approached" ||
+        type === "entity.fuse" ||
         isUrgentHealthDrop ||
         type === "connection.spawned" ||
         type === "connection.ended" ||

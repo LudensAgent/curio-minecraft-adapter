@@ -307,7 +307,7 @@ test("every committed contract parses under the constraint DSL", async () => {
   const manifest = await readJson<{
     assets: { contracts: Array<{ id: string; version: string; path: string }> };
   }>("assets/ludens.game.json");
-  assert.equal(manifest.assets.contracts.length, 88);
+  assert.equal(manifest.assets.contracts.length, 90);
   for (const asset of manifest.assets.contracts) {
     const value = await readJson(`assets/${asset.path}`);
     assert.doesNotThrow(
@@ -319,7 +319,7 @@ test("every committed contract parses under the constraint DSL", async () => {
       asset.path
     );
   }
-  assert.equal(assets.declarations.length, 44);
+  assert.equal(assets.declarations.length, 45);
 });
 
 test("every Base template enforces its contract constraints", async () => {

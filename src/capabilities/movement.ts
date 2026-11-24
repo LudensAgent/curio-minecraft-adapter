@@ -18,6 +18,8 @@ import type {
   MinecraftCapabilityVec3,
   MinecraftDescendRequest,
   MinecraftDescendResult,
+  MinecraftRetreatRequest,
+  MinecraftRetreatResult,
   MinecraftSwimRequest,
   MinecraftSwimResult,
 } from "./types.ts";
@@ -841,6 +843,694 @@ export async function descend(
       dispatched ? "internal_error" : "invalid_input",
       error instanceof Error ? error.message : String(error),
       { startPosition: before === null ? null : feetOf(before), position: null, onGround: null },
+      before
+    );
+  }
+}
+
+/* ------------------------------------------------------------------- retreat */
+
+const DEFAULT_RETREAT_DISTANCE = 6;
+const MIN_RETREAT_DISTANCE = 2;
+const MAX_RETREAT_DISTANCE = 16;
+const DEFAULT_RETREAT_MAX_DURATION_MS = 4_000;
+const MIN_RETREAT_MAX_DURATION_MS = 400;
+const MAX_RETREAT_MAX_DURATION_MS = 15_000;
+const MAX_RETREAT_BURSTS = 5;
+const RETREAT_FAN_RADIANS = [
+  0,
+  (35 * Math.PI) / 180,
+  (-35 * Math.PI) / 180,
+  (70 * Math.PI) / 180,
+  (-70 * Math.PI) / 180,
+  (110 * Math.PI) / 180,
+  (-110 * Math.PI) / 180,
+] as const;
+
+const MAX_DRY_FLAT_PREFER_OFFSET_RAD = (75 * Math.PI) / 180;
+
+interface RetreatHeadingChoice {
+  readonly yaw: number;
+  readonly needsJump: boolean;
+}
+
+function chooseRetreatHeading(
+  deps: MinecraftCapabilityDependencies,
+  feet: MinecraftCapabilityVec3,
+  awayYaw: number,
+  allowFullTurn: boolean,
+  options: {
+    readonly inWater: boolean;
+    readonly avoidYaw?: number;
+  }
+): RetreatHeadingChoice | null {
+  const offsets: readonly number[] = allowFullTurn
+    ? [...RETREAT_FAN_RADIANS, Math.PI]
+    : RETREAT_FAN_RADIANS;
+  const feetY = Math.floor(feet.y + 0.05);
+  const selfCellX = Math.floor(feet.x);
+  const selfCellZ = Math.floor(feet.z);
+  const candidates = offsets.map((offset) => {
+    const yaw = awayYaw + offset;
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    let stepX = Math.floor(feet.x + fx * 1.15);
+    let stepZ = Math.floor(feet.z + fz * 1.15);
+    if (stepX === selfCellX && stepZ === selfCellZ) {
+      stepX = Math.floor(feet.x + fx * 1.5);
+      stepZ = Math.floor(feet.z + fz * 1.5);
+    }
+    return { yaw, offset, stepX, stepZ };
+  });
+
+  // Read at most 4 vertical cells per candidate (<= 32 total, matching MAX_BLOCK_READS).
+  const probeCells: MinecraftBlockPosition[] = [];
+  for (const candidate of candidates) {
+    probeCells.push(
+      { x: candidate.stepX, y: feetY - 1, z: candidate.stepZ },
+      { x: candidate.stepX, y: feetY, z: candidate.stepZ },
+      { x: candidate.stepX, y: feetY + 1, z: candidate.stepZ },
+      { x: candidate.stepX, y: feetY + 2, z: candidate.stepZ }
+    );
+  }
+  const facts = deps.body.readBlocks(probeCells).facts;
+
+  const picks: {
+    nearDryFlat: RetreatHeadingChoice | null;
+    wideDryFlat: RetreatHeadingChoice | null;
+    dryStepUp: RetreatHeadingChoice | null;
+    water: RetreatHeadingChoice | null;
+    avoided: RetreatHeadingChoice | null;
+  } = {
+    nearDryFlat: null,
+    wideDryFlat: null,
+    dryStepUp: null,
+    water: null,
+    avoided: null,
+  };
+
+  const isAvoided = (yaw: number): boolean =>
+    options.avoidYaw !== undefined &&
+    Math.abs(angleDelta(yaw, options.avoidYaw)) < 0.25;
+
+  const recordCandidate = (
+    tier: "nearDryFlat" | "wideDryFlat" | "dryStepUp" | "water",
+    choice: RetreatHeadingChoice
+  ): void => {
+    if (isAvoided(choice.yaw)) {
+      if (picks.avoided === null) {
+        picks.avoided = { yaw: choice.yaw, needsJump: true };
+      }
+      return;
+    }
+    if (picks[tier] === null) {
+      picks[tier] = choice;
+    }
+  };
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i]!;
+    const base = i * 4;
+    const below = facts[base];
+    const atFeet = facts[base + 1];
+    const atHead = facts[base + 2];
+    const aboveHead = facts[base + 3];
+    if (
+      isLavaBlock(below) ||
+      isLavaBlock(atFeet) ||
+      isLavaBlock(atHead) ||
+      isLavaBlock(aboveHead)
+    ) {
+      continue;
+    }
+    const isNear = Math.abs(candidate.offset) <= MAX_DRY_FLAT_PREFER_OFFSET_RAD;
+    if (isPassableBlock(atFeet) && isPassableBlock(atHead)) {
+      const feetWater = isWaterBlock(atFeet);
+      if (isSupportBlock(below)) {
+        if (feetWater) {
+          recordCandidate("water", { yaw: candidate.yaw, needsJump: true });
+        } else {
+          recordCandidate(isNear ? "nearDryFlat" : "wideDryFlat", {
+            yaw: candidate.yaw,
+            needsJump: options.inWater,
+          });
+        }
+        continue;
+      }
+      if (isWaterBlock(below)) {
+        recordCandidate("water", { yaw: candidate.yaw, needsJump: true });
+        continue;
+      }
+      // Allow a bounded 1-block drop only when the block two below is solid or water.
+      const dropCheck = deps.body.readBlocks([
+        { x: candidate.stepX, y: feetY - 2, z: candidate.stepZ },
+      ]).facts[0];
+      if (!isLavaBlock(dropCheck)) {
+        if (isSupportBlock(dropCheck) && !feetWater) {
+          recordCandidate(isNear ? "nearDryFlat" : "wideDryFlat", {
+            yaw: candidate.yaw,
+            needsJump: options.inWater,
+          });
+        } else if (isWaterBlock(dropCheck) || (feetWater && isSupportBlock(dropCheck))) {
+          recordCandidate("water", { yaw: candidate.yaw, needsJump: true });
+        }
+      }
+      continue;
+    }
+    // 1-block dry step-up when feet cell is solid with clear headroom above.
+    if (
+      isSupportBlock(atFeet) &&
+      !isWaterBlock(atHead) &&
+      isPassableBlock(atHead) &&
+      isPassableBlock(aboveHead)
+    ) {
+      recordCandidate("dryStepUp", { yaw: candidate.yaw, needsJump: true });
+    }
+  }
+
+  const chosen =
+    picks.nearDryFlat ??
+    picks.dryStepUp ??
+    picks.wideDryFlat ??
+    picks.water ??
+    picks.avoided;
+  if (chosen === null || chosen.needsJump) {
+    return chosen;
+  }
+
+  // Look ahead to the second block along a flat dry heading so a 1-block step
+  // reached mid-burst triggers a jump instead of slamming into the ledge.
+  const fx = -Math.sin(chosen.yaw);
+  const fz = -Math.cos(chosen.yaw);
+  const farX = Math.floor(feet.x + fx * 2.15);
+  const farZ = Math.floor(feet.z + fz * 2.15);
+  const farFacts = deps.body.readBlocks([
+    { x: farX, y: feetY, z: farZ },
+    { x: farX, y: feetY + 1, z: farZ },
+    { x: farX, y: feetY + 2, z: farZ },
+  ]).facts;
+  const farFeet = farFacts[0];
+  const farHead = farFacts[1];
+  const farAbove = farFacts[2];
+  if (
+    !isLavaBlock(farFeet) &&
+    !isLavaBlock(farHead) &&
+    !isLavaBlock(farAbove) &&
+    isSupportBlock(farFeet) &&
+    !isWaterBlock(farHead) &&
+    isPassableBlock(farHead) &&
+    isPassableBlock(farAbove)
+  ) {
+    return { yaw: chosen.yaw, needsJump: true };
+  }
+  return chosen;
+}
+
+/**
+ * Bounded horizontal retreat away from a caller-supplied entity id or position.
+ * Uses only bounded B05 look/pressKeys primitives and fresh snapshot readbacks;
+ * never chooses a new goal, attacks, digs, places blocks, or self-triggers.
+ */
+export async function retreat(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftRetreatRequest
+): Promise<MinecraftRetreatResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  const actions: MinecraftCapabilityActionRef[] = [];
+  const diagnostics: string[] = [];
+  let before: MinecraftObservationSnapshot | null = null;
+  let beforeId: string | null = null;
+  let targetDistance = DEFAULT_RETREAT_DISTANCE;
+  let resolvedEntityId: number | null = null;
+  let resolvedOrigin: MinecraftCapabilityVec3 | null = null;
+
+  const finish = (
+    status: MinecraftCapabilityStatus,
+    stopReason: string | null,
+    summary: string,
+    measured: {
+      readonly startPosition: MinecraftCapabilityVec3 | null;
+      readonly position: MinecraftCapabilityVec3 | null;
+      readonly onGround: boolean | null;
+      readonly distanceAchieved: number | null;
+      readonly distanceFromOrigin: number | null;
+    },
+    after: MinecraftObservationSnapshot | null
+  ): MinecraftRetreatResult =>
+    Object.freeze({
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary,
+        beforeCaptureId: beforeId,
+        afterCaptureId: after?.captureId ?? null,
+        actions,
+        diagnostics,
+      }),
+      fromEntityId: resolvedEntityId,
+      fromPosition: resolvedOrigin === null ? null : Object.freeze({ ...resolvedOrigin }),
+      targetDistance,
+      startPosition:
+        measured.startPosition === null ? null : Object.freeze({ ...measured.startPosition }),
+      position: measured.position === null ? null : Object.freeze({ ...measured.position }),
+      onGround: measured.onGround,
+      distanceAchieved: measured.distanceAchieved,
+      distanceFromOrigin: measured.distanceFromOrigin,
+    });
+
+  try {
+    before = deps.body.captureSnapshot();
+    beforeId = before.captureId;
+    if (request.fromEntityId === undefined && request.fromPosition === undefined) {
+      throw new TypeError("fromEntityId or fromPosition is required");
+    }
+    if (request.fromEntityId !== undefined) {
+      if (!Number.isInteger(request.fromEntityId)) {
+        throw new TypeError("fromEntityId must be an integer");
+      }
+      resolvedEntityId = request.fromEntityId;
+    }
+    if (request.fromPosition !== undefined) {
+      assertFiniteVec3(request.fromPosition, "fromPosition");
+    }
+    targetDistance = boundedNumber(
+      request.distance,
+      "distance",
+      MIN_RETREAT_DISTANCE,
+      MAX_RETREAT_DISTANCE,
+      DEFAULT_RETREAT_DISTANCE
+    );
+    const maxDurationMs = boundedInteger(
+      request.maxDurationMs,
+      "maxDurationMs",
+      MIN_RETREAT_MAX_DURATION_MS,
+      MAX_RETREAT_MAX_DURATION_MS,
+      DEFAULT_RETREAT_MAX_DURATION_MS
+    );
+    if (request.sprint !== undefined && typeof request.sprint !== "boolean") {
+      throw new TypeError("sprint must be a boolean");
+    }
+    const sprint = request.sprint ?? true;
+
+    const start = feetOf(before);
+    if (before.onlineState !== "online" || start === null) {
+      return finish(
+        "blocked",
+        "self_position_unknown",
+        "retreat cannot start without an online measured self position",
+        {
+          startPosition: null,
+          position: null,
+          onGround: null,
+          distanceAchieved: null,
+          distanceFromOrigin: null,
+        },
+        before
+      );
+    }
+
+    const resolveOriginFrom = (
+      snap: MinecraftObservationSnapshot
+    ): MinecraftCapabilityVec3 | null => {
+      if (resolvedEntityId !== null) {
+        const entity = entityById(snap, resolvedEntityId);
+        if (entity?.position !== null && entity?.position !== undefined) {
+          return entity.position;
+        }
+      }
+      return request.fromPosition ?? null;
+    };
+
+    resolvedOrigin = resolveOriginFrom(before);
+    if (resolvedOrigin === null) {
+      return finish(
+        "blocked",
+        "origin_not_observed",
+        `entity ${resolvedEntityId} is not observed in the current snapshot and no fromPosition fallback was provided`,
+        {
+          startPosition: start,
+          position: start,
+          onGround: onGroundOf(before),
+          distanceAchieved: 0,
+          distanceFromOrigin: null,
+        },
+        before
+      );
+    }
+    const entityBefore =
+      resolvedEntityId !== null ? entityById(before, resolvedEntityId) : null;
+    if (
+      resolvedEntityId !== null &&
+      (entityBefore === null || entityBefore.position === null)
+    ) {
+      diagnostics.push("entity_not_observed_using_from_position");
+    }
+
+    const measureSnapshot = (
+      snap: MinecraftObservationSnapshot,
+      origin: MinecraftCapabilityVec3
+    ): {
+      readonly measurable: boolean;
+      readonly startPosition: MinecraftCapabilityVec3;
+      readonly position: MinecraftCapabilityVec3 | null;
+      readonly onGround: boolean | null;
+      readonly distanceAchieved: number | null;
+      readonly distanceFromOrigin: number | null;
+    } => {
+      const pos = snap.onlineState === "online" ? feetOf(snap) : null;
+      if (pos === null) {
+        return {
+          measurable: false,
+          startPosition: start,
+          position: null,
+          onGround: null,
+          distanceAchieved: null,
+          distanceFromOrigin: null,
+        };
+      }
+      return {
+        measurable: true,
+        startPosition: start,
+        position: pos,
+        onGround: onGroundOf(snap),
+        distanceAchieved: horizontalDistance(start, pos),
+        distanceFromOrigin: horizontalDistance(pos, origin),
+      };
+    };
+
+    const initialSeparation = horizontalDistance(start, resolvedOrigin);
+    if (initialSeparation >= targetDistance) {
+      return finish(
+        "completed",
+        null,
+        `already ${initialSeparation.toFixed(1)} blocks from retreat origin (requested ${targetDistance} blocks)`,
+        {
+          startPosition: start,
+          position: start,
+          onGround: onGroundOf(before),
+          distanceAchieved: 0,
+          distanceFromOrigin: initialSeparation,
+        },
+        before
+      );
+    }
+
+    const deadline = context.now() + maxDurationMs;
+    let currentSnap: MinecraftObservationSnapshot = before;
+    let currentPos: MinecraftCapabilityVec3 = start;
+    let currentOrigin: MinecraftCapabilityVec3 = resolvedOrigin;
+    let stalledBursts = 0;
+    let stalledYaw: number | undefined;
+
+    for (let burst = 0; burst < MAX_RETREAT_BURSTS; burst += 1) {
+      const preBlocker = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+      if (preBlocker !== null) {
+        const achieved = horizontalDistance(start, currentPos);
+        const sep = horizontalDistance(currentPos, currentOrigin);
+        const status: MinecraftCapabilityStatus =
+          preBlocker.stopReason === "timeout"
+            ? actions.length > 0
+              ? "partial"
+              : "blocked"
+            : preBlocker.status;
+        return finish(
+          status,
+          preBlocker.stopReason,
+          `retreat stopped before burst ${burst + 1}: ${preBlocker.stopReason}`,
+          {
+            startPosition: start,
+            position: currentPos,
+            onGround: onGroundOf(currentSnap),
+            distanceAchieved: achieved,
+            distanceFromOrigin: sep,
+          },
+          currentSnap
+        );
+      }
+
+      const separationNow = horizontalDistance(currentPos, currentOrigin);
+      const allowFullTurn = separationNow < 0.05;
+      const awayYaw = allowFullTurn ? 0 : yawToward(currentOrigin, currentPos);
+      const inWaterNow = booleanValue(currentSnap, "self.in_water") === true;
+      const heading = chooseRetreatHeading(deps, currentPos, awayYaw, allowFullTurn, {
+        inWater: inWaterNow,
+        ...(stalledYaw === undefined ? {} : { avoidYaw: stalledYaw }),
+      });
+      if (heading === null) {
+        const achieved = horizontalDistance(start, currentPos);
+        return finish(
+          actions.length > 0 ? "partial" : "blocked",
+          "retreat_path_blocked",
+          "no unobstructed non-lava retreat heading was observed",
+          {
+            startPosition: start,
+            position: currentPos,
+            onGround: onGroundOf(currentSnap),
+            distanceAchieved: achieved,
+            distanceFromOrigin: separationNow,
+          },
+          currentSnap
+        );
+      }
+
+      const look = await deps.body.actions.look({
+        yaw: heading.yaw,
+        pitch: 0,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(look));
+      const postLook = dispatchBlocker(context, request.signal, deadline, true);
+      if (postLook !== null) {
+        const latest = deps.body.captureSnapshot();
+        const measured = measureSnapshot(latest, currentOrigin);
+        if (!measured.measurable && postLook.status !== "cancelled") {
+          return finish("unknown", "self_position_unknown", `retreat stopped after look: ${postLook.stopReason} (position unmeasurable)`, measured, latest);
+        }
+        return finish(
+          postLook.stopReason === "timeout" ? "partial" : postLook.status,
+          postLook.stopReason,
+          `retreat stopped after look: ${postLook.stopReason}`,
+          measured,
+          latest
+        );
+      }
+      if (actionIsUnknown(look)) {
+        return finish(
+          "unknown",
+          look.stopReason ?? "look_unknown",
+          "retreat look outcome could not be confirmed",
+          {
+            startPosition: start,
+            position: null,
+            onGround: null,
+            distanceAchieved: null,
+            distanceFromOrigin: null,
+          },
+          null
+        );
+      }
+      if (look.status !== "completed") {
+        const latest = deps.body.captureSnapshot();
+        const measured = measureSnapshot(latest, currentOrigin);
+        if (!measured.measurable && look.status !== "cancelled") {
+          return finish("unknown", "self_position_unknown", `retreat stopped before moving: look ${look.status} (position unmeasurable)`, measured, latest);
+        }
+        return finish(
+          look.status === "cancelled" ? "cancelled" : actions.length > 1 ? "partial" : "blocked",
+          look.stopReason ?? "look_failed",
+          `retreat stopped before moving: look ${look.status}`,
+          measured,
+          latest
+        );
+      }
+
+      const remainingMs = deadline - context.now();
+      if (remainingMs <= 0) {
+        const achieved = horizontalDistance(start, currentPos);
+        return finish(
+          "partial",
+          "timeout",
+          `retreat reached time budget after ${achieved.toFixed(1)} blocks`,
+          {
+            startPosition: start,
+            position: currentPos,
+            onGround: onGroundOf(currentSnap),
+            distanceAchieved: achieved,
+            distanceFromOrigin: separationNow,
+          },
+          currentSnap
+        );
+      }
+      const remainingDist = Math.max(0.5, targetDistance - separationNow);
+      const estSpeed = sprint ? 5.2 : 4.0;
+      const desiredBurstMs = Math.max(300, Math.min(1_000, (remainingDist / estSpeed) * 1_000));
+      const burstMs = Math.max(1, Math.round(Math.min(remainingMs, desiredBurstMs)));
+      const press = await deps.body.actions.pressKeys({
+        keys: {
+          forward: true,
+          ...(sprint ? { sprint: true } : {}),
+          ...(heading.needsJump || inWaterNow || stalledBursts > 0 ? { jump: true } : {}),
+        },
+        durationMs: burstMs,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(press));
+      if (press.status === "cancelled") {
+        const latest = deps.body.captureSnapshot();
+        const measured = measureSnapshot(latest, currentOrigin);
+        return finish(
+          "cancelled",
+          press.stopReason ?? "aborted",
+          "retreat was cancelled while moving",
+          measured,
+          latest
+        );
+      }
+      if (actionIsUnknown(press)) {
+        return finish(
+          "unknown",
+          press.stopReason ?? "movement_unknown",
+          "retreat movement outcome could not be confirmed",
+          {
+            startPosition: start,
+            position: null,
+            onGround: null,
+            distanceAchieved: null,
+            distanceFromOrigin: null,
+          },
+          null
+        );
+      }
+      if (!capabilityScopeCurrent(context)) {
+        return finish(
+          "unknown",
+          "scope_changed",
+          "the environment changed during retreat",
+          {
+            startPosition: start,
+            position: null,
+            onGround: null,
+            distanceAchieved: null,
+            distanceFromOrigin: null,
+          },
+          null
+        );
+      }
+      if (press.status !== "completed" && press.status !== "partial") {
+        const latest = deps.body.captureSnapshot();
+        const measured = measureSnapshot(latest, currentOrigin);
+        if (!measured.measurable) {
+          return finish(
+            "unknown",
+            "self_position_unknown",
+            `retreat stopped: pressKeys ${press.status} (position unmeasurable)`,
+            measured,
+            latest
+          );
+        }
+        return finish(
+          burst > 0 ? "partial" : "blocked",
+          press.stopReason ?? `movement_${press.status}`,
+          `retreat stopped: pressKeys ${press.status}`,
+          measured,
+          latest
+        );
+      }
+
+      const afterSnap = deps.body.captureSnapshot();
+      const afterPos = feetOf(afterSnap);
+      if (afterSnap.onlineState !== "online" || afterPos === null) {
+        return finish(
+          "unknown",
+          "self_position_unknown",
+          "retreat could not confirm final position",
+          {
+            startPosition: start,
+            position: null,
+            onGround: null,
+            distanceAchieved: null,
+            distanceFromOrigin: null,
+          },
+          afterSnap
+        );
+      }
+      const movedThisBurst = horizontalDistance(currentPos, afterPos);
+      currentSnap = afterSnap;
+      currentPos = afterPos;
+      const freshOrigin = resolveOriginFrom(afterSnap);
+      if (freshOrigin !== null) {
+        currentOrigin = freshOrigin;
+        resolvedOrigin = freshOrigin;
+      }
+      const achieved = horizontalDistance(start, currentPos);
+      const separationAfter = horizontalDistance(currentPos, currentOrigin);
+      if (separationAfter >= targetDistance) {
+        return finish(
+          "completed",
+          null,
+          `retreated ${achieved.toFixed(1)} blocks (now ${separationAfter.toFixed(1)} blocks from origin)`,
+          {
+            startPosition: start,
+            position: currentPos,
+            onGround: onGroundOf(currentSnap),
+            distanceAchieved: achieved,
+            distanceFromOrigin: separationAfter,
+          },
+          currentSnap
+        );
+      }
+      if (movedThisBurst < 0.15) {
+        stalledBursts += 1;
+        stalledYaw = heading.yaw;
+        if (stalledBursts >= 2) {
+          return finish(
+            "partial",
+            "retreat_stalled",
+            `retreat stalled after ${achieved.toFixed(1)} blocks (${separationAfter.toFixed(1)} blocks from origin)`,
+            {
+              startPosition: start,
+              position: currentPos,
+              onGround: onGroundOf(currentSnap),
+              distanceAchieved: achieved,
+              distanceFromOrigin: separationAfter,
+            },
+            currentSnap
+          );
+        }
+      } else {
+        stalledBursts = 0;
+        stalledYaw = undefined;
+      }
+    }
+
+    const achieved = horizontalDistance(start, currentPos);
+    const separationFinal = horizontalDistance(currentPos, currentOrigin);
+    return finish(
+      "partial",
+      context.now() >= deadline ? "timeout" : "burst_budget",
+      `retreat moved ${achieved.toFixed(1)} blocks (${separationFinal.toFixed(1)}/${targetDistance} blocks from origin)`,
+      {
+        startPosition: start,
+        position: currentPos,
+        onGround: onGroundOf(currentSnap),
+        distanceAchieved: achieved,
+        distanceFromOrigin: separationFinal,
+      },
+      currentSnap
+    );
+  } catch (error) {
+    const dispatched = actions.length > 0;
+    return finish(
+      dispatched ? "unknown" : "rejected",
+      dispatched ? "internal_error" : "invalid_input",
+      error instanceof Error ? error.message : String(error),
+      {
+        startPosition: before === null ? null : feetOf(before),
+        position: null,
+        onGround: null,
+        distanceAchieved: null,
+        distanceFromOrigin: null,
+      },
       before
     );
   }

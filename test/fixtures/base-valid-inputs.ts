@@ -371,4 +371,11 @@ export const BASE_VALID_INPUTS: Readonly<
     ],
     maxDurationMs: 5_000,
   },
+  "minecraft-mineflayer/base/retreat": {
+    fromEntityId: "minecraft:entity:7",
+    fromPosition: FEET,
+    distance: 6,
+    maxDurationMs: 4_000,
+    sprint: true,
+  },
 };

@@ -29,6 +29,8 @@ export const MINECRAFT_EVENT_TYPES = Object.freeze([
   "connection.dimension_changed",
   "entity.spawned",
   "entity.removed",
+  "entity.approached",
+  "entity.fuse",
   "player.health_changed",
   "player.hurt",
   "player.death",
@@ -65,6 +67,23 @@ export type MinecraftEventFacts =
     }
   | { readonly type: "entity.spawned"; readonly entity: MinecraftEntityFact }
   | { readonly type: "entity.removed"; readonly entity: MinecraftEntityFact }
+  | {
+      readonly type: "entity.approached";
+      readonly entity: MinecraftEntityFact;
+      readonly entityId: string;
+      readonly entityName: string | null;
+      readonly entityType: string | null;
+      readonly distance: number;
+      readonly position: MinecraftVec3;
+    }
+  | {
+      readonly type: "entity.fuse";
+      readonly source: "visual" | "sound";
+      readonly entityId: string | null;
+      readonly entityName: string | null;
+      readonly position: MinecraftVec3 | null;
+      readonly distance: number | null;
+    }
   | {
       readonly type: "player.health_changed";
       readonly health: number | null;
@@ -169,12 +188,8 @@ function isNullableFinite(value: unknown): boolean {
   return value === null || (typeof value === "number" && Number.isFinite(value));
 }
 
-function isEntityFact(value: unknown): value is MinecraftEntityFact {
-  if (!isRecord(value) || typeof value.entityId !== "string") return false;
-  if (!isNullableString(value.name) || !isNullableString(value.type)) return false;
-  if (!isNullableFinite(value.distance)) return false;
-  if (value.position === null) return true;
-  const position = recordOf(value.position);
+function isFiniteVec3(value: unknown): value is MinecraftVec3 {
+  const position = recordOf(value);
   return (
     position !== null &&
     typeof position.x === "number" &&
@@ -184,6 +199,14 @@ function isEntityFact(value: unknown): value is MinecraftEntityFact {
     typeof position.z === "number" &&
     Number.isFinite(position.z)
   );
+}
+
+function isEntityFact(value: unknown): value is MinecraftEntityFact {
+  if (!isRecord(value) || typeof value.entityId !== "string") return false;
+  if (!isNullableString(value.name) || !isNullableString(value.type)) return false;
+  if (!isNullableFinite(value.distance)) return false;
+  if (value.position === null) return true;
+  return isFiniteVec3(value.position);
 }
 
 function recordOf(value: unknown): Record<string, unknown> | null {
@@ -208,6 +231,25 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
     case "entity.spawned":
     case "entity.removed":
       return isEntityFact(value.entity);
+    case "entity.approached":
+      return (
+        isEntityFact(value.entity) &&
+        typeof value.entityId === "string" &&
+        isNullableString(value.entityName) &&
+        isNullableString(value.entityType) &&
+        typeof value.distance === "number" &&
+        Number.isFinite(value.distance) &&
+        value.distance >= 0 &&
+        isFiniteVec3(value.position)
+      );
+    case "entity.fuse":
+      return (
+        (value.source === "visual" || value.source === "sound") &&
+        isNullableString(value.entityId) &&
+        isNullableString(value.entityName) &&
+        (value.position === null || isFiniteVec3(value.position)) &&
+        isNullableFinite(value.distance)
+      );
     case "player.health_changed":
       return (
         isNullableFinite(value.health) &&
@@ -273,6 +315,8 @@ const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object
   "connection.dimension_changed": "normal",
   "entity.spawned": "low",
   "entity.removed": "low",
+  "entity.approached": "high",
+  "entity.fuse": "high",
   "player.health_changed": "normal",
   "player.hurt": "high",
   "player.death": "high",
@@ -315,6 +359,10 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
 
 function coalesceKeyOf(facts: MinecraftEventFacts): string | undefined {
   if (facts.type === "player.hurt") return "player.hurt";
+  if (facts.type === "entity.approached") return `entity.approached:${facts.entityId}`;
+  if (facts.type === "entity.fuse") {
+    return `entity.fuse:${facts.entityId ?? "sound"}`;
+  }
   if (facts.type === "player.health_changed") {
     if (isHealthDecrease(facts)) return "player.health_decreased";
     if (isLowOxygenDrop(facts)) return "player.oxygen_low";
@@ -345,6 +393,27 @@ function summaryOf(facts: MinecraftEventFacts): string {
     }
     case "entity.removed":
       return `${entityLabel(facts.entity)} is no longer tracked by the client`;
+    case "entity.approached":
+      return `${entityLabel(facts.entity)} (id=${facts.entityId}) approached within ${facts.distance.toFixed(1)} blocks`;
+    case "entity.fuse": {
+      const who =
+        facts.entityName !== null && facts.entityId !== null
+          ? `${facts.entityName} (id=${facts.entityId})`
+          : facts.entityName !== null
+            ? facts.entityName
+            : facts.entityId !== null
+              ? `entity id=${facts.entityId}`
+              : "creeper";
+      const distance =
+        facts.distance === null
+          ? ""
+          : ` at ${facts.distance.toFixed(1)} blocks`;
+      const origin =
+        facts.source === "visual"
+          ? "visible fuse ignition"
+          : "audible entity.creeper.primed sound";
+      return `${who} ignited (${origin}${distance})`;
+    }
     case "player.health_changed": {
       if (
         facts.health !== null &&
