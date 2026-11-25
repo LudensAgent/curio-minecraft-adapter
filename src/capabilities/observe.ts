@@ -22,6 +22,13 @@ export const WATER_BLOCKS: ReadonlySet<string> = new Set([
   "tall_seagrass",
 ]);
 
+export const FLUID_BLOCKS: ReadonlySet<string> = new Set([
+  ...WATER_BLOCKS,
+  "lava",
+  "flowing_water",
+  "flowing_lava",
+]);
+
 /** Blocks a 0.6x1.8 body can occupy without a collision. */
 export const BODY_PASSABLE: ReadonlySet<string> = new Set([
   ...AIR_BLOCKS,

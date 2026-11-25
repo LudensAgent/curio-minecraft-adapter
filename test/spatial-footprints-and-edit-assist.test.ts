@@ -1,0 +1,1134 @@
+/**
+ * Tests for Phase 1 (pure-voxel visited-footprint ledger & spatial.query
+ * deepest/farthest modes) and Phase 2 (explicit caller-authorized local dig
+ * and bridge assistance in move.travel_to / move.explore_toward).
+ */
+
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { createMinecraftBaseTemplates } from "../src/base/index.ts";
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import type { MinecraftCapabilityBody } from "../src/capabilities/types.ts";
+import { createMinecraftNavigation } from "../src/navigation/coordinator.ts";
+import {
+  attemptAuthorizedLocalEdit,
+  normalizeNavigationEditAuthorization,
+} from "../src/navigation/edit-assist.ts";
+import type {
+  MinecraftNavigationBody,
+  MinecraftNavigationEditAuthorization,
+} from "../src/navigation/types.ts";
+import type { MinecraftActionResult } from "../src/actions/types.ts";
+import type { MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
+import {
+  createMinecraftFootprintLedger,
+  queryDeepestFootprints,
+  queryFarthestFootprints,
+  type BlockReadSeam,
+} from "../src/spatial/footprints.ts";
+import {
+  NAVIGATION_NOW,
+  blockStateObservation,
+  createNavigationHarness,
+} from "./fixtures/navigation-fixtures.ts";
+import { createFakeBody } from "./fixtures/navigation-body.ts";
+
+function makeInventoryObservations(
+  items: readonly { name: string; count: number; slot?: number }[]
+) {
+  return [
+    {
+      key: "inventory.empty_slots",
+      subject: { kind: "inventory" as const },
+      property: { namespace: "minecraft" as const, name: "empty_slots" },
+      status: "observed" as const,
+      value: { type: "number" as const, value: Math.max(0, 36 - items.length) },
+      origin: "current_view" as const,
+      observedAt: 10_000,
+      method: "bot.inventory",
+      evidenceRef: "inventory.empty_slots",
+    },
+    ...items.map((entry, idx) => {
+      const slot = entry.slot ?? 36 + idx;
+      return {
+        key: `inventory.slot.${slot}`,
+        subject: { kind: "inventory" as const, slot },
+        property: { namespace: "minecraft" as const, name: "slot" },
+        status: "observed" as const,
+        value: {
+          type: "json" as const,
+          schemaId: "minecraft.inventory_slot.v1",
+          value: { slot, name: entry.name, count: entry.count },
+        },
+        origin: "current_view" as const,
+        observedAt: 10_000,
+        method: "bot.inventory",
+        evidenceRef: `inventory.slot.${slot}`,
+      };
+    }),
+  ];
+}
+
+function makeSnapshot(
+  feet: { x: number; y: number; z: number },
+  items: readonly { name: string; count: number; slot?: number }[] = [],
+  dimension = "overworld"
+): MinecraftObservationSnapshot {
+  return {
+    captureId: "cap-test",
+    capturedAt: 10_000,
+    onlineState: "online",
+    dimension,
+    environment: {
+      worldIdentity: "world-1",
+      worldGeneration: "gen-1",
+      dimension,
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+    },
+    observations: [
+      {
+        key: "self.position",
+        subject: { kind: "self" as const },
+        property: { namespace: "minecraft" as const, name: "position" },
+        status: "observed" as const,
+        value: {
+          type: "json" as const,
+          schemaId: "minecraft.vec3.v1",
+          value: feet,
+        },
+        origin: "current_view" as const,
+        observedAt: 10_000,
+        method: "bot.entity.position",
+        evidenceRef: "self.position",
+      },
+      {
+        key: "self.on_ground",
+        subject: { kind: "self" as const },
+        property: { namespace: "minecraft" as const, name: "on_ground" },
+        status: "observed" as const,
+        value: { type: "boolean" as const, value: true },
+        origin: "current_view" as const,
+        observedAt: 10_000,
+        method: "bot.entity.onGround",
+        evidenceRef: "self.on_ground",
+      },
+      ...makeInventoryObservations(items),
+    ],
+  } as unknown as MinecraftObservationSnapshot;
+}
+
+function makeActionReceipt(
+  kind: string,
+  status: "completed" | "failed",
+  summary = ""
+): MinecraftActionResult {
+  return Object.freeze({
+    actionId: `act-${kind}-${Math.random().toString(36).slice(2, 8)}`,
+    kind,
+    status,
+    stopReason: status === "completed" ? null : "blocked",
+    accepted: true,
+    started: true,
+    observedOutcome: status === "completed" ? "effect_verified" : "effect_not_achieved",
+    attribution: "adapter_verified",
+    effectsKnown: true,
+    evidenceRefs: Object.freeze([]),
+    summary,
+  }) as unknown as MinecraftActionResult;
+}
+
+/* ------------------------------------------------------------------ Phase 1 */
+
+test("footprint ledger buckets into 4x4x4 cells, persists atomically, reloads, and isolates worlds", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ludens-footprints-"));
+  const filePath = join(dir, "visited-footprints.json");
+  try {
+    const ledger = createMinecraftFootprintLedger({
+      filePath,
+      staleAfterMs: 60_000,
+      worldIdentity: "world-a",
+      worldGeneration: "gen-1",
+      persistThrottleMs: 5_000,
+    });
+
+    // Rejects invalid dimensions and non-finite coordinates.
+    assert.equal(ledger.record("", { x: 0, y: 64, z: 0 }, 1_000), false);
+    assert.equal(ledger.record("unknown", { x: 0, y: 64, z: 0 }, 1_000), false);
+    assert.equal(ledger.record("overworld", { x: Number.NaN, y: 64, z: 0 }, 1_000), false);
+
+    // Same 4x4x4 bucket keeps the strictly deeper cell.
+    assert.equal(ledger.record("overworld", { x: 1.9, y: 23.2, z: 2.1 }, 10_000), true);
+    assert.equal(ledger.record("overworld", { x: 2.0, y: 22.0, z: 3.0 }, 11_000), true);
+    // Higher cell inside same bucket is ignored during same session.
+    assert.equal(ledger.record("overworld", { x: 2.0, y: 23.0, z: 3.0 }, 12_000), false);
+    // Same cell within throttle window is ignored; past throttle refreshes timestamp.
+    assert.equal(ledger.record("overworld", { x: 2.0, y: 22.0, z: 3.0 }, 12_500), false);
+    assert.equal(ledger.record("overworld", { x: 2.0, y: 22.0, z: 3.0 }, 17_000), true);
+
+    // Separate bucket in another dimension.
+    assert.equal(ledger.record("the_nether", { x: 20, y: 32, z: 20 }, 18_000), true);
+    ledger.flush();
+
+    const live = ledger.readAll(20_000);
+    assert.equal(live.length, 2);
+    const ow = live.find((entry) => entry.dimension === "overworld")!;
+    assert.deepEqual(ow.position, { x: 2, y: 22, z: 3 });
+    assert.equal(ow.visitedAt, 17_000);
+    assert.equal(ow.stale, false);
+    assert.equal(ow.fromPriorSession, false);
+
+    // Reload in same world marks entries as fromPriorSession & stale.
+    const reloaded = createMinecraftFootprintLedger({
+      filePath,
+      staleAfterMs: 60_000,
+      worldIdentity: "world-a",
+      worldGeneration: "gen-1",
+    });
+    const loadedEntries = reloaded.readAll(20_000);
+    assert.equal(loadedEntries.length, 2);
+    assert.equal(loadedEntries[0]!.fromPriorSession, true);
+    assert.equal(loadedEntries[0]!.stale, true);
+
+    // A shallower current-session stance in the same 4x4x4 bucket must NOT falsify
+    // provenance by marking the deeper prior-session cell as current-session!
+    assert.equal(reloaded.record("overworld", { x: 2, y: 23, z: 3 }, 99_000), false);
+    const preserved = reloaded
+      .readAll(99_000)
+      .find((entry) => entry.dimension === "overworld")!;
+    assert.deepEqual(preserved.position, { x: 2, y: 22, z: 3 });
+    assert.equal(preserved.visitedAt, 17_000);
+    assert.equal(preserved.fromPriorSession, true);
+
+    // Different world ignores prior world's footprints.
+    const otherWorld = createMinecraftFootprintLedger({
+      filePath,
+      staleAfterMs: 60_000,
+      worldIdentity: "world-b",
+      worldGeneration: "gen-1",
+    });
+    assert.equal(otherWorld.readAll(20_000).length, 0);
+
+    // Corrupt file fails soft to empty ledger.
+    writeFileSync(filePath, "{bad json", "utf8");
+    const corrupt = createMinecraftFootprintLedger({
+      filePath,
+      staleAfterMs: 60_000,
+      worldIdentity: "world-a",
+      worldGeneration: "gen-1",
+    });
+    assert.equal(corrupt.readAll(20_000).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("queryDeepestFootprints filters by radius, maxY, dimension, surfaceState, fluids, and 8-block clusters", () => {
+  const entries = [
+    // Deepest dry cluster near center
+    { dimension: "overworld", position: { x: 10, y: -12, z: 4 }, visitedAt: 1_000, stale: false, fromPriorSession: false },
+    // Within 8 blocks of (10, -12, 4) -> deduped into same cluster
+    { dimension: "overworld", position: { x: 13, y: -11, z: 5 }, visitedAt: 2_000, stale: false, fromPriorSession: false },
+    // Flooded deep point -> excluded when excludeFluids=true, kept when false
+    { dimension: "overworld", position: { x: -20, y: -20, z: 0 }, visitedAt: 3_000, stale: false, fromPriorSession: false },
+    // Blocked point (filled with stone) -> always excluded
+    { dimension: "overworld", position: { x: 0, y: -30, z: 20 }, visitedAt: 4_000, stale: false, fromPriorSession: false },
+    // Unloaded deep point -> kept with surfaceState="unloaded"
+    { dimension: "overworld", position: { x: 30, y: 12, z: 0 }, visitedAt: 5_000, stale: true, fromPriorSession: true },
+    // Outside default 64 radius
+    { dimension: "overworld", position: { x: 100, y: -50, z: 0 }, visitedAt: 6_000, stale: false, fromPriorSession: false },
+    // Wrong dimension
+    { dimension: "the_nether", position: { x: 2, y: -40, z: 2 }, visitedAt: 7_000, stale: false, fromPriorSession: false },
+  ] as const;
+
+  const blocks = new Map<string, string>([
+    ["10,-13,4", "deepslate"], ["10,-12,4", "air"], ["10,-11,4", "air"],
+    ["13,-12,5", "deepslate"], ["13,-11,5", "air"], ["13,-10,5", "air"],
+    ["-20,-21,0", "stone"], ["-20,-20,0", "water"], ["-20,-19,0", "air"],
+    ["0,-31,20", "stone"], ["0,-30,20", "stone"], ["0,-29,20", "air"],
+  ]);
+  const readBlocks: BlockReadSeam = (positions) => ({
+    facts: positions.map((pos) => {
+      const block = blocks.get(`${pos.x},${pos.y},${pos.z}`);
+      return block === undefined
+        ? { status: "not_loaded", block: null }
+        : { status: "observed", block };
+    }),
+  });
+
+  const dryOnly = queryDeepestFootprints(entries, {
+    dimension: "overworld",
+    center: { x: 0, y: 64, z: 0 },
+    maxHorizontalDistance: 64,
+    excludeFluids: true,
+    limit: 5,
+    readBlocks,
+  });
+  assert.equal(dryOnly.points.length, 2);
+  assert.deepEqual(dryOnly.points[0]!.position, { x: 10, y: -12, z: 4 });
+  assert.equal(dryOnly.points[0]!.surfaceState, "dry_solid");
+  assert.deepEqual(dryOnly.points[1]!.position, { x: 30, y: 12, z: 0 });
+  assert.equal(dryOnly.points[1]!.surfaceState, "unloaded");
+  assert.equal(dryOnly.truncated, false);
+
+  const includeFluids = queryDeepestFootprints(entries, {
+    dimension: "overworld",
+    center: { x: 0, y: 64, z: 0 },
+    maxHorizontalDistance: 64,
+    maxY: 0,
+    excludeFluids: false,
+    limit: 1,
+    readBlocks,
+  });
+  assert.equal(includeFluids.points.length, 1);
+  assert.deepEqual(includeFluids.points[0]!.position, { x: -20, y: -20, z: 0 });
+  assert.equal(includeFluids.points[0]!.surfaceState, "flooded");
+  assert.equal(includeFluids.truncated, true);
+});
+
+test("queryFarthestFootprints filters by caller direction cone, yBand, and checks adjacentUnknown frontier", () => {
+  const entries = [
+    // East, far, underground (y=-10), frontier ahead is unknown
+    { dimension: "overworld", position: { x: 80, y: -10, z: 5 }, visitedAt: 1_000, stale: false, fromPriorSession: false },
+    // East, closer, underground (y=-12), ahead is observed
+    { dimension: "overworld", position: { x: 40, y: -12, z: 0 }, visitedAt: 2_000, stale: false, fromPriorSession: false },
+    // East, surface (y=68) -> filtered out by underground yBand
+    { dimension: "overworld", position: { x: 120, y: 68, z: 0 }, visitedAt: 3_000, stale: false, fromPriorSession: false },
+    // West -> outside East cone
+    { dimension: "overworld", position: { x: -90, y: -10, z: 0 }, visitedAt: 4_000, stale: false, fromPriorSession: false },
+  ] as const;
+
+  const observed = new Map<string, string>([
+    ["80,-11,5", "stone"], ["80,-10,5", "air"], ["80,-9,5", "air"],
+    // (82,-10,5) deliberately unloaded -> adjacentUnknown = true
+    ["40,-13,0", "stone"], ["40,-12,0", "air"], ["40,-11,0", "air"],
+    ["42,-12,0", "air"], // observed -> adjacentUnknown = false
+  ]);
+  const readBlocks: BlockReadSeam = (positions) => ({
+    facts: positions.map((pos) => {
+      const block = observed.get(`${pos.x},${pos.y},${pos.z}`);
+      return block === undefined
+        ? { status: "not_loaded", block: null }
+        : { status: "observed", block };
+    }),
+  });
+
+  const eastUnderground = queryFarthestFootprints(entries, {
+    dimension: "overworld",
+    origin: { x: 0, y: 64, z: 0 },
+    direction: "E",
+    coneHalfAngleDeg: 35,
+    yBand: { min: -64, max: 30 },
+    readBlocks,
+  });
+  assert.equal(eastUnderground.points.length, 2);
+  assert.deepEqual(eastUnderground.points[0]!.position, { x: 80, y: -10, z: 5 });
+  assert.equal(eastUnderground.points[0]!.adjacentUnknown, true);
+  assert.ok(eastUnderground.points[0]!.along > 75);
+  assert.ok(
+    Number.isFinite(eastUnderground.points[0]!.distance3d) &&
+      eastUnderground.points[0]!.distance3d > 90
+  );
+  assert.deepEqual(eastUnderground.points[1]!.position, { x: 40, y: -12, z: 0 });
+  assert.equal(eastUnderground.points[1]!.adjacentUnknown, false);
+
+  // direction="any" without readBlocks returns points with unloaded state and null adjacentUnknown
+  const anyDir = queryFarthestFootprints(entries, {
+    dimension: "overworld",
+    origin: { x: 0, y: 64, z: 0 },
+    direction: "any",
+    limit: 2,
+  });
+  assert.equal(anyDir.points.length, 2);
+  assert.deepEqual(anyDir.points[0]!.position, { x: 120, y: 68, z: 0 });
+  assert.equal(anyDir.points[0]!.surfaceState, "unloaded");
+  assert.equal(anyDir.points[0]!.adjacentUnknown, null);
+});
+
+test("querySpatial supports deepest and farthest modes via capability and base template seams", async () => {
+  const templates = createMinecraftBaseTemplates({ actions: {} as never });
+  const spatialTemplate = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/spatial_query"
+  )!;
+
+  // Input validation table for new spatial.query modes
+  const validationCases: readonly [string, Record<string, unknown>, boolean][] = [
+    ["default anchors mode", { category: "station" }, true],
+    ["deepest mode with defaults", { mode: "deepest" }, true],
+    ["deepest mode with center and maxY", { mode: "deepest", center: { x: 0, y: 64, z: 0 }, maxHorizontalDistance: 48, maxY: 20, limit: 3 }, true],
+    ["farthest mode with direction and yBand", { mode: "farthest", direction: "NW", coneHalfAngleDeg: 40, yBand: { min: -32, max: 40 } }, true],
+    ["farthest mode missing direction rejected", { mode: "farthest" }, false],
+    ["inverted yBand rejected", { mode: "farthest", direction: "E", yBand: { min: 40, max: 10 } }, false],
+    ["out-of-range coneHalfAngleDeg rejected", { mode: "farthest", direction: "E", coneHalfAngleDeg: 2 }, false],
+  ];
+  for (const [label, inputs, expectedOk] of validationCases) {
+    assert.equal(spatialTemplate.validateInputs?.(inputs)?.ok, expectedOk, label);
+  }
+
+  const body: MinecraftCapabilityBody = {
+    readEnvironmentIdentity: () => ({
+      worldIdentity: "world-1",
+      worldGeneration: "gen-1",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+    }),
+    captureSnapshot: () => makeSnapshot({ x: 0.5, y: 64, z: 0.5 }),
+    readBlocks: (positions) =>
+      ({
+        onlineState: "online",
+        capturedAt: 10_000,
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        dimension: "overworld",
+        worldIdentity: "world-1",
+        worldGeneration: "gen-1",
+        facts: positions.map((pos) => {
+          const isFloor =
+            (pos.x === 12 && pos.y === -16 && pos.z === 0) ||
+            (pos.x === 50 && pos.y === 19 && pos.z === 4);
+          return {
+            position: pos,
+            status: "observed" as const,
+            block: isFloor ? "deepslate" : "air",
+            stateId: isFloor ? 1 : 0,
+            properties: {},
+            origin: "local_sensor" as const,
+            method: "bot.blockAt" as const,
+            observedAt: 10_000,
+          };
+        }),
+      }) as unknown as ReturnType<NonNullable<MinecraftCapabilityBody["readBlocks"]>>,
+    readFootprints: () => [
+      { dimension: "overworld", position: { x: 12, y: -15, z: 0 }, visitedAt: 9_000, stale: false, fromPriorSession: false },
+      { dimension: "overworld", position: { x: 50, y: 20, z: 4 }, visitedAt: 9_500, stale: false, fromPriorSession: false },
+    ],
+    actions: {} as never,
+  };
+
+  const capabilities = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      queryAnchors: async () => [],
+    } as never,
+  });
+  const deepest = await capabilities.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.equal(deepest.status, "completed");
+  assert.equal(deepest.mode, "deepest");
+  assert.equal(deepest.points?.length, 2);
+  assert.deepEqual(deepest.points?.[0]?.position, { x: 12, y: -15, z: 0 });
+  assert.match(deepest.summary, /deepest/i);
+
+  const farthest = await capabilities.querySpatial({ mode: "farthest", direction: "E" });
+  assert.equal(farthest.status, "completed");
+  assert.equal(farthest.mode, "farthest");
+  assert.equal(farthest.points?.length, 2);
+  assert.deepEqual(farthest.points?.[0]?.position, { x: 50, y: 20, z: 4 });
+  assert.match(farthest.summary, /farthest/i);
+});
+
+/* ------------------------------------------------------------------ Phase 2 */
+
+test("normalizeNavigationEditAuthorization validates fail-closed across valid and invalid inputs", () => {
+  const cases: readonly [string, unknown, "null" | "valid" | "error"][] = [
+    ["undefined disables edits", undefined, "null"],
+    ["explicit false disables edits", { dig: false, place: false }, "null"],
+    ["non-object rejected", "yes", "error"],
+    ["non-boolean dig rejected", { dig: 1, maxEdits: 2 }, "error"],
+    ["non-boolean place rejected", { place: "yes", maxEdits: 2 }, "error"],
+    ["dig without maxEdits rejected", { dig: true }, "error"],
+    ["maxEdits zero rejected", { dig: true, maxEdits: 0 }, "error"],
+    ["maxEdits above cap rejected", { dig: true, maxEdits: 25 }, "error"],
+    ["place without bridgeItems rejected", { place: true, maxEdits: 2 }, "error"],
+    ["place with empty bridgeItems rejected", { place: true, maxEdits: 2, bridgeItems: [] }, "error"],
+    ["place with blank bridgeItem rejected", { place: true, maxEdits: 2, bridgeItems: ["  "] }, "error"],
+    ["dig with non-array bridgeItems rejected", { dig: true, maxEdits: 2, bridgeItems: "cobblestone" }, "error"],
+    ["bad tool object rejected", { dig: true, maxEdits: 2, tool: { item: "" } }, "error"],
+    ["out-of-range tool slot rejected", { dig: true, maxEdits: 2, tool: { item: "iron_pickaxe", inventorySlot: 99 } }, "error"],
+    ["non-boolean avoidHazards rejected", { dig: true, maxEdits: 2, avoidHazards: "no" }, "error"],
+    ["valid dig-only authorization", { dig: true, maxEdits: 4, tool: { item: "stone_pickaxe", inventorySlot: 36 } }, "valid"],
+    ["valid place-only authorization", { place: true, maxEdits: 3, bridgeItems: ["cobblestone", "dirt"] }, "valid"],
+    ["valid dig+place authorization", { dig: true, place: true, maxEdits: 8, bridgeItems: ["cobblestone"], avoidHazards: false }, "valid"],
+  ];
+
+  for (const [label, raw, kind] of cases) {
+    const res = normalizeNavigationEditAuthorization(
+      raw as MinecraftNavigationEditAuthorization | undefined
+    );
+    if (kind === "null") {
+      assert.equal(res, null, label);
+    } else if (kind === "error") {
+      assert.equal(typeof res, "string", label);
+    } else {
+      assert.ok(res !== null && typeof res === "object", label);
+    }
+  }
+});
+
+test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budget, inventory, and cancellation", async () => {
+  const feet = { x: 0.5, y: 64, z: 0.5 };
+  const boundary = {
+    kind: "walk" as const,
+    status: "BLOCKED" as const,
+    reason: "blocked" as const,
+    from: feet,
+    to: { x: 1.5, y: 64, z: 0.5 },
+    detail: "wall",
+  };
+  const authDig = normalizeNavigationEditAuthorization({
+    dig: true,
+    maxEdits: 4,
+    tool: { item: "stone_pickaxe" },
+  });
+  const authPlace = normalizeNavigationEditAuthorization({
+    place: true,
+    maxEdits: 2,
+    bridgeItems: ["cobblestone"],
+  });
+  assert.ok(authDig !== null && typeof authDig === "object");
+  assert.ok(authPlace !== null && typeof authPlace === "object");
+
+  const makeBody = (
+    world: Map<string, string>,
+    opts?: { mineFail?: boolean; placeFail?: boolean; omitReadBlocks?: boolean }
+  ) => {
+    const mined: { x: number; y: number; z: number }[] = [];
+    const placed: { x: number; y: number; z: number; item: string }[] = [];
+    const body = {
+      ...(opts?.omitReadBlocks
+        ? {}
+        : {
+            readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+              facts: positions.map((pos) => {
+                const block = world.get(`${pos.x},${pos.y},${pos.z}`);
+                return block === undefined
+                  ? { position: pos, status: "observed" as const, block: "air" }
+                  : { position: pos, status: "observed" as const, block };
+              }),
+            }),
+          }),
+      actions: {
+        mineCell: async (req: { position: { x: number; y: number; z: number } }) => {
+          mined.push(req.position);
+          if (opts?.mineFail) return makeActionReceipt("mine_cell", "failed", "tool_broken");
+          world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+          return makeActionReceipt("mine_cell", "completed", "mined");
+        },
+        placeCell: async (req: { position: { x: number; y: number; z: number }; item: string }) => {
+          placed.push({ ...req.position, item: req.item });
+          if (opts?.placeFail) return makeActionReceipt("place_cell", "failed", "no_support");
+          world.set(`${req.position.x},${req.position.y},${req.position.z}`, req.item);
+          return makeActionReceipt("place_cell", "completed", "placed");
+        },
+      },
+    } as unknown as MinecraftNavigationBody;
+    return { body, mined, placed };
+  };
+
+  // 1. Pre-aborted signal returns without action
+  const abortCtrl = new AbortController();
+  abortCtrl.abort("stop");
+  const aborted = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map()).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+    signal: abortCtrl.signal,
+  });
+  assert.equal(aborted.applied, false);
+  assert.equal(aborted.editsSpent, 0);
+
+  // 2. Zero remaining edits -> budgetExhausted
+  const exhausted = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map()).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 0,
+  });
+  assert.equal(exhausted.budgetExhausted, true);
+
+  // 3. Protected block (chest) refused
+  const chestWorld = new Map([
+    ["1,63,0", "stone"],
+    ["1,64,0", "chest"],
+    ["1,65,0", "air"],
+  ]);
+  const chestRes = makeBody(chestWorld);
+  const chestOut = await attemptAuthorizedLocalEdit({
+    body: chestRes.body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(chestOut.applied, false);
+  assert.equal(chestRes.mined.length, 0);
+  assert.match(chestOut.diagnostic ?? "", /protected/i);
+
+  // 4. Adjacent lava hazard refused when avoidHazards=true
+  const lavaWorld = new Map([
+    ["1,63,0", "stone"],
+    ["1,64,0", "stone"],
+    ["1,65,0", "air"],
+    ["2,64,0", "lava"],
+  ]);
+  const lavaRes = makeBody(lavaWorld);
+  const lavaOut = await attemptAuthorizedLocalEdit({
+    body: lavaRes.body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(lavaOut.applied, false);
+  assert.equal(lavaRes.mined.length, 0);
+  assert.match(lavaOut.diagnostic ?? "", /lava/i);
+
+  // 5. Wall requiring 2 digs refuses cleanly if remainingEdits=1 (budgetExhausted)
+  const wallWorld = new Map([
+    ["1,63,0", "stone"],
+    ["1,64,0", "stone"],
+    ["1,65,0", "stone"],
+  ]);
+  const tightRes = makeBody(new Map(wallWorld));
+  const tightOut = await attemptAuthorizedLocalEdit({
+    body: tightRes.body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 1,
+  });
+  assert.equal(tightOut.budgetExhausted, true);
+  assert.equal(tightRes.mined.length, 0);
+
+  // 6. Wall succeeds when remainingEdits >= 2
+  const digRes = makeBody(new Map(wallWorld));
+  const digOut = await attemptAuthorizedLocalEdit({
+    body: digRes.body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(digOut.applied, true);
+  assert.equal(digOut.editsSpent, 2);
+  assert.equal(digRes.mined.length, 2);
+
+  // 7. Missing floor refuses when inventory lacks caller's authorized bridgeItems (never substitutes dirt!)
+  const gapWorld = new Map([
+    ["1,63,0", "air"],
+    ["1,64,0", "air"],
+    ["1,65,0", "air"],
+  ]);
+  const noBlockRes = makeBody(new Map(gapWorld));
+  const noBlockOut = await attemptAuthorizedLocalEdit({
+    body: noBlockRes.body,
+    snapshot: makeSnapshot(feet, [{ name: "dirt", count: 16 }]),
+    feet,
+    boundary,
+    auth: authPlace,
+    remainingEdits: 2,
+  });
+  assert.equal(noBlockOut.applied, false);
+  assert.equal(noBlockRes.placed.length, 0);
+  assert.match(noBlockOut.diagnostic ?? "", /bridgeItems/i);
+
+  // 8. Missing floor bridges cleanly when caller's authorized cobblestone is in inventory
+  const bridgeRes = makeBody(new Map(gapWorld));
+  const bridgeOut = await attemptAuthorizedLocalEdit({
+    body: bridgeRes.body,
+    snapshot: makeSnapshot(feet, [{ name: "cobblestone", count: 8 }]),
+    feet,
+    boundary,
+    auth: authPlace,
+    remainingEdits: 2,
+  });
+  assert.equal(bridgeOut.applied, true);
+  assert.equal(bridgeOut.editsSpent, 1);
+  assert.deepEqual(bridgeRes.placed, [{ x: 1, y: 63, z: 0, item: "cobblestone" }]);
+
+  // 9. Missing readBlocks, non-adjacent boundary, unobserved cells, dig-unauthorized, direct fluid,
+  //    step-up headroom dig, mineCell failure, mid-dig cancel, place-unauthorized, placeCell failure, no-op
+  const noReadOut = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map(), { omitReadBlocks: true }).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(noReadOut.applied, false);
+  assert.match(noReadOut.diagnostic ?? "", /readBlocks/i);
+
+  const farBoundary = { ...boundary, to: { x: 4.5, y: 64, z: 0.5 } };
+  const farOut = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map()).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary: farBoundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(farOut.applied, false);
+  assert.match(farOut.diagnostic ?? "", /not a 1-block/i);
+
+  const unobsBody = {
+    readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+      facts: positions.map((pos) => ({ position: pos, status: "not_loaded" as const, block: null })),
+    }),
+    actions: {},
+  } as unknown as MinecraftNavigationBody;
+  const unobsOut = await attemptAuthorizedLocalEdit({
+    body: unobsBody,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(unobsOut.applied, false);
+  assert.match(unobsOut.diagnostic ?? "", /not fully observed/i);
+
+  // Dig not authorized on wall
+  const digDenied = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map(wallWorld)).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authPlace,
+    remainingEdits: 4,
+  });
+  assert.equal(digDenied.applied, false);
+  assert.match(digDenied.diagnostic ?? "", /dig is not authorized/i);
+
+  // Direct fluid at target feet refused
+  const directFluid = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map([["1,63,0", "stone"], ["1,64,0", "water"], ["1,65,0", "air"]])).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(directFluid.applied, false);
+  assert.match(directFluid.diagnostic ?? "", /fluid/i);
+
+  // Step-up headroom dig (3 blocks: feet, head, stepUpHead at (0,66,0))
+  const stepUpBoundary = { ...boundary, kind: "step" as const, to: { x: 1.5, y: 65, z: 0.5 } };
+  const stepUpWorld = new Map([
+    ["1,64,0", "stone"],
+    ["1,65,0", "stone"],
+    ["1,66,0", "stone"],
+    ["0,66,0", "stone"],
+  ]);
+  const stepUpRes = makeBody(stepUpWorld);
+  const stepUpOut = await attemptAuthorizedLocalEdit({
+    body: stepUpRes.body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary: stepUpBoundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(stepUpOut.applied, true);
+  assert.equal(stepUpOut.editsSpent, 3);
+
+  // Failed mineCell reports honestly
+  const failMineOut = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map(wallWorld), { mineFail: true }).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(failMineOut.applied, false);
+  assert.match(failMineOut.diagnostic ?? "", /mineCell failed/i);
+
+  // Mid-dig cancellation stops after 1st block
+  const midCancel = new AbortController();
+  const midCancelWorld = new Map(wallWorld);
+  const midCancelBody = {
+    readBlocks: makeBody(midCancelWorld).body.readBlocks,
+    actions: {
+      mineCell: async (req: { position: { x: number; y: number; z: number } }) => {
+        midCancelWorld.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+        midCancel.abort("user_stop");
+        return makeActionReceipt("mine_cell", "completed", "mined");
+      },
+    },
+  } as unknown as MinecraftNavigationBody;
+  const midCancelOut = await attemptAuthorizedLocalEdit({
+    body: midCancelBody,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+    signal: midCancel.signal,
+  });
+  assert.equal(midCancelOut.applied, true);
+  assert.equal(midCancelOut.editsSpent, 1);
+  assert.match(midCancelOut.diagnostic ?? "", /cancelled/i);
+
+  // Missing floor when place is not authorized
+  const placeDenied = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map(gapWorld)).body,
+    snapshot: makeSnapshot(feet, [{ name: "cobblestone", count: 4 }]),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(placeDenied.applied, false);
+  assert.match(placeDenied.diagnostic ?? "", /place is not authorized/i);
+
+  // Failed placeCell reports honestly
+  const placeFailed = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map(gapWorld), { placeFail: true }).body,
+    snapshot: makeSnapshot(feet, [{ name: "cobblestone", count: 4 }]),
+    feet,
+    boundary,
+    auth: authPlace,
+    remainingEdits: 2,
+  });
+  assert.equal(placeFailed.applied, false);
+  assert.match(placeFailed.diagnostic ?? "", /placeCell failed/i);
+
+  // Open floor + open air -> no-op diagnostic
+  const noopOut = await attemptAuthorizedLocalEdit({
+    body: makeBody(new Map([["1,63,0", "stone"], ["1,64,0", "air"], ["1,65,0", "air"]])).body,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(noopOut.applied, false);
+  assert.match(noopOut.diagnostic ?? "", /no local dig or bridge/i);
+
+  // Step-up with unobserved fy+2 headroom fails closed
+  const unobsStepUpBody = {
+    readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+      facts: positions.map((pos) =>
+        pos.x === 0 && pos.y === 66 && pos.z === 0
+          ? { position: pos, status: "not_loaded" as const, block: null }
+          : { position: pos, status: "observed" as const, block: "stone" }
+      ),
+    }),
+    actions: { mineCell: async () => makeActionReceipt("mine_cell", "completed", "mined") },
+  } as unknown as MinecraftNavigationBody;
+  const unobsStepUpOut = await attemptAuthorizedLocalEdit({
+    body: unobsStepUpBody,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary: stepUpBoundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(unobsStepUpOut.applied, false);
+  assert.match(unobsStepUpOut.diagnostic ?? "", /not fully observed/i);
+
+  // Combined wall + missing-floor step digs AND bridges in one pass when both authorized
+  const authBoth = normalizeNavigationEditAuthorization({
+    dig: true,
+    place: true,
+    maxEdits: 4,
+    bridgeItems: ["cobblestone"],
+  });
+  assert.ok(authBoth !== null && typeof authBoth === "object");
+  const comboRes = makeBody(
+    new Map([
+      ["1,63,0", "air"],
+      ["1,64,0", "stone"],
+      ["1,65,0", "stone"],
+    ])
+  );
+  const comboOut = await attemptAuthorizedLocalEdit({
+    body: comboRes.body,
+    snapshot: makeSnapshot(feet, [{ name: "cobblestone", count: 4 }]),
+    feet,
+    boundary,
+    auth: authBoth,
+    remainingEdits: 4,
+  });
+  assert.equal(comboOut.applied, true);
+  assert.equal(comboOut.editsSpent, 3);
+  assert.equal(comboRes.mined.length, 2);
+  assert.equal(comboRes.placed.length, 1);
+});
+
+test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized edits, and unblocks wall/gap when authorized", async () => {
+  const buildWorldMap = (overrides: ReadonlyMap<string, string>) => {
+    const blocks = new Map<string, string>();
+    for (let x = -2; x <= 6; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        blocks.set(`${x},63,${z}`, "stone");
+        for (let y = 64; y <= 67; y += 1) {
+          blocks.set(`${x},${y},${z}`, "air");
+        }
+      }
+    }
+    for (const [k, v] of overrides) blocks.set(k, v);
+    return blocks;
+  };
+
+  const makeWorldNav = async (
+    overrides: ReadonlyMap<string, string>,
+    items: readonly { name: string; count: number }[] = []
+  ) => {
+    const harness = await createNavigationHarness();
+    const world = buildWorldMap(overrides);
+    const observations = [...world.entries()].map(([key, block]) => {
+      const [x, y, z] = key.split(",").map(Number);
+      return blockStateObservation({ x: x!, y: y!, z: z! }, block);
+    });
+    await harness.observe(observations);
+
+    const baseBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+    });
+    let mineCalls = 0;
+    let placeCalls = 0;
+    let obsTick = 1;
+
+    const body: MinecraftNavigationBody = {
+      ...baseBody,
+      captureSnapshot: (options) => {
+        const snap = baseBody.captureSnapshot({
+          ...(options ?? {}),
+          sampleCells: undefined,
+        });
+        const sampleCells = options?.sampleCells ?? [];
+        const at = NAVIGATION_NOW + (obsTick += 1);
+        const extraObs = sampleCells.map((cell) => {
+          const block = world.get(`${cell.x},${cell.y},${cell.z}`) ?? "air";
+          return blockStateObservation(cell, block, {}, { observedAt: at });
+        });
+        return {
+          ...snap,
+          capturedAt: at,
+          observations: [
+            ...snap.observations,
+            ...makeInventoryObservations(items),
+            ...extraObs,
+          ],
+        } as MinecraftObservationSnapshot;
+      },
+      readBlocks: (positions) =>
+        ({
+          onlineState: "online",
+          capturedAt: NAVIGATION_NOW,
+          sourceEpoch: 1,
+          environmentRevision: "rev-1",
+          dimension: "overworld",
+          worldIdentity: "world-1",
+          worldGeneration: "gen-1",
+          facts: positions.map((pos) => ({
+            position: pos,
+            status: "observed" as const,
+            block: world.get(`${pos.x},${pos.y},${pos.z}`) ?? "air",
+            stateId: (world.get(`${pos.x},${pos.y},${pos.z}`) ?? "air") === "air" ? 0 : 1,
+            properties: {},
+            origin: "local_sensor" as const,
+            method: "bot.blockAt" as const,
+            observedAt: NAVIGATION_NOW,
+          })),
+        }) as unknown as ReturnType<NonNullable<MinecraftNavigationBody["readBlocks"]>>,
+      actions: {
+        ...baseBody.actions,
+        mineCell: async (req) => {
+          mineCalls += 1;
+          world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+          await harness.observe([
+            blockStateObservation(req.position, "air", {}, { observedAt: NAVIGATION_NOW + (obsTick += 1) }),
+          ]);
+          return makeActionReceipt("mine_cell", "completed", "mined");
+        },
+        placeCell: async (req) => {
+          placeCalls += 1;
+          world.set(`${req.position.x},${req.position.y},${req.position.z}`, req.item);
+          await harness.observe([
+            blockStateObservation(req.position, req.item, {}, { observedAt: NAVIGATION_NOW + (obsTick += 1) }),
+          ]);
+          return makeActionReceipt("place_cell", "completed", "placed");
+        },
+      },
+    };
+
+    const navigation = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    return {
+      harness,
+      navigation,
+      counts: () => ({ mineCalls, placeCalls }),
+    };
+  };
+
+  // A. Open air corridor -> 0 edits even when editAuthorization is enabled
+  {
+    const env = await makeWorldNav(new Map(), [{ name: "cobblestone", count: 8 }]);
+    try {
+      const res = await env.navigation.travelTo({
+        delegationId: "pure-voxel-first",
+        target: { kind: "feet", position: { x: 3.5, y: 64, z: 0.5 } },
+        editAuthorization: {
+          dig: true,
+          place: true,
+          maxEdits: 4,
+          bridgeItems: ["cobblestone"],
+        },
+      });
+      assert.equal(res.status, "ARRIVED", res.summary);
+      assert.deepEqual(env.counts(), { mineCalls: 0, placeCalls: 0 });
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // B. Full sealed 1-wide corridor (ceiling at y=66, side walls z=-1,1, full barrier at x=2):
+  const sealedCorridor = new Map<string, string>();
+  for (let x = -2; x <= 6; x += 1) {
+    for (let z = -2; z <= 2; z += 1) {
+      if (z !== 0) {
+        for (let y = 64; y <= 67; y += 1) sealedCorridor.set(`${x},${y},${z}`, "stone");
+      } else {
+        sealedCorridor.set(`${x},66,0`, "stone");
+        sealedCorridor.set(`${x},67,0`, "stone");
+      }
+    }
+  }
+  sealedCorridor.set("2,64,0", "stone");
+  sealedCorridor.set("2,65,0", "stone");
+
+  // B1. Negative autonomy test: without editAuthorization, stops without mining
+  {
+    const env = await makeWorldNav(sealedCorridor);
+    try {
+      const res = await env.navigation.travelTo({
+        delegationId: "wall-unauthorized",
+        target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+      });
+      assert.notEqual(res.status, "ARRIVED");
+      assert.deepEqual(env.counts(), { mineCalls: 0, placeCalls: 0 });
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // B2. With editAuthorization(dig=true, maxEdits=4), walks to x=1, clears x=2, ARRIVES!
+  {
+    const env = await makeWorldNav(sealedCorridor);
+    try {
+      const res = await env.navigation.travelTo({
+        delegationId: "wall-authorized-dig",
+        target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+        editAuthorization: {
+          dig: true,
+          maxEdits: 4,
+          tool: { item: "stone_pickaxe" },
+        },
+      });
+      assert.equal(res.status, "ARRIVED", res.summary);
+      assert.equal(env.counts().mineCalls, 2);
+      assert.match(res.summary, /edits=2/);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // B3. With editAuthorization(dig=true, maxEdits=1), stops BUDGET_EXHAUSTED (edit_budget_exhausted)
+  {
+    const env = await makeWorldNav(sealedCorridor);
+    try {
+      const res = await env.navigation.travelTo({
+        delegationId: "wall-tight-edit-budget",
+        target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+        editAuthorization: {
+          dig: true,
+          maxEdits: 1,
+        },
+      });
+      assert.equal(res.status, "BUDGET_EXHAUSTED", res.summary);
+      assert.equal(res.stopReason, "edit_budget_exhausted");
+      assert.equal(env.counts().mineCalls, 0);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // C. 1-block missing floor gap at (2,63,0) inside sealed corridor -> authorized bridging arrives!
+  const gapCorridor = new Map<string, string>();
+  for (let x = -2; x <= 6; x += 1) {
+    for (let z = -2; z <= 2; z += 1) {
+      if (z !== 0) {
+        for (let y = 64; y <= 67; y += 1) gapCorridor.set(`${x},${y},${z}`, "stone");
+      } else {
+        gapCorridor.set(`${x},66,0`, "stone");
+        gapCorridor.set(`${x},67,0`, "stone");
+      }
+    }
+  }
+  gapCorridor.set("2,63,0", "air");
+  gapCorridor.set("2,62,0", "air");
+  {
+    const env = await makeWorldNav(gapCorridor, [{ name: "cobblestone", count: 4 }]);
+    try {
+      const res = await env.navigation.travelTo({
+        delegationId: "gap-authorized-bridge",
+        target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+        allowedModes: ["walk"],
+        editAuthorization: {
+          place: true,
+          maxEdits: 2,
+          bridgeItems: ["cobblestone"],
+        },
+      });
+      assert.equal(res.status, "ARRIVED", res.summary);
+      assert.equal(env.counts().placeCalls, 1);
+      assert.match(res.summary, /edits=1/);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // D. exploreToward with editAuthorization(dig=true) clears blocking wall along bearing
+  {
+    const env = await makeWorldNav(sealedCorridor);
+    try {
+      const res = await env.navigation.exploreToward({
+        delegationId: "explore-authorized-dig",
+        direction: "E",
+        distance: 4,
+        maxLateral: 0,
+        editAuthorization: {
+          dig: true,
+          maxEdits: 4,
+        },
+      });
+      assert.equal(res.status, "STOPPED", res.summary);
+      assert.equal(res.stopReason, "distance_met");
+      assert.equal(env.counts().mineCalls, 2);
+      assert.match(res.summary, /edits=2/);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+});

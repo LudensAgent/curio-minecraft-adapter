@@ -1513,8 +1513,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:294ad5db9ebec3b63abd07ac1f3f306a2ced293b2ffc29c1624d613660e7ec61",
-        "bytes": 4812
+        "sha256": "sha256:acc3032620d98f23910fa4b4f3df302eb14e3613d10f3fddf1aa0138ae2b1f6c",
+        "bytes": 6259
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
@@ -1718,13 +1718,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
-        "sha256": "sha256:f876c899c9871dd45833d865be25ccf05ff27539fee2188553de6786f65c7aa6",
-        "bytes": 1082
+        "sha256": "sha256:feee93587ce66fec547d40cd845219e778989078130814ffabebf12510805057",
+        "bytes": 3921
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json",
-        "sha256": "sha256:25e87499c1a5676b5693743cc0e5065eed26f936c986fef174bf6abe4ed4c148",
-        "bytes": 2008
+        "sha256": "sha256:9021a6cf28b073174ef5b241ee603ca38e36012d50b7077f4df138092cbec478",
+        "bytes": 3235
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
@@ -1768,8 +1768,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:43cfb8caa25e550ec42572df1a64126077ae7064d69452cadbbb855d9f376c97",
-        "bytes": 4849
+        "sha256": "sha256:0c94e14b2f3c0cfff5122f3f7a26844413c17f441a72ff89a2999552718dda83",
+        "bytes": 6296
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",

@@ -34,6 +34,9 @@
         },
         "maxItems": 64
       },
+      "mode": {
+        "type": "string"
+      },
       "category": {
         "type": "string"
       },
@@ -87,6 +90,55 @@
         },
         "maxItems": 32
       },
+      "points": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "horizontalDistance": {
+              "type": "number"
+            },
+            "distance3d": {
+              "type": "number"
+            },
+            "along": {
+              "type": "number"
+            },
+            "lateral": {
+              "type": "number"
+            },
+            "surfaceState": {
+              "type": "string"
+            },
+            "adjacentUnknown": {
+              "type": "boolean"
+            },
+            "visitedAt": {
+              "type": "number"
+            }
+          },
+          "optional": [
+            "along",
+            "lateral",
+            "adjacentUnknown"
+          ]
+        },
+        "maxItems": 32
+      },
       "stopReason": {
         "type": "string"
       },
@@ -95,7 +147,9 @@
       }
     },
     "optional": [
+      "mode",
       "query",
+      "points",
       "stopReason",
       "summary"
     ]

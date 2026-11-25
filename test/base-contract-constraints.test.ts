@@ -108,6 +108,10 @@ const EXCLUSIONS: Readonly<Record<string, string>> = {
     "wait_output ignores destination; other slot inputs cover the shared slot reader",
   "minecraft-mineflayer/base/interact:target.kind:enum-member":
     "an entity target requires an entityId",
+  "minecraft-mineflayer/base/spatial_query:yBand.min:maximum":
+    "yBand.min must be <= yBand.max; cross-field ordering is reader-enforced",
+  "minecraft-mineflayer/base/spatial_query:yBand.max:minimum":
+    "yBand.min must be <= yBand.max; cross-field ordering is reader-enforced",
   "minecraft-mineflayer/base/swim:mode:enum-member":
     "water_point and dry_shore require a target",
   "minecraft-mineflayer/base/travel_to:arrival.kind:enum-member":

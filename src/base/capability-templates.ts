@@ -16,7 +16,14 @@ import type {
   MinecraftCapabilities,
 } from "../capabilities/types.ts";
 import { DEFAULT_NAVIGATION_LIMITS } from "../navigation/budget.ts";
-import type { MinecraftNavigation } from "../navigation/types.ts";
+import {
+  MAX_NAVIGATION_EDIT_CAP,
+  normalizeNavigationEditAuthorization,
+} from "../navigation/edit-assist.ts";
+import type {
+  MinecraftNavigation,
+  MinecraftNavigationEditAuthorization,
+} from "../navigation/types.ts";
 import type {
   MinecraftBaseActionOutcome,
   MinecraftBaseActionRequest,
@@ -304,6 +311,74 @@ type TravelTargetInput =
       readonly expectedBlock?: string;
     };
 
+function readNavigationEditAuthorization(
+  value: unknown,
+  field: string
+): MinecraftNavigationEditAuthorization {
+  const raw = readObject(
+    value,
+    field,
+    ["dig", "place", "maxEdits", "bridgeItems", "tool", "avoidHazards"],
+    []
+  );
+  const dig = readOptionalBoolean(raw.dig, `${field}.dig`);
+  const place = readOptionalBoolean(raw.place, `${field}.place`);
+  const maxEdits = readOptionalInteger(
+    raw.maxEdits,
+    `${field}.maxEdits`,
+    1,
+    MAX_NAVIGATION_EDIT_CAP
+  );
+  const bridgeItems =
+    raw.bridgeItems === undefined
+      ? undefined
+      : readArray(raw.bridgeItems, `${field}.bridgeItems`, 1, 8).map(
+          (entry, index) =>
+            readRequiredString(entry, `${field}.bridgeItems[${index}]`)
+        );
+  const tool =
+    raw.tool === undefined
+      ? undefined
+      : (() => {
+          const entry = readObject(
+            raw.tool,
+            `${field}.tool`,
+            ["item", "inventorySlot"],
+            ["item"]
+          );
+          return {
+            item: readRequiredString(entry.item, `${field}.tool.item`),
+            ...(entry.inventorySlot === undefined
+              ? {}
+              : {
+                  inventorySlot: readInteger(
+                    entry.inventorySlot,
+                    `${field}.tool.inventorySlot`,
+                    0,
+                    45
+                  ),
+                }),
+          };
+        })();
+  const avoidHazards = readOptionalBoolean(
+    raw.avoidHazards,
+    `${field}.avoidHazards`
+  );
+  const parsed: MinecraftNavigationEditAuthorization = {
+    ...(dig === undefined ? {} : { dig }),
+    ...(place === undefined ? {} : { place }),
+    ...(maxEdits === undefined ? {} : { maxEdits }),
+    ...(bridgeItems === undefined ? {} : { bridgeItems }),
+    ...(tool === undefined ? {} : { tool }),
+    ...(avoidHazards === undefined ? {} : { avoidHazards }),
+  };
+  const checked = normalizeNavigationEditAuthorization(parsed);
+  if (typeof checked === "string") {
+    inputFail(field, checked);
+  }
+  return parsed;
+}
+
 interface TravelInput {
   readonly target: TravelTargetInput;
   readonly arrival?: ArrivalInput;
@@ -314,6 +389,7 @@ interface TravelInput {
     readonly revision?: string;
   };
   readonly budget?: BudgetInput;
+  readonly editAuthorization?: MinecraftNavigationEditAuthorization;
 }
 
 function readTravelInput(
@@ -322,7 +398,7 @@ function readTravelInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["target", "arrival", "allowedModes", "targetSource", "budget"],
+    ["target", "arrival", "allowedModes", "targetSource", "budget", "editAuthorization"],
     ["target"]
   );
   const target = readObject(
@@ -440,6 +516,14 @@ function readTravelInput(
     ...(raw.budget === undefined
       ? {}
       : { budget: readBudget(raw.budget, "inputs.budget") }),
+    ...(raw.editAuthorization === undefined
+      ? {}
+      : {
+          editAuthorization: readNavigationEditAuthorization(
+            raw.editAuthorization,
+            "inputs.editAuthorization"
+          ),
+        }),
   };
 }
 
@@ -457,6 +541,7 @@ interface ExploreInput {
   readonly allowedModes?: readonly string[];
   readonly unknownFrontierPolicy?: string;
   readonly budget?: BudgetInput;
+  readonly editAuthorization?: MinecraftNavigationEditAuthorization;
 }
 
 function readExploreInput(
@@ -475,6 +560,7 @@ function readExploreInput(
       "allowedModes",
       "unknownFrontierPolicy",
       "budget",
+      "editAuthorization",
     ],
     ["direction", "distance"]
   );
@@ -583,6 +669,14 @@ function readExploreInput(
     ...(raw.budget === undefined
       ? {}
       : { budget: readBudget(raw.budget, "inputs.budget") }),
+    ...(raw.editAuthorization === undefined
+      ? {}
+      : {
+          editAuthorization: readNavigationEditAuthorization(
+            raw.editAuthorization,
+            "inputs.editAuthorization"
+          ),
+        }),
   };
 }
 
@@ -863,11 +957,22 @@ const SPATIAL_CATEGORIES = [
   "place",
 ] as const;
 
+const SPATIAL_QUERY_MODES = ["anchors", "deepest", "farthest"] as const;
+
 interface SpatialQueryInput {
+  readonly mode?: (typeof SPATIAL_QUERY_MODES)[number];
   readonly category?: (typeof SPATIAL_CATEGORIES)[number];
   readonly query?: string;
   readonly maxDistance?: number;
   readonly limit?: number;
+  readonly center?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly maxHorizontalDistance?: number;
+  readonly maxY?: number;
+  readonly direction?: (typeof DIRECTIONS)[number];
+  readonly origin?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly coneHalfAngleDeg?: number;
+  readonly yBand?: { readonly min?: number; readonly max?: number };
+  readonly excludeFluids?: boolean;
 }
 
 function readSpatialQueryInput(
@@ -876,9 +981,31 @@ function readSpatialQueryInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["category", "query", "maxDistance", "limit"],
+    [
+      "mode",
+      "category",
+      "query",
+      "maxDistance",
+      "limit",
+      "center",
+      "maxHorizontalDistance",
+      "maxY",
+      "direction",
+      "origin",
+      "coneHalfAngleDeg",
+      "yBand",
+      "excludeFluids",
+    ],
     []
   );
+  const mode =
+    raw.mode === undefined
+      ? undefined
+      : (readEnumString(
+          raw.mode,
+          "inputs.mode",
+          SPATIAL_QUERY_MODES
+        ) as SpatialQueryInput["mode"]);
   const category =
     raw.category === undefined
       ? undefined
@@ -893,11 +1020,80 @@ function readSpatialQueryInput(
       ? undefined
       : readFiniteNumber(raw.maxDistance, "inputs.maxDistance", 1, 512);
   const limit = readOptionalInteger(raw.limit, "inputs.limit", 1, 32);
+  const center =
+    raw.center === undefined ? undefined : readVec3(raw.center, "inputs.center");
+  const maxHorizontalDistance =
+    raw.maxHorizontalDistance === undefined
+      ? undefined
+      : readFiniteNumber(
+          raw.maxHorizontalDistance,
+          "inputs.maxHorizontalDistance",
+          1,
+          512
+        );
+  const maxY =
+    raw.maxY === undefined
+      ? undefined
+      : readFiniteNumber(raw.maxY, "inputs.maxY", -64, 320);
+  const direction =
+    raw.direction === undefined
+      ? undefined
+      : (readEnumString(
+          raw.direction,
+          "inputs.direction",
+          DIRECTIONS
+        ) as SpatialQueryInput["direction"]);
+  if (mode === "farthest" && direction === undefined) {
+    inputFail(
+      "inputs.direction",
+      'mode "farthest" requires direction (N/NE/E/SE/S/SW/W/NW)'
+    );
+  }
+  const origin =
+    raw.origin === undefined ? undefined : readVec3(raw.origin, "inputs.origin");
+  const coneHalfAngleDeg =
+    raw.coneHalfAngleDeg === undefined
+      ? undefined
+      : readFiniteNumber(raw.coneHalfAngleDeg, "inputs.coneHalfAngleDeg", 5, 90);
+  const yBand =
+    raw.yBand === undefined
+      ? undefined
+      : (() => {
+          const band = readObject(raw.yBand, "inputs.yBand", ["min", "max"], []);
+          const min =
+            band.min === undefined
+              ? undefined
+              : readFiniteNumber(band.min, "inputs.yBand.min", -64, 320);
+          const max =
+            band.max === undefined
+              ? undefined
+              : readFiniteNumber(band.max, "inputs.yBand.max", -64, 320);
+          if (min !== undefined && max !== undefined && min > max) {
+            inputFail("inputs.yBand", "min must be <= max");
+          }
+          return {
+            ...(min === undefined ? {} : { min }),
+            ...(max === undefined ? {} : { max }),
+          };
+        })();
+  const excludeFluids = readOptionalBoolean(
+    raw.excludeFluids,
+    "inputs.excludeFluids"
+  );
   return {
+    ...(mode === undefined ? {} : { mode }),
     ...(category === undefined ? {} : { category }),
     ...(query === undefined ? {} : { query }),
     ...(maxDistance === undefined ? {} : { maxDistance }),
     ...(limit === undefined ? {} : { limit }),
+    ...(center === undefined ? {} : { center }),
+    ...(maxHorizontalDistance === undefined ? {} : { maxHorizontalDistance }),
+    ...(maxY === undefined ? {} : { maxY }),
+    ...(direction === undefined ? {} : { direction }),
+    ...(origin === undefined ? {} : { origin }),
+    ...(coneHalfAngleDeg === undefined ? {} : { coneHalfAngleDeg }),
+    ...(yBand === undefined ? {} : { yBand }),
+    ...(excludeFluids === undefined ? {} : { excludeFluids }),
   };
 }
 
@@ -1897,7 +2093,7 @@ export function createCapabilityTemplates(
       preconditions: [
         "the target and arrival rule are caller-supplied",
         "the spatial backend exposes observed voxel evidence for the route",
-        "digging and placing are never authorized on this path",
+        "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems for placing)",
       ],
       inputConstraints: {
         target: "feet/cell/reach-block position",
@@ -1905,6 +2101,8 @@ export function createCapabilityTemplates(
           "exact (no radius) | near (required radius) | reach-block (target must be reach-block)",
         allowedModes: "walk/step/drop/jump subset",
         budget: "bounded counters",
+        editAuthorization:
+          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8, required when place=true), tool?, avoidHazards? }",
       },
       evidence: [
         "per-segment action receipts and route verification",
@@ -1912,6 +2110,16 @@ export function createCapabilityTemplates(
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readTravelInput,
+      declareEffects: (input) =>
+        input.editAuthorization?.dig === true ||
+        input.editAuthorization?.place === true
+          ? [
+              {
+                effectKey: "block:edit",
+                amount: input.editAuthorization.maxEdits ?? 1,
+              },
+            ]
+          : [],
       run: async (surface, input, request) => {
         const navigation = (surface as MinecraftNavigation);
         const result = await withNavigationNearEnd(
@@ -1935,6 +2143,9 @@ export function createCapabilityTemplates(
               ...(input.budget === undefined
                 ? {}
                 : { budget: input.budget as never }),
+              ...(input.editAuthorization === undefined
+                ? {}
+                : { editAuthorization: input.editAuthorization }),
               ...(request.signal === undefined ? {} : { signal: request.signal }),
               ...(onProgress === undefined ? {} : { onProgress }),
             })
@@ -1965,7 +2176,7 @@ export function createCapabilityTemplates(
       preconditions: [
         "the bearing, distance, lateral tolerance and stop rule are caller-supplied",
         "the spatial backend exposes observed voxel evidence",
-        "digging and placing are never authorized on this path",
+        "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems for placing)",
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
@@ -1975,6 +2186,8 @@ export function createCapabilityTemplates(
         stop: "distance | until-visible(target 1–64 chars, maxDistance (0, 128])",
         unknownFrontierPolicy: "probe | stop",
         budget: "bounded counters",
+        editAuthorization:
+          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8, required when place=true), tool?, avoidHazards? }",
       },
       evidence: [
         "per-segment action receipts and measured cells",
@@ -1982,6 +2195,16 @@ export function createCapabilityTemplates(
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readExploreInput,
+      declareEffects: (input) =>
+        input.editAuthorization?.dig === true ||
+        input.editAuthorization?.place === true
+          ? [
+              {
+                effectKey: "block:edit",
+                amount: input.editAuthorization.maxEdits ?? 1,
+              },
+            ]
+          : [],
       run: async (surface, input, request) => {
         const navigation = (surface as MinecraftNavigation);
         const result = await withNavigationNearEnd(
@@ -2012,6 +2235,9 @@ export function createCapabilityTemplates(
               ...(input.budget === undefined
                 ? {}
                 : { budget: input.budget as never }),
+              ...(input.editAuthorization === undefined
+                ? {}
+                : { editAuthorization: input.editAuthorization }),
               ...(request.signal === undefined ? {} : { signal: request.signal }),
               ...(onProgress === undefined ? {} : { onProgress }),
             })
@@ -2928,32 +3154,59 @@ export function createCapabilityTemplates(
       seam: "capabilities",
       preconditions: [
         "spatial memory is initialized and open",
-        "only previously observed anchors persisted in spatial memory are returned (no unseen world scanning)",
+        "only previously observed anchors and previously visited grounded footprints are returned (no unseen world scanning)",
       ],
       inputConstraints: {
-        category: "all | station | container | resource | place (default all)",
-        query: "optional non-empty substring filter on block/place label",
+        mode: "anchors (default) | deepest (nearby lowest visited grounded points) | farthest (farthest visited points along caller-chosen direction)",
+        category: "all | station | container | resource | place (default all, anchors mode)",
+        query: "optional non-empty substring filter on block/place label (anchors mode)",
         maxDistance: "optional maximum 3D distance 1–512 blocks",
-        limit: "optional maximum anchors 1–32 (default 16)",
+        limit: "optional maximum anchors or points 1–32 (default 16 for anchors, 5 for deepest/farthest)",
+        center: "optional {x,y,z} center for deepest mode (defaults to current feet)",
+        maxHorizontalDistance: "optional horizontal radius 1–512 blocks for deepest mode (default 64)",
+        maxY: "optional upper Y filter [-64, 320] for deepest mode",
+        direction: "required for farthest mode: N/NE/E/SE/S/SW/W/NW",
+        origin: "optional {x,y,z} origin for farthest mode (defaults to current feet)",
+        coneHalfAngleDeg: "optional cone half-angle 5–90 degrees for farthest mode (default 35)",
+        yBand: "optional { min?, max? } vertical band [-64, 320] for farthest mode",
+        excludeFluids: "optional boolean (default true) for deepest/farthest modes",
       },
       evidence: [
-        "observed spatial anchor facts with coordinates, distances, timestamps and stale flags",
+        "observed spatial anchor facts or visited footprint coordinates with distances, surface states, and timestamps",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readSpatialQueryInput,
       run: async (surface, input, request) => {
         const result = await (surface as MinecraftCapabilities).querySpatial({
+          ...(input.mode === undefined ? {} : { mode: input.mode }),
           ...(input.category === undefined ? {} : { category: input.category }),
           ...(input.query === undefined ? {} : { query: input.query }),
           ...(input.maxDistance === undefined
             ? {}
             : { maxDistance: input.maxDistance }),
           ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.center === undefined ? {} : { center: input.center }),
+          ...(input.maxHorizontalDistance === undefined
+            ? {}
+            : { maxHorizontalDistance: input.maxHorizontalDistance }),
+          ...(input.maxY === undefined ? {} : { maxY: input.maxY }),
+          ...(input.direction === undefined
+            ? {}
+            : { direction: input.direction }),
+          ...(input.origin === undefined ? {} : { origin: input.origin }),
+          ...(input.coneHalfAngleDeg === undefined
+            ? {}
+            : { coneHalfAngleDeg: input.coneHalfAngleDeg }),
+          ...(input.yBand === undefined ? {} : { yBand: input.yBand }),
+          ...(input.excludeFluids === undefined
+            ? {}
+            : { excludeFluids: input.excludeFluids }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         return {
           result: result as CapabilityResultView,
           output: {
+            mode: result.mode,
             category: result.category,
             ...(result.query === null ? {} : { query: result.query }),
             dimension: result.dimension,
@@ -2966,6 +3219,24 @@ export function createCapabilityTemplates(
               observedAt: anchor.observedAt,
               stale: anchor.stale,
             })),
+            ...(result.points === undefined
+              ? {}
+              : {
+                  points: result.points.map((point) => ({
+                    position: point.position,
+                    horizontalDistance: point.horizontalDistance,
+                    distance3d: point.distance3d,
+                    ...(point.along === undefined ? {} : { along: point.along }),
+                    ...(point.lateral === undefined
+                      ? {}
+                      : { lateral: point.lateral }),
+                    surfaceState: point.surfaceState,
+                    ...(point.adjacentUnknown == null
+                      ? {}
+                      : { adjacentUnknown: point.adjacentUnknown }),
+                    visitedAt: point.visitedAt,
+                  })),
+                }),
           },
           effectsKnown: true,
         };

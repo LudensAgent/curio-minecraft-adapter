@@ -1,0 +1,515 @@
+/**
+ * Bounded, caller-authorized local obstacle clearance and bridging assistance
+ * for `move.travel_to` and `move.explore_toward`.
+ *
+ * Pure-voxel A* ALWAYS runs first so existing air corridors and dug tunnels are
+ * reused with zero edits. Only when pure walking reaches a `BLOCKED` boundary
+ * AND the caller explicitly authorized `dig` or `place` with a hard `maxEdits`
+ * cap does this module perform bounded 1-step clearance or placement, verifying
+ * fluid/container/unbreakable hazards fail-closed before every edit.
+ */
+
+import type { MinecraftActionResult } from "../actions/types.ts";
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import type { MinecraftRouteBoundary } from "../spatial/navigation-types.ts";
+import { AIR_BLOCKS, FLUID_BLOCKS, inventoryCounts } from "../capabilities/observe.ts";
+import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type {
+  MinecraftNavigationBody,
+  MinecraftNavigationEditAuthorization,
+  MinecraftNavigationVec3,
+} from "./types.ts";
+
+export const MAX_NAVIGATION_EDIT_CAP = 24;
+const MAX_EDIT_REACH_BLOCKS = 4.2;
+
+/**
+ * Blocks that navigation edit assistance must never break (unbreakables,
+ * containers, workstations, beds, portals, spawners).
+ */
+const PROTECTED_EDIT_BLOCKS: ReadonlySet<string> = new Set([
+  "bedrock",
+  "barrier",
+  "command_block",
+  "chain_command_block",
+  "repeating_command_block",
+  "structure_block",
+  "jigsaw",
+  "reinforced_deepslate",
+  "end_portal_frame",
+  "end_portal",
+  "end_gateway",
+  "nether_portal",
+  "spawner",
+  "obsidian",
+  "crying_obsidian",
+  "respawn_anchor",
+  "chest",
+  "trapped_chest",
+  "barrel",
+  "furnace",
+  "lit_furnace",
+  "blast_furnace",
+  "smoker",
+  "hopper",
+  "dropper",
+  "dispenser",
+  "ender_chest",
+  "crafting_table",
+  "enchanting_table",
+  "anvil",
+  "chipped_anvil",
+  "damaged_anvil",
+  "brewing_stand",
+  "beacon",
+  "shulker_box",
+]);
+
+function isProtectedEditBlock(name: string): boolean {
+  const bare = name.replace(/^minecraft:/, "").toLowerCase();
+  return (
+    PROTECTED_EDIT_BLOCKS.has(bare) ||
+    bare.endsWith("_shulker_box") ||
+    bare.endsWith("_bed")
+  );
+}
+
+export interface NormalizedNavigationEditAuthorization {
+  readonly dig: boolean;
+  readonly place: boolean;
+  readonly maxEdits: number;
+  readonly bridgeItems: readonly string[];
+  readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  readonly avoidHazards: boolean;
+}
+
+/**
+ * Validates `editAuthorization` fail-closed.
+ * Returns `null` when editing is disabled, a normalized policy when enabled,
+ * or a string error message when malformed.
+ */
+export function normalizeNavigationEditAuthorization(
+  raw: MinecraftNavigationEditAuthorization | undefined
+): NormalizedNavigationEditAuthorization | null | string {
+  if (raw === undefined) return null;
+  if (typeof raw !== "object" || raw === null) {
+    return "editAuthorization must be an object";
+  }
+  if (raw.dig !== undefined && typeof raw.dig !== "boolean") {
+    return "editAuthorization.dig must be a boolean";
+  }
+  if (raw.place !== undefined && typeof raw.place !== "boolean") {
+    return "editAuthorization.place must be a boolean";
+  }
+  const dig = raw.dig === true;
+  const place = raw.place === true;
+  if (!dig && !place) {
+    return null;
+  }
+  if (
+    typeof raw.maxEdits !== "number" ||
+    !Number.isSafeInteger(raw.maxEdits) ||
+    raw.maxEdits < 1 ||
+    raw.maxEdits > MAX_NAVIGATION_EDIT_CAP
+  ) {
+    return `editAuthorization.maxEdits must be an integer between 1 and ${MAX_NAVIGATION_EDIT_CAP} when dig or place is true`;
+  }
+  let bridgeItems: readonly string[] = [];
+  if (place) {
+    if (
+      !Array.isArray(raw.bridgeItems) ||
+      raw.bridgeItems.length === 0 ||
+      raw.bridgeItems.length > 8
+    ) {
+      return "editAuthorization.bridgeItems must be a non-empty array of 1-8 item names when place is true";
+    }
+    const cleaned: string[] = [];
+    for (const item of raw.bridgeItems) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        return "editAuthorization.bridgeItems entries must be non-empty strings";
+      }
+      cleaned.push(item.trim());
+    }
+    bridgeItems = Object.freeze(cleaned);
+  } else if (raw.bridgeItems !== undefined) {
+    if (!Array.isArray(raw.bridgeItems)) {
+      return "editAuthorization.bridgeItems must be an array when provided";
+    }
+  }
+  let tool: { readonly item: string; readonly inventorySlot?: number } | undefined;
+  if (raw.tool !== undefined) {
+    if (
+      typeof raw.tool !== "object" ||
+      raw.tool === null ||
+      typeof raw.tool.item !== "string" ||
+      raw.tool.item.trim().length === 0
+    ) {
+      return "editAuthorization.tool.item must be a non-empty string";
+    }
+    if (
+      raw.tool.inventorySlot !== undefined &&
+      (!Number.isSafeInteger(raw.tool.inventorySlot) ||
+        raw.tool.inventorySlot < 0 ||
+        raw.tool.inventorySlot > 45)
+    ) {
+      return "editAuthorization.tool.inventorySlot must be an integer between 0 and 45";
+    }
+    tool = Object.freeze({
+      item: raw.tool.item.trim(),
+      ...(raw.tool.inventorySlot === undefined
+        ? {}
+        : { inventorySlot: raw.tool.inventorySlot }),
+    });
+  }
+  if (raw.avoidHazards !== undefined && typeof raw.avoidHazards !== "boolean") {
+    return "editAuthorization.avoidHazards must be a boolean";
+  }
+  return Object.freeze({
+    dig,
+    place,
+    maxEdits: raw.maxEdits,
+    bridgeItems,
+    ...(tool === undefined ? {} : { tool }),
+    avoidHazards: raw.avoidHazards ?? true,
+  });
+}
+
+function cellDistanceFromEye(
+  feet: MinecraftNavigationVec3,
+  cell: MinecraftBlockPosition
+): number {
+  const eyeX = feet.x;
+  const eyeY = feet.y + 1.62;
+  const eyeZ = feet.z;
+  return Math.hypot(
+    cell.x + 0.5 - eyeX,
+    cell.y + 0.5 - eyeY,
+    cell.z + 0.5 - eyeZ
+  );
+}
+
+function sixNeighbors(cell: MinecraftBlockPosition): readonly MinecraftBlockPosition[] {
+  return [
+    { x: cell.x + 1, y: cell.y, z: cell.z },
+    { x: cell.x - 1, y: cell.y, z: cell.z },
+    { x: cell.x, y: cell.y + 1, z: cell.z },
+    { x: cell.x, y: cell.y - 1, z: cell.z },
+    { x: cell.x, y: cell.y, z: cell.z + 1 },
+    { x: cell.x, y: cell.y, z: cell.z - 1 },
+  ];
+}
+
+export interface LocalEditAssistOutcome {
+  readonly applied: boolean;
+  readonly editsSpent: number;
+  readonly actions: readonly MinecraftActionResult[];
+  readonly budgetExhausted: boolean;
+  readonly diagnostic: string | null;
+}
+
+/**
+ * Attempts one bounded local dig-through or bridge step at `boundary` to
+ * unblock pure-voxel A*. Never changes the destination, never chooses a tool
+ * outside caller authorization, and enforces hazard & budget checks before
+ * every block modification.
+ */
+export async function attemptAuthorizedLocalEdit(input: {
+  readonly body: MinecraftNavigationBody;
+  readonly snapshot: MinecraftObservationSnapshot;
+  readonly feet: MinecraftNavigationVec3;
+  readonly boundary: MinecraftRouteBoundary;
+  readonly auth: NormalizedNavigationEditAuthorization;
+  readonly remainingEdits: number;
+  readonly signal?: AbortSignal;
+}): Promise<LocalEditAssistOutcome> {
+  const { body, snapshot, feet, boundary, auth, remainingEdits, signal } = input;
+  if (signal?.aborted === true) {
+    return Object.freeze({
+      applied: false,
+      editsSpent: 0,
+      actions: Object.freeze([]),
+      budgetExhausted: false,
+      diagnostic: "cancelled before local edit",
+    });
+  }
+  if (remainingEdits <= 0) {
+    return Object.freeze({
+      applied: false,
+      editsSpent: 0,
+      actions: Object.freeze([]),
+      budgetExhausted: true,
+      diagnostic: `navigation edit budget exhausted (${auth.maxEdits}/${auth.maxEdits})`,
+    });
+  }
+  if (typeof body.readBlocks !== "function") {
+    return Object.freeze({
+      applied: false,
+      editsSpent: 0,
+      actions: Object.freeze([]),
+      budgetExhausted: false,
+      diagnostic: "local edit unavailable: body.readBlocks is not exposed",
+    });
+  }
+
+  const fx = Math.floor(feet.x);
+  const fy = Math.floor(feet.y);
+  const fz = Math.floor(feet.z);
+  const tx = Math.floor(boundary.to.x);
+  const ty = Math.floor(boundary.to.y);
+  const tz = Math.floor(boundary.to.z);
+
+  const stepDx = Math.abs(tx - fx);
+  const stepDz = Math.abs(tz - fz);
+  const stepDy = ty - fy;
+  // Local edit only operates on an immediately adjacent 1-block step.
+  if (stepDx + stepDz === 0 || stepDx > 1 || stepDz > 1 || Math.abs(stepDy) > 1) {
+    return Object.freeze({
+      applied: false,
+      editsSpent: 0,
+      actions: Object.freeze([]),
+      budgetExhausted: false,
+      diagnostic: `blocked boundary (${tx},${ty},${tz}) is not a 1-block local step from (${fx},${fy},${fz})`,
+    });
+  }
+
+  const toFloor: MinecraftBlockPosition = { x: tx, y: ty - 1, z: tz };
+  const toFeet: MinecraftBlockPosition = { x: tx, y: ty, z: tz };
+  const toHead: MinecraftBlockPosition = { x: tx, y: ty + 1, z: tz };
+  const stepUpHead: MinecraftBlockPosition | null =
+    stepDy === 1 ? { x: fx, y: fy + 2, z: fz } : null;
+
+  const inspectPositions: MinecraftBlockPosition[] = [toFloor, toFeet, toHead];
+  if (stepUpHead !== null) inspectPositions.push(stepUpHead);
+
+  const inspected = body.readBlocks(inspectPositions).facts;
+  const floorFact = inspected[0];
+  const feetFact = inspected[1];
+  const headFact = inspected[2];
+  const stepUpFact = stepUpHead !== null ? inspected[3] : undefined;
+
+  if (
+    floorFact?.status !== "observed" ||
+    feetFact?.status !== "observed" ||
+    headFact?.status !== "observed" ||
+    floorFact.block === null ||
+    feetFact.block === null ||
+    headFact.block === null ||
+    (stepUpHead !== null &&
+      (stepUpFact?.status !== "observed" || stepUpFact.block === null))
+  ) {
+    return Object.freeze({
+      applied: false,
+      editsSpent: 0,
+      actions: Object.freeze([]),
+      budgetExhausted: false,
+      diagnostic: "local edit skipped: adjacent boundary cells are not fully observed",
+    });
+  }
+
+  // 1. Identify blocking dig targets (feet, head, and optional step-up headroom).
+  const digTargets: { readonly pos: MinecraftBlockPosition; readonly block: string }[] = [];
+  if (!AIR_BLOCKS.has(feetFact.block)) {
+    digTargets.push({ pos: toFeet, block: feetFact.block });
+  }
+  if (!AIR_BLOCKS.has(headFact.block)) {
+    digTargets.push({ pos: toHead, block: headFact.block });
+  }
+  if (
+    stepUpHead !== null &&
+    stepUpFact?.block !== null &&
+    stepUpFact !== undefined &&
+    !AIR_BLOCKS.has(stepUpFact.block)
+  ) {
+    digTargets.push({ pos: stepUpHead, block: stepUpFact.block });
+  }
+
+  // 2. Check if floor needs bridging.
+  const needsBridge =
+    AIR_BLOCKS.has(floorFact.block) || FLUID_BLOCKS.has(floorFact.block);
+
+  const actions: MinecraftActionResult[] = [];
+  let editsSpent = 0;
+  const isAborted = (): boolean => signal?.aborted === true;
+
+  // If digging is needed, verify authorization, budget, reach, and hazards.
+  if (digTargets.length > 0) {
+    if (!auth.dig || typeof body.actions.mineCell !== "function") {
+      return Object.freeze({
+        applied: false,
+        editsSpent: 0,
+        actions: Object.freeze([]),
+        budgetExhausted: false,
+        diagnostic: "solid obstacle blocks step and dig is not authorized",
+      });
+    }
+    if (digTargets.length > remainingEdits) {
+      return Object.freeze({
+        applied: false,
+        editsSpent: 0,
+        actions: Object.freeze([]),
+        budgetExhausted: true,
+        diagnostic: `clearing ${digTargets.length} block(s) exceeds remaining edit budget (${remainingEdits})`,
+      });
+    }
+    for (const target of digTargets) {
+      if (FLUID_BLOCKS.has(target.block)) {
+        return Object.freeze({
+          applied: false,
+          editsSpent: 0,
+          actions: Object.freeze([]),
+          budgetExhausted: false,
+          diagnostic: `refused to mine fluid ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z})`,
+        });
+      }
+      if (isProtectedEditBlock(target.block)) {
+        return Object.freeze({
+          applied: false,
+          editsSpent: 0,
+          actions: Object.freeze([]),
+          budgetExhausted: false,
+          diagnostic: `refused to mine protected block ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z})`,
+        });
+      }
+      if (cellDistanceFromEye(feet, target.pos) > MAX_EDIT_REACH_BLOCKS) {
+        return Object.freeze({
+          applied: false,
+          editsSpent: 0,
+          actions: Object.freeze([]),
+          budgetExhausted: false,
+          diagnostic: `block (${target.pos.x},${target.pos.y},${target.pos.z}) is outside edit reach`,
+        });
+      }
+      if (auth.avoidHazards) {
+        const neighbors = body.readBlocks(sixNeighbors(target.pos)).facts;
+        const fluidNeighbor = neighbors.find(
+          (n) => n.status === "observed" && n.block !== null && FLUID_BLOCKS.has(n.block)
+        );
+        if (fluidNeighbor !== undefined) {
+          return Object.freeze({
+            applied: false,
+            editsSpent: 0,
+            actions: Object.freeze([]),
+            budgetExhausted: false,
+            diagnostic: `refused to mine (${target.pos.x},${target.pos.y},${target.pos.z}): adjacent ${fluidNeighbor.block} hazard`,
+          });
+        }
+      }
+    }
+
+    for (const target of digTargets) {
+      if (isAborted()) {
+        return Object.freeze({
+          applied: editsSpent > 0,
+          editsSpent,
+          actions: Object.freeze(actions),
+          budgetExhausted: false,
+          diagnostic: "cancelled during authorized dig",
+        });
+      }
+      const receipt = await body.actions.mineCell({
+        position: target.pos,
+        expectedBlock: target.block,
+        ...(auth.tool === undefined ? {} : { tool: auth.tool }),
+        ...(signal === undefined ? {} : { signal }),
+      });
+      actions.push(receipt);
+      if (receipt.status === "completed") {
+        editsSpent += 1;
+      } else {
+        return Object.freeze({
+          applied: editsSpent > 0,
+          editsSpent,
+          actions: Object.freeze(actions),
+          budgetExhausted: false,
+          diagnostic: `authorized mineCell failed at (${target.pos.x},${target.pos.y},${target.pos.z}): ${receipt.summary || receipt.stopReason || receipt.status}`,
+        });
+      }
+    }
+    if (!needsBridge) {
+      return Object.freeze({
+        applied: editsSpent > 0,
+        editsSpent,
+        actions: Object.freeze(actions),
+        budgetExhausted: false,
+        diagnostic: null,
+      });
+    }
+  }
+
+  // 3. Try authorized bridging if floor is missing (standalone or right after wall clearance).
+  if (needsBridge) {
+    if (isAborted()) {
+      return Object.freeze({
+        applied: editsSpent > 0,
+        editsSpent,
+        actions: Object.freeze(actions),
+        budgetExhausted: false,
+        diagnostic: "cancelled before authorized bridge",
+      });
+    }
+    if (remainingEdits - editsSpent <= 0) {
+      return Object.freeze({
+        applied: editsSpent > 0,
+        editsSpent,
+        actions: Object.freeze(actions),
+        budgetExhausted: true,
+        diagnostic: `bridging floor after ${editsSpent} dig(s) exceeds remaining edit budget (${remainingEdits})`,
+      });
+    }
+    if (!auth.place || typeof body.actions.placeCell !== "function") {
+      return Object.freeze({
+        applied: editsSpent > 0,
+        editsSpent,
+        actions: Object.freeze(actions),
+        budgetExhausted: false,
+        diagnostic: "missing floor support and place is not authorized",
+      });
+    }
+    if (cellDistanceFromEye(feet, toFloor) > MAX_EDIT_REACH_BLOCKS) {
+      return Object.freeze({
+        applied: editsSpent > 0,
+        editsSpent,
+        actions: Object.freeze(actions),
+        budgetExhausted: false,
+        diagnostic: `bridge cell (${toFloor.x},${toFloor.y},${toFloor.z}) is outside edit reach`,
+      });
+    }
+    const inv = inventoryCounts(snapshot);
+    const chosenItem = auth.bridgeItems.find((item) => (inv?.get(item) ?? 0) > 0);
+    if (chosenItem === undefined) {
+      return Object.freeze({
+        applied: editsSpent > 0,
+        editsSpent,
+        actions: Object.freeze(actions),
+        budgetExhausted: false,
+        diagnostic: `no authorized bridgeItems (${auth.bridgeItems.join(", ")}) available in inventory`,
+      });
+    }
+    const receipt = await body.actions.placeCell({
+      position: toFloor,
+      item: chosenItem,
+      sneak: true,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    actions.push(receipt);
+    const completed = receipt.status === "completed";
+    if (completed) editsSpent += 1;
+    return Object.freeze({
+      applied: editsSpent > 0,
+      editsSpent,
+      actions: Object.freeze(actions),
+      budgetExhausted: false,
+      diagnostic: completed
+        ? null
+        : `authorized placeCell failed at (${toFloor.x},${toFloor.y},${toFloor.z}): ${receipt.summary || receipt.stopReason || receipt.status}`,
+    });
+  }
+
+  return Object.freeze({
+    applied: false,
+    editsSpent: 0,
+    actions: Object.freeze([]),
+    budgetExhausted: false,
+    diagnostic: "no local dig or bridge edit applicable at blocked boundary",
+  });
+}

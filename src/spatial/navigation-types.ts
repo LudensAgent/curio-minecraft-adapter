@@ -18,6 +18,7 @@ import type {
   LandRules,
 } from "curio-minecraft-3d-memory";
 
+import type { MinecraftActionResult } from "../actions/types.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
   MinecraftSpatialDiagnostics,
@@ -323,5 +324,8 @@ export interface MinecraftNavigationSpatialPort {
   readonly readDiagnostics: () => MinecraftSpatialDiagnostics;
   readonly ingestSnapshot: (
     snapshot: MinecraftObservationSnapshot
+  ) => Promise<MinecraftSpatialIngestReport>;
+  readonly ingestActionResult?: (
+    result: MinecraftActionResult
   ) => Promise<MinecraftSpatialIngestReport>;
 }

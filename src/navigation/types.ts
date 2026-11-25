@@ -10,11 +10,17 @@
 import type {
   MinecraftActionResult,
   MinecraftLookActionRequest,
+  MinecraftMineCellActionRequest,
   MinecraftMoveStepActionRequest,
+  MinecraftPlaceCellActionRequest,
   MinecraftPressKeysActionRequest,
   MinecraftWalkContinuationRequest,
 } from "../actions/types.ts";
-import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type {
+  MinecraftBlockPosition,
+  MinecraftObservationSnapshot,
+} from "../perception/snapshot.ts";
+import type { MinecraftBlockReadResult } from "../perception/blocks.ts";
 import type {
   MinecraftNavigationSpatialPort,
   MinecraftRouteSearchStatus,
@@ -49,6 +55,10 @@ export interface MinecraftNavigationActionExecutor {
   walkWaypoints(
     request: MinecraftWalkContinuationRequest
   ): Promise<MinecraftActionResult>;
+  /** Optional B05 mining primitive used only when caller authorizes `editAuthorization.dig`. */
+  mineCell?(request: MinecraftMineCellActionRequest): Promise<MinecraftActionResult>;
+  /** Optional B05 placement primitive used only when caller authorizes `editAuthorization.place`. */
+  placeCell?(request: MinecraftPlaceCellActionRequest): Promise<MinecraftActionResult>;
 }
 
 /** The narrow adapter surface navigation reads. */
@@ -62,6 +72,7 @@ export interface MinecraftNavigationBody {
     /** Up to 16 exact cells sampled for navigation evidence (diagonal sweep or boundary re-read). */
     readonly sampleCells?: readonly MinecraftNavigationVec3[];
   }): MinecraftObservationSnapshot;
+  readBlocks?(positions: readonly MinecraftBlockPosition[]): MinecraftBlockReadResult;
   readEnvironmentIdentity(): {
     readonly worldIdentity: string;
     readonly dimension: string;
@@ -177,9 +188,18 @@ export interface MinecraftNavigationContinuationRequest {
 }
 
 export interface MinecraftNavigationEditAuthorization {
-  /** B09 never digs or places; only `false`/absent is accepted. */
-  readonly dig?: false;
-  readonly place?: false;
+  /** Explicitly authorize bounded obstacle digging along blocked navigation steps. */
+  readonly dig?: boolean;
+  /** Explicitly authorize bounded bridging/pillaring across missing footing along blocked steps. */
+  readonly place?: boolean;
+  /** Hard cap on block edits (1..24); required when `dig` or `place` is true. */
+  readonly maxEdits?: number;
+  /** Explicit allowlist of item names allowed for bridging (required non-empty when `place` is true). */
+  readonly bridgeItems?: readonly string[];
+  /** Optional explicit tool for digging; navigation never auto-selects a tool. */
+  readonly tool?: { readonly item: string; readonly inventorySlot?: number };
+  /** Default true: refuse digging adjacent to observed fluids or protected blocks. */
+  readonly avoidHazards?: boolean;
 }
 
 export interface MinecraftNavigationProgressUpdate {

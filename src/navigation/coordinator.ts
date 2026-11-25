@@ -55,6 +55,11 @@ import {
   boundaryObservationKey,
   selectBoundaryForObservation,
 } from "./boundary-evidence.ts";
+import {
+  attemptAuthorizedLocalEdit,
+  normalizeNavigationEditAuthorization,
+  type NormalizedNavigationEditAuthorization,
+} from "./edit-assist.ts";
 import { findVisibleEntity, measureOf } from "./observation.ts";
 import {
   createMinecraftNavigationRules,
@@ -382,6 +387,7 @@ interface FrozenTravelIntent {
   readonly arrival: MinecraftTravelArrival;
   readonly allowedModes: readonly MinecraftNavigationMode[];
   readonly targetSource: MinecraftTravelRequest["targetSource"] | null;
+  readonly editAuthorization: NormalizedNavigationEditAuthorization | null;
 }
 
 interface FrozenExploreIntent {
@@ -396,6 +402,7 @@ interface FrozenExploreIntent {
   readonly stop: NonNullable<MinecraftExploreRequest["stop"]>;
   readonly allowedModes: readonly MinecraftNavigationMode[];
   readonly frontierPolicy: "probe" | "stop";
+  readonly editAuthorization: NormalizedNavigationEditAuthorization | null;
 }
 
 interface DelegationRecord {
@@ -494,6 +501,10 @@ interface RunState {
   initialRemainingDistance: number | null;
   /** Whether a progress-based near_end update has already been emitted. */
   nearEndEmitted: boolean;
+  /** Authorized block edits spent in this delegation run. */
+  editsUsed: number;
+  /** Blocked boundary cells already attempted for local edit in this run. */
+  triedEditKeys: Set<string>;
 }
 
 type UnresolvedReason =
@@ -549,26 +560,16 @@ function normalizeModes(
   return Object.freeze(unique);
 }
 
-function editAuthorizationProblem(
-  authorization: { readonly dig?: unknown; readonly place?: unknown } | undefined
-): string | null {
-  if (
-    (authorization?.dig !== undefined && authorization.dig !== false) ||
-    (authorization?.place !== undefined && authorization.place !== false)
-  ) {
-    return "B09 does not authorize dig or place";
-  }
-  return null;
-}
-
 function normalizeTravel(
   request: MinecraftTravelRequest
 ): FrozenTravelIntent | string {
   if (typeof request.delegationId !== "string" || request.delegationId.length === 0) {
     return "delegationId must be a non-empty string";
   }
-  const authProblem = editAuthorizationProblem(request.editAuthorization);
-  if (authProblem !== null) return authProblem;
+  const editAuthorization = normalizeNavigationEditAuthorization(
+    request.editAuthorization
+  );
+  if (typeof editAuthorization === "string") return editAuthorization;
   const target = request.target;
   if (target === null || typeof target !== "object") {
     return "target is required";
@@ -649,6 +650,7 @@ function normalizeTravel(
     arrival,
     allowedModes,
     targetSource: request.targetSource ?? null,
+    editAuthorization,
   });
 }
 
@@ -659,8 +661,10 @@ function normalizeExplore(
   if (typeof request.delegationId !== "string" || request.delegationId.length === 0) {
     return "delegationId must be a non-empty string";
   }
-  const authProblem = editAuthorizationProblem(request.editAuthorization);
-  if (authProblem !== null) return authProblem;
+  const editAuthorization = normalizeNavigationEditAuthorization(
+    request.editAuthorization
+  );
+  if (typeof editAuthorization === "string") return editAuthorization;
   if (!isCompass(request.direction)) {
     return "direction must be one of N, NE, E, SE, S, SW, W, NW";
   }
@@ -744,6 +748,7 @@ function normalizeExplore(
     stop,
     allowedModes,
     frontierPolicy: request.unknownFrontierPolicy ?? "probe",
+    editAuthorization,
   });
 }
 
@@ -804,6 +809,7 @@ function intentKeyOf(intent: FrozenTravelIntent | FrozenExploreIntent): string {
       arrival: intent.arrival,
       allowedModes: intent.allowedModes,
       targetSource: intent.targetSource,
+      editAuthorization: intent.editAuthorization,
     });
   }
   return JSON.stringify({
@@ -816,6 +822,7 @@ function intentKeyOf(intent: FrozenTravelIntent | FrozenExploreIntent): string {
     stop: intent.stop,
     allowedModes: intent.allowedModes,
     frontierPolicy: intent.frontierPolicy,
+    editAuthorization: intent.editAuthorization,
   });
 }
 
@@ -2500,7 +2507,7 @@ export function createMinecraftNavigation(
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${formatStopDetail(status, stopReason, state, used)}`;
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${formatStopDetail(status, stopReason, state, used)}`;
         if (
           status === "ARRIVED" &&
           feet !== null &&
@@ -2600,7 +2607,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${formatStopDetail(status, stopReason, state, used)}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${formatStopDetail(status, stopReason, state, used)}`,
     });
   }
 
@@ -2803,6 +2810,8 @@ export function createMinecraftNavigation(
       executionReplans: 0,
       initialRemainingDistance: null,
       nearEndEmitted: false,
+      editsUsed: 0,
+      triedEditKeys: new Set<string>(),
     };
   }
 
@@ -3213,6 +3222,21 @@ export function createMinecraftNavigation(
               state.lastStopDetail = null;
               continue;
             }
+            if (
+              (search.status === "NO_PATH_IN_MEMORY" ||
+                search.status === "INSUFFICIENT_EVIDENCE") &&
+              (await tryAuthorizedLocalEdit(
+                state,
+                intent,
+                search,
+                feet,
+                measured.snapshot,
+                signal
+              ))
+            ) {
+              state.lastStopDetail = null;
+              continue;
+            }
             if (search.status === "UNSUPPORTED") {
               if (state.lastStopDetail !== null) {
                 state.diagnostics.push(
@@ -3247,6 +3271,21 @@ export function createMinecraftNavigation(
             ))
           ) {
             segmentIndex += 1;
+            state.lastStopDetail = null;
+            continue;
+          }
+          if (
+            (search.status === "NO_PATH_IN_MEMORY" ||
+              search.status === "INSUFFICIENT_EVIDENCE") &&
+            (await tryAuthorizedLocalEdit(
+              state,
+              intent,
+              search,
+              feet,
+              measured.snapshot,
+              signal
+            ))
+          ) {
             state.lastStopDetail = null;
             continue;
           }
@@ -3726,6 +3765,198 @@ export function createMinecraftNavigation(
   }
 
   /**
+   * Attempts one bounded, caller-authorized local obstacle dig or bridge step
+   * when pure-voxel A* has already walked as close as possible and stopped at a
+   * `BLOCKED` boundary. Never executes without `intent.editAuthorization`, never
+   * changes the destination, and updates the spatial store immediately after
+   * each edit so the next A* pass reuses the newly opened cell.
+   */
+  async function tryAuthorizedLocalEdit(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    search: MinecraftRouteSearchResult,
+    feet: MinecraftNavigationVec3,
+    snapshot: MinecraftObservationSnapshot,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    const auth = intent.editAuthorization;
+    if (auth === null) return false;
+    if (state.lastMeasure?.onGround !== true) return false;
+
+    const fx = Math.floor(feet.x);
+    const fy = Math.floor(feet.y);
+    const fz = Math.floor(feet.z);
+
+    const candidates: MinecraftRouteBoundary[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (boundary: MinecraftRouteBoundary): void => {
+      const tx = Math.floor(boundary.to.x);
+      const ty = Math.floor(boundary.to.y);
+      const tz = Math.floor(boundary.to.z);
+      const stepDx = Math.abs(tx - fx);
+      const stepDz = Math.abs(tz - fz);
+      const stepDy = ty - fy;
+      if (stepDx + stepDz === 0 || stepDx > 1 || stepDz > 1 || Math.abs(stepDy) > 1) {
+        return;
+      }
+      const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
+      const toCenter = vec(tx + 0.5, ty, tz + 0.5);
+      if (intent.kind === "travel") {
+        // Never chew sideways or backward into perpendicular corridor walls.
+        const currentDist = distance3d(fromCenter, intent.target.position);
+        const nextDist = distance3d(toCenter, intent.target.position);
+        if (nextDist >= currentDist - 0.1) return;
+      } else {
+        const currentProj = project(intent.origin, intent.bearing, fromCenter);
+        const nextProj = project(intent.origin, intent.bearing, toCenter);
+        if (nextProj.along <= currentProj.along + 0.1) return;
+        if (nextProj.lateral > intent.maxLateral + 0.5) return;
+        if (intent.maxDescent !== null && intent.origin.y - ty > intent.maxDescent) return;
+      }
+      const key = `${fx},${fy},${fz}->${tx},${ty},${tz}`;
+      if (seen.has(key) || state.triedEditKeys.has(key)) return;
+      seen.add(key);
+      candidates.push(boundary);
+    };
+
+    for (const boundary of search.boundaries) {
+      if (boundary.status !== "BLOCKED") continue;
+      if (
+        Math.floor(boundary.from.x) !== fx ||
+        Math.floor(boundary.from.y) !== fy ||
+        Math.floor(boundary.from.z) !== fz
+      ) {
+        continue;
+      }
+      pushCandidate(boundary);
+    }
+
+    if (candidates.length === 0) {
+      const stepDirs: Array<readonly [number, number]> = [];
+      let desiredDy = 0;
+      if (intent.kind === "travel") {
+        const dx = intent.target.position.x - feet.x;
+        const dz = intent.target.position.z - feet.z;
+        const dy = intent.target.position.y - feet.y;
+        const sx = dx > 0.25 ? 1 : dx < -0.25 ? -1 : 0;
+        const sz = dz > 0.25 ? 1 : dz < -0.25 ? -1 : 0;
+        if (Math.abs(dx) >= Math.abs(dz)) {
+          if (sx !== 0) stepDirs.push([sx, 0]);
+          if (sz !== 0) stepDirs.push([0, sz]);
+        } else {
+          if (sz !== 0) stepDirs.push([0, sz]);
+          if (sx !== 0) stepDirs.push([sx, 0]);
+        }
+        desiredDy = dy > 0.75 ? 1 : dy < -0.75 ? -1 : 0;
+      } else {
+        const sx = intent.bearing.x > 0.2 ? 1 : intent.bearing.x < -0.2 ? -1 : 0;
+        const sz = intent.bearing.z > 0.2 ? 1 : intent.bearing.z < -0.2 ? -1 : 0;
+        if (sx !== 0) stepDirs.push([sx, 0]);
+        if (sz !== 0) stepDirs.push([0, sz]);
+      }
+      const dyOrder = desiredDy === 0 ? [0] : [desiredDy, 0];
+      for (const [sdx, sdz] of stepDirs) {
+        for (const sdy of dyOrder) {
+          pushCandidate(
+            Object.freeze({
+              kind: sdy > 0 ? "step" : sdy < 0 ? "drop" : "walk",
+              status: "BLOCKED",
+              reason: "blocked",
+              from: vec(fx + 0.5, fy, fz + 0.5),
+              to: vec(fx + sdx + 0.5, fy + sdy, fz + sdz + 0.5),
+              detail: "synthesized local blocked step toward goal",
+            })
+          );
+        }
+      }
+    }
+
+    if (candidates.length === 0) return false;
+
+    const scoreCandidate = (boundary: MinecraftRouteBoundary): number => {
+      const tx = Math.floor(boundary.to.x);
+      const ty = Math.floor(boundary.to.y);
+      const tz = Math.floor(boundary.to.z);
+      const orthoPenalty = Math.abs(tx - fx) + Math.abs(tz - fz) === 1 ? 0 : 0.75;
+      if (intent.kind === "travel") {
+        return distance3d(vec(tx + 0.5, ty, tz + 0.5), intent.target.position) + orthoPenalty;
+      }
+      const proj = project(intent.origin, intent.bearing, vec(tx + 0.5, ty, tz + 0.5));
+      return -proj.along + proj.lateral * 0.5 + Math.abs(ty - fy) * 0.25 + orthoPenalty;
+    };
+    candidates.sort((left, right) => scoreCandidate(left) - scoreCandidate(right));
+
+    const maxAttempts = Math.min(2, candidates.length);
+    for (let index = 0; index < maxAttempts; index += 1) {
+      const boundary = candidates[index]!;
+      const tx = Math.floor(boundary.to.x);
+      const ty = Math.floor(boundary.to.y);
+      const tz = Math.floor(boundary.to.z);
+      const key = `${fx},${fy},${fz}->${tx},${ty},${tz}`;
+      state.triedEditKeys.add(key);
+
+      const remainingActions = state.limits.maxActions - state.used.actions;
+      if (remainingActions <= 0) {
+        throw new NavigationStop("budget", "maxActions");
+      }
+      assertDispatchAllowed(state, signal);
+
+      const remainingEditCap = auth.maxEdits - state.editsUsed;
+      const effectiveEdits = Math.min(remainingEditCap, remainingActions);
+      const outcome = await attemptAuthorizedLocalEdit({
+        body,
+        snapshot,
+        feet,
+        boundary,
+        auth,
+        remainingEdits: effectiveEdits,
+        signal,
+      });
+
+      for (const action of outcome.actions) {
+        state.actions.push(action);
+        charge(state, { actions: 1 });
+        if (typeof spatial.ingestActionResult === "function") {
+          await spatial.ingestActionResult(action);
+        }
+      }
+      state.editsUsed += outcome.editsSpent;
+      if (outcome.diagnostic !== null) {
+        state.diagnostics.push(outcome.diagnostic);
+      }
+      if (signal.aborted) {
+        throw new NavigationStop("cancelled", "cancelled");
+      }
+      if (outcome.applied) {
+        const sampleCells = [
+          { x: tx, y: ty - 1, z: tz },
+          { x: tx, y: ty, z: tz },
+          { x: tx, y: ty + 1, z: tz },
+          ...(ty > fy ? [{ x: fx, y: fy + 2, z: fz }] : []),
+        ];
+        try {
+          const fresh = body.captureSnapshot({ sampleCells });
+          await ingest(state, fresh);
+        } catch (error) {
+          state.diagnostics.push(
+            `post-edit snapshot refresh failed: ${String(error)}`
+          );
+        }
+        discardRoute(state);
+        assertScopeAndSignal(state, signal);
+        return true;
+      }
+      if (outcome.budgetExhausted) {
+        if (remainingActions < remainingEditCap) {
+          throw new NavigationStop("budget", "maxActions");
+        }
+        throw new NavigationStop("budget", "edit_budget_exhausted");
+      }
+    }
+    return false;
+  }
+
+  /**
    * Re-reads the bounded cells around the selected search boundary and lets
    * the caller search again with that evidence. This is the navigation-level
    * equivalent of the old movement coordinator's `observeBoundary`: it never
@@ -3929,6 +4160,7 @@ export function createMinecraftNavigation(
         arrival: Object.freeze({ kind: "exact" }),
         allowedModes: DEFAULT_TRAVEL_MODES,
         targetSource: null,
+        editAuthorization: null,
       });
       const result = offlineResult(request, fallback, "FAILED", "invalid_request");
       return Object.freeze({
@@ -4079,6 +4311,7 @@ export function createMinecraftNavigation(
       stop: Object.freeze({ kind: "distance" }),
       allowedModes: DEFAULT_TRAVEL_MODES,
       frontierPolicy: "probe",
+      editAuthorization: null,
     });
   }
 

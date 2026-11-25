@@ -1254,6 +1254,7 @@ class Host implements MinecraftAdapterHost {
         },
         baseImplementations: implementations,
         containerLedgerPath: join(this.input.dataDir, "container-ledger.json"),
+        footprintLedgerPath: join(this.input.dataDir, "visited-footprints.json"),
         ...(this.options.containerFactStaleMs === undefined
           ? {}
           : { containerFactStaleMs: this.options.containerFactStaleMs }),

@@ -100,6 +100,10 @@ import {
   reconcileLoadedContainers,
 } from "./inventory/ledger.ts";
 import {
+  createMinecraftFootprintLedger,
+  type MinecraftFootprintFact,
+} from "./spatial/footprints.ts";
+import {
   findSafeSurfaceSpot,
   type MinecraftBotLifecycleEvent,
   type MinecraftSurfaceSpot,
@@ -416,6 +420,11 @@ export interface MinecraftAdapterOptions {
    */
   readonly containerLedgerPath?: string;
   /**
+   * Optional JSON file path for persisting grounded visited footprints across
+   * process restarts (used by `spatial.query` `deepest` and `farthest` modes).
+   */
+  readonly footprintLedgerPath?: string;
+  /**
    * Test/composition wall clock for observation capture time and game-clock
    * sampling. It never fabricates game ticks.
    */
@@ -529,6 +538,11 @@ export interface MinecraftAdapter extends GameAdapterPort {
    * world/dimension/observation time; no WorldMemory is written.
    */
   readContainerFacts(): readonly MinecraftContainerFact[];
+  /**
+   * Visited grounded stances observed by this owner (deduplicated into 4x4x4
+   * spatial buckets; never fabricates unvisited cells).
+   */
+  readFootprints(): readonly MinecraftFootprintFact[];
   /**
    * Bounded diagnostics for dropped writes, rejected concurrent actions,
    * unconfirmed control releases and environment changes during an action.
@@ -925,6 +939,14 @@ export function createMinecraftAdapter(
     ...(options.containerLedgerPath === undefined
       ? {}
       : { filePath: options.containerLedgerPath }),
+    staleAfterMs: containerFactStaleMs,
+    worldIdentity,
+    worldGeneration: options.worldGeneration ?? "",
+  });
+  const footprintLedger = createMinecraftFootprintLedger({
+    ...(options.footprintLedgerPath === undefined
+      ? {}
+      : { filePath: options.footprintLedgerPath }),
     staleAfterMs: containerFactStaleMs,
     worldIdentity,
     worldGeneration: options.worldGeneration ?? "",
@@ -1829,7 +1851,43 @@ export function createMinecraftAdapter(
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),
     };
-    return captureMinecraftSnapshot(input);
+    const snapshot = captureMinecraftSnapshot(input);
+    if (
+      snapshot.onlineState === "online" &&
+      snapshot.dimension !== UNKNOWN_DIMENSION
+    ) {
+      const groundObs = snapshot.observations.find(
+        (o) => o.key === "self.on_ground" && o.status === "observed"
+      );
+      const posObs = snapshot.observations.find(
+        (o) => o.key === "self.position" && o.status === "observed"
+      );
+      if (
+        groundObs?.value?.type === "boolean" &&
+        groundObs.value.value === true &&
+        posObs?.value?.type === "json" &&
+        typeof posObs.value.value === "object" &&
+        posObs.value.value !== null
+      ) {
+        const pos = posObs.value.value as {
+          readonly x?: unknown;
+          readonly y?: unknown;
+          readonly z?: unknown;
+        };
+        if (
+          typeof pos.x === "number" &&
+          typeof pos.y === "number" &&
+          typeof pos.z === "number"
+        ) {
+          footprintLedger.record(
+            snapshot.dimension,
+            { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+            snapshot.capturedAt
+          );
+        }
+      }
+    }
+    return snapshot;
   }
 
   function readBlocks(positions: readonly MinecraftBlockPosition[]): MinecraftBlockReadResult {
@@ -1989,6 +2047,10 @@ export function createMinecraftAdapter(
       readBlocks
     );
     return removed > 0 ? containerLedger.readAll(now()) : current;
+  }
+
+  function readFootprints(): readonly MinecraftFootprintFact[] {
+    return footprintLedger.readAll(now());
   }
 
   function environmentSnapshot(): AdapterEnvironmentSnapshot {
@@ -2268,6 +2330,7 @@ export function createMinecraftAdapter(
   }
 
   function shutdown(): Promise<void> {
+    footprintLedger.flush();
     if (shutdownAttempt) return shutdownAttempt;
     eventsClosing = true;
     actionRuntime.stop("the adapter owner is shutting down");
@@ -2408,6 +2471,7 @@ export function createMinecraftAdapter(
     actions: actionRuntime.port,
     readWindow,
     readContainerFacts,
+    readFootprints,
     readActionDiagnostics: () => actionRuntime.diagnostics(),
     readSurfaceSpot: (spotOptions) =>
       state === "ready" && active !== null

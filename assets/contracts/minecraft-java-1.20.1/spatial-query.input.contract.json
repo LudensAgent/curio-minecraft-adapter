@@ -6,6 +6,15 @@
   "input": {
     "type": "object",
     "fields": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "anchors",
+          "deepest",
+          "farthest"
+        ],
+        "description": "query mode: anchors (default, observed stations/containers/resources), deepest (lowest visited grounded points near center), or farthest (farthest visited points along caller-chosen direction)"
+      },
       "category": {
         "type": "string",
         "enum": [
@@ -15,11 +24,11 @@
           "resource",
           "place"
         ],
-        "description": "anchor category filter (default all)"
+        "description": "anchor category filter for anchors mode (default all)"
       },
       "query": {
         "type": "string",
-        "description": "optional substring filter on block or place label (e.g. crafting_table, furnace, iron_ore, chest)"
+        "description": "optional substring filter on block or place label in anchors mode (e.g. crafting_table, furnace, iron_ore, chest)"
       },
       "maxDistance": {
         "type": "number",
@@ -32,14 +41,109 @@
         "integer": true,
         "minimum": 1,
         "maximum": 32,
-        "description": "maximum anchors to return (default 16)"
+        "description": "maximum anchors or footprint points to return (default 16 for anchors, 5 for deepest/farthest)"
+      },
+      "center": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        },
+        "description": "optional reference center for deepest mode (defaults to current feet)"
+      },
+      "maxHorizontalDistance": {
+        "type": "number",
+        "minimum": 1,
+        "maximum": 512,
+        "description": "optional maximum horizontal radius for deepest mode (default 64)"
+      },
+      "maxY": {
+        "type": "number",
+        "minimum": -64,
+        "maximum": 320,
+        "description": "optional upper Y filter for deepest mode"
+      },
+      "direction": {
+        "type": "string",
+        "enum": [
+          "N",
+          "NE",
+          "E",
+          "SE",
+          "S",
+          "SW",
+          "W",
+          "NW"
+        ],
+        "description": "caller-chosen compass direction (required for farthest mode)"
+      },
+      "origin": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        },
+        "description": "optional reference origin for farthest mode (defaults to current feet)"
+      },
+      "coneHalfAngleDeg": {
+        "type": "number",
+        "minimum": 5,
+        "maximum": 90,
+        "description": "optional directional cone half-angle in degrees for farthest mode (default 35)"
+      },
+      "yBand": {
+        "type": "object",
+        "fields": {
+          "min": {
+            "type": "number",
+            "minimum": -64,
+            "maximum": 320
+          },
+          "max": {
+            "type": "number",
+            "minimum": -64,
+            "maximum": 320
+          }
+        },
+        "optional": [
+          "min",
+          "max"
+        ],
+        "description": "optional vertical Y range filter for farthest mode"
+      },
+      "excludeFluids": {
+        "type": "boolean",
+        "description": "exclude points currently occupied by fluids in deepest/farthest modes (default true)"
       }
     },
     "optional": [
+      "mode",
       "category",
       "query",
       "maxDistance",
-      "limit"
+      "limit",
+      "center",
+      "maxHorizontalDistance",
+      "maxY",
+      "direction",
+      "origin",
+      "coneHalfAngleDeg",
+      "yBand",
+      "excludeFluids"
     ]
   },
   "output": {

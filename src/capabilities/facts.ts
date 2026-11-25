@@ -45,6 +45,11 @@ import {
 import type { MinecraftCapabilityDependencies } from "./types.ts";
 import { isRememberedContainerStillPresent } from "../inventory/ledger.ts";
 import {
+  queryDeepestFootprints,
+  queryFarthestFootprints,
+  type MinecraftFootprintDirection,
+} from "../spatial/footprints.ts";
+import {
   AIR_BLOCKS,
   entityViews,
   feetOf,
@@ -587,6 +592,19 @@ export async function findItem(
   }
 }
 
+const SPATIAL_QUERY_MODES = new Set(["anchors", "deepest", "farthest"]);
+const FOOTPRINT_DIRECTIONS = new Set<MinecraftFootprintDirection>([
+  "N",
+  "NE",
+  "E",
+  "SE",
+  "S",
+  "SW",
+  "W",
+  "NW",
+  "any",
+]);
+
 export async function querySpatial(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftSpatialQueryRequest = {}
@@ -594,6 +612,10 @@ export async function querySpatial(
   const context = createCapabilityContext(deps.body, deps);
   let snapshot: ReturnType<MinecraftCapabilityDependencies["body"]["captureSnapshot"]> | null = null;
   try {
+    const mode = request.mode === undefined ? "anchors" : request.mode;
+    if (!SPATIAL_QUERY_MODES.has(mode)) {
+      throw new TypeError("mode must be anchors, deepest or farthest");
+    }
     const category: MinecraftSpatialQueryCategory =
       request.category === undefined ? "all" : request.category;
     if (!SPATIAL_QUERY_CATEGORIES.has(category)) {
@@ -605,11 +627,181 @@ export async function querySpatial(
       request.maxDistance === undefined
         ? null
         : boundedNumber(request.maxDistance, "maxDistance", 1, 512, 512);
-    const limit = boundedInteger(request.limit, "limit", 1, 32, 16);
+    const limit = boundedInteger(
+      request.limit,
+      "limit",
+      1,
+      32,
+      mode === "anchors" ? 16 : 5
+    );
 
     snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
     const currentDim = snapshot.dimension;
     const feet = feetOf(snapshot);
+
+    if (mode === "deepest" || mode === "farthest") {
+      const excludeFluids = request.excludeFluids ?? true;
+      if (typeof excludeFluids !== "boolean") {
+        throw new TypeError("excludeFluids must be a boolean");
+      }
+      const footprints =
+        typeof deps.body.readFootprints === "function"
+          ? deps.body.readFootprints()
+          : [];
+      const refPoint =
+        mode === "deepest"
+          ? (request.center ?? feet)
+          : (request.origin ?? feet);
+      if (refPoint === null) {
+        return Object.freeze({
+          ...capabilityResultBase(context, {
+            status: "blocked",
+            stopReason: "position_unreadable",
+            summary: `spatial.query (${mode}): player position is unreadable and no ${mode === "deepest" ? "center" : "origin"} was provided`,
+            beforeCaptureId: snapshot.captureId,
+            afterCaptureId: snapshot.captureId,
+            actions: [],
+          }),
+          mode,
+          category,
+          query,
+          dimension: currentDim,
+          truncated: false,
+          anchors: Object.freeze([]),
+          points: Object.freeze([]),
+        });
+      }
+      if (mode === "deepest") {
+        const maxHorizontalDistance = boundedNumber(
+          request.maxHorizontalDistance,
+          "maxHorizontalDistance",
+          1,
+          512,
+          64
+        );
+        const maxY =
+          request.maxY === undefined
+            ? undefined
+            : boundedNumber(request.maxY, "maxY", -64, 320, 320);
+        const res = queryDeepestFootprints(footprints, {
+          dimension: currentDim,
+          center: refPoint,
+          maxHorizontalDistance,
+          ...(maxY === undefined ? {} : { maxY }),
+          excludeFluids,
+          limit,
+          readBlocks: (positions) => deps.body.readBlocks(positions),
+        });
+        const shown = res.points
+          .map((pt) => {
+            const staleTag = pt.fromPriorSession
+              ? " (prior_session)"
+              : pt.stale
+                ? " (stale)"
+                : "";
+            return `(${pt.position.x},${pt.position.y},${pt.position.z}) y=${pt.y} h=${pt.horizontalDistance}m [${pt.surfaceState}]${staleTag}`;
+          })
+          .join(", ");
+        const summary =
+          res.points.length > 0
+            ? `spatial.query (deepest, radius=${maxHorizontalDistance}m${maxY === undefined ? "" : `, maxY=${maxY}`}): ${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]`
+            : `spatial.query (deepest, radius=${maxHorizontalDistance}m): no visited grounded points found in ${currentDim}`;
+        return Object.freeze({
+          ...capabilityResultBase(context, {
+            status: "completed",
+            stopReason: null,
+            summary,
+            beforeCaptureId: snapshot.captureId,
+            afterCaptureId: snapshot.captureId,
+            actions: [],
+          }),
+          mode,
+          category,
+          query,
+          dimension: currentDim,
+          truncated: res.truncated,
+          anchors: Object.freeze([]),
+          points: res.points,
+        });
+      }
+
+      const direction = request.direction;
+      if (direction === undefined || !FOOTPRINT_DIRECTIONS.has(direction)) {
+        throw new TypeError(
+          "direction is required for farthest mode (N, NE, E, SE, S, SW, W, NW or any)"
+        );
+      }
+      const coneHalfAngleDeg = boundedNumber(
+        request.coneHalfAngleDeg,
+        "coneHalfAngleDeg",
+        5,
+        90,
+        35
+      );
+      let yBand: { readonly min?: number; readonly max?: number } | undefined;
+      if (request.yBand !== undefined) {
+        if (typeof request.yBand !== "object" || request.yBand === null) {
+          throw new TypeError("yBand must be an object");
+        }
+        const min =
+          request.yBand.min === undefined
+            ? undefined
+            : boundedNumber(request.yBand.min, "yBand.min", -64, 320, -64);
+        const max =
+          request.yBand.max === undefined
+            ? undefined
+            : boundedNumber(request.yBand.max, "yBand.max", -64, 320, 320);
+        if (min !== undefined && max !== undefined && min > max) {
+          throw new TypeError("yBand.min must be <= yBand.max");
+        }
+        yBand = {
+          ...(min === undefined ? {} : { min }),
+          ...(max === undefined ? {} : { max }),
+        };
+      }
+      const res = queryFarthestFootprints(footprints, {
+        dimension: currentDim,
+        origin: refPoint,
+        direction,
+        coneHalfAngleDeg,
+        ...(yBand === undefined ? {} : { yBand }),
+        excludeFluids,
+        limit,
+        readBlocks: (positions) => deps.body.readBlocks(positions),
+      });
+      const shown = res.points
+        .map((pt) => {
+          const staleTag = pt.fromPriorSession
+            ? " (prior_session)"
+            : pt.stale
+              ? " (stale)"
+              : "";
+          const frontierTag = pt.adjacentUnknown === true ? " frontier" : "";
+          return `(${pt.position.x},${pt.position.y},${pt.position.z}) along=${pt.along}m lat=${pt.lateral}m [${pt.surfaceState}${frontierTag}]${staleTag}`;
+        })
+        .join(", ");
+      const summary =
+        res.points.length > 0
+          ? `spatial.query (farthest ${direction}): ${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]`
+          : `spatial.query (farthest ${direction}): no visited grounded points found in ${currentDim}`;
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "completed",
+          stopReason: null,
+          summary,
+          beforeCaptureId: snapshot.captureId,
+          afterCaptureId: snapshot.captureId,
+          actions: [],
+        }),
+        mode,
+        category,
+        query,
+        dimension: currentDim,
+        truncated: res.truncated,
+        anchors: Object.freeze([]),
+        points: res.points,
+      });
+    }
 
     if (
       deps.spatial?.createScope === undefined ||
@@ -624,6 +816,7 @@ export async function querySpatial(
           afterCaptureId: snapshot.captureId,
           actions: [],
         }),
+        mode,
         category,
         query,
         dimension: currentDim,
@@ -704,6 +897,7 @@ export async function querySpatial(
         afterCaptureId: snapshot.captureId,
         actions: [],
       }),
+      mode,
       category,
       query,
       dimension: currentDim,
@@ -720,6 +914,7 @@ export async function querySpatial(
         afterCaptureId: snapshot?.captureId ?? null,
         actions: [],
       }),
+      mode: "anchors",
       category: "all",
       query: null,
       dimension: snapshot?.dimension ?? context.scope.dimension,

@@ -15,6 +15,11 @@ import type {
 } from "../actions/types.ts";
 import type { MinecraftContainerFact } from "../inventory/types.ts";
 import type {
+  MinecraftFootprintDirection,
+  MinecraftFootprintFact,
+  MinecraftFootprintSurfaceState,
+} from "../spatial/footprints.ts";
+import type {
   SpatialAnchorSearchQuery,
   SpatialAnchorSearchResult,
 } from "../spatial/memory.ts";
@@ -123,6 +128,8 @@ export interface MinecraftCapabilityBody {
   }): readonly MinecraftBlockPosition[];
   /** Optional host-owned container contents ledger (only containers opened/operated by the Agent). */
   readContainerFacts?(): readonly MinecraftContainerFact[];
+  /** Optional host-owned visited-footprint ledger (only grounded online stances). */
+  readFootprints?(): readonly MinecraftFootprintFact[];
 }
 
 /**
@@ -770,6 +777,8 @@ export interface MinecraftFindItemResult extends MinecraftCapabilityResultBase {
   readonly unopenedContainers: readonly MinecraftFindItemUnopenedContainer[];
 }
 
+export type MinecraftSpatialQueryMode = "anchors" | "deepest" | "farthest";
+
 export type MinecraftSpatialQueryCategory =
   | "all"
   | "station"
@@ -778,10 +787,27 @@ export type MinecraftSpatialQueryCategory =
   | "place";
 
 export interface MinecraftSpatialQueryRequest {
+  readonly mode?: MinecraftSpatialQueryMode;
   readonly category?: MinecraftSpatialQueryCategory;
   readonly query?: string;
   readonly maxDistance?: number;
   readonly limit?: number;
+  /** Optional reference center for `deepest` (defaults to current feet). */
+  readonly center?: MinecraftBlockPosition;
+  /** Optional horizontal radius for `deepest` (1-512, default 64). */
+  readonly maxHorizontalDistance?: number;
+  /** Optional upper Y bound for `deepest` (e.g. <= 50). */
+  readonly maxY?: number;
+  /** Required for `farthest`: compass direction or `"any"`. */
+  readonly direction?: MinecraftFootprintDirection;
+  /** Optional origin for `farthest` (defaults to current feet). */
+  readonly origin?: MinecraftBlockPosition;
+  /** Optional half-angle cone in degrees for directional `farthest` (5-90, default 35). */
+  readonly coneHalfAngleDeg?: number;
+  /** Optional Y range filter for `farthest`. */
+  readonly yBand?: { readonly min?: number; readonly max?: number };
+  /** Exclude flooded visited cells when verified against loaded voxels (default true). */
+  readonly excludeFluids?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -794,12 +820,28 @@ export interface MinecraftSpatialQueryAnchor {
   readonly stale: boolean;
 }
 
+export interface MinecraftSpatialQueryPoint {
+  readonly position: MinecraftBlockPosition;
+  readonly y: number;
+  readonly horizontalDistance: number;
+  readonly distance3d?: number;
+  readonly along?: number;
+  readonly lateral?: number;
+  readonly visitedAt: number;
+  readonly stale: boolean;
+  readonly fromPriorSession: boolean;
+  readonly surfaceState: MinecraftFootprintSurfaceState;
+  readonly adjacentUnknown?: boolean | null;
+}
+
 export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBase {
+  readonly mode: MinecraftSpatialQueryMode;
   readonly category: MinecraftSpatialQueryCategory;
   readonly query: string | null;
   readonly dimension: string;
   readonly truncated: boolean;
   readonly anchors: readonly MinecraftSpatialQueryAnchor[];
+  readonly points?: readonly MinecraftSpatialQueryPoint[];
 }
 
 export interface MinecraftInspectBoxRequest {
