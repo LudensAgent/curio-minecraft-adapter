@@ -1774,15 +1774,18 @@ function candidateRecipes(
 function summarizeRecipeIngredients(
   bot: MinecraftActionBotView,
   shape: RecipeShape
-): string {
+) {
   const counts = new Map<string, number>();
   for (const entry of shape.required) {
     const name = itemNameOfId(bot, entry.id) ?? `#${entry.id}`;
     counts.set(name, (counts.get(name) ?? 0) + entry.count);
   }
-  return [...counts.entries()]
-    .map(([name, count]) => `${count}x ${name}`)
-    .join(", ");
+  const parts = [...counts].map(([name, count]) => `${count}x ${name}`);
+  return {
+    names: [...counts.keys()],
+    summary: parts.join(", "),
+    key: parts.sort().join(", "),
+  };
 }
 
 function chooseRecipe(
@@ -1802,15 +1805,21 @@ function chooseRecipe(
         bot.recipesAll(itemId, metadata, tableBlock)
       );
       if (inCurrentGrid.length > 0) {
-        const alternatives: string[] = [];
+        const family = request.result.name.match(
+          /_(?:bed|wool|carpet|banner|terracotta|stained_glass(?:_pane)?|concrete_powder|candle|shulker_box)$/
+        )?.[0];
+        const primary = new Map<string, string>();
+        const recolors = new Map<string, string>();
         for (const shape of inCurrentGrid) {
-          const summary = summarizeRecipeIngredients(bot, shape);
-          if (!alternatives.includes(summary)) {
-            alternatives.push(summary);
-            if (alternatives.length >= 3) break;
-          }
+          const { names, summary, key } = summarizeRecipeIngredients(bot, shape);
+          const isRecolor = family !== undefined &&
+            names.some((name) => name.endsWith("_dye")) &&
+            names.some((name) => name.endsWith(family));
+          const alternatives = isRecolor ? recolors : primary;
+          if (!alternatives.has(key)) alternatives.set(key, summary);
+          if (primary.size === 3) break;
         }
-        const requiredSummary = alternatives.join(" OR ");
+        const requiredSummary = [...primary.values(), ...recolors.values()].slice(0, 3).join(" OR ");
         reject(
           "insufficient_material",
           `missing required materials in player inventory (slots 9..44) for ${request.result.name}; recipe requires ${requiredSummary}`
@@ -1843,7 +1852,7 @@ function chooseRecipe(
       .slice(0, 4)
       .map(
         (recipe) =>
-          `[${summarizeRecipeIngredients(bot, recipe)}] fp=${recipe.fingerprint}`
+          `[${summarizeRecipeIngredients(bot, recipe).summary}] fp=${recipe.fingerprint}`
       )
       .join("; ");
     reject(
@@ -1961,6 +1970,16 @@ export async function executeCraft(
       );
     }
     tableBlock = read.block;
+  }
+  // Recipe selection is read-only and must precede both opening and closing windows.
+  const shape = chooseRecipe(bot, request, itemEntry.id, tableBlock);
+  if (request.table !== undefined) {
+    opened = await openContainer(
+      execution,
+      context,
+      request.table,
+      (type) => CRAFTING_WINDOW_TYPES.has(type) && type !== "minecraft:inventory"
+    );
   } else if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
     const openRaw = isRecord(bot.currentWindow) ? bot.currentWindow : null;
     if (openRaw !== null && "selectedItem" in openRaw && openRaw.selectedItem !== null) {
@@ -1974,18 +1993,6 @@ export async function executeCraft(
     if (!closed && bot.currentWindow !== null && bot.currentWindow !== undefined) {
       reject("window_already_open", "a 2x2 craft requires no open container window");
     }
-  }
-  // Resolve the recipe BEFORE opening the crafting table so recipe_not_found,
-  // crafting_table_required, ambiguous_recipe, and recipe_mismatch reject
-  // cleanly before any SDK write (zero window churn and zero unknown status).
-  const shape = chooseRecipe(bot, request, itemEntry.id, tableBlock);
-  if (request.table !== undefined) {
-    opened = await openContainer(
-      execution,
-      context,
-      request.table,
-      (type) => CRAFTING_WINDOW_TYPES.has(type) && type !== "minecraft:inventory"
-    );
   }
   const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
   const table = request.table !== undefined;

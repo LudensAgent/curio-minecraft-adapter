@@ -881,12 +881,12 @@ export async function engageEntity(
             },
           },
           arrival: { kind: "near", radius: 2.2, metric: "horizontal" },
-          allowedModes: ["walk"],
+          allowedModes: ["walk", "step", "drop", "jump"],
           targetSource: { kind: "agent", ref: delegationId, revision: "1" },
           budget: {
             maxWallTimeMs: Math.min(2_500, remainingMs),
-            maxSearchNodes: 400,
-            maxSearchEdges: 1_600,
+            maxSearchNodes: 1_200,
+            maxSearchEdges: 6_400,
           },
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });

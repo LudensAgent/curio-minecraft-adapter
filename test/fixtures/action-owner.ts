@@ -910,7 +910,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     const held = this.heldItem;
     if (!held) throw new Error("no held item");
     this.setBlock({
-      name: heldItemBlockName(held.name),
+      name: held.name === "torch" && face.y === 0 ? "wall_torch" : heldItemBlockName(held.name),
       position,
       stateId: 1,
       diggable: true,

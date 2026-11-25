@@ -1733,7 +1733,7 @@ export async function placeTorch(
       item: "torch",
       support: usedSupport,
       face: attempts[0]!.face,
-      expectedPlacedBlock: "torch",
+      expectedPlacedBlock: attempts[0]!.face === "up" ? "torch" : "wall_torch",
       ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
@@ -1752,7 +1752,7 @@ export async function placeTorch(
         item: "torch",
         support: usedSupport,
         face: attempts[idx]!.face,
-        expectedPlacedBlock: "torch",
+        expectedPlacedBlock: attempts[idx]!.face === "up" ? "torch" : "wall_torch",
         ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });

@@ -1080,7 +1080,7 @@ export function createMinecraftNavigation(
 
   function scheduleRemaining(state: RunState): number {
     const projected = state.used.wallTimeMs + Math.max(0, now() - state.runStartedAt);
-    return Math.max(1, state.limits.maxWallTimeMs - projected);
+    return Math.max(0, state.limits.maxWallTimeMs - projected);
   }
 
   function discardRoute(state: RunState): void {
@@ -1257,7 +1257,7 @@ export function createMinecraftNavigation(
     corridor: ExploreCorridor | undefined,
     signal: AbortSignal
   ): Promise<MinecraftRouteSearchResult> {
-    const remaining = scheduleRemaining(state);
+    const remaining = Math.max(1, scheduleRemaining(state));
     const feet = state.lastMeasure?.feet ?? target;
     const searchCorridor =
       corridor === undefined
@@ -1933,6 +1933,9 @@ export function createMinecraftNavigation(
         stopReason = action.stopReason;
       } else if (action.status === "unknown") {
         stopReason = "action_unknown";
+      } else if (action.stopReason === "timeout") {
+        // A zero-displacement deadline can carry the generic cancelled status.
+        stopReason = "timeout";
       } else if (action.status === "cancelled") {
         stopReason = "cancelled";
       } else if (
@@ -1954,9 +1957,6 @@ export function createMinecraftNavigation(
         stopReason = "measure_unavailable";
       } else if (action.stopReason === "aborted") {
         stopReason = "cancelled";
-      } else if (action.stopReason === "timeout") {
-        // A bounded action timeout is not a user cancellation.
-        stopReason = "timeout";
       } else if (action.status === "rejected" || action.status === "failed") {
         stopReason = "action_failed";
       }
@@ -3460,7 +3460,14 @@ export function createMinecraftNavigation(
         intent
       );
       segmentIndex += 1;
-      if (execution.stopReason !== null) {
+      const canContinueWalk =
+        execution.stopReason === "timeout" &&
+        plan.kind === "walk" &&
+        execution.measure?.feet != null &&
+        ((execution.receipt.movedHorizontal ?? 0) >= 1.5 ||
+          (execution.progress?.reached ?? 0) >= 2) &&
+        scheduleRemaining(state) > 0;
+      if (execution.stopReason !== null && !canContinueWalk) {
         if (execution.stopReason === "cancelled") {
           throw new NavigationStop("cancelled", "cancelled");
         }

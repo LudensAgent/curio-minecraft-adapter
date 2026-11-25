@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { createCapabilityBody, stubNavigation } from "./fixtures/capability-body.ts";
 import {
   block,
   createActionAdapter,
@@ -21,6 +22,32 @@ function openAirCorridor() {
   }
   return air;
 }
+
+test("entity.engage delegates a terrain approach to the observed entity cell", async (t) => {
+  for (const [label, y, duration, wallTime] of [
+    ["one block up", 65, 1_000, 1_000],
+    ["one block down", 63, 8_000, 2_500],
+  ] as const) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        entities: [{ id: 42, type: "mob", name: "skeleton", position: { x: 5.5, y, z: 0.5 } }],
+      });
+      const navigation = stubNavigation(body, { moveTo: { x: 3.5, y, z: 0.5 } });
+      const capabilities = createMinecraftCapabilities({ body, navigation, now: () => 1_000 });
+      const result = await capabilities.engageEntity({
+        delegationId: "terrain-approach", entityId: 42, maxSwings: 1, maxDurationMs: duration,
+      });
+      assert.equal(result.swings, 1, result.summary);
+      assert.deepEqual(body.calls, ["hit:42"]);
+      assert.equal(navigation.requests.length, 1);
+      const [approach] = navigation.requests;
+      assert.deepEqual(approach.target, { kind: "cell", position: { x: 5, y, z: 0 } });
+      assert.deepEqual(approach.allowedModes, ["walk", "step", "drop", "jump"]);
+      assert.deepEqual(approach.budget, { maxWallTimeMs: wallTime, maxSearchNodes: 1_200, maxSearchEdges: 6_400 });
+    });
+  }
+});
 
 test("entity.engage closes distance, honors evidence and abort semantics, enforces minHealth, and never switches targets", async (t) => {
   await t.test(

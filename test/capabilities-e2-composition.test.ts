@@ -122,7 +122,8 @@ test("E2: capabilities.placeTorch uses real B05 placement and lands in the same 
   const target = { x: 2, y: 64, z: 0 };
   const support = { x: 1, y: 64, z: 0 };
   const transport = createActionTransport({
-    position: { x: 0.5, y: 64, z: 0.5 },
+    // The east face is visible and the occupied body cell supplies direct material evidence.
+    position: { x: 2.5, y: 64, z: 0.5 },
     blocks: [
       block("stone", support),
       block("air", target),
@@ -130,6 +131,7 @@ test("E2: capabilities.placeTorch uses real B05 placement and lands in the same 
       block("stone", { x: 1, y: 63, z: 0 }),
       block("stone", { x: 2, y: 63, z: 0 }),
       block("air", { x: 3, y: 64, z: 0 }),
+      block("air", { x: 2, y: 65, z: 0 }),
       block("stone", { x: 3, y: 63, z: 0 }),
     ],
     items: [{ name: "torch", count: 2, slot: 36 }],
@@ -171,13 +173,8 @@ test("E2: capabilities.placeTorch uses real B05 placement and lands in the same 
     assert.ok(placedReceipt !== undefined);
     const readBack = adapter.readBlocks([target]).facts[0];
     assert.equal(readBack.status, "observed");
-    assert.equal(readBack.block, "torch");
-    // The capability's placed block reaches the same B08 owner through its
-    // own after-capture, not through a second map or an unrelated receipt.
-    const ingested = await harness.memory.ingestSnapshot(
-      adapter.captureSnapshot({ sampleCells: [target] })
-    );
-    assert.equal(ingested.ok, true, JSON.stringify(ingested));
+    assert.equal(readBack.block, "wall_torch");
+    // Read what the capability's own after-capture ingested.
     const context = contextFor(harness.memory);
     const window = await harness.memory.readWindow(
       {
@@ -208,7 +205,7 @@ test("E2: capabilities.placeTorch uses real B05 placement and lands in the same 
         element.material,
       ])
     );
-    assert.equal(material.get(`${target.x},${target.y},${target.z}`), "torch");
+    assert.equal(material.get(`${target.x},${target.y},${target.z}`), "wall_torch");
   } finally {
     await adapter.shutdown();
     await harness.dispose();

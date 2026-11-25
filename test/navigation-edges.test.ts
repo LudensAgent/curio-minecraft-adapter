@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { MinecraftActionResult } from "../src/actions/types.ts";
+import type { MinecraftActionResult, MinecraftWalkContinuationRequest } from "../src/actions/types.ts";
 import { createMinecraftNavigation } from "../src/navigation/index.ts";
 import type {
   MinecraftNavigationBudget,
@@ -1515,6 +1515,33 @@ test("a long per-segment timeout is clamped for a single-cell walk", async () =>
   assert.deepEqual(timeouts, [8_000]);
 });
 
+test("walk windows receive the segment deadline within the waypoint action bounds", async (t) => {
+  for (const [label, budget, expectedTimeout, expectedControl] of [
+    ["default", {}, 12_000, 5_000],
+    ["smaller caller budget", { perSegmentTimeoutMs: 900 }, 900, 900],
+    ["larger caller budget", { perSegmentTimeoutMs: 20_000 }, 15_000, 5_000],
+  ] as const) {
+    await t.test(label, async () => {
+      const target = { x: 4.5, y: 64, z: 0.5 };
+      const deadlines: { timeout?: number; control?: number }[] = [];
+      const body = createFakeBody({
+        walk: async (request) => {
+          deadlines.push({ timeout: request.timeoutMs, control: request.maxDurationMs });
+          body.setPosition(request.waypoints.at(-1)!);
+          return receipt("completed", null, "walk_waypoints", { reached: 4, total: 4 });
+        },
+      });
+      const result = await navigationFor(body).travelTo({
+        delegationId: "walk-deadline",
+        target: { kind: "feet", position: target },
+        budget,
+      });
+      assert.equal(result.status, "ARRIVED", result.summary);
+      assert.deepEqual(deadlines, [{ timeout: expectedTimeout, control: expectedControl }]);
+    });
+  }
+});
+
 test("a failed non-walk action is classified before another segment", async () => {
   const cases: readonly [string, MinecraftActionResult["status"], string][] = [
     ["failed", "failed", "BLOCKED"],
@@ -2412,34 +2439,63 @@ test("a completed window without progress advances no checkpoint", async () => {
   );
 });
 
-test("a timed-out walk window keeps its partial displacement", async () => {
-  const spatial = scriptedLongRoute();
-  const start = Object.freeze({ x: 0.5, y: 64, z: 0.5 });
-  const body = bodyWithScriptedWalk(start, (dispatch, waypoints) =>
-    dispatch === 1
-      ? {
-          position: waypoints[2]!,
-          reached: 3,
-          status: "partial" as const,
-          stopReason: "timeout",
-        }
-      : {
-          position: waypoints[waypoints.length - 1]!,
-          reached: waypoints.length,
-        }
-  );
-  const navigation = navigationFor(body, spatial);
-  const result = await navigation.travelTo({
-    delegationId: "walk-timeout",
-    target: { kind: "feet", position: { x: 8.5, y: 64, z: 0.5 } },
-  });
-  assert.equal(result.status, "TIMEOUT", result.summary);
-  assert.equal(result.stopReason, "action_timeout");
-  assert.ok(
-    Math.abs((result.lastPosition?.x ?? 0) - 3.5) < 1e-6,
-    JSON.stringify(result.lastPosition)
-  );
-  assert.equal(result.actions[0]?.waypointProgress?.reached, 3);
+test("timed-out walk windows resume only from measured progress within the delegation deadline", async (t) => {
+  const start = { x: 0.5, y: 64, z: 0.5 };
+  const target = { ...start, x: 30.5 };
+  for (const [label, measuredX, reached, elapsedMs, status] of [
+    ["18 of 30 rolling waypoints", 18.5, 18, 12_000, "ARRIVED"],
+    ["one checkpoint and 1.5 blocks", 2, 1, 12_000, "ARRIVED"],
+    ["two checkpoints before sliding back", 1.9, 2, 12_000, "ARRIVED"],
+    ["one checkpoint under 1.5 blocks", 1.9, 1, 12_000, "TIMEOUT"],
+    ["no movement", 0.5, 0, 12_000, "TIMEOUT"],
+    ["no readable feet", null, 18, 12_000, "TIMEOUT"],
+    ["wall clock exhausted", 18.5, 18, 30_000, "TIMEOUT"],
+  ] as const) {
+    await t.test(label, async () => {
+      let now = NAVIGATION_NOW;
+      const nearEnd: number[] = [];
+      const body = createFakeBody({
+        position: start,
+        walk: async (request: MinecraftWalkContinuationRequest) => {
+          const waypoints = [...request.waypoints];
+          let next = await request.nextWindow?.();
+          while (next?.length) {
+            waypoints.push(...next);
+            next = await request.nextWindow?.();
+          }
+          if (body.calls.walkWaypoints === 1) {
+            now += elapsedMs;
+            body.setPosition({ ...start, x: measuredX ?? NaN });
+            return receipt(reached === 0 ? "cancelled" : "partial", "timeout", "walk_waypoints", {
+              reached, total: waypoints.length,
+            });
+          }
+          body.setPosition(waypoints.at(-1)!);
+          return receipt("completed", null, "walk_waypoints", { reached: waypoints.length, total: waypoints.length });
+        },
+      });
+      const result = await navigationFor(body, scriptedLongRoute(), () => now).travelTo({
+        delegationId: "walk-timeout",
+        target: { kind: "feet", position: target },
+        budget: { maxWallTimeMs: 30_000, maxSearchRuns: 1 },
+        onProgress: (progress) => nearEnd.push(progress.position.x),
+      });
+      assert.equal(result.status, status, result.summary);
+      assert.equal(result.segments[0]?.stopReason, "timeout");
+      assert.equal(result.segments[0]?.measuredTo?.x ?? null, measuredX);
+      assert.deepEqual(result.actions[0]?.waypointProgress, { reached, total: 30 });
+      if (status === "ARRIVED") {
+        assert.equal(result.segments[1]?.from.x, measuredX);
+        assert.deepEqual(result.lastPosition, target);
+        assert.equal(result.budget.used.replans, 0);
+        if (reached === 18) assert.deepEqual(nearEnd, [18.5]);
+      } else {
+        assert.equal(result.stopReason, "action_timeout");
+        assert.equal(result.actions.length, 1);
+        assert.deepEqual(nearEnd, []);
+      }
+    });
+  }
 });
 
 test("walk window stop reasons map to delegation statuses", async () => {
@@ -2461,7 +2517,7 @@ test("walk window stop reasons map to delegation statuses", async () => {
       position: { x: 0.5, y: 64, z: 0.5 },
       walk: async (request) =>
         receipt("partial", actionStop, "walk_waypoints", {
-          reached: 4,
+          reached: actionStop === "timeout" ? 0 : 4,
           total: request.waypoints.length,
         }),
     });

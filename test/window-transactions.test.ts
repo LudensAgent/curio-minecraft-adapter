@@ -221,6 +221,40 @@ test("craft rejects a recipe whose material is not authorized", async () => {
   await adapter.shutdown();
 });
 
+test("craft rejects recipe selection before closing an open window", async (t) => {
+  const recipe = { inShape: [[{ id: 100 }]], result: { id: 101, count: 4 }, requiresTable: false };
+  for (const [reason, available, known] of [
+    ["insufficient_material", [], [recipe]],
+    ["crafting_table_required", [], [{ ...recipe, requiresTable: true }]],
+    ["recipe_not_found", [], []],
+    ["ambiguous_recipe", [recipe, { ...recipe, inShape: [[{ id: 103 }]] }], []],
+    ["recipe_mismatch", [recipe], []],
+  ] as const) {
+    await t.test(reason, async (caseTest) => {
+      const { adapter, bot } = await setup({});
+      caseTest.after(() => adapter.shutdown());
+      const openWindow = await bot.openBlock(block("chest", CHEST));
+      const previousWrites = bot._client.writes.length;
+      bot.recipesFor = () => available;
+      Object.assign(bot, {
+        recipesAll: (_id: number, _metadata: number | null, table: unknown) =>
+          known.filter((candidate) => !candidate.requiresTable || table),
+      });
+      const result = await adapter.actions.craft({
+        result: { name: "stick" },
+        executions: 1,
+        ...(reason === "recipe_mismatch" ? { recipeFingerprint: "absent" } : {}),
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, reason);
+      assert.equal(result.sdkOutcome, "not_invoked");
+      assert.equal(result.effectsKnown, true);
+      assert.equal(bot.currentWindow, openWindow);
+      assert.deepEqual(bot._client.writes.slice(previousWrites), []);
+    });
+  }
+});
+
 test("furnace wait_output checks the physical minimum for the missing output", async (t) => {
   for (const [workstation, inOutput, timeoutMs, minimumMs, feasible] of [
     ["furnace", 0, 30_000, 150_000, false],
@@ -1068,7 +1102,42 @@ test("craft insufficient_material reports up to 3 deduplicated recipe alternativ
   await adapter.shutdown();
 });
 
-test("furnace wait_output infers compatible take_output count while keeping explicit count and item guard authoritative", async () => {
+test("craft lists primary ingredient combinations before dye recolors", async (t) => {
+  for (const [resultName, dye, family, primary, primarySummary] of [
+    ["white_bed", "white_dye", "bed", [["white_wool", 3], ["oak_planks", 3]], "3x white_wool, 3x oak_planks"],
+    ["light_blue_stained_glass_pane", "light_blue_dye", "stained_glass_pane", [["glass_pane", 8], ["light_blue_dye", 1]], "8x glass_pane, 1x light_blue_dye"],
+  ] as const) {
+    await t.test(resultName, async (caseTest) => {
+      const { adapter, bot } = await setup({ blocks: [block("crafting_table", TABLE)] });
+      caseTest.after(() => adapter.shutdown());
+      const variants = ["black", "blue", "brown"].map((color) => `${color}_${family}`);
+      const names = new Set([resultName, dye, ...variants, ...primary.map(([name]) => name)]);
+      [...names].forEach((name, index) => {
+        bot.registry.itemsByName[name] = { id: 200 + index };
+        bot.registry.items[200 + index] = { name };
+      });
+      const recipe = (inputs: readonly (readonly [string, number])[]) => ({
+        result: { id: bot.registry.itemsByName[resultName].id, count: 1 },
+        ingredients: inputs.map(([name, count]) => ({ id: bot.registry.itemsByName[name].id, count: -count })),
+      });
+      const recolors = variants.map((variant) => recipe([[dye, 1], [variant, 1]]));
+      const reversedDuplicate = recipe([[variants[0], 1], [dye, 1]]);
+      Object.assign(bot, {
+        recipesAll: () => [recolors[0], reversedDuplicate, ...recolors.slice(1), recipe(primary)],
+      });
+      const result = await adapter.actions.craft({
+        result: { name: resultName }, executions: 1,
+        table: { position: TABLE, expectedBlock: "crafting_table" },
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "insufficient_material");
+      const hints = result.summary.split("recipe requires ")[1]?.split(" OR ");
+      assert.deepEqual(hints, [primarySummary, `1x ${dye}, 1x ${variants[0]}`, `1x ${dye}, 1x ${variants[1]}`]);
+    });
+  }
+});
+
+test("furnace wait_output infers compatible take_output count while keeping explicit count and item guard authoritative", async (t) => {
   const { adapter, bot } = await setup({
     items: [item("oak_log", 2, 36, 17)],
     blocks: [block("furnace", FURNACE)],

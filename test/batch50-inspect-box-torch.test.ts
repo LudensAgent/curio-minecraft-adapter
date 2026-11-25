@@ -165,6 +165,50 @@ test("block.place_torch auto-selects a visible non-ceiling support when support/
   await adapter.shutdown();
 });
 
+test("block.place_torch confirms the block produced by the successful support face", async (t) => {
+  for (const [label, y, face, observed, reasons] of [
+    ["floor", 64, "up", "torch", [null]],
+    ["wall", 64, "north", "wall_torch", [null]],
+    ["wall after an inaccessible floor", 66, undefined, "wall_torch", ["support_face_not_visible", null]],
+    ["unexpected wall block", 64, "north", "redstone_wall_torch", ["unexpected_block"]],
+  ] as const) {
+    await t.test(label, async (caseTest) => {
+      const position = { x: 1, y, z: 0 };
+      const transport = createActionTransport({
+        blocks: [
+          block("air", { x: 0, y: 65, z: 0 }),
+          block("air", { x: 0, y: 66, z: 0 }),
+          block("air", { x: 1, y: 65, z: 0 }),
+          block("air", position),
+          block("stone", { x: 1, y: y - 1, z: 0 }),
+          block("stone", { x: 1, y, z: 1 }),
+        ],
+        items: [{ name: "torch", count: 2, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      caseTest.after(() => adapter.shutdown());
+      if (observed === "redstone_wall_torch") {
+        const setBlock = bot.setBlock.bind(bot);
+        bot.setBlock = (placed) => setBlock({ ...placed, name: observed });
+      }
+      const result = await createMinecraftCapabilities({ body: adapter }).placeTorch({
+        position, face, inventorySlot: 36, authorization: { edit: true },
+      });
+      assert.deepEqual(result.actions.map((action) => action.stopReason), reasons, result.summary);
+      assert.equal(bot.calls.filter((call) => call.method === "placeBlock").length, 1);
+      assert.equal(adapter.readBlocks([position]).facts[0].block, observed);
+      if (observed === "redstone_wall_torch") {
+        assert.equal(result.status, "unknown");
+      } else {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.placed, true);
+        assert.equal(result.consumed, 1);
+      }
+    });
+  }
+});
+
 test("excavate stairs_up steps back slightly when floorBlock placement hits body_in_target", async () => {
   const world = new Map<string, string>();
   for (let x = -2; x <= 2; x += 1) {
