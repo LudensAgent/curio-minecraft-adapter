@@ -1690,7 +1690,7 @@ function readInspectBoxInput(
   if (volume > 125) {
     inputFail(
       "inputs",
-      `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum 125 cells`
+      `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum 125 cells (e.g. max - min <= 4 per axis gives 5x5x5 = 125 cells)`
     );
   }
   const includeEmpty = readOptionalBoolean(raw.includeEmpty, "inputs.includeEmpty");

@@ -141,11 +141,28 @@ const PLAYER_EYE_HEIGHT = 1.62;
 const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
 const MAX_STOP_DETAIL_CHARS = 220;
+const MISSING_EDIT_AUTHORIZATION_HINT =
+  "editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
 
 function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
     ? detail
     : `${detail.slice(0, MAX_STOP_DETAIL_CHARS - 3)}...`;
+}
+
+function withMissingEditAuthorizationHint(detail: string): string {
+  if (detail.includes(MISSING_EDIT_AUTHORIZATION_HINT)) return detail;
+  const hint = `; ${MISSING_EDIT_AUTHORIZATION_HINT}`;
+  // The bounded search detail can end partway through the hint.
+  const suffixStart = detail.lastIndexOf(";");
+  if (
+    detail.endsWith("...") &&
+    suffixStart >= 0 &&
+    hint.startsWith(detail.slice(suffixStart, -3))
+  ) {
+    return detail.slice(0, suffixStart) + hint;
+  }
+  return detail + hint;
 }
 
 function selectBlockedBoundary(
@@ -260,7 +277,9 @@ function searchStopDetail(
         ? selectBoundaryForObservation(search, feet)
         : undefined;
     const nearbyBlockerNote =
-      search.status === "INSUFFICIENT_EVIDENCE" && endpointGap === undefined
+      search.status === "INSUFFICIENT_EVIDENCE" &&
+      endpointGap === undefined &&
+      primary.status !== "BLOCKED"
         ? (() => {
             const blocked = selectBlockedBoundary(search, feet);
             if (blocked === undefined) return "";
@@ -2302,7 +2321,8 @@ export function createMinecraftNavigation(
 
   function diagnoseStandingTargetCell(
     targetPosition: MinecraftNavigationVec3,
-    startFeet?: MinecraftNavigationVec3
+    startFeet?: MinecraftNavigationVec3,
+    reportUnobserved = false
   ): string | null {
     const tx = Math.floor(targetPosition.x);
     const ty = Math.floor(targetPosition.y);
@@ -2437,6 +2457,10 @@ export function createMinecraftNavigation(
     ) {
       return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${supportBlock.name}; no solid floor beneath target feet (${tx},${ty},${tz})`;
     }
+    if (reportUnobserved && (feetBlock === null || headBlock === null || supportBlock === null)) {
+      const missingY = feetBlock === null ? ty : headBlock === null ? ty + 1 : ty - 1;
+      return `TARGET_UNOBSERVED: cell (${tx},${missingY},${tz}) required for standing at (${tx},${ty},${tz}) was not observed`;
+    }
     if (startJumpHeadCell !== null) {
       const jumpHeadBlock = blockAtCell(startJumpHeadCell);
       if (
@@ -2507,7 +2531,18 @@ export function createMinecraftNavigation(
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${formatStopDetail(status, stopReason, state, used)}`;
+        let detail = formatStopDetail(status, stopReason, state, used);
+        if (
+          intent.editAuthorization === null &&
+          (status === "NO_PATH" ||
+            status === "BUDGET_EXHAUSTED" ||
+            status === "BLOCKED" ||
+            status === "INSUFFICIENT_EVIDENCE") &&
+          /BLOCKED:|TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail)
+        ) {
+          detail = withMissingEditAuthorizationHint(detail);
+        }
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${detail}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
         }
@@ -2564,6 +2599,14 @@ export function createMinecraftNavigation(
       status === "FAILED" || status === "UNAVAILABLE" || status === "BUSY",
       completed
     );
+    let detail = formatStopDetail(status, stopReason, state, used);
+    if (
+      status === "BLOCKED" &&
+      (stopReason === "no_path_geometry" || stopReason === "blocked") &&
+      intent.editAuthorization === null
+    ) {
+      detail = withMissingEditAuthorizationHint(detail);
+    }
     return Object.freeze({
       status,
       stopReason,
@@ -2610,7 +2653,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${formatStopDetail(status, stopReason, state, used)}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${detail}`,
     });
   }
 
@@ -3159,7 +3202,7 @@ export function createMinecraftNavigation(
             intent.kind === "travel" &&
             (intent.target.kind === "feet" || intent.target.kind === "cell")
           ) {
-            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet);
+            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet, true);
             if (targetDiag !== null) {
               state.lastStopDetail = truncateDetail(targetDiag);
             }
@@ -3248,7 +3291,7 @@ export function createMinecraftNavigation(
               }
               throw new NavigationStop("blocked", "unsupported_route");
             }
-            const failure = await handleExploreNoPath(state, intent, signal);
+            const failure = await handleExploreNoPath(state, intent, search.status, signal);
             if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
             state.lastStopDetail = null;
             continue;
@@ -3302,12 +3345,13 @@ export function createMinecraftNavigation(
             (intent.target.kind === "feet" || intent.target.kind === "cell")
           ) {
             const diagParts: string[] = [];
-            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet);
-            if (targetDiag !== null) {
+            const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
+            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet, budgetExhausted);
+            if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
               diagParts.push(targetDiag);
             }
             if (
-              failure.status === "BUDGET_EXHAUSTED" &&
+              budgetExhausted &&
               search.prefix !== null &&
               !search.prefix.atStart
             ) {
@@ -3318,7 +3362,7 @@ export function createMinecraftNavigation(
             }
             if (diagParts.length > 0) {
               if (
-                failure.status === "BLOCKED" &&
+                (budgetExhausted || failure.status === "BLOCKED") &&
                 state.lastStopDetail !== null &&
                 state.lastStopDetail.length > 0
               ) {
@@ -3326,20 +3370,6 @@ export function createMinecraftNavigation(
               }
               state.lastStopDetail = truncateDetail(diagParts.join("; "));
             }
-          }
-          if (
-            intent.editAuthorization === null &&
-            (failure.status === "NO_PATH" ||
-              failure.status === "BUDGET_EXHAUSTED") &&
-            state.lastStopDetail !== null &&
-            (state.lastStopDetail.includes("BLOCKED:") ||
-              state.lastStopDetail.includes("TARGET_OCCUPIED") ||
-              state.lastStopDetail.includes("TARGET_HEADROOM_BLOCKED")) &&
-            !state.lastStopDetail.includes("editAuthorization")
-          ) {
-            state.lastStopDetail = truncateDetail(
-              `${state.lastStopDetail}; editAuthorization not supplied`
-            );
           }
           throw new NavigationStop(failure.status, failure.reason);
         }
@@ -4200,10 +4230,14 @@ export function createMinecraftNavigation(
   async function handleExploreNoPath(
     state: RunState,
     intent: FrozenExploreIntent,
+    searchStatus: MinecraftRouteSearchResult["status"],
     signal: AbortSignal
   ): Promise<{ readonly status: string; readonly reason: string } | null> {
+    const stop = searchStatus === "NO_PATH_IN_MEMORY"
+      ? { status: "blocked", reason: "no_path_geometry" }
+      : { status: "insufficient_evidence", reason: "unknown_boundary" };
     if (intent.frontierPolicy === "stop") {
-      return { status: "insufficient_evidence", reason: "unknown_boundary" };
+      return stop;
     }
     if (state.used.frontierProbes >= state.limits.maxFrontierProbes) {
       return { status: "budget", reason: "maxFrontierProbes" };
@@ -4246,15 +4280,12 @@ export function createMinecraftNavigation(
         ` blocked=${result.scan.knownBlocked} unsupported=${result.scan.unsupported}` +
         ` notResident=${result.scan.notResident} truncated=${result.truncated}`
     );
-    if (result.frontier === null) {
-      return { status: "insufficient_evidence", reason: "unknown_boundary" };
-    }
-    if (horizontalDistance(feet, result.frontier.feet) < 0.5) {
-      return { status: "insufficient_evidence", reason: "unknown_boundary" };
+    if (result.frontier === null || horizontalDistance(feet, result.frontier.feet) < 0.5) {
+      return stop;
     }
     const frontierKey = `${Math.floor(feet.x)},${Math.floor(feet.y)},${Math.floor(feet.z)}->${result.frontier.cell.x},${result.frontier.cell.y},${result.frontier.cell.z}`;
     if (state.triedFrontierKeys.has(frontierKey)) {
-      return { status: "insufficient_evidence", reason: "unknown_boundary" };
+      return stop;
     }
     state.triedFrontierKeys.add(frontierKey);
     state.pendingFrontier = result.frontier.feet;

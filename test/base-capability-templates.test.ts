@@ -770,14 +770,16 @@ test("capability readers accept every optional field", async () => {
   assert.deepEqual(slot, { namespace: "player", slot: 9 });
 });
 
-test("inspect_box rejects inverted axes and oversized inclusive bounds as invalid input", () => {
+test("inspect_box accepts a 5x5x5 box and explains inverted or oversized inclusive bounds", () => {
   const template = createMinecraftBaseTemplates({ actions: {} as never })
     .find((entry) => entry.bindingKey === "minecraft-mineflayer/base/inspect_box")!;
+  const min = { x: 0, y: 0, z: -33 };
+  assert.deepEqual(template.validateInputs?.({ min, max: { x: 4, y: 4, z: -29 } }), { ok: true });
   for (const [max, field, detail] of [
     [{ x: -1, y: 2, z: -42 }, "inputs.min", "inputs.min must be <= inputs.max on every axis (inverted: x: min 0 > max -1, z: min -33 > max -42)"],
-    [{ x: 6, y: 2, z: -28 }, "inputs", "inputs box volume 126 (7x3x6 inclusive: max - min + 1) exceeds maximum 125 cells"],
+    [{ x: 6, y: 2, z: -28 }, "inputs", "inputs box volume 126 (7x3x6 inclusive: max - min + 1) exceeds maximum 125 cells (e.g. max - min <= 4 per axis gives 5x5x5 = 125 cells)"],
   ] as const) {
-    const inputs = { min: { x: 0, y: 0, z: -33 }, max };
+    const inputs = { min, max };
     assert.deepEqual(template.validateInputs?.(inputs), {
       ok: false, code: "invalid_input", field, message: `${field}: ${detail}`,
     });

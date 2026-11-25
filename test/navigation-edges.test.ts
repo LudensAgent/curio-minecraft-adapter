@@ -25,6 +25,10 @@ import {
 } from "./fixtures/spatial-fixtures.ts";
 import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody } from "./fixtures/navigation-body.ts";
+import { createCapabilityBody } from "./fixtures/capability-body.ts";
+
+const DIG_AUTHORIZATION_HINT =
+  "editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
 
 function transition(
   kind: "walk" | "step" | "drop" | "jump" | "ladder",
@@ -711,6 +715,130 @@ test("search terminal states map to explicit travel statuses", async () => {
   }
 });
 
+test("travel reports a blocked step once and keeps nearby blockers for distant evidence gaps", async (t) => {
+  const blocked = {
+    status: "BLOCKED", reason: "collision with andesite",
+    from: { x: 0.5, y: 64, z: 0.5 }, to: { x: 1.5, y: 64, z: 0.5 },
+  } as const;
+  const cases = [
+    ["BLOCKED", `BLOCKED: collision with andesite on step ((0,64,0)->(1,64,0)); ${DIG_AUTHORIZATION_HINT}`],
+    ["UNKNOWN", "UNKNOWN: unobserved cell; nearby blocker: collision with andesite ((0,64,0)->(1,64,0))"],
+  ] as const;
+  for (const [primary, detail] of cases) {
+    await t.test(primary, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body, target }) => ({
+        ...walkRoute(body.feet, 0, target),
+        status: "INSUFFICIENT_EVIDENCE",
+        boundaries: primary === "BLOCKED" ? [blocked] : [blocked, {
+          status: primary, reason: "unobserved cell",
+          from: { x: -5.5, y: 64, z: 0.5 }, to: { x: -6.5, y: 64, z: 0.5 },
+        }],
+      }));
+      const blockAt = (x: number, y: number) =>
+        y === 63 ? "stone" : x === 1 && y === 64 ? "andesite" : "air";
+      const body = createFakeBody({ solid: (x, y) => blockAt(x, y) !== "air" });
+      body.readBlocks = createCapabilityBody({ blockAt }).readBlocks;
+      const mineCell = t.mock.fn(async () => assert.fail("unexpected dig"));
+      body.actions.mineCell = mineCell;
+      const result = await navigationFor(body, spatial).travelTo({
+        delegationId: "travel-insufficient-evidence",
+        target: { kind: "cell", position: { x: 2, y: 64, z: 0 } },
+        arrival: { kind: "exact" },
+      });
+      assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
+      assert.equal(mineCell.mock.callCount(), 0, result.summary);
+      assert.ok(result.summary.endsWith(`; detail=${detail}`), result.summary);
+    });
+  }
+});
+
+test("travel keeps a search authorization hint complete and reports it once", async (t) => {
+  const cases = [
+    ["complete hint", "TARGET_OCCUPIED: stone"],
+    ["cut after the field name", `BLOCKED: ${"stone wall ".repeat(15)}blocked`],
+    ["cut inside the field name", `BLOCKED: ${"stone wall ".repeat(18)}blocked`],
+  ] as const;
+  for (const [label, detail] of cases) {
+    await t.test(label, async () => {
+      const reason = `${detail}; ${DIG_AUTHORIZATION_HINT}`;
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() => ({ ...searchStatus("INSUFFICIENT_EVIDENCE"), reason }));
+      const result = await navigationFor(undefined, spatial).travelTo({
+        delegationId: "travel-search-hint",
+        target: { kind: "cell", position: { x: 2, y: 64, z: 0 } },
+      });
+      assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
+      assert.ok(result.summary.endsWith(`; detail=${reason}`), result.summary);
+    });
+  }
+});
+
+test("travel search budget stops retain the search evidence and report the sampled standing target once", async (t) => {
+  const lowCeiling = { solid: (x: number, y: number) => y === 63 || (x === 6 && y === 65) };
+  const headroom = "TARGET_HEADROOM_BLOCKED: (6,65,0) is blocked by stone";
+  const edgeLimit = "edge evaluation limit reached";
+  const cases = [
+    {
+      label: "headroom blocked at an immediate search stop",
+      kind: "feet", searchReason: edgeLimit, body: lowCeiling, detail: headroom, editHint: true,
+    },
+    {
+      label: "the search already reported the sampled headroom obstruction",
+      searchReason: `${edgeLimit}; ${headroom}; standing feet at (6,64,0) require 2 air cells`,
+      kind: "cell", body: lowCeiling, detail: headroom, editHint: true,
+    },
+    {
+      label: "unsupported cell after the edge budget is spent",
+      kind: "cell", searchReason: null, editHint: false,
+      body: { solid: (x: number, y: number) => x !== 6 && y === 63 },
+      detail: "TARGET_NO_SUPPORT: (6,63,0) is air; no solid floor beneath target feet (6,64,0)",
+    },
+    {
+      label: "unobserved feet after the edge budget is spent",
+      kind: "feet", searchReason: null, body: { ignoreSampleCells: true }, editHint: false,
+      detail: "TARGET_UNOBSERVED: cell (6,64,0) required for standing at (6,64,0) was not observed",
+    },
+    {
+      label: "fully observed standable cell",
+      kind: "cell", searchReason: edgeLimit, body: {}, detail: null, editHint: false,
+    },
+  ] as const;
+  for (const entry of cases) {
+    await t.test(entry.label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body, target }) =>
+        entry.searchReason === null
+          ? walkRoute(body.feet, 1, target)
+          : { ...searchStatus("BUDGET_EXHAUSTED"), reason: entry.searchReason }
+      );
+      const navigation = navigationFor(createFakeBody(entry.body), spatial);
+      const result = await navigation.travelTo({
+        delegationId: "target-at-search-limit",
+        target: {
+          kind: entry.kind,
+          position: entry.kind === "cell" ? { x: 6, y: 64, z: 0 } : { x: 6.5, y: 64, z: 0.5 },
+        },
+        arrival: { kind: "exact" },
+        budget: { maxSearchEdges: 1 },
+      });
+      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+      assert.equal(result.stopReason, entry.searchReason === null ? "maxSearchEdges" : "search_budget", result.summary);
+      assert.ok(result.summary.includes(entry.searchReason ?? "searchEdges=1/1"), result.summary);
+      if (entry.detail === null) {
+        assert.doesNotMatch(result.summary, /TARGET_/);
+      } else {
+        assert.equal(result.summary.split(entry.detail).length - 1, 1, result.summary);
+      }
+      if (entry.editHint) {
+        assert.match(result.summary, /editAuthorization: \{ dig: true, maxEdits: 4 \}/);
+      } else {
+        assert.doesNotMatch(result.summary, /editAuthorization/, result.summary);
+      }
+    });
+  }
+});
+
 test("explore maps a cancelled search to CANCELLED without probing or sampling", async () => {
   const spatial = createScriptedSpatial();
   spatial.setSearch(() => searchStatus("CANCELLED"));
@@ -816,6 +944,24 @@ test("verification budget, distance and wall time stop the delegation", async ()
   assert.equal(timedResult.status, "TIMEOUT", timedResult.summary);
 });
 
+function frontierAt(cellX: number): MinecraftRouteFrontierResult {
+  return Object.freeze({
+    frontier: Object.freeze({
+      feet: Object.freeze({ x: cellX + 0.5, y: 64, z: 0.5 }),
+      cell: Object.freeze({ x: cellX, y: 64, z: 0 }),
+      along: cellX,
+      lateral: 0,
+      unknownNeighbors: 1,
+    }),
+    scan: Object.freeze({
+      columns: 1, cells: 1, knownBlocked: 0, unknown: 0, stale: 0, unsupported: 0, notResident: 0,
+    }),
+    truncated: false,
+    reason: "frontier found",
+    preparation: null,
+  });
+}
+
 test("explore probes a bounded frontier after an evidence gap", async () => {
   const spatial = createScriptedSpatial();
   let searches = 0;
@@ -827,27 +973,7 @@ test("explore probes a bounded frontier after an evidence gap", async () => {
   let ingestAtProbe = 0;
   spatial.setProbe(async () => {
     ingestAtProbe = spatial.calls.ingest;
-    return Object.freeze({
-      frontier: Object.freeze({
-        feet: Object.freeze({ x: 2.5, y: 64, z: 0.5 }),
-        cell: Object.freeze({ x: 2, y: 64, z: 0 }),
-        along: 2,
-        lateral: 0,
-        unknownNeighbors: 1,
-      }),
-      scan: Object.freeze({
-        columns: 1,
-        cells: 1,
-        knownBlocked: 0,
-        unknown: 0,
-        stale: 0,
-        unsupported: 0,
-        notResident: 0,
-      }),
-      truncated: false,
-      reason: "frontier found",
-      preparation: null,
-    });
+    return frontierAt(2);
   });
   const navigation = navigationFor(undefined, spatial);
   const result = await navigation.exploreToward({
@@ -993,47 +1119,44 @@ test("travelTo refreshes a STALE boundary without evidenceCells using only its f
   }
 });
 
-test("explore stops at a frontier when probing is disabled or exhausted", async () => {
-  const stopPolicy = createScriptedSpatial();
-  stopPolicy.setSearch(() => searchStatus("INSUFFICIENT_EVIDENCE"));
-  const stopBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
-  const navStop = navigationFor(stopBody, stopPolicy);
-  const stopped = await navStop.exploreToward({
-    delegationId: "e",
-    direction: "E",
-    distance: 4,
-    maxLateral: 1,
-    unknownFrontierPolicy: "stop",
-  });
-  assert.equal(stopped.status, "INSUFFICIENT_EVIDENCE");
-  assert.equal(stopPolicy.calls.probe, 0);
-  assert.equal(stopBody.calls.sampledCells, 0);
+test("explore reports the search evidence when it cannot advance to a frontier", async (t) => {
+  const frontiers = [
+    ["stop policy", "stop", null, 0],
+    ["no frontier", "probe", null, 1],
+    ["frontier within half a block", "probe", 0, 1],
+    ["already tried frontier", "probe", 2, 2],
+  ] as const;
+  const searches = [
+    ["NO_PATH_IN_MEMORY", "BLOCKED", "no_path_geometry"],
+    ["INSUFFICIENT_EVIDENCE", "INSUFFICIENT_EVIDENCE", "unknown_boundary"],
+  ] as const;
+  for (const [label, policy, cellX, probes] of frontiers) {
+    for (const [search, status, reason] of searches) {
+      await t.test(`${label} / ${search}`, async () => {
+        const spatial = createScriptedSpatial();
+        spatial.setSearch(() => searchStatus(search));
+        if (cellX !== null) spatial.setProbe(async () => frontierAt(cellX));
+        const body = createFakeBody({ position: { x: 0.25, y: 64, z: 0.5 } });
+        const result = await navigationFor(body, spatial).exploreToward({
+          delegationId: "explore-frontier-stop",
+          direction: "E",
+          distance: 4,
+          maxLateral: 1,
+          unknownFrontierPolicy: policy,
+        });
+        assert.equal(result.status, status, result.summary);
+        assert.equal(result.stopReason, reason, result.summary);
+        assert.equal(spatial.calls.probe, probes);
+        if (policy === "stop") assert.equal(body.calls.sampledCells, 0);
+      });
+    }
+  }
+});
 
+test("explore reports an exhausted frontier probe budget", async () => {
   const exhausted = createScriptedSpatial();
   exhausted.setSearch(() => searchStatus("INSUFFICIENT_EVIDENCE"));
-  exhausted.setProbe(async () =>
-    Object.freeze({
-      frontier: Object.freeze({
-        feet: Object.freeze({ x: 2.5, y: 64, z: 0.5 }),
-        cell: Object.freeze({ x: 2, y: 64, z: 0 }),
-        along: 2,
-        lateral: 0,
-        unknownNeighbors: 1,
-      }),
-      scan: Object.freeze({
-        columns: 1,
-        cells: 1,
-        knownBlocked: 0,
-        unknown: 0,
-        stale: 0,
-        unsupported: 0,
-        notResident: 0,
-      }),
-      truncated: false,
-      reason: "frontier found",
-      preparation: null,
-    })
-  );
+  exhausted.setProbe(async () => frontierAt(2));
   const navExhausted = navigationFor(undefined, exhausted);
   const exhaustedResult = await navExhausted.exploreToward({
     delegationId: "e",
@@ -1044,6 +1167,33 @@ test("explore stops at a frontier when probing is disabled or exhausted", async 
   });
   assert.equal(exhaustedResult.status, "BUDGET_EXHAUSTED");
   assert.equal(exhausted.calls.probe, 1);
+});
+
+test("explore reports the full missing authorization hint once after the blocked detail", async (t) => {
+  const cases = [
+    ["long detail", "collision with stone ".repeat(20), false, `...; ${DIG_AUTHORIZATION_HINT}`],
+    ["hint already present", `stone wall; ${DIG_AUTHORIZATION_HINT}`, false, `stone wall; ${DIG_AUTHORIZATION_HINT}`],
+    ["hint cut off in the detail", `${"stone wall ".repeat(15)}blocked; ${DIG_AUTHORIZATION_HINT}`, false, `blocked; ${DIG_AUTHORIZATION_HINT}`],
+    ["authorization supplied", "stone wall", true, "; detail=stone wall"],
+  ] as const;
+  for (const [label, reason, authorized, suffix] of cases) {
+    await t.test(label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() => ({ ...searchStatus("NO_PATH_IN_MEMORY"), reason }));
+      const result = await navigationFor(undefined, spatial).exploreToward({
+        delegationId: "explore-blocked-detail",
+        direction: "E",
+        distance: 4,
+        maxLateral: 1,
+        unknownFrontierPolicy: "stop",
+        ...(authorized ? { editAuthorization: { dig: true, maxEdits: 4 } } : {}),
+      });
+      assert.equal(result.status, "BLOCKED", result.summary);
+      assert.equal(result.stopReason, "no_path_geometry", result.summary);
+      assert.ok(result.summary.endsWith(suffix), result.summary);
+      assert.equal(result.summary.split("editAuthorization not supplied").length - 1, authorized ? 0 : 1);
+    });
+  }
 });
 
 test("explore reports lateral drift and descent without correcting them", async () => {

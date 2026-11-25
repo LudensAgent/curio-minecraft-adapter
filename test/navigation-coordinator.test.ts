@@ -12,6 +12,7 @@ import {
   type NavigationHarness,
 } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody, type FakeBodyOptions } from "./fixtures/navigation-body.ts";
+import { createCapabilityBody } from "./fixtures/capability-body.ts";
 import {
   ADAPTER_OWNER_ID,
   ADAPTER_WORLD_IDENTITY,
@@ -26,6 +27,9 @@ const FLAT = {
   floorY: 63,
   airTop: 67,
 } as const;
+
+const DIG_AUTHORIZATION_HINT =
+  "; editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
 
 async function setup(
   options: {
@@ -833,6 +837,7 @@ test("exploreToward reports BLOCKED unsupported_route instead of unknown_boundar
     });
     assert.equal(withoutDrop.status, "BLOCKED", withoutDrop.summary);
     assert.equal(withoutDrop.stopReason, "unsupported_route", withoutDrop.summary);
+    assert.doesNotMatch(withoutDrop.summary, /editAuthorization/);
     assert.match(
       withoutDrop.summary,
       /detail=UNSUPPORTED:.*drop is outside the requested movement kinds/i,
@@ -1035,7 +1040,7 @@ test("14-block exploreToward completes within the 16384 surfaceReads budget acro
   }
 });
 
-test("exploreToward preserves wall stop, tight surfaceReads budget stop, unknown_boundary, descent_limit, and lateral_drift", async () => {
+test("exploreToward distinguishes a known wall from an unknown boundary and preserves budget, descent, and lateral stops", async (t) => {
   const harness = await createNavigationHarness();
   try {
     const obs = flatWorldObservations({
@@ -1057,10 +1062,16 @@ test("exploreToward preserves wall stop, tight surfaceReads budget stop, unknown
     }
     await harness.observe(obs);
 
+    const solid = (x: number, y: number) => y === 63 || (x === 2 && y >= 64 && y <= 66);
     const wallBody = createFakeBody({
       position: { x: 0.2, y: 64, z: 0.2 },
-      solid: (x, y) => y === 63 || (x === 2 && y >= 64 && y <= 66),
+      solid,
     });
+    wallBody.readBlocks = createCapabilityBody({
+      blockAt: (x, y) => solid(x, y) ? "stone" : "air",
+    }).readBlocks;
+    const mineCell = t.mock.fn(async () => assert.fail("unexpected dig"));
+    wallBody.actions.mineCell = mineCell;
     const wallNav = createMinecraftNavigation({
       body: wallBody,
       spatial: harness.memory,
@@ -1073,9 +1084,13 @@ test("exploreToward preserves wall stop, tight surfaceReads budget stop, unknown
       maxLateral: 6,
       allowedModes: ["walk", "step", "drop", "jump"],
     });
-    assert.equal(wallResult.status, "INSUFFICIENT_EVIDENCE", wallResult.summary);
-    assert.equal(wallResult.stopReason, "unknown_boundary", wallResult.summary);
+    assert.equal(wallResult.evidence.spatialSearchRuns.at(-1)?.status, "NO_PATH_IN_MEMORY");
+    assert.equal(wallResult.frontier.last, null);
+    assert.equal(wallResult.status, "BLOCKED", wallResult.summary);
+    assert.equal(wallResult.stopReason, "no_path_geometry", wallResult.summary);
+    assert.equal(mineCell.mock.callCount(), 0);
     assert.match(wallResult.summary, /detail=BLOCKED:/, wallResult.summary);
+    assert.ok(wallResult.summary.endsWith(DIG_AUTHORIZATION_HINT), wallResult.summary);
     assert.equal(wallResult.segments.length, 1, wallResult.summary);
     assert.ok(
       wallResult.progress.along >= 0.9 && wallResult.progress.along <= 1.1,
@@ -1146,8 +1161,10 @@ test("exploreToward preserves wall stop, tight surfaceReads budget stop, unknown
       maxLateral: 2,
       unknownFrontierPolicy: "stop",
     });
+    assert.equal(boundaryStop.evidence.spatialSearchRuns.at(-1)?.status, "INSUFFICIENT_EVIDENCE");
     assert.equal(boundaryStop.status, "INSUFFICIENT_EVIDENCE", boundaryStop.summary);
     assert.equal(boundaryStop.stopReason, "unknown_boundary", boundaryStop.summary);
+    assert.doesNotMatch(boundaryStop.summary, /editAuthorization/);
     assert.ok(boundaryStop.progress.along >= 1.5 && boundaryStop.progress.along <= 2.5, boundaryStop.summary);
   } finally {
     await boundaryHarness.dispose();
@@ -1436,6 +1453,7 @@ test("explore_toward replans up to twice after grounded progress blocks then sto
     });
     assert.equal(capped.status, "BLOCKED", capped.summary);
     assert.equal(capped.stopReason, "blocked", capped.summary);
+    assert.ok(capped.summary.endsWith(DIG_AUTHORIZATION_HINT), capped.summary);
     assert.equal(alwaysBlockCalls, 3);
   } finally {
     await harness.dispose();
@@ -1632,7 +1650,7 @@ test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and 
   }
 });
 
-test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves target occupancy and closestReachable diagnostics", async () => {
+test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves the edge count, target occupancy and edit authorization hint", async () => {
   const harness = await createNavigationHarness();
   try {
     await harness.observe([
@@ -1664,6 +1682,7 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves target occupancy and 
     assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
     assert.match(result.summary, /searchEdges=/);
     assert.match(result.summary, /TARGET_OCCUPIED: target cell \(6,64,0\) is occupied by stone; to stand on top of \(6,64,0\), target \(6,65,0\)/);
+    assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), result.summary);
   } finally {
     await harness.dispose();
   }
@@ -1856,13 +1875,14 @@ test("travelTo surfaces nearby blocker when INSUFFICIENT_EVIDENCE comes from a d
       arrival: { kind: "exact" },
     });
     assert.equal(res.status, "INSUFFICIENT_EVIDENCE", res.summary);
+    assert.match(res.summary, /detail=INCOMPLETE:/, res.summary);
     assert.match(res.summary, /nearby blocker: collision with stone/i, res.summary);
   } finally {
     await harness.dispose();
   }
 });
 
-test("travelTo reports missing editAuthorization on blocked target and allows editAuthorization on BUDGET_EXHAUSTED", async () => {
+test("travelTo reports the bounded dig authorization for a blocked target without digging", async (t) => {
   const harness = await createNavigationHarness();
   try {
     const obs: ReturnType<typeof blockStateObservation>[] = [];
@@ -1883,11 +1903,17 @@ test("travelTo reports missing editAuthorization on blocked target and allows ed
       }
     }
     await harness.observe(obs);
+    const solid = (x: number, y: number, z: number) =>
+      !(z === 0 && (y === 64 || y === 65) && x >= 0 && x <= 1);
     const body = createFakeBody({
       position: { x: 0.5, y: 64, z: 0.5 },
-      solid: (x, y, z) =>
-        !(z === 0 && (y === 64 || y === 65) && x >= 0 && x <= 1),
+      solid,
     });
+    body.readBlocks = createCapabilityBody({
+      blockAt: (x, y, z) => solid(x, y, z) ? "stone" : "air",
+    }).readBlocks;
+    const mineCell = t.mock.fn(async () => assert.fail("unexpected dig"));
+    body.actions.mineCell = mineCell;
     const nav = createMinecraftNavigation({
       body,
       spatial: harness.memory,
@@ -1903,7 +1929,8 @@ test("travelTo reports missing editAuthorization on blocked target and allows ed
       res.summary
     );
     assert.match(res.summary, /TARGET_OCCUPIED/, res.summary);
-    assert.match(res.summary, /editAuthorization not supplied/, res.summary);
+    assert.ok(res.summary.endsWith(DIG_AUTHORIZATION_HINT), res.summary);
+    assert.equal(mineCell.mock.callCount(), 0);
   } finally {
     await harness.dispose();
   }

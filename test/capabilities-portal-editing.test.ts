@@ -833,24 +833,33 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
   assert.match(result.summary, /2 floor block\(s\) placed/);
 });
 
-test("excavate tool_required_for_harvest clarifies stone is still breakable without drops via block.mine", async () => {
-  const body = createCapabilityBody({
-    position: { x: 0.5, y: 64, z: 0.5 },
-    heldItem: { name: "wheat", count: 2 },
-    slots: [{ name: "wheat", count: 2, slot: 36 }],
-    blockAt: (x, y, z) => (x === 1 && y >= 64 && y <= 65 && z === 0 ? "stone" : y <= 63 ? "stone" : "air"),
-  });
-  const result = await capabilities(body).excavate({
-    direction: "E",
-    mode: "tunnel",
-    length: 1,
-    authorization: { edit: true, maxActions: 8 },
-  });
-  assert.equal(result.status, "blocked");
-  assert.equal(result.stopReason, "tool_required_for_harvest");
-  assert.match(result.summary, /requires wooden pickaxe or higher for item drops/);
-  assert.match(result.summary, /still breaks the block slowly with no drop/);
-  assert.match(result.summary, /block\.mine/);
+test("excavate tool_required_for_harvest explains tool selection and breaking without drops", async (t) => {
+  for (const [block, held, tier] of [
+    ["stone", "wheat", "wooden"],
+    ["diamond_ore", "stone_pickaxe", "iron"],
+  ]) {
+    await t.test(`${block} with ${held}`, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        heldItem: { name: held, count: 1 },
+        slots: [{ name: held, count: 1, slot: 36 }],
+        blockAt: (x, y, z) => (x === 1 && y >= 64 && y <= 65 && z === 0 ? block : y <= 63 ? "stone" : "air"),
+      });
+      const result = await capabilities(body).excavate({
+        direction: "E",
+        mode: "tunnel",
+        length: 1,
+        authorization: { edit: true, maxActions: 8 },
+      });
+      assert.equal(result.status, "blocked", result.summary);
+      assert.equal(result.stopReason, "tool_required_for_harvest");
+      assert.ok(result.summary.includes(`requires ${tier} pickaxe or higher for item drops`), result.summary);
+      assert.match(result.summary, /pass tool: \{ item \} \(omit inventorySlot unless pinning a specific slot\)/);
+      assert.match(result.summary, /still breaks the block slowly with no drop/);
+      assert.match(result.summary, /block\.mine/);
+      assert.deepEqual(body.calls.filter(call => /^(mine|equip):/.test(call)), []);
+    });
+  }
 });
 
 test("excavate stops immediately with exposed_fluid before advancing when mining exposes adjacent water or lava", async (t) => {

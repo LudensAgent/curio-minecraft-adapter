@@ -173,6 +173,7 @@ test("mine_cell uses only an explicitly requested tool and never auto-selects on
     });
     assert.equal(result.status, "rejected");
     assert.equal(result.stopReason, "inventory_slot_mismatch");
+    assert.doesNotMatch(result.summary, /matching stacks|omit inventorySlot/);
     assert.equal(methods(bot).includes("dig"), false);
     await adapter.shutdown();
   });
@@ -194,6 +195,49 @@ test("mine_cell uses only an explicitly requested tool and never auto-selects on
     assert.equal(methods(bot).includes("dig"), false);
     await adapter.shutdown();
   });
+});
+
+test("mine_cell reports matching tool slots and honors the caller's slot choice", async (t) => {
+  for (const [label, inventorySlot, reason] of [
+    ["pinned slot holds another item", 38, "inventory_slot_mismatch"],
+    ["pinned slot is empty", 37, "inventory_slot_empty"],
+    ["distinct unpinned tools", undefined, "inventory_slot_required"],
+  ] as const) {
+    await t.test(label, async () => {
+      const firstPick = { name: "iron_pickaxe", count: 1, slot: 36, durabilityUsed: 0 };
+      const transport = mineTransport({
+        items: [
+          firstPick,
+          { name: "stone", count: 4, slot: 38 },
+          { ...firstPick, slot: 39, durabilityUsed: inventorySlot === undefined ? 12 : 0 },
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      try {
+        const result = await adapter.actions.mineCell({
+          position: TARGET, tool: { item: "iron_pickaxe", inventorySlot },
+        });
+        assert.equal(result.status, "rejected", result.summary);
+        assert.equal(result.stopReason, reason);
+        assert.equal(result.sdkOutcome, "not_invoked");
+        assert.deepEqual(methods(bot).filter(method => ["equip", "setQuickBarSlot", "dig"].includes(method)), []);
+        assert.equal(bot.getBlock(TARGET)?.name, "stone");
+        if (inventorySlot === undefined) {
+          assert.match(result.summary, /matching stacks in slots: 36, 39/);
+          assert.doesNotMatch(result.summary, /omit inventorySlot/);
+        } else {
+          assert.match(result.summary, /matching stacks in slots: 36, 39; omit inventorySlot to use any matching iron_pickaxe/);
+          const unpinned = await adapter.actions.mineCell({
+            position: TARGET, tool: { item: "iron_pickaxe" },
+          });
+          assert.equal(unpinned.status, "completed", unpinned.summary);
+        }
+      } finally {
+        await adapter.shutdown();
+      }
+    });
+  }
 });
 
 test("a returned dig that leaves the target unchanged is not completed", async () => {

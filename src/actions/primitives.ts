@@ -4058,14 +4058,18 @@ async function prepareHeldItem(
     return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
   }
 
-  const matchingSlots = items
-    .filter((item) => item.name === itemName)
-    .map((item) => itemSlotOf(item))
-    .filter((s): s is number => s !== null);
-  const matchingHint =
-    matchingSlots.length > 0
-      ? ` (matching stacks in slots: ${matchingSlots.join(", ")})`
-      : "";
+  const matchingHint = (reason: string) => {
+    const matchingSlots = items
+      .filter((item) => item.name === itemName)
+      .map(itemSlotOf)
+      .filter((slot) => slot !== null);
+    if (matchingSlots.length === 0) return "";
+    const omitSlot =
+      reason === "inventory_slot_mismatch" || reason === "inventory_slot_empty"
+        ? `; omit inventorySlot to use any matching ${itemName} if one is held or the match is unambiguous`
+        : "";
+    return ` (matching stacks in slots: ${matchingSlots.join(", ")}${omitSlot})`;
+  };
 
   let target: MinecraftActionBotItem | null = null;
   if (slot !== undefined) {
@@ -4073,7 +4077,7 @@ async function prepareHeldItem(
     if ("reason" in found) {
       reject(
         found.reason,
-        `cannot use ${itemName}: ${found.reason}${matchingHint}`
+        `cannot use ${itemName}: ${found.reason}${matchingHint(found.reason)}`
       );
     }
     target = found.item;
@@ -4119,7 +4123,7 @@ async function prepareHeldItem(
     if (candidate === null || candidateSlot === null) {
       reject(
         "inventory_slot_required",
-        `switching to ${itemName} requires an explicit inventorySlot${matchingHint}`
+        `switching to ${itemName} requires an explicit inventorySlot${matchingHint("inventory_slot_required")}`
       );
     }
     target = candidate;
