@@ -414,26 +414,6 @@ export async function excavate(
       actions,
       diagnostics,
     });
-    if (
-      deps.onExcavatedPassage !== undefined &&
-      cells.length >= 3 &&
-      fields.startCell !== null &&
-      lastClearedCell !== null &&
-      context.scope.dimension !== "unknown"
-    ) {
-      deps.onExcavatedPassage(
-        Object.freeze({
-          mode: request.mode,
-          direction: request.direction,
-          dimension: context.scope.dimension,
-          startCell: Object.freeze({ ...fields.startCell }),
-          endCell: Object.freeze({ ...lastClearedCell }),
-          stepsCleared,
-          cellsMined: cells.length,
-          observedAt: resultBase.returnedAt,
-        })
-      );
-    }
     return Object.freeze({
       ...resultBase,
       direction: request.direction,

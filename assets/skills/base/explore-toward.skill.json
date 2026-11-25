@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "move.explore_toward",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Explore along a caller-chosen bearing for a bounded distance and lateral tolerance, reporting measured progress, changed cells and any current-view sighting. The adapter never chooses the direction or turns an exploration into a new goal.",
+    "description": "Explore along a caller-chosen bearing for a bounded distance and lateral tolerance, reporting measured progress, changed cells and any current-view sighting. Pure-voxel A* runs first with zero edits; optional editAuthorization ({ dig?, place?, maxEdits, bridgeItems?, tool?, avoidHazards? }) permits bounded local obstacle digging or bridging only at a BLOCKED boundary. Never chooses the direction or turns an exploration into a new goal.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.move.explore_toward.input",
       "version": "1"

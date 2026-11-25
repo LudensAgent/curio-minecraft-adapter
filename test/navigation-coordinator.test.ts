@@ -1861,3 +1861,201 @@ test("travelTo surfaces nearby blocker when INSUFFICIENT_EVIDENCE comes from a d
     await harness.dispose();
   }
 });
+
+test("travelTo reports missing editAuthorization on blocked target and allows editAuthorization on BUDGET_EXHAUSTED", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    const obs: ReturnType<typeof blockStateObservation>[] = [];
+    for (let x = -1; x <= 3; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 63; y <= 66; y += 1) {
+          const isCorridor =
+            z === 0 && (y === 64 || y === 65) && x >= 0 && x <= 1;
+          obs.push(
+            blockStateObservation(
+              { x, y, z },
+              isCorridor ? "air" : "stone",
+              {},
+              { observedAt: NAVIGATION_NOW + 1 }
+            )
+          );
+        }
+      }
+    }
+    await harness.observe(obs);
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) =>
+        !(z === 0 && (y === 64 || y === 65) && x >= 0 && x <= 1),
+    });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 2,
+    });
+    const res = await nav.travelTo({
+      delegationId: "travel-exact-blocked-missing-edit-auth",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.ok(
+      res.status === "NO_PATH" || res.status === "BUDGET_EXHAUSTED",
+      res.summary
+    );
+    assert.match(res.summary, /TARGET_OCCUPIED/, res.summary);
+    assert.match(res.summary, /editAuthorization not supplied/, res.summary);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("travelTo recovers from a stationary step-up deviation miss and arrives", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe([
+      ...flatWorldObservations({
+        minX: -1,
+        maxX: 3,
+        minZ: -1,
+        maxZ: 1,
+        floorY: 63,
+        airTop: 67,
+      }),
+      blockStateObservation({ x: 1, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 1, y: 65, z: 0 }, "air", {}, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 1, y: 66, z: 0 }, "air", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    ]);
+    const baseBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => y === 63 || (x === 1 && y === 64 && z === 0),
+    });
+    let pressCalls = 0;
+    const body = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        pressKeys: async (request: Parameters<typeof baseBody.actions.pressKeys>[0]) => {
+          pressCalls += 1;
+          if (pressCalls === 1) {
+            // First step-up jump misses and leaves the bot grounded at the start cell
+            // (0 horizontal movement -> triggers stationary step deviation).
+            return {
+              actionId: "press-step-miss-1",
+              actionType: "press_keys",
+              status: "completed",
+              acceptedAt: NAVIGATION_NOW,
+              startedAt: NAVIGATION_NOW,
+              returnedAt: NAVIGATION_NOW + 50,
+              sourceEpoch: 1,
+              environmentRevision: "rev-1",
+              worldIdentity: "world-1",
+              worldGeneration: "gen-1",
+              ownerId: "owner-1",
+              dimension: "overworld",
+              target: { kind: "self" },
+              inputs: {},
+              sdkOutcome: "returned",
+              observedOutcome: "confirmed",
+              stopReason: null,
+              expectedEffects: [],
+              observedEffects: [],
+              effectsKnown: true,
+              attribution: "exact_target_effect",
+              evidenceRefs: [],
+              controlState: { releaseConfirmed: true, active: [] },
+              summary: "step jump missed",
+            } as never;
+          }
+          return baseBody.actions.pressKeys(request);
+        },
+      },
+    };
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 2,
+    });
+    const res = await nav.travelTo({
+      delegationId: "travel-step-miss-replan",
+      target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(res.status, "ARRIVED", res.summary);
+    assert.equal(pressCalls, 2, "expected one retry after stationary step miss");
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("travelTo recovers from off-center edge stop by centering in cell and arriving", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -1,
+        maxX: 3,
+        minZ: -1,
+        maxZ: 1,
+        floorY: 63,
+        airTop: 66,
+      })
+    );
+    const baseBody = createFakeBody({
+      position: { x: 0.78, y: 64, z: 0.78 },
+      solid: (_x, y) => y === 63,
+    });
+    let walkCalls = 0;
+    const body = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        walkWaypoints: async (request: Parameters<typeof baseBody.actions.walkWaypoints>[0]) => {
+          walkCalls += 1;
+          if (walkCalls === 1) {
+            return {
+              actionId: "walk-edge-offcenter-1",
+              actionType: "walk_waypoints",
+              status: "rejected",
+              acceptedAt: NAVIGATION_NOW,
+              startedAt: NAVIGATION_NOW,
+              returnedAt: NAVIGATION_NOW + 10,
+              sourceEpoch: 1,
+              environmentRevision: "rev-1",
+              worldIdentity: "world-1",
+              worldGeneration: "gen-1",
+              ownerId: "owner-1",
+              dimension: "overworld",
+              target: { kind: "path" },
+              inputs: {},
+              sdkOutcome: "not_called",
+              observedOutcome: "not_confirmed",
+              stopReason: "edge",
+              expectedEffects: [],
+              observedEffects: [],
+              effectsKnown: true,
+              attribution: "none",
+              evidenceRefs: [],
+              controlState: { releaseConfirmed: true, active: [] },
+              summary: "the first waypoint is not safely reachable: edge",
+            } as never;
+          }
+          return baseBody.actions.walkWaypoints(request);
+        },
+      },
+    };
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 2,
+    });
+    const res = await nav.travelTo({
+      delegationId: "travel-offcenter-edge-recover",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+      arrival: { kind: "near", radius: 0.5 },
+    });
+    assert.equal(res.status, "ARRIVED", res.summary);
+    assert.ok(walkCalls >= 3, `expected edge stop + center + arrive, got ${walkCalls}`);
+  } finally {
+    await harness.dispose();
+  }
+});

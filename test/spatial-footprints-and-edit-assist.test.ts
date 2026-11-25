@@ -1131,4 +1131,25 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
       await env.harness.dispose();
     }
   }
+
+  // E. Tight search budget (BUDGET_EXHAUSTED on local wall) still invokes authorized local edit
+  {
+    const env = await makeWorldNav(sealedCorridor);
+    try {
+      const res = await env.navigation.travelTo({
+        delegationId: "wall-budget-exhausted-authorized-dig",
+        target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+        budget: { maxSearchNodes: 16, maxSearchEdges: 64 },
+        editAuthorization: {
+          dig: true,
+          maxEdits: 4,
+          tool: { item: "stone_pickaxe" },
+        },
+      });
+      assert.equal(env.counts().mineCalls, 2, res.summary);
+      assert.match(res.summary, /edits=2/, res.summary);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
 });

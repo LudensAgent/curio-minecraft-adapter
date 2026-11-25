@@ -155,28 +155,12 @@ export interface MinecraftCapabilityNavigation {
   travelTo(request: MinecraftTravelRequest): Promise<MinecraftTravelResult>;
 }
 
-export interface MinecraftExcavatedPassageFact {
-  readonly mode: "tunnel" | "stairs" | "stairs_up";
-  readonly direction: MinecraftMoveDirection;
-  readonly dimension: string;
-  readonly startCell: MinecraftBlockPosition;
-  readonly endCell: MinecraftBlockPosition;
-  readonly stepsCleared: number;
-  readonly cellsMined: number;
-  readonly observedAt: number;
-}
-
 export interface MinecraftCapabilityDependencies {
   readonly body: MinecraftCapabilityBody;
   /** Required by `approach`; land approach never gets a second pathfinder. */
   readonly navigation?: MinecraftCapabilityNavigation;
   /** The same B08 owner; portal exit captures are ingested when present. */
   readonly spatial?: MinecraftCapabilitySpatialPort;
-  /**
-   * Optional host-owned factual ledger hook invoked when `excavate` clears at
-   * least 3 blocks in a known dimension.
-   */
-  readonly onExcavatedPassage?: (passage: MinecraftExcavatedPassageFact) => void;
   /** Trusted composition generation; informational and scope-frozen. */
   readonly worldGeneration?: string;
   /** Wall clock seam for tests; never fabricates game time. */

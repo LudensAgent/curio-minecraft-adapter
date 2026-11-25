@@ -3279,7 +3279,8 @@ export function createMinecraftNavigation(
           }
           if (
             (search.status === "NO_PATH_IN_MEMORY" ||
-              search.status === "INSUFFICIENT_EVIDENCE") &&
+              search.status === "INSUFFICIENT_EVIDENCE" ||
+              search.status === "BUDGET_EXHAUSTED") &&
             (await tryAuthorizedLocalEdit(
               state,
               intent,
@@ -3325,6 +3326,20 @@ export function createMinecraftNavigation(
               }
               state.lastStopDetail = truncateDetail(diagParts.join("; "));
             }
+          }
+          if (
+            intent.editAuthorization === null &&
+            (failure.status === "NO_PATH" ||
+              failure.status === "BUDGET_EXHAUSTED") &&
+            state.lastStopDetail !== null &&
+            (state.lastStopDetail.includes("BLOCKED:") ||
+              state.lastStopDetail.includes("TARGET_OCCUPIED") ||
+              state.lastStopDetail.includes("TARGET_HEADROOM_BLOCKED")) &&
+            !state.lastStopDetail.includes("editAuthorization")
+          ) {
+            state.lastStopDetail = truncateDetail(
+              `${state.lastStopDetail}; editAuthorization not supplied`
+            );
           }
           throw new NavigationStop(failure.status, failure.reason);
         }
@@ -3452,16 +3467,43 @@ export function createMinecraftNavigation(
         if (execution.stopReason === "timeout") {
           throw new NavigationStop("timeout", "action_timeout");
         }
+        const measuredFeet = execution.measure?.feet ?? null;
         const canReplanBlocked =
           (execution.stopReason === "deviation" ||
             execution.stopReason === "blocked") &&
           execution.measure?.onGround === true &&
           (execution.receipt.movedHorizontal ?? 0) >= 0.25;
+        const canReplanStepMiss =
+          (plan.kind === "step" || plan.kind === "jump") &&
+          execution.stopReason === "deviation" &&
+          execution.measure?.onGround === true &&
+          measuredFeet !== null &&
+          horizontalDistance(feet, measuredFeet) < 1.25 &&
+          Math.abs(measuredFeet.y - feet.y) <= 0.5;
+        const lastActionStopReason =
+          state.actions[state.actions.length - 1]?.stopReason ?? null;
+        const canReplanOffCenterEdge =
+          plan.kind === "walk" &&
+          execution.stopReason === "blocked" &&
+          lastActionStopReason === "edge" &&
+          execution.measure?.onGround === true &&
+          measuredFeet !== null &&
+          intent.allowedModes.includes("walk") &&
+          (Math.abs(measuredFeet.x - (Math.floor(measuredFeet.x) + 0.5)) >
+            0.2 + 1e-6 ||
+            Math.abs(measuredFeet.z - (Math.floor(measuredFeet.z) + 0.5)) >
+              0.2 + 1e-6) &&
+          !state.centeredCells.has(
+            `${Math.floor(measuredFeet.x)},${Math.floor(measuredFeet.y)},${Math.floor(measuredFeet.z)}`
+          );
         const canReplanGrounded =
           execution.stopReason === "not_grounded" &&
           execution.measure?.onGround === true;
         if (
-          (canReplanBlocked || canReplanGrounded) &&
+          (canReplanBlocked ||
+            canReplanStepMiss ||
+            canReplanOffCenterEdge ||
+            canReplanGrounded) &&
           state.executionReplans < 2 &&
           state.used.replans < state.limits.maxReplans
         ) {
@@ -3472,6 +3514,69 @@ export function createMinecraftNavigation(
           discardRoute(state);
           charge(state, { replans: 1 });
           state.lastMeasure = execution.measure;
+          if (
+            (canReplanStepMiss || canReplanOffCenterEdge) &&
+            measuredFeet !== null &&
+            intent.allowedModes.includes("walk")
+          ) {
+            const cx = Math.floor(measuredFeet.x);
+            const cy = Math.floor(measuredFeet.y);
+            const cz = Math.floor(measuredFeet.z);
+            const cellKey = `${cx},${cy},${cz}`;
+            const center = vec(cx + 0.5, measuredFeet.y, cz + 0.5);
+            const offset = horizontalDistance(measuredFeet, center);
+            const withinExploreCorridor =
+              intent.kind !== "explore" ||
+              project(intent.origin, intent.bearing, center).lateral <=
+                intent.maxLateral + 0.01;
+            if (
+              offset > 0.15 &&
+              withinExploreCorridor &&
+              !state.centeredCells.has(cellKey) &&
+              state.used.segments < state.limits.maxSegments &&
+              state.used.actions + 1 <= state.limits.maxActions &&
+              state.used.distance + offset <= state.limits.maxDistance + 1e-9 &&
+              state.used.verifications + 1 <= state.limits.maxVerifications
+            ) {
+              state.centeredCells.add(cellKey);
+              const centerPlan: SegmentPlan = Object.freeze({
+                kind: "walk",
+                direction: null,
+                cells: 1,
+                delta: vec(0, 0, 0),
+                expectedTo: center,
+                transitions: Object.freeze([]),
+                waypoints: Object.freeze([center]),
+              });
+              const centerCheck = await verifyPlan(
+                state,
+                centerPlan,
+                measuredFeet,
+                signal,
+                null
+              );
+              if (centerCheck.ok) {
+                const centerExec = await executePlan(
+                  state,
+                  centerPlan,
+                  measuredFeet,
+                  signal,
+                  segmentIndex,
+                  intent
+                );
+                segmentIndex += 1;
+                if (centerExec.measure !== null) {
+                  state.lastMeasure = centerExec.measure;
+                }
+                if (centerExec.stopReason === "cancelled") {
+                  throw new NavigationStop("cancelled", "cancelled");
+                }
+                if (centerExec.stopReason === "timeout") {
+                  throw new NavigationStop("timeout", "action_timeout");
+                }
+              }
+            }
+          }
           continue;
         }
         if (

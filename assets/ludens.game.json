@@ -1233,7 +1233,7 @@
         {
           "path": "skills/base/explore-toward.skill.json",
           "skillId": "move.explore_toward",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/explore_toward",
           "implementationId": "minecraft.base.explore_toward",
           "implementationVersion": "1.0.0"
@@ -1273,7 +1273,7 @@
         {
           "path": "skills/base/travel-to.skill.json",
           "skillId": "move.travel_to",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/travel_to",
           "implementationId": "minecraft.base.travel_to",
           "implementationVersion": "1.0.0"
@@ -1313,7 +1313,7 @@
         {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/spatial_query",
           "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
@@ -2096,8 +2096,8 @@
       },
       {
         "path": "skills/base/explore-toward.skill.json",
-        "sha256": "sha256:e66b6339738580dc07aed05db22a23e694330b74c4b4b3475c9e88048780108c",
-        "bytes": 1168
+        "sha256": "sha256:b679e1268df76aa39a3b32e3c0c5b9170c001cef400550bc8ddbd2d2d435a49a",
+        "bytes": 1369
       },
       {
         "path": "skills/base/find-item.skill.json",
@@ -2201,8 +2201,8 @@
       },
       {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:b16bfe938d905af507490298190d7878d4eeef46e6119e40497a24e4d065ce4f",
-        "bytes": 1186
+        "sha256": "sha256:18bd9cd08563f752d7ee0142674432d5745462fb0ebcb21fea5fce3a4f12f6ae",
+        "bytes": 1396
       },
       {
         "path": "skills/base/swim.skill.json",
@@ -2226,8 +2226,8 @@
       },
       {
         "path": "skills/base/travel-to.skill.json",
-        "sha256": "sha256:ff25ffaa9a932d27878505746939a018a358e67e1382a75d14a78bf1c649ac20",
-        "bytes": 1159
+        "sha256": "sha256:2535751218e8c41152a3d15f76e94094f20ea614ca60966dfdce679ec40d7ca9",
+        "bytes": 1396
       },
       {
         "path": "skills/base/traverse-portal.skill.json",

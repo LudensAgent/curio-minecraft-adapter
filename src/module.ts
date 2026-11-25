@@ -79,10 +79,7 @@ import {
 import { createMinecraftNavigation } from "./navigation/index.ts";
 import type { MinecraftNavigation } from "./navigation/types.ts";
 import { createMinecraftCapabilities } from "./capabilities/index.ts";
-import type {
-  MinecraftCapabilities,
-  MinecraftExcavatedPassageFact,
-} from "./capabilities/types.ts";
+import type { MinecraftCapabilities } from "./capabilities/types.ts";
 import {
   resolveVisibilityLimits,
   scanMinecraftVisibility,
@@ -575,31 +572,6 @@ function formatSoundObservation(
 }
 
 const DEFAULT_SPATIAL_MAX_RESIDENT_BYTES = 128 * 1024 * 1024;
-const MAX_RECENT_EXCAVATED_PASSAGES = 24;
-const EXCAVATED_PASSAGE_NEARBY_RADIUS = 48;
-
-function minDistanceToPassage(
-  point: { readonly x: number; readonly y: number; readonly z: number },
-  passage: MinecraftExcavatedPassageFact
-): number {
-  const startDist = Math.hypot(
-    passage.startCell.x + 0.5 - point.x,
-    passage.startCell.y - point.y,
-    passage.startCell.z + 0.5 - point.z
-  );
-  const endDist = Math.hypot(
-    passage.endCell.x + 0.5 - point.x,
-    passage.endCell.y - point.y,
-    passage.endCell.z + 0.5 - point.z
-  );
-  return Math.min(startDist, endDist);
-}
-
-function formatExcavatedPassage(passage: MinecraftExcavatedPassageFact): string {
-  const s = passage.startCell;
-  const e = passage.endCell;
-  return `${passage.mode} ${passage.direction} from (${s.x},${s.y},${s.z}) to (${e.x},${e.y},${e.z}) (${passage.stepsCleared} steps, ${passage.cellsMined} blocks)`;
-}
 
 function resolveVisibilityModuleOptions(
   input: MinecraftVisibilityModuleOptions | undefined
@@ -917,10 +889,6 @@ class Host implements MinecraftAdapterHost {
   private lastEntityError: string | null = null;
   private lastSoundError: string | null = null;
   private soundScopeKey: string | null = null;
-  private readonly recentExcavatedPassages: Array<{
-    readonly scopeKey: string;
-    readonly passage: MinecraftExcavatedPassageFact;
-  }> = [];
   private observerBridge: MinecraftObserverBridge | null = null;
 
   constructor(
@@ -1180,7 +1148,6 @@ class Host implements MinecraftAdapterHost {
         body: internalBody(),
         ...(nav === undefined ? {} : { navigation: nav }),
         ...(this.spatial === undefined ? {} : { spatial: this.spatial }),
-        onExcavatedPassage: (passage) => this.recordExcavatedPassage(passage),
         now: this.clock,
       });
       return capabilityValue;
@@ -1767,7 +1734,6 @@ class Host implements MinecraftAdapterHost {
     this.latestEntities = null;
     this.soundBuffer?.clear();
     this.soundScopeKey = null;
-    this.recentExcavatedPassages.length = 0;
   }
 
   private scheduleVisibilityRestart(): void {
@@ -2251,58 +2217,6 @@ class Host implements MinecraftAdapterHost {
     );
   }
 
-  private recordExcavatedPassage(passage: MinecraftExcavatedPassageFact): void {
-    const scopeKey = this.perceptionScopeKey();
-    if (scopeKey === null) return;
-    // Coalesce contiguous same-mode, same-direction segments into one chain so
-    // multi-call return staircases stay intact instead of fragmenting.
-    const contiguousIndex = this.recentExcavatedPassages.findIndex(
-      (entry) =>
-        entry.scopeKey === scopeKey &&
-        entry.passage.dimension === passage.dimension &&
-        entry.passage.mode === passage.mode &&
-        entry.passage.direction === passage.direction &&
-        entry.passage.endCell.x === passage.startCell.x &&
-        entry.passage.endCell.y === passage.startCell.y &&
-        entry.passage.endCell.z === passage.startCell.z &&
-        (entry.passage.endCell.x !== passage.endCell.x ||
-          entry.passage.endCell.y !== passage.endCell.y ||
-          entry.passage.endCell.z !== passage.endCell.z)
-    );
-    if (contiguousIndex !== -1) {
-      const prior = this.recentExcavatedPassages[contiguousIndex]!.passage;
-      this.recentExcavatedPassages.splice(contiguousIndex, 1);
-      this.recentExcavatedPassages.push({
-        scopeKey,
-        passage: Object.freeze({
-          ...prior,
-          endCell: Object.freeze({ ...passage.endCell }),
-          stepsCleared: prior.stepsCleared + passage.stepsCleared,
-          cellsMined: prior.cellsMined + passage.cellsMined,
-          observedAt: passage.observedAt,
-        }),
-      });
-      return;
-    }
-    const existingIndex = this.recentExcavatedPassages.findIndex(
-      (entry) =>
-        entry.scopeKey === scopeKey &&
-        entry.passage.dimension === passage.dimension &&
-        entry.passage.mode === passage.mode &&
-        entry.passage.direction === passage.direction &&
-        entry.passage.startCell.x === passage.startCell.x &&
-        entry.passage.startCell.y === passage.startCell.y &&
-        entry.passage.startCell.z === passage.startCell.z
-    );
-    if (existingIndex !== -1) {
-      this.recentExcavatedPassages.splice(existingIndex, 1);
-    }
-    this.recentExcavatedPassages.push({ scopeKey, passage });
-    while (this.recentExcavatedPassages.length > MAX_RECENT_EXCAVATED_PASSAGES) {
-      this.recentExcavatedPassages.shift();
-    }
-  }
-
   /**
    * Reads the already-completed, bounded entity and sound evidence once per
    * Run. It never scans, waits for disk, or mutates the buffers. Stale,
@@ -2354,66 +2268,6 @@ class Host implements MinecraftAdapterHost {
               observedAt:
                 summary.capturedAt -
                 Math.min(...salientSounds.map((sound) => sound.ageMs)),
-              source: MINECRAFT_ADAPTER_ID,
-            })
-          );
-        }
-      }
-    }
-    if (this.connected && this.recentExcavatedPassages.length > 0) {
-      const currentKey = this.perceptionScopeKey();
-      const dim = this.owner.readEnvironmentIdentity().dimension;
-      if (currentKey !== null && dim !== "unknown") {
-        const pose = readMinecraftVisibilitySeam(this.owner)?.readPose() ?? null;
-        const refPoint =
-          pose === null
-            ? null
-            : { x: pose.eye.x, y: pose.eye.y - 1.62, z: pose.eye.z };
-        const matching = this.recentExcavatedPassages
-          .filter((entry) => {
-            if (entry.scopeKey !== currentKey || entry.passage.dimension !== dim) {
-              return false;
-            }
-            if (refPoint === null) return true;
-            return (
-              minDistanceToPassage(refPoint, entry.passage) <=
-              EXCAVATED_PASSAGE_NEARBY_RADIUS
-            );
-          })
-          .map((entry) => entry.passage)
-          .sort((left, right) => {
-            if (refPoint !== null) {
-              const dl = minDistanceToPassage(refPoint, left);
-              const dr = minDistanceToPassage(refPoint, right);
-              if (Math.abs(dl - dr) > 1e-6) return dl - dr;
-            }
-            return right.observedAt - left.observedAt;
-          });
-        const nearby = matching.slice(0, 5);
-        // Preserve the highest-reaching staircase in range so short horizontal
-        // side tunnels never evict the main return staircase from observations.
-        const bestStaircase = matching
-          .filter((entry) => entry.mode === "stairs" || entry.mode === "stairs_up")
-          .sort(
-            (left, right) =>
-              Math.max(right.startCell.y, right.endCell.y) -
-              Math.max(left.startCell.y, left.endCell.y)
-          )[0];
-        if (
-          bestStaircase !== undefined &&
-          !nearby.includes(bestStaircase) &&
-          nearby.length > 0
-        ) {
-          nearby[nearby.length - 1] = bestStaircase;
-        }
-        if (nearby.length > 0) {
-          observations.push(
-            Object.freeze({
-              id: `minecraft:excavated_passages:${dim}`,
-              summary: `Recent excavated passages (${dim}): ${nearby
-                .map(formatExcavatedPassage)
-                .join("; ")}`,
-              observedAt: Math.max(...nearby.map((entry) => entry.observedAt)),
               source: MINECRAFT_ADAPTER_ID,
             })
           );
