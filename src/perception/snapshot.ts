@@ -822,6 +822,8 @@ function selfStatusSummaryObservation(
   }
   if (inWaterObserved) {
     parts.push(oxygen !== null ? `in_water (oxygen ${oxygen}/20)` : "in_water");
+  } else if (oxygen !== null) {
+    parts.push(`oxygen=${oxygen}/20`);
   }
   if (onGround === true) {
     parts.push("on_ground");

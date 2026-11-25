@@ -1196,3 +1196,73 @@ test("cursor block emits companion view.target_block_state when block exposes pr
   transport.bots[0].emit("end", "client");
   await closing;
 });
+
+test("self.status_summary reports live oxygen on dry land as well as in water, and omits it when unknown", async (t) => {
+  const cases = [
+    {
+      label: "dry land full oxygen (air_supply=300)",
+      isInWater: false,
+      metadata: [0, 300],
+      oxygenLevel: 20,
+      expectIncludes: ["oxygen=20/20", "on_ground"],
+      expectExcludes: ["in_water"],
+    },
+    {
+      label: "dry land recovering oxygen (air_supply=120)",
+      isInWater: false,
+      metadata: [0, 120],
+      oxygenLevel: 8,
+      expectIncludes: ["oxygen=8/20", "on_ground"],
+      expectExcludes: ["in_water"],
+    },
+    {
+      label: "in water low oxygen (air_supply=45)",
+      isInWater: true,
+      metadata: [0, 45],
+      oxygenLevel: 3,
+      expectIncludes: ["in_water (oxygen 3/20)"],
+      expectExcludes: ["oxygen="],
+    },
+    {
+      label: "dry land unknown oxygen omits oxygen field",
+      isInWater: false,
+      metadata: undefined,
+      oxygenLevel: undefined,
+      expectIncludes: ["on_ground"],
+      expectExcludes: ["oxygen=", "in_water"],
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        oxygenLevel: tc.oxygenLevel,
+        entity: {
+          id: 1,
+          position: { x: -1175.5, y: 30, z: 422.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          isInWater: tc.isInWater,
+          eyeHeight: 1.62,
+          ...(tc.metadata === undefined ? {} : { metadata: [...tc.metadata] }),
+        },
+      });
+      const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      for (const expected of tc.expectIncludes) {
+        assert.equal(text.includes(expected), true, `${tc.label}: expected ${expected} in ${text}`);
+      }
+      for (const excluded of tc.expectExcludes) {
+        assert.equal(text.includes(excluded), false, `${tc.label}: did not expect ${excluded} in ${text}`);
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});
