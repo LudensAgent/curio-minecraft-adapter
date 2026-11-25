@@ -37,6 +37,12 @@ export interface MinecraftContainerLedger {
   record(fact: MinecraftContainerFact): void;
   readAll(nowMs: number): readonly MinecraftContainerFact[];
   removeAt(dimension: string, position: { readonly x: number; readonly y: number; readonly z: number }): boolean;
+  removeMany(
+    targets: readonly {
+      readonly dimension: string;
+      readonly position: { readonly x: number; readonly y: number; readonly z: number };
+    }[]
+  ): number;
 }
 
 function entryKey(
@@ -225,6 +231,7 @@ export function createMinecraftContainerLedger(
           Object.freeze({
             ...fact,
             stale: persistedFromPriorRun || nowMs - fact.observedAt > staleAfterMs,
+            fromPriorSession: persistedFromPriorRun,
           })
         )
       );
@@ -244,5 +251,170 @@ export function createMinecraftContainerLedger(
       if (removed) persist();
       return removed;
     },
+
+    removeMany(
+      targets: readonly {
+        readonly dimension: string;
+        readonly position: { readonly x: number; readonly y: number; readonly z: number };
+      }[]
+    ): number {
+      let removedCount = 0;
+      for (const target of targets) {
+        const key = entryKey(
+          config.worldIdentity,
+          config.worldGeneration,
+          target.dimension,
+          target.position
+        );
+        if (entries.delete(key)) {
+          removedCount += 1;
+        }
+      }
+      if (removedCount > 0) persist();
+      return removedCount;
+    },
+  });
+}
+
+/**
+ * Returns true when an observed live block still matches the container block
+ * recorded in the ledger (normalizing `minecraft:` and `lit_` prefixes).
+ * A broken (`air`) or replaced (different block type) cell returns false so
+ * ghost items from removed containers are never reported.
+ */
+export function isRememberedContainerStillPresent(
+  recordedBlockName: string,
+  observedBlockName: string
+): boolean {
+  const rec = recordedBlockName.replace(/^minecraft:/, "").toLowerCase();
+  const obs = observedBlockName.replace(/^minecraft:/, "").toLowerCase();
+  if (rec === obs) return true;
+  return rec.replace(/^lit_/, "") === obs.replace(/^lit_/, "");
+}
+
+/**
+ * Reconciles remembered containers in the current dimension against currently
+ * loaded blocks and prunes any entry whose block was observed as broken or
+ * replaced. Unloaded chunks (`status !== "observed"`) are never pruned.
+ */
+export function reconcileLoadedContainers(
+  ledger: MinecraftContainerLedger,
+  facts: readonly MinecraftContainerFact[],
+  dimension: string,
+  readBlocks: (
+    positions: readonly { readonly x: number; readonly y: number; readonly z: number }[]
+  ) => {
+    readonly facts: readonly { readonly status: string; readonly block: string | null }[];
+  }
+): number {
+  const sameDim = facts.filter((fact) => fact.dimension === dimension);
+  if (sameDim.length === 0) return 0;
+
+  const missing: {
+    readonly dimension: string;
+    readonly position: { readonly x: number; readonly y: number; readonly z: number };
+  }[] = [];
+
+  for (let offset = 0; offset < sameDim.length; offset += 32) {
+    const chunkFacts = sameDim.slice(offset, offset + 32);
+    const read = readBlocks(chunkFacts.map((fact) => fact.position)).facts;
+    for (let index = 0; index < chunkFacts.length; index += 1) {
+      const observed = read[index];
+      if (
+        observed?.status === "observed" &&
+        observed.block !== null &&
+        !isRememberedContainerStillPresent(chunkFacts[index]!.blockName, observed.block)
+      ) {
+        missing.push({
+          dimension: chunkFacts[index]!.dimension,
+          position: chunkFacts[index]!.position,
+        });
+      }
+    }
+  }
+
+  return missing.length > 0 ? ledger.removeMany(missing) : 0;
+}
+
+const MAX_STORAGE_SUMMARY_ITEMS = 16;
+
+/**
+ * Formats a compact, bounded, factual summary of remembered container storage
+ * for the ephemeral runtime tail. Reports only previously opened/operated
+ * container window slots with honest prior-session provenance; never scans
+ * unopened containers or recommends gameplay actions.
+ */
+export function formatRememberedStorageObservation(
+  facts: readonly MinecraftContainerFact[],
+  dimension: string
+): { readonly summary: string; readonly observedAt: number } | null {
+  const sameDim = facts.filter((fact) => fact.dimension === dimension);
+  if (sameDim.length === 0) return null;
+
+  const itemTotals = new Map<string, number>();
+  let nonEmptyContainers = 0;
+  let emptyContainers = 0;
+  let priorSessionCount = 0;
+  let latestObservedAt = 0;
+
+  for (const fact of sameDim) {
+    if (fact.observedAt > latestObservedAt) latestObservedAt = fact.observedAt;
+    if (fact.fromPriorSession === true) priorSessionCount += 1;
+    let hasWindowItems = false;
+    for (const slot of fact.slots) {
+      if (slot.namespace !== "window" || slot.item === null || slot.item.count <= 0) {
+        continue;
+      }
+      hasWindowItems = true;
+      itemTotals.set(
+        slot.item.name,
+        (itemTotals.get(slot.item.name) ?? 0) + slot.item.count
+      );
+    }
+    if (hasWindowItems) {
+      nonEmptyContainers += 1;
+    } else {
+      emptyContainers += 1;
+    }
+  }
+
+  const otherDimCount = facts.length - sameDim.length;
+  const headerDetails: string[] = [
+    `${sameDim.length} containers: ${nonEmptyContainers} non-empty, ${emptyContainers} empty`,
+  ];
+  if (priorSessionCount > 0) {
+    headerDetails.push(`${priorSessionCount} from prior session`);
+  }
+  if (otherDimCount > 0) {
+    headerDetails.push(`+${otherDimCount} other-dim`);
+  }
+  const header = `Remembered storage (${dimension}, ${headerDetails.join("; ")})`;
+  const freshnessNote =
+    priorSessionCount > 0
+      ? "prior-session entries are unverified since restart until re-opened; "
+      : "";
+
+  if (itemTotals.size === 0) {
+    return Object.freeze({
+      summary: `${header}: no stored items recorded (${freshnessNote}call inventory.find_item with item="*" to inspect container anchors)`,
+      observedAt: latestObservedAt,
+    });
+  }
+
+  const sortedItems = [...itemTotals.entries()].sort(
+    (left, right) => right[1] - left[1] || left[0].localeCompare(right[0])
+  );
+  const shown = sortedItems
+    .slice(0, MAX_STORAGE_SUMMARY_ITEMS)
+    .map(([name, count]) => `${name} x${count}`);
+  const extraCount = sortedItems.length - shown.length;
+  const itemText =
+    extraCount > 0
+      ? `${shown.join(", ")}, +${extraCount} more item type(s)`
+      : shown.join(", ");
+
+  return Object.freeze({
+    summary: `${header}: ${itemText} (${freshnessNote}call inventory.find_item({ item: "<name>" }) for coordinates or item="*" for per-container breakdown)`,
+    observedAt: latestObservedAt,
   });
 }

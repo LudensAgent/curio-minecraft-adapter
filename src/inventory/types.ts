@@ -123,6 +123,8 @@ export interface MinecraftContainerFact {
   readonly observedAt: number;
   /** True when the last observation is older than the caller's freshness bound. */
   readonly stale: boolean;
+  /** True when loaded from persisted disk state before re-observation in this session. */
+  readonly fromPriorSession?: boolean;
   /** A confirmed empty observation is not the same as "never observed". */
   readonly confirmedEmpty: boolean;
   readonly slots: readonly MinecraftWindowSlotObservation[];

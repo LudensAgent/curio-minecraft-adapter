@@ -68,6 +68,7 @@ import {
   mapContainerFactsToBatches,
   mapMinecraftSnapshotToBatches,
 } from "./observations/intake.ts";
+import { formatRememberedStorageObservation } from "./inventory/ledger.ts";
 import {
   createMinecraftSpatialMemory,
   MINECRAFT_SPATIAL_FRAME_ID,
@@ -2452,6 +2453,25 @@ class Host implements MinecraftAdapterHost {
               id: `minecraft:spatial_memory:${dim}`,
               summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/voxels on demand via resource__query source="spatial" or spatial.query)`,
               observedAt: this.clock(),
+              source: MINECRAFT_ADAPTER_ID,
+            })
+          );
+        }
+      }
+    }
+    if (this.connected) {
+      const dim = this.owner.readEnvironmentIdentity().dimension;
+      if (dim !== "unknown") {
+        const storageObs = formatRememberedStorageObservation(
+          this.owner.readContainerFacts(),
+          dim
+        );
+        if (storageObs !== null) {
+          observations.push(
+            Object.freeze({
+              id: `minecraft:remembered_storage:${dim}`,
+              summary: storageObs.summary,
+              observedAt: storageObs.observedAt,
               source: MINECRAFT_ADAPTER_ID,
             })
           );

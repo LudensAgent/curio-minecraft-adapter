@@ -746,6 +746,7 @@ export interface MinecraftFindItemContainerMatch {
   readonly count: number;
   readonly items: readonly { readonly item: string; readonly count: number }[];
   readonly stale: boolean;
+  readonly fromPriorSession?: boolean;
   readonly observedAt: number;
   readonly sufficient?: boolean;
 }

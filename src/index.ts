@@ -95,7 +95,10 @@ import {
   containerFactOf,
   type MinecraftWindowContext,
 } from "./inventory/window.ts";
-import { createMinecraftContainerLedger } from "./inventory/ledger.ts";
+import {
+  createMinecraftContainerLedger,
+  reconcileLoadedContainers,
+} from "./inventory/ledger.ts";
 import {
   findSafeSurfaceSpot,
   type MinecraftBotLifecycleEvent,
@@ -1967,7 +1970,25 @@ export function createMinecraftAdapter(
   }
 
   function readContainerFacts(): readonly MinecraftContainerFact[] {
-    return containerLedger.readAll(now());
+    const current = containerLedger.readAll(now());
+    if (
+      current.length === 0 ||
+      snapshotOnlineState() !== "online" ||
+      active === null
+    ) {
+      return current;
+    }
+    const dim = observedDimension;
+    if (dim === UNKNOWN_DIMENSION) {
+      return current;
+    }
+    const removed = reconcileLoadedContainers(
+      containerLedger,
+      current,
+      dim,
+      readBlocks
+    );
+    return removed > 0 ? containerLedger.readAll(now()) : current;
   }
 
   function environmentSnapshot(): AdapterEnvironmentSnapshot {

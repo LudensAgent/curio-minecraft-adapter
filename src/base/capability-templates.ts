@@ -2862,7 +2862,7 @@ export function createCapabilityTemplates(
         "only live backpack slots, previously opened/operated containers, and previously seen container anchors are queried",
       ],
       inputConstraints: {
-        item: "non-empty item name or substring (e.g. iron_ingot, coal, pickaxe)",
+        item: 'non-empty item name/substring (e.g. iron_ingot, coal, pickaxe), or "*"/"all" for a full remembered-storage inventory',
         count: "optional target quantity 1–2304 for sufficiency reporting",
         maxContainers: "optional max container matches 1–32 (default 10)",
       },
@@ -2898,7 +2898,11 @@ export function createCapabilityTemplates(
               dimension: entry.dimension,
               ...(entry.distance === null ? {} : { distance: entry.distance }),
               count: entry.count,
+              items: entry.items,
               stale: entry.stale,
+              ...(entry.fromPriorSession === undefined
+                ? {}
+                : { fromPriorSession: entry.fromPriorSession }),
               observedAt: entry.observedAt,
               ...(entry.sufficient === undefined
                 ? {}

@@ -43,6 +43,7 @@ import {
   type MinecraftBlockReadFact,
 } from "../perception/blocks.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
+import { isRememberedContainerStillPresent } from "../inventory/ledger.ts";
 import {
   AIR_BLOCKS,
   entityViews,
@@ -228,7 +229,12 @@ function normalizeItemQuery(raw: string): string {
   return raw.trim().toLowerCase().replace(/^minecraft:/, "");
 }
 
+function isWildcardItemQuery(normalizedQuery: string): boolean {
+  return normalizedQuery === "*" || normalizedQuery === "all";
+}
+
 function itemMatchesQuery(itemName: string, normalizedQuery: string): boolean {
+  if (isWildcardItemQuery(normalizedQuery)) return true;
   return itemName.toLowerCase().replace(/^minecraft:/, "").includes(normalizedQuery);
 }
 
@@ -318,18 +324,22 @@ export async function findItem(
         : [];
 
     // Check whether currently loaded containers still exist before reporting them.
-    const sameDimPositions = containerFacts
-      .filter((fact) => fact.dimension === currentDim)
-      .map((fact) => fact.position);
+    const sameDimFacts = containerFacts.filter(
+      (fact) => fact.dimension === currentDim
+    );
     const removedPosKeys = new Set<string>();
-    if (sameDimPositions.length > 0) {
-      for (let offset = 0; offset < sameDimPositions.length; offset += 32) {
-        const chunk = sameDimPositions.slice(offset, offset + 32);
-        const read = deps.body.readBlocks(chunk).facts;
-        for (let index = 0; index < read.length; index += 1) {
-          const fact = read[index];
-          if (fact?.status === "observed" && fact.block !== null && AIR_BLOCKS.has(fact.block)) {
-            removedPosKeys.add(posKey(currentDim, chunk[index]!));
+    if (sameDimFacts.length > 0) {
+      for (let offset = 0; offset < sameDimFacts.length; offset += 32) {
+        const chunkFacts = sameDimFacts.slice(offset, offset + 32);
+        const read = deps.body.readBlocks(chunkFacts.map((fact) => fact.position)).facts;
+        for (let index = 0; index < chunkFacts.length; index += 1) {
+          const observed = read[index];
+          if (
+            observed?.status === "observed" &&
+            observed.block !== null &&
+            !isRememberedContainerStillPresent(chunkFacts[index]!.blockName, observed.block)
+          ) {
+            removedPosKeys.add(posKey(currentDim, chunkFacts[index]!.position));
           }
         }
       }
@@ -339,6 +349,8 @@ export async function findItem(
     const matchedContainers: MinecraftFindItemContainerMatch[] = [];
     let knownContainerTotal = 0;
     let otherDimensionContainerTotal = 0;
+    let confirmedEmptyCount = 0;
+    const isWildcard = isWildcardItemQuery(normalizedQuery);
 
     for (const fact of containerFacts) {
       const key = posKey(fact.dimension, fact.position);
@@ -347,14 +359,19 @@ export async function findItem(
 
       const itemTotals = new Map<string, number>();
       let containerCount = 0;
+      let anyWindowItem = false;
       for (const slot of fact.slots) {
         if (slot.namespace !== "window" || slot.item === null) continue;
+        if (slot.item.count > 0) anyWindowItem = true;
         if (!itemMatchesQuery(slot.item.name, normalizedQuery)) continue;
         itemTotals.set(
           slot.item.name,
           (itemTotals.get(slot.item.name) ?? 0) + slot.item.count
         );
         containerCount += slot.item.count;
+      }
+      if (!anyWindowItem && fact.dimension === currentDim) {
+        confirmedEmptyCount += 1;
       }
       if (containerCount <= 0) continue;
       if (fact.dimension === currentDim) {
@@ -384,6 +401,9 @@ export async function findItem(
           count: containerCount,
           items: Object.freeze(items),
           stale: fact.stale,
+          ...(fact.fromPriorSession === undefined
+            ? {}
+            : { fromPriorSession: fact.fromPriorSession }),
           observedAt: fact.observedAt,
           ...(requestedCount === null
             ? {}
@@ -465,13 +485,27 @@ export async function findItem(
       bareQuery.endsWith("_shulker_box");
 
     const backpackText = backpack.readable ? `${backpack.total}` : "unknown";
+    const summaryContainerLimit = isWildcard ? 6 : 4;
     const containerList = shownContainers
-      .slice(0, 4)
+      .slice(0, summaryContainerLimit)
       .map((entry) => {
         const distText =
           entry.distance === null ? ` [${entry.dimension}]` : ` ${entry.distance}m`;
-        const staleText = entry.stale ? " (stale)" : "";
-        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${staleText}`;
+        const freshnessTag =
+          entry.fromPriorSession === true
+            ? " (prior_session)"
+            : entry.stale
+              ? " (stale)"
+              : "";
+        if (isWildcard) {
+          const itemPreview = entry.items
+            .slice(0, 4)
+            .map((it) => `${it.item} x${it.count}`)
+            .join(", ");
+          const more = entry.items.length > 4 ? `, +${entry.items.length - 4}` : "";
+          return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} [${itemPreview}${more}]${freshnessTag}`;
+        }
+        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${freshnessTag}`;
       })
       .join(", ");
     const checkedRememberedCount = observedContainerKeys.size;
@@ -485,6 +519,9 @@ export async function findItem(
       `find_item "${query}": backpack=${backpackText}`,
       `known_containers=${knownContainerTotal}${otherDimensionContainerTotal > 0 ? ` (+${otherDimensionContainerTotal} other-dim)` : ""}${knownContainerDetail}`,
     ];
+    if (isWildcard && confirmedEmptyCount > 0) {
+      summaryParts.push(`confirmed_empty=${confirmedEmptyCount}`);
+    }
     if (requestedCount !== null) {
       const totalCurrent = (backpack.readable ? backpack.total : 0) + knownContainerTotal;
       summaryParts.push(

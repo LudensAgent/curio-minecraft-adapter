@@ -334,7 +334,7 @@ export function mapContainerFactsToBatches(
     const items: Record<string, number> = {};
     const slots: Array<{ readonly slot: number; readonly name: string; readonly count: number }> = [];
     for (const slot of fact.slots) {
-      if (slot.item === null) continue;
+      if (slot.namespace !== "window" || slot.item === null) continue;
       items[slot.item.name] = (items[slot.item.name] ?? 0) + slot.item.count;
       slots.push({
         slot: slot.slot,
@@ -381,6 +381,7 @@ export function mapContainerFactsToBatches(
           position: fact.position,
           confirmedEmpty: fact.confirmedEmpty,
           stale: fact.stale,
+          fromPriorSession: fact.fromPriorSession === true,
           items,
           slots,
         },
