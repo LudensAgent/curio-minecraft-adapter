@@ -785,4 +785,40 @@ test("use_item rejects pickaxes/swords on blocks, hoes on non-tillable blocks, a
     assert.match(result.summary, /block\.place/);
     await adapter.shutdown();
   });
+
+  for (const tc of [
+    {
+      label: "iron_sword on self rejects not_self_usable with entity.hit/engage hint",
+      item: "iron_sword",
+      expectedHint: /entity\.hit.*entity\.engage/,
+    },
+    {
+      label: "stone_pickaxe on self rejects not_self_usable with block.mine hint",
+      item: "stone_pickaxe",
+      expectedHint: /block\.mine/,
+    },
+    {
+      label: "iron_axe on self rejects not_self_usable with block.mine hint",
+      item: "iron_axe",
+      expectedHint: /block\.mine/,
+    },
+  ] as const) {
+    await t.test(tc.label, async () => {
+      const transport = useTransport({
+        items: [{ name: tc.item, count: 1, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.useItem({
+        item: tc.item,
+        inventorySlot: 36,
+        target: { kind: "self" },
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "not_self_usable");
+      assert.match(result.summary, tc.expectedHint);
+      assert.equal(methods(bot).includes("activateItem"), false);
+      await adapter.shutdown();
+    });
+  }
 });

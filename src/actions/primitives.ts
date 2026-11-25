@@ -4926,6 +4926,25 @@ export async function executeUseItem(
       `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief item.use does not consume it (use item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
     );
   }
+  if (target.kind === "self") {
+    if (request.item.endsWith("_sword")) {
+      reject(
+        "not_self_usable",
+        `${request.item} is a melee weapon, not a self-usable item; use entity.hit or entity.engage to attack an entity, or item.hold to hold it`
+      );
+    }
+    if (
+      request.item.endsWith("_pickaxe") ||
+      request.item.endsWith("_axe") ||
+      request.item.endsWith("_shovel") ||
+      request.item.endsWith("_hoe")
+    ) {
+      reject(
+        "not_self_usable",
+        `${request.item} is a tool, not a self-usable item; use block.mine to break blocks, entity.hit to attack an entity, or item.hold to hold it`
+      );
+    }
+  }
   const { bot } = execution;
   let block: unknown = null;
   let blockPosition: MinecraftBlockPosition | null = null;
