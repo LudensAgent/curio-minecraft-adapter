@@ -8,13 +8,21 @@
     "fields": {
       "item": {
         "type": "string",
-        "description": "inventory item name"
+        "description": "inventory item name (e.g. shield, bow, cooked_beef)"
       },
       "inventorySlot": {
         "type": "number",
         "integer": true,
         "minimum": 0,
         "maximum": 45
+      },
+      "hand": {
+        "type": "string",
+        "enum": [
+          "main",
+          "off-hand"
+        ],
+        "description": "optional hand to activate (main or off-hand); defaults to off-hand when the item is equipped in slot 45 (e.g. shield blocking while holding a weapon in main hand)"
       },
       "durationMs": {
         "type": "number",
@@ -33,6 +41,7 @@
     },
     "optional": [
       "inventorySlot",
+      "hand",
       "timeoutMs"
     ]
   },

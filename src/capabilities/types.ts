@@ -628,6 +628,8 @@ export interface MinecraftHoldItemRequest {
   readonly item: string;
   /** Exact slot; required by B05 unless this item is already held. */
   readonly inventorySlot?: number;
+  /** Hand to activate (`"main"` or `"off-hand"`). Defaults to off-hand when equipped in slot 45. */
+  readonly hand?: "main" | "off-hand";
   /** Continuous-use time in milliseconds (50-30000). */
   readonly durationMs: number;
   readonly timeoutMs?: number;

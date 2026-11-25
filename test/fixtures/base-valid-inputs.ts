@@ -142,8 +142,9 @@ export const BASE_VALID_INPUTS: Readonly<
     timeoutMs: 1_000,
   },
   "minecraft-mineflayer/base/hold_item": {
-    item: "bow",
-    inventorySlot: 9,
+    item: "shield",
+    inventorySlot: 45,
+    hand: "off-hand",
     durationMs: 500,
     timeoutMs: 1_000,
   },
@@ -153,6 +154,14 @@ export const BASE_VALID_INPUTS: Readonly<
     item: ITEM,
     container: CONTAINER,
     closeContainer: false,
+    timeoutMs: 1_000,
+  },
+  "minecraft-mineflayer/base/repair_items": {
+    item: "stone_pickaxe",
+    firstSlot: { namespace: "player", slot: 10 },
+    secondSlot: { namespace: "player", slot: 11 },
+    destination: { namespace: "player", slot: 12 },
+    allowStripEnchantments: false,
     timeoutMs: 1_000,
   },
   "minecraft-mineflayer/base/pickup": {
@@ -177,8 +186,9 @@ export const BASE_VALID_INPUTS: Readonly<
     timeoutMs: 1_000,
   },
   "minecraft-mineflayer/base/use_item_hold": {
-    item: "bow",
-    inventorySlot: 9,
+    item: "shield",
+    inventorySlot: 45,
+    hand: "off-hand",
     durationMs: 500,
     timeoutMs: 1_000,
   },

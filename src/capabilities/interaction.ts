@@ -357,6 +357,7 @@ export async function holdItem(
       item,
       durationMs,
       ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
+      ...(request.hand === undefined ? {} : { hand: request.hand }),
       ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });

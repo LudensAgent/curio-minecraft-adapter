@@ -39,6 +39,7 @@ import type {
   MinecraftFurnaceActionRequest,
   MinecraftMergeActionRequest,
   MinecraftObservedEffect,
+  MinecraftRepairItemsActionRequest,
   MinecraftTossActionRequest,
   MinecraftTradeActionRequest,
   MinecraftTransferActionRequest,
@@ -48,6 +49,7 @@ import type {
   MinecraftContainerTarget,
   MinecraftItemConstraint,
   MinecraftObservedItem,
+  MinecraftWindowSlotObservation,
   MinecraftWindowSlotRef,
   MinecraftWindowSnapshot,
 } from "./types.ts";
@@ -1303,6 +1305,302 @@ export async function executeMerge(
       residual: Object.freeze([]),
     }),
     summary: `merged ${movedTotal} matching items into ${slotRefKey(request.destination)} (${request.item.name})`,
+  });
+}
+
+// ------------------------------------------------------------ 2x2 tool repair
+
+/**
+ * Bounded two-item durability repair in the player's 2x2 inventory crafting
+ * grid (slots 1 & 2 -> result slot 0).
+ *
+ * The caller chooses the exact item name and both player inventory slots.
+ * Refuses non-damageable items, undamaged pairs, occupied crafting grids, or
+ * enchanted items unless `allowStripEnchantments: true` is explicitly passed.
+ */
+export async function executeRepairItems(
+  execution: MinecraftActionExecution,
+  request: MinecraftRepairItemsActionRequest,
+  context: MinecraftWindowContext
+): Promise<MinecraftActionOutcome> {
+  if (typeof request.item !== "string" || request.item.trim().length === 0) {
+    reject("invalid_input", "item must be a non-empty item name");
+  }
+  const itemName = request.item.trim();
+  const validatePlayerSlot = (
+    ref: MinecraftWindowSlotRef,
+    label: string,
+    maxSlot: number
+  ): void => {
+    if (ref.namespace !== "player") {
+      reject("invalid_input", `${label} must use the "player" namespace`);
+    }
+    if (!Number.isInteger(ref.slot) || ref.slot < 9 || ref.slot > maxSlot) {
+      reject("invalid_input", `${label}.slot must be an integer between 9 and ${maxSlot}`);
+    }
+  };
+  validatePlayerSlot(request.firstSlot, "firstSlot", 45);
+  validatePlayerSlot(request.secondSlot, "secondSlot", 45);
+  if (request.firstSlot.slot === request.secondSlot.slot) {
+    reject("invalid_input", "firstSlot and secondSlot must be two distinct slots");
+  }
+  if (request.destination !== undefined) {
+    validatePlayerSlot(request.destination, "destination", 44);
+  }
+  if (
+    request.timeoutMs !== undefined &&
+    (!Number.isInteger(request.timeoutMs) ||
+      request.timeoutMs < 1 ||
+      request.timeoutMs > 15_000)
+  ) {
+    reject("invalid_input", "timeoutMs must be an integer between 1 and 15000");
+  }
+  if (execution.bot.currentWindow !== null && execution.bot.currentWindow !== undefined) {
+    reject(
+      "container_open",
+      "close the open container window before running 2x2 inventory repair"
+    );
+  }
+
+  const transaction = requireWindowTransaction(execution, context);
+  const firstIdx = transaction.resolve(request.firstSlot);
+  const secondIdx = transaction.resolve(request.secondSlot);
+  if (firstIdx === null || secondIdx === null) {
+    reject("source_slot_unavailable", "one or both source slots are not addressable");
+  }
+  const cursorBefore = transaction.cursor();
+  if (cursorBefore === undefined) {
+    reject("cursor_unreadable", "the window cursor cannot be read");
+  }
+  if (cursorBefore !== null) {
+    reject(
+      "cursor_occupied",
+      `the cursor must be empty before repairing (cursor holds ${describeCursor(cursorBefore)})`
+    );
+  }
+  for (let gridSlot = 1; gridSlot <= 4; gridSlot += 1) {
+    const occupant = transaction.itemAt(gridSlot);
+    if (occupant === undefined) {
+      reject("grid_unreadable", `2x2 crafting slot ${gridSlot} cannot be read`);
+    }
+    if (occupant !== null) {
+      reject(
+        "grid_occupied",
+        `2x2 crafting slot ${gridSlot} already holds ${occupant.name} x${occupant.count}`
+      );
+    }
+  }
+
+  const firstItem = transaction.itemAt(firstIdx);
+  const secondItem = transaction.itemAt(secondIdx);
+  if (firstItem === undefined || secondItem === undefined) {
+    reject("source_slot_unreadable", "one or both source slots cannot be read");
+  }
+  if (firstItem === null || secondItem === null) {
+    reject("source_slot_empty", "both firstSlot and secondSlot must contain an item");
+  }
+  if (firstItem.name !== itemName || secondItem.name !== itemName) {
+    reject(
+      "item_mismatch",
+      `expected ${itemName} in both slots; observed ${firstItem.name} in ${slotRefKey(request.firstSlot)} and ${secondItem.name} in ${slotRefKey(request.secondSlot)}`
+    );
+  }
+  if (firstItem.count !== 1 || secondItem.count !== 1) {
+    reject("item_not_single_tool", "both slots must hold single non-stacked items (count=1)");
+  }
+  const maxDurability = firstItem.maxDurability ?? secondItem.maxDurability;
+  if (maxDurability === null || maxDurability <= 0) {
+    reject("item_not_repairable", `${itemName} does not have durability and cannot be repaired`);
+  }
+  const used1 = firstItem.durabilityUsed ?? 0;
+  const used2 = secondItem.durabilityUsed ?? 0;
+  if (used1 <= 0 && used2 <= 0) {
+    reject(
+      "items_not_damaged",
+      `both ${itemName} items are already at full durability (${maxDurability}/${maxDurability})`
+    );
+  }
+  const enchants1 = firstItem.enchants ?? [];
+  const enchants2 = secondItem.enchants ?? [];
+  const hasEnchantments = enchants1.length > 0 || enchants2.length > 0;
+  if (hasEnchantments && request.allowStripEnchantments !== true) {
+    reject(
+      "enchantments_would_be_stripped",
+      `2x2 crafting repair strips enchantments from ${itemName}; pass allowStripEnchantments: true to confirm or use an anvil`
+    );
+  }
+
+  const destinationRef: MinecraftWindowSlotRef =
+    request.destination ??
+    (request.firstSlot.slot <= 44 ? request.firstSlot : request.secondSlot);
+  const destIdx = transaction.resolve(destinationRef);
+  if (destIdx === null) {
+    reject("destination_slot_unavailable", "the destination slot is not addressable");
+  }
+  const destOccupant = transaction.itemAt(destIdx);
+  if (destOccupant === undefined) {
+    reject("destination_slot_unreadable", "the destination slot cannot be read");
+  }
+  if (destOccupant !== null && destIdx !== firstIdx && destIdx !== secondIdx) {
+    reject(
+      "destination_occupied",
+      `destination ${slotRefKey(destinationRef)} already holds ${destOccupant.name} x${destOccupant.count}`
+    );
+  }
+
+  const rem1 = Math.max(0, maxDurability - used1);
+  const rem2 = Math.max(0, maxDurability - used2);
+  const before = transaction.observe();
+  execution.markStarted();
+  execution.checkContext();
+
+  let interrupted = false;
+  let repairFailedReason: string | null = null;
+  const diagnostics: string[] = [];
+
+  const returnGridResidue = async (): Promise<void> => {
+    if (transaction.cursor() !== null || !transaction.isActive()) return;
+    for (let gridSlot = 1; gridSlot <= 4; gridSlot += 1) {
+      const occupant = transaction.itemAt(gridSlot);
+      if (occupant !== undefined && occupant !== null) {
+        await transaction.click(gridSlot, 0, 1).catch(() => undefined);
+      }
+    }
+  };
+
+  try {
+    await transaction.click(firstIdx, 0, 0);
+    await transaction.click(1, 0, 0);
+    await transaction.click(secondIdx, 0, 0);
+    await transaction.click(2, 0, 0);
+
+    const appeared = await waitForState(
+      execution,
+      () => {
+        const resultItem = transaction.itemAt(0);
+        return (
+          resultItem !== undefined &&
+          resultItem !== null &&
+          resultItem.name === itemName &&
+          resultItem.count === 1
+        );
+      },
+      1_000
+    );
+    if (!appeared) {
+      repairFailedReason = "repair_result_missing";
+      diagnostics.push("2x2 repair result did not appear in output slot 0; returned grid inputs");
+      await returnGridResidue();
+    } else {
+      await transaction.click(0, 0, 0);
+      await transaction.click(destIdx, 0, 0);
+      if (transaction.cursor() !== null) {
+        repairFailedReason = "destination_rejected_result";
+        diagnostics.push("repaired item remained on cursor after clicking destination");
+        await returnCursor(transaction, execution, destIdx);
+      }
+    }
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption) {
+      interrupted = true;
+      await returnCursor(transaction, execution, destIdx);
+      if (transaction.cursor() === null && transaction.isActive()) {
+        for (let gridSlot = 1; gridSlot <= 4; gridSlot += 1) {
+          const occupant = transaction.itemAt(gridSlot);
+          if (occupant !== undefined && occupant !== null) {
+            await Promise.resolve(
+              execution.runCleanup(["window_click"], () =>
+                execution.bot.clickWindow?.(gridSlot, 0, 1)
+              )
+            ).catch(() => undefined);
+          }
+        }
+      }
+    } else if (error instanceof MinecraftActionRejection) {
+      repairFailedReason = error.stopReason;
+      diagnostics.push(error.message);
+      await returnCursor(transaction, execution, destIdx);
+      await returnGridResidue();
+    } else {
+      throw error;
+    }
+  }
+
+  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const after = transaction.observe();
+  const afterItem = transaction.itemAt(destIdx);
+  const cursorAfter = transaction.cursor();
+  const residue: MinecraftWindowSlotObservation[] = [];
+  let gridClear = true;
+  for (let gridSlot = 1; gridSlot <= 4; gridSlot += 1) {
+    const occupant = transaction.itemAt(gridSlot);
+    if (occupant === undefined) {
+      gridClear = false;
+    } else if (occupant !== null) {
+      gridClear = false;
+      residue.push(
+        Object.freeze({ namespace: "window", slot: gridSlot, item: occupant })
+      );
+    }
+  }
+  const destConfirmed =
+    repairFailedReason === null &&
+    afterItem !== undefined &&
+    afterItem !== null &&
+    afterItem.name === itemName &&
+    afterItem.count === 1;
+  const cursorOk = cursorAfter === null;
+  const confirmed = destConfirmed && cursorOk && gridClear && !interrupted;
+  const afterUsed = afterItem?.durabilityUsed ?? null;
+  const afterRem =
+    afterUsed !== null ? Math.max(0, maxDurability - afterUsed) : null;
+
+  const windowEvidence = transaction.evidence(synced);
+  const status: MinecraftActionOutcome["status"] = interrupted
+    ? "cancelled"
+    : confirmed
+      ? "completed"
+      : repairFailedReason !== null
+        ? "failed"
+        : "unknown";
+  const stopReason = interrupted
+    ? "cancelled"
+    : confirmed
+      ? null
+      : (repairFailedReason ??
+        (!cursorOk ? "cursor_residue" : !gridClear ? "grid_residue" : "repair_unconfirmed"));
+
+  return outcome({
+    status,
+    observedOutcome: confirmed ? "confirmed" : "not_observed",
+    stopReason,
+    expectedEffects: Object.freeze([
+      expectedSlotEffect(destinationRef, { item: itemName, count: 1 }),
+    ]),
+    observedEffects: Object.freeze([
+      observedSlotEffect(destinationRef, afterItem ?? null, execution.now()),
+      Object.freeze({
+        kind: "item.repair_durability",
+        target: slotRefKey(destinationRef),
+        observed: Object.freeze({
+          item: itemName,
+          durabilityBefore: Object.freeze([rem1, rem2]),
+          durabilityAfter: afterRem,
+          maxDurability,
+          enchantmentsCleared: confirmed && hasEnchantments,
+        }),
+        source: "readback" as const,
+        observedAt: execution.now(),
+      }),
+    ]),
+    effectsKnown: afterItem !== undefined && cursorAfter !== undefined,
+    attribution: confirmed ? "exact_target_effect" : "unknown",
+    evidenceRefs: Object.freeze([`window:${before.sessionId}:repair`]),
+    window: windowEvidence,
+    ...(diagnostics.length === 0 ? {} : { diagnostics: Object.freeze(diagnostics) }),
+    summary: confirmed
+      ? `repaired two ${itemName} (${rem1}/${maxDurability} + ${rem2}/${maxDurability} -> ${afterRem ?? "?"}/${maxDurability}) into ${slotRefKey(destinationRef)}${hasEnchantments ? " (enchantments cleared)" : ""}`
+      : `repair ${itemName} ${status} (${stopReason ?? "unknown"})`,
   });
 }
 

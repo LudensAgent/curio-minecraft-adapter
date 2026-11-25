@@ -35,6 +35,7 @@ import {
   executeEnchant,
   executeFurnace,
   executeMerge,
+  executeRepairItems,
   executeToss,
   executeTrade,
   executeTransfer,
@@ -67,6 +68,7 @@ import type {
   MinecraftEnchantActionRequest,
   MinecraftFurnaceActionRequest,
   MinecraftMergeActionRequest,
+  MinecraftRepairItemsActionRequest,
   MinecraftRespawnActionRequest,
   MinecraftTossActionRequest,
   MinecraftTradeActionRequest,
@@ -1040,6 +1042,23 @@ export function createMinecraftActionRuntime(
         ),
         (execution) =>
           executeMerge(execution, request, windowContext(), recordFact)
+      ),
+    repair: (request: MinecraftRepairItemsActionRequest) =>
+      run(
+        requestFor(
+          "inventory_repair",
+          { firstSlot: request.firstSlot, secondSlot: request.secondSlot },
+          {
+            item: request.item,
+            firstSlot: request.firstSlot,
+            secondSlot: request.secondSlot,
+            destination: request.destination,
+            allowStripEnchantments: request.allowStripEnchantments,
+          },
+          request
+        ),
+        (execution) =>
+          executeRepairItems(execution, request, windowContext())
       ),
     craft: (request: MinecraftCraftActionRequest) =>
       run(

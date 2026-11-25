@@ -5384,13 +5384,21 @@ export async function executeUseItem(
   });
 }
 
+function offHandItemName(bot: MinecraftActionBotView): string | null {
+  const offHand = readEquipmentSlot(bot, "off-hand");
+  return isRecord(offHand) && typeof offHand.name === "string"
+    ? offHand.name
+    : null;
+}
+
 /**
  * B10 one-shot continuous use (shield block, bow draw, fishing cast).
  *
- * The caller supplies the exact item and the bounded hold time. The adapter
- * activates exactly that item, waits, and releases it; cancellation performs
- * the same bounded release. A hold is not a combat/survival policy and never
- * repeats or retargets itself.
+ * The caller supplies the exact item and the bounded hold time. Supports both
+ * main hand and off-hand (e.g., raising a shield equipped in slot 45 while
+ * keeping a weapon in main hand via `bot.activateItem(true)`). Cancellation
+ * performs the same bounded release. A hold is not a combat/survival policy
+ * and never repeats or retargets itself.
  */
 export async function executeUseItemHold(
   execution: MinecraftActionExecution,
@@ -5398,6 +5406,13 @@ export async function executeUseItemHold(
 ): Promise<MinecraftActionOutcome> {
   if (typeof request.item !== "string" || request.item.length === 0) {
     reject("invalid_input", "item must be a non-empty item name");
+  }
+  if (
+    request.hand !== undefined &&
+    request.hand !== "main" &&
+    request.hand !== "off-hand"
+  ) {
+    reject("invalid_input", 'hand must be "main" or "off-hand"');
   }
   validateInventorySlot(request.inventorySlot);
   if (
@@ -5415,16 +5430,118 @@ export async function executeUseItemHold(
     reject("unsupported", "the transport does not support continuous item use");
   }
 
-  execution.markStarted();
-  execution.checkContext();
-  const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
-  if (prepared.kind === "outcome") return prepared.outcome;
+  const useOffHand =
+    request.hand === "off-hand" ||
+    (request.hand === undefined &&
+      (request.inventorySlot === 45 ||
+        (offHandItemName(bot) === request.item &&
+          heldItemName(bot) !== request.item)));
 
+  let resourceBefore: ReturnType<typeof countSignature>;
+  if (useOffHand) {
+    resourceBefore = countSignature(bot);
+    const alreadyInOffHand =
+      offHandItemName(bot) === request.item &&
+      (request.inventorySlot === undefined || request.inventorySlot === 45);
+    let itemToEquip: unknown = null;
+    if (!alreadyInOffHand) {
+      if (typeof bot.equip !== "function") {
+        reject("unsupported", "the transport does not support equipping to off-hand");
+      }
+      itemToEquip = resolveInventoryItem(bot, request.item, request.inventorySlot);
+    }
+    execution.markStarted();
+    execution.checkContext();
+    if (!alreadyInOffHand) {
+      let equipInvoked = false;
+      try {
+        await ensureNoOpenContainerWindow(execution, "preparing off-hand item");
+        await raceWithSignal(
+          () =>
+            execution.runSdk(() =>
+              Promise.resolve(bot.equip?.(itemToEquip, "off-hand"))
+            ),
+          execution.signal,
+          () => {
+            equipInvoked = true;
+          }
+        );
+      } catch (error) {
+        if (error instanceof MinecraftActionRejection) throw error;
+        if (error instanceof MinecraftActionInterruption) {
+          return preparationInterrupted(
+            execution,
+            request.item,
+            equipInvoked,
+            "the hold was interrupted while equipping the off-hand item"
+          );
+        }
+        return Object.freeze({
+          status: "failed",
+          sdkOutcome: equipInvoked ? "threw" : "not_invoked",
+          observedOutcome: "not_observed",
+          stopReason: "off_hand_equip_failed",
+          expectedEffects: Object.freeze([
+            Object.freeze({
+              kind: "self.use_item_hold",
+              target: "off-hand",
+              expected: { item: request.item, hand: "off-hand", durationMs: request.durationMs },
+            }),
+          ]),
+          observedEffects: Object.freeze([]),
+          effectsKnown: true,
+          attribution: "not_observed",
+          evidenceRefs: Object.freeze([]),
+          summary: `failed to equip ${request.item} to off-hand: ${describeError(error)}`,
+        });
+      }
+      if (offHandItemName(bot) !== request.item) {
+        return Object.freeze({
+          status: "failed",
+          sdkOutcome: "returned",
+          observedOutcome: "not_observed",
+          stopReason: "off_hand_equip_unconfirmed",
+          expectedEffects: Object.freeze([
+            Object.freeze({
+              kind: "self.use_item_hold",
+              target: "off-hand",
+              expected: { item: request.item, hand: "off-hand", durationMs: request.durationMs },
+            }),
+          ]),
+          observedEffects: Object.freeze([
+            Object.freeze({
+              kind: "self.off_hand_item",
+              target: "off-hand",
+              observed: offHandItemName(bot),
+              source: "readback" as const,
+              observedAt: execution.now(),
+            }),
+          ]),
+          effectsKnown: true,
+          attribution: "not_observed",
+          evidenceRefs: Object.freeze([`readback:${execution.actionId}:off_hand`]),
+          summary: `${request.item} could not be confirmed in off-hand before hold`,
+        });
+      }
+    }
+  } else {
+    execution.markStarted();
+    execution.checkContext();
+    const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
+    if (prepared.kind === "outcome") return prepared.outcome;
+    resourceBefore = prepared.resourceBefore;
+  }
+
+  const activeHandLabel = useOffHand ? "off-hand" : "main";
   const expectedEffects = Object.freeze([
     Object.freeze({
       kind: "self.use_item_hold",
-      target: "self",
-      expected: { item: request.item, durationMs: request.durationMs },
+      target: useOffHand ? "off-hand" : "self",
+      expected: {
+        item: request.item,
+        hand: activeHandLabel,
+        durationMs: request.durationMs,
+      },
     }),
   ]);
   const foodBefore = finiteNumber(bot.food);
@@ -5437,7 +5554,7 @@ export async function executeUseItemHold(
   try {
     ensureNotAborted(execution);
     useInvoked = true;
-    execution.runSdk(activateItem);
+    execution.runSdk(() => (useOffHand ? activateItem(true) : activateItem(false)));
     activated = true;
     await execution.sleep(request.durationMs);
     execution.checkContext();
@@ -5460,10 +5577,10 @@ export async function executeUseItemHold(
   const foodAfter = finiteNumber(bot.food);
   const foodChanged =
     foodBefore !== null && foodAfter !== null && foodAfter !== foodBefore;
-  const heldAfter = heldItemName(bot);
+  const heldAfter = useOffHand ? offHandItemName(bot) : heldItemName(bot);
   const afterItems = countSignature(bot);
-  const inventoryKnown = prepared.resourceBefore !== null && afterItems !== null;
-  const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
+  const inventoryKnown = resourceBefore !== null && afterItems !== null;
+  const resourceChanges = countDelta(resourceBefore, afterItems);
   const itemConsumed = resourceChanges.some(
     (change) => change.item === request.item && (change.delta ?? 0) < 0
   );
@@ -5472,8 +5589,8 @@ export async function executeUseItemHold(
   const effectsKnown = inventoryKnown && !releaseFailed;
   const observedEffects = Object.freeze([
     Object.freeze({
-      kind: "self.held_item",
-      target: "hand",
+      kind: useOffHand ? "self.off_hand_item" : "self.held_item",
+      target: useOffHand ? "off-hand" : "hand",
       observed: heldAfter,
       source: "readback" as const,
       observedAt: execution.now(),
@@ -5585,8 +5702,8 @@ export async function executeUseItemHold(
             : undefined,
     summary:
       status === "completed"
-        ? `use_item_hold held ${request.item} for ${heldForMs}ms and released it${consumptionNote}`
-        : `use_item_hold ${request.item} ended as ${status}`,
+        ? `use_item_hold held ${request.item}${useOffHand ? " (off-hand)" : ""} for ${heldForMs}ms and released it${consumptionNote}`
+        : `use_item_hold ${request.item}${useOffHand ? " (off-hand)" : ""} ended as ${status}`,
   });
 }
 

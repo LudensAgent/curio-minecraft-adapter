@@ -35,6 +35,7 @@ export type MinecraftActionType =
   | "inventory_transfer"
   | "inventory_toss"
   | "inventory_merge"
+  | "inventory_repair"
   | "craft_recipe"
   | "furnace_operate"
   | "trade_offer"
@@ -257,10 +258,18 @@ export interface MinecraftUseItemActionRequest extends MinecraftActionRequestBas
   readonly target: MinecraftUseItemTarget;
 }
 
+export type MinecraftUseHand = "main" | "off-hand";
+
 export interface MinecraftUseItemHoldActionRequest extends MinecraftActionRequestBase {
   readonly item: string;
   /** Exact inventory slot containing `item`; required to disambiguate stacks. */
   readonly inventorySlot?: number;
+  /**
+   * Hand to activate (`"main"` or `"off-hand"`). When omitted, uses `"off-hand"`
+   * if `inventorySlot === 45` or if `item` is currently in the off-hand slot and
+   * not in the main hand; otherwise uses `"main"`.
+   */
+  readonly hand?: MinecraftUseHand;
   /** Continuous-use hold time in milliseconds, 50-30000. */
   readonly durationMs: number;
 }
@@ -313,6 +322,19 @@ export interface MinecraftMergeActionRequest extends MinecraftActionRequestBase 
   readonly item: MinecraftItemConstraint;
   readonly container?: MinecraftContainerTarget;
   readonly closeContainer?: boolean;
+}
+
+export interface MinecraftRepairItemsActionRequest extends MinecraftActionRequestBase {
+  /** Exact damageable item name held in both input slots (e.g. stone_pickaxe). */
+  readonly item: string;
+  /** First player inventory slot (9..45). */
+  readonly firstSlot: MinecraftWindowSlotRef;
+  /** Second distinct player inventory slot (9..45). */
+  readonly secondSlot: MinecraftWindowSlotRef;
+  /** Optional player inventory destination slot (9..44); defaults to firstSlot (or secondSlot if firstSlot is 45). */
+  readonly destination?: MinecraftWindowSlotRef;
+  /** Must be explicitly true to allow 2x2 crafting repair when either item has enchantments (which are stripped). */
+  readonly allowStripEnchantments?: boolean;
 }
 
 export type MinecraftFurnaceStep =
@@ -538,6 +560,7 @@ export interface MinecraftActionPort {
   transfer(request: MinecraftTransferActionRequest): Promise<MinecraftActionResult>;
   toss(request: MinecraftTossActionRequest): Promise<MinecraftActionResult>;
   merge(request: MinecraftMergeActionRequest): Promise<MinecraftActionResult>;
+  repair?(request: MinecraftRepairItemsActionRequest): Promise<MinecraftActionResult>;
   craft(request: MinecraftCraftActionRequest): Promise<MinecraftActionResult>;
   furnace(request: MinecraftFurnaceActionRequest): Promise<MinecraftActionResult>;
   trade(request: MinecraftTradeActionRequest): Promise<MinecraftActionResult>;

@@ -1,0 +1,88 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.item.repair.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "item": {
+        "type": "string",
+        "description": "exact damageable Minecraft item name present in both slots (e.g. stone_pickaxe, iron_pickaxe, shield)"
+      },
+      "firstSlot": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string",
+            "enum": [
+              "player"
+            ]
+          },
+          "slot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 9,
+            "maximum": 45
+          }
+        },
+        "description": "first player inventory slot containing the damaged item"
+      },
+      "secondSlot": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string",
+            "enum": [
+              "player"
+            ]
+          },
+          "slot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 9,
+            "maximum": 45
+          }
+        },
+        "description": "second distinct player inventory slot containing the same item"
+      },
+      "destination": {
+        "type": "object",
+        "fields": {
+          "namespace": {
+            "type": "string",
+            "enum": [
+              "player"
+            ]
+          },
+          "slot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 9,
+            "maximum": 44
+          }
+        },
+        "description": "optional empty (or equal to firstSlot/secondSlot) player inventory slot for the repaired item"
+      },
+      "allowStripEnchantments": {
+        "type": "boolean",
+        "description": "must be true if either tool has enchantments (2x2 crafting repair strips enchantments; default false)"
+      },
+      "timeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 15000,
+        "unit": "ms"
+      }
+    },
+    "optional": [
+      "destination",
+      "allowStripEnchantments",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

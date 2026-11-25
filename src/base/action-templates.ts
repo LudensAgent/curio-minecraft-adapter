@@ -443,6 +443,7 @@ function readUseItemInput(
 interface UseItemHoldInput {
   readonly item: string;
   readonly inventorySlot?: number;
+  readonly hand?: "main" | "off-hand";
   readonly durationMs: number;
   readonly timeoutMs?: number;
 }
@@ -453,9 +454,15 @@ function readUseItemHoldInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["item", "inventorySlot", "durationMs", "timeoutMs"],
+    ["item", "inventorySlot", "hand", "durationMs", "timeoutMs"],
     ["item", "durationMs"]
   );
+  const hand =
+    raw.hand === undefined
+      ? undefined
+      : (readEnumString(raw.hand, "inputs.hand", ["main", "off-hand"]) as
+          | "main"
+          | "off-hand");
   return {
     item: readRequiredString(raw.item, "inputs.item"),
     durationMs: readInteger(raw.durationMs, "inputs.durationMs", 50, 30_000),
@@ -469,6 +476,7 @@ function readUseItemHoldInput(
             45
           ),
         }),
+    ...(hand === undefined ? {} : { hand }),
     ...(raw.timeoutMs === undefined
       ? {}
       : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 32_000) }),
@@ -1411,11 +1419,12 @@ export function createActionTemplates(
       inputConstraints: {
         item: "inventory item name",
         inventorySlot: "0–45",
+        hand: 'optional "main" | "off-hand" (defaults to off-hand when equipped in slot 45, e.g. shield blocking)',
         durationMs: "50–30000 ms",
         timeoutMs: TIMEOUT(32_000),
       },
       evidence: [
-        "the B05 action receipt with before/after held-item readback",
+        "the B05 action receipt with before/after held-item or off-hand readback",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readUseItemHoldInput,
@@ -1426,6 +1435,7 @@ export function createActionTemplates(
           ...(input.inventorySlot === undefined
             ? {}
             : { inventorySlot: input.inventorySlot }),
+          ...(input.hand === undefined ? {} : { hand: input.hand }),
           ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
           ...signalOf(request),
         }),
@@ -1691,6 +1701,116 @@ export function createActionTemplates(
           ? {}
           : { windowId: receipt.window.windowId }),
       }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/repair_items",
+      implementationId: "minecraft.base.repair_items",
+      operationName: "Combine two damaged tools in the 2x2 inventory crafting grid",
+      noun: "item repair",
+      preconditions: [
+        "no external container window is open and the 2x2 inventory crafting grid is empty",
+        "both caller-specified player slots hold the exact same damageable item with at least one damaged",
+        "enchanted items require explicit allowStripEnchantments=true",
+      ],
+      inputConstraints: {
+        item: "exact damageable Minecraft item name (e.g. stone_pickaxe, iron_pickaxe)",
+        firstSlot: '{ namespace: "player", slot: 9–45 }',
+        secondSlot: '{ namespace: "player", slot: 9–45 } (distinct from firstSlot)',
+        destination: 'optional { namespace: "player", slot: 9–44 }',
+        allowStripEnchantments: "optional boolean (default false)",
+        timeoutMs: TIMEOUT(15_000),
+      },
+      evidence: [
+        "the B05 action receipt with before/after durability and window readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: (inputs) => {
+        const raw = readObject(
+          inputs,
+          "inputs",
+          [
+            "item",
+            "firstSlot",
+            "secondSlot",
+            "destination",
+            "allowStripEnchantments",
+            "timeoutMs",
+          ],
+          ["item", "firstSlot", "secondSlot"]
+        );
+        const readPlayerSlot = (value: unknown, field: string, maxSlot: number) => {
+          const slotRef = readSlotRef(value, field);
+          if (slotRef.namespace !== "player") {
+            inputFail(`${field}.namespace`, 'must be "player"');
+          }
+          if (slotRef.slot < 9 || slotRef.slot > maxSlot) {
+            inputFail(`${field}.slot`, `must be an integer between 9 and ${maxSlot}`);
+          }
+          return slotRef;
+        };
+        const firstSlot = readPlayerSlot(raw.firstSlot, "inputs.firstSlot", 45);
+        const secondSlot = readPlayerSlot(raw.secondSlot, "inputs.secondSlot", 45);
+        if (firstSlot.slot === secondSlot.slot) {
+          inputFail("inputs.secondSlot", "must differ from firstSlot");
+        }
+        const destination =
+          raw.destination === undefined
+            ? undefined
+            : readPlayerSlot(raw.destination, "inputs.destination", 44);
+        const allowStripEnchantments = readOptionalBoolean(
+          raw.allowStripEnchantments,
+          "inputs.allowStripEnchantments"
+        );
+        return {
+          item: readRequiredString(raw.item, "inputs.item"),
+          firstSlot,
+          secondSlot,
+          ...(destination === undefined ? {} : { destination }),
+          ...(allowStripEnchantments === undefined ? {} : { allowStripEnchantments }),
+          ...(raw.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 15_000) }),
+        };
+      },
+      invoke: (input, request) => {
+        if (typeof actions.repair !== "function") {
+          throw new Error("the action runtime does not expose repair()");
+        }
+        return actions.repair({
+          item: input.item,
+          firstSlot: input.firstSlot,
+          secondSlot: input.secondSlot,
+          ...(input.destination === undefined ? {} : { destination: input.destination }),
+          ...(input.allowStripEnchantments === undefined
+            ? {}
+            : { allowStripEnchantments: input.allowStripEnchantments }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        });
+      },
+      output: (input, receipt) => {
+        const durEffect = receipt.observedEffects.find(
+          (entry) => entry.kind === "item.repair_durability"
+        );
+        const detail =
+          durEffect !== undefined &&
+          typeof durEffect.observed === "object" &&
+          durEffect.observed !== null
+            ? (durEffect.observed as Record<string, unknown>)
+            : null;
+        return {
+          item: input.item,
+          ...(detail !== null && typeof detail.durabilityAfter === "number"
+            ? { durabilityAfter: detail.durabilityAfter }
+            : {}),
+          ...(detail !== null && typeof detail.maxDurability === "number"
+            ? { maxDurability: detail.maxDurability }
+            : {}),
+          ...(detail !== null && typeof detail.enchantmentsCleared === "boolean"
+            ? { enchantmentsCleared: detail.enchantmentsCleared }
+            : {}),
+        };
+      },
     }),
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/furnace",

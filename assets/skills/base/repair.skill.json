@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "item.repair",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Combine two damaged copies of the same tool, weapon, or armor in the player's 2x2 inventory crafting grid into one repaired item with combined remaining durability plus the 5% vanilla bonus. Caller chooses exact slots and item name; refuses enchanted items unless allowStripEnchantments=true.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.item.repair.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.item.repair.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.repair_items",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/repair_items",
+    "implementationId": "minecraft.base.repair_items",
+    "implementationVersion": "1.0.0"
+  }
+}

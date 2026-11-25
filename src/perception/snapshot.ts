@@ -546,8 +546,9 @@ function heldItemSummaryObservation(
   }
   const held = bot.heldItem;
   if (held === null) {
+    const offHandSuffix = readOffHandSummarySuffix(bot);
     return observation(
-      { ...base, value: { type: "string", value: "empty (bare hand)" } },
+      { ...base, value: { type: "string", value: `empty (bare hand)${offHandSuffix}` } },
       observedAt
     );
   }
@@ -566,10 +567,34 @@ function heldItemSummaryObservation(
     durabilityUsed !== null && maxDurability !== null
       ? ` (durability ${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
       : "";
+  const offHandSuffix = readOffHandSummarySuffix(bot);
   return observation(
-    { ...base, value: { type: "string", value: `${name} x${count}${durability}` } },
+    { ...base, value: { type: "string", value: `${name} x${count}${durability}${offHandSuffix}` } },
     observedAt
   );
+}
+
+function readOffHandSummarySuffix(bot: MinecraftSnapshotBotView): string {
+  const inventoryRecord = recordOf(bot.inventory);
+  if (inventoryRecord === null || !Array.isArray(inventoryRecord.slots)) {
+    return "";
+  }
+  if (inventoryRecord.slots.length <= 45) return "";
+  const offHand = inventoryRecord.slots[45];
+  if (offHand === null || offHand === undefined) {
+    return "; off-hand: empty";
+  }
+  const rec = recordOf(offHand);
+  const offName = rec === null ? null : nonEmptyStringOrNull(rec.name);
+  const offCount = rec === null ? null : finiteNumberOrNull(rec.count);
+  if (offName === null || offCount === null) return "";
+  const offUsed = finiteNumberOrNull(rec?.durabilityUsed);
+  const offMax = finiteNumberOrNull(rec?.maxDurability);
+  const offDur =
+    offUsed !== null && offMax !== null && offMax > 0
+      ? ` (durability ${Math.max(0, offMax - offUsed)}/${offMax})`
+      : "";
+  return `; off-hand: ${offName} x${offCount}${offDur}`;
 }
 
 /**
@@ -1703,7 +1728,8 @@ function inventoryObservations(
       maxDurability !== null && maxDurability > 0 && durabilityUsed !== null
         ? ` (${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
         : "";
-    summaryParts.push(`${name} x${count}${durabilityNote} [s${index}]`);
+    const slotLabel = index === 45 ? `s${index} off-hand` : `s${index}`;
+    summaryParts.push(`${name} x${count}${durabilityNote} [${slotLabel}]`);
     const enchanted = slot.enchants;
     const customName = nonEmptyStringOrNull(slot.customName);
     observations.push(

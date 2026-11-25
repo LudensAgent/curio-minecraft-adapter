@@ -1128,6 +1128,7 @@ function readPickupInput(
 interface HoldItemInput {
   readonly item: string;
   readonly inventorySlot?: number;
+  readonly hand?: "main" | "off-hand";
   readonly durationMs: number;
   readonly timeoutMs?: number;
 }
@@ -1138,9 +1139,15 @@ function readHoldItemInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["item", "inventorySlot", "durationMs", "timeoutMs"],
+    ["item", "inventorySlot", "hand", "durationMs", "timeoutMs"],
     ["item", "durationMs"]
   );
+  const hand =
+    raw.hand === undefined
+      ? undefined
+      : (readEnumString(raw.hand, "inputs.hand", ["main", "off-hand"]) as
+          | "main"
+          | "off-hand");
   return {
     item: readRequiredString(raw.item, "inputs.item"),
     durationMs: readInteger(raw.durationMs, "inputs.durationMs", 50, 30_000),
@@ -1154,6 +1161,7 @@ function readHoldItemInput(
             45
           ),
         }),
+    ...(hand === undefined ? {} : { hand }),
     ...(raw.timeoutMs === undefined
       ? {}
       : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 32_000) }),
@@ -2512,11 +2520,12 @@ export function createCapabilityTemplates(
       inputConstraints: {
         item: "inventory item name",
         inventorySlot: "0–45",
+        hand: 'optional "main" | "off-hand" (defaults to off-hand when equipped in slot 45)',
         durationMs: "50–30000 ms",
         timeoutMs: "1–32000 ms",
       },
       evidence: [
-        "the B05 receipt with before/after held-item facts",
+        "the B05 receipt with before/after held-item or off-hand facts",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readHoldItemInput,
@@ -2527,6 +2536,7 @@ export function createCapabilityTemplates(
           ...(input.inventorySlot === undefined
             ? {}
             : { inventorySlot: input.inventorySlot }),
+          ...(input.hand === undefined ? {} : { hand: input.hand }),
           ...(input.timeoutMs === undefined
             ? {}
             : { timeoutMs: input.timeoutMs }),

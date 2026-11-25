@@ -744,6 +744,16 @@
         "path": "contracts/minecraft-java-1.20.1/pickup.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.item.repair.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/repair.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.item.repair.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/repair.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.item.toss.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/toss.input.contract.json"
@@ -1154,6 +1164,14 @@
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/pickup",
           "implementationId": "minecraft.base.pickup",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/repair.skill.json",
+          "skillId": "item.repair",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/repair_items",
+          "implementationId": "minecraft.base.repair_items",
           "implementationVersion": "1.0.0"
         },
         {
@@ -1583,8 +1601,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/hold-item.input.contract.json",
-        "sha256": "sha256:9655a12cc4f1d044884e4d7c8204191396d20e407bd44826df8d57f6478b112d",
-        "bytes": 790
+        "sha256": "sha256:cee19333033471ecb51737c3f2c5da3408e9dd9e3125bff442bbfc72919483ee",
+        "bytes": 1071
       },
       {
         "path": "contracts/minecraft-java-1.20.1/hold-item.output.contract.json",
@@ -1697,6 +1715,16 @@
         "bytes": 1205
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/repair.input.contract.json",
+        "sha256": "sha256:4944e51f3ccdc7ce70bcf46c76532ad4b9b9ea1e080e285f6128b54d27320a7b",
+        "bytes": 2182
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/repair.output.contract.json",
+        "sha256": "sha256:529cdac578a9b4605bb75423fa937646d23440a79db7952234e9560250ccef7f",
+        "bytes": 1209
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/respawn.input.contract.json",
         "sha256": "sha256:0fae0cb27534e51fb74a684760a64a899c52bba8db5edb2c0ab284cc4dad8a40",
         "bytes": 395
@@ -1788,8 +1816,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/use-item-hold.input.contract.json",
-        "sha256": "sha256:8223acb322b42581933b2cf0baabeb84f2645a75a341b0346c2de7c51d8c9150",
-        "bytes": 794
+        "sha256": "sha256:2d115ddeacc8aa4cc4242948eef7820997e13896dfb4a13be4cbcb98e999ecdd",
+        "bytes": 1147
       },
       {
         "path": "contracts/minecraft-java-1.20.1/use-item-hold.output.contract.json",
@@ -2155,6 +2183,11 @@
         "path": "skills/base/press-keys.skill.json",
         "sha256": "sha256:8d0f3f982cd71e396059bc51490579f361befb0db2b9c42ad72bb9090c4895ab",
         "bytes": 1089
+      },
+      {
+        "path": "skills/base/repair.skill.json",
+        "sha256": "sha256:a78891408fe9b036724511d8c090b7c79a9835d5852e5176b35257d52367f855",
+        "bytes": 1192
       },
       {
         "path": "skills/base/respawn.skill.json",
