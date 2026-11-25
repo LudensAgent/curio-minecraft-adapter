@@ -85,6 +85,7 @@ interface CapabilityTemplateSpec<I> {
   readonly operationName: string;
   readonly noun: string;
   readonly seam: "navigation" | "capabilities";
+  readonly readOnly?: boolean;
   readonly preconditions: readonly string[];
   readonly inputConstraints: Readonly<Record<string, string>>;
   readonly evidence: readonly string[];
@@ -141,6 +142,7 @@ function capabilityTemplate<I>(
     bindingKey: spec.bindingKey,
     implementationId: spec.implementationId,
     implementationVersion: "1.0.0",
+    ...(spec.readOnly === true ? { readOnly: true } : {}),
     operationName: spec.operationName,
     preconditions: spec.preconditions,
     effects: spec.effects ?? [],
@@ -3099,6 +3101,7 @@ export function createCapabilityTemplates(
       operationName: "Locate an item across backpack and observed containers",
       noun: "item lookup",
       seam: "capabilities",
+      readOnly: true,
       preconditions: [
         "item is a non-empty item name or substring",
         "only live backpack slots, previously opened/operated containers, and previously seen container anchors are queried",
@@ -3168,6 +3171,7 @@ export function createCapabilityTemplates(
       operationName: "Query remembered observed stations, containers and resources",
       noun: "spatial query",
       seam: "capabilities",
+      readOnly: true,
       preconditions: [
         "spatial memory is initialized and open",
         "only previously observed anchors and previously visited grounded footprints are returned (no unseen world scanning)",
@@ -3264,6 +3268,7 @@ export function createCapabilityTemplates(
       operationName: "Inspect physically visible blocks in a bounded 3D box",
       noun: "box inspection",
       seam: "capabilities",
+      readOnly: true,
       preconditions: [
         "min <= max on every axis and total volume is at most 125 cells",
         "box center is within 16 blocks of the player's eyes",

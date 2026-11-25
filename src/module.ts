@@ -781,6 +781,7 @@ function bindImplementations(
     const template = templateFor(templates, entry.identity);
     return {
       identity: entry.identity,
+      ...(template.readOnly === true ? { readOnly: true } : {}),
       ...(template.declareEffects === undefined
         ? {}
         : { declareEffects: template.declareEffects }),

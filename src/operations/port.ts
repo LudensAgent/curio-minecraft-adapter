@@ -81,6 +81,7 @@ export type MinecraftBaseInputValidation =
  */
 export interface MinecraftBaseActionImplementation {
   readonly identity: BaseImplementationIdentity;
+  readonly readOnly?: boolean;
   declareEffects?(
     inputs: Readonly<Record<string, unknown>>
   ): readonly AdapterEffectDeclaration[];
@@ -197,6 +198,7 @@ export function createMinecraftOperationPort(
   function wrap(raw: MinecraftBaseActionImplementation): BaseSkillImplementation {
     return Object.freeze({
       identity: Object.freeze({ ...raw.identity }),
+      ...(raw.readOnly === true ? { readOnly: true } : {}),
       ...(raw.declareEffects === undefined
         ? {}
         : {

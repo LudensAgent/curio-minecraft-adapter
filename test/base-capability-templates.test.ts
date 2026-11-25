@@ -1434,3 +1434,79 @@ test("move.travel_to normalizes reach-block target with omitted or near arrival 
   });
   assert.equal(badValidation.ok, false);
 });
+
+test("only strictly read-only zero-effect observation templates expose readOnly: true and propagate it through bindings and port", async () => {
+  const templates = createMinecraftBaseTemplates({
+    actions: {} as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  });
+  const readOnlyKeys = templates
+    .filter((entry) => entry.readOnly === true)
+    .map((entry) => entry.bindingKey)
+    .sort();
+  assert.deepEqual(readOnlyKeys, [
+    "minecraft-mineflayer/base/find_item",
+    "minecraft-mineflayer/base/inspect_box",
+    "minecraft-mineflayer/base/spatial_query",
+  ]);
+  for (const entry of templates) {
+    if (entry.readOnly === true) {
+      assert.deepEqual(entry.effects, [], `${entry.bindingKey} must declare zero effects`);
+    }
+  }
+  assert.equal(templates.length, 46);
+  const writableSpotChecks = [
+    "minecraft-mineflayer/base/toss",
+    "minecraft-mineflayer/base/look",
+    "minecraft-mineflayer/base/furnace",
+    "minecraft-mineflayer/base/travel_to",
+    "minecraft-mineflayer/base/pickup",
+    "minecraft-mineflayer/base/gather",
+  ];
+  for (const key of writableSpotChecks) {
+    const match = templates.find((entry) => entry.bindingKey === key);
+    assert.ok(match !== undefined, `missing template ${key}`);
+    assert.notEqual(match.readOnly, true, `${key} must not be marked readOnly`);
+  }
+
+  const { createMinecraftBaseImplementations } = await import("../src/base/binding.ts");
+  const { createMinecraftOperationPort } = await import("../src/operations/port.ts");
+  const sampleTemplates = [
+    templates.find((entry) => entry.bindingKey === "minecraft-mineflayer/base/find_item")!,
+    templates.find((entry) => entry.bindingKey === "minecraft-mineflayer/base/toss")!,
+  ];
+  const identities = sampleTemplates.map((template, index) => ({
+    registrationId: `reg-${index}`,
+    providerRegistrationRevision: "rev-1",
+    bindingKey: template.bindingKey,
+    implementationId: template.implementationId,
+    implementationVersion: template.implementationVersion,
+  }));
+  const materialized = createMinecraftBaseImplementations(
+    sampleTemplates.map((template, index) => ({
+      declaration: {} as never,
+      registration: {} as never,
+      template,
+      identity: identities[index]!,
+    }))
+  );
+  assert.equal(materialized[0]?.readOnly, true);
+  assert.equal(materialized[1]?.readOnly, undefined);
+
+  const port = createMinecraftOperationPort({
+    binding: { portId: "p1", scopeId: "s1" },
+    ledger: {} as never,
+    implementations: materialized,
+    getEnvironment: async () => ({
+      adapterId: "minecraft-mineflayer",
+      gameVersion: { scheme: "minecraft-java", value: "1.20.1" },
+      environmentRevision: "rev-1",
+    }),
+    now: () => NOW,
+  });
+  const findImpl = await port.getBaseImplementation(identities[0]!);
+  const tossImpl = await port.getBaseImplementation(identities[1]!);
+  assert.equal(findImpl?.readOnly, true);
+  assert.equal(tossImpl?.readOnly, undefined);
+});

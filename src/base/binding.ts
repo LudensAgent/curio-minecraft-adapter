@@ -276,6 +276,7 @@ export function createMinecraftBaseImplementations(
     const validateInputs = template.validateInputs;
     return Object.freeze({
       identity: binding.identity,
+      ...(template.readOnly === true ? { readOnly: true } : {}),
       ...(declareEffects === undefined
         ? {}
         : {

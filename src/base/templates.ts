@@ -120,6 +120,11 @@ export interface MinecraftBaseTemplate extends MinecraftBaseTemplateSemantics {
   readonly bindingKey: string;
   readonly implementationId: string;
   readonly implementationVersion: string;
+  /**
+   * True only for strictly read-only, zero-effect observation templates safe
+   * for L4 `ludens.skill-js` post-execution `verify` calls.
+   */
+  readonly readOnly?: boolean;
   declareEffects?(
     inputs: Readonly<Record<string, unknown>>
   ): readonly AdapterEffectDeclaration[];
