@@ -951,6 +951,26 @@ test("self.status_summary includes down and open_floor drop facts in confined sp
 });
 
 
+test("self.status_summary reports the horizontal body footprint across negative cell boundaries", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  for (const [label, x, y, z, expected] of [
+    ["center", -153.5, 63, -47.5, undefined],
+    ["exact boundary contact", -153.7, 63, -47.3, undefined],
+    ["west overhang", -153.704, 63, -47.64, "body_cells=[(-155,63,-48),(-154,63,-48)]"],
+    ["corner overhang", -172.90, 64, -47.01, "body_cells=[(-174,64,-48),(-174,64,-47),(-173,64,-48),(-173,64,-47)]"],
+  ] as const) {
+    Object.assign(transport.bots[0], { entity: { position: { x, y, z } } });
+    const value = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+    assert.ok(value?.type === "string", label);
+    assert.equal(value.value.match(/body_cells=\[[^\]]*\]/)?.[0], expected, label);
+  }
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
+
 test("snapshot omits numeric block/sky light observations and light summary fields", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });

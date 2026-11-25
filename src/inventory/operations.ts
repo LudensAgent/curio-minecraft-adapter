@@ -2627,6 +2627,26 @@ export async function executeFurnace(
             step.item.name === nextStep.item.name)
             ? nextStep.count
             : 1);
+        const output = transaction.itemAt(2);
+        if (output !== undefined) {
+          // A smaller matching stack already contributes even when the wait
+          // requires an exact final stack count. One smelt may be nearly done.
+          const alreadyInOutput =
+            output !== null &&
+            (step.item === undefined || itemMatchesConstraint(output, { ...step.item, count: undefined }))
+              ? output.count
+              : 0;
+          const needed = Math.max(0, waitCount - alreadyInOutput);
+          const smeltMs = expectedBlock === "furnace" ? 10_000 : 5_000;
+          const minimumMs = (needed - 1) * smeltMs;
+          if (needed >= 2 && minimumMs > waitTimeout) {
+            stopAtStep(
+              "furnace_wait_too_short",
+              `${expectedBlock} needs at least ${minimumMs}ms to smelt ${needed} additional items at ${smeltMs}ms/item, exceeding wait_output timeoutMs=${waitTimeout}. Finished output can be collected later with take_output.`
+            );
+            break;
+          }
+        }
         const deadline = execution.now() + waitTimeout;
         const ready = await waitForState(
           execution,

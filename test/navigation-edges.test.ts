@@ -3465,6 +3465,7 @@ test("a synthesized diagonal must fit the remaining distance budget", async () =
   assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
   assert.equal(result.stopReason, "maxDistance");
   assert.equal(result.segments.length, 1);
+  assert.match(result.summary, /detail=.*distance=1\/1\.2.*initialTargetDistance=1\.41; remainingTargetDistance=1\b/);
   assert.ok(
     checks.every(
       (check) =>

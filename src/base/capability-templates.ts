@@ -1675,14 +1675,20 @@ function readInspectBoxInput(
   );
   const min = readPosition(raw.min, "inputs.min");
   const max = readPosition(raw.max, "inputs.max");
-  if (min.x > max.x || min.y > max.y || min.z > max.z) {
-    throw new TypeError("inputs.min must be <= inputs.max on every axis");
+  const inverted = (["x", "y", "z"] as const)
+    .filter((axis) => min[axis] > max[axis])
+    .map((axis) => `${axis}: min ${min[axis]} > max ${max[axis]}`);
+  if (inverted.length > 0) {
+    inputFail("inputs.min", `inputs.min must be <= inputs.max on every axis (inverted: ${inverted.join(", ")})`);
   }
-  const volume =
-    (max.x - min.x + 1) * (max.y - min.y + 1) * (max.z - min.z + 1);
+  const dx = max.x - min.x + 1;
+  const dy = max.y - min.y + 1;
+  const dz = max.z - min.z + 1;
+  const volume = dx * dy * dz;
   if (volume > 125) {
-    throw new TypeError(
-      `inputs box volume ${volume} exceeds maximum 125 cells`
+    inputFail(
+      "inputs",
+      `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum 125 cells`
     );
   }
   const includeEmpty = readOptionalBoolean(raw.includeEmpty, "inputs.includeEmpty");

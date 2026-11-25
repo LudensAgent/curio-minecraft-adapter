@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { applyBuildBatch } from "../src/capabilities/editing.ts";
+
 import {
   block,
   createActionAdapter,
@@ -40,6 +42,11 @@ test("place_cell rejects an inexact support face and malformed inputs", async (t
       reason: "support_face_mismatch",
     },
     {
+      label: "inverted face on adjacent support",
+      request: { position: TARGET, item: "stone", support: SUPPORT, face: "west" },
+      reason: "support_face_mismatch",
+    },
+    {
       label: "fractional target",
       request: {
         position: { x: 1.5, y: 64, z: 0 },
@@ -69,6 +76,10 @@ test("place_cell rejects an inexact support face and malformed inputs", async (t
       const result = await adapter.actions.placeCell(item.request as never);
       assert.equal(result.status, "rejected");
       assert.equal(result.stopReason, item.reason);
+      if (item.reason === "support_face_mismatch") {
+        assert.match(result.summary, /omit both support and face to auto-attach to any visible adjacent solid face/);
+        assert.match(result.summary, /omit face and supply an adjacent support alone to derive the face/);
+      }
       assert.equal(methods(bot).includes("placeBlock"), false);
       await adapter.shutdown();
     });
@@ -161,6 +172,43 @@ test("place_cell fails closed on occupied, unsupported, unreachable or overlappi
     assert.equal(result.stopReason, "out_of_reach");
     await adapter.shutdown();
   });
+});
+
+test("occupied crop placements report only observed replaceable cells above the exact target", async (t) => {
+  const position = { x: -149, y: 64, z: -29 };
+  const above = { x: -149, y: 65, z: -29 };
+  const support = { x: -149, y: 63, z: -29 };
+  for (const [entry, label, item, targetBlock, aboveBlock, expectedAbove] of [
+    ["single", "seed on farmland", "wheat_seeds", "farmland", "air", "air"],
+    ["batch", "batch on farmland", "stone", "farmland", "air", "air"],
+    ["batch", "seed on dirt", "melon_seeds", "dirt", "air", "air"],
+    ["single", "crop on dirt", "carrot", "dirt", "grass", "grass"],
+    ["single", "unloaded above", "wheat_seeds", "farmland", null, null],
+    ["single", "occupied above", "wheat_seeds", "farmland", "stone", null],
+    ["single", "ordinary placement", "stone", "dirt", "air", null],
+  ] as const) {
+    await t.test(label, async () => {
+      const transport = placeTransport({
+        position: { x: -147.5, y: 64, z: -28.5 },
+        items: [{ name: item, count: 4, slot: 36 }],
+        blocks: [block("stone", support), block(targetBlock, position),
+          ...(aboveBlock === null ? [] : [block(aboveBlock, above)])],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const request = { position, item, support, face: "up" as const };
+      const result = entry === "batch"
+        ? await applyBuildBatch({ body: adapter }, { steps: [{ kind: "place", ...request }] })
+        : await adapter.actions.placeCell(request);
+      assert.equal(result.stopReason, "target_not_replaceable", result.summary);
+      assert.ok(result.summary.includes(`target (-149,64,-29) is occupied by non-replaceable ${targetBlock}`), result.summary);
+      if (expectedAbove === null) assert.doesNotMatch(result.summary, /cell above/);
+      else assert.ok(result.summary.includes(`cell above (-149,65,-29) is ${expectedAbove}`), result.summary);
+      assert.equal(methods(bot).includes("placeBlock"), false);
+      assert.equal(bot.getBlock(above)?.name ?? null, aboveBlock);
+      await adapter.shutdown();
+    });
+  }
 });
 
 test("place_cell requires the exact item and never chooses an alternative", async (t) => {

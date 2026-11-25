@@ -2508,6 +2508,9 @@ export function createMinecraftNavigation(
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
         const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${formatStopDetail(status, stopReason, state, used)}`;
+        if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
+          return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
+        }
         if (
           status === "ARRIVED" &&
           feet !== null &&

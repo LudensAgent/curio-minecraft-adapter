@@ -838,9 +838,22 @@ function selfStatusSummaryObservation(
   const inWaterObserved = inWater === true || feetBlockName === "water";
   const inLavaObserved = inLava === true || feetBlockName === "lava";
   if (position !== null) {
-    parts.push(
-      `cell=(${Math.floor(position.x)},${Math.floor(position.y + 0.05)},${Math.floor(position.z)})`
-    );
+    const x = Math.floor(position.x);
+    const y = Math.floor(position.y + 0.05);
+    const z = Math.floor(position.z);
+    parts.push(`cell=(${x},${y},${z})`);
+    // Strict overlap matches placeCell: touching a block face occupies no volume.
+    const footprint = (center: number, cell: number) => {
+      if (center - 0.3 < cell) return [cell - 1, cell];
+      if (center + 0.3 > cell + 1) return [cell, cell + 1];
+      return [cell];
+    };
+    const xs = footprint(position.x, x);
+    const zs = footprint(position.z, z);
+    if (xs.length > 1 || zs.length > 1) {
+      const cells = xs.flatMap(bx => zs.map(bz => `(${bx},${y},${bz})`));
+      parts.push(`body_cells=[${cells.join(",")}]`);
+    }
   }
   if (inLavaObserved) {
     parts.push("in_lava");

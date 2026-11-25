@@ -230,6 +230,50 @@ test("pickup completes only when the drop disappears and the inventory increases
   assert.equal(navigation.requests[0]?.delegationId, "pickup-diamond");
 });
 
+test("pickup corrects a cell arrival outside the player's pickup box within the original budget", async (t) => {
+  const drop = {
+    id: 11, name: "item", type: "object",
+    position: { x: 2.1, y: 63, z: 0.5 },
+    item: { name: "diamond", count: 1 },
+  };
+  for (const [label, position, budget, correction] of [
+    ["one block above", { x: 2.5, y: 64, z: 0.5 }, 3, true],
+    ["far edge of adjacent cell", { x: 3.9, y: 63, z: 0.5 }, 3, true],
+    ["adjacent ledge within reach", { x: 3.2, y: 63.5, z: 0.5 }, 3, false],
+    ["insufficient budget for correction", { x: 2.5, y: 64, z: 0.5 }, 1, false],
+  ] as const) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({ position, entities: [drop] });
+      const nav = stubNavigation(body);
+      const travel = nav.travelTo;
+      nav.travelTo = async (request) => {
+        if (request.arrival?.kind === "exact") {
+          assert.deepEqual(request.target, { kind: "cell", position: { x: 2, y: 63, z: 0 } });
+          assert.equal(request.budget?.maxSearchRuns, 2);
+          body.setPosition(drop.position);
+        }
+        const result = await travel(request);
+        if (request.arrival?.kind === "exact" || label === "adjacent ledge within reach") {
+          setTimeout(() => { body.removeEntity(11); body.addItem("diamond", 1); }, 30);
+        }
+        return {
+          ...result, budget: {
+            ...result.budget,
+            limits: { ...result.budget.limits, maxSearchRuns: budget },
+            remaining: { ...result.budget.remaining, searchRuns: budget - 1 },
+          },
+        };
+      };
+      const result = await capabilities(body, nav).pickup({
+        entityId: 11, delegationId: "pickup-ledge", confirmMs: 500, budget: { maxSearchRuns: budget },
+      });
+      assert.equal(result.stopReason, budget === 1 ? "maxSearchRuns" : null, result.summary);
+      assert.equal(result.collected, budget === 1 ? 0 : 1, result.summary);
+      assert.equal(nav.requests.length, correction ? 2 : 1);
+    });
+  }
+});
+
 test("pickup without an observed disappearance stays partial", async () => {
   const body = createCapabilityBody({
     position: { x: 0.5, y: 64, z: 0.5 },
@@ -251,6 +295,21 @@ test("pickup without an observed disappearance stays partial", async () => {
   });
   assert.equal(result.status, "partial");
   assert.equal(result.stopReason, "pickup_not_observed");
+  assert.equal(result.pickupObserved, false);
+});
+
+test("pickup reports an out-of-reach drop if the exact approach also misses it", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [{
+      id: 11, name: "item", type: "object",
+      position: { x: 0.5, y: 63, z: 0.5 }, item: { name: "diamond", count: 1 },
+    }],
+  });
+  const nav = stubNavigation(body);
+  const result = await capabilities(body, nav).pickup({ entityId: 11, delegationId: "missed-drop", confirmMs: 500 });
+  assert.equal(nav.requests.length, 2);
+  assert.equal(result.stopReason, "pickup_out_of_reach");
   assert.equal(result.pickupObserved, false);
 });
 

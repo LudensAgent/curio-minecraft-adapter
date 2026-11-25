@@ -8,6 +8,7 @@
  */
 
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type { MinecraftTravelRequest } from "../navigation/types.ts";
 import type {
   MinecraftCapabilityStatus,
   MinecraftCapabilityVec3,
@@ -50,6 +51,16 @@ import {
   usableInventoryCapacityFor,
 } from "./observe.ts";
 
+
+function outsidePickupReach(feet: MinecraftCapabilityVec3, drop: MinecraftCapabilityVec3): boolean {
+  // Intersect the 0.25-wide/tall item with the standing player's
+  // 0.6 x 1.8 x 0.6 box expanded by (1, 0.5, 1) for pickup.
+  const horizontalReach = 0.3 + 1 + 0.125;
+  return Math.abs(feet.x - drop.x) >= horizontalReach ||
+    Math.abs(feet.z - drop.z) >= horizontalReach ||
+    feet.y - 0.5 >= drop.y + 0.25 ||
+    feet.y + 1.8 + 0.5 <= drop.y;
+}
 
 export async function pickup(
   deps: MinecraftCapabilityDependencies,
@@ -164,24 +175,70 @@ export async function pickup(
       maxSearchNodes: 1_200,
       maxSearchEdges: 6_400,
     };
-    const navigationResult = await navigation.travelTo({
+    const approach: MinecraftTravelRequest = {
       delegationId,
       target: {
         kind: "cell",
         position: dropCell,
       },
-      // Minecraft item pickup expands the player hitbox by +1.0 horizontally
-      // and +0.5 vertically (~1.3m 3D). Using 1.25m 3D lets navigation stop
-      // in any standable adjacent cell instead of exhausting search edges
-      // when a drop rests on a non-standable ledge or corner.
+      // An adjacent stance can collect drops on non-standable ledges.
       arrival: { kind: "near", radius: 1.25, metric: "3d" },
       allowedModes: ["walk", "step", "drop", "jump"],
       budget: request.budget ?? defaultPickupBudget,
       ...(request.signal === undefined ? {} : { signal: request.signal }),
-    });
-    for (const action of navigationResult.actions) actions.push(actionRef(action));
+    };
+    const travel = async (leg: MinecraftTravelRequest) => {
+      const result = await navigation.travelTo(leg);
+      actions.push(...result.actions.map(actionRef));
+      const snapshot = deps.body.captureSnapshot();
+      return { result, snapshot, blocker: dispatchBlocker(context, request.signal, undefined, true) };
+    };
+    const approachStart = context.now();
+    let leg = await travel(approach);
+    const feet = feetOf(leg.snapshot);
+    const observedDrop = entityById(leg.snapshot, request.entityId);
+    const drop = observedDrop?.position;
+    if (
+      leg.blocker === null && leg.result.status === "ARRIVED" &&
+      feet && drop && observedDrop.item?.name === item && outsidePickupReach(feet, drop)
+    ) {
+      const { limits, used, remaining } = leg.result.budget;
+      const budget = {
+        maxWallTimeMs: Math.min(remaining.wallTimeMs, limits.maxWallTimeMs - (context.now() - approachStart)),
+        maxDistance: remaining.distance,
+        maxSegments: remaining.segments,
+        maxActions: remaining.actions,
+        maxSearchRuns: remaining.searchRuns,
+        maxSearchNodes: limits.maxSearchNodes - used.searchNodes,
+        maxSearchEdges: limits.maxSearchEdges - used.searchEdges,
+        maxSurfaceReads: limits.maxSurfaceReads - used.surfaceReads,
+        maxSections: limits.maxSections - used.sectionsPrepared,
+        maxVerifications: remaining.verifications,
+        maxFrontierProbes: remaining.frontierProbes,
+        maxReplans: limits.maxReplans - used.replans,
+        perSegmentTimeoutMs: limits.perSegmentTimeoutMs,
+      };
+      const exhausted = Object.entries(budget).find(([field, value]) => field !== "perSegmentTimeoutMs" && value <= 0);
+      if (exhausted !== undefined) {
+        return finish("partial", exhausted[0], `drop is outside pickup reach and the approach exhausted ${exhausted[0]}`, {
+          item, collected: 0, pickupObserved: false, position: feet,
+        }, leg.snapshot);
+      }
+      leg = await travel({
+        ...approach,
+        delegationId: `${delegationId}:exact`,
+        target: { kind: "cell", position: { x: Math.floor(drop.x), y: Math.floor(drop.y), z: Math.floor(drop.z) } },
+        arrival: { kind: "exact" },
+        budget,
+      });
+    }
+    const { result: navigationResult, snapshot: afterNav, blocker: postNavigation } = leg;
+    if (postNavigation !== null) {
+      return finish(postNavigation.status, postNavigation.stopReason, "pickup stopped after navigation: the delegation is no longer current", {
+        item, collected: null, pickupObserved: null, position: feetOf(afterNav) ?? finiteVec3(navigationResult.lastPosition) ?? feetOf(before),
+      }, afterNav);
+    }
     if (navigationResult.status !== "ARRIVED") {
-      const afterNav = deps.body.captureSnapshot();
       if (entityById(afterNav, request.entityId) === null) {
         const inventoryAfterNav = inventoryCounts(afterNav);
         if (inventoryAfterNav !== null) {
@@ -204,10 +261,11 @@ export async function pickup(
       }
       const detailMatch = navigationResult.summary.match(/; detail=.+$/);
       const navDetail = detailMatch === null ? "" : detailMatch[0];
+      const target = navigationResult.originalTarget.position;
       return finish(
         mapNavigationStatus(navigationResult.status),
         navigationResult.stopReason,
-        `pickup approach ${navigationResult.status}: ${navigationResult.stopReason} (drop ${item} at (${dropCell.x},${dropCell.y},${dropCell.z}))${navDetail}`,
+        `pickup approach ${navigationResult.status}: ${navigationResult.stopReason} (drop ${item} at (${target.x},${target.y},${target.z}))${navDetail}`,
         {
           item,
           collected: null,
@@ -219,13 +277,7 @@ export async function pickup(
     }
 
     const deadline = context.now() + confirmMs;
-    const postNavigation = dispatchBlocker(context, request.signal, undefined, true);
-    if (postNavigation !== null) {
-      return finish(postNavigation.status, postNavigation.stopReason, "pickup stopped after navigation: the delegation is no longer current", {
-        item, collected: null, pickupObserved: null, position: feetOf(before),
-      }, before);
-    }
-    let last = deps.body.captureSnapshot();
+    let last = afterNav;
     let lastPositionVec = feetOf(last);
     while (context.now() < deadline) {
       if (request.signal?.aborted) {
@@ -281,6 +333,12 @@ export async function pickup(
         { item, collected: 0, pickupObserved: false, position: lastPositionVec },
         last
       );
+    }
+    const finalDrop = entityById(last, request.entityId);
+    if (lastPositionVec && finalDrop?.position && outsidePickupReach(lastPositionVec, finalDrop.position)) {
+      return finish("partial", "pickup_out_of_reach", "the selected drop is still observed outside pickup reach after the approach", {
+        item, collected: 0, pickupObserved: false, position: lastPositionVec,
+      }, last);
     }
     return finish("partial", "pickup_not_observed", "the drop entity was still observed at the end of the confirmation window", {
       item, collected: 0, pickupObserved: false, position: lastPositionVec,

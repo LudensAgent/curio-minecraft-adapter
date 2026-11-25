@@ -221,6 +221,45 @@ test("craft rejects a recipe whose material is not authorized", async () => {
   await adapter.shutdown();
 });
 
+test("furnace wait_output checks the physical minimum for the missing output", async (t) => {
+  for (const [workstation, inOutput, timeoutMs, minimumMs, feasible] of [
+    ["furnace", 0, 30_000, 150_000, false],
+    ["blast_furnace", 8, 30_000, 35_000, false],
+    ["smoker", 8, 30_000, 35_000, false],
+    ["furnace", 12, 30_000, 30_000, true],
+    ["blast_furnace", 9, 30_000, 30_000, true],
+    ["smoker", 15, 1_000, 0, true],
+    ["furnace", 16, 1, 0, true],
+  ] as const) {
+    await t.test(`${workstation} with ${inOutput} ready and ${timeoutMs}ms`, async () => {
+      const { adapter, bot } = await setup({ blocks: [block(workstation, FURNACE)] });
+      const outputName = workstation === "smoker" ? "cooked_cod" : "iron_ingot";
+      const open = bot.openBlock.bind(bot);
+      let timer: NodeJS.Timeout | undefined;
+      bot.openBlock = async (target) => {
+        const window = await open(target);
+        if (inOutput > 0) window.slots[2] = item(outputName, inOutput, 2, 112);
+        timer = setTimeout(() => { window.slots[2] = item(outputName, 16, 2, 112); }, 75);
+        return window;
+      };
+      const result = await adapter.actions.furnace({
+        expectedBlock: workstation,
+        position: FURNACE,
+        steps: [{ kind: "wait_output", item: { name: outputName, count: 16 }, count: 16, timeoutMs }],
+      });
+      clearTimeout(timer);
+      await adapter.shutdown();
+      if (feasible) {
+        assert.equal(result.status, "completed", result.summary);
+      } else {
+        assert.equal(result.stopReason, "furnace_wait_too_short", result.summary);
+        assert.ok(result.summary.includes(`at least ${minimumMs}ms`), result.summary);
+        assert.ok(result.summary.includes(`timeoutMs=${timeoutMs}`), result.summary);
+      }
+    });
+  }
+});
+
 test("furnace puts exact input and fuel, then takes the observed output", async () => {
   const { adapter, bot } = await setup({
     items: [item("iron_ore", 2, 36, 110), item("coal", 2, 37, 111)],
@@ -249,7 +288,7 @@ test("furnace puts exact input and fuel, then takes the observed output", async 
         count: 1,
         item: { name: "coal" },
       },
-      { kind: "wait_output", item: { name: "iron_ingot" }, count: 2, timeoutMs: 3000 },
+      { kind: "wait_output", item: { name: "iron_ingot" }, count: 2, timeoutMs: 10_000 },
       {
         kind: "take_output",
         destination: { namespace: "player", slot: 38 },
@@ -1049,7 +1088,7 @@ test("furnace wait_output infers compatible take_output count while keeping expl
   const smelted = await adapter.actions.furnace({
     position: FURNACE,
     steps: [
-      { kind: "wait_output", timeoutMs: 2_000 },
+      { kind: "wait_output", timeoutMs: 10_000 },
       { kind: "take_output", count: 2 },
     ],
   });

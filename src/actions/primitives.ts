@@ -120,6 +120,14 @@ const DIRECTION_VECTORS: Readonly<Record<MinecraftMoveDirection, { x: number; z:
     NW: { x: -Math.SQRT1_2, z: -Math.SQRT1_2 },
   });
 
+const PLACE_SUPPORT_OPTIONS =
+  "omit both support and face to auto-attach to any visible adjacent solid face, or omit face and supply an adjacent support alone to derive the face";
+
+const CROP_PLANTING_ITEMS = new Set([
+  "carrot", "potato", "pitcher_pod", "nether_wart", "sugar_cane",
+  "sweet_berries", "glow_berries", "cocoa_beans",
+]);
+
 const MINE_REACH = 3.5;
 const INTERACT_REACH = 4.5;
 const MELEE_REACH = 3.0;
@@ -3000,7 +3008,7 @@ export async function executePlaceCell(
     if (!resolvedPair.ok) {
       reject(
         "support_face_mismatch",
-        `support (${cellKey(rawSupport!)}) is not orthogonally adjacent to (${cellKey(position)}) (omit both support and face to auto-attach to any visible adjacent solid face)${solidSupportsHint()}`
+        `support (${cellKey(rawSupport!)}) is not orthogonally adjacent to (${cellKey(position)}) (${PLACE_SUPPORT_OPTIONS})${solidSupportsHint()}`
       );
     }
     if (!resolvedPair.hasPair) {
@@ -3066,7 +3074,7 @@ export async function executePlaceCell(
   if (destination.x !== position.x || destination.y !== position.y || destination.z !== position.z) {
     reject(
       "support_face_mismatch",
-      `support (${cellKey(support)}) face ${face} targets (${cellKey(destination)}), not (${cellKey(position)}) (omit both support and face to auto-attach to any visible adjacent solid face)${solidSupportsHint()}`
+      `support (${cellKey(support)}) face ${face} targets (${cellKey(destination)}), not (${cellKey(position)}) (${PLACE_SUPPORT_OPTIONS})${solidSupportsHint()}`
     );
   }
   if (typeof bot.placeBlock !== "function") {
@@ -3079,9 +3087,22 @@ export async function executePlaceCell(
   const targetBeforeName = blockNameOf(targetBefore.block);
   if (targetBeforeName === null) reject("target_unreadable", "the target block name is unknown");
   if (!REPLACEABLE_BLOCKS.has(targetBeforeName)) {
+    let aboveFact = "";
+    if (
+      targetBeforeName === "farmland" ||
+      request.item.endsWith("_seeds") ||
+      CROP_PLANTING_ITEMS.has(request.item)
+    ) {
+      const above = { ...position, y: position.y + 1 };
+      const read = readBlock(bot, above);
+      const name = read.status === "observed" ? blockNameOf(read.block) : null;
+      if (name !== null && REPLACEABLE_BLOCKS.has(name)) {
+        aboveFact = `; cell above (${cellKey(above)}) is ${name}`;
+      }
+    }
     reject(
       "target_not_replaceable",
-      `target (${cellKey(position)}) is occupied by non-replaceable ${targetBeforeName} (mine it first or choose an adjacent air/replaceable cell)`
+      `target (${cellKey(position)}) is occupied by non-replaceable ${targetBeforeName} (mine it first or choose an adjacent air/replaceable cell)${aboveFact}`
     );
   }
   const supportRead = readBlock(bot, support);
