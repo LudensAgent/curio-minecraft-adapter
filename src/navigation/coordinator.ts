@@ -3651,8 +3651,10 @@ export function createMinecraftNavigation(
               continue;
             }
             if (
+              intent.editAuthorization !== null &&
               (search.status === "NO_PATH_IN_MEMORY" ||
-                search.status === "INSUFFICIENT_EVIDENCE") &&
+                search.status === "INSUFFICIENT_EVIDENCE" ||
+                search.status === "UNSUPPORTED") &&
               (await tryAuthorizedLocalEdit(
                 state,
                 intent,
@@ -3757,9 +3759,11 @@ export function createMinecraftNavigation(
           }
           if (executableTransitions.length === 0) {
           if (
+            intent.editAuthorization !== null &&
             (search.status === "NO_PATH_IN_MEMORY" ||
               search.status === "INSUFFICIENT_EVIDENCE" ||
-              search.status === "BUDGET_EXHAUSTED") &&
+              search.status === "BUDGET_EXHAUSTED" ||
+              search.status === "UNSUPPORTED") &&
             (await tryAuthorizedLocalEdit(
               state,
               intent,
@@ -4499,11 +4503,8 @@ export function createMinecraftNavigation(
   }
 
   /**
-   * Attempts one bounded, caller-authorized local obstacle dig or bridge step
-   * when pure-voxel A* has already walked as close as possible and stopped at a
-   * `BLOCKED` boundary. Never executes without `intent.editAuthorization`, never
-   * changes the destination, and updates the spatial store immediately after
-   * each edit so the next A* pass reuses the newly opened cell.
+   * Tries caller-authorized edits at adjacent landings when A* has no usable
+   * transition. Refreshes edited cells so A* can replan to the same destination.
    */
   async function tryAuthorizedLocalEdit(
     state: RunState,
@@ -4521,9 +4522,10 @@ export function createMinecraftNavigation(
     const fy = Math.floor(feet.y);
     const fz = Math.floor(feet.z);
 
-    const candidates: MinecraftRouteBoundary[] = [];
+    const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
+    const candidates: { boundary: MinecraftRouteBoundary; key: string; score: number }[] = [];
     const seen = new Set<string>();
-    const pushCandidate = (boundary: MinecraftRouteBoundary): void => {
+    const pushCandidate = (boundary: MinecraftRouteBoundary, synthesized = false): void => {
       const tx = Math.floor(boundary.to.x);
       const ty = Math.floor(boundary.to.y);
       const tz = Math.floor(boundary.to.z);
@@ -4534,40 +4536,37 @@ export function createMinecraftNavigation(
         return;
       }
       const mode = stepDy === 0 ? "walk" : stepDy > 0 ? "step" : "drop";
-      if (auth.placeItem !== undefined && !intent.allowedModes.includes(mode)) return;
-      const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
+      if (!intent.allowedModes.includes(mode)) return;
+      const key = `${fx},${fy},${fz}->${tx},${ty},${tz}`;
+      if (seen.has(key) || state.triedEditKeys.has(key)) return;
       const toCenter = vec(tx + 0.5, ty, tz + 0.5);
+      // Prefer a reported boundary and an orthogonal landing at comparable distances.
+      let score = (synthesized ? 0.1 : 0) + (stepDx + stepDz === 1 ? 0 : 0.75);
       if (intent.kind === "travel") {
         if (intent.target.position.y > fy + 0.25 && ty < fy) return;
-        // Never chew sideways or backward into perpendicular corridor walls.
-        // When |dy| is large (e.g. climbing a shaft 8+ blocks above), a 1-block
-        // horizontal step toward target.x/z shrinks 3D distance by < 0.1, so
-        // also accept clear horizontal progress without losing elevation.
         const currentDist = distance3d(fromCenter, intent.target.position);
         const nextDist = distance3d(toCenter, intent.target.position);
-        const currentHoriz = Math.hypot(
-          fromCenter.x - intent.target.position.x,
-          fromCenter.z - intent.target.position.z
-        );
-        const nextHoriz = Math.hypot(
-          toCenter.x - intent.target.position.x,
-          toCenter.z - intent.target.position.z
-        );
+        const currentHoriz = horizontalDistance(fromCenter, intent.target.position);
+        const nextHoriz = horizontalDistance(toCenter, intent.target.position);
         const improves3d = nextDist <= currentDist - 0.1;
         const improvesHorizWithoutDrop =
           ty >= fy && nextHoriz <= currentHoriz - 0.25 && nextDist < currentDist;
-        if (!improves3d && !improvesHorizWithoutDrop) return;
+        const climbingStep = stepDy === 1 && intent.target.position.y > fy + 0.75;
+        const switchback = climbingStep && nextHoriz <= Math.max(3, currentHoriz + 1.5);
+        if (!improves3d && !improvesHorizWithoutDrop && !switchback) return;
+        score += nextDist;
+        if (climbingStep && nextHoriz > currentHoriz) score += 0.25;
+        if (intent.target.position.y >= fy - 0.25 && ty < fy) score += 4;
       } else {
         const currentProj = project(intent.origin, intent.bearing, fromCenter);
         const nextProj = project(intent.origin, intent.bearing, toCenter);
         if (nextProj.along <= currentProj.along + 0.1) return;
         if (nextProj.lateral > intent.maxLateral + 0.5) return;
         if (intent.maxDescent !== null && intent.origin.y - ty > intent.maxDescent) return;
+        score += -nextProj.along + nextProj.lateral * 0.5 + Math.abs(stepDy) * 0.25;
       }
-      const key = `${fx},${fy},${fz}->${tx},${ty},${tz}`;
-      if (seen.has(key) || state.triedEditKeys.has(key)) return;
       seen.add(key);
-      candidates.push(boundary);
+      candidates.push({ boundary, key, score });
     };
 
     for (const boundary of search.boundaries) {
@@ -4582,69 +4581,33 @@ export function createMinecraftNavigation(
       pushCandidate(boundary);
     }
 
-    if (candidates.length === 0) {
-      const stepDirs: Array<readonly [number, number]> = [];
-      let desiredDy = 0;
-      if (intent.kind === "travel") {
-        const dx = intent.target.position.x - feet.x;
-        const dz = intent.target.position.z - feet.z;
-        const dy = intent.target.position.y - feet.y;
-        const sx = dx > 0.25 ? 1 : dx < -0.25 ? -1 : 0;
-        const sz = dz > 0.25 ? 1 : dz < -0.25 ? -1 : 0;
-        if (Math.abs(dx) >= Math.abs(dz)) {
-          if (sx !== 0) stepDirs.push([sx, 0]);
-          if (sz !== 0) stepDirs.push([0, sz]);
-        } else {
-          if (sz !== 0) stepDirs.push([0, sz]);
-          if (sx !== 0) stepDirs.push([sx, 0]);
-        }
-        desiredDy = dy > 0.75 ? 1 : dy < -0.75 ? -1 : 0;
-      } else {
-        const sx = intent.bearing.x > 0.2 ? 1 : intent.bearing.x < -0.2 ? -1 : 0;
-        const sz = intent.bearing.z > 0.2 ? 1 : intent.bearing.z < -0.2 ? -1 : 0;
-        if (sx !== 0) stepDirs.push([sx, 0]);
-        if (sz !== 0) stepDirs.push([0, sz]);
-      }
-      const dyOrder = desiredDy === 0 ? [0] : [desiredDy, 0];
-      for (const [sdx, sdz] of stepDirs) {
-        for (const sdy of dyOrder) {
-          pushCandidate(
-            Object.freeze({
-              kind: sdy > 0 ? "step" : sdy < 0 ? "drop" : "walk",
-              status: "BLOCKED",
-              reason: "blocked",
-              from: vec(fx + 0.5, fy, fz + 0.5),
-              to: vec(fx + sdx + 0.5, fy + sdy, fz + sdz + 0.5),
-              detail: "synthesized local blocked step toward goal",
-            })
-          );
-        }
+    const dx = intent.kind === "travel" ? intent.target.position.x - feet.x : intent.bearing.x;
+    const dz = intent.kind === "travel" ? intent.target.position.z - feet.z : intent.bearing.z;
+    const dy = intent.kind === "travel" ? intent.target.position.y - feet.y : 0;
+    const threshold = intent.kind === "travel" ? 0.25 : 0.2;
+    const heights = dy > 0.75 ? [1, 0] : dy < -0.75 ? [-1, 0] : [0];
+    for (const [sx, sz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+      const towardTarget = sx * dx + sz * dz > threshold;
+      for (const sy of heights) {
+        if (!towardTarget && sy !== 1) continue;
+        pushCandidate({
+          from: fromCenter,
+          to: vec(fromCenter.x + sx, fy + sy, fromCenter.z + sz),
+          status: "BLOCKED",
+          reason: "blocked",
+        }, true);
       }
     }
+    candidates.sort((left, right) => left.score - right.score);
 
-    if (candidates.length === 0) return false;
-
-    const scoreCandidate = (boundary: MinecraftRouteBoundary): number => {
+    let actionAttempts = 0;
+    let budgetStop: "maxActions" | "edit_budget_exhausted" | undefined;
+    // A rejected precheck only inspects a landing. A failed action still spends an attempt.
+    for (const { boundary, key } of candidates.slice(0, 6)) {
+      if (actionAttempts >= 2) break;
       const tx = Math.floor(boundary.to.x);
       const ty = Math.floor(boundary.to.y);
       const tz = Math.floor(boundary.to.z);
-      const orthoPenalty = Math.abs(tx - fx) + Math.abs(tz - fz) === 1 ? 0 : 0.75;
-      if (intent.kind === "travel") {
-        const descentPenalty = intent.target.position.y >= fy - 0.25 && ty < fy ? 4 : 0;
-        return distance3d(vec(tx + 0.5, ty, tz + 0.5), intent.target.position) + orthoPenalty + descentPenalty;
-      }
-      const proj = project(intent.origin, intent.bearing, vec(tx + 0.5, ty, tz + 0.5));
-      return -proj.along + proj.lateral * 0.5 + Math.abs(ty - fy) * 0.25 + orthoPenalty;
-    };
-    candidates.sort((left, right) => scoreCandidate(left) - scoreCandidate(right));
-
-    const maxAttempts = Math.min(2, candidates.length);
-    for (let index = 0; index < maxAttempts; index += 1) {
-      const boundary = candidates[index]!;
-      const tx = Math.floor(boundary.to.x);
-      const ty = Math.floor(boundary.to.y);
-      const tz = Math.floor(boundary.to.z);
-      const key = `${fx},${fy},${fz}->${tx},${ty},${tz}`;
       state.triedEditKeys.add(key);
 
       const remainingActions = state.limits.maxActions - state.used.actions;
@@ -4689,6 +4652,7 @@ export function createMinecraftNavigation(
         signal,
       });
 
+      if (outcome.actions.length > 0) actionAttempts += 1;
       state.actions.push(...outcome.actions);
       charge(state, { actions: outcome.actions.length });
       state.editsUsed += outcome.editsSpent;
@@ -4723,12 +4687,11 @@ export function createMinecraftNavigation(
         return true;
       }
       if (outcome.budgetExhausted) {
-        if (remainingActions < remainingEditCap) {
-          throw new NavigationStop("budget", "maxActions");
-        }
-        throw new NavigationStop("budget", "edit_budget_exhausted");
+        budgetStop = remainingActions < remainingEditCap ? "maxActions" : "edit_budget_exhausted";
+        if (effectiveEdits === 0) break;
       }
     }
+    if (budgetStop !== undefined) throw new NavigationStop("budget", budgetStop);
     return false;
   }
 

@@ -23,7 +23,7 @@ import type {
   MinecraftNavigationEditAuthorization,
 } from "../src/navigation/types.ts";
 import type { MinecraftActionResult } from "../src/actions/types.ts";
-import type { MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
+import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
 import {
   createMinecraftFootprintLedger,
   queryDeepestFootprints,
@@ -695,7 +695,7 @@ test("normalizeNavigationEditAuthorization validates fail-closed across valid an
   }
 });
 
-test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budget, inventory, and cancellation", async () => {
+test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budget, inventory, and cancellation", async (t) => {
   const feet = { x: 0.5, y: 64, z: 0.5 };
   const boundary = {
     kind: "walk" as const,
@@ -1141,6 +1141,49 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     bridgeItems: ["cobblestone"],
   });
   assert.ok(authBoth !== null && typeof authBoth === "object");
+  for (const row of [
+    {
+      label: "only digging is authorized", auth: authDig,
+      diagnostic: "missing floor support at (1,63,0) and place is not authorized",
+    },
+    {
+      label: "placement is unavailable", auth: authBoth, noPlacer: true,
+      diagnostic: "missing floor support at (1,63,0) and placeCell is unavailable",
+    },
+    {
+      label: "two digs and one placement exceed two edits", auth: authBoth, budget: 2, budgetExhausted: true,
+      diagnostic: "bridging floor after 2 dig(s) exceeds remaining edit budget (2)",
+    },
+    {
+      label: "the authorized material is missing", auth: authBoth, stock: "dirt",
+      diagnostic: "no authorized bridgeItems (cobblestone) available in inventory",
+    },
+    {
+      label: "the floor is out of reach", auth: authBoth, drop: true,
+      diagnostic: "bridge cell (1,62,0) is outside edit reach",
+    },
+  ]) {
+    await t.test(`rejects an obstructed gap before mining when ${row.label}`, async () => {
+      const toY = row.drop ? 63 : 64;
+      const env = makeBody(new Map([[`1,${toY},0`, "dirt"], [`1,${toY + 1},0`, "dirt"]]));
+      if (row.noPlacer) delete env.body.actions.placeCell;
+      const from = row.drop ? { ...feet, y: 64.99 } : feet;
+      const outcome = await attemptAuthorizedLocalEdit({
+        body: env.body,
+        snapshot: makeSnapshot(from, [{ name: row.stock ?? "cobblestone", count: 1 }]),
+        feet: from,
+        boundary: { status: "BLOCKED", reason: "blocked", from, to: { ...boundary.to, y: toY } },
+        auth: row.auth,
+        remainingEdits: row.budget ?? 4,
+      });
+      assert.deepEqual(env.mined, []);
+      assert.deepEqual(env.placed, []);
+      assert.deepEqual(outcome, {
+        applied: false, editsSpent: 0, actions: [], budgetExhausted: row.budgetExhausted ?? false,
+        diagnostic: row.diagnostic,
+      });
+    });
+  }
   const comboRes = makeBody(
     new Map([
       ["1,63,0", "air"],
@@ -1154,7 +1197,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     feet,
     boundary,
     auth: authBoth,
-    remainingEdits: 4,
+    remainingEdits: 3,
   });
   assert.equal(comboOut.applied, true);
   assert.equal(comboOut.editsSpent, 3);
@@ -1162,7 +1205,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
   assert.equal(comboRes.placed.length, 1);
 });
 
-test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized edits, and unblocks wall/gap when authorized", async () => {
+test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized edits, and unblocks wall/gap when authorized", async (t) => {
   const buildWorldMap = (overrides: ReadonlyMap<string, string>) => {
     const blocks = new Map<string, string>();
     for (let x = -2; x <= 6; x += 1) {
@@ -1193,7 +1236,7 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
       position: { x: 0.5, y: 64, z: 0.5 },
       solid: (x, y, z) => (world.get(`${x},${y},${z}`) ?? "air") !== "air",
     });
-    let mineCalls = 0;
+    const mined: MinecraftBlockPosition[] = [];
     let placeCalls = 0;
     let ingestedPlacements = 0;
     let obsTick = 1;
@@ -1244,7 +1287,7 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
       actions: {
         ...baseBody.actions,
         mineCell: async (req) => {
-          mineCalls += 1;
+          mined.push(req.position);
           world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
           await harness.observe([
             blockStateObservation(req.position, "air", {}, { observedAt: NAVIGATION_NOW + (obsTick += 1) }),
@@ -1275,9 +1318,141 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
       navigation,
       body,
       ingestedPlacements: () => ingestedPlacements,
-      counts: () => ({ mineCalls, placeCalls }),
+      mined,
+      counts: () => ({ mineCalls: mined.length, placeCalls }),
     };
   };
+
+  const makeLedge = (floorY: number) => {
+    const blocks = new Map<string, string>();
+    for (let x = -2; x <= 4; x++) {
+      for (let z = -2; z <= 2; z++) {
+        blocks.set(`${x},${floorY},${z}`, "stone");
+        for (let y = floorY + 1; y <= 63; y++) blocks.set(`${x},${y},${z}`, "air");
+        blocks.set(`${x},68,${z}`, "air");
+        blocks.set(`${x},69,${z}`, "air");
+      }
+    }
+    blocks.set("0,63,0", "stone");
+    return blocks;
+  };
+  const ledge = makeLedge(62);
+  for (const row of [
+    {
+      label: "travel climbs three steps past an unsupported drop",
+      blocks: [["1,64,0", "stone"], ["1,65,0", "dirt"], ["2,65,0", "stone"], ["3,66,0", "stone"]],
+      target: { x: 3.5, y: 67, z: 0.5 }, stop: "arrived", mined: [{ x: 1, y: 65, z: 0 }],
+    },
+    {
+      label: "exploration clears a walk past an unsupported drop",
+      blocks: [["1,63,0", "stone"], ["1,64,0", "dirt"], ["1,65,0", "dirt"], ["1,66,0", "bedrock"]],
+      stop: "distance_met", mined: [{ x: 1, y: 64, z: 0 }, { x: 1, y: 65, z: 0 }],
+    },
+    {
+      label: "travel leaves a disallowed drop untouched",
+      blocks: [["1,63,0", "dirt"], ["1,65,0", "bedrock"]],
+      target: { x: 2.5, y: 63, z: 0.5 }, stop: "unsupported_route", mined: [],
+    },
+  ] as const) {
+    await t.test(row.label, async (subtest) => {
+      const env = await makeWorldNav(new Map([...ledge, ...row.blocks]));
+      subtest.after(() => env.harness.dispose());
+      const request = {
+        delegationId: row.label, allowedModes: ["walk", "step", "jump"],
+        editAuthorization: { dig: true, maxEdits: 4 },
+      } as const;
+      const result = row.target !== undefined
+        ? await env.navigation.travelTo({ ...request, target: { kind: "feet", position: row.target } })
+        : await env.navigation.exploreToward({ ...request, direction: "E", distance: 1, maxLateral: 2 });
+      assert.equal(result.evidence.spatialSearchRuns[0]?.status, "UNSUPPORTED", result.summary);
+      assert.equal(result.stopReason, row.stop, result.summary);
+      assert.deepEqual(env.mined, row.mined, result.summary);
+      if (row.stop === "arrived") assert.deepEqual(result.lastPosition, row.target);
+    });
+  }
+
+  const shaft = makeLedge(60);
+  const sidePassage = [
+    ...Array.from({ length: 5 }, (_, x) => [`${x},64,-2`, "stone"] as const),
+    ["4,64,-1", "stone"], ["4,64,0", "stone"],
+  ] as const;
+  for (const row of [
+    {
+      label: "overhead target with no reported boundary",
+      target: { x: 0.5, y: 68, z: 0.5 }, emptyBoundaries: true,
+      blocks: [["-1,65,-1", "stone"], ["-1,66,0", "stone"], ["0,67,0", "stone"]],
+    },
+    {
+      label: "target beyond a reported air gap",
+      target: { x: 4.5, y: 65, z: 0.5 },
+      blocks: [...sidePassage, ["1,65,0", "dirt"]],
+    },
+    {
+      label: "one edit left and the reported step requires two",
+      target: { x: 4.5, y: 65, z: 0.5 },
+      blocks: [...sidePassage, ["1,64,0", "stone"], ["1,65,0", "dirt"], ["1,66,0", "dirt"]],
+    },
+  ] as const) {
+    await t.test(`travel takes a solid-floor switchback: ${row.label}`, async (subtest) => {
+      const env = await makeWorldNav(new Map([
+        ...shaft, ["0,64,-1", "stone"], ["0,65,-1", "dirt"], ...row.blocks,
+      ]));
+      subtest.after(() => env.harness.dispose());
+      const navigation = createMinecraftNavigation({
+        body: env.body, now: () => NAVIGATION_NOW,
+        spatial: {
+          ...env.harness.memory,
+          async searchRouteCandidate(request) {
+            const result = await env.harness.memory.searchRouteCandidate(request);
+            if (env.mined.length > 0) return result;
+            // A bounded search can omit the only editable landing from its reported boundaries.
+            return {
+              ...result,
+              boundaries: "emptyBoundaries" in row ? [] : [{
+                from: request.body.feet, to: { x: 1.5, y: 65, z: 0.5 }, status: "BLOCKED", reason: "blocked",
+              }],
+            };
+          },
+        },
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.label, target: { kind: "feet", position: row.target },
+        editAuthorization: { dig: true, maxEdits: 1 },
+      });
+      if ("emptyBoundaries" in row) {
+        assert.equal(result.evidence.spatialSearchRuns[0]?.status, "NO_PATH_IN_MEMORY", result.summary);
+      }
+      assert.equal(result.status, "ARRIVED", `${result.summary}\n${result.diagnostics.join("\n")}`);
+      assert.deepEqual(result.lastPosition, row.target);
+      assert.deepEqual(env.mined, [{ x: 0, y: 65, z: -1 }]);
+      assert.equal(env.counts().placeCalls, 0);
+    });
+  }
+
+  for (const [maxActions, expectedAttempts] of [[8, 2], [1, 1]] as const) {
+    await t.test(`failed digs count as action attempts with maxActions=${maxActions}`, async (subtest) => {
+      const walls = new Map(ledge);
+      for (const [x, z] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        walls.set(`${x},64,${z}`, "stone");
+        walls.set(`${x},65,${z}`, "dirt");
+      }
+      const env = await makeWorldNav(walls);
+      subtest.after(() => env.harness.dispose());
+      const attempts: MinecraftBlockPosition[] = [];
+      env.body.actions.mineCell = async ({ position }) => {
+        attempts.push(position);
+        return makeActionReceipt("mine_cell", "failed", "target_occluded");
+      };
+      const result = await env.navigation.travelTo({
+        delegationId: `failed-digs-${maxActions}`, target: { kind: "feet", position: { x: 0.5, y: 68, z: 0.5 } },
+        allowedModes: ["step"], editAuthorization: { dig: true, maxEdits: 4 }, budget: { maxActions },
+      });
+      assert.equal(attempts.length, expectedAttempts, result.summary);
+      assert.equal(result.budget.used.actions, expectedAttempts);
+      assert.equal(result.actions.filter(action => action.status === "failed").length, expectedAttempts);
+      if (maxActions === 1) assert.equal(result.stopReason, "maxActions", result.summary);
+    });
+  }
 
   // A. Open air corridor -> 0 edits even when editAuthorization is enabled
   {

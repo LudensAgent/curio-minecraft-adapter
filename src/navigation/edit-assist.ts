@@ -2,11 +2,9 @@
  * Bounded, caller-authorized local obstacle clearance and bridging assistance
  * for `move.travel_to` and `move.explore_toward`.
  *
- * Pure-voxel A* ALWAYS runs first so existing air corridors and dug tunnels are
- * reused with zero edits. Only when pure walking reaches a `BLOCKED` boundary
- * AND the caller explicitly authorized `dig` or `place` with a hard `maxEdits`
- * cap does this module perform bounded 1-step clearance or placement, verifying
- * fluid/container/unbreakable hazards fail-closed before every edit.
+ * Pure-voxel A* runs first so existing corridors can be reused without edits.
+ * When the search stalls, an explicitly authorized dig or placement can clear
+ * one adjacent landing within the caller's edit budget.
  */
 
 import type { MinecraftActionResult } from "../actions/types.ts";
@@ -426,6 +424,42 @@ export async function attemptAuthorizedLocalEdit(input: {
     (REPLACEABLE_BLOCKS.has(floorFact.block) && !FLUID_BLOCKS.has(floorFact.block)) ||
     (auth.placeItem === undefined && FLUID_BLOCKS.has(floorFact.block));
 
+  // Check that the landing can be supported before clearing its headroom.
+  let placeBridge: (() => Promise<MinecraftActionResult>) | undefined;
+  if (needsBridge) {
+    const noEdit = { applied: false, editsSpent: 0, actions: Object.freeze([]), budgetExhausted: false };
+    if (!auth.place || typeof body.actions.placeCell !== "function") {
+      const reason = auth.place ? "placeCell is unavailable" : "place is not authorized";
+      return Object.freeze({
+        ...noEdit, diagnostic: `missing floor support at (${tx},${ty - 1},${tz}) and ${reason}`,
+      });
+    }
+    if (digTargets.length + 1 > remainingEdits) {
+      return Object.freeze({
+        ...noEdit, budgetExhausted: true,
+        diagnostic: `bridging floor after ${digTargets.length} dig(s) exceeds remaining edit budget (${remainingEdits})`,
+      });
+    }
+    if (cellDistanceFromEye(feet, toFloor) > MAX_EDIT_REACH_BLOCKS) {
+      return Object.freeze({
+        ...noEdit, diagnostic: `bridge cell (${toFloor.x},${toFloor.y},${toFloor.z}) is outside edit reach`,
+      });
+    }
+    const inv = inventoryCounts(snapshot);
+    const item = auth.bridgeItems.find((name) => (inv?.get(name) ?? 0) > 0);
+    if (item === undefined) {
+      return Object.freeze({
+        ...noEdit, diagnostic: `no authorized bridgeItems (${auth.bridgeItems.join(", ")}) available in inventory`,
+      });
+    }
+    placeBridge = body.actions.placeCell.bind(body.actions, {
+      position: toFloor,
+      item,
+      sneak: true,
+      ...(signal === undefined ? {} : { signal }),
+    });
+  }
+
   const actions: MinecraftActionResult[] = [];
   let editsSpent = 0;
   const isAborted = (): boolean => signal?.aborted === true;
@@ -550,7 +584,7 @@ export async function attemptAuthorizedLocalEdit(input: {
   }
 
   // 3. Try authorized bridging if floor is missing (standalone or right after wall clearance).
-  if (needsBridge) {
+  if (placeBridge !== undefined) {
     if (isAborted()) {
       return Object.freeze({
         applied: editsSpent > 0,
@@ -560,51 +594,8 @@ export async function attemptAuthorizedLocalEdit(input: {
         diagnostic: "cancelled before authorized bridge",
       });
     }
-    if (remainingEdits - editsSpent <= 0) {
-      return Object.freeze({
-        applied: editsSpent > 0,
-        editsSpent,
-        actions: Object.freeze(actions),
-        budgetExhausted: true,
-        diagnostic: `bridging floor after ${editsSpent} dig(s) exceeds remaining edit budget (${remainingEdits})`,
-      });
-    }
-    if (!auth.place || typeof body.actions.placeCell !== "function") {
-      return Object.freeze({
-        applied: editsSpent > 0,
-        editsSpent,
-        actions: Object.freeze(actions),
-        budgetExhausted: false,
-        diagnostic: `missing floor support at (${tx},${ty - 1},${tz}) and place is not authorized`,
-      });
-    }
-    if (cellDistanceFromEye(feet, toFloor) > MAX_EDIT_REACH_BLOCKS) {
-      return Object.freeze({
-        applied: editsSpent > 0,
-        editsSpent,
-        actions: Object.freeze(actions),
-        budgetExhausted: false,
-        diagnostic: `bridge cell (${toFloor.x},${toFloor.y},${toFloor.z}) is outside edit reach`,
-      });
-    }
-    const inv = inventoryCounts(snapshot);
-    const chosenItem = auth.bridgeItems.find((item) => (inv?.get(item) ?? 0) > 0);
-    if (chosenItem === undefined) {
-      return Object.freeze({
-        applied: editsSpent > 0,
-        editsSpent,
-        actions: Object.freeze(actions),
-        budgetExhausted: false,
-        diagnostic: `no authorized bridgeItems (${auth.bridgeItems.join(", ")}) available in inventory`,
-      });
-    }
     // B05 resolves a visible, in-reach adjacent face before any placement write.
-    const receipt = await body.actions.placeCell({
-      position: toFloor,
-      item: chosenItem,
-      sneak: true,
-      ...(signal === undefined ? {} : { signal }),
-    });
+    const receipt = await placeBridge();
     actions.push(receipt);
     const completed = receipt.status === "completed";
     if (completed) editsSpent += 1;
