@@ -227,6 +227,59 @@ test("descend lands only after measuring the requested support and feet cell", a
   assert.equal(result.landingCell?.y, 62);
 });
 
+test("descend checks observed entry headroom before dispatching movement", async (t) => {
+  const target = { x: -169, y: 12, z: -50 };
+  const cases = [
+    {
+      label: "one-block drop into stone",
+      startY: 13, entryY: 14, block: "stone",
+      reason: "landing_body_blocked", evidence: /\(-169,14,-50\)=stone/,
+    },
+    {
+      label: "multi-block drop with an intermediate stone block",
+      startY: 15, entryY: 15, block: "stone",
+      reason: "landing_body_blocked", evidence: /\(-169,15,-50\)=stone/,
+    },
+    {
+      label: "lava in the entry headroom",
+      startY: 13, entryY: 14, block: "lava",
+      reason: "landing_in_lava", evidence: /\(-169,14,-50\)=lava/,
+    },
+    { label: "air in the entry headroom", startY: 13, entryY: 14, block: "air" },
+    { label: "unobserved entry headroom", startY: 13, entryY: 14, block: null },
+  ];
+
+  for (const { label, startY, entryY, block, reason, evidence } of cases) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({
+        position: { x: -169.3, y: startY, z: -49.6 },
+        blockAt: (x, y, z) => {
+          if (x !== target.x || z !== target.z) return "air";
+          if (y === 11) return "stone";
+          return y === entryY ? block : "air";
+        },
+        press: (keys, _duration, state) => {
+          if (reason !== undefined || keys.forward !== true) return;
+          state.position = { x: -168.5, y: 12, z: -49.5 };
+          state.onGround = true;
+        },
+      });
+      const result = await capabilities(body).descend({ target, maxDrop: 3 });
+
+      if (evidence !== undefined) {
+        assert.equal(result.status, "blocked", result.summary);
+        assert.equal(result.stopReason, reason);
+        assert.match(result.summary, evidence);
+        assert.deepEqual(body.calls, []);
+      } else {
+        assert.equal(result.status, "completed", result.summary);
+        assert.deepEqual(result.landingCell, target);
+        assert.deepEqual(body.calls, ["look", "press:forward"]);
+      }
+    });
+  }
+});
+
 test("descend rejects an over-budget drop and refuses a directly-below target", async () => {
   const body = createCapabilityBody({ position: { x: 0.5, y: 64, z: 0.5 } });
   const overBudget = await capabilities(body).descend({

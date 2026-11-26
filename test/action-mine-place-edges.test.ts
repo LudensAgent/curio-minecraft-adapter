@@ -365,7 +365,6 @@ test("pillar_step rejects adjacent corner ceiling overhang before jumping", asyn
       block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
       block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty" }),
       block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty" }),
-      // Adjacent corner ceiling at (1, 66, 0) clipped by +-0.28 hitbox from x=0.85.
       block("diorite", { x: 1, y: 66, z: 0 }),
     ],
     items: [{ name: "cobblestone", count: 8, slot: 36 }],
@@ -382,4 +381,64 @@ test("pillar_step rejects adjacent corner ceiling overhang before jumping", asyn
   assert.match(result.summary, /headroom corner \(1,66,0\) is blocked by diorite/);
   assert.equal(methods(bot).includes("placeBlock"), false);
   await adapter.shutdown();
+});
+
+test("pillar_step rejects a flush ceiling edge before dispatching a jump or placement", async (t) => {
+  const transport = createActionTransport({
+    position: { x: 0.7, y: 64, z: 0.5 },
+    blocks: [
+      block("stone", { x: 0, y: 63, z: 0 }),
+      block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
+      block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty" }),
+      block("diorite", { x: 1, y: 66, z: 0 }),
+    ],
+    items: [{ name: "cobblestone", count: 8, slot: 36 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  assert.ok(adapter.actions.pillarStep);
+  const result = await adapter.actions.pillarStep({ item: "cobblestone", inventorySlot: 36 });
+
+  assert.equal(result.status, "rejected");
+  assert.equal(result.stopReason, "headroom_blocked");
+  assert.match(result.summary, /headroom corner \(1,66,0\) is blocked by diorite/);
+  assert.equal(methods(bot).includes("placeBlock"), false);
+  assert.equal(bot.calls.some(({ method, args }) => method === "setControlState" && args[0] === "jump"), false);
+});
+
+test("pillar_step reports the highest observed feet position and nearby ceiling after a short jump", async (t) => {
+  const transport = createActionTransport({
+    position: { x: 0.6, y: 64, z: 0.5 },
+    blocks: [
+      block("stone", { x: 0, y: 63, z: 0 }),
+      block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
+      block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty" }),
+      block("diorite", { x: 1, y: 66, z: 0 }),
+    ],
+    items: [{ name: "cobblestone", count: 8, slot: 36 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  const setControlState = bot.setControlState.bind(bot);
+  const jumpHeights = [64.82, 64.54];
+  bot.setControlState = (control, pressed) => {
+    const wasPressed = bot.getControlState(control);
+    setControlState(control, pressed);
+    if (control === "jump" && pressed !== wasPressed) {
+      bot.setPosition(0.6, pressed ? (jumpHeights.shift() ?? 64) : 64, 0.5);
+    }
+  };
+
+  assert.ok(adapter.actions.pillarStep);
+  const result = await adapter.actions.pillarStep({ item: "cobblestone", inventorySlot: 36 });
+
+  assert.equal(result.status, "failed");
+  assert.equal(result.stopReason, "jump_clearance_not_reached");
+  assert.equal(
+    result.summary,
+    "pillar_step could not reach jump apex above 0,64,0 (maxY=64.82, need >= 65.03; nearby solid ceiling at y=66: 1,66,0=diorite)"
+  );
+  assert.equal(methods(bot).includes("placeBlock"), false);
 });

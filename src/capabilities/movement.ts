@@ -644,6 +644,29 @@ export async function descend(
         before
       );
     }
+    const entryHeadTopY = Math.floor(start.y) + 1;
+    for (let y = target.y + 2; y <= entryHeadTopY; y += 1) {
+      const entryCell = descendBlock(deps, { x: target.x, y, z: target.z });
+      if (entryCell.status !== "observed") continue;
+      if (isLavaBlock(entryCell)) {
+        return finish(
+          "blocked",
+          "landing_in_lava",
+          `the descent entry headroom (${target.x},${y},${target.z})=${entryCell.block ?? "unknown"} contains lava`,
+          { startPosition: start, position: start, onGround: onGroundOf(before) },
+          before
+        );
+      }
+      if (!isPassableBlock(entryCell)) {
+        return finish(
+          "blocked",
+          "landing_body_blocked",
+          `the descent entry headroom (${target.x},${y},${target.z})=${entryCell.block ?? "unknown"} is occupied by a solid block`,
+          { startPosition: start, position: start, onGround: onGroundOf(before) },
+          before
+        );
+      }
+    }
 
     const deadline = context.now() + maxDurationMs;
     const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);

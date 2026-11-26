@@ -3550,8 +3550,8 @@ export async function executePillarStep(
         : `headroom cell (${cellKey(headroom)}) is blocked by ${headroomName ?? "unknown"}; mine it before pillaring up`
     );
   }
-  for (const dx of [-0.28, 0.28]) {
-    for (const dz of [-0.28, 0.28]) {
+  for (const dx of [-0.305, 0.305]) {
+    for (const dz of [-0.305, 0.305]) {
       const cx = Math.floor(start.x + dx);
       const cz = Math.floor(start.z + dz);
       if (cx === headroom.x && cz === headroom.z) continue;
@@ -3598,6 +3598,7 @@ export async function executePillarStep(
   let sdkError: unknown = null;
   let placeInvoked = false;
   let apexReachedAny = false;
+  let maxObservedY = start.y;
   let after = readBlock(bot, feet);
   let end = selfPosition(bot);
   const lease = execution.acquireControls(["jump"]);
@@ -3653,6 +3654,7 @@ export async function executePillarStep(
         while (execution.now() < jumpDeadline) {
           execution.checkContext();
           const pos = selfPosition(bot);
+          if (pos !== null && pos.y > maxObservedY) maxObservedY = pos.y;
           // Wait until feet strictly clear the target cell top (feet.y + 1.0)
           // so the server does not reject placement for body overlap.
           if (pos !== null && pos.y >= feet.y + 1.03) {
@@ -3719,6 +3721,23 @@ export async function executePillarStep(
   const release = lease.release();
 
   if (interrupted === null && !apexReachedAny) {
+    const nearbyCeilingCells: string[] = [];
+    const seenCells = new Set([cellKey(headroom)]);
+    for (const dx of [-0.45, 0.45]) {
+      for (const dz of [-0.45, 0.45]) {
+        const cell = { x: Math.floor(start.x + dx), y: headroom.y, z: Math.floor(start.z + dz) };
+        const key = cellKey(cell);
+        if (seenCells.has(key)) continue;
+        seenCells.add(key);
+        const read = readBlock(bot, cell);
+        if (read.status === "observed" && isSolid(read.block)) {
+          nearbyCeilingCells.push(`${key}=${blockNameOf(read.block) ?? "solid"}`);
+        }
+      }
+    }
+    const nearbyCeilingNote = nearbyCeilingCells.length > 0
+      ? `; nearby solid ceiling at y=${headroom.y}: ${nearbyCeilingCells.join(", ")}`
+      : "";
     return Object.freeze({
       status: "failed",
       sdkOutcome: "returned",
@@ -3730,7 +3749,7 @@ export async function executePillarStep(
       attribution: "not_observed",
       controlState: release,
       evidenceRefs: Object.freeze([`readback:${execution.actionId}:pillar_jump`]),
-      summary: `pillar_step could not reach jump apex above ${cellKey(feet)}`,
+      summary: `pillar_step could not reach jump apex above ${cellKey(feet)} (maxY=${maxObservedY.toFixed(2)}, need >= ${(feet.y + 1.03).toFixed(2)}${nearbyCeilingNote})`,
     });
   }
   after = readBlock(bot, feet);
