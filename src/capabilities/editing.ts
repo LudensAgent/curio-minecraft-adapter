@@ -12,7 +12,7 @@ import type {
   MinecraftBlockFace,
   MinecraftMoveDirection,
 } from "../actions/types.ts";
-import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
+import { isRecord, resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import type {
@@ -2878,6 +2878,8 @@ export async function applyBuildBatch(
   const actions: ReturnType<typeof actionRef>[] = [];
   const diagnostics: string[] = [];
   const stepOutcomes: MinecraftBuildBatchStepOutcome[] = [];
+  const noHarvestHeldItems = new Set<string>();
+  let noHarvestCount = 0;
   let requestedSteps = 0;
 
   const finish = (
@@ -2891,7 +2893,9 @@ export async function applyBuildBatch(
     ...capabilityResultBase(context, {
       status,
       stopReason,
-      summary,
+      summary: noHarvestCount === 0
+        ? summary
+        : `${summary} (no-drop harvest: ${noHarvestCount} mine step(s) could not harvest with held ${[...noHarvestHeldItems].join(", ")}; pass tool: { item } on mine steps)`,
       beforeCaptureId: before?.captureId ?? null,
       afterCaptureId: after?.captureId ?? null,
       actions,
@@ -2938,6 +2942,11 @@ export async function applyBuildBatch(
       }
       const position = readPos(raw.position, `steps[${i}].position`);
       const kind = raw.kind;
+      if ((kind === "place" || kind === "use_item") && raw.tool !== undefined) {
+        throw new Error(
+          `steps[${i}] (kind="${kind}") does not accept tool; pass top-level item and optional inventorySlot instead`
+        );
+      }
       if (kind === "place") {
         const item = nonEmptyString(raw.item, `steps[${i}].item`);
         const inventorySlot =
@@ -2985,6 +2994,11 @@ export async function applyBuildBatch(
           ...(sneak === undefined ? {} : { sneak }),
         });
       } else if (kind === "mine") {
+        if (raw.item !== undefined || raw.inventorySlot !== undefined) {
+          throw new Error(
+            `steps[${i}] (kind="mine") does not accept top-level item/inventorySlot; pass tool: { item, inventorySlot? } instead`
+          );
+        }
         const expectedBlock =
           raw.expectedBlock === undefined
             ? undefined
@@ -3208,6 +3222,19 @@ export async function applyBuildBatch(
         aboveFact?.status === "observed" ? aboveFact.block : null;
 
       if (receipt.status === "completed") {
+        if (step.kind === "mine") {
+          for (const { kind, observed } of receipt.observedEffects ?? []) {
+            if (kind !== "block.harvest" || !isRecord(observed) || observed.canHarvest !== false) continue;
+            const heldItem = typeof observed.heldItem === "string" && observed.heldItem.length > 0
+              ? observed.heldItem
+              : "unknown item";
+            noHarvestCount += 1;
+            noHarvestHeldItems.add(heldItem);
+            const { x, y, z } = step.position;
+            diagnostics.push(`step[${i}] (mine@${x},${y},${z}) removed block without harvest drops (held=${heldItem})`);
+            break;
+          }
+        }
         stepOutcomes.push({
           index: i,
           kind: step.kind,

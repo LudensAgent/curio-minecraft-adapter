@@ -127,7 +127,7 @@ test("MINECRAFT_BLUEPRINT_CODEC round-trips a 16x16x8 (2,048-cell) building with
   assert.equal(interior?.expect, "empty");
 });
 
-test("applyBuildBatch executes explicit mine/place/use_item steps in order, skips alreadySatisfied, and stops on first blocker without unauthorized actions", async () => {
+test("applyBuildBatch validates and executes explicit mine/place/use_item steps without unauthorized actions", async (t) => {
   const world = new Map<string, string>([
     ["0,64,0", "tall_grass"],
     ["1,64,0", "cobblestone"], // already satisfied for place cobblestone
@@ -253,6 +253,100 @@ test("applyBuildBatch executes explicit mine/place/use_item steps in order, skip
   assert.equal(cancelled.status, "cancelled");
   assert.equal(cancelled.completedCount, 0);
   assert.deepEqual(calls, []);
+
+  const position = { x: 6, y: 64, z: 0 };
+  const mine = { kind: "mine", position } as const;
+  const firstMine = { kind: "mine", position: { x: 4, y: 64, z: 0 } } as const;
+  const invalidSteps = [
+    { label: "mine with top-level item", step: { ...mine, item: "stone_pickaxe" } },
+    { label: "mine with top-level inventorySlot", step: { ...mine, inventorySlot: 44 } },
+    { label: "mine with both top-level fields", step: { ...mine, item: "stone_pickaxe", inventorySlot: 44 } },
+    { label: "place with tool", step: { kind: "place", position, item: "dirt", tool: { item: "stone_pickaxe" } } },
+    { label: "use_item with tool", step: { kind: "use_item", position, item: "wooden_hoe", tool: { item: "stone_pickaxe" } } },
+  ] as const;
+
+  for (const { label, step } of invalidSteps) {
+    await t.test(label, async () => {
+      calls.length = 0;
+      world.set("4,64,0", "dirt");
+      world.set("6,64,0", "stone");
+      const result = await applyBuildBatch(deps, { steps: [firstMine, step] });
+      assert.deepEqual(calls, []);
+      assert.deepEqual(result.actions, []);
+      assert.equal(result.status, "rejected");
+      assert.equal(result.stopReason, "invalid_input");
+      const expected = step.kind === "mine"
+        ? 'steps[1] (kind="mine") does not accept top-level item/inventorySlot; pass tool: { item, inventorySlot? } instead'
+        : `steps[1] (kind="${step.kind}") does not accept tool; pass top-level item and optional inventorySlot instead`;
+      assert.equal(result.summary, expected);
+    });
+  }
+
+  const tool = { item: "stone_pickaxe", inventorySlot: 44 };
+  const harvestCases = [
+    { label: "explicit tool is forwarded", tool, noDrop: false, stopReason: null },
+    { label: "no-drop mine completes", tool: undefined, noDrop: true, stopReason: null },
+    { label: "no-drop evidence survives a blocker", tool: undefined, noDrop: true, stopReason: "out_of_reach" },
+    { label: "no-drop evidence survives cancellation", tool: undefined, noDrop: true, stopReason: "aborted" },
+    { label: "no-drop evidence survives timeout", tool: undefined, noDrop: true, stopReason: "timeout" },
+  ] as const;
+
+  for (const scenario of harvestCases) {
+    await t.test(scenario.label, async () => {
+      const controller = new AbortController();
+      let now = 1_000;
+      world.set("6,64,0", "stone");
+      const mineCalls: unknown[] = [];
+      const result = await applyBuildBatch({
+        now: () => now,
+        body: {
+          ...body,
+          actions: {
+            ...body.actions,
+            mineCell: async (request) => {
+              mineCalls.push(request.tool);
+              world.set("6,64,0", "air");
+              if (scenario.stopReason === "aborted") controller.abort();
+              if (scenario.stopReason === "timeout") now += 500;
+              return {
+                ...fakeReceipt("a-mine", "mine_cell", "completed"),
+                observedEffects: [{
+                  kind: "block.harvest",
+                  target: "6,64,0",
+                  observed: scenario.noDrop
+                    ? { canHarvest: false, heldItem: "torch" }
+                    : { canHarvest: true, heldItem: "stone_pickaxe" },
+                  source: "readback",
+                  observedAt: 1_010,
+                }],
+              };
+            },
+          },
+        },
+      }, {
+        steps: [
+          { ...mine, ...(scenario.tool === undefined ? {} : { tool: scenario.tool }) },
+          ...(scenario.stopReason === null ? [] : [{ ...firstMine, kind: "use_item" as const, item: "wooden_hoe" }]),
+        ],
+        signal: controller.signal,
+        maxDurationMs: 500,
+      });
+
+      assert.deepEqual(mineCalls, [scenario.tool]);
+      assert.equal(result.status, scenario.stopReason === null ? "completed" : "partial");
+      assert.equal(result.stopReason, scenario.stopReason);
+      assert.equal(result.completedCount, 1);
+      assert.equal(result.stepOutcomes[0]?.status, "completed");
+      const diagnostic = "step[0] (mine@6,64,0) removed block without harvest drops (held=torch)";
+      const summaryNote = " (no-drop harvest: 1 mine step(s) could not harvest with held torch; pass tool: { item } on mine steps)";
+      assert.equal(result.diagnostics.includes(diagnostic), scenario.noDrop);
+      assert.equal(result.summary.endsWith(summaryNote), scenario.noDrop);
+      if (!scenario.noDrop) {
+        assert.deepEqual(result.diagnostics, []);
+        assert.equal(result.summary, "build.apply_batch completed all 1/1 steps");
+      }
+    });
+  }
 });
 
 test("build.apply_batch derives lone support/face via shared helper and keeps explicit contract reach/descriptions", async () => {
