@@ -175,12 +175,25 @@ export function formatBlockLabelWithState(
       return `farmland(moisture=${moisture}/7${moisture === 0 ? ",dry" : ""})`;
     }
   }
+  if (name === "water" || name === "lava") {
+    const level = nonNegativeIntProperty(properties, "level");
+    if (level !== null && level <= 15) {
+      if (level === 0) return `${name}(source)`;
+      if (level <= 7) return `${name}(flowing,level=${level})`;
+      return `${name}(falling,level=${level})`;
+    }
+  }
   return name;
 }
 
 /** Returns true when a block name has state annotations formatted by `formatBlockLabelWithState`. */
 export function hasStateLabelAnnotation(name: string): boolean {
-  return name === "farmland" || CROP_MAX_AGE[name] !== undefined;
+  return (
+    name === "farmland" ||
+    name === "water" ||
+    name === "lava" ||
+    CROP_MAX_AGE[name] !== undefined
+  );
 }
 
 function rayClearToBlock(

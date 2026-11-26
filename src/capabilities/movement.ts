@@ -1587,6 +1587,43 @@ function isSolidCeilingAbove(
   );
 }
 
+function hasClimbableStepAheadInWater(
+  body: MinecraftCapabilityDependencies["body"],
+  position: MinecraftCapabilityVec3,
+  feetCell: MinecraftBlockPosition,
+  target: MinecraftCapabilityVec3
+): boolean {
+  const dx = target.x - position.x;
+  const dz = target.z - position.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.15) return false;
+  const aheadX = Math.floor(position.x + (dx / dist) * 0.65);
+  const aheadZ = Math.floor(position.z + (dz / dist) * 0.65);
+  if (aheadX === feetCell.x && aheadZ === feetCell.z) return false;
+  const facts = body.readBlocks([
+    { x: aheadX, y: feetCell.y, z: aheadZ },
+    { x: aheadX, y: feetCell.y + 1, z: aheadZ },
+    { x: aheadX, y: feetCell.y + 2, z: aheadZ },
+  ]).facts;
+  const stepFeet = facts[0];
+  const stepHead1 = facts[1];
+  const stepHead2 = facts[2];
+  return (
+    stepFeet !== undefined &&
+    stepFeet.status === "observed" &&
+    !isPassableBlock(stepFeet) &&
+    !isWaterBlock(stepFeet) &&
+    stepHead1 !== undefined &&
+    stepHead1.status === "observed" &&
+    (isPassableBlock(stepHead1) || isWaterBlock(stepHead1)) &&
+    !isLavaBlock(stepHead1) &&
+    stepHead2 !== undefined &&
+    stepHead2.status === "observed" &&
+    (isPassableBlock(stepHead2) || isWaterBlock(stepHead2)) &&
+    !isLavaBlock(stepHead2)
+  );
+}
+
 function isWallAheadInWater(
   body: MinecraftCapabilityDependencies["body"],
   position: MinecraftCapabilityVec3,
@@ -1882,10 +1919,15 @@ export async function swim(
           !isPassableBlock(headFact)
         ) {
           const nearbyHint = scanNearbySwimTargets(deps.body, start, "dry_shore");
+          const feetDryPassable =
+            isPassableBlock(feetFact) && !isWaterBlock(feetFact) && !isLavaBlock(feetFact);
+          const shoreMessage = feetDryPassable
+            ? `the target cell (${targetCell.x},${targetCell.y},${targetCell.z}) is ${feetFact.block ?? "air"}, but head cell (${targetCell.x},${targetCell.y + 1},${targetCell.z}) is blocked by ${headFact.block ?? "unknown"} (not a 2-high dry standing cell)${nearbyHint}`
+            : `the target cell is ${feetFact.block ?? "unknown"} and is not a dry standing cell${nearbyHint}`;
           return finish(
             "rejected",
             "target_not_dry_shore",
-            `the target cell is ${feetFact.block ?? "unknown"} and is not a dry standing cell${nearbyHint}`,
+            shoreMessage,
             { position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
               dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
               distanceToTarget: horizontalDistance(start, target) },
@@ -2169,7 +2211,9 @@ export async function swim(
             (target.y > lastPosition.y + 0.2 ||
               (request.mode === "dry_shore" &&
                 waterFeet &&
-                target.y >= lastPosition.y - 0.15))));
+                target.y >= lastPosition.y - 0.15) ||
+              (waterFeet &&
+                hasClimbableStepAheadInWater(deps.body, lastPosition, feetCell, target)))));
       const riseFirst =
         target !== null &&
         waterFeet &&

@@ -473,3 +473,246 @@ export function normalizeYaw(yaw: number): number {
   const twoPi = Math.PI * 2;
   return ((yaw + Math.PI) % twoPi + twoPi) % twoPi - Math.PI;
 }
+
+export type CellLookupState = "solid" | "non_solid" | "not_loaded";
+
+export type CellSealabilityResult =
+  | { readonly placeable: true }
+  | { readonly placeable: false; readonly reason: "unknown" }
+  | {
+      readonly placeable: false;
+      readonly reason:
+        | "body_overlap"
+        | "out_of_reach"
+        | "no_solid_support"
+        | "no_visible_face";
+    };
+
+const SEAL_FACE_SAMPLE_UV: readonly (readonly [number, number])[] = Object.freeze([
+  [0.5, 0.5],
+  [0.15, 0.15],
+  [0.15, 0.85],
+  [0.85, 0.15],
+  [0.85, 0.85],
+]);
+
+const SEAL_FACE_ORDER: readonly MinecraftBlockFace[] = Object.freeze([
+  "up",
+  "north",
+  "south",
+  "east",
+  "west",
+  "down",
+]);
+
+function isSealRayClear(
+  origin: MinecraftActionVec3,
+  targetPoint: MinecraftActionVec3,
+  targetCell: MinecraftBlockPosition,
+  lookup: (pos: MinecraftBlockPosition) => CellLookupState
+): boolean {
+  const dx = targetPoint.x - origin.x;
+  const dy = targetPoint.y - origin.y;
+  const dz = targetPoint.z - origin.z;
+  if (Math.hypot(dx, dy, dz) < 1e-6) return true;
+  let vx = Math.floor(origin.x);
+  let vy = Math.floor(origin.y);
+  let vz = Math.floor(origin.z);
+  const startX = vx;
+  const startY = vy;
+  const startZ = vz;
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+  const tDeltaX = stepX === 0 ? Infinity : Math.abs(1 / dx);
+  const tDeltaY = stepY === 0 ? Infinity : Math.abs(1 / dy);
+  const tDeltaZ = stepZ === 0 ? Infinity : Math.abs(1 / dz);
+  let tMaxX =
+    stepX > 0 ? (vx + 1 - origin.x) / dx : stepX < 0 ? (origin.x - vx) / -dx : Infinity;
+  let tMaxY =
+    stepY > 0 ? (vy + 1 - origin.y) / dy : stepY < 0 ? (origin.y - vy) / -dy : Infinity;
+  let tMaxZ =
+    stepZ > 0 ? (vz + 1 - origin.z) / dz : stepZ < 0 ? (origin.z - vz) / -dz : Infinity;
+
+  for (let step = 0; step < 32; step += 1) {
+    if (vx === targetCell.x && vy === targetCell.y && vz === targetCell.z) {
+      return true;
+    }
+    if (vx !== startX || vy !== startY || vz !== startZ) {
+      if (lookup({ x: vx, y: vy, z: vz }) === "solid") {
+        return false;
+      }
+    }
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    if (nextT > 1) return true;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      vx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      vy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      vz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+  }
+  return true;
+}
+
+/**
+ * Evaluates whether a solid block can be placed at `target` right now from the
+ * player's current `feet` and `eye` pose using the same reach, body-overlap,
+ * adjacent solid-support, and 5-sample DDA face-visibility rules as `placeCell`.
+ */
+export function evaluateCellSealability(
+  target: MinecraftBlockPosition,
+  feet: MinecraftActionVec3 | null,
+  eye: MinecraftActionVec3 | null,
+  readCell: (pos: MinecraftBlockPosition) => CellLookupState,
+  interactReach = 4.5
+): CellSealabilityResult {
+  if (
+    feet !== null &&
+    feet.x + 0.3 > target.x &&
+    feet.x - 0.3 < target.x + 1 &&
+    feet.y + 1.8 > target.y &&
+    feet.y < target.y + 1 &&
+    feet.z + 0.3 > target.z &&
+    feet.z - 0.3 < target.z + 1
+  ) {
+    return { placeable: false, reason: "body_overlap" };
+  }
+  if (
+    eye !== null &&
+    distance(eye, { x: target.x + 0.5, y: target.y + 0.5, z: target.z + 0.5 }) >
+      interactReach
+  ) {
+    return { placeable: false, reason: "out_of_reach" };
+  }
+  const cache = new Map<string, CellLookupState>();
+  const lookup = (pos: MinecraftBlockPosition): CellLookupState => {
+    const key = cellKey(pos);
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    const next = readCell(pos);
+    cache.set(key, next);
+    return next;
+  };
+
+  let foundSolid = false;
+  let foundUnloaded = false;
+  for (const candidateFace of SEAL_FACE_ORDER) {
+    const vec = FACE_VECTORS[candidateFace];
+    const support = {
+      x: target.x - vec.x,
+      y: target.y - vec.y,
+      z: target.z - vec.z,
+    };
+    const state = lookup(support);
+    if (state === "not_loaded") {
+      foundUnloaded = true;
+      continue;
+    }
+    if (state !== "solid") continue;
+    foundSolid = true;
+    if (eye === null) return { placeable: true };
+    const faceCenterX = support.x + 0.5 + 0.5 * vec.x;
+    const faceCenterY = support.y + 0.5 + 0.5 * vec.y;
+    const faceCenterZ = support.z + 0.5 + 0.5 * vec.z;
+    const signedDistance =
+      (eye.x - faceCenterX) * vec.x +
+      (eye.y - faceCenterY) * vec.y +
+      (eye.z - faceCenterZ) * vec.z;
+    if (signedDistance <= 1e-4) continue;
+    const eps = 0.01;
+    for (const [u, w] of SEAL_FACE_SAMPLE_UV) {
+      const point =
+        vec.x !== 0
+          ? {
+              x: support.x + (vec.x > 0 ? 1 + eps : -eps),
+              y: support.y + u,
+              z: support.z + w,
+            }
+          : vec.y !== 0
+            ? {
+                x: support.x + u,
+                y: support.y + (vec.y > 0 ? 1 + eps : -eps),
+                z: support.z + w,
+              }
+            : {
+                x: support.x + u,
+                y: support.y + w,
+                z: support.z + (vec.z > 0 ? 1 + eps : -eps),
+              };
+      if (isSealRayClear(eye, point, target, lookup)) {
+        return { placeable: true };
+      }
+    }
+  }
+  if (foundSolid) return { placeable: false, reason: "no_visible_face" };
+  if (foundUnloaded) return { placeable: false, reason: "unknown" };
+  return { placeable: false, reason: "no_solid_support" };
+}
+
+function describeSealBlocker(
+  reason: "body_overlap" | "out_of_reach" | "no_solid_support" | "no_visible_face"
+): string {
+  switch (reason) {
+    case "body_overlap":
+      return "overlaps player body";
+    case "out_of_reach":
+      return "is outside reach";
+    case "no_solid_support":
+      return "has no adjacent solid support";
+    case "no_visible_face":
+      return "has no visible support face from current eye";
+  }
+}
+
+/**
+ * Formats an honest, geometry-verified `block.place` diagnostic for exposed
+ * fluid without recommending targets that lack a visible support face or
+ * overlap the player's body.
+ */
+export function formatFluidSealHint(
+  breachPos: MinecraftBlockPosition,
+  fluidPos: MinecraftBlockPosition,
+  fluidName: string,
+  feet: MinecraftActionVec3 | null,
+  eye: MinecraftActionVec3 | null,
+  readCell: (pos: MinecraftBlockPosition) => CellLookupState
+): string {
+  const bpCoord = cellKey(breachPos);
+  const fpCoord = cellKey(fluidPos);
+  const bpCheck = evaluateCellSealability(breachPos, feet, eye, readCell);
+  const bpCanSeal = bpCheck.placeable || bpCheck.reason === "unknown";
+  const isReplaceableFluid = fluidName === "water" || fluidName === "lava";
+  if (!isReplaceableFluid) {
+    if (bpCanSeal) return `cell (${bpCoord}) can be sealed with block.place`;
+    return bpCheck.reason === "body_overlap"
+      ? `step clear of (${bpCoord}) before sealing (${bpCoord}) with block.place`
+      : `cell (${bpCoord}) ${describeSealBlocker(bpCheck.reason)}`;
+  }
+  const fpCheck = evaluateCellSealability(fluidPos, feet, eye, readCell);
+  const fpCanSeal = fpCheck.placeable || fpCheck.reason === "unknown";
+  if (bpCanSeal && fpCanSeal) {
+    return `cell (${bpCoord}) or replaceable ${fluidName} at (${fpCoord}) can be sealed with block.place`;
+  }
+  if (bpCanSeal && !fpCheck.placeable && fpCheck.reason !== "unknown") {
+    return `cell (${bpCoord}) can be sealed with block.place (${fluidName} cell (${fpCoord}) ${describeSealBlocker(fpCheck.reason)})`;
+  }
+  if (!bpCheck.placeable && bpCheck.reason !== "unknown" && fpCanSeal) {
+    return `replaceable ${fluidName} at (${fpCoord}) can be sealed with block.place (cell (${bpCoord}) ${describeSealBlocker(bpCheck.reason)})`;
+  }
+  const bpReason =
+    !bpCheck.placeable && bpCheck.reason !== "unknown"
+      ? describeSealBlocker(bpCheck.reason)
+      : "cannot be placed directly";
+  const fpReason =
+    !fpCheck.placeable && fpCheck.reason !== "unknown"
+      ? describeSealBlocker(fpCheck.reason)
+      : "cannot be placed directly";
+  return bpCheck.placeable === false && bpCheck.reason === "body_overlap"
+    ? `step clear of (${bpCoord}) before sealing (${bpCoord}) with block.place (${fluidName} cell (${fpCoord}) ${fpReason})`
+    : `neither (${bpCoord}) (${bpReason}) nor (${fpCoord}) (${fpReason}) has a directly clickable support face from current pose`;
+}

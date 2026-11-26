@@ -1203,3 +1203,169 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
     });
   }
 });
+
+test("excavate handles recessed cave water, concealed stairs_down water without X-ray, and exposed lava hints truthfully without auto-placing", async (t) => {
+  await t.test("recessed tunnel-wall water without visible support face only recommends sealing breach cell", async () => {
+    // Tunnel E from (0,64,0) breaching a flooded side cave (z >= 1, y <= 64 is water)
+    // capped by stone ceiling (1,65,1) and player-side wall (0,64,1), whose faces toward
+    // (1,64,1) both face away from eye (0.5,65.62,0.5) — matching 0145 #117/#118.
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      heldItem: { name: "iron_pickaxe", count: 1 },
+      slots: [
+        { name: "iron_pickaxe", count: 1, slot: 36 },
+        { name: "cobblestone", count: 16, slot: 37 },
+      ],
+      blockAt: (x, y, z) => {
+        if (x === 0 && z === 0 && (y === 64 || y === 65)) return "air";
+        if (x >= 1 && z >= 1 && y <= 64) return "water";
+        return "stone";
+      },
+    });
+    const res = await capabilities(body).excavate({
+      direction: "E",
+      mode: "tunnel",
+      length: 2,
+      authorization: { edit: true, maxActions: 8 },
+      tool: { item: "iron_pickaxe", inventorySlot: 36 },
+    });
+    assert.equal(res.status, "partial", res.summary);
+    assert.equal(res.stopReason, "exposed_fluid");
+    assert.match(res.summary, /cell \(1,64,0\) can be sealed with block\.place/);
+    assert.match(res.summary, /no visible support face/);
+    assert.doesNotMatch(res.summary, /or replaceable water at \(1,64,1\) can be sealed/);
+    assert.equal(body.calls.filter((c) => c.startsWith("place:")).length, 0);
+  });
+
+  await t.test("stairs_down does not X-ray buried water under solid stone; mines upper rock then stops at exposed_fluid", async () => {
+    // Player at (0.5,64,0.5) excavating stairs_down South:
+    // Step 1 column is (0,65,1) [stone], (0,64,1) [stone], (0,63,1) [water over (0,62,1) water].
+    // Before digging, (0,63,1) and (0,62,1) are completely buried beneath solid stone (0,64,1).
+    let walked = false;
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      heldItem: { name: "iron_pickaxe", count: 1 },
+      slots: [
+        { name: "iron_pickaxe", count: 1, slot: 36 },
+        { name: "cobblestone", count: 16, slot: 37 },
+      ],
+      blockAt: (x, y, z) => {
+        if (x === 0 && z === 0 && (y === 64 || y === 65)) return "air";
+        if (x === 0 && z === 1 && (y === 63 || y === 62)) return "water";
+        return "stone";
+      },
+    });
+    body.actions.walkWaypoints = async () => {
+      walked = true;
+      throw new Error("must not walk into uncovered water");
+    };
+    body.actions.moveStep = async () => {
+      walked = true;
+      throw new Error("must not step into uncovered water");
+    };
+    const res = await capabilities(body).excavate({
+      direction: "S",
+      mode: "stairs_down",
+      length: 2,
+      authorization: { edit: true, maxActions: 12 },
+      tool: { item: "iron_pickaxe", inventorySlot: 36 },
+    });
+    assert.equal(res.status, "partial", res.summary);
+    assert.equal(res.stopReason, "exposed_fluid");
+    assert.deepEqual(body.calls.filter((c) => c.startsWith("mine:")), [
+      "mine:0,65,1",
+      "mine:0,64,1",
+    ]);
+    assert.equal(walked, false);
+    assert.equal(body.calls.filter((c) => c.startsWith("place:")).length, 0);
+    assert.match(res.summary, /\(0,63,1\)/);
+  });
+
+  await t.test("already-exposed lava in tunnel reports liquid_in_cell without suggesting move.swim", async () => {
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blockAt: (x, y, z) =>
+        x === 1 && y === 64 && z === 0 ? "lava" : y <= 63 ? "stone" : "air",
+    });
+    const res = await capabilities(body).excavate({
+      direction: "E",
+      mode: "tunnel",
+      length: 1,
+      authorization: { edit: true },
+    });
+    assert.equal(res.status, "blocked");
+    assert.equal(res.stopReason, "liquid_in_cell");
+    assert.doesNotMatch(res.summary, /move\.swim/);
+  });
+});
+
+test("pillar only appends solid-footing swim note when ungrounded in water, not on headroom_blocked in 1-deep water", async (t) => {
+  for (const tc of [
+    {
+      name: "grounded in 1-deep water failing on headroom_blocked omits false footing note",
+      onGround: true,
+      stopReason: "headroom_blocked",
+      summary: "pillar_step rejected: solid stone at (0,66,0) blocks jump headroom",
+      expectFootingNote: false,
+    },
+    {
+      name: "floating ungrounded in water failing on not_grounded includes swim note",
+      onGround: false,
+      stopReason: "not_grounded",
+      summary: "pillar_step requires a grounded body",
+      expectFootingNote: true,
+    },
+  ]) {
+    await t.test(tc.name, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        onGround: tc.onGround,
+        inWater: true,
+        slots: [{ slot: 36, name: "cobblestone", count: 8 }],
+      });
+      body.actions.pillarStep = async () => ({
+        actionId: "pillar-1",
+        actionType: "pillar_step",
+        status: "rejected",
+        acceptedAt: 1,
+        startedAt: 1,
+        returnedAt: 1,
+        sourceEpoch: 3,
+        environmentRevision: "capability-env:3:overworld",
+        worldIdentity: "ludens:world",
+        worldGeneration: "generation-1",
+        ownerId: "owner-1",
+        dimension: "overworld",
+        target: {},
+        inputs: {},
+        sdkOutcome: "not_invoked",
+        observedOutcome: "not_observed",
+        stopReason: tc.stopReason,
+        expectedEffects: [],
+        observedEffects: [],
+        effectsKnown: true,
+        attribution: "not_observed",
+        beforeCaptureId: null,
+        afterCaptureId: null,
+        sourceEventIds: [],
+        eventSequences: [],
+        evidenceRefs: [],
+        resourceChanges: [],
+        controlState: null,
+        diagnostics: [],
+        summary: tc.summary,
+      });
+      const res = await capabilities(body).pillar({
+        item: "cobblestone",
+        steps: 1,
+        authorization: { edit: true },
+      });
+      assert.equal(res.stopReason, tc.stopReason);
+      assert.equal(
+        res.summary.includes("block.pillar requires solid footing"),
+        tc.expectFootingNote,
+        res.summary
+      );
+    });
+  }
+});

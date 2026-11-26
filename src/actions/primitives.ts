@@ -39,6 +39,7 @@ import {
   findEntity,
   findInventoryItem,
   findItemAtSlot,
+  formatFluidSealHint,
   handReadback,
   horizontalDistance,
   inventoryItems,
@@ -3036,10 +3037,18 @@ export async function executeMineCell(
         .map((entry) => `${entry.fluid} at (${cellKey(entry.pos)})`)
         .join(", ");
       const primary = exposedFluids[0]!;
-      const sealHint =
-        primary.fluid === "water" || primary.fluid === "lava"
-          ? `cell (${cellKey(position)}) or replaceable ${primary.fluid} at (${cellKey(primary.pos)}) can be sealed with block.place`
-          : `cell (${cellKey(position)}) can be sealed with block.place`;
+      const sealHint = formatFluidSealHint(
+        position,
+        primary.pos,
+        primary.fluid,
+        selfPosition(bot),
+        selfEyePosition(bot),
+        (pos) => {
+          const read = readBlock(bot, pos);
+          if (read.status !== "observed") return "not_loaded";
+          return isSolid(read.block) ? "solid" : "non_solid";
+        }
+      );
       exposedFluidNote = ` (exposed adjacent ${shown} — ${sealHint})`;
     }
   }
@@ -6730,6 +6739,19 @@ export async function executeRespawn(
         });
       }
       throw error;
+    }
+  }
+  if (respawned) {
+    const botRecord = bot as unknown as Record<string, unknown>;
+    if (typeof botRecord.oxygenLevel === "number") {
+      botRecord.oxygenLevel = 20;
+    }
+    if (
+      isRecord(bot.entity) &&
+      Array.isArray(bot.entity.metadata) &&
+      bot.entity.metadata[1] !== undefined
+    ) {
+      bot.entity.metadata[1] = 300;
     }
   }
   const position = selfPosition(bot);

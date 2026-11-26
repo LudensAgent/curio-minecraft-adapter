@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  evaluateCellSealability,
+  formatFluidSealHint,
+} from "../src/actions/targets.ts";
+import {
   block,
   createActionAdapter,
   createActionTransport,
@@ -468,6 +472,33 @@ test("mine_cell reports exposed adjacent water or lava factually without auto-pl
       await adapter.shutdown();
     });
   }
+
+  await t.test("recessed cave fluid with no visible support face is not falsely advertised as placeable", async () => {
+    const transport = createActionTransport({
+      blocks: [
+        block("stone", TARGET),
+        block("stone", { x: 2, y: 62, z: 0 }),
+        block("stone", { x: 2, y: 64, z: 0 }),
+        block("stone", { x: 2, y: 63, z: 1 }),
+        block("stone", { x: 2, y: 63, z: -1 }),
+        block("water", { x: 3, y: 63, z: 0 }),
+        block("water", { x: 3, y: 62, z: 0 }),
+        block("stone", { x: 3, y: 64, z: 0 }),
+        block("stone", { x: 4, y: 63, z: 0 }),
+        block("stone", { x: 3, y: 63, z: 1 }),
+        block("stone", { x: 3, y: 63, z: -1 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.mineCell({ position: TARGET });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(methods(bot).includes("placeBlock"), false);
+    assert.match(result.summary, /cell \(2,63,0\) can be sealed with block\.place/);
+    assert.match(result.summary, /no visible support face/);
+    assert.doesNotMatch(result.summary, /or replaceable water at \(3,63,0\) can be sealed/);
+    await adapter.shutdown();
+  });
 });
 
 test("mine_cell reports observed harvest-capable inventory tools on no-drop breaks without auto-equipping", async (t) => {
@@ -544,6 +575,95 @@ test("mine_cell reports observed harvest-capable inventory tools on no-drop brea
     assert.ok(harvestEffect, "expected block.harvest observed effect");
     assert.equal((harvestEffect.observed as { canHarvest?: boolean }).canHarvest, false);
     assert.equal((harvestEffect.observed as { heldItem?: string }).heldItem, "iron_shovel");
+    await adapter.shutdown();
+  });
+});
+
+test("evaluateCellSealability, formatFluidSealHint, and executeRespawn handle overlap, reach, support, and post-drown air_supply reset", async (t) => {
+  for (const tc of [
+    {
+      label: "body overlap on breach cell while fluid cell is clickable",
+      bp: { x: 0, y: 64, z: 0 },
+      fp: { x: 1, y: 64, z: 0 },
+      fluid: "water",
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      eye: { x: 0.5, y: 65.62, z: 0.5 },
+      cell: (p: { x: number; y: number; z: number }) =>
+        p.y === 63 ? ("solid" as const) : ("non_solid" as const),
+      expectMatch: /replaceable water at \(1,64,0\) can be sealed.*cell \(0,64,0\) overlaps player body/,
+    },
+    {
+      label: "body overlap on breach cell while fluid cell has no solid support",
+      bp: { x: 0, y: 64, z: 0 },
+      fp: { x: 1, y: 64, z: 0 },
+      fluid: "water",
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      eye: { x: 0.5, y: 65.62, z: 0.5 },
+      cell: () => "non_solid" as const,
+      expectMatch: /step clear of \(0,64,0\).*has no adjacent solid support/,
+    },
+    {
+      label: "both cells beyond reach",
+      bp: { x: 10, y: 64, z: 0 },
+      fp: { x: 11, y: 64, z: 0 },
+      fluid: "lava",
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      eye: { x: 0.5, y: 65.62, z: 0.5 },
+      cell: (p: { x: number; y: number; z: number }) =>
+        p.y === 63 ? ("solid" as const) : ("non_solid" as const),
+      expectMatch: /neither \(10,64,0\) \(is outside reach\) nor \(11,64,0\) \(is outside reach\)/,
+    },
+    {
+      label: "bubble_column with body overlap on breach cell",
+      bp: { x: 0, y: 64, z: 0 },
+      fp: { x: 1, y: 64, z: 0 },
+      fluid: "bubble_column",
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      eye: { x: 0.5, y: 65.62, z: 0.5 },
+      cell: () => "non_solid" as const,
+      expectMatch: /step clear of \(0,64,0\) before sealing/,
+    },
+    {
+      label: "null eye with solid support falls back to placeable",
+      bp: { x: 1, y: 64, z: 0 },
+      fp: { x: 2, y: 64, z: 0 },
+      fluid: "water",
+      feet: null,
+      eye: null,
+      cell: (p: { x: number; y: number; z: number }) =>
+        p.y === 63 ? ("solid" as const) : ("non_solid" as const),
+      expectMatch: /cell \(1,64,0\) or replaceable water at \(2,64,0\) can be sealed/,
+    },
+  ]) {
+    await t.test(tc.label, () => {
+      const hint = formatFluidSealHint(tc.bp, tc.fp, tc.fluid, tc.feet, tc.eye, tc.cell);
+      assert.match(hint, tc.expectMatch);
+      const check = evaluateCellSealability(tc.bp, tc.feet, tc.eye, tc.cell);
+      assert.equal(typeof check.placeable, "boolean");
+    });
+  }
+
+  await t.test("actions.respawn clears drowned entity.metadata[1] air_supply upon confirmed recovery", async () => {
+    const transport = createActionTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const metadata: unknown[] = [0, -20];
+    Object.assign(bot, {
+      health: 0,
+      isAlive: false,
+      oxygenLevel: 0,
+      respawn: () => {
+        Object.assign(bot, { health: 20, isAlive: true });
+      },
+      entity: {
+        ...bot.entity,
+        metadata,
+      },
+    });
+    const res = await adapter.actions.respawn!({});
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(metadata[1], 300);
+    assert.equal((bot as unknown as { oxygenLevel?: number }).oxygenLevel, 20);
     await adapter.shutdown();
   });
 });

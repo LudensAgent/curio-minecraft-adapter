@@ -919,6 +919,18 @@ function selfStatusSummaryObservation(
       }
     }
     if (inWaterObserved || solidWallCount >= 2) {
+      const selfHeadName = readName(bx, by + 1, bz);
+      if (
+        selfHeadName !== null &&
+        (inWaterObserved ||
+          (selfHeadName !== "air" &&
+            selfHeadName !== "cave_air" &&
+            selfHeadName !== "void_air"))
+      ) {
+        parts.push(
+          `head_block=${readAnnotatedLabel(selfHeadName, bx, by + 1, bz)}`
+        );
+      }
       if (feetAround.length > 0) {
         parts.push(`feet_around=[${feetAround.join(", ")}]`);
       }

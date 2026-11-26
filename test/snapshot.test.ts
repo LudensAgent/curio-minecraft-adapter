@@ -1286,3 +1286,71 @@ test("self.status_summary reports live oxygen on dry land as well as in water, a
     });
   }
 });
+
+test("self.status_summary annotates fluid source/flowing/falling level and reports head_block in water", async (t) => {
+  for (const tc of [
+    {
+      label: "1-deep flowing water on stair with source neighbor and air head_block",
+      blocks: new Map<string, { name: string; props?: Record<string, string | number> }>([
+        ["-1176,30,422", { name: "water", props: { level: "2" } }],
+        ["-1176,31,422", { name: "air" }],
+        ["-1175,30,422", { name: "water", props: { level: "0" } }],
+        ["-1176,29,422", { name: "stone" }],
+      ]),
+      expectIncludes: [
+        "feet_block=water(flowing,level=2)",
+        "head_block=air",
+        "E(-1175,30,422):water(source)",
+      ],
+    },
+    {
+      label: "2-deep submerged water with falling feet_block and source head_block",
+      blocks: new Map<string, { name: string; props?: Record<string, string | number> }>([
+        ["-1176,30,422", { name: "water", props: { level: 8 } }],
+        ["-1176,31,422", { name: "water", props: { level: 0 } }],
+        ["-1176,29,422", { name: "stone" }],
+      ]),
+      expectIncludes: [
+        "feet_block=water(falling,level=8)",
+        "head_block=water(source)",
+      ],
+    },
+  ]) {
+    await t.test(tc.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        oxygenLevel: 18,
+        blockAt: (pos: { x: number; y: number; z: number }) => {
+          const hit = tc.blocks.get(`${pos.x},${pos.y},${pos.z}`);
+          if (hit === undefined) return { name: "air", boundingBox: "empty" };
+          return {
+            name: hit.name,
+            boundingBox: hit.name === "stone" ? "block" : "empty",
+            ...(hit.props === undefined ? {} : { getProperties: () => ({ ...hit.props }) }),
+          };
+        },
+        entity: {
+          id: 1,
+          position: { x: -1175.5, y: 30, z: 422.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          isInWater: true,
+          eyeHeight: 1.62,
+          metadata: [0, 270],
+        },
+      });
+      const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      for (const expected of tc.expectIncludes) {
+        assert.equal(text.includes(expected), true, `${tc.label}: expected ${expected} in ${text}`);
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

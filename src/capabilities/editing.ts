@@ -12,7 +12,12 @@ import type {
   MinecraftBlockFace,
   MinecraftMoveDirection,
 } from "../actions/types.ts";
-import { isRecord, resolveOptionalSupportAndFace } from "../actions/targets.ts";
+import {
+  evaluateCellSealability,
+  formatFluidSealHint,
+  isRecord,
+  resolveOptionalSupportAndFace,
+} from "../actions/targets.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import type {
@@ -712,15 +717,40 @@ export async function excavate(
           }
         }
       }
-      for (let i = 0; i < columnFacts.length; i += 1) {
+      // When excavating stairs_down, columnCells[2] (cell.y) and support (cell.y - 1)
+      // lie beneath columnCells[1] (cell.y + 1) and behind the player's standing floor.
+      // When columnCells[1] is opaque solid rock, do not X-ray buried cells before digging;
+      // re-read and check them right after mining columnCells[1] physically uncovers them.
+      const lowerCellConcealed = isStairsDown && !isPassableBlock(columnFacts[1]!);
+      const preDigColumnCount = lowerCellConcealed
+        ? columnCells.length - 1
+        : columnCells.length;
+      const lookupBodyCell = (
+        pos: MinecraftBlockPosition
+      ): "solid" | "non_solid" | "not_loaded" => {
+        const fact = deps.body.readBlocks([pos]).facts[0];
+        if (fact === undefined || fact.status !== "observed") return "not_loaded";
+        return isSupportBlock(fact) ? "solid" : "non_solid";
+      };
+
+      for (let i = 0; i < preDigColumnCount; i += 1) {
         const fact = columnFacts[i]!;
         const pos = columnCells[i]!;
         if (fact.block !== null && LIQUID_BLOCKS.has(fact.block)) {
           await flushSpatial();
+          const sealCheck = evaluateCellSealability(pos, feet, eye, lookupBodyCell);
+          const canPlug =
+            (fact.block === "water" || fact.block === "lava") &&
+            (sealCheck.placeable || sealCheck.reason === "unknown");
+          const swimOpt =
+            fact.block === "water" ? " or traverse water with move.swim" : "";
+          const actionHint = canPlug
+            ? `plug (${pos.x},${pos.y},${pos.z}) with block.place${swimOpt}, or change excavation direction`
+            : `${fact.block === "water" ? "traverse water with move.swim or " : ""}change excavation direction`;
           return finish(
             blockStopStatus,
             "liquid_in_cell",
-            `cell (${pos.x},${pos.y},${pos.z}) is ${fact.block}; excavation stops (plug (${pos.x},${pos.y},${pos.z}) with block.place or traverse water with move.swim)`,
+            `cell (${pos.x},${pos.y},${pos.z}) is ${fact.block}; excavation stops (${actionHint})`,
             {
               startCell,
               planned: length,
@@ -780,85 +810,97 @@ export async function excavate(
             { startCell, planned: length, lastBlock }, current);
         }
       }
-      if (supportFact.status !== "observed") {
-        await flushSpatial();
-        return finish(blockStopStatus, "support_not_observed", "the cell below the target is not currently loaded", {
-          startCell, planned: length, lastBlock,
-        }, current);
-      }
       let needsFloorPlacement = false;
-      if (!isSupportBlock(supportFact)) {
-        const canPlaceFloor =
-          activeFloorBlock !== undefined &&
-          supportFact.block !== null &&
-          !LAVA_BLOCKS.has(supportFact.block) &&
-          BODY_PASSABLE.has(supportFact.block);
-        if (!canPlaceFloor) {
+      const evaluateStepSupport = async (
+        supFact: MinecraftBlockReadFact,
+        stopStatus: MinecraftCapabilityStatus,
+        snap: MinecraftObservationSnapshot | null
+      ): Promise<MinecraftExcavateResult | null> => {
+        if (supFact.status !== "observed") {
           await flushSpatial();
-          const hint =
-            request.floorBlock === undefined &&
-            supportFact.block !== null &&
-            !LAVA_BLOCKS.has(supportFact.block) &&
-            BODY_PASSABLE.has(supportFact.block)
-              ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
-              : "";
-          return finish(
-            blockStopStatus,
-            "support_missing",
-            `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has no observed solid support at (${support.x},${support.y},${support.z}) (observed: ${supportFact.block ?? "unknown"})${hint}`,
-            {
-              startCell, planned: length, lastBlock,
-            },
-            current
-          );
+          return finish(stopStatus, "support_not_observed", "the cell below the target is not currently loaded", {
+            startCell, planned: length, lastBlock,
+          }, snap);
         }
-        if (cells.length + floorBlocksPlaced >= maxActions) {
-          await flushSpatial();
-          return finish(
-            "partial",
-            "action_budget",
-            "excavate stopped at its action budget before placing floor support",
-            { startCell, planned: length, lastBlock },
-            current
+        if (!isSupportBlock(supFact)) {
+          const canPlaceFloor =
+            activeFloorBlock !== undefined &&
+            supFact.block !== null &&
+            !LAVA_BLOCKS.has(supFact.block) &&
+            BODY_PASSABLE.has(supFact.block);
+          if (!canPlaceFloor) {
+            await flushSpatial();
+            const hint =
+              request.floorBlock === undefined &&
+              supFact.block !== null &&
+              !LAVA_BLOCKS.has(supFact.block) &&
+              BODY_PASSABLE.has(supFact.block)
+                ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
+                : "";
+            return finish(
+              stopStatus,
+              "support_missing",
+              `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has no observed solid support at (${support.x},${support.y},${support.z}) (observed: ${supFact.block ?? "unknown"})${hint}`,
+              {
+                startCell, planned: length, lastBlock,
+              },
+              snap
+            );
+          }
+          if (cells.length + floorBlocksPlaced >= maxActions) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "action_budget",
+              "excavate stopped at its action budget before placing floor support",
+              { startCell, planned: length, lastBlock },
+              snap
+            );
+          }
+          if (
+            distance(eye, {
+              x: support.x + 0.5,
+              y: support.y + 0.5,
+              z: support.z + 0.5,
+            }) > EDIT_REACH
+          ) {
+            await flushSpatial();
+            return finish(
+              stopStatus,
+              "out_of_reach",
+              `floor support cell (${support.x},${support.y},${support.z}) is outside reach`,
+              { startCell, planned: length, lastBlock },
+              snap
+            );
+          }
+          const blockedBeforeFloor = dispatchBlocker(
+            context,
+            request.signal,
+            undefined,
+            actions.length > 0
           );
+          if (blockedBeforeFloor !== null) {
+            await flushSpatial();
+            return finish(
+              blockedBeforeFloor.status,
+              blockedBeforeFloor.stopReason,
+              "excavate stopped before clearing a step that needs floor support",
+              { startCell, planned: length, lastBlock },
+              snap
+            );
+          }
+          needsFloorPlacement = true;
         }
-        if (
-          distance(eye, {
-            x: support.x + 0.5,
-            y: support.y + 0.5,
-            z: support.z + 0.5,
-          }) > EDIT_REACH
-        ) {
-          await flushSpatial();
-          return finish(
-            blockStopStatus,
-            "out_of_reach",
-            `floor support cell (${support.x},${support.y},${support.z}) is outside reach`,
-            { startCell, planned: length, lastBlock },
-            current
-          );
-        }
-        const blockedBeforeFloor = dispatchBlocker(
-          context,
-          request.signal,
-          undefined,
-          actions.length > 0
-        );
-        if (blockedBeforeFloor !== null) {
-          await flushSpatial();
-          return finish(
-            blockedBeforeFloor.status,
-            blockedBeforeFloor.stopReason,
-            "excavate stopped before clearing a step that needs floor support",
-            { startCell, planned: length, lastBlock },
-            current
-          );
-        }
-        needsFloorPlacement = true;
+        return null;
+      };
+
+      if (!lowerCellConcealed) {
+        const supportStop = await evaluateStepSupport(supportFact, blockStopStatus, current);
+        if (supportStop !== null) return supportStop;
       }
 
       if (stopOnSet.size > 0) {
-        for (let i = 0; i < columnFacts.length; i += 1) {
+        for (let i = 0; i < preDigColumnCount; i += 1) {
           const fact = columnFacts[i]!;
           const pos = columnCells[i]!;
           if (fact.block !== null && stopOnSet.has(fact.block)) {
@@ -883,64 +925,76 @@ export async function excavate(
         readonly position: MinecraftBlockPosition;
         readonly fact: MinecraftBlockReadFact;
       }> = [];
-      for (let i = 0; i < columnCells.length; i += 1) {
+      for (let i = 0; i < preDigColumnCount; i += 1) {
         const fact = columnFacts[i]!;
         if (fact.block === null || !BODY_PASSABLE.has(fact.block)) {
           toMine.push({ position: columnCells[i]!, fact });
         }
       }
 
-      // Guard against bare-handed or under-tiered excavation of rock/ore blocks
-      // that yield no drops (e.g. iron_ore with wooden_pickaxe, diamond_ore with
-      // stone_pickaxe). Never auto-equip; report the factual harvest tier rule
-      // so the Agent chooses an appropriate tool.
-      if (toMine.length > 0) {
+      const checkHarvestTierStop = async (
+        entries: ReadonlyArray<{
+          readonly position: MinecraftBlockPosition;
+          readonly fact: MinecraftBlockReadFact;
+        }>,
+        snap: MinecraftObservationSnapshot
+      ): Promise<MinecraftExcavateResult | null> => {
+        if (entries.length === 0) return null;
         let effectiveToolName: string | null | undefined;
         if (activeTool !== undefined) {
           effectiveToolName = activeTool.item;
         } else if (displacedTool !== undefined) {
           effectiveToolName = displacedTool.name;
         } else {
-          const held = heldItemOf(current);
+          const held = heldItemOf(snap);
           if (held.known) effectiveToolName = held.item?.name ?? null;
         }
-        if (effectiveToolName !== undefined) {
-          for (const entry of toMine) {
-            const blockName = entry.fact.block;
-            if (blockName === null) continue;
-            const req = toolRequirementFor(blockName);
-            const hardNoPickaxe =
-              (req === null || req.toolClass === "none") &&
-              requiresPickaxeToHarvest(blockName) &&
-              (effectiveToolName === null ||
-                !effectiveToolName.endsWith("_pickaxe"));
-            const tierMismatch =
-              req !== null &&
-              req.toolClass === "pickaxe" &&
-              (effectiveToolName === null ||
-                !heldMatches(effectiveToolName, req));
-            if (hardNoPickaxe || tierMismatch) {
-              await flushSpatial();
-              const handLabel =
-                effectiveToolName === null ? "empty hand" : effectiveToolName;
-              const needLabel =
-                req !== null && req.toolClass === "pickaxe" && req.minimumTier !== "none"
-                  ? `${req.minimumTier} pickaxe or higher`
-                  : "a pickaxe";
-              return finish(
-                cells.length > 0 ? "partial" : "blocked",
-                "tool_required_for_harvest",
-                `excavate stopped before breaking ${blockName} at (${entry.position.x},${entry.position.y},${entry.position.z}) with ${handLabel}: ${blockName} requires ${needLabel} for item drops (breaking without one still breaks the block slowly with no drop) — pass tool: { item } (omit inventorySlot unless pinning a specific slot) or equip the required pickaxe for drops, or call block.mine directly if you intentionally want to break ${blockName} without drops`,
-                { startCell, planned: length, lastBlock: blockName },
-                current
-              );
-            }
+        if (effectiveToolName === undefined) return null;
+        for (const entry of entries) {
+          const blockName = entry.fact.block;
+          if (blockName === null) continue;
+          const req = toolRequirementFor(blockName);
+          const hardNoPickaxe =
+            (req === null || req.toolClass === "none") &&
+            requiresPickaxeToHarvest(blockName) &&
+            (effectiveToolName === null ||
+              !effectiveToolName.endsWith("_pickaxe"));
+          const tierMismatch =
+            req !== null &&
+            req.toolClass === "pickaxe" &&
+            (effectiveToolName === null ||
+              !heldMatches(effectiveToolName, req));
+          if (hardNoPickaxe || tierMismatch) {
+            await flushSpatial();
+            const handLabel =
+              effectiveToolName === null ? "empty hand" : effectiveToolName;
+            const needLabel =
+              req !== null && req.toolClass === "pickaxe" && req.minimumTier !== "none"
+                ? `${req.minimumTier} pickaxe or higher`
+                : "a pickaxe";
+            return finish(
+              cells.length > 0 ? "partial" : "blocked",
+              "tool_required_for_harvest",
+              `excavate stopped before breaking ${blockName} at (${entry.position.x},${entry.position.y},${entry.position.z}) with ${handLabel}: ${blockName} requires ${needLabel} for item drops (breaking without one still breaks the block slowly with no drop) — pass tool: { item } (omit inventorySlot unless pinning a specific slot) or equip the required pickaxe for drops, or call block.mine directly if you intentionally want to break ${blockName} without drops`,
+              { startCell, planned: length, lastBlock: blockName },
+              snap
+            );
           }
         }
-      }
+        return null;
+      };
+
+      // Guard against bare-handed or under-tiered excavation of rock/ore blocks
+      // that yield no drops (e.g. iron_ore with wooden_pickaxe, diamond_ore with
+      // stone_pickaxe). Never auto-equip; report the factual harvest tier rule
+      // so the Agent chooses an appropriate tool.
+      const preDigTierStop = await checkHarvestTierStop(toMine, current);
+      if (preDigTierStop !== null) return preDigTierStop;
 
       const minedThisStep: MinecraftBlockPosition[] = [];
-      for (const target of toMine) {
+      let revealedLowerCell = !lowerCellConcealed;
+      for (let mineIdx = 0; mineIdx < toMine.length; mineIdx += 1) {
+        const target = toMine[mineIdx]!;
         if (request.signal?.aborted) {
           await flushSpatial();
           return finish("cancelled", "aborted", "excavate was cancelled", {
@@ -1038,6 +1092,89 @@ export async function excavate(
         displacedTool = undefined;
         cells.push(target.position);
         minedThisStep.push(target.position);
+        if (
+          !revealedLowerCell &&
+          target.position.x === columnCells[1]!.x &&
+          target.position.y === columnCells[1]!.y &&
+          target.position.z === columnCells[1]!.z
+        ) {
+          revealedLowerCell = true;
+          const lowerPos = columnCells[2]!;
+          const revealedFacts = deps.body.readBlocks([lowerPos, support]).facts;
+          const lowerFact = revealedFacts[0]!;
+          supportFact = revealedFacts[1]!;
+          if (lowerFact.status !== "observed") {
+            await flushSpatial();
+            return finish("partial", "cell_not_observed", "the newly uncovered stair landing cell is not loaded", {
+              startCell, planned: length, lastBlock,
+            }, deps.body.captureSnapshot());
+          }
+          lastBlock = lowerFact.block;
+          if (lowerFact.block !== null && LIQUID_BLOCKS.has(lowerFact.block)) {
+            if (deps.spatial !== undefined) {
+              spatialCells.push(...minedThisStep, lowerPos);
+            }
+            await flushSpatial();
+            const stopSnap = deps.body.captureSnapshot();
+            const stopFeet = feetOf(stopSnap);
+            const posText =
+              stopFeet === null
+                ? ""
+                : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
+            const bp = target.position;
+            const sealHint = formatFluidSealHint(
+              bp,
+              lowerPos,
+              lowerFact.block,
+              stopFeet,
+              stopFeet === null ? null : { x: stopFeet.x, y: stopFeet.y + EYE_HEIGHT, z: stopFeet.z },
+              lookupBodyCell
+            );
+            return finish(
+              "partial",
+              "exposed_fluid",
+              `excavate stopped at step ${step}/${length}: mining (${bp.x},${bp.y},${bp.z}) exposed ${lowerFact.block} at (${lowerPos.x},${lowerPos.y},${lowerPos.z}) (${cells.length} block(s) mined${posText}; ${sealHint})`,
+              { startCell, planned: length, lastBlock: lowerFact.block },
+              stopSnap
+            );
+          }
+          if (lowerFact.block !== null && GRAVITY_BLOCKS.has(lowerFact.block)) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "gravity_block",
+              `cell (${lowerPos.x},${lowerPos.y},${lowerPos.z}) is ${lowerFact.block}; no collapse risk is taken (use block.mine on individual ${lowerFact.block} cells if you intentionally want to clear them)`,
+              { startCell, planned: length, lastBlock: lowerFact.block },
+              deps.body.captureSnapshot()
+            );
+          }
+          if (lowerFact.block !== null && stopOnSet.has(lowerFact.block)) {
+            const key = `${lowerPos.x},${lowerPos.y},${lowerPos.z}`;
+            if (!exposedByKey.has(key) && exposedByKey.size < 16) {
+              exposedByKey.set(key, Object.freeze({ block: lowerFact.block, position: lowerPos }));
+            }
+            await flushSpatial();
+            const stopSnap = deps.body.captureSnapshot();
+            const stopFeet = feetOf(stopSnap) ?? feet;
+            const label = formatExposedBlock({ block: lowerFact.block, position: lowerPos }, stopFeet);
+            return finish(
+              "partial",
+              "observed_stop_block",
+              `excavate stopped at step ${step}/${length}: observed requested stop block ${label} (${cells.length} block(s) mined; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)}))`,
+              { startCell, planned: length, lastBlock: lowerFact.block },
+              stopSnap
+            );
+          }
+          const postRevealSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const supportStop = await evaluateStepSupport(supportFact, "partial", postRevealSnap);
+          if (supportStop !== null) return supportStop;
+          if (lowerFact.block === null || !BODY_PASSABLE.has(lowerFact.block)) {
+            const lowerEntry = { position: lowerPos, fact: lowerFact };
+            const lowerTierStop = await checkHarvestTierStop([lowerEntry], postRevealSnap);
+            if (lowerTierStop !== null) return lowerTierStop;
+            toMine.push(lowerEntry);
+          }
+        }
       }
       // Clear occluding blocks while standing on the current support, then
       // place and verify the delegated floor before advancing.
@@ -1284,10 +1421,14 @@ export async function excavate(
             : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
         const bp = exposedFluid.breachPosition;
         const fp = exposedFluid.fluidPosition;
-        const sealHint =
-          exposedFluid.fluid === "water" || exposedFluid.fluid === "lava"
-            ? `cell (${bp.x},${bp.y},${bp.z}) or replaceable ${exposedFluid.fluid} at (${fp.x},${fp.y},${fp.z}) can be sealed with block.place`
-            : `cell (${bp.x},${bp.y},${bp.z}) can be sealed with block.place`;
+        const sealHint = formatFluidSealHint(
+          bp,
+          fp,
+          exposedFluid.fluid,
+          stopFeet,
+          stopFeet === null ? null : { x: stopFeet.x, y: stopFeet.y + EYE_HEIGHT, z: stopFeet.z },
+          lookupBodyCell
+        );
         return finish(
           "partial",
           "exposed_fluid",
@@ -2446,8 +2587,11 @@ export async function pillar(
             ? "partial"
             : mapActionReceiptStatus(receipt).status;
         const waterPillarNote =
-          booleanValue(lastSnap, "self.in_water") === true
-            ? '; note: player is currently in water — block.pillar requires solid footing; use move.swim (mode: "surface" | "dry_shore") to surface'
+          booleanValue(lastSnap, "self.in_water") === true &&
+          (booleanValue(lastSnap, "self.on_ground") === false ||
+            receipt.stopReason === "not_grounded" ||
+            receipt.stopReason === "support_not_solid")
+            ? '; note: player is floating in water — block.pillar requires solid footing; use move.swim (mode: "surface" | "dry_shore") to surface'
             : "";
         return finish(
           failStatus,

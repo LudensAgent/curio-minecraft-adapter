@@ -726,3 +726,67 @@ test("approach rewrites travel_to editAuthorization hint without authorizing dig
   );
   assert.equal(engageNav.requests[0]?.editAuthorization, undefined);
 });
+
+test("swim reports head-cell blocker on target_not_dry_shore and holds jump over wet stair steps even when target.y < start.y", async (t) => {
+  await t.test("dry_shore target with air feet but solid head cell explicitly reports blocked head cell", async () => {
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 62, z: 0.5 },
+      inWater: true,
+      blockAt: (x, y, z) => {
+        if (x === 3 && y === 62 && z === 0) return "air";
+        if (x === 3 && y === 63 && z === 0) return "stone";
+        if (y <= 61) return "stone";
+        return x <= 2 && y === 62 && z === 0 ? "water" : "air";
+      },
+    });
+    const res = await capabilities(body).swim({
+      mode: "dry_shore",
+      target: { x: 3.5, y: 62, z: 0.5 },
+    });
+    assert.equal(res.status, "rejected");
+    assert.equal(res.stopReason, "target_not_dry_shore");
+    assert.match(res.summary, /head cell \(3,63,0\) is blocked by stone/);
+  });
+
+  await t.test("swim holds forward+jump to climb a 1-block wet stair riser even when target.y < position.y", async () => {
+    const pressedKeys: string[] = [];
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 37, z: 0.5 },
+      inWater: true,
+      oxygen: 18,
+      blockAt: (x, y, z) => {
+        if (z !== 0) return y <= 36 ? "stone" : "air";
+        if (x === 0 && y === 37) return "water";
+        if (x === 0 && y <= 36) return "stone";
+        // 1-block wet stair riser at (1,37,0) with water/air headroom at y=38..39,
+        // leading to dry landing at (2,36,0) on (2,35,0)=stone.
+        if (x === 1 && y <= 37) return "stone";
+        if (x === 1 && y === 38) return "water";
+        if (x === 2 && y <= 35) return "stone";
+        return "air";
+      },
+      press: (keys, _duration, state) => {
+        pressedKeys.push(
+          Object.entries(keys)
+            .filter(([, v]) => v === true)
+            .map(([k]) => k)
+            .sort()
+            .join("+")
+        );
+        if (keys.forward && keys.jump) {
+          state.position = { x: 2.5, y: 36, z: 0.5 };
+          state.inWater = false;
+          state.onGround = true;
+        }
+      },
+    });
+    const res = await capabilities(body).swim({
+      mode: "dry_shore",
+      target: { x: 2.5, y: 36, z: 0.5 },
+      maxActions: 6,
+      maxDurationMs: 3000,
+    });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(pressedKeys.includes("forward+jump"), true, `expected forward+jump in ${pressedKeys.join(", ")}`);
+  });
+});
