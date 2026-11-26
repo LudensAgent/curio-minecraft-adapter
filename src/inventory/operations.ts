@@ -540,14 +540,13 @@ export function summarizeContainerSlots(
     .slice(0, MAX_CONTAINER_SUMMARY_SLOTS)
     .map((slot) => `w${slot.slot}:${slot.item.name} x${slot.item.count}`);
   const remaining = nonEmpty.length - shown.length;
-  const occupied =
+  const occupiedList =
     remaining > 0
-      ? `container slots: ${shown.join(", ")}, +${remaining} more`
-      : `container slots: ${shown.join(", ")}`;
-  if (emptySlots.length === 0) {
-    return `${occupied}; empty: none`;
-  }
-  return `${occupied}; empty: ${formatEmptySlotList(emptySlots)}`;
+      ? `${shown.join(", ")}, +${remaining} more`
+      : shown.join(", ");
+  const emptyPart =
+    emptySlots.length === 0 ? "empty: none" : `empty: ${formatEmptySlotList(emptySlots)}`;
+  return `container slots: ${emptyPart}; ${occupiedList}`;
 }
 
 // ------------------------------------------------------------------ transfer

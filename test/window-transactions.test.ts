@@ -1927,7 +1927,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         },
         expectedStopReason: "source_slot_empty",
         expectedPattern:
-          /\(container slots: w0:cobblestone x57, w1:cobblestone x54; empty: w2, w3, w4, w5, w6, w7, w8, w9 \(\+17 more\)\)$/,
+          /\(container slots: empty: w2, w3, w4, w5, w6, w7, w8, w9 \(\+17 more\); w0:cobblestone x57, w1:cobblestone x54\)$/,
       },
       {
         label: "source_item_mismatch reports actual container slots",
@@ -1944,7 +1944,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         },
         expectedStopReason: "source_item_mismatch",
         expectedPattern:
-          /\(container slots: w0:cobblestone x20; empty: w1, w2, w3, w4, w5, w6, w7, w8 \(\+18 more\)\)$/,
+          /\(container slots: empty: w1, w2, w3, w4, w5, w6, w7, w8 \(\+18 more\); w0:cobblestone x20\)$/,
       },
       {
         label: "completely empty chest reports empty with free range",
@@ -1971,7 +1971,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         },
         expectedStopReason: "source_slot_empty",
         expectedPattern:
-          /w15:cobblestone x16, \+2 more; empty: w18, w19, w20, w21, w22, w23, w24, w25 \(\+1 more\)\)$/,
+          /\(container slots: empty: w18, w19, w20, w21, w22, w23, w24, w25 \(\+1 more\); w0:cobblestone x1, .*w15:cobblestone x16, \+2 more\)$/,
       },
     ];
 
@@ -2029,7 +2029,7 @@ test("item.transfer includes bounded observed container slot summaries only when
     assert.equal(taken.status, "completed", taken.summary);
     assert.match(
       taken.summary,
-      /; container slots: w2:bread x3; empty: w0, w1, w3, w4, w5, w6, w7, w8 \(\+18 more\)$/
+      /; container slots: empty: w0, w1, w3, w4, w5, w6, w7, w8 \(\+18 more\); w2:bread x3$/
     );
 
     const emptied = await adapter.actions.transfer({
@@ -2074,14 +2074,30 @@ test("item.transfer includes bounded observed container slot summaries only when
       readonly expectedStopReason: string;
       readonly expectedEmptyFragment: string;
       readonly expectedOccupiedFragment: string;
+      readonly emptyClauseLimit?: number;
     }[] = [
+      {
+        label: "18 occupied slots leave the full empty-slot clause visible on destination_capacity",
+        containerSlots: Array.from({ length: 27 }, (_, slot) => {
+          if (slot >= 18) return null;
+          if (slot === 0) return item("cobblestone", 64, slot, 4);
+          return slot % 2 === 0
+            ? item("granite", 63, slot, 2)
+            : item("diorite", 63, slot, 3);
+        }),
+        destinationSlot: 0,
+        expectedStopReason: "destination_capacity",
+        expectedOccupiedFragment: "w15:diorite x63, +2 more",
+        expectedEmptyFragment: "empty: w18, w19, w20, w21, w22, w23, w24, w25 (+1 more)",
+        emptyClauseLimit: 240,
+      },
       {
         label: "partially filled chest (>8 empty) on destination_capacity",
         containerSlots: sparseSlots(),
         destinationSlot: 0,
         expectedStopReason: "destination_capacity",
         expectedOccupiedFragment: "w0:cobblestone x64",
-        expectedEmptyFragment: "; empty: w8, w9, w11, w13, w14, w15, w16, w17 (+9 more))",
+        expectedEmptyFragment: "empty: w8, w9, w11, w13, w14, w15, w16, w17 (+9 more)",
       },
       {
         label: "partially filled chest (>8 empty) on destination_mismatch",
@@ -2089,7 +2105,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         destinationSlot: 10,
         expectedStopReason: "destination_mismatch",
         expectedOccupiedFragment: "w10:oak_planks x16",
-        expectedEmptyFragment: "; empty: w8, w9, w11, w13, w14, w15, w16, w17 (+9 more))",
+        expectedEmptyFragment: "empty: w8, w9, w11, w13, w14, w15, w16, w17 (+9 more)",
       },
       {
         label: "partially filled chest (<=8 empty) omits (+N more)",
@@ -2097,7 +2113,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         destinationSlot: 0,
         expectedStopReason: "destination_capacity",
         expectedOccupiedFragment: "w15:cobblestone x64, +6 more",
-        expectedEmptyFragment: "; empty: w22, w23, w24, w25, w26)",
+        expectedEmptyFragment: "empty: w22, w23, w24, w25, w26",
       },
       {
         label: "full chest reports empty: none on destination_capacity",
@@ -2105,7 +2121,8 @@ test("item.transfer includes bounded observed container slot summaries only when
         destinationSlot: 0,
         expectedStopReason: "destination_capacity",
         expectedOccupiedFragment: "w15:dirt x64, +11 more",
-        expectedEmptyFragment: "; empty: none)",
+        expectedEmptyFragment: "empty: none",
+        emptyClauseLimit: 200,
       },
       {
         label: "full chest reports empty: none on destination_mismatch",
@@ -2113,7 +2130,8 @@ test("item.transfer includes bounded observed container slot summaries only when
         destinationSlot: 1,
         expectedStopReason: "destination_mismatch",
         expectedOccupiedFragment: "w15:dirt x64, +11 more",
-        expectedEmptyFragment: "; empty: none)",
+        expectedEmptyFragment: "empty: none",
+        emptyClauseLimit: 200,
       },
     ];
 
@@ -2138,8 +2156,10 @@ test("item.transfer includes bounded observed container slot summaries only when
         `${tc.label}: expected "${tc.expectedOccupiedFragment}" in "${result.summary}"`
       );
       assert.ok(
-        result.summary.endsWith(tc.expectedEmptyFragment),
-        `${tc.label}: expected suffix "${tc.expectedEmptyFragment}" in "${result.summary}"`
+        result.summary.slice(0, tc.emptyClauseLimit).includes(
+          `container slots: ${tc.expectedEmptyFragment}; w0:`
+        ),
+        `${tc.label}: expected "${tc.expectedEmptyFragment}" before w0 in "${result.summary}"`
       );
       assert.equal(
         bot.calls.filter((call) => call.method === "clickWindow").length,
@@ -2176,7 +2196,7 @@ test("item.transfer includes bounded observed container slot summaries only when
       stored.summary
     );
     assert.ok(
-      stored.summary.endsWith("; empty: w9, w11, w13, w14, w15, w16, w17, w18 (+8 more)"),
+      stored.summary.includes("container slots: empty: w9, w11, w13, w14, w15, w16, w17, w18 (+8 more); w0:"),
       stored.summary
     );
 
@@ -2190,7 +2210,7 @@ test("item.transfer includes bounded observed container slot summaries only when
     assert.equal(rejectedOpen.status, "rejected", rejectedOpen.summary);
     assert.equal(rejectedOpen.stopReason, "destination_capacity");
     assert.ok(
-      rejectedOpen.summary.endsWith("; empty: w9, w11, w13, w14, w15, w16, w17, w18 (+8 more))"),
+      rejectedOpen.summary.includes("container slots: empty: w9, w11, w13, w14, w15, w16, w17, w18 (+8 more); w0:"),
       rejectedOpen.summary
     );
     assert.equal(
