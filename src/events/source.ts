@@ -569,6 +569,19 @@ function summaryOf(facts: MinecraftEventFacts): string {
 }
 
 function payloadOf(facts: MinecraftEventFacts): unknown {
+  if (facts.type === "player.hurt") {
+    return { ...facts, cause: facts.damageType ?? null, entityId: facts.sourceEntityId };
+  }
+  if (facts.type === "player.health_changed") {
+    return {
+      ...facts,
+      ...(facts.damageType !== undefined ? { cause: facts.damageType } : {}),
+      ...(facts.damageSourceName !== undefined ? { sourceName: facts.damageSourceName } : {}),
+      ...(facts.damageSourceEntityId !== undefined
+        ? { sourceEntityId: facts.damageSourceEntityId, entityId: facts.damageSourceEntityId }
+        : {}),
+    };
+  }
   if (facts.type === "chat.message") {
     return { ...facts, text: bounded(facts.text, MAX_CHAT_CHARS) };
   }

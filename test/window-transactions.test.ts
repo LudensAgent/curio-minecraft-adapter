@@ -10,6 +10,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
 
@@ -410,6 +411,27 @@ test("craft rejects recipe selection before closing an open window", async (t) =
   }
 });
 
+test("craft reports each ingredient shortage in the authorized source slots", async (t) => {
+  const { adapter, bot } = await setup({
+    items: [item("stick", 1, 36, 101), item("coal", 2, 37, 111), item("stick", 8, 38, 101)],
+    recipes: [{ inShape: [[{ id: 111 }], [{ id: 101 }]], result: { id: 50, count: 4 } }],
+  });
+  t.after(() => adapter.shutdown());
+  bot.registry.itemsByName.torch = { id: 50 };
+  bot.registry.items[111] = { name: "coal" };
+  for (const coalName of ["coal", "item#111"]) {
+    if (coalName === "item#111") delete bot.registry.items[111];
+    const result = await adapter.actions.craft({
+      result: { name: "torch" },
+      executions: 3,
+      sourceSlots: [{ namespace: "player", slot: 36 }, { namespace: "player", slot: 37 }],
+    });
+    assert.equal(result.stopReason, "insufficient_material", result.summary);
+    assert.ok(result.summary.includes(`missing 1x ${coalName} (have 2, need 3), 2x stick (have 1, need 3) for torch`), result.summary);
+    assert.equal(result.sdkOutcome, "not_invoked");
+  }
+});
+
 test("furnace wait_output checks the physical minimum for the missing output", async (t) => {
   for (const [workstation, inOutput, timeoutMs, minimumMs, feasible] of [
     ["furnace", 0, 30_000, 150_000, false],
@@ -447,6 +469,119 @@ test("furnace wait_output checks the physical minimum for the missing output", a
       }
     });
   }
+});
+
+test("furnace output waits use the station rate and honor explicit short polls", async (t) => {
+  for (const [station, readyAt, defaultMs, secondsPerItem] of [
+    ["furnace", 50_000, 57_500, 10],
+    ["blast_furnace", 31_000, 32_500, 5],
+    ["smoker", 31_000, 32_500, 5],
+  ] as const) {
+    await t.test(station, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      const { adapter, bot } = await setup({ blocks: [block(station, FURNACE)] }, { now: () => Date.now() });
+      t.after(() => adapter.shutdown());
+      const target = { position: FURNACE, expectedBlock: station };
+      const waiting = adapter.actions.furnace({ ...target, steps: [{ kind: "wait_output", count: 5 }] });
+      await nextTurn();
+      t.mock.timers.tick(readyAt);
+      await nextTurn();
+      assert.ok(bot.currentWindow, `wait must stay open at ${readyAt}ms`);
+      bot.currentWindow.slots[2] = item("iron_ingot", 5, 2, 112);
+      t.mock.timers.tick(20);
+      const ready = await waiting;
+      assert.equal(ready.status, "completed", ready.summary);
+      assert.equal(ready.window?.after.slots.find((slot) => slot.slot === 2)?.item?.count, 5);
+
+      const polling = adapter.actions.furnace({
+        ...target,
+        steps: [{ kind: "wait_output", count: 5, timeoutMs: 25 }],
+      });
+      await nextTurn();
+      t.mock.timers.tick(25);
+      const poll = await polling;
+      assert.equal(poll.stopReason, "furnace_output_timeout", poll.summary);
+      assert.ok(poll.summary.includes(`${station} smelts ~1 item per ${secondsPerItem}s (pass timeoutMs >= ${defaultMs} for count=5)`), poll.summary);
+    });
+  }
+});
+
+test("a furnace action budgets for successive waits, including a count inferred from take_output", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { adapter, bot } = await setup({ blocks: [block("furnace", FURNACE)] }, { now: () => Date.now() });
+  t.after(() => adapter.shutdown());
+  const action = adapter.actions.furnace({
+    position: FURNACE,
+    steps: [
+      { kind: "wait_output" },
+      { kind: "take_output", count: 5 },
+      { kind: "wait_output", timeoutMs: 40_000 },
+    ],
+  });
+  await nextTurn();
+  t.mock.timers.tick(50_000);
+  await nextTurn();
+  assert.ok(bot.currentWindow, "the inferred five-item wait must still be active at 50s");
+  bot.currentWindow.slots[2] = item("iron_ingot", 5, 2, 112);
+  t.mock.timers.tick(20);
+  await nextTurn();
+  t.mock.timers.tick(35_000);
+  await nextTurn();
+  assert.ok(bot.currentWindow, "the second wait must still be active at 85s");
+  assert.equal(bot.currentWindow.slots[2], null, "the first five ingots were collected");
+  bot.currentWindow.slots[2] = item("iron_ingot", 1, 2, 112);
+  t.mock.timers.tick(20);
+  const result = await action;
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.window?.after.slots.find((slot) => slot.slot === 2)?.item?.count, 1);
+});
+
+test("furnace waits end at the explicit action deadline or the 120s cap", async (t) => {
+  for (const [label, timeoutMs, deadline] of [
+    ["caller deadline", 1_000, 1_000],
+    ["combined waits exceed the action cap", undefined, 120_000],
+  ] as const) {
+    await t.test(label, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      const { adapter, bot } = await setup({ blocks: [block("furnace", FURNACE)] }, { now: () => Date.now() });
+      t.after(() => adapter.shutdown());
+      const expectedStopAt = Date.now() + deadline;
+      const action = adapter.actions.furnace({
+        position: FURNACE, timeoutMs,
+        steps: [{ kind: "wait_output", timeoutMs: 100_000 }, { kind: "wait_output", count: 2, timeoutMs: 100_000 }],
+      });
+      await nextTurn();
+      t.mock.timers.tick(deadline / 2);
+      await nextTurn();
+      assert.ok(bot.currentWindow);
+      bot.currentWindow.slots[2] = item("iron_ingot", 1, 2, 112);
+      t.mock.timers.tick(20);
+      await nextTurn();
+      t.mock.timers.tick(deadline / 2 - 21);
+      await nextTurn();
+      assert.ok(bot.currentWindow, "the authorized wait can continue up to its deadline");
+      t.mock.timers.tick(1);
+      await nextTurn();
+      assert.equal(bot.currentWindow, null, "the action must stop at its deadline");
+      const result = await action;
+      assert.notEqual(result.status, "completed");
+      assert.equal(result.returnedAt, expectedStopAt);
+    });
+  }
+});
+
+test("an invalid wait_output timeout is rejected before opening the furnace", async (t) => {
+  const { adapter, bot } = await setup({ blocks: [block("furnace", FURNACE)] });
+  t.after(() => adapter.shutdown());
+  for (const timeoutMs of [0, 1.5, 120_001, NaN]) {
+    const result = await adapter.actions.furnace({
+      position: FURNACE, steps: [{ kind: "wait_output", timeoutMs }],
+    });
+    assert.equal(result.stopReason, "invalid_input", `timeoutMs=${timeoutMs}: ${result.summary}`);
+    assert.match(result.summary, /wait_output timeoutMs must be between 1 and 120000/);
+    assert.equal(result.sdkOutcome, "not_invoked");
+  }
+  assert.equal(bot.calls.some(({ method }) => method === "openBlock"), false);
 });
 
 test("furnace wait_output reports the stack blocking an explicit output request", async (t) => {
@@ -1207,6 +1342,7 @@ test("2x2 craft insufficient_material returns terminal rejected/failed (never un
   });
   assert.equal(cleanInsufficient.status, "rejected");
   assert.equal(cleanInsufficient.stopReason, "insufficient_material");
+  assert.match(cleanInsufficient.summary, /missing 2x oak_planks \(have 4, need 6\) for stick/);
 
   // 2) Stale 2x2 grid residue cleared before insufficient_material must still
   // return terminal failed (effectsKnown=true), never unresolved unknown.
@@ -1459,6 +1595,68 @@ test("furnace wait_output infers compatible take_output count while keeping expl
   assert.equal(mismatchedItem.stopReason, "furnace_output_mismatch");
 
   await adapter.shutdown();
+});
+
+test("station failures report nearby observations without opening or changing a target", async (t) => {
+  const wrong = { x: 2, y: 64, z: 0 };
+  const far = { x: 8, y: 64, z: 0 };
+  for (const [label, station, reason, nearby] of [
+    ["missing table", "crafting_table", "crafting_table_required", "close"],
+    ["wrong table", "crafting_table", "target_mismatch", "close"],
+    ["wrong chest", "chest", "target_mismatch", "close"],
+    ["overhead chest within eye radius", "chest", "target_mismatch", "overhead"],
+    ["chest outside search radius", "chest", "target_mismatch", "none"],
+    ["distant table", "crafting_table", "out_of_reach", "close"],
+    ["distant chest", "chest", "out_of_reach", "close"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("oak_planks", 1, 36, 100)],
+        blocks: [
+          block("air", wrong), block(station, far), block(station, { x: 5, y: 65, z: 5 }),
+          ...(nearby === "close"
+            ? [block(station, { x: 0, y: 63, z: 0 }), block(station, { x: 0, y: 65, z: 1 })]
+            : nearby === "overhead"
+              ? [block(station, { x: 0, y: 71, z: 0 })]
+              : []),
+        ],
+      });
+      t.after(() => adapter.shutdown());
+      const position = reason === "out_of_reach" ? far : wrong;
+      const tableRecipe = { inShape: [[{ id: 100 }]], result: { id: 101, count: 4 }, requiresTable: true };
+      bot.recipesFor = () => reason === "crafting_table_required" ? [] : [tableRecipe];
+      Object.assign(bot, { recipesAll: (_id: number, _meta: unknown, table: unknown) => table ? [tableRecipe] : [] });
+      const result = station === "chest"
+        ? await adapter.actions.transfer({
+            source: { namespace: "player", slot: 36 }, destination: { namespace: "window", slot: 0 },
+            count: 1, container: { position, expectedBlock: station },
+          })
+        : await adapter.actions.craft({
+            result: { name: "stick" }, executions: 1,
+            ...(reason === "crafting_table_required" ? {} : { table: { position, expectedBlock: station } }),
+          });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, reason);
+      if (reason === "crafting_table_required") {
+        assert.match(result.summary, /nearest observed crafting_table at \(0,65,1\), 1\.01m from eye/);
+      } else if (reason === "out_of_reach") {
+        assert.match(result.summary, /\(8,64,0\).*player feet (?:at )?\(0\.5,64,0\.5\).*8\.08m > 4\.5m/);
+      } else {
+        assert.match(result.summary, /air/);
+        assert.match(result.summary, /\(2,64,0\)/);
+        if (nearby === "close") {
+          assert.ok(result.summary.includes(`nearest observed ${station} within 6m is at (0,65,1) (1.01m from eye)`), result.summary);
+        } else if (nearby === "overhead") {
+          assert.ok(result.summary.includes(`nearest observed ${station} within 6m is at (0,71,0) (5.88m from eye)`), result.summary);
+        } else {
+          assert.doesNotMatch(result.summary, /nearest observed/);
+        }
+      }
+      assert.equal(result.sdkOutcome, "not_invoked");
+      assert.equal(bot.calls.some(({ method }) => method === "openBlock" || method === "clickWindow"), false);
+      assert.equal(bot.currentWindow, null);
+    });
+  }
 });
 
 test("out-of-reach container reports coordinates, eye distance, and 4.5-block reach limit", async () => {

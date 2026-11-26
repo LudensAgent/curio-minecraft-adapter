@@ -58,6 +58,7 @@ import {
   closeIfActive,
   CONTAINER_WINDOW_TYPES,
   cursorOccupiedMessage,
+  findNearestObservedStationBlock,
   itemMatchesConstraint,
   type MinecraftWindowContext,
   observedItemOf,
@@ -65,6 +66,7 @@ import {
   requireEmptyCursor,
   requireWindowTransaction,
   sameItemState,
+  stationMismatchHint,
   type WindowTransaction,
 } from "./window.ts";
 
@@ -78,7 +80,9 @@ export type MinecraftContainerFactSink = (
 ) => void;
 
 const MAX_TRANSFER_COUNT = 64;
+const DEFAULT_FURNACE_WAIT_MS = 30_000;
 const MAX_FURNACE_WAIT_MS = 120_000;
+const MINECRAFT_TICK_MS = 50;
 const MAX_TRADE_TIMES = 64;
 const MAX_CRAFT_EXECUTIONS = 16;
 
@@ -1829,9 +1833,13 @@ function chooseRecipe(
           bot.recipesAll(itemId, metadata, true)
         );
         if (withTable.length > 0 && withTable.every((shape) => shape.requiresTable)) {
+          const near = findNearestObservedStationBlock(bot, "crafting_table");
+          const hint = near === null
+            ? ""
+            : `; nearest observed crafting_table at (${near.x},${near.y},${near.z}), ${near.eyeDistance.toFixed(2)}m from eye`;
           reject(
             "crafting_table_required",
-            `${request.result.name} requires a 3x3 crafting_table; supply table: { position, expectedBlock: "crafting_table" }`
+            `${request.result.name} requires a 3x3 crafting_table; supply table: { position, expectedBlock: "crafting_table" }${hint}`
           );
         }
       }
@@ -1962,7 +1970,7 @@ export async function executeCraft(
         read.status === "observed" ? (blockNameOf(read.block) ?? "unknown") : read.status;
       reject(
         "target_mismatch",
-        `the crafting table block at (${request.table.position.x},${request.table.position.y},${request.table.position.z}) is ${actual}, expected ${request.table.expectedBlock}`
+        `the crafting table block at (${request.table.position.x},${request.table.position.y},${request.table.position.z}) is ${actual}, expected ${request.table.expectedBlock}${stationMismatchHint(bot, request.table)}`
       );
     }
     tableBlock = read.block;
@@ -2122,11 +2130,16 @@ export async function executeCraft(
         (neededById.get(ingredient.id) ?? 0) + ingredient.count * request.executions
       );
     }
-    for (const [ingredientId, needed] of neededById) {
+    const missing = [...neededById].flatMap(([ingredientId, needed]) => {
       const available = sources
         .filter((entry) => entry.item.type === ingredientId)
         .reduce((sum, entry) => sum + entry.item.count, 0);
-      if (available < needed) reject("insufficient_material", `missing ${needed - available} items for the recipe`);
+      if (available >= needed) return [];
+      const name = itemNameOfId(bot, ingredientId) ?? `item#${ingredientId}`;
+      return [`${needed - available}x ${name} (have ${available}, need ${needed})`];
+    });
+    if (missing.length > 0) {
+      reject("insufficient_material", `missing ${missing.join(", ")} for ${request.result.name}`);
     }
   } catch (error) {
     if (opened !== null && request.closeContainer !== false && transaction.cursor() === null) {
@@ -2434,6 +2447,43 @@ const FURNACE_TYPES: ReadonlySet<string> = new Set([
   "minecraft:smoker",
 ]);
 
+type FurnaceStep = MinecraftFurnaceActionRequest["steps"][number];
+
+function furnaceWaitTiming(
+  step: Extract<FurnaceStep, { kind: "wait_output" }>,
+  nextStep: FurnaceStep | undefined,
+  expectedBlock = "furnace"
+): {
+  readonly waitCount: number;
+  readonly smeltMs: number;
+  readonly defaultWaitTimeoutMs: number;
+  readonly waitTimeout: number;
+} {
+  const normalizedBlock = expectedBlock.replace(/^minecraft:/, "");
+  const nextCount =
+    nextStep?.kind === "take_output" &&
+    (step.item === undefined || nextStep.item === undefined || step.item.name === nextStep.item.name)
+      ? nextStep.count
+      : undefined;
+  const waitCount = step.count ?? nextCount ?? 1;
+  const smeltMs =
+    normalizedBlock === "blast_furnace" || normalizedBlock === "smoker" ? 5_000 : 10_000;
+  const defaultWaitTimeoutMs = Math.min(
+    MAX_FURNACE_WAIT_MS,
+    Math.max(DEFAULT_FURNACE_WAIT_MS, waitCount * (smeltMs + 500) + 5_000)
+  );
+  return { waitCount, smeltMs, defaultWaitTimeoutMs, waitTimeout: step.timeoutMs ?? defaultWaitTimeoutMs };
+}
+
+export function defaultFurnaceActionTimeoutMs(request: MinecraftFurnaceActionRequest): number {
+  // Allow time to open the window, transfer items and confirm the final state.
+  const budget = request.steps.reduce((sum, step, index) => {
+    if (step.kind !== "wait_output") return sum;
+    return sum + furnaceWaitTiming(step, request.steps[index + 1], request.expectedBlock).waitTimeout;
+  }, 5_000);
+  return budget > DEFAULT_FURNACE_WAIT_MS ? Math.min(MAX_FURNACE_WAIT_MS, budget) : DEFAULT_FURNACE_WAIT_MS;
+}
+
 export async function executeFurnace(
   execution: MinecraftActionExecution,
   request: MinecraftFurnaceActionRequest,
@@ -2450,18 +2500,12 @@ export async function executeFurnace(
   }
   if (request.steps.length === 0) reject("invalid_input", "at least one furnace step is required");
   for (const step of request.steps) {
-    if (step.kind === "wait_output") {
-      const waitTimeout = step.timeoutMs ?? 30_000;
-      if (
-        !Number.isInteger(waitTimeout) ||
-        waitTimeout < 1 ||
-        waitTimeout > MAX_FURNACE_WAIT_MS
-      ) {
-        reject(
-          "invalid_input",
-          `wait_output timeoutMs must be between 1 and ${MAX_FURNACE_WAIT_MS}`
-        );
-      }
+    if (
+      step.kind === "wait_output" &&
+      step.timeoutMs !== undefined &&
+      (!Number.isInteger(step.timeoutMs) || step.timeoutMs < 1 || step.timeoutMs > MAX_FURNACE_WAIT_MS)
+    ) {
+      reject("invalid_input", `wait_output timeoutMs must be between 1 and ${MAX_FURNACE_WAIT_MS}`);
     }
   }
   const bot = execution.bot;
@@ -2623,17 +2667,9 @@ export async function executeFurnace(
         if (step.kind === "put_input") outputBeforePutInput = previousOutput;
         placed.set(item.name, (placed.get(item.name) ?? 0) + step.count);
       } else if (step.kind === "wait_output") {
-        const waitTimeout = step.timeoutMs ?? 30_000;
-        const nextStep = request.steps[stepIndex + 1];
-        const waitCount =
-          step.count ??
-          (nextStep?.kind === "take_output" &&
-          nextStep.count !== undefined &&
-          (step.item === undefined ||
-            nextStep.item === undefined ||
-            step.item.name === nextStep.item.name)
-            ? nextStep.count
-            : 1);
+        const { waitCount, smeltMs, defaultWaitTimeoutMs, waitTimeout } = furnaceWaitTiming(
+          step, request.steps[stepIndex + 1], expectedBlock
+        );
         const outputIdentity = step.item === undefined ? undefined : { ...step.item, count: undefined };
         const outputIsOccupied = (output: MinecraftObservedItem | null | undefined): boolean => {
           if (output == null || outputIdentity === undefined || itemMatchesConstraint(output, outputIdentity)) {
@@ -2660,9 +2696,9 @@ export async function executeFurnace(
           // requires an exact final stack count. One smelt may be nearly done.
           const alreadyInOutput = isPreexistingOutput(output) ? 0 : (output?.count ?? 0);
           const needed = Math.max(0, waitCount - alreadyInOutput);
-          const smeltMs = expectedBlock === "furnace" ? 10_000 : 5_000;
           const minimumMs = (needed - 1) * smeltMs;
-          if (needed >= 2 && minimumMs > waitTimeout) {
+          // A sub-tick wait polls for server output already in flight.
+          if (waitTimeout >= MINECRAFT_TICK_MS && minimumMs > waitTimeout) {
             stopAtStep(
               "furnace_wait_too_short",
               `${expectedBlock} needs at least ${minimumMs}ms to smelt ${needed} additional items at ${smeltMs}ms/item, exceeding wait_output timeoutMs=${waitTimeout}. Finished output can be collected later with take_output.`
@@ -2693,9 +2729,15 @@ export async function executeFurnace(
             const contents = item === undefined ? "unreadable" : item === null ? "empty" : `${item.name} x${item.count}`;
             return `${slot}: ${contents}`;
           });
+          const rateGuidance = waitTimeout < defaultWaitTimeoutMs
+            ? `pass timeoutMs >= ${defaultWaitTimeoutMs} for count=${waitCount}`
+            : `max single wait_output timeoutMs is ${MAX_FURNACE_WAIT_MS}; wait in smaller batches`;
+          const rateNote = waitTimeout < waitCount * smeltMs
+            ? `; note: ${expectedBlock} smelts ~1 item per ${smeltMs / 1_000}s (${rateGuidance})`
+            : "";
           stopAtStep(
             "furnace_output_timeout",
-            `timed out waiting for furnace output (${slots.join(", ")}). A different item in window:2 blocks smelting and can be collected with { kind: "take_output" }.`
+            `timed out waiting for furnace output (${slots.join(", ")}). A different item in window:2 blocks smelting and can be collected with { kind: "take_output" }${rateNote}.`
           );
           break;
         }

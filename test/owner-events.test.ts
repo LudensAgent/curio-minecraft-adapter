@@ -3,7 +3,12 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 
 import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
-import { MINECRAFT_EVENT_TYPES, type MinecraftRawEvent } from "../src/events/source.ts";
+import {
+  createMinecraftEventSource,
+  MINECRAFT_EVENT_TYPES,
+  type MinecraftEventFacts,
+  type MinecraftRawEvent,
+} from "../src/events/source.ts";
 import { readMinecraftVisibilitySeam } from "../src/perception/visibility-seam.ts";
 import type { GameSignal } from "@ludens/core/events";
 
@@ -137,6 +142,43 @@ test("connection, player and chat facts carry stable source identity", async () 
   assert.equal(signals.length, source.events.length);
   assert.equal(signals.every((signal) => signal.sessionId === "session-1"), true);
   assert.equal(signals.every((signal) => signal.source === "minecraft-mineflayer"), true);
+});
+
+test("damage signals expose reflex aliases while the owner keeps its original facts", async () => {
+  const adapter = createAdapter(createTransport());
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const source = createMinecraftEventSource({
+    sourceId: adapter.eventSource.id, sourceInstanceId: "test", readEpoch: () => 1, now: () => NOW,
+  });
+  const signals: GameSignal[] = [];
+  const rawFacts: MinecraftEventFacts[] = [];
+  await source.subscribe((raw) => {
+    const signal = normalizer.normalize(raw);
+    if (signal && !Array.isArray(signal)) signals.push(signal);
+    rawFacts.push((raw as MinecraftRawEvent).facts);
+  });
+
+  const hurt = { type: "player.hurt", health: 16, sourceName: null, sourceEntityId: null } as const;
+  const health = { type: "player.health_changed", health: 16, previousHealth: 20, food: 18, previousFood: 18 } as const;
+  for (const [label, facts, aliases] of [
+    ["mob", { ...hurt, damageType: "mob_attack", sourceName: "zombie", sourceEntityId: "7" },
+      { cause: "mob_attack", entityId: "7" }],
+    ["projectile", { ...hurt, damageType: "arrow", sourceName: "skeleton", sourceEntityId: "9", directSourceName: "arrow" },
+      { cause: "arrow", entityId: "9" }],
+    ["fall", { ...hurt, damageType: "fall" }, { cause: "fall", entityId: null }],
+    ["unknown cause", hurt, { cause: null, entityId: null }],
+    ["health loss", { ...health, damageType: "arrow", damageSourceName: "skeleton", damageSourceEntityId: "9" },
+      { cause: "arrow", sourceName: "skeleton", sourceEntityId: "9", entityId: "9" }],
+    ["unknown damage source", { ...health, damageType: "fall", damageSourceName: null, damageSourceEntityId: null },
+      { cause: "fall", sourceName: null, sourceEntityId: null, entityId: null }],
+    ["only entity ID known", { ...health, damageSourceEntityId: "7" }, { sourceEntityId: "7", entityId: "7" }],
+    ["healing", { ...health, previousHealth: 14 }, {}],
+  ] as const) {
+    source.record(Object.freeze(facts));
+    assert.deepEqual(rawFacts.pop(), facts, label);
+    assert.deepEqual(signals.pop()?.payload, { ...facts, ...aliases }, label);
+  }
+  source.shutdown();
 });
 
 test("dimension changes rotate the source epoch before the fact is emitted", async () => {

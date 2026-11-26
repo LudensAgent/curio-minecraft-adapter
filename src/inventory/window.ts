@@ -23,6 +23,7 @@ import {
   isRecord,
   readBlock,
   selfEyePosition,
+  selfPosition,
 } from "../actions/targets.ts";
 import type {
   MinecraftContainerFact,
@@ -92,6 +93,7 @@ export const CRAFTING_WINDOW_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const MAX_CLICKS = 128;
+const MAX_CONTAINER_REACH = 4.5;
 
 function rawWindowOf(value: unknown): RawWindow | null {
   return isRecord(value) ? (value as RawWindow) : null;
@@ -628,6 +630,48 @@ export interface OpenContainerResult {
   readonly transaction: WindowTransaction;
 }
 
+export interface ObservedStationMatch extends MinecraftBlockPosition {
+  readonly eyeDistance: number;
+}
+
+export function findNearestObservedStationBlock(
+  bot: MinecraftActionBotView,
+  expectedBlock: string,
+  radius = 6,
+  excludePos?: MinecraftBlockPosition
+): ObservedStationMatch | null {
+  const eye = selfEyePosition(bot);
+  if (eye === null || typeof bot.blockAt !== "function") return null;
+  const minX = Math.ceil(eye.x - radius - 0.5);
+  const maxX = Math.floor(eye.x + radius - 0.5);
+  const minY = Math.ceil(eye.y - radius - 0.5);
+  const maxY = Math.floor(eye.y + radius - 0.5);
+  const minZ = Math.ceil(eye.z - radius - 0.5);
+  const maxZ = Math.floor(eye.z + radius - 0.5);
+  let nearest: ObservedStationMatch | null = null;
+  for (let x = minX; x <= maxX; x++) {
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        if (excludePos?.x === x && excludePos.y === y && excludePos.z === z) continue;
+        const eyeDistance = distance(eye, { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
+        if (eyeDistance > radius || (nearest !== null && eyeDistance >= nearest.eyeDistance)) continue;
+        const read = readBlock(bot, { x, y, z });
+        if (read.status === "observed" && blockNameOf(read.block) === expectedBlock) {
+          nearest = { x, y, z, eyeDistance };
+        }
+      }
+    }
+  }
+  return nearest;
+}
+
+export function stationMismatchHint(bot: MinecraftActionBotView, target: MinecraftContainerTarget): string {
+  const near = findNearestObservedStationBlock(bot, target.expectedBlock, 6, target.position);
+  return near === null
+    ? ""
+    : `; nearest observed ${target.expectedBlock} within 6m is at (${near.x},${near.y},${near.z}) (${near.eyeDistance.toFixed(2)}m from eye)`;
+}
+
 export async function openContainer(
   execution: MinecraftActionExecution,
   context: MinecraftWindowContext,
@@ -658,7 +702,7 @@ export async function openContainer(
   if (name !== target.expectedBlock) {
     throw new MinecraftActionRejection(
       "target_mismatch",
-      `block is ${name ?? "unknown"}, expected ${target.expectedBlock}`
+      `block is ${name ?? "unknown"}, expected ${target.expectedBlock} at (${target.position.x},${target.position.y},${target.position.z})${stationMismatchHint(bot, target)}`
     );
   }
   const eye = selfEyePosition(bot);
@@ -668,10 +712,12 @@ export async function openContainer(
     z: target.position.z + 0.5,
   };
   const dist = eye === null ? null : distance(eye, center);
-  if (dist !== null && dist > 4.5) {
+  if (dist !== null && dist > MAX_CONTAINER_REACH) {
+    const feet = selfPosition(bot);
+    const player = feet === null ? "" : `player feet (${feet.x},${feet.y},${feet.z}), `;
     throw new MinecraftActionRejection(
       "out_of_reach",
-      `the ${target.expectedBlock} at (${target.position.x},${target.position.y},${target.position.z}) is ${dist.toFixed(2)} blocks from eye, beyond the 4.5-block interaction reach`
+      `the ${target.expectedBlock} at (${target.position.x},${target.position.y},${target.position.z}) is ${dist.toFixed(2)} blocks from eye, beyond the ${MAX_CONTAINER_REACH}-block interaction reach; ${player}${dist.toFixed(2)}m > ${MAX_CONTAINER_REACH}m`
     );
   }
 

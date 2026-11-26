@@ -30,6 +30,7 @@ import { describeError } from "./targets.ts";
 import type { MinecraftWindowContext } from "../inventory/window.ts";
 import type { MinecraftContainerFactSink } from "../inventory/operations.ts";
 import {
+  defaultFurnaceActionTimeoutMs,
   executeAnvil,
   executeCraft,
   executeEnchant,
@@ -1087,7 +1088,9 @@ export function createMinecraftActionRuntime(
             expectedBlock: request.expectedBlock,
             steps: request.steps,
           },
-          request
+          request.timeoutMs === undefined
+            ? { ...request, timeoutMs: defaultFurnaceActionTimeoutMs(request) }
+            : request
         ),
         (execution) =>
           executeFurnace(execution, request, windowContext(), recordFact)
