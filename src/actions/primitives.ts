@@ -4752,10 +4752,16 @@ export async function executeInteract(
         : sdkError !== null
           ? "failed"
           : "unknown";
-  const isMerchant =
-    openedWindowType === "minecraft:merchant" ||
-    name === "villager" ||
-    name === "wandering_trader";
+  const normalizedName = name?.toLowerCase().replace(/^minecraft:/, "");
+  const isWanderingTrader = normalizedName === "wandering_trader";
+  const isSupportedMerchant =
+    !isWanderingTrader &&
+    (openedWindowType === "minecraft:merchant" || normalizedName === "villager");
+  const tradeGuidance = isWanderingTrader
+    ? " (wandering_trader trades are unsupported by the current transport; trade.offer only supports villager)"
+    : isSupportedMerchant
+      ? " (use trade.offer directly to inspect or execute trades)"
+      : "";
   return Object.freeze({
     status,
     sdkOutcome: activateEntityInvoked
@@ -4790,7 +4796,7 @@ export async function executeInteract(
     summary: windowOpened
       ? `interact opened ${openedWindowType ?? "entity"} window on entity ${entityId} ${
           windowClosed ? "and closed it" : "(window remains open)"
-        }${isMerchant ? " (use trade.offer directly to inspect or execute trades)" : ""}`
+        }${tradeGuidance}`
       : inventoryChanged
         ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}`
         : `interact returned without an observed effect on entity ${entityId}`,

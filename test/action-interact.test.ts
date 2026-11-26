@@ -249,45 +249,59 @@ test("cancelling an interaction stops the SDK call and does not retry", async ()
   await adapter.shutdown();
 });
 
-test("interact on a merchant entity confirms the opened window and closes it cleanly", async () => {
-  const transport = interactTransport({
-    entities: [
-      {
+test("interact closes merchant windows and reports trading support for the entity", async (t) => {
+  const cases = [
+    {
+      name: "wandering_trader",
+      guidance: /wandering_trader trades are unsupported by the current transport/,
+    },
+    {
+      name: "villager",
+      guidance: /use trade\.offer directly/,
+    },
+  ];
+  for (const { name, guidance } of cases) {
+    await t.test(name, async (t) => {
+      const entity = {
         id: 19,
-        name: "wandering_trader",
+        name,
         type: "mob",
         isValid: true,
         position: { x: 1, y: 64, z: 0 },
         height: 1.95,
-      },
-    ],
-  });
-  const adapter = createActionAdapter(transport);
-  const bot = await startActionAdapter(adapter, transport);
-  const origActivateEntity = bot.activateEntity.bind(bot);
-  bot.activateEntity = async (entity) => {
-    await origActivateEntity(entity);
-    await bot.openEntity(entity);
-  };
+      };
+      const transport = interactTransport({ entities: [entity] });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const origActivateEntity = bot.activateEntity.bind(bot);
+      bot.activateEntity = async (target) => {
+        await origActivateEntity(target);
+        await bot.openEntity(target);
+      };
 
-  const result = await adapter.actions.interact({
-    target: { kind: "entity", entityId: 19, expectedName: "wandering_trader" },
-    item: null,
-  });
+      const result = await adapter.actions.interact({
+        target: { kind: "entity", entityId: entity.id, expectedName: name },
+        item: null,
+      });
 
-  assert.equal(result.status, "completed", result.summary);
-  assert.equal(result.observedOutcome, "confirmed");
-  assert.equal(result.stopReason, null);
-  assert.equal(result.attribution, "exact_target_effect");
-  assert.equal(bot.currentWindow, null, "opened merchant window should be closed after interact");
-  assert.ok(
-    result.observedEffects.some(
-      (effect) => effect.kind === "window.opened" && effect.observed === "minecraft:merchant"
-    ),
-    "expected window.opened observed effect"
-  );
-  assert.match(result.summary, /minecraft:merchant/);
-  assert.match(result.summary, /and closed it/);
-  assert.match(result.summary, /trade\.offer/);
-  await adapter.shutdown();
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.observedOutcome, "confirmed");
+      assert.equal(result.stopReason, null);
+      assert.equal(result.attribution, "exact_target_effect");
+      assert.equal(bot.currentWindow, null, "opened merchant window should be closed after interact");
+      assert.ok(
+        result.observedEffects.some(
+          (effect) => effect.kind === "window.opened" && effect.observed === "minecraft:merchant"
+        ),
+        "expected window.opened observed effect"
+      );
+      assert.match(result.summary, /minecraft:merchant/);
+      assert.match(result.summary, /and closed it/);
+      assert.match(result.summary, guidance);
+      if (name === "wandering_trader") {
+        assert.doesNotMatch(result.summary, /use trade\.offer directly/);
+      }
+    });
+  }
 });

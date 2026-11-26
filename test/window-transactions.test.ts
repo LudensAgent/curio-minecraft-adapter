@@ -503,6 +503,35 @@ test("furnace puts exact input and fuel, then takes the observed output", async 
   await adapter.shutdown();
 });
 
+test("trade rejects wandering traders before opening or closing a window", async (t) => {
+  for (const name of ["wandering_trader", "Minecraft:Wandering_Trader"]) {
+    await t.test(name, async (t) => {
+      const trader = { ...VILLAGER, name };
+      const { adapter, bot } = await setup({ entities: [trader] });
+      t.after(() => adapter.shutdown());
+      const window = await bot.openEntity(trader);
+
+      const result = await adapter.actions.trade({
+        entityId: trader.id,
+        expectedName: name,
+        offerIndex: 0,
+        times: 1,
+        expectedOffer: {
+          input: { name: "emerald", count: 1 },
+          output: { name: "sand", count: 1 },
+        },
+      });
+
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "unsupported");
+      assert.match(result.summary, /wandering_trader.*villager/);
+      assert.equal(bot.calls.some(({ method }) => method === "openVillager"), false);
+      assert.equal(bot.calls.some(({ method }) => method === "closeWindow"), false);
+      assert.equal(bot.currentWindow, window);
+    });
+  }
+});
+
 test("trade binds the live offer, price and uses before selecting it", async () => {
   const offer = {
     inputItem1: item("snowball", 2, 0, 102),

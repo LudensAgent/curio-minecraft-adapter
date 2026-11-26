@@ -399,7 +399,7 @@ export function formatRememberedStorageObservation(
 
   if (verifiedTotals.size === 0 && unverifiedTotals.size === 0) {
     return Object.freeze({
-      summary: `${header}: no stored items recorded (${freshnessNote}call inventory.find_item with item="*" to inspect container anchors)`,
+      summary: `${header}: no stored items recorded (${freshnessNote}inventory.find_item queries only this ledger + backpack, not unopened containers)`,
       observedAt: latestObservedAt,
     });
   }
@@ -418,9 +418,15 @@ export function formatRememberedStorageObservation(
     unverifiedTotals.size > 0
       ? `verified: ${verifiedText || "none"}; unverified (prior_session/stale, re-open to confirm): ${formatItems(unverifiedTotals)}`
       : verifiedText;
+  const isTruncated =
+    verifiedTotals.size > MAX_STORAGE_SUMMARY_ITEMS ||
+    unverifiedTotals.size > MAX_STORAGE_SUMMARY_ITEMS;
+  const completenessNote = isTruncated
+    ? ""
+    : "complete across remembered containers; unlisted items are 0 in remembered storage; ";
 
   return Object.freeze({
-    summary: `${header}: ${itemText} (${freshnessNote}call inventory.find_item({ item: "<name>" }) for coordinates or item="*" for per-container breakdown)`,
+    summary: `${header}: ${itemText} (${freshnessNote}${completenessNote}inventory.find_item queries this same ledger + backpack, not a live scan — call with "<name>" for coordinates or "*" for per-container breakdown)`,
     observedAt: latestObservedAt,
   });
 }

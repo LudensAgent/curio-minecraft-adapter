@@ -238,9 +238,17 @@ function isWildcardItemQuery(normalizedQuery: string): boolean {
   return normalizedQuery === "*" || normalizedQuery === "all";
 }
 
-function itemMatchesQuery(itemName: string, normalizedQuery: string): boolean {
+function isPrimaryItemMatch(itemName: string, normalizedQuery: string): boolean {
   if (isWildcardItemQuery(normalizedQuery)) return true;
-  return itemName.toLowerCase().replace(/^minecraft:/, "").includes(normalizedQuery);
+  const bare = normalizeItemQuery(itemName);
+  return bare === normalizedQuery || bare.endsWith(`_${normalizedQuery}`);
+}
+
+function isRelatedTokenMatch(itemName: string, normalizedQuery: string): boolean {
+  return (
+    normalizeItemQuery(itemName).split("_").includes(normalizedQuery) &&
+    !isPrimaryItemMatch(itemName, normalizedQuery)
+  );
 }
 
 function roundDistance(value: number): number {
@@ -253,7 +261,8 @@ function posKey(dimension: string, pos: { readonly x: number; readonly y: number
 
 function backpackMatchesOf(
   snapshot: ReturnType<MinecraftCapabilityDependencies["body"]["captureSnapshot"]>,
-  normalizedQuery: string
+  normalizedQuery: string,
+  relatedTotals: Map<string, number>
 ): { readonly readable: boolean; readonly total: number; readonly matches: readonly MinecraftFindItemBackpackMatch[] } {
   const readableObs = observationOf(snapshot, "inventory.empty_slots");
   if (readableObs === null || readableObs.status !== "observed") {
@@ -275,7 +284,12 @@ function backpackMatchesOf(
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
     const record = raw as Record<string, unknown>;
     if (typeof record.name !== "string" || typeof record.count !== "number") continue;
-    if (!itemMatchesQuery(record.name, normalizedQuery)) continue;
+    if (!isPrimaryItemMatch(record.name, normalizedQuery)) {
+      if (record.count > 0 && isRelatedTokenMatch(record.name, normalizedQuery)) {
+        relatedTotals.set(record.name, (relatedTotals.get(record.name) ?? 0) + record.count);
+      }
+      continue;
+    }
     const slot = Number(match[1]);
     const entry = byItem.get(record.name) ?? { count: 0, slots: [] };
     entry.count += record.count;
@@ -321,7 +335,8 @@ export async function findItem(
     snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
     const feet = feetOf(snapshot);
     const currentDim = snapshot.dimension;
-    const backpack = backpackMatchesOf(snapshot, normalizedQuery);
+    const relatedTotals = new Map<string, number>();
+    const backpack = backpackMatchesOf(snapshot, normalizedQuery, relatedTotals);
 
     const containerFacts =
       typeof deps.body.readContainerFacts === "function"
@@ -369,7 +384,16 @@ export async function findItem(
       for (const slot of fact.slots) {
         if (slot.namespace !== "window" || slot.item === null) continue;
         if (slot.item.count > 0) anyWindowItem = true;
-        if (!itemMatchesQuery(slot.item.name, normalizedQuery)) continue;
+        if (!isPrimaryItemMatch(slot.item.name, normalizedQuery)) {
+          if (
+            fact.dimension === currentDim &&
+            slot.item.count > 0 &&
+            isRelatedTokenMatch(slot.item.name, normalizedQuery)
+          ) {
+            relatedTotals.set(slot.item.name, (relatedTotals.get(slot.item.name) ?? 0) + slot.item.count);
+          }
+          continue;
+        }
         itemTotals.set(
           slot.item.name,
           (itemTotals.get(slot.item.name) ?? 0) + slot.item.count
@@ -492,7 +516,13 @@ export async function findItem(
       CONTAINER_BLOCK_QUERY_NAMES.has(bareQuery) ||
       bareQuery.endsWith("_shulker_box");
 
-    const backpackText = backpack.readable ? `${backpack.total}` : "unknown";
+    let backpackText = backpack.readable ? `${backpack.total}` : "unknown";
+    if (!isWildcard && backpack.readable && backpack.matches.some((match) => match.item !== normalizedQuery)) {
+      const items = backpack.matches.slice(0, 6).map(({ item, count }) => `${item} x${count}`);
+      const more = backpack.matches.length - items.length;
+      if (more > 0) items.push(`+${more}`);
+      backpackText += ` [${items.join(", ")}]`;
+    }
     const summaryContainerLimit = isWildcard ? 6 : 4;
     const containerList = shownContainers
       .slice(0, summaryContainerLimit)
@@ -507,10 +537,10 @@ export async function findItem(
               : "";
         if (isWildcard) {
           const itemPreview = entry.items
-            .slice(0, 4)
+            .slice(0, 16)
             .map((it) => `${it.item} x${it.count}`)
             .join(", ");
-          const more = entry.items.length > 4 ? `, +${entry.items.length - 4}` : "";
+          const more = entry.items.length > 16 ? `, +${entry.items.length - 16}` : "";
           return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} [${itemPreview}${more}]${freshnessTag}`;
         }
         return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${freshnessTag}`;
@@ -521,7 +551,7 @@ export async function findItem(
       containerList.length > 0
         ? ` [${containerList}]`
         : checkedRememberedCount > 0
-          ? ` (checked ${checkedRememberedCount} remembered container(s))`
+          ? ` (0 in ${checkedRememberedCount} remembered container(s); ledger only, does not live-scan unopened containers)`
           : "";
     const knownContainerTotal = verifiedContainerTotal + unverifiedContainerTotal;
     const containerProvenance =
@@ -550,6 +580,15 @@ export async function findItem(
           unverifiedContainerTotal > 0 ? ` verified; ${unverifiedContainerTotal} unverified` : "";
         summaryParts.push(`requested=${requestedCount} (short=${shortfall}${unverifiedDetail})`);
       }
+    }
+    if (relatedTotals.size > 0) {
+      const related = [...relatedTotals]
+        .sort(([leftName, leftCount], [rightName, rightCount]) =>
+          rightCount - leftCount || leftName.localeCompare(rightName)
+        )
+        .slice(0, 6)
+        .map(([name, count]) => `${name} x${count}`);
+      summaryParts.push(`related_not_counted=[${related.join(", ")}]`);
     }
     if (unopenedContainers.length > 0) {
       const unopenedList = unopenedContainers

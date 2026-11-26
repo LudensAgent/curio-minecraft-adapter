@@ -2957,6 +2957,12 @@ export async function executeTrade(
   if (request.expectedName !== undefined && name !== request.expectedName) {
     reject("target_mismatch", `entity ${request.entityId} is ${name ?? "unknown"}`);
   }
+  if (name?.toLowerCase().replace(/^minecraft:/, "") === "wandering_trader") {
+    reject(
+      "unsupported",
+      "wandering_trader trading is unsupported by the current Mineflayer transport (openVillager only supports villager)"
+    );
+  }
   const eye = selfEyePosition(bot);
   const position = isRecord((entity as { position?: unknown }).position)
     ? (entity as { position: { x: number; y: number; z: number } }).position

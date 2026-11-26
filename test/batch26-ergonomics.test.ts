@@ -2045,7 +2045,10 @@ test("Batch 35: inventory.find_item and spatial.query return observed facts acro
     const missingWheat = await caps.findItem({ item: "wheat" });
     assert.equal(missingWheat.status, "completed");
     assert.equal(missingWheat.knownContainerTotal, 0);
-    assert.match(missingWheat.summary, /checked 2 remembered container\(s\)/);
+    assert.match(
+      missingWheat.summary,
+      /0 in 2 remembered container\(s\); ledger only, does not live-scan unopened containers/
+    );
     assert.match(missingWheat.summary, /unopened_containers=1 \[barrel@\(25,64,-4\)/);
 
     const chestQuery = await caps.findItem({ item: "chest" });

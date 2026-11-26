@@ -188,10 +188,10 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   ];
   for (const entry of storageCases) {
     const summary = formatRememberedStorageObservation(entry.facts, "overworld")?.summary;
-    assert.ok(summary?.includes(`): ${entry.items} (call inventory.find_item`), `${entry.label}: ${summary}`);
+    assert.ok(summary?.includes(`): ${entry.items} (complete across remembered containers; unlisted items are 0 in remembered storage; inventory.find_item queries this same ledger + backpack, not a live scan`), `${entry.label}: ${summary}`);
   }
   assert.doesNotMatch(obs.summary, /diamond/);
-  assert.match(obs.summary, /item="\*"/);
+  assert.match(obs.summary, /call with "<name>" for coordinates or "\*" for per-container breakdown/);
 
   // All-empty containers report empty honestly without fabricating items.
   const emptyObs = formatRememberedStorageObservation([facts[2]!], "overworld");
@@ -199,20 +199,26 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   assert.match(emptyObs.summary, /1 containers: 0 non-empty, 1 empty/);
   assert.match(emptyObs.summary, /1 from prior session/);
   assert.match(emptyObs.summary, /no stored items recorded/);
+  assert.match(emptyObs.summary, /inventory\.find_item queries only this ledger \+ backpack, not unopened containers/);
 
   // >16 distinct items truncate cleanly.
   const manySlots = Array.from({ length: 18 }, (_, i) =>
     windowSlot(i, `item_${String(i).padStart(2, "0")}`, 20 - i)
   );
-  const cappedObs = formatRememberedStorageObservation(
-    [makeContainerFact({ position: { x: 0, y: 64, z: 0 }, slots: manySlots })],
-    "overworld"
-  );
-  assert.ok(cappedObs !== null);
-  assert.match(cappedObs.summary, /\+2 more item type\(s\)/);
+  for (const stale of [false, true]) {
+    const label = stale ? "unverified truncation" : "verified truncation";
+    const cappedObs = formatRememberedStorageObservation(
+      [makeContainerFact({ position: { x: 0, y: 64, z: 0 }, slots: manySlots, stale })],
+      "overworld"
+    );
+    assert.ok(cappedObs !== null, label);
+    assert.match(cappedObs.summary, /\+2 more item type\(s\)/, label);
+    assert.doesNotMatch(cappedObs.summary, /complete across remembered containers|unlisted items are 0/, label);
+    assert.match(cappedObs.summary, /inventory\.find_item queries this same ledger \+ backpack, not a live scan/, label);
+  }
 });
 
-test("findItem reports wildcard breakdowns and bases request sufficiency on verified counts", async () => {
+test("findItem reports wildcard breakdowns and bases request sufficiency on verified counts", async (t) => {
   const containerFacts: MinecraftContainerFact[] = [
     makeContainerFact({
       blockName: "furnace",
@@ -246,7 +252,7 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
     }),
   ];
 
-  const deps = {
+  const fixture = {
     body: {
       captureSnapshot: () => ({
         captureId: "cap-1",
@@ -328,7 +334,8 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
       }),
     },
     clock: () => 15_000,
-  } as never;
+  };
+  const deps = fixture as never;
 
   for (const wildcard of ["*", "all", "ALL"]) {
     const res = await findItem(deps, { item: wildcard });
@@ -368,6 +375,100 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
     assert.ok(res.summary.includes(containers), `${label}: ${res.summary}`);
     assert.ok(res.summary.includes(`requested=${count} (${requested})`), `${label}: ${res.summary}`);
   }
+
+  const snapshot = fixture.body.captureSnapshot();
+  const slotObservation = snapshot.observations[2]!;
+  const itemQueryDeps = {
+    ...fixture,
+    body: {
+      ...fixture.body,
+      captureSnapshot: () => ({
+        ...snapshot,
+        observations: [
+          ...snapshot.observations.slice(0, 2),
+          ...([
+            ["wheat_seeds", 13],
+            ["coal_ore", 4],
+            ["cooked_porkchop", 2],
+            ["iron_pickaxe", 1],
+            ["stone_pickaxe", 2],
+            ["deepslate_iron_ore", 3],
+            ["raw_iron_block", 5],
+          ] as const).map(([name, count], index) => ({
+            ...slotObservation,
+            key: `inventory.slot.${36 + index}`,
+            value: { type: "json", schemaId: "minecraft.inventory_slot.v1", value: { name, count } },
+          })),
+        ],
+      }),
+      readContainerFacts: () => [
+        makeContainerFact({
+          position: { x: 5, y: 64, z: 0 },
+          slots: [windowSlot(0, "coal_ore", 6), playerSlot(36, "coal_ore", 40)],
+        }),
+        makeContainerFact({
+          blockName: "furnace",
+          position: { x: 8, y: 64, z: 0 },
+          slots: [windowSlot(0, "coal_ore", 50)],
+        }),
+      ],
+    },
+  } as never;
+
+  const matchingCases = [
+    ["wheat", 3, 0, "backpack=0;", "short=3", "wheat_seeds x13"],
+    ["coal", 1, 0, "backpack=0;", "short=1", "coal_ore x10"],
+    ["raw_iron", 1, 0, "backpack=0;", "short=1", null],
+    ["porkchop", 2, 2, "backpack=2 [cooked_porkchop x2]", "sufficient", null],
+    ["pickaxe", 3, 3, "backpack=3 [stone_pickaxe x2, iron_pickaxe x1]", "sufficient", null],
+    ["iron_ore", 3, 3, "backpack=3 [deepslate_iron_ore x3]", "sufficient", null],
+  ] as const;
+  for (const [item, count, backpackCount, backpack, requested, related] of matchingCases) {
+    await t.test(`matches item tokens for ${item}`, async () => {
+      const res = await findItem(itemQueryDeps, { item, count });
+      assert.equal(res.status, "completed", res.summary);
+      assert.equal(res.backpackCount, backpackCount, res.summary);
+      assert.equal(res.knownContainerTotal, 0, res.summary);
+      assert.ok(res.summary.includes(backpack), res.summary);
+      assert.ok(res.summary.includes(`requested=${count} (${requested})`), res.summary);
+      if (related === null) {
+        assert.doesNotMatch(res.summary, /related_not_counted=/);
+      } else {
+        assert.ok(res.summary.includes(`related_not_counted=[${related}]`), res.summary);
+      }
+    });
+  }
+
+  for (const [size, lastShown, more] of [[13, "item_12 x8", ""], [18, "item_15 x5", ", +2"]] as const) {
+    await t.test(`shows a bounded wildcard preview for ${size} item types`, async () => {
+      const wideChestDeps = {
+        ...fixture,
+        body: {
+          ...fixture.body,
+          readContainerFacts: () => [
+            makeContainerFact({
+              position: { x: 5, y: 64, z: 0 },
+              slots: Array.from({ length: size }, (_, i) =>
+                windowSlot(i, `item_${String(i).padStart(2, "0")}`, 20 - i)
+              ),
+            }),
+          ],
+        },
+      } as never;
+      const res = await findItem(wideChestDeps, { item: "*" });
+      assert.equal(res.status, "completed", res.summary);
+      assert.equal(res.containers[0]?.items.length, size, res.summary);
+      assert.ok(res.summary.includes(`${lastShown}${more}]`), res.summary);
+      assert.doesNotMatch(res.summary, /item_1[67] x/);
+    });
+  }
+
+  await t.test("describes missing bread as a ledger-only result", async () => {
+    const res = await findItem(deps, { item: "bread" });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.knownContainerTotal, 0, res.summary);
+    assert.match(res.summary, /\(0 in 4 remembered container\(s\); ledger only, does not live-scan unopened containers\)/);
+  });
 });
 
 test("mapContainerFactsToBatches ignores player slots and records fromPriorSession", () => {
