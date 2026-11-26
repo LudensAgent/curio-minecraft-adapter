@@ -818,6 +818,18 @@ type SnapshotMode = "light" | "full";
 
 const DEFAULT_SPATIAL_CHECKPOINT_INTERVAL_MS = 30_000;
 
+const DEFAULT_MC_1_20_1_DAMAGE_TYPES: readonly string[] = Object.freeze([
+  "arrow", "bad_respawn_point", "cactus", "cramming", "dragon_breath", "drown",
+  "dry_out", "explosion", "fall", "falling_anvil", "falling_block",
+  "falling_stalactite", "fireball", "fireworks", "fly_into_wall", "freeze",
+  "generic", "generic_kill", "hot_floor", "in_fire", "in_wall",
+  "indirect_magic", "lava", "lightning_bolt", "magic", "mob_attack",
+  "mob_attack_no_aggro", "mob_projectile", "on_fire", "out_of_world",
+  "outside_border", "player_attack", "player_explosion", "sonic_boom",
+  "stalagmite", "starve", "sting", "sweet_berry_bush", "thorns", "thrown",
+  "trident", "unattributed_fireball", "wither", "wither_skull",
+]);
+
 class Host implements MinecraftAdapterHost {
   readonly eventSource: {
     readonly source: GameEventSource;
@@ -890,6 +902,16 @@ class Host implements MinecraftAdapterHost {
   private lastSoundError: string | null = null;
   private soundScopeKey: string | null = null;
   private observerBridge: MinecraftObserverBridge | null = null;
+  private damageTypeById = new Map<number, string>();
+  private lastDamageContext: {
+    readonly at: number;
+    readonly damageType: string | null;
+    readonly sourceEntityId: string | null;
+    readonly sourceName: string | null;
+    readonly directSourceName: string | null;
+    readonly sourcePosition: { readonly x: number; readonly y: number; readonly z: number } | null;
+  } | null = null;
+  private detachDamageListeners: (() => void) | null = null;
 
   constructor(
     input: AdapterHostInput,
@@ -1226,37 +1248,272 @@ class Host implements MinecraftAdapterHost {
         ...(this.options.containerFactStaleMs === undefined
           ? {}
           : { containerFactStaleMs: this.options.containerFactStaleMs }),
-        ...(this.connection.observerEnabled === true &&
-        (this.options.onBotLifecycle !== undefined ||
-          this.options.observerBridgeFactory !== undefined)
-          ? {
-              onBotLifecycle: (event: MinecraftBotLifecycleEvent) => {
-                try {
-                  this.observerBridge?.onBotLifecycle(event);
-                } catch {
-                  // Observer bridge failures must never affect the adapter.
-                }
-                if (this.options.onBotLifecycle !== undefined) {
-                  try {
-                    this.options.onBotLifecycle({
-                      ...event,
-                      hostEpoch: this.currentEpoch,
-                      sessionConnection: this.connection,
-                      worldIdentity: this.input.worldIdentity,
-                      dataDir: this.input.dataDir,
-                      observer: this.readObserverConfig(),
-                    });
-                  } catch {
-                    // Observer hook failures must never affect the adapter.
-                  }
-                }
-              },
+        onBotLifecycle: (event: MinecraftBotLifecycleEvent) => {
+          this.handleDamageBotLifecycle(event);
+          if (
+            this.connection.observerEnabled === true &&
+            (this.options.onBotLifecycle !== undefined ||
+              this.options.observerBridgeFactory !== undefined)
+          ) {
+            try {
+              this.observerBridge?.onBotLifecycle(event);
+            } catch {
+              // Observer bridge failures must never affect the adapter.
             }
-          : {}),
+            if (this.options.onBotLifecycle !== undefined) {
+              try {
+                this.options.onBotLifecycle({
+                  ...event,
+                  hostEpoch: this.currentEpoch,
+                  sessionConnection: this.connection,
+                  worldIdentity: this.input.worldIdentity,
+                  dataDir: this.input.dataDir,
+                  observer: this.readObserverConfig(),
+                });
+              } catch {
+                // Observer hook failures must never affect the adapter.
+              }
+            }
+          }
+        },
       }
     );
     this.owner = adapter;
     return adapter;
+  }
+
+  private populateDamageTypes(codec: unknown): void {
+    if (typeof codec !== "object" || codec === null) return;
+    const root = codec as { value?: Record<string, unknown> } & Record<string, unknown>;
+    const map =
+      typeof root.value === "object" && root.value !== null
+        ? (root.value as Record<string, unknown>)
+        : root;
+    const damageTypeEntry = map["minecraft:damage_type"] as Record<string, unknown> | undefined;
+    if (typeof damageTypeEntry !== "object" || damageTypeEntry === null) return;
+    // Unwrap raw prismarine-nbt (4 `.value` hops) or simplified NBT list shapes.
+    let cursor: unknown = damageTypeEntry;
+    let entries: readonly unknown[] | null = null;
+    for (let depth = 0; depth < 6; depth += 1) {
+      if (Array.isArray(cursor)) {
+        entries = cursor;
+        break;
+      }
+      if (typeof cursor !== "object" || cursor === null || !("value" in cursor)) {
+        break;
+      }
+      cursor = (cursor as { value?: unknown }).value;
+    }
+    if (entries === null) return;
+    const next = new Map<number, string>();
+    for (const item of entries) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item as { id?: unknown; name?: unknown };
+      const rawId =
+        typeof rec.id === "object" && rec.id !== null && "value" in rec.id
+          ? (rec.id as { value?: unknown }).value
+          : rec.id;
+      const rawName =
+        typeof rec.name === "object" && rec.name !== null && "value" in rec.name
+          ? (rec.name as { value?: unknown }).value
+          : rec.name;
+      if (
+        typeof rawId === "number" &&
+        Number.isInteger(rawId) &&
+        typeof rawName === "string" &&
+        rawName.length > 0
+      ) {
+        next.set(rawId, rawName.replace(/^minecraft:/, ""));
+      }
+    }
+    if (next.size > 0) {
+      this.damageTypeById = next;
+    }
+  }
+
+  private handleDamageBotLifecycle(event: MinecraftBotLifecycleEvent): void {
+    if (event.kind === "detached") {
+      this.detachDamageListeners?.();
+      this.detachDamageListeners = null;
+      this.lastDamageContext = null;
+      this.damageTypeById.clear();
+      return;
+    }
+    const botRecord = event.bot as unknown as {
+      readonly entity?: { readonly id?: unknown };
+      readonly entities?: Record<string, { readonly id?: unknown; readonly name?: unknown; readonly type?: unknown }>;
+      readonly registry?: { readonly loginPacket?: { readonly dimensionCodec?: unknown } };
+      readonly _client?: {
+        on?: (ev: string, fn: (packet: unknown) => void) => void;
+        prependListener?: (ev: string, fn: (packet: unknown) => void) => void;
+        removeListener?: (ev: string, fn: (packet: unknown) => void) => void;
+      };
+    };
+    if (this.damageTypeById.size === 0) {
+      this.populateDamageTypes(botRecord.registry?.loginPacket?.dimensionCodec);
+    }
+    if (event.kind !== "attached") return;
+    this.detachDamageListeners?.();
+    this.detachDamageListeners = null;
+    const client = botRecord._client;
+    if (client === undefined) return;
+    const onLogin = (packet: unknown): void => {
+      if (typeof packet === "object" && packet !== null && "dimensionCodec" in packet) {
+        this.populateDamageTypes((packet as { dimensionCodec?: unknown }).dimensionCodec);
+      }
+    };
+    const onDamageEvent = (packet: unknown): void => {
+      if (typeof packet !== "object" || packet === null) return;
+      const rec = packet as {
+        entityId?: unknown;
+        sourceTypeId?: unknown;
+        sourceCauseId?: unknown;
+        sourceDirectId?: unknown;
+        sourcePosition?: unknown;
+      };
+      const selfId = botRecord.entity?.id;
+      if (typeof selfId !== "number" || rec.entityId !== selfId) return;
+      if (this.damageTypeById.size === 0) {
+        this.populateDamageTypes(botRecord.registry?.loginPacket?.dimensionCodec);
+      }
+      const damageType =
+        typeof rec.sourceTypeId === "number" && Number.isInteger(rec.sourceTypeId)
+          ? (this.damageTypeById.get(rec.sourceTypeId) ??
+              DEFAULT_MC_1_20_1_DAMAGE_TYPES[rec.sourceTypeId] ??
+              null)
+          : null;
+      const causeEntityIdNum =
+        typeof rec.sourceCauseId === "number" &&
+        Number.isInteger(rec.sourceCauseId) &&
+        rec.sourceCauseId > 0
+          ? rec.sourceCauseId - 1
+          : null;
+      const directEntityIdNum =
+        typeof rec.sourceDirectId === "number" &&
+        Number.isInteger(rec.sourceDirectId) &&
+        rec.sourceDirectId > 0
+          ? rec.sourceDirectId - 1
+          : null;
+      const causeEntity =
+        causeEntityIdNum !== null ? botRecord.entities?.[String(causeEntityIdNum)] : undefined;
+      const directEntity =
+        directEntityIdNum !== null ? botRecord.entities?.[String(directEntityIdNum)] : undefined;
+      const sourceName =
+        typeof causeEntity?.name === "string" && causeEntity.name.length > 0
+          ? causeEntity.name
+          : typeof causeEntity?.type === "string" && causeEntity.type.length > 0
+            ? causeEntity.type
+            : null;
+      const directSourceName =
+        typeof directEntity?.name === "string" && directEntity.name.length > 0
+          ? directEntity.name
+          : typeof directEntity?.type === "string" && directEntity.type.length > 0
+            ? directEntity.type
+            : null;
+      const rawPos = rec.sourcePosition as { x?: unknown; y?: unknown; z?: unknown } | null | undefined;
+      const sourcePosition =
+        rawPos !== null &&
+        rawPos !== undefined &&
+        typeof rawPos.x === "number" &&
+        Number.isFinite(rawPos.x) &&
+        typeof rawPos.y === "number" &&
+        Number.isFinite(rawPos.y) &&
+        typeof rawPos.z === "number" &&
+        Number.isFinite(rawPos.z)
+          ? { x: rawPos.x, y: rawPos.y, z: rawPos.z }
+          : null;
+      this.lastDamageContext = {
+        at: this.clock(),
+        damageType,
+        sourceEntityId: causeEntityIdNum === null ? null : String(causeEntityIdNum),
+        sourceName,
+        directSourceName,
+        sourcePosition,
+      };
+    };
+    client.on?.("login", onLogin);
+    if (typeof client.prependListener === "function") {
+      client.prependListener("damage_event", onDamageEvent);
+    } else {
+      client.on?.("damage_event", onDamageEvent);
+    }
+    this.detachDamageListeners = () => {
+      client.removeListener?.("login", onLogin);
+      client.removeListener?.("damage_event", onDamageEvent);
+    };
+  }
+
+  private enrichDamageEvent(raw: unknown, type: string | null): unknown {
+    if (type === "player.respawned") {
+      this.lastDamageContext = null;
+      return raw;
+    }
+    const ctx = this.lastDamageContext;
+    if (ctx === null || typeof raw !== "object" || raw === null || !("facts" in raw)) {
+      return raw;
+    }
+    const ageMs = this.clock() - ctx.at;
+    const envelope = raw as { readonly facts?: Record<string, unknown> };
+    const facts = envelope.facts;
+    if (facts === undefined) return raw;
+    if (type === "player.hurt" && ageMs >= 0 && ageMs <= 1_500) {
+      return {
+        ...envelope,
+        facts: {
+          ...facts,
+          sourceEntityId: facts.sourceEntityId ?? ctx.sourceEntityId,
+          sourceName: facts.sourceName ?? ctx.sourceName,
+          ...(ctx.damageType === null ? {} : { damageType: ctx.damageType }),
+          ...(ctx.directSourceName === null ? {} : { directSourceName: ctx.directSourceName }),
+          ...(ctx.sourcePosition === null ? {} : { sourcePosition: ctx.sourcePosition }),
+        },
+      };
+    }
+    if (type === "player.health_changed" && ageMs >= 0 && ageMs <= 1_500) {
+      const health = facts.health;
+      const previousHealth = facts.previousHealth;
+      if (
+        typeof health === "number" &&
+        typeof previousHealth === "number" &&
+        health < previousHealth
+      ) {
+        return {
+          ...envelope,
+          facts: {
+            ...facts,
+            ...(ctx.damageType === null ? {} : { damageType: ctx.damageType }),
+            ...(ctx.sourceName === null ? {} : { damageSourceName: ctx.sourceName }),
+            ...(ctx.sourceEntityId === null ? {} : { damageSourceEntityId: ctx.sourceEntityId }),
+            ...(ctx.directSourceName === null ? {} : { directSourceName: ctx.directSourceName }),
+          },
+        };
+      }
+    }
+    if (
+      type === "player.death" &&
+      ageMs >= 0 &&
+      ((ageMs <= 2_000 && ctx.damageType !== null) ||
+        (facts.lastHurtSource === undefined && ageMs <= 15_000))
+    ) {
+      const label =
+        ctx.sourceName !== null && ctx.damageType !== null
+          ? `${ctx.sourceName} [${ctx.damageType}]`
+          : ctx.sourceName !== null
+            ? ctx.sourceName
+            : ctx.damageType !== null
+              ? `${ctx.damageType} (environmental)`
+              : null;
+      if (label !== null) {
+        return {
+          ...envelope,
+          facts: {
+            ...facts,
+            lastHurtSource: label,
+          },
+        };
+      }
+    }
+    return raw;
   }
 
   private async attachOwnerEvents(): Promise<void> {
@@ -1292,8 +1549,9 @@ class Host implements MinecraftAdapterHost {
           );
         }
       }
+      const forwarded = this.enrichDamageEvent(raw, type);
       for (const listener of this.listeners) {
-        listener(raw);
+        listener(forwarded);
       }
       // Keep Mineflayer's 50ms physics tick loop completely free of synchronous
       // 3D notable-block DDA scans and SQLite spatial writes on high-frequency

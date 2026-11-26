@@ -553,6 +553,8 @@ interface RunState {
   triedEditKeys: Set<string>;
   /** Whether a near-arrival standable target re-anchor was already attempted. */
   anchoredNearTargetTried: boolean;
+  /** Lowest-Y reachable point observed in spatial route searches during this run. */
+  deepestReachable: MinecraftNavigationVec3 | null;
 }
 
 type UnresolvedReason =
@@ -1395,6 +1397,13 @@ export function createMinecraftNavigation(
           (result.preparation?.alreadyResident ?? 0)
       ),
     });
+    const candidateDeepest = result.deepestReachable ?? result.prefix?.endpoint ?? null;
+    if (
+      candidateDeepest !== null &&
+      (state.deepestReachable === null || candidateDeepest.y < state.deepestReachable.y - 0.05)
+    ) {
+      state.deepestReachable = copyVec(candidateDeepest);
+    }
     return result;
   }
 
@@ -2711,7 +2720,16 @@ export function createMinecraftNavigation(
         ) {
           detail = withMissingEditAuthorizationHint(detail);
         }
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${detail}`;
+        const deepestNote =
+          status !== "ARRIVED" &&
+          status !== "CANCELLED" &&
+          feet !== null &&
+          intent.target.position.y < feet.y - 0.5 &&
+          state.deepestReachable !== null &&
+          state.deepestReachable.y < feet.y - 0.5
+            ? `; deepestReachable=(${Math.floor(state.deepestReachable.x)},${Math.floor(state.deepestReachable.y)},${Math.floor(state.deepestReachable.z)}) (y=${Math.floor(state.deepestReachable.y)}, ${round2(feet.y - state.deepestReachable.y)}m below current pos)`
+            : "";
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${detail}${deepestNote}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
         }
@@ -3029,6 +3047,7 @@ export function createMinecraftNavigation(
       editsUsed: 0,
       triedEditKeys: new Set<string>(),
       anchoredNearTargetTried: false,
+      deepestReachable: null,
     };
   }
 

@@ -447,6 +447,200 @@ test("querySpatial supports deepest and farthest modes via capability and base t
   assert.equal(farthest.points?.length, 2);
   assert.deepEqual(farthest.points?.[0]?.position, { x: 50, y: 20, z: 4 });
   assert.match(farthest.summary, /farthest/i);
+
+  // INC-048: deepest mode probes pathfinding reachability and surfaces deepest_reachable
+  // across direct reachability, secondary unbiased vertical descent, none-below, empty footprints,
+  // error fallback, and cancellation propagation.
+  const reachableCaps = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      searchRouteCandidate: async () => ({
+        status: "FOUND",
+        deepestReachable: { x: 12.5, y: -15, z: 0.5 },
+      }),
+    } as never,
+  });
+  const directDeep = await reachableCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.equal(directDeep.deepestReachable?.matchesDeepestVisited, true);
+  assert.deepEqual(directDeep.deepestReachable?.position, { x: 12, y: -15, z: 0 });
+  assert.match(directDeep.summary, /deepest_reachable=\(12,-15,0\) y=-15 \[reachable in remembered map via move\.travel_to\]/);
+
+  // Unreachable deepest visited triggers secondary vertical probe that finds deeper branch in another direction.
+  let probeCall = 0;
+  const partialCaps = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      searchRouteCandidate: async () => {
+        probeCall += 1;
+        return probeCall === 1
+          ? { status: "NO_PATH_IN_MEMORY", deepestReachable: { x: 4.5, y: 42, z: 0.5 } }
+          : { status: "NO_PATH_IN_MEMORY", deepestReachable: { x: -3.5, y: 28, z: 2.5 } };
+      },
+    } as never,
+  });
+  const partialDeep = await partialCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.equal(probeCall, 2);
+  assert.equal(partialDeep.deepestReachable?.matchesDeepestVisited, false);
+  assert.deepEqual(partialDeep.deepestReachable?.position, { x: -4, y: 28, z: 2 });
+  assert.match(
+    partialDeep.summary,
+    /deepest_reachable=\(-4,28,2\) y=28 \[reachable in remembered map via move\.travel_to; deepest visited \(12,-15,0\) unreachable \(NO_PATH_IN_MEMORY\)\]/
+  );
+
+  // None reachable below current Y reports none_below_current_y explicitly.
+  const noneCaps = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      searchRouteCandidate: async () => ({ status: "NO_PATH_IN_MEMORY", deepestReachable: null }),
+    } as never,
+  });
+  const noneDeep = await noneCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.equal(noneDeep.deepestReachable, null);
+  assert.match(noneDeep.summary, /deepest_reachable=none_below_current_y\(64\)/);
+
+  // Empty visited footprints still probe vertically from current feet.
+  const emptyBody: MinecraftCapabilityBody = { ...body, readFootprints: () => [] };
+  const emptyCaps = createMinecraftCapabilities({
+    body: emptyBody,
+    navigation: {} as never,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      searchRouteCandidate: async () => ({ status: "NO_PATH_IN_MEMORY", deepestReachable: { x: 2.5, y: 50, z: 0.5 } }),
+    } as never,
+  });
+  const emptyDeep = await emptyCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.deepEqual(emptyDeep.deepestReachable?.position, { x: 2, y: 50, z: 0 });
+  assert.match(emptyDeep.summary, /deepest_reachable=\(2,50,0\) y=50/);
+
+  // Non-abort probe error falls back gracefully with diagnostic while aborted signal cancels cleanly.
+  const failingCaps = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      searchRouteCandidate: async () => {
+        throw new Error("probe transient failure");
+      },
+    } as never,
+  });
+  const fallbackDeep = await failingCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.equal(fallbackDeep.status, "completed");
+  assert.ok(fallbackDeep.diagnostics.some((d) => d.includes("probe transient failure")));
+
+  const abortController = new AbortController();
+  abortController.abort();
+  const cancelledDeep = await failingCaps.querySpatial({
+    mode: "deepest",
+    maxHorizontalDistance: 64,
+    signal: abortController.signal,
+  });
+  assert.equal(cancelledDeep.status, "cancelled");
+  assert.equal(cancelledDeep.stopReason, "cancelled");
+
+  // INC-048b: strict total wall-time budget (120ms deadlineMs), skips secondary probe when
+  // remaining budget < 25ms, and retries resident-only (maxPrepareSections=0) on prepare error.
+  let fakeNow = 10_000;
+  const seenBudgets: Array<{
+    maxNodes?: number;
+    maxEdges?: number;
+    maxPrepareSections?: number;
+    maxSearchMs?: number;
+    deadlineMs?: number;
+  }> = [];
+  const budgetCaps = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    now: () => fakeNow,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      searchRouteCandidate: async (req: { budget?: Record<string, number> }) => {
+        seenBudgets.push({ ...(req.budget ?? {}) });
+        fakeNow += 105; // leaves 15ms < 25ms -> secondary vertical probe must be skipped
+        return { status: "NO_PATH_IN_MEMORY", deepestReachable: { x: 4.5, y: 40, z: 0.5 } };
+      },
+    } as never,
+  });
+  const budgetRes = await budgetCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.equal(seenBudgets.length, 1, "secondary vertical probe skipped when <25ms budget remains");
+  assert.equal(seenBudgets[0]?.maxNodes, 1500);
+  assert.equal(seenBudgets[0]?.maxEdges, 6000);
+  assert.equal(seenBudgets[0]?.maxPrepareSections, 4);
+  assert.equal(seenBudgets[0]?.deadlineMs, 10_120);
+  assert.ok((seenBudgets[0]?.maxSearchMs ?? 999) <= 80);
+  assert.deepEqual(budgetRes.deepestReachable?.position, { x: 4, y: 40, z: 0 });
+
+  // Prepare contention error falls back to resident-only (maxPrepareSections=0) and still returns deepestReachable.
+  let fallbackNow = 20_000;
+  const prepareCapsSeen: number[] = [];
+  const prepareFallbackCaps = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    now: () => fallbackNow,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      searchRouteCandidate: async (req: { budget?: { maxPrepareSections?: number } }) => {
+        const cap = req.budget?.maxPrepareSections ?? -1;
+        prepareCapsSeen.push(cap);
+        fallbackNow += 5;
+        if (cap > 0) throw new Error("working set operation already in progress");
+        return { status: "FOUND", deepestReachable: { x: 12.5, y: -15, z: 0.5 } };
+      },
+    } as never,
+  });
+  const recovered = await prepareFallbackCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.deepEqual(prepareCapsSeen, [4, 0]);
+  assert.equal(recovered.status, "completed");
+  assert.equal(recovered.deepestReachable?.matchesDeepestVisited, true);
+  assert.match(recovered.summary, /deepest_reachable=\(12,-15,0\)/);
+  assert.ok(recovered.diagnostics.some((d) => d.includes("retrying resident-only")));
+
+  // Fallback suppression: when <15ms remains or signal aborts mid-probe, do NOT retry resident-only.
+  const suppressionCases: readonly [string, boolean][] = [
+    ["timeout leaves <15ms", false],
+    ["signal aborted during first probe", true],
+  ];
+  for (const [label, abortMidProbe] of suppressionCases) {
+    let now = 30_000;
+    const seenCaps: number[] = [];
+    const ac = new AbortController();
+    const caps = createMinecraftCapabilities({
+      body,
+      navigation: {} as never,
+      now: () => now,
+      spatial: {
+        ingestSnapshot: async () => ({ ok: true }),
+        searchRouteCandidate: async (req: { budget?: { maxPrepareSections?: number } }) => {
+          seenCaps.push(req.budget?.maxPrepareSections ?? -1);
+          if (abortMidProbe) {
+            ac.abort();
+          } else {
+            now += 110; // leaves 10ms < 15ms
+          }
+          throw new Error("prepare contended");
+        },
+      } as never,
+    });
+    const out = await caps.querySpatial({
+      mode: "deepest",
+      maxHorizontalDistance: 64,
+      signal: ac.signal,
+    });
+    assert.deepEqual(seenCaps, [4], `${label}: must not retry resident-only`);
+    if (abortMidProbe) {
+      assert.equal(out.status, "cancelled", label);
+      assert.equal(out.stopReason, "cancelled", label);
+    } else {
+      assert.equal(out.status, "completed", label);
+      assert.equal(out.deepestReachable, null, label);
+      assert.ok(out.diagnostics.some((d) => d.includes("prepare contended")), label);
+    }
+  }
 });
 
 /* ------------------------------------------------------------------ Phase 2 */

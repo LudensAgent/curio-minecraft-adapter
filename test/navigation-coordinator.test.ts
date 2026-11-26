@@ -2672,3 +2672,55 @@ test("INC-045b: exploreToward facing a fully observed solid wall reports BLOCKED
     await harness.dispose();
   }
 });
+
+test("INC-048: descending travelTo that cannot reach deep target reports deepestReachable cell without redirecting", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    // Build an enclosed staircase descending EAST from (0,64,0) down to (3,61,0)
+    // while target (-12,61,0) is sealed behind solid stone to the WEST so moving
+    // east increases 3D distance (0 prefix segments) while (3,61,0) is deepestReachable.
+    const obs: ReturnType<typeof blockStateObservation>[] = [];
+    for (let x = -13; x <= 5; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        for (let y = 59; y <= 67; y += 1) {
+          const isStairShaft =
+            z === 0 &&
+            x >= 0 &&
+            x <= 3 &&
+            y >= 64 - x &&
+            y <= 66 - x + 1;
+          const isSolid = !isStairShaft;
+          obs.push(blockStateObservation({ x, y, z }, isSolid ? "stone" : "air"));
+        }
+      }
+    }
+    await harness.observe(obs);
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => {
+        const isStairShaft =
+          z === 0 &&
+          x >= 0 &&
+          x <= 3 &&
+          y >= 64 - x &&
+          y <= 66 - x + 1;
+        return !isStairShaft;
+      },
+    });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 4,
+    });
+    const res = await nav.travelTo({
+      delegationId: "travel-deep-unreachable-reports-deepest",
+      target: { kind: "cell", position: { x: -12, y: 61, z: 0 } },
+      arrival: { kind: "near", radius: 1, metric: "3d" },
+    });
+    assert.notEqual(res.status, "ARRIVED", res.summary);
+    assert.equal(res.segments.length, 0, "must not silently redirect away from requested target");
+    assert.match(res.summary, /deepestReachable=\(3,61,0\)/, res.summary);
+  } finally {
+    await harness.dispose();
+  }
+});

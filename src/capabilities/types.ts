@@ -24,6 +24,10 @@ import type {
   SpatialAnchorSearchResult,
 } from "../spatial/memory.ts";
 import type {
+  MinecraftRouteSearchRequest,
+  MinecraftRouteSearchResult,
+} from "../spatial/navigation-types.ts";
+import type {
   SpatialFactsContext,
   SpatialScope,
 } from "@ludens/cognitive-resources/spatial/contracts";
@@ -148,6 +152,9 @@ export interface MinecraftCapabilitySpatialPort {
     query: SpatialAnchorSearchQuery,
     context: SpatialFactsContext
   ): Promise<SpatialAnchorSearchResult>;
+  searchRouteCandidate?(
+    request: MinecraftRouteSearchRequest
+  ): Promise<MinecraftRouteSearchResult>;
 }
 
 /** The narrow B09 surface approach may delegate to. */
@@ -820,6 +827,13 @@ export interface MinecraftSpatialQueryPoint {
   readonly adjacentUnknown?: boolean | null;
 }
 
+export interface MinecraftSpatialDeepestReachable {
+  readonly position: MinecraftBlockPosition;
+  readonly y: number;
+  readonly matchesDeepestVisited: boolean;
+  readonly probeStatus: string;
+}
+
 export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBase {
   readonly mode: MinecraftSpatialQueryMode;
   readonly category: MinecraftSpatialQueryCategory;
@@ -828,6 +842,7 @@ export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBa
   readonly truncated: boolean;
   readonly anchors: readonly MinecraftSpatialQueryAnchor[];
   readonly points?: readonly MinecraftSpatialQueryPoint[];
+  readonly deepestReachable?: MinecraftSpatialDeepestReachable | null;
 }
 
 export interface MinecraftInspectBoxRequest {

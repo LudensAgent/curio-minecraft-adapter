@@ -92,12 +92,19 @@ export type MinecraftEventFacts =
       readonly previousFood: number | null;
       readonly oxygen?: number | null;
       readonly previousOxygen?: number | null;
+      readonly damageType?: string | null;
+      readonly damageSourceName?: string | null;
+      readonly damageSourceEntityId?: string | null;
+      readonly directSourceName?: string | null;
     }
   | {
       readonly type: "player.hurt";
       readonly health: number | null;
       readonly sourceEntityId: string | null;
       readonly sourceName: string | null;
+      readonly damageType?: string | null;
+      readonly directSourceName?: string | null;
+      readonly sourcePosition?: MinecraftVec3 | null;
     }
   | {
       readonly type: "player.death";
@@ -257,13 +264,22 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         isNullableFinite(value.previousHealth) &&
         isNullableFinite(value.previousFood) &&
         (value.oxygen === undefined || isNullableFinite(value.oxygen)) &&
-        (value.previousOxygen === undefined || isNullableFinite(value.previousOxygen))
+        (value.previousOxygen === undefined || isNullableFinite(value.previousOxygen)) &&
+        (value.damageType === undefined || isNullableString(value.damageType)) &&
+        (value.damageSourceName === undefined || isNullableString(value.damageSourceName)) &&
+        (value.damageSourceEntityId === undefined || isNullableString(value.damageSourceEntityId)) &&
+        (value.directSourceName === undefined || isNullableString(value.directSourceName))
       );
     case "player.hurt":
       return (
         isNullableFinite(value.health) &&
         isNullableString(value.sourceEntityId) &&
-        isNullableString(value.sourceName)
+        isNullableString(value.sourceName) &&
+        (value.damageType === undefined || isNullableString(value.damageType)) &&
+        (value.directSourceName === undefined || isNullableString(value.directSourceName)) &&
+        (value.sourcePosition === undefined ||
+          value.sourcePosition === null ||
+          isFiniteVec3(value.sourcePosition))
       );
     case "player.death":
       return (
@@ -370,6 +386,70 @@ function coalesceKeyOf(facts: MinecraftEventFacts): string | undefined {
   return undefined;
 }
 
+const ENVIRONMENTAL_DAMAGE_TYPES = new Set([
+  "bad_respawn_point",
+  "cactus",
+  "cramming",
+  "drown",
+  "dry_out",
+  "fall",
+  "falling_anvil",
+  "falling_block",
+  "falling_stalactite",
+  "fly_into_wall",
+  "freeze",
+  "hot_floor",
+  "in_fire",
+  "in_wall",
+  "lava",
+  "on_fire",
+  "out_of_world",
+  "outside_border",
+  "stalagmite",
+  "starve",
+  "sweet_berry_bush",
+]);
+
+function formatDamageAttribution(
+  damageType: string | null | undefined,
+  sourceName: string | null | undefined,
+  sourceEntityId: string | null | undefined,
+  directSourceName: string | null | undefined
+): string | null {
+  const normalizedType =
+    typeof damageType === "string" && damageType.length > 0
+      ? damageType.replace(/^minecraft:/, "")
+      : null;
+  const attackerLabel =
+    sourceName != null && sourceEntityId != null
+      ? `${sourceName} (id=${sourceEntityId})`
+      : sourceName != null
+        ? sourceName
+        : sourceEntityId != null
+          ? `entity id=${sourceEntityId}`
+          : null;
+  const directSuffix =
+    typeof directSourceName === "string" &&
+    directSourceName.length > 0 &&
+    directSourceName !== sourceName
+      ? ` via ${directSourceName}`
+      : "";
+  if (attackerLabel !== null) {
+    const typeTag = normalizedType === null ? "" : ` [cause=${normalizedType}]`;
+    return `by ${attackerLabel}${directSuffix}${typeTag}`;
+  }
+  if (directSuffix.length > 0) {
+    const typeTag = normalizedType === null ? "" : ` [cause=${normalizedType}]`;
+    return `${directSuffix.trim()}${typeTag}`;
+  }
+  if (normalizedType !== null) {
+    return ENVIRONMENTAL_DAMAGE_TYPES.has(normalizedType)
+      ? `by ${normalizedType} (environmental, no attacker)`
+      : `[cause=${normalizedType}, no attributed attacker entity]`;
+  }
+  return null;
+}
+
 function summaryOf(facts: MinecraftEventFacts): string {
   switch (facts.type) {
     case "connection.spawned": {
@@ -420,11 +500,21 @@ function summaryOf(facts: MinecraftEventFacts): string {
         facts.previousHealth !== null &&
         facts.health !== facts.previousHealth
       ) {
-        const oxygenSuffix =
-          typeof facts.oxygen === "number" && facts.oxygen <= 10
-            ? ` (oxygen ${facts.oxygen}/20)`
-            : "";
-        return `player health changed from ${facts.previousHealth} to ${facts.health}${oxygenSuffix}`;
+        const qualifiers: string[] = [];
+        if (facts.health < facts.previousHealth) {
+          const attribution = formatDamageAttribution(
+            facts.damageType,
+            facts.damageSourceName,
+            facts.damageSourceEntityId,
+            facts.directSourceName
+          );
+          if (attribution !== null) qualifiers.push(attribution);
+        }
+        if (typeof facts.oxygen === "number" && facts.oxygen <= 10) {
+          qualifiers.push(`oxygen ${facts.oxygen}/20`);
+        }
+        const suffix = qualifiers.length === 0 ? "" : ` (${qualifiers.join("; ")})`;
+        return `player health changed from ${facts.previousHealth} to ${facts.health}${suffix}`;
       }
       if (isLowOxygenDrop(facts)) {
         return facts.previousOxygen !== undefined && facts.previousOxygen !== null
@@ -447,18 +537,16 @@ function summaryOf(facts: MinecraftEventFacts): string {
       return "player health update had no reported values";
     }
     case "player.hurt": {
-      const sourceLabel =
-        facts.sourceName !== null && facts.sourceEntityId !== null
-          ? `${facts.sourceName} (id=${facts.sourceEntityId})`
-          : facts.sourceName !== null
-            ? facts.sourceName
-            : facts.sourceEntityId !== null
-              ? `entity id=${facts.sourceEntityId}`
-              : null;
-      const attacker = sourceLabel === null ? "" : ` by ${sourceLabel}`;
+      const attribution = formatDamageAttribution(
+        facts.damageType,
+        facts.sourceName,
+        facts.sourceEntityId,
+        facts.directSourceName
+      );
+      const cause = attribution === null ? "" : ` ${attribution}`;
       const health =
         facts.health === null ? "" : `; health is ${facts.health}`;
-      return `player was hurt${attacker}${health}`;
+      return `player was hurt${cause}${health}`;
     }
     case "player.death": {
       const details: string[] = [];

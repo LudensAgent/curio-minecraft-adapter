@@ -19,6 +19,7 @@ import type {
   MinecraftInspectBoxRequest,
   MinecraftInspectBoxResult,
   MinecraftReadDropsRequest,
+  MinecraftSpatialDeepestReachable,
   MinecraftSpatialQueryAnchor,
   MinecraftSpatialQueryCategory,
   MinecraftSpatialQueryRequest,
@@ -49,6 +50,7 @@ import {
   queryFarthestFootprints,
   type MinecraftFootprintDirection,
 } from "../spatial/footprints.ts";
+import { createMinecraftNavigationRules } from "../navigation/rules.ts";
 import {
   AIR_BLOCKS,
   entityViews,
@@ -773,6 +775,208 @@ export async function querySpatial(
           limit,
           readBlocks: (positions) => deps.body.readBlocks(positions),
         });
+        let deepestReachable: MinecraftSpatialDeepestReachable | null = null;
+        let reachabilityPrefix = "";
+        const diagnostics: string[] = [];
+        if (
+          typeof deps.spatial?.searchRouteCandidate === "function" &&
+          feet !== null
+        ) {
+          const DEPTH_PROBE_TOTAL_BUDGET_MS = 120;
+          const DEPTH_PROBE_MIN_SECONDARY_MS = 25;
+          const DEPTH_PROBE_MIN_FALLBACK_MS = 15;
+          const DEPTH_PROBE_MAX_PREPARE_SECTIONS = 4;
+          const probeClock = deps.now ?? Date.now;
+          const probeDeadlineMs = probeClock() + DEPTH_PROBE_TOTAL_BUDGET_MS;
+          const deepestVisited = res.points.find((pt) => pt.y < feet.y - 0.5) ?? null;
+          const runDepthProbe = (
+            target: { readonly x: number; readonly y: number; readonly z: number },
+            maxPrepareSections: number
+          ) => {
+            const remainingMs = Math.max(1, probeDeadlineMs - probeClock());
+            return deps.spatial!.searchRouteCandidate!({
+              dim: currentDim,
+              body: {
+                feet: { x: feet.x, y: feet.y, z: feet.z },
+                width: 0.6,
+                height: 1.8,
+                pose: "standing",
+              },
+              target,
+              rules: createMinecraftNavigationRules(),
+              arrival: { kind: "near", radius: 1.5, coordinates: "cell" },
+              evidenceMode: "remembered",
+              allowed: ["walk", "step", "drop"],
+              budget: {
+                maxNodes: 1500,
+                maxEdges: 6000,
+                maxSurfaceReads: 8192,
+                maxSections: 24,
+                maxPrepareSections,
+                maxSearchMs: Math.min(80, remainingMs),
+                deadlineMs: probeDeadlineMs,
+              },
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+              ...(deps.now === undefined ? {} : { clock: deps.now }),
+            });
+          };
+          let probePrepareCap = DEPTH_PROBE_MAX_PREPARE_SECTIONS;
+          const runDepthProbeWithFallback = async (target: {
+            readonly x: number;
+            readonly y: number;
+            readonly z: number;
+          }) => {
+            try {
+              return await runDepthProbe(target, probePrepareCap);
+            } catch (error) {
+              if (
+                probePrepareCap === 0 ||
+                request.signal?.aborted ||
+                probeDeadlineMs - probeClock() < DEPTH_PROBE_MIN_FALLBACK_MS
+              ) {
+                throw error;
+              }
+              probePrepareCap = 0;
+              diagnostics.push(
+                `reachability probe retrying resident-only after prepare error: ${error instanceof Error ? error.message : String(error)}`
+              );
+              return runDepthProbe(target, 0);
+            }
+          };
+          const verticalTarget = {
+            x: Math.floor(feet.x) + 0.5,
+            y: -64,
+            z: Math.floor(feet.z) + 0.5,
+          };
+          const primaryTarget =
+            deepestVisited !== null
+              ? {
+                  x: deepestVisited.position.x + 0.5,
+                  y: deepestVisited.position.y,
+                  z: deepestVisited.position.z + 0.5,
+                }
+              : verticalTarget;
+          try {
+            const probe = await runDepthProbeWithFallback(primaryTarget);
+            if (request.signal?.aborted || probe.status === "CANCELLED") {
+              return Object.freeze({
+                ...capabilityResultBase(context, {
+                  status: "cancelled",
+                  stopReason: "cancelled",
+                  summary: "spatial.query (deepest): cancelled during reachability probe",
+                  beforeCaptureId: snapshot.captureId,
+                  afterCaptureId: snapshot.captureId,
+                  actions: [],
+                }),
+                mode,
+                category,
+                query,
+                dimension: currentDim,
+                truncated: res.truncated,
+                anchors: Object.freeze([]),
+                points: res.points,
+                deepestReachable: null,
+              });
+            }
+            if (probe.status === "FOUND" && deepestVisited !== null) {
+              deepestReachable = Object.freeze({
+                position: deepestVisited.position,
+                y: deepestVisited.y,
+                matchesDeepestVisited: true,
+                probeStatus: probe.status,
+              });
+              reachabilityPrefix = `deepest_reachable=(${deepestVisited.position.x},${deepestVisited.position.y},${deepestVisited.position.z}) y=${deepestVisited.y} [reachable in remembered map via move.travel_to]; `;
+            } else {
+              let best = probe.deepestReachable ?? probe.prefix?.endpoint ?? (probe.status === "FOUND" ? probe.points?.at(-1) ?? null : null);
+              let probeStatus = probe.status;
+              // When the deepest visited point is unreachable and wall-time budget
+              // remains, run an unbiased vertical-descent probe from current feet
+              // so A* heuristic bias toward a sealed mine does not miss a deeper
+              // reachable path in another direction.
+              if (
+                deepestVisited !== null &&
+                !request.signal?.aborted &&
+                probeDeadlineMs - probeClock() >= DEPTH_PROBE_MIN_SECONDARY_MS
+              ) {
+                const verticalProbe = await runDepthProbeWithFallback(verticalTarget);
+                if (request.signal?.aborted || verticalProbe.status === "CANCELLED") {
+                  return Object.freeze({
+                    ...capabilityResultBase(context, {
+                      status: "cancelled",
+                      stopReason: "cancelled",
+                      summary: "spatial.query (deepest): cancelled during reachability probe",
+                      beforeCaptureId: snapshot.captureId,
+                      afterCaptureId: snapshot.captureId,
+                      actions: [],
+                    }),
+                    mode,
+                    category,
+                    query,
+                    dimension: currentDim,
+                    truncated: res.truncated,
+                    anchors: Object.freeze([]),
+                    points: res.points,
+                    deepestReachable: null,
+                  });
+                }
+                const verticalBest =
+                  verticalProbe.deepestReachable ??
+                  verticalProbe.prefix?.endpoint ??
+                  (verticalProbe.status === "FOUND" ? verticalProbe.points?.at(-1) ?? null : null);
+                if (
+                  verticalBest !== null &&
+                  (best === null || verticalBest.y < best.y - 0.05)
+                ) {
+                  best = verticalBest;
+                }
+              }
+              if (best !== null && best.y < feet.y - 0.5) {
+                const pos = Object.freeze({
+                  x: Math.floor(best.x),
+                  y: Math.floor(best.y),
+                  z: Math.floor(best.z),
+                });
+                deepestReachable = Object.freeze({
+                  position: pos,
+                  y: pos.y,
+                  matchesDeepestVisited: false,
+                  probeStatus,
+                });
+                const visitedNote =
+                  deepestVisited === null
+                    ? ""
+                    : `; deepest visited (${deepestVisited.position.x},${deepestVisited.position.y},${deepestVisited.position.z}) unreachable (${probeStatus})`;
+                reachabilityPrefix = `deepest_reachable=(${pos.x},${pos.y},${pos.z}) y=${pos.y} [reachable in remembered map via move.travel_to${visitedNote}]; `;
+              } else if (deepestVisited !== null) {
+                reachabilityPrefix = `deepest_reachable=none_below_current_y(${Math.floor(feet.y)}) [deepest visited (${deepestVisited.position.x},${deepestVisited.position.y},${deepestVisited.position.z}) unreachable: ${probeStatus}]; `;
+              }
+            }
+          } catch (error) {
+            if (request.signal?.aborted) {
+              return Object.freeze({
+                ...capabilityResultBase(context, {
+                  status: "cancelled",
+                  stopReason: "cancelled",
+                  summary: "spatial.query (deepest): cancelled during reachability probe",
+                  beforeCaptureId: snapshot.captureId,
+                  afterCaptureId: snapshot.captureId,
+                  actions: [],
+                }),
+                mode,
+                category,
+                query,
+                dimension: currentDim,
+                truncated: res.truncated,
+                anchors: Object.freeze([]),
+                points: res.points,
+                deepestReachable: null,
+              });
+            }
+            diagnostics.push(
+              `reachability probe skipped: ${error instanceof Error ? error.message : String(error)}`
+            );
+          }
+        }
         const shown = res.points
           .map((pt) => {
             const staleTag = pt.fromPriorSession
@@ -785,8 +989,10 @@ export async function querySpatial(
           .join(", ");
         const summary =
           res.points.length > 0
-            ? `spatial.query (deepest, radius=${maxHorizontalDistance}m${maxY === undefined ? "" : `, maxY=${maxY}`}): ${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]`
-            : `spatial.query (deepest, radius=${maxHorizontalDistance}m): no visited grounded points found in ${currentDim}`;
+            ? `spatial.query (deepest, radius=${maxHorizontalDistance}m${maxY === undefined ? "" : `, maxY=${maxY}`}): ${reachabilityPrefix}${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]`
+            : reachabilityPrefix.length > 0
+              ? `spatial.query (deepest, radius=${maxHorizontalDistance}m): ${reachabilityPrefix}no visited grounded points found in ${currentDim}`
+              : `spatial.query (deepest, radius=${maxHorizontalDistance}m): no visited grounded points found in ${currentDim}`;
         return Object.freeze({
           ...capabilityResultBase(context, {
             status: "completed",
@@ -795,6 +1001,7 @@ export async function querySpatial(
             beforeCaptureId: snapshot.captureId,
             afterCaptureId: snapshot.captureId,
             actions: [],
+            diagnostics,
           }),
           mode,
           category,
@@ -803,6 +1010,7 @@ export async function querySpatial(
           truncated: res.truncated,
           anchors: Object.freeze([]),
           points: res.points,
+          deepestReachable,
         });
       }
 

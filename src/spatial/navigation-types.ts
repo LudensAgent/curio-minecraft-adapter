@@ -213,6 +213,8 @@ export interface MinecraftRouteSearchResult {
   /** Residency work performed for one bounded retry; null when none was needed. */
   readonly preparation: MinecraftRoutePreparation | null;
   readonly searches: number;
+  /** Lowest-Y reachable point expanded during this search (below start Y), if any. */
+  readonly deepestReachable?: MinecraftRouteVec3 | null;
 }
 
 export interface MinecraftRouteTransitionRequest {

@@ -766,19 +766,49 @@ export async function searchRouteCandidate(
         })();
 
   let descentRejected = false;
-  const edgePolicy = minY === undefined
-    ? alongEdgePolicy
-    : Object.freeze({
-        version: "minecraft-descent-limit/v1",
-        evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
-          const alongDecision = alongEdgePolicy?.evaluate(edge);
-          if (edge.to.y < minY - GATE_EPS) {
-            if (alongDecision?.allow !== false) descentRejected = true;
-            return { allow: false as const, reason: "descent_limit" };
-          }
-          return alongDecision ?? { allow: true as const };
-        },
-      });
+  let deepestReachable: MinecraftRouteVec3 | null = null;
+  const recordReachableDepth = (pt: MinecraftRouteVec3): void => {
+    if (pt.y >= bodyFeet.y - 0.5) return;
+    if (deepestReachable === null || pt.y < deepestReachable.y - 0.05) {
+      deepestReachable = { x: pt.x, y: pt.y, z: pt.z };
+      return;
+    }
+    if (Math.abs(pt.y - deepestReachable.y) <= 0.05) {
+      const nextDist = Math.hypot(pt.x - target.x, pt.y - target.y, pt.z - target.z);
+      const curDist = Math.hypot(
+        deepestReachable.x - target.x,
+        deepestReachable.y - target.y,
+        deepestReachable.z - target.z
+      );
+      if (nextDist < curDist) {
+        deepestReachable = { x: pt.x, y: pt.y, z: pt.z };
+      }
+    }
+  };
+  const baseEdgePolicy =
+    minY === undefined
+      ? alongEdgePolicy
+      : Object.freeze({
+          version: "minecraft-descent-limit/v1",
+          evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
+            const alongDecision = alongEdgePolicy?.evaluate(edge);
+            if (edge.to.y < minY - GATE_EPS) {
+              if (alongDecision?.allow !== false) descentRejected = true;
+              return { allow: false as const, reason: "descent_limit" };
+            }
+            return alongDecision ?? { allow: true as const };
+          },
+        });
+  const edgePolicy = Object.freeze({
+    version: baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1",
+    evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
+      const decision = baseEdgePolicy?.evaluate(edge) ?? { allow: true as const };
+      if (decision.allow) {
+        recordReachableDepth(edge.to);
+      }
+      return decision;
+    },
+  });
 
   const searchRequest = {
     worldId: runtime.map.worldId,
@@ -836,6 +866,7 @@ export async function searchRouteCandidate(
   let concurrentInvalidated = false;
   const run = async () => {
     searches += 1;
+    deepestReachable = null;
     const view = createSearchMapView(runtime.map, uniqueCells, maxSurfaceReads);
     const signal =
       request.signal === undefined
@@ -897,7 +928,8 @@ export async function searchRouteCandidate(
       result.status !== "FOUND" &&
       result.unavailableSections.length > 0 &&
       totalPreparedRequested < maxPrepareSections &&
-      (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
+      (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads) &&
+      (budget.deadlineMs === undefined || clock() < budget.deadlineMs)
     ) {
       const remainingCap = maxPrepareSections - totalPreparedRequested;
       const keys = new Map<string, MinecraftRouteSectionKey>();
@@ -939,6 +971,7 @@ export async function searchRouteCandidate(
         capacity: null,
       });
       if (prepared.resident.size === 0) break;
+      if (budget.deadlineMs !== undefined && clock() >= budget.deadlineMs) break;
       result = await run();
     }
   } finally {
@@ -1184,6 +1217,10 @@ export async function searchRouteCandidate(
     }),
     preparation,
     searches,
+    deepestReachable:
+      concurrentInvalidated || deepestReachable === null
+        ? null
+        : frozenPoint(deepestReachable),
   });
 }
 

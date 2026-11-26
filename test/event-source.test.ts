@@ -630,3 +630,103 @@ test("Core session binding accepts the current epoch and rejects a stale handove
   await binding.dispose();
   assert.equal(source.isShutdown(), false, "Session dispose must not close the shared source");
 });
+
+test("INC-047: player.hurt and player.health_changed attribute environmental and entity damage causes clearly", () => {
+  const normalizer = createMinecraftEventNormalizer({
+    sourceId: SOURCE_ID,
+    gameId: GAME_ID,
+    sessionId: SESSION_ID,
+  });
+  let seq = 0;
+  const normalizeFacts = (facts: Parameters<ReturnType<typeof createMinecraftEventSource>["record"]>[0]) => {
+    seq += 1;
+    const raw = {
+      sourceId: SOURCE_ID,
+      sourceEpoch: `${SOURCE_ID}:owner-dmg:epoch:1`,
+      sourceEventId: `${SOURCE_ID}:owner-dmg:1:${seq}`,
+      sequence: seq,
+      receivedAt: 10_000 + seq,
+      facts,
+    };
+    const out = normalizer.normalize(raw);
+    assert.ok(out !== null && !Array.isArray(out));
+    return out.summary;
+  };
+
+  for (const tc of [
+    {
+      label: "environmental fall hurt explicitly states no attacker",
+      facts: {
+        type: "player.hurt" as const,
+        health: 14,
+        sourceEntityId: null,
+        sourceName: null,
+        damageType: "fall",
+      },
+      expected: "player was hurt by fall (environmental, no attacker); health is 14",
+    },
+    {
+      label: "mob_attack hurt includes attacker and cause",
+      facts: {
+        type: "player.hurt" as const,
+        health: 15,
+        sourceEntityId: "1234",
+        sourceName: "zombie",
+        damageType: "mob_attack",
+      },
+      expected: "player was hurt by zombie (id=1234) [cause=mob_attack]; health is 15",
+    },
+    {
+      label: "skeleton arrow hurt includes shooter, direct projectile, and cause",
+      facts: {
+        type: "player.hurt" as const,
+        health: 12,
+        sourceEntityId: "5678",
+        sourceName: "skeleton",
+        directSourceName: "arrow",
+        damageType: "arrow",
+      },
+      expected: "player was hurt by skeleton (id=5678) via arrow [cause=arrow]; health is 12",
+    },
+    {
+      label: "unattributed arrow hurt reports projectile without inventing mob",
+      facts: {
+        type: "player.hurt" as const,
+        health: 12,
+        sourceEntityId: null,
+        sourceName: null,
+        directSourceName: "arrow",
+        damageType: "arrow",
+      },
+      expected: "player was hurt via arrow [cause=arrow]; health is 12",
+    },
+    {
+      label: "health drop carries environmental drown cause and oxygen",
+      facts: {
+        type: "player.health_changed" as const,
+        health: 10,
+        food: 20,
+        previousHealth: 12,
+        previousFood: 20,
+        oxygen: 0,
+        previousOxygen: 0,
+        damageType: "drown",
+      },
+      expected: "player health changed from 12 to 10 (by drown (environmental, no attacker); oxygen 0/20)",
+    },
+    {
+      label: "health increase ignores any stale damageType",
+      facts: {
+        type: "player.health_changed" as const,
+        health: 16,
+        food: 20,
+        previousHealth: 15,
+        previousFood: 20,
+        damageType: "fall",
+      },
+      expected: "player health changed from 15 to 16",
+    },
+  ]) {
+    assert.equal(normalizeFacts(tc.facts), tc.expected, tc.label);
+  }
+});

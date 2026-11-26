@@ -969,3 +969,138 @@ test("persisted container ledger facts are published to observation subscribers 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("INC-047: host enriches player.hurt, player.health_changed, and player.death from MC 1.20.1 damage_event packets", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-damage-event-"));
+  const transport = createActionTransport();
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | null = null;
+  let manager: ReturnType<typeof createLeaseManager> | null = null;
+  let nowMs = 1_000_000;
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+      now: () => nowMs,
+    });
+    const host = (await module.createHost({
+      ...(await moduleHostInput(directory, transport)),
+      clock: () => nowMs,
+    })) as MinecraftAdapterHost;
+    manager = createLeaseManager(host);
+    lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the bot");
+    const bot = transport.bots[0]! as unknown as {
+      emit: (event: string, ...args: unknown[]) => void;
+      entity: { id: number };
+      entities: Record<string, { id: number; name: string; type: string }>;
+      health: number;
+      _client: { emit: (event: string, ...args: unknown[]) => void };
+    };
+    const normalizer = host.eventSource!.createNormalizer("ses-damage-test");
+    const summaries: string[] = [];
+    const unsubscribe = await host.eventSource!.source.subscribe((raw) => {
+      const normalized = normalizer.normalize(raw);
+      if (normalized !== null && !Array.isArray(normalized)) {
+        summaries.push(normalized.summary);
+      }
+    });
+
+    // Simulate MC 1.20.1 login packet carrying minecraft:damage_type registry.
+    bot._client.emit("login", {
+      dimensionCodec: {
+        value: {
+          "minecraft:damage_type": {
+            value: {
+              value: {
+                value: [
+                  { id: { value: 5 }, name: { value: "minecraft:drown" } },
+                  { id: { value: 8 }, name: { value: "minecraft:fall" } },
+                  { id: { value: 0 }, name: { value: "minecraft:arrow" } },
+                ],
+              },
+            },
+          },
+        },
+      },
+    });
+    bot.health = 20;
+    bot.emit("spawn");
+    await initialized;
+
+    // 1. Environmental fall damage: damage_event has sourceTypeId=8, sourceCauseId=0.
+    bot._client.emit("damage_event", {
+      entityId: bot.entity.id,
+      sourceTypeId: 8,
+      sourceCauseId: 0,
+      sourceDirectId: 0,
+    });
+    bot.health = 14;
+    bot.emit("entityHurt", bot.entity, undefined);
+    bot.emit("health");
+
+    // 2. Skeleton arrow damage: sourceTypeId=0, cause=skeleton(id=77), direct=arrow(id=88).
+    bot.entities["77"] = { id: 77, name: "skeleton", type: "hostile" };
+    bot.entities["88"] = { id: 88, name: "arrow", type: "projectile" };
+    bot._client.emit("damage_event", {
+      entityId: bot.entity.id,
+      sourceTypeId: 0,
+      sourceCauseId: 78,
+      sourceDirectId: 89,
+    });
+    bot.health = 10;
+    bot.emit("entityHurt", bot.entity, bot.entities["77"]);
+    bot.emit("health");
+
+    // 3. Environmental drown death: sourceTypeId=5, sourceCauseId=0 -> overrides stale skeleton lastHurtSource.
+    bot._client.emit("damage_event", {
+      entityId: bot.entity.id,
+      sourceTypeId: 5,
+      sourceCauseId: 0,
+      sourceDirectId: 0,
+    });
+    bot.health = 0;
+    bot.emit("death");
+
+    assert.ok(
+      summaries.some((s) => s.includes("player was hurt by fall (environmental, no attacker)")),
+      JSON.stringify(summaries)
+    );
+    assert.ok(
+      summaries.some((s) => s.includes("player health changed from 20 to 14 (by fall (environmental, no attacker))")),
+      JSON.stringify(summaries)
+    );
+    assert.ok(
+      summaries.some((s) => s.includes("player was hurt by skeleton (id=77) via arrow [cause=arrow]")),
+      JSON.stringify(summaries)
+    );
+    assert.ok(
+      summaries.some((s) => s.includes("last_hurt_by=drown (environmental)")),
+      JSON.stringify(summaries)
+    );
+
+    // 4. Respawn clears cached damage context so a subsequent hurt without damage_event does not inherit drown.
+    bot.emit("respawn");
+    bot.health = 18;
+    bot.emit("entityHurt", bot.entity, undefined);
+    assert.equal(summaries.at(-1), "player was hurt; health is 18");
+
+    // 5. TTL expiry (>1500ms) prevents stale damage_event from tagging a later unrelated hurt.
+    bot._client.emit("damage_event", {
+      entityId: bot.entity.id,
+      sourceTypeId: 8,
+      sourceCauseId: 0,
+      sourceDirectId: 0,
+    });
+    nowMs += 2_000;
+    bot.health = 16;
+    bot.emit("entityHurt", bot.entity, undefined);
+    assert.equal(summaries.at(-1), "player was hurt; health is 16");
+
+    unsubscribe();
+  } finally {
+    await lease?.gameAdapterPort.shutdown?.();
+    await manager?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

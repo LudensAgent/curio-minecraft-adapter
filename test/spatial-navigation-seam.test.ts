@@ -1211,3 +1211,112 @@ test("searchRouteCandidate enriches UNKNOWN boundaries with evidenceCells", asyn
     await harness.dispose();
   }
 });
+
+test("INC-048b: searchRouteCandidate stops section-prepare retries once budget.deadlineMs elapses", async () => {
+  const harness = await createNavigationHarness();
+  let reopenedBefore: ReturnType<typeof createMinecraftSpatialMemory> | undefined;
+  let reopenedAfter: ReturnType<typeof createMinecraftSpatialMemory> | undefined;
+  try {
+    // 52-block corridor spanning 4 X-sections (cx = 0, 1, 2, 3) persisted to SQLite.
+    await harness.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 52,
+        minZ: 0,
+        maxZ: 0,
+        floorY: 63,
+        airTop: 66,
+      })
+    );
+    await harness.memory.checkpoint();
+    await harness.memory.close();
+
+    // Case 1: deadline elapses right after prepareSections loads cx=1 -> breaks before 2nd search (line 974).
+    reopenedAfter = createMinecraftSpatialMemory({
+      ...harness.config,
+      sessionId: "session-deadline-after-prepare",
+      staleRestoredEvidence: false,
+    });
+    await reopenedAfter.initialize();
+    await reopenedAfter.ingestSnapshot(
+      snapshotOf(
+        flatWorldObservations({ minX: 0, maxX: 4, minZ: 0, maxZ: 0, floorY: 63, airTop: 66 }),
+        { capturedAt: NAVIGATION_NOW }
+      )
+    );
+    const initialAfter = reopenedAfter.readSummary(NAVIGATION_DIM).residentSections;
+    const stopAfterPrepare = await reopenedAfter.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 50.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      evidenceMode: "remembered",
+      arrival: { kind: "near", radius: 1 },
+      budget: { maxPrepareSections: 8, deadlineMs: NAVIGATION_NOW + 100 },
+      clock: () =>
+        reopenedAfter!.readSummary(NAVIGATION_DIM).residentSections > initialAfter
+          ? NAVIGATION_NOW + 100
+          : NAVIGATION_NOW,
+    });
+    assert.equal(stopAfterPrepare.searches, 1, "must skip retry run() once prepareSections consumes deadlineMs");
+    assert.ok((stopAfterPrepare.preparation?.prepared ?? 0) > 0, "first prepareSections completed before deadline break");
+    assert.ok(stopAfterPrepare.unavailableSections.length > 0);
+    await reopenedAfter.close();
+    reopenedAfter = undefined;
+
+    // Case 2: deadline elapses right before the while-loop prepare check (line 932) -> skips prepareSections entirely.
+    reopenedBefore = createMinecraftSpatialMemory({
+      ...harness.config,
+      sessionId: "session-deadline-before-prepare",
+      staleRestoredEvidence: false,
+    });
+    await reopenedBefore.initialize();
+    await reopenedBefore.ingestSnapshot(
+      snapshotOf(
+        flatWorldObservations({ minX: 0, maxX: 4, minZ: 0, maxZ: 0, floorY: 63, airTop: 66 }),
+        { capturedAt: NAVIGATION_NOW }
+      )
+    );
+    let baselineClockCalls = 0;
+    const baselinePass1 = await reopenedBefore.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 50.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      evidenceMode: "remembered",
+      arrival: { kind: "near", radius: 1 },
+      budget: { maxPrepareSections: 0 },
+      clock: () => {
+        baselineClockCalls += 1;
+        return NAVIGATION_NOW;
+      },
+    });
+    assert.ok(baselinePass1.unavailableSections.length > 0);
+    let beforeCalls = 0;
+    const stopBeforeNextPrepare = await reopenedBefore.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 50.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      evidenceMode: "remembered",
+      arrival: { kind: "near", radius: 1 },
+      budget: { maxPrepareSections: 8, deadlineMs: NAVIGATION_NOW + 100 },
+      clock: () => {
+        beforeCalls += 1;
+        // Exact call baselineClockCalls + 1 is the while-loop deadlineMs check at line 932.
+        return beforeCalls <= baselineClockCalls ? NAVIGATION_NOW : NAVIGATION_NOW + 100;
+      },
+    });
+    assert.equal(stopBeforeNextPrepare.searches, 1, "must not run 2nd search when deadline elapses before prepare");
+    assert.equal(
+      stopBeforeNextPrepare.preparation,
+      null,
+      "while-loop deadlineMs guard must skip prepareSections entirely after deadline elapses"
+    );
+    assert.ok(stopBeforeNextPrepare.unavailableSections.length > 0);
+  } finally {
+    await reopenedAfter?.close().catch(() => undefined);
+    await reopenedBefore?.close().catch(() => undefined);
+    await harness.dispose();
+  }
+});
