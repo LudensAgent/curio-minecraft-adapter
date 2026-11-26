@@ -493,4 +493,84 @@ test("equip closes a stale open window when cursor is empty and rejects cursor_o
     assert.equal(methods(bot).includes("equip"), false);
     await adapter.shutdown();
   });
+
+  await t.test("INC-041: main-inventory hand equip uses atomic mode-2 swap without touching cursor", async () => {
+    const transport = createActionTransport({
+      items: [
+        { name: "cobblestone", count: 64, slot: 36 },
+        { name: "stone_pickaxe", count: 1, slot: 37 },
+        { name: "iron_shovel", count: 1, slot: 27 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    // Fill all remaining hotbar slots so mode-2 swaps directly into quickBarSlot 0 (slot 36).
+    for (let s = 38; s <= 44; s += 1) {
+      bot.inventory.slots[s] = { name: "dirt", count: 1, slot: s };
+    }
+    bot.quickBarSlot = 0;
+    bot.heldItem = bot.inventory.slots[36];
+    const clickCalls: Array<readonly [number, number, number]> = [];
+    const botExt = bot as unknown as {
+      clickWindow: (slot: number, button: number, mode: number) => Promise<void>;
+      updateHeldItem: () => void;
+    };
+    botExt.clickWindow = async (slot: number, button: number, mode: number) => {
+      clickCalls.push([slot, button, mode]);
+      if (mode === 2) {
+        const hotbarSlot = 36 + button;
+        const from = bot.inventory.slots[slot];
+        const to = bot.inventory.slots[hotbarSlot];
+        bot.inventory.slots[slot] = to ? { ...to, slot } : null;
+        bot.inventory.slots[hotbarSlot] = from ? { ...from, slot: hotbarSlot } : null;
+      }
+    };
+    botExt.updateHeldItem = () => {
+      bot.heldItem = bot.inventory.slots[36 + bot.quickBarSlot] ?? null;
+    };
+
+    const result = await adapter.actions.equip({
+      item: "iron_shovel",
+      destination: "hand",
+      inventorySlot: 27,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.deepEqual(clickCalls, [[27, 0, 2]]);
+    assert.equal(methods(bot).includes("equip"), false, "atomic mode-2 swap must bypass 3-click bot.equip");
+    assert.equal(bot.inventory.selectedItem, null, "cursor must stay empty");
+    assert.equal(bot.heldItem?.name, "iron_shovel");
+    assert.equal(bot.inventory.slots[27]?.name, "cobblestone");
+    await adapter.shutdown();
+  });
+
+  await t.test("INC-041: pure hotbar switch succeeds with stray cursor when no container window is open, while main-inventory switch still rejects", async () => {
+    const transport = createActionTransport({
+      items: [
+        { name: "iron_shovel", count: 1, slot: 36 },
+        { name: "stone_pickaxe", count: 1, slot: 37 },
+        { name: "iron_pickaxe", count: 1, slot: 28 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.heldItem = bot.inventory.slots[36];
+    bot.inventory.selectedItem = { name: "iron_shovel", count: 1, slot: -1 };
+
+    const mainResult = await adapter.actions.equip({
+      item: "iron_pickaxe",
+      destination: "hand",
+      inventorySlot: 28,
+    });
+    assert.equal(mainResult.status, "rejected", mainResult.summary);
+    assert.equal(mainResult.stopReason, "cursor_occupied");
+
+    const hotbarResult = await adapter.actions.equip({
+      item: "stone_pickaxe",
+      destination: "hand",
+      inventorySlot: 37,
+    });
+    assert.equal(hotbarResult.status, "completed", hotbarResult.summary);
+    assert.equal(bot.heldItem?.name, "stone_pickaxe");
+    await adapter.shutdown();
+  });
 });

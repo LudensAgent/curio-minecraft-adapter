@@ -55,6 +55,7 @@ export interface MinecraftActionBotView {
   readonly isAlive?: unknown;
   readonly inventory?: unknown;
   readonly heldItem?: unknown;
+  readonly quickBarSlot?: unknown;
   readonly vehicle?: unknown;
   readonly currentWindow?: unknown;
   readonly experience?: unknown;
@@ -67,6 +68,7 @@ export interface MinecraftActionBotView {
   setControlState?(key: MinecraftControlKey, state: boolean): void;
   getControlState?(key: MinecraftControlKey): boolean | undefined;
   setQuickBarSlot?(slot: number): void;
+  updateHeldItem?(): void;
   dig?(block: unknown, forceLook?: boolean): Promise<void> | void;
   stopDigging?(): void;
   placeBlock?(reference: unknown, face: MinecraftActionVec3): Promise<void> | void;

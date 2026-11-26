@@ -514,4 +514,35 @@ test("mine_cell reports observed harvest-capable inventory tools on no-drop brea
       await adapter.shutdown();
     });
   }
+
+  await t.test("prototype/method canHarvest reading this.harvestTools still emits no-drop warning", async () => {
+    // Regression for INC-040: real prismarine-block Block.prototype.canHarvest
+    // reads `this.harvestTools` and throws TypeError if called unbound.
+    const stoneBlock = {
+      ...block("stone", TARGET),
+      harvestTools: { 821: true } as Record<number, boolean>,
+      canHarvest(this: { harvestTools?: Record<number, boolean> }, toolType: number | null) {
+        return toolType !== null && Boolean(this.harvestTools?.[toolType]);
+      },
+    };
+    const transport = createActionTransport({
+      blocks: [stoneBlock],
+      items: [
+        { name: "iron_shovel", count: 1, slot: 36, type: 830 },
+        { name: "stone_pickaxe", count: 1, slot: 37, type: 821 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.heldItem = bot.inventory.slots[36];
+    const result = await adapter.actions.mineCell({ position: TARGET });
+    assert.equal(result.status, "completed", result.summary);
+    assert.match(result.summary, /broke with iron_shovel; no item drop/);
+    assert.match(result.summary, /stone_pickaxe slot 37/);
+    const harvestEffect = result.observedEffects.find((e) => e.kind === "block.harvest");
+    assert.ok(harvestEffect, "expected block.harvest observed effect");
+    assert.equal((harvestEffect.observed as { canHarvest?: boolean }).canHarvest, false);
+    assert.equal((harvestEffect.observed as { heldItem?: string }).heldItem, "iron_shovel");
+    await adapter.shutdown();
+  });
 });

@@ -2855,8 +2855,11 @@ export async function executeMineCell(
     const heldItem = heldAfter.known ? heldAfter.item : null;
     const heldType = heldItem !== null ? finiteNumber(heldItem.type) : null;
     try {
-      const canHarvestFn = before.block.canHarvest as (t: number | null) => boolean;
-      const canHarvest = canHarvestFn(heldType);
+      const canHarvestFn = before.block.canHarvest as (
+        this: unknown,
+        t: number | null
+      ) => boolean;
+      const canHarvest = canHarvestFn.call(before.block, heldType);
       if (!canHarvest) {
         const toolLabel = heldItem !== null ? heldItem.name : "empty hand";
         const observedHarvestTools: Array<{ readonly name: string; readonly slot: number | null }> = [];
@@ -2878,7 +2881,7 @@ export async function executeMineCell(
             }
             let usable = false;
             try {
-              usable = canHarvestFn(candidateType);
+              usable = canHarvestFn.call(before.block, candidateType);
             } catch {
               usable = false;
             }
@@ -4026,11 +4029,16 @@ function reusableHeld(
 
 async function ensureNoOpenContainerWindow(
   execution: MinecraftActionExecution,
-  operation: string
+  operation: string,
+  options?: { readonly allowOccupiedCursorWhenClosed?: boolean }
 ): Promise<boolean> {
   const bot = execution.bot;
-  requireEmptyCursor(bot, operation);
   const open = bot.currentWindow;
+  if (
+    !(options?.allowOccupiedCursorWhenClosed === true && (open === null || open === undefined))
+  ) {
+    requireEmptyCursor(bot, operation);
+  }
   if (open === null || open === undefined) return false;
   let invoked = false;
   let closeError: unknown = null;
@@ -4069,6 +4077,61 @@ async function ensureNoOpenContainerWindow(
     );
   }
   return invoked;
+}
+
+function canAtomicHotbarSwap(
+  bot: MinecraftActionBotView,
+  sourceSlot: number
+): boolean {
+  if (sourceSlot < 9 || sourceSlot > 35) return false;
+  if (bot.currentWindow !== null && bot.currentWindow !== undefined) return false;
+  if (
+    typeof bot.clickWindow !== "function" ||
+    typeof bot.updateHeldItem !== "function"
+  ) {
+    return false;
+  }
+  const quickBarSlot = finiteNumber(bot.quickBarSlot);
+  if (
+    quickBarSlot === null ||
+    !Number.isInteger(quickBarSlot) ||
+    quickBarSlot < 0 ||
+    quickBarSlot > 8
+  ) {
+    return false;
+  }
+  const slots = isRecord(bot.inventory) && Array.isArray(bot.inventory.slots)
+    ? (bot.inventory.slots as readonly unknown[])
+    : null;
+  return slots !== null && slots.length >= 45;
+}
+
+/**
+ * Swaps a main-inventory slot (9..35) directly into the hotbar using Minecraft
+ * mode-2 number-key click. Unlike Mineflayer's `bot.equip` -> `moveSlotItem`
+ * (three mode-0 clicks through `selectedItem`), mode 2 is a single atomic packet
+ * that never touches the window cursor and cannot strand items on `selectedItem`.
+ */
+async function swapMainSlotToHandAtomically(
+  bot: MinecraftActionBotView,
+  sourceSlot: number
+): Promise<void> {
+  const quickBarSlot = finiteNumber(bot.quickBarSlot) as number;
+  const slots = (bot.inventory as { readonly slots: readonly unknown[] }).slots;
+  let targetHotbarIndex = quickBarSlot;
+  if (typeof bot.setQuickBarSlot === "function") {
+    for (let i = 0; i < 9; i += 1) {
+      if (slots[36 + i] === null || slots[36 + i] === undefined) {
+        targetHotbarIndex = i;
+        break;
+      }
+    }
+  }
+  await Promise.resolve(bot.clickWindow?.(sourceSlot, targetHotbarIndex, 2));
+  if (targetHotbarIndex !== quickBarSlot && typeof bot.setQuickBarSlot === "function") {
+    bot.setQuickBarSlot(targetHotbarIndex);
+  }
+  bot.updateHeldItem?.();
 }
 
 async function prepareHeldItem(
@@ -4191,8 +4254,40 @@ async function prepareHeldItem(
 
   const read = handReadback(bot);
   if (!read.known) reject("hand_unreadable", "the main hand cannot be read");
+  const held = read.item;
+  const alreadyHeld =
+    held !== null &&
+    held.name === itemName &&
+    (slot === undefined || target === null || reusableHeld(held, target, slot));
+
+  let resolvedSlot: number | null = null;
+  if (!alreadyHeld) {
+    if (slot === undefined) {
+      const matching = items.filter((item) => item.name === itemName);
+      const candidate = selectUnambiguousStack(matching);
+      const candidateSlot = candidate === null ? null : itemSlotOf(candidate);
+      if (candidate === null || candidateSlot === null) {
+        reject(
+          "inventory_slot_required",
+          `switching to ${itemName} requires an explicit inventorySlot${matchingHint("inventory_slot_required")}`
+        );
+      }
+      target = candidate;
+      resolvedSlot = candidateSlot;
+    } else {
+      resolvedSlot = slot;
+    }
+  }
+  // Selecting an already-on-hotbar slot (or keeping the held item) with no
+  // container window open never clicks a window or touches the cursor.
+  const allowOccupiedCursorWhenClosed =
+    alreadyHeld || (resolvedSlot !== null && isHotbarSlot(resolvedSlot));
   try {
-    if (await ensureNoOpenContainerWindow(execution, "preparing the held item")) {
+    if (
+      await ensureNoOpenContainerWindow(execution, "preparing the held item", {
+        allowOccupiedCursorWhenClosed,
+      })
+    ) {
       preparedWrite = true;
     }
   } catch (error) {
@@ -4209,32 +4304,10 @@ async function prepareHeldItem(
     }
     throw error;
   }
-  const held = read.item;
-  if (held !== null && held.name === itemName) {
-    if (slot === undefined || target === null) {
-      return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
-    }
-    if (reusableHeld(held, target, slot)) {
-      return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
-    }
+  if (alreadyHeld) {
+    return { kind: "ready", resourceBefore: countSignature(bot), preparedWrite };
   }
-
-  let resolvedSlot: number;
-  if (slot === undefined) {
-    const matching = items.filter((item) => item.name === itemName);
-    const candidate = selectUnambiguousStack(matching);
-    const candidateSlot = candidate === null ? null : itemSlotOf(candidate);
-    if (candidate === null || candidateSlot === null) {
-      reject(
-        "inventory_slot_required",
-        `switching to ${itemName} requires an explicit inventorySlot${matchingHint("inventory_slot_required")}`
-      );
-    }
-    target = candidate;
-    resolvedSlot = candidateSlot;
-  } else {
-    resolvedSlot = slot;
-  }
+  const resolvedSourceSlot = resolvedSlot as number;
   const itemToEquip = target as MinecraftActionBotItem;
   const itemIdentity = itemIdentityOf(itemToEquip);
   // `sameItemIdentity` already requires exact equality of name, type, metadata,
@@ -4246,7 +4319,7 @@ async function prepareHeldItem(
   let allowFungibleMainInventoryCopy = false;
   let invoked = false;
   try {
-    if (!isHotbarSlot(resolvedSlot)) {
+    if (!isHotbarSlot(resolvedSourceSlot)) {
       // Equipping from the main inventory may move the requested stack into
       // the hotbar. Require a unique identity for non-fungible items or when
       // an identical stack already exists on the hotbar; allow identical
@@ -4268,16 +4341,23 @@ async function prepareHeldItem(
                 : "";
           reject(
             "ambiguous_stack_identity",
-            `slot ${resolvedSlot} shares an identical stack with another inventory slot; the moved stack cannot be tracked${slotHint}`
+            `slot ${resolvedSourceSlot} shares an identical stack with another inventory slot; the moved stack cannot be tracked${slotHint}`
           );
         }
         allowFungibleMainInventoryCopy = true;
       }
     }
     // For a hotbar source the locked SDK changes the selected slot and writes
-    // `held_item_slot`; for a main-inventory source it moves that exact stack.
+    // `held_item_slot`; for a main-inventory source prefer atomic mode-2 swap
+    // when available so the cursor (`selectedItem`) is never touched.
+    const useAtomicSwap = canAtomicHotbarSwap(bot, resolvedSourceSlot);
     await raceWithSignal(
-      () => execution.runSdk(() => Promise.resolve(bot.equip?.(itemToEquip, "hand"))),
+      () =>
+        execution.runSdk(() =>
+          useAtomicSwap
+            ? swapMainSlotToHandAtomically(bot, resolvedSourceSlot)
+            : Promise.resolve(bot.equip?.(itemToEquip, "hand"))
+        ),
       execution.signal,
       () => {
         invoked = true;
@@ -4311,7 +4391,7 @@ async function prepareHeldItem(
     confirmedItem !== null &&
     sameItemIdentity(confirmedItem, itemToEquip) &&
     (allowFungibleMainInventoryCopy || countsAgree) &&
-    (!isHotbarSlot(resolvedSlot) || itemSlotOf(confirmedItem) === resolvedSlot);
+    (!isHotbarSlot(resolvedSourceSlot) || itemSlotOf(confirmedItem) === resolvedSourceSlot);
   if (!correct) {
     return {
       kind: "outcome",
@@ -4325,10 +4405,10 @@ async function prepareHeldItem(
       ),
     };
   }
-  if (!isHotbarSlot(resolvedSlot) && !allowFungibleMainInventoryCopy) {
+  if (!isHotbarSlot(resolvedSourceSlot) && !allowFungibleMainInventoryCopy) {
     // The requested stack must have moved; a same-identity copy at the
     // original slot would make the binding ambiguous.
-    const stillThere = findItemAtSlot(bot, resolvedSlot);
+    const stillThere = findItemAtSlot(bot, resolvedSourceSlot);
     if (stillThere !== null && sameItemIdentity(stillThere, itemToEquip)) {
       return {
         kind: "outcome",
@@ -6257,6 +6337,12 @@ export async function executeEquip(
     }
   }
   const itemToEquip = resolveInventoryItem(bot, request.item, request.inventorySlot);
+  const sourceSlot = itemSlotOf(itemToEquip);
+  const isPureHotbarHandSwitch =
+    request.destination === "hand" &&
+    sourceSlot !== null &&
+    isHotbarSlot(sourceSlot) &&
+    (bot.currentWindow === null || bot.currentWindow === undefined);
 
   execution.markStarted();
   execution.checkContext();
@@ -6264,11 +6350,19 @@ export async function executeEquip(
   let interrupted: string | null = null;
   let equipInvoked = false;
   try {
-    await ensureNoOpenContainerWindow(execution, "equipping");
+    await ensureNoOpenContainerWindow(execution, "equipping", {
+      allowOccupiedCursorWhenClosed: isPureHotbarHandSwitch,
+    });
+    const useAtomicSwap =
+      request.destination === "hand" &&
+      sourceSlot !== null &&
+      canAtomicHotbarSwap(bot, sourceSlot);
     await raceWithSignal(
       () =>
         execution.runSdk(() =>
-          Promise.resolve(bot.equip?.(itemToEquip, request.destination))
+          useAtomicSwap
+            ? swapMainSlotToHandAtomically(bot, sourceSlot)
+            : Promise.resolve(bot.equip?.(itemToEquip, request.destination))
         ),
       execution.signal,
       () => {
