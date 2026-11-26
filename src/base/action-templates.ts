@@ -241,6 +241,8 @@ function readPressKeysInput(
 
 interface WalkWaypointsInput {
   readonly waypoints: readonly MinecraftBasePosition[];
+  readonly allowStepUp?: boolean;
+  readonly allowStepDown?: boolean;
   readonly maxDurationMs?: number;
   readonly timeoutMs?: number;
 }
@@ -251,7 +253,7 @@ function readWalkWaypointsInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["waypoints", "maxDurationMs", "timeoutMs"],
+    ["waypoints", "allowStepUp", "allowStepDown", "maxDurationMs", "timeoutMs"],
     ["waypoints"]
   );
   // Absolute feet positions: the bounded walk primitive accepts continuous
@@ -261,6 +263,8 @@ function readWalkWaypointsInput(
   );
   return {
     waypoints,
+    ...optional(readOptionalBoolean(raw.allowStepUp, "inputs.allowStepUp"), "allowStepUp"),
+    ...optional(readOptionalBoolean(raw.allowStepDown, "inputs.allowStepDown"), "allowStepDown"),
     ...(raw.maxDurationMs === undefined
       ? {}
       : {
@@ -1299,10 +1303,12 @@ export function createActionTemplates(
       noun: "waypoints",
       preconditions: [
         "the body is grounded and its position is readable",
-        "waypoints are absolute feet cells at the start height is not required; the B05 walker stops on blocked or unsafe terrain",
+        "waypoints stay at the start height unless the corresponding one-block step direction is enabled",
       ],
       inputConstraints: {
         waypoints: "1–16 absolute feet positions",
+        allowStepUp: "permit verified one-block ascents (default false)",
+        allowStepDown: "permit verified one-block descents (default false)",
         maxDurationMs: "100–5000 ms",
         timeoutMs: TIMEOUT(8_000),
       },
@@ -1313,11 +1319,7 @@ export function createActionTemplates(
       read: readWalkWaypointsInput,
       invoke: (input, request) =>
         actions.walkWaypoints({
-          waypoints: input.waypoints,
-          ...(input.maxDurationMs === undefined
-            ? {}
-            : { maxDurationMs: input.maxDurationMs }),
-          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...input,
           ...signalOf(request),
         }),
       output: (input, receipt) => ({

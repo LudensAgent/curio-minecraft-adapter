@@ -151,7 +151,7 @@ test("descend maps look/press uncertainty, landing timeouts and an exceeded drop
     })
   ).descend({ target: { x: 2, y: 62, z: 0 }, maxDrop: 3, maxDurationMs: 500 });
   assert.equal(wrongPlace.status, "partial");
-  assert.equal(wrongPlace.stopReason, "landing_not_confirmed");
+  assert.equal(wrongPlace.stopReason, "landing_off_target");
 
   const airborne = await capabilities(
     ledge({

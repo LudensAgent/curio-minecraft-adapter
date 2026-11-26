@@ -166,7 +166,7 @@ export function resolveSpatialConfig(
       : { adapterOwnerId: config.adapterOwnerId }),
     residency: config.residency,
     timeoutMs,
-    staleRestoredEvidence: config.staleRestoredEvidence !== false,
+    staleRestoredEvidence: config.staleRestoredEvidence === true,
   });
 }
 

@@ -57,7 +57,7 @@ function query(scope: ReturnType<MinecraftSpatialMemory["createScope"]>) {
   };
 }
 
-test("checkpoint and reopen restore cells and container anchors with STALE evidence", async () => {
+test("strict session gating marks restored cells stale while retaining container anchors", async () => {
   const first = await createSpatialHarness();
   const databasePath = first.databasePath;
   let firstMemory: MinecraftSpatialMemory | null = first.memory;
@@ -77,6 +77,7 @@ test("checkpoint and reopen restore cells and container anchors with STALE evide
 
     second = createMinecraftSpatialMemory({
       databasePath,
+      staleRestoredEvidence: true,
       sourceEpoch: EPOCH + 1,
       // Reuse the same configured prefix: the per-owner token must still make
       // restored evidence distinguishable from a current session.

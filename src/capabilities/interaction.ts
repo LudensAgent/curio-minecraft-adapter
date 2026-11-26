@@ -7,6 +7,7 @@
  * Seeing a drop is not a pickup, and an unreadable inventory is not zero.
  */
 
+import { isRecord } from "../actions/targets.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftTravelRequest } from "../navigation/types.ts";
 import type {
@@ -20,6 +21,8 @@ import type {
   MinecraftHoldItemResult,
   MinecraftPickupRequest,
   MinecraftPickupResult,
+  MinecraftPlayerEquipment,
+  MinecraftPlayerStatusResult,
 } from "./types.ts";
 import {
   actionIsUnknown,
@@ -49,6 +52,9 @@ import {
   healthOf,
   heldItemOf,
   inventoryCounts,
+  jsonValue,
+  numberValue,
+  observationOf,
   isWaterBlock,
   usableInventoryCapacityFor,
 } from "./observe.ts";
@@ -588,7 +594,50 @@ export async function fishOnce(
   }
 }
 
-const MELEE_ENGAGE_REACH = 2.85;
+/** Read one capture of the player's current body, equipment and usable storage. */
+export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPlayerStatusResult {
+  const context = createCapabilityContext(deps.body, deps);
+  const snapshot = deps.body.captureSnapshot({ includePlayerStatus: true, includeNotableBlocks: false });
+  const online = snapshot.onlineState === "unknown" ? null : snapshot.onlineState === "online";
+  const emptyInventorySlots = numberValue(snapshot, "inventory.empty_usable_slots");
+  const equipment = (key: string): MinecraftPlayerEquipment => {
+    const obs = observationOf(snapshot, key);
+    if (obs === null && key.startsWith("inventory.slot.") && emptyInventorySlots !== null) return { state: "empty" };
+    if (obs?.status !== "observed" || obs.value?.type !== "json") return { state: "unknown" };
+    const item = obs.value.value;
+    if (item === null) return { state: "empty" };
+    if (!isRecord(item) || typeof item.name !== "string" || typeof item.count !== "number") return { state: "unknown" };
+    return {
+      state: "equipped", name: item.name, count: item.count,
+      ...(typeof item.maxDurability === "number" && item.maxDurability > 0 ? {
+        maxDurability: item.maxDurability,
+        ...(typeof item.durabilityUsed === "number" ? { durabilityRemaining: Math.max(0, item.maxDurability - item.durabilityUsed) } : {}),
+      } : {}),
+    };
+  };
+  const foods = jsonValue(snapshot, "inventory.carried_edible_items", "minecraft.carried_edible_items.v1");
+  const carriedEdibleItems = Array.isArray(foods) && foods.every(
+    (food: unknown): food is { slot: number; name: string; count: number } =>
+      isRecord(food) && typeof food.slot === "number" && typeof food.name === "string" && typeof food.count === "number"
+  ) ? foods : null;
+  return {
+    ...capabilityResultBase(context, {
+      status: online === null ? "unknown" : "completed",
+      stopReason: online === null ? "connection_unknown" : null,
+      summary: `player.status observed connection state ${snapshot.onlineState}`,
+      beforeCaptureId: snapshot.captureId, afterCaptureId: snapshot.captureId, actions: [],
+    }),
+    online, position: feetOf(snapshot), dimension: online && snapshot.dimension !== "unknown" ? snapshot.dimension : null,
+    health: healthOf(snapshot), maxHealth: numberValue(snapshot, "self.max_health"), food: numberValue(snapshot, "self.food"),
+    saturation: numberValue(snapshot, "self.food_saturation"), oxygen: numberValue(snapshot, "self.oxygen"),
+    emptyInventorySlots, carriedEdibleItems,
+    mainHand: equipment("self.held_item"), offHand: equipment("inventory.slot.45"),
+    armor: { head: equipment("inventory.slot.5"), torso: equipment("inventory.slot.6"),
+      legs: equipment("inventory.slot.7"), feet: equipment("inventory.slot.8") },
+  };
+}
+
+const MELEE_ENGAGE_REACH = 3.2;
 const MELEE_SWING_COOLDOWN_MS = 600;
 const MAX_ENGAGE_APPROACH_ATTEMPTS = 6;
 
@@ -817,6 +866,53 @@ export async function engageEntity(
 
     const deadline = clock() + maxDurationMs;
     let approachAttempts = 0;
+    let lastPosition = initialEntity.position;
+    let occlusionPolls = 0;
+    let graceEnds = 0;
+
+    async function reacquire(snapshot: MinecraftObservationSnapshot, cause: string) {
+      if (occlusionPolls === 0) graceEnds = Math.min(deadline, clock() + 1_200);
+      while (occlusionPolls < 3 && clock() < graceEnds) {
+        const blocker = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+        if (blocker !== null) {
+          return finish(blocker.status, blocker.stopReason, "engagement interrupted during target reacquisition", false, snapshot);
+        }
+        const health = healthOf(snapshot);
+        if (minHealth !== undefined && health !== null && health <= minHealth) {
+          return finish(unfinishedStatus(), "min_health_reached", `stopped at health ${health} during target reacquisition`, false, snapshot);
+        }
+        const feet = feetOf(snapshot);
+        if (occlusionPolls === 0 && feet !== null) {
+          const look = await deps.body.actions.look({
+            yaw: yawToward(feet, lastPosition),
+            pitch: Math.atan2(lastPosition.y - feet.y, Math.hypot(lastPosition.x - feet.x, lastPosition.z - feet.z)),
+            timeoutMs: Math.max(1, Math.floor(graceEnds - clock())),
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          });
+          actions.push(actionRef(look));
+          if (look.status !== "completed") {
+            const mapped = mapActionReceiptStatus(look);
+            return finish(mapped.status, mapped.stopReason, look.summary, false, snapshot);
+          }
+        }
+        occlusionPolls += 1;
+        if (!await sleep(Math.min(400, Math.max(0, graceEnds - clock())), request.signal)) {
+          return finish("cancelled", "aborted", "engagement cancelled during target reacquisition", false, snapshot);
+        }
+        snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        const afterWait = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+        if (afterWait !== null) return finish(afterWait.status, afterWait.stopReason, "engagement interrupted while observing the target", false, snapshot);
+        const found = entityById(snapshot, request.entityId);
+        if (found?.position != null) {
+          if (expectedName !== undefined && !entityMatchesName(found, expectedName)) {
+            return finish(unfinishedStatus(), "target_mismatch", `entity ${request.entityId} changed identity`, false, snapshot);
+          }
+          lastPosition = found.position;
+          return null;
+        }
+      }
+      return finishTargetNotObserved(snapshot, cause);
+    }
 
     while (swings < maxSwings && clock() < deadline) {
       const blocker = dispatchBlocker(
@@ -854,7 +950,9 @@ export async function engageEntity(
 
       const target = entityById(current, request.entityId);
       if (target === null || target.position === null) {
-        return finishTargetNotObserved(current, "absent from observation snapshot");
+        const stopped = await reacquire(current, "absent from observation snapshot");
+        if (stopped !== null) return stopped;
+        continue;
       }
       if (expectedName !== undefined && !entityMatchesName(target, expectedName)) {
         return finish(
@@ -876,6 +974,7 @@ export async function engageEntity(
           current
         );
       }
+      lastPosition = target.position;
       const dist = distance(feet, target.position);
       if (dist > MELEE_ENGAGE_REACH) {
         if (deps.navigation === undefined) {
@@ -936,7 +1035,9 @@ export async function engageEntity(
         const postTarget = entityById(postNav, request.entityId);
         const postFeet = feetOf(postNav);
         if (postTarget === null || postTarget.position === null) {
-          return finishTargetNotObserved(postNav, "absent after approaching");
+          const stopped = await reacquire(postNav, "absent after approaching");
+          if (stopped !== null) return stopped;
+          continue;
         }
         const postDist =
           postFeet === null
@@ -961,9 +1062,9 @@ export async function engageEntity(
             postNav
           );
         }
-        if (postDist > MELEE_ENGAGE_REACH) {
-          continue;
-        }
+        // Recheck health, scope and target identity on the next observation before swinging.
+        lastPosition = postTarget.position;
+        continue;
       }
 
       const swingStartedAt = clock();
@@ -975,6 +1076,7 @@ export async function engageEntity(
       actions.push(actionRef(hitReceipt));
       if (hitReceipt.sdkOutcome !== "not_invoked") {
         swings += 1;
+        occlusionPolls = 0;
       }
 
       if (hitReceipt.status === "cancelled") {
@@ -993,12 +1095,15 @@ export async function engageEntity(
         hitsConfirmed += 1;
       } else if (
         hitReceipt.stopReason === "entity_gone" ||
-        hitReceipt.stopReason === "target_not_observed"
+        hitReceipt.stopReason === "target_not_observed" ||
+        hitReceipt.stopReason === "occluded"
       ) {
         const afterGone = deps.body.captureSnapshot({
           includeNotableBlocks: false,
         });
-        return finishTargetNotObserved(afterGone, "reported absent by hit_entity");
+        const stopped = await reacquire(afterGone, hitReceipt.stopReason);
+        if (stopped !== null) return stopped;
+        continue;
       } else if (
         hitReceipt.status === "unknown" &&
         hitReceipt.sdkOutcome === "returned"
@@ -1008,7 +1113,7 @@ export async function engageEntity(
         diagnostics.push(
           `swing ${swings}: ${hitReceipt.stopReason ?? "damage_not_observable"}`
         );
-      } else if (hitReceipt.stopReason !== "out_of_reach") {
+      } else {
         const afterErr = deps.body.captureSnapshot({
           includeNotableBlocks: false,
         });
@@ -1037,7 +1142,9 @@ export async function engageEntity(
               effect.target === `entity:${request.entityId}` &&
               effect.observed === null
           );
-        return finishTargetNotObserved(postHit, "absent after strike", removalObserved);
+        if (removalObserved) return finishTargetNotObserved(postHit, "absent after strike", true);
+        const stopped = await reacquire(postHit, "absent after strike");
+        if (stopped !== null) return stopped;
       }
 
       if (swings < maxSwings && clock() < deadline) {

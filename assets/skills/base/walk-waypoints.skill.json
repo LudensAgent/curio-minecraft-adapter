@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Walk a bounded same-height list of absolute feet waypoints in order, holding forward across them, and report how many waypoints were actually reached.",
+    "description": "Walk the supplied absolute feet waypoints in order and report how many were reached. Waypoints are level by default. allowStepUp and allowStepDown independently permit one-block rises and drops with verified clearance and support.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.walk.waypoints.input",
       "version": "1"

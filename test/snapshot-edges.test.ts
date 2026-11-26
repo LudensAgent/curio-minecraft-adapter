@@ -734,7 +734,7 @@ test("cursor block hit does not suppress full block_state sampling in nav ring o
         ...(baseInput().bot as object),
         blockAt: (position) =>
           blockWithProps("stone", position.x, position.y, position.z),
-        blockAtCursor: () => blockWithProps("stone", targetPos.x, targetPos.y, targetPos.z),
+        blockAtCursor: () => ({ name: "stone", position: targetPos }),
       },
       options: {
         navigationSampleRadius: 1,
@@ -758,7 +758,7 @@ test("cursor block hit does not suppress full block_state sampling in nav ring o
           ...(baseInput().bot as object),
           blockAt: (position) =>
             blockWithProps("stone", position.x, position.y, position.z),
-          blockAtCursor: () => blockWithProps("stone", targetPos.x, targetPos.y, targetPos.z),
+          blockAtCursor: () => ({ name: "stone", position: targetPos }),
         },
         options: {
           sampleCells: [targetPos],

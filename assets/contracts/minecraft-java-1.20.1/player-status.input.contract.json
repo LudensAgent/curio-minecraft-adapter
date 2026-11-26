@@ -1,0 +1,13 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.player.status.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {}
+  },
+  "output": {
+    "type": "null"
+  }
+}

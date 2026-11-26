@@ -120,6 +120,8 @@ export interface MinecraftMoveStepActionRequest extends MinecraftActionRequestBa
   readonly direction: MinecraftMoveDirection;
   /** Horizontal distance in blocks, 0.25-8. */
   readonly distance: number;
+  /** Permit jumps onto observed one-block steps. Defaults to false. */
+  readonly allowStepUp?: boolean;
   /** Maximum control time, 100-5000 ms. Defaults to 3000. */
   readonly maxDurationMs?: number;
 }
@@ -136,13 +138,16 @@ export interface MinecraftWaypointProgress {
 }
 
 /**
- * A bounded same-height walk through absolute feet waypoints. The body keeps
+ * A bounded walk through absolute feet waypoints. The body keeps
  * forward held across waypoints, re-aims at each one, and reports how many
  * measured checkpoints it actually reached.
  */
 export interface MinecraftWalkWaypointsActionRequest extends MinecraftActionRequestBase {
-  /** Absolute feet waypoints, 1-16, same height as the start stance. */
+  /** Absolute feet waypoints, 1-16. Each segment is level unless its elevation change is enabled. */
   readonly waypoints: readonly MinecraftWalkWaypoint[];
+  /** Permit one-block elevation changes in the selected direction. Both default to false. */
+  readonly allowStepUp?: boolean;
+  readonly allowStepDown?: boolean;
   /** Maximum control time, 100-5000 ms. Defaults to 5000. */
   readonly maxDurationMs?: number;
 }

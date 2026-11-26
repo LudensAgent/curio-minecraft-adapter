@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Break one observed block at the exact cell supplied by the caller. The implementation equips only an explicitly supplied tool and performs one bounded dig; it never searches for, selects or extends a target.",
+    "description": "Break one observed block at the supplied cell within 4.5 blocks of the eyes to its nearest face. The caller may supply a tool. The action verifies the block after the dig.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.mine.input",
       "version": "1"

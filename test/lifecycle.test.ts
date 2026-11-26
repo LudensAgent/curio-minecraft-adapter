@@ -35,6 +35,7 @@ const EXPECTED_MANIFEST = {
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.respawn",
     "action.window_click",
     "action.inventory_transfer",
     "action.inventory_toss",

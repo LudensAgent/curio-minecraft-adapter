@@ -440,6 +440,12 @@ test("the production composition receives fresh Minecraft evidence and P7 voxels
     assert.match(second, /Spatial overview: overworld/);
     assert.match(second, /representation=voxel-3d/);
 
+    const newSound = "minecraft:entity.skeleton.shoot";
+    bot.emit("soundEffectHeard", newSound, { x: 4, y: 64, z: -1 }, 1, 1);
+    await waitFor(
+      () => host.readPerceptionSummary().sounds.some((sound) => sound.label === newSound),
+      "the new sound before the wakeup"
+    );
     const signalEpoch = (await host.readEnvironmentIdentity()).sourceEpoch;
     const published = await handle.runtime.publishEvent({
       signal: {
@@ -460,9 +466,13 @@ test("the production composition receives fresh Minecraft evidence and P7 voxels
     });
     assert.equal(published.wakeup?.started, true);
     await waitFor(() => requests.length >= 3, "the wakeup model request");
-    const wakeupText = textOf(requests[2]!);
-    assert.equal(occurrences(wakeupText, "Seen entities"), 1);
-    assert.equal(occurrences(wakeupText, "Heard protocol sounds"), 1);
+    const wakeup = requests[2]!;
+    const eventIndex = wakeup.messages.findIndex((message) => message.content?.includes("A cow is nearby."));
+    assert.ok(eventIndex >= 0, "the wakeup includes its event");
+    assert.match(textOf(wakeup), /Seen entities[^"]*cow/);
+    const freshContext = JSON.stringify(wakeup.messages.slice(eventIndex + 1));
+    assert.equal(occurrences(freshContext, "Heard protocol sounds"), 1);
+    assert.equal(occurrences(freshContext, newSound), 1);
 
     await handle.close();
     handle = undefined;

@@ -782,10 +782,10 @@ export async function querySpatial(
           typeof deps.spatial?.searchRouteCandidate === "function" &&
           feet !== null
         ) {
-          const DEPTH_PROBE_TOTAL_BUDGET_MS = 120;
+          const DEPTH_PROBE_TOTAL_BUDGET_MS = 450;
           const DEPTH_PROBE_MIN_SECONDARY_MS = 25;
           const DEPTH_PROBE_MIN_FALLBACK_MS = 15;
-          const DEPTH_PROBE_MAX_PREPARE_SECTIONS = 4;
+          const DEPTH_PROBE_MAX_PREPARE_SECTIONS = 64;
           const probeClock = deps.now ?? Date.now;
           const probeDeadlineMs = probeClock() + DEPTH_PROBE_TOTAL_BUDGET_MS;
           const deepestVisited = res.points.find((pt) => pt.y < feet.y - 0.5) ?? null;
@@ -808,12 +808,12 @@ export async function querySpatial(
               evidenceMode: "remembered",
               allowed: ["walk", "step", "drop"],
               budget: {
-                maxNodes: 1500,
-                maxEdges: 6000,
-                maxSurfaceReads: 8192,
-                maxSections: 24,
+                maxNodes: 16_384,
+                maxEdges: 163_840,
+                maxSurfaceReads: 262_144,
+                maxSections: 256,
                 maxPrepareSections,
-                maxSearchMs: Math.min(80, remainingMs),
+                maxSearchMs: Math.min(350, remainingMs),
                 deadlineMs: probeDeadlineMs,
               },
               ...(request.signal === undefined ? {} : { signal: request.signal }),

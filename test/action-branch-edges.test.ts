@@ -363,19 +363,15 @@ test("a non-SDK vehicle read failure after dismount is not swallowed", async () 
     position: { x: 0.5, y: 64, z: 0.5 },
     height: 0.6,
   };
-  let reads = 0;
+  let dismounted = false;
   Object.defineProperty(bot, "vehicle", {
     configurable: true,
     get() {
-      reads += 1;
-      // The B10 snapshot samples the vehicle fact once before the action, so
-      // the failure is injected after the dismount SDK call, not on the
-      // snapshot read.
-      if (reads > 2) throw new Error("vehicle read failed");
+      if (dismounted) throw new Error("vehicle read failed");
       return entity;
     },
   });
-  bot.dismount = () => undefined;
+  bot.dismount = () => { dismounted = true; };
 
   const result = await adapter.actions.dismount({});
   assert.equal(result.status, "unknown");
@@ -474,7 +470,7 @@ test("an SDK error while equipping for placement does not place", async () => {
 });
 
 
-test("interactions report not_invoked when the connection ends after hand preparation", async (t) => {
+test("interactions stop before activation when the connection interrupts an SDK equip", async (t) => {
   await t.test("block interact", async () => {
     const transport = createActionTransport({
       blocks: [block("oak_door", DOOR, { props: { open: false } })],
@@ -491,7 +487,8 @@ test("interactions report not_invoked when the connection ends after hand prepar
     });
     assert.equal(result.status, "cancelled");
     assert.equal(result.stopReason, "connection_lost");
-    assert.equal(result.sdkOutcome, "not_invoked");
+    assert.equal(result.sdkOutcome, "unknown");
+    assert.ok(methods(bot).includes("equip"), "the SDK started hand preparation");
     assert.equal(bot.calls.filter((call) => call.method === "activateBlock").length, 0);
     await adapter.shutdown();
   });
@@ -521,7 +518,8 @@ test("interactions report not_invoked when the connection ends after hand prepar
     });
     assert.equal(result.status, "cancelled");
     assert.equal(result.stopReason, "connection_lost");
-    assert.equal(result.sdkOutcome, "not_invoked");
+    assert.equal(result.sdkOutcome, "unknown");
+    assert.ok(methods(bot).includes("equip"), "the SDK started hand preparation");
     assert.equal(bot.calls.filter((call) => call.method === "activateEntity").length, 0);
     await adapter.shutdown();
   });
@@ -542,7 +540,8 @@ test("interactions report not_invoked when the connection ends after hand prepar
     });
     assert.equal(result.status, "cancelled");
     assert.equal(result.stopReason, "connection_lost");
-    assert.equal(result.sdkOutcome, "not_invoked");
+    assert.equal(result.sdkOutcome, "unknown");
+    assert.ok(methods(bot).includes("equip"), "the SDK started hand preparation");
     assert.equal(bot.calls.filter((call) => call.method === "activateBlock").length, 0);
     await adapter.shutdown();
   });

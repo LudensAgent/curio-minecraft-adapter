@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { MinecraftSpatialError } from "../src/spatial/index.ts";
+import { createMinecraftNavigationRules } from "../src/navigation/rules.ts";
+import { createSpatialHarness, snapshotOf } from "./fixtures/spatial-fixtures.ts";
 import {
   NAVIGATION_BODY,
   NAVIGATION_DIM,
@@ -230,8 +232,10 @@ test("frontier probing rejects malformed input and reports truncation and gaps",
 });
 
 test("frontier probing separates stale, unsupported and blocked columns", async () => {
-  const staleHarness = await harness();
+  const staleHarness = await createSpatialHarness({ staleRestoredEvidence: true });
   try {
+    await staleHarness.memory.initialize();
+    await staleHarness.memory.ingestSnapshot(snapshotOf(flatWorldObservations(WORLD)));
     staleHarness.memory.bindSourceEpoch(NAVIGATION_EPOCH + 1);
     const stale = await staleHarness.memory.probeRouteFrontier({
       dim: NAVIGATION_DIM,
@@ -241,7 +245,7 @@ test("frontier probing separates stale, unsupported and blocked columns", async 
       maxAlong: 4,
       anchorY: 64,
       from: { x: 0.5, y: 64, z: 0.5 },
-      shapeProvider: staleHarness.rules.shapeProvider,
+      shapeProvider: createMinecraftNavigationRules().shapeProvider,
       clock: () => NAVIGATION_NOW,
     });
     assert.equal(stale.frontier, null);

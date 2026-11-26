@@ -77,9 +77,8 @@ export interface MinecraftSpatialMemoryConfig {
   /** Bound for open/checkpoint/close worker waits. */
   readonly timeoutMs?: number;
   /**
-   * When true (default), restored cells are reported as STALE by the read
-   * port even though the backend persisted their FRESH bit. The backend's
-   * persisted session id is compared with the active observer session.
+   * When true, current-evidence reads also require the active observer
+   * session. Defaults to false so persisted voxels retain their freshness.
    */
   readonly staleRestoredEvidence?: boolean;
 }

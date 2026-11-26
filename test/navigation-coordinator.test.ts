@@ -82,7 +82,7 @@ test("travel_to reports ARRIVED only from a measured stance", async () => {
 
 test("travel_to gives resident section reads more room than section preparation", async (t) => {
   for (const row of [
-    { name: "default section budget", budget: undefined, maxSections: 48, maxPrepareSections: 8 },
+    { name: "default section budget", budget: undefined, maxSections: 256, maxPrepareSections: 96 },
     { name: "smaller caller section budget", budget: { maxSections: 6 }, maxSections: 6, maxPrepareSections: 6 },
   ]) {
     await t.test(row.name, async (t) => {

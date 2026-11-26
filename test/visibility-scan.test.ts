@@ -769,6 +769,7 @@ test("a frozen pose, scope and config ignore caller mutation during a yield", as
       horizontalFovDegrees: 1,
       verticalFovDegrees: 1,
       sliceBudgetMs: 0,
+      maxSurfaceEvidence: 512,
     }),
   };
   const result = await scanMinecraftVisibility({

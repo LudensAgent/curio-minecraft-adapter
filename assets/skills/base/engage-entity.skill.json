@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Controlled, bounded melee combat/attack execution assistance for one explicit Agent-selected entityId: closes distance via navigation and attacks with the requested tool (if specified) up to maxSwings/maxDurationMs. Stops early on target disappearance, navigation block, caller minHealth, timeout or cancellation. Never selects or switches targets or chooses combat strategy.",
+    "description": "Approach and strike the selected entity within 3.2 blocks, subject to the requested tool, swing limit, duration and health floor. Brief loss of observation allows up to 1.2 seconds to reacquire the same entity. Attacks require a current observation.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.entity.engage.input",
       "version": "1"

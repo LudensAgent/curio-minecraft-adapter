@@ -320,7 +320,7 @@ function readNavigationEditAuthorization(
   const raw = readObject(
     value,
     field,
-    ["dig", "place", "maxEdits", "bridgeItems", "tool", "avoidHazards"],
+    ["dig", "place", "maxEdits", "bridgeItems", "placeItem", "tool", "avoidHazards"],
     []
   );
   const dig = readOptionalBoolean(raw.dig, `${field}.dig`);
@@ -375,6 +375,7 @@ function readNavigationEditAuthorization(
     ...(place === undefined ? {} : { place }),
     maxEdits,
     ...(bridgeItems === undefined ? {} : { bridgeItems }),
+    ...optional(readOptionalString(raw.placeItem, `${field}.placeItem`), "placeItem"),
     ...(tool === undefined ? {} : { tool }),
     ...(avoidHazards === undefined ? {} : { avoidHazards }),
   };
@@ -1264,7 +1265,7 @@ function readFishInput(inputs: Readonly<Record<string, unknown>>): FishInput {
 
 type EditAuthorizationInput = { readonly edit: true; readonly maxActions?: number };
 
-function readEditAuthorization(value: unknown, field: string): EditAuthorizationInput {
+function readEditAuthorization(value: unknown, field: string, maximum = 128): EditAuthorizationInput {
   const raw = readObject(value, field, ["edit", "maxActions"], ["edit"]);
   if (raw.edit !== true) inputFail(`${field}.edit`, "must be true");
   return {
@@ -1272,7 +1273,7 @@ function readEditAuthorization(value: unknown, field: string): EditAuthorization
     ...(raw.maxActions === undefined
       ? {}
       : {
-          maxActions: readInteger(raw.maxActions, `${field}.maxActions`, 1, 128),
+          maxActions: readInteger(raw.maxActions, `${field}.maxActions`, 1, maximum),
         }),
   };
 }
@@ -1495,6 +1496,10 @@ function readExcavateInput(
       'must be tunnel, stairs (descending -1 Y/step), or stairs_up (ascending +1 Y/step)'
     );
   }
+  const direction = readEnumString(raw.direction, "inputs.direction", DIRECTIONS);
+  if (raw.mode !== "tunnel" && direction.length !== 1) {
+    inputFail("inputs.direction", "stairs and stairs_up require cardinal directions N, E, S, W");
+  }
   const tool =
     raw.tool === undefined
       ? undefined
@@ -1555,17 +1560,13 @@ function readExcavateInput(
           );
         })();
   return {
-    direction: readEnumString(
-      raw.direction,
-      "inputs.direction",
-      DIRECTIONS
-    ),
+    direction,
     mode: raw.mode,
-    length: readInteger(raw.length, "inputs.length", 1, 16),
+    length: readInteger(raw.length, "inputs.length", 1, 32),
     authorization:
       raw.authorization === undefined
         ? { edit: true }
-        : readEditAuthorization(raw.authorization, "inputs.authorization"),
+        : readEditAuthorization(raw.authorization, "inputs.authorization", 256),
     ...(tool === undefined ? {} : { tool }),
     ...(floorBlock === undefined ? {} : { floorBlock }),
     ...(stopOnBlocks === undefined ? {} : { stopOnBlocks }),
@@ -2166,7 +2167,7 @@ export function createCapabilityTemplates(
       preconditions: [
         "the target and arrival rule are caller-supplied",
         "the spatial backend exposes observed voxel evidence for the route",
-        "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems for placing)",
+        "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems or placeItem for placing)",
       ],
       inputConstraints: {
         target: "feet/cell/reach-block position",
@@ -2175,7 +2176,7 @@ export function createCapabilityTemplates(
         allowedModes: "walk/step/drop/jump subset",
         budget: "bounded counters",
         editAuthorization:
-          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8, required when place=true), tool?, avoidHazards? }",
+          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
       },
       evidence: [
         "per-segment action receipts and route verification",
@@ -2249,7 +2250,7 @@ export function createCapabilityTemplates(
       preconditions: [
         "the bearing, distance, lateral tolerance and stop rule are caller-supplied",
         "the spatial backend exposes observed voxel evidence",
-        "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems for placing)",
+        "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems or placeItem for placing)",
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
@@ -2260,7 +2261,7 @@ export function createCapabilityTemplates(
         unknownFrontierPolicy: "probe | stop",
         budget: "bounded counters",
         editAuthorization:
-          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8, required when place=true), tool?, avoidHazards? }",
+          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
       },
       evidence: [
         "per-segment action receipts and measured cells",
@@ -2672,9 +2673,9 @@ export function createCapabilityTemplates(
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
-        mode: "tunnel (level 0 Y/step) | stairs (descending -1 Y/step) | stairs_up (ascending +1 Y/step)",
-        length: "1–16 cells",
-        authorization: "edit=true with optional maxActions",
+        mode: "tunnel (level) | stairs (down one) | stairs_up (up one). Stairs require N, E, S or W.",
+        length: "1–32 cells",
+        authorization: "edit=true with optional maxActions (1–256)",
         tool: "item plus optional slot",
         floorBlock: "optional caller-authorized block { item, inventorySlot? } placed under air/water gaps (never lava)",
         stopOnBlocks: "optional array of up to 16 block names; stops cleanly when any is physically exposed along the shaft",
@@ -2722,6 +2723,7 @@ export function createCapabilityTemplates(
             ...(result.startCell === null ? {} : { startCell: result.startCell }),
             planned: result.planned,
             residual: result.residual,
+            stepsCompleted: result.stepsCompleted,
             cellsMined: minedCells.length,
             ...(minedCells.length === 0
               ? {}
@@ -3315,6 +3317,27 @@ export function createCapabilityTemplates(
                   })),
                 }),
           },
+          effectsKnown: true,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/player_status",
+      implementationId: "minecraft.base.player_status",
+      operationName: "Read current player status",
+      noun: "player status", seam: "capabilities", readOnly: true,
+      preconditions: ["a bound owner provides connection state and current player observations"],
+      inputConstraints: {},
+      evidence: ["one snapshot of connection, position, vitals, usable slots, carried food, hands and armor"],
+      read: (inputs) => readObject(inputs, "inputs", [], []),
+      run: async (surface) => {
+        const result = (surface as MinecraftCapabilities).playerStatus();
+        const { online, position, dimension, health, maxHealth, food, saturation, oxygen, emptyInventorySlots,
+          carriedEdibleItems, mainHand, offHand, armor } = result;
+        return {
+          result: result as CapabilityResultView,
+          output: Object.fromEntries(Object.entries({ online, position, dimension, health, maxHealth, food, saturation,
+            oxygen, emptyInventorySlots, carriedEdibleItems, mainHand, offHand, armor }).filter(([, value]) => value !== null)),
           effectsKnown: true,
         };
       },

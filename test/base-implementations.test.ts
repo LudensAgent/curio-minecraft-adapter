@@ -142,7 +142,7 @@ test("block.place reports the placed block and measured consumption", async () =
   const transport = createActionTransport({
     blocks: [
       block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
-      block("stone", { x: 0, y: 64, z: 0 }),
+      block("stone", { x: 1, y: 63, z: 0 }),
     ],
     items: [{ name: "dirt", count: 4, slot: 36 }],
   });
@@ -154,8 +154,8 @@ test("block.place reports the placed block and measured consumption", async () =
       position: { x: 1, y: 64, z: 0 },
       item: "dirt",
       inventorySlot: 36,
-      support: { x: 0, y: 64, z: 0 },
-      face: "east",
+      support: { x: 1, y: 63, z: 0 },
+      face: "up",
     }),
     [
       { effectKey: "block:edit", amount: 1 },
@@ -166,8 +166,8 @@ test("block.place reports the placed block and measured consumption", async () =
     position: { x: 1, y: 64, z: 0 },
     item: "dirt",
     inventorySlot: 36,
-    support: { x: 0, y: 64, z: 0 },
-    face: "east",
+    support: { x: 1, y: 63, z: 0 },
+    face: "up",
   });
   assert.equal(result.receipt.status, "completed");
   assert.equal(result.output.placedBlock, "dirt");
@@ -278,7 +278,7 @@ test("the exact binding map materializes five-field implementations", async () =
     registrations,
     templates,
   });
-  assert.equal(bindings.length, 43);
+  assert.equal(bindings.length, 47);
   const implementations = createMinecraftBaseImplementations(bindings);
   assert.deepEqual(
     implementations.map((entry) => entry.identity),

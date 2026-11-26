@@ -10,9 +10,11 @@
  */
 
 import type { MinecraftActionResult } from "../actions/types.ts";
+import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftRouteBoundary } from "../spatial/navigation-types.ts";
 import { AIR_BLOCKS, FLUID_BLOCKS, heldItemOf, inventoryCounts } from "../capabilities/observe.ts";
+import { minecraftCollisionShapeProvider } from "./rules.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
   MinecraftNavigationBody,
@@ -143,6 +145,7 @@ function requiresPickaxeToHarvest(blockName: string): boolean {
 export interface NormalizedNavigationEditAuthorization {
   readonly dig: boolean;
   readonly place: boolean;
+  readonly placeItem?: string;
   readonly maxEdits: number;
   readonly bridgeItems: readonly string[];
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
@@ -181,22 +184,31 @@ export function normalizeNavigationEditAuthorization(
     return `editAuthorization.maxEdits must be an integer between 1 and ${MAX_NAVIGATION_EDIT_CAP} when dig or place is true`;
   }
   let bridgeItems: readonly string[] = [];
+  if (raw.placeItem !== undefined &&
+      (typeof raw.placeItem !== "string" || raw.placeItem.trim().length === 0)) {
+    return "editAuthorization.placeItem must be a non-empty item name";
+  }
+  const placeItem = place ? raw.placeItem?.trim() : undefined;
   if (place) {
+    const items = raw.bridgeItems === undefined && placeItem !== undefined ? [placeItem] : raw.bridgeItems;
     if (
-      !Array.isArray(raw.bridgeItems) ||
-      raw.bridgeItems.length === 0 ||
-      raw.bridgeItems.length > 8
+      !Array.isArray(items) ||
+      items.length === 0 ||
+      items.length > 8
     ) {
-      return "editAuthorization.bridgeItems must be a non-empty array of 1-8 item names when place is true";
+      return "editAuthorization.place requires a placeItem or a non-empty bridgeItems array of 1-8 item names";
     }
     const cleaned: string[] = [];
-    for (const item of raw.bridgeItems) {
+    for (const item of items) {
       if (typeof item !== "string" || item.trim().length === 0) {
         return "editAuthorization.bridgeItems entries must be non-empty strings";
       }
       cleaned.push(item.trim());
     }
-    bridgeItems = Object.freeze(cleaned);
+    if (placeItem !== undefined && !cleaned.includes(placeItem)) {
+      return "editAuthorization.placeItem is outside the supplied bridgeItems allowlist";
+    }
+    bridgeItems = Object.freeze(placeItem === undefined ? cleaned : [placeItem]);
   } else if (raw.bridgeItems !== undefined) {
     if (!Array.isArray(raw.bridgeItems)) {
       return "editAuthorization.bridgeItems must be an array when provided";
@@ -236,6 +248,7 @@ export function normalizeNavigationEditAuthorization(
     place,
     maxEdits: raw.maxEdits,
     bridgeItems,
+    ...(placeItem === undefined ? {} : { placeItem }),
     ...(tool === undefined ? {} : { tool }),
     avoidHazards: raw.avoidHazards ?? true,
   });
@@ -375,24 +388,40 @@ export async function attemptAuthorizedLocalEdit(input: {
 
   // 1. Identify blocking dig targets (feet, head, and optional step-up headroom).
   const digTargets: { readonly pos: MinecraftBlockPosition; readonly block: string }[] = [];
-  if (!AIR_BLOCKS.has(feetFact.block)) {
+  const passable = (name: string, fact: typeof feetFact): boolean => {
+    if (AIR_BLOCKS.has(name)) return true;
+    if (auth.placeItem === undefined || FLUID_BLOCKS.has(name)) return false;
+    const properties = Object.fromEntries(
+      Object.entries(fact.properties ?? {}).map(([key, value]) => [key, String(value)])
+    );
+    const shape = minecraftCollisionShapeProvider.resolve(
+      { name, properties },
+      fact.position,
+      { cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }) }
+    );
+    return shape.kind === "shape" && shape.shape.boxes.every(box =>
+      box.maxX <= 0.2 || box.minX >= 0.8 || box.maxZ <= 0.2 || box.minZ >= 0.8
+    );
+  };
+  if (!passable(feetFact.block, feetFact)) {
     digTargets.push({ pos: toFeet, block: feetFact.block });
   }
-  if (!AIR_BLOCKS.has(headFact.block)) {
+  if (!passable(headFact.block, headFact)) {
     digTargets.push({ pos: toHead, block: headFact.block });
   }
   if (
     stepUpHead !== null &&
     stepUpFact?.block !== null &&
     stepUpFact !== undefined &&
-    !AIR_BLOCKS.has(stepUpFact.block)
+    !passable(stepUpFact.block, stepUpFact)
   ) {
     digTargets.push({ pos: stepUpHead, block: stepUpFact.block });
   }
 
   // 2. Check if floor needs bridging.
   const needsBridge =
-    AIR_BLOCKS.has(floorFact.block) || FLUID_BLOCKS.has(floorFact.block);
+    (REPLACEABLE_BLOCKS.has(floorFact.block) && !FLUID_BLOCKS.has(floorFact.block)) ||
+    (auth.placeItem === undefined && FLUID_BLOCKS.has(floorFact.block));
 
   const actions: MinecraftActionResult[] = [];
   let editsSpent = 0;
@@ -543,7 +572,7 @@ export async function attemptAuthorizedLocalEdit(input: {
         editsSpent,
         actions: Object.freeze(actions),
         budgetExhausted: false,
-        diagnostic: "missing floor support and place is not authorized",
+        diagnostic: `missing floor support at (${tx},${ty - 1},${tz}) and place is not authorized`,
       });
     }
     if (cellDistanceFromEye(feet, toFloor) > MAX_EDIT_REACH_BLOCKS) {
@@ -566,6 +595,7 @@ export async function attemptAuthorizedLocalEdit(input: {
         diagnostic: `no authorized bridgeItems (${auth.bridgeItems.join(", ")}) available in inventory`,
       });
     }
+    // B05 resolves a visible, in-reach adjacent face before any placement write.
     const receipt = await body.actions.placeCell({
       position: toFloor,
       item: chosenItem,

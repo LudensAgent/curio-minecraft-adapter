@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "player.status",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Read current connection, position, dimension, health, food, saturation, oxygen, empty storage slots, carried edible stacks, and equipped hands and armor with observed durability. Equipment states distinguish empty slots from unavailable observations.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.player.status.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.player.status.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.player_status",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/player_status",
+    "implementationId": "minecraft.base.player_status",
+    "implementationVersion": "1.0.0"
+  }
+}

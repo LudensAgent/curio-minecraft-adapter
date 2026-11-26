@@ -38,11 +38,16 @@
         "minimum": 1,
         "maximum": 8000,
         "unit": "ms"
+      },
+      "allowStepUp": {
+        "type": "boolean",
+        "description": "Permit a jump onto an observed one-block step. Defaults to false."
       }
     },
     "optional": [
       "maxDurationMs",
-      "timeoutMs"
+      "timeoutMs",
+      "allowStepUp"
     ]
   },
   "output": {

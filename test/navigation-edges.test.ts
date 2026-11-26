@@ -1428,19 +1428,94 @@ test("a scope change during the delegation stops it without replaying", async ()
   assert.equal(result.segments.length, 0);
 });
 
-test("an unexpected search error is reported, not converted into a path", async () => {
-  const spatial = createScriptedSpatial();
-  spatial.setSearch(() => {
-    throw new Error("backend exploded");
-  });
-  const navigation = navigationFor(undefined, spatial);
-  const result = await navigation.travelTo({
-    delegationId: "error",
-    target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
-  });
-  assert.equal(result.status, "FAILED");
-  assert.equal(result.stopReason, "unexpected_error");
-  assert.ok(result.diagnostics.some((line) => line.includes("backend exploded")));
+test("travel and explore expose unexpected search errors in the summary and diagnostics", async () => {
+  for (const kind of ["travel", "explore"]) {
+    const spatial = createScriptedSpatial();
+    const body = createFakeBody();
+    let disconnected = false;
+    spatial.setSearch(() => {
+      disconnected = true;
+      throw new Error("backend exploded");
+    });
+    const navigation = navigationFor({
+      ...body,
+      captureSnapshot: options => {
+        if (disconnected) throw new Error("snapshot disconnected");
+        return body.captureSnapshot(options);
+      },
+    }, spatial);
+    const result = kind === "travel"
+      ? await navigation.travelTo({
+          delegationId: "error", target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+        })
+      : await navigation.exploreToward({
+          delegationId: "explore-error", direction: "E", distance: 4, maxLateral: 1,
+        });
+    assert.equal(result.status, "FAILED", result.summary);
+    assert.equal(result.stopReason, "unexpected_error");
+    assert.match(result.summary, /backend exploded/);
+    assert.ok(result.diagnostics.some((line) => line.includes("backend exploded")));
+    assert.ok(result.diagnostics.some((line) => line.includes("snapshot disconnected")));
+    assert.deepEqual(result.lastPosition, { x: 0.5, y: 64, z: 0.5 });
+  }
+});
+
+test("a descent-limit retry follows a downward prefix only when it closes more than one block of 3D distance", async () => {
+  const target = { x: 10.5, y: 66, z: 0.5 };
+  for (const { length, remaining, metric, follow } of [
+    { length: 2, remaining: 8.544, metric: "3d", follow: true },
+    { length: 1, remaining: 9.487, metric: "3d", follow: false },
+    { length: 1, remaining: 9, metric: "horizontal", follow: false },
+  ] as const) {
+    const spatial = createScriptedSpatial();
+    const body = createFakeBody({ solid: (x, y) => y === (x < length ? 63 : 62) });
+    spatial.setSearch(({ body: { feet }, minY }) => {
+      const blocked = { ...searchStatus("NO_PATH_IN_MEMORY"), target, reason: "descent_limit" };
+      if (minY !== undefined) return blocked;
+      const beforeDrop = { ...feet, x: length - 0.5 };
+      const endpoint = { ...feet, x: length + 0.5, y: 63 };
+      const steps = [
+        ...(length === 2 ? [transition("walk", feet, beforeDrop)] : []),
+        transition("drop", beforeDrop, endpoint),
+      ];
+      return {
+        ...blocked,
+        status: "INSUFFICIENT_EVIDENCE",
+        goalMetric: metric,
+        prefix: {
+          atStart: false, atTarget: false, endpoint, transitions: steps,
+          points: [feet, ...steps.map(step => step.to)], distanceToTarget: remaining,
+        },
+      };
+    });
+    const result = await navigationFor(body, spatial).travelTo({
+      delegationId: `upward-prefix-${length}-${metric}`,
+      target: { kind: "feet", position: target },
+      arrival: { kind: "near", radius: 0.25, metric },
+      budget: { maxSearchRuns: 2 },
+    });
+    assert.equal(spatial.calls.search, 2, result.summary);
+    assert.deepEqual(result.lastPosition, follow ? { x: 2.5, y: 63, z: 0.5 } : { x: 0.5, y: 64, z: 0.5 }, result.summary);
+  }
+});
+
+test("NO_PATH names the exact missing footing even when the destination also has a terrain diagnostic", async () => {
+  for (const reason of ["missing_support", "column_no_support", "fully observed column has no support within the requested step/drop range"]) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(({ body: { feet }, target }) => ({
+      ...searchStatus("NO_PATH_IN_MEMORY"),
+      target,
+      boundaries: [{ from: feet, to: { x: -0.5, y: 64, z: 0.5 }, status: "BLOCKED", reason }],
+    }));
+    const body = createFakeBody({ solid: (x, y) => x === -3 && y === 64 || x >= 0 && y === 63 });
+    const result = await navigationFor(body, spatial).travelTo({
+      delegationId: reason,
+      target: { kind: "feet", position: { x: -2.5, y: 64, z: 0.5 } },
+    });
+    assert.equal(result.status, "NO_PATH", result.summary);
+    assert.match(result.summary, /\(-1,63,0\)/);
+    assert.match(result.summary, /TARGET_OCCUPIED/);
+  }
 });
 
 test("ingestion and stance-recording failures stay diagnostics, not arrival claims", async () => {

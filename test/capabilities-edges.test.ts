@@ -1524,7 +1524,7 @@ test("excavate advances step-by-step down stairs when moveStep is available and 
   assert.equal(wpCalls.length, 3);
   assert.deepEqual(wpCalls[0], { x: 1.5, y: 63, z: 0.5, allowStepDown: true });
   assert.deepEqual(wpCalls[2], { x: 3.5, y: 61, z: 0.5, allowStepDown: true });
-  assert.equal(spatialIngests, 1);
+  assert.equal(spatialIngests, 2, "fresh stair and support facts span two bounded sample batches");
 
   // Bare-handed excavation on stone stops immediately with tool_required_for_harvest
   // without auto-equipping or calling mineCell.

@@ -73,6 +73,11 @@
       },
       "summary": {
         "type": "string"
+      },
+      "stepsCompleted": {
+        "type": "number",
+        "integer": true,
+        "description": "Number of completed steps. When advancing, the player must enter the target cell."
       }
     },
     "optional": [
@@ -81,7 +86,8 @@
       "position",
       "startCell",
       "planned",
-      "residual"
+      "residual",
+      "stepsCompleted"
     ]
   }
 }

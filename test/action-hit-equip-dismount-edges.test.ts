@@ -80,7 +80,7 @@ test("equip rejects invalid destinations and reports SDK failures", async (t) =>
     const transport = createActionTransport({
       items: [
         { name: "shield", count: 1, slot: 38 },
-        { name: "shield", count: 1, slot: 39 },
+        { name: "shield", count: 1, slot: 39, durabilityUsed: 6 },
       ],
     });
     const adapter = createActionAdapter(transport);

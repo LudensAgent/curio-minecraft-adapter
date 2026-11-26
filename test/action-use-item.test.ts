@@ -89,7 +89,7 @@ test("use_item rejects a missing or mismatched item without choosing another", a
     const transport = useTransport({
       items: [
         { name: "snowball", count: 2, slot: 36 },
-        { name: "snowball", count: 2, slot: 37 },
+        { name: "snowball", count: 2, slot: 37, nbt: { type: "compound", value: { CustomModelData: { type: "int", value: 7 } } } },
       ],
     });
     const adapter = createActionAdapter(transport);

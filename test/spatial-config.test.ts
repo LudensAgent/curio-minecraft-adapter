@@ -35,7 +35,7 @@ test("trusted config defaults and scope identity are derived explicitly", () => 
   assert.equal(resolved.gameVersion, "1.20.1");
   assert.equal(resolved.providerId, "minecraft-spatial-facts");
   assert.equal(resolved.timeoutMs, 30_000);
-  assert.equal(resolved.staleRestoredEvidence, true);
+  assert.equal(resolved.staleRestoredEvidence, false);
   assert.equal(resolved.environmentRevision, undefined);
   assert.equal(
     resolved.backendWorldId,
@@ -48,14 +48,14 @@ test("trusted config defaults and scope identity are derived explicitly", () => 
       providerId: "custom-provider",
       environmentRevision: "env-r1",
       timeoutMs: 250,
-      staleRestoredEvidence: false,
+      staleRestoredEvidence: true,
     })
   );
   assert.equal(explicit.gameVersion, "1.20.2");
   assert.equal(explicit.providerId, "custom-provider");
   assert.equal(explicit.environmentRevision, "env-r1");
   assert.equal(explicit.timeoutMs, 250);
-  assert.equal(explicit.staleRestoredEvidence, false);
+  assert.equal(explicit.staleRestoredEvidence, true);
 
   const scope = createSpatialScope(explicit, "overworld", 7, "session-7");
   assert.equal(scope.worldId, "save");

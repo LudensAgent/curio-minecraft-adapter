@@ -70,7 +70,8 @@
             "enum": [
               "horizontal",
               "3d"
-            ]
+            ],
+            "description": "Near arrival defaults to 3d distance. Set horizontal explicitly to ignore height."
           }
         },
         "optional": [

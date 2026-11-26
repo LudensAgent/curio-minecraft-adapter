@@ -47,6 +47,7 @@ export const BASE_VALID_INPUTS: Readonly<
     maxXpLevels: 3,
     timeoutMs: 1_000,
   },
+  "minecraft-mineflayer/base/player_status": {},
   "minecraft-mineflayer/base/excavate": {
     direction: "E",
     mode: "tunnel",

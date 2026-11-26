@@ -134,7 +134,7 @@ test("F2: switching to a unique tool stack without an explicit slot succeeds, wh
     blocks: [block("dirt", TARGET), block("stone", { x: 0, y: 63, z: 0 })],
     items: [
       { name: "iron_pickaxe", count: 1, slot: 38 },
-      { name: "iron_pickaxe", count: 1, slot: 39 },
+      { name: "iron_pickaxe", count: 1, slot: 39, durabilityUsed: 8 },
     ],
   });
   const ambiguousAdapter = createActionAdapter(ambiguousTransport);

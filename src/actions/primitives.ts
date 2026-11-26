@@ -147,9 +147,9 @@ const FARMLAND_CROP_ITEMS = new Set([
   "torchflower_seeds", "pitcher_pod", "carrot", "potato",
 ]);
 
-const MINE_REACH = 3.5;
+const MINE_REACH = 4.5;
 const INTERACT_REACH = 4.5;
-const MELEE_REACH = 3.0;
+const MELEE_REACH = 3.2;
 
 const NON_COLLIDING_PLACE_ITEMS: ReadonlySet<string> = new Set([
   "torch",
@@ -713,19 +713,20 @@ export async function executeMoveStep(
     execution.signal
   );
   ensureNotAborted(execution);
-  const lease = execution.acquireControls(["forward"]);
+  let lease = execution.acquireControls(["forward"]);
   let stopReason: string | null = null;
   let stopFacts: MinecraftMoveStopFacts | null = null;
   let cornerBlockerHint = "";
+  let jumpHeld = false;
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
   const controlDeadline = execution.now() + maxDurationMs;
 
   try {
-    while (execution.now() < controlDeadline && execution.now() < execution.deadline) {
+    for (let firstProbe = true; execution.now() < controlDeadline && execution.now() < execution.deadline; firstProbe = false) {
       execution.checkContext();
-      await execution.sleep(50);
+      if (!firstProbe) await execution.sleep(50);
       const current = selfPosition(bot);
       if (current === null) {
         stopReason = "position_unreadable";
@@ -790,10 +791,7 @@ export async function executeMoveStep(
       }
       const feet = feetPositionOf(current);
       const remainingStep = requestedDistance - progress;
-      const lookahead =
-        requestedDistance <= 1.5
-          ? Math.min(0.45, Math.max(0.15, remainingStep))
-          : clampWalkLookahead(remainingStep);
+      const lookahead = Math.min(0.7, remainingStep);
       const ahead = {
         x: Math.floor(current.x + vector.x * lookahead),
         y: feet.y,
@@ -809,6 +807,31 @@ export async function executeMoveStep(
         stopReason = "hazard";
         break;
       }
+      const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
+      if (request.allowStepUp === true) {
+        const obstacle = readBlock(bot, ahead);
+        const shouldJump = grounded &&
+          (ahead.x !== feet.x || ahead.z !== feet.z) &&
+          obstacle.status === "observed" && isSolid(obstacle.block) &&
+          safeSingleStepUp(bot, feet, ahead);
+        if (shouldJump) {
+          if (!lease.keys.includes("jump")) {
+            if (!lease.release().releaseConfirmed) {
+              stopReason = "control_release_unconfirmed";
+              break;
+            }
+            lease = execution.acquireControls(["forward", "jump"]);
+          } else if (!jumpHeld) {
+            execution.runSdk(() => bot.setControlState?.("jump", true));
+          }
+          jumpHeld = true;
+          continue;
+        }
+        if (jumpHeld) {
+          execution.runSdk(() => bot.setControlState?.("jump", false));
+          jumpHeld = false;
+        }
+      }
       const aheadSupport = readBlock(bot, { x: ahead.x, y: ahead.y - 1, z: ahead.z });
       if (aheadSupport.status !== "observed") {
         // Unloaded and unreadable support are missing evidence, not air.
@@ -818,7 +841,7 @@ export async function executeMoveStep(
       }
       if (
         !isSolid(aheadSupport.block) &&
-        onGround &&
+        grounded &&
         !safeSingleStepDown(bot, ahead, feet.y, aheadSupport)
       ) {
         const aheadRead = readBlock(bot, ahead);
@@ -928,7 +951,7 @@ export async function executeMoveStep(
     ? progress !== null && progress > 0.05
       ? "partial"
       : "cancelled"
-    : !effectsKnown
+    : !effectsKnown || !release.releaseConfirmed
       ? "unknown"
       : stopReason === null && reached && endedOnGround === true && supportKnown
         ? "completed"
@@ -1010,7 +1033,9 @@ export async function executeMoveStep(
                 z: stopFacts.ahead.z,
               });
               if (stepUpClear !== null && AIR_BLOCKS.has(stepUpClear)) {
-                return " (1-block step-up; move.step is flat-only — use move.travel_to or mine ahead)";
+                return request.allowStepUp === true
+                  ? " (one-block ascent did not clear the obstacle)"
+                  : " (1-block step-up; allowStepUp defaults to false)";
               }
               return ` (1-block step-up with ceiling blocked at (${stopFacts.ahead.x},${stopFacts.ahead.y + 2},${stopFacts.ahead.z})=${stepUpClear ?? "unknown"} — mine clearance or choose another direction)`;
             }
@@ -1197,11 +1222,11 @@ function findHitboxSupport(
   bot: MinecraftActionBotView,
   x: number,
   feetY: number,
-  z: number
+  z: number,
+  half = 0.305
 ): MinecraftBlockPosition | null {
-  const half = 0.305;
-  const xs = [Math.floor(x - half), Math.floor(x + half)];
-  const zs = [Math.floor(z - half), Math.floor(z + half)];
+  const xs = [Math.floor(x - half), Math.ceil(x + half) - 1];
+  const zs = [Math.floor(z - half), Math.ceil(z + half) - 1];
   for (const bx of xs) {
     for (const bz of zs) {
       const position = { x: bx, y: feetY - 1, z: bz };
@@ -1362,7 +1387,7 @@ function walkSafetyProblem(
   remainingDistance = maxLookahead
 ): string | null {
   const feet = feetPositionOf(position);
-  const lookahead = Math.min(0.7, Math.max(0.15, maxLookahead));
+  const lookahead = Math.min(0.7, remainingDistance, maxLookahead);
   const ahead = {
     x: Math.floor(position.x + ux * lookahead),
     y: feet.y,
@@ -1402,16 +1427,35 @@ function walkSafetyProblem(
       isRecord(bot.entity) &&
       bot.entity.onGround === true
     ) {
-      return groundedOverhangExitProblem(
-        bot,
-        position,
-        feet,
-        ux,
-        uz,
-        remainingDistance,
-        allowStepDown,
-        allowStepUp
+      const exitProblem = groundedOverhangExitProblem(
+        bot, position, feet, ux, uz, remainingDistance, allowStepDown, allowStepUp
       );
+      if (exitProblem !== "edge") return exitProblem;
+      const destination = {
+        x: Math.floor(position.x + ux * remainingDistance),
+        y: feet.y - 1,
+        z: Math.floor(position.z + uz * remainingDistance),
+      };
+      const landing = readBlock(bot, destination);
+      if (landing.status !== "observed" || !isSolid(landing.block)) return "edge";
+      // A corridor turn can cross an unsupported center column while one corner
+      // stays on a continuous strip of floor all the way to the grounded target.
+      for (const dx of [-0.299, 0.299]) {
+        for (const dz of [-0.299, 0.299]) {
+          const corner = { x: position.x + dx, z: position.z + dz };
+          let along = 0;
+          while (along < remainingDistance) {
+            const x = Math.floor(corner.x + ux * along);
+            const z = Math.floor(corner.z + uz * along);
+            const floor = readBlock(bot, { x, y: destination.y, z });
+            if (floor.status !== "observed" || !isSolid(floor.block)) break;
+            const exit = cellExitDistance(corner, x, z, ux, uz);
+            if (exit >= remainingDistance) return null;
+            along = exit + 0.000001;
+          }
+        }
+      }
+      return "edge";
     }
     // Walking parallel along a solid ledge edge: the body's center coordinate
     // can sit just across the cell seam in an air column while the 0.6-wide
@@ -1450,7 +1494,7 @@ function walkSafetyProblem(
 }
 
 /**
- * One bounded same-height walk through absolute feet waypoints. Forward stays
+ * One bounded walk through absolute feet waypoints. Forward stays
  * held across waypoints; the body re-aims at the next one every poll. The
  * cursor advances only from measured cross-section crossings, and the caller
  * receives the count it actually reached.
@@ -2172,7 +2216,11 @@ export async function executeWalkWaypoints(
           let stepDetail = "";
           if (allowStepUp && t.y > segmentStart.y + 0.35) {
             const feet = end === null ? null : feetPositionOf(end);
-            const ceiling = feet === null ? null : blockNameAt(bot, { ...feet, y: feet.y + 2 });
+            const headroom = feet === null ? null : readBlock(bot, { ...feet, y: feet.y + 2 });
+            // A jump rises above one block, so the top of the body can clip the next ceiling cell.
+            const ceiling = feet === null || headroom?.status !== "observed" ? null
+              : isSolid(headroom.block) ? blockNameOf(headroom.block)
+              : blockNameAt(bot, { ...feet, y: feet.y + 3 });
             const ahead = blockNameAt(bot, { x: Math.floor(t.x), y: Math.floor(t.y) - 1, z: Math.floor(t.z) });
             stepDetail = `${ceiling === null ? "" : ` ceil=${ceiling}`}${ahead === null ? "" : ` ahead=${ahead}`} recovery=${flushRecoveryAttempted ? "attempted" : "skipped"}`;
           }
@@ -2627,6 +2675,14 @@ export async function executeMineCell(
       );
     }
   }
+  const eye = selfEyePosition(bot);
+  if (eye !== null && Math.hypot(
+    Math.max(position.x - eye.x, 0, eye.x - position.x - 1),
+    Math.max(position.y - eye.y, 0, eye.y - position.y - 1),
+    Math.max(position.z - eye.z, 0, eye.z - position.z - 1)
+  ) > MINE_REACH) {
+    reject("out_of_reach", `block (${cellKey(position)}) is beyond ${MINE_REACH} blocks`);
+  }
   if (typeof bot.canDigBlock === "function") {
     let reachable: boolean;
     try {
@@ -2634,11 +2690,15 @@ export async function executeMineCell(
     } catch (error) {
       reject("reach_unverified", `cannot verify dig reach: ${String(error)}`);
     }
-    if (!reachable) reject("out_of_reach", `block (${cellKey(position)}) is out of reach`);
-  }
-  const eye = selfEyePosition(bot);
-  if (eye !== null && distance(eye, blockCenter(position)) > MINE_REACH) {
-    reject("out_of_reach", `block (${cellKey(position)}) is beyond ${MINE_REACH} blocks`);
+    if (!reachable) {
+      // Mineflayer 4.x uses a 5.1-block center test from feet + 1.65.
+      // That sphere excludes some corners within the verified 4.5-block reach.
+      const feet = selfPosition(bot);
+      if (eye === null || feet === null ||
+          distance({ ...feet, y: feet.y + 1.65 }, blockCenter(position)) <= 5.1) {
+        reject("out_of_reach", `block (${cellKey(position)}) is out of reach`);
+      }
+    }
   }
   const occluder = eye === null ? null : findMineTargetOccluder(bot, eye, position);
   if (occluder !== null) {
@@ -3543,13 +3603,14 @@ export async function executePillarStep(
   if (onGround !== true) {
     reject("not_grounded", "pillar_step requires standing on solid ground before jumping");
   }
-  const feet: MinecraftBlockPosition = {
-    x: Math.floor(start.x),
-    y: Math.floor(start.y + 0.05),
-    z: Math.floor(start.z),
-  };
-  const support: MinecraftBlockPosition = { x: feet.x, y: feet.y - 1, z: feet.z };
-  const headroom: MinecraftBlockPosition = { x: feet.x, y: feet.y + 2, z: feet.z };
+  const stance = feetPositionOf(start);
+  const centerSupport = { ...stance, y: stance.y - 1 };
+  const centerFloor = readBlock(bot, centerSupport);
+  const support = centerFloor.status === "observed" && isSolid(centerFloor.block)
+    ? centerSupport
+    : findHitboxSupport(bot, start.x, stance.y, start.z, 0.3);
+  const feet = support === null ? stance : { ...support, y: stance.y };
+  const headroom = { ...stance, y: stance.y + 2 };
   const targetBefore = readBlock(bot, feet);
   if (targetBefore.status === "not_loaded") reject("target_not_loaded", `feet cell (${cellKey(feet)}) is not loaded`);
   if (targetBefore.status === "unknown") reject("target_unreadable", targetBefore.diagnostic);
@@ -3561,32 +3622,8 @@ export async function executePillarStep(
       `feet cell (${cellKey(feet)}) is occupied by non-replaceable ${targetBeforeName} (cannot place pillar block into ${targetBeforeName}; mine ${targetBeforeName} at (${cellKey(feet)}) or step onto an empty cell first)`
     );
   }
-  const supportRead = readBlock(bot, support);
-  if (supportRead.status !== "observed" || !isSolid(supportRead.block)) {
-    let ledgeCell: MinecraftBlockPosition | null = null;
-    for (const dx of [-0.3, 0.3]) {
-      for (const dz of [-0.3, 0.3]) {
-        const cx = Math.floor(start.x + dx);
-        const cz = Math.floor(start.z + dz);
-        if (cx === support.x && cz === support.z) continue;
-        const candidate = { x: cx, y: support.y, z: cz };
-        const candidateRead = readBlock(bot, candidate);
-        if (candidateRead.status === "observed" && isSolid(candidateRead.block)) {
-          ledgeCell = candidate;
-          break;
-        }
-      }
-      if (ledgeCell !== null) break;
-    }
-    if (ledgeCell !== null) {
-      const supportName =
-        supportRead.status === "observed" ? blockNameOf(supportRead.block) : null;
-      reject(
-        "support_not_solid",
-        `cell below feet (${cellKey(support)}) is ${supportName ?? supportRead.status} (body at (${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)}) is perched on the edge of solid (${cellKey(ledgeCell)})); move onto the center of a solid cell before pillaring`
-      );
-    }
-    reject("support_not_solid", `cell below feet (${cellKey(support)}) is not an observed solid support`);
+  if (support === null) {
+    reject("support_not_solid", `no observed solid floor overlaps the standing footprint at (${start.x},${stance.y - 1},${start.z})`);
   }
   const headroomRead = readBlock(bot, headroom);
   if (headroomRead.status !== "observed") {
@@ -3833,7 +3870,7 @@ export async function executePillarStep(
           Object.freeze({
             kind: "block.identity",
             target: cellKey(feet),
-            observed: blockReadback(after.block),
+            observed: { ...blockReadback(after.block), position: feet },
             source: "readback" as const,
             observedAt: execution.now(),
           }),
@@ -5992,13 +6029,13 @@ export async function executeUseItemHold(
   });
 }
 
-function entityAimPoint(entity: unknown): { x: number; y: number; z: number } | null {
+function entityAimPoint(entity: unknown, eyeY: number): { x: number; y: number; z: number } | null {
   const record = isRecord(entity) ? entity : null;
   if (!record) return null;
   const position = vec3Of(record.position);
   if (position === null) return null;
   const height = finiteNumber(record.height) ?? 1.6;
-  return { x: position.x, y: position.y + height * 0.85, z: position.z };
+  return { ...position, y: Math.min(position.y + height, Math.max(position.y, eyeY)) };
 }
 
 export async function executeHitEntity(
@@ -6031,7 +6068,7 @@ export async function executeHitEntity(
     );
   }
   const eye = selfEyePosition(bot);
-  const aim = entityAimPoint(entity);
+  const aim = eye === null ? null : entityAimPoint(entity, eye.y);
   if (eye === null || aim === null) {
     reject("target_unreadable", `entity ${request.entityId} position is unknown`);
   }

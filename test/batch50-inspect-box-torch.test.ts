@@ -221,6 +221,7 @@ test("excavate stairs_up steps back slightly when floorBlock placement hits body
   }
   const calls: string[] = [];
   let placeAttempts = 0;
+  let playerY = 64;
   let playerZ = -0.95; // Toe overlaps z=-1 cell boundary when moving north.
   const body = {
     captureSnapshot: () =>
@@ -252,7 +253,7 @@ test("excavate stairs_up steps back slightly when floorBlock placement hits body
             value: {
               type: "json",
               schemaId: "minecraft.vec3.v1",
-              value: { x: 0.5, y: 64, z: playerZ },
+              value: { x: 0.5, y: playerY, z: playerZ },
             },
             origin: "local_sensor",
             observedAt: 1_000,
@@ -340,6 +341,9 @@ test("excavate stairs_up steps back slightly when floorBlock placement hits body
         calls.push(`move:${req.direction}:${req.distance}`);
         if (req.direction === "S") {
           playerZ += req.distance;
+        } else if (req.direction === "N") {
+          playerZ -= req.distance;
+          playerY = 65;
         }
         return {
           actionId: "a-move-1",
@@ -809,7 +813,12 @@ test("excavate stairs_up clears final landing headroom, flushes ceiling/support 
       ...(tc.stopOnBlocks === undefined ? {} : { stopOnBlocks: tc.stopOnBlocks }),
       authorization: { edit: true, maxActions: tc.maxActions },
     });
-    assert.equal(negRes.status, "completed", `${tc.label}: ${negRes.summary}`);
+    if (tc.stopOnBlocks !== undefined) {
+      assert.equal(negRes.stopReason, "observed_stop_block", tc.label);
+    } else {
+      assert.equal(negRes.stopReason, tc.maxActions === 3 ? "action_budget" : "headroom_blocked", tc.label);
+      assert.equal(negRes.residual, 1, tc.label);
+    }
     assert.equal(
       world.get("1,43,0"),
       tc.expectedBlock,
@@ -831,7 +840,7 @@ test("excavate stairs_up clears final landing headroom, flushes ceiling/support 
   });
   assert.equal(underBudget.stopReason, "action_budget");
   assert.match(underBudget.summary, /each stairs_up step uses up to 3 block actions/);
-  assert.match(underBudget.summary, /pass >= 12/);
+  assert.match(underBudget.summary, /pass >= 13/);
 
   // Overhang start skips perpendicular centering waypoint over air.
   const capturedWaypoints: Array<readonly { x: number; y: number; z: number }[]> = [];
@@ -844,6 +853,7 @@ test("excavate stairs_up clears final landing headroom, flushes ceiling/support 
     ["-1,41,0", "stone"],
     ["-1,42,0", "stone"],
   ]);
+  let overhangPosition = { x: 0.5, y: 40, z: 0.16 };
   const overhangCaps = createMinecraftCapabilities({
     body: {
       ...makeBody(),
@@ -854,7 +864,7 @@ test("excavate stairs_up clears final landing headroom, flushes ceiling/support 
             {
               key: "self.position",
               status: "observed",
-              value: { type: "json", schemaId: "minecraft.vec3.v1", value: { x: 0.5, y: 40, z: 0.16 } },
+              value: { type: "json", schemaId: "minecraft.vec3.v1", value: { ...overhangPosition } },
             },
             {
               key: "self.held_item",
@@ -911,6 +921,7 @@ test("excavate stairs_up clears final landing headroom, flushes ceiling/support 
         },
         walkWaypoints: async (req: { waypoints: readonly { x: number; y: number; z: number }[] }) => {
           capturedWaypoints.push(req.waypoints);
+          overhangPosition = req.waypoints.at(-1)!;
           return {
             actionId: "w-ov",
             actionType: "walk_waypoints",

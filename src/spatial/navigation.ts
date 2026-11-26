@@ -58,8 +58,8 @@ const DEFAULT_MAX_PREPARE_SECTIONS = 128;
 const DEFAULT_FRONTIER_COLUMNS = 128;
 const DEFAULT_FRONTIER_CELLS = 4096;
 const FRONTIER_FOOT_RANGE = 16;
-/** Matches `curio-minecraft-3d-memory`'s default raw surface-read safety ceiling. */
-const BACKEND_RAW_SURFACE_READ_CAP = 262_144;
+/** Limits repeated backend reads while the caller's budget counts unique cells. */
+const BACKEND_RAW_SURFACE_READ_CAP = 2_097_152;
 /**
  * Multiplier giving the backend enough raw `columnSurfaces` headroom when the
  * caller's `maxSurfaceReads` budget is enforced on deduplicated unique cells.
@@ -492,65 +492,175 @@ interface SearchMapView {
   dispose(): void;
 }
 
+interface UniqueCellTracker {
+  readonly size: number;
+  tryAdd(dim: string, x: number, y: number, z: number, limit: number | undefined): boolean;
+}
+
+function createUniqueCellTracker(
+  primaryDim: string,
+  baseCx: number,
+  baseCz: number,
+  baseSy: number
+): UniqueCellTracker {
+  const wordsBySection = new Map<number, Uint32Array>();
+  const fallback = new Set<string>();
+  let count = 0;
+  return {
+    get size() {
+      return count;
+    },
+    tryAdd(dim, x, y, z, limit) {
+      if (dim === primaryDim && (x | 0) === x && (y | 0) === y && (z | 0) === z) {
+        const dcx = (x >> 4) - baseCx + 16_384;
+        const dcz = (z >> 4) - baseCz + 16_384;
+        const dsy = (y >> 4) - baseSy + 2_048;
+        if ((dcx >>> 15) === 0 && (dcz >>> 15) === 0 && (dsy >>> 12) === 0) {
+          const secKey = (dcx * 32_768 + dcz) * 4_096 + dsy;
+          let words = wordsBySection.get(secKey);
+          const idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
+          const wordIndex = idx >>> 5;
+          const mask = 1 << (idx & 31);
+          if (words !== undefined && (words[wordIndex]! & mask) !== 0) {
+            return true;
+          }
+          if (limit !== undefined && count >= limit) {
+            return false;
+          }
+          if (words === undefined) {
+            words = new Uint32Array(128);
+            wordsBySection.set(secKey, words);
+          }
+          words[wordIndex]! |= mask;
+          count += 1;
+          return true;
+        }
+      }
+      const key = `${dim}|${x},${y},${z}`;
+      if (fallback.has(key)) return true;
+      if (limit !== undefined && count >= limit) return false;
+      fallback.add(key);
+      count += 1;
+      return true;
+    },
+  };
+}
+
 /**
- * Per-search read-only Proxy over the owner's single `VoxelMap`.
+ * Per-search read-only view over the owner's single `VoxelMap`.
  *
- * Caches `sectionRef` lookups by section key guarded by live
- * `residencyGeneration` and immediately clears on any `ChangeReport`. Tracks
- * unique `(dim, x, y, z)` cells touched during the search (shared across a
- * prepared retry) so repeated uncached backend `columnSurfaces` probes do not
- * multiply `surfaceReads` budget usage while preserving full `VoxelMap`
- * delegation, exact unique-cell budget enforcement and invalidation.
+ * Caches `sectionRef` and `residencyGeneration` within each synchronous slice
+ * using packed integer section keys, clearing before every event-loop yield and
+ * immediately on any `ChangeReport`. Tracks unique `(dim, x, y, z)` cells via
+ * per-section bitsets (shared across a prepared retry) so repeated backend
+ * `columnSurfaces` probes do not multiply `surfaceReads` budget usage or
+ * allocate millions of strings/bound closures during deep underground searches.
  */
 function createSearchMapView(
   source: SpatialMap,
-  uniqueCells: Set<string>,
+  primaryDim: string,
+  baseCx: number,
+  baseCz: number,
+  baseSy: number,
+  uniqueCells: UniqueCellTracker,
   uniqueSurfaceReadLimit: number | undefined
 ): SearchMapView {
-  const sectionCache = new Map<
+  const intSectionCache = new Map<number, SpatialSectionRef>();
+  const intGenerationCache = new Map<number, number>();
+  const strSectionCache = new Map<
     string,
     { readonly generation: number; readonly section: SpatialSectionRef }
   >();
+  const boundMethods = new Map<PropertyKey, unknown>();
   const internalAbort = new AbortController();
   let budgetExhausted = false;
   let mutatedDuringSearch = false;
+  let sliceFlushScheduled = false;
+  let disposed = false;
+
+  const clearSliceCaches = (): void => {
+    sliceFlushScheduled = false;
+    intSectionCache.clear();
+    intGenerationCache.clear();
+    strSectionCache.clear();
+  };
+  const scheduleSliceClear = (): void => {
+    if (sliceFlushScheduled || disposed) return;
+    sliceFlushScheduled = true;
+    queueMicrotask(clearSliceCaches);
+  };
+
   const unsubscribe = source.subscribeChanges(() => {
     mutatedDuringSearch = true;
-    sectionCache.clear();
+    clearSliceCaches();
   });
 
-  const cachedSectionRef: SpatialMap["sectionRef"] = (dim, x, y, z) => {
-    const cellKey = `${dim}|${x},${y},${z}`;
-    if (!uniqueCells.has(cellKey)) {
-      if (
-        uniqueSurfaceReadLimit !== undefined &&
-        uniqueCells.size >= uniqueSurfaceReadLimit
-      ) {
-        budgetExhausted = true;
-        if (!internalAbort.signal.aborted) {
-          internalAbort.abort("reads");
-        }
-        return null;
-      }
-      uniqueCells.add(cellKey);
+  const packSectionKey = (dim: string, cx: number, cz: number, sy: number): number => {
+    if (dim !== primaryDim) return -1;
+    const dcx = cx - baseCx + 16_384;
+    const dcz = cz - baseCz + 16_384;
+    const dsy = sy - baseSy + 2_048;
+    if ((dcx >>> 15) !== 0 || (dcz >>> 15) !== 0 || (dsy >>> 12) !== 0) return -1;
+    return (dcx * 32_768 + dcz) * 4_096 + dsy;
+  };
+
+  const cachedResidencyGeneration: SpatialMap["residencyGeneration"] = (dim, cx, cz, sy) => {
+    const packed = packSectionKey(dim, cx, cz, sy);
+    if (packed >= 0) {
+      const hit = intGenerationCache.get(packed);
+      if (hit !== undefined) return hit;
+      scheduleSliceClear();
+      const generation = source.residencyGeneration(dim, cx, cz, sy);
+      intGenerationCache.set(packed, generation);
+      return generation;
     }
-    const { cx, cz, sy } = blockToSection(x, y, z);
+    return source.residencyGeneration(dim, cx, cz, sy);
+  };
+
+  const cachedSectionRef: SpatialMap["sectionRef"] = (dim, x, y, z) => {
+    if (!uniqueCells.tryAdd(dim, x, y, z, uniqueSurfaceReadLimit)) {
+      budgetExhausted = true;
+      if (!internalAbort.signal.aborted) {
+        internalAbort.abort("reads");
+      }
+      return null;
+    }
+    const cx = (x | 0) === x ? x >> 4 : blockToSection(x, y, z).cx;
+    const cz = (z | 0) === z ? z >> 4 : blockToSection(x, y, z).cz;
+    const sy = (y | 0) === y ? y >> 4 : blockToSection(x, y, z).sy;
+    const packed = packSectionKey(dim, cx, cz, sy);
+    if (packed >= 0) {
+      const cached = intSectionCache.get(packed);
+      if (cached !== undefined) return cached;
+      scheduleSliceClear();
+      const section = source.sectionRef(dim, x, y, z);
+      intSectionCache.set(packed, section);
+      return section;
+    }
     const secKey = `${dim}|${cx},${cz},${sy}`;
     const generation = source.residencyGeneration(dim, cx, cz, sy);
-    const cached = sectionCache.get(secKey);
+    const cached = strSectionCache.get(secKey);
     if (cached !== undefined && cached.generation === generation) {
       return cached.section;
     }
+    scheduleSliceClear();
     const section = source.sectionRef(dim, x, y, z);
-    sectionCache.set(secKey, { generation, section });
+    strSectionCache.set(secKey, { generation, section });
     return section;
   };
 
+  const worldId = source.worldId;
   const proxy = new Proxy(source, {
     get(target, prop) {
       if (prop === "sectionRef") return cachedSectionRef;
+      if (prop === "residencyGeneration") return cachedResidencyGeneration;
+      if (prop === "worldId") return worldId;
+      let bound = boundMethods.get(prop);
+      if (bound !== undefined) return bound;
       const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      bound = typeof value === "function" ? value.bind(target) : value;
+      boundMethods.set(prop, bound);
+      return bound;
     },
   });
 
@@ -564,8 +674,10 @@ function createSearchMapView(
       return mutatedDuringSearch;
     },
     dispose() {
+      disposed = true;
       unsubscribe();
-      sectionCache.clear();
+      clearSliceCaches();
+      boundMethods.clear();
     },
   };
 }
@@ -801,10 +913,13 @@ export async function searchRouteCandidate(
         });
   const edgePolicy = Object.freeze({
     version: baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1",
-    evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
+    evaluate(edge: { readonly from?: MinecraftRouteVec3; readonly to: MinecraftRouteVec3 }) {
       const decision = baseEdgePolicy?.evaluate(edge) ?? { allow: true as const };
       if (decision.allow) {
         recordReachableDepth(edge.to);
+        if (edge.from !== undefined && edge.to.y - edge.from.y < -1.05) {
+          return { allow: true as const, extraCost: (edge.from.y - edge.to.y - 1) * 12 };
+        }
       }
       return decision;
     },
@@ -860,14 +975,32 @@ export async function searchRouteCandidate(
   };
 
   let searches = 0;
-  const uniqueCells = new Set<string>();
+  const baseSection = blockToSection(
+    Math.floor(bodyFeet.x),
+    Math.floor(bodyFeet.y),
+    Math.floor(bodyFeet.z)
+  );
+  const uniqueCells = createUniqueCellTracker(
+    dim,
+    baseSection.cx,
+    baseSection.cz,
+    baseSection.sy
+  );
   let totalRawSurfaceReads = 0;
   let uniqueBudgetExhausted = false;
   let concurrentInvalidated = false;
   const run = async () => {
     searches += 1;
     deepestReachable = null;
-    const view = createSearchMapView(runtime.map, uniqueCells, maxSurfaceReads);
+    const view = createSearchMapView(
+      runtime.map,
+      dim,
+      baseSection.cx,
+      baseSection.cz,
+      baseSection.sy,
+      uniqueCells,
+      maxSurfaceReads
+    );
     const signal =
       request.signal === undefined
         ? view.abortSignal
@@ -986,9 +1119,8 @@ export async function searchRouteCandidate(
       ? 0
       : Math.min(totalRawSurfaceReads, Math.max(1, uniqueCells.size));
 
-  // Every returned transition (full route or reachable prefix) must pass the
-  // body-footprint freshness/completeness gate; truncate at the first gap so a
-  // multi-cell walk window never discards valid earlier steps in a replan loop.
+  // Current candidates stop at the first unverified footprint. Remembered
+  // candidates describe historical geometry; execution verifies each live edge.
   let gatedStatus = concurrentInvalidated
     ? "INVALIDATED"
     : uniqueBudgetExhausted
@@ -1034,6 +1166,7 @@ export async function searchRouteCandidate(
   if (gatedStatus === "NO_PATH_IN_MEMORY" && descentRejected) {
     gatedReason = "descent_limit";
   }
+  const currentEvidence = searchRequest.evidenceMode === "current";
   const candidateSequence =
     gatedStatus === "FOUND"
       ? gatedTransitions
@@ -1043,7 +1176,7 @@ export async function searchRouteCandidate(
         ? (gatedPrefix?.transitions ?? [])
         : [];
   const gateCellCache = new Map<string, SpatialCellView>();
-  for (let index = 0; index < candidateSequence.length; index += 1) {
+  for (let index = 0; currentEvidence && index < candidateSequence.length; index += 1) {
     const step = candidateSequence[index]!;
     const sweepFrom = index === 0 ? bodyFeet : candidateSequence[index - 1]!.to;
     const gate = evidenceGate(
@@ -1126,7 +1259,9 @@ export async function searchRouteCandidate(
     gatedReason = `required sections remain unavailable: ${result.unavailableSections.length}`;
     gatedTransitions = [];
     gatedPoints = [result.from];
-    gatedPrefix = undefined;
+    if (gatedPrefix?.atStart || gatedPrefix?.transitions.length === 0) {
+      gatedPrefix = undefined;
+    }
   }
 
   const unavailable = result.unavailableSections.map((section) =>
@@ -1144,7 +1279,11 @@ export async function searchRouteCandidate(
   // surfaced to boundary observation.
   const MAX_ENRICHED_BOUNDARIES = 16;
   let enrichedBoundaries = 0;
-  for (let i = 0; i < gatedBoundaries.length && enrichedBoundaries < MAX_ENRICHED_BOUNDARIES; i += 1) {
+  for (
+    let i = 0;
+    currentEvidence && i < gatedBoundaries.length && enrichedBoundaries < MAX_ENRICHED_BOUNDARIES;
+    i += 1
+  ) {
     const entry = gatedBoundaries[i]!;
     if (
       (entry.status !== "UNKNOWN" &&
@@ -1270,9 +1409,8 @@ function gateUnionAabb(a: GateAabb, b: GateAabb): GateAabb {
 }
 
 /**
- * Cell-level freshness gate. The backend's evaluators do not compare a cell's
- * observation session with the active session, so evidence restored from disk
- * (whose FRESH bit survives a reload) could otherwise prove an OPEN move.
+ * Checks footprint coverage, explicit staleness, and optionally the observer
+ * session for current-evidence navigation.
  *
  * This gate mirrors `curio-minecraft-3d-memory`'s exact positive-overlap cell
  * convention (`GATE_EPS`) and per-kind corridor geometry (separate legs for
@@ -1726,7 +1864,7 @@ function evidenceFresh(
   }
 ): boolean {
   if (evidence.freshness === "STALE") return false;
-  if (!runtime.staleRestoredEvidence) return true;
+  if (runtime.staleRestoredEvidence !== true) return true;
   return evidence.observation.sessionId === runtime.sessionId;
 }
 

@@ -49,6 +49,7 @@ import {
   createCapabilityContext,
   dispatchBlocker,
   distance,
+  finiteVec3,
   nonEmptyString,
 } from "./common.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
@@ -60,6 +61,7 @@ import {
   feetOf,
   heldItemOf,
   inventoryCounts,
+  jsonValue,
   isPassableBlock,
   isSupportBlock,
   usableInventoryCapacityFor,
@@ -270,9 +272,10 @@ function formatExposedBlock(
   return `${entry.block}@(${pos.x},${pos.y},${pos.z}) ${dist.toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
 }
 
-function resolveFungibleFloorSlot(
+function resolveExcavationSlot(
   snapshot: MinecraftObservationSnapshot,
-  itemName: string
+  itemName: string,
+  previousTool?: Record<string, unknown>
 ): number | undefined {
   const matchingSlots: number[] = [];
   for (const observation of snapshot.observations) {
@@ -285,6 +288,8 @@ function resolveFungibleFloorSlot(
     ) {
       continue;
     }
+    const slot = Number(match[1]);
+    if (slot < 9 || slot > 44) continue;
     const raw = observation.value.value;
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
     const record = raw as Record<string, unknown>;
@@ -295,9 +300,16 @@ function resolveFungibleFloorSlot(
     ) {
       continue;
     }
-    // Fail closed when any matching stack carries durability, enchants, or
-    // custom naming so non-fungible items always require an explicit slot.
-    if (
+    if (previousTool !== undefined) {
+      if (
+        record.durabilityUsed !== previousTool.durabilityUsed ||
+        record.maxDurability !== previousTool.maxDurability ||
+        record.enchanted !== previousTool.enchanted ||
+        record.customName !== previousTool.customName
+      ) {
+        continue;
+      }
+    } else if (
       record.durabilityUsed !== undefined ||
       record.maxDurability !== undefined ||
       record.enchanted !== undefined ||
@@ -305,9 +317,16 @@ function resolveFungibleFloorSlot(
     ) {
       return undefined;
     }
-    matchingSlots.push(Number(match[1]));
+    matchingSlots.push(slot);
   }
   if (matchingSlots.length === 0) return undefined;
+  if (
+    previousTool !== undefined &&
+    typeof previousTool.slot === "number" &&
+    matchingSlots.includes(previousTool.slot)
+  ) {
+    return previousTool.slot;
+  }
   matchingSlots.sort((a, b) => a - b);
   return (
     matchingSlots.find((slot) => slot >= 36 && slot <= 44) ?? matchingSlots[0]
@@ -342,8 +361,8 @@ export async function excavate(
   }
 
   let stepsCleared = 0;
-  let lastClearedCell: MinecraftBlockPosition | null = null;
   let activeTool = request.tool;
+  let displacedTool: (Record<string, unknown> & { name: string }) | undefined;
   let mainInventoryToolMoved = false;
 
   async function flushSpatial(): Promise<void> {
@@ -421,6 +440,7 @@ export async function excavate(
       startCell: fields.startCell,
       cells: Object.freeze([...cells]),
       planned: fields.planned,
+      stepsCompleted: stepsCleared,
       residual: Math.max(0, fields.planned - stepsCleared),
       lastBlock: fields.lastBlock,
       ...(exposedList.length === 0
@@ -441,6 +461,9 @@ export async function excavate(
     if (unit === undefined) {
       throw new TypeError("direction must be a compass direction");
     }
+    if (request.mode !== "tunnel" && unit.x !== 0 && unit.z !== 0) {
+      throw new TypeError("stairs and stairs_up require cardinal directions N, E, S, W");
+    }
     const length = boundedInteger(request.length, "length", 1, 32, 1);
     if (!authorizationChecked(request.authorization)) {
       return finish("rejected", "edit_authorization_required", "excavate requires authorization.edit === true", {
@@ -449,12 +472,13 @@ export async function excavate(
     }
     const perStepCells =
       request.mode === "stairs" || request.mode === "stairs_up" ? 3 : 2;
+    const fullClearBudget = length * perStepCells + (request.mode === "stairs_up" ? 1 : 0);
     const maxActions = boundedInteger(
       request.authorization.maxActions,
       "authorization.maxActions",
       1,
       256,
-      Math.min(256, length * perStepCells)
+      fullClearBudget
     );
     before = deps.body.captureSnapshot();
     const start = feetOf(before);
@@ -498,10 +522,8 @@ export async function excavate(
         y: startCell.y + yDelta,
         z: Math.floor(startCell.z + unit.z * step),
       };
-      // Clear the full walkable vertical column top-down so tunnels (2-high),
-      // descending stairs (3-high clearance), and ascending stairs (jump
-      // headroom above previous stance + destination head + destination feet)
-      // remain passable without bonking the ceiling.
+      // Both stair profiles need three clear landing cells. The first ascent
+      // also needs jump headroom above the initial stance.
       const prevCell: MinecraftBlockPosition = {
         x: Math.floor(startCell.x + unit.x * (step - 1)),
         y:
@@ -516,20 +538,11 @@ export async function excavate(
       const columnCells: readonly MinecraftBlockPosition[] =
         request.mode === "stairs_up"
           ? [
-              { x: prevCell.x, y: prevCell.y + 2, z: prevCell.z },
-              { x: cell.x, y: cell.y + 1, z: cell.z },
-              { x: cell.x, y: cell.y, z: cell.z },
+              ...(step === 1 ? [{ ...prevCell, y: prevCell.y + 2 }] : []),
+              { ...cell, y: cell.y + 1 }, cell, { ...cell, y: cell.y + 2 },
             ]
-          : (request.mode === "stairs" ? [2, 1, 0] : [1, 0]).map((dy) => ({
-              x: cell.x,
-              y: cell.y + dy,
-              z: cell.z,
-            }));
-      const ceiling: MinecraftBlockPosition = {
-        x: cell.x,
-        y: cell.y + (request.mode === "stairs" ? 3 : 2),
-        z: cell.z,
-      };
+          : (request.mode === "stairs" ? [2, 1, 0] : [1, 0]).map((dy) => ({ ...cell, y: cell.y + dy }));
+      const ceiling = { ...cell, y: cell.y + perStepCells };
       const support: MinecraftBlockPosition = {
         x: cell.x,
         y: cell.y - 1,
@@ -562,7 +575,7 @@ export async function excavate(
           startCell, planned: length, lastBlock,
         }, current);
       }
-      const footFact = columnFacts[columnFacts.length - 1]!;
+      const footFact = columnFacts[request.mode === "stairs_up" ? columnFacts.length - 2 : columnFacts.length - 1]!;
       lastBlock = footFact.block;
       for (let i = 0; i < columnFacts.length; i += 1) {
         const fact = columnFacts[i]!;
@@ -618,6 +631,19 @@ export async function excavate(
           { startCell, planned: length, lastBlock: ceilingFact.block },
           current
         );
+      }
+      if (request.mode === "stairs_up" && !isPassableBlock(columnFacts[columnFacts.length - 1]!)) {
+        const top = columnCells[columnCells.length - 1]!;
+        const sides = deps.body.readBlocks([
+          { ...top, x: top.x - 1 }, { ...top, x: top.x + 1 },
+          { ...top, z: top.z - 1 }, { ...top, z: top.z + 1 },
+        ]).facts;
+        if (sides.some((fact) => fact.status !== "observed" || (fact.block !== null && LIQUID_BLOCKS.has(fact.block)))) {
+          await flushSpatial();
+          return finish(blockStopStatus, "headroom_blocked",
+            `the sides of stair headroom (${top.x},${top.y},${top.z}) are unreadable or contain fluid`,
+            { startCell, planned: length, lastBlock }, current);
+        }
       }
       if (supportFact.status !== "observed") {
         await flushSpatial();
@@ -737,6 +763,8 @@ export async function excavate(
         let effectiveToolName: string | null | undefined;
         if (activeTool !== undefined) {
           effectiveToolName = activeTool.item;
+        } else if (displacedTool !== undefined) {
+          effectiveToolName = displacedTool.name;
         } else {
           const held = heldItemOf(current);
           if (held.known) effectiveToolName = held.item?.name ?? null;
@@ -789,7 +817,7 @@ export async function excavate(
           return finish(
             "partial",
             "action_budget",
-            `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s) (${cells.length} block(s) mined; each ${request.mode} step uses up to ${perStepCells} block actions — omit maxActions or pass >= ${length * perStepCells} to cover all ${length} steps)`,
+            `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s) (${cells.length} block(s) mined; each ${request.mode} step uses up to ${perStepCells} block actions${request.mode === "stairs_up" ? " plus initial jump clearance" : ""} — omit maxActions or pass >= ${fullClearBudget} to cover all ${length} steps)`,
             { startCell, planned: length, lastBlock },
             deps.body.captureSnapshot()
           );
@@ -830,11 +858,26 @@ export async function excavate(
             );
           }
         }
+        let digTool = activeTool;
+        if (displacedTool !== undefined) {
+          const slot = resolveExcavationSlot(current, displacedTool.name, displacedTool);
+          if (slot === undefined && activeTool === undefined) {
+            await flushSpatial();
+            return finish("partial", "tool_no_longer_held", "the previously held digging tool could not be located after placing the floor",
+              { startCell, planned: length, lastBlock }, current);
+          }
+          if (slot !== undefined) {
+            digTool = { item: displacedTool.name, inventorySlot: slot };
+            if (activeTool?.inventorySlot !== undefined) {
+              activeTool = { item: displacedTool.name, inventorySlot: slot };
+            }
+          }
+        }
         lastBlock = target.fact.block;
         const receipt = await deps.body.actions.mineCell({
           position: target.position,
           ...(target.fact.block === null ? {} : { expectedBlock: target.fact.block }),
-          ...(activeTool === undefined ? {} : { tool: activeTool }),
+          ...(digTool === undefined ? {} : { tool: digTool }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         actions.push(actionRef(receipt));
@@ -857,6 +900,7 @@ export async function excavate(
           activeTool = { item: activeTool.item };
           mainInventoryToolMoved = true;
         }
+        displacedTool = undefined;
         cells.push(target.position);
         minedThisStep.push(target.position);
       }
@@ -892,12 +936,13 @@ export async function excavate(
             deps.body.captureSnapshot()
           );
         }
-        const resolvedFloorSlot =
-          activeFloorBlock.inventorySlot ??
-          resolveFungibleFloorSlot(
-            deps.body.captureSnapshot({ includeNotableBlocks: false }),
-            activeFloorBlock.item
-          );
+        const beforeFloor = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        const held = jsonValue(beforeFloor, "self.held_item", "minecraft.inventory_slot.v1");
+        if (isRecord(held) && typeof held.name === "string" &&
+            (activeTool?.item === held.name || (activeTool === undefined && /_(pickaxe|axe|shovel|hoe)$|^shears$/.test(held.name)))) {
+          displacedTool = { ...held, name: held.name };
+        }
+        const resolvedFloorSlot = activeFloorBlock.inventorySlot ?? resolveExcavationSlot(beforeFloor, activeFloorBlock.item);
         let floorReceipt = await deps.body.actions.placeCell({
           position: support,
           item: activeFloorBlock.item,
@@ -908,19 +953,24 @@ export async function excavate(
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         actions.push(actionRef(floorReceipt));
-        // If the player's horizontal bounding box slightly straddles the
-        // forward support cell (common at stairs_up cell edges), step back
-        // 0.45m within budget and retry placement once before failing.
+        // A step lip or the body can obstruct this face. Back off once within
+        // budget, then recheck visibility for the same support cell.
         const retreatDir = OPPOSITE_DIRECTION[request.direction];
         if (
           floorReceipt.status === "rejected" &&
           floorReceipt.sdkOutcome === "not_invoked" &&
-          floorReceipt.stopReason === "body_in_target" &&
+          (floorReceipt.stopReason === "body_in_target" || floorReceipt.stopReason === "support_face_not_visible") &&
           !request.signal?.aborted &&
           retreatDir !== undefined &&
           deps.body.actions.moveStep !== undefined &&
           actions.length + 2 <= maxActions
         ) {
+          const beforeBackoff = dispatchBlocker(context, request.signal, undefined, true);
+          if (beforeBackoff !== null) {
+            await flushSpatial();
+            return finish(beforeBackoff.status, beforeBackoff.stopReason, "excavate stopped before stepping back from the floor",
+              { startCell, planned: length, lastBlock }, null);
+          }
           const stepBack = await deps.body.actions.moveStep({
             direction: retreatDir,
             distance: 0.45,
@@ -928,6 +978,12 @@ export async function excavate(
           });
           actions.push(actionRef(stepBack));
           if (stepBack.status === "completed" && !request.signal?.aborted) {
+            const beforeRetry = dispatchBlocker(context, request.signal, undefined, true);
+            if (beforeRetry !== null) {
+              await flushSpatial();
+              return finish(beforeRetry.status, beforeRetry.stopReason, "excavate stopped before retrying the floor placement",
+                { startCell, planned: length, lastBlock }, null);
+            }
             floorReceipt = await deps.body.actions.placeCell({
               position: support,
               item: activeFloorBlock.item,
@@ -1000,8 +1056,6 @@ export async function excavate(
           );
         }
       }
-      stepsCleared += 1;
-      lastClearedCell = cell;
 
       // Queue freshly excavated (or traversed) cells plus ceiling and prior-step
       // support for a single batched spatial ingest on exit so dig -> walk ->
@@ -1102,7 +1156,7 @@ export async function excavate(
         return finish(
           "partial",
           "exposed_fluid",
-          `excavate stopped at step ${stepsCleared}/${length}: mining (${bp.x},${bp.y},${bp.z}) exposed adjacent ${exposedFluid.fluid} at (${fp.x},${fp.y},${fp.z}) (${cells.length} block(s) mined${posText}; ${sealHint})`,
+          `excavate stopped at step ${step}/${length}: mining (${bp.x},${bp.y},${bp.z}) exposed adjacent ${exposedFluid.fluid} at (${fp.x},${fp.y},${fp.z}) (${cells.length} block(s) mined${posText}; ${sealHint})`,
           { startCell, planned: length, lastBlock: exposedFluid.fluid },
           stopSnap
         );
@@ -1209,6 +1263,7 @@ export async function excavate(
             ) {
               moveReceipt = await deps.body.actions.moveStep({
                 direction: stepDirectionFor(dx, dz),
+                ...(singleStepUp ? { allowStepUp: true } : {}),
                 distance: Math.min(2.0, Math.max(0.25, horiz)),
                 maxDurationMs: 2_500,
                 ...(request.signal === undefined ? {} : { signal: request.signal }),
@@ -1223,138 +1278,33 @@ export async function excavate(
                   startCell, planned: length, lastBlock,
                 }, deps.body.captureSnapshot());
               }
-              if (mappedMove.status === "completed") {
-                stepsAdvanced += 1;
-              } else {
-                const detail = moveReceipt.summary ? ` (${moveReceipt.summary})` : "";
-                if (step < length) {
-                  await flushSpatial();
-                  return finish(
-                    cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked",
-                    mappedMove.stopReason ?? "advance_blocked",
-                    `excavated ${cells.length} block(s) across ${stepsCleared}/${length} step(s); could not advance into (${cell.x},${cell.y},${cell.z})${detail}`,
-                    { startCell, planned: length, lastBlock },
-                    moveReceipt.status === "unknown" ? null : deps.body.captureSnapshot()
-                  );
-                }
-                diagnostics.push(
-                  `advance into final cell (${cell.x},${cell.y},${cell.z}) stopped: ${mappedMove.stopReason ?? "advance_blocked"}${detail}`
+              if (mappedMove.status !== "completed") {
+                await flushSpatial();
+                return finish(
+                  mappedMove.status === "unknown" ? "unknown" : "partial",
+                  mappedMove.stopReason ?? "advance_blocked",
+                  `excavated ${cells.length} block(s); entered ${stepsCleared}/${length} step(s); advance into (${cell.x},${cell.y},${cell.z}) stopped: ${moveReceipt.summary}`,
+                  { startCell, planned: length, lastBlock },
+                  mappedMove.status === "unknown" ? null : deps.body.captureSnapshot()
                 );
               }
             }
           }
         }
-      }
-
-      // On the final step of an ascending staircase, clear `cell.y + 2` when
-      // safe and within budget so the landing stair step has full 3-block jump
-      // headroom for subsequent `move.travel_to` step-ups instead of leaving a
-      // low stone block directly overhead.
-      if (
-        request.mode === "stairs_up" &&
-        step === length &&
-        matchedStopBlock === null &&
-        !request.signal?.aborted &&
-        cells.length + floorBlocksPlaced < maxActions
-      ) {
-        const landingHeadroom: MinecraftBlockPosition = {
-          x: cell.x,
-          y: cell.y + 2,
-          z: cell.z,
-        };
-        const aboveHeadroom: MinecraftBlockPosition = {
-          x: cell.x,
-          y: cell.y + 3,
-          z: cell.z,
-        };
-        const headNeighbors: readonly MinecraftBlockPosition[] = [
-          { x: landingHeadroom.x + 1, y: landingHeadroom.y, z: landingHeadroom.z },
-          { x: landingHeadroom.x - 1, y: landingHeadroom.y, z: landingHeadroom.z },
-          { x: landingHeadroom.x, y: landingHeadroom.y, z: landingHeadroom.z + 1 },
-          { x: landingHeadroom.x, y: landingHeadroom.y, z: landingHeadroom.z - 1 },
-        ];
-        const headRead = deps.body.readBlocks([
-          landingHeadroom,
-          aboveHeadroom,
-          ...headNeighbors,
-        ]).facts;
-        const headFact = headRead[0];
-        const aboveFact = headRead[1];
-        const sideFacts = headRead.slice(2);
-        const headSafe =
-          headFact?.status === "observed" &&
-          headFact.block !== null &&
-          headFact.block !== "bedrock" &&
-          headFact.block !== "barrier" &&
-          headFact.block !== "end_portal_frame" &&
-          !stopOnSet.has(headFact.block) &&
-          !BODY_PASSABLE.has(headFact.block) &&
-          !LIQUID_BLOCKS.has(headFact.block) &&
-          !GRAVITY_BLOCKS.has(headFact.block) &&
-          aboveFact?.status === "observed" &&
-          (aboveFact.block === null ||
-            (!LIQUID_BLOCKS.has(aboveFact.block) &&
-              !GRAVITY_BLOCKS.has(aboveFact.block))) &&
-          sideFacts.every(
-            (fact) =>
-              fact.status === "observed" &&
-              (fact.block === null || !LIQUID_BLOCKS.has(fact.block))
-          );
-        if (headSafe && headFact !== undefined) {
-          const postSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
-          const postFeet = feetOf(postSnap);
-          const postEye =
-            postFeet === null
-              ? null
-              : { x: postFeet.x, y: postFeet.y + EYE_HEIGHT, z: postFeet.z };
-          let toolAllowed = true;
-          if (headFact.block !== null) {
-            const effTool =
-              activeTool !== undefined
-                ? activeTool.item
-                : (() => {
-                    const held = heldItemOf(postSnap);
-                    return held.known ? (held.item?.name ?? null) : undefined;
-                  })();
-            if (effTool !== undefined) {
-              const req = toolRequirementFor(headFact.block);
-              const noPick =
-                (req === null || req.toolClass === "none") &&
-                requiresPickaxeToHarvest(headFact.block) &&
-                (effTool === null || !effTool.endsWith("_pickaxe"));
-              const tierBad =
-                req !== null &&
-                req.toolClass === "pickaxe" &&
-                (effTool === null || !heldMatches(effTool, req));
-              if (noPick || tierBad) toolAllowed = false;
-            }
-          }
-          if (
-            toolAllowed &&
-            postEye !== null &&
-            distance(postEye, {
-              x: landingHeadroom.x + 0.5,
-              y: landingHeadroom.y + 0.5,
-              z: landingHeadroom.z + 0.5,
-            }) <= EDIT_REACH &&
-            dispatchBlocker(context, request.signal, undefined, actions.length > 0) === null
-          ) {
-            const headReceipt = await deps.body.actions.mineCell({
-              position: landingHeadroom,
-              ...(headFact.block === null ? {} : { expectedBlock: headFact.block }),
-              ...(activeTool === undefined ? {} : { tool: activeTool }),
-              ...(request.signal === undefined ? {} : { signal: request.signal }),
-            });
-            actions.push(actionRef(headReceipt));
-            if (mapActionReceiptStatus(headReceipt).status === "completed") {
-              cells.push(landingHeadroom);
-              if (deps.spatial !== undefined) {
-                spatialCells.push(landingHeadroom, aboveHeadroom);
-              }
-            }
-          }
+        stepSnapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        const landed = feetOf(stepSnapshot);
+        if (landed === null || Math.floor(landed.x) !== cell.x || Math.floor(landed.z) !== cell.z ||
+            Math.abs(landed.y - cell.y) > 0.35 || booleanValue(stepSnapshot, "self.on_ground") === false) {
+          await flushSpatial();
+          const position = landed === null ? "unknown" : `(${landed.x},${landed.y},${landed.z})`;
+          return finish(landed === null ? "unknown" : "partial",
+            landed === null ? "position_unreadable" : "advance_off_target",
+            `excavate entered ${stepsCleared}/${length} step(s); expected (${cell.x},${cell.y},${cell.z}), observed ${position}`,
+            { startCell, planned: length, lastBlock }, stepSnapshot);
         }
+        stepsAdvanced += 1;
       }
+      stepsCleared += 1;
 
       if (matchedStopBlock !== null) {
         await flushSpatial();
@@ -2314,7 +2264,7 @@ export async function pillar(
         );
       }
       const stepFeet = feetOf(lastSnap);
-      const stepCell: MinecraftBlockPosition | null =
+      const centerCell: MinecraftBlockPosition | null =
         stepFeet === null
           ? null
           : {
@@ -2360,6 +2310,8 @@ export async function pillar(
           lastSnap
         );
       }
+      const placed = receipt.observedEffects.find((effect) => effect.kind === "block.identity" && isRecord(effect.observed) && effect.observed.position !== undefined)?.observed;
+      const stepCell = (isRecord(placed) ? finiteVec3(placed.position) : null) ?? centerCell;
       if (stepCell !== null) {
         placedCells.push(stepCell);
         if (deps.spatial !== undefined) {

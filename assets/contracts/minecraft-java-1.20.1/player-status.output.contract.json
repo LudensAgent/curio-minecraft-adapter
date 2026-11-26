@@ -1,0 +1,330 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.player.status.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "online": {
+        "type": "boolean"
+      },
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "dimension": {
+        "type": "string"
+      },
+      "health": {
+        "type": "number"
+      },
+      "maxHealth": {
+        "type": "number"
+      },
+      "food": {
+        "type": "number"
+      },
+      "saturation": {
+        "type": "number"
+      },
+      "oxygen": {
+        "type": "number"
+      },
+      "emptyInventorySlots": {
+        "type": "number",
+        "integer": true
+      },
+      "carriedEdibleItems": {
+        "type": "array",
+        "maxItems": 37,
+        "items": {
+          "type": "object",
+          "fields": {
+            "slot": {
+              "type": "number",
+              "integer": true
+            },
+            "name": {
+              "type": "string"
+            },
+            "count": {
+              "type": "number",
+              "integer": true
+            }
+          }
+        }
+      },
+      "mainHand": {
+        "type": "object",
+        "fields": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "empty",
+              "equipped"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number",
+            "integer": true
+          },
+          "durabilityRemaining": {
+            "type": "number",
+            "integer": true
+          },
+          "maxDurability": {
+            "type": "number",
+            "integer": true
+          }
+        },
+        "optional": [
+          "name",
+          "count",
+          "durabilityRemaining",
+          "maxDurability"
+        ]
+      },
+      "offHand": {
+        "type": "object",
+        "fields": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "empty",
+              "equipped"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number",
+            "integer": true
+          },
+          "durabilityRemaining": {
+            "type": "number",
+            "integer": true
+          },
+          "maxDurability": {
+            "type": "number",
+            "integer": true
+          }
+        },
+        "optional": [
+          "name",
+          "count",
+          "durabilityRemaining",
+          "maxDurability"
+        ]
+      },
+      "armor": {
+        "type": "object",
+        "fields": {
+          "head": {
+            "type": "object",
+            "fields": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "empty",
+                  "equipped"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number",
+                "integer": true
+              },
+              "durabilityRemaining": {
+                "type": "number",
+                "integer": true
+              },
+              "maxDurability": {
+                "type": "number",
+                "integer": true
+              }
+            },
+            "optional": [
+              "name",
+              "count",
+              "durabilityRemaining",
+              "maxDurability"
+            ]
+          },
+          "torso": {
+            "type": "object",
+            "fields": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "empty",
+                  "equipped"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number",
+                "integer": true
+              },
+              "durabilityRemaining": {
+                "type": "number",
+                "integer": true
+              },
+              "maxDurability": {
+                "type": "number",
+                "integer": true
+              }
+            },
+            "optional": [
+              "name",
+              "count",
+              "durabilityRemaining",
+              "maxDurability"
+            ]
+          },
+          "legs": {
+            "type": "object",
+            "fields": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "empty",
+                  "equipped"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number",
+                "integer": true
+              },
+              "durabilityRemaining": {
+                "type": "number",
+                "integer": true
+              },
+              "maxDurability": {
+                "type": "number",
+                "integer": true
+              }
+            },
+            "optional": [
+              "name",
+              "count",
+              "durabilityRemaining",
+              "maxDurability"
+            ]
+          },
+          "feet": {
+            "type": "object",
+            "fields": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "empty",
+                  "equipped"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number",
+                "integer": true
+              },
+              "durabilityRemaining": {
+                "type": "number",
+                "integer": true
+              },
+              "maxDurability": {
+                "type": "number",
+                "integer": true
+              }
+            },
+            "optional": [
+              "name",
+              "count",
+              "durabilityRemaining",
+              "maxDurability"
+            ]
+          }
+        }
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "online",
+      "position",
+      "dimension",
+      "health",
+      "maxHealth",
+      "food",
+      "saturation",
+      "oxygen",
+      "emptyInventorySlots",
+      "carriedEdibleItems",
+      "mainHand",
+      "offHand",
+      "armor",
+      "stopReason",
+      "summary"
+    ]
+  }
+}

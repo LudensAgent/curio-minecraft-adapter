@@ -135,13 +135,13 @@ export async function approach(
       throw new TypeError("target is required");
     }
     let radius = DEFAULT_APPROACH_RADIUS;
-    let metric: "horizontal" | "3d" = "horizontal";
+    let metric: "horizontal" | "3d" = "3d";
     if (request.arrival?.kind === "near") {
       radius = request.arrival.radius;
       if (!Number.isFinite(radius) || radius <= 0 || radius > MAX_APPROACH_RADIUS) {
         throw new TypeError(`arrival.radius must be between 0 and ${MAX_APPROACH_RADIUS}`);
       }
-      metric = request.arrival.metric ?? "horizontal";
+      metric = request.arrival.metric ?? "3d";
       if (metric !== "horizontal" && metric !== "3d") {
         throw new TypeError("arrival.metric must be horizontal or 3d");
       }
@@ -584,7 +584,7 @@ export async function descend(
         before
       );
     }
-    if (horizontal < 0.8) {
+    if (Math.floor(start.x) === target.x && Math.floor(start.z) === target.z) {
       return finish(
         "blocked",
         "target_requires_dig_or_climb",
@@ -792,11 +792,7 @@ export async function descend(
       lastPosition = feetOf(last);
       lastOnGround = onGroundOf(last);
       if (lastPosition === null) continue;
-      const landed =
-        lastOnGround === true &&
-        Math.abs(lastPosition.y - target.y) <= 0.6 &&
-        horizontalDistance(lastPosition, targetCenter) <= 1.5;
-      if (landed) {
+      if (lastOnGround === true && Math.abs(lastPosition.y - target.y) <= 0.6) {
         const feetCell = {
           x: Math.floor(lastPosition.x),
           y: Math.floor(lastPosition.y + 0.05),
@@ -821,6 +817,11 @@ export async function descend(
             position: lastPosition,
             onGround: lastOnGround,
           }, last);
+        }
+        if (feetCell.x !== target.x || feetCell.z !== target.z) {
+          return finish("partial", "landing_off_target",
+            `descend landed in (${feetCell.x},${feetCell.y},${feetCell.z}); requested (${target.x},${target.y},${target.z})`,
+            { startPosition: start, position: lastPosition, onGround: true }, last);
         }
         return finish("completed", null, "descend measured the requested landing cell", {
           startPosition: start,

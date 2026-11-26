@@ -316,7 +316,7 @@ test("a connection end during a dig is reported as unknown when the target canno
 });
 
 
-test("mine_cell reports not_invoked when the connection ends after the tool equip", async () => {
+test("mine_cell preserves evidence of interrupted tool preparation and never starts digging", async () => {
   const transport = mineTransport({
     items: [{ name: "iron_pickaxe", count: 1, slot: 38 }],
   });
@@ -331,15 +331,16 @@ test("mine_cell reports not_invoked when the connection ends after the tool equi
 
   assert.equal(result.status, "cancelled");
   assert.equal(result.stopReason, "connection_lost");
-  assert.equal(result.sdkOutcome, "not_invoked");
+  assert.equal(result.sdkOutcome, "unknown");
+  assert.ok(methods(bot).includes("equip"));
   assert.equal(methods(bot).includes("dig"), false);
   assert.equal(bot.getBlock(TARGET)?.name, "stone");
   await adapter.shutdown();
 });
 
-test("mine_cell enforces natural 3.5-block reach and rejects occluded blocks behind solid walls", async (t) => {
-  await t.test("rejects a block beyond 3.5 blocks from eye", async () => {
-    const far = { x: 4, y: 65, z: 0 };
+test("mine_cell enforces 4.5-block reach to the target box and rejects occluded blocks behind solid walls", async (t) => {
+  await t.test("rejects a block beyond 4.5 blocks from eye", async () => {
+    const far = { x: 6, y: 65, z: 0 };
     const transport = createActionTransport({
       blocks: [block("stone", far)],
     });

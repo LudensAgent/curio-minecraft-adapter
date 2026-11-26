@@ -478,7 +478,7 @@ export interface MinecraftExcavateRequest {
   readonly direction: MinecraftExcavationDirection;
   /** `tunnel` stays level; `stairs` descends 1 block/step; `stairs_up` ascends 1 block/step. */
   readonly mode: "tunnel" | "stairs" | "stairs_up";
-  /** Number of cells along the frozen direction (1-16). */
+  /** Number of steps along the frozen direction (1-32). Stairs require N, E, S, or W. */
   readonly length: number;
   readonly authorization: MinecraftEditAuthorization;
   /** Exact tool; the adapter never selects a replacement. */
@@ -509,6 +509,7 @@ export interface MinecraftExcavateResult extends MinecraftCapabilityResultBase {
   readonly startCell: MinecraftBlockPosition | null;
   readonly cells: readonly MinecraftBlockPosition[];
   readonly planned: number;
+  readonly stepsCompleted: number;
   readonly residual: number;
   readonly lastBlock: string | null;
   /** Notable physically exposed blocks observed adjacent to the excavated shaft. */
@@ -959,7 +960,32 @@ export interface MinecraftBuildBatchResult extends MinecraftCapabilityResultBase
 
 /* --------------------------------------------------------------- capability */
 
+export interface MinecraftPlayerEquipment {
+  readonly state: "unknown" | "empty" | "equipped";
+  readonly name?: string;
+  readonly count?: number;
+  readonly durabilityRemaining?: number;
+  readonly maxDurability?: number;
+}
+
+export interface MinecraftPlayerStatusResult extends MinecraftCapabilityResultBase {
+  readonly online: boolean | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+  readonly dimension: string | null;
+  readonly health: number | null;
+  readonly maxHealth: number | null;
+  readonly food: number | null;
+  readonly saturation: number | null;
+  readonly oxygen: number | null;
+  readonly emptyInventorySlots: number | null;
+  readonly carriedEdibleItems: readonly { readonly slot: number; readonly name: string; readonly count: number }[] | null;
+  readonly mainHand: MinecraftPlayerEquipment;
+  readonly offHand: MinecraftPlayerEquipment;
+  readonly armor: Readonly<Record<"head" | "torso" | "legs" | "feet", MinecraftPlayerEquipment>>;
+}
+
 export interface MinecraftCapabilities {
+  readonly playerStatus: () => MinecraftPlayerStatusResult;
   readonly approach: (request: MinecraftApproachRequest) => Promise<MinecraftApproachResult>;
   /** Enforces the entity target's current-view crosshair evidence. */
   readonly approachVisible: (

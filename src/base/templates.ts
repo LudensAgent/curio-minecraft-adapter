@@ -38,6 +38,7 @@ import {
   readFiniteNumber,
   readObservedBlock,
   readObject,
+  readOptionalBoolean,
   readOptionalInteger,
   readOptionalString,
   readPosition,
@@ -84,6 +85,7 @@ export interface MinecraftBlockPlaceInput {
 export interface MinecraftMoveStepInput {
   readonly direction: MinecraftBaseDirection;
   readonly distance: number;
+  readonly allowStepUp?: boolean;
   readonly maxDurationMs?: number;
   readonly timeoutMs?: number;
 }
@@ -290,7 +292,7 @@ export function readMinecraftMoveStepInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["direction", "distance", "maxDurationMs", "timeoutMs"],
+    ["direction", "distance", "allowStepUp", "maxDurationMs", "timeoutMs"],
     ["direction", "distance"]
   );
   if (!DIRECTIONS.includes(raw.direction as MinecraftBaseDirection)) {
@@ -311,6 +313,7 @@ export function readMinecraftMoveStepInput(
   return {
     direction: raw.direction as MinecraftBaseDirection,
     distance: readFiniteNumber(raw.distance, "inputs.distance", 0.25, 8),
+    ...optional(readOptionalBoolean(raw.allowStepUp, "inputs.allowStepUp"), "allowStepUp"),
     ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   };
@@ -631,6 +634,7 @@ export function createMinecraftBaseTemplates(
     inputConstraints: {
       direction: "N | NE | E | SE | S | SW | W | NW",
       distance: "0.25–8 blocks",
+      allowStepUp: "permit a jump onto an observed one-block step (default false)",
       maxDurationMs: "100–5000 ms",
       timeoutMs: "1–8000 ms",
     },
@@ -679,6 +683,7 @@ export function createMinecraftBaseTemplates(
       const receipt = await actions.moveStep({
         direction: input.direction,
         distance: input.distance,
+        ...optional(input.allowStepUp, "allowStepUp"),
         ...(input.maxDurationMs === undefined
           ? {}
           : { maxDurationMs: input.maxDurationMs }),

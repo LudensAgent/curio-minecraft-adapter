@@ -22,7 +22,7 @@ import {
   placeTorch,
   toolRequirement,
 } from "./editing.ts";
-import { engageEntity, fishOnce, holdItem, pickup } from "./interaction.ts";
+import { engageEntity, fishOnce, holdItem, pickup, playerStatus } from "./interaction.ts";
 import {
   findItem,
   inspectBox,
@@ -94,6 +94,8 @@ export type {
   MinecraftMountVehicleRequest,
   MinecraftPickupRequest,
   MinecraftPickupResult,
+  MinecraftPlayerEquipment,
+  MinecraftPlayerStatusResult,
   MinecraftPlaceBlockRequest,
   MinecraftPlaceBlockResult,
   MinecraftPlaceTorchRequest,
@@ -168,6 +170,7 @@ export function createMinecraftCapabilities(
   const asRequest = <T>(value: unknown): T =>
     (typeof value === "object" && value !== null ? value : {}) as T;
   const capabilities: MinecraftCapabilities = {
+    playerStatus: () => playerStatus(deps),
     approach: (request) => approach(deps, asRequest(request)),
     approachVisible: (request) => approachVisible(deps, asRequest(request)),
     descend: (request) => descend(deps, asRequest(request)),

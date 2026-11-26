@@ -8,8 +8,8 @@
  * distinct: travel requires a measured arrival predicate, explore requires a
  * measured distance/visibility/boundary stop and never picks a direction.
  *
- * The coordinator never digs, places, changes tools, selects a destination or
- * changes an exploration bearing. It returns the actual partial progress.
+ * Local block edits require explicit caller authorization. The coordinator
+ * preserves the delegated destination or bearing and reports measured progress.
  */
 
 import type {
@@ -169,6 +169,16 @@ function formatCell(cell: MinecraftNavigationVec3): string {
   return `(${Math.floor(cell.x)},${Math.floor(cell.y)},${Math.floor(cell.z)})`;
 }
 
+function missingSupportNote(boundary: MinecraftRouteBoundary): string {
+  if (boundary.status !== "BLOCKED") return "";
+  const missing = boundary.supportColumn !== undefined ||
+    /missing_support|column_no_support|no (?:observed )?(?:support|standable (?:surface|face))/.test(boundary.reason);
+  if (!missing) return "";
+  const floorY = Math.ceil(boundary.to.y) - 1;
+  const cell = boundary.evidenceCells?.find(point => point.y === floorY) ?? { ...boundary.to, y: floorY };
+  return `; missing support at ${formatCell(cell)}`;
+}
+
 function selectBlockedBoundary(
   search: MinecraftRouteSearchResult,
   feet: MinecraftNavigationVec3
@@ -285,11 +295,11 @@ function searchStopDetail(
         ? (() => {
             const blocked = selectBlockedBoundary(search, feet);
             if (blocked === undefined) return "";
-            return `; nearby blocker: ${blocked.reason} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
+            return `; nearby blocker: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
           })()
         : "";
     return truncateDetail(
-      `${primary.status}: ${primary.reason}${cellNote}${modeNote}${nearbyBlockerNote}`
+      `${primary.status}: ${primary.reason}${missingSupportNote(primary)}${cellNote}${modeNote}${nearbyBlockerNote}`
     );
   }
   return search.reason.length > 0 ? truncateDetail(search.reason) : null;
@@ -456,6 +466,7 @@ interface DelegationRecord {
   readonly scope: MinecraftNavigationScope | null;
   readonly limits: MinecraftNavigationLimits;
   readonly used: MinecraftNavigationUsage;
+  readonly editsUsed: number;
   readonly completed: boolean;
   readonly displacementUnknown: boolean;
   readonly exploreOrigin: MinecraftNavigationVec3 | null;
@@ -547,7 +558,7 @@ interface RunState {
   initialRemainingDistance: number | null;
   /** Whether a progress-based near_end update has already been emitted. */
   nearEndEmitted: boolean;
-  /** Authorized block edits spent in this delegation run. */
+  /** Confirmed block edits across all runs of the delegation. */
   editsUsed: number;
   /** Blocked boundary cells already attempted for local edit in this run. */
   triedEditKeys: Set<string>;
@@ -1107,6 +1118,15 @@ export function createMinecraftNavigation(
     return { snapshot, measure };
   }
 
+  function refreshLastMeasure(state: RunState): void {
+    try {
+      const final = measureNow();
+      if (final !== null) state.lastMeasure = final.measure;
+    } catch (error) {
+      state.diagnostics.push(`final position read failed: ${String(error)}`);
+    }
+  }
+
   function assertScopeAndSignal(state: RunState, signal: AbortSignal): void {
     if (signal.aborted) {
       throw new NavigationStop("cancelled", active?.reason ?? "cancelled");
@@ -1367,13 +1387,13 @@ export function createMinecraftNavigation(
         // retry.
         maxSections: Math.max(
           1,
-          Math.min(48, state.limits.maxSections - state.used.sectionsPrepared)
+          Math.min(256, state.limits.maxSections - state.used.sectionsPrepared)
         ),
         maxSearchMs: Math.min(2_000, remaining),
         deadlineMs: now() + remaining,
         maxPrepareSections: Math.max(
           0,
-          Math.min(8, state.limits.maxSections - state.used.sectionsPrepared)
+          Math.min(96, state.limits.maxSections - state.used.sectionsPrepared)
         ),
       },
       signal,
@@ -2897,6 +2917,7 @@ export function createMinecraftNavigation(
       limits: state.limits,
       used: usageOf(state, now()),
       completed,
+      editsUsed: state.editsUsed,
       displacementUnknown: state.displacementUnknown,
       exploreOrigin:
         intent.kind === "explore" ? intent.origin : null,
@@ -2914,6 +2935,7 @@ export function createMinecraftNavigation(
         readonly ok: true;
         readonly limits: MinecraftNavigationLimits;
         readonly used: MinecraftNavigationUsage;
+        readonly editsUsed: number;
         readonly scope: MinecraftNavigationScope | null;
       }
     | { readonly ok: false; readonly reason: string } {
@@ -2934,6 +2956,7 @@ export function createMinecraftNavigation(
         ok: true,
         limits,
         used: EMPTY_NAVIGATION_USAGE,
+        editsUsed: 0,
         scope: null,
       };
     }
@@ -2965,7 +2988,7 @@ export function createMinecraftNavigation(
     } catch (error) {
       return { ok: false, reason: `invalid_budget_extension: ${String(error)}` };
     }
-    return { ok: true, limits, used: record.used, scope: record.scope };
+    return { ok: true, limits, used: record.used, editsUsed: record.editsUsed, scope: record.scope };
   }
 
   function offlineResult(
@@ -3009,7 +3032,8 @@ export function createMinecraftNavigation(
     intentKey: string,
     scope: MinecraftNavigationScope | null,
     limits: MinecraftNavigationLimits,
-    used: MinecraftNavigationUsage
+    used: MinecraftNavigationUsage,
+    editsUsed = 0
   ): RunState {
     return {
       intentKey,
@@ -3044,7 +3068,7 @@ export function createMinecraftNavigation(
       executionReplans: 0,
       initialRemainingDistance: null,
       nearEndEmitted: false,
-      editsUsed: 0,
+      editsUsed,
       triedEditKeys: new Set<string>(),
       anchoredNearTargetTried: false,
       deepestReachable: null,
@@ -3424,11 +3448,9 @@ export function createMinecraftNavigation(
         state.lastSearch = search;
         assertDispatchAllowed(state, signal);
 
-        // When climbing/flat travel hits the temporary -2 Y descent cap (e.g.
-        // a cave pocket whose only natural staircase out dips 3+ blocks before
-        // ascending to the target), run one unconstrained search and accept it
-        // ONLY if it finds a complete FOUND route to the target (never a
-        // downward partial prefix).
+        // A staircase can dip below the temporary descent cap on its way up.
+        // Accept a partial retry only if its endpoint gains real 3D distance.
+        let progressingDescentPrefix = false;
         if (
           intent.kind === "travel" &&
           search.status === "NO_PATH_IN_MEMORY" &&
@@ -3446,7 +3468,14 @@ export function createMinecraftNavigation(
             { ignoreTravelDescentLimit: true }
           );
           assertDispatchAllowed(state, signal);
-          if (unconstrained.status === "FOUND") {
+          const prefix = unconstrained.prefix;
+          const progressThreshold = distance3d(feet, searchTarget) - 1;
+          progressingDescentPrefix =
+            prefix !== null && !prefix.atStart &&
+            prefix.transitions.length > 0 &&
+            prefix.distanceToTarget < progressThreshold &&
+            distance3d(prefix.endpoint, searchTarget) < progressThreshold;
+          if (unconstrained.status === "FOUND" || progressingDescentPrefix) {
             search = unconstrained;
             state.lastSearch = search;
           }
@@ -3473,6 +3502,7 @@ export function createMinecraftNavigation(
         if (
           intent.kind === "travel" &&
           searchReturnedPrefix &&
+          !progressingDescentPrefix &&
           intent.target.position.y >= feet.y - 0.05 &&
           search.prefix !== null &&
           search.prefix.endpoint.y < feet.y - 0.5
@@ -3659,7 +3689,7 @@ export function createMinecraftNavigation(
             ) {
               const blocked = selectBlockedBoundary(search, feet);
               if (blocked !== undefined) {
-                const blockedDetail = `BLOCKED: ${blocked.reason} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
+                const blockedDetail = `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
                 if (hasBareOrEmptyDetail) {
                   state.lastStopDetail = truncateDetail(blockedDetail);
                 } else {
@@ -3678,7 +3708,9 @@ export function createMinecraftNavigation(
               );
             }
             if (diagParts.length > 0) {
-              if (
+              if (state.lastStopDetail?.startsWith("BLOCKED:") && failure.status === "NO_PATH") {
+                diagParts.unshift(state.lastStopDetail);
+              } else if (
                 (budgetExhausted || failure.status === "BLOCKED") &&
                 state.lastStopDetail !== null &&
                 state.lastStopDetail.length > 0 &&
@@ -4268,6 +4300,8 @@ export function createMinecraftNavigation(
       if (stepDx + stepDz === 0 || stepDx > 1 || stepDz > 1 || Math.abs(stepDy) > 1) {
         return;
       }
+      const mode = stepDy === 0 ? "walk" : stepDy > 0 ? "step" : "drop";
+      if (auth.placeItem !== undefined && !intent.allowedModes.includes(mode)) return;
       const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
       const toCenter = vec(tx + 0.5, ty, tz + 0.5);
       if (intent.kind === "travel") {
@@ -4374,31 +4408,55 @@ export function createMinecraftNavigation(
 
       const remainingEditCap = auth.maxEdits - state.editsUsed;
       const effectiveEdits = Math.min(remainingEditCap, remainingActions);
+      let editAuth = auth;
+      if (auth.placeItem !== undefined && effectiveEdits > 0) {
+        const verdict = await verifyLiveTransition(state, {
+          kind: ty === fy ? "walk" : ty > fy ? "step" : "drop",
+          from: feet,
+          to: boundary.to,
+        }, signal);
+        assertDispatchAllowed(state, signal);
+        // At integer feet Y the backend checks both the floor and the feet
+        // cell for a supporting face. Every gap must belong to this landing.
+        const floorGap =
+          Number.isInteger(boundary.to.y) &&
+          verdict.status === "BLOCKED" &&
+          verdict.reasons.length > 0 &&
+          verdict.reasons.every(reason =>
+            reason.kind === "missing_support" &&
+            reason.cells.some(cell => cell.y === ty - 1) &&
+            reason.cells.every(cell =>
+              cell.x === tx && cell.z === tz && (cell.y === ty - 1 || cell.y === ty)
+            )
+          );
+        if (!floorGap && !auth.dig) continue;
+        editAuth = { ...auth, place: floorGap, dig: !floorGap && auth.dig };
+      }
       const outcome = await attemptAuthorizedLocalEdit({
         body,
         snapshot,
         feet,
         boundary,
-        auth,
+        auth: editAuth,
         remainingEdits: effectiveEdits,
         signal,
       });
 
+      state.actions.push(...outcome.actions);
+      charge(state, { actions: outcome.actions.length });
+      state.editsUsed += outcome.editsSpent;
       for (const action of outcome.actions) {
-        state.actions.push(action);
-        charge(state, { actions: 1 });
+        lockUnresolved(action);
         if (typeof spatial.ingestActionResult === "function") {
           await spatial.ingestActionResult(action);
         }
       }
-      state.editsUsed += outcome.editsSpent;
       if (outcome.diagnostic !== null) {
         state.diagnostics.push(outcome.diagnostic);
       }
-      if (signal.aborted) {
-        throw new NavigationStop("cancelled", "cancelled");
-      }
+      assertScopeAndSignal(state, signal);
       if (outcome.applied) {
+        if (auth.placeItem !== undefined && !editAuth.place) state.triedEditKeys.delete(key);
         const sampleCells = [
           { x: tx, y: ty - 1, z: tz },
           { x: tx, y: ty, z: tz },
@@ -4690,7 +4748,7 @@ export function createMinecraftNavigation(
       controller,
       reason: "cancelled",
     };
-    const state = blankState(intentKey, null, prepared.limits, prepared.used);
+    const state = blankState(intentKey, null, prepared.limits, prepared.used, prepared.editsUsed);
     state.feetTargetOffsetChecked = request.continuation !== undefined;
     let status: MinecraftTravelStatus = "FAILED";
     let stopReason = "failed";
@@ -4747,14 +4805,15 @@ export function createMinecraftNavigation(
           stopReason = error.reason;
           if (error.status === "cancelled") cancelledDelegations += 1;
         } else {
-          state.diagnostics.push(`navigation failed: ${String(error)}`);
+          const detail = error instanceof Error ? error.message : String(error);
+          state.lastStopDetail = truncateDetail(detail);
+          state.diagnostics.push(`navigation failed: ${detail}`);
           status = "FAILED";
           stopReason = "unexpected_error";
         }
       }
       if (status !== "ARRIVED" && status !== "UNAVAILABLE" && status !== "BUSY") {
-        const final = measureNow();
-        if (final !== null) state.lastMeasure = final.measure;
+        refreshLastMeasure(state);
       }
     } finally {
       request.signal?.removeEventListener("abort", externalAbort);
@@ -4913,7 +4972,7 @@ export function createMinecraftNavigation(
       controller,
       reason: "cancelled",
     };
-    const state = blankState(intentKey, null, prepared.limits, prepared.used);
+    const state = blankState(intentKey, null, prepared.limits, prepared.used, prepared.editsUsed);
     if (preRunDiagnostics.length > 0) {
       state.diagnostics.push(...preRunDiagnostics);
     }
@@ -4963,14 +5022,15 @@ export function createMinecraftNavigation(
           stopReason = error.reason;
           if (error.status === "cancelled") cancelledDelegations += 1;
         } else {
-          state.diagnostics.push(`navigation failed: ${String(error)}`);
+          const detail = error instanceof Error ? error.message : String(error);
+          state.lastStopDetail = truncateDetail(detail);
+          state.diagnostics.push(`navigation failed: ${detail}`);
           status = "FAILED";
           stopReason = "unexpected_error";
         }
       }
       if (status !== "EXPLORED" && status !== "UNAVAILABLE" && status !== "BUSY") {
-        const final = measureNow();
-        if (final !== null) state.lastMeasure = final.measure;
+        refreshLastMeasure(state);
       }
     } finally {
       request.signal?.removeEventListener("abort", externalAbort);

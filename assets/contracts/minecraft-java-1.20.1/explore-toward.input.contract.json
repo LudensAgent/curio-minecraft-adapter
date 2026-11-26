@@ -219,7 +219,7 @@
               "type": "string"
             },
             "maxItems": 8,
-            "description": "required non-empty list of placeable item names when place=true"
+            "description": "One to eight authorized bridge materials, or supply placeItem for a single material."
           },
           "tool": {
             "type": "object",
@@ -240,6 +240,10 @@
           },
           "avoidHazards": {
             "type": "boolean"
+          },
+          "placeItem": {
+            "type": "string",
+            "description": "Single item name authorized for bridging when place=true."
           }
         },
         "optional": [
@@ -248,7 +252,8 @@
           "maxEdits",
           "bridgeItems",
           "tool",
-          "avoidHazards"
+          "avoidHazards",
+          "placeItem"
         ]
       }
     },

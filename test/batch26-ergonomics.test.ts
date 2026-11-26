@@ -170,7 +170,8 @@ test("block.place attaches to an observed solid floor when support and face are 
       item: "cobblestone",
       face: "up",
     })?.ok,
-    false
+    true,
+    "the up face identifies the support cell immediately below the target"
   );
 });
 

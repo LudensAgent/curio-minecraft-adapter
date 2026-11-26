@@ -260,7 +260,7 @@ test("move_step refuses an unverified step down", async (t) => {
         block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
         block("stone", { x: 0, y: 62, z: -1 }),
       ],
-      stopReason: "edge",
+      stopReason: "blocked",
     },
     {
       name: "unloaded landing",
@@ -474,12 +474,13 @@ test("move_step reports corner_blocker when center ahead is air but hitbox clips
   await adapter.shutdown();
 });
 
-test("pillar_step explains ledge perching when cell directly below feet is air but footprint overlaps solid block", async () => {
+test("pillar_step places on the solid part of the standing footprint", async () => {
   const blocks = [
     block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
     block("air", { x: 0, y: 63, z: 0 }, { boundingBox: "empty", diggable: false }),
     block("stone", { x: 1, y: 63, z: 0 }),
     block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty", diggable: false }),
+    ...[64, 65, 66].map((y) => block("air", { x: 1, y, z: 0 }, { boundingBox: "empty" })),
   ];
   const transport = createActionTransport({
     position: { x: 0.85, y: 64, z: 0.3 },
@@ -487,13 +488,17 @@ test("pillar_step explains ledge perching when cell directly below feet is air b
     items: [{ name: "dirt", count: 4, slot: 36 }],
   });
   const adapter = createActionAdapter(transport);
-  await startActionAdapter(adapter, transport);
-
+  const bot = await startActionAdapter(adapter, transport);
+  const setControl = bot.setControlState.bind(bot);
+  bot.setControlState = (key, state) => {
+    setControl(key, state);
+    if (key === "jump") bot.setPosition(0.85, state ? 65.1 : 65, 0.3);
+  };
   const result = await adapter.actions.pillarStep!({ item: "dirt" });
-
-  assert.equal(result.status, "rejected");
-  assert.equal(result.stopReason, "support_not_solid");
-  assert.match(result.summary, /perched on the edge of solid \(1,63,0\)/);
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(bot.getBlock({ x: 1, y: 64, z: 0 })?.name, "dirt");
+  assert.equal(bot.getBlock({ x: 0, y: 64, z: 0 })?.name, "air");
+  assert.ok(result.observedEffects.some((effect) => effect.kind === "block.identity" && effect.target === "1,64,0"));
   await adapter.shutdown();
 });
 
@@ -608,7 +613,7 @@ test("move_step blocked summary reports 1-block step-up and low-ceiling geometry
         block("air", { x: 0, y: 65, z: -1 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 66, z: -1 }, { boundingBox: "empty", diggable: false }),
       ],
-      expectPattern: /1-block step-up; move\.step is flat-only/,
+      expectPattern: /1-block step-up; allowStepUp defaults to false/,
     },
     {
       label: "low ceiling (ahead air, ahead_head solid)",
@@ -715,6 +720,6 @@ test("move_step reports blocked (not edge) when ahead is a solid step or wall ab
     maxDurationMs: 1_000,
   });
   assert.equal(result.stopReason, "blocked", result.summary);
-  assert.match(result.summary, /1-block step-up; move\.step is flat-only/, result.summary);
+  assert.match(result.summary, /1-block step-up; allowStepUp defaults to false/, result.summary);
   await adapter.shutdown();
 });

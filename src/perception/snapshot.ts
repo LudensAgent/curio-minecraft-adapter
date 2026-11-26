@@ -137,6 +137,8 @@ export interface MinecraftObservationSnapshot {
 }
 
 export interface MinecraftSnapshotOptions {
+  /** Include effective max health and classify carried food from the live game registry. */
+  readonly includePlayerStatus?: boolean;
   /** Local Euclidean sampling radius in blocks. Defaults to 16 (max 32). */
   readonly radius?: number;
   /** Maximum nearby entities sampled. Defaults to 24 (max 64). */
@@ -171,6 +173,7 @@ export interface MinecraftSnapshotOptions {
 
 /** The SDK surface needed to build a snapshot. */
 export interface MinecraftSnapshotBotView {
+  readonly registry?: unknown;
   readonly entity?: unknown;
   readonly health?: unknown;
   readonly food?: unknown;
@@ -507,6 +510,9 @@ function heldItemObservation(
   }
   const durabilityUsed = finiteNumberOrNull(record?.durabilityUsed);
   const maxDurability = finiteNumberOrNull(record?.maxDurability);
+  const slotIndex = finiteNumberOrNull(record?.slot);
+  const enchanted = record?.enchants;
+  const customName = nonEmptyStringOrNull(record?.customName);
   return observation(
     {
       ...base,
@@ -516,8 +522,15 @@ function heldItemObservation(
         value: {
           name,
           count,
+          ...(slotIndex !== null && Number.isInteger(slotIndex) && slotIndex >= 0 && slotIndex <= 45
+            ? { slot: slotIndex }
+            : {}),
           ...(durabilityUsed === null ? {} : { durabilityUsed }),
           ...(maxDurability === null ? {} : { maxDurability }),
+          ...(Array.isArray(enchanted) && enchanted.length > 0
+            ? { enchanted: enchanted.length }
+            : {}),
+          ...(customName === null ? {} : { customName }),
         },
       },
     },
@@ -1659,7 +1672,8 @@ function droppedItemOf(
 
 function inventoryObservations(
   raw: unknown,
-  observedAt: number
+  observedAt: number,
+  status?: { foods: Record<string, unknown> | null }
 ): { readonly observations: readonly MinecraftObservation[]; readonly truncated: boolean } {
   if (!isRecord(raw) || !Array.isArray(raw.slots)) {
     return {
@@ -1683,6 +1697,7 @@ function inventoryObservations(
   const observations: MinecraftObservation[] = [];
   const summaryParts: string[] = [];
   const emptyUsableSlots: number[] = [];
+  const edibleItems: { slot: number; name: string; count: number }[] = [];
   let empty = 0;
   let emptyUsable = 0;
   let unreadable = 0;
@@ -1741,6 +1756,9 @@ function inventoryObservations(
       maxDurability !== null && maxDurability > 0 && durabilityUsed !== null
         ? ` (${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
         : "";
+    if (index >= 9 && status?.foods && Object.hasOwn(status.foods, name)) {
+      edibleItems.push({ slot: index, name, count });
+    }
     const slotLabel = index === 45 ? `s${index} off-hand` : `s${index}`;
     summaryParts.push(`${name} x${count}${durabilityNote} [${slotLabel}]`);
     const enchanted = slot.enchants;
@@ -1798,6 +1816,17 @@ function inventoryObservations(
           observedAt
         )
   );
+  if (status !== undefined && unreadable === 0 && sampleCount === MAX_INVENTORY_SLOTS) {
+    observations.push(numberObservation("inventory.empty_usable_slots", { kind: "self" }, "inventory.empty_usable_slots",
+      "reported", "bot.inventory.slots[9..44]", emptyUsable, undefined, observedAt));
+    if (status.foods !== null) {
+      observations.push(observation({
+        key: "inventory.carried_edible_items", subject: { kind: "self" }, propertyName: "inventory.carried_edible_items",
+        origin: "reported", method: "bot.inventory.slots + bot.registry.foodsByName",
+        value: { type: "json", schemaId: "minecraft.carried_edible_items.v1", value: edibleItems },
+      }, observedAt));
+    }
+  }
   const MAX_SUMMARY_SLOTS = 36;
   const emptyHint =
     emptyUsable > 0
@@ -2361,7 +2390,33 @@ export function captureMinecraftSnapshot(
   observations.push(heldItemObservation(bot, observedAt));
   observations.push(heldItemSummaryObservation(bot, observedAt));
 
-  const inventory = inventoryObservations(bot.inventory, observedAt);
+  const playerStatusRequested = input.options?.includePlayerStatus === true;
+  const inventory = inventoryObservations(bot.inventory, observedAt, playerStatusRequested
+    ? { foods: recordOf(recordOf(bot.registry)?.foodsByName) } : undefined);
+  if (playerStatusRequested) {
+    const attributes = recordOf(entity?.attributes);
+    const attribute = recordOf(attributes?.["minecraft:generic.max_health"] ?? attributes?.["generic.max_health"]);
+    const base = finiteNumberOrNull(attribute?.value);
+    const modifiers = attribute?.modifiers;
+    let maxHealth: number | null = null;
+    if (base !== null && Array.isArray(modifiers)) {
+      let additive = base;
+      let baseMultiplier = 1;
+      let totalMultiplier = 1;
+      const valid = modifiers.every((modifier: unknown) => {
+        if (!isRecord(modifier) || !isFiniteNumber(modifier.amount)) return false;
+        if (modifier.operation === 0) additive += modifier.amount;
+        else if (modifier.operation === 1) baseMultiplier += modifier.amount;
+        else if (modifier.operation === 2) totalMultiplier *= 1 + modifier.amount;
+        else return false;
+        return true;
+      });
+      // Java 1.20.1 clamps generic.max_health after applying its three modifier groups.
+      if (valid) maxHealth = Math.max(1, Math.min(1024, additive * baseMultiplier * totalMultiplier));
+    }
+    observations.push(numberObservation("self.max_health", { kind: "self" }, "self.max_health",
+      "reported", "bot.entity.attributes.generic.max_health", maxHealth, undefined, observedAt));
+  }
   observations.push(...inventory.observations);
 
   // Reserve the entity count, nearby summary, cursor and body-block samples
@@ -2632,7 +2687,10 @@ export function captureMinecraftSnapshot(
             observedAt
           );
           observations.push(obs);
-          if (
+          if (obs.status === "observed" && obs.value?.type === "string") {
+            // A reported name establishes passability even without block-state properties.
+            blockName = obs.value.value;
+          } else if (
             obs.status === "observed" &&
             obs.value?.type === "json" &&
             obs.value.schemaId === "minecraft.block_state.v1" &&

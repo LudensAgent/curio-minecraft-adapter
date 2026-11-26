@@ -115,7 +115,12 @@ test("new action Base templates dispatch the exact supplied inputs", async () =>
     {
       binding: "minecraft-mineflayer/base/walk_waypoints",
       method: "walkWaypoints",
-      inputs: { waypoints: [{ x: 1, y: 64, z: 0 }] },
+      inputs: { waypoints: [{ x: 1, y: 65, z: 0 }], allowStepUp: true, allowStepDown: false },
+    },
+    {
+      binding: "minecraft-mineflayer/base/step",
+      method: "moveStep",
+      inputs: { direction: "E", distance: 1, allowStepUp: true },
     },
     {
       binding: "minecraft-mineflayer/base/interact",
@@ -247,11 +252,12 @@ test("new action Base templates dispatch the exact supplied inputs", async () =>
       "completed",
       testCase.binding
     );
-    assert.equal(
-      (output as { readonly summary?: string }).summary !== undefined,
-      true,
-      testCase.binding
-    );
+    if (testCase.method === "moveStep" || testCase.method === "walkWaypoints") {
+      assert.deepEqual(calls[before]!.args, testCase.inputs, testCase.binding);
+    }
+    if (testCase.method !== "moveStep") {
+      assert.equal(typeof (output as { readonly summary?: string }).summary, "string", testCase.binding);
+    }
   }
 });
 

@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Take one bounded straight-line ground step in an exact direction and distance without pathfinding or jumping. Stops and fails (blocked/edge) on any 1-block obstacle, low overhang, or drop; use move.approach or move.travel_to when terrain has height changes or obstacles.",
+    "description": "Take one bounded straight-line ground step in the requested direction. The default stops at a solid step. Set allowStepUp to jump onto a one-block rise with clear headroom. A blocked path or unsupported drop ends the step.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.move.step.input",
       "version": "1"

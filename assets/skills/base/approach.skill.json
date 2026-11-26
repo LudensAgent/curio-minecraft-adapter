@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Approach a caller-supplied entity id or exact point within an explicit radius using the shared navigation coordinator. It does not search the map for a different target, never picks up items, and never changes the arrival rule.",
+    "description": "Approach a caller-supplied entity or point within the requested radius. Arrival measures 3D distance by default. An explicit horizontal metric ignores height. Navigation keeps the selected target and arrival rule.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.move.approach.input",
       "version": "1"

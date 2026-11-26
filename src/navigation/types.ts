@@ -190,11 +190,13 @@ export interface MinecraftNavigationContinuationRequest {
 export interface MinecraftNavigationEditAuthorization {
   /** Explicitly authorize bounded obstacle digging along blocked navigation steps. */
   readonly dig?: boolean;
-  /** Explicitly authorize bounded bridging/pillaring across missing footing along blocked steps. */
+  /** Explicitly authorize bounded floor placement along blocked steps. */
   readonly place?: boolean;
+  /** Place only this item beneath a step whose sole obstruction is missing footing. */
+  readonly placeItem?: string;
   /** Hard cap on block edits (1..24); required when `dig` or `place` is true. */
   readonly maxEdits?: number;
-  /** Explicit allowlist of item names allowed for bridging (required non-empty when `place` is true). */
+  /** Allowed bridge materials. Required for placement unless an exact placeItem is supplied. */
   readonly bridgeItems?: readonly string[];
   /** Optional explicit tool for digging; navigation never auto-selects a tool. */
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };

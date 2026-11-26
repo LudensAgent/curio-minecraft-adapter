@@ -1502,6 +1502,16 @@ test("INC-044/045: move.travel_to and move.explore_toward normalize compatible t
     }
   }
 
+  const editAuthorization = { place: true, placeItem: "cobblestone", maxEdits: 2 };
+  for (const [entry, inputs, seen] of [
+    [travel, { target: { kind: "feet", position: { x: 1, y: 64, z: 2 } } }, seenTravel],
+    [explore, { direction: "N", distance: 4 }, seenExplore],
+  ] as const) {
+    assert.deepEqual(entry.validateInputs?.({ ...inputs, editAuthorization }), { ok: true });
+    await entry.invoke({ operationId: "single-bridge-item", inputs: { ...inputs, editAuthorization }, reservedEffects: [] });
+    assert.deepEqual(seen.at(-1)?.editAuthorization, editAuthorization, entry.bindingKey);
+  }
+
   for (const [rawDir, canonical] of [
     ["east", "E"],
     ["north-west", "NW"],
@@ -1532,6 +1542,7 @@ test("only strictly read-only zero-effect observation templates expose readOnly:
   assert.deepEqual(readOnlyKeys, [
     "minecraft-mineflayer/base/find_item",
     "minecraft-mineflayer/base/inspect_box",
+    "minecraft-mineflayer/base/player_status",
     "minecraft-mineflayer/base/spatial_query",
   ]);
   for (const entry of templates) {
@@ -1539,7 +1550,7 @@ test("only strictly read-only zero-effect observation templates expose readOnly:
       assert.deepEqual(entry.effects, [], `${entry.bindingKey} must declare zero effects`);
     }
   }
-  assert.equal(templates.length, 46);
+  assert.equal(templates.length, 47);
   const writableSpotChecks = [
     "minecraft-mineflayer/base/toss",
     "minecraft-mineflayer/base/look",

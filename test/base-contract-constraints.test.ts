@@ -311,7 +311,7 @@ test("every committed contract parses under the constraint DSL", async () => {
   const manifest = await readJson<{
     assets: { contracts: Array<{ id: string; version: string; path: string }> };
   }>("assets/ludens.game.json");
-  assert.equal(manifest.assets.contracts.length, 92);
+  assert.equal(manifest.assets.contracts.length, 94);
   for (const asset of manifest.assets.contracts) {
     const value = await readJson(`assets/${asset.path}`);
     assert.doesNotThrow(
@@ -323,7 +323,7 @@ test("every committed contract parses under the constraint DSL", async () => {
       asset.path
     );
   }
-  assert.equal(assets.declarations.length, 46);
+  assert.equal(assets.declarations.length, 47);
 });
 
 test("every Base template enforces its contract constraints", async () => {
@@ -590,23 +590,23 @@ test("reader-only rules stay reader-enforced and are documented gaps", async () 
       reader: false,
     },
     {
-      name: "reach-block target pairing",
+      name: "reach-block target defaults to a matching arrival",
       binding: "minecraft-mineflayer/base/travel_to",
       inputs: {
         target: { kind: "reach-block", position: { x: 0, y: 64, z: 0 } },
       },
       contract: true,
-      reader: false,
+      reader: true,
     },
     {
-      name: "exact arrival takes no radius",
+      name: "positive radius on an exact travel arrival normalizes to near",
       binding: "minecraft-mineflayer/base/travel_to",
       inputs: {
         target: { kind: "cell", position: { x: 0, y: 64, z: 0 } },
         arrival: { kind: "exact", radius: 2 },
       },
       contract: true,
-      reader: false,
+      reader: true,
     },
     {
       name: "near arrival requires a radius",

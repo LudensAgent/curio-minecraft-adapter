@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Excavate a bounded level tunnel (mode: \"tunnel\", 0 Y/step), descending staircase (mode: \"stairs\", -1 Y/step), or ascending staircase (mode: \"stairs_up\", +1 Y/step) along a caller-chosen direction and length with an explicit edit authorization. Optionally accepts floorBlock: { item, inventorySlot? } to place caller-authorized floor support over air/water gaps (never lava). Never extends the run, replaces tools, or re-plans after a stop.",
+    "description": "Excavate up to 32 tunnel or stair steps within the caller’s edit budget of up to 256 actions. Stairs and stairs_up require N, E, S, or W and three blocks of vertical clearance. floorBlock authorizes floor support over air or water. An obstructed advance reports the last entered step.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.excavate.input",
       "version": "1"

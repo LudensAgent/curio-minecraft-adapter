@@ -123,10 +123,11 @@ test("live-edge verification accepts an observed step and rejects a blocked walk
   }
 });
 
-test("stale restored evidence cannot verify a transition as OPEN", async () => {
-  const harness = await createNavigationHarness();
+test("strict session gating rejects restored evidence during live verification", async () => {
+  const harness = await createSpatialHarness({ staleRestoredEvidence: true });
   try {
-    await harness.observe(flatWorldObservations(WORLD));
+    await harness.memory.initialize();
+    await harness.memory.ingestSnapshot(snapshotOf(flatWorldObservations(WORLD)));
     await harness.memory.checkpoint();
     harness.memory.bindSourceEpoch(NAVIGATION_EPOCH + 1);
     const verdict = await harness.memory.verifyRouteTransition({
@@ -135,7 +136,7 @@ test("stale restored evidence cannot verify a transition as OPEN", async () => {
       from: { x: 0.5, y: 64, z: 0.5 },
       to: { x: 1.5, y: 64, z: 0.5 },
       body: NAVIGATION_BODY,
-      rules: harness.rules,
+      rules: createMinecraftNavigationRules(),
       clock: () => NAVIGATION_NOW,
     });
     assert.notEqual(verdict.status, "OPEN");
@@ -296,7 +297,7 @@ test("a reopened committed map is prepared in bounded form before the retry", as
       budget: { maxNodes: 512, maxEdges: 4096, maxSearchMs: 2_000, maxPrepareSections: 4 },
       clock: () => NAVIGATION_NOW,
     });
-    assert.notEqual(result.status, "FOUND");
+    assert.equal(result.status, "FOUND", result.reason);
     assert.ok(result.preparation !== null, "the saved sections had to be loaded");
     assert.ok(result.preparation.prepared > 0);
     assert.equal(result.executable, false);
@@ -324,6 +325,7 @@ test("freshness covers the body footprint and edge neighbours, not only the cent
   } = await import("./fixtures/spatial-fixtures.ts");
   const directory = await mkdtemp(join(tmpdir(), "ludens-nav-gate-"));
   const config = {
+    staleRestoredEvidence: true,
     databasePath: join(directory, "spatial.sqlite"),
     sourceEpoch: EPOCH,
     sessionId: SESSION_ID,
@@ -484,6 +486,7 @@ test("evidence gate uses two-leg step and drop envelopes without requiring burie
   } = await import("./fixtures/spatial-fixtures.ts");
   const directory = await mkdtemp(join(tmpdir(), "ludens-nav-twoleg-"));
   const config = {
+    staleRestoredEvidence: true,
     databasePath: join(directory, "spatial.sqlite"),
     sourceEpoch: EPOCH,
     sessionId: SESSION_ID,
@@ -619,6 +622,7 @@ test("evidence gate forwards rejected gate cells onto the search boundary when a
   } = await import("./fixtures/spatial-fixtures.ts");
   const directory = await mkdtemp(join(tmpdir(), "ludens-nav-gate-cells-"));
   const config = {
+    staleRestoredEvidence: true,
     databasePath: join(directory, "spatial.sqlite"),
     sourceEpoch: EPOCH,
     sessionId: SESSION_ID,
@@ -855,6 +859,20 @@ test("multi-section routes prepare all required sections across passes and do no
     );
     assert.equal(startFresh.ok, true);
 
+    const partial = await reopened.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 50.5, y: 64, z: 0.5 },
+      body: NAVIGATION_BODY,
+      rules: harness.rules,
+      arrival: { kind: "near", radius: 1 },
+      budget: { maxPrepareSections: 0 },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.ok(partial.unavailableSections.length > 0);
+    assert.equal(partial.status, "INSUFFICIENT_EVIDENCE");
+    assert.deepEqual(partial.transitions, []);
+    assert.deepEqual(partial.prefix?.transitions.map(step => step.to.x), [1.5, 2.5, 3.5, 4.5]);
+
     const inherited = await reopened.searchRouteCandidate({
       dim: NAVIGATION_DIM,
       target: { x: 50.5, y: 64, z: 0.5 },
@@ -971,7 +989,7 @@ test("route search deduplicates repeated surface reads, enforces tight caps, and
   }
 });
 
-test("per-search read cache invalidates on map updates and never hides newly placed walls or stale epochs", async () => {
+test("per-search reads reflect newly placed walls and reuse open cells after reconnect", async () => {
   const harness = await createNavigationHarness();
   try {
     await harness.observe(
@@ -1032,10 +1050,9 @@ test("per-search read cache invalidates on map updates and never hides newly pla
     assert.equal(blocked.status, "NO_PATH_IN_MEMORY", blocked.reason);
     assert.equal(blocked.transitions.length, 0);
 
-    // Advancing sourceEpoch marks previous-session cells stale; search must never
-    // reuse any cached evidence across sessions.
+    // A reconnect alone does not invalidate the unobstructed first step.
     harness.memory.bindSourceEpoch(NAVIGATION_EPOCH + 1);
-    const stale = await harness.memory.searchRouteCandidate({
+    const reconnected = await harness.memory.searchRouteCandidate({
       dim: NAVIGATION_DIM,
       target: { x: 1.5, y: 64, z: 0.5 },
       body: { ...NAVIGATION_BODY, feet },
@@ -1044,8 +1061,8 @@ test("per-search read cache invalidates on map updates and never hides newly pla
       arrival: { kind: "exact" },
       clock: () => NAVIGATION_NOW + 2,
     });
-    assert.equal(stale.status, "INSUFFICIENT_EVIDENCE", stale.reason);
-    assert.equal(stale.transitions.length, 0);
+    assert.equal(reconnected.status, "FOUND", reconnected.reason);
+    assert.equal(reconnected.transitions.length, 1);
   } finally {
     await harness.dispose();
   }

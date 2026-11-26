@@ -36,6 +36,7 @@ import {
   createNavigationHarness,
 } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody } from "./fixtures/navigation-body.ts";
+import { actionResult } from "./fixtures/spatial-fixtures.ts";
 
 function makeInventoryObservations(
   items: readonly { name: string; count: number; slot?: number }[]
@@ -139,23 +140,19 @@ function makeSnapshot(
 }
 
 function makeActionReceipt(
-  kind: string,
+  kind: "place_cell" | "mine_cell",
   status: "completed" | "failed",
   summary = ""
 ): MinecraftActionResult {
-  return Object.freeze({
+  return actionResult({
     actionId: `act-${kind}-${Math.random().toString(36).slice(2, 8)}`,
-    kind,
+    actionType: kind,
     status,
     stopReason: status === "completed" ? null : "blocked",
-    accepted: true,
-    started: true,
-    observedOutcome: status === "completed" ? "effect_verified" : "effect_not_achieved",
-    attribution: "adapter_verified",
-    effectsKnown: true,
-    evidenceRefs: Object.freeze([]),
+    observedOutcome: status === "completed" ? "confirmed" : "not_observed",
+    observedEffects: [],
     summary,
-  }) as unknown as MinecraftActionResult;
+  });
 }
 
 /* ------------------------------------------------------------------ Phase 1 */
@@ -543,12 +540,14 @@ test("querySpatial supports deepest and farthest modes via capability and base t
   assert.equal(cancelledDeep.status, "cancelled");
   assert.equal(cancelledDeep.stopReason, "cancelled");
 
-  // INC-048b: strict total wall-time budget (120ms deadlineMs), skips secondary probe when
+  // INC-048b: strict total wall-time budget (450ms deadlineMs), skips secondary probe when
   // remaining budget < 25ms, and retries resident-only (maxPrepareSections=0) on prepare error.
   let fakeNow = 10_000;
   const seenBudgets: Array<{
     maxNodes?: number;
     maxEdges?: number;
+    maxSurfaceReads?: number;
+    maxSections?: number;
     maxPrepareSections?: number;
     maxSearchMs?: number;
     deadlineMs?: number;
@@ -561,18 +560,20 @@ test("querySpatial supports deepest and farthest modes via capability and base t
       ingestSnapshot: async () => ({ ok: true }),
       searchRouteCandidate: async (req: { budget?: Record<string, number> }) => {
         seenBudgets.push({ ...(req.budget ?? {}) });
-        fakeNow += 105; // leaves 15ms < 25ms -> secondary vertical probe must be skipped
+        fakeNow += 435; // leaves 15ms < 25ms -> secondary vertical probe must be skipped
         return { status: "NO_PATH_IN_MEMORY", deepestReachable: { x: 4.5, y: 40, z: 0.5 } };
       },
     } as never,
   });
   const budgetRes = await budgetCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
   assert.equal(seenBudgets.length, 1, "secondary vertical probe skipped when <25ms budget remains");
-  assert.equal(seenBudgets[0]?.maxNodes, 1500);
-  assert.equal(seenBudgets[0]?.maxEdges, 6000);
-  assert.equal(seenBudgets[0]?.maxPrepareSections, 4);
-  assert.equal(seenBudgets[0]?.deadlineMs, 10_120);
-  assert.ok((seenBudgets[0]?.maxSearchMs ?? 999) <= 80);
+  assert.equal(seenBudgets[0]?.maxNodes, 16_384);
+  assert.equal(seenBudgets[0]?.maxEdges, 163_840);
+  assert.equal(seenBudgets[0]?.maxSurfaceReads, 262_144);
+  assert.equal(seenBudgets[0]?.maxSections, 256);
+  assert.equal(seenBudgets[0]?.maxPrepareSections, 64);
+  assert.equal(seenBudgets[0]?.deadlineMs, 10_450);
+  assert.equal(seenBudgets[0]?.maxSearchMs, 350);
   assert.deepEqual(budgetRes.deepestReachable?.position, { x: 4, y: 40, z: 0 });
 
   // Prepare contention error falls back to resident-only (maxPrepareSections=0) and still returns deepestReachable.
@@ -594,7 +595,7 @@ test("querySpatial supports deepest and farthest modes via capability and base t
     } as never,
   });
   const recovered = await prepareFallbackCaps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
-  assert.deepEqual(prepareCapsSeen, [4, 0]);
+  assert.deepEqual(prepareCapsSeen, [64, 0]);
   assert.equal(recovered.status, "completed");
   assert.equal(recovered.deepestReachable?.matchesDeepestVisited, true);
   assert.match(recovered.summary, /deepest_reachable=\(12,-15,0\)/);
@@ -620,7 +621,7 @@ test("querySpatial supports deepest and farthest modes via capability and base t
           if (abortMidProbe) {
             ac.abort();
           } else {
-            now += 110; // leaves 10ms < 15ms
+            now += 440; // leaves 10ms < 15ms
           }
           throw new Error("prepare contended");
         },
@@ -631,7 +632,7 @@ test("querySpatial supports deepest and farthest modes via capability and base t
       maxHorizontalDistance: 64,
       signal: ac.signal,
     });
-    assert.deepEqual(seenCaps, [4], `${label}: must not retry resident-only`);
+    assert.deepEqual(seenCaps, [64], `${label}: must not retry resident-only`);
     if (abortMidProbe) {
       assert.equal(out.status, "cancelled", label);
       assert.equal(out.stopReason, "cancelled", label);
@@ -664,6 +665,11 @@ test("normalizeNavigationEditAuthorization validates fail-closed across valid an
     ["maxEdits zero rejected", { dig: true, maxEdits: 0 }, "error"],
     ["maxEdits above cap rejected", { dig: true, maxEdits: 25 }, "error"],
     ["place without bridgeItems rejected", { place: true, maxEdits: 2 }, "error"],
+    ["item alone grants no placement", { placeItem: "stone" }, "null"],
+    ["blank exact item rejected", { place: true, maxEdits: 1, placeItem: "  " }, "error"],
+    ["malformed exact item rejected", { place: true, maxEdits: 1, placeItem: 3 }, "error"],
+    ["contradictory item permissions rejected", { place: true, maxEdits: 1, placeItem: "dirt", bridgeItems: ["stone"] }, "error"],
+    ["single floor item authorized", { place: true, maxEdits: 1, placeItem: "stone" }, "valid"],
     ["place with empty bridgeItems rejected", { place: true, maxEdits: 2, bridgeItems: [] }, "error"],
     ["place with blank bridgeItem rejected", { place: true, maxEdits: 2, bridgeItems: ["  "] }, "error"],
     ["dig with non-array bridgeItems rejected", { dig: true, maxEdits: 2, bridgeItems: "cobblestone" }, "error"],
@@ -1152,6 +1158,7 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
     });
     let mineCalls = 0;
     let placeCalls = 0;
+    let ingestedPlacements = 0;
     let obsTick = 1;
 
     const body: MinecraftNavigationBody = {
@@ -1210,9 +1217,6 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
         placeCell: async (req) => {
           placeCalls += 1;
           world.set(`${req.position.x},${req.position.y},${req.position.z}`, req.item);
-          await harness.observe([
-            blockStateObservation(req.position, req.item, {}, { observedAt: NAVIGATION_NOW + (obsTick += 1) }),
-          ]);
           return makeActionReceipt("place_cell", "completed", "placed");
         },
       },
@@ -1220,12 +1224,20 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
 
     const navigation = createMinecraftNavigation({
       body,
-      spatial: harness.memory,
+      spatial: {
+        ...harness.memory,
+        ingestActionResult(action) {
+          if (action.actionType === "place_cell") ingestedPlacements += 1;
+          return harness.memory.ingestActionResult(action);
+        },
+      },
       now: () => NAVIGATION_NOW,
     });
     return {
       harness,
       navigation,
+      body,
+      ingestedPlacements: () => ingestedPlacements,
       counts: () => ({ mineCalls, placeCalls }),
     };
   };
@@ -1336,7 +1348,7 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
   }
   gapCorridor.set("2,63,0", "air");
   gapCorridor.set("2,62,0", "air");
-  {
+  for (const materials of [{ bridgeItems: ["cobblestone"] }, { placeItem: "cobblestone" }]) {
     const env = await makeWorldNav(gapCorridor, [{ name: "cobblestone", count: 4 }]);
     try {
       const res = await env.navigation.travelTo({
@@ -1346,12 +1358,67 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
         editAuthorization: {
           place: true,
           maxEdits: 2,
-          bridgeItems: ["cobblestone"],
+          ...materials,
         },
       });
       assert.equal(res.status, "ARRIVED", res.summary);
       assert.equal(env.counts().placeCalls, 1);
+      assert.equal(env.ingestedPlacements(), 1);
+      assert.equal(res.actions.filter(action => action.actionType === "place_cell").length, 1);
+      assert.equal(res.budget.used.actions, res.actions.length);
       assert.match(res.summary, /edits=1/);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // Clear landing cells are insufficient if the swept body hits a second obstruction.
+  {
+    const env = await makeWorldNav(gapCorridor, [{ name: "cobblestone", count: 4 }]);
+    try {
+      const navigation = createMinecraftNavigation({
+        body: env.body, now: () => NAVIGATION_NOW,
+        spatial: {
+          ...env.harness.memory,
+          async verifyRouteTransition(request) {
+            const verdict = await env.harness.memory.verifyRouteTransition(request);
+            if (Math.floor(request.to.x) !== 2) return verdict;
+            return {
+              ...verdict, status: "BLOCKED",
+              reasons: [...verdict.reasons, { kind: "collision", detail: "swept body hits a wall", cells: [{ x: 1, y: 65, z: 0 }] }],
+            };
+          },
+        },
+      });
+      const result = await navigation.travelTo({
+        delegationId: "gap-with-second-blocker", target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+        allowedModes: ["walk"], budget: { maxReplans: 3 },
+        editAuthorization: { place: true, placeItem: "cobblestone", maxEdits: 1 },
+      });
+      assert.notEqual(result.status, "ARRIVED");
+      assert.equal(env.counts().placeCalls, 0, result.summary);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // A continuation of the same delegated trip cannot spend its floor allowance twice.
+  {
+    const twoGaps = new Map(gapCorridor);
+    twoGaps.set("4,63,0", "air");
+    twoGaps.set("4,62,0", "air");
+    const env = await makeWorldNav(twoGaps, [{ name: "cobblestone", count: 4 }]);
+    try {
+      const request = {
+        delegationId: "two-gaps-one-material",
+        target: { kind: "feet", position: { x: 5.5, y: 64, z: 0.5 } },
+        allowedModes: ["walk"], editAuthorization: { place: true, placeItem: "cobblestone", maxEdits: 1 },
+      } as const;
+      const first = await env.navigation.travelTo(request);
+      assert.equal(first.stopReason, "edit_budget_exhausted", first.summary);
+      const continued = await env.navigation.travelTo({ ...request, continuation: { delegationId: request.delegationId } });
+      assert.equal(continued.stopReason, "edit_budget_exhausted", continued.summary);
+      assert.equal(env.counts().placeCalls, 1);
     } finally {
       await env.harness.dispose();
     }

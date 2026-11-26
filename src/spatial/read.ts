@@ -263,7 +263,7 @@ function evidenceIsFresh(
   runtime: SpatialReadRuntime
 ): boolean {
   if (evidence.freshness === "STALE") return false;
-  if (!runtime.staleRestoredEvidence) return true;
+  if (runtime.staleRestoredEvidence !== true) return true;
   return evidence.observation.sessionId === runtime.sessionId;
 }
 
