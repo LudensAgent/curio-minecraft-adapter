@@ -4,9 +4,8 @@
  * The SDK window object, its slots and its cursor never leave this package.
  * A transaction captures the window/session identity before its first write,
  * records every click, and reports the before/after slot state plus any
- * residue. Server confirmation for 1.20.1 is the transaction packet the
- * locked SDK awaits in `clickWindow`; when the SDK exposes `_syncWindow`, the
- * final state is refreshed from the server before it is reported.
+ * residue. On 1.20.1, ordinary slot clicks update the SDK model optimistically.
+ * The locked SDK's `_syncWindow` requests the server's slots and carried item.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -399,6 +398,32 @@ export function resolveWindowIndex(
   return index >= openStart && index < openEnd ? index : null;
 }
 
+export function cursorOccupiedMessage(bot: MinecraftActionBotView, cursor: unknown, when: string): string {
+  const held = isRecord(cursor) ? cursor : null;
+  const name = typeof held?.name === "string" && held.name.length > 0 ? held.name : "items";
+  const count = finite(held?.count);
+  const fact = `the cursor holds ${name}${count === null ? "" : ` x${count}`} ${when}`;
+  const window = activeWindowObject(bot);
+  const slots = windowSlots(window);
+  for (let slot = 9; slot <= 44; slot += 1) {
+    const index = resolveWindowIndex(bot, window, { namespace: "player", slot });
+    if (index !== null && slots?.[index] === null) {
+      return `${fact}. Clear the cursor via window.click({ slot: { namespace: "player", slot: ${slot} }, button: 0, mode: 0 })`;
+    }
+  }
+  return `${fact}. There are no empty player slots (9..44) visible. A window.click with button 0, mode 0 can merge into a matching partial stack up to its remaining capacity, or place the items in an empty writable slot in the current window if available.`;
+}
+
+export function requireEmptyCursor(
+  bot: MinecraftActionBotView,
+  operation: string,
+  cursor: unknown = rawWindowOf(activeWindowObject(bot))?.selectedItem
+): void {
+  if (cursor !== null && cursor !== undefined) {
+    throw new MinecraftActionRejection("cursor_occupied", cursorOccupiedMessage(bot, cursor, `before ${operation}`));
+  }
+}
+
 export interface WindowTransaction {
   readonly window: object;
   readonly initial: MinecraftWindowSnapshot;
@@ -618,15 +643,7 @@ export async function openContainer(
       "the transport does not support opening this window"
     );
   }
-  const current = activeWindowObject(bot);
-  if (isRecord(current) && "selectedItem" in current && current.selectedItem !== null) {
-    const held = observedItemOf(current.selectedItem);
-    const heldText = held === null ? "items" : `${held.name} x${held.count}`;
-    throw new MinecraftActionRejection(
-      "cursor_occupied",
-      `the window cursor holds ${heldText}; clear the cursor via window.click onto an empty player slot before opening another window`
-    );
-  }
+  requireEmptyCursor(bot, "opening another window");
   const read = readBlock(bot, target.position);
   if (read.status === "not_loaded") {
     throw new MinecraftActionRejection(

@@ -8,6 +8,7 @@
 
 import { Vec3 } from "vec3";
 
+import { requireEmptyCursor } from "../inventory/window.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type {
   MinecraftActionBotItem,
@@ -3901,31 +3902,7 @@ async function ensureNoOpenContainerWindow(
   operation: string
 ): Promise<boolean> {
   const bot = execution.bot;
-  const active = bot.currentWindow ?? bot.inventory;
-  if (
-    isRecord(active) &&
-    "selectedItem" in active &&
-    active.selectedItem !== null &&
-    active.selectedItem !== undefined
-  ) {
-    const held = active.selectedItem;
-    const heldName =
-      isRecord(held) && typeof held.name === "string" && held.name.length > 0
-        ? held.name
-        : null;
-    const heldCount =
-      isRecord(held) && typeof held.count === "number" && Number.isFinite(held.count)
-        ? held.count
-        : null;
-    const heldText =
-      heldName !== null
-        ? `${heldName}${heldCount !== null ? ` x${heldCount}` : ""}`
-        : "items";
-    reject(
-      "cursor_occupied",
-      `the window cursor holds ${heldText}; clear the cursor via window.click onto an empty player slot before ${operation}`
-    );
-  }
+  requireEmptyCursor(bot, operation);
   const open = bot.currentWindow;
   if (open === null || open === undefined) return false;
   let invoked = false;

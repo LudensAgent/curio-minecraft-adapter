@@ -14,6 +14,8 @@ import test from "node:test";
 import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
 
 import type {
+  MinecraftActionPort,
+  MinecraftActionResult,
   MinecraftAdapter,
   MinecraftBaseActionImplementation,
 } from "../src/index.ts";
@@ -158,6 +160,75 @@ test("a non-empty cursor blocks a transfer before any write", async () => {
   await adapter.shutdown();
 });
 
+test("cursor_occupied names a usable recovery click without dispatching it", async (t) => {
+  const actions: Record<string, (port: MinecraftActionPort) => Promise<MinecraftActionResult>> = {
+    toss: (port) => port.toss({ slot: { namespace: "player", slot: 29 }, count: 1 }),
+    transfer: (port) => port.transfer({
+      source: { namespace: "player", slot: 29 },
+      destination: { namespace: "player", slot: 30 },
+      count: 1,
+    }),
+    merge: (port) => port.merge({
+      sources: [{ namespace: "player", slot: 29 }],
+      destination: { namespace: "player", slot: 30 },
+      item: { name: "oak_planks" },
+    }),
+    craft: (port) => port.craft({ result: { name: "stick" }, executions: 1 }),
+    openFurnace: (port) => port.furnace({ position: FURNACE, steps: [{ kind: "take_output" }] }),
+    prepareHeldItem: (port) => port.useItemHold({ item: "oak_planks", inventorySlot: 29, durationMs: 100 }),
+  };
+  for (const window of ["inventory", "chest"] as const) {
+    for (const hasEmptySlot of [true, false]) {
+      await t.test(`${window} with ${hasEmptySlot ? "player:44 empty" : "all player slots occupied"}`, async (t) => {
+        for (const [name, act] of Object.entries(actions)) {
+          await t.test(name, async (t) => {
+            const { adapter, bot } = await setup({
+              items: Array.from({ length: 36 }, (_, offset) => item("oak_planks", 64, 9 + offset, 100)),
+              recipes: [{ inShape: [[{ id: 100 }]], result: { id: 101, count: 4 } }],
+              blocks: [block("furnace", FURNACE)],
+            });
+            t.after(() => adapter.shutdown());
+            const active = window === "chest" ? await bot.openBlock(block("chest", CHEST)) : bot.inventory;
+            // Chest slot 62 maps to player:44. Leave the inactive inventory view stale.
+            if (hasEmptySlot) active.slots[window === "chest" ? 62 : 44] = null;
+            else if (window === "chest") bot.inventory.slots[44] = null;
+            else active.slots[43] = item("dirt", 1, 43, 3);
+            active.selectedItem = item("dirt", 63, -1, 3);
+            const previousWrites = bot._client.writes.length;
+            const result = await act(adapter.actions);
+            assert.equal(result.status, "rejected", result.summary);
+            assert.equal(result.stopReason, "cursor_occupied", result.summary);
+            assert.match(result.summary, /cursor holds dirt x63/);
+            if (hasEmptySlot) {
+              assert.ok(
+                result.summary.includes('window.click({ slot: { namespace: "player", slot: 44 }, button: 0, mode: 0 })'),
+                result.summary
+              );
+            } else {
+              assert.match(result.summary, /no empty player slots \(9\.\.44\)/);
+              assert.match(result.summary, /matching partial stack/);
+              assert.match(result.summary, /window\.click/);
+              assert.match(result.summary, /button 0, mode 0/);
+              assert.doesNotMatch(result.summary, /-999/);
+            }
+            assert.deepEqual(bot._client.writes.slice(previousWrites), []);
+            assert.equal(bot.calls.some((call) => call.method === "clickWindow"), false);
+            assert.equal(active.selectedItem?.count, 63);
+            assert.equal(bot.currentWindow, window === "chest" ? active : null);
+
+            const slot = !hasEmptySlot && window === "chest"
+              ? { namespace: "window", slot: 0 } as const
+              : { namespace: "player", slot: hasEmptySlot ? 44 : 43 } as const;
+            const placed = await adapter.actions.windowClick({ slot, button: 0, mode: 0 });
+            assert.equal(placed.status, "completed", placed.summary);
+            assert.equal(active.selectedItem, null);
+          });
+        }
+      });
+    }
+  }
+});
+
 test("toss drops exactly the requested count and reports the unobserved ground entity", async () => {
   const { adapter, bot } = await setup({
     items: [item("stone", 8, 36, 103)],
@@ -173,6 +244,88 @@ test("toss drops exactly the requested count and reports the unobserved ground e
   assert.ok(result.diagnostics?.some((line) => /ground entity/.test(line)));
   assert.ok(bot.calls.some((call) => call.method === "clickWindow" && call.args[0] === -999));
   await adapter.shutdown();
+});
+
+test("item.toss drops one dirt from 64 without ever occupying the cursor", async (t) => {
+  const { adapter, bot } = await setup({ items: [item("dirt", 64, 29, 3)] });
+  t.after(() => adapter.shutdown());
+  const click = bot.clickWindow.bind(bot);
+  const cursorCounts: number[] = [];
+  bot.clickWindow = async (slot, button, mode) => {
+    await click(slot, button, mode);
+    if (bot.inventory.selectedItem !== null) cursorCounts.push(bot.inventory.selectedItem.count);
+  };
+
+  const result = await adapter.actions.toss({
+    slot: { namespace: "player", slot: 29 },
+    item: { name: "dirt" },
+    count: 1,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(cursorCounts, [], "no click may pick up the source stack");
+  assert.equal(result.window?.serverSynced, true);
+  assert.equal(result.window?.cursorResidue, null);
+  assert.equal(bot.inventory.slots[29]?.count, 63);
+  assert.equal(result.effectAccounting?.consumed[0]?.delta, -1);
+  const clicks = bot.calls.filter((entry) => entry.method === "clickWindow");
+  assert.deepEqual(clicks.map((entry) => entry.args), [[29, 0, 4]]);
+});
+
+test("a single-item toss respects the server's slot and cursor readback", async (t) => {
+  for (const state of ["source restored", "foreign cursor"] as const) {
+    await t.test(state, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("dirt", 64, 29, 3)],
+        beforeSync(bot) {
+          if (state === "source restored") bot.inventory.slots[29] = item("dirt", 64, 29, 3);
+          else bot.inventory.selectedItem = item("stone", 4, -1, 103);
+        },
+      });
+      t.after(() => adapter.shutdown());
+      const result = await adapter.actions.toss({ slot: { namespace: "player", slot: 29 }, count: 1 });
+      assert.deepEqual(result.effectAccounting?.consumed, []);
+      assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 1);
+      if (state === "source restored") {
+        assert.equal(result.status, "failed", result.summary);
+        assert.match(result.summary, /expected remainder.*dirt x64/);
+      } else {
+        assert.equal(result.status, "unknown", result.summary);
+        assert.equal(result.window?.cursorResidue?.name, "stone");
+        assert.equal(result.window?.cursorResidue?.count, 4);
+        assert.deepEqual(result.effectAccounting?.residual, [{ item: "stone", before: 0, after: 4, delta: 4 }]);
+      }
+    });
+  }
+});
+
+test("item.toss checks the server after returning a multi-item remainder", async (t) => {
+  for (const response of ["readback failed", "server retained the remainder"] as const) {
+    await t.test(response, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("dirt", 64, 29, 3)],
+        beforeSync(bot) {
+          if (bot.inventory.slots[29]?.count !== 62) return;
+          if (response === "readback failed") throw new Error("return readback unavailable");
+          bot.inventory.slots[29] = null;
+          bot.inventory.selectedItem = item("dirt", 62, -1, 3);
+        },
+      });
+      t.after(() => adapter.shutdown());
+      const result = await adapter.actions.toss({ slot: { namespace: "player", slot: 29 }, count: 2 });
+
+      assert.equal(result.status, "unknown", result.summary);
+      assert.equal(result.stopReason, "toss_unconfirmed");
+      assert.equal(result.effectsKnown, false);
+      assert.deepEqual(result.effectAccounting?.consumed, []);
+      assert.equal(result.window?.serverSynced, response === "server retained the remainder");
+      if (response === "server retained the remainder") {
+        assert.equal(result.window?.cursorResidue?.count, 62);
+        assert.match(result.summary, /cursor still holds dirt x62/);
+      }
+      const sourceClicks = bot.calls.filter((call) => call.method === "clickWindow" && call.args[0] === 29);
+      assert.equal(sourceClicks.length, 2, "only the pickup and one return may touch the source slot");
+    });
+  }
 });
 
 test("craft executes a fixed recipe and consumes only the placed materials", async () => {
