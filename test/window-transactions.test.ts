@@ -249,6 +249,197 @@ test("toss drops exactly the requested count and reports the unobserved ground e
   await adapter.shutdown();
 });
 
+test("item.toss checks horizontal clearance before dropping a player stack", async (t) => {
+  const cell = (x: number, z: number, name = "air", y = 65) => block(name, { x, y, z });
+  for (const scenario of [
+    {
+      name: "faces the open tunnel behind a wall one block west",
+      yaw: Math.PI / 2, pitch: 0,
+      blocks: [cell(-1, 0, "stone"), cell(1, 0), cell(2, 0)],
+      expectedYaw: -Math.PI / 2,
+    },
+    {
+      name: "levels a steep pitch with the shortest turn across the yaw wrap",
+      yaw: -Math.PI + 0.1, pitch: -1.2,
+      blocks: [cell(0, -1), cell(0, -2), cell(0, 1), cell(0, 2),
+        cell(1, 0), cell(2, 0), cell(-1, 0), cell(-2, 0)],
+      expectedYaw: Math.PI,
+    },
+    {
+      name: "keeps a clear diagonal gaze at the pitch limit",
+      position: { x: 0.8, y: 64, z: 0.2 }, yaw: -Math.PI / 4, pitch: 0.45,
+      blocks: [block("fern", { x: 1, y: 65, z: -1 }, { boundingBox: "empty" }),
+        cell(2, -2, "cave_air"), cell(-1, 0), cell(-2, 0), cell(-3, 0)],
+      expectedYaw: null,
+    },
+    {
+      name: "keeps a clear cardinal gaze on an integer cell boundary",
+      position: { x: 0, y: 64, z: 0 }, yaw: Math.PI / 2, pitch: 0,
+      blocks: [cell(-1, 0), cell(-2, 0), cell(0, -1), cell(0, -2), cell(0, -3)],
+      expectedYaw: null,
+    },
+    {
+      name: "turns past a shorter opening when the second forward cell is solid",
+      yaw: 0, pitch: 0,
+      blocks: [cell(0, -1), cell(0, -2, "stone"), cell(-1, 0), cell(-2, 0),
+        cell(0, 1), cell(0, 2), cell(0, 3)],
+      expectedYaw: Math.PI,
+    },
+    {
+      name: "checks one block above the feet when standing on a half block",
+      position: { x: 0.8, y: 64.5, z: 0.2 }, yaw: -Math.PI / 4, pitch: 0,
+      blocks: [cell(1, -1, "air", 66), cell(2, -2, "air", 66), cell(1, -1, "stone"),
+        cell(1, 0), cell(1, 0, "air", 66), cell(2, 0, "void_air", 66)],
+      expectedYaw: -Math.PI / 2,
+    },
+    {
+      name: "skips a cardinal candidate whose headY cell is solid on a half block",
+      position: { x: 0.5, y: 64.5, z: 0.5 }, yaw: 0, pitch: 0,
+      blocks: [
+        cell(0, -1, "air", 66), cell(0, -2, "air", 66), cell(0, -1, "stone", 65),
+        cell(1, 0, "air", 65), cell(1, 0, "air", 66), cell(2, 0, "air", 66),
+      ],
+      expectedYaw: -Math.PI / 2,
+    },
+    {
+      name: "warns after a confirmed toss inside four solid walls",
+      yaw: 0, pitch: 0,
+      blocks: [cell(0, -1, "stone"), cell(0, 1, "stone"), cell(1, 0, "stone"), cell(-1, 0, "stone")],
+      expectedYaw: null, enclosed: true,
+    },
+    {
+      name: "an unloaded second cell neither authorizes a turn nor proves enclosure",
+      yaw: 0, pitch: 0,
+      blocks: [cell(0, -1, "stone"), cell(0, 1, "stone"), cell(-1, 0, "stone"), cell(1, 0)],
+      expectedYaw: null,
+    },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("cobblestone", 6, 29, 4)], blocks: scenario.blocks,
+        ...(scenario.position && { position: scenario.position }),
+      });
+      t.after(() => adapter.shutdown());
+      bot.entity.yaw = scenario.yaw;
+      bot.entity.pitch = scenario.pitch;
+      const result = await adapter.actions.toss({
+        slot: { namespace: "player", slot: 29 }, count: 6, item: { name: "cobblestone" },
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(bot.inventory.slots[29], null);
+      assert.match(result.summary, /\(dropped in front of player;/);
+      if (scenario.enclosed) {
+        assert.ok(result.summary.endsWith(
+          "; warning: enclosed space (<2m air clearance in all horizontal directions), drop likely landed near feet and may auto-pickup after ~0.5s"
+        ), result.summary);
+      } else {
+        assert.doesNotMatch(result.summary, /enclosed space/);
+      }
+      const methods = ["look", "waitForTicks", "clickWindow", "setControlState", "dig", "placeBlock"];
+      assert.deepEqual(bot.calls.filter(({ method }) => methods.includes(method)), [
+        ...(scenario.expectedYaw === null ? [] : [
+          { method: "look", args: [scenario.expectedYaw, 0, true] },
+          { method: "waitForTicks", args: [1] },
+        ]),
+        { method: "clickWindow", args: [29, 0, 0] },
+        { method: "clickWindow", args: [-999, 0, 0] },
+      ]);
+    });
+  }
+});
+
+const tossFacingWall = {
+  items: [item("dirt", 4, 29, 3)],
+  blocks: [
+    block("stone", { x: 0, y: 65, z: -1 }),
+    block("air", { x: 1, y: 65, z: 0 }),
+    block("air", { x: 2, y: 65, z: 0 }),
+  ],
+};
+
+test("item.toss skips gaze assistance for container slots and missing bot capabilities", async (t) => {
+  for (const scenario of ["container window", "blockAt", "entity", "look", "non-finite yaw"] as const) {
+    await t.test(scenario, async (t) => {
+      const { adapter, bot } = await setup({
+        ...tossFacingWall,
+        containers: { "2,64,0": [item("dirt", 4, 0, 3)] },
+      });
+      t.after(() => adapter.shutdown());
+      if (scenario === "container window") await bot.openBlock(block("chest", CHEST));
+      else if (scenario === "non-finite yaw") bot.entity.yaw = NaN;
+      else Object.defineProperty(bot, scenario, { value: undefined });
+      const slot = scenario === "container window"
+        ? { namespace: "window", slot: 0 } as const
+        : { namespace: "player", slot: 29 } as const;
+      const result = await adapter.actions.toss({ slot, count: 4 });
+      assert.equal(result.status, "completed", result.summary);
+      assert.doesNotMatch(result.summary, /enclosed space/);
+      assert.deepEqual(bot.calls.filter(({ method }) => method === "look" || method === "waitForTicks"), []);
+      assert.deepEqual(
+        bot.calls.filter(({ method }) => method === "clickWindow").map((call) => call.args),
+        [[slot.slot, 0, 0], [-999, 0, 0]]
+      );
+    });
+  }
+});
+
+test("item.toss handles failed and interrupted looks before clicking", async (t) => {
+  for (const scenario of ["look error", "abort pending look", "cancel as look rejects"] as const) {
+    await t.test(scenario, async (t) => {
+      const { adapter, bot } = await setup(tossFacingWall);
+      t.after(() => adapter.shutdown());
+      const controller = new AbortController();
+      if (scenario === "look error") bot.lookThrows = true;
+      else {
+        bot.look = () => {
+          if (scenario === "cancel as look rejects") {
+            controller.abort();
+            throw new Error("look was closed");
+          }
+          queueMicrotask(() => controller.abort());
+          return new Promise<void>(() => {});
+        };
+      }
+      const result = await adapter.actions.toss({
+        slot: { namespace: "player", slot: 29 }, count: 4, signal: controller.signal,
+      });
+      if (scenario === "look error") {
+        assert.ok(bot.calls.some(({ method }) => method === "look"));
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(bot.inventory.slots[29], null);
+      } else {
+        assert.equal(result.stopReason, "aborted", result.summary);
+        assert.equal(bot.calls.some(({ method }) => method === "clickWindow"), false);
+        assert.equal(bot.inventory.slots[29]?.count, 4);
+      }
+    });
+  }
+});
+
+test("item.toss honors slot and cursor updates during the turn", async (t) => {
+  for (const update of ["replacement item", "occupied cursor", "larger stack"] as const) {
+    await t.test(update, async (t) => {
+      const { adapter, bot } = await setup(tossFacingWall);
+      t.after(() => adapter.shutdown());
+      const tick = bot.waitForTicks.bind(bot);
+      bot.waitForTicks = async (ticks) => {
+        await tick(ticks);
+        if (update === "replacement item") bot.inventory.slots[29] = item("diamond", 3, 29, 264);
+        if (update === "occupied cursor") bot.inventory.selectedItem = item("diamond", 1, -1, 264);
+        if (update === "larger stack") bot.inventory.slots[29] = item("dirt", 7, 29, 3);
+      };
+      const result = await adapter.actions.toss({ slot: { namespace: "player", slot: 29 }, count: 1 });
+      if (update === "larger stack") {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(bot.inventory.slots[29]?.count, 6);
+      } else {
+        assert.equal(result.stopReason, update === "replacement item" ? "item_mismatch" : "cursor_occupied");
+        assert.equal(bot.calls.some(({ method }) => method === "clickWindow"), false);
+      }
+    });
+  }
+});
+
 test("item.toss drops one dirt from 64 without ever occupying the cursor", async (t) => {
   const { adapter, bot } = await setup({ items: [item("dirt", 64, 29, 3)] });
   t.after(() => adapter.shutdown());

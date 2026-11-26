@@ -21,13 +21,17 @@ import {
 } from "../actions/execution.ts";
 import type { MinecraftActionBotView } from "../actions/bot.ts";
 import {
+  AIR_BLOCKS,
   blockNameOf,
   distance,
   findEntity,
   finiteNumber,
   isRecord,
+  normalizeYaw,
   readBlock,
   selfEyePosition,
+  selfPosition,
+  selfRotation,
 } from "../actions/targets.ts";
 import type {
   MinecraftActionEffectAccounting,
@@ -926,6 +930,58 @@ export async function executeTransfer(
   });
 }
 
+function tossGaze(bot: MinecraftActionBotView): number | "enclosed" | null {
+  if (typeof bot.blockAt !== "function") return null;
+  const position = selfPosition(bot);
+  const rotation = selfRotation(bot);
+  if (position === null || rotation === null) return null;
+
+  const eyeY = Math.floor(position.y + 1.62);
+  const headY = Math.floor(position.y) + 1;
+  const clearAt = (dx: number, dz: number, step: number, y = eyeY) => {
+    const read = readBlock(bot, {
+      x: Math.floor(position.x + dx * step),
+      y,
+      z: Math.floor(position.z + dz * step),
+    });
+    if (read.status !== "observed" || !isRecord(read.block)) return null;
+    const { name, boundingBox } = read.block;
+    return boundingBox === "empty" || (typeof name === "string" && AIR_BLOCKS.has(name));
+  };
+  const cardinals = [
+    { dx: 0, dz: -1, yaw: 0 },
+    { dx: 0, dz: 1, yaw: Math.PI },
+    { dx: 1, dz: 0, yaw: -Math.PI / 2 },
+    { dx: -1, dz: 0, yaw: Math.PI / 2 },
+  ];
+  // Exact cardinal offsets also keep a player on a cell boundary in the correct row.
+  const { dx, dz } = cardinals.find(({ yaw }) => normalizeYaw(yaw - rotation.yaw) === 0)
+    ?? { dx: -Math.sin(rotation.yaw), dz: -Math.cos(rotation.yaw) };
+  if (
+    Math.abs(rotation.pitch) <= 0.45 &&
+    clearAt(dx, dz, 1) &&
+    clearAt(dx, dz, 2) &&
+    (eyeY === headY || clearAt(dx, dz, 1, headY))
+  ) {
+    return null;
+  }
+
+  const choices = cardinals.map(({ dx, dz, yaw }) => {
+    const turn = Math.abs(normalizeYaw(yaw - rotation.yaw));
+    for (let step = 1; step <= 3; step++) {
+      const eyeClear = clearAt(dx, dz, step);
+      const headClear = step === 1 && eyeY !== headY ? clearAt(dx, dz, 1, headY) : true;
+      if (eyeClear !== true || headClear !== true) {
+        return { yaw, turn, clear: step - 1, blocked: eyeClear === false || headClear === false };
+      }
+    }
+    return { yaw, turn, clear: 3, blocked: false };
+  });
+  const [best] = choices.sort((a, b) => b.clear - a.clear || a.turn - b.turn);
+  if (best.clear >= 2) return best.yaw;
+  return choices.every(({ blocked }) => blocked) ? "enclosed" : null;
+}
+
 export async function executeToss(
   execution: MinecraftActionExecution,
   request: MinecraftTossActionRequest,
@@ -957,20 +1013,46 @@ export async function executeToss(
   const transaction = requireWindowTransaction(execution, context);
   const index = transaction.resolve(request.slot);
   if (index === null) reject("slot_unavailable", "the slot is not addressable");
-  const cursor = transaction.cursor();
-  if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
-  requireEmptyCursor(bot, "a toss", cursor);
-  const item = transaction.itemAt(index);
-  if (item === undefined) reject("slot_unreadable", "the slot cannot be read");
-  if (item === null) reject("slot_empty", "the slot is empty");
-  if (request.item !== undefined && !itemMatchesConstraint(item, request.item)) {
-    reject("item_mismatch", "the slot does not hold the requested item identity");
-  }
-  if (request.count > item.count) {
-    reject("insufficient_item", `the slot holds ${item.count}, not ${request.count}`);
-  }
+  const readSource = () => {
+    const cursor = transaction.cursor();
+    if (cursor === undefined) reject("cursor_unreadable", "the window cursor cannot be read");
+    requireEmptyCursor(bot, "a toss", cursor);
+    const item = transaction.itemAt(index);
+    if (item === undefined) reject("slot_unreadable", "the slot cannot be read");
+    if (item === null) reject("slot_empty", "the slot is empty");
+    if (request.item !== undefined && !itemMatchesConstraint(item, request.item)) {
+      reject("item_mismatch", "the slot does not hold the requested item identity");
+    }
+    if (request.count > item.count) {
+      reject("insufficient_item", `the slot holds ${item.count}, not ${request.count}`);
+    }
+    return item;
+  };
+  let item = readSource();
 
   execution.markStarted();
+  const gaze = request.slot.namespace === "player" ? tossGaze(bot) : null;
+  if (typeof gaze === "number" && typeof bot.look === "function") {
+    try {
+      // Register the abort listener before look can synchronously cancel or throw.
+      const turn = Promise.resolve().then(async () => {
+        if (execution.signal.aborted) return;
+        execution.checkContext();
+        await execution.runSdk(() => bot.look?.(gaze, 0, true));
+        // A forced look is sent to the server on the next Mineflayer physics tick.
+        if (!execution.signal.aborted) await bot.waitForTicks?.(1);
+      });
+      await awaitWithSignal(execution, turn);
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) throw error;
+    }
+    execution.checkContext();
+    const current = readSource();
+    if (!sameItemState(item, current)) {
+      reject("item_mismatch", "the source item changed while turning for the toss");
+    }
+    item = current;
+  }
   const before = transaction.observe();
   const dropFromSlot = request.count === 1 && item.count > 1;
   let interrupted = false;
@@ -1144,7 +1226,9 @@ export async function executeToss(
     window: transaction.evidence(synced),
     effectAccounting: accounting,
     diagnostics: Object.freeze([diagnostic]),
-    summary,
+    summary: confirmed && gaze === "enclosed"
+      ? `${summary}; warning: enclosed space (<2m air clearance in all horizontal directions), drop likely landed near feet and may auto-pickup after ~0.5s`
+      : summary,
   });
 }
 
