@@ -449,6 +449,76 @@ test("furnace wait_output checks the physical minimum for the missing output", a
   }
 });
 
+test("furnace wait_output reports the stack blocking an explicit output request", async (t) => {
+  const { adapter, bot } = await setup({ blocks: [block("furnace", FURNACE)] });
+  t.after(() => adapter.shutdown());
+  const open = bot.openBlock.bind(bot);
+  bot.openBlock = async (target) => {
+    const window = await open(target);
+    window.slots[0] = item("raw_copper", 27, 0, 113);
+    window.slots[1] = item("coal", 8, 1, 111);
+    window.slots[2] = item("iron_ingot", 4, 2, 112);
+    return window;
+  };
+
+  const result = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [{ kind: "wait_output", item: { name: "copper_ingot" }, timeoutMs: 25 }],
+  });
+  assert.equal(result.stopReason, "furnace_output_occupied", result.summary);
+  assert.match(result.summary, /window:2.*iron_ingot x4.*blocks smelting copper_ingot.*take_output/);
+});
+
+test("furnace wait_output without an item requires new output after put_input", async (t) => {
+  for (const row of [
+    { name: "unchanged output times out", count: 1, timeoutMs: 25, change: null, reason: "furnace_output_timeout" },
+    { name: "unchanged output does not reduce the physical minimum", count: 5, timeoutMs: 30_000, change: null, reason: "furnace_wait_too_short" },
+    { name: "growth of an existing compatible stack satisfies the wait", count: 5, timeoutMs: 45_000, change: "growth", reason: "completed" },
+    { name: "a new item satisfies the wait", count: 5, timeoutMs: 45_000, change: "replacement", reason: "completed" },
+  ]) {
+    await t.test(row.name, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("raw_iron", 5, 36, 110), item("coal", 3, 37, 111)],
+        blocks: [block("furnace", FURNACE)],
+      });
+      t.after(() => adapter.shutdown());
+      const open = bot.openBlock.bind(bot);
+      let timer: NodeJS.Timeout | undefined;
+      bot.openBlock = async (target) => {
+        const window = await open(target);
+        window.slots[2] = row.change === "growth"
+          ? item("iron_ingot", 16, 2, 112)
+          : item("copper_ingot", 16, 2, 113);
+        if (row.change !== null) {
+          timer = setTimeout(() => {
+            window.slots[2] = item("iron_ingot", row.change === "growth" ? 17 : 5, 2, 112);
+          }, 75);
+        }
+        return window;
+      };
+      t.after(() => clearTimeout(timer));
+      const result = await adapter.actions.furnace({
+        position: FURNACE,
+        steps: [
+          { kind: "put_input", item: { name: "raw_iron" }, count: 5 },
+          { kind: "put_fuel", item: { name: "coal" }, count: 3 },
+          { kind: "wait_output", count: row.count, timeoutMs: row.timeoutMs },
+        ],
+      });
+      if (row.reason === "completed") {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.window?.after.slots.find((slot) => slot.slot === 2)?.item?.count, row.change === "growth" ? 17 : 5);
+      } else {
+        assert.equal(result.stopReason, row.reason, result.summary);
+        if (row.reason === "furnace_output_timeout") {
+          assert.match(result.summary, /input: raw_iron x5, fuel: coal x3, output: copper_ingot x16/);
+          assert.match(result.summary, /window:2.*blocks smelting.*take_output/);
+        }
+      }
+    });
+  }
+});
+
 test("furnace puts exact input and fuel, then takes the observed output", async () => {
   const { adapter, bot } = await setup({
     items: [item("iron_ore", 2, 36, 110), item("coal", 2, 37, 111)],
@@ -1423,6 +1493,14 @@ test("furnace take_output rejects partial count before clicking without strandin
     }
     return win;
   };
+
+  const insufficient = await adapter.actions.furnace({
+    position: FURNACE,
+    steps: [{ kind: "take_output", count: 5 }],
+  });
+  assert.equal(insufficient.stopReason, "insufficient_item");
+  assert.match(insufficient.summary, /iron_ingot x4, fewer than requested 5.*omit count or pass count: 4/);
+  assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
 
   // 1) Partial take_output (count=1 < output=4) stops cleanly before clicking:
   // cursor remains empty and the furnace window is closed.

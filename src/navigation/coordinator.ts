@@ -1367,7 +1367,7 @@ export function createMinecraftNavigation(
         // retry.
         maxSections: Math.max(
           1,
-          Math.min(16, state.limits.maxSections - state.used.sectionsPrepared)
+          Math.min(48, state.limits.maxSections - state.used.sectionsPrepared)
         ),
         maxSearchMs: Math.min(2_000, remaining),
         deadlineMs: now() + remaining,

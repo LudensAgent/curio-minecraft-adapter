@@ -703,6 +703,7 @@ test("excavate never places floor blocks without floorBlock, places caller-autho
   assert.equal(blocked.stopReason, "support_missing");
   assert.match(blocked.summary, /floorBlock/);
   assert.equal(noFloorBody.calls.filter((c) => c.startsWith("place:")).length, 0);
+  assert.equal(noFloorBody.calls.filter((c) => c.startsWith("mine:")).length, 0);
 
   // 2) With explicit floorBlock: { item: "cobblestone" }, excavate places floor
   // over an air support gap and mines the tunnel step cleanly.
@@ -718,6 +719,10 @@ test("excavate never places floor blocks without floorBlock, places caller-autho
       if (x === 1 && z === 0 && (y === 64 || y === 65)) return "stone";
       return y <= 63 ? "stone" : "air";
     },
+    place: (_position, _item, state) =>
+      state.blocks.get("1,64,0") === "air" && state.blocks.get("1,65,0") === "air"
+        ? "completed"
+        : "partial",
   });
   const bridged = await capabilities(floorBody).excavate({
     direction: "E",
@@ -728,8 +733,11 @@ test("excavate never places floor blocks without floorBlock, places caller-autho
     floorBlock: { item: "cobblestone", inventorySlot: 37 },
   });
   assert.equal(bridged.status, "completed", bridged.summary);
-  assert.equal(floorBody.calls.filter((c) => c.startsWith("place:")).length, 1);
-  assert.equal(floorBody.calls.filter((c) => c.startsWith("mine:")).length, 2);
+  assert.deepEqual(floorBody.calls.filter((call) => /^(mine|place):/.test(call)), [
+    "mine:1,65,0",
+    "mine:1,64,0",
+    "place:1,63,0",
+  ]);
   assert.match(bridged.summary, /1 floor block\(s\) placed/);
 
   // 3) Lava support gaps are NEVER bridged even when floorBlock is supplied.
@@ -794,8 +802,8 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
     "excavate must never attempt to ghost-place beneath the standing block"
   );
 
-  // 2) Main-inventory floorBlock slot (< 36) is dropped after first placement
-  // so step 2 reuses the hotbar stack cleanly instead of hitting inventory_slot_empty.
+  // 2) After the primitive moves the stack into the hotbar, the next
+  // placement resolves the item there using the updated inventory.
   const placedSlots: Array<{ pos: string; slot: number | undefined }> = [];
   const tunnelBody = createCapabilityBody({
     position: { x: 0.5, y: 64, z: 0.5 },
@@ -803,6 +811,7 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
     slots: [
       { name: "iron_pickaxe", count: 1, slot: 36 },
       { name: "cobblestone", count: 32, slot: 20 },
+      { name: "dirt", count: 1, slot: 37 },
     ],
     blockAt: (x, y, z) => {
       if ((x === 1 || x === 2) && z === 0 && y === 63) return "air";
@@ -815,7 +824,12 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
       pos: `${req.position.x},${req.position.y},${req.position.z}`,
       slot: req.inventorySlot,
     });
-    return origTunnelPlace(req);
+    const receipt = await origTunnelPlace(req);
+    if (placedSlots.length === 1 && receipt.status === "completed") {
+      tunnelBody.addItem("dirt", 1, 20);
+      tunnelBody.addItem("cobblestone", 31, 37);
+    }
+    return receipt;
   };
   const result = await capabilities(tunnelBody).excavate({
     direction: "E",
@@ -828,9 +842,148 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
   assert.equal(result.status, "completed", result.summary);
   assert.deepEqual(placedSlots, [
     { pos: "1,63,0", slot: 20 },
-    { pos: "2,63,0", slot: undefined },
+    { pos: "2,63,0", slot: 37 },
   ]);
   assert.match(result.summary, /2 floor block\(s\) placed/);
+});
+
+test("excavate verifies deferred floor placement before advancing", async (t) => {
+  const mined = ["mine:1,65,0", "mine:1,64,0"];
+  const place = "place:1,63,0";
+  const retreat = "move:W:0.45";
+  for (const scenario of [
+    {
+      name: "visibility failure leaves the step unsupported",
+      status: "partial",
+      reason: "support_face_not_visible",
+      calls: [...mined, place],
+    },
+    {
+      name: "body overlap retreats once and retries before advancing",
+      status: "completed",
+      reason: null,
+      calls: [...mined, place, retreat, place, "walk:1.5"],
+    },
+    {
+      name: "cancellation after digging prevents placement",
+      status: "cancelled",
+      reason: "aborted",
+      calls: mined,
+      abortAfterDig: true,
+    },
+    {
+      name: "cancellation during the retreat prevents the retry",
+      status: "cancelled",
+      reason: "aborted",
+      calls: [...mined, place, retreat],
+      abortDuringRetreat: true,
+    },
+    {
+      name: "budget spent digging prevents placement",
+      status: "partial",
+      reason: "action_budget",
+      calls: mined,
+      maxActions: 2,
+    },
+    {
+      name: "placement receipt without solid readback prevents advancing",
+      status: "partial",
+      reason: "support_missing",
+      calls: [...mined, place],
+      loseSupport: true,
+    },
+  ]) {
+    await t.test(scenario.name, async () => {
+      const controller = new AbortController();
+      const start = { x: 0.5, y: 64, z: 0.5 };
+      const support = { x: 1, y: 63, z: 0 };
+      const body = createCapabilityBody({
+        position: start,
+        heldItem: { name: "iron_pickaxe", count: 1 },
+        slots: [{ name: "cobblestone", count: 1, slot: 37 }],
+        blockAt: (x, y, z) => {
+          if (x === 1 && z === 0) {
+            if (y === 63) return "air";
+            if (y === 64 || y === 65) return "stone";
+          }
+          return y <= 63 ? "stone" : "air";
+        },
+        mine: (position) => {
+          if (scenario.abortAfterDig && position.y === 64) controller.abort();
+          return "completed";
+        },
+        place: (_position, _item, state) => scenario.loseSupport || state.position.x === 0.05
+          ? "completed"
+          : "partial",
+      });
+      const placeCell = body.actions.placeCell.bind(body.actions);
+      let lastPlacement: Awaited<ReturnType<typeof placeCell>> | undefined;
+      body.actions.placeCell = async (request) => {
+        assert.equal(request.item, "cobblestone");
+        assert.equal(request.signal, controller.signal);
+        lastPlacement = await placeCell(request);
+        if (scenario.loseSupport) body.setBlock(support, "air");
+        return lastPlacement.status === "completed"
+          ? lastPlacement
+          : {
+              ...lastPlacement,
+              status: "rejected",
+              sdkOutcome: "not_invoked",
+              stopReason: scenario.reason === "support_face_not_visible"
+                ? "support_face_not_visible"
+                : "body_in_target",
+            };
+      };
+      body.actions.moveStep = async (request) => {
+        assert.ok(lastPlacement);
+        assert.equal(request.signal, controller.signal);
+        body.calls.push(`move:${request.direction}:${request.distance}`);
+        if (scenario.abortDuringRetreat) {
+          controller.abort();
+          return { ...lastPlacement, actionType: "move_step", status: "cancelled", stopReason: "aborted" };
+        }
+        body.setPosition({ ...start, x: 0.05 });
+        return {
+          ...lastPlacement,
+          actionType: "move_step",
+          status: "completed",
+          sdkOutcome: "returned",
+          observedOutcome: "confirmed",
+          stopReason: null,
+        };
+      };
+      body.actions.walkWaypoints = async (request) => {
+        assert.ok(lastPlacement);
+        assert.equal(body.readBlocks([support]).facts[0]?.block, "cobblestone");
+        const target = request.waypoints.at(-1);
+        assert.ok(target);
+        body.calls.push(`walk:${target.x}`);
+        body.setPosition(target);
+        return { ...lastPlacement, actionType: "walk_waypoints" };
+      };
+
+      const result = await capabilities(body).excavate({
+        direction: "E",
+        mode: "tunnel",
+        length: 1,
+        authorization: { edit: true, maxActions: scenario.maxActions ?? 8 },
+        floorBlock: { item: "cobblestone" },
+        signal: controller.signal,
+      });
+
+      assert.equal(result.status, scenario.status, result.summary);
+      assert.equal(result.stopReason, scenario.reason, result.summary);
+      assert.equal(result.residual, scenario.status === "completed" ? 0 : 1);
+      assert.deepEqual(result.cells, [{ x: 1, y: 65, z: 0 }, { x: 1, y: 64, z: 0 }]);
+      assert.deepEqual(body.calls.filter((call) => /^(mine|place|move|walk):/.test(call)), scenario.calls);
+      assert.deepEqual(body.state.position, scenario.status === "completed" ? { ...start, x: 1.5 } : start);
+      if (scenario.reason === "support_face_not_visible") {
+        assert.match(result.summary, /blocking cells were cleared first/);
+        assert.match(result.summary, /\(1,63,0\) still has no physically visible clickable support face/);
+        assert.match(result.summary, /open cavity or cliff.*change direction.*sneak and block\.place/);
+      }
+    });
+  }
 });
 
 test("excavate tool_required_for_harvest explains tool selection and breaking without drops", async (t) => {

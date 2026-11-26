@@ -2503,6 +2503,7 @@ export async function executeFurnace(
     diagnostics.push(message);
   };
   const placed = new Map<string, number>();
+  let outputBeforePutInput: MinecraftObservedItem | null | undefined;
   try {
     for (let stepIndex = 0; stepIndex < request.steps.length; stepIndex += 1) {
       const step = request.steps[stepIndex]!;
@@ -2601,6 +2602,7 @@ export async function executeFurnace(
             break;
           }
         }
+        const previousOutput = step.kind === "put_input" ? transaction.itemAt(2) : undefined;
         const moved = await moveExact(
           transaction,
           execution,
@@ -2618,6 +2620,7 @@ export async function executeFurnace(
           failedStep = "furnace_transfer_unconfirmed";
           break;
         }
+        if (step.kind === "put_input") outputBeforePutInput = previousOutput;
         placed.set(item.name, (placed.get(item.name) ?? 0) + step.count);
       } else if (step.kind === "wait_output") {
         const waitTimeout = step.timeoutMs ?? 30_000;
@@ -2631,15 +2634,31 @@ export async function executeFurnace(
             step.item.name === nextStep.item.name)
             ? nextStep.count
             : 1);
+        const outputIdentity = step.item === undefined ? undefined : { ...step.item, count: undefined };
+        const outputIsOccupied = (output: MinecraftObservedItem | null | undefined): boolean => {
+          if (output == null || outputIdentity === undefined || itemMatchesConstraint(output, outputIdentity)) {
+            return false;
+          }
+          stopAtStep(
+            "furnace_output_occupied",
+            `furnace output slot (window:2) already holds ${output.name} x${output.count}, which blocks smelting ${outputIdentity.name}; collect it first with { kind: "take_output" }`
+          );
+          return true;
+        };
+        // Without an explicit item, an existing stack alone says nothing
+        // about whether the newly loaded input has smelted.
+        const isPreexistingOutput = (output: MinecraftObservedItem | null | undefined): boolean =>
+          step.item === undefined &&
+          outputBeforePutInput != null &&
+          output != null &&
+          output.name === outputBeforePutInput.name &&
+          output.count <= outputBeforePutInput.count;
         const output = transaction.itemAt(2);
+        if (outputIsOccupied(output)) break;
         if (output !== undefined) {
           // A smaller matching stack already contributes even when the wait
           // requires an exact final stack count. One smelt may be nearly done.
-          const alreadyInOutput =
-            output !== null &&
-            (step.item === undefined || itemMatchesConstraint(output, { ...step.item, count: undefined }))
-              ? output.count
-              : 0;
+          const alreadyInOutput = isPreexistingOutput(output) ? 0 : (output?.count ?? 0);
           const needed = Math.max(0, waitCount - alreadyInOutput);
           const smeltMs = expectedBlock === "furnace" ? 10_000 : 5_000;
           const minimumMs = (needed - 1) * smeltMs;
@@ -2656,17 +2675,28 @@ export async function executeFurnace(
           execution,
           () => {
             const output = transaction.itemAt(2);
+            if (outputIsOccupied(output)) return true;
             return (
               output !== undefined &&
               output !== null &&
+              !isPreexistingOutput(output) &&
               (step.item === undefined || itemMatchesConstraint(output, step.item)) &&
               output.count >= waitCount
             );
           },
           Math.min(waitTimeout, Math.max(1, deadline - execution.now()))
         );
+        if (failedStep !== null) break;
         if (!ready) {
-          stopAtStep("furnace_output_timeout", "timed out waiting for furnace output");
+          const slots = ["input", "fuel", "output"].map((slot, index) => {
+            const item = transaction.itemAt(index);
+            const contents = item === undefined ? "unreadable" : item === null ? "empty" : `${item.name} x${item.count}`;
+            return `${slot}: ${contents}`;
+          });
+          stopAtStep(
+            "furnace_output_timeout",
+            `timed out waiting for furnace output (${slots.join(", ")}). A different item in window:2 blocks smelting and can be collected with { kind: "take_output" }.`
+          );
           break;
         }
       } else if (step.kind === "take_output") {
@@ -2686,7 +2716,10 @@ export async function executeFurnace(
         }
         const takeCount = step.count ?? output.count;
         if (takeCount > output.count) {
-          stopAtStep("insufficient_item", "the furnace output has fewer items than requested");
+          stopAtStep(
+            "insufficient_item",
+            `furnace output slot holds ${output.name} x${output.count}, fewer than requested ${takeCount} (omit count or pass count: ${output.count} to take the full stack)`
+          );
           break;
         }
         if (takeCount < output.count) {
@@ -2760,6 +2793,7 @@ export async function executeFurnace(
           stopAtStep("furnace_transfer_unconfirmed", `furnace take_output was not confirmed (${residueText})`);
           break;
         }
+        outputBeforePutInput = undefined;
       }
     }
   } catch (error) {

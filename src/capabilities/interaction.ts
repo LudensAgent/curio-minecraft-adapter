@@ -686,7 +686,9 @@ export async function engageEntity(
       return finish(
         "blocked",
         "min_health_reached",
-        `health ${initialHealth} is at or below minHealth ${minHealth} before engaging`,
+        initialHealth === 0
+          ? `player health is 0 (dead) and is at or below minHealth ${minHealth} before engaging`
+          : `health ${initialHealth} is at or below minHealth ${minHealth} before engaging`,
         false,
         before
       );
@@ -774,14 +776,24 @@ export async function engageEntity(
       hitsConfirmed > 0 ? "partial" : swings > 0 ? "unknown" : "blocked";
     const finishTargetNotObserved = (
       snap: MinecraftObservationSnapshot,
-      causeDetail: string
+      causeDetail: string,
+      removalObserved = false
     ): MinecraftEngageEntityResult => {
-      if (hitsConfirmed > 0) {
+      if (removalObserved) {
         return finish(
           "completed",
           null,
-          `entity ${request.entityId} is no longer observed after ${hitsConfirmed} confirmed hit(s) in ${swings} swing(s) (${causeDetail})`,
+          `entity ${request.entityId} was no longer tracked after the confirmed strike (${hitsConfirmed}/${swings} hits confirmed)`,
           true,
+          snap
+        );
+      }
+      if (hitsConfirmed > 0) {
+        return finish(
+          "partial",
+          "target_no_longer_observed",
+          `entity ${request.entityId} is no longer observed after ${hitsConfirmed} confirmed hit(s) (${causeDetail}); cause unattributed`,
+          false,
           snap
         );
       }
@@ -1014,8 +1026,18 @@ export async function engageEntity(
       }
 
       const postHit = deps.body.captureSnapshot({ includeNotableBlocks: false });
-      if (entityById(postHit, request.entityId) === null) {
-        return finishTargetNotObserved(postHit, "absent after strike");
+      const postHitTarget = entityById(postHit, request.entityId);
+      if (postHitTarget?.position == null) {
+        // A visibility-filtered snapshot can lose sight of a living entity.
+        const removalObserved =
+          hitReceipt.status === "completed" &&
+          hitReceipt.observedEffects.some(
+            (effect) =>
+              effect.kind === "entity.present" &&
+              effect.target === `entity:${request.entityId}` &&
+              effect.observed === null
+          );
+        return finishTargetNotObserved(postHit, "absent after strike", removalObserved);
       }
 
       if (swings < maxSwings && clock() < deadline) {
@@ -1055,7 +1077,7 @@ export async function engageEntity(
         after
       );
     }
-    if (entityById(after, request.entityId) === null) {
+    if (entityById(after, request.entityId)?.position == null) {
       return finishTargetNotObserved(after, "absent at engagement end");
     }
     const stopReason = swings >= maxSwings ? "max_swings_reached" : "timeout";

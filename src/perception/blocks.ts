@@ -355,14 +355,21 @@ function rayBlockedByObservedOpaqueBlock(
       2
   );
   for (let steps = 0; steps < maxSteps; steps += 1) {
-    if (vx === targetX && vy === targetY && vz === targetZ) {
-      return false;
-    }
     if (vx !== startX || vy !== startY || vz !== startZ) {
       const name = readName(vx, vy, vz);
-      if (name !== null && isOpaqueOcclusionBlock(name)) {
+      // Partial terrain can leave open space within its voxel. Keep slabs
+      // opaque here because the name also describes a full double slab.
+      if (
+        name !== null &&
+        isOpaqueOcclusionBlock(name) &&
+        !/_(?:stairs|wall|trapdoor|door|bed)$/.test(name)
+      ) {
         return true;
       }
+    }
+    // An edge sample may end inside a solid voxel next to the entity.
+    if (vx === targetX && vy === targetY && vz === targetZ) {
+      return false;
     }
     const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
     if (nextT > 1) return false;
@@ -382,7 +389,7 @@ function rayBlockedByObservedOpaqueBlock(
 
 /**
  * Returns true only when every line-of-sight ray from the player's eye to the
- * entity's body (feet, center, head, and head-level horizontal edges) hits an
+ * entity's body (feet, torso, head, and torso/head horizontal edges) hits an
  * observed opaque block (solid rock, dirt, walls, ceilings). Unloaded cells
  * (`null`) do not count as confirmed occlusion so partial/mocked worlds stay
  * non-destructive while solid cave ceilings and walls prevent entity x-ray.
@@ -403,14 +410,17 @@ export function isEntityOccludedByTerrain(
   const dx = entityPosition.x - eye.x;
   const dz = entityPosition.z - eye.z;
   const horiz = Math.hypot(dx, dz);
-  const perpX = horiz > 1e-4 ? (-dz / horiz) * 0.25 : 0.25;
-  const perpZ = horiz > 1e-4 ? (dx / horiz) * 0.25 : 0;
+  const sideOffset = 0.28;
+  const perpX = horiz > 1e-4 ? (-dz / horiz) * sideOffset : sideOffset;
+  const perpZ = horiz > 1e-4 ? (dx / horiz) * sideOffset : 0;
   const samplePoints = [
     { x: entityPosition.x, y: headY, z: entityPosition.z },
     { x: entityPosition.x, y: midY, z: entityPosition.z },
     { x: entityPosition.x, y: feetY, z: entityPosition.z },
     { x: entityPosition.x + perpX, y: headY, z: entityPosition.z + perpZ },
     { x: entityPosition.x - perpX, y: headY, z: entityPosition.z - perpZ },
+    { x: entityPosition.x + perpX, y: midY, z: entityPosition.z + perpZ },
+    { x: entityPosition.x - perpX, y: midY, z: entityPosition.z - perpZ },
   ];
   return samplePoints.every((point) =>
     rayBlockedByObservedOpaqueBlock(readName, eye, point)

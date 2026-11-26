@@ -80,6 +80,45 @@ test("travel_to reports ARRIVED only from a measured stance", async () => {
   }
 });
 
+test("travel_to gives resident section reads more room than section preparation", async (t) => {
+  for (const row of [
+    { name: "default section budget", budget: undefined, maxSections: 48, maxPrepareSections: 8 },
+    { name: "smaller caller section budget", budget: { maxSections: 6 }, maxSections: 6, maxPrepareSections: 6 },
+  ]) {
+    await t.test(row.name, async (t) => {
+      const { harness, body } = await setup();
+      t.after(() => harness.dispose());
+      const requests: { maxSections?: number; maxPrepareSections?: number }[] = [];
+      const navigation = createMinecraftNavigation({
+        body,
+        spatial: {
+          ...harness.memory,
+          searchRouteCandidate(request) {
+            requests.push({
+              maxSections: request.budget?.maxSections,
+              maxPrepareSections: request.budget?.maxPrepareSections,
+            });
+            return harness.memory.searchRouteCandidate(request);
+          },
+        },
+        now: () => NAVIGATION_NOW,
+      });
+      await navigation.travelTo({
+        delegationId: row.name,
+        target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+        ...(row.budget === undefined ? {} : { budget: row.budget }),
+      });
+      assert.ok(requests.length > 0);
+      for (const request of requests) {
+        assert.deepEqual(request, {
+          maxSections: row.maxSections,
+          maxPrepareSections: row.maxPrepareSections,
+        });
+      }
+    });
+  }
+});
+
 test("navigation bounds route searches by the delegated descent", async (t) => {
   for (const row of [
     { name: "climbing travel", startY: 57, targetY: 64, minY: 55 },
