@@ -1326,10 +1326,14 @@ export function createMinecraftNavigation(
     goalMetric: "3d" | "horizontal",
     corridor: ExploreCorridor | undefined,
     signal: AbortSignal,
-    options?: { readonly ignoreTravelDescentLimit?: boolean }
+    options?: {
+      readonly ignoreTravelDescentLimit?: boolean;
+      readonly feetOverride?: MinecraftNavigationVec3;
+      readonly maxNodesCap?: number;
+    }
   ): Promise<MinecraftRouteSearchResult> {
     const remaining = Math.max(1, scheduleRemaining(state));
-    const feet = state.lastMeasure?.feet ?? target;
+    const feet = options?.feetOverride ?? state.lastMeasure?.feet ?? target;
     const searchCorridor =
       corridor === undefined
         ? undefined
@@ -1380,7 +1384,13 @@ export function createMinecraftNavigation(
       ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
       geometryLimits: { maxJumpDistance: MAX_JUMP_DISTANCE },
       budget: {
-        maxNodes: Math.max(1, state.limits.maxSearchNodes - state.used.searchNodes),
+        maxNodes: Math.max(
+          1,
+          Math.min(
+            options?.maxNodesCap ?? Number.POSITIVE_INFINITY,
+            state.limits.maxSearchNodes - state.used.searchNodes
+          )
+        ),
         maxEdges: Math.max(1, state.limits.maxSearchEdges - state.used.searchEdges),
         maxSurfaceReads: Math.max(
           1,
@@ -2404,7 +2414,8 @@ export function createMinecraftNavigation(
   function diagnoseStandingTargetCell(
     targetPosition: MinecraftNavigationVec3,
     startFeet?: MinecraftNavigationVec3,
-    reportUnobserved = false
+    reportUnobserved = false,
+    targetKind: "feet" | "cell" = "cell"
   ): string | null {
     const tx = Math.floor(targetPosition.x);
     const ty = Math.floor(targetPosition.y);
@@ -2422,10 +2433,43 @@ export function createMinecraftNavigation(
           z: Math.floor(startFeet!.z),
         }
       : null;
-    const sampleCells =
-      startJumpHeadCell === null
-        ? [feetCell, headCell, aboveHeadCell, supportCell]
-        : [feetCell, headCell, aboveHeadCell, supportCell, startJumpHeadCell];
+    const minX = targetPosition.x - 0.3;
+    const maxX = targetPosition.x + 0.3;
+    const minY = targetPosition.y;
+    const maxY = targetPosition.y + 1.8;
+    const minZ = targetPosition.z - 0.3;
+    const maxZ = targetPosition.z + 0.3;
+    const overlappedNeighborCells: { x: number; y: number; z: number }[] = [];
+    if (targetKind === "feet") {
+      const minCellX = Math.floor(minX + 1e-6);
+      const maxCellX = Math.floor(maxX - 1e-6);
+      const minCellY = Math.floor(minY + 1e-6);
+      const maxCellY = Math.floor(maxY - 1e-6);
+      const minCellZ = Math.floor(minZ + 1e-6);
+      const maxCellZ = Math.floor(maxZ - 1e-6);
+      for (let nx = minCellX; nx <= maxCellX; nx += 1) {
+        for (let nz = minCellZ; nz <= maxCellZ; nz += 1) {
+          if (nx === tx && nz === tz) continue;
+          for (let ny = minCellY; ny <= maxCellY; ny += 1) {
+            overlappedNeighborCells.push({ x: nx, y: ny, z: nz });
+          }
+        }
+      }
+      overlappedNeighborCells.sort(
+        (a, b) =>
+          Math.abs(a.x - tx) +
+          Math.abs(a.z - tz) -
+          (Math.abs(b.x - tx) + Math.abs(b.z - tz))
+      );
+    }
+    const sampleCells = [
+      feetCell,
+      headCell,
+      aboveHeadCell,
+      supportCell,
+      ...(startJumpHeadCell === null ? [] : [startJumpHeadCell]),
+      ...overlappedNeighborCells,
+    ];
     let snap: MinecraftObservationSnapshot;
     try {
       snap = body.captureSnapshot({
@@ -2542,6 +2586,25 @@ export function createMinecraftNavigation(
     if (reportUnobserved && (feetBlock === null || headBlock === null || supportBlock === null)) {
       const missingY = feetBlock === null ? ty : headBlock === null ? ty + 1 : ty - 1;
       return `TARGET_UNOBSERVED: cell (${tx},${missingY},${tz}) required for standing at (${tx},${ty},${tz}) was not observed`;
+    }
+    for (const neighborCell of overlappedNeighborCells) {
+      const neighborBlock = blockAtCell(neighborCell);
+      if (neighborBlock === null || isLiquid(neighborBlock.name)) continue;
+      const shape = resolveStandingShape(neighborBlock, neighborCell);
+      const collides =
+        shape.kind !== "shape" ||
+        shape.shape.boxes.some(
+          (box) =>
+            neighborCell.x + box.maxX > minX + 1e-6 &&
+            neighborCell.x + box.minX < maxX - 1e-6 &&
+            neighborCell.y + box.maxY > minY + 1e-6 &&
+            neighborCell.y + box.minY < maxY - 1e-6 &&
+            neighborCell.z + box.maxZ > minZ + 1e-6 &&
+            neighborCell.z + box.minZ < maxZ - 1e-6
+        );
+      if (collides) {
+        return `TARGET_FEET_WALL_OVERLAP: feet (${round2(targetPosition.x)},${round2(targetPosition.y)},${round2(targetPosition.z)}) overlaps ${neighborBlock.name} at (${neighborCell.x},${neighborCell.y},${neighborCell.z}); cell (${tx},${ty},${tz}) is open — use target.kind="cell" or feet (${tx + 0.5},${ty},${tz + 0.5})`;
+      }
     }
     if (startJumpHeadCell !== null) {
       const jumpHeadBlock = blockAtCell(startJumpHeadCell);
@@ -3321,6 +3384,20 @@ export function createMinecraftNavigation(
           state.diagnostics.push(
             `exact alignment invalidated: ${verification.detail}`
           );
+          if (
+            intent.kind === "travel" &&
+            (intent.target.kind === "feet" || intent.target.kind === "cell")
+          ) {
+            const targetDiag = diagnoseStandingTargetCell(
+              intent.target.position,
+              feet,
+              false,
+              intent.target.kind
+            );
+            if (targetDiag !== null) {
+              state.lastStopDetail = truncateDetail(targetDiag);
+            }
+          }
           throw new NavigationStop("blocked", "exact_alignment_invalidated");
         }
         state.route = null;
@@ -3346,7 +3423,9 @@ export function createMinecraftNavigation(
           ) {
             const targetDiag = diagnoseStandingTargetCell(
               intent.target.position,
-              execution.measure?.feet ?? feet
+              execution.measure?.feet ?? feet,
+              false,
+              intent.target.kind
             );
             if (targetDiag !== null) {
               state.lastStopDetail = truncateDetail(targetDiag);
@@ -3426,7 +3505,12 @@ export function createMinecraftNavigation(
           if (intent.kind === "travel") {
             const targetDiag =
               intent.target.kind === "feet" || intent.target.kind === "cell"
-                ? diagnoseStandingTargetCell(intent.target.position, feet, true)
+                ? diagnoseStandingTargetCell(
+                    intent.target.position,
+                    feet,
+                    true,
+                    intent.target.kind
+                  )
                 : null;
             if (targetDiag !== null) {
               state.lastStopDetail = truncateDetail(targetDiag);
@@ -3698,7 +3782,12 @@ export function createMinecraftNavigation(
           ) {
             const diagParts: string[] = [];
             const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
-            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet, budgetExhausted);
+            const targetDiag = diagnoseStandingTargetCell(
+              intent.target.position,
+              feet,
+              budgetExhausted,
+              intent.target.kind
+            );
             if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
               diagParts.push(targetDiag);
             }
@@ -3936,26 +4025,26 @@ export function createMinecraftNavigation(
             measuredFeet !== null &&
             intent.allowedModes.includes("walk")
           ) {
-            const cx = Math.floor(measuredFeet.x);
-            const cy = Math.floor(measuredFeet.y);
-            const cz = Math.floor(measuredFeet.z);
-            const cellKey = `${cx},${cy},${cz}`;
-            const center = vec(cx + 0.5, measuredFeet.y, cz + 0.5);
-            const offset = horizontalDistance(measuredFeet, center);
-            const withinExploreCorridor =
-              intent.kind !== "explore" ||
-              project(intent.origin, intent.bearing, center).lateral <=
-                intent.maxLateral + 0.01;
-            if (
-              offset > 0.15 &&
-              withinExploreCorridor &&
-              !state.centeredCells.has(cellKey) &&
-              state.used.segments < state.limits.maxSegments &&
-              state.used.actions + 1 <= state.limits.maxActions &&
-              state.used.distance + offset <= state.limits.maxDistance + 1e-9 &&
-              state.used.verifications + 1 <= state.limits.maxVerifications
-            ) {
-              state.centeredCells.add(cellKey);
+            const cellY = Math.floor(measuredFeet.y);
+            for (const cand of standingFootprintCells(measuredFeet)) {
+              const cellKey = `${cand.x},${cellY},${cand.z}`;
+              const center = vec(cand.x + 0.5, measuredFeet.y, cand.z + 0.5);
+              const offset = horizontalDistance(measuredFeet, center);
+              const withinExploreCorridor =
+                intent.kind !== "explore" ||
+                project(intent.origin, intent.bearing, center).lateral <=
+                  intent.maxLateral + 0.01;
+              if (
+                offset <= 0.15 ||
+                !withinExploreCorridor ||
+                state.centeredCells.has(cellKey) ||
+                state.used.segments >= state.limits.maxSegments ||
+                state.used.actions + 1 > state.limits.maxActions ||
+                state.used.distance + offset > state.limits.maxDistance + 1e-9 ||
+                state.used.verifications + 1 > state.limits.maxVerifications
+              ) {
+                continue;
+              }
               const centerPlan: SegmentPlan = Object.freeze({
                 kind: "walk",
                 direction: null,
@@ -3972,26 +4061,27 @@ export function createMinecraftNavigation(
                 signal,
                 null
               );
-              if (centerCheck.ok) {
-                const centerExec = await executePlan(
-                  state,
-                  centerPlan,
-                  measuredFeet,
-                  signal,
-                  segmentIndex,
-                  intent
-                );
-                segmentIndex += 1;
-                if (centerExec.measure !== null) {
-                  state.lastMeasure = centerExec.measure;
-                }
-                if (centerExec.stopReason === "cancelled") {
-                  throw new NavigationStop("cancelled", "cancelled");
-                }
-                if (centerExec.stopReason === "timeout") {
-                  throw new NavigationStop("timeout", "action_timeout");
-                }
+              if (!centerCheck.ok) continue;
+              state.centeredCells.add(cellKey);
+              const centerExec = await executePlan(
+                state,
+                centerPlan,
+                measuredFeet,
+                signal,
+                segmentIndex,
+                intent
+              );
+              segmentIndex += 1;
+              if (centerExec.measure !== null) {
+                state.lastMeasure = centerExec.measure;
               }
+              if (centerExec.stopReason === "cancelled") {
+                throw new NavigationStop("cancelled", "cancelled");
+              }
+              if (centerExec.stopReason === "timeout") {
+                throw new NavigationStop("timeout", "action_timeout");
+              }
+              break;
             }
           }
           continue;
@@ -4002,7 +4092,9 @@ export function createMinecraftNavigation(
         ) {
           const targetDiag = diagnoseStandingTargetCell(
             intent.target.position,
-            execution.measure?.feet ?? feet
+            execution.measure?.feet ?? feet,
+            false,
+            intent.target.kind
           );
           if (targetDiag !== null) {
             state.lastStopDetail = truncateDetail(targetDiag);
@@ -4079,8 +4171,50 @@ export function createMinecraftNavigation(
   }
 
   /**
-   * Centers an off-center grounded body to the middle of its current block cell
-   * `(floor(x) + 0.5, y, floor(z) + 0.5)` only when a fractional AABB overhang
+   * Returns horizontal block cells overlapped by the standing 0.6m body AABB
+   * around `feet`, with `(floor(x), floor(z))` first and any straddled
+   * supporting-lip cells ordered by proximity to `feet`.
+   */
+  function standingFootprintCells(
+    feet: MinecraftNavigationVec3
+  ): readonly { readonly x: number; readonly z: number }[] {
+    const baseX = Math.floor(feet.x);
+    const baseZ = Math.floor(feet.z);
+    const xs =
+      feet.x - 0.3 < baseX
+        ? [baseX, baseX - 1]
+        : feet.x + 0.3 > baseX + 1
+          ? [baseX, baseX + 1]
+          : [baseX];
+    const zs =
+      feet.z - 0.3 < baseZ
+        ? [baseZ, baseZ - 1]
+        : feet.z + 0.3 > baseZ + 1
+          ? [baseZ, baseZ + 1]
+          : [baseZ];
+    if (xs.length === 1 && zs.length === 1) {
+      return [{ x: baseX, z: baseZ }];
+    }
+    const primary = { x: baseX, z: baseZ };
+    const extras: Array<{ readonly x: number; readonly z: number }> = [];
+    for (const x of xs) {
+      for (const z of zs) {
+        if (x === baseX && z === baseZ) continue;
+        extras.push({ x, z });
+      }
+    }
+    extras.sort(
+      (a, b) =>
+        Math.hypot(feet.x - (a.x + 0.5), feet.z - (a.z + 0.5)) -
+        Math.hypot(feet.x - (b.x + 0.5), feet.z - (b.z + 0.5))
+    );
+    return [primary, ...extras];
+  }
+
+  /**
+   * Centers an off-center grounded body to `(cellX + 0.5, y, cellZ + 0.5)` —
+   * or onto an adjacent straddled supporting cell when `floor(feet)` overhangs
+   * open air on a stair/ledge lip — only when a fractional AABB overhang
    * collision is confirmed to clear once centered. This avoids wasted moves
    * into solid walls while unblocking narrow/stepped terrain.
    */
@@ -4094,198 +4228,273 @@ export function createMinecraftNavigation(
   ): Promise<boolean> {
     if (!intent.allowedModes.includes("walk")) return false;
     if (state.lastMeasure?.onGround !== true) return false;
-    const cellX = Math.floor(feet.x);
+    const baseCellX = Math.floor(feet.x);
     const cellY = Math.floor(feet.y);
-    const cellZ = Math.floor(feet.z);
-    const offCenter =
-      Math.abs(feet.x - (cellX + 0.5)) > 0.15 ||
-      Math.abs(feet.z - (cellZ + 0.5)) > 0.15;
-    if (!offCenter) return false;
-    const overhangCandidates = overhangBlockedBoundaries(search, feet);
-    const candidateTargets: Array<{
-      readonly tx: number;
-      readonly ty: number;
-      readonly tz: number;
-      readonly toCenter: MinecraftNavigationVec3;
-      readonly kind: MinecraftNavigationMode;
-      readonly confirmedBlockedFromFeet: boolean;
-    }> = [];
-    const seenTargets = new Set<string>();
-    const addCandidate = (
-      tx: number,
-      ty: number,
-      tz: number,
-      confirmedBlockedFromFeet: boolean
-    ): void => {
-      const key = `${tx},${Math.floor(ty)},${tz}`;
-      if (seenTargets.has(key)) return;
-      seenTargets.add(key);
-      const dy = ty - feet.y;
-      const kind: MinecraftNavigationMode =
-        dy > 0.05 ? "step" : dy < -0.05 ? "drop" : "walk";
-      if (!intent.allowedModes.includes(kind)) return;
-      candidateTargets.push({
-        tx,
-        ty,
-        tz,
-        toCenter: vec(tx + 0.5, ty, tz + 0.5),
-        kind,
-        confirmedBlockedFromFeet,
+    const baseCellZ = Math.floor(feet.z);
+    const dim = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
+
+    for (const { x: cellX, z: cellZ } of standingFootprintCells(feet)) {
+      const isPrimaryCell = cellX === baseCellX && cellZ === baseCellZ;
+      const center = vec(cellX + 0.5, feet.y, cellZ + 0.5);
+      const offCenter =
+        Math.abs(feet.x - center.x) > 0.15 ||
+        Math.abs(feet.z - center.z) > 0.15;
+      if (!offCenter) continue;
+      const cellKey = `${cellX},${cellY},${cellZ}`;
+      if (state.centeredCells.has(cellKey)) continue;
+      const offset = horizontalDistance(feet, center);
+      if (intent.kind === "explore") {
+        const projection = project(intent.origin, intent.bearing, center);
+        if (projection.lateral > intent.maxLateral + 0.01) continue;
+      }
+      if (
+        state.used.segments >= state.limits.maxSegments ||
+        state.used.actions + 1 > state.limits.maxActions ||
+        state.used.distance + offset > state.limits.maxDistance + 1e-9 ||
+        state.used.verifications + (isPrimaryCell ? 2 : 3) > state.limits.maxVerifications
+      ) {
+        continue;
+      }
+
+      const centerPlan: SegmentPlan = Object.freeze({
+        kind: "walk",
+        direction: null,
+        cells: 1,
+        delta: vec(0, 0, 0),
+        expectedTo: center,
+        transitions: Object.freeze([]),
+        waypoints: Object.freeze([center]),
       });
-    };
-    for (const candidate of overhangCandidates) {
-      addCandidate(
-        Math.floor(candidate.to.x),
-        candidate.to.y,
-        Math.floor(candidate.to.z),
-        true
-      );
-    }
-    // When NO_PATH_IN_MEMORY occurred while off-center in a narrow tunnel or
-    // staircase, search.boundaries may have truncated or prioritized side walls
-    // ahead of the open orthogonal exit. Append remaining 1-block orthogonal
-    // walk/step/drop neighbours so centering never misses a genuinely open exit,
-    // verifying below that each fallback neighbour was actually BLOCKED from
-    // `feet` before treating centering as an unblock.
-    if (search.status === "NO_PATH_IN_MEMORY") {
-      for (const [dx, dz] of [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ] as const) {
-        for (const dy of [0, 1, -1] as const) {
-          addCandidate(cellX + dx, cellY + dy, cellZ + dz, false);
+
+      // For an adjacent straddled cell (e.g. resting on the lip of stair tread
+      // z=203 at feet.z=202.90 while z=202 underneath is air), verify first
+      // with a single walk check that `feet -> center` itself is open and
+      // supported, immediately rejecting solid side walls and pits.
+      let preVerifiedWalkToCenter = false;
+      if (!isPrimaryCell) {
+        const walkCheck = await verifyPlan(state, centerPlan, feet, signal, null);
+        if (!walkCheck.ok) {
+          continue;
+        }
+        preVerifiedWalkToCenter = true;
+      }
+
+      const overhangCandidates = isPrimaryCell
+        ? overhangBlockedBoundaries(search, feet)
+        : [];
+      const candidateTargets: Array<{
+        readonly tx: number;
+        readonly ty: number;
+        readonly tz: number;
+        readonly toCenter: MinecraftNavigationVec3;
+        readonly kind: MinecraftNavigationMode;
+        readonly confirmedBlockedFromFeet: boolean;
+      }> = [];
+      const seenTargets = new Set<string>();
+      const addCandidate = (
+        tx: number,
+        ty: number,
+        tz: number,
+        confirmedBlockedFromFeet: boolean
+      ): void => {
+        const key = `${tx},${Math.floor(ty)},${tz}`;
+        if (seenTargets.has(key)) return;
+        seenTargets.add(key);
+        const dy = ty - feet.y;
+        const kind: MinecraftNavigationMode =
+          dy > 0.05 ? "step" : dy < -0.05 ? "drop" : "walk";
+        if (!intent.allowedModes.includes(kind)) return;
+        candidateTargets.push({
+          tx,
+          ty,
+          tz,
+          toCenter: vec(tx + 0.5, ty, tz + 0.5),
+          kind,
+          confirmedBlockedFromFeet,
+        });
+      };
+      for (const candidate of overhangCandidates) {
+        addCandidate(
+          Math.floor(candidate.to.x),
+          candidate.to.y,
+          Math.floor(candidate.to.z),
+          true
+        );
+      }
+      // When NO_PATH_IN_MEMORY occurred while off-center in a narrow tunnel or
+      // staircase, or when probing an adjacent straddled stair-lip cell whose
+      // transitions were not expanded from `floor(feet)`, append 1-block
+      // orthogonal walk/step/drop neighbours and verify below that each
+      // fallback neighbour was actually BLOCKED from `feet`.
+      if (!isPrimaryCell || search.status === "NO_PATH_IN_MEMORY") {
+        for (const [dx, dz] of [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+        ] as const) {
+          for (const dy of [0, 1, -1] as const) {
+            addCandidate(cellX + dx, cellY + dy, cellZ + dz, false);
+          }
         }
       }
-    }
-    if (candidateTargets.length === 0) return false;
-    // Rank all 1-block orthogonal walk/step/drop candidates (both from
-    // overhangCandidates and the NO_PATH_IN_MEMORY fallback) ahead of
-    // multi-block drops and diagonals so fallback orthogonal exits are never
-    // truncated behind lower-priority boundaries.
-    const targetRank = (entry: (typeof candidateTargets)[number]): number => {
-      const dx = Math.abs(entry.tx - cellX);
-      const dz = Math.abs(entry.tz - cellZ);
-      const dy = Math.abs(Math.floor(entry.ty) - cellY);
-      const base =
-        dx + dz === 1 && dy <= 1
-          ? dy * 2
-          : dx + dz === 1
-            ? 10 + dy * 2
-            : 30 + (dx + dz + dy) * 2;
-      return base + (entry.confirmedBlockedFromFeet ? 0 : 1);
-    };
-    candidateTargets.sort((left, right) => targetRank(left) - targetRank(right));
-    const cellKey = `${cellX},${cellY},${cellZ}`;
-    if (state.centeredCells.has(cellKey)) return false;
-    const center = vec(cellX + 0.5, feet.y, cellZ + 0.5);
-    const offset = horizontalDistance(feet, center);
-    if (offset <= 0.12) return false;
-    if (intent.kind === "explore") {
-      const projection = project(intent.origin, intent.bearing, center);
-      if (projection.lateral > intent.maxLateral + 0.01) return false;
-    }
-    if (
-      state.used.segments >= state.limits.maxSegments ||
-      state.used.actions + 1 > state.limits.maxActions ||
-      state.used.distance + offset > state.limits.maxDistance + 1e-9 ||
-      state.used.verifications + 2 > state.limits.maxVerifications
-    ) {
-      return false;
-    }
-    // Verify that at least one overhang-blocked neighbour is genuinely clear
-    // once centered, so a solid wall across the full width does not trigger
-    // an unnecessary centering move.
-    const dim = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
-    let clearsBlocker = false;
-    for (const { toCenter, kind, confirmedBlockedFromFeet } of candidateTargets.slice(0, 16)) {
-      // Reserve at least one verification for `verifyPlan` below.
-      const neededVerifications = confirmedBlockedFromFeet ? 1 : 2;
-      if (state.used.verifications + neededVerifications >= state.limits.maxVerifications) {
-        break;
-      }
-      const check = await spatial.verifyRouteTransition({
-        dim,
-        kind,
-        from: center,
-        to: toCenter,
-        body: { feet: center, width: 0.6, height: 1.8, pose: "standing" },
-        rules,
-        maxPrepareSections: 0,
-        signal,
-        clock: now,
-      });
-      charge(state, { verifications: 1 });
-      if (check.status !== "OPEN") continue;
-      if (!confirmedBlockedFromFeet) {
-        const toFromFeet = vec(
-          feet.x + (toCenter.x - center.x),
-          toCenter.y,
-          feet.z + (toCenter.z - center.z)
-        );
-        const beforeCheck = await spatial.verifyRouteTransition({
+      if (candidateTargets.length === 0) continue;
+      const targetRank = (entry: (typeof candidateTargets)[number]): number => {
+        const dx = Math.abs(entry.tx - cellX);
+        const dz = Math.abs(entry.tz - cellZ);
+        const dy = Math.abs(Math.floor(entry.ty) - cellY);
+        const base =
+          dx + dz === 1 && dy <= 1
+            ? dy * 2
+            : dx + dz === 1
+              ? 10 + dy * 2
+              : 30 + (dx + dz + dy) * 2;
+        return base + (entry.confirmedBlockedFromFeet ? 0 : 1);
+      };
+      candidateTargets.sort((left, right) => targetRank(left) - targetRank(right));
+
+      let clearsBlocker = false;
+      for (const { toCenter, kind, confirmedBlockedFromFeet } of candidateTargets.slice(0, 16)) {
+        const reserveForPlan = preVerifiedWalkToCenter ? 0 : 1;
+        const neededVerifications = (confirmedBlockedFromFeet ? 1 : 2) + reserveForPlan;
+        if (state.used.verifications + neededVerifications > state.limits.maxVerifications) {
+          break;
+        }
+        const check = await spatial.verifyRouteTransition({
           dim,
           kind,
-          from: feet,
-          to: toFromFeet,
-          body: { feet, width: 0.6, height: 1.8, pose: "standing" },
+          from: center,
+          to: toCenter,
+          body: { feet: center, width: 0.6, height: 1.8, pose: "standing" },
           rules,
           maxPrepareSections: 0,
           signal,
           clock: now,
         });
         charge(state, { verifications: 1 });
-        if (beforeCheck.status !== "BLOCKED") continue;
+        if (check.status !== "OPEN") continue;
+        if (!confirmedBlockedFromFeet) {
+          const toFromFeet = vec(
+            feet.x + (toCenter.x - center.x),
+            toCenter.y,
+            feet.z + (toCenter.z - center.z)
+          );
+          const beforeCheck = await spatial.verifyRouteTransition({
+            dim,
+            kind,
+            from: feet,
+            to: toFromFeet,
+            body: { feet, width: 0.6, height: 1.8, pose: "standing" },
+            rules,
+            maxPrepareSections: 0,
+            signal,
+            clock: now,
+          });
+          charge(state, { verifications: 1 });
+          if (beforeCheck.status !== "BLOCKED") continue;
+        }
+        clearsBlocker = true;
+        break;
       }
-      clearsBlocker = true;
-      break;
-    }
-    if (!clearsBlocker) {
-      return false;
-    }
-    state.centeredCells.add(cellKey);
-    const centerPlan: SegmentPlan = Object.freeze({
-      kind: "walk",
-      direction: null,
-      cells: 1,
-      delta: vec(0, 0, 0),
-      expectedTo: center,
-      transitions: Object.freeze([]),
-      waypoints: Object.freeze([center]),
-    });
-    const verification = await verifyPlan(state, centerPlan, feet, signal, null);
-    if (!verification.ok) {
-      state.diagnostics.push(`cell centering not open: ${verification.detail}`);
-      return false;
-    }
-    discardRoute(state);
-    const execution = await executePlan(
-      state,
-      centerPlan,
-      feet,
-      signal,
-      segmentIndex,
-      intent
-    );
-    if (execution.measure !== null) {
-      state.lastMeasure = execution.measure;
-    }
-    if (execution.stopReason === "cancelled") {
-      throw new NavigationStop("cancelled", "cancelled");
-    }
-    if (execution.stopReason === "timeout") {
-      throw new NavigationStop("timeout", "action_timeout");
-    }
-    if (execution.stopReason === null) {
-      state.diagnostics.push(
-        `centered in cell (${cellX},${cellY},${cellZ}) from offset ${round2(offset)}`
+      if (!clearsBlocker) {
+        if (isPrimaryCell) {
+          if (state.used.verifications >= state.limits.maxVerifications) {
+            return false;
+          }
+          const primaryStandable = await verifyPlan(state, centerPlan, feet, signal, null);
+          if (!primaryStandable.ok) {
+            continue;
+          }
+          // `searchLandRouteAsync` preserves `feet`'s fractional X/Z offset across
+          // every step, so a wall-hugging stance (e.g. z = 180.7001) can pass step 1
+          // yet collide with a perpendicular wall at an L-turn or staircase 2+ steps
+          // ahead. Probe once from `center` before giving up.
+          if (
+            intent.kind === "travel" &&
+            (search.status === "NO_PATH_IN_MEMORY" ||
+              search.status === "INSUFFICIENT_EVIDENCE") &&
+            exhaustedSearchField(state.limits, state.used) === null &&
+            scheduleRemaining(state) > 0
+          ) {
+            const planned = travelSearchTarget(intent, center);
+            const centeredSearch = await searchOnce(
+              state,
+              intent,
+              planned.target,
+              planned.arrival,
+              planned.goalMetric,
+              undefined,
+              signal,
+              {
+                feetOverride: center,
+                maxNodesCap: 1024,
+                ignoreTravelDescentLimit: search.reason === "descent_limit",
+              }
+            );
+            assertDispatchAllowed(state, signal);
+            const prevPrefixLen = search.prefix?.transitions.length ?? 0;
+            const prevBestDist =
+              search.prefix !== null && !search.prefix.atStart
+                ? search.prefix.distanceToTarget
+                : distance3d(center, planned.target);
+            const centeredImprovesPrefix =
+              centeredSearch.prefix !== null &&
+              !centeredSearch.prefix.atStart &&
+              centeredSearch.prefix.transitions.length > prevPrefixLen &&
+              centeredSearch.prefix.distanceToTarget < prevBestDist - 0.75 &&
+              !(
+                intent.target.position.y >= feet.y - 0.05 &&
+                centeredSearch.prefix.endpoint.y < feet.y - 0.5
+              );
+            if (centeredSearch.status === "FOUND" || centeredImprovesPrefix) {
+              preVerifiedWalkToCenter = true;
+              clearsBlocker = true;
+            }
+          }
+          if (!clearsBlocker) {
+            return false;
+          }
+        } else {
+          continue;
+        }
+      }
+      if (!preVerifiedWalkToCenter) {
+        const verification = await verifyPlan(state, centerPlan, feet, signal, null);
+        if (!verification.ok) {
+          state.diagnostics.push(`cell centering not open: ${verification.detail}`);
+          continue;
+        }
+      }
+      state.centeredCells.add(cellKey);
+      discardRoute(state);
+      const execution = await executePlan(
+        state,
+        centerPlan,
+        feet,
+        signal,
+        segmentIndex,
+        intent
       );
-      return true;
+      if (execution.measure !== null) {
+        state.lastMeasure = execution.measure;
+      }
+      if (execution.stopReason === "cancelled") {
+        throw new NavigationStop("cancelled", "cancelled");
+      }
+      if (execution.stopReason === "timeout") {
+        throw new NavigationStop("timeout", "action_timeout");
+      }
+      if (execution.stopReason === null) {
+        state.diagnostics.push(
+          `centered in cell (${cellX},${cellY},${cellZ}) from offset ${round2(offset)}`
+        );
+        return true;
+      }
+      state.diagnostics.push(
+        `cell centering stopped (${execution.stopReason}) in cell (${cellX},${cellY},${cellZ})`
+      );
+      return false;
     }
-    state.diagnostics.push(
-      `cell centering stopped (${execution.stopReason}) in cell (${cellX},${cellY},${cellZ})`
-    );
     return false;
   }
 

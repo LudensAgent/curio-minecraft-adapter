@@ -505,6 +505,45 @@ test("travel_to diagnoses occupied target cell on NO_PATH and flags 0-movement A
     });
     assert.equal(blocked.status, "NO_PATH", blocked.summary);
     assert.match(blocked.summary, /TARGET_OCCUPIED: target cell \(0,65,-1\) is occupied by stone/);
+
+    // 3) Integer target.kind="feet" bordering solid wall (-2,64,0) diagnoses TARGET_FEET_WALL_OVERLAP
+    //    without mutating target, while target.kind="cell" (-1,64,0) and centered feet (-0.5,64,0.5) arrive cleanly.
+    const feetCases = [
+      {
+        label: "integer feet (-1,64,0) hits x=-2 wall on exact alignment",
+        target: { kind: "feet" as const, position: { x: -1, y: 64, z: 0 } },
+        expectArrived: false,
+      },
+      {
+        label: "cell (-1,64,0) uses cell center (-0.5,64,0.5) and arrives",
+        target: { kind: "cell" as const, position: { x: -1, y: 64, z: 0 } },
+        expectArrived: true,
+      },
+      {
+        label: "centered feet (-0.5,64,0.5) arrives without false wall-overlap warning",
+        target: { kind: "feet" as const, position: { x: -0.5, y: 64, z: 0.5 } },
+        expectArrived: true,
+      },
+    ] as const;
+    for (const fc of feetCases) {
+      baseBody.setPosition({ x: 0.5, y: 64, z: 0.5 });
+      const res = await nav.travelTo({
+        delegationId: `d-${fc.label}`,
+        target: fc.target,
+        arrival: { kind: "exact" },
+      });
+      if (fc.expectArrived) {
+        assert.equal(res.status, "ARRIVED", `${fc.label}: ${res.summary}`);
+        assert.doesNotMatch(res.summary, /TARGET_FEET_WALL_OVERLAP/, fc.label);
+      } else {
+        assert.notEqual(res.status, "ARRIVED", `${fc.label}: ${res.summary}`);
+        assert.match(
+          res.summary,
+          /TARGET_FEET_WALL_OVERLAP: feet \(-1,64,0\) overlaps stone at \(-2,64,0\); cell \(-1,64,0\) is open — use target\.kind="cell" or feet \(-0\.5,64,0\.5\)/,
+          `${fc.label}: ${res.summary}`
+        );
+      }
+    }
   } finally {
     await harness.dispose();
   }
@@ -546,9 +585,90 @@ test("navigationSampleRadius samples down to dy=-4 so ledge drops are observed, 
         return `${pos.x},${pos.y},${pos.z}`;
       })
   );
-  // Standing at y=99, maxDrop=3 requires inspecting down to y=95 (dy=-4) on adjacent columns.
+  // Standing at y=99, maxDrop=3 requires inspecting down to y=95 (dy=-4) on adjacent columns,
+  // and ascending staircases within radius=4 require up to dy=+5 (y=104) for head/jump clearance.
   assert.ok(blockKeys.has("-1,95,0"), "must sample dy=-4 at adjacent column (-1,95,0)");
   assert.ok(blockKeys.has("1,95,0"), "must sample dy=-4 at adjacent column (1,95,0)");
+  assert.ok(blockKeys.has("0,104,0"), "must sample dy=+5 at (0,104,0) for ascending stair headroom");
+  assert.ok(blockKeys.has("3,104,0"), "must sample dy=+5 at (3,104,0) for 3-step ascending stair headroom");
+});
+
+test("travel_to centers wall-hugging fractional feet to climb 1-wide L-turn staircases without wasting moves on dead ends", async (t) => {
+  const cases = [
+    {
+      label: "open L-turn staircase (S then E) from wall-hugging z=0.7001 centers and climbs to ARRIVED",
+      sealTurn: false,
+      expectedStatus: "ARRIVED",
+      expectMinSegments: 2,
+    },
+    {
+      label: "sealed dead-end corridor from wall-hugging z=0.7001 dispatches 0 centering moves",
+      sealTurn: true,
+      expectedStatus: "NO_PATH",
+      expectMinSegments: 0,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const harness = await createNavigationHarness();
+      try {
+        // (0,64,0) -> drop S (0,63,1) [OPEN even at z=1.7001 because z=2 is open!]
+        // -> walk S (0,63,2) [HITS z=3 wall at z=2.7001!] -> step E (1,64,2) -> step E (2,65,2).
+        // Because target y=65 >= start y=64 and the 1-step uncentered prefix dips to y=63,
+        // coordinator skips the downward partial prefix, step 1 from feet is OPEN (so 1-block
+        // neighbour check does not fire), and the bounded centered-search probe from (0.5,64,0.5)
+        // finds FOUND and centers cleanly!
+        const airCells = new Set<string>([
+          "0,64,0", "0,65,0", "0,66,0",
+          "0,63,1", "0,64,1", "0,65,1", "0,66,1",
+          "0,63,2", "0,64,2", "0,65,2", "0,66,2",
+          ...(tc.sealTurn
+            ? []
+            : [
+                "1,64,2", "1,65,2", "1,66,2",
+                "2,65,2", "2,66,2", "2,67,2",
+              ]),
+        ]);
+        const obs = [];
+        for (let x = -1; x <= 4; x += 1) {
+          for (let z = -1; z <= 4; z += 1) {
+            for (let y = 62; y <= 69; y += 1) {
+              obs.push(
+                blockStateObservation(
+                  { x, y, z },
+                  airCells.has(`${x},${y},${z}`) ? "air" : "stone"
+                )
+              );
+            }
+          }
+        }
+        await harness.observe(obs);
+        const body = createFakeBody({
+          position: { x: 0.5, y: 64, z: 0.7001 },
+          solid: (x, y, z) => !airCells.has(`${x},${y},${z}`),
+        });
+        const nav = createMinecraftNavigation({
+          body,
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW + 1,
+        });
+        const res = await nav.travelTo({
+          delegationId: `l-turn-${tc.sealTurn ? "sealed" : "open"}`,
+          target: { kind: "cell", position: { x: 2, y: 65, z: 2 } },
+          arrival: { kind: "exact" },
+        });
+        assert.equal(res.status, tc.expectedStatus, res.summary);
+        if (tc.sealTurn) {
+          assert.equal(res.segments.length, 0, res.summary);
+        } else {
+          assert.ok(res.segments.length >= tc.expectMinSegments, res.summary);
+        }
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
 });
 
 test("block.excavate chunks spatial flush into <=16 sampleCells batches and flushes on action_budget", async () => {
@@ -2871,5 +2991,175 @@ test("Batch 39: excavate mode stairs_up climbs +1 Y/step with jump headroom and 
     const closing = adapter.shutdown();
     bot.emit("end");
     await closing;
+  }
+});
+
+test("excavate resolves startCell to straddled supporting stair tread when floor(start) overhangs air, without shifting into solid walls", async (t) => {
+  const cases = [
+    {
+      label: "stair lip at (-80.64,26,202.99) shifts startCell to supporting (-81,26,203) and climbs (-81,27,204)",
+      startPos: { x: -80.64, y: 26, z: 202.99 },
+      rawFloorBlock: "air",
+      straddledFloorBlock: "stone",
+      straddledFeetBlock: "air",
+      expectedStatus: "completed",
+      expectedStartCell: { x: -81, y: 26, z: 203 },
+    },
+    {
+      label: "corner overhang at (-80.25,26,202.99) ranks closest straddled cells and picks passable supporting (-81,26,203) over wall (-80,26,202)",
+      startPos: { x: -80.25, y: 26, z: 202.99 },
+      rawFloorBlock: "air",
+      straddledFloorBlock: "stone",
+      straddledFeetBlock: "stone",
+      expectedStatus: "completed",
+      expectedStartCell: { x: -81, y: 26, z: 203 },
+    },
+    {
+      label: "negative safety: straddling a solid side wall (-80,26,202) keeps raw startCell (-81,26,202)",
+      startPos: { x: -80.25, y: 26, z: 202.5 },
+      rawFloorBlock: "air",
+      straddledFloorBlock: "stone",
+      straddledFeetBlock: "stone",
+      expectedStatus: "blocked",
+      expectedStartCell: { x: -81, y: 26, z: 202 },
+    },
+    {
+      label: "supported raw startCell (-81,26,202) stays at (-81,26,202)",
+      startPos: { x: -80.64, y: 26, z: 202.99 },
+      rawFloorBlock: "stone",
+      straddledFloorBlock: "stone",
+      straddledFeetBlock: "air",
+      expectedStatus: "blocked",
+      expectedStartCell: { x: -81, y: 26, z: 202 },
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const world = new Map<string, string>();
+      // (-81,26,202) open at y=26,27; (-81,26,203) open at y=26..28; (-81,27,204) supported by (-81,26,204)=stone.
+      world.set("-81,25,202", tc.rawFloorBlock);
+      world.set("-81,26,202", "air");
+      world.set("-81,27,202", "air");
+      world.set("-81,25,203", tc.straddledFloorBlock);
+      world.set("-81,26,203", "air");
+      world.set("-81,27,203", "air");
+      world.set("-81,28,203", "air");
+      world.set("-80,25,202", tc.straddledFloorBlock);
+      world.set("-80,26,202", tc.straddledFeetBlock);
+      world.set("-80,27,202", tc.straddledFeetBlock);
+      world.set("-81,26,204", "stone");
+
+      let pos: { x: number; y: number; z: number } = { ...tc.startPos };
+      const caps = createMinecraftCapabilities({
+        body: {
+          readEnvironmentIdentity: () => ({
+            worldIdentity: "w",
+            dimension: "overworld",
+            sourceEpoch: 1,
+            environmentRevision: "rev-1",
+          }),
+          captureSnapshot: () =>
+            ({
+              captureId: "cap-lip",
+              observations: [
+                {
+                  key: "self.position",
+                  status: "observed",
+                  value: { type: "json", schemaId: "minecraft.vec3.v1", value: { ...pos } },
+                },
+                {
+                  key: "self.held_item",
+                  status: "observed",
+                  value: {
+                    type: "json",
+                    schemaId: "minecraft.inventory_slot.v1",
+                    value: { name: "stone_pickaxe", count: 1 },
+                  },
+                },
+              ],
+            }) as never,
+          readBlocks: (positions) => ({
+            onlineState: "online" as const,
+            capturedAt: 1000,
+            sourceEpoch: 1,
+            environmentRevision: "rev-1",
+            worldIdentity: "w",
+            dimension: "overworld",
+            facts: positions.map((p) => {
+              const name = world.get(`${p.x},${p.y},${p.z}`) ?? "stone";
+              return {
+                position: p,
+                status: "observed" as const,
+                block: name,
+                stateId: name === "air" ? 0 : 1,
+                diggable: name !== "air",
+                properties: null,
+                origin: "local_sensor" as const,
+                method: "bot.blockAt" as const,
+                observedAt: 1000,
+              };
+            }),
+          }),
+          actions: {
+            look: async () => { throw new Error("unused"); },
+            pressKeys: async () => { throw new Error("unused"); },
+            placeCell: async () => { throw new Error("unused"); },
+            interact: async () => { throw new Error("unused"); },
+            useItem: async () => { throw new Error("unused"); },
+            useItemHold: async () => { throw new Error("unused"); },
+            hitEntity: async () => { throw new Error("unused"); },
+            equip: async () => { throw new Error("unused"); },
+            dismount: async () => { throw new Error("unused"); },
+            walkWaypoints: async (req) => {
+              const wp = req.waypoints[req.waypoints.length - 1]!;
+              pos = { x: wp.x, y: wp.y, z: wp.z };
+              return {
+                actionId: "walk-lip",
+                actionType: "walk_waypoints",
+                status: "completed",
+                sdkOutcome: "returned",
+                observedOutcome: "confirmed",
+                stopReason: null,
+                expectedEffects: [],
+                observedEffects: [],
+                effectsKnown: true,
+                attribution: "exact_target_effect",
+                evidenceRefs: [],
+                resourceChanges: [],
+                summary: "stepped up",
+              } as never;
+            },
+            mineCell: async (req) => {
+              world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+              return {
+                actionId: "mine-lip",
+                actionType: "mine_cell",
+                status: "completed",
+                sdkOutcome: "returned",
+                observedOutcome: "confirmed",
+                stopReason: null,
+                expectedEffects: [],
+                observedEffects: [],
+                effectsKnown: true,
+                attribution: "exact_target_effect",
+                evidenceRefs: [],
+                resourceChanges: [],
+                summary: "mined",
+              } as never;
+            },
+          },
+        },
+      });
+
+      const res = await caps.excavate({
+        direction: "S",
+        mode: "stairs_up",
+        length: 1,
+        authorization: { edit: true, maxActions: 8 },
+      });
+      assert.equal(res.status, tc.expectedStatus, res.summary);
+      assert.deepEqual(res.startCell, tc.expectedStartCell, res.summary);
+    });
   }
 });

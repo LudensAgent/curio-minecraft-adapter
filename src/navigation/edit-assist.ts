@@ -403,12 +403,9 @@ export async function attemptAuthorizedLocalEdit(input: {
       box.maxX <= 0.2 || box.minX >= 0.8 || box.maxZ <= 0.2 || box.minZ >= 0.8
     );
   };
-  if (!passable(feetFact.block, feetFact)) {
-    digTargets.push({ pos: toFeet, block: feetFact.block });
-  }
-  if (!passable(headFact.block, headFact)) {
-    digTargets.push({ pos: toHead, block: headFact.block });
-  }
+  // Clear overhead step-up headroom (fx, fy + 2, fz) before (tx, fy + 2, tz):
+  // in a 2-high tunnel, the ray from eye height fy + 1.62 to toHead crosses
+  // y = fy + 2 inside (fx, fy + 2, fz) and would fail with target_occluded.
   if (
     stepUpHead !== null &&
     stepUpFact?.block !== null &&
@@ -416,6 +413,12 @@ export async function attemptAuthorizedLocalEdit(input: {
     !passable(stepUpFact.block, stepUpFact)
   ) {
     digTargets.push({ pos: stepUpHead, block: stepUpFact.block });
+  }
+  if (!passable(feetFact.block, feetFact)) {
+    digTargets.push({ pos: toFeet, block: feetFact.block });
+  }
+  if (!passable(headFact.block, headFact)) {
+    digTargets.push({ pos: toHead, block: headFact.block });
   }
 
   // 2. Check if floor needs bridging.

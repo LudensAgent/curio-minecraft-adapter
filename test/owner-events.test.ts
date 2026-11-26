@@ -918,3 +918,75 @@ test("1-based minecraft-data sound registry corrects 0-based sound_effect IDs fo
   ]);
   assert.equal(zeroBased.fuseEvents.length, 0);
 });
+
+test("respawn resets retained entity.metadata[1] air_supply after drowning so post-respawn snapshots do not stay stuck at 0/20", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  const initialized = adapter.initialize();
+  const bot = transport.bots[0];
+  const metadata: unknown[] = [0, 300];
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    oxygenLevel: 20,
+    entity: {
+      id: 1,
+      position: { x: -80.5, y: 35, z: 209.5 },
+      eyeHeight: 1.62,
+      onGround: true,
+      metadata,
+    },
+  });
+  bot.emit("spawn");
+  await initialized;
+
+  // Drown: server updates slot 1 (air_supply) to -20 and oxygenLevel to 0, then player dies.
+  metadata[1] = -20;
+  Object.assign(bot, { health: 0, oxygenLevel: 0 });
+  bot.emit("death");
+
+  const drownDeath = source.events.find((e) => e.facts.type === "player.death");
+  assert.equal(drownDeath?.facts.type === "player.death" ? drownDeath.facts.oxygen : null, 0);
+
+  // Respawn on dry land: server creates a fresh ServerPlayer at default airSupply=300
+  // and omits unchanged default slot 1 from entity_metadata packets.
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    entity: {
+      ...(bot.entity as Record<string, unknown>),
+      position: { x: -80.5, y: 72, z: 142.5 },
+      metadata,
+    },
+  });
+  bot.emit("respawn");
+
+  const snap = adapter.captureSnapshot();
+  const oxyObs = snap.observations.find((o) => o.key === "self.oxygen");
+  const statusObs = snap.observations.find((o) => o.key === "self.status_summary");
+  assert.equal(
+    oxyObs?.value?.type === "number" ? oxyObs.value.value : null,
+    20,
+    "self.oxygen must reset to 20/20 after respawn without needing eye submersion"
+  );
+  assert.match(
+    statusObs?.value?.type === "string" ? statusObs.value.value : "",
+    /oxygen=20\/20/
+  );
+
+  // Subsequent dry-land health damage (e.g. in_wall) must not report stale oxygen 0/20.
+  Object.assign(bot, { health: 18 });
+  bot.emit("health");
+  const healthEvents = source.events.filter((e) => e.facts.type === "player.health_changed");
+  const lastHealthEvent = healthEvents[healthEvents.length - 1];
+  assert.equal(
+    lastHealthEvent?.facts.type === "player.health_changed" ? lastHealthEvent.facts.oxygen : undefined,
+    undefined
+  );
+
+  const closing = adapter.shutdown();
+  bot.emit("end");
+  await closing;
+});

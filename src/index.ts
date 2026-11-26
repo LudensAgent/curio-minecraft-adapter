@@ -667,6 +667,32 @@ function normalizedOxygenOf(bot: unknown): number | null {
   return readOwnOxygenLevel(bot);
 }
 
+/**
+ * Resets Mineflayer's retained oxygen state on respawn.
+ *
+ * Upstream `mineflayer/lib/plugins/entities.js` reuses the same `bot.entity`
+ * instance across death/respawn without clearing `entity.metadata[1]`
+ * (`air_supply`), while the Minecraft server's respawned `ServerPlayer` starts
+ * at the clean default `airSupply = 300` and omits unchanged default metadata
+ * entries until the player's eyes submerge again. Without resetting slot 1,
+ * drowning once permanently locks post-respawn oxygen readings at `0/20`.
+ */
+function resetRespawnOxygen(bot: unknown): void {
+  const botRecord = recordOrNull(bot);
+  if (botRecord === null) return;
+  if (typeof botRecord.oxygenLevel === "number") {
+    botRecord.oxygenLevel = 20;
+  }
+  const entity = recordOrNull(botRecord.entity);
+  if (
+    entity !== null &&
+    Array.isArray(entity.metadata) &&
+    entity.metadata[1] !== undefined
+  ) {
+    entity.metadata[1] = 300;
+  }
+}
+
 function describeReason(reason: unknown): string {
   if (typeof reason === "string") return reason;
   if (reason instanceof Error) return `${reason.name}: ${reason.message}`;
@@ -1471,8 +1497,10 @@ export function createMinecraftAdapter(
           ownerEventSource.record(buildDeathFacts());
         },
         respawn: () => {
-          if (!isActive(connection) || state !== "ready") return;
-          lastOxygen = null;
+          if (!isActive(connection)) return;
+          resetRespawnOxygen(bot);
+          if (state !== "ready") return;
+          lastOxygen = normalizedOxygenOf(bot);
           lastHurtSource = null;
           lastHurtAt = 0;
           clearProximityTracking();

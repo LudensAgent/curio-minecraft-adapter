@@ -980,7 +980,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
   assert.equal(directFluid.applied, false);
   assert.match(directFluid.diagnostic ?? "", /fluid/i);
 
-  // Step-up headroom dig (3 blocks: feet, head, stepUpHead at (0,66,0))
+  // Step-up headroom dig (3 blocks: stepUpHead (0,66,0) first to avoid eye->toHead occlusion, then feet (1,65,0), then head (1,66,0))
   const stepUpBoundary = { ...boundary, kind: "step" as const, to: { x: 1.5, y: 65, z: 0.5 } };
   const stepUpWorld = new Map([
     ["1,64,0", "stone"],
@@ -988,7 +988,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     ["1,66,0", "stone"],
     ["0,66,0", "stone"],
   ]);
-  const stepUpRes = makeBody(stepUpWorld);
+  const stepUpRes = makeBody(new Map(stepUpWorld));
   const stepUpOut = await attemptAuthorizedLocalEdit({
     body: stepUpRes.body,
     snapshot: makeSnapshot(feet),
@@ -999,6 +999,42 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
   });
   assert.equal(stepUpOut.applied, true);
   assert.equal(stepUpOut.editsSpent, 3);
+  assert.deepEqual(stepUpRes.mined, [
+    { x: 0, y: 66, z: 0 },
+    { x: 1, y: 65, z: 0 },
+    { x: 1, y: 66, z: 0 },
+  ]);
+
+  // 2-high tunnel occlusion enforcement: mining toHead (1,66,0) fails with target_occluded
+  // if overhead stepUpHead (0,66,0) has not been cleared first.
+  const occWorld = new Map(stepUpWorld);
+  const occBody = {
+    readBlocks: makeBody(occWorld).body.readBlocks,
+    actions: {
+      mineCell: async (req: { position: { x: number; y: number; z: number } }) => {
+        if (
+          req.position.x === 1 &&
+          req.position.y === 66 &&
+          req.position.z === 0 &&
+          occWorld.get("0,66,0") !== "air"
+        ) {
+          return makeActionReceipt("mine_cell", "failed", "target_occluded");
+        }
+        occWorld.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+        return makeActionReceipt("mine_cell", "completed", "mined");
+      },
+    },
+  } as unknown as MinecraftNavigationBody;
+  const occOut = await attemptAuthorizedLocalEdit({
+    body: occBody,
+    snapshot: makeSnapshot(feet),
+    feet,
+    boundary: stepUpBoundary,
+    auth: authDig,
+    remainingEdits: 4,
+  });
+  assert.equal(occOut.applied, true, occOut.diagnostic ?? undefined);
+  assert.equal(occOut.editsSpent, 3);
 
   // Failed mineCell reports honestly
   const failMineOut = await attemptAuthorizedLocalEdit({
@@ -1155,6 +1191,7 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
 
     const baseBody = createFakeBody({
       position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => (world.get(`${x},${y},${z}`) ?? "air") !== "air",
     });
     let mineCalls = 0;
     let placeCalls = 0;
@@ -1487,6 +1524,63 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
       });
       assert.equal(env.counts().mineCalls, 2, res.summary);
       assert.match(res.summary, /edits=2/, res.summary);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+
+  // G. 2-high tunnel step-up climb (inv#723 / inv#740 regression): mines overhead (fx,fy+2,fz)
+  //    before (tx,fy+2,tz) so eye->toHead raycast is not occluded by the 2-high ceiling.
+  {
+    const stepUpTunnel = new Map<string, string>();
+    for (let x = -1; x <= 4; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 63; y <= 67; y += 1) {
+          stepUpTunnel.set(`${x},${y},${z}`, "stone");
+        }
+      }
+    }
+    // 2-high tunnel cell at (0,64..65,0); target standable platform at (1,65..66,0) behind solid rock.
+    stepUpTunnel.set("0,64,0", "air");
+    stepUpTunnel.set("0,65,0", "air");
+    stepUpTunnel.set("2,65,0", "air");
+    stepUpTunnel.set("2,66,0", "air");
+    const env = await makeWorldNav(stepUpTunnel);
+    const origMine = env.body.actions.mineCell!;
+    const minedOrder: string[] = [];
+    const strictBody: MinecraftNavigationBody = {
+      ...env.body,
+      actions: {
+        ...env.body.actions,
+        mineCell: async (req) => {
+          const key = `${req.position.x},${req.position.y},${req.position.z}`;
+          minedOrder.push(key);
+          // If (1,66,0) is attempted while overhead (0,66,0) is still solid, fail with target_occluded.
+          if (key === "1,66,0" && !minedOrder.includes("0,66,0")) {
+            return makeActionReceipt("mine_cell", "failed", "target_occluded");
+          }
+          return origMine(req);
+        },
+      },
+    };
+    const strictNav = createMinecraftNavigation({
+      body: strictBody,
+      spatial: env.harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    try {
+      const res = await strictNav.travelTo({
+        delegationId: "two-high-step-up-climb",
+        target: { kind: "cell", position: { x: 2, y: 65, z: 0 } },
+        arrival: { kind: "exact" },
+        editAuthorization: {
+          dig: true,
+          maxEdits: 6,
+          tool: { item: "stone_pickaxe" },
+        },
+      });
+      assert.equal(res.status, "ARRIVED", res.summary);
+      assert.deepEqual(minedOrder, ["0,66,0", "1,65,0", "1,66,0"]);
     } finally {
       await env.harness.dispose();
     }

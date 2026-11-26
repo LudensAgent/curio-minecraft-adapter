@@ -4350,4 +4350,164 @@ test("per-search slice timeout maps to search_budget instead of false maxWallTim
     assert.equal(authorized.status, "ARRIVED", authorized.summary);
     assert.ok(minedCells.includes("1,52,0") && minedCells.includes("1,53,0"), JSON.stringify(minedCells));
   });
+
+  await t.test("stair-lip overhang centers onto the straddled supporting tread without editAuthorization and rejects unsupported/wall cells", async () => {
+    // Reproduces curio-test-01-0145 (-80.64, 26, 202.90): body AABB (+0.30 -> 203.20)
+    // rests on stair tread (-81, 25, 203)=stone while (-81, 25, 202)=air and (-81, 28, 202)=andesite.
+    const blockAt = (x: number, y: number, z: number): string => {
+      if (x !== -81) return "stone";
+      if (z === 202) return y <= 24 || y >= 28 ? "stone" : "air";
+      if (z === 203) return y <= 25 || y >= 29 ? "stone" : "air";
+      if (z === 204) return y <= 26 || y >= 30 ? "stone" : "air";
+      return "stone";
+    };
+    const body = createFakeBody({
+      position: { x: -80.64, y: 26, z: 202.9 },
+      solid: (x, y, z) => blockAt(x, y, z) !== "air",
+    });
+    let mined = 0;
+    body.actions.mineCell = async () => {
+      mined += 1;
+      return receipt("completed", null, "mine_cell");
+    };
+    const spatial = createScriptedSpatial();
+    spatial.setVerify((req) => {
+      // Walking to unsupported (-80.5, 26, 202.5) fails; walking onto (-80.5, 26, 203.5) is OPEN.
+      if (req.kind === "walk") {
+        if (Math.floor(req.to.x) !== -81) return openVerdict("BLOCKED");
+        const supZ = Math.floor(req.to.z);
+        return blockAt(-81, Math.floor(req.to.y) - 1, supZ) === "stone" &&
+          blockAt(-81, Math.floor(req.to.y), supZ) === "air"
+          ? openVerdict()
+          : openVerdict("BLOCKED");
+      }
+      if (req.kind === "step") {
+        if (Math.floor(req.to.x) !== -81 || Math.floor(req.to.z) !== 204 || Math.round(req.to.y) !== 27) {
+          return openVerdict("BLOCKED");
+        }
+        // From z=202.90, back of 0.6m hitbox (202.60) clips (-81, 28, 202) ceiling; from z=203.50 it is OPEN.
+        return req.from.z - 0.3 < 203 ? openVerdict("BLOCKED") : openVerdict();
+      }
+      return openVerdict("BLOCKED");
+    });
+    spatial.setSearch((req) => {
+      if (req.body.feet.z < 203) {
+        return Object.freeze({
+          ...searchStatus("NO_PATH_IN_MEMORY"),
+          reason: "collision with stone at (-80, 26, 202)",
+          from: req.body.feet,
+          target: req.target,
+          boundaries: Object.freeze([
+            {
+              from: req.body.feet,
+              to: { x: -79.64, y: 26, z: 202.9 },
+              status: "BLOCKED" as const,
+              reason: "collision with stone at (-80, 26, 202)",
+            },
+          ]),
+        });
+      }
+      return routeFrom(
+        req.body.feet,
+        [transition("step", req.body.feet, { x: -80.5, y: 27, z: 204.5 })],
+        req.target
+      );
+    });
+
+    const climbed = await navigationFor(body, spatial).travelTo({
+      delegationId: "stair-lip-overhang-climb",
+      target: { kind: "feet", position: { x: -80.5, y: 27, z: 204.5 } },
+      arrival: { kind: "near", radius: 0.6, metric: "3d" },
+    });
+    assert.equal(climbed.status, "ARRIVED", climbed.summary);
+    assert.equal(mined, 0, "must never dig without editAuthorization");
+    assert.ok(
+      climbed.diagnostics.some((d) => d.includes("centered in cell (-81,26,203)")),
+      climbed.diagnostics.join("\n")
+    );
+
+    // Replan-after-step-miss on stair lip: when a step segment deviates back onto
+    // (-80.64, 26, 202.90), inline replan centering skips unsupported (-80.5, 26, 202.5)
+    // and centers onto (-80.5, 26, 203.5).
+    let stepAttempts = 0;
+    const missBody = createFakeBody({
+      position: { x: -80.64, y: 26, z: 202.9 },
+      solid: (x, y, z) => blockAt(x, y, z) !== "air",
+    });
+    const origPressKeys = missBody.actions.pressKeys;
+    missBody.actions.pressKeys = async (req) => {
+      if (req.keys.jump === true) {
+        stepAttempts += 1;
+        if (stepAttempts === 1) {
+          return receipt("completed", null, "press_keys");
+        }
+      }
+      return origPressKeys(req);
+    };
+    const missSpatial = createScriptedSpatial();
+    missSpatial.setVerify((req) => {
+      if (req.kind === "walk") {
+        const supZ = Math.floor(req.to.z);
+        return Math.floor(req.to.x) === -81 && blockAt(-81, 25, supZ) === "stone"
+          ? openVerdict()
+          : openVerdict("BLOCKED");
+      }
+      return openVerdict();
+    });
+    missSpatial.setSearch((req) =>
+      routeFrom(
+        req.body.feet,
+        [transition("step", req.body.feet, { x: req.body.feet.x, y: 27, z: req.body.feet.z + 1 })],
+        req.target
+      )
+    );
+    const missRes = await navigationFor(missBody, missSpatial).travelTo({
+      delegationId: "stair-lip-step-miss-replan",
+      target: { kind: "feet", position: { x: -80.5, y: 27, z: 204.5 } },
+      arrival: { kind: "near", radius: 0.6, metric: "3d" },
+    });
+    assert.equal(missRes.status, "ARRIVED", missRes.summary);
+    assert.ok(stepAttempts >= 2);
+
+    // Negative safety: when the straddled neighbour is a solid wall (-80,26,202) or pit, never center into it.
+    const wallBody = createFakeBody({
+      position: { x: -80.25, y: 26, z: 202.5 },
+      solid: (x, y, z) => blockAt(x, y, z) !== "air",
+    });
+    const wallSpatial = createScriptedSpatial();
+    wallSpatial.setVerify(() => openVerdict("BLOCKED"));
+    wallSpatial.setSearch(() => ({ ...searchStatus("NO_PATH_IN_MEMORY"), reason: "blocked" }));
+    const wallRes = await navigationFor(wallBody, wallSpatial).travelTo({
+      delegationId: "stair-lip-wall-negative",
+      target: { kind: "feet", position: { x: -78.5, y: 27, z: 202.5 } },
+      arrival: { kind: "near", radius: 0.6, metric: "3d" },
+    });
+    assert.equal(wallRes.status, "NO_PATH", wallRes.summary);
+    assert.equal(wallRes.segments.length, 0);
+
+    // Regression for post-executePlan stop: if centering in primary cell stops with
+    // non-null stopReason, must return false immediately without dispatching a second
+    // centering move on the straddled cell using stale `feet`.
+    let centerWalkCalls = 0;
+    const stopBody = createFakeBody({
+      position: { x: -80.64, y: 26, z: 202.9 },
+      solid: () => true,
+    });
+    stopBody.actions.walkWaypoints = async () => {
+      centerWalkCalls += 1;
+      return receipt("failed", "blocked", "walk_waypoints");
+    };
+    const stopSpatial = createScriptedSpatial();
+    stopSpatial.setVerify((req) =>
+      req.from.z === 202.9 && req.kind === "step" ? openVerdict("BLOCKED") : openVerdict()
+    );
+    stopSpatial.setSearch(() => ({ ...searchStatus("NO_PATH_IN_MEMORY"), reason: "blocked" }));
+    const stopRes = await navigationFor(stopBody, stopSpatial).travelTo({
+      delegationId: "stair-lip-stop-no-fallthrough",
+      target: { kind: "feet", position: { x: -80.5, y: 27, z: 204.5 } },
+      arrival: { kind: "near", radius: 0.6, metric: "3d" },
+    });
+    assert.equal(stopRes.status, "NO_PATH", stopRes.summary);
+    assert.equal(centerWalkCalls, 1, "must not dispatch a second centering move from stale feet");
+  });
 });

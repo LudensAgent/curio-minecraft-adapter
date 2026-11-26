@@ -2604,10 +2604,11 @@ export function captureMinecraftSnapshot(
       const baseX = Math.floor(position.x);
       const baseZ = Math.floor(position.z);
       // Sample down to dy = -5 (land-search default maxDrop=4 plus the support
-      // block beneath it) so columnSurfaces never hits an unobserved gap at
-      // ledges, tree canopies, cliffs, caves, or descending staircases.
+      // block beneath it) and up to dy = +5 when sampleRadius >= 4 (4 ascending
+      // stair steps plus head/step-up clearance) so neither columnSurfaces nor
+      // upward staircase stances hit dangling UNKNOWN headroom gaps.
       const dyMin = -5;
-      const dyMax = sampleRadius >= 3 ? 3 : 2;
+      const dyMax = sampleRadius >= 4 ? 5 : sampleRadius >= 3 ? 4 : 2;
       const minX = baseX - sampleRadius;
       const maxX = baseX + sampleRadius;
       const minY = feetY + dyMin;

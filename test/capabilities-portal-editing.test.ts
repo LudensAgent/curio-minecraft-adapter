@@ -1135,7 +1135,47 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
         return "stone";
       },
       expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
-      expectUndercutNote: true,
+      expectUndercutNote: "note: step 1 mined stair support at (0,64,1), leaving a >=2-block drop from (0,66,2)",
+      length: 1,
+    },
+    {
+      name: "tunnel into bottom of ascending staircase (length 1) notes 2-block stair undercut",
+      mode: "tunnel" as const,
+      direction: "N" as const,
+      blocks: (x: number, y: number, z: number) => {
+        if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
+        if (x === 0 && z === -1 && (y === 65 || y === 66 || y === 67)) return "air";
+        if (x === 0 && z === -2 && (y === 66 || y === 67 || y === 68)) return "air";
+        return "stone";
+      },
+      expectedSnippet: "tunnel step(s) N",
+      expectUndercutNote: "note: step 1 mined stair support at (0,64,-1), leaving a >=2-block drop from (0,66,-2)",
+      length: 1,
+    },
+    {
+      name: "tunnel into bottom of ascending staircase (length 2) notes deeper step-2 stair undercut",
+      mode: "tunnel" as const,
+      direction: "N" as const,
+      blocks: (x: number, y: number, z: number) => {
+        if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
+        if (x === 0 && z === -1 && (y === 65 || y === 66 || y === 67)) return "air";
+        if (x === 0 && z === -2 && (y === 66 || y === 67 || y === 68)) return "air";
+        if (x === 0 && z === -3 && (y === 67 || y === 68 || y === 69)) return "air";
+        return "stone";
+      },
+      expectedSnippet: "tunnel step(s) N",
+      expectUndercutNote: "note: step 2 mined stair support at (0,65,-2), leaving a >=2-block drop from (0,67,-3)",
+      length: 2,
+    },
+    {
+      name: "normal solid-ceiling tunnel emits no stair undercut warning",
+      mode: "tunnel" as const,
+      direction: "N" as const,
+      blocks: (x: number, y: number, z: number) =>
+        x === 0 && z === 0 && (y === 64 || y === 65) ? "air" : "stone",
+      expectedSnippet: "tunnel step(s) N",
+      expectUndercutNote: null,
+      length: 2,
     },
   ]) {
     await t.test(tc.name, async () => {
@@ -1148,18 +1188,18 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
       const res = await capabilities(body).excavate({
         direction: tc.direction,
         mode: tc.mode,
-        length: 1,
+        length: tc.length ?? 1,
         authorization: { edit: true, maxActions: 12 },
         tool: { item: "iron_pickaxe", inventorySlot: 36 },
       });
       assert.equal(res.status, "completed", res.summary);
       assert.equal(res.mode, tc.mode);
       assert.ok(res.summary.includes(tc.expectedSnippet), res.summary);
-      assert.equal(
-        res.summary.includes("note: step 1 mined stair support at (0,64,1), leaving a >=2-block drop from (0,66,2)"),
-        tc.expectUndercutNote,
-        res.summary
-      );
+      if (typeof tc.expectUndercutNote !== "string") {
+        assert.doesNotMatch(res.summary, /mined stair support/, res.summary);
+      } else {
+        assert.ok(res.summary.includes(tc.expectUndercutNote), res.summary);
+      }
     });
   }
 });

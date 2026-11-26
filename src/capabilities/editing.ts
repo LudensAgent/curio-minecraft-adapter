@@ -490,11 +490,71 @@ export async function excavate(
         startCell: null, planned: length, lastBlock: null,
       }, before);
     }
-    const startCell: MinecraftBlockPosition = {
-      x: Math.floor(start.x),
-      y: Math.floor(start.y + 0.05),
-      z: Math.floor(start.z),
+    const rawCellX = Math.floor(start.x);
+    const startY = Math.floor(start.y + 0.05);
+    const rawCellZ = Math.floor(start.z);
+    const startXs =
+      start.x - 0.3 < rawCellX
+        ? [rawCellX, rawCellX - 1]
+        : start.x + 0.3 > rawCellX + 1
+          ? [rawCellX, rawCellX + 1]
+          : [rawCellX];
+    const startZs =
+      start.z - 0.3 < rawCellZ
+        ? [rawCellZ, rawCellZ - 1]
+        : start.z + 0.3 > rawCellZ + 1
+          ? [rawCellZ, rawCellZ + 1]
+          : [rawCellZ];
+    let startCell: MinecraftBlockPosition = {
+      x: rawCellX,
+      y: startY,
+      z: rawCellZ,
     };
+    if (startXs.length > 1 || startZs.length > 1) {
+      const straddled: Array<{ readonly x: number; readonly z: number }> = [];
+      for (const sx of startXs) {
+        for (const sz of startZs) {
+          if (sx === rawCellX && sz === rawCellZ) continue;
+          straddled.push({ x: sx, z: sz });
+        }
+      }
+      straddled.sort(
+        (a, b) =>
+          Math.hypot(start.x - (a.x + 0.5), start.z - (a.z + 0.5)) -
+          Math.hypot(start.x - (b.x + 0.5), start.z - (b.z + 0.5))
+      );
+      const probeCells: MinecraftBlockPosition[] = [
+        { x: rawCellX, y: startY - 1, z: rawCellZ },
+      ];
+      for (const cand of straddled) {
+        probeCells.push(
+          { x: cand.x, y: startY - 1, z: cand.z },
+          { x: cand.x, y: startY, z: cand.z },
+          { x: cand.x, y: startY + 1, z: cand.z }
+        );
+      }
+      const probeFacts = deps.body.readBlocks(probeCells).facts;
+      const rawSupport = probeFacts[0];
+      if (rawSupport?.status === "observed" && !isSupportBlock(rawSupport)) {
+        for (let i = 0; i < straddled.length; i += 1) {
+          const cand = straddled[i]!;
+          const supFact = probeFacts[1 + i * 3];
+          const feetFact = probeFacts[2 + i * 3];
+          const headFact = probeFacts[3 + i * 3];
+          if (
+            supFact !== undefined &&
+            feetFact !== undefined &&
+            headFact !== undefined &&
+            isSupportBlock(supFact) &&
+            isPassableBlock(feetFact) &&
+            isPassableBlock(headFact)
+          ) {
+            startCell = { x: cand.x, y: startY, z: cand.z };
+            break;
+          }
+        }
+      }
+    }
     let lastBlock: string | null = null;
     let stepSnapshot: MinecraftObservationSnapshot | null = before;
     let floorBlocksPlaced = 0;
@@ -606,6 +666,50 @@ export async function excavate(
           isPassableBlock(upperFacts[2]!)
         ) {
           undercutNote = `; note: step 1 mined stair support at (${cell.x},${cell.y + 1},${cell.z}), leaving a >=2-block drop from (${upperStepFloor.x},${upperStepFloor.y + 1},${upperStepFloor.z})`;
+        }
+      } else if (
+        request.mode === "tunnel" &&
+        ceilingFact.status === "observed" &&
+        isPassableBlock(ceilingFact)
+      ) {
+        const nx = Math.floor(cell.x + unit.x);
+        const nz = Math.floor(cell.z + unit.z);
+        if (isSupportBlock(columnFacts[0]!)) {
+          const upperFloor = { x: nx, y: cell.y + 2, z: nz };
+          const stairFacts = deps.body.readBlocks([
+            { x: cell.x, y: cell.y + 3, z: cell.z },
+            upperFloor,
+            { ...upperFloor, y: upperFloor.y + 1 },
+            { ...upperFloor, y: upperFloor.y + 2 },
+          ]).facts;
+          if (
+            stairFacts.length === 4 &&
+            isPassableBlock(stairFacts[0]!) &&
+            isSupportBlock(stairFacts[1]!) &&
+            isPassableBlock(stairFacts[2]!) &&
+            isPassableBlock(stairFacts[3]!)
+          ) {
+            undercutNote = `; note: step ${step} mined stair support at (${cell.x},${cell.y + 1},${cell.z}), leaving a >=2-block drop from (${upperFloor.x},${upperFloor.y + 1},${upperFloor.z})`;
+          }
+        } else if (
+          step === 1 &&
+          isPassableBlock(columnFacts[0]!) &&
+          isSupportBlock(columnFacts[1]!)
+        ) {
+          const upperFloor = { x: nx, y: cell.y + 1, z: nz };
+          const stairFacts = deps.body.readBlocks([
+            upperFloor,
+            { ...upperFloor, y: upperFloor.y + 1 },
+            { ...upperFloor, y: upperFloor.y + 2 },
+          ]).facts;
+          if (
+            stairFacts.length === 3 &&
+            isSupportBlock(stairFacts[0]!) &&
+            isPassableBlock(stairFacts[1]!) &&
+            isPassableBlock(stairFacts[2]!)
+          ) {
+            undercutNote = `; note: step 1 mined stair support at (${cell.x},${cell.y},${cell.z}), leaving a >=2-block drop from (${upperFloor.x},${upperFloor.y + 1},${upperFloor.z})`;
+          }
         }
       }
       for (let i = 0; i < columnFacts.length; i += 1) {
