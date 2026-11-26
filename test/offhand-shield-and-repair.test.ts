@@ -298,6 +298,60 @@ test("snapshot self.held_item_summary and inventory.summary explicitly expose of
 
 /* ----------------------------------------------------- Off-hand shield hold */
 
+test("useItemHold rejects melee weapons and digging tools before dispatch", async () => {
+  const sword = makeFakeSlot(36, "iron_sword");
+  const env = makeInventoryBot({ heldItem: sword, slots: { 36: sword } });
+  const runtime = makeRuntime(env.bot);
+  for (const item of ["iron_sword", "minecraft:iron_sword", "stone_pickaxe", "stone_axe", "iron_shovel", "wooden_hoe"]) {
+    const result = await runtime.port.useItemHold({ item, durationMs: 50 });
+    assert.equal(result.status, "rejected", item);
+    assert.equal(result.stopReason, "invalid_input", item);
+    assert.match(result.summary, /item\.equip.*entity\.hit or entity\.engage.*block\.mine/);
+  }
+  assert.deepEqual(env.activateCalls, []);
+  assert.deepEqual(env.equipCalls, []);
+  assert.equal(env.getDeactivateCalls(), 0);
+});
+
+test("useItemHold reports shield wear, health loss and the nearest hostile's direction without turning", async (t) => {
+  for (const [hand, yaw] of [["off-hand", 0], ["main", Math.PI]] as const) {
+    await t.test(hand, async () => {
+      const slot = hand === "off-hand" ? 45 : 36;
+      const shield = makeFakeSlot(slot, "shield", { durabilityUsed: 3, maxDurability: 336 });
+      const env = makeInventoryBot({ heldItem: hand === "main" ? shield : null, slots: { [slot]: shield } });
+      let turns = 0;
+      let health = 20;
+      const runtime = makeRuntime({
+        ...env.bot,
+        entity: { position: { x: 0.5, y: 64, z: 0.5 }, yaw },
+        entities: {
+          1: { name: "skeleton", type: "hostile", position: { x: 0.5, y: 64, z: -4.5 } },
+          2: { name: "zombie", type: "hostile", position: { x: 0.5, y: 64, z: 2.5 } },
+          3: { name: "cow", type: "animal", position: { x: 0.5, y: 64, z: -0.5 } },
+        },
+        look() { turns += 1; },
+        deactivateItem() {
+          env.bot.deactivateItem?.();
+          shield.durabilityUsed = 5;
+          health = 18;
+        },
+        get health() { return health; },
+      });
+      const result = await runtime.port.useItemHold({ item: "shield", hand, durationMs: 50 });
+      assert.equal(result.status, "completed", result.summary);
+      assert.match(result.summary, /held shield(?: \(off-hand\))? for \d+ms and released it/);
+      assert.match(result.summary, /shield durability -2/);
+      assert.match(result.summary, /health 20->18/);
+      if (hand === "off-hand") {
+        assert.match(result.summary, /nearest hostile zombie is behind/);
+      } else {
+        assert.doesNotMatch(result.summary, /is behind/);
+      }
+      assert.equal(turns, 0);
+    });
+  }
+});
+
 test("useItemHold raises off-hand shield via activateItem(true) without disturbing main-hand sword", async () => {
   const sword = makeFakeSlot(36, "iron_sword", { durabilityUsed: 5, maxDurability: 250 });
   const shield = makeFakeSlot(45, "shield", { durabilityUsed: 0, maxDurability: 336 });

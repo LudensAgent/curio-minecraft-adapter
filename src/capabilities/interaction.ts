@@ -44,6 +44,7 @@ import type { MinecraftCapabilityDependencies } from "./types.ts";
 import {
   entityById,
   entityMatchesName,
+  entityViews,
   feetOf,
   healthOf,
   heldItemOf,
@@ -691,12 +692,23 @@ export async function engageEntity(
       );
     }
 
-    const initialEntity = entityById(before, request.entityId);
-    if (initialEntity === null || initialEntity.position === null) {
+    const observedEntities = entityViews(before);
+    const initialEntity = observedEntities.find((entity) => entity.entityId === String(request.entityId));
+    if (initialEntity === undefined || initialEntity.position === null) {
+      const nearby = observedEntities
+        .filter((entity) => entity.position !== null)
+        .sort((left, right) => Number(right.type === "hostile") - Number(left.type === "hostile"))
+        .slice(0, 3)
+        .map(({ name, type, entityId, distance }) =>
+          `${name ?? type ?? "unknown"} id=${entityId}${distance === null ? "" : ` ${distance.toFixed(1)}m`}`
+        );
+      const nearbyDetail = nearby.length === 0
+        ? "no nearby entities currently observed"
+        : `nearby observed: ${nearby.join(", ")}`;
       return finish(
         "blocked",
         "target_not_observed",
-        `entity ${request.entityId} is not currently observed`,
+        `entity ${request.entityId} is not currently observed (${nearbyDetail})`,
         false,
         before
       );

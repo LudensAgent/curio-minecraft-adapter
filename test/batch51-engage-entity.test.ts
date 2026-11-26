@@ -313,11 +313,14 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
         entities: [
           {
             id: 99,
-            type: "mob",
+            type: "hostile",
             name: "zombie",
             position: { x: 1.5, y: 64, z: 0.5 },
             isValid: true,
           },
+          { id: 100, type: "hostile", name: "spider", position: { x: 2.5, y: 64, z: 0.5 }, isValid: true },
+          { id: 101, type: "hostile", name: "skeleton", position: { x: 3.5, y: 64, z: 0.5 }, isValid: true },
+          { id: 102, type: "animal", name: "cow", position: { x: 1, y: 64, z: 0.5 }, isValid: true },
         ],
       });
       const adapter = createActionAdapter(transport);
@@ -334,6 +337,10 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
       assert.equal(result.stopReason, "target_not_observed");
       assert.equal(result.swings, 0);
       assert.equal(
+        result.summary,
+        "entity 42 is not currently observed (nearby observed: zombie id=99 1.0m, spider id=100 2.0m, skeleton id=101 3.0m)"
+      );
+      assert.equal(
         methods(bot).includes("attack"),
         false,
         "must never attack bystander entity 99"
@@ -346,4 +353,15 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
       await adapter.shutdown();
     }
   );
+
+  await t.test("reports when the snapshot contains no nearby entities", async () => {
+    const body = createCapabilityBody({ entities: [] });
+    const result = await createMinecraftCapabilities({ body }).engageEntity({
+      delegationId: "op-engage-empty", entityId: 42,
+    });
+    assert.equal(result.stopReason, "target_not_observed");
+    assert.match(result.summary, /no nearby entities currently observed/);
+    assert.equal(result.swings, 0);
+    assert.deepEqual(body.calls, []);
+  });
 });

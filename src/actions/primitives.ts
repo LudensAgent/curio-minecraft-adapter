@@ -1608,6 +1608,8 @@ export async function executeWalkWaypoints(
   const lease = execution.acquireControls(["forward"]);
   let forwardHeld = true;
   let jumpHeld = false;
+  let backHeld = false;
+  let flushRecoveryAttempted = false;
   let reached = 0;
   let targetIndex = 0;
   let segmentStart: { x: number; y: number; z: number } = { ...start };
@@ -1811,6 +1813,11 @@ export async function executeWalkWaypoints(
         }
         break;
       }
+      if (advanced) {
+        flushRecoveryAttempted = false;
+        lastProgressAt = execution.now();
+        lastProgress = 0;
+      }
       if (stopReason !== null) break;
       if (rollingPending && targetIndex < waypoints.length) {
         // Use measured speed to stop before the verified end when the next
@@ -1926,6 +1933,16 @@ export async function executeWalkWaypoints(
         stopReason = safety;
         break;
       }
+      const progress = signedProgress(segmentStart, current, { x: segUx, z: segUz });
+      const desiredYaw = Math.atan2(-vx, -vz);
+      if (Math.abs(normalizeYaw(desiredYaw - lastLookYaw)) > 0.08) {
+        lastLookYaw = desiredYaw;
+        // Instant steering avoids Mineflayer's multi-tick smooth-look loop
+        // fighting the 25ms waypoint loop or stalling physics ticks.
+        void Promise.resolve(
+          execution.runSdk(() => Promise.resolve(bot.look?.(desiredYaw, 0, true)))
+        ).catch(() => undefined);
+      }
       // Predictive step-up jump lead: jump ~4-5 ticks before reaching the
       // target block column (or on horizontal collision) while keeping forward
       // held so the body arcs cleanly onto 1-block steps without stalling.
@@ -1938,15 +1955,52 @@ export async function executeWalkWaypoints(
         const dxBox = Math.max(tx - current.x, 0, current.x - (tx + 1));
         const dzBox = Math.max(tz - current.z, 0, current.z - (tz + 1));
         const aabbDist = Math.hypot(dxBox, dzBox);
+        if (
+          groundedNow &&
+          !flushRecoveryAttempted &&
+          aabbDist <= 0.36 &&
+          execution.now() - lastProgressAt >= 400 &&
+          progress - lastProgress < 0.02 &&
+          walkSafetyProblem(bot, current, -ux, -uz, 0.35, false, false, 0.35) === null
+        ) {
+          flushRecoveryAttempted = true;
+          holdJump(false);
+          holdForward(false);
+          const backDeadline = Math.min(execution.now() + 125, controlDeadline, execution.deadline);
+          let backedPosition = current;
+          try {
+            backHeld = true;
+            execution.runSdk(() => bot.setControlState?.("back", true));
+            while (execution.now() < backDeadline) {
+              await execution.sleep(Math.min(WAYPOINT_POLL_MS, backDeadline - execution.now()));
+              execution.checkContext();
+              const position = selfPosition(bot);
+              if (position === null) {
+                stopReason = "position_unreadable";
+                break;
+              }
+              backedPosition = position;
+              const backedDistance = (current.x - position.x) * ux + (current.z - position.z) * uz;
+              if (
+                backedDistance >= 0.18 ||
+                walkSafetyProblem(bot, position, -ux, -uz, 0.35, false, false, 0.35) !== null
+              ) break;
+            }
+          } finally {
+            bot.setControlState?.("back", false);
+            backHeld = false;
+          }
+          if (stopReason !== null) break;
+          execution.checkContext();
+          if (execution.now() < controlDeadline) holdForward(true);
+          lastProgressAt = execution.now();
+          lastProgress = signedProgress(segmentStart, backedPosition, { x: segUx, z: segUz });
+          continue;
+        }
         const jumpLead = Math.max(0.65, 0.35 + 4.5 * (lastSpeed ?? 0.215));
         holdJump(groundedNow && (aabbDist <= jumpLead || collidedHorizontally));
       } else if (jumpHeld) {
         holdJump(false);
-      }
-      const progress = signedProgress(segmentStart, current, { x: segUx, z: segUz });
-      if (advanced) {
-        lastProgressAt = execution.now();
-        lastProgress = 0;
       }
       if (execution.now() - lastProgressAt >= WAYPOINT_STALL_MS) {
         if (progress - lastProgress < 0.02) {
@@ -1955,15 +2009,6 @@ export async function executeWalkWaypoints(
         }
         lastProgress = progress;
         lastProgressAt = execution.now();
-      }
-      const desiredYaw = Math.atan2(-vx, -vz);
-      if (Math.abs(normalizeYaw(desiredYaw - lastLookYaw)) > 0.08) {
-        lastLookYaw = desiredYaw;
-        // Instant steering avoids Mineflayer's multi-tick smooth-look loop
-        // fighting the 25ms waypoint loop or stalling physics ticks.
-        void Promise.resolve(
-          execution.runSdk(() => Promise.resolve(bot.look?.(desiredYaw, 0, true)))
-        ).catch(() => undefined);
       }
     }
     if (stopReason === null) {
@@ -1988,6 +2033,13 @@ export async function executeWalkWaypoints(
     // A provider that settles after the control loop must not change the
     // receipt or append a window the body never walked.
     rollingClosed = true;
+    if (backHeld) {
+      try {
+        bot.setControlState?.("back", false);
+      } catch {
+        // Retry the back release without interrupting forward lease cleanup.
+      }
+    }
     if (jumpHeld) {
       jumpHeld = false;
       try {
@@ -2083,7 +2135,14 @@ export async function executeWalkWaypoints(
               : `(${end.x.toFixed(2)},${end.y.toFixed(2)},${end.z.toFixed(2)})`;
           const collided =
             isRecord(bot.entity) && bot.entity.isCollidedHorizontally === true;
-          return ` [start=(${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)}) end=${endStr} target=(${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}) ground=${String(endedOnGround)} collided=${String(collided)}]`;
+          let stepDetail = "";
+          if (allowStepUp && t.y > segmentStart.y + 0.35) {
+            const feet = end === null ? null : feetPositionOf(end);
+            const ceiling = feet === null ? null : blockNameAt(bot, { ...feet, y: feet.y + 3 });
+            const ahead = blockNameAt(bot, { x: Math.floor(t.x), y: Math.floor(t.y) - 1, z: Math.floor(t.z) });
+            stepDetail = `${ceiling === null ? "" : ` ceil=${ceiling}`}${ahead === null ? "" : ` ahead=${ahead}`} recovery=${flushRecoveryAttempted ? "attempted" : "skipped"}`;
+          }
+          return ` [start=(${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)}) end=${endStr} target=(${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}) ground=${String(endedOnGround)} collided=${String(collided)}${stepDetail}]`;
         })()
       : "";
   return Object.freeze({
@@ -5409,6 +5468,13 @@ export async function executeUseItemHold(
   if (typeof request.item !== "string" || request.item.length === 0) {
     reject("invalid_input", "item must be a non-empty item name");
   }
+  const bareItem = request.item.replace(/^minecraft:/, "");
+  if (/_(sword|pickaxe|axe|shovel|hoe)$/.test(bareItem)) {
+    reject(
+      "invalid_input",
+      `${request.item} is a tool or melee weapon, not a hold-use item; use item.equip to hold it and entity.hit or entity.engage to attack entities (or block.mine / block.excavate for blocks)`
+    );
+  }
   if (
     request.hand !== undefined &&
     request.hand !== "main" &&
@@ -5547,6 +5613,12 @@ export async function executeUseItemHold(
     }),
   ]);
   const foodBefore = finiteNumber(bot.food);
+  const shieldWear = () => {
+    const item = useOffHand ? readEquipmentSlot(bot, "off-hand") : bot.heldItem;
+    return isRecord(item) && item.name === "shield" ? finiteNumber(item.durabilityUsed) : null;
+  };
+  const healthBefore = bareItem === "shield" ? finiteNumber(bot.health) : null;
+  const shieldWearBefore = bareItem === "shield" ? shieldWear() : null;
   let interrupted: string | null = null;
   let sdkError: unknown = null;
   let activated = false;
@@ -5576,6 +5648,8 @@ export async function executeUseItemHold(
     }
   }
   const heldForMs = Math.max(0, execution.now() - holdStartedAt);
+  const healthAfter = bareItem === "shield" ? finiteNumber(bot.health) : null;
+  const shieldWearAfter = bareItem === "shield" ? shieldWear() : null;
   const foodAfter = finiteNumber(bot.food);
   const foodChanged =
     foodBefore !== null && foodAfter !== null && foodAfter !== foodBefore;
@@ -5636,19 +5710,18 @@ export async function executeUseItemHold(
     botRegistry !== null && isRecord(botRegistry.foodsByName)
       ? botRegistry.foodsByName
       : null;
-  const normalizedHoldItem = request.item.replace(/^minecraft:/, "");
   const isConsumableItem =
-    CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(normalizedHoldItem) ||
-    normalizedHoldItem.endsWith("_potion") ||
+    CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(bareItem) ||
+    bareItem.endsWith("_potion") ||
     (foodsByName !== null &&
-      Object.prototype.hasOwnProperty.call(foodsByName, normalizedHoldItem));
+      Object.prototype.hasOwnProperty.call(foodsByName, bareItem));
   const nonEdibleNotice =
     status === "completed" &&
     inventoryKnown &&
     !itemConsumed &&
     !foodChanged &&
     !isConsumableItem &&
-    !NON_CONSUMABLE_HOLD_TOOLS.has(normalizedHoldItem)
+    !NON_CONSUMABLE_HOLD_TOOLS.has(bareItem)
       ? `no consumption or food change observed; ${request.item} is not a directly edible food/drink item`
       : null;
   const consumptionNote =
@@ -5660,6 +5733,41 @@ export async function executeUseItemHold(
       : nonEdibleNotice !== null
         ? ` (${nonEdibleNotice})`
         : "";
+  const shieldNotes: string[] = [];
+  if (status === "completed" && bareItem === "shield") {
+    if (shieldWearBefore !== null && shieldWearAfter !== null && shieldWearAfter > shieldWearBefore) {
+      shieldNotes.push(`shield durability -${shieldWearAfter - shieldWearBefore}`);
+    }
+    if (healthBefore !== null && healthAfter !== null && healthAfter < healthBefore) {
+      shieldNotes.push(`health ${healthBefore}->${healthAfter}`);
+    }
+    const feet = selfPosition(bot);
+    const yaw = isRecord(bot.entity) ? finiteNumber(bot.entity.yaw) : null;
+    if (feet !== null && yaw !== null && isRecord(bot.entities)) {
+      let nearest: { name: string; distance: number; dot: number; hostile: boolean } | null = null;
+      const forwardX = -Math.sin(yaw);
+      const forwardZ = -Math.cos(yaw);
+      for (const entity of Object.values(bot.entities)) {
+        if (!isRecord(entity) || entity === bot.entity || entity.isValid === false) continue;
+        const hostile = entity.type === "hostile" || entity.kind === "Hostile mobs";
+        if (!hostile && entity.type !== "mob") continue;
+        const position = vec3Of(entity.position);
+        if (position === null) continue;
+        const separation = distance(feet, position);
+        if (separation > 6 || (nearest !== null && separation >= nearest.distance)) continue;
+        nearest = {
+          name: entityNameOf(entity) ?? "unknown",
+          distance: separation,
+          dot: forwardX * (position.x - feet.x) + forwardZ * (position.z - feet.z),
+          hostile,
+        };
+      }
+      if (nearest !== null && nearest.dot < 0) {
+        shieldNotes.push(`note: nearest ${nearest.hostile ? "hostile" : "mob"} ${nearest.name} is behind your facing direction — shield only blocks attacks from the front`);
+      }
+    }
+  }
+  const shieldNote = shieldNotes.length === 0 ? "" : `; ${shieldNotes.join("; ")}`;
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -5704,7 +5812,7 @@ export async function executeUseItemHold(
             : undefined,
     summary:
       status === "completed"
-        ? `use_item_hold held ${request.item}${useOffHand ? " (off-hand)" : ""} for ${heldForMs}ms and released it${consumptionNote}`
+        ? `use_item_hold held ${request.item}${useOffHand ? " (off-hand)" : ""} for ${heldForMs}ms and released it${consumptionNote}${shieldNote}`
         : `use_item_hold ${request.item}${useOffHand ? " (off-hand)" : ""} ended as ${status}`,
   });
 }

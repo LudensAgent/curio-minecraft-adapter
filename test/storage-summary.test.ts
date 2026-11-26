@@ -168,7 +168,28 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   assert.match(obs.summary, /overworld, 3 containers: 2 non-empty, 1 empty/);
   assert.match(obs.summary, /2 from prior session/);
   assert.match(obs.summary, /\+1 other-dim/);
-  assert.match(obs.summary, /cobblestone x64, raw_iron x4/);
+  const storageCases = [
+    { label: "verified only", facts: [facts[1]!], items: "cobblestone x64, raw_iron x1" },
+    {
+      label: "mixed provenance",
+      facts,
+      items: "verified: cobblestone x64, raw_iron x1; unverified (prior_session/stale, re-open to confirm): raw_iron x3",
+    },
+    {
+      label: "prior session only",
+      facts: [facts[0]!],
+      items: "verified: none; unverified (prior_session/stale, re-open to confirm): raw_iron x3",
+    },
+    {
+      label: "stale current session",
+      facts: [{ ...facts[1]!, stale: true }],
+      items: "verified: none; unverified (prior_session/stale, re-open to confirm): cobblestone x64, raw_iron x1",
+    },
+  ];
+  for (const entry of storageCases) {
+    const summary = formatRememberedStorageObservation(entry.facts, "overworld")?.summary;
+    assert.ok(summary?.includes(`): ${entry.items} (call inventory.find_item`), `${entry.label}: ${summary}`);
+  }
   assert.doesNotMatch(obs.summary, /diamond/);
   assert.match(obs.summary, /item="\*"/);
 
@@ -177,6 +198,7 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   assert.ok(emptyObs !== null);
   assert.match(emptyObs.summary, /1 containers: 0 non-empty, 1 empty/);
   assert.match(emptyObs.summary, /1 from prior session/);
+  assert.match(emptyObs.summary, /no stored items recorded/);
 
   // >16 distinct items truncate cleanly.
   const manySlots = Array.from({ length: 18 }, (_, i) =>
@@ -190,7 +212,7 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   assert.match(cappedObs.summary, /\+2 more item type\(s\)/);
 });
 
-test("findItem supports wildcard '*' and 'all' with per-container breakdowns and prior-session labels", async () => {
+test("findItem reports wildcard breakdowns and bases request sufficiency on verified counts", async () => {
   const containerFacts: MinecraftContainerFact[] = [
     makeContainerFact({
       blockName: "furnace",
@@ -206,7 +228,7 @@ test("findItem supports wildcard '*' and 'all' with per-container breakdowns and
       observedAt: 12_000,
       stale: false,
       fromPriorSession: false,
-      slots: [windowSlot(0, "copper_ingot", 38)],
+      slots: [windowSlot(0, "copper_ingot", 38), windowSlot(1, "torch", 2)],
     }),
     makeContainerFact({
       blockName: "chest",
@@ -216,6 +238,11 @@ test("findItem supports wildcard '*' and 'all' with per-container breakdowns and
       fromPriorSession: false,
       confirmedEmpty: true,
       slots: [],
+    }),
+    makeContainerFact({
+      position: { x: 10, y: 64, z: 0 },
+      stale: true,
+      slots: [windowSlot(0, "copper_ingot", 2)],
     }),
   ];
 
@@ -307,8 +334,9 @@ test("findItem supports wildcard '*' and 'all' with per-container breakdowns and
     const res = await findItem(deps, { item: wildcard });
     assert.equal(res.status, "completed", wildcard);
     assert.equal(res.backpackCount, 8, wildcard);
-    assert.equal(res.knownContainerTotal, 43, wildcard);
-    assert.equal(res.containers.length, 2, wildcard);
+    assert.equal(res.knownContainerTotal, 47, wildcard);
+    assert.equal(res.containers.length, 3, wildcard);
+    assert.match(res.summary, /known_containers=47 \(verified=40, unverified=7\)/, wildcard);
     assert.match(res.summary, /furnace@\(2,64,0\)/, wildcard);
     assert.match(res.summary, /raw_iron x3/, wildcard);
     assert.match(res.summary, /\(prior_session\)/, wildcard);
@@ -317,13 +345,29 @@ test("findItem supports wildcard '*' and 'all' with per-container breakdowns and
   }
 
   // Specific item query still filters strictly.
-  const ironRes = await findItem(deps, { item: "raw_iron" });
+  const ironRes = await findItem(deps, { item: "raw_iron", count: 3 });
   assert.equal(ironRes.status, "completed");
   assert.equal(ironRes.backpackCount, 0);
   assert.equal(ironRes.knownContainerTotal, 3);
   assert.equal(ironRes.containers.length, 1);
   assert.equal(ironRes.containers[0]!.fromPriorSession, true);
   assert.match(ironRes.summary, /\(prior_session\)/);
+  assert.match(ironRes.summary, /known_containers=3 \(verified=0, unverified=3\)/);
+  assert.match(ironRes.summary, /requested=3 \(unverified_only: 0 verified \+ 3 unverified; re-open to confirm\)/);
+  assert.doesNotMatch(ironRes.summary, /\(sufficient\)/);
+
+  const requestCases = [
+    ["backpack and verified storage satisfy request", "torch", 10, "known_containers=2 [", "sufficient"],
+    ["verified-only shortfall", "torch", 11, "known_containers=2 [", "short=1"],
+    ["verified storage satisfies request", "copper_ingot", 38, "known_containers=40 (verified=38, unverified=2)", "sufficient"],
+    ["stale storage could cover shortfall", "copper_ingot", 39, "known_containers=40 (verified=38, unverified=2)", "unverified_only: 38 verified + 2 unverified; re-open to confirm"],
+    ["shortfall even with stale storage", "copper_ingot", 41, "known_containers=40 (verified=38, unverified=2)", "short=3 verified; 2 unverified"],
+  ] as const;
+  for (const [label, item, count, containers, requested] of requestCases) {
+    const res = await findItem(deps, { item, count });
+    assert.ok(res.summary.includes(containers), `${label}: ${res.summary}`);
+    assert.ok(res.summary.includes(`requested=${count} (${requested})`), `${label}: ${res.summary}`);
+  }
 });
 
 test("mapContainerFactsToBatches ignores player slots and records fromPriorSession", () => {

@@ -1006,6 +1006,72 @@ test("walk_waypoints pulses jump and holds forward across a verified 1-block ste
   await adapter.shutdown();
 });
 
+test("walk_waypoints bounds flush step-up recovery and releases back on interruption", async (t) => {
+  const cases = [
+    ["safe run-up completes", "completed", 1],
+    ["hazard behind prevents backing", "failed", 0],
+    ["continued stall gets one attempt", "failed", 1],
+    ["cancellation while backing", "cancelled", 1],
+  ] as const;
+  await Promise.all(cases.map(([label, status, backPresses]) => t.test(label, async () => {
+    const start = { x: 0.05, y: 64, z: 1.7 };
+    const destination = { x: 0.4, y: 65, z: 2.5 };
+    const transport = createActionTransport({
+      position: start,
+      blocks: [
+        ...floor({ x: -1, z: 1 }, { x: 0, z: 1 }),
+        block(backPresses === 0 ? "lava" : "air", { x: -1, y: 64, z: 1 }),
+        block("air", { x: 0, y: 66, z: 1 }),
+        block("stone", { x: 0, y: 67, z: 1 }),
+        block("stone", { x: 0, y: 64, z: 2 }),
+        block("air", { x: 0, y: 65, z: 2 }),
+        block("air", { x: 0, y: 66, z: 2 }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.autoMove = false;
+    const abort = new AbortController();
+    const setControl = bot.setControlState.bind(bot);
+    bot.setControlState = (key, state) => {
+      setControl(key, state);
+      if (key === "back" && state) {
+        assert.equal(bot.controls.forward, false);
+        assert.equal(bot.controls.jump, false);
+        if (status === "cancelled") {
+          setTimeout(() => abort.abort(), 10);
+        } else if (status === "completed") {
+          bot.setPosition(-0.03, 64, 1.51);
+        }
+      }
+      if (key === "jump" && state && status === "completed" && bot.getPosition().z < 1.6) {
+        assert.equal(bot.controls.back, false);
+        assert.equal(bot.controls.forward, true);
+        bot.setPosition(destination.x, destination.y, destination.z);
+      }
+    };
+    try {
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [destination], allowStepUp: true, signal: abort.signal,
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, status, result.summary);
+      assert.equal(controlCalls(bot, "back", true), backPresses);
+      assert.equal(controlCalls(bot, "back", false), backPresses);
+      assert.equal(bot.controls.back ?? false, false);
+      assert.equal(bot.controls.forward, false);
+      assert.equal(bot.controls.jump ?? false, false);
+      if (status === "failed") {
+        assert.equal(result.stopReason, "blocked");
+        assert.match(result.summary, new RegExp(`recovery=${backPresses ? "attempted" : "skipped"}`));
+        assert.match(result.summary, /ceil=stone/);
+      }
+    } finally {
+      await adapter.shutdown();
+    }
+  })));
+});
+
 test("walk_waypoints grounded overhang recovery unsticks ledge stances without weakening cliff safety", async (t) => {
   await t.test("grounded player overhanging an unsupported feet cell walks back onto solid adjacent cell", async () => {
     // Player center at x=-1163.76 (feet cell -1164 has 2-deep air beneath it),

@@ -351,7 +351,8 @@ export function formatRememberedStorageObservation(
   const sameDim = facts.filter((fact) => fact.dimension === dimension);
   if (sameDim.length === 0) return null;
 
-  const itemTotals = new Map<string, number>();
+  const verifiedTotals = new Map<string, number>();
+  const unverifiedTotals = new Map<string, number>();
   let nonEmptyContainers = 0;
   let emptyContainers = 0;
   let priorSessionCount = 0;
@@ -360,6 +361,8 @@ export function formatRememberedStorageObservation(
   for (const fact of sameDim) {
     if (fact.observedAt > latestObservedAt) latestObservedAt = fact.observedAt;
     if (fact.fromPriorSession === true) priorSessionCount += 1;
+    const itemTotals =
+      fact.fromPriorSession === true || fact.stale === true ? unverifiedTotals : verifiedTotals;
     let hasWindowItems = false;
     for (const slot of fact.slots) {
       if (slot.namespace !== "window" || slot.item === null || slot.item.count <= 0) {
@@ -390,28 +393,31 @@ export function formatRememberedStorageObservation(
   }
   const header = `Remembered storage (${dimension}, ${headerDetails.join("; ")})`;
   const freshnessNote =
-    priorSessionCount > 0
+    priorSessionCount > 0 && unverifiedTotals.size === 0
       ? "prior-session entries are unverified since restart until re-opened; "
       : "";
 
-  if (itemTotals.size === 0) {
+  if (verifiedTotals.size === 0 && unverifiedTotals.size === 0) {
     return Object.freeze({
       summary: `${header}: no stored items recorded (${freshnessNote}call inventory.find_item with item="*" to inspect container anchors)`,
       observedAt: latestObservedAt,
     });
   }
 
-  const sortedItems = [...itemTotals.entries()].sort(
-    (left, right) => right[1] - left[1] || left[0].localeCompare(right[0])
-  );
-  const shown = sortedItems
-    .slice(0, MAX_STORAGE_SUMMARY_ITEMS)
-    .map(([name, count]) => `${name} x${count}`);
-  const extraCount = sortedItems.length - shown.length;
+  const formatItems = (totals: Map<string, number>) => {
+    const shown = [...totals.entries()]
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .slice(0, MAX_STORAGE_SUMMARY_ITEMS)
+      .map(([name, count]) => `${name} x${count}`);
+    const extraCount = totals.size - shown.length;
+    if (extraCount > 0) shown.push(`+${extraCount} more item type(s)`);
+    return shown.join(", ");
+  };
+  const verifiedText = formatItems(verifiedTotals);
   const itemText =
-    extraCount > 0
-      ? `${shown.join(", ")}, +${extraCount} more item type(s)`
-      : shown.join(", ");
+    unverifiedTotals.size > 0
+      ? `verified: ${verifiedText || "none"}; unverified (prior_session/stale, re-open to confirm): ${formatItems(unverifiedTotals)}`
+      : verifiedText;
 
   return Object.freeze({
     summary: `${header}: ${itemText} (${freshnessNote}call inventory.find_item({ item: "<name>" }) for coordinates or item="*" for per-container breakdown)`,

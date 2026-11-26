@@ -352,7 +352,8 @@ export async function findItem(
 
     const observedContainerKeys = new Set<string>();
     const matchedContainers: MinecraftFindItemContainerMatch[] = [];
-    let knownContainerTotal = 0;
+    let verifiedContainerTotal = 0;
+    let unverifiedContainerTotal = 0;
     let otherDimensionContainerTotal = 0;
     let confirmedEmptyCount = 0;
     const isWildcard = isWildcardItemQuery(normalizedQuery);
@@ -379,10 +380,12 @@ export async function findItem(
         confirmedEmptyCount += 1;
       }
       if (containerCount <= 0) continue;
-      if (fact.dimension === currentDim) {
-        knownContainerTotal += containerCount;
-      } else {
+      if (fact.dimension !== currentDim) {
         otherDimensionContainerTotal += containerCount;
+      } else if (fact.fromPriorSession === true || fact.stale) {
+        unverifiedContainerTotal += containerCount;
+      } else {
+        verifiedContainerTotal += containerCount;
       }
       const dist =
         feet !== null && fact.dimension === currentDim
@@ -520,18 +523,33 @@ export async function findItem(
         : checkedRememberedCount > 0
           ? ` (checked ${checkedRememberedCount} remembered container(s))`
           : "";
+    const knownContainerTotal = verifiedContainerTotal + unverifiedContainerTotal;
+    const containerProvenance =
+      unverifiedContainerTotal > 0
+        ? ` (verified=${verifiedContainerTotal}, unverified=${unverifiedContainerTotal})`
+        : "";
     const summaryParts = [
       `find_item "${query}": backpack=${backpackText}`,
-      `known_containers=${knownContainerTotal}${otherDimensionContainerTotal > 0 ? ` (+${otherDimensionContainerTotal} other-dim)` : ""}${knownContainerDetail}`,
+      `known_containers=${knownContainerTotal}${containerProvenance}${otherDimensionContainerTotal > 0 ? ` (+${otherDimensionContainerTotal} other-dim)` : ""}${knownContainerDetail}`,
     ];
     if (isWildcard && confirmedEmptyCount > 0) {
       summaryParts.push(`confirmed_empty=${confirmedEmptyCount}`);
     }
     if (requestedCount !== null) {
-      const totalCurrent = (backpack.readable ? backpack.total : 0) + knownContainerTotal;
-      summaryParts.push(
-        `requested=${requestedCount} (${totalCurrent >= requestedCount ? "sufficient" : `short=${requestedCount - totalCurrent}`})`
-      );
+      const verifiedTotal = (backpack.readable ? backpack.total : 0) + verifiedContainerTotal;
+      const combinedTotal = verifiedTotal + unverifiedContainerTotal;
+      if (verifiedTotal >= requestedCount) {
+        summaryParts.push(`requested=${requestedCount} (sufficient)`);
+      } else if (combinedTotal >= requestedCount) {
+        summaryParts.push(
+          `requested=${requestedCount} (unverified_only: ${verifiedTotal} verified + ${unverifiedContainerTotal} unverified; re-open to confirm)`
+        );
+      } else {
+        const shortfall = requestedCount - verifiedTotal;
+        const unverifiedDetail =
+          unverifiedContainerTotal > 0 ? ` verified; ${unverifiedContainerTotal} unverified` : "";
+        summaryParts.push(`requested=${requestedCount} (short=${shortfall}${unverifiedDetail})`);
+      }
     }
     if (unopenedContainers.length > 0) {
       const unopenedList = unopenedContainers
