@@ -112,6 +112,25 @@ export function actionIsUnknown(receipt: MinecraftActionResult): boolean {
   return receipt.status === "unknown" || !receipt.effectsKnown;
 }
 
+const TRAVEL_EDIT_AUTHORIZATION_HINT =
+  "editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
+
+/**
+ * Rewrites the B09 travel_to missing-editAuthorization hint for capabilities
+ * whose input contract does not accept `editAuthorization`.
+ */
+export function rewriteNavEditAuthorizationHint(
+  detail: string,
+  capabilityName: string
+): string {
+  if (!detail.includes(TRAVEL_EDIT_AUTHORIZATION_HINT)) return detail;
+  return detail.replaceAll(
+    TRAVEL_EDIT_AUTHORIZATION_HINT,
+    () =>
+      `${capabilityName} does not accept editAuthorization (use move.travel_to with editAuthorization: { dig: true, maxEdits: 4 } or clear blocking cells with block.mine)`
+  );
+}
+
 /**
  * One mapping from a B09 travel status to a B10 capability outcome. ARRIVED is
  * reached only when the caller already required a measured stance; callers that

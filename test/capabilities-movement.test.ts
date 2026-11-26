@@ -569,3 +569,107 @@ test("descend reports exact blocking cells on landing_body_blocked and exits ear
   assert.match(stuck.summary, /position=\(0\.5,64\.0,0\.5\)/);
   assert.ok(elapsedMs < 2_500, `expected early stationary exit <2500ms, got ${elapsedMs}ms`);
 });
+
+test("approach rewrites travel_to editAuthorization hint without authorizing digs and preserves non-blocked summaries", async () => {
+  const cases = [
+    {
+      label: "blocked NO_PATH rewrites travel_to editAuthorization hint and preserves geometry",
+      status: "NO_PATH" as const,
+      stopReason: "no_path_geometry",
+      navSummary:
+        "travel_to NO_PATH (no_path_geometry); position=-805.34,89,-167.37; remaining=10.16; segments=0; detail=BLOCKED: solid block stone at (-804,89,-167); editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)",
+      expectedSummary:
+        "approach NO_PATH: no_path_geometry; position=-805.34,89,-167.37; remaining=10.16; segments=0; detail=BLOCKED: solid block stone at (-804,89,-167); move.approach does not accept editAuthorization (use move.travel_to with editAuthorization: { dig: true, maxEdits: 4 } or clear blocking cells with block.mine)",
+    },
+    {
+      label: "non-blocked summary without editAuthorization hint passes through unchanged",
+      status: "BUDGET_EXHAUSTED" as const,
+      stopReason: "maxReplans",
+      navSummary:
+        "travel_to BUDGET_EXHAUSTED (maxReplans); position=0.5,64,0.5; remaining=4.5; segments=1; detail=replans=2/2",
+      expectedSummary:
+        "approach BUDGET_EXHAUSTED: maxReplans; position=0.5,64,0.5; remaining=4.5; segments=1; detail=replans=2/2",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+    });
+    const navigation = stubNavigation(body, {
+      status: tc.status,
+      stopReason: tc.stopReason,
+      summary: tc.navSummary,
+    });
+    const result = await capabilities(body, { navigation }).approach({
+      delegationId: `approach-inc014-${tc.stopReason}`,
+      target: { kind: "cell", position: { x: 5, y: 64, z: 0 } },
+    });
+    assert.equal(result.summary, tc.expectedSummary, tc.label);
+    assert.equal(
+      result.summary.includes("editAuthorization not supplied"),
+      false,
+      `${tc.label}: must never tell caller to pass editAuthorization to move.approach`
+    );
+    assert.equal(navigation.requests.length, 1, tc.label);
+    assert.equal(
+      navigation.requests[0]?.editAuthorization,
+      undefined,
+      `${tc.label}: move.approach must never authorize navigation digs`
+    );
+    assert.equal(result.actions.length, 0, `${tc.label}: zero unauthorized actions`);
+  }
+
+  // Verify item.pickup and entity.engage also rewrite the travel_to editAuthorization hint.
+  const dropBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [
+      {
+        id: 11,
+        name: "item",
+        type: "object",
+        position: { x: 2.5, y: 64, z: 0.5 },
+        item: { name: "diamond", count: 1 },
+      },
+    ],
+  });
+  const pickupNav = stubNavigation(dropBody, {
+    status: "NO_PATH",
+    stopReason: "no_path_geometry",
+    summary:
+      "travel_to NO_PATH (no_path_geometry); position=0.5,64,0.5; remaining=2; segments=0; detail=BLOCKED: stone at (1,64,0); editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)",
+  });
+  const pickupResult = await capabilities(dropBody, { navigation: pickupNav }).pickup({
+    entityId: 11,
+    delegationId: "pickup-inc014",
+  });
+  assert.equal(pickupResult.status, "blocked");
+  assert.equal(
+    pickupResult.summary,
+    "pickup approach NO_PATH: no_path_geometry (drop diamond at (2,64,0)); detail=BLOCKED: stone at (1,64,0); item.pickup does not accept editAuthorization (use move.travel_to with editAuthorization: { dig: true, maxEdits: 4 } or clear blocking cells with block.mine)"
+  );
+  assert.equal(pickupNav.requests[0]?.editAuthorization, undefined);
+
+  const mobBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [
+      { id: 42, name: "zombie", type: "mob", position: { x: 8.5, y: 64, z: 0.5 } },
+    ],
+  });
+  const engageNav = stubNavigation(mobBody, {
+    status: "NO_PATH",
+    stopReason: "no_path_geometry",
+    summary:
+      "travel_to NO_PATH (no_path_geometry); position=0.5,64,0.5; remaining=8; segments=0; detail=BLOCKED: stone at (2,64,0); editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)",
+  });
+  const engageResult = await capabilities(mobBody, { navigation: engageNav }).engageEntity({
+    entityId: 42,
+    delegationId: "engage-inc014",
+  });
+  assert.equal(engageResult.status, "blocked");
+  assert.equal(
+    engageResult.summary,
+    "could not close to melee range (8.0m away): travel_to NO_PATH (no_path_geometry); position=0.5,64,0.5; remaining=8; segments=0; detail=BLOCKED: stone at (2,64,0); entity.engage does not accept editAuthorization (use move.travel_to with editAuthorization: { dig: true, maxEdits: 4 } or clear blocking cells with block.mine)"
+  );
+  assert.equal(engageNav.requests[0]?.editAuthorization, undefined);
+});

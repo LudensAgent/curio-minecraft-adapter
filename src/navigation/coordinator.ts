@@ -165,6 +165,10 @@ function withMissingEditAuthorizationHint(detail: string): string {
   return detail + hint;
 }
 
+function formatCell(cell: MinecraftNavigationVec3): string {
+  return `(${Math.floor(cell.x)},${Math.floor(cell.y)},${Math.floor(cell.z)})`;
+}
+
 function selectBlockedBoundary(
   search: MinecraftRouteSearchResult,
   feet: MinecraftNavigationVec3
@@ -236,8 +240,6 @@ function searchStopDetail(
           : undefined;
   primary ??= search.boundaries[0];
   if (primary !== undefined) {
-    const formatCell = (cell: MinecraftNavigationVec3): string =>
-      `(${Math.floor(cell.x)},${Math.floor(cell.y)},${Math.floor(cell.z)})`;
     const sampleCell = primary.evidenceCells?.[0];
     let cellNote = "";
     if (
@@ -356,7 +358,8 @@ function formatStopDetail(
   status: string,
   stopReason: string,
   state: RunState,
-  used: MinecraftNavigationUsage
+  used: MinecraftNavigationUsage,
+  taskKind: MinecraftNavigationTaskKind
 ): string {
   if (
     status === "ARRIVED" ||
@@ -370,12 +373,34 @@ function formatStopDetail(
     status === "BUDGET_EXHAUSTED" || status === "TIMEOUT"
       ? budgetStopDetail(stopReason, state.limits, used)
       : null;
+  const isTravelMaxSearchEdges =
+    taskKind === "travel" &&
+    status === "BUDGET_EXHAUSTED" &&
+    stopReason === "maxSearchEdges";
+  const rawLastStopDetail =
+    isTravelMaxSearchEdges &&
+    (state.lastStopDetail === "edges" || state.lastStopDetail === "budget_exhausted")
+      ? null
+      : state.lastStopDetail;
+  const hasTargetOrBlockedDetail =
+    rawLastStopDetail !== null &&
+    /(?:^|;\s*)(?:TARGET_|BLOCKED:)/.test(rawLastStopDetail);
+  const edgeExhaustionNote =
+    isTravelMaxSearchEdges && !hasTargetOrBlockedDetail
+      ? `no route found within ${state.limits.maxSearchEdges} search edges (target may be behind a barrier, cliff, or unobserved gap; try a closer intermediate waypoint)`
+      : null;
+  const lastDetail =
+    edgeExhaustionNote !== null
+      ? rawLastStopDetail !== null && rawLastStopDetail.length > 0
+        ? truncateDetail(`${rawLastStopDetail}; ${edgeExhaustionNote}`)
+        : edgeExhaustionNote
+      : rawLastStopDetail;
   const detail =
     budgetDetail !== null
-      ? state.lastStopDetail !== null && !state.lastStopDetail.includes(budgetDetail)
-        ? `${budgetDetail}; ${state.lastStopDetail}`
+      ? lastDetail !== null && !lastDetail.includes(budgetDetail)
+        ? `${budgetDetail}; ${lastDetail}`
         : budgetDetail
-      : state.lastStopDetail;
+      : lastDetail;
   if (detail === null) {
     return stopReason === "unsupported_continuous_feet_target"
       ? '; detail=exact continuous feet target beyond 1 block (use arrival: { kind: "near", radius: 1 } or target.kind: "cell")'
@@ -512,6 +537,8 @@ interface RunState {
   exactAlignmentAttempts: number;
   /** Most recent boundary or verification failure detail for non-success summaries. */
   lastStopDetail: string | null;
+  /** Most recent route search result in this run, used for stop diagnostics. */
+  lastSearch: MinecraftRouteSearchResult | null;
   /** Integer cells where bounded local centering was already attempted in this run. */
   centeredCells: Set<string>;
   /** Consecutive grounded partial-progress execution replans in explore mode. */
@@ -2531,7 +2558,7 @@ export function createMinecraftNavigation(
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
-        let detail = formatStopDetail(status, stopReason, state, used);
+        let detail = formatStopDetail(status, stopReason, state, used, "travel");
         if (
           intent.editAuthorization === null &&
           (status === "NO_PATH" ||
@@ -2599,7 +2626,7 @@ export function createMinecraftNavigation(
       status === "FAILED" || status === "UNAVAILABLE" || status === "BUSY",
       completed
     );
-    let detail = formatStopDetail(status, stopReason, state, used);
+    let detail = formatStopDetail(status, stopReason, state, used, "explore");
     if (
       status === "BLOCKED" &&
       (stopReason === "no_path_geometry" || stopReason === "blocked") &&
@@ -2852,6 +2879,7 @@ export function createMinecraftNavigation(
       feetTargetOffsetChecked: false,
       exactAlignmentAttempts: 0,
       lastStopDetail: null,
+      lastSearch: null,
       centeredCells: new Set<string>(),
       executionReplans: 0,
       initialRemainingDistance: null,
@@ -2931,7 +2959,8 @@ export function createMinecraftNavigation(
   }
 
   function stopFromSearch(
-    result: MinecraftRouteSearchResult
+    result: MinecraftRouteSearchResult,
+    state: RunState
   ): { readonly status: MinecraftTravelStatus | MinecraftExploreStatus; readonly reason: string } {
     switch (result.status) {
       case "INSUFFICIENT_EVIDENCE":
@@ -2941,7 +2970,7 @@ export function createMinecraftNavigation(
       case "UNSUPPORTED":
         return { status: "BLOCKED", reason: "unsupported_route" };
       case "BUDGET_EXHAUSTED":
-        return { status: "BUDGET_EXHAUSTED", reason: "search_budget" };
+        return { status: "BUDGET_EXHAUSTED", reason: searchBudgetStopReason(result, state) };
       case "CANCELLED":
         return { status: "CANCELLED", reason: "cancelled" };
       case "INVALIDATED":
@@ -3198,13 +3227,24 @@ export function createMinecraftNavigation(
         assertDispatchAllowed(state, signal);
         const searchField = exhaustedSearchField(state.limits, state.used);
         if (searchField !== null) {
-          if (
-            intent.kind === "travel" &&
-            (intent.target.kind === "feet" || intent.target.kind === "cell")
-          ) {
-            const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet, true);
+          if (intent.kind === "travel") {
+            const targetDiag =
+              intent.target.kind === "feet" || intent.target.kind === "cell"
+                ? diagnoseStandingTargetCell(intent.target.position, feet, true)
+                : null;
             if (targetDiag !== null) {
               state.lastStopDetail = truncateDetail(targetDiag);
+            } else if (
+              searchField === "maxSearchEdges" &&
+              state.lastSearch !== null &&
+              state.lastSearch.status === "BUDGET_EXHAUSTED"
+            ) {
+              const blocked = selectBlockedBoundary(state.lastSearch, feet);
+              if (blocked !== undefined) {
+                state.lastStopDetail = truncateDetail(
+                  `BLOCKED: ${blocked.reason} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`
+                );
+              }
             }
           }
           throw new NavigationStop("budget", searchField);
@@ -3218,6 +3258,7 @@ export function createMinecraftNavigation(
           exploreCorridor,
           signal
         );
+        state.lastSearch = search;
         assertDispatchAllowed(state, signal);
 
         if (search.status === "CANCELLED") {
@@ -3336,7 +3377,7 @@ export function createMinecraftNavigation(
             state.lastStopDetail = null;
             continue;
           }
-          const failure = stopFromSearch(search);
+          const failure = stopFromSearch(search, state);
           if (
             (failure.status === "NO_PATH" ||
               failure.status === "BUDGET_EXHAUSTED" ||
@@ -3349,6 +3390,25 @@ export function createMinecraftNavigation(
             const targetDiag = diagnoseStandingTargetCell(intent.target.position, feet, budgetExhausted);
             if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
               diagParts.push(targetDiag);
+            }
+            const hasBareOrEmptyDetail =
+              state.lastStopDetail === null ||
+              state.lastStopDetail.length === 0 ||
+              state.lastStopDetail === "edges" ||
+              state.lastStopDetail === "budget_exhausted";
+            if (
+              budgetExhausted &&
+              (hasBareOrEmptyDetail || !state.lastStopDetail!.includes("BLOCKED:"))
+            ) {
+              const blocked = selectBlockedBoundary(search, feet);
+              if (blocked !== undefined) {
+                const blockedDetail = `BLOCKED: ${blocked.reason} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
+                if (hasBareOrEmptyDetail) {
+                  state.lastStopDetail = truncateDetail(blockedDetail);
+                } else {
+                  diagParts.push(blockedDetail);
+                }
+              }
             }
             if (
               budgetExhausted &&
@@ -3364,7 +3424,12 @@ export function createMinecraftNavigation(
               if (
                 (budgetExhausted || failure.status === "BLOCKED") &&
                 state.lastStopDetail !== null &&
-                state.lastStopDetail.length > 0
+                state.lastStopDetail.length > 0 &&
+                !(
+                  budgetExhausted &&
+                  (state.lastStopDetail === "edges" ||
+                    state.lastStopDetail === "budget_exhausted")
+                )
               ) {
                 diagParts.push(state.lastStopDetail);
               }

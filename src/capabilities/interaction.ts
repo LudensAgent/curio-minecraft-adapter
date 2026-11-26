@@ -36,6 +36,7 @@ import {
   distance,
   finiteVec3,
   nonEmptyString,
+  rewriteNavEditAuthorizationHint,
   sleep,
   yawToward,
 } from "./common.ts";
@@ -260,7 +261,10 @@ export async function pickup(
         }
       }
       const detailMatch = navigationResult.summary.match(/; detail=.+$/);
-      const navDetail = detailMatch === null ? "" : detailMatch[0];
+      const navDetail =
+        detailMatch === null
+          ? ""
+          : rewriteNavEditAuthorizationHint(detailMatch[0], "item.pickup");
       const target = navigationResult.originalTarget.position;
       return finish(
         mapNavigationStatus(navigationResult.status),
@@ -928,7 +932,7 @@ export async function engageEntity(
                 ? "unknown"
                 : mappedNavStatus,
             navResult.stopReason ?? "navigation_blocked",
-            `could not close to melee range (${postDist.toFixed(1)}m away): ${navResult.summary}`,
+            `could not close to melee range (${postDist.toFixed(1)}m away): ${rewriteNavEditAuthorizationHint(navResult.summary, "entity.engage")}`,
             false,
             postNav
           );

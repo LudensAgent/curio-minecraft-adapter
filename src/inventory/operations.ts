@@ -402,13 +402,13 @@ async function moveExact(
   return { moved: count, verified, interrupted, diagnostics };
 }
 
+const SMELTING_STATION_HINT =
+  "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output (to remove items from input/fuel slots window:0/window:1, keep it open via furnace.operate with closeContainer: false, then call window.click or item.transfer without container)";
+
 const NON_CONTAINER_STATION_HINTS: Readonly<Record<string, string>> = Object.freeze({
-  furnace:
-    "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output",
-  blast_furnace:
-    "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output",
-  smoker:
-    "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output",
+  furnace: SMELTING_STATION_HINT,
+  blast_furnace: SMELTING_STATION_HINT,
+  smoker: SMELTING_STATION_HINT,
   crafting_table: "is a crafting station, not a storage container; use craft.recipe",
   anvil: "is a repair/rename station, not a storage container; use anvil.operate",
   chipped_anvil: "is a repair/rename station, not a storage container; use anvil.operate",
@@ -497,8 +497,17 @@ function validateTransferDestination(
 }
 
 const MAX_CONTAINER_SUMMARY_SLOTS = 16;
+const MAX_EMPTY_SUMMARY_SLOTS = 8;
 
-function summarizeContainerSlots(
+function formatEmptySlotList(emptySlots: readonly string[]): string {
+  const shownEmpty = emptySlots.slice(0, MAX_EMPTY_SUMMARY_SLOTS);
+  const moreEmpty = emptySlots.length - shownEmpty.length;
+  return moreEmpty > 0
+    ? `${shownEmpty.join(", ")} (+${moreEmpty} more)`
+    : shownEmpty.join(", ");
+}
+
+export function summarizeContainerSlots(
   snapshot: MinecraftWindowSnapshot
 ): string | null {
   if (snapshot.inventoryStart <= 0) return null;
@@ -511,15 +520,34 @@ function summarizeContainerSlots(
       slot.item !== null
   );
   if (nonEmpty.length === 0) {
-    return "container slots: empty";
+    const first = containerSlots[0]!.slot;
+    const last = containerSlots[containerSlots.length - 1]!.slot;
+    if (containerSlots.length === 1) {
+      return `container slots: empty (free: w${first})`;
+    }
+    const contiguous = containerSlots.every(
+      (slot, index) => slot.slot === first + index
+    );
+    const freeSummary = contiguous
+      ? `w${first}..w${last}`
+      : formatEmptySlotList(containerSlots.map((slot) => `w${slot.slot}`));
+    return `container slots: empty (free: ${freeSummary})`;
   }
+  const emptySlots = containerSlots
+    .filter((slot) => slot.item === null)
+    .map((slot) => `w${slot.slot}`);
   const shown = nonEmpty
     .slice(0, MAX_CONTAINER_SUMMARY_SLOTS)
     .map((slot) => `w${slot.slot}:${slot.item.name} x${slot.item.count}`);
   const remaining = nonEmpty.length - shown.length;
-  return remaining > 0
-    ? `container slots: ${shown.join(", ")}, +${remaining} more`
-    : `container slots: ${shown.join(", ")}`;
+  const occupied =
+    remaining > 0
+      ? `container slots: ${shown.join(", ")}, +${remaining} more`
+      : `container slots: ${shown.join(", ")}`;
+  if (emptySlots.length === 0) {
+    return `${occupied}; empty: none`;
+  }
+  return `${occupied}; empty: ${formatEmptySlotList(emptySlots)}`;
 }
 
 // ------------------------------------------------------------------ transfer
@@ -2557,9 +2585,15 @@ export async function executeFurnace(
         }
         if (destination !== null) {
           if (!sameItemState(destination, item)) {
+            const slotKind = step.kind === "put_input" ? "input" : "fuel";
+            const slotIndex = step.kind === "put_input" ? 0 : 1;
+            const recoveryGuidance =
+              request.closeContainer === false
+                ? `window kept open; clear via window.click({ slot: { namespace: "window", slot: ${slotIndex} }, button: 0, mode: 1 }) or item.transfer without container`
+                : `furnace.operate cannot withdraw input/fuel slots; re-call with closeContainer: false then clear window:${slotIndex} via window.click({ slot: { namespace: "window", slot: ${slotIndex} }, button: 0, mode: 1 }) or item.transfer without container`;
             stopAtStep(
               "furnace_slot_occupied",
-              `the furnace slot already holds ${destination.name} x${destination.count}`
+              `the furnace ${slotKind} slot (window:${slotIndex}) already holds ${destination.name} x${destination.count} (${recoveryGuidance})`
             );
             break;
           }

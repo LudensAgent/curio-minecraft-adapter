@@ -19,6 +19,8 @@ import type {
   MinecraftAdapter,
   MinecraftBaseActionImplementation,
 } from "../src/index.ts";
+import { summarizeContainerSlots } from "../src/inventory/operations.ts";
+import type { MinecraftWindowSnapshot } from "../src/inventory/types.ts";
 import {
   block,
   createActionAdapter,
@@ -1895,7 +1897,8 @@ test("item.transfer includes bounded observed container slot summaries only when
           count: 1,
         },
         expectedStopReason: "source_slot_empty",
-        expectedPattern: /\(container slots: w0:cobblestone x57, w1:cobblestone x54\)$/,
+        expectedPattern:
+          /\(container slots: w0:cobblestone x57, w1:cobblestone x54; empty: w2, w3, w4, w5, w6, w7, w8, w9 \(\+17 more\)\)$/,
       },
       {
         label: "source_item_mismatch reports actual container slots",
@@ -1911,10 +1914,11 @@ test("item.transfer includes bounded observed container slot summaries only when
           count: 1,
         },
         expectedStopReason: "source_item_mismatch",
-        expectedPattern: /\(container slots: w0:cobblestone x20\)$/,
+        expectedPattern:
+          /\(container slots: w0:cobblestone x20; empty: w1, w2, w3, w4, w5, w6, w7, w8 \(\+18 more\)\)$/,
       },
       {
-        label: "completely empty chest reports empty",
+        label: "completely empty chest reports empty with free range",
         containerSlots: Array<null>(27).fill(null),
         request: {
           container: { position: CHEST, expectedBlock: "chest" },
@@ -1923,10 +1927,10 @@ test("item.transfer includes bounded observed container slot summaries only when
           count: 1,
         },
         expectedStopReason: "source_slot_empty",
-        expectedPattern: /\(container slots: empty\)$/,
+        expectedPattern: /\(container slots: empty \(free: w0\.\.w26\)\)$/,
       },
       {
-        label: "more than 16 non-empty slots are bounded with +N more",
+        label: "more than 16 non-empty slots are bounded with +N more and bounded empty list",
         containerSlots: Array.from({ length: 27 }, (_, slot) =>
           slot < 18 ? item("cobblestone", slot + 1, slot, 4) : null
         ),
@@ -1937,7 +1941,8 @@ test("item.transfer includes bounded observed container slot summaries only when
           count: 1,
         },
         expectedStopReason: "source_slot_empty",
-        expectedPattern: /w15:cobblestone x16, \+2 more\)$/,
+        expectedPattern:
+          /w15:cobblestone x16, \+2 more; empty: w18, w19, w20, w21, w22, w23, w24, w25 \(\+1 more\)\)$/,
       },
     ];
 
@@ -1993,7 +1998,10 @@ test("item.transfer includes bounded observed container slot summaries only when
       closeContainer: false,
     });
     assert.equal(taken.status, "completed", taken.summary);
-    assert.match(taken.summary, /; container slots: w2:bread x3$/);
+    assert.match(
+      taken.summary,
+      /; container slots: w2:bread x3; empty: w0, w1, w3, w4, w5, w6, w7, w8 \(\+18 more\)$/
+    );
 
     const emptied = await adapter.actions.transfer({
       source: { namespace: "window", slot: 2 },
@@ -2002,8 +2010,246 @@ test("item.transfer includes bounded observed container slot summaries only when
       closeContainer: true,
     });
     assert.equal(emptied.status, "completed", emptied.summary);
-    assert.match(emptied.summary, /; container slots: empty$/);
+    assert.match(emptied.summary, /; container slots: empty \(free: w0\.\.w26\)$/);
     await adapter.shutdown();
+  });
+
+  await t.test("item.transfer reports exact empty container slot indices across destination_capacity, destination_mismatch, completed, full, and already-open rejections with zero unauthorized clicks", async () => {
+    const sparseSlots = (): (FakeItem | null)[] => {
+      const occupied = new Set([0, 1, 2, 3, 4, 5, 6, 7, 10, 12]);
+      return Array.from({ length: 27 }, (_, slot) =>
+        occupied.has(slot)
+          ? slot === 0
+            ? item("cobblestone", 64, slot, 4)
+            : slot === 10
+              ? item("oak_planks", 16, slot, 5)
+              : item("dirt", 32, slot, 3)
+          : null
+      );
+    };
+    const fiveFreeSlots = (): (FakeItem | null)[] =>
+      Array.from({ length: 27 }, (_, slot) =>
+        slot < 22 ? item("cobblestone", 64, slot, 4) : null
+      );
+    const fullSlots = (): (FakeItem | null)[] =>
+      Array.from({ length: 27 }, (_, slot) =>
+        slot === 0
+          ? item("cobblestone", 64, slot, 4)
+          : item("dirt", 64, slot, 3)
+      );
+
+    const failureCases: readonly {
+      readonly label: string;
+      readonly containerSlots: (FakeItem | null)[];
+      readonly destinationSlot: number;
+      readonly expectedStopReason: string;
+      readonly expectedEmptyFragment: string;
+      readonly expectedOccupiedFragment: string;
+    }[] = [
+      {
+        label: "partially filled chest (>8 empty) on destination_capacity",
+        containerSlots: sparseSlots(),
+        destinationSlot: 0,
+        expectedStopReason: "destination_capacity",
+        expectedOccupiedFragment: "w0:cobblestone x64",
+        expectedEmptyFragment: "; empty: w8, w9, w11, w13, w14, w15, w16, w17 (+9 more))",
+      },
+      {
+        label: "partially filled chest (>8 empty) on destination_mismatch",
+        containerSlots: sparseSlots(),
+        destinationSlot: 10,
+        expectedStopReason: "destination_mismatch",
+        expectedOccupiedFragment: "w10:oak_planks x16",
+        expectedEmptyFragment: "; empty: w8, w9, w11, w13, w14, w15, w16, w17 (+9 more))",
+      },
+      {
+        label: "partially filled chest (<=8 empty) omits (+N more)",
+        containerSlots: fiveFreeSlots(),
+        destinationSlot: 0,
+        expectedStopReason: "destination_capacity",
+        expectedOccupiedFragment: "w15:cobblestone x64, +6 more",
+        expectedEmptyFragment: "; empty: w22, w23, w24, w25, w26)",
+      },
+      {
+        label: "full chest reports empty: none on destination_capacity",
+        containerSlots: fullSlots(),
+        destinationSlot: 0,
+        expectedStopReason: "destination_capacity",
+        expectedOccupiedFragment: "w15:dirt x64, +11 more",
+        expectedEmptyFragment: "; empty: none)",
+      },
+      {
+        label: "full chest reports empty: none on destination_mismatch",
+        containerSlots: fullSlots(),
+        destinationSlot: 1,
+        expectedStopReason: "destination_mismatch",
+        expectedOccupiedFragment: "w15:dirt x64, +11 more",
+        expectedEmptyFragment: "; empty: none)",
+      },
+    ];
+
+    for (const tc of failureCases) {
+      const { adapter, bot } = await setup({
+        items: [item("cobblestone", 12, 36, 4)],
+        blocks: [block("chest", CHEST)],
+        containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: tc.containerSlots },
+      });
+      const result = await adapter.actions.transfer({
+        container: { position: CHEST, expectedBlock: "chest" },
+        source: { namespace: "player", slot: 36 },
+        destination: { namespace: "window", slot: tc.destinationSlot },
+        item: { name: "cobblestone" },
+        count: 4,
+      });
+      assert.equal(result.status, "failed", `${tc.label}: ${result.summary}`);
+      assert.equal(result.effectsKnown, true, tc.label);
+      assert.equal(result.stopReason, tc.expectedStopReason, tc.label);
+      assert.ok(
+        result.summary.includes(tc.expectedOccupiedFragment),
+        `${tc.label}: expected "${tc.expectedOccupiedFragment}" in "${result.summary}"`
+      );
+      assert.ok(
+        result.summary.endsWith(tc.expectedEmptyFragment),
+        `${tc.label}: expected suffix "${tc.expectedEmptyFragment}" in "${result.summary}"`
+      );
+      assert.equal(
+        bot.calls.filter((call) => call.method === "clickWindow").length,
+        0,
+        `${tc.label}: must perform zero slot clicks and never rewrite caller destination`
+      );
+      assert.equal(
+        bot.inventory.slots[36]?.count,
+        12,
+        `${tc.label}: player source stack must remain untouched`
+      );
+      assert.equal(bot.currentWindow, null, tc.label);
+      await adapter.shutdown();
+    }
+
+    // Completed transfer into w8 of sparse chest reports remaining empty slots,
+    // and a follow-up rejection on the still-open window also reports empty slots with zero clicks.
+    const { adapter, bot } = await setup({
+      items: [item("cobblestone", 16, 36, 4)],
+      blocks: [block("chest", CHEST)],
+      containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: sparseSlots() },
+    });
+    const stored = await adapter.actions.transfer({
+      container: { position: CHEST, expectedBlock: "chest" },
+      source: { namespace: "player", slot: 36 },
+      destination: { namespace: "window", slot: 8 },
+      item: { name: "cobblestone" },
+      count: 4,
+      closeContainer: false,
+    });
+    assert.equal(stored.status, "completed", stored.summary);
+    assert.ok(
+      stored.summary.includes("w8:cobblestone x4"),
+      stored.summary
+    );
+    assert.ok(
+      stored.summary.endsWith("; empty: w9, w11, w13, w14, w15, w16, w17, w18 (+8 more)"),
+      stored.summary
+    );
+
+    const clicksBeforeReject = bot.calls.filter((call) => call.method === "clickWindow").length;
+    const rejectedOpen = await adapter.actions.transfer({
+      source: { namespace: "player", slot: 36 },
+      destination: { namespace: "window", slot: 0 },
+      item: { name: "cobblestone" },
+      count: 4,
+    });
+    assert.equal(rejectedOpen.status, "rejected", rejectedOpen.summary);
+    assert.equal(rejectedOpen.stopReason, "destination_capacity");
+    assert.ok(
+      rejectedOpen.summary.endsWith("; empty: w9, w11, w13, w14, w15, w16, w17, w18 (+8 more))"),
+      rejectedOpen.summary
+    );
+    assert.equal(
+      bot.calls.filter((call) => call.method === "clickWindow").length,
+      clicksBeforeReject,
+      "rejected open-window transfer must perform zero clicks"
+    );
+    await adapter.shutdown();
+
+    const makeEmptySnapshot = (
+      slotIndices: readonly number[],
+      inventoryStart: number
+    ): MinecraftWindowSnapshot => ({
+      ownerId: "owner-test",
+      sessionId: "session-test",
+      windowId: 1,
+      windowType: "minecraft:generic_9x3",
+      title: null,
+      state: "open",
+      sourceEpoch: 1,
+      dimension: "overworld",
+      environmentRevision: "1",
+      observedAt: 1,
+      revision: 1,
+      inventoryStart,
+      inventoryEnd: inventoryStart + 36,
+      hotbarStart: inventoryStart + 27,
+      craftingResultSlot: -1,
+      slots: slotIndices.map((slot) => ({
+        namespace: "window" as const,
+        slot,
+        item: null,
+      })),
+      playerSlots: [],
+      cursorKnown: true,
+      cursor: null,
+    });
+
+    const emptyCases: ReadonlyArray<{
+      readonly label: string;
+      readonly slotIndices: readonly number[];
+      readonly inventoryStart: number;
+      readonly expected: string | null;
+    }> = [
+      {
+        label: "zero container slots returns null",
+        slotIndices: [],
+        inventoryStart: 1,
+        expected: null,
+      },
+      {
+        label: "single empty slot at index 0 formats w0 (not w0..w0)",
+        slotIndices: [0],
+        inventoryStart: 1,
+        expected: "container slots: empty (free: w0)",
+      },
+      {
+        label: "single empty slot at non-zero index formats actual slot id",
+        slotIndices: [3],
+        inventoryStart: 5,
+        expected: "container slots: empty (free: w3)",
+      },
+      {
+        label: "contiguous non-zero-based empty slots preserve actual bounds",
+        slotIndices: [2, 3, 4],
+        inventoryStart: 6,
+        expected: "container slots: empty (free: w2..w4)",
+      },
+      {
+        label: "non-contiguous empty slots list exact observed slot ids",
+        slotIndices: [1, 3, 7],
+        inventoryStart: 10,
+        expected: "container slots: empty (free: w1, w3, w7)",
+      },
+      {
+        label: "non-contiguous empty slots (>8) bound output with (+N more)",
+        slotIndices: [1, 3, 5, 7, 9, 11, 13, 15, 17, 19],
+        inventoryStart: 25,
+        expected: "container slots: empty (free: w1, w3, w5, w7, w9, w11, w13, w15 (+2 more))",
+      },
+    ];
+    for (const tc of emptyCases) {
+      assert.equal(
+        summarizeContainerSlots(makeEmptySnapshot(tc.slotIndices, tc.inventoryStart)),
+        tc.expected,
+        tc.label
+      );
+    }
   });
 
   await t.test("player-only transfer and unsynced container transfer omit container slot summaries", async () => {
@@ -2126,5 +2372,179 @@ test("item.transfer includes bounded observed container slot summaries only when
     assert.equal(mismatch.bot.currentWindow, null);
     assert.equal(mismatch.bot.calls.filter((c) => c.method === "clickWindow").length, 0);
     await mismatch.adapter.shutdown();
+  });
+
+  await t.test("furnace_slot_occupied names slot and recovery guidance without clicking, and enables end-to-end clearing", async () => {
+    const occupiedCases = [
+      {
+        label: "put_input (window:0) with closeContainer: true",
+        stepKind: "put_input" as const,
+        slotKind: "input",
+        slotIndex: 0,
+        held: item("egg", 3, 0, 344),
+        requested: item("raw_iron", 4, 37, 722),
+        closeContainer: true,
+        expectedGuidance:
+          'furnace.operate cannot withdraw input/fuel slots; re-call with closeContainer: false then clear window:0 via window.click({ slot: { namespace: "window", slot: 0 }, button: 0, mode: 1 }) or item.transfer without container',
+      },
+      {
+        label: "put_input (window:0) with closeContainer: false",
+        stepKind: "put_input" as const,
+        slotKind: "input",
+        slotIndex: 0,
+        held: item("egg", 3, 0, 344),
+        requested: item("raw_iron", 4, 37, 722),
+        closeContainer: false,
+        expectedGuidance:
+          'window kept open; clear via window.click({ slot: { namespace: "window", slot: 0 }, button: 0, mode: 1 }) or item.transfer without container',
+      },
+      {
+        label: "put_fuel (window:1) with closeContainer: true",
+        stepKind: "put_fuel" as const,
+        slotKind: "fuel",
+        slotIndex: 1,
+        held: item("stick", 2, 1, 280),
+        requested: item("coal", 4, 37, 263),
+        closeContainer: true,
+        expectedGuidance:
+          'furnace.operate cannot withdraw input/fuel slots; re-call with closeContainer: false then clear window:1 via window.click({ slot: { namespace: "window", slot: 1 }, button: 0, mode: 1 }) or item.transfer without container',
+      },
+      {
+        label: "put_fuel (window:1) with closeContainer: false",
+        stepKind: "put_fuel" as const,
+        slotKind: "fuel",
+        slotIndex: 1,
+        held: item("stick", 2, 1, 280),
+        requested: item("coal", 4, 37, 263),
+        closeContainer: false,
+        expectedGuidance:
+          'window kept open; clear via window.click({ slot: { namespace: "window", slot: 1 }, button: 0, mode: 1 }) or item.transfer without container',
+      },
+    ] as const;
+
+    for (const tc of occupiedCases) {
+      const { adapter, bot } = await setup({
+        items: [tc.requested],
+        blocks: [block("furnace", FURNACE)],
+      });
+      const origOpenBlock = bot.openBlock.bind(bot);
+      bot.openBlock = async (target) => {
+        const win = await origOpenBlock(target);
+        if (bot.currentWindow !== null) {
+          bot.currentWindow.slots[tc.slotIndex] = { ...tc.held };
+        }
+        return win;
+      };
+      const res = await adapter.actions.furnace({
+        position: FURNACE,
+        closeContainer: tc.closeContainer,
+        steps: [{ kind: tc.stepKind, item: { name: tc.requested.name }, count: 2 }],
+      });
+      assert.equal(res.status, "partial", `${tc.label}: ${res.summary}`);
+      assert.equal(res.stopReason, "furnace_slot_occupied", `${tc.label}: ${res.summary}`);
+      assert.ok(
+        res.summary.includes(
+          `the furnace ${tc.slotKind} slot (window:${tc.slotIndex}) already holds ${tc.held.name} x${tc.held.count} (${tc.expectedGuidance})`
+        ),
+        `${tc.label}: ${res.summary}`
+      );
+      assert.equal(
+        bot.calls.filter((c) => c.method === "clickWindow").length,
+        0,
+        `${tc.label}: must not autonomously click or remove items`
+      );
+      if (tc.closeContainer) {
+        assert.equal(bot.currentWindow, null, tc.label);
+      } else {
+        assert.notEqual(bot.currentWindow, null, tc.label);
+      }
+      await adapter.shutdown();
+    }
+
+    // End-to-end recovery proof: keep furnace open on furnace_slot_occupied,
+    // clear window:0 via item.transfer without container, then put_input succeeds.
+    const recovery = await setup({
+      items: [item("raw_iron", 4, 37, 722)],
+      blocks: [block("furnace", FURNACE)],
+    });
+    const furnaceSlots: Array<FakeItem | null> = [item("egg", 3, 0, 344), null, null];
+    let lastFurnaceWindow: ActionFakeBot["currentWindow"] = null;
+    const origOpen = recovery.bot.openBlock.bind(recovery.bot);
+    recovery.bot.openBlock = async (target) => {
+      if (lastFurnaceWindow !== null) {
+        for (let i = 0; i < 3; i += 1) {
+          const slotItem = lastFurnaceWindow.slots[i];
+          furnaceSlots[i] = slotItem === null || slotItem === undefined ? null : { ...slotItem };
+        }
+      }
+      const win = await origOpen(target);
+      for (let i = 0; i < 3; i += 1) {
+        win.slots[i] = furnaceSlots[i] === null ? null : { ...furnaceSlots[i]! };
+      }
+      lastFurnaceWindow = win;
+      return win;
+    };
+
+    const occupied = await recovery.adapter.actions.furnace({
+      position: FURNACE,
+      closeContainer: false,
+      steps: [{ kind: "put_input", item: { name: "raw_iron" }, count: 2 }],
+    });
+    assert.equal(occupied.status, "partial", occupied.summary);
+    assert.equal(occupied.stopReason, "furnace_slot_occupied");
+    assert.notEqual(recovery.bot.currentWindow, null);
+    assert.equal(recovery.bot.calls.filter((c) => c.method === "clickWindow").length, 0);
+
+    const cleared = await recovery.adapter.actions.transfer({
+      source: { namespace: "window", slot: 0 },
+      destination: { namespace: "player", slot: 36 },
+      count: 3,
+    });
+    assert.equal(cleared.status, "completed", cleared.summary);
+    assert.equal(
+      cleared.window?.after.playerSlots.find((s) => s.slot === 36)?.item?.name,
+      "egg"
+    );
+    assert.equal(
+      cleared.window?.after.playerSlots.find((s) => s.slot === 36)?.item?.count,
+      3
+    );
+    assert.equal(cleared.window?.after.slots.find((s) => s.slot === 0)?.item, null);
+
+    const loaded = await recovery.adapter.actions.furnace({
+      position: FURNACE,
+      steps: [{ kind: "put_input", item: { name: "raw_iron" }, count: 2 }],
+    });
+    assert.equal(loaded.status, "completed", loaded.summary);
+    assert.equal(loaded.window?.after.slots.find((s) => s.slot === 0)?.item?.name, "raw_iron");
+    assert.equal(loaded.window?.after.slots.find((s) => s.slot === 0)?.item?.count, 2);
+    assert.equal(loaded.window?.after.playerSlots.find((s) => s.slot === 37)?.item?.count, 2);
+    assert.equal(recovery.bot.currentWindow, null);
+    await recovery.adapter.shutdown();
+
+    // Verify smelting stations (furnace, blast_furnace, smoker) still reject
+    // item.transfer with container pre-dispatch and include withdrawal guidance.
+    for (const station of ["furnace", "blast_furnace", "smoker"] as const) {
+      const { adapter, bot } = await setup({
+        items: [item("coal", 4, 36, 263)],
+        blocks: [block(station, FURNACE)],
+      });
+      const rejected = await adapter.actions.transfer({
+        source: { namespace: "window", slot: 0 },
+        destination: { namespace: "player", slot: 37 },
+        count: 1,
+        container: { position: FURNACE, expectedBlock: station },
+      });
+      assert.equal(rejected.status, "rejected", `${station}: ${rejected.summary}`);
+      assert.equal(rejected.stopReason, "unexpected_window", `${station}: ${rejected.summary}`);
+      assert.ok(
+        rejected.summary.includes(
+          "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output (to remove items from input/fuel slots window:0/window:1, keep it open via furnace.operate with closeContainer: false, then call window.click or item.transfer without container)"
+        ),
+        `${station}: ${rejected.summary}`
+      );
+      assert.equal(bot.calls.filter((c) => c.method === "openBlock").length, 0, station);
+      await adapter.shutdown();
+    }
   });
 });

@@ -38,6 +38,7 @@ import {
   finiteVec3,
   horizontalDistance,
   nonEmptyString,
+  rewriteNavEditAuthorizationHint,
   sleep,
   yawToward,
   type MinecraftCapabilityContext,
@@ -340,7 +341,7 @@ export async function approach(
       diagnostics.push(line);
     }
     const navPrefix = `travel_to ${navigationResult.status} (${navigationResult.stopReason}); `;
-    const navDetail =
+    const rawNavDetail =
       navigationResult.status === "ARRIVED"
         ? ""
         : navigationResult.summary.startsWith(navPrefix)
@@ -348,6 +349,10 @@ export async function approach(
           : navigationResult.summary !== navigationResult.status
             ? navigationResult.summary
             : "";
+    const navDetail = rewriteNavEditAuthorizationHint(
+      rawNavDetail,
+      "move.approach"
+    );
     const arrivedNote = (() => {
       if (navigationResult.status !== "ARRIVED" || position === null) return "";
       const posLabel = `position=${position.x.toFixed(1)},${position.y.toFixed(1)},${position.z.toFixed(1)}`;

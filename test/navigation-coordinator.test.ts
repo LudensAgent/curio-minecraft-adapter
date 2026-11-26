@@ -2086,3 +2086,181 @@ test("travelTo recovers from off-center edge stop by centering in cell and arriv
     await harness.dispose();
   }
 });
+
+test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidance, nearby BLOCKED boundary, and clean TARGET_* diagnostics", async (t) => {
+  await t.test("open terrain without target defect or blocked boundary appends factual waypoint note", async () => {
+    const harness = await createNavigationHarness();
+    try {
+      await harness.observe(
+        flatWorldObservations({
+          minX: -2,
+          maxX: 30,
+          minZ: -4,
+          maxZ: 4,
+          floorY: 63,
+          airTop: 66,
+        })
+      );
+      const body = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        solid: (_x, y) => y === 63,
+      });
+      const navigation = createMinecraftNavigation({
+        body,
+        spatial: harness.memory,
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.travelTo({
+        delegationId: "travel-edges-open-terrain",
+        target: { kind: "cell", position: { x: 28, y: 64, z: 0 } },
+        arrival: { kind: "exact" },
+        budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
+      });
+      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+      assert.equal(result.stopReason, "maxSearchEdges", result.summary);
+      assert.match(result.summary, /searchEdges=\d+\/24/, result.summary);
+      assert.ok(
+        result.summary.includes(
+          "no route found within 24 search edges (target may be behind a barrier, cliff, or unobserved gap; try a closer intermediate waypoint)"
+        ),
+        result.summary
+      );
+      assert.doesNotMatch(result.summary, /TARGET_|BLOCKED:|editAuthorization/, result.summary);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  await t.test("nearby BLOCKED boundary surfaces BLOCKED and editAuthorization hint without unauthorized digging", async () => {
+    const wallCases = [
+      { label: "prefix walk stops at wall (exhaustedSearchField)", startX: 0.5, minZ: -4 },
+      { label: "already at wall with zero transitions (stopFromSearch)", startX: 2.5, minZ: -4 },
+      { label: "at wall with earlier UNKNOWN boundary (stopFromSearch fallback)", startX: 2.5, minZ: 0 },
+    ] as const;
+    for (const tc of wallCases) {
+      const harness = await createNavigationHarness();
+      try {
+        const wallObs: ReturnType<typeof blockStateObservation>[] = [];
+        for (let z = tc.minZ; z <= 4; z += 1) {
+          for (let y = 64; y <= 66; y += 1) {
+            wallObs.push(
+              blockStateObservation({ x: 3, y, z }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 })
+            );
+          }
+        }
+        await harness.observe([
+          ...flatWorldObservations({
+            minX: -4,
+            maxX: 8,
+            minZ: tc.minZ,
+            maxZ: 4,
+            floorY: 63,
+            airTop: 66,
+          }),
+          ...wallObs,
+        ]);
+        const body = createFakeBody({
+          position: { x: tc.startX, y: 64, z: 0.5 },
+          solid: (x, y, z) =>
+            y === 63 || (x === 3 && y >= 64 && y <= 66 && z >= tc.minZ && z <= 4),
+        });
+        const mineCell = t.mock.fn(async () => assert.fail("unexpected unauthorized dig"));
+        body.actions.mineCell = mineCell;
+        const navigation = createMinecraftNavigation({
+          body,
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW + 2,
+        });
+        const result = await navigation.travelTo({
+          delegationId: `travel-edges-wall-${tc.startX}-${tc.minZ}`,
+          target: { kind: "cell", position: { x: 6, y: 64, z: 0 } },
+          arrival: { kind: "exact" },
+          budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
+        });
+        assert.equal(result.status, "BUDGET_EXHAUSTED", `${tc.label}: ${result.summary}`);
+        assert.equal(result.stopReason, "maxSearchEdges", `${tc.label}: ${result.summary}`);
+        assert.match(result.summary, /searchEdges=\d+\/24/, `${tc.label}: ${result.summary}`);
+        assert.match(result.summary, /BLOCKED:/, `${tc.label}: ${result.summary}`);
+        assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), `${tc.label}: ${result.summary}`);
+        assert.doesNotMatch(result.summary, /no route found within/, `${tc.label}: ${result.summary}`);
+        assert.equal(mineCell.mock.callCount(), 0, tc.label);
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+
+  await t.test("TARGET_OCCUPIED and TARGET_UNOBSERVED stay clean without redundant waypoint boilerplate", async () => {
+    const targetCases = [
+      {
+        label: "TARGET_OCCUPIED target cell",
+        observe: [
+          ...flatWorldObservations({
+            minX: -4,
+            maxX: 8,
+            minZ: -4,
+            maxZ: 4,
+            floorY: 63,
+            airTop: 66,
+          }),
+          blockStateObservation({ x: 6, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+        ],
+        solid: (x: number, y: number, z: number) => y === 63 || (x === 6 && y === 64 && z === 0),
+        ignoreSampleCells: false,
+        target: { x: 6, y: 64, z: 0 },
+        expectedDiag: /TARGET_OCCUPIED:/,
+        expectEditHint: true,
+      },
+      {
+        label: "TARGET_UNOBSERVED target cell",
+        observe: flatWorldObservations({
+          minX: -2,
+          maxX: 20,
+          minZ: -4,
+          maxZ: 4,
+          floorY: 63,
+          airTop: 66,
+        }),
+        solid: (_x: number, y: number) => y === 63,
+        ignoreSampleCells: true,
+        target: { x: 18, y: 64, z: 0 },
+        expectedDiag: /TARGET_UNOBSERVED:/,
+        expectEditHint: false,
+      },
+    ] as const;
+    for (const tc of targetCases) {
+      const harness = await createNavigationHarness();
+      try {
+        await harness.observe(tc.observe);
+        const body = createFakeBody({
+          position: { x: 0.5, y: 64, z: 0.5 },
+          solid: tc.solid,
+          ignoreSampleCells: tc.ignoreSampleCells,
+        });
+        const navigation = createMinecraftNavigation({
+          body,
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW + 2,
+        });
+        const result = await navigation.travelTo({
+          delegationId: `travel-edges-target-${tc.label}`,
+          target: { kind: "cell", position: tc.target },
+          arrival: { kind: "exact" },
+          budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
+        });
+        assert.equal(result.status, "BUDGET_EXHAUSTED", `${tc.label}: ${result.summary}`);
+        assert.equal(result.stopReason, "maxSearchEdges", `${tc.label}: ${result.summary}`);
+        assert.match(result.summary, /searchEdges=\d+\/24/, `${tc.label}: ${result.summary}`);
+        assert.match(result.summary, tc.expectedDiag, `${tc.label}: ${result.summary}`);
+        assert.doesNotMatch(result.summary, /no route found within/, `${tc.label}: ${result.summary}`);
+        if (tc.expectEditHint) {
+          assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), `${tc.label}: ${result.summary}`);
+        } else {
+          assert.doesNotMatch(result.summary, /editAuthorization/, `${tc.label}: ${result.summary}`);
+        }
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+});
