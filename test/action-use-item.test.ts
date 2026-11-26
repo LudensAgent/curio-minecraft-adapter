@@ -394,6 +394,47 @@ test("use_item on a consumable with observed effect omits use_hold hint and use_
   });
 });
 
+test("use_item requires farmland with air above for wheat seeds", async (t) => {
+  const position = { x: 2, y: 63, z: 0 };
+  const abovePosition = { x: 2, y: 64, z: 0 };
+
+  for (const { soil, above, reason, message } of [
+    {
+      soil: "grass_block",
+      above: "air",
+      reason: "not_plantable",
+      message: /requires farmland.*block\.place at \(2,64,0\) support=\(2,63,0\) face="up"/,
+    },
+    {
+      soil: "farmland",
+      above: "torch",
+      reason: "blocked_above",
+      message: /on farmland \(2,63,0\): cell above \(2,64,0\) is occupied by torch/,
+    },
+  ]) {
+    await t.test(`on ${soil} with ${above} above`, async (t) => {
+      const transport = useTransport({
+        items: [{ name: "wheat_seeds", count: 4, slot: 36 }],
+        blocks: [block(soil, position), block(above, abovePosition, { boundingBox: "empty" })],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.useItem({
+        item: "wheat_seeds",
+        inventorySlot: 36,
+        target: { kind: "block", position },
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, reason);
+      assert.match(result.summary, message);
+      assert.equal(methods(bot).includes("activateBlock"), false);
+      assert.equal(methods(bot).includes("activateItem"), false);
+    });
+  }
+});
+
 test("use_item and interact confirm crop planted in cell above farmland", async () => {
   const farmlandPos = { x: 2, y: 63, z: 0 };
   const cropPos = { x: 2, y: 64, z: 0 };
@@ -460,6 +501,48 @@ test("use_item and interact confirm crop planted in cell above farmland", async 
   assert.equal(interactResult.status, "completed", interactResult.summary);
   assert.equal(interactResult.observedOutcome, "confirmed");
   await adapter.shutdown();
+});
+
+test("use_item requires air above grass_block when tilling with a stone hoe", async (t) => {
+  const position = { x: -163, y: 63, z: -40 };
+  const abovePosition = { x: -163, y: 64, z: -40 };
+
+  for (const aboveName of ["torch", "air"]) {
+    await t.test(`with ${aboveName} above`, async (t) => {
+      const transport = useTransport({
+        position: { x: -162, y: 63, z: -40 },
+        items: [{ name: "stone_hoe", count: 1, slot: 36 }],
+        blocks: [block("grass_block", position), block(aboveName, abovePosition, { boundingBox: "empty" })],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+
+      if (aboveName === "air") {
+        bot.activateBlock = async (targetBlock) => {
+          bot.calls.push({ method: "activateBlock", args: [targetBlock] });
+          bot.setBlock(block("farmland", position));
+        };
+      }
+
+      const result = await adapter.actions.useItem({
+        item: "stone_hoe",
+        inventorySlot: 36,
+        target: { kind: "block", position },
+      });
+      const activations = methods(bot).filter((method) => method === "activateBlock" || method === "activateItem");
+      if (aboveName === "torch") {
+        assert.equal(result.status, "rejected", result.summary);
+        assert.equal(result.stopReason, "blocked_above");
+        assert.match(result.summary, /\(-163,64,-40\).*occupied by torch.*tilling requires air above/);
+        assert.deepEqual(activations, []);
+      } else {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.observedOutcome, "confirmed");
+        assert.deepEqual(activations, ["activateBlock"]);
+      }
+    });
+  }
 });
 
 test("use_item settles durable tool use via durabilityUsed without waiting for item count loss", async () => {

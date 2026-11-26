@@ -558,9 +558,33 @@ export async function findItem(
       unverifiedContainerTotal > 0
         ? ` (verified=${verifiedContainerTotal}, unverified=${unverifiedContainerTotal})`
         : "";
+    let storedTypes = "";
+    if (query === "*" && shownContainers.length > 0) {
+      const storedTotals = new Map<string, number>();
+      for (const container of shownContainers) {
+        for (const { item, count } of container.items) {
+          storedTotals.set(item, (storedTotals.get(item) ?? 0) + count);
+        }
+      }
+      const uniqueNames = [...storedTotals]
+        .sort(([leftName, leftCount], [rightName, rightCount]) =>
+          rightCount - leftCount || leftName.localeCompare(rightName)
+        )
+        .map(([name]) => name);
+      const omittedTypes = uniqueNames.length - 20;
+      const more = omittedTypes > 0 ? `, +${omittedTypes} more` : "";
+      const typeScope = omittedTypes <= 0 && shownContainers.length === matchedContainers.length
+        ? "all remembered types; ledger only"
+        : "ledger only";
+      storedTypes = `; stored_types(${uniqueNames.length}): ${uniqueNames.slice(0, 20).join(", ")}${more} (${typeScope})`;
+    }
+    const otherDimensionDetail = otherDimensionContainerTotal > 0 ? ` (+${otherDimensionContainerTotal} other-dim)` : "";
+    const containerSummary = storedTypes
+      ? `${storedTypes}${knownContainerDetail}${otherDimensionDetail}`
+      : `${otherDimensionDetail}${knownContainerDetail}`;
     const summaryParts = [
       `find_item "${query}": backpack=${backpackText}`,
-      `known_containers=${knownContainerTotal}${containerProvenance}${otherDimensionContainerTotal > 0 ? ` (+${otherDimensionContainerTotal} other-dim)` : ""}${knownContainerDetail}`,
+      `known_containers=${knownContainerTotal}${containerProvenance}${containerSummary}`,
     ];
     if (isWildcard && confirmedEmptyCount > 0) {
       summaryParts.push(`confirmed_empty=${confirmedEmptyCount}`);

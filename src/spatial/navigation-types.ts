@@ -179,6 +179,8 @@ export interface MinecraftRouteSearchRequest {
   readonly goalMetric?: "3d" | "horizontal";
   readonly evidenceMode?: "current" | "remembered";
   readonly allowed?: readonly MinecraftRouteMovementKind[];
+  /** Minimum permitted destination feet Y for each route edge. */
+  readonly minY?: number;
   readonly corridor?: MinecraftRouteCorridor;
   readonly geometryLimits?: MinecraftRouteGeometryLimits;
   readonly budget?: MinecraftRouteSearchBudget;

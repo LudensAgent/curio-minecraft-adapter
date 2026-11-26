@@ -28,7 +28,7 @@ import { createFakeBody } from "./fixtures/navigation-body.ts";
 import { createCapabilityBody } from "./fixtures/capability-body.ts";
 
 const DIG_AUTHORIZATION_HINT =
-  "editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
+  'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
 
 function transition(
   kind: "walk" | "step" | "drop" | "jump" | "ladder",
@@ -831,7 +831,7 @@ test("travel search budget stops retain the search evidence and report the sampl
         assert.equal(result.summary.split(entry.detail).length - 1, 1, result.summary);
       }
       if (entry.editHint) {
-        assert.match(result.summary, /editAuthorization: \{ dig: true, maxEdits: 4 \}/);
+        assert.match(result.summary, /editAuthorization: \{ dig: true, maxEdits: 4, tool: \{ item: "<pickaxe>" \} \}/);
       } else {
         assert.doesNotMatch(result.summary, /editAuthorization/, result.summary);
       }

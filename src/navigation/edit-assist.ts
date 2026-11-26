@@ -12,7 +12,7 @@
 import type { MinecraftActionResult } from "../actions/types.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftRouteBoundary } from "../spatial/navigation-types.ts";
-import { AIR_BLOCKS, FLUID_BLOCKS, inventoryCounts } from "../capabilities/observe.ts";
+import { AIR_BLOCKS, FLUID_BLOCKS, heldItemOf, inventoryCounts } from "../capabilities/observe.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type {
   MinecraftNavigationBody,
@@ -72,6 +72,72 @@ function isProtectedEditBlock(name: string): boolean {
     bare.endsWith("_shulker_box") ||
     bare.endsWith("_bed")
   );
+}
+
+const PICKAXE_REQUIRED_BLOCKS = new Set([
+  "stone",
+  "cobblestone",
+  "mossy_cobblestone",
+  "granite",
+  "diorite",
+  "andesite",
+  "deepslate",
+  "cobbled_deepslate",
+  "tuff",
+  "calcite",
+  "dripstone_block",
+  "blackstone",
+  "basalt",
+  "smooth_basalt",
+  "netherrack",
+  "end_stone",
+  "terracotta",
+  "bricks",
+  "sandstone",
+  "red_sandstone",
+  "prismarine",
+  "purpur_block",
+  "quartz_block",
+  "amethyst_block",
+  "ice",
+  "packed_ice",
+  "blue_ice",
+  "iron_block",
+  "gold_block",
+  "copper_block",
+  "diamond_block",
+  "emerald_block",
+  "coal_block",
+  "redstone_block",
+  "lapis_block",
+  "raw_iron_block",
+  "raw_copper_block",
+  "raw_gold_block",
+  "nether_bricks",
+  "red_nether_bricks",
+]);
+
+const PICKAXE_REQUIRED_SUFFIXES = [
+  "_ore",
+  "_stone",
+  "_bricks",
+  "_sandstone",
+  "_deepslate",
+  "_terracotta",
+  "_concrete",
+  "_glazed_terracotta",
+  "_blackstone",
+  "_granite",
+  "_diorite",
+  "_andesite",
+  "_prismarine",
+  "_quartz_block",
+];
+
+function requiresPickaxeToHarvest(blockName: string): boolean {
+  const bare = blockName.toLowerCase().replace(/^minecraft:/, "");
+  return PICKAXE_REQUIRED_BLOCKS.has(bare) ||
+    PICKAXE_REQUIRED_SUFFIXES.some((suffix) => bare.endsWith(suffix));
 }
 
 export interface NormalizedNavigationEditAuthorization {
@@ -141,10 +207,11 @@ export function normalizeNavigationEditAuthorization(
     if (
       typeof raw.tool !== "object" ||
       raw.tool === null ||
+      Array.isArray(raw.tool) ||
       typeof raw.tool.item !== "string" ||
       raw.tool.item.trim().length === 0
     ) {
-      return "editAuthorization.tool.item must be a non-empty string";
+      return 'editAuthorization.tool must be an object like { item: "stone_pickaxe", inventorySlot?: 36 }';
     }
     if (
       raw.tool.inventorySlot !== undefined &&
@@ -351,6 +418,8 @@ export async function attemptAuthorizedLocalEdit(input: {
         diagnostic: `clearing ${digTargets.length} block(s) exceeds remaining edit budget (${remainingEdits})`,
       });
     }
+    const heldName = auth.tool === undefined ? heldItemOf(snapshot).item?.name : undefined;
+    const heldBare = heldName?.toLowerCase().replace(/^minecraft:/, "") ?? "";
     for (const target of digTargets) {
       if (FLUID_BLOCKS.has(target.block)) {
         return Object.freeze({
@@ -396,6 +465,18 @@ export async function attemptAuthorizedLocalEdit(input: {
       }
     }
 
+    if (auth.tool === undefined && !heldBare.endsWith("_pickaxe")) {
+      const target = digTargets.find(({ block }) => requiresPickaxeToHarvest(block));
+      if (target !== undefined) {
+        return Object.freeze({
+          applied: false,
+          editsSpent: 0,
+          actions: Object.freeze([]),
+          budgetExhausted: false,
+          diagnostic: `refused to mine ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z}) bare-handed (held: ${heldName ?? "empty"}; requires a pickaxe — pass editAuthorization.tool: { item: "<pickaxe>" } to authorize using a tool)`,
+        });
+      }
+    }
     for (const target of digTargets) {
       if (isAborted()) {
         return Object.freeze({

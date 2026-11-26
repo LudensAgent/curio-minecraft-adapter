@@ -142,7 +142,7 @@ const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
 const MAX_STOP_DETAIL_CHARS = 220;
 const MISSING_EDIT_AUTHORIZATION_HINT =
-  "editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
+  'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
 
 function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
@@ -1326,6 +1326,11 @@ export function createMinecraftNavigation(
               maxAlong: Math.max(corridor.distance + 0.5, currentAlong + 0.5),
             };
           })();
+    const minY = intent.kind === "explore"
+      ? intent.maxDescent === null ? undefined : intent.origin.y - intent.maxDescent
+      : intent.target.position.y >= feet.y - 0.05
+        ? Math.floor(Math.min(feet.y, intent.target.position.y)) - 2
+        : undefined;
     const result = await spatial.searchRouteCandidate({
       dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
       target,
@@ -1339,6 +1344,7 @@ export function createMinecraftNavigation(
       arrival,
       goalMetric,
       allowed: intent.allowedModes,
+      ...(minY === undefined ? {} : { minY }),
       ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
       geometryLimits: { maxJumpDistance: MAX_JUMP_DISTANCE },
       budget: {
@@ -3279,6 +3285,18 @@ export function createMinecraftNavigation(
             ? search.transitions
             : search.prefix?.transitions ?? [];
         searchReturnedPrefix = search.status !== "FOUND";
+        if (
+          intent.kind === "travel" &&
+          searchReturnedPrefix &&
+          intent.target.position.y >= feet.y - 0.05 &&
+          search.prefix !== null &&
+          search.prefix.endpoint.y < feet.y - 0.5
+        ) {
+          executableTransitions = [];
+          state.diagnostics.push(
+            `skipped downward partial prefix to y=${round2(search.prefix.endpoint.y)} while target y=${round2(intent.target.position.y)} >= current y=${round2(feet.y)}`
+          );
+        }
         if (executableTransitions.length === 0) {
           state.lastStopDetail = searchStopDetail(search, feet);
           if (intent.kind === "explore") {
@@ -3331,6 +3349,10 @@ export function createMinecraftNavigation(
                 );
               }
               throw new NavigationStop("blocked", "unsupported_route");
+            }
+            if (search.status === "NO_PATH_IN_MEMORY" && search.reason === "descent_limit") {
+              state.lastStopDetail = null;
+              throw new NavigationStop("blocked", "descent_limit");
             }
             const failure = await handleExploreNoPath(state, intent, search.status, signal);
             if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
@@ -4012,6 +4034,7 @@ export function createMinecraftNavigation(
       const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
       const toCenter = vec(tx + 0.5, ty, tz + 0.5);
       if (intent.kind === "travel") {
+        if (intent.target.position.y > fy + 0.25 && ty < fy) return;
         // Never chew sideways or backward into perpendicular corridor walls.
         const currentDist = distance3d(fromCenter, intent.target.position);
         const nextDist = distance3d(toCenter, intent.target.position);
@@ -4089,7 +4112,8 @@ export function createMinecraftNavigation(
       const tz = Math.floor(boundary.to.z);
       const orthoPenalty = Math.abs(tx - fx) + Math.abs(tz - fz) === 1 ? 0 : 0.75;
       if (intent.kind === "travel") {
-        return distance3d(vec(tx + 0.5, ty, tz + 0.5), intent.target.position) + orthoPenalty;
+        const descentPenalty = intent.target.position.y >= fy - 0.25 && ty < fy ? 4 : 0;
+        return distance3d(vec(tx + 0.5, ty, tz + 0.5), intent.target.position) + orthoPenalty + descentPenalty;
       }
       const proj = project(intent.origin, intent.bearing, vec(tx + 0.5, ty, tz + 0.5));
       return -proj.along + proj.lateral * 0.5 + Math.abs(ty - fy) * 0.25 + orthoPenalty;

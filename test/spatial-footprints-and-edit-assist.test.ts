@@ -76,7 +76,8 @@ function makeInventoryObservations(
 function makeSnapshot(
   feet: { x: number; y: number; z: number },
   items: readonly { name: string; count: number; slot?: number }[] = [],
-  dimension = "overworld"
+  dimension = "overworld",
+  heldItem: string | null = null
 ): MinecraftObservationSnapshot {
   return {
     captureId: "cap-test",
@@ -116,6 +117,21 @@ function makeSnapshot(
         observedAt: 10_000,
         method: "bot.entity.onGround",
         evidenceRef: "self.on_ground",
+      },
+      {
+        key: "self.held_item",
+        subject: { kind: "self" as const },
+        property: { namespace: "minecraft" as const, name: "held_item" },
+        status: "observed" as const,
+        value: {
+          type: "json" as const,
+          schemaId: "minecraft.inventory_slot.v1",
+          value: heldItem === null ? null : { name: heldItem, count: 1 },
+        },
+        origin: "current_view" as const,
+        observedAt: 10_000,
+        method: "bot.heldItem",
+        evidenceRef: "self.held_item",
       },
       ...makeInventoryObservations(items),
     ],
@@ -436,6 +452,14 @@ test("querySpatial supports deepest and farthest modes via capability and base t
 /* ------------------------------------------------------------------ Phase 2 */
 
 test("normalizeNavigationEditAuthorization validates fail-closed across valid and invalid inputs", () => {
+  assert.equal(
+    normalizeNavigationEditAuthorization({
+      dig: true,
+      maxEdits: 4,
+      tool: "stone_pickaxe",
+    } as unknown as MinecraftNavigationEditAuthorization),
+    'editAuthorization.tool must be an object like { item: "stone_pickaxe", inventorySlot?: 36 }',
+  );
   const cases: readonly [string, unknown, "null" | "valid" | "error"][] = [
     ["undefined disables edits", undefined, "null"],
     ["explicit false disables edits", { dig: false, place: false }, "null"],
@@ -530,6 +554,35 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     } as unknown as MinecraftNavigationBody;
     return { body, mined, placed };
   };
+
+  const bareDig = normalizeNavigationEditAuthorization({ dig: true, maxEdits: 4 });
+  assert.ok(bareDig !== null && typeof bareDig === "object");
+  for (const { block, held, auth, allowed } of [
+    { block: "stone", held: null, auth: bareDig, allowed: false },
+    { block: "minecraft:deepslate_iron_ore", held: "oak_log", auth: bareDig, allowed: false },
+    { block: "stone", held: null, auth: authDig, allowed: true },
+    { block: "stone", held: "minecraft:iron_pickaxe", auth: bareDig, allowed: true },
+    { block: "dirt", held: null, auth: bareDig, allowed: true },
+  ]) {
+    const label = `${block}, held=${held}, tool=${auth.tool?.item}`;
+    const env = makeBody(new Map([["1,63,0", "stone"], ["1,64,0", "dirt"], ["1,65,0", block]]));
+    const outcome = await attemptAuthorizedLocalEdit({
+      body: env.body,
+      snapshot: makeSnapshot(feet, [], "overworld", held),
+      feet,
+      boundary,
+      auth,
+      remainingEdits: 4,
+    });
+    assert.equal(outcome.applied, allowed, label);
+    assert.equal(outcome.editsSpent, allowed ? 2 : 0, label);
+    assert.equal(env.mined.length, allowed ? 2 : 0, label);
+    if (!allowed) {
+      assert.deepEqual(outcome.actions, [], label);
+      assert.equal(outcome.budgetExhausted, false, label);
+      assert.match(outcome.diagnostic ?? "", /bare-handed.*pass editAuthorization\.tool/, label);
+    }
+  }
 
   // 1. Pre-aborted signal returns without action
   const abortCtrl = new AbortController();
@@ -848,6 +901,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     dig: true,
     place: true,
     maxEdits: 4,
+    tool: { item: "stone_pickaxe" },
     bridgeItems: ["cobblestone"],
   });
   assert.ok(authBoth !== null && typeof authBoth === "object");
@@ -1121,6 +1175,7 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
         editAuthorization: {
           dig: true,
           maxEdits: 4,
+          tool: { item: "stone_pickaxe" },
         },
       });
       assert.equal(res.status, "STOPPED", res.summary);

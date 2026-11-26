@@ -611,6 +611,8 @@ export async function searchRouteCandidate(
 ): Promise<MinecraftRouteSearchResult> {
   const dim = requireDim(request.dim);
   const target = requirePoint(request.target, "target");
+  const minY =
+    request.minY === undefined ? undefined : requireFinite(request.minY, "minY");
   const body = request.body;
   if (body === null || typeof body !== "object") {
     throw new MinecraftSpatialError("invalid_request", "body is required");
@@ -763,6 +765,21 @@ export async function searchRouteCandidate(
           });
         })();
 
+  let descentRejected = false;
+  const edgePolicy = minY === undefined
+    ? alongEdgePolicy
+    : Object.freeze({
+        version: "minecraft-descent-limit/v1",
+        evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
+          const alongDecision = alongEdgePolicy?.evaluate(edge);
+          if (edge.to.y < minY - GATE_EPS) {
+            if (alongDecision?.allow !== false) descentRejected = true;
+            return { allow: false as const, reason: "descent_limit" };
+          }
+          return alongDecision ?? { allow: true as const };
+        },
+      });
+
   const searchRequest = {
     worldId: runtime.map.worldId,
     dim,
@@ -788,7 +805,7 @@ export async function searchRouteCandidate(
             maxLateral: corridor.maxLateral,
           }),
         }),
-    ...(alongEdgePolicy === undefined ? {} : { edgePolicy: alongEdgePolicy }),
+    ...(edgePolicy === undefined ? {} : { edgePolicy }),
     ...(maxJumpDistance === undefined
       ? {}
       : { geometryLimits: { maxJumpDistance } }),
@@ -963,12 +980,10 @@ export async function searchRouteCandidate(
   let gatedPrefix =
     concurrentInvalidated || uniqueBudgetExhausted ? undefined : result.prefix;
   const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
-  // A corridor along-window policy exists only to keep exploration from
-  // expanding indefinitely behind the body; when boundaries are untruncated
-  // and no genuine UNSUPPORTED movement boundary occurred, preserve
-  // NO_PATH_IN_MEMORY for solid walls.
+  // Edge policy rejections limit the search without implying unsupported
+  // movement. Preserve genuine unsupported boundaries when reported.
   if (
-    alongEdgePolicy !== undefined &&
+    edgePolicy !== undefined &&
     gatedStatus === "UNSUPPORTED" &&
     (result.policy?.rejectedEdges ?? 0) > 0 &&
     !result.stats.boundariesTruncated &&
@@ -977,6 +992,9 @@ export async function searchRouteCandidate(
     gatedStatus = "NO_PATH_IN_MEMORY";
     gatedReason =
       "no candidate was found within the available geometry, requested movement kinds and requested corridor";
+  }
+  if (gatedStatus === "NO_PATH_IN_MEMORY" && descentRejected) {
+    gatedReason = "descent_limit";
   }
   const candidateSequence =
     gatedStatus === "FOUND"

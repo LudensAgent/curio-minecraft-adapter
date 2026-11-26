@@ -344,12 +344,19 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
     assert.equal(res.knownContainerTotal, 47, wildcard);
     assert.equal(res.containers.length, 3, wildcard);
     assert.match(res.summary, /known_containers=47 \(verified=40, unverified=7\)/, wildcard);
+    if (wildcard === "*") {
+      assert.match(res.summary, /stored_types\(4\): copper_ingot, raw_iron, coal, torch \(all remembered types; ledger only\) \[/);
+    } else {
+      assert.doesNotMatch(res.summary, /stored_types/);
+    }
     assert.match(res.summary, /furnace@\(2,64,0\)/, wildcard);
     assert.match(res.summary, /raw_iron x3/, wildcard);
     assert.match(res.summary, /\(prior_session\)/, wildcard);
     assert.match(res.summary, /copper_ingot x38/, wildcard);
     assert.match(res.summary, /confirmed_empty=1/, wildcard);
   }
+  const limited = await findItem(deps, { item: "*", maxContainers: 1 });
+  assert.match(limited.summary, /stored_types\(2\): copper_ingot, torch \(ledger only\) \[/);
 
   // Specific item query still filters strictly.
   const ironRes = await findItem(deps, { item: "raw_iron", count: 3 });
@@ -378,6 +385,71 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
 
   const snapshot = fixture.body.captureSnapshot();
   const slotObservation = snapshot.observations[2]!;
+  await t.test("shows all Round 14 stored item types before the inline summary cutoff", async () => {
+    const chestItems = [
+      ["cobblestone", 839], ["dirt", 67], ["diorite", 63], ["raw_copper", 14],
+      ["lapis_lazuli", 5], ["arrow", 1], ["copper_ingot", 1], ["granite", 1],
+      ["gravel", 1], ["pink_wool", 1], ["stone_pickaxe", 1], ["wooden_axe", 1],
+    ] as const;
+    const round14Facts = [
+      makeContainerFact({
+        blockName: "furnace", position: { x: -164, y: 64, z: -41 },
+        stale: true, fromPriorSession: true, slots: [windowSlot(1, "coal", 31)],
+      }),
+      makeContainerFact({
+        blockName: "furnace", position: { x: -178, y: 66, z: -43 },
+        stale: true, fromPriorSession: true, slots: [windowSlot(1, "coal", 7)],
+      }),
+      makeContainerFact({
+        position: { x: -160, y: 63, z: -61 }, stale: true, fromPriorSession: true,
+        slots: chestItems.map(([name, count], index) => windowSlot(index, name, count)),
+      }),
+      makeContainerFact({
+        blockName: "furnace", position: { x: -165, y: 64, z: -41 },
+        stale: true, fromPriorSession: true, confirmedEmpty: true,
+      }),
+    ];
+    const round14Deps = {
+      ...fixture,
+      body: {
+        ...fixture.body,
+        captureSnapshot: () => ({
+          ...snapshot,
+          observations: [
+            ...snapshot.observations.slice(0, 2),
+            ...[64, 64, 2].map((count, index) => ({
+              ...slotObservation,
+              key: `inventory.slot.${36 + index}`,
+              value: { ...slotObservation.value, value: { name: "torch", count } },
+            })),
+          ],
+        }),
+        readContainerFacts: () => round14Facts,
+        readBlocks: () => ({ facts: [] }),
+      },
+    } as never;
+
+    const result = await findItem(round14Deps, { item: "*" });
+    const inlineSummary = result.summary.slice(0, 280);
+    assert.equal(result.status, "completed", result.summary);
+    assert.ok(inlineSummary.includes(
+      "stored_types(13): cobblestone, dirt, diorite, coal, raw_copper, lapis_lazuli, " +
+      "arrow, copper_ingot, granite, gravel, pink_wool, stone_pickaxe, wooden_axe " +
+      "(all remembered types; ledger only)"
+    ), inlineSummary);
+    assert.equal(result.backpackCount, 130);
+    assert.equal(result.knownContainerTotal, 1033);
+    assert.equal(result.containers.length, 3);
+    assert.deepEqual(result.containers.find(({ blockName }) => blockName === "chest")?.items,
+      chestItems.map(([item, count]) => ({ item, count })));
+    assert.deepEqual(result.containers.filter(({ blockName }) => blockName === "furnace").map(({ items }) => items),
+      [[{ item: "coal", count: 31 }], [{ item: "coal", count: 7 }]]);
+    assert.ok(result.summary.includes(`[${chestItems.map(([item, count]) => `${item} x${count}`).join(", ")}] (prior_session)`), result.summary);
+    assert.match(result.summary, /furnace@\(-164,64,-41\) [\d.]+m \[coal x31\] \(prior_session\)/);
+    assert.match(result.summary, /furnace@\(-178,66,-43\) [\d.]+m \[coal x7\] \(prior_session\)/);
+    assert.match(result.summary, /confirmed_empty=1/);
+  });
+
   const itemQueryDeps = {
     ...fixture,
     body: {
@@ -439,7 +511,7 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
     });
   }
 
-  for (const [size, lastShown, more] of [[13, "item_12 x8", ""], [18, "item_15 x5", ", +2"]] as const) {
+  for (const [size, lastShown, more] of [[13, "item_12 x9", ""], [18, "item_15 x6", ", +2"], [21, "item_15 x6", ", +5"]] as const) {
     await t.test(`shows a bounded wildcard preview for ${size} item types`, async () => {
       const wideChestDeps = {
         ...fixture,
@@ -449,7 +521,7 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
             makeContainerFact({
               position: { x: 5, y: 64, z: 0 },
               slots: Array.from({ length: size }, (_, i) =>
-                windowSlot(i, `item_${String(i).padStart(2, "0")}`, 20 - i)
+                windowSlot(i, `item_${String(i).padStart(2, "0")}`, 21 - i)
               ),
             }),
           ],
@@ -460,6 +532,10 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
       assert.equal(res.containers[0]?.items.length, size, res.summary);
       assert.ok(res.summary.includes(`${lastShown}${more}]`), res.summary);
       assert.doesNotMatch(res.summary, /item_1[67] x/);
+      if (size === 21) {
+        assert.match(res.summary, /stored_types\(21\): item_00, .*item_19, \+1 more \(ledger only\) \[/);
+        assert.doesNotMatch(res.summary, /item_20/);
+      }
     });
   }
 

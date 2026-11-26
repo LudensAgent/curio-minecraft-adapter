@@ -142,6 +142,11 @@ const CROP_PLANTING_ITEMS = new Set([
   "sweet_berries", "glow_berries", "cocoa_beans",
 ]);
 
+const FARMLAND_CROP_ITEMS = new Set([
+  "wheat_seeds", "beetroot_seeds", "melon_seeds", "pumpkin_seeds",
+  "torchflower_seeds", "pitcher_pod", "carrot", "potato",
+]);
+
 const MINE_REACH = 3.5;
 const INTERACT_REACH = 4.5;
 const MELEE_REACH = 3.0;
@@ -5166,12 +5171,33 @@ export async function executeUseItem(
         if (name === "dirt" || name === "grass_block" || name === "dirt_path") {
           const abovePos = { x: position.x, y: position.y + 1, z: position.z };
           const aboveRead = readBlock(bot, abovePos);
-          if (aboveRead.status === "observed" && isSolidFluidSupport(aboveRead)) {
+          const aboveName = aboveRead.status === "observed" ? blockNameOf(aboveRead.block) : null;
+          if (
+            aboveRead.status === "observed" &&
+            (isSolidFluidSupport(aboveRead) || (aboveName !== null && !AIR_BLOCKS.has(aboveName)))
+          ) {
             reject(
               "blocked_above",
-              `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${blockNameOf(aboveRead.block) ?? "solid"}; clear it first`
+              `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${aboveName ?? "solid"} (tilling requires air above); clear it first`
             );
           }
+        }
+      }
+      if (FARMLAND_CROP_ITEMS.has(request.item)) {
+        const abovePos = { x: position.x, y: position.y + 1, z: position.z };
+        if (name !== "farmland") {
+          reject(
+            "not_plantable",
+            `cannot plant ${request.item} on ${name} at (${cellKey(position)}): requires farmland (till dirt/grass_block with a hoe first, then plant on farmland with block.place at (${cellKey(abovePos)}) support=(${cellKey(position)}) face="up")`
+          );
+        }
+        const aboveRead = readBlock(bot, abovePos);
+        const aboveName = aboveRead.status === "observed" ? blockNameOf(aboveRead.block) : null;
+        if (aboveRead.status === "observed" && aboveName !== null && !AIR_BLOCKS.has(aboveName)) {
+          reject(
+            "blocked_above",
+            `cannot plant ${request.item} on farmland (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${aboveName}`
+          );
         }
       }
     }

@@ -29,7 +29,7 @@ const FLAT = {
 } as const;
 
 const DIG_AUTHORIZATION_HINT =
-  "; editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
+  '; editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
 
 async function setup(
   options: {
@@ -75,6 +75,137 @@ test("travel_to reports ARRIVED only from a measured stance", async () => {
     assert.equal(result.continuation?.eligible, false);
     assert.equal(body.calls.walkWaypoints >= 1, true);
     assert.equal(Object.isFrozen(result), true);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("navigation bounds route searches by the delegated descent", async (t) => {
+  for (const row of [
+    { name: "climbing travel", startY: 57, targetY: 64, minY: 55 },
+    { name: "descending travel", startY: 64, targetY: 50, minY: undefined },
+    { name: "exploration", startY: 57, maxDescent: 3, minY: 54 },
+  ]) {
+    await t.test(row.name, async () => {
+      const { harness, body } = await setup({
+        world: { ...FLAT, floorY: row.startY - 1, airTop: row.startY + 3 },
+        body: { position: { x: 0.5, y: row.startY, z: 0.5 }, grounded: true },
+      });
+      try {
+        const limits: (number | undefined)[] = [];
+        const navigation = createMinecraftNavigation({
+          body,
+          spatial: {
+            ...harness.memory,
+            searchRouteCandidate(request) {
+              limits.push(request.minY);
+              return harness.memory.searchRouteCandidate(request);
+            },
+          },
+          now: () => NAVIGATION_NOW,
+        });
+        if (row.targetY === undefined) {
+          const result = await navigation.exploreToward({
+            delegationId: row.name,
+            direction: "E",
+            distance: 6,
+            maxDescent: row.maxDescent,
+            maxLateral: 1,
+          });
+          assert.ok(limits.length > 0, result.summary);
+        } else {
+          await navigation.travelTo({
+            delegationId: row.name,
+            target: { kind: "feet", position: { x: 3.5, y: row.targetY, z: 0.5 } },
+          });
+        }
+        assert.ok(limits.length > 0);
+        for (const limit of limits) assert.equal(limit, row.minY);
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+});
+
+test("climbing travel skips a downward dead-end prefix and blocked drop edits", async () => {
+  const from = { x: 0.5, y: 57, z: 0.5 };
+  const drop = { x: 1.5, y: 56, z: 0.5 };
+  const endpoint = { x: 2.5, y: 53, z: 0.5 };
+  const { harness, body } = await setup({
+    world: { ...FLAT, floorY: 56, airTop: 60 },
+    body: { position: from, grounded: true },
+  });
+  try {
+    const mined: number[] = [];
+    let dropVerifications = 0;
+    const navigation = createMinecraftNavigation({
+      body: {
+        ...body,
+        readBlocks(positions) {
+          return {
+            ...body.readEnvironmentIdentity(),
+            onlineState: "online",
+            capturedAt: NAVIGATION_NOW,
+            facts: positions.map((position) => ({
+              position,
+              status: "observed",
+              block: position.x === 1 && position.y <= 56 ? "dirt" : "air",
+              stateId: null,
+              properties: null,
+              origin: "local_sensor",
+              method: "bot.blockAt",
+              observedAt: NAVIGATION_NOW,
+            })),
+          };
+        },
+        actions: {
+          ...body.actions,
+          async mineCell(request) {
+            mined.push(request.position.y);
+            throw new Error("unexpected excavation during climbing");
+          },
+        },
+      },
+      spatial: {
+        ...harness.memory,
+        verifyRouteTransition(request) {
+          if (request.kind === "drop") dropVerifications += 1;
+          return harness.memory.verifyRouteTransition(request);
+        },
+        async searchRouteCandidate(request) {
+          const result = await harness.memory.searchRouteCandidate(request);
+          return {
+            ...result,
+            status: "NO_PATH_IN_MEMORY",
+            boundaries: [{ from, to: drop, kind: "drop", status: "BLOCKED", reason: "blocked" }],
+            prefix: {
+              points: [from, drop, endpoint],
+              endpoint,
+              transitions: [
+                { kind: "drop", from, to: drop, cost: 1, hazards: [] },
+                { kind: "drop", from: drop, to: endpoint, cost: 1, hazards: [] },
+              ],
+              distanceToTarget: 14,
+              atTarget: false,
+              atStart: false,
+            },
+          };
+        },
+      },
+      now: () => NAVIGATION_NOW,
+    });
+    const result = await navigation.travelTo({
+      delegationId: "climbing-over-pit",
+      target: { kind: "feet", position: { x: 12.5, y: 64, z: 0.5 } },
+      allowedModes: ["walk", "step", "drop"],
+      editAuthorization: { dig: true, maxEdits: 4 },
+    });
+    assert.match(result.diagnostics.join("\n"), /skipped downward partial prefix to y=53 while target y=64 >= current y=57/);
+    assert.equal(dropVerifications, 0);
+    assert.deepEqual(mined, []);
+    assert.equal(body.calls.walkWaypoints + body.calls.moveStep + body.calls.pressKeys, 0);
+    assert.deepEqual(result.lastPosition, from);
   } finally {
     await harness.dispose();
   }
@@ -1183,6 +1314,32 @@ test("exploreToward distinguishes a known wall from an unknown boundary and pres
       }
     }
     await cliffHarness.observe(cliffObs);
+    const routeRequest = {
+      dim: "overworld",
+      body: { feet: { x: 0.5, y: 64, z: 0.5 }, width: 0.6, height: 1.8, pose: "standing" },
+      target: { x: 4.5, y: 62, z: 0.5 },
+      rules: cliffHarness.rules,
+      arrival: { kind: "exact" },
+      corridor: {
+        origin: { x: 0.5, y: 64, z: 0.5 },
+        bearing: { x: 1, z: 0 },
+        maxLateral: 1,
+        minAlong: 0,
+        maxAlong: 5,
+      },
+      clock: () => NAVIGATION_NOW,
+    } as const;
+    const unrestricted = await cliffHarness.memory.searchRouteCandidate(routeRequest);
+    assert.equal(unrestricted.status, "FOUND", unrestricted.reason);
+    const limited = await cliffHarness.memory.searchRouteCandidate({ ...routeRequest, minY: 63 });
+    assert.equal(limited.status, "NO_PATH_IN_MEMORY", limited.reason);
+    assert.equal(limited.reason, "descent_limit");
+    assert.ok(limited.prefix?.transitions.every(({ to }) => to.y >= 63));
+    await assert.rejects(
+      cliffHarness.memory.searchRouteCandidate({ ...routeRequest, minY: Number.NaN }),
+      /minY must be a finite number/,
+    );
+
     const cliffBody = createFakeBody({
       position: { x: 0.5, y: 64, z: 0.5 },
       solid: (x, y) => (x >= 2 ? y === 61 : y === 63),
