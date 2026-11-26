@@ -982,12 +982,17 @@ export async function searchRouteCandidate(
   const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
   // Edge policy rejections limit the search without implying unsupported
   // movement. Preserve genuine unsupported boundaries when reported.
+  // Even when dense cave walls truncate `boundaries`, the backend emits its
+  // policy-exclusion reason before checking `counts.UNSUPPORTED`, so treat a
+  // policy-exclusion result with no reported UNSUPPORTED boundary as
+  // NO_PATH_IN_MEMORY rather than misclassifying the route as unsupported.
   if (
     edgePolicy !== undefined &&
     gatedStatus === "UNSUPPORTED" &&
     (result.policy?.rejectedEdges ?? 0) > 0 &&
-    !result.stats.boundariesTruncated &&
-    !gatedBoundaries.some((entry) => entry.status === "UNSUPPORTED")
+    !gatedBoundaries.some((entry) => entry.status === "UNSUPPORTED") &&
+    (!result.stats.boundariesTruncated ||
+      result.reason.startsWith("the caller edge policy excluded"))
   ) {
     gatedStatus = "NO_PATH_IN_MEMORY";
     gatedReason =

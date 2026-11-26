@@ -1359,6 +1359,7 @@ test("exploreToward distinguishes a known wall from an unknown boundary and pres
     });
     assert.equal(descentStop.status, "BLOCKED", descentStop.summary);
     assert.equal(descentStop.stopReason, "descent_limit", descentStop.summary);
+    assert.match(descentStop.summary, /maxDescent=1/, descentStop.summary);
     assert.ok((descentStop.lastPosition?.y ?? 0) >= 63, descentStop.summary);
   } finally {
     await cliffHarness.dispose();
@@ -2420,4 +2421,254 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
       }
     }
   });
+});
+
+test("INC-042: minY edgePolicy with truncated boundaries returns NO_PATH_IN_MEMORY and climbing travel_to finds deep-dip FOUND routes", async (t) => {
+  await t.test("searchRouteCandidate keeps NO_PATH_IN_MEMORY when boundariesTruncated and policy rejected edges", async () => {
+    const harness = await createNavigationHarness();
+    try {
+      // Fully enclosed stone cave pocket: (0,57,0) is open, (1,54,0) is a 3-block
+      // drop rejected by minY=55, and all surrounding perimeter walls are solid stone
+      // so zero UNKNOWN boundaries exist while dense walls truncate boundaries.
+      const obs = [];
+      for (let x = -2; x <= 4; x += 1) {
+        for (let z = -2; z <= 2; z += 1) {
+          const isPocket = x === 0 && z === 0;
+          const isDropColumn = x === 1 && z === 0;
+          const isTarget = x === 3 && z === 0;
+          for (let y = 52; y <= 63; y += 1) {
+            let block = "stone";
+            if (isPocket && y >= 57 && y <= 59) block = "air";
+            else if (isDropColumn && y >= 54 && y <= 59) block = "air";
+            else if (isTarget && y >= 60 && y <= 62) block = "air";
+            obs.push(blockStateObservation({ x, y, z }, block));
+          }
+        }
+      }
+      await harness.observe(obs);
+      const res = await harness.memory.searchRouteCandidate({
+        dim: "overworld",
+        body: { feet: { x: 0.5, y: 57, z: 0.5 }, width: 0.6, height: 1.8, pose: "standing" },
+        target: { x: 3.5, y: 60, z: 0.5 },
+        rules: harness.rules,
+        arrival: { kind: "exact" },
+        minY: 55,
+        budget: { maxBoundaries: 2 },
+        clock: () => NAVIGATION_NOW,
+      });
+      assert.equal(res.stats.boundariesTruncated, true, "fixture must truncate boundaries");
+      assert.equal(res.status, "NO_PATH_IN_MEMORY", res.reason);
+      assert.equal(res.reason, "descent_limit");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  await t.test("travelTo climbs out via a complete FOUND route that dips 3 blocks below feet.y", async () => {
+    const harness = await createNavigationHarness();
+    try {
+      // Fully enclosed corridor: standing at (0, 57, 0); target is (7, 58, 0).
+      // Solid stone walls at x=-1, x=8, z=-1, z=1 prevent UNKNOWN boundaries.
+      // The only open corridor steps down 3 blocks to y=54 (x=1..3), then climbs
+      // 1 block per step back up to y=58 at x=7.
+      const floorFor = (x: number, z: number): number => {
+        if (z !== 0 || x < 0 || x > 7) return 63;
+        const floors = [56, 55, 54, 53, 54, 55, 56, 57];
+        return floors[x] ?? 63;
+      };
+      const obs = [];
+      for (let x = -1; x <= 8; x += 1) {
+        for (let z = -1; z <= 1; z += 1) {
+          const fy = floorFor(x, z);
+          for (let y = 52; y <= 63; y += 1) {
+            obs.push(blockStateObservation({ x, y, z }, y <= fy ? "stone" : "air"));
+          }
+        }
+      }
+      await harness.observe(obs);
+      const body = createFakeBody({
+        position: { x: 0.5, y: 57, z: 0.5 },
+        solid: (x, y, z) => y <= floorFor(x, z),
+      });
+      const nav = createMinecraftNavigation({
+        body,
+        spatial: harness.memory,
+        now: () => NAVIGATION_NOW + 2,
+      });
+      const res = await nav.travelTo({
+        delegationId: "travel-deep-dip-found",
+        target: { kind: "cell", position: { x: 7, y: 58, z: 0 } },
+        arrival: { kind: "near", radius: 0.5 },
+        budget: { maxActions: 24, maxWallTimeMs: 5_000 },
+      });
+      assert.equal(res.status, "ARRIVED", res.summary);
+      assert.ok((res.lastPosition?.y ?? 0) >= 58, res.summary);
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+test("INC-043: wall-flush off-center body (|offset|=0.20) recovers from walk_waypoints blocked via cell centering", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -1,
+        maxX: 5,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    // Exact Minecraft wall-flush coordinate: 0.30 (offset = 0.200 from 0.50).
+    const baseBody = createFakeBody({
+      position: { x: 0.3, y: 64, z: 0.3 },
+      solid: (_x, y) => y === 63,
+    });
+    let walkCalls = 0;
+    const body = {
+      ...baseBody,
+      actions: {
+        ...baseBody.actions,
+        walkWaypoints: async (request: Parameters<typeof baseBody.actions.walkWaypoints>[0]) => {
+          walkCalls += 1;
+          if (walkCalls === 1) {
+            return {
+              actionId: "walk-blocked-wallflush-1",
+              actionType: "walk_waypoints",
+              status: "failed",
+              acceptedAt: NAVIGATION_NOW,
+              startedAt: NAVIGATION_NOW,
+              returnedAt: NAVIGATION_NOW + 50,
+              sourceEpoch: 1,
+              environmentRevision: "rev-1",
+              worldIdentity: "world-1",
+              worldGeneration: "gen-1",
+              ownerId: "owner-1",
+              dimension: "overworld",
+              target: { kind: "path" },
+              inputs: {},
+              sdkOutcome: "returned",
+              observedOutcome: "not_observed",
+              stopReason: "blocked",
+              expectedEffects: [],
+              observedEffects: [],
+              effectsKnown: true,
+              attribution: "observed_but_unattributed",
+              evidenceRefs: [],
+              controlState: { releaseConfirmed: true, active: [] },
+              summary: "walk_waypoints 0/4 reached; travelled=0.00; stop=blocked",
+            } as never;
+          }
+          return baseBody.actions.walkWaypoints(request);
+        },
+      },
+    };
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 2,
+    });
+    const res = await nav.travelTo({
+      delegationId: "travel-wallflush-blocked-recover",
+      target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
+      arrival: { kind: "near", radius: 0.5 },
+    });
+    assert.equal(res.status, "ARRIVED", res.summary);
+    assert.ok(walkCalls >= 3, `expected blocked stop + center + arrive, got ${walkCalls}`);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("INC-044b: near travelTo targeting an occupied floor block anchors to standable top within caller radius", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    await harness.observe(
+      flatWorldObservations({
+        minX: -1,
+        maxX: 6,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 63,
+        airTop: 67,
+      })
+    );
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (_x, y) => y <= 63,
+    });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 2,
+    });
+    // Caller targets floor block (4, 63, 0) with radius 1.0 (3d): (4, 64, 0) is
+    // distance 1.0 <= radius and standable on top of the floor.
+    const res = await nav.travelTo({
+      delegationId: "travel-near-occupied-floor-anchor",
+      target: { kind: "cell", position: { x: 4, y: 63, z: 0 } },
+      arrival: { kind: "near", radius: 1.0, metric: "3d" },
+    });
+    assert.equal(res.status, "ARRIVED", res.summary);
+    assert.ok(
+      Math.hypot((res.lastPosition?.x ?? 0) - 4.5, (res.lastPosition?.y ?? 0) - 63, (res.lastPosition?.z ?? 0) - 0.5) <= 1.01,
+      res.summary
+    );
+
+    // Autonomy boundary: when the only standable cell (4, 64, 0) is OUTSIDE the
+    // caller's radius (0.5 < 1.0), near-anchoring must NOT override the target.
+    body.setPosition({ x: 0.5, y: 64, z: 0.5 });
+    const outsideRadius = await nav.travelTo({
+      delegationId: "travel-near-occupied-outside-radius",
+      target: { kind: "cell", position: { x: 4, y: 63, z: 0 } },
+      arrival: { kind: "near", radius: 0.5, metric: "3d" },
+    });
+    assert.notEqual(outsideRadius.status, "ARRIVED", outsideRadius.summary);
+    assert.ok(
+      !outsideRadius.diagnostics.some((line) => line.includes("anchored near target")),
+      JSON.stringify(outsideRadius.diagnostics)
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("INC-045b: exploreToward facing a fully observed solid wall reports BLOCKED no_path_geometry instead of unknown_boundary", async () => {
+  const harness = await createNavigationHarness();
+  try {
+    const obs: ReturnType<typeof blockStateObservation>[] = [];
+    for (let x = -2; x <= 6; x += 1) {
+      for (let z = -3; z <= 3; z += 1) {
+        obs.push(blockStateObservation({ x, y: 63, z }, "stone"));
+        for (let y = 64; y <= 67; y += 1) {
+          const isWall = x >= 2 || x === -2 || Math.abs(z) === 3 || y === 67;
+          obs.push(blockStateObservation({ x, y, z }, isWall ? "stone" : "air"));
+        }
+      }
+    }
+    await harness.observe(obs);
+    const body = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => y <= 63 || x >= 2 || x <= -2 || Math.abs(z) >= 3 || y >= 67,
+    });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW + 3,
+    });
+    const res = await nav.exploreToward({
+      delegationId: "explore-solid-wall-geometry",
+      direction: "E",
+      distance: 6,
+      maxLateral: 1,
+      unknownFrontierPolicy: "probe",
+    });
+    assert.equal(res.status, "BLOCKED", res.summary);
+    assert.equal(res.stopReason, "no_path_geometry", res.summary);
+  } finally {
+    await harness.dispose();
+  }
 });

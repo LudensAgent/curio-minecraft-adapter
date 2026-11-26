@@ -2172,7 +2172,7 @@ export async function executeWalkWaypoints(
           let stepDetail = "";
           if (allowStepUp && t.y > segmentStart.y + 0.35) {
             const feet = end === null ? null : feetPositionOf(end);
-            const ceiling = feet === null ? null : blockNameAt(bot, { ...feet, y: feet.y + 3 });
+            const ceiling = feet === null ? null : blockNameAt(bot, { ...feet, y: feet.y + 2 });
             const ahead = blockNameAt(bot, { x: Math.floor(t.x), y: Math.floor(t.y) - 1, z: Math.floor(t.z) });
             stepDetail = `${ceiling === null ? "" : ` ceil=${ceiling}`}${ahead === null ? "" : ` ahead=${ahead}`} recovery=${flushRecoveryAttempted ? "attempted" : "skipped"}`;
           }

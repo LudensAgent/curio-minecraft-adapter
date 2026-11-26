@@ -551,6 +551,8 @@ interface RunState {
   editsUsed: number;
   /** Blocked boundary cells already attempted for local edit in this run. */
   triedEditKeys: Set<string>;
+  /** Whether a near-arrival standable target re-anchor was already attempted. */
+  anchoredNearTargetTried: boolean;
 }
 
 type UnresolvedReason =
@@ -1301,7 +1303,8 @@ export function createMinecraftNavigation(
     arrival: RouteSearchArrival,
     goalMetric: "3d" | "horizontal",
     corridor: ExploreCorridor | undefined,
-    signal: AbortSignal
+    signal: AbortSignal,
+    options?: { readonly ignoreTravelDescentLimit?: boolean }
   ): Promise<MinecraftRouteSearchResult> {
     const remaining = Math.max(1, scheduleRemaining(state));
     const feet = state.lastMeasure?.feet ?? target;
@@ -1328,9 +1331,11 @@ export function createMinecraftNavigation(
           })();
     const minY = intent.kind === "explore"
       ? intent.maxDescent === null ? undefined : intent.origin.y - intent.maxDescent
-      : intent.target.position.y >= feet.y - 0.05
-        ? Math.floor(Math.min(feet.y, intent.target.position.y)) - 2
-        : undefined;
+      : options?.ignoreTravelDescentLimit === true
+        ? undefined
+        : intent.target.position.y >= feet.y - 0.05
+          ? Math.floor(Math.min(feet.y, intent.target.position.y)) - 2
+          : undefined;
     const result = await spatial.searchRouteCandidate({
       dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
       target,
@@ -2338,6 +2343,10 @@ export function createMinecraftNavigation(
         goalMetric: intent.arrival.kind === "near" ? (intent.arrival.metric ?? "3d") : "3d",
       };
     }
+    const fractionalExactFeet =
+      intent.arrival.kind === "exact" &&
+      intent.allowedModes.includes("walk") &&
+      (!isIntegralOffset(target.x, feet.x) || !isIntegralOffset(target.z, feet.z));
     return {
       target: copyVec(target),
       arrival:
@@ -2347,7 +2356,13 @@ export function createMinecraftNavigation(
               radius: intent.arrival.radius,
               coordinates: "cell",
             }
-          : { kind: "exact" },
+          : fractionalExactFeet
+            ? {
+                kind: "near",
+                radius: 0.75,
+                coordinates: "continuous",
+              }
+            : { kind: "exact" },
       goalMetric: intent.arrival.kind === "near" ? (intent.arrival.metric ?? "3d") : "3d",
     };
   }
@@ -2501,6 +2516,127 @@ export function createMinecraftNavigation(
         !isPassableStandingCell(jumpHeadBlock, startJumpHeadCell)
       ) {
         return `START_HEADROOM_BLOCKED: (${startJumpHeadCell.x},${startJumpHeadCell.y},${startJumpHeadCell.z}) is blocked by ${jumpHeadBlock.name}; climbing/jumping up from y=${Math.floor(startFeet!.y)} requires air at y=${startJumpHeadCell.y}`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * For a caller-requested `near` travel target whose exact integer cell is
+   * occupied (e.g. ground block instead of feet) or unsupported (e.g. 1-2 cells
+   * in the air), resolves a live-observed standable cell strictly within the
+   * caller's `arrival.radius` and `arrival.metric`. Never moves the target
+   * outside the caller's delegated arrival volume.
+   */
+  function resolveStandableNearTarget(
+    intent: FrozenTravelIntent
+  ): MinecraftNavigationVec3 | null {
+    if (
+      intent.arrival.kind !== "near" ||
+      (intent.target.kind !== "feet" && intent.target.kind !== "cell")
+    ) {
+      return null;
+    }
+    const tx = Math.floor(intent.target.position.x);
+    const ty = Math.floor(intent.target.position.y);
+    const tz = Math.floor(intent.target.position.z);
+    const sampleCells: { x: number; y: number; z: number }[] = [];
+    for (let y = ty - 3; y <= ty + 3; y += 1) {
+      sampleCells.push({ x: tx, y, z: tz });
+    }
+    let snap: MinecraftObservationSnapshot;
+    try {
+      snap = body.captureSnapshot({
+        radius: 0,
+        maxEntities: 0,
+        sampleCells,
+      });
+    } catch {
+      return null;
+    }
+    type SampledBlock = {
+      readonly name: string;
+      readonly properties: Record<string, string>;
+    };
+    const byY = new Map<number, SampledBlock>();
+    for (const obs of snap.observations) {
+      if (
+        obs.subject.kind === "block" &&
+        obs.subject.position.x === tx &&
+        obs.subject.position.z === tz &&
+        obs.status === "observed" &&
+        obs.value !== undefined &&
+        obs.value.type === "json" &&
+        typeof obs.value.value === "object" &&
+        obs.value.value !== null &&
+        "name" in obs.value.value &&
+        typeof (obs.value.value as { name?: unknown }).name === "string"
+      ) {
+        const record = obs.value.value as { name: string; properties?: unknown };
+        const props: Record<string, string> = {};
+        if (
+          typeof record.properties === "object" &&
+          record.properties !== null &&
+          !Array.isArray(record.properties)
+        ) {
+          for (const [k, v] of Object.entries(record.properties)) {
+            props[k] = String(v);
+          }
+        }
+        byY.set(obs.subject.position.y, { name: record.name, properties: props });
+      }
+    }
+    const isLiquid = (name: string): boolean => {
+      const normalized = name.replace(/^minecraft:/, "");
+      return (
+        normalized === "water" ||
+        normalized === "lava" ||
+        normalized === "bubble_column"
+      );
+    };
+    const isPassableAt = (y: number): boolean | null => {
+      const block = byY.get(y);
+      if (block === undefined) return null;
+      if (isLiquid(block.name)) return false;
+      const res = minecraftCollisionShapeProvider.resolve(
+        block,
+        { x: tx, y, z: tz },
+        { cell: (x, cy, z) => ({ pos: { x, y: cy, z }, kind: "unobserved" }) }
+      );
+      if (res.kind !== "shape") return false;
+      if (res.shape.boxes.length === 0) return true;
+      return res.shape.boxes.every(
+        (box) =>
+          box.maxY <= 0.0625 ||
+          box.maxX <= 0.2 ||
+          box.minX >= 0.8 ||
+          box.maxZ <= 0.2 ||
+          box.minZ >= 0.8
+      );
+    };
+    const isStandable = (y: number): boolean => {
+      const supportBlock = byY.get(y - 1);
+      if (supportBlock === undefined || isLiquid(supportBlock.name)) return false;
+      const supportPassable = isPassableAt(y - 1);
+      if (supportPassable !== false) return false;
+      return isPassableAt(y) === true && isPassableAt(y + 1) === true;
+    };
+    if (isStandable(ty)) return null;
+    const targetCenter =
+      intent.target.kind === "cell"
+        ? vec(
+            intent.target.position.x + 0.5,
+            intent.target.position.y,
+            intent.target.position.z + 0.5
+          )
+        : intent.target.position;
+    const metric = intent.arrival.metric ?? "3d";
+    for (const dy of [1, -1, -2] as const) {
+      const candidateY = ty + dy;
+      if (!isStandable(candidateY)) continue;
+      const candidateFeet = vec(tx + 0.5, candidateY, tz + 0.5);
+      if (arrivalDistance(targetCenter, metric, candidateFeet) <= intent.arrival.radius) {
+        return candidateFeet;
       }
     }
     return null;
@@ -2892,6 +3028,7 @@ export function createMinecraftNavigation(
       nearEndEmitted: false,
       editsUsed: 0,
       triedEditKeys: new Set<string>(),
+      anchoredNearTargetTried: false,
     };
   }
 
@@ -3181,7 +3318,8 @@ export function createMinecraftNavigation(
           if (
             !state.feetTargetOffsetChecked &&
             intent.target.kind === "feet" &&
-            intent.arrival.kind === "exact"
+            intent.arrival.kind === "exact" &&
+            !intent.allowedModes.includes("walk")
           ) {
             state.feetTargetOffsetChecked = true;
             const targetPosition = intent.target.position;
@@ -3255,7 +3393,7 @@ export function createMinecraftNavigation(
           }
           throw new NavigationStop("budget", searchField);
         }
-        const search = await searchOnce(
+        let search = await searchOnce(
           state,
           intent,
           searchTarget,
@@ -3266,6 +3404,34 @@ export function createMinecraftNavigation(
         );
         state.lastSearch = search;
         assertDispatchAllowed(state, signal);
+
+        // When climbing/flat travel hits the temporary -2 Y descent cap (e.g.
+        // a cave pocket whose only natural staircase out dips 3+ blocks before
+        // ascending to the target), run one unconstrained search and accept it
+        // ONLY if it finds a complete FOUND route to the target (never a
+        // downward partial prefix).
+        if (
+          intent.kind === "travel" &&
+          search.status === "NO_PATH_IN_MEMORY" &&
+          search.reason === "descent_limit" &&
+          exhaustedSearchField(state.limits, state.used) === null
+        ) {
+          const unconstrained = await searchOnce(
+            state,
+            intent,
+            searchTarget,
+            searchArrival,
+            goalMetric,
+            exploreCorridor,
+            signal,
+            { ignoreTravelDescentLimit: true }
+          );
+          assertDispatchAllowed(state, signal);
+          if (unconstrained.status === "FOUND") {
+            search = unconstrained;
+            state.lastSearch = search;
+          }
+        }
 
         if (search.status === "CANCELLED") {
           // `stopFromSearch` returns the travel-facing uppercase status; the
@@ -3351,7 +3517,11 @@ export function createMinecraftNavigation(
               throw new NavigationStop("blocked", "unsupported_route");
             }
             if (search.status === "NO_PATH_IN_MEMORY" && search.reason === "descent_limit") {
-              state.lastStopDetail = null;
+              const descentNote = `descent cap maxDescent=${intent.maxDescent} reached`;
+              state.lastStopDetail =
+                state.lastStopDetail !== null && state.lastStopDetail.length > 0
+                  ? truncateDetail(`${state.lastStopDetail}; ${descentNote}`)
+                  : descentNote;
               throw new NavigationStop("blocked", "descent_limit");
             }
             const failure = await handleExploreNoPath(state, intent, search.status, signal);
@@ -3383,6 +3553,52 @@ export function createMinecraftNavigation(
             state.lastStopDetail = null;
             continue;
           }
+          if (
+            (search.status === "NO_PATH_IN_MEMORY" ||
+              search.status === "BUDGET_EXHAUSTED") &&
+            !state.anchoredNearTargetTried &&
+            intent.arrival.kind === "near" &&
+            exhaustedSearchField(state.limits, state.used) === null
+          ) {
+            state.anchoredNearTargetTried = true;
+            const standable = resolveStandableNearTarget(intent);
+            if (standable !== null) {
+              const anchoredSearch = await searchOnce(
+                state,
+                intent,
+                standable,
+                {
+                  kind: "near",
+                  radius: Math.min(0.75, intent.arrival.radius),
+                  coordinates: "cell",
+                },
+                "3d",
+                exploreCorridor,
+                signal
+              );
+              assertDispatchAllowed(state, signal);
+              const anchoredTransitions =
+                anchoredSearch.status === "FOUND"
+                  ? anchoredSearch.transitions
+                  : anchoredSearch.prefix?.transitions ?? [];
+              const skipDownwardAnchored =
+                anchoredSearch.status !== "FOUND" &&
+                intent.target.position.y >= feet.y - 0.05 &&
+                anchoredSearch.prefix !== null &&
+                anchoredSearch.prefix.endpoint.y < feet.y - 0.5;
+              if (anchoredTransitions.length > 0 && !skipDownwardAnchored) {
+                search = anchoredSearch;
+                state.lastSearch = anchoredSearch;
+                executableTransitions = anchoredTransitions;
+                searchReturnedPrefix = anchoredSearch.status !== "FOUND";
+                state.lastStopDetail = null;
+                state.diagnostics.push(
+                  `anchored near target to standable (${Math.floor(standable.x)},${Math.floor(standable.y)},${Math.floor(standable.z)})`
+                );
+              }
+            }
+          }
+          if (executableTransitions.length === 0) {
           if (
             (search.status === "NO_PATH_IN_MEMORY" ||
               search.status === "INSUFFICIENT_EVIDENCE" ||
@@ -3459,6 +3675,7 @@ export function createMinecraftNavigation(
             }
           }
           throw new NavigationStop(failure.status, failure.reason);
+          }
         }
         state.route = { transitions: executableTransitions, nextIndex: 0 };
       }
@@ -3606,17 +3823,18 @@ export function createMinecraftNavigation(
           Math.abs(measuredFeet.y - feet.y) <= 0.5;
         const lastActionStopReason =
           state.actions[state.actions.length - 1]?.stopReason ?? null;
-        const canReplanOffCenterEdge =
+        const canReplanOffCenterStop =
           plan.kind === "walk" &&
           execution.stopReason === "blocked" &&
-          lastActionStopReason === "edge" &&
+          (lastActionStopReason === "edge" ||
+            (lastActionStopReason === "blocked" && !canReplanBlocked)) &&
           execution.measure?.onGround === true &&
           measuredFeet !== null &&
           intent.allowedModes.includes("walk") &&
           (Math.abs(measuredFeet.x - (Math.floor(measuredFeet.x) + 0.5)) >
-            0.2 + 1e-6 ||
+            0.15 ||
             Math.abs(measuredFeet.z - (Math.floor(measuredFeet.z) + 0.5)) >
-              0.2 + 1e-6) &&
+              0.15) &&
           !state.centeredCells.has(
             `${Math.floor(measuredFeet.x)},${Math.floor(measuredFeet.y)},${Math.floor(measuredFeet.z)}`
           );
@@ -3626,7 +3844,7 @@ export function createMinecraftNavigation(
         if (
           (canReplanBlocked ||
             canReplanStepMiss ||
-            canReplanOffCenterEdge ||
+            canReplanOffCenterStop ||
             canReplanGrounded) &&
           state.executionReplans < 2 &&
           state.used.replans < state.limits.maxReplans
@@ -3639,7 +3857,7 @@ export function createMinecraftNavigation(
           charge(state, { replans: 1 });
           state.lastMeasure = execution.measure;
           if (
-            (canReplanStepMiss || canReplanOffCenterEdge) &&
+            (canReplanStepMiss || canReplanOffCenterStop) &&
             measuredFeet !== null &&
             intent.allowedModes.includes("walk")
           ) {
@@ -3746,8 +3964,8 @@ export function createMinecraftNavigation(
     const cellY = Math.floor(feet.y);
     const cellZ = Math.floor(feet.z);
     if (
-      Math.abs(feet.x - (cellX + 0.5)) <= 0.2 + 1e-6 &&
-      Math.abs(feet.z - (cellZ + 0.5)) <= 0.2 + 1e-6
+      Math.abs(feet.x - (cellX + 0.5)) <= 0.15 &&
+      Math.abs(feet.z - (cellZ + 0.5)) <= 0.15
     ) {
       return [];
     }
@@ -3805,8 +4023,8 @@ export function createMinecraftNavigation(
     const cellY = Math.floor(feet.y);
     const cellZ = Math.floor(feet.z);
     const offCenter =
-      Math.abs(feet.x - (cellX + 0.5)) > 0.2 + 1e-6 ||
-      Math.abs(feet.z - (cellZ + 0.5)) > 0.2 + 1e-6;
+      Math.abs(feet.x - (cellX + 0.5)) > 0.15 ||
+      Math.abs(feet.z - (cellZ + 0.5)) > 0.15;
     if (!offCenter) return false;
     const overhangCandidates = overhangBlockedBoundaries(search, feet);
     const candidateTargets: Array<{
@@ -4370,6 +4588,15 @@ export function createMinecraftNavigation(
         ` notResident=${result.scan.notResident} truncated=${result.truncated}`
     );
     if (result.frontier === null || horizontalDistance(feet, result.frontier.feet) < 0.5) {
+      if (
+        result.frontier === null &&
+        result.scan.knownBlocked > 0 &&
+        result.scan.unknown === 0 &&
+        result.scan.stale === 0 &&
+        result.scan.notResident === 0
+      ) {
+        return { status: "blocked", reason: "no_path_geometry" };
+      }
       return stop;
     }
     const frontierKey = `${Math.floor(feet.x)},${Math.floor(feet.y)},${Math.floor(feet.z)}->${result.frontier.cell.x},${result.frontier.cell.y},${result.frontier.cell.z}`;
@@ -4599,6 +4826,8 @@ export function createMinecraftNavigation(
     if (unresolved !== null) {
       return offlineExplore(request, intent, "BLOCKED", "unknown_recovery_required");
     }
+    let resolvedIntent = intent;
+    const preRunDiagnostics: string[] = [];
     if (request.origin !== undefined && start !== null) {
       const feet = start.measure.feet!;
       const drift = distance3d(request.origin, feet);
@@ -4610,16 +4839,26 @@ export function createMinecraftNavigation(
         request.origin.y === Math.floor(feet.y + 0.05) &&
         request.origin.z === Math.floor(feet.z);
       if (!sameFeetCell && drift > 1.0 && request.continuation === undefined) {
-        return offlineExplore(
-          request,
-          intent,
-          "FAILED",
-          "intent_mismatch",
-          `origin (${request.origin.x},${request.origin.y},${request.origin.z}) is ${drift.toFixed(1)}m from feet (${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}); omit origin to start from current position`
-        );
+        if (drift <= 16.0) {
+          resolvedIntent = Object.freeze({
+            ...intent,
+            origin: copyVec(feet),
+          });
+          preRunDiagnostics.push(
+            `re-anchored stale explore origin (${request.origin.x},${request.origin.y},${request.origin.z}) (${drift.toFixed(1)}m from feet) to current position`
+          );
+        } else {
+          return offlineExplore(
+            request,
+            intent,
+            "FAILED",
+            "intent_mismatch",
+            `origin (${request.origin.x},${request.origin.y},${request.origin.z}) is ${drift.toFixed(1)}m from feet (${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}); omit origin to start from current position`
+          );
+        }
       }
     }
-    const intentKey = intentKeyOf(intent);
+    const intentKey = intentKeyOf(resolvedIntent);
     if (activeGuard()) {
       let limits = DEFAULT_NAVIGATION_LIMITS;
       try {
@@ -4629,7 +4868,7 @@ export function createMinecraftNavigation(
         // performed only when no delegation is active.
       }
       return buildExplore(
-        intent,
+        resolvedIntent,
         blankState(intentKey, null, limits, EMPTY_NAVIGATION_USAGE),
         "BUSY",
         "busy"
@@ -4637,13 +4876,13 @@ export function createMinecraftNavigation(
     }
     const prepared = prepareContinuation(
       "explore",
-      intent.delegationId,
+      resolvedIntent.delegationId,
       request.continuation,
       intentKey,
       request.budget
     );
     if (!prepared.ok) {
-      return offlineExplore(request, intent, "FAILED", prepared.reason);
+      return offlineExplore(request, resolvedIntent, "FAILED", prepared.reason);
     }
     const controller = new AbortController();
     const externalAbort = () => {
@@ -4651,11 +4890,14 @@ export function createMinecraftNavigation(
     };
     request.signal?.addEventListener("abort", externalAbort, { once: true });
     active = {
-      delegationId: intent.delegationId,
+      delegationId: resolvedIntent.delegationId,
       controller,
       reason: "cancelled",
     };
     const state = blankState(intentKey, null, prepared.limits, prepared.used);
+    if (preRunDiagnostics.length > 0) {
+      state.diagnostics.push(...preRunDiagnostics);
+    }
     let status: MinecraftExploreStatus = "FAILED";
     let stopReason = "failed";
     let continuationScopeMismatch = false;
@@ -4673,7 +4915,7 @@ export function createMinecraftNavigation(
           continuationScopeMismatch = true;
           throw new NavigationStop("scope_changed", "continuation_scope_changed");
         }
-        await runLoop(state, intent, controller, request.onProgress);
+        await runLoop(state, resolvedIntent, controller, request.onProgress);
         status = "STOPPED";
         stopReason = "loop_ended";
       } catch (error) {
@@ -4717,10 +4959,10 @@ export function createMinecraftNavigation(
       const completed = status === "EXPLORED";
       if (completed) completedDelegations += 1;
       if (!continuationScopeMismatch) {
-        retain(recordOf(intent, state, completed));
+        retain(recordOf(resolvedIntent, state, completed));
       }
     }
-    return buildExplore(intent, state, status, stopReason);
+    return buildExplore(resolvedIntent, state, status, stopReason);
   }
 
   return Object.freeze({

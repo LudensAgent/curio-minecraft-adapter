@@ -1003,10 +1003,8 @@ test("navigation readers mirror the coordinator's request rules", () => {
     ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, stop: { kind: "until-visible" } }, "inputs.stop.target"],
     ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, stop: { kind: "until-visible", target: "cow", maxDistance: 200 } }, "inputs.stop.maxDistance"],
     ["minecraft-mineflayer/base/explore_toward", { direction: "E", distance: 1, maxLateral: 1, unknownFrontierPolicy: "bogus" }, "inputs.unknownFrontierPolicy"],
-    ["minecraft-mineflayer/base/travel_to", { target: { kind: "reach-block", position }, arrival: { kind: "exact" } }, "inputs.arrival.kind"],
     ["minecraft-mineflayer/base/travel_to", { target: { kind: "reach-block", position }, arrival: { kind: "reach-block", radius: 0 } }, "inputs.arrival.radius"],
-    ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "near" } }, "inputs.arrival.radius"],
-    ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "exact", radius: 1 } }, "inputs.arrival.radius"],
+    ["minecraft-mineflayer/base/travel_to", { target: { kind: "feet", position }, arrival: { kind: "reach-block", radius: 2 } }, "inputs.arrival.kind"],
     ["minecraft-mineflayer/base/approach", { target: { kind: "entity", entityId: 1 }, arrival: { kind: "reach-block", radius: 1 } }, "inputs.arrival.kind"],
     ["minecraft-mineflayer/base/approach", { target: { kind: "entity", entityId: 1 }, arrival: { kind: "near" } }, "inputs.arrival.radius"],
     ["minecraft-mineflayer/base/approach", { target: { kind: "entity", entityId: 1 }, arrival: { kind: "exact", radius: 1 } }, "inputs.arrival.radius"],
@@ -1377,14 +1375,23 @@ test("travel_to normalizes cell+reach-block while rejecting feet+reach-block, an
   assert.equal(portalFailed.receipt.effectsKnown, true);
 });
 
-test("move.travel_to normalizes reach-block target with omitted or near arrival while rejecting reach-block with exact arrival", async () => {
-  const seenRequests: Array<{ target: { kind: string }; arrival?: { kind: string; radius?: number } }> = [];
+test("INC-044/045: move.travel_to and move.explore_toward normalize compatible target, arrival, editAuthorization, and compass direction inputs", async () => {
+  const seenTravel: Array<{
+    target: { kind: string; position: { x: number; y: number; z: number } };
+    arrival?: { kind: string; radius?: number; metric?: string };
+    editAuthorization?: { dig?: boolean; maxEdits?: number };
+  }> = [];
+  const seenExplore: Array<{
+    direction: string;
+    distance: number;
+    editAuthorization?: { dig?: boolean; maxEdits?: number };
+  }> = [];
   const templates = createMinecraftBaseTemplates({
     actions: {} as never,
     navigation: () =>
       ({
-        async travelTo(req: { target: { kind: string }; arrival?: { kind: string; radius?: number } }) {
-          seenRequests.push(req);
+        async travelTo(req: (typeof seenTravel)[number]) {
+          seenTravel.push(req);
           return capabilityResult({
             status: "ARRIVED",
             stopReason: null,
@@ -1394,12 +1401,26 @@ test("move.travel_to normalizes reach-block target with omitted or near arrival 
             position: { x: 0.5, y: 64, z: 0.5 },
           });
         },
+        async exploreToward(req: (typeof seenExplore)[number]) {
+          seenExplore.push(req);
+          return capabilityResult({
+            status: "STOPPED",
+            stopReason: "distance_met",
+            actions: [],
+            progress: { along: 4, lateral: 0, newCells: 0 },
+            segments: [],
+            position: { x: 4.5, y: 64, z: 0.5 },
+          });
+        },
       }) as never,
     environment: () => ENVIRONMENT,
     now: () => NOW,
   });
   const travel = templates.find(
     (entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to"
+  )!;
+  const explore = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/explore_toward"
   )!;
 
   for (const tc of [
@@ -1409,32 +1430,93 @@ test("move.travel_to normalizes reach-block target with omitted or near arrival 
         target: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
         arrival: { kind: "near", radius: 3 },
       },
+      expectedTarget: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
       expectedArrival: { kind: "reach-block", radius: 3 },
     },
     {
       label: "reach-block with omitted arrival defaults to reach-block arrival",
       inputs: {
-        target: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
+        target: { kind: "reach-block", position: { x: 1.7, y: 64.2, z: -2.3 } },
       },
+      expectedTarget: { kind: "reach-block", position: { x: 1, y: 64, z: -3 } },
       expectedArrival: { kind: "reach-block" },
     },
+    {
+      label: "reach-block with exact arrival normalizes to reach-block arrival",
+      inputs: {
+        target: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
+        arrival: { kind: "exact" },
+      },
+      expectedTarget: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
+      expectedArrival: { kind: "reach-block" },
+    },
+    {
+      label: "cell target floors fractional coordinates",
+      inputs: {
+        target: { kind: "cell", position: { x: -175.4, y: 63.9, z: -38.1 } },
+        arrival: { kind: "exact" },
+      },
+      expectedTarget: { kind: "cell", position: { x: -176, y: 63, z: -39 } },
+      expectedArrival: { kind: "exact" },
+    },
+    {
+      label: "exact arrival with positive radius normalizes to near arrival",
+      inputs: {
+        target: { kind: "feet", position: { x: 1, y: 64, z: 2 } },
+        arrival: { kind: "exact", radius: 1.5 },
+      },
+      expectedTarget: { kind: "feet", position: { x: 1, y: 64, z: 2 } },
+      expectedArrival: { kind: "near", radius: 1.5, metric: "3d" },
+    },
+    {
+      label: "near arrival without radius defaults to radius 1",
+      inputs: {
+        target: { kind: "feet", position: { x: 1, y: 64, z: 2 } },
+        arrival: { kind: "near" },
+      },
+      expectedTarget: { kind: "feet", position: { x: 1, y: 64, z: 2 } },
+      expectedArrival: { kind: "near", radius: 1 },
+    },
+    {
+      label: "feet target without arrival defaults to gentle near 0.5 3d tolerance",
+      inputs: {
+        target: { kind: "feet", position: { x: 1.25, y: 64, z: 2.75 } },
+        editAuthorization: { dig: true },
+      },
+      expectedTarget: { kind: "feet", position: { x: 1.25, y: 64, z: 2.75 } },
+      expectedArrival: { kind: "near", radius: 0.5, metric: "3d" },
+      expectedMaxEdits: 4,
+    },
   ]) {
-    seenRequests.length = 0;
+    seenTravel.length = 0;
     const res = (await travel.invoke({
       operationId: `op-${tc.label}`,
       inputs: tc.inputs,
       reservedEffects: [],
     })) as { receipt: { status: string } };
     assert.equal(res.receipt.status, "completed", tc.label);
-    assert.equal(seenRequests[0]?.target.kind, "reach-block", tc.label);
-    assert.deepEqual(seenRequests[0]?.arrival, tc.expectedArrival, tc.label);
+    assert.deepEqual(seenTravel[0]?.target, tc.expectedTarget, tc.label);
+    assert.deepEqual(seenTravel[0]?.arrival, tc.expectedArrival, tc.label);
+    if (tc.expectedMaxEdits !== undefined) {
+      assert.equal(seenTravel[0]?.editAuthorization?.maxEdits, tc.expectedMaxEdits, tc.label);
+    }
   }
 
-  const badValidation = travel.validateInputs!({
-    target: { kind: "reach-block", position: { x: 1, y: 64, z: 2 } },
-    arrival: { kind: "exact" },
-  });
-  assert.equal(badValidation.ok, false);
+  for (const [rawDir, canonical] of [
+    ["east", "E"],
+    ["north-west", "NW"],
+    [" s ", "S"],
+  ] as const) {
+    seenExplore.length = 0;
+    const res = (await explore.invoke({
+      operationId: `op-dir-${canonical}`,
+      inputs: { direction: rawDir, distance: 4, editAuthorization: { dig: false } },
+      reservedEffects: [],
+    })) as { receipt: { status: string } };
+    assert.equal(res.receipt.status, "completed", rawDir);
+    assert.equal(seenExplore[0]?.direction, canonical, rawDir);
+    assert.equal(seenExplore[0]?.editAuthorization, undefined, rawDir);
+  }
 });
 
 test("only strictly read-only zero-effect observation templates expose readOnly: true and propagate it through bindings and port", async () => {

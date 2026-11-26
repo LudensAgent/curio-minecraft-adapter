@@ -316,7 +316,7 @@ type TravelTargetInput =
 function readNavigationEditAuthorization(
   value: unknown,
   field: string
-): MinecraftNavigationEditAuthorization {
+): MinecraftNavigationEditAuthorization | undefined {
   const raw = readObject(
     value,
     field,
@@ -325,12 +325,16 @@ function readNavigationEditAuthorization(
   );
   const dig = readOptionalBoolean(raw.dig, `${field}.dig`);
   const place = readOptionalBoolean(raw.place, `${field}.place`);
-  const maxEdits = readOptionalInteger(
-    raw.maxEdits,
-    `${field}.maxEdits`,
-    1,
-    MAX_NAVIGATION_EDIT_CAP
-  );
+  if (dig !== true && place !== true) {
+    return undefined;
+  }
+  const maxEdits =
+    readOptionalInteger(
+      raw.maxEdits,
+      `${field}.maxEdits`,
+      1,
+      MAX_NAVIGATION_EDIT_CAP
+    ) ?? 4;
   const bridgeItems =
     raw.bridgeItems === undefined
       ? undefined
@@ -369,7 +373,7 @@ function readNavigationEditAuthorization(
   const parsed: MinecraftNavigationEditAuthorization = {
     ...(dig === undefined ? {} : { dig }),
     ...(place === undefined ? {} : { place }),
-    ...(maxEdits === undefined ? {} : { maxEdits }),
+    maxEdits,
     ...(bridgeItems === undefined ? {} : { bridgeItems }),
     ...(tool === undefined ? {} : { tool }),
     ...(avoidHazards === undefined ? {} : { avoidHazards }),
@@ -416,10 +420,15 @@ function readTravelInput(
   ) {
     inputFail("inputs.target.kind", "must be feet, cell or reach-block");
   }
+  const rawPosition = readVec3(target.position, "inputs.target.position");
   const position =
-    target.kind === "cell"
-      ? readPosition(target.position, "inputs.target.position")
-      : readVec3(target.position, "inputs.target.position");
+    target.kind === "cell" || target.kind === "reach-block"
+      ? {
+          x: Math.floor(rawPosition.x),
+          y: Math.floor(rawPosition.y),
+          z: Math.floor(rawPosition.z),
+        }
+      : rawPosition;
   const expectedBlock = readOptionalString(
     target.expectedBlock,
     "inputs.target.expectedBlock"
@@ -453,20 +462,27 @@ function readTravelInput(
         })();
   const rawArrival =
     raw.arrival === undefined ? undefined : readArrival(raw.arrival, "inputs.arrival");
-  // Normalize compatible block-interaction pairings so callers do not trip on
-  // redundant pair syntax:
+  // Normalize compatible target/arrival pairings so callers do not trip on
+  // redundant pair syntax or minor radius/decimal mismatches:
   //   - `{ target: { kind: "cell" }, arrival: { kind: "reach-block" } }` -> target.kind = "reach-block"
-  //   - `{ target: { kind: "reach-block" }, arrival: undefined | { kind: "near", radius } }` -> arrival.kind = "reach-block"
+  //   - `{ target: { kind: "reach-block" }, arrival: undefined | near | exact }` -> arrival.kind = "reach-block"
+  //   - `{ arrival: { kind: "exact", radius > 0 } }` -> `{ kind: "near", radius, metric }`
+  //   - `{ arrival: { kind: "near" } }` without radius -> radius = 1
+  //   - `{ target: { kind: "feet" } }` without arrival -> `{ kind: "near", radius: 0.5, metric: "3d" }`
   const normalizedTargetKind =
     target.kind === "cell" && rawArrival?.kind === "reach-block"
       ? "reach-block"
       : target.kind;
-  const arrival: ArrivalInput | undefined =
+  let arrival: ArrivalInput | undefined =
     normalizedTargetKind === "reach-block" &&
-    (rawArrival === undefined || rawArrival.kind === "near")
+    (rawArrival === undefined ||
+      rawArrival.kind === "near" ||
+      rawArrival.kind === "exact")
       ? {
           kind: "reach-block",
-          ...(rawArrival?.radius === undefined ? {} : { radius: rawArrival.radius }),
+          ...(rawArrival?.radius !== undefined && rawArrival.radius > 0
+            ? { radius: rawArrival.radius }
+            : {}),
         }
       : rawArrival;
   if ((normalizedTargetKind === "reach-block") !== (arrival?.kind === "reach-block")) {
@@ -475,11 +491,25 @@ function readTravelInput(
       "a reach-block target and arrival must be supplied together"
     );
   }
-  if (arrival?.kind === "near" && arrival.radius === undefined) {
-    inputFail("inputs.arrival.radius", "a near arrival requires a radius");
-  }
   if (arrival?.kind === "exact" && arrival.radius !== undefined) {
-    inputFail("inputs.arrival.radius", "an exact arrival does not take a radius");
+    arrival =
+      arrival.radius > 0
+        ? {
+            kind: "near",
+            radius: arrival.radius,
+            metric: arrival.metric ?? "3d",
+          }
+        : { kind: "exact" };
+  }
+  if (arrival?.kind === "near" && arrival.radius === undefined) {
+    arrival = {
+      kind: "near",
+      radius: 1,
+      ...(arrival.metric === undefined ? {} : { metric: arrival.metric }),
+    };
+  }
+  if (normalizedTargetKind === "feet" && arrival === undefined) {
+    arrival = { kind: "near", radius: 0.5, metric: "3d" };
   }
   if (
     arrival?.kind === "reach-block" &&
@@ -488,6 +518,13 @@ function readTravelInput(
   ) {
     inputFail("inputs.arrival.radius", "must be a positive finite number");
   }
+  const editAuthorization =
+    raw.editAuthorization === undefined
+      ? undefined
+      : readNavigationEditAuthorization(
+          raw.editAuthorization,
+          "inputs.editAuthorization"
+        );
   return {
     target:
       normalizedTargetKind === "reach-block"
@@ -518,14 +555,7 @@ function readTravelInput(
     ...(raw.budget === undefined
       ? {}
       : { budget: readBudget(raw.budget, "inputs.budget") }),
-    ...(raw.editAuthorization === undefined
-      ? {}
-      : {
-          editAuthorization: readNavigationEditAuthorization(
-            raw.editAuthorization,
-            "inputs.editAuthorization"
-          ),
-        }),
+    ...(editAuthorization === undefined ? {} : { editAuthorization }),
   };
 }
 
@@ -544,6 +574,37 @@ interface ExploreInput {
   readonly unknownFrontierPolicy?: string;
   readonly budget?: BudgetInput;
   readonly editAuthorization?: MinecraftNavigationEditAuthorization;
+}
+
+const DIRECTION_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  n: "N",
+  north: "N",
+  ne: "NE",
+  northeast: "NE",
+  "north-east": "NE",
+  e: "E",
+  east: "E",
+  se: "SE",
+  southeast: "SE",
+  "south-east": "SE",
+  s: "S",
+  south: "S",
+  sw: "SW",
+  southwest: "SW",
+  "south-west": "SW",
+  w: "W",
+  west: "W",
+  nw: "NW",
+  northwest: "NW",
+  "north-west": "NW",
+});
+
+function readCompassDirection(value: unknown, field: string): string {
+  if (typeof value === "string") {
+    const canonical = DIRECTION_ALIASES[value.trim().toLowerCase()];
+    if (canonical !== undefined) return canonical;
+  }
+  return readEnumString(value, field, DIRECTIONS);
 }
 
 function readExploreInput(
@@ -618,12 +679,15 @@ function readExploreInput(
             ...(maxDistance === undefined ? {} : { maxDistance }),
           };
         })();
+  const editAuthorization =
+    raw.editAuthorization === undefined
+      ? undefined
+      : readNavigationEditAuthorization(
+          raw.editAuthorization,
+          "inputs.editAuthorization"
+        );
   return {
-    direction: readEnumString(
-      raw.direction,
-      "inputs.direction",
-      DIRECTIONS
-    ),
+    direction: readCompassDirection(raw.direction, "inputs.direction"),
     distance,
     maxLateral:
       raw.maxLateral === undefined
@@ -671,14 +735,7 @@ function readExploreInput(
     ...(raw.budget === undefined
       ? {}
       : { budget: readBudget(raw.budget, "inputs.budget") }),
-    ...(raw.editAuthorization === undefined
-      ? {}
-      : {
-          editAuthorization: readNavigationEditAuthorization(
-            raw.editAuthorization,
-            "inputs.editAuthorization"
-          ),
-        }),
+    ...(editAuthorization === undefined ? {} : { editAuthorization }),
   };
 }
 

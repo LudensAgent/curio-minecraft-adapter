@@ -1732,16 +1732,32 @@ test("a failed non-walk action is classified before another segment", async () =
 test("explore origin and stop predicates are validated and frozen", async () => {
   const spatial = createScriptedSpatial();
   const navigation = navigationFor(undefined, spatial);
+  // Distant (>16m) mismatched origin is still rejected fail-closed.
   const mismatch = await navigation.exploreToward({
     delegationId: "origin",
     direction: "E",
     distance: 4,
     maxLateral: 1,
-    origin: { x: 5.5, y: 64, z: 0.5 },
+    origin: { x: 25.5, y: 64, z: 0.5 },
   });
   assert.equal(mismatch.status, "FAILED");
   assert.equal(mismatch.stopReason, "intent_mismatch");
   assert.match(mismatch.summary, /omit origin to start from current position/);
+
+  // Local stale origin (<=16m) auto-reanchors to current feet without failing.
+  const reanchoredNav = navigationFor(undefined, createScriptedSpatial());
+  const reanchored = await reanchoredNav.exploreToward({
+    delegationId: "origin-stale-local",
+    direction: "E",
+    distance: 2,
+    maxLateral: 1,
+    origin: { x: 5.5, y: 64, z: 0.5 },
+  });
+  assert.notEqual(reanchored.status, "FAILED", reanchored.summary);
+  assert.ok(
+    reanchored.diagnostics.some((line) => line.includes("re-anchored stale explore origin")),
+    JSON.stringify(reanchored.diagnostics)
+  );
 
   // Integer block cell matching the current feet stance (0.5, 64, 0.5) must not
   // trigger a spurious intent_mismatch.
@@ -3834,7 +3850,7 @@ test("a local alignment respects distance and allowed-mode limits", async () => 
   assert.equal(disallowed.actions.length, 0);
 });
 
-test("a local alignment with a vertical or distance mismatch is refused", async () => {
+test("a local alignment with walk disallowed refuses vertical or distance mismatch explicitly", async () => {
   const spatial = createScriptedSpatial();
   const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
   const navigation = navigationFor(body, spatial);
@@ -3842,6 +3858,7 @@ test("a local alignment with a vertical or distance mismatch is refused", async 
     delegationId: "feet-align-height",
     target: { kind: "feet", position: { x: 0.8, y: 65, z: 0.5 } },
     arrival: { kind: "exact" },
+    allowedModes: ["step"],
   });
   assert.equal(vertical.status, "BLOCKED", vertical.summary);
   assert.equal(vertical.stopReason, "unsupported_continuous_feet_target");
@@ -3852,6 +3869,7 @@ test("a local alignment with a vertical or distance mismatch is refused", async 
     delegationId: "feet-align-too-far",
     target: { kind: "feet", position: { x: 1.51, y: 64, z: 0.5 } },
     arrival: { kind: "exact" },
+    allowedModes: ["step"],
   });
   assert.equal(tooFar.status, "BLOCKED", tooFar.summary);
   assert.equal(tooFar.stopReason, "unsupported_continuous_feet_target");
@@ -3924,7 +3942,7 @@ test("an invalidated local alignment does not dispatch a key", async () => {
   assert.equal(spatial.calls.search, 0);
 });
 
-test("an exact continuous feet target without an integral offset is refused explicitly", async () => {
+test("INC-044: multi-block exact continuous feet target approaches via search and aligns to ARRIVED", async () => {
   const spatial = createScriptedSpatial();
   const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
   const navigation = navigationFor(body, spatial);
@@ -3933,10 +3951,9 @@ test("an exact continuous feet target without an integral offset is refused expl
     target: { kind: "feet", position: { x: 1.8, y: 64, z: 0.5 } },
     arrival: { kind: "exact" },
   });
-  assert.equal(exact.status, "BLOCKED");
-  assert.equal(exact.stopReason, "unsupported_continuous_feet_target");
-  assert.equal(spatial.calls.search, 0);
-  assert.equal(body.calls.moveStep, 0);
+  assert.equal(exact.status, "ARRIVED", exact.summary);
+  assert.ok(spatial.calls.search >= 1);
+  assert.ok(Math.abs((exact.lastPosition?.x ?? 0) - 1.8) <= 0.12, exact.summary);
 
   const near = await navigation.travelTo({
     delegationId: "feet-near-float",
