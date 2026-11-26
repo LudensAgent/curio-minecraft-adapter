@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { block, createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";
 import {
   createCapabilityBody,
   type CapabilityBody,
@@ -1297,6 +1298,109 @@ test("excavate handles recessed cave water, concealed stairs_down water without 
     assert.equal(res.stopReason, "liquid_in_cell");
     assert.doesNotMatch(res.summary, /move\.swim/);
   });
+});
+
+test("pillar centers within its standing cell for a clipped ceiling corner", async (t) => {
+  const cell = { x: -62, y: -33, z: 179 };
+  const center = { x: -61.5, y: -33, z: 179.5 };
+  const offCenter = { x: -61.3, y: -33, z: 179.5 };
+  const direct = ["pillar_step"];
+  const assisted = ["walk_waypoints", "pillar_step"];
+  for (const scenario of [
+    { name: "the live corner clip permits one level walk and one placement", actions: assisted, jumps: [center] },
+    { name: "only the northwest diagonal corner clips", position: { x: -61.75, y: -33, z: 179.25 },
+      cornerCell: { x: -63, y: -31, z: 178 }, speed: Math.SQRT1_2 / 2, actions: assisted, jumps: [center] },
+    { name: "solid headroom in the standing cell", ceiling: "stone", actions: direct, reason: "headroom_blocked" },
+    { name: "unobserved headroom in the standing cell", ceiling: null, actions: direct, reason: "headroom_unreadable" },
+    { name: "already centered below an adjacent ceiling", position: center, actions: direct, jumps: [center] },
+    { name: "an off-center stance below a passable adjacent sign", corner: "oak_sign", actions: direct, jumps: [offCenter] },
+    { name: "no solid floor under the standing cell", floor: "air", actions: direct, reason: "support_not_solid" },
+    { name: "water at the feet", feet: "water", actions: direct, reason: "headroom_blocked" },
+    { name: "a torch at head height", head: "torch", actions: direct, reason: "headroom_blocked" },
+    { name: "ungrounded stance", onGround: false, actions: direct, reason: "not_grounded" },
+    { name: "the only authorized action is reserved for the pillar step", maxActions: 1, actions: direct, reason: "headroom_blocked" },
+    { name: "failed centering leaves the original corner check in force", walkFails: true, actions: assisted, reason: "headroom_blocked" },
+    { name: "cancellation during the walk stops before the jump", cancelWalk: true, actions: ["walk_waypoints"], status: "cancelled", reason: "aborted" },
+    { name: "a displacement out of the cell stops before placement", displaced: true, actions: ["walk_waypoints"], status: "blocked", reason: "standing_cell_changed" },
+    { name: "only the second step clips a corner", steps: 2, corner: "air", actions: ["pillar_step", ...assisted], jumps: [offCenter, { ...center, y: -32 }] },
+    { name: "cancelling the second step preserves the first placement", steps: 2, corner: "air", cancelWalk: true,
+      actions: ["pillar_step", "walk_waypoints"], jumps: [offCenter], placed: [cell], status: "partial", reason: "aborted" },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      const controller = new AbortController();
+      const transport = createActionTransport({
+        position: scenario.position ?? offCenter,
+        onGround: scenario.onGround ?? true,
+        items: [{ name: "cobblestone", count: 2, slot: 36 }],
+        blocks: [
+          block(scenario.floor ?? "stone", { ...cell, y: -34 }),
+          block(scenario.feet ?? "air", cell, { boundingBox: "empty" }),
+          block(scenario.head ?? "air", { ...cell, y: -32 }, { boundingBox: "empty" }),
+          ...(scenario.ceiling === null ? [] : [block(scenario.ceiling ?? "air", { ...cell, y: -31 })]),
+          block("air", { ...cell, y: -30 }),
+          block(scenario.corner ?? "diorite", scenario.cornerCell ?? { x: -61, y: -31, z: 179 },
+            { boundingBox: scenario.corner === undefined ? "block" : "empty" }),
+          block("diorite", { x: -61, y: -30, z: 179 }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      bot.moveSpeed = scenario.speed ?? 0.2;
+      bot.lookThrows = scenario.walkFails ?? false;
+      const jumpStarts: (typeof center)[] = [];
+      const setControl = bot.setControlState.bind(bot);
+      bot.setControlState = (key, pressed) => {
+        const changed = bot.getControlState(key) !== pressed;
+        setControl(key, pressed);
+        if (!changed) return;
+        if (key === "forward" && pressed && scenario.cancelWalk) controller.abort();
+        if (key === "forward" && !pressed && scenario.displaced) bot.setPosition(-60.5, -33, 179.5);
+        if (key === "jump") {
+          const position = bot.getPosition();
+          if (pressed) jumpStarts.push(position);
+          bot.setPosition(position.x, pressed ? position.y + 1.1 : Math.floor(position.y), position.z);
+          bot.entity.onGround = !pressed;
+        }
+      };
+
+      const walk = t.mock.fn(adapter.actions.walkWaypoints);
+      const service = createMinecraftCapabilities({
+        body: { ...adapter, actions: { ...adapter.actions, walkWaypoints: walk } },
+      });
+      const steps = scenario.steps ?? 1;
+      const result = await service.pillar({
+        item: "cobblestone",
+        steps,
+        authorization: { edit: true, maxActions: scenario.maxActions },
+        signal: controller.signal,
+      });
+      assert.equal(result.status, scenario.status ?? (scenario.reason ? "rejected" : "completed"), result.summary);
+      assert.equal(result.stopReason, scenario.reason ?? null, result.summary);
+      assert.deepEqual(result.actions.map(action => action.actionType), scenario.actions);
+      assert.deepEqual(jumpStarts, scenario.jumps ?? []);
+      const placed = scenario.placed ?? (scenario.reason ? [] : [cell, { ...cell, y: -32 }].slice(0, steps));
+      assert.deepEqual(result.placedCells, placed);
+      assert.equal(bot.calls.filter(call => call.method === "placeBlock").length, placed.length);
+      assert.equal(bot.calls.some(call => call.method === "dig"), false);
+      if (placed.length > 0) {
+        assert.equal(result.consumed, placed.length);
+        for (const position of placed) assert.equal(bot.getBlock(position)?.name, "cobblestone");
+      }
+      if (scenario.actions.includes("walk_waypoints")) {
+        assert.equal(walk.mock.callCount(), 1);
+        const [request] = walk.mock.calls[0].arguments;
+        assert.deepEqual(request.waypoints, [{ ...center, y: steps === 2 ? -32 : -33 }]);
+        assert.equal(request.signal, controller.signal);
+      } else {
+        assert.equal(bot.calls.some(({ method, args }) =>
+          method === "setControlState" && ["forward", "back", "left", "right"].includes(String(args[0])) && args[1] === true
+        ), false);
+      }
+      if (scenario.cancelWalk) assert.equal(result.actions.at(-1)?.status, "cancelled");
+    });
+  }
 });
 
 test("pillar only appends solid-footing swim note when ungrounded in water, not on headroom_blocked in 1-deep water", async (t) => {

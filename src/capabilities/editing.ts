@@ -16,8 +16,11 @@ import {
   evaluateCellSealability,
   formatFluidSealHint,
   isRecord,
+  REPLACEABLE_BLOCKS,
   resolveOptionalSupportAndFace,
 } from "../actions/targets.ts";
+import { sameCell } from "../navigation/coordinates.ts";
+import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import type {
@@ -61,6 +64,7 @@ import type { MinecraftCapabilityDependencies } from "./types.ts";
 import {
   AIR_BLOCKS,
   BODY_PASSABLE,
+  FLUID_BLOCKS,
   LAVA_BLOCKS,
   booleanValue,
   feetOf,
@@ -2421,6 +2425,47 @@ export function toolRequirement(
   }
 }
 
+function needsPillarCentering(
+  body: MinecraftCapabilityDependencies["body"],
+  feet: MinecraftCapabilityVec3,
+  cell: MinecraftBlockPosition
+): boolean {
+  // Match pillarStep's padded hitbox, including flush ceiling edges.
+  const overlappedCells = (coordinate: number) =>
+    [...new Set([Math.floor(coordinate - 0.305), Math.floor(coordinate + 0.305)])];
+  const zs = overlappedCells(feet.z);
+  const corners = overlappedCells(feet.x).flatMap((x) =>
+    zs.filter((z) => x !== cell.x || z !== cell.z).map((z) => ({ x, y: cell.y + 2, z }))
+  );
+  if (corners.length === 0) return false;
+
+  const [floor, target, head, headroom, ...adjacent] = body.readBlocks([
+    { ...cell, y: cell.y - 1 },
+    cell,
+    { ...cell, y: cell.y + 1 },
+    { ...cell, y: cell.y + 2 },
+    ...corners,
+  ]).facts;
+  const isSolid = (fact: MinecraftBlockReadFact) => {
+    if (fact.block === null || !isSupportBlock(fact) || FLUID_BLOCKS.has(fact.block)) return false;
+    const properties = Object.fromEntries(
+      Object.entries(fact.properties ?? {}).map(([key, value]) => [key, String(value)])
+    );
+    const shape = minecraftCollisionShapeProvider.resolve(
+      { name: fact.block, properties },
+      fact.position,
+      { cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }) }
+    );
+    return shape.kind === "shape" && shape.shape.boxes.length > 0;
+  };
+  return (
+    target.status === "observed" && target.block !== null &&
+    REPLACEABLE_BLOCKS.has(target.block) && !FLUID_BLOCKS.has(target.block) &&
+    [head, headroom].every((fact) => fact.status === "observed" && AIR_BLOCKS.has(fact.block ?? "")) &&
+    isSolid(floor) && adjacent.some(isSolid)
+  );
+}
+
 export async function pillar(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftPillarRequest
@@ -2488,7 +2533,7 @@ export async function pillar(
       "authorization.maxActions",
       1,
       16,
-      steps
+      steps * 2
     );
     if (typeof deps.body.actions.pillarStep !== "function") {
       return finish(
@@ -2560,6 +2605,41 @@ export async function pillar(
               y: Math.floor(stepFeet.y + 0.05),
               z: Math.floor(stepFeet.z),
             };
+      if (
+        stepFeet !== null && centerCell !== null && booleanValue(lastSnap, "self.on_ground") === true &&
+        actions.length + 1 < maxActions && deps.body.actions.walkWaypoints !== undefined &&
+        needsPillarCentering(deps.body, stepFeet, centerCell)
+      ) {
+        const move = await deps.body.actions.walkWaypoints({
+          waypoints: [{ x: centerCell.x + 0.5, y: centerCell.y, z: centerCell.z + 0.5 }],
+          maxDurationMs: 1_000,
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(move));
+        const blocker = dispatchBlocker(context, request.signal, undefined, true);
+        if (blocker !== null || move.status === "cancelled") {
+          const status = blocker?.status ?? "cancelled";
+          const after = blocker?.stopReason === "scope_changed" ? null : deps.body.captureSnapshot();
+          return finish(
+            status === "cancelled" && placedCells.length > 0 ? "partial" : status,
+            blocker?.stopReason ?? move.stopReason ?? "aborted",
+            `pillar stopped while centering before step ${step}`,
+            { item, requestedSteps: steps, endPosition: after === null ? null : feetOf(after) },
+            after
+          );
+        }
+        lastSnap = deps.body.captureSnapshot();
+        const measured = feetOf(lastSnap);
+        if (measured === null || !sameCell(measured, centerCell)) {
+          return finish(
+            placedCells.length > 0 ? "partial" : "blocked",
+            measured === null ? "position_unreadable" : "standing_cell_changed",
+            `pillar could not confirm the original standing cell after centering before step ${step}`,
+            { item, requestedSteps: steps, endPosition: measured },
+            lastSnap
+          );
+        }
+      }
       const receipt = await deps.body.actions.pillarStep({
         item,
         ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),

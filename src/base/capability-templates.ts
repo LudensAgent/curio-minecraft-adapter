@@ -2773,7 +2773,7 @@ export function createCapabilityTemplates(
         const result = await (surface as MinecraftCapabilities).pillar({
           item: input.item,
           steps,
-          authorization: { edit: true, maxActions: steps },
+          authorization: { edit: true, maxActions: 2 * steps },
           ...(input.inventorySlot === undefined
             ? {}
             : { inventorySlot: input.inventorySlot }),
