@@ -124,6 +124,19 @@ const DIRECTION_VECTORS: Readonly<Record<MinecraftMoveDirection, { x: number; z:
 const PLACE_SUPPORT_OPTIONS =
   "omit both support and face to auto-attach to any visible adjacent solid face, or omit face and supply an adjacent support alone to derive the face";
 
+const INTERACTIVE_PLACE_SUPPORTS = new Set([
+  "chest", "trapped_chest", "ender_chest", "barrel", "shulker_box",
+  "furnace", "blast_furnace", "smoker", "crafting_table",
+  "anvil", "chipped_anvil", "damaged_anvil", "enchanting_table", "brewing_stand",
+  "hopper", "dropper", "dispenser", "loom", "cartography_table", "grindstone",
+  "smithing_table", "stonecutter", "beacon", "lectern", "composter", "jukebox",
+  "note_block", "bell", "lever", "repeater", "comparator",
+]);
+
+const INTERACTIVE_PLACE_SUPPORT_SUFFIXES = [
+  "_shulker_box", "_door", "_trapdoor", "_fence_gate", "_button", "_bed", "_sign",
+];
+
 const CROP_PLANTING_ITEMS = new Set([
   "carrot", "potato", "pitcher_pod", "nether_wart", "sugar_cane",
   "sweet_berries", "glow_berries", "cocoa_beans",
@@ -1172,27 +1185,28 @@ function safeSingleStepUp(
 }
 
 /**
- * Returns true when at least one corner of the 0.6-wide player hitbox at
- * `(x, z)` rests on an observed solid block at `feetY - 1`.
+ * Finds an observed solid block below a corner of the 0.6-wide player hitbox,
+ * with a small tolerance for positions on a cell boundary.
  */
-function hasHitboxSupport(
+function findHitboxSupport(
   bot: MinecraftActionBotView,
   x: number,
   feetY: number,
   z: number
-): boolean {
-  const half = 0.28;
+): MinecraftBlockPosition | null {
+  const half = 0.305;
   const xs = [Math.floor(x - half), Math.floor(x + half)];
   const zs = [Math.floor(z - half), Math.floor(z + half)];
   for (const bx of xs) {
     for (const bz of zs) {
-      const cell = readBlock(bot, { x: bx, y: feetY - 1, z: bz });
+      const position = { x: bx, y: feetY - 1, z: bz };
+      const cell = readBlock(bot, position);
       if (cell.status === "observed" && isSolid(cell.block)) {
-        return true;
+        return position;
       }
     }
   }
-  return false;
+  return null;
 }
 
 /**
@@ -1227,7 +1241,7 @@ function cellExitDistance(
  *
  * Requires `tExit <= 1.0`, `tExit < remainingDistance`, solid hitbox support
  * at both trisection points (`tExit / 3` and `2 * tExit / 3`, spacing <= 0.333
- * < 0.56 hitbox width), and a verified safe `exitCell` across the boundary.
+ * < 0.6 hitbox width), and a verified safe `exitCell` across the boundary.
  * Returns `null` when safe, or the factual stop reason otherwise.
  */
 function groundedOverhangExitProblem(
@@ -1243,29 +1257,29 @@ function groundedOverhangExitProblem(
   const tExit = cellExitDistance(position, feet.x, feet.z, ux, uz);
   // Short move staying inside the current `feet` cell while remaining solidly
   // supported by an adjacent ledge via the 0.6-wide player hitbox. Require
-  // support 0.35m past the destination (> 0.28m hitbox overhang) so a short
+  // support 0.35m past the destination (> 0.30m hitbox overhang) so a short
   // step toward a cliff edge cannot overshoot into a fall.
   if (remainingDistance > 0 && remainingDistance <= tExit && remainingDistance <= 1.0) {
     if (
-      hasHitboxSupport(
+      findHitboxSupport(
         bot,
         position.x + ux * (remainingDistance / 3),
         feet.y,
         position.z + uz * (remainingDistance / 3)
       ) &&
-      hasHitboxSupport(
+      findHitboxSupport(
         bot,
         position.x + ux * ((2 * remainingDistance) / 3),
         feet.y,
         position.z + uz * ((2 * remainingDistance) / 3)
       ) &&
-      hasHitboxSupport(
+      findHitboxSupport(
         bot,
         position.x + ux * remainingDistance,
         feet.y,
         position.z + uz * remainingDistance
       ) &&
-      hasHitboxSupport(
+      findHitboxSupport(
         bot,
         position.x + ux * (remainingDistance + 0.35),
         feet.y,
@@ -1278,13 +1292,13 @@ function groundedOverhangExitProblem(
   }
   if (
     !(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance) ||
-    !hasHitboxSupport(
+    !findHitboxSupport(
       bot,
       position.x + ux * (tExit / 3),
       feet.y,
       position.z + uz * (tExit / 3)
     ) ||
-    !hasHitboxSupport(
+    !findHitboxSupport(
       bot,
       position.x + ux * ((2 * tExit) / 3),
       feet.y,
@@ -1398,24 +1412,24 @@ function walkSafetyProblem(
     // can sit just across the cell seam in an air column while the 0.6-wide
     // player hitbox stays continuously supported on the adjacent solid strip
     // (matching the planner's AABB support check). Require solid hitbox support
-    // at midpoint, lookahead, and 0.35m beyond lookahead (past the 0.28m hitbox
+    // at midpoint, lookahead, and 0.35m beyond lookahead (past the 0.30m hitbox
     // overhang) so approaching a cliff still stops cleanly at `"edge"`.
     if (isRecord(bot.entity) && bot.entity.onGround === true) {
       const checkFar = lookahead + 0.35;
       if (
-        hasHitboxSupport(
+        findHitboxSupport(
           bot,
           position.x + ux * (lookahead / 2),
           feet.y,
           position.z + uz * (lookahead / 2)
         ) &&
-        hasHitboxSupport(
+        findHitboxSupport(
           bot,
           position.x + ux * lookahead,
           feet.y,
           position.z + uz * lookahead
         ) &&
-        hasHitboxSupport(
+        findHitboxSupport(
           bot,
           position.x + ux * checkFar,
           feet.y,
@@ -1525,34 +1539,49 @@ export async function executeWalkWaypoints(
     waypoints.length > 1 &&
     waypoints[1]!.y < firstWaypoint.y - 0.05;
   const firstIsStepUp = allowStepUp && firstWaypoint.y > start.y + 0.05;
+  const ux = (firstWaypoint.x - start.x) / firstLength;
+  const uz = (firstWaypoint.z - start.z) / firstLength;
   const preflightLookahead = firstIsStepDown || firstIsStepUp
     ? Math.min(0.45, Math.max(0.15, firstLength))
-    : clampWalkLookahead(firstLength);
+    : Math.max(0.15, clampWalkLookahead(firstLength));
   const preflightProblem = walkSafetyProblem(
     bot,
     start,
-    (firstWaypoint.x - start.x) / firstLength,
-    (firstWaypoint.z - start.z) / firstLength,
+    ux,
+    uz,
     preflightLookahead,
     firstIsStepDown || nextIsStepDown,
     firstIsStepUp,
     firstLength
   );
   if (preflightProblem !== null) {
-    const feetBlock = blockNameAt(bot, {
-      x: Math.floor(start.x),
-      y: Math.floor(start.y + 0.05),
-      z: Math.floor(start.z),
-    });
+    const feet = feetPositionOf(start);
+    const feetBlock = blockNameAt(bot, feet);
     const inWater =
       (isRecord(bot.entity) && bot.entity.isInWater === true) ||
       feetBlock === "water";
     const waterNote = inWater
       ? '; body is in water (land movement requires dry footing — use move.swim with mode "surface", "water_point", or "dry_shore")'
       : "";
+    let edgeNote = "";
+    if (preflightProblem === "edge") {
+      const ahead = {
+        x: Math.floor(start.x + ux * preflightLookahead),
+        y: feet.y,
+        z: Math.floor(start.z + uz * preflightLookahead),
+      };
+      const supportRead = readBlock(bot, { ...ahead, y: ahead.y - 1 });
+      const supportName = supportRead.status === "observed" ? blockNameOf(supportRead.block) : null;
+      const feetSupport = readBlock(bot, { ...feet, y: feet.y - 1 });
+      const ledge = feetSupport.status === "observed" && !isSolid(feetSupport.block)
+        ? findHitboxSupport(bot, start.x, feet.y, start.z)
+        : null;
+      const perchedPart = ledge ? `; perched on solid (${cellKey(ledge)})` : "";
+      edgeNote = ` (ahead (${cellKey(ahead)}) support=${supportName ?? supportRead.status}${perchedPart})`;
+    }
     reject(
       preflightProblem,
-      `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}`
+      `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}${edgeNote}`
     );
   }
 
@@ -2958,6 +2987,13 @@ export async function executeMineCell(
   });
 }
 
+function isInteractivePlaceSupport(name: string | null): boolean {
+  return name !== null && (
+    INTERACTIVE_PLACE_SUPPORTS.has(name) ||
+    INTERACTIVE_PLACE_SUPPORT_SUFFIXES.some((suffix) => name.endsWith(suffix))
+  );
+}
+
 export async function executePlaceCell(
   execution: MinecraftActionExecution,
   request: MinecraftPlaceCellActionRequest
@@ -3020,7 +3056,11 @@ export async function executePlaceCell(
       };
       const read = readBlock(bot, candidate);
       if (read.status === "observed" && isSolid(read.block)) {
-        const entry = `support=(${cellKey(candidate)}) face="${faceName}"`;
+        const supportName = blockNameOf(read.block);
+        const sneakHint = isInteractivePlaceSupport(supportName)
+          ? ` (${supportName}; requires sneak=true)`
+          : "";
+        const entry = `support=(${cellKey(candidate)}) face="${faceName}"${sneakHint}`;
         if (eye === null) {
           visibleValid.push(entry);
         } else {
@@ -3428,6 +3468,10 @@ export async function executePlaceCell(
     : !expectedMatch
       ? "unexpected_block"
       : null;
+  const supportName = blockNameOf(supportNow.block);
+  const sneakNote = !changed && request.sneak !== true && isInteractivePlaceSupport(supportName)
+    ? `; support (${cellKey(support)}) is interactive (${supportName}) — pass sneak: true to place against it without activating it`
+    : "";
   const diagnostics = [
     ...(changed ? (afterEffectNote(interrupted, sdkError) ?? []) : []),
     ...(inventoryReadable
@@ -3464,7 +3508,7 @@ export async function executePlaceCell(
     resourceChanges,
     summary: changed
       ? `place_cell changed ${cellKey(position)} from ${targetBeforeName} to ${afterName ?? "unknown"}${inventoryKnown ? "" : "; consumption is unknown"}`
-      : `place_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}`,
+      : `place_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}${sneakNote}`,
   });
 }
 

@@ -248,11 +248,11 @@ test("place_cell requires the exact item and never chooses an alternative", asyn
     await adapter.shutdown();
   });
 
-  await t.test("ambiguous stacks require a slot", async () => {
+  await t.test("same-name stacks with distinct identities require a slot", async () => {
     const transport = placeTransport({
       items: [
         { name: "stone", count: 4, slot: 36 },
-        { name: "stone", count: 4, slot: 37 },
+        { name: "stone", count: 4, slot: 37, metadata: 1 },
       ],
     });
     const adapter = createActionAdapter(transport);
@@ -323,6 +323,74 @@ test("place_cell does not complete on a returned call without an observed placem
   assert.equal(result.observedOutcome, "not_observed");
   assert.equal(result.effectsKnown, true);
   await adapter.shutdown();
+});
+
+test("place_cell marks interactive blocks in visible support hints", async () => {
+  const unsupported = { x: 1, y: 65, z: 0 };
+  const transport = placeTransport({
+    blocks: [
+      block("furnace", SUPPORT),
+      block("stone", { x: 1, y: 63, z: 0 }),
+      block("air", TARGET, { boundingBox: "empty" }),
+      block("air", unsupported, { boundingBox: "empty" }),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+  const result = await adapter.actions.placeCell({
+    position: TARGET,
+    item: "stone",
+    support: unsupported,
+    face: "down",
+  });
+
+  assert.equal(result.status, "rejected", result.summary);
+  assert.equal(result.stopReason, "support_not_solid");
+  assert.match(result.summary, /visible clickable supports/);
+  assert.match(result.summary, /support=\(0,64,0\) face="east" \(furnace; requires sneak=true\)/);
+  assert.match(result.summary, /support=\(1,63,0\) face="up"(?:,|$)/);
+  await adapter.shutdown();
+});
+
+test("place_cell diagnoses failed interactive placement and respects explicit sneak control", async (t) => {
+  const cases = [
+    { supportName: "furnace", sneak: undefined, throws: true, stopReason: "sdk_error" },
+    { supportName: "crafting_table", sneak: undefined, throws: false, stopReason: "place_unconfirmed" },
+    { supportName: "furnace", sneak: true, throws: true, stopReason: "sdk_error" },
+  ] as const;
+  for (const { supportName, sneak, throws, stopReason } of cases) {
+    await t.test(`${supportName} with ${sneak ? "explicit sneak" : "sneak omitted"}`, async () => {
+      const transport = placeTransport({
+        blocks: [block(supportName, SUPPORT), block("air", TARGET, { boundingBox: "empty" })],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.placeThrows = throws;
+      bot.placeChangesBlock = false;
+      const result = await adapter.actions.placeCell({
+        position: TARGET,
+        item: "stone",
+        support: SUPPORT,
+        face: "east",
+        ...(sneak === true ? { sneak } : {}),
+      });
+
+      assert.equal(result.stopReason, stopReason, result.summary);
+      assert.deepEqual(
+        bot.calls
+          .filter((call) => call.method === "setControlState" && call.args[0] === "sneak")
+          .map((call) => call.args[1]),
+        sneak === true ? [true, false] : []
+      );
+      if (sneak === true) {
+        assert.doesNotMatch(result.summary, /is interactive|pass sneak: true/);
+      } else {
+        assert.ok(result.summary.includes(`support (0,64,0) is interactive (${supportName})`), result.summary);
+        assert.match(result.summary, /pass sneak: true/);
+      }
+      await adapter.shutdown();
+    });
+  }
 });
 
 test("place_cell reports a different placed block without calling it success", async () => {

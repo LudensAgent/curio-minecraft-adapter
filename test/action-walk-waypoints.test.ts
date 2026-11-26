@@ -1072,6 +1072,45 @@ test("walk_waypoints bounds flush step-up recovery and releases back on interrup
   })));
 });
 
+test("walk_waypoints checks support at the outer edge of the player hitbox", async (t) => {
+  const cases = [
+    { label: "walks along the ledge", z: -32.07, status: "completed" },
+    { label: "rejects the cliff past the ledge", z: -34.07, status: "rejected" },
+  ] as const;
+  for (const { label, z, status } of cases) {
+    await t.test(label, async () => {
+      const transport = createActionTransport({
+        position: { x: -163.30, y: 65, z: -33.07 },
+        blocks: [
+          ...floor({ x: -163, z: -33 }, { x: -163, z: -31 }, 64),
+          ...[-35, -34, -33, -32, -31].flatMap((z) => [
+            block("air", { x: -164, y: 64, z }, { boundingBox: "empty" }),
+            block("air", { x: -164, y: 65, z }, { boundingBox: "empty" }),
+          ]),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.2;
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [{ x: -163.30, y: 65, z }],
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, status, result.summary);
+      if (status === "rejected") {
+        assert.equal(result.stopReason, "edge");
+        assert.match(result.summary, /^the first waypoint is not safely reachable: edge \(ahead \(-164,65,-34\) support=air; perched on solid \(-163,64,-33\)\)/);
+        assert.deepEqual(methods(bot).filter((method) =>
+          ["look", "lookAt", "setControlState", "clearControlStates"].includes(method)
+        ), []);
+      } else {
+        assert.deepEqual(result.waypointProgress, { reached: 1, total: 1 });
+      }
+      await adapter.shutdown();
+    });
+  }
+});
+
 test("walk_waypoints grounded overhang recovery unsticks ledge stances without weakening cliff safety", async (t) => {
   await t.test("grounded player overhanging an unsupported feet cell walks back onto solid adjacent cell", async () => {
     // Player center at x=-1163.76 (feet cell -1164 has 2-deep air beneath it),
@@ -1279,7 +1318,7 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     assert.equal(rejected.stopReason, "edge");
 
     // Negative safety: a short waypoint sitting 0.20m past the cliff edge (still
-    // within the 0.28m hitbox overhang) must ALSO reject with edge so momentum
+    // within the 0.30m hitbox overhang) must ALSO reject with edge so momentum
     // cannot carry the player off the ledge.
     const overshootRejected = await walkContinuation(cliffAdapter.actions, {
       waypoints: [{ x: -1167.02, y: 64, z: 406.80 }],
