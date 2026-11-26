@@ -452,17 +452,20 @@ export async function excavate(
   try {
     if (
       request.mode !== "tunnel" &&
+      request.mode !== "stairs_down" &&
       request.mode !== "stairs" &&
       request.mode !== "stairs_up"
     ) {
-      throw new TypeError("mode must be tunnel, stairs, or stairs_up");
+      throw new TypeError("mode must be tunnel, stairs_down, stairs_up, or stairs");
     }
+    const isStairsDown =
+      request.mode === "stairs" || request.mode === "stairs_down";
     const unit = DIRECTIONS[request.direction];
     if (unit === undefined) {
       throw new TypeError("direction must be a compass direction");
     }
     if (request.mode !== "tunnel" && unit.x !== 0 && unit.z !== 0) {
-      throw new TypeError("stairs and stairs_up require cardinal directions N, E, S, W");
+      throw new TypeError("stairs_down and stairs_up require cardinal directions N, E, S, W");
     }
     const length = boundedInteger(request.length, "length", 1, 32, 1);
     if (!authorizationChecked(request.authorization)) {
@@ -471,7 +474,7 @@ export async function excavate(
       }, null);
     }
     const perStepCells =
-      request.mode === "stairs" || request.mode === "stairs_up" ? 3 : 2;
+      isStairsDown || request.mode === "stairs_up" ? 3 : 2;
     const fullClearBudget = length * perStepCells + (request.mode === "stairs_up" ? 1 : 0);
     const maxActions = boundedInteger(
       request.authorization.maxActions,
@@ -496,6 +499,7 @@ export async function excavate(
     let stepSnapshot: MinecraftObservationSnapshot | null = before;
     let floorBlocksPlaced = 0;
     let stepsAdvanced = 0;
+    let undercutNote = "";
     let activeFloorBlock =
       request.floorBlock === undefined ? undefined : { ...request.floorBlock };
 
@@ -512,7 +516,7 @@ export async function excavate(
         }, null);
       }
       const yDelta =
-        request.mode === "stairs"
+        isStairsDown
           ? -step
           : request.mode === "stairs_up"
             ? step
@@ -528,7 +532,7 @@ export async function excavate(
         x: Math.floor(startCell.x + unit.x * (step - 1)),
         y:
           startCell.y +
-          (request.mode === "stairs"
+          (isStairsDown
             ? -(step - 1)
             : request.mode === "stairs_up"
               ? step - 1
@@ -541,7 +545,7 @@ export async function excavate(
               ...(step === 1 ? [{ ...prevCell, y: prevCell.y + 2 }] : []),
               { ...cell, y: cell.y + 1 }, cell, { ...cell, y: cell.y + 2 },
             ]
-          : (request.mode === "stairs" ? [2, 1, 0] : [1, 0]).map((dy) => ({ ...cell, y: cell.y + dy }));
+          : (isStairsDown ? [2, 1, 0] : [1, 0]).map((dy) => ({ ...cell, y: cell.y + dy }));
       const ceiling = { ...cell, y: cell.y + perStepCells };
       const support: MinecraftBlockPosition = {
         x: cell.x,
@@ -577,6 +581,33 @@ export async function excavate(
       }
       const footFact = columnFacts[request.mode === "stairs_up" ? columnFacts.length - 2 : columnFacts.length - 1]!;
       lastBlock = footFact.block;
+      if (
+        step === 1 &&
+        isStairsDown &&
+        isSupportBlock(columnFacts[1]!) &&
+        isPassableBlock(columnFacts[0]!) &&
+        ceilingFact.status === "observed" &&
+        isPassableBlock(ceilingFact)
+      ) {
+        const upperStepFloor = {
+          x: Math.floor(startCell.x + unit.x * 2),
+          y: startCell.y + 1,
+          z: Math.floor(startCell.z + unit.z * 2),
+        };
+        const upperFacts = deps.body.readBlocks([
+          upperStepFloor,
+          { ...upperStepFloor, y: upperStepFloor.y + 1 },
+          { ...upperStepFloor, y: upperStepFloor.y + 2 },
+        ]).facts;
+        if (
+          upperFacts.length === 3 &&
+          isSupportBlock(upperFacts[0]!) &&
+          isPassableBlock(upperFacts[1]!) &&
+          isPassableBlock(upperFacts[2]!)
+        ) {
+          undercutNote = `; note: step 1 mined stair support at (${cell.x},${cell.y + 1},${cell.z}), leaving a >=2-block drop from (${upperStepFloor.x},${upperStepFloor.y + 1},${upperStepFloor.z})`;
+        }
+      }
       for (let i = 0; i < columnFacts.length; i += 1) {
         const fact = columnFacts[i]!;
         const pos = columnCells[i]!;
@@ -1332,12 +1363,24 @@ export async function excavate(
       endFeet === null
         ? ""
         : `; position=(${endFeet.x.toFixed(1)},${endFeet.y.toFixed(1)},${endFeet.z.toFixed(1)})`;
+    const endCellY =
+      startCell.y +
+      (isStairsDown
+        ? -stepsCleared
+        : request.mode === "stairs_up"
+          ? stepsCleared
+          : 0);
+    const elevationProfile = isStairsDown
+      ? `, descending (-1 Y/step, y ${startCell.y} -> ${endCellY})`
+      : request.mode === "stairs_up"
+        ? `, ascending (+1 Y/step, y ${startCell.y} -> ${endCellY})`
+        : "";
     if (cells.length === 0 && floorBlocksPlaced === 0) {
       if (stepsAdvanced > 0) {
         return finish(
           "completed",
           null,
-          `excavate traversed ${stepsCleared}/${length} already-passable ${request.mode} step(s) ${request.direction} (0 block(s) mined${endLabel})`,
+          `excavate traversed ${stepsCleared}/${length} already-passable ${request.mode} step(s) ${request.direction}${elevationProfile} (0 block(s) mined${endLabel})`,
           { startCell, planned: length, lastBlock },
           last
         );
@@ -1357,8 +1400,8 @@ export async function excavate(
       done ? "completed" : "partial",
       done ? null : "action_budget",
       done
-        ? `excavate completed ${stepsCleared}/${length} ${request.mode} step(s) ${request.direction} (${cells.length} block(s) mined${floorNote}${endLabel})`
-        : `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s) (${cells.length} block(s) mined${floorNote}${endLabel})`,
+        ? `excavate completed ${stepsCleared}/${length} ${request.mode} step(s) ${request.direction}${elevationProfile} (${cells.length} block(s) mined${floorNote}${endLabel})${undercutNote}`
+        : `excavate stopped at its action budget after ${stepsCleared}/${length} ${request.mode} step(s)${elevationProfile} (${cells.length} block(s) mined${floorNote}${endLabel})${undercutNote}`,
       { startCell, planned: length, lastBlock },
       last
     );

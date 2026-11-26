@@ -1104,7 +1104,7 @@ export async function executeToss(
         ? "empty"
         : `${afterItem.name} x${afterItem.count}`;
   const summary = confirmed
-    ? `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)} (dropped in front of player; stepping toward the drop may re-collect it)`
+    ? `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)} (dropped in front of player; stepping toward the drop may re-collect it, and drops within ~1.5m auto-pickup after 0.5s)`
     : postSyncCursorReturned && observedUnchangedOrRefilled
       ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} was not confirmed on server readback; cursor residue was returned to inventory (${slotRefKey(request.slot)} now holds ${observedSlotText})`
       : slotRefilled && request.count === item.count && afterItem !== null
@@ -1876,7 +1876,8 @@ interface CraftMaterialSource {
 function materialSources(
   transaction: WindowTransaction,
   request: MinecraftCraftActionRequest,
-  snapshot: MinecraftWindowSnapshot
+  snapshot: MinecraftWindowSnapshot,
+  preferredIndex?: number
 ): CraftMaterialSource[] {
   const refs =
     request.sourceSlots ??
@@ -1891,7 +1892,40 @@ function materialSources(
     if (item === undefined || item === null) continue;
     sources.push({ index, ref, item });
   }
+  if (request.sourceSlots === undefined && preferredIndex !== undefined) {
+    sources.sort((a, b) => Number(b.index === preferredIndex) - Number(a.index === preferredIndex));
+  }
   return sources;
+}
+
+function selectNextCraftSource(
+  sources: readonly CraftMaterialSource[],
+  cell: { readonly id: number; readonly metadata: number | null },
+  used: ReadonlyMap<number, number>
+): CraftMaterialSource | undefined {
+  return sources.find(
+    (entry) =>
+      entry.item.type === cell.id &&
+      (cell.metadata === null || entry.item.metadata === cell.metadata) &&
+      (used.get(entry.index) ?? 0) < entry.item.count
+  );
+}
+
+function firstExecutionConsumedBySlot(
+  shape: RecipeShape,
+  sources: readonly CraftMaterialSource[]
+): Map<number, number> {
+  const used = new Map<number, number>();
+  for (const cell of shape.grid) {
+    if (cell === null) continue;
+    for (let unit = 0; unit < cell.count; unit += 1) {
+      const source = selectNextCraftSource(sources, cell, used);
+      if (source !== undefined) {
+        used.set(source.index, (used.get(source.index) ?? 0) + 1);
+      }
+    }
+  }
+  return used;
 }
 
 function gridSlotFor(shape: RecipeShape, index: number, table: boolean): number {
@@ -1919,12 +1953,7 @@ async function placeGrid(
     if (cell === null) continue;
     const targetSlot = gridSlotFor(shape, index, table);
     for (let unit = 0; unit < cell.count; unit += 1) {
-      const source = sources.find(
-        (entry) =>
-          entry.item.type === cell.id &&
-          (cell.metadata === null || entry.item.metadata === cell.metadata) &&
-          (used.get(entry.index) ?? 0) < entry.item.count
-      );
+      const source = selectNextCraftSource(sources, cell, used);
       if (source === undefined) reject("insufficient_material", "the authorized source slots cannot satisfy the recipe");
       const already = used.get(source.index) ?? 0;
       const remaining = source.item.count - already;
@@ -2002,11 +2031,12 @@ export async function executeCraft(
   let clearedResidue = false;
   const maxStackSize = itemMaxStackSize(bot, shape.result.id);
   try {
-    const snapshot = transaction.observe();
-    resultSlot = snapshot.craftingResultSlot;
+    const initialSnapshot = transaction.observe();
+    resultSlot = initialSnapshot.craftingResultSlot;
     if (resultSlot < 0) reject("crafting_window_unavailable", "the active window has no crafting result slot");
     resultCount = shape.result.count * request.executions;
     const gridSlots = table ? 9 : 4;
+    let preferredDestinationIndex: number | undefined;
     if (request.destination !== undefined) {
       const destinationRef = request.destination;
       const resolvedDestination = transaction.resolve(destinationRef);
@@ -2022,10 +2052,19 @@ export async function executeCraft(
           `destination slot ${destinationRef.slot} is a crafting/armor/offhand slot; choose a player inventory or hotbar slot (9..44)`
         );
       }
+      preferredDestinationIndex = destinationIndex;
       const destination = transaction.itemAt(destinationIndex);
       if (destination === undefined) reject("destination_slot_unreadable", "the destination cannot be read");
-      if (destination !== null && destination.name !== request.result.name) {
-        const emptyPlayerSlots = snapshot.playerSlots
+      const previewFirstExecUsed = firstExecutionConsumedBySlot(
+        shape,
+        materialSources(transaction, request, initialSnapshot, preferredDestinationIndex)
+      );
+      const vacatedByIngredients =
+        destination !== null &&
+        destination.name !== request.result.name &&
+        (previewFirstExecUsed.get(destinationIndex) ?? 0) === destination.count;
+      if (destination !== null && destination.name !== request.result.name && !vacatedByIngredients) {
+        const emptyPlayerSlots = initialSnapshot.playerSlots
           .filter((entry) => entry.slot >= 9 && entry.slot <= 44 && entry.item === null)
           .slice(0, 3)
           .map((entry) => entry.slot);
@@ -2035,10 +2074,12 @@ export async function executeCraft(
             : "; no empty player slots (9..44)";
         reject(
           "destination_mismatch",
-          `the destination holds a different item (${destination.name} x${destination.count})${emptyHint}`
+          `the destination holds a different item (${destination.name} x${destination.count}); omit destination to auto-select an empty/freed slot${emptyHint}`
         );
       }
-      const capacity = maxStackSize - (destination?.count ?? 0);
+      const existingCount =
+        destination === null || vacatedByIngredients ? 0 : destination.count;
+      const capacity = maxStackSize - existingCount;
       if (resultCount > capacity) {
         reject(
           "destination_capacity",
@@ -2050,22 +2091,28 @@ export async function executeCraft(
         index: destinationIndex,
       }));
     } else {
+      const previewFirstExecUsed = firstExecutionConsumedBySlot(
+        shape,
+        materialSources(transaction, request, initialSnapshot)
+      );
       // Deterministic multi-slot allocation when destination is omitted: respect
       // real maxStackSize (e.g. 1 for tools/armor) so crafting 2 pickaxes uses
       // two distinct empty player slots instead of swapping onto the cursor.
+      // Slots completely vacated by execution 1's own ingredients are eligible
+      // fallback destinations when all 36 slots are otherwise occupied.
       const candidates: {
         readonly ref: MinecraftWindowSlotRef;
         readonly index: number;
         remaining: number;
-        readonly isEmpty: boolean;
+        readonly priority: number;
       }[] = [];
-      for (const entry of snapshot.playerSlots) {
+      for (const entry of initialSnapshot.playerSlots) {
         if (entry.slot < 9 || entry.slot > 44) continue;
         const ref: MinecraftWindowSlotRef = { namespace: "player", slot: entry.slot };
         const idx = transaction.resolve(ref);
         if (idx === null) continue;
         if (entry.item === null) {
-          candidates.push({ ref, index: idx, remaining: maxStackSize, isEmpty: true });
+          candidates.push({ ref, index: idx, remaining: maxStackSize, priority: 2 });
         } else if (
           entry.item.name === request.result.name &&
           entry.item.count < maxStackSize
@@ -2074,12 +2121,14 @@ export async function executeCraft(
             ref,
             index: idx,
             remaining: maxStackSize - entry.item.count,
-            isEmpty: false,
+            priority: 1,
           });
+        } else if ((previewFirstExecUsed.get(idx) ?? 0) === entry.item.count) {
+          candidates.push({ ref, index: idx, remaining: maxStackSize, priority: 0 });
         }
       }
-      // Prefer empty slots first (preserving prior behavior), then matching stacks.
-      candidates.sort((a, b) => Number(b.isEmpty) - Number(a.isEmpty));
+      // Prefer empty slots first, then matching stacks, then ingredient-vacated slots.
+      candidates.sort((a, b) => b.priority - a.priority);
       const planned: { readonly ref: MinecraftWindowSlotRef; readonly index: number }[] = [];
       for (let executionIndex = 0; executionIndex < request.executions; executionIndex += 1) {
         const slot = candidates.find((entry) => entry.remaining >= shape.result.count);
@@ -2122,7 +2171,8 @@ export async function executeCraft(
       if (occupant === undefined) reject("grid_unreadable", "the crafting grid cannot be read");
       if (occupant !== null) reject("grid_occupied", "the crafting grid is not empty");
     }
-    sources = materialSources(transaction, request, snapshot);
+    const snapshot = clearedResidue ? transaction.observe() : initialSnapshot;
+    sources = materialSources(transaction, request, snapshot, preferredDestinationIndex);
     const neededById = new Map<number, number>();
     for (const ingredient of shape.required) {
       neededById.set(
@@ -2179,9 +2229,16 @@ export async function executeCraft(
   for (const stepDest of destinationPlan) {
     const existing = expectedPerSlot.get(stepDest.index);
     if (existing === undefined) {
+      const rawBefore = transaction.itemAt(stepDest.index);
+      const beforeItem =
+        rawBefore !== undefined &&
+        rawBefore !== null &&
+        rawBefore.name !== request.result.name
+          ? null
+          : rawBefore;
       expectedPerSlot.set(stepDest.index, {
         ref: stepDest.ref,
-        before: transaction.itemAt(stepDest.index),
+        before: beforeItem,
         added: shape.result.count,
       });
     } else {
@@ -2329,7 +2386,12 @@ export async function executeCraft(
       materialsOk = false;
       break;
     }
-    if (!slotCountExact(afterItem, expected, source.item)) {
+    const reusedForCraftResult =
+      expected === 0 &&
+      expectedPerSlot.has(index) &&
+      afterItem !== null &&
+      afterItem.name === request.result.name;
+    if (!reusedForCraftResult && !slotCountExact(afterItem, expected, source.item)) {
       materialsOk = false;
       break;
     }
@@ -2361,7 +2423,7 @@ export async function executeCraft(
         after = null;
         break;
       }
-      after += item === null ? 0 : item.count;
+      after += item === null || item.name !== name ? 0 : item.count;
     }
     if (after === null) return Object.freeze(change(name, before, null));
     const net = Math.max(

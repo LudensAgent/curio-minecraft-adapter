@@ -1429,8 +1429,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/approach.input.contract.json",
-        "sha256": "sha256:4db1f9eacde03a21725347d914cc99fb23d567fcd4d554dc6a7f2b0af088ddaa",
-        "bytes": 4717
+        "sha256": "sha256:450629b2bf8995688cbe97ecb6366478e7c030e04cedaa15502b32cbb4e7d4b9",
+        "bytes": 4763
       },
       {
         "path": "contracts/minecraft-java-1.20.1/approach.output.contract.json",
@@ -1539,8 +1539,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.input.contract.json",
-        "sha256": "sha256:40f10ef0cba34ca01e544a586be7853c5661d3c34746b28ec6767d255556c6c4",
-        "bytes": 2496
+        "sha256": "sha256:3729ce5d05d4f1a5fffaee2af29120c91bdad2bf822e49e40ab2f5701241b70d",
+        "bytes": 2560
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.output.contract.json",
@@ -1824,8 +1824,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:68110c267ab5709cc994e6e81523c164ec85ef66ed2c7f6a36455f5d4d3f4944",
-        "bytes": 6495
+        "sha256": "sha256:5f3856640afd599f31bb9e694c095d49b3bd6baaf2b48d0ece6dd785ecd00a52",
+        "bytes": 6678
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",
@@ -2119,8 +2119,8 @@
       },
       {
         "path": "skills/base/excavate.skill.json",
-        "sha256": "sha256:41e11e5db22b2612f118327ee2473c2199a22548bd886e63efe572ac3ed6647a",
-        "bytes": 1183
+        "sha256": "sha256:95e788a9f1b981ca26cdf3076ec4bac3f7bbaa2accc0c2632e94072105ba3edd",
+        "bytes": 1318
       },
       {
         "path": "skills/base/explore-toward.skill.json",

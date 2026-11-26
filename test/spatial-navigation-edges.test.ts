@@ -315,3 +315,115 @@ test("preparation accepts negative section coordinates and rejects an empty dime
     await h.dispose();
   }
 });
+
+test("searchRouteCandidate retains verified prefix under BUDGET_EXHAUSTED and truncates stale prefix tail without changing status", async () => {
+  const h = await createNavigationHarness();
+  try {
+    await h.observe(
+      flatWorldObservations({
+        minX: 0,
+        maxX: 8,
+        minZ: 0,
+        maxZ: 0,
+        floorY: 63,
+        airTop: 66,
+      })
+    );
+    const cleanBudget = await h.memory.searchRouteCandidate({
+      ...searchRequest(h),
+      target: { x: 7.5, y: 64, z: 0.5 },
+      budget: { maxNodes: 4, maxSearchMs: 1_500 },
+    });
+    assert.equal(cleanBudget.status, "BUDGET_EXHAUSTED");
+    assert.equal(cleanBudget.budget, "nodes");
+    assert.ok(cleanBudget.prefix !== null, "expected non-null prefix under node budget stop");
+    assert.equal(cleanBudget.prefix.transitions.length, 3);
+    assert.equal(cleanBudget.prefix.atStart, false);
+  } finally {
+    await h.dispose();
+  }
+
+  const sh = await createSpatialHarness({ staleRestoredEvidence: true });
+  try {
+    await sh.memory.initialize();
+    await sh.memory.ingestSnapshot(
+      snapshotOf(
+        [blockStateObservation({ x: 2, y: 64, z: 2 }, "stone", {}, { observedAt: NAVIGATION_NOW })],
+        { capturedAt: NAVIGATION_NOW }
+      )
+    );
+    await sh.memory.checkpoint();
+    await sh.memory.close();
+
+    const { createMinecraftSpatialMemory } = await import("../src/spatial/index.ts");
+    const reopened = createMinecraftSpatialMemory({
+      ...sh.config,
+      sessionId: "session-b",
+      staleRestoredEvidence: true,
+    });
+    try {
+      await reopened.initialize();
+      await reopened.ingestSnapshot(
+        snapshotOf(
+          flatWorldObservations({
+            minX: -1,
+            maxX: 8,
+            minZ: -1,
+            maxZ: 1,
+            floorY: 63,
+            airTop: 66,
+          }),
+          { capturedAt: NAVIGATION_NOW + 10 }
+        )
+      );
+      const makeNeighborRule = (triggerX: number) => ({
+        ...h.rules,
+        shapeProvider: {
+          version: h.rules.shapeProvider.version,
+          resolve(
+            state: Parameters<typeof h.rules.shapeProvider.resolve>[0],
+            pos: Parameters<typeof h.rules.shapeProvider.resolve>[1],
+            read: Parameters<typeof h.rules.shapeProvider.resolve>[2]
+          ) {
+            if (pos.x === triggerX) {
+              read.cell(2, 64, 2);
+            }
+            return h.rules.shapeProvider.resolve(state, pos, read);
+          },
+        },
+      });
+
+      const zeroPrefixBudget = await reopened.searchRouteCandidate({
+        dim: NAVIGATION_DIM,
+        target: { x: 7.5, y: 64, z: 0.5 },
+        body: NAVIGATION_BODY,
+        rules: makeNeighborRule(0),
+        allowed: ["walk", "step", "drop"],
+        arrival: { kind: "exact" },
+        budget: { maxNodes: 4, maxSearchMs: 1_500 },
+        clock: () => NAVIGATION_NOW + 10,
+      });
+      assert.equal(zeroPrefixBudget.status, "BUDGET_EXHAUSTED");
+      assert.equal(zeroPrefixBudget.prefix, null);
+
+      const truncatedBudget = await reopened.searchRouteCandidate({
+        dim: NAVIGATION_DIM,
+        target: { x: 7.5, y: 64, z: 0.5 },
+        body: NAVIGATION_BODY,
+        rules: makeNeighborRule(2),
+        allowed: ["walk", "step", "drop"],
+        arrival: { kind: "exact" },
+        budget: { maxNodes: 4, maxSearchMs: 1_500 },
+        clock: () => NAVIGATION_NOW + 10,
+      });
+      assert.equal(truncatedBudget.status, "BUDGET_EXHAUSTED");
+      assert.ok(truncatedBudget.prefix !== null);
+      assert.equal(truncatedBudget.prefix.transitions.length, 1);
+      assert.equal(truncatedBudget.prefix.transitions[0]?.to.x, 1.5);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await sh.dispose();
+  }
+});

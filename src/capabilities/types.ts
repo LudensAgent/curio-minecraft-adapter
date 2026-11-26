@@ -476,8 +476,8 @@ export type MinecraftExcavationDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" 
 
 export interface MinecraftExcavateRequest {
   readonly direction: MinecraftExcavationDirection;
-  /** `tunnel` stays level; `stairs` descends 1 block/step; `stairs_up` ascends 1 block/step. */
-  readonly mode: "tunnel" | "stairs" | "stairs_up";
+  /** `tunnel` stays level; `stairs_down` (or alias `stairs`) descends 1 block/step; `stairs_up` ascends 1 block/step. */
+  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs";
   /** Number of steps along the frozen direction (1-32). Stairs require N, E, S, or W. */
   readonly length: number;
   readonly authorization: MinecraftEditAuthorization;
@@ -505,7 +505,7 @@ export interface MinecraftExposedBlockFact {
 
 export interface MinecraftExcavateResult extends MinecraftCapabilityResultBase {
   readonly direction: MinecraftExcavationDirection;
-  readonly mode: "tunnel" | "stairs" | "stairs_up";
+  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs";
   readonly startCell: MinecraftBlockPosition | null;
   readonly cells: readonly MinecraftBlockPosition[];
   readonly planned: number;

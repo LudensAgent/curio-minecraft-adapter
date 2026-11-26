@@ -1468,4 +1468,59 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
       await env.harness.dispose();
     }
   }
+
+  // F. exploreToward under single-slice BUDGET_EXHAUSTED still applies authorized local edit before stopping
+  {
+    const env = await makeWorldNav(sealedCorridor);
+    try {
+      const res = await env.navigation.exploreToward({
+        delegationId: "explore-budget-exhausted-authorized-dig",
+        direction: "E",
+        distance: 4,
+        maxLateral: 0,
+        budget: { maxSearchNodes: 16, maxSearchEdges: 64 },
+        editAuthorization: {
+          dig: true,
+          maxEdits: 4,
+          tool: { item: "stone_pickaxe" },
+        },
+      });
+      assert.equal(env.counts().mineCalls, 2, res.summary);
+      assert.match(res.summary, /edits=2/, res.summary);
+    } finally {
+      await env.harness.dispose();
+    }
+  }
+});
+
+test("querySpatial anchors mode appends deepest/farthest capability hint only when a shaft/tunnel query returns zero anchors", async () => {
+  const body: MinecraftCapabilityBody = {
+    captureSnapshot: () => makeSnapshot({ x: 0.5, y: 64, z: 0.5 }),
+    readEnvironmentIdentity: () => ({
+      worldIdentity: "world-1",
+      worldGeneration: "gen-1",
+      environmentRevision: "rev-1",
+      dimension: "overworld",
+      sourceEpoch: 1,
+    }),
+    readBlocks: () => ({ facts: [] }) as never,
+    actions: {} as never,
+  };
+  const caps = createMinecraftCapabilities({
+    body,
+    navigation: {} as never,
+    spatial: {
+      ingestSnapshot: async () => ({ ok: true }),
+      createScope: (dim: string) => ({ dimension: dim }),
+      searchAnchors: async () => ({ anchors: [], truncated: false }),
+    } as never,
+  });
+
+  const shaftRes = await caps.querySpatial({ mode: "anchors", category: "all", query: "shaft" });
+  assert.equal(shaftRes.status, "completed");
+  assert.match(shaftRes.summary, /mode: "deepest"/);
+
+  const stationRes = await caps.querySpatial({ mode: "anchors", category: "station", query: "crafting_table" });
+  assert.equal(stationRes.status, "completed");
+  assert.doesNotMatch(stationRes.summary, /mode: "deepest"/);
 });

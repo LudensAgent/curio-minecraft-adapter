@@ -571,7 +571,6 @@ function createSearchMapView(
     string,
     { readonly generation: number; readonly section: SpatialSectionRef }
   >();
-  const boundMethods = new Map<PropertyKey, unknown>();
   const internalAbort = new AbortController();
   let budgetExhausted = false;
   let mutatedDuringSearch = false;
@@ -649,23 +648,18 @@ function createSearchMapView(
     return section;
   };
 
-  const worldId = source.worldId;
-  const proxy = new Proxy(source, {
-    get(target, prop) {
-      if (prop === "sectionRef") return cachedSectionRef;
-      if (prop === "residencyGeneration") return cachedResidencyGeneration;
-      if (prop === "worldId") return worldId;
-      let bound = boundMethods.get(prop);
-      if (bound !== undefined) return bound;
-      const value = Reflect.get(target, prop, target);
-      bound = typeof value === "function" ? value.bind(target) : value;
-      boundMethods.set(prop, bound);
-      return bound;
-    },
+  const viewMap = Object.assign(Object.create(source) as SpatialMap, {
+    worldId: source.worldId,
+    sectionRef: cachedSectionRef,
+    residencyGeneration: cachedResidencyGeneration,
+    cellAt: source.cellAt.bind(source),
+    historyAt: source.historyAt.bind(source),
+    sectionAt: source.sectionAt.bind(source),
+    subscribeChanges: source.subscribeChanges.bind(source),
   });
 
   return {
-    map: proxy,
+    map: viewMap,
     abortSignal: internalAbort.signal,
     get budgetExhausted() {
       return budgetExhausted;
@@ -677,7 +671,6 @@ function createSearchMapView(
       disposed = true;
       unsubscribe();
       clearSliceCaches();
-      boundMethods.clear();
     },
   };
 }
@@ -1167,11 +1160,11 @@ export async function searchRouteCandidate(
     gatedReason = "descent_limit";
   }
   const currentEvidence = searchRequest.evidenceMode === "current";
+  const wasBudgetExhausted = gatedStatus === "BUDGET_EXHAUSTED";
   const candidateSequence =
     gatedStatus === "FOUND"
       ? gatedTransitions
       : gatedStatus !== "CANCELLED" &&
-          gatedStatus !== "BUDGET_EXHAUSTED" &&
           gatedStatus !== "INVALIDATED"
         ? (gatedPrefix?.transitions ?? [])
         : [];
@@ -1192,8 +1185,10 @@ export async function searchRouteCandidate(
       gateCellCache
     );
     if (gate === null) continue;
-    gatedStatus = "INSUFFICIENT_EVIDENCE";
-    gatedReason = `route evidence is not current: ${gate.reasons[0]?.detail ?? gate.status}`;
+    if (!wasBudgetExhausted) {
+      gatedStatus = "INSUFFICIENT_EVIDENCE";
+      gatedReason = `route evidence is not current: ${gate.reasons[0]?.detail ?? gate.status}`;
+    }
     gatedTransitions = [];
     gatedPoints = [result.from];
     if (index === 0) {
@@ -1217,6 +1212,9 @@ export async function searchRouteCandidate(
         atTarget: false,
         atStart: false,
       };
+    }
+    if (wasBudgetExhausted) {
+      break;
     }
     const evidenceCells = gate.reasons.flatMap((entry) => entry.cells);
     const sameEdge = (entry: RawRouteBoundary): boolean =>

@@ -1355,9 +1355,14 @@ export function createMinecraftNavigation(
       ? intent.maxDescent === null ? undefined : intent.origin.y - intent.maxDescent
       : options?.ignoreTravelDescentLimit === true
         ? undefined
-        : intent.target.position.y >= feet.y - 0.05
-          ? Math.floor(Math.min(feet.y, intent.target.position.y)) - 2
+        : target.y >= feet.y - 2.05
+          ? Math.floor(Math.min(feet.y, target.y)) - 2
           : undefined;
+    const perSearchMs = Math.min(
+      options?.ignoreTravelDescentLimit === true ? 600 : 1_500,
+      remaining
+    );
+    const searchStartedAt = now();
     const result = await spatial.searchRouteCandidate({
       dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
       target,
@@ -1389,8 +1394,8 @@ export function createMinecraftNavigation(
           1,
           Math.min(256, state.limits.maxSections - state.used.sectionsPrepared)
         ),
-        maxSearchMs: Math.min(2_000, remaining),
-        deadlineMs: now() + remaining,
+        maxSearchMs: perSearchMs,
+        deadlineMs: searchStartedAt + perSearchMs,
         maxPrepareSections: Math.max(
           0,
           Math.min(96, state.limits.maxSections - state.used.sectionsPrepared)
@@ -3130,13 +3135,17 @@ export function createMinecraftNavigation(
     nodes: "maxSearchNodes",
     edges: "maxSearchEdges",
     sections: "maxSections",
-    time: "maxWallTimeMs",
   });
 
   function searchBudgetStopReason(
     result: MinecraftRouteSearchResult,
     state: RunState
   ): string {
+    if (result.budget === "time") {
+      return scheduleRemaining(state) <= 0
+        ? "maxWallTimeMs"
+        : "search_budget";
+    }
     return (
       (result.budget !== null ? SEARCH_BUDGET_STOP_REASONS[result.budget] : undefined) ??
       exhaustedSearchField(state.limits, state.used) ??
@@ -3516,6 +3525,21 @@ export function createMinecraftNavigation(
           state.lastStopDetail = searchStopDetail(search, feet);
           if (intent.kind === "explore") {
             if (search.status === "BUDGET_EXHAUSTED") {
+              if (
+                exhaustedSearchField(state.limits, state.used) === null &&
+                scheduleRemaining(state) > 0 &&
+                (await tryAuthorizedLocalEdit(
+                  state,
+                  intent,
+                  search,
+                  feet,
+                  measured.snapshot,
+                  signal
+                ))
+              ) {
+                state.lastStopDetail = null;
+                continue;
+              }
               throw new NavigationStop(
                 "budget",
                 searchBudgetStopReason(search, state)
@@ -4307,9 +4331,23 @@ export function createMinecraftNavigation(
       if (intent.kind === "travel") {
         if (intent.target.position.y > fy + 0.25 && ty < fy) return;
         // Never chew sideways or backward into perpendicular corridor walls.
+        // When |dy| is large (e.g. climbing a shaft 8+ blocks above), a 1-block
+        // horizontal step toward target.x/z shrinks 3D distance by < 0.1, so
+        // also accept clear horizontal progress without losing elevation.
         const currentDist = distance3d(fromCenter, intent.target.position);
         const nextDist = distance3d(toCenter, intent.target.position);
-        if (nextDist >= currentDist - 0.1) return;
+        const currentHoriz = Math.hypot(
+          fromCenter.x - intent.target.position.x,
+          fromCenter.z - intent.target.position.z
+        );
+        const nextHoriz = Math.hypot(
+          toCenter.x - intent.target.position.x,
+          toCenter.z - intent.target.position.z
+        );
+        const improves3d = nextDist <= currentDist - 0.1;
+        const improvesHorizWithoutDrop =
+          ty >= fy && nextHoriz <= currentHoriz - 0.25 && nextDist < currentDist;
+        if (!improves3d && !improvesHorizWithoutDrop) return;
       } else {
         const currentProj = project(intent.origin, intent.bearing, fromCenter);
         const nextProj = project(intent.origin, intent.bearing, toCenter);

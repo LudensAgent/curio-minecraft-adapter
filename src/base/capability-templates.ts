@@ -1280,7 +1280,7 @@ function readEditAuthorization(value: unknown, field: string, maximum = 128): Ed
 
 interface ExcavateInput {
   readonly direction: string;
-  readonly mode: "tunnel" | "stairs" | "stairs_up";
+  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs";
   readonly length: number;
   readonly authorization: EditAuthorizationInput;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
@@ -1490,15 +1490,20 @@ function readExcavateInput(
     ["direction", "mode", "length", "authorization", "tool", "floorBlock", "stopOnBlocks"],
     ["direction", "mode", "length"]
   );
-  if (raw.mode !== "tunnel" && raw.mode !== "stairs" && raw.mode !== "stairs_up") {
+  if (
+    raw.mode !== "tunnel" &&
+    raw.mode !== "stairs_down" &&
+    raw.mode !== "stairs_up" &&
+    raw.mode !== "stairs"
+  ) {
     inputFail(
       "inputs.mode",
-      'must be tunnel, stairs (descending -1 Y/step), or stairs_up (ascending +1 Y/step)'
+      'must be tunnel, stairs_down (descending -1 Y/step), stairs_up (ascending +1 Y/step), or stairs'
     );
   }
   const direction = readEnumString(raw.direction, "inputs.direction", DIRECTIONS);
   if (raw.mode !== "tunnel" && direction.length !== 1) {
-    inputFail("inputs.direction", "stairs and stairs_up require cardinal directions N, E, S, W");
+    inputFail("inputs.direction", "stairs_down and stairs_up require cardinal directions N, E, S, W");
   }
   const tool =
     raw.tool === undefined
@@ -2673,7 +2678,7 @@ export function createCapabilityTemplates(
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
-        mode: "tunnel (level) | stairs (down one) | stairs_up (up one). Stairs require N, E, S or W.",
+        mode: "tunnel (level) | stairs_down (down one, alias stairs) | stairs_up (up one). Stairs require N, E, S or W.",
         length: "1–32 cells",
         authorization: "edit=true with optional maxActions (1–256)",
         tool: "item plus optional slot",

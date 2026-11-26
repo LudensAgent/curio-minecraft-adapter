@@ -2873,3 +2873,73 @@ test("item.transfer includes bounded observed container slot summaries only when
     }
   });
 });
+
+test("craft reuses a destination slot completely vacated by its own ingredients in a full 36-slot inventory and clarifies destination_mismatch and toss auto-pickup", async (t) => {
+  const fullStoneSlots = Array.from({ length: 35 }, (_, i) =>
+    item("stone", 64, 9 + i, 103)
+  );
+  const fourPlankRecipe = [
+    {
+      inShape: [
+        [{ id: 100 }, { id: 100 }],
+        [{ id: 100 }, { id: 100 }],
+      ],
+      result: { id: 101, count: 1 },
+    },
+  ];
+
+  for (const explicitDest of [false, true]) {
+    await t.test(`full inventory craft (${explicitDest ? "explicit" : "omitted"} destination)`, async () => {
+      const { adapter, bot } = await setup({
+        items: [
+          ...fullStoneSlots.slice(0, 34),
+          item("oak_planks", 4, 43, 100),
+          item("oak_planks", 4, 44, 100),
+        ],
+        recipes: fourPlankRecipe,
+      });
+      const res = await adapter.actions.craft({
+        result: { name: "stick" },
+        executions: 1,
+        ...(explicitDest ? { destination: { namespace: "player", slot: 44 } } : {}),
+      });
+      assert.equal(res.status, "completed", res.summary);
+      if (explicitDest) {
+        assert.equal(bot.inventory.slots[44]?.name, "stick");
+        assert.equal(bot.inventory.slots[44]?.count, 1);
+        assert.equal(bot.inventory.slots[43]?.name, "oak_planks");
+        assert.equal(bot.inventory.slots[43]?.count, 4);
+      } else {
+        assert.equal(bot.inventory.slots[43]?.name, "stick");
+        assert.equal(bot.inventory.slots[43]?.count, 1);
+      }
+      assert.equal(res.effectAccounting?.consumed[0]?.delta, -4);
+      assert.equal(res.effectAccounting?.produced[0]?.delta, 1);
+      await adapter.shutdown();
+    });
+  }
+
+  await t.test("non-vacated occupied destination suggests omitting destination and toss notes 0.5s pickup", async () => {
+    const { adapter } = await setup({
+      items: [item("stone", 64, 10, 103), item("oak_planks", 4, 44, 100)],
+      recipes: fourPlankRecipe,
+    });
+    const mismatch = await adapter.actions.craft({
+      result: { name: "stick" },
+      executions: 1,
+      destination: { namespace: "player", slot: 10 },
+    });
+    assert.equal(mismatch.status, "rejected");
+    assert.equal(mismatch.stopReason, "destination_mismatch");
+    assert.match(mismatch.summary, /omit destination to auto-select an empty\/freed slot/);
+
+    const tossed = await adapter.actions.toss({
+      slot: { namespace: "player", slot: 10 },
+      count: 64,
+      item: { name: "stone" },
+    });
+    assert.equal(tossed.status, "completed", tossed.summary);
+    assert.match(tossed.summary, /0\.5s/);
+    await adapter.shutdown();
+  });
+});

@@ -1104,3 +1104,62 @@ test("excavate stops immediately with exposed_fluid before advancing when mining
     });
   }
 });
+
+test("excavate supports stairs_down, reports explicit elevation delta, and appends non-blocking undercut fact on same-column 180-degree reversal", async (t) => {
+  for (const tc of [
+    {
+      name: "stairs_down descends 1 Y/step without undercut note on normal hillside",
+      mode: "stairs_down" as const,
+      direction: "S" as const,
+      blocks: (_x: number, y: number, _z: number) => (y <= 63 ? "stone" : "air"),
+      expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
+      expectUndercutNote: false,
+    },
+    {
+      name: "stairs_up ascends 1 Y/step with explicit ascending profile",
+      mode: "stairs_up" as const,
+      direction: "N" as const,
+      blocks: (_x: number, y: number, z: number) =>
+        z <= -1 && y <= 66 ? "stone" : y <= 63 ? "stone" : "air",
+      expectedSnippet: "ascending (+1 Y/step, y 64 -> 65)",
+      expectUndercutNote: false,
+    },
+    {
+      name: "same-column 180-degree stairs_down reversal completes and notes cut upper stair support",
+      mode: "stairs_down" as const,
+      direction: "S" as const,
+      blocks: (x: number, y: number, z: number) => {
+        if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
+        if (x === 0 && z === 1 && (y === 65 || y === 66 || y === 67)) return "air";
+        if (x === 0 && z === 2 && (y === 66 || y === 67)) return "air";
+        return "stone";
+      },
+      expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
+      expectUndercutNote: true,
+    },
+  ]) {
+    await t.test(tc.name, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        heldItem: { name: "iron_pickaxe", count: 1 },
+        slots: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+        blockAt: tc.blocks,
+      });
+      const res = await capabilities(body).excavate({
+        direction: tc.direction,
+        mode: tc.mode,
+        length: 1,
+        authorization: { edit: true, maxActions: 12 },
+        tool: { item: "iron_pickaxe", inventorySlot: 36 },
+      });
+      assert.equal(res.status, "completed", res.summary);
+      assert.equal(res.mode, tc.mode);
+      assert.ok(res.summary.includes(tc.expectedSnippet), res.summary);
+      assert.equal(
+        res.summary.includes("note: step 1 mined stair support at (0,64,1), leaving a >=2-block drop from (0,66,2)"),
+        tc.expectUndercutNote,
+        res.summary
+      );
+    });
+  }
+});

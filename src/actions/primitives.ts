@@ -1437,9 +1437,20 @@ function walkSafetyProblem(
         z: Math.floor(position.z + uz * remainingDistance),
       };
       const landing = readBlock(bot, destination);
-      if (landing.status !== "observed" || !isSolid(landing.block)) return "edge";
-      // A corridor turn can cross an unsupported center column while one corner
-      // stays on a continuous strip of floor all the way to the grounded target.
+      const destinationSafe =
+        landing.status === "observed" &&
+        (isSolid(landing.block) ||
+          (allowStepDown &&
+            safeSingleStepDown(
+              bot,
+              { x: destination.x, y: feet.y, z: destination.z },
+              feet.y,
+              landing
+            )));
+      if (!destinationSafe) return "edge";
+      // A corridor turn or ledge step-down can cross an unsupported center
+      // column while one corner stays on a continuous strip of floor (or final
+      // 1-block step-down landing) all the way to the target.
       for (const dx of [-0.299, 0.299]) {
         for (const dz of [-0.299, 0.299]) {
           const corner = { x: position.x + dx, z: position.z + dz };
@@ -1448,7 +1459,14 @@ function walkSafetyProblem(
             const x = Math.floor(corner.x + ux * along);
             const z = Math.floor(corner.z + uz * along);
             const floor = readBlock(bot, { x, y: destination.y, z });
-            if (floor.status !== "observed" || !isSolid(floor.block)) break;
+            const floorSafe =
+              floor.status === "observed" &&
+              (isSolid(floor.block) ||
+                (allowStepDown &&
+                  x === destination.x &&
+                  z === destination.z &&
+                  safeSingleStepDown(bot, { x, y: feet.y, z }, feet.y, floor)));
+            if (!floorSafe) break;
             const exit = cellExitDistance(corner, x, z, ux, uz);
             if (exit >= remainingDistance) return null;
             along = exit + 0.000001;
@@ -1460,11 +1478,11 @@ function walkSafetyProblem(
     // Walking parallel along a solid ledge edge: the body's center coordinate
     // can sit just across the cell seam in an air column while the 0.6-wide
     // player hitbox stays continuously supported on the adjacent solid strip
-    // (matching the planner's AABB support check). Require solid hitbox support
-    // at midpoint, lookahead, and 0.35m beyond lookahead (past the 0.30m hitbox
-    // overhang) so approaching a cliff still stops cleanly at `"edge"`.
+    // (matching the planner's AABB support check). Clamp the far probe to the
+    // remaining waypoint distance + hitbox overhang so short 1-block steps do
+    // not probe into air past the destination cell.
     if (isRecord(bot.entity) && bot.entity.onGround === true) {
-      const checkFar = lookahead + 0.35;
+      const checkFar = Math.min(lookahead + 0.35, remainingDistance + 0.305);
       if (
         findHitboxSupport(
           bot,

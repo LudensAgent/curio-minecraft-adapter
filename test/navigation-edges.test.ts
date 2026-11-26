@@ -4119,3 +4119,235 @@ test("NO_PATH diagnostics report closed doors and start jump-headroom blockers",
   assert.equal(pitRes.status, "NO_PATH");
   assert.match(pitRes.summary, /START_HEADROOM_BLOCKED: \(0,66,0\)/);
 });
+
+test("per-search slice timeout maps to search_budget instead of false maxWallTimeMs, bounds per-search deadlineMs, and bounds descending minY with deep-dip fallback", async (t) => {
+  const budgetCases = [
+    {
+      label: "per-search time slice cap with ample task wall time reports search_budget",
+      advanceMs: 1_505,
+      maxWallTimeMs: 120_000,
+      expectedMaxSearchMs: 1_500,
+      expectedDeadlineMs: 11_500,
+      expectedStopReason: "search_budget",
+      forbidWallTimeRatio: true,
+    },
+    {
+      label: "search exhausting the actual task maxWallTimeMs reports maxWallTimeMs",
+      advanceMs: 400,
+      maxWallTimeMs: 400,
+      expectedMaxSearchMs: 400,
+      expectedDeadlineMs: 10_400,
+      expectedStopReason: "maxWallTimeMs",
+      forbidWallTimeRatio: false,
+    },
+  ] as const;
+
+  for (const tc of budgetCases) {
+    await t.test(tc.label, async () => {
+      let currentNow = 10_000;
+      const seenMaxSearchMs: Array<number | undefined> = [];
+      const seenDeadlines: Array<number | undefined> = [];
+      const seenMinY: Array<number | undefined> = [];
+      const spatial = createScriptedSpatial();
+      spatial.setSearch((req) => {
+        seenMaxSearchMs.push(req.budget?.maxSearchMs);
+        seenDeadlines.push(req.budget?.deadlineMs);
+        seenMinY.push(req.minY);
+        currentNow += tc.advanceMs;
+        return Object.freeze({
+          ...searchStatus("BUDGET_EXHAUSTED"),
+          budget: "time" as const,
+          reason: "search time slice exhausted",
+          boundaries: Object.freeze([
+            {
+              from: { x: 0, y: 62, z: 0 },
+              to: { x: 1, y: 61, z: 0 },
+              status: "BLOCKED" as const,
+              reason: "collision with sand",
+              evidenceCells: Object.freeze([{ x: 1, y: 62, z: 0 }]),
+            },
+          ]),
+        });
+      });
+      const body = createFakeBody({ position: { x: 0.5, y: 62, z: 0.5 } });
+      const nav = createMinecraftNavigation({
+        body,
+        spatial,
+        now: () => currentNow,
+      });
+      const res = await nav.travelTo({
+        delegationId: `slice-time-${tc.expectedStopReason}`,
+        target: { kind: "feet", position: { x: 6, y: 61, z: 0 } },
+        arrival: { kind: "near", radius: 2, metric: "horizontal" },
+        budget: { maxWallTimeMs: tc.maxWallTimeMs },
+      });
+      assert.equal(res.status, "BUDGET_EXHAUSTED", res.summary);
+      assert.equal(res.stopReason, tc.expectedStopReason, res.summary);
+      assert.equal(seenMinY[0], 59, "descending 1 block (62 -> 61) must still bound initial minY to min(feet.y,target.y)-2");
+      assert.equal(seenMaxSearchMs[0], tc.expectedMaxSearchMs, tc.label);
+      assert.equal(seenDeadlines[0], tc.expectedDeadlineMs, tc.label);
+      if (tc.forbidWallTimeRatio) {
+        assert.doesNotMatch(res.summary, /wallTimeMs=/, res.summary);
+      } else {
+        assert.match(res.summary, /wallTimeMs=/, res.summary);
+      }
+    });
+  }
+
+  await t.test("near-level step-down travelTo retries unconstrained with 600ms slice when initial minY hits descent_limit", async () => {
+    const seenMinY: Array<number | undefined> = [];
+    const seenMaxSearchMs: Array<number | undefined> = [];
+    const seenDeadlines: Array<number | undefined> = [];
+    const spatial = createScriptedSpatial();
+    spatial.setSearch((req) => {
+      seenMinY.push(req.minY);
+      seenMaxSearchMs.push(req.budget?.maxSearchMs);
+      seenDeadlines.push(req.budget?.deadlineMs);
+      if (req.minY !== undefined) {
+        return Object.freeze({
+          ...searchStatus("NO_PATH_IN_MEMORY"),
+          target: req.target,
+          reason: "descent_limit",
+        });
+      }
+      return walkRoute(req.body.feet, 4, req.target);
+    });
+    const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const nav = createMinecraftNavigation({
+      body,
+      spatial,
+      now: () => 10_000,
+    });
+    const res = await nav.travelTo({
+      delegationId: "deep-dip-descending-fallback",
+      target: { kind: "feet", position: { x: 4.5, y: 63, z: 0.5 } },
+      arrival: { kind: "near", radius: 1, metric: "horizontal" },
+    });
+    assert.equal(res.status, "ARRIVED", res.summary);
+    assert.deepEqual(seenMinY, [61, undefined]);
+    assert.deepEqual(seenMaxSearchMs, [1_500, 600]);
+    assert.deepEqual(seenDeadlines, [11_500, 10_600]);
+  });
+
+  await t.test("genuine deep descents and re-anchored standable targets below feet.y - 2.05 leave minY unconstrained", async () => {
+    const deepSeenMinY: Array<number | undefined> = [];
+    const deepSpatial = createScriptedSpatial();
+    deepSpatial.setSearch((req) => {
+      deepSeenMinY.push(req.minY);
+      return searchStatus("NO_PATH_IN_MEMORY");
+    });
+    const deepBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const deepRes = await navigationFor(deepBody, deepSpatial).travelTo({
+      delegationId: "deep-descent-unconstrained",
+      target: { kind: "feet", position: { x: 4.5, y: 50, z: 0.5 } },
+      arrival: { kind: "near", radius: 1, metric: "3d" },
+    });
+    assert.equal(deepRes.status, "NO_PATH", deepRes.summary);
+    assert.deepEqual(deepSeenMinY, [undefined]);
+
+    // When a `near` target at y=63 has solid floor only at y=60 (standable dy=-2 -> y=61 < feet.y - 2.05 = 61.95),
+    // anchoredSearch re-anchors `target` to y=61 and `searchRoute` must compute minY from `target.y` (undefined),
+    // not `intent.target.position.y` (which would falsely clamp minY to 61).
+    const anchorSeen: Array<{ readonly targetY: number; readonly minY: number | undefined }> = [];
+    const anchorSpatial = createScriptedSpatial();
+    anchorSpatial.setSearch((req) => {
+      anchorSeen.push({ targetY: req.target.y, minY: req.minY });
+      return searchStatus("NO_PATH_IN_MEMORY");
+    });
+    const blockAt = (x: number, y: number, z: number) =>
+      x >= 3 && x <= 5 && z >= -1 && z <= 1
+        ? y <= 60
+          ? "stone"
+          : "air"
+        : y <= 63
+          ? "stone"
+          : "air";
+    const anchorBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      solid: (x, y, z) => blockAt(x, y, z) !== "air",
+    });
+    const anchorRes = await navigationFor(anchorBody, anchorSpatial).travelTo({
+      delegationId: "reanchored-below-threshold",
+      target: { kind: "feet", position: { x: 4.5, y: 63, z: 0.5 } },
+      arrival: { kind: "near", radius: 3, metric: "3d" },
+    });
+    assert.equal(anchorRes.status, "NO_PATH", anchorRes.summary);
+    assert.deepEqual(anchorSeen, [
+      { targetY: 63, minY: 61 },
+      { targetY: 61, minY: undefined },
+    ]);
+  });
+
+  await t.test("authorized local dig synthesizes 1-block horizontal progress toward a high shaft target when search reports only a 2-block jump boundary", async () => {
+    const blocks = new Map<string, string>();
+    const blockAt = (x: number, y: number, z: number) => {
+      const k = `${x},${y},${z}`;
+      if (blocks.has(k)) return blocks.get(k)!;
+      if (y <= 51) return "stone";
+      if (x === 1 && z === 0 && (y === 52 || y === 53)) return "stone";
+      return "air";
+    };
+    const capBody = createCapabilityBody({
+      position: { x: 0.5, y: 52, z: 0.5 },
+      heldItem: { name: "stone_pickaxe", count: 1 },
+      slots: [{ name: "stone_pickaxe", count: 1, slot: 36 }],
+      blockAt,
+    });
+    const body = createFakeBody({
+      position: { x: 0.5, y: 52, z: 0.5 },
+      solid: (x, y, z) => blockAt(x, y, z) !== "air",
+    });
+    body.readBlocks = capBody.readBlocks;
+    const minedCells: string[] = [];
+    body.actions.mineCell = async (req) => {
+      const k = `${req.position.x},${req.position.y},${req.position.z}`;
+      minedCells.push(k);
+      blocks.set(k, "air");
+      return receipt("completed", null, "mine_cell");
+    };
+
+    const spatial = createScriptedSpatial();
+    spatial.setSearch((req) => {
+      if (blockAt(1, 52, 0) !== "air" || blockAt(1, 53, 0) !== "air") {
+        // Only a 2-block jump boundary is reported under BUDGET_EXHAUSTED, while target is +8 blocks above (dy=8, dx=1).
+        return Object.freeze({
+          ...searchStatus("BUDGET_EXHAUSTED"),
+          budget: "time" as const,
+          reason: "search time slice exhausted",
+          boundaries: Object.freeze([
+            {
+              from: { x: 0.5, y: 52, z: 0.5 },
+              to: { x: 2.5, y: 52, z: 0.5 },
+              status: "BLOCKED" as const,
+              reason: "collision with stone",
+            },
+          ]),
+        });
+      }
+      return walkRoute(req.body.feet, 1, { x: 1.5, y: 52, z: 0.5 });
+    });
+
+    // Negative autonomy check: without editAuthorization, never mines.
+    const unauthorized = await navigationFor(body, spatial).travelTo({
+      delegationId: "no-auth-high-dy",
+      target: { kind: "feet", position: { x: 1.5, y: 60, z: 0.5 } },
+      arrival: { kind: "near", radius: 8.02, metric: "3d" },
+    });
+    assert.equal(unauthorized.status, "BUDGET_EXHAUSTED");
+    assert.equal(minedCells.length, 0);
+
+    // Authorized dig clears (1,52,0) & (1,53,0) despite |dy|=8 shrinking 3D dist by only 0.062 (< 0.1).
+    const authorized = await navigationFor(body, spatial).travelTo({
+      delegationId: "auth-high-dy",
+      target: { kind: "feet", position: { x: 1.5, y: 60, z: 0.5 } },
+      arrival: { kind: "near", radius: 8.02, metric: "3d" },
+      editAuthorization: {
+        dig: true,
+        maxEdits: 4,
+        tool: { item: "stone_pickaxe", inventorySlot: 36 },
+      },
+    });
+    assert.equal(authorized.status, "ARRIVED", authorized.summary);
+    assert.ok(minedCells.includes("1,52,0") && minedCells.includes("1,53,0"), JSON.stringify(minedCells));
+  });
+});

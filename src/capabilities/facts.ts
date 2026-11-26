@@ -1172,10 +1172,16 @@ export async function querySpatial(
       })
       .join(", ");
     const filterLabel = `${category}${query === null ? "" : `, "${query}"`}`;
+    const shaftHint =
+      anchors.length === 0 &&
+      query !== null &&
+      /shaft|stair|tunnel|mine|cave|pit|deep|underground|corridor/i.test(query)
+        ? ' (anchors index observed stations/containers/ores only; use mode: "deepest" for lowest visited shaft/cave points or mode: "farthest" with direction for tunnel endpoints)'
+        : "";
     const summary =
       anchors.length > 0
         ? `spatial.query (${filterLabel}): ${anchors.length} observed anchor(s)${truncated ? " (truncated)" : ""} [${shown}]`
-        : `spatial.query (${filterLabel}): no observed anchors found in ${currentDim}`;
+        : `spatial.query (${filterLabel}): no observed anchors found in ${currentDim}${shaftHint}`;
 
     return Object.freeze({
       ...capabilityResultBase(context, {

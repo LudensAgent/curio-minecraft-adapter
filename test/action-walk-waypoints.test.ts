@@ -1350,4 +1350,73 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     assert.equal(result.stopReason, "blocked", result.summary);
     await adapter.shutdown();
   });
+
+  await t.test("diagonal ledge perch stepping down 1 block with allowStepDown completes while 2-block drop rejects with edge", async () => {
+    // Perched on solid (-169,67,-10) with center in (-168.85,68,-10.85), stepping to (-168.5,67,-10.5) supported by (-169,66,-11) / (-169,67,-10).
+    const stepDownTransport = createActionTransport({
+      position: { x: -168.85, y: 68, z: -10.85 },
+      blocks: [
+        block("stone", { x: -169, y: 67, z: -10 }),
+        block("air", { x: -169, y: 68, z: -10 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -169, y: 69, z: -10 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: -169, y: 66, z: -11 }),
+        block("stone", { x: -169, y: 67, z: -11 }),
+        block("air", { x: -169, y: 68, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -169, y: 69, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: -168, y: 66, z: -11 }),
+        block("stone", { x: -168, y: 66, z: -10 }),
+        block("air", { x: -168, y: 67, z: -10 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -168, y: 68, z: -10 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -168, y: 67, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -168, y: 68, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -168, y: 69, z: -11 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const stepAdapter = createActionAdapter(stepDownTransport);
+    const stepBot = await startActionAdapter(stepAdapter, stepDownTransport);
+    stepBot.moveSpeed = 0.2;
+    const stepTimer = setInterval(() => {
+      const pos = stepBot.getPosition();
+      if (pos.x >= -168.68 && pos.y > 67) {
+        stepBot.setPosition(pos.x, 67, pos.z);
+      }
+    }, 10);
+    try {
+      const ok = await walkContinuation(stepAdapter.actions, {
+        waypoints: [{ x: -168.5, y: 67, z: -10.5 }],
+        allowStepDown: true,
+        maxDurationMs: 2_500,
+      });
+      assert.equal(ok.status, "completed", ok.summary);
+      assert.deepEqual(ok.waypointProgress, { reached: 1, total: 1 });
+    } finally {
+      clearInterval(stepTimer);
+      await stepAdapter.shutdown();
+    }
+
+    // Negative safety: when (-168,66,-11) is also air (2-block drop), allowStepDown still rejects with edge.
+    const deepDropTransport = createActionTransport({
+      position: { x: -168.85, y: 68, z: -10.85 },
+      blocks: [
+        block("stone", { x: -169, y: 67, z: -10 }),
+        block("air", { x: -169, y: 68, z: -10 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -169, y: 66, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -169, y: 67, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -169, y: 68, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -168, y: 66, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -168, y: 67, z: -11 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -168, y: 68, z: -11 }, { boundingBox: "empty", diggable: false }),
+      ],
+    });
+    const deepAdapter = createActionAdapter(deepDropTransport);
+    await startActionAdapter(deepAdapter, deepDropTransport);
+    const deepRes = await walkContinuation(deepAdapter.actions, {
+      waypoints: [{ x: -168.5, y: 67, z: -10.5 }],
+      allowStepDown: true,
+      maxDurationMs: 2_000,
+    });
+    assert.equal(deepRes.status, "rejected", deepRes.summary);
+    assert.equal(deepRes.stopReason, "edge", deepRes.summary);
+    await deepAdapter.shutdown();
+  });
 });

@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Excavate up to 32 tunnel or stair steps within the caller’s edit budget of up to 256 actions. Stairs and stairs_up require N, E, S, or W and three blocks of vertical clearance. floorBlock authorizes floor support over air or water. An obstructed advance reports the last entered step.",
+    "description": "Excavate up to 32 steps: mode=\"tunnel\" (level, 0 Y/step, 2-high), mode=\"stairs_down\" (descending, -1 Y/step, 3-high [y..y+2]), or mode=\"stairs_up\" (ascending, +1 Y/step, 3-high). stairs_down and stairs_up require cardinal N, E, S, or W; reversing 180 degrees in the same 1-wide column with stairs_down cuts the upper stair floor unless shifted laterally first. floorBlock authorizes floor support over air or water.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.excavate.input",
       "version": "1"

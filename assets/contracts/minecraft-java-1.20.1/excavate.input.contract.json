@@ -18,16 +18,17 @@
           "W",
           "NW"
         ],
-        "description": "Tunnel accepts all eight directions. stairs and stairs_up require cardinal directions N, E, S, W."
+        "description": "Tunnel accepts all eight directions. stairs_down and stairs_up require cardinal directions N, E, S, W."
       },
       "mode": {
         "type": "string",
         "enum": [
           "tunnel",
-          "stairs",
-          "stairs_up"
+          "stairs_down",
+          "stairs_up",
+          "stairs"
         ],
-        "description": "tunnel = level (0 Y/step); stairs = descending (-1 Y/step); stairs_up = ascending (+1 Y/step)"
+        "description": "tunnel: 0 Y/step; stairs_down (alias stairs): -1 Y/step (same-column 180-deg turn cuts upper stair floor); stairs_up: +1 Y/step"
       },
       "length": {
         "type": "number",

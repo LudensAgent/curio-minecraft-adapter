@@ -68,10 +68,10 @@
           "metric": {
             "type": "string",
             "enum": [
-              "horizontal",
-              "3d"
+              "3d",
+              "horizontal"
             ],
-            "description": "Near arrival defaults to 3d distance. Set horizontal explicitly to ignore height."
+            "description": "Near arrival defaults to 3d distance (must also reach target.y elevation). Set horizontal explicitly only when ignoring height."
           }
         },
         "optional": [
