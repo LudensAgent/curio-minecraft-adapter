@@ -773,6 +773,8 @@ test("capability readers accept every optional field", async () => {
 test("inspect_box accepts a 5x5x5 box and explains inverted or oversized inclusive bounds", () => {
   const template = createMinecraftBaseTemplates({ actions: {} as never })
     .find((entry) => entry.bindingKey === "minecraft-mineflayer/base/inspect_box")!;
+  assert.match(template.preconditions[0] ?? "", /inclusive volume.*125 cells.*max-min <= 4/i);
+  assert.match(template.inputConstraints?.max ?? "", /inclusive.*<= 125.*5x5x5/i);
   const min = { x: 0, y: 0, z: -33 };
   assert.deepEqual(template.validateInputs?.({ min, max: { x: 4, y: 4, z: -29 } }), { ok: true });
   for (const [max, field, detail] of [

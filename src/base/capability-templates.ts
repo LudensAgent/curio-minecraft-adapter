@@ -3391,13 +3391,13 @@ export function createCapabilityTemplates(
       seam: "capabilities",
       readOnly: true,
       preconditions: [
-        "min <= max on every axis and total volume is at most 125 cells",
+        "min <= max on every axis and inclusive volume ((max.x-min.x+1)*(max.y-min.y+1)*(max.z-min.z+1)) is at most 125 cells (e.g. max-min <= 4 per axis gives 5x5x5 = 125)",
         "box center is within 16 blocks of the player's eyes",
         "physical 3D line of sight is enforced; occluded cells never reveal block identity",
       ],
       inputConstraints: {
-        min: "integer x/y/z lower corner",
-        max: "integer x/y/z upper corner (volume <= 125)",
+        min: "integer x/y/z lower corner (inclusive)",
+        max: "integer x/y/z upper corner (inclusive; (dx)*(dy)*(dz) <= 125, e.g. max-min <= 4 per axis = 5x5x5)",
         includeEmpty: "optional boolean (default true)",
         includeProperties: "optional boolean for age/moisture/lit/open/etc. (default true)",
       },
