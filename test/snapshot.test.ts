@@ -1451,3 +1451,103 @@ test("self.status_summary annotates fluid source/flowing/falling level and repor
     });
   }
 });
+
+test("snapshot projects observed daylight phase and weather without tick details or fabricated values", async (t) => {
+  for (const tc of [
+    {
+      label: "overworld day with rain",
+      time: { timeOfDay: 6000, day: 3, isDay: true, doDaylightCycle: true },
+      isRaining: true,
+      thunderState: 0,
+      expectInSummary: ["time=day", "weather=rain"],
+      expectAbsentInSummary: ["6000", "24000", "day3"],
+      expectDaylightObs: "day",
+      expectWeatherObs: "rain",
+    },
+    {
+      label: "overworld dusk",
+      time: { timeOfDay: 12500, day: 3, isDay: false },
+      isRaining: false,
+      thunderState: 0,
+      expectInSummary: ["time=dusk"],
+      expectAbsentInSummary: ["weather=", "12500"],
+      expectDaylightObs: "dusk",
+      expectWeatherObs: "clear",
+    },
+    {
+      label: "overworld night with thunder",
+      time: { timeOfDay: 18000, day: 4, isDay: false },
+      isRaining: true,
+      thunderState: 1,
+      expectInSummary: ["time=night", "weather=thunder"],
+      expectAbsentInSummary: ["18000", "day4"],
+      expectDaylightObs: "night",
+      expectWeatherObs: "thunder",
+    },
+    {
+      label: "overworld dawn clear",
+      time: { timeOfDay: 23400, day: 5, isDay: true },
+      isRaining: false,
+      thunderState: 0,
+      expectInSummary: ["time=dawn"],
+      expectAbsentInSummary: ["weather=", "23400"],
+      expectDaylightObs: "dawn",
+      expectWeatherObs: "clear",
+    },
+    {
+      label: "isDay fallback when timeOfDay is absent",
+      time: { isDay: false },
+      isRaining: undefined,
+      thunderState: undefined,
+      expectInSummary: ["time=night"],
+      expectAbsentInSummary: ["weather="],
+      expectDaylightObs: "night",
+      expectWeatherObs: undefined,
+    },
+    {
+      label: "missing bot.time omits daylight observations",
+      time: undefined,
+      isRaining: undefined,
+      thunderState: undefined,
+      expectInSummary: [],
+      expectAbsentInSummary: ["time=", "weather="],
+      expectDaylightObs: undefined,
+      expectWeatherObs: undefined,
+    },
+  ]) {
+    await t.test(tc.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        time: tc.time,
+        isRaining: tc.isRaining,
+        thunderState: tc.thunderState,
+      });
+      const map = byKey(adapter.captureSnapshot());
+      const summary = map.get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      for (const expected of tc.expectInSummary) {
+        assert.equal(text.includes(expected), true, `${tc.label}: expected ${expected} in ${text}`);
+      }
+      for (const absent of tc.expectAbsentInSummary) {
+        assert.equal(text.includes(absent), false, `${tc.label}: unexpected ${absent} in ${text}`);
+      }
+      const daylightObs = map.get("environment.daylight")?.value;
+      if (tc.expectDaylightObs === undefined) {
+        assert.equal(daylightObs, undefined, tc.label);
+      } else {
+        assert.equal(daylightObs?.type === "enum" ? daylightObs.value : undefined, tc.expectDaylightObs, tc.label);
+      }
+      const weatherObs = map.get("environment.weather")?.value;
+      if (tc.expectWeatherObs === undefined) {
+        assert.equal(weatherObs, undefined, tc.label);
+      } else {
+        assert.equal(weatherObs?.type === "enum" ? weatherObs.value : undefined, tc.expectWeatherObs, tc.label);
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

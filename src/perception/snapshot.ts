@@ -808,6 +808,64 @@ export function readOwnOxygenLevel(bot: unknown): number | null {
   return normalizeOxygenLevel(botRecord.oxygenLevel);
 }
 
+const MINECRAFT_DAY_TICKS = 24_000;
+
+type ObservedDaylightPhase = "day" | "dusk" | "night" | "dawn";
+
+interface ObservedWorldDaylight {
+  readonly daylight: ObservedDaylightPhase | null;
+  readonly weather: "clear" | "rain" | "thunder" | null;
+}
+
+function readObservedWorldDaylight(bot: MinecraftSnapshotBotView): ObservedWorldDaylight {
+  const time = recordOf(bot.time);
+  const rawTimeOfDay = time === null ? null : finiteNumberOrNull(time.timeOfDay);
+  let daylight: ObservedDaylightPhase | null = null;
+  if (rawTimeOfDay !== null) {
+    const t =
+      ((Math.trunc(rawTimeOfDay) % MINECRAFT_DAY_TICKS) + MINECRAFT_DAY_TICKS) %
+      MINECRAFT_DAY_TICKS;
+    if (t < 12_000) {
+      daylight = "day";
+    } else if (t < 13_000) {
+      daylight = "dusk";
+    } else if (t < 23_000) {
+      daylight = "night";
+    } else {
+      daylight = "dawn";
+    }
+  } else if (time !== null && typeof time.isDay === "boolean") {
+    daylight = time.isDay ? "day" : "night";
+  }
+  let weather: "clear" | "rain" | "thunder" | null = null;
+  if (typeof bot.isRaining === "boolean") {
+    if (!bot.isRaining) {
+      weather = "clear";
+    } else {
+      const thunder = finiteNumberOrNull(bot.thunderState);
+      weather = thunder !== null && thunder > 0 ? "thunder" : "rain";
+    }
+  }
+  return { daylight, weather };
+}
+
+function formatWorldDaylightSummary(
+  worldDaylight: ObservedWorldDaylight,
+  dimension: string
+): readonly string[] {
+  if (dimension !== "overworld" && dimension !== "unknown") {
+    return [];
+  }
+  const summary: string[] = [];
+  if (worldDaylight.daylight !== null) {
+    summary.push(`time=${worldDaylight.daylight}`);
+  }
+  if (worldDaylight.weather === "rain" || worldDaylight.weather === "thunder") {
+    summary.push(`weather=${worldDaylight.weather}`);
+  }
+  return summary;
+}
+
 function selfStatusSummaryObservation(
   bot: MinecraftSnapshotBotView,
   entity: Record<string, unknown> | null,
@@ -816,7 +874,8 @@ function selfStatusSummaryObservation(
   targetBlock?: MinecraftObservation,
   includeNotableBlocks = true,
   observedNotables?: ObservedNotableBlock[],
-  blockCache?: SnapshotBlockCache
+  blockCache?: SnapshotBlockCache,
+  dimension = "unknown"
 ): MinecraftObservation {
   const base = {
     key: "self.status_summary",
@@ -844,6 +903,7 @@ function selfStatusSummaryObservation(
         : "";
     parts.push(`food=${foodVal}/20${satPart}${regenPart}`);
   }
+  parts.push(...formatWorldDaylightSummary(readObservedWorldDaylight(bot), dimension));
   const inWater = typeof entity?.isInWater === "boolean" ? entity.isInWater : null;
   const inLava = typeof entity?.isInLava === "boolean" ? entity.isInLava : null;
   const onGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
@@ -2284,6 +2344,37 @@ export function captureMinecraftSnapshot(
         )
   );
   observations.push(...gameVersionObservations(input.configuredGameVersion, input.observedGameVersion, observedAt));
+  const worldDaylight = readObservedWorldDaylight(bot);
+  if (worldDaylight.daylight !== null && (dimension === "overworld" || dimension === "unknown")) {
+    observations.push(
+      observation(
+        {
+          key: "environment.daylight",
+          subject: { kind: "world" },
+          propertyName: "environment.daylight",
+          origin: "reported",
+          method: "bot.time",
+          value: { type: "enum", value: worldDaylight.daylight, namespace: "minecraft" },
+        },
+        observedAt
+      )
+    );
+  }
+  if (worldDaylight.weather !== null && (dimension === "overworld" || dimension === "unknown")) {
+    observations.push(
+      observation(
+        {
+          key: "environment.weather",
+          subject: { kind: "world" },
+          propertyName: "environment.weather",
+          origin: "reported",
+          method: "bot.isRaining",
+          value: { type: "enum", value: worldDaylight.weather, namespace: "minecraft" },
+        },
+        observedAt
+      )
+    );
+  }
 
   const entity = selfEntityView(bot);
   const position = entity === null ? null : vec3OrNull(entity.position);
@@ -2414,7 +2505,8 @@ export function captureMinecraftSnapshot(
       targetBlockObs,
       includeNotableBlocks,
       observedNotables,
-      snapshotBlockCache
+      snapshotBlockCache,
+      dimension
     )
   );
   if (observedNotables !== undefined) {
