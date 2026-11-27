@@ -176,6 +176,8 @@ export interface MinecraftRouteSearchRequest {
   readonly body: BodyContext;
   readonly rules: LandRules;
   readonly arrival?: MinecraftRouteArrival;
+  /** When true, may prepend a verified sub-cell centering walk and snap obstructed near targets within arrival bounds. */
+  readonly calibrate?: boolean;
   readonly goalMetric?: "3d" | "horizontal";
   readonly evidenceMode?: "current" | "remembered";
   readonly allowed?: readonly MinecraftRouteMovementKind[];
@@ -321,6 +323,12 @@ export interface MinecraftNavigationSpatialPort {
   readonly searchRouteCandidate: (
     request: MinecraftRouteSearchRequest
   ) => Promise<MinecraftRouteSearchResult>;
+  readonly resolveShaftWaypoints?: (request: {
+    readonly dim: string;
+    readonly from: MinecraftRouteVec3;
+    readonly to: MinecraftRouteVec3;
+    readonly maxVerticalStep?: number;
+  }) => readonly MinecraftRouteVec3[];
   readonly verifyRouteTransition: (
     request: MinecraftRouteTransitionRequest
   ) => Promise<MinecraftRouteTransitionVerdict>;

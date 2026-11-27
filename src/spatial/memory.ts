@@ -85,7 +85,12 @@ import { SPATIAL_FACTS_LIMITS } from "@ludens/cognitive-resources/spatial/contra
 import type { MinecraftActionResult } from "../actions/types.ts";
 import type { MinecraftContainerFact } from "../inventory/types.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
-import { summarizeVisitedExtent, type MinecraftFootprintFact } from "./footprints.ts";
+import {
+  resolveConnectedShaftWaypoints,
+  summarizeVisitedExtent,
+  type BlockReadSeam,
+  type MinecraftFootprintFact,
+} from "./footprints.ts";
 import {
   actionEnvelopeProblem,
   containerEnvelopeProblem,
@@ -108,6 +113,7 @@ import {
   verifyRouteTransition,
 } from "./navigation.ts";
 import type {
+  MinecraftNavigationSpatialPort,
   MinecraftRouteFrontierRequest,
   MinecraftRouteFrontierResult,
   MinecraftRoutePreparation,
@@ -205,6 +211,8 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   searchRouteCandidate(
     request: MinecraftRouteSearchRequest
   ): Promise<MinecraftRouteSearchResult>;
+  /** Resolves visited shaft relay stances using resident block evidence. */
+  readonly resolveShaftWaypoints: NonNullable<MinecraftNavigationSpatialPort["resolveShaftWaypoints"]>;
   /** B09: current-evidence verification for one declared transition. */
   verifyRouteTransition(
     request: MinecraftRouteTransitionRequest
@@ -2035,6 +2043,15 @@ export function createMinecraftSpatialMemory(
     };
   }
 
+  const readFootprintBlocks = (dim: string): BlockReadSeam => (positions) => ({
+    facts: positions.map((position) => {
+      const cell = readCellEvidence(dim, position);
+      return cell.observed
+        ? { status: "observed", block: cell.state.name }
+        : { status: "unobserved", block: null };
+    }),
+  });
+
   function ingestContainerFact(
     fact: MinecraftContainerFact
   ): MinecraftSpatialContainerIngestReport {
@@ -2438,6 +2455,14 @@ export function createMinecraftSpatialMemory(
     readDiagnostics,
     readSummary,
     searchRouteCandidate: (request) => searchRouteCandidate(runtime(), request),
+    resolveShaftWaypoints: ({ dim, from, to, maxVerticalStep }) =>
+      resolveConnectedShaftWaypoints(config.readFootprints?.() ?? [], {
+        dimension: dim,
+        from,
+        to,
+        maxVerticalStep,
+        readBlocks: readFootprintBlocks(dim),
+      }),
     verifyRouteTransition: (request) =>
       verifyRouteTransition(runtime(), request),
     probeRouteFrontier: (request) => probeRouteFrontier(runtime(), request),
@@ -2691,14 +2716,7 @@ export function createMinecraftSpatialMemory(
       if (matchesShaft && config.readFootprints !== undefined) {
         const extent = summarizeVisitedExtent(config.readFootprints(), {
           dimension: dim,
-          readBlocks: (positions) => ({
-            facts: positions.map((position) => {
-              const cell = readCellEvidence(dim, position);
-              return cell.observed
-                ? { status: "observed", block: cell.state.name }
-                : { status: "unobserved", block: null };
-            }),
-          }),
+          readBlocks: readFootprintBlocks(dim),
         });
         if (extent !== null && extent.deepestEntry !== undefined) {
           const entry = extent.deepestEntry.position;

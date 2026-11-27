@@ -13,7 +13,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { createLedgerFileWriter } from "../inventory/ledger.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import { compassLabelFromBearing } from "../perception/sound.ts";
-import { AIR_BLOCKS, FLUID_BLOCKS } from "../capabilities/observe.ts";
+import { AIR_BLOCKS, BODY_PASSABLE, FLUID_BLOCKS } from "../capabilities/observe.ts";
+import type { MinecraftRouteVec3 } from "./navigation-types.ts";
 
 const BUCKET_SIZE = 4;
 const MAX_FOOTPRINT_BUCKETS = 4096;
@@ -142,6 +143,32 @@ function isFoliageOrCanopySupport(block: string): boolean {
     block === "scaffolding" || block === "cocoa" || block === "ladder";
 }
 
+function cachedBlockReads(readBlocks: BlockReadSeam): BlockReadSeam {
+  const cache = new Map<string, ReturnType<BlockReadSeam>["facts"][number]>();
+  return (positions) => {
+    const pending = new Map<string, MinecraftBlockPosition>();
+    const keys = positions.map((position) => {
+      const { x, y, z } = position;
+      const key = `${x},${y},${z}`;
+      if (!cache.has(key)) pending.set(key, position);
+      return key;
+    });
+    const entries = [...pending];
+    for (let offset = 0; offset < entries.length; offset += 32) {
+      const chunk = entries.slice(offset, offset + 32);
+      const { facts } = readBlocks(chunk.map(([, position]) => position));
+      chunk.forEach(([key], index) => {
+        const fact = facts[index] ?? { status: "unloaded", block: null };
+        cache.set(key, {
+          status: fact.status,
+          block: fact.block === null ? null : fact.block.replace(/^minecraft:/, ""),
+        });
+      });
+    }
+    return { facts: keys.map((key) => cache.get(key)!) };
+  };
+}
+
 function indexShaftBuckets(
   visited: readonly MinecraftFootprintFact[],
   referenceY: number,
@@ -151,11 +178,12 @@ function indexShaftBuckets(
   const byBucket = new Map<string, IndexedBucket>();
   const colElevations = new Map<string, Set<number>>();
   const disqualified = new Set<MinecraftFootprintFact>();
-  if (readBlocks !== undefined) {
+  const read = readBlocks === undefined ? undefined : cachedBlockReads(readBlocks);
+  if (read !== undefined) {
     const collarFacts = visited.filter(({ position }) => position.y > collarMaxY);
     const states = classifySurfaceStates(
       collarFacts.map(({ position }) => position),
-      readBlocks,
+      read,
       isFoliageOrCanopySupport
     );
     for (const [index, state] of states.entries()) {
@@ -261,7 +289,54 @@ function indexShaftBuckets(
       }
     }
   }
-  const walkShaft = (seeds: readonly IndexedBucket[]) => {
+  const blocksBody = ({ status, block }: ReturnType<BlockReadSeam>["facts"][number]) =>
+    status === "observed" && block !== null && (FLUID_BLOCKS.has(block) || !BODY_PASSABLE.has(block));
+  const connectsStances = (a: MinecraftBlockPosition, b: MinecraftBlockPosition): boolean => {
+    const distance = stanceDistance(a, b);
+    if (distance > MAX_SHAFT_STEP_DISTANCE) return false;
+    if (read === undefined) return true;
+    const stances = [a, { ...a, y: a.y + 1 }, b, { ...b, y: b.y + 1 }];
+    if (a.x === b.x && a.z === b.z) {
+      for (let y = Math.min(a.y, b.y) + 2; y < Math.max(a.y, b.y); y += 1) {
+        stances.push({ x: a.x, y, z: a.z });
+      }
+    }
+    const { facts: bodyCells } = read(stances);
+    if (bodyCells.some(blocksBody)) return false;
+    if (distance <= 1.8) return true;
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const midY = Math.round((a.y + b.y) / 2);
+    let { x, z } = a;
+    let crossedX = 0;
+    let crossedZ = 0;
+    // Walk the interior grid columns crossed by the line between stance centers.
+    while (x !== b.x || z !== b.z) {
+      const nextX = dx === 0 ? Infinity : (crossedX + 0.5) / Math.abs(dx);
+      const nextZ = dz === 0 ? Infinity : (crossedZ + 0.5) / Math.abs(dz);
+      if (nextX <= nextZ) {
+        x += Math.sign(dx);
+        crossedX += 1;
+      }
+      if (nextZ <= nextX) {
+        z += Math.sign(dz);
+        crossedZ += 1;
+      }
+      if (x === b.x && z === b.z) break;
+      const { facts } = read([-1, 0, 1, 2].map((dy) => ({ x, y: midY + dy, z })));
+      if (facts.every(blocksBody)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const connectsToStance = (from: IndexedBucket, to: MinecraftBlockPosition): boolean =>
+    connectsStances(from.minFact.position, to) || connectsStances(from.maxFact.position, to);
+  const connectsBuckets = (a: IndexedBucket, b: IndexedBucket): boolean =>
+    read === undefined ? stepWithinShaft(a, b)
+      : connectsToStance(a, b.minFact.position) || connectsToStance(a, b.maxFact.position);
+
+  const walkShaft = (seeds: readonly IndexedBucket[], followCollar = false) => {
     const queue = [...seeds];
     const parents = new Map<string, IndexedBucket | null>(seeds.map((seed) => [seed.key, null]));
     const mouths = new Map<IndexedBucket, { fact: MinecraftFootprintFact; from: IndexedBucket | null }>();
@@ -269,22 +344,27 @@ function indexShaftBuckets(
       const current = queue[head]!;
       const seedMouth = readMouth(current);
       if (seedMouth !== null) {
-        mouths.set(current, { fact: seedMouth.fact, from: null });
-        continue;
+        if (!mouths.has(current)) mouths.set(current, { fact: seedMouth.fact, from: null });
+        if (!followCollar) continue;
       }
       for (const neighbor of nearbyBuckets(current)) {
-        if (parents.has(neighbor.key) || !stepWithinShaft(current, neighbor)) continue;
+        if (parents.has(neighbor.key) || !connectsBuckets(current, neighbor)) continue;
         const mouth = readMouth(neighbor);
         if (mouth === null) {
+          if (seedMouth !== null) continue;
           parents.set(neighbor.key, current);
           queue.push(neighbor);
           continue;
         }
-        const fact = mouth.alternate !== undefined && !canStepToStance(current, mouth.fact.position)
+        const fact = mouth.alternate !== undefined && !connectsToStance(current, mouth.fact.position)
           ? mouth.alternate : mouth.fact;
         const previous = mouths.get(neighbor);
         if (previous === undefined || (previous.fact !== mouth.fact && fact === mouth.fact)) {
           mouths.set(neighbor, { fact, from: current });
+        }
+        if (followCollar) {
+          parents.set(neighbor.key, current);
+          queue.push(neighbor);
         }
       }
     }
@@ -299,14 +379,19 @@ function indexShaftBuckets(
     }
     // Another branch can reach an outlier without passing through the ground mouth.
     const candidates = [...mouths].flatMap(([bucket, mouth]) => {
-      const aboveGroundMouth = [...neighboringColumnKeys(bucket)].some((key) =>
-        mouth.fact.position.y > (groundMouths.get(key) ?? Infinity) + SURFACE_MOUTH_ROOF_TOLERANCE
+      const aboveGroundMouth = (fact: MinecraftFootprintFact) => [...neighboringColumnKeys(bucket)].some((key) =>
+        fact.position.y > (groundMouths.get(key) ?? Infinity) + SURFACE_MOUTH_ROOF_TOLERANCE
       );
-      return aboveGroundMouth ? [] : [mouth];
+      if (aboveGroundMouth(mouth.fact)) return [];
+      const alternate = followCollar ? readMouth(bucket)?.alternate : undefined;
+      return alternate !== undefined && alternate !== mouth.fact && !aboveGroundMouth(alternate) &&
+        (mouth.from === null || connectsToStance(mouth.from, alternate.position))
+        ? [mouth, { fact: alternate, from: mouth.from }]
+        : [mouth];
     });
     return { candidates, parents };
   };
-  return { byBucket, nearbyBuckets, isSurfaceMouth, walkShaft };
+  return { collarMaxY, byBucket, nearbyBuckets, isSurfaceMouth, connectsToStance, walkShaft };
 }
 
 /**
@@ -403,14 +488,11 @@ export function resolveConnectedSurfaceExit(
   const current = options.currentPosition;
   if (reference.y - current.y < MIN_CORRIDOR_EXIT_DEPTH) return null;
 
-  const { byBucket, nearbyBuckets, isSurfaceMouth, walkShaft } = indexShaftBuckets(visited, reference.y, options.readBlocks);
+  const { byBucket, nearbyBuckets, isSurfaceMouth, connectsToStance, walkShaft } = indexShaftBuckets(visited, reference.y, options.readBlocks);
   const bucket = bucketCoordinates(current);
   const exact = byBucket.get(`${bucket.bx},${bucket.by},${bucket.bz}`);
   const seeds = exact === undefined
-    ? [...nearbyBuckets(bucket)].filter((neighbor) =>
-        stanceDistance(neighbor.minFact.position, current) <= MAX_SHAFT_STEP_DISTANCE ||
-        stanceDistance(neighbor.maxFact.position, current) <= MAX_SHAFT_STEP_DISTANCE
-      )
+    ? [...nearbyBuckets(bucket)].filter((neighbor) => connectsToStance(neighbor, current))
     : [exact];
   if (seeds.some((seed) => isSurfaceMouth(seed, seed.minFact))) return null;
 
@@ -437,6 +519,88 @@ export function resolveConnectedSurfaceExit(
     verticalDelta: position.y - current.y,
     bearing: dx === 0 && dz === 0 ? "here" : compassLabelFromBearing(Math.atan2(-dx, -dz)) ?? "here",
   });
+}
+
+/** Returns visited relay stances along a shaft component connecting the two elevations. */
+export function resolveConnectedShaftWaypoints(
+  entries: readonly MinecraftFootprintFact[],
+  options: {
+    readonly dimension: string;
+    readonly from: MinecraftRouteVec3;
+    readonly to: MinecraftRouteVec3;
+    readonly maxVerticalStep?: number;
+    readonly anchor?: MinecraftBlockPosition | null;
+    readonly readBlocks?: BlockReadSeam;
+  }
+): readonly MinecraftRouteVec3[] {
+  const { from, to } = options;
+  const maxStep = options.maxVerticalStep ?? 16;
+  if (Math.abs(to.y - from.y) < MIN_SHAFT_DEPTH || !Number.isFinite(maxStep) || maxStep <= 0) return [];
+  const visited = entries.filter(({ dimension }) => dimension === options.dimension);
+  if (visited.length === 0) return [];
+  const descending = to.y < from.y;
+  const [shallow, deep] = descending ? [from, to] : [to, from];
+  const reference = options.anchor ?? oldestVisitedPosition(visited);
+  const { collarMaxY, byBucket, connectsToStance, walkShaft } =
+    indexShaftBuckets(visited, reference.y, options.readBlocks);
+  const center = ({ x, y, z }: MinecraftBlockPosition) => ({ x: x + 0.5, y, z: z + 0.5 });
+  const cell = ({ x, y, z }: MinecraftRouteVec3) => ({
+    x: Math.floor(x), y: Math.ceil(y - 1e-6), z: Math.floor(z),
+  });
+  const nearby = (point: MinecraftRouteVec3, bucket: IndexedBucket) =>
+    [bucket.minFact, bucket.maxFact].filter(({ position }) => stanceDistance(center(position), point) <= MAX_SHAFT_STEP_DISTANCE);
+  const seeds = [...byBucket.values()].flatMap((bucket) => {
+    const stances = nearby(deep, bucket);
+    if (stances.length === 0 || !connectsToStance(bucket, cell(deep))) return [];
+    return [{ bucket, distance: Math.min(...stances.map(({ position }) => stanceDistance(center(position), deep))) }];
+  }).sort((a, b) => a.distance - b.distance);
+  if (seeds.length === 0) return [];
+  const exactSeeds = seeds.filter(({ distance }) => distance <= 1e-6);
+  const crossesCollar = shallow.y > collarMaxY;
+  const { candidates, parents } = walkShaft(
+    (exactSeeds.length > 0 ? exactSeeds : seeds).map(({ bucket }) => bucket),
+    crossesCollar
+  );
+  const exits = crossesCollar ? candidates : [...byBucket.values()].flatMap((bucket) => {
+    if (!parents.has(bucket.key) || !connectsToStance(bucket, cell(shallow))) return [];
+    return nearby(shallow, bucket).map((fact) => ({ fact, from: parents.get(bucket.key)! }));
+  });
+  exits.sort((a, b) => {
+    const left = center(a.fact.position);
+    const right = center(b.fact.position);
+    return Math.hypot(left.x - shallow.x, left.z - shallow.z) - Math.hypot(right.x - shallow.x, right.z - shallow.z) ||
+      Math.abs(left.y - shallow.y) - Math.abs(right.y - shallow.y) || compareCoordinates(a.fact, b.fact);
+  });
+  const exit = exits[0];
+  if (exit === undefined) return [];
+
+  const awayFromEndpoints = (point: MinecraftRouteVec3) =>
+    stanceDistance(point, shallow) > 4 && stanceDistance(point, deep) > 4;
+  const waypoints: MinecraftRouteVec3[] = [];
+  const mouth = center(exit.fact.position);
+  if (crossesCollar && awayFromEndpoints(mouth)) waypoints.push(Object.freeze(mouth));
+  const stances: MinecraftRouteVec3[] = [];
+  if (!crossesCollar && mouth.y < shallow.y && mouth.y > deep.y && awayFromEndpoints(mouth)) {
+    stances.push(mouth);
+  }
+  let lastY = Math.min(shallow.y, mouth.y);
+  for (let bucket = exit.from; bucket !== null; bucket = parents.get(bucket.key)!) {
+    const { minFact, maxFact } = bucket;
+    for (const fact of [maxFact, minFact]) {
+      const point = center(fact.position);
+      if (point.y >= lastY || point.y <= deep.y || !awayFromEndpoints(point)) continue;
+      stances.push(point);
+      lastY = point.y;
+    }
+  }
+  lastY = waypoints[0]?.y ?? shallow.y;
+  for (let i = 0; i < stances.length && lastY - deep.y > maxStep; i += 1) {
+    while (i + 1 < stances.length && lastY - stances[i + 1]!.y <= maxStep) i += 1;
+    const point = stances[i]!;
+    waypoints.push(Object.freeze(point));
+    lastY = point.y;
+  }
+  return Object.freeze(descending ? waypoints : waypoints.reverse());
 }
 
 /**
@@ -883,7 +1047,8 @@ export function queryDeepestFootprints(
   const excludeFluids = options.excludeFluids ?? true;
   const limit = options.limit ?? 5;
   const dimEntries = entries.filter((entry) => entry.dimension === options.dimension);
-  const resolveUpperEntry = createUpperEntryResolver(dimEntries, options.center, round1, options.readBlocks);
+  const readBlocks = options.readBlocks === undefined ? undefined : cachedBlockReads(options.readBlocks);
+  const resolveUpperEntry = createUpperEntryResolver(dimEntries, options.center, round1, readBlocks);
 
   const candidates = dimEntries
     .map((entry) => {
@@ -913,7 +1078,7 @@ export function queryDeepestFootprints(
   const slice = candidates.slice(0, verifyCap);
   const states = classifySurfaceStates(
     slice.map((item) => item.entry.position),
-    options.readBlocks
+    readBlocks
   );
 
   const selected: DeepestFootprintMatch[] = [];
@@ -1038,14 +1203,15 @@ export function queryFarthestFootprints(
 
   const verifyCap = Math.min(candidates.length, Math.max(limit * 8, 48));
   const slice = candidates.slice(0, verifyCap);
+  const readBlocks = options.readBlocks === undefined ? undefined : cachedBlockReads(options.readBlocks);
   const states = classifySurfaceStates(
     slice.map((item) => item.entry.position),
-    options.readBlocks
+    readBlocks
   );
   const frontiers = checkAdjacentUnknown(
     slice.map((item) => item.entry.position),
     bearing,
-    options.readBlocks
+    readBlocks
   );
 
   const selected: FarthestFootprintMatch[] = [];

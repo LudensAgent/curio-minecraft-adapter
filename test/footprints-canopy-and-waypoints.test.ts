@@ -9,6 +9,7 @@ import {
   createMinecraftFootprintLedger,
   formatVisitedExtentSummary,
   queryDeepestFootprints,
+  resolveConnectedShaftWaypoints,
   resolveConnectedSurfaceExit,
   summarizeVisitedExtent,
   type BlockReadSeam,
@@ -112,17 +113,21 @@ const visit = (x: number, y: number, z: number, visitedAt = 2): MinecraftFootpri
 });
 const anchor = position(40, 72, 40);
 const ground = [visit(40, 72, 40, 1), visit(-4, 72, -4), visit(-4, 72, 0), visit(0, 72, -4)];
-const shaft = (bottom: number) =>
-  Array.from({ length: (68 - bottom) / 4 + 1 }, (_, index) => visit(0, bottom + index * 4, 0));
+const shaft = (bottom: number, topX = 0) =>
+  Array.from({ length: (68 - bottom) / 4 + 1 }, (_, index) => {
+    const y = bottom + index * 4;
+    return visit(y === 68 ? topX : 0, y, 0);
+  });
 
 test("reports connected ground collars beneath roofs and scattered canopies", async (t) => {
+  const shaftVisits = shaft(48, 1);
   const canopy = [visit(4, 76, 0), visit(0, 84, 4), visit(-4, 92, 4)];
   const readLeaves: BlockReadSeam = (positions) => ({
     facts: positions.map(({ x, y, z }) => ({
       status: "observed",
       block: canopy.some((p) => p.position.x === x && p.position.y - 1 === y && p.position.z === z)
         ? "birch_leaves"
-        : [...ground, visit(0, 72, 0), ...shaft(48)].some((p) =>
+        : [...ground, visit(0, 72, 0), visit(1, 68, 0)].some((p) =>
             p.position.x === x && p.position.y - 1 === y && p.position.z === z)
           ? "stone"
           : "air",
@@ -153,7 +158,7 @@ test("reports connected ground collars beneath roofs and scattered canopies", as
   ];
   for (const { label, extra, peers = ground, readBlocks, y } of cases) {
     await t.test(label, () => {
-      const entries = [...peers, ...shaft(48), ...extra];
+      const entries = [...peers, ...shaftVisits, ...extra];
       assert.deepEqual(summarizeVisitedExtent(entries, {
         dimension: "overworld", anchor, readBlocks,
       })?.deepestEntry, {
@@ -195,7 +200,8 @@ test("requires a direct visited step to select the lower mouth within a bucket",
 });
 
 test("excludes fully observed unsuitable mouths and keeps probing bounded", async (t) => {
-  const entries = [visit(40, 72, 40, 1), ...shaft(48), visit(0, 72, 0),
+  const reference = { ...anchor, y: 76 };
+  const entries = [visit(reference.x, reference.y, reference.z, 1), ...shaft(48, 1), visit(0, 72, 0),
     ...Array.from({ length: 34 }, (_, index) => visit(100 + 4 * index, 77, 0)),
     visit(100, 78, 0)];
   for (const [label, floor, feet, head, found] of [
@@ -221,7 +227,7 @@ test("excludes fully observed unsuitable mouths and keeps probing bounded", asyn
           return { status: "observed", block };
         }) };
       };
-      const result = summarizeVisitedExtent(entries, { dimension: "overworld", anchor, readBlocks });
+      const result = summarizeVisitedExtent(entries, { dimension: "overworld", anchor: reference, readBlocks });
       assert.deepEqual(result?.deepestEntry?.position, found ? position(0, 72, 0) : undefined);
       assert.ok(probed.size > 32);
     });
@@ -248,6 +254,147 @@ test("reports descending intermediate visits from the selected shaft chain", asy
       const summary = formatVisitedExtentSummary(extent);
       if (expected === undefined) assert.doesNotMatch(summary, / via @/);
       else assert.match(summary, /entry @\(0,72,0\) 57m via @\(0,48,0\)/);
+    });
+  }
+});
+
+test("observed separating walls disconnect parallel shafts", async (t) => {
+  for (const [gap, obstruction, connected] of [
+    [4, "sealed", false],
+    [5, "sealed", false],
+    [4, "air gap", true],
+    [5, "unloaded", true],
+    [4, "no reader", true],
+  ] as const) {
+    await t.test(`${gap} blocks apart, ${obstruction}`, () => {
+      const mouth = visit(0, 72, 0);
+      const deep = position(gap, 24, 0);
+      const entries = [
+        mouth,
+        ...shaft(40, 1),
+        ...Array.from({ length: 11 }, (_, i) => visit(gap, 24 + i * 4, 0)),
+      ];
+      const compare = (check: (readBlocks?: BlockReadSeam) => void) => {
+        const probed = new Set<string>();
+        check(obstruction === "no reader" ? undefined : (positions) => {
+          assert.ok(positions.length <= 32);
+          return { facts: positions.map(({ x, y, z }) => {
+            const key = `${x},${y},${z}`;
+            assert.ok(!probed.has(key), `repeated probe ${key}`);
+            probed.add(key);
+            if (x === 2 && obstruction === "unloaded") return { status: "unloaded", block: null };
+            const wall = x === 2 && (obstruction === "sealed" || y % 4 !== 0);
+            return { status: "observed", block: wall || (x === 0 && y === 71) ? "stone" : "air" };
+          }) };
+        });
+      };
+      const options = { dimension: "overworld", anchor: mouth.position };
+      const expectedMouth = obstruction === "no reader" ? position(1, 68, 0) : mouth.position;
+      compare((readBlocks) => {
+        assert.deepEqual(summarizeVisitedExtent(entries, { ...options, readBlocks })?.deepestEntry?.position,
+          connected ? expectedMouth : undefined);
+      });
+      compare((readBlocks) => {
+        assert.deepEqual(resolveConnectedSurfaceExit(entries, { ...options, currentPosition: deep, readBlocks })?.position,
+          connected ? expectedMouth : undefined);
+      });
+      compare((readBlocks) => {
+        const surface = { x: -5.5, y: 72, z: 0.5 };
+        const bottom = { x: gap + 0.5, y: 24, z: 0.5 };
+        assert.equal(resolveConnectedShaftWaypoints(entries, {
+          ...options, from: surface, to: bottom, readBlocks,
+        }).length > 0, connected);
+      });
+    });
+  }
+});
+
+test("a solid cap disconnects vertically aligned shaft stances", async (t) => {
+  const entries = [ground[0]!, ...[56, 52, 48, 44, 40, 36, 32].map((y) => visit(0, y, 0))];
+  const from = position(0.5, 56, 0.5);
+  const to = position(0.5, 32, 0.5);
+  for (const [cap, expected] of [
+    ["air", [position(0.5, 48, 0.5), position(0.5, 40, 0.5)]],
+    ["stone", []],
+  ] as const) {
+    await t.test(cap, () => {
+      const readBlocks: BlockReadSeam = (positions) => ({
+        facts: positions.map(({ x, y, z }) => ({
+          status: "observed", block: x === 0 && y === 46 && z === 0 ? cap : "air",
+        })),
+      });
+      assert.deepEqual(resolveConnectedShaftWaypoints(entries, {
+        dimension: "overworld", from, to, maxVerticalStep: 8, readBlocks,
+      }), expected);
+    });
+  }
+});
+
+test("shaft waypoints connect standing-height slab endpoints in both directions", async (t) => {
+  const entries = [
+    ground[0]!, visit(0, 65, 0), ...[60, 56, 52, 48, 44].map((y) => visit(2, y, 0)), visit(0, 41, 0),
+  ];
+  const shallow = position(0.5, 64.5, 0.5);
+  const deep = position(0.5, 40.5, 0.5);
+  const readBlocks: BlockReadSeam = (positions) => ({
+    facts: positions.map(({ x, y }) => ({
+      status: "observed", block: x === 0 && (y === 64 || y === 40) ? "stone_slab" : "air",
+    })),
+  });
+  const upper = position(2.5, 56, 0.5);
+  const lower = position(2.5, 44, 0.5);
+  for (const [label, from, to, expected] of [
+    ["descend", shallow, deep, [upper, lower]],
+    ["ascend", deep, shallow, [lower, upper]],
+  ] as const) {
+    await t.test(label, () => {
+      assert.deepEqual(resolveConnectedShaftWaypoints(entries, {
+        dimension: "overworld", from, to, maxVerticalStep: 12, readBlocks,
+      }), expected);
+    });
+  }
+});
+
+test("connected shaft waypoints follow a turning stair in both directions", async (t) => {
+  const entries = Array.from({ length: 48 }, (_, i) =>
+    visit(Math.min(i, 24), 71 - i, Math.max(0, i - 24), i + 1)
+  );
+  const mouth = { x: 0.5, y: 71, z: 0.5 };
+  const surface = { x: -5.5, y: 71, z: 0.5 };
+  const bottom = { x: 24.5, y: 24, z: 23.5 };
+  const midShaft = { x: 12.5, y: 59, z: 0.5 };
+  const air = new Set(entries.flatMap(({ position: { x, y, z } }) =>
+    [y, y + 1, y + 2].map((height) => `${x},${height},${z}`)
+  ));
+  const readBlocks: BlockReadSeam = (positions) => ({
+    facts: positions.map(({ x, y, z }) => ({
+      status: "observed",
+      block: air.has(`${x},${y},${z}`) ? "air" : "stone",
+    })),
+  });
+  for (const [label, from, to, crossesCollar] of [
+    ["descend", surface, bottom, true],
+    ["ascend", bottom, surface, true],
+    ["start underground", midShaft, bottom, false],
+    ["stop underground", bottom, midShaft, false],
+  ] as const) {
+    await t.test(label, () => {
+      const waypoints = resolveConnectedShaftWaypoints(entries, {
+        dimension: "overworld", from, to, maxVerticalStep: 12, readBlocks,
+      });
+      assert.ok(waypoints.length >= 2, JSON.stringify(waypoints));
+      assert.equal(waypoints.some((point) => point.y === mouth.y), crossesCollar, JSON.stringify(waypoints));
+      if (crossesCollar) {
+        assert.deepEqual(to.y < from.y ? waypoints[0] : waypoints.at(-1), mouth);
+      }
+      for (const [index, point] of waypoints.entries()) {
+        assert.ok(entries.some(({ position: { x, y, z } }) =>
+          point.x === x + 0.5 && point.y === y && point.z === z + 0.5
+        ), JSON.stringify(point));
+        const previous = waypoints[index - 1] ?? from;
+        assert.ok(Math.sign(from.y - to.y) * (previous.y - point.y) >= 0);
+        assert.ok(Math.abs(previous.y - point.y) <= 12, JSON.stringify(waypoints));
+      }
     });
   }
 });
@@ -331,6 +478,13 @@ test("searchAnchors excludes unsuitable mouths from resident voxel evidence", as
       return harness.memory.searchAnchors({ scope: context.spatialScope, query: "shaft" }, context);
     };
     assert.ok((await search()).anchors.some(({ label }) => label === "visited_shaft_entry"));
+    const shaftWaypoints = () => harness.memory.resolveShaftWaypoints({
+      dim: "overworld",
+      from: { x: -5.5, y: 72, z: 0.5 },
+      to: { x: 0.5, y: 48, z: 0.5 },
+      maxVerticalStep: 8,
+    });
+    assert.deepEqual(shaftWaypoints()[0], { x: 0.5, y: 72, z: 0.5 });
 
     const blocks = [
       [67, "ladder"], [68, "air"], [69, "air"],
@@ -341,7 +495,46 @@ test("searchAnchors excludes unsuitable mouths from resident voxel evidence", as
     );
     assert.equal(report.accepted, blocks.length);
     assert.deepEqual((await search()).anchors, []);
+    assert.deepEqual(shaftWaypoints(), []);
   } finally {
     await harness.dispose();
+  }
+});
+
+test("spatial memory resolves underground shaft relays through namespaced voxel evidence", async (t) => {
+  const { blockStateObservation, NAVIGATION_NOW } = await import("./fixtures/navigation-fixtures.ts");
+  const { createSpatialHarness, snapshotOf } = await import("./fixtures/spatial-fixtures.ts");
+  const footprints = [
+    ground[0]!, visit(0, 56, 0), visit(0, 52, 0), visit(0, 48, 0),
+    visit(4, 44, 0), visit(4, 40, 0), visit(4, 36, 0), visit(4, 32, 0),
+  ];
+  const overrides = { sessionId: "underground-shaft-voxels", readFootprints: () => footprints };
+  const harness = await createSpatialHarness(overrides);
+  t.after(() => harness.dispose());
+  await harness.memory.initialize();
+
+  const from = position(0.5, 56, 0.5);
+  const to = position(4.5, 32, 0.5);
+  const waypoints = [position(0.5, 48, 0.5), position(4.5, 40, 0.5)];
+  for (const [index, [label, wall, stance, expected]] of ([
+    ["observed air and unobserved stances", "minecraft:air", null, waypoints],
+    ["observed stone wall", "minecraft:stone", null, []],
+    ["flooded relay headroom", "minecraft:air", "minecraft:water", []],
+    ["observed air in the reopened relay", "minecraft:air", "minecraft:air", waypoints],
+  ] as const).entries()) {
+    const observedAt = NAVIGATION_NOW + index;
+    const blocks = [45, 46, 47, 48].map((y) =>
+      blockStateObservation(position(2, y, 0), wall, {}, { observedAt })
+    );
+    if (stance !== null) {
+      blocks.push(blockStateObservation(position(4, 45, 0), stance, {}, { observedAt }));
+    }
+    const report = await harness.memory.ingestSnapshot(snapshotOf(blocks, { capturedAt: observedAt }));
+    assert.equal(report.accepted, blocks.length, label);
+    assert.deepEqual(
+      harness.memory.resolveShaftWaypoints({ dim: "overworld", from, to, maxVerticalStep: 8 }),
+      expected,
+      label
+    );
   }
 });
