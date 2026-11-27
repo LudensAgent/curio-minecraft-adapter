@@ -8,6 +8,7 @@
 
 export {
   createMinecraftSpatialMemory,
+  type CreateMinecraftSpatialMemoryOptions,
   type MinecraftSpatialActionIngestOptions,
   type MinecraftSpatialMemory,
 } from "./memory.ts";

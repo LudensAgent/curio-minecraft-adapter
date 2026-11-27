@@ -84,7 +84,8 @@ import { SPATIAL_FACTS_LIMITS } from "@ludens/cognitive-resources/spatial/contra
 
 import type { MinecraftActionResult } from "../actions/types.ts";
 import type { MinecraftContainerFact } from "../inventory/types.ts";
-import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import { summarizeVisitedExtent, type MinecraftFootprintFact } from "./footprints.ts";
 import {
   actionEnvelopeProblem,
   containerEnvelopeProblem,
@@ -153,6 +154,9 @@ const MAX_PENDING_INGESTIONS = 16;
 const MAX_CHANGE_QUEUE = 256;
 const MAX_CHANGE_BATCH_ITEMS = SPATIAL_FACTS_LIMITS.maxChangeBatchItems;
 const CONTRACT_VERSION = "0.2.0";
+
+const SHAFT_ANCHOR_WORDS = /^(?:shaft|entry|mouth|collar|deepest|mine|mining|tunnel|corridor|stairs|staircase|waypoint|underground|place)$/;
+const SHAFT_ANCHOR_CJK = /矿道|竖井|井口|入口|矿井|下矿|最深|深层|走廊|阶梯|通道/u;
 
 const EMPTY_DIAGNOSTICS: ResourceDiagnostics = Object.freeze({
   completeness: "complete",
@@ -454,12 +458,16 @@ function capabilitiesFor(): SpatialSpaceDescription["capabilities"] {
   ]);
 }
 
+export interface CreateMinecraftSpatialMemoryOptions extends MinecraftSpatialMemoryConfig {
+  readonly readFootprints?: () => readonly MinecraftFootprintFact[];
+}
+
 /**
  * Creates one spatial memory owner. No database is opened and no directory is
  * created until `initialize()` is called explicitly.
  */
 export function createMinecraftSpatialMemory(
-  config: MinecraftSpatialMemoryConfig
+  config: CreateMinecraftSpatialMemoryOptions
 ): MinecraftSpatialMemory {
   const resolved: ResolvedSpatialConfig = resolveSpatialConfig(config);
   const configuredSessionId = config.sessionId;
@@ -2676,7 +2684,55 @@ export function createMinecraftSpatialMemory(
         }
         return list;
       };
-      let candidates = collectCandidates(true);
+      const candidates = collectCandidates(true);
+      const matchesShaft = tokens.length === 0 || tokens.some((token) =>
+        token.split("_").some((word) => SHAFT_ANCHOR_WORDS.test(word)) || SHAFT_ANCHOR_CJK.test(token)
+      );
+      if (matchesShaft && config.readFootprints !== undefined) {
+        const extent = summarizeVisitedExtent(config.readFootprints(), {
+          dimension: dim,
+          readBlocks: (positions) => ({
+            facts: positions.map((position) => {
+              const cell = readCellEvidence(dim, position);
+              return cell.observed
+                ? { status: "observed", block: cell.state.name }
+                : { status: "unobserved", block: null };
+            }),
+          }),
+        });
+        if (extent !== null && extent.deepestEntry !== undefined) {
+          const entry = extent.deepestEntry.position;
+          const waypoints = extent.deepestEntry.waypoints ?? [];
+          const addLandmark = (
+            kind: "entry" | "waypoint" | "deepest",
+            { x, y, z }: MinecraftBlockPosition,
+            note: string,
+            suffix = ""
+          ) => {
+            candidates.push({
+              fact: Object.freeze({
+                id: `footprint:shaft_${kind}:${dim}${suffix}`,
+                category: "place",
+                label: `visited_shaft_${kind}`,
+                coordinates: Object.freeze([x, y, z]),
+                observedAt: extent.deepest.visitedAt,
+                stale: extent.deepest.stale,
+                note,
+              }),
+              distSq: distSqTo(x, y, z),
+              priority: 0,
+            });
+          };
+          const via = waypoints.length === 0
+            ? ""
+            : ` via ${waypoints.map(({ x, y, z }) => `@(${x},${y},${z})`).join(", ")}`;
+          addLandmark("entry", entry, `connected shaft mouth to deepest y=${extent.minY}${via}`);
+          for (const [index, waypoint] of waypoints.slice(0, 2).entries()) {
+            addLandmark("waypoint", waypoint, `connected shaft relay between entry y=${entry.y} and deepest y=${extent.minY}`, `:${index}`);
+          }
+          addLandmark("deepest", extent.deepest.position, `deepest visited stance, entry @(${entry.x},${entry.y},${entry.z})`);
+        }
+      }
       candidates.sort((left, right) => {
         if (left.fact.stale !== right.fact.stale) {
           return left.fact.stale ? 1 : -1;

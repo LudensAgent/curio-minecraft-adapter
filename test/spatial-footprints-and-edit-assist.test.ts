@@ -280,26 +280,25 @@ test("footprint ledger buckets into 4x4x4 cells, persists atomically, reloads, a
     assert.equal(ledger.record("unknown", { x: 0, y: 64, z: 0 }, 1_000), false);
     assert.equal(ledger.record("overworld", { x: Number.NaN, y: 64, z: 0 }, 1_000), false);
 
-    // Same 4x4x4 bucket keeps the strictly deeper cell.
+    // The same 4x4x4 bucket retains both extreme elevations.
     assert.equal(ledger.record("overworld", { x: 1.9, y: 23.2, z: 2.1 }, 10_000), true);
-    assert.equal(ledger.record("overworld", { x: 2.0, y: 22.0, z: 3.0 }, 11_000), true);
-    // Higher cell inside same bucket is ignored during same session.
-    assert.equal(ledger.record("overworld", { x: 2.0, y: 23.0, z: 3.0 }, 12_000), false);
-    // Same cell within throttle window is ignored; past throttle refreshes timestamp.
-    assert.equal(ledger.record("overworld", { x: 2.0, y: 22.0, z: 3.0 }, 12_500), false);
-    assert.equal(ledger.record("overworld", { x: 2.0, y: 22.0, z: 3.0 }, 17_000), true);
+    assert.equal(ledger.record("overworld", { x: 2, y: 20, z: 3 }, 11_000), true);
+    assert.equal(ledger.record("overworld", { x: 2, y: 23, z: 3 }, 12_000), true);
+    assert.equal(ledger.record("overworld", { x: 2, y: 22, z: 3 }, 12_250), false);
+    assert.equal(ledger.record("overworld", { x: 2, y: 20, z: 3 }, 12_500), false);
+    assert.equal(ledger.record("overworld", { x: 2, y: 23, z: 3 }, 12_750), false);
+    assert.equal(ledger.record("overworld", { x: 2, y: 20, z: 3 }, 17_000), true);
 
     // Separate bucket in another dimension.
     assert.equal(ledger.record("the_nether", { x: 20, y: 32, z: 20 }, 18_000), true);
     ledger.flush();
 
-    const live = ledger.readAll(20_000);
-    assert.equal(live.length, 2);
-    const ow = live.find((entry) => entry.dimension === "overworld")!;
-    assert.deepEqual(ow.position, { x: 2, y: 22, z: 3 });
-    assert.equal(ow.visitedAt, 17_000);
-    assert.equal(ow.stale, false);
-    assert.equal(ow.fromPriorSession, false);
+    const expected = [
+      footprint(2, 20, 3, 17_000, "overworld"),
+      footprint(2, 23, 3, 12_000, "overworld"),
+      footprint(20, 32, 20, 18_000, "the_nether"),
+    ];
+    assert.deepEqual(ledger.readAll(20_000), expected);
 
     // Reload in same world marks entries as fromPriorSession & stale.
     const reloaded = createMinecraftFootprintLedger({
@@ -308,20 +307,16 @@ test("footprint ledger buckets into 4x4x4 cells, persists atomically, reloads, a
       worldIdentity: "world-a",
       worldGeneration: "gen-1",
     });
-    const loadedEntries = reloaded.readAll(20_000);
-    assert.equal(loadedEntries.length, 2);
-    assert.equal(loadedEntries[0]!.fromPriorSession, true);
-    assert.equal(loadedEntries[0]!.stale, true);
+    const restored = expected.map((entry) => ({ ...entry, fromPriorSession: true, stale: true }));
+    assert.deepEqual(reloaded.readAll(20_000), restored);
 
     // A shallower current-session stance in the same 4x4x4 bucket must NOT falsify
     // provenance by marking the deeper prior-session cell as current-session!
-    assert.equal(reloaded.record("overworld", { x: 2, y: 23, z: 3 }, 99_000), false);
-    const preserved = reloaded
-      .readAll(99_000)
-      .find((entry) => entry.dimension === "overworld")!;
-    assert.deepEqual(preserved.position, { x: 2, y: 22, z: 3 });
-    assert.equal(preserved.visitedAt, 17_000);
-    assert.equal(preserved.fromPriorSession, true);
+    assert.equal(reloaded.record("overworld", { x: 2, y: 23, z: 3 }, 99_000), true);
+    assert.deepEqual(reloaded.readAll(99_000), [
+      restored[0], footprint(2, 23, 3, 99_000, "overworld"), restored[2],
+    ]);
+    reloaded.flush();
 
     // Different world ignores prior world's footprints.
     const otherWorld = createMinecraftFootprintLedger({

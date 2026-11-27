@@ -74,6 +74,7 @@ import {
   formatVisitedExtentSummary,
   resolveConnectedSurfaceExit,
   summarizeVisitedExtent,
+  type BlockReadSeam,
 } from "./spatial/footprints.ts";
 import {
   createMinecraftSpatialMemory,
@@ -132,6 +133,7 @@ import {
 import {
   bindSpatialSourceContext,
   ingestVisionBatch,
+  readSpatialVisionCell,
 } from "./spatial/memory.ts";
 import type { MinecraftSpatialVisionIngestReport } from "./spatial/types.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "./blueprint-design.ts";
@@ -1119,6 +1121,7 @@ class Host implements MinecraftAdapterHost {
       sourceEpoch: identity.sourceEpoch,
       environmentRevision: identity.environmentRevision,
       adapterOwnerId: identity.ownerId,
+      readFootprints: () => owner.readFootprints(),
       residency: {
         maxResidentBytes: DEFAULT_SPATIAL_MAX_RESIDENT_BYTES,
       },
@@ -2573,13 +2576,22 @@ class Host implements MinecraftAdapterHost {
         }
       }
     }
-    if (this.spatial !== undefined && this.spatialReady && this.connected) {
+    const spatial = this.spatial;
+    if (spatial !== undefined && this.spatialReady && this.connected) {
       const dim = this.owner.readEnvironmentIdentity().dimension;
       if (dim !== "unknown") {
-        const spatialSummary = this.spatial.readSummary(dim);
+        const spatialSummary = spatial.readSummary(dim);
         const footprints = this.owner.readFootprints();
+        const readBlocks: BlockReadSeam = (positions) => ({
+          facts: positions.map((position) => {
+            const cell = readSpatialVisionCell(spatial, dim, position);
+            return cell.observed
+              ? { status: "observed", block: cell.state.name }
+              : { status: "unobserved", block: null };
+          }),
+        });
         // The earliest retained visit in this dimension keeps bearings independent of live feet.
-        const visitedExtent = summarizeVisitedExtent(footprints, { dimension: dim });
+        const visitedExtent = summarizeVisitedExtent(footprints, { dimension: dim, readBlocks });
         const hasRecordedMemory =
           visitedExtent !== null ||
           spatialSummary.restoredVoxelBaseline ||
@@ -2612,7 +2624,11 @@ class Host implements MinecraftAdapterHost {
                 y: Math.floor(pose.eye.y - 1.62 + 0.05),
                 z: Math.floor(pose.eye.z),
               };
-              const corridorExit = resolveConnectedSurfaceExit(footprints, { dimension: dim, currentPosition: feetCell });
+              const corridorExit = resolveConnectedSurfaceExit(footprints, {
+                dimension: dim,
+                currentPosition: feetCell,
+                readBlocks,
+              });
               if (corridorExit !== null) {
                 const { position: { x, y, z }, horizontalDistance, bearing, verticalDelta } = corridorExit;
                 parts.push(`current corridor exit @(${x},${y},${z}) ${horizontalDistance}m ${bearing} +${verticalDelta}y`);

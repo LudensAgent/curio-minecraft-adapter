@@ -494,9 +494,10 @@ test("visited staircase footprints expose upper shaft entry in extent summary an
   assert.deepEqual(extent.deepestEntry, {
     position: { x: -94, y: 60, z: -54 },
     horizontalDistance: 10,
+    waypoints: [{ x: -100, y: 36, z: -66 }, { x: -106, y: 12, z: -78 }, { x: -112, y: -12, z: -90 }],
   });
   const extentText = formatVisitedExtentSummary(extent);
-  assert.match(extentText, /deepest y=-61 @\(-126,-61,-116\), entry @\(-94,60,-54\) 10m\)/);
+  assert.match(extentText, /deepest y=-61 @\(-126,-61,-116\), entry @\(-94,60,-54\) 10m via @\(-100,36,-66\), @\(-106,12,-78\), @\(-112,-12,-90\)\)/);
 
   // 2. queryDeepestFootprints + spatial.query(mode="deepest") retain connected shaft bottom (h=67.3m > 64m)
   // because its upper entry (-93, 64? -> y > 70 - 8 = 62 -> add mouth at (-93, 63, -54)) is 8m <= 64m from live feet,
@@ -521,6 +522,7 @@ test("visited staircase footprints expose upper shaft entry in extent summary an
   assert.deepEqual(deepMatches.points[0]!.upperEntry, {
     position: { x: -93, y: 63, z: -54 },
     horizontalDistance: 8,
+    waypoints: [{ x: -100, y: 36, z: -66 }, { x: -106, y: 12, z: -78 }, { x: -112, y: -12, z: -90 }],
   });
   assert.ok(
     deepMatches.points.every((p) => p.position.x !== 80),
@@ -529,7 +531,7 @@ test("visited staircase footprints expose upper shaft entry in extent summary an
 
   const baseBody = createCapabilityBody({
     position: { x: -100.5, y: 70, z: -53.5 },
-    blockAt: (_x, y) => (y <= -62 || y === 63 || y === 69 ? "stone" : "air"),
+    blockAt: (x, y, z) => (y <= -62 || y === 69 || (x === -93 && z === -54 && y === 62) ? "stone" : "air"),
   });
   const caps = createMinecraftCapabilities({
     body: {
@@ -542,7 +544,7 @@ test("visited staircase footprints expose upper shaft entry in extent summary an
   assert.equal(spatialDeepest.status, "completed");
   assert.match(
     spatialDeepest.summary,
-    /\(-126,-61,-116\) y=-61 h=66\.9m entry=@\(-93,63,-54\)\(8m\) \[dry_solid\] \(prior_session\)/
+    /\(-126,-61,-116\) y=-61 h=66\.9m entry=@\(-93,63,-54\)\(8m\) via @\(-100,36,-66\), @\(-106,12,-78\), @\(-112,-12,-90\) \[dry_solid\] \(prior_session\)/
   );
 
   // 3. Buried shallow cave (-110, 60, -56) and underground shaft steps (-94, 60, -54), (-96, 64, -51)

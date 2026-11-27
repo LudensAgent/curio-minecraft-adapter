@@ -988,7 +988,11 @@ export async function querySpatial(
               pt.upperEntry === undefined
                 ? ""
                 : ` entry=@(${pt.upperEntry.position.x},${pt.upperEntry.position.y},${pt.upperEntry.position.z})(${pt.upperEntry.horizontalDistance}m)`;
-            return `(${pt.position.x},${pt.position.y},${pt.position.z}) y=${pt.y} h=${pt.horizontalDistance}m${entryTag} [${pt.surfaceState}]${staleTag}`;
+            const waypoints = pt.upperEntry?.waypoints ?? [];
+            const via = waypoints.length === 0
+              ? ""
+              : ` via ${waypoints.map(({ x, y, z }) => `@(${x},${y},${z})`).join(", ")}`;
+            return `(${pt.position.x},${pt.position.y},${pt.position.z}) y=${pt.y} h=${pt.horizontalDistance}m${entryTag}${via} [${pt.surfaceState}]${staleTag}`;
           })
           .join(", ");
         const summary =

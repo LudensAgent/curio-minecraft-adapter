@@ -1,0 +1,347 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import {
+  createMinecraftFootprintLedger,
+  formatVisitedExtentSummary,
+  queryDeepestFootprints,
+  resolveConnectedSurfaceExit,
+  summarizeVisitedExtent,
+  type BlockReadSeam,
+  type MinecraftFootprintFact,
+} from "../src/spatial/footprints.ts";
+import { createCapabilityBody } from "./fixtures/capability-body.ts";
+
+test("retains and reloads each same-bucket extremum with its own visit provenance", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ludens-footprint-extrema-"));
+  const config = {
+    filePath: join(dir, "visited-footprints.json"),
+    staleAfterMs: 5_000,
+    worldIdentity: "world",
+    worldGeneration: "generation",
+    persistThrottleMs: 1_000,
+  };
+  try {
+    writeFileSync(config.filePath, JSON.stringify({
+      version: 1,
+      worldIdentity: "world",
+      worldGeneration: "generation",
+      buckets: [
+        { dimension: "overworld", x: 0, y: 68, z: 2, visitedAt: 800 },
+        { dimension: "overworld", x: 1, y: 68, z: 2, visitedAt: 1_000 },
+        { dimension: "overworld", x: 2, y: 68, z: 2, visitedAt: 900 },
+      ],
+    }));
+    const ledger = createMinecraftFootprintLedger(config);
+    const records = [
+      { label: "visit higher stance", position: { x: 3, y: 71, z: 2 }, time: 6_000, recorded: true },
+      { label: "ignore interior", position: { x: 3, y: 70, z: 2 }, time: 6_100, recorded: false },
+      { label: "throttle duplicate high", position: { x: 3, y: 71, z: 2 }, time: 6_200, recorded: false },
+      { label: "refresh high at equal elevation", position: { x: 2, y: 71, z: 2 }, time: 6_300, recorded: true },
+    ];
+    for (const { label, position, time, recorded } of records) {
+      assert.equal(ledger.record("overworld", position, time), recorded, label);
+    }
+    const expected = [
+      {
+        dimension: "overworld", position: { x: 1, y: 68, z: 2 },
+        visitedAt: 1_000, stale: true, fromPriorSession: true,
+      },
+      {
+        dimension: "overworld", position: { x: 2, y: 71, z: 2 },
+        visitedAt: 6_300, stale: false, fromPriorSession: false,
+      },
+    ];
+    assert.deepEqual(ledger.readAll(6_300), expected);
+    ledger.flush();
+
+    const reloaded = createMinecraftFootprintLedger(config);
+    assert.deepEqual(reloaded.readAll(6_300), [
+      expected[0], { ...expected[1], stale: true, fromPriorSession: true },
+    ]);
+    assert.equal(reloaded.record("overworld", { x: 2, y: 71, z: 2 }, 6_400), true);
+    assert.deepEqual(reloaded.readAll(6_400), [expected[0], { ...expected[1], visitedAt: 6_400 }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("applies the ledger limit to buckets and restores both stances of the last bucket", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ludens-footprint-cap-"));
+  const config = {
+    filePath: join(dir, "visited-footprints.json"),
+    staleAfterMs: 5_000,
+    worldIdentity: "world",
+    worldGeneration: "generation",
+  };
+  try {
+    const ledger = createMinecraftFootprintLedger(config);
+    for (let index = 0; index < 4_096; index += 1) {
+      assert.equal(ledger.record("overworld", { x: index * 4, y: 68, z: 0 }, 1_000 + index), true);
+    }
+    assert.equal(ledger.record("overworld", { x: 0, y: 71, z: 0 }, 5_100), true);
+    assert.equal(ledger.record("overworld", { x: 16_380, y: 71, z: 0 }, 5_200), true);
+    ledger.flush();
+
+    const reloaded = createMinecraftFootprintLedger(config);
+    assert.equal(reloaded.readAll(5_200).length, 4_098);
+    assert.deepEqual(reloaded.readAll(5_200).slice(-2).map(({ position }) => position), [
+      { x: 16_380, y: 68, z: 0 }, { x: 16_380, y: 71, z: 0 },
+    ]);
+    assert.equal(reloaded.record("overworld", { x: 16_384, y: 68, z: 0 }, 5_300), true);
+    const retained = reloaded.readAll(5_300);
+    assert.equal(retained.length, 4_097);
+    assert.ok(retained.every(({ position }) => position.x !== 0));
+    reloaded.flush();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const position = (x: number, y: number, z: number) => ({ x, y, z });
+const visit = (x: number, y: number, z: number, visitedAt = 2): MinecraftFootprintFact => ({
+  dimension: "overworld",
+  position: position(x, y, z),
+  visitedAt,
+  stale: false,
+  fromPriorSession: false,
+});
+const anchor = position(40, 72, 40);
+const ground = [visit(40, 72, 40, 1), visit(-4, 72, -4), visit(-4, 72, 0), visit(0, 72, -4)];
+const shaft = (bottom: number) =>
+  Array.from({ length: (68 - bottom) / 4 + 1 }, (_, index) => visit(0, bottom + index * 4, 0));
+
+test("reports connected ground collars beneath roofs and scattered canopies", async (t) => {
+  const canopy = [visit(4, 76, 0), visit(0, 84, 4), visit(-4, 92, 4)];
+  const readLeaves: BlockReadSeam = (positions) => ({
+    facts: positions.map(({ x, y, z }) => ({
+      status: "observed",
+      block: canopy.some((p) => p.position.x === x && p.position.y - 1 === y && p.position.z === z)
+        ? "birch_leaves"
+        : [...ground, visit(0, 72, 0), ...shaft(48)].some((p) =>
+            p.position.x === x && p.position.y - 1 === y && p.position.z === z)
+          ? "stone"
+          : "air",
+    })),
+  });
+  const readPartialCanopy: BlockReadSeam = (positions) => ({
+    facts: positions.map(({ x, y, z }) => x === 4 && z === 0 && y >= 72 && y <= 74
+      ? { status: "observed", block: y === 72 ? "ladder" : "air" }
+      : { status: "unloaded", block: null }),
+  });
+  const unloaded: BlockReadSeam = (positions) => ({
+    facts: positions.map(() => ({ status: "unloaded", block: null })),
+  });
+  const cases = [
+    { label: "observed foliage", extra: [...canopy, visit(0, 72, 0)], readBlocks: readLeaves, y: 72 },
+    { label: "unknown foliage above continuous ground", extra: [...canopy, visit(0, 72, 0)], readBlocks: unloaded, y: 72 },
+    {
+      label: "unknown canopy directly connected alongside the ground mouth",
+      extra: [...canopy, visit(4, 73, 0), visit(0, 72, 0)], readBlocks: readPartialCanopy, y: 72,
+    },
+    { label: "roof shares ground mouth's bucket", extra: [visit(0, 72, 0), visit(1, 75, 0)], y: 72 },
+    {
+      label: "stair top shares underground step's bucket",
+      extra: [visit(0, 71, 0)],
+      peers: [ground[0]!, visit(-4, 71, -4), visit(-4, 71, 0), visit(0, 71, -4)],
+      y: 71,
+    },
+  ];
+  for (const { label, extra, peers = ground, readBlocks, y } of cases) {
+    await t.test(label, () => {
+      const entries = [...peers, ...shaft(48), ...extra];
+      assert.deepEqual(summarizeVisitedExtent(entries, {
+        dimension: "overworld", anchor, readBlocks,
+      })?.deepestEntry, {
+        position: position(0, y, 0),
+        horizontalDistance: 57,
+      });
+      assert.deepEqual(resolveConnectedSurfaceExit(entries, {
+        dimension: "overworld", currentPosition: position(0, 48, 0), anchor, readBlocks,
+      })?.position, position(0, y, 0));
+    });
+  }
+});
+
+test("retains buried-mouth rejection under a continuous higher plateau", () => {
+  const lower = [...ground.slice(1), visit(0, 72, 0)];
+  const upper = [visit(-4, 80, -4), visit(-4, 80, 0), visit(0, 80, -4), visit(0, 80, 0)];
+  const entries = [ground[0]!, ...shaft(48), ...lower, ...upper];
+  assert.equal(summarizeVisitedExtent(entries, { dimension: "overworld", anchor })?.deepestEntry, undefined);
+  assert.equal(resolveConnectedSurfaceExit(entries, {
+    dimension: "overworld", currentPosition: position(0, 48, 0), anchor,
+  }), null);
+});
+
+test("requires a direct visited step to select the lower mouth within a bucket", async (t) => {
+  const origin = visit(40, 77, 40, 1);
+  const lower = visit(3, 72, 3);
+  const higher = visit(0, 74, 0);
+  const climb = shaft(48).map(({ position: { y } }) => visit(-3, y === 68 ? 69 : y, 0));
+  const entries = [origin, ...ground.slice(1), ...climb, lower, higher];
+  for (const [label, extra, expected] of [
+    ["only the higher stance is within seven blocks", [], higher.position],
+    ["a second branch reaches the lower stance", [visit(1, 69, 4)], lower.position],
+  ] as const) {
+    await t.test(label, () => {
+      const extent = summarizeVisitedExtent([...entries, ...extra], { dimension: "overworld" });
+      assert.deepEqual(extent?.deepestEntry?.position, expected);
+    });
+  }
+});
+
+test("excludes fully observed unsuitable mouths and keeps probing bounded", async (t) => {
+  const entries = [visit(40, 72, 40, 1), ...shaft(48), visit(0, 72, 0),
+    ...Array.from({ length: 34 }, (_, index) => visit(100 + 4 * index, 77, 0)),
+    visit(100, 78, 0)];
+  for (const [label, floor, feet, head, found] of [
+    ["dry", "stone", "air", "air", true],
+    ["leaves", "oak_leaves", "air", "air", false],
+    ["wet feet", "stone", "water", "air", false],
+    ["wet head", "stone", "air", "lava", false],
+    ["wet support", "water", "air", "air", false],
+    ["missing support", "air", "air", "air", false],
+    ["sealed feet", "stone", "stone", "air", false],
+    ["sealed head", "stone", "air", "stone", false],
+  ] as const) {
+    await t.test(label, () => {
+      const probed = new Set<string>();
+      const readBlocks: BlockReadSeam = (positions) => {
+        assert.ok(positions.length <= 32);
+        return { facts: positions.map(({ x, y, z }) => {
+          const key = `${x},${y},${z}`;
+          assert.ok(!probed.has(key), `repeated probe ${key}`);
+          probed.add(key);
+          if (x !== 0 || z !== 0) return { status: "unloaded", block: null };
+          const block = ({ 71: floor, 72: feet, 73: head } as Record<number, string>)[y] ?? "air";
+          return { status: "observed", block };
+        }) };
+      };
+      const result = summarizeVisitedExtent(entries, { dimension: "overworld", anchor, readBlocks });
+      assert.deepEqual(result?.deepestEntry?.position, found ? position(0, 72, 0) : undefined);
+      assert.ok(probed.size > 32);
+    });
+  }
+});
+
+test("reports descending intermediate visits from the selected shaft chain", async (t) => {
+  const mouth = visit(0, 72, 0);
+  for (const [label, bottom, expected] of [
+    ["shallow", 48, undefined],
+    ["no stance far enough from both ends", 40, undefined],
+    ["one waypoint", 28, [position(0, 48, 0)]],
+    ["three waypoints", -48, [position(0, 48, 0), position(0, 24, 0), position(0, 0, 0)]],
+  ] as const) {
+    await t.test(label, () => {
+      const entries = [...ground, ...shaft(bottom), mouth, visit(4, 48, 4, 100)];
+      const extent = summarizeVisitedExtent(entries, { dimension: "overworld" });
+      assert.ok(extent?.deepestEntry);
+      assert.deepEqual(extent.deepestEntry.waypoints, expected);
+      const res = queryDeepestFootprints(entries, {
+        dimension: "overworld", center: anchor, limit: 1, maxHorizontalDistance: 64,
+      });
+      assert.deepEqual(res.points[0]?.upperEntry?.waypoints, expected);
+      const summary = formatVisitedExtentSummary(extent);
+      if (expected === undefined) assert.doesNotMatch(summary, / via @/);
+      else assert.match(summary, /entry @\(0,72,0\) 57m via @\(0,48,0\)/);
+    });
+  }
+});
+
+test("spatial.query deepest includes waypoints for a mouth verified by live reads", async () => {
+  const footprints = [...ground, ...shaft(-48), visit(0, 72, 0)];
+  const body = createCapabilityBody({
+    position: position(40.5, 72, 40.5),
+    blockAt: (x, y, z) => x === 0 && z === 0 && (y === 71 || y === -49) ? "stone" : "air",
+  });
+  const capabilities = createMinecraftCapabilities({
+    body: { ...body, readFootprints: () => footprints },
+    worldGeneration: "generation",
+  });
+  const result = await capabilities.querySpatial({ mode: "deepest", limit: 1 });
+  assert.equal(result.status, "completed");
+  assert.match(result.summary, /entry=@\(0,72,0\)\(56\.6m\) via @\(0,48,0\), @\(0,24,0\), @\(0,0,0\) \[dry_solid\]/);
+});
+
+test("searchAnchors returns read-only shaft landmarks for English and CJK queries", async (t) => {
+  const { contextFor, createSpatialHarness } = await import("./fixtures/spatial-fixtures.ts");
+  const deepest = { ...visit(0, -48, 0, 17), stale: true, fromPriorSession: true };
+  const entries = [...ground, ...shaft(-44), deepest, visit(0, 72, 0)];
+  let footprintReads = 0;
+  const overrides = {
+    sessionId: "shaft-landmarks",
+    readFootprints: () => {
+      footprintReads += 1;
+      return entries;
+    },
+  };
+  const harness = await createSpatialHarness(overrides);
+  try {
+    await harness.memory.initialize();
+    for (const [query, expectedIds] of [
+      ["deepest 竖井 矿道 走廊", ["shaft_entry", "shaft_waypoint:0", "shaft_waypoint:1", "shaft_deepest"]],
+      ["基地旁竖井入口", ["shaft_entry", "shaft_waypoint:0", "shaft_waypoint:1", "shaft_deepest"]],
+      ["staircase", ["shaft_entry", "shaft_waypoint:0", "shaft_waypoint:1", "shaft_deepest"]],
+      ["furnace", []],
+    ] as const) {
+      await t.test(query, async () => {
+        const context = contextFor(harness.memory);
+        const result = await harness.memory.searchAnchors({ scope: context.spatialScope, query }, context);
+        const expected = expectedIds.map((id) => {
+          const [kind, index] = id.split(":");
+          return `footprint:${kind}:overworld${index === undefined ? "" : `:${index}`}`;
+        });
+        assert.deepEqual(result.anchors.map(({ id }) => id), expected);
+        if (expected.length === 0) return;
+        assert.deepEqual(result.anchors.map(({ coordinates }) => coordinates), [
+          [0, 72, 0], [0, 48, 0], [0, 24, 0], [0, -48, 0],
+        ]);
+        for (const fact of result.anchors) {
+          assert.equal(fact.category, "place", fact.id);
+          assert.equal(fact.observedAt, 17, fact.id);
+          assert.equal(fact.stale, true, fact.id);
+        }
+        assert.match(result.anchors[0]?.note ?? "", /connected shaft mouth to deepest y=-48 via @\(0,48,0\)/);
+      });
+    }
+    assert.equal(footprintReads, 3);
+    assert.equal(harness.memory.readSummary("overworld").stationsAndPlaces, 0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("searchAnchors excludes unsuitable mouths from resident voxel evidence", async () => {
+  const { blockObservation, contextFor, createSpatialHarness, snapshotOf } =
+    await import("./fixtures/spatial-fixtures.ts");
+  const footprints = [ground[0]!, ...shaft(48), visit(0, 72, 0)];
+  const overrides = {
+    sessionId: "shaft-voxel-evidence",
+    readFootprints: () => footprints,
+  };
+  const harness = await createSpatialHarness(overrides);
+  try {
+    await harness.memory.initialize();
+    const search = () => {
+      const context = contextFor(harness.memory);
+      return harness.memory.searchAnchors({ scope: context.spatialScope, query: "shaft" }, context);
+    };
+    assert.ok((await search()).anchors.some(({ label }) => label === "visited_shaft_entry"));
+
+    const blocks = [
+      [67, "ladder"], [68, "air"], [69, "air"],
+      [71, "oak_leaves"], [72, "air"], [73, "air"],
+    ] as const;
+    const report = await harness.memory.ingestSnapshot(
+      snapshotOf(blocks.map(([y, block]) => blockObservation(position(0, y, 0), block)))
+    );
+    assert.equal(report.accepted, blocks.length);
+    assert.deepEqual((await search()).anchors, []);
+  } finally {
+    await harness.dispose();
+  }
+});
