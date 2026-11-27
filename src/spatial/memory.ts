@@ -78,6 +78,7 @@ export interface MinecraftSpatialMemorySummary {
   readonly containers: number;
   readonly resources: number;
   readonly hasRestoredFacts: boolean;
+  readonly staleRestoredEvidence?: boolean;
 }
 import { SPATIAL_FACTS_LIMITS } from "@ludens/cognitive-resources/spatial/contracts";
 
@@ -2391,6 +2392,7 @@ export function createMinecraftSpatialMemory(
         containers: 0,
         resources: 0,
         hasRestoredFacts: false,
+        staleRestoredEvidence: resolved.staleRestoredEvidence,
       });
     }
     const persistence = session.getPersistenceState();
@@ -2412,6 +2414,7 @@ export function createMinecraftSpatialMemory(
       containers: containers.length,
       resources: resources.length,
       hasRestoredFacts,
+      staleRestoredEvidence: resolved.staleRestoredEvidence,
     });
   }
 

@@ -984,7 +984,11 @@ export async function querySpatial(
               : pt.stale
                 ? " (stale)"
                 : "";
-            return `(${pt.position.x},${pt.position.y},${pt.position.z}) y=${pt.y} h=${pt.horizontalDistance}m [${pt.surfaceState}]${staleTag}`;
+            const entryTag =
+              pt.upperEntry === undefined
+                ? ""
+                : ` entry=@(${pt.upperEntry.position.x},${pt.upperEntry.position.y},${pt.upperEntry.position.z})(${pt.upperEntry.horizontalDistance}m)`;
+            return `(${pt.position.x},${pt.position.y},${pt.position.z}) y=${pt.y} h=${pt.horizontalDistance}m${entryTag} [${pt.surfaceState}]${staleTag}`;
           })
           .join(", ");
         const summary =

@@ -57,6 +57,11 @@ export interface MinecraftFootprintFact {
   readonly fromPriorSession: boolean;
 }
 
+export interface VisitedUpperEntry {
+  readonly position: MinecraftBlockPosition;
+  readonly horizontalDistance: number;
+}
+
 interface VisitedExtent {
   readonly bucketCount: number;
   readonly minX: number;
@@ -68,6 +73,7 @@ interface VisitedExtent {
   readonly spanX: number;
   readonly spanZ: number;
   readonly deepest: MinecraftFootprintFact;
+  readonly deepestEntry?: VisitedUpperEntry;
   readonly reference: MinecraftBlockPosition;
   readonly maxRadius: number;
   readonly farthestByBearing: readonly {
@@ -83,6 +89,124 @@ function compareCoordinates(a: MinecraftFootprintFact, b: MinecraftFootprintFact
 
 function compareRecentVisits(a: MinecraftFootprintFact, b: MinecraftFootprintFact): number {
   return b.visitedAt - a.visitedAt || compareCoordinates(a, b);
+}
+
+const MIN_SHAFT_DEPTH = 16;
+const SHAFT_COLLAR_DROP = 8;
+
+/**
+ * Resolves the nearest connected upper-level visited bucket (`y > ref.y - 8`)
+ * for deep underground footprints (`y <= ref.y - 16`) in `O(B)` across all
+ * 4x4x4 footprint buckets in the dimension. Pure objective geometry — never
+ * selects targets or strategies.
+ */
+function createUpperEntryResolver(
+  visited: readonly MinecraftFootprintFact[],
+  ref: { readonly x: number; readonly y: number; readonly z: number },
+  roundDistance: (dist: number) => number
+): (point: MinecraftBlockPosition) => VisitedUpperEntry | undefined {
+  const collarMaxY = Math.floor(ref.y) - SHAFT_COLLAR_DROP;
+  type IndexedBucket = {
+    readonly key: string;
+    readonly bx: number;
+    readonly by: number;
+    readonly bz: number;
+    minFact: MinecraftFootprintFact;
+    maxFact: MinecraftFootprintFact;
+  };
+  const byBucket = new Map<string, IndexedBucket>();
+  for (const fact of visited) {
+    const bx = Math.floor(fact.position.x / BUCKET_SIZE);
+    const by = Math.floor(fact.position.y / BUCKET_SIZE);
+    const bz = Math.floor(fact.position.z / BUCKET_SIZE);
+    const key = `${bx},${by},${bz}`;
+    const prev = byBucket.get(key);
+    if (prev === undefined) {
+      byBucket.set(key, { key, bx, by, bz, minFact: fact, maxFact: fact });
+      continue;
+    }
+    if (
+      fact.position.y < prev.minFact.position.y ||
+      (fact.position.y === prev.minFact.position.y && compareRecentVisits(fact, prev.minFact) < 0)
+    ) {
+      prev.minFact = fact;
+    }
+    if (
+      fact.position.y > prev.maxFact.position.y ||
+      (fact.position.y === prev.maxFact.position.y && compareRecentVisits(fact, prev.maxFact) < 0)
+    ) {
+      prev.maxFact = fact;
+    }
+  }
+  const cache = new Map<string, VisitedUpperEntry | null>();
+  return (point: MinecraftBlockPosition): VisitedUpperEntry | undefined => {
+    if (ref.y - point.y < MIN_SHAFT_DEPTH) return undefined;
+    const startKey = `${Math.floor(point.x / BUCKET_SIZE)},${Math.floor(point.y / BUCKET_SIZE)},${Math.floor(point.z / BUCKET_SIZE)}`;
+    if (cache.has(startKey)) {
+      return cache.get(startKey) ?? undefined;
+    }
+    const start = byBucket.get(startKey);
+    if (start === undefined || start.minFact.position.y > collarMaxY) {
+      cache.set(startKey, null);
+      return undefined;
+    }
+    const componentKeys: string[] = [startKey];
+    const seen = new Set<string>([startKey]);
+    const queue: IndexedBucket[] = [start];
+    let bestMouth: { readonly fact: MinecraftFootprintFact; readonly dist: number } | null = null;
+    const considerMouth = (mouthFact: MinecraftFootprintFact) => {
+      const dist = Math.hypot(
+        mouthFact.position.x + 0.5 - ref.x,
+        mouthFact.position.z + 0.5 - ref.z
+      );
+      if (
+        bestMouth === null ||
+        dist < bestMouth.dist - 1e-6 ||
+        (Math.abs(dist - bestMouth.dist) <= 1e-6 &&
+          (mouthFact.position.y > bestMouth.fact.position.y ||
+            (mouthFact.position.y === bestMouth.fact.position.y &&
+              compareRecentVisits(mouthFact, bestMouth.fact) < 0)))
+      ) {
+        bestMouth = { fact: mouthFact, dist };
+      }
+    };
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      if (cur.maxFact.position.y > collarMaxY) {
+        considerMouth(cur.maxFact);
+      }
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dz = -1; dz <= 1; dz += 1) {
+            if (dx === 0 && dy === 0 && dz === 0) continue;
+            const nk = `${cur.bx + dx},${cur.by + dy},${cur.bz + dz}`;
+            const nb = byBucket.get(nk);
+            if (nb === undefined || seen.has(nk)) continue;
+            seen.add(nk);
+            if (nb.maxFact.position.y > collarMaxY) {
+              considerMouth(nb.maxFact);
+            }
+            if (nb.minFact.position.y <= collarMaxY) {
+              componentKeys.push(nk);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+    }
+    const resolvedMouth = bestMouth as { readonly fact: MinecraftFootprintFact; readonly dist: number } | null;
+    const resolved =
+      resolvedMouth === null
+        ? null
+        : Object.freeze({
+            position: resolvedMouth.fact.position,
+            horizontalDistance: roundDistance(resolvedMouth.dist),
+          });
+    for (const k of componentKeys) {
+      cache.set(k, resolved);
+    }
+    return resolved ?? undefined;
+  };
 }
 
 /**
@@ -142,24 +266,58 @@ export function summarizeVisitedExtent(
     .map(([bearing, { distanceSquared, entry }]) => ({
       bearing, distance: Math.round(Math.sqrt(distanceSquared)), entry,
     }));
+  const deepestEntry =
+    reference.y - deepest.position.y >= MIN_SHAFT_DEPTH
+      ? createUpperEntryResolver(
+          visited,
+          { x: reference.x + 0.5, y: reference.y, z: reference.z + 0.5 },
+          Math.round
+        )(deepest.position)
+      : undefined;
   return {
     bucketCount: visited.length, minX, maxX, minY, maxY, minZ, maxZ,
-    spanX: maxX - minX, spanZ: maxZ - minZ, deepest, reference,
+    spanX: maxX - minX, spanZ: maxZ - minZ, deepest,
+    ...(deepestEntry === undefined ? {} : { deepestEntry }),
+    reference,
     maxRadius: Math.round(maxRadius), farthestByBearing,
   };
 }
 
+export function formatSpatialMemoryFreshnessNote(options: {
+  readonly restoredVoxelBaseline: boolean;
+  readonly hasRestoredFacts: boolean;
+  readonly staleRestoredEvidence?: boolean;
+}): string {
+  if (options.staleRestoredEvidence === true) {
+    return options.restoredVoxelBaseline || options.hasRestoredFacts
+      ? "remembered/restored facts may be stale until re-observed; "
+      : "";
+  }
+  if (options.restoredVoxelBaseline) {
+    return "restored voxel corridors remain routable via move.travel_to (verified live along route; prior-session anchors may have changed while offline); ";
+  }
+  if (options.hasRestoredFacts) {
+    return "prior-session anchors may have changed while offline; ";
+  }
+  return "";
+}
+
 export function formatVisitedExtentSummary(summary: VisitedExtent): string {
-  const { minX, maxX, minY, maxY, minZ, maxZ, reference, deepest, maxRadius, farthestByBearing } = summary;
+  const { minX, maxX, minY, maxY, minZ, maxZ, reference, deepest, deepestEntry, maxRadius, farthestByBearing } = summary;
   const coords = ({ x, y, z }: MinecraftBlockPosition) => `(${x},${y},${z})`;
   const bounds = `visited extent: x=${minX}..${maxX} z=${minZ}..${maxZ} y=${minY}..${maxY}`;
   const origin = `from ${coords(reference)}`;
-  const suffix = `; deepest y=${minY} @${coords(deepest.position)})`;
+  const entryClause =
+    deepestEntry === undefined
+      ? ""
+      : `, entry @${coords(deepestEntry.position)} ${deepestEntry.horizontalDistance}m`;
+  const suffix = `; deepest y=${minY} @${coords(deepest.position)}${entryClause})`;
   if (farthestByBearing.length === 0) return `${bounds} (${maxRadius}m radius ${origin}${suffix}`;
 
   const prefix = `${bounds} (max ${maxRadius}m ${origin}; farthest `;
   const labels = farthestByBearing.map(({ bearing, distance }) => `${bearing} ${distance}m`);
-  let remaining = 180 - prefix.length - labels.join(", ").length - suffix.length;
+  const maxChars = deepestEntry === undefined ? 180 : 210;
+  let remaining = maxChars - prefix.length - labels.join(", ").length - suffix.length;
   for (const [index, { entry }] of farthestByBearing.entries()) {
     const position = ` @${coords(entry.position)}`;
     if (position.length <= remaining) {
@@ -479,6 +637,7 @@ export interface DeepestFootprintMatch {
   readonly stale: boolean;
   readonly fromPriorSession: boolean;
   readonly surfaceState: MinecraftFootprintSurfaceState;
+  readonly upperEntry?: VisitedUpperEntry;
 }
 
 export interface DeepestFootprintQueryOptions {
@@ -498,20 +657,23 @@ export function queryDeepestFootprints(
   const maxHorizontal = options.maxHorizontalDistance ?? 64;
   const excludeFluids = options.excludeFluids ?? true;
   const limit = options.limit ?? 5;
+  const dimEntries = entries.filter((entry) => entry.dimension === options.dimension);
+  const resolveUpperEntry = createUpperEntryResolver(dimEntries, options.center, round1);
 
-  const candidates = entries
-    .filter((entry) => entry.dimension === options.dimension)
+  const candidates = dimEntries
     .map((entry) => {
       const dx = entry.position.x + 0.5 - options.center.x;
       const dy = entry.position.y - options.center.y;
       const dz = entry.position.z + 0.5 - options.center.z;
       const horizontalDistance = Math.hypot(dx, dz);
       const distance3d = Math.hypot(dx, dy, dz);
-      return { entry, horizontalDistance, distance3d };
+      const upperEntry = resolveUpperEntry(entry.position);
+      return { entry, horizontalDistance, distance3d, upperEntry };
     })
     .filter(
       (item) =>
-        item.horizontalDistance <= maxHorizontal &&
+        (item.horizontalDistance <= maxHorizontal ||
+          (item.upperEntry !== undefined && item.upperEntry.horizontalDistance <= maxHorizontal)) &&
         (options.maxY === undefined || item.entry.position.y <= options.maxY)
     )
     .sort(
@@ -557,6 +719,7 @@ export function queryDeepestFootprints(
           stale: item.entry.stale,
           fromPriorSession: item.entry.fromPriorSession,
           surfaceState,
+          ...(item.upperEntry === undefined ? {} : { upperEntry: item.upperEntry }),
         })
       );
     }

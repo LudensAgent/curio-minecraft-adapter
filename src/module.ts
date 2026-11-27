@@ -69,7 +69,11 @@ import {
   mapMinecraftSnapshotToBatches,
 } from "./observations/intake.ts";
 import { formatRememberedStorageObservation } from "./inventory/ledger.ts";
-import { formatVisitedExtentSummary, summarizeVisitedExtent } from "./spatial/footprints.ts";
+import {
+  formatSpatialMemoryFreshnessNote,
+  formatVisitedExtentSummary,
+  summarizeVisitedExtent,
+} from "./spatial/footprints.ts";
 import {
   createMinecraftSpatialMemory,
   MINECRAFT_SPATIAL_FRAME_ID,
@@ -2585,10 +2589,7 @@ class Host implements MinecraftAdapterHost {
           if (visitedExtent !== null) {
             parts.push(formatVisitedExtentSummary(visitedExtent));
           }
-          const freshnessNote =
-            spatialSummary.restoredVoxelBaseline || spatialSummary.hasRestoredFacts
-              ? "remembered/restored facts may be stale until re-observed; "
-              : "";
+          const freshnessNote = formatSpatialMemoryFreshnessNote(spatialSummary);
           observations.push(
             Object.freeze({
               id: `minecraft:spatial_memory:${dim}`,

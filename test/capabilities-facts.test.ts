@@ -4,6 +4,13 @@ import test from "node:test";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { readDropFacts } from "../src/capabilities/facts.ts";
 import {
+  formatSpatialMemoryFreshnessNote,
+  formatVisitedExtentSummary,
+  queryDeepestFootprints,
+  summarizeVisitedExtent,
+  type MinecraftFootprintFact,
+} from "../src/spatial/footprints.ts";
+import {
   createCapabilityBody,
   stubNavigation,
   type CapabilityBody,
@@ -438,4 +445,131 @@ test("a drop without a measured distance is incomplete, not silently absent", ()
   assert.deepEqual(result.drops, []);
   assert.equal(result.unidentifiedEntities, 0);
   assert.equal(result.complete, false);
+});
+
+test("visited staircase footprints expose upper shaft entry in extent summary and spatial.query deepest while keeping isolated far points excluded", async () => {
+  const hutOrigin: MinecraftFootprintFact = {
+    dimension: "overworld",
+    position: { x: -102, y: 64, z: -48 },
+    visitedAt: 100,
+    stale: true,
+    fromPriorSession: true,
+  };
+  // Diagonal staircase descending from (-94, 60, -54) (10m from hutOrigin)
+  // down 31 buckets (4 blocks per step, y=60..-60) to (-126, -61, -116) (67m horizontally from hut).
+  const stairSteps: MinecraftFootprintFact[] = [];
+  for (let i = 0; i <= 30; i += 1) {
+    stairSteps.push({
+      dimension: "overworld",
+      position: {
+        x: -94 - i,
+        y: 60 - i * 4,
+        z: -54 - i * 2,
+      },
+      visitedAt: 200 + i,
+      stale: true,
+      fromPriorSession: true,
+    });
+  }
+  const bottom: MinecraftFootprintFact = {
+    dimension: "overworld",
+    position: { x: -126, y: -61, z: -116 },
+    visitedAt: 400,
+    stale: true,
+    fromPriorSession: true,
+  };
+  const isolatedFarDeep: MinecraftFootprintFact = {
+    dimension: "overworld",
+    position: { x: 80, y: -63, z: 80 },
+    visitedAt: 500,
+    stale: false,
+    fromPriorSession: false,
+  };
+
+  // 1. Visited extent summary exposes upper entry for connected deep shaft.
+  const shaftFootprints = [hutOrigin, ...stairSteps, bottom];
+  const extent = summarizeVisitedExtent(shaftFootprints, { dimension: "overworld" });
+  assert.ok(extent !== null);
+  assert.deepEqual(extent.deepest, bottom);
+  assert.deepEqual(extent.deepestEntry, {
+    position: { x: -94, y: 60, z: -54 },
+    horizontalDistance: 10,
+  });
+  const extentText = formatVisitedExtentSummary(extent);
+  assert.match(extentText, /deepest y=-61 @\(-126,-61,-116\), entry @\(-94,60,-54\) 10m\)/);
+
+  // 2. queryDeepestFootprints + spatial.query(mode="deepest") retain connected shaft bottom (h=67.3m > 64m)
+  // because its upper entry (-93, 64? -> y > 70 - 8 = 62 -> add mouth at (-93, 63, -54)) is 8m <= 64m from live feet,
+  // while excluding isolatedFarDeep (no nearby upper entry).
+  const mouthAtSurface: MinecraftFootprintFact = {
+    dimension: "overworld",
+    position: { x: -93, y: 63, z: -54 },
+    visitedAt: 199,
+    stale: true,
+    fromPriorSession: true,
+  };
+  const allFootprints = [hutOrigin, mouthAtSurface, ...stairSteps, bottom, isolatedFarDeep];
+  const center = { x: -100.5, y: 70, z: -53.5 };
+  const deepMatches = queryDeepestFootprints(allFootprints, {
+    dimension: "overworld",
+    center,
+    maxHorizontalDistance: 64,
+    limit: 3,
+  });
+  assert.ok(deepMatches.points.length >= 1);
+  assert.deepEqual(deepMatches.points[0]!.position, { x: -126, y: -61, z: -116 });
+  assert.deepEqual(deepMatches.points[0]!.upperEntry, {
+    position: { x: -93, y: 63, z: -54 },
+    horizontalDistance: 8,
+  });
+  assert.ok(
+    deepMatches.points.every((p) => p.position.x !== 80),
+    "isolated far point without nearby upper entry must stay excluded"
+  );
+
+  const baseBody = createCapabilityBody({
+    position: { x: -100.5, y: 70, z: -53.5 },
+    blockAt: (_x, y) => (y <= -62 || y === 63 || y === 69 ? "stone" : "air"),
+  });
+  const caps = createMinecraftCapabilities({
+    body: {
+      ...baseBody,
+      readFootprints: () => allFootprints,
+    },
+    worldGeneration: "generation-1",
+  });
+  const spatialDeepest = await caps.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+  assert.equal(spatialDeepest.status, "completed");
+  assert.match(
+    spatialDeepest.summary,
+    /\(-126,-61,-116\) y=-61 h=66\.9m entry=@\(-93,63,-54\)\(8m\) \[dry_solid\] \(prior_session\)/
+  );
+});
+
+test("formatSpatialMemoryFreshnessNote distinguishes routable restored voxel corridors from strict stale mode", () => {
+  for (const tc of [
+    {
+      label: "default routable restored voxel map",
+      input: { restoredVoxelBaseline: true, hasRestoredFacts: true, staleRestoredEvidence: false },
+      expected:
+        "restored voxel corridors remain routable via move.travel_to (verified live along route; prior-session anchors may have changed while offline); ",
+    },
+    {
+      label: "default restored anchors without voxel baseline",
+      input: { restoredVoxelBaseline: false, hasRestoredFacts: true },
+      expected: "prior-session anchors may have changed while offline; ",
+    },
+    {
+      label: "fresh current-session memory only",
+      input: { restoredVoxelBaseline: false, hasRestoredFacts: false, staleRestoredEvidence: false },
+      expected: "",
+    },
+    {
+      label: "strict staleRestoredEvidence=true",
+      input: { restoredVoxelBaseline: true, hasRestoredFacts: false, staleRestoredEvidence: true },
+      expected: "remembered/restored facts may be stale until re-observed; ",
+    },
+  ] as const) {
+    assert.equal(formatSpatialMemoryFreshnessNote(tc.input), tc.expected, tc.label);
+  }
 });
