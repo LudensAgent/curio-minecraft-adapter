@@ -2750,6 +2750,8 @@ export async function gather(
   const actions: ReturnType<typeof actionRef>[] = [];
   const diagnostics: string[] = [];
   const minedCells: MinecraftBlockPosition[] = [];
+  let failedDropPickups = 0;
+  let lastPickupStopReason: string | null = null;
 
   function finish(
     status: MinecraftCapabilityStatus,
@@ -2760,6 +2762,13 @@ export async function gather(
   ): MinecraftGatherResult {
     const afterInv = after === null ? null : inventoryCounts(after);
     const collectedItems = diffPositiveInventory(beforeInv, afterInv);
+    if (
+      minedCells.length > 0 && failedDropPickups > 0 &&
+      beforeInv !== null && afterInv !== null && Object.keys(collectedItems).length === 0
+    ) {
+      diagnostics.push(`${failedDropPickups} observed drop(s) could not be reached for pickup (${lastPickupStopReason})`);
+      summary += `; ${failedDropPickups} nearby drop(s) not collected (${lastPickupStopReason})`;
+    }
     return Object.freeze({
       ...capabilityResultBase(context, {
         status,
@@ -3184,6 +3193,10 @@ export async function gather(
               confirmMs: 1_500,
               ...(request.signal === undefined ? {} : { signal: request.signal }),
             });
+            if (picked.status !== "completed") {
+              failedDropPickups += 1;
+              lastPickupStopReason = picked.stopReason ?? picked.status;
+            }
             for (const act of picked.actions) actions.push(act);
             lastSnap = deps.body.captureSnapshot();
             if (picked.stopReason === "inventory_full") {

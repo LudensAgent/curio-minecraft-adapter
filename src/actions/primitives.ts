@@ -1771,10 +1771,12 @@ export async function executeWalkWaypoints(
 
   function holdJump(held: boolean): void {
     if (jumpHeld === held) return;
+    if (held && !lease.keys.includes("jump")) {
+      lease = execution.acquireControls(["jump"], lease);
+    } else {
+      execution.runSdk(() => bot.setControlState?.("jump", held));
+    }
     jumpHeld = held;
-    execution.runSdk(() => {
-      bot.setControlState?.("jump", held);
-    });
   }
 
   function holdSneak(held: boolean): void {
@@ -2184,14 +2186,6 @@ export async function executeWalkWaypoints(
         bot.setControlState?.("back", false);
       } catch {
         // Retry the back release without interrupting forward lease cleanup.
-      }
-    }
-    if (jumpHeld) {
-      jumpHeld = false;
-      try {
-        bot.setControlState?.("jump", false);
-      } catch {
-        // Best-effort cleanup of the jump pulse before releasing forward lease.
       }
     }
     lease.release();
@@ -2676,6 +2670,31 @@ function checkPlaceFaceVisibility(
     : { visible: false, reason: "occluded", occluder: firstOccluder };
 }
 
+function readNearbyDropEntities(bot: MinecraftActionBotView, center: MinecraftActionVec3) {
+  const entities = isRecord(bot.entities) ? Object.values(bot.entities) : [];
+  return entities.flatMap((entity) => {
+    if (!isRecord(entity) || typeof entity.id !== "number" || !Number.isInteger(entity.id)) return [];
+    const position = vec3Of(entity.position);
+    if (position === null || distance(position, center) > 3) return [];
+
+    let stack: { name: string; count: number } | null = null;
+    if (typeof entity.getDroppedItem === "function") {
+      try {
+        const dropped: unknown = entity.getDroppedItem();
+        if (isRecord(dropped) && typeof dropped.name === "string" && dropped.name.length > 0) {
+          const count = finiteNumber(dropped.count);
+          if (count !== null && count > 0) stack = { name: dropped.name, count };
+        }
+      } catch {
+        // The entity can arrive before its item metadata in Mineflayer.
+      }
+    }
+    return stack !== null || entity.name === "item" || entity.type === "item"
+      ? [{ entityId: entity.id, position, stack }]
+      : [];
+  });
+}
+
 export async function executeMineCell(
   execution: MinecraftActionExecution,
   request: MinecraftMineCellActionRequest
@@ -2857,6 +2876,10 @@ export async function executeMineCell(
     });
   }
 
+  const center = blockCenter(position);
+  const preDigItemEntityIds: ReadonlySet<number> = new Set(
+    readNearbyDropEntities(bot, center).map(({ entityId }) => entityId)
+  );
   try {
     execution.checkContext();
     // `bot.dig(block, true)` handles smooth head aim to the target face;
@@ -2980,7 +3003,7 @@ export async function executeMineCell(
       ? "target_postcondition_unmet"
       : interrupted ?? (sdkError === null ? "target_unchanged" : "sdk_error");
   let noDropNote = "";
-  let harvestEffect: MinecraftActionOutcome["observedEffects"][number] | null = null;
+  let dropEffect: MinecraftActionOutcome["observedEffects"][number] | null = null;
   if (removed && isRecord(before.block) && typeof before.block.canHarvest === "function") {
     const heldAfter = handReadback(bot);
     const heldItem = heldAfter.known ? heldAfter.item : null;
@@ -3034,7 +3057,7 @@ export async function executeMineCell(
                 .join(", ")} — pass tool: { item, inventorySlot } to block.mine or call item.equip first`
             : "";
         noDropNote = ` (broke with ${toolLabel}; no item drop — requires proper pickaxe/tool tier to harvest${toolHint})`;
-        harvestEffect = Object.freeze({
+        dropEffect = Object.freeze({
           kind: "block.harvest",
           target: cellKey(position),
           observed: Object.freeze({
@@ -3056,6 +3079,41 @@ export async function executeMineCell(
       }
     } catch {
       // Ignore if transport block does not implement canHarvest cleanly.
+    }
+  }
+  let dropNote = "";
+  const feetPos = removed && noDropNote === "" ? selfPosition(bot) : null;
+  if (feetPos !== null) {
+    const nearby = readNearbyDropEntities(bot, center).map((drop) => ({
+      ...drop,
+      distance: distance(feetPos, drop.position),
+    }));
+    const spawned = nearby.filter(({ entityId }) => !preDigItemEntityIds.has(entityId));
+    const candidates = spawned.length > 0 ? spawned : nearby.filter((drop) =>
+      distance(drop.position, center) <= 1.75 && drop.distance >= 1.5
+    );
+    const round2 = (value: number) => Math.round(value * 100) / 100;
+    const drops = candidates.sort((left, right) => left.distance - right.distance)
+      .slice(0, 3)
+      .map(({ entityId, stack, position, distance }) => Object.freeze({
+        entityId,
+        item: stack?.name ?? null,
+        count: stack?.count ?? null,
+        position: Object.freeze({ x: round2(position.x), y: round2(position.y), z: round2(position.z) }),
+        distance: round2(distance),
+      }));
+    const nearest = drops[0];
+    if (nearest !== undefined) {
+      dropEffect = readbackEffect(execution, "block.nearby_drops", cellKey(position),
+        Object.freeze({ drops: Object.freeze(drops) }));
+      const label = nearest.item === null ? "item" : `${nearest.item} x${nearest.count}`;
+      const { x, y, z } = nearest.position;
+      dropNote = ` (nearby drop observed: ${label} entityId=${nearest.entityId} at (${x},${y},${z}), ${nearest.distance}m away; block.mine does not move to collect drops)`;
+    } else {
+      const mineDistance = distance(feetPos, center);
+      if (mineDistance >= 2.25 && beforeName !== "fire" && beforeName !== "soul_fire" && beforeName !== "bubble_column") {
+        dropNote = ` (mined from ${Math.round(mineDistance * 10) / 10}m away; block.mine only removes the block and does not move to collect drops)`;
+      }
     }
   }
   let exposedFluidNote = "";
@@ -3105,9 +3163,9 @@ export async function executeMineCell(
     }
   }
   const finalObservedEffects =
-    harvestEffect === null
+    dropEffect === null
       ? observedEffects
-      : Object.freeze([...observedEffects, harvestEffect]);
+      : Object.freeze([...observedEffects, dropEffect]);
   return Object.freeze({
     status,
     sdkOutcome,
@@ -3127,7 +3185,7 @@ export async function executeMineCell(
       `readback:${execution.actionId}:target_after`,
     ]),
     summary: removed
-      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}${exposedFluidNote}`
+      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}${exposedFluidNote}${dropNote}`
       : changed
         ? `mine_cell changed ${cellKey(position)} from ${beforeName} to ${afterName ?? "unknown"}, which is not the requested removal`
         : `mine_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}`,
