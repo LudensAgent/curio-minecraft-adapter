@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { Vec3 } from "vec3";
 
 import {
   block,
@@ -7,6 +9,7 @@ import {
   createActionTransport,
   methods,
   startActionAdapter,
+  type FakeBlock,
 } from "./fixtures/action-owner.ts";
 
 const TARGET = { x: 2, y: 63, z: 0 };
@@ -355,6 +358,149 @@ test("place_cell reports equip and placement failures as failures, not success",
     assert.equal(result.effectsKnown, false);
     await adapter.shutdown();
   });
+});
+
+test("pillar_step aims at the support face before each jump and places above it", async (t) => {
+  const feet = { x: 219, y: 76, z: -158 };
+  const stance = { x: 219.5, y: 76, z: -157.2 };
+  for (const scenario of [
+    { name: "off-center aim and Mineflayer placement at full clearance" },
+    { name: "angular look and placeBlock on a legacy transport", legacy: true },
+    { name: "a transport exposes only the placement-with-options method", optionsOnly: true },
+    { name: "a low jump starts descending while the feet still clear the target", finalY: 77.02 },
+    { name: "a low jump holds 1.05 blocks of clearance for 80 ms", finalY: 77.05, earliestMs: 140 },
+    { name: "the first descending sample already overlaps the target", finalY: 76.98, missedWindow: true,
+      timeoutMs: 300, status: "cancelled", reason: "timeout" },
+    { name: "two server refusals followed by a confirmed placement", refusals: 2, attempts: 3 },
+    { name: "a third server refusal exhausts the step", refusals: 3, attempts: 3, status: "failed", reason: "sdk_error" },
+    { name: "SDK returns without a block update", unchanged: true, attempts: 3, status: "failed", reason: "place_unconfirmed" },
+    { name: "cancellation after a refusal stops the next attempt", refusals: 1, cancel: true, status: "cancelled", reason: "aborted" },
+    { name: "the action deadline expires before retry", refusals: 1, timeoutMs: 300, status: "cancelled", reason: "timeout" },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+      const transport = createActionTransport({
+        position: stance,
+        blocks: [
+          block("stone", { ...feet, y: 75 }),
+          block("air", feet, { boundingBox: "empty" }),
+          block("air", { ...feet, y: 78 }, { boundingBox: "empty" }),
+        ],
+        items: [{ name: "cobblestone", count: 3, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport, { now: () => Date.now() });
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      bot.placeChangesBlock = !scenario.unchanged;
+      const controller = new AbortController();
+      if (!scenario.legacy) {
+        Object.assign(bot, {
+          async lookAt(point: Vec3, force?: boolean) {
+            await new Promise<void>(resolve => setTimeout(resolve, 30));
+            bot.calls.push({ method: "lookAt", args: [point, force] });
+          },
+        });
+      }
+      let jumpAt = 0;
+      const setControl = bot.setControlState.bind(bot);
+      bot.setControlState = (key, pressed) => {
+        setControl(key, pressed);
+        if (key === "jump") {
+          bot.entity.onGround = !pressed;
+          if (pressed) jumpAt = Date.now();
+          const landedY = bot.getBlock(feet)?.name === "cobblestone" ? 77 : 76;
+          bot.setPosition(stance.x, pressed ? 76.42 : landedY, stance.z);
+        }
+      };
+      const place = bot.placeBlock.bind(bot);
+      let refusals = scenario.refusals ?? 0;
+      const send = async (reference: FakeBlock, face: FakeBlock["position"], options?: Record<string, unknown>) => {
+        bot.calls.push({
+          method: "send",
+          args: [reference.position, face, options, bot.getPosition().y, Date.now() - jumpAt],
+        });
+        if (refusals > 0) {
+          refusals--;
+          if (scenario.cancel) setTimeout(() => controller.abort(), 15);
+          throw new Error("Server refused to place cobblestone at (219, 76, -158): the block is still air");
+        }
+        return place(reference, face);
+      };
+      if (scenario.legacy) bot.placeBlock = (reference, face) => send(reference, face);
+      else Object.assign(bot, { _placeBlockWithOptions: send });
+      if (scenario.optionsOnly) Object.assign(bot, { placeBlock: undefined });
+
+      const timeoutMs = scenario.timeoutMs ?? 3_000;
+      const finalY = scenario.finalY ?? 77.12;
+      const earliestMs = scenario.earliestMs ?? 105;
+      let settled = false;
+      const action = adapter.actions.pillarStep!({ item: "cobblestone", timeoutMs, signal: controller.signal })
+        .finally(() => { settled = true; });
+      for (let elapsed = 0; !settled && elapsed <= timeoutMs; elapsed += 15) {
+        await nextTurn();
+        if (bot.getControlState("jump")) {
+          const age = Date.now() + 15 - jumpAt;
+          if (age === 60) bot.setPosition(stance.x, 77.05, stance.z);
+          if (age === 105) bot.setPosition(stance.x, finalY, stance.z);
+        }
+        t.mock.timers.tick(15);
+      }
+
+      const result = await action;
+      assert.equal(result.status, scenario.status ?? "completed", result.summary);
+      assert.equal(result.stopReason, scenario.reason ?? null, result.summary);
+      assert.equal(result.observedOutcome, scenario.reason ? "not_observed" : "confirmed");
+      assert.equal(bot.getBlock(feet)?.name, scenario.reason ? "air" : "cobblestone");
+      assert.equal(bot.heldItem?.count, scenario.reason ? 3 : 2);
+      assert.equal(bot.getControlState("jump"), false);
+      if (scenario.reason === "sdk_error") assert.match(result.summary, /the block is still air/);
+      if (scenario.missedWindow) assert.equal(result.sdkOutcome, "not_invoked");
+      const calls = bot.calls.filter(({ method, args }) =>
+        method === "lookAt" || method === "look" || method === "send" ||
+        (method === "setControlState" && args[0] === "jump" && args[1] === true)
+      );
+      const attempt = [scenario.legacy ? "look" : "lookAt", "setControlState"];
+      if (!scenario.missedWindow) attempt.push("send");
+      assert.deepEqual(
+        calls.map(call => call.method),
+        Array.from({ length: scenario.attempts ?? 1 }, () => attempt).flat()
+      );
+      for (const { method, args } of calls) {
+        if (method === "lookAt") {
+          assert.deepEqual(args, [new Vec3(219.5, 76, -157.5), true]);
+        } else if (method === "look") {
+          const [yaw, pitch, force] = args;
+          assert.ok(typeof yaw === "number" && Math.abs(yaw) < 1e-9);
+          assert.ok(typeof pitch === "number" && Math.abs(pitch + 1.38768551) < 1e-8);
+          assert.equal(force, true);
+        } else if (method === "send") {
+          const [support, face, options, height, elapsed] = args;
+          assert.deepEqual(support, { ...feet, y: 75 });
+          assert.deepEqual(face, new Vec3(0, 1, 0));
+          assert.deepEqual(options, scenario.legacy ? undefined : { swingArm: "right", forceLook: "ignore" });
+          assert.equal(height, finalY);
+          assert.ok(
+            typeof elapsed === "number" && elapsed >= earliestMs && elapsed < earliestMs + 15,
+            `sent ${elapsed} ms after takeoff`
+          );
+        }
+      }
+    });
+  }
+});
+
+test("pillar_step rejects a transport without either placement method before jumping", async (t) => {
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  Object.assign(bot, { placeBlock: undefined });
+  const result = await adapter.actions.pillarStep!({ item: "cobblestone" });
+  assert.equal(result.status, "rejected");
+  assert.equal(result.stopReason, "unsupported");
+  assert.equal(result.startedAt, null);
+  assert.equal(bot.getControlState("jump"), false);
 });
 
 test("pillar_step rejects adjacent corner ceiling overhang before jumping", async () => {

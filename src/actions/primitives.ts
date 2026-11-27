@@ -3,7 +3,7 @@
  *
  * Each primitive validates its own bounded inputs, performs exactly one
  * caller-specified operation, and returns structured observations. It never
- * chooses a target, tool, item or route, and it never retries automatically.
+ * chooses a target, tool, item or route.
  */
 
 import { Vec3 } from "vec3";
@@ -3669,7 +3669,10 @@ export async function executePillarStep(
   validateInventorySlot(request.inventorySlot);
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
   const { bot } = execution;
-  if (typeof bot.placeBlock !== "function" || typeof bot.setControlState !== "function") {
+  if (
+    (typeof bot._placeBlockWithOptions !== "function" && typeof bot.placeBlock !== "function") ||
+    typeof bot.setControlState !== "function"
+  ) {
     reject("unsupported", "the transport does not support jumping and placing blocks");
   }
   const start = selfPosition(bot);
@@ -3769,23 +3772,15 @@ export async function executePillarStep(
   let maxObservedY = start.y;
   let after = readBlock(bot, feet);
   let end = selfPosition(bot);
-  const lease = execution.acquireControls(["jump"]);
+  let release: MinecraftActionOutcome["controlState"] = null;
+  const supportTopCenter = new Vec3(support.x + 0.5, support.y + 1, support.z + 0.5);
+  const lowApexY = feet.y + 1.03;
   try {
-    execution.checkContext();
-    // Look straight down toward the support surface before jumping.
-    const currentRot = selfRotation(bot);
-    if (typeof bot.look === "function") {
-      await execution.runSdk(() =>
-        Promise.resolve(bot.look?.(currentRot?.yaw ?? 0, -Math.PI / 2, true))
-      ).catch(() => undefined);
-    }
-    // Retry up to twice inside this single pillar step: if the first placement
-    // packet collides with the player's hitbox or times out in 450ms, land and
-    // try one clean jump before reporting failure.
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    // Retry the same cell only after landing and checking for a late placement.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       execution.checkContext();
       if (attempt > 0) {
-        await waitForGround(execution, 800);
+        if (!(await waitForGround(execution, 800))) break;
         const curPos = selfPosition(bot);
         const curFeet = readBlock(bot, feet);
         if (
@@ -3801,7 +3796,6 @@ export async function executePillarStep(
       }
       const supportNow = readBlock(bot, support);
       if (supportNow.status !== "observed" || !isSolid(supportNow.block)) {
-        lease.release();
         return Object.freeze({
           status: "failed",
           sdkOutcome: "returned",
@@ -3815,32 +3809,63 @@ export async function executePillarStep(
           summary: `pillar_step support at ${cellKey(support)} became invalid before placement`,
         });
       }
-      bot.setControlState("jump", true);
+      await raceWithSignal(async () => {
+        if (typeof bot.lookAt === "function") {
+          return execution.runSdk(() => bot.lookAt?.(supportTopCenter, true));
+        }
+        if (typeof bot.look === "function") {
+          const pos = selfPosition(bot) ?? start;
+          const dx = supportTopCenter.x - pos.x;
+          const dz = supportTopCenter.z - pos.z;
+          const yaw = Math.atan2(-dx, -dz);
+          const pitch = Math.atan2(supportTopCenter.y - (pos.y + 1.62), Math.hypot(dx, dz));
+          return execution.runSdk(() => bot.look?.(yaw, pitch, true));
+        }
+      }, execution.signal);
+      execution.checkContext();
+      ensureNotAborted(execution);
+      const lease = execution.acquireControls(["jump"]);
       try {
-        const jumpDeadline = execution.now() + 850;
+        const jumpDeadline = Math.min(execution.deadline, execution.now() + 850);
         let apexReached = false;
+        let attemptMaxY = start.y;
+        let clearanceSince: number | null = null;
         while (execution.now() < jumpDeadline) {
           execution.checkContext();
           const pos = selfPosition(bot);
-          if (pos !== null && pos.y > maxObservedY) maxObservedY = pos.y;
-          // Wait until feet strictly clear the target cell top (feet.y + 1.0)
-          // so the server does not reject placement for body overlap.
-          if (pos !== null && pos.y >= feet.y + 1.03) {
-            apexReached = true;
-            apexReachedAny = true;
-            break;
+          if (pos !== null) {
+            attemptMaxY = Math.max(attemptMaxY, pos.y);
+            clearanceSince = pos.y >= lowApexY ? (clearanceSince ?? execution.now()) : null;
+            // Prefer full clearance on ascent. A lower jump can still place as
+            // it turns or holds above the target, while the body is clear.
+            if (
+              pos.y >= feet.y + 1.12 ||
+              (attemptMaxY >= lowApexY && pos.y >= feet.y + 1 && pos.y < attemptMaxY - 0.005) ||
+              (clearanceSince !== null && execution.now() - clearanceSince >= 80)
+            ) {
+              apexReached = true;
+              apexReachedAny = true;
+              break;
+            }
           }
           await execution.sleep(15);
         }
+        maxObservedY = Math.max(maxObservedY, attemptMaxY);
         if (apexReached) {
-          const placePromise = execution.runSdk(() =>
-            Promise.resolve(bot.placeBlock?.(supportNow.block, new Vec3(0, 1, 0)))
+          const face = new Vec3(0, 1, 0);
+          const placePromise = raceWithSignal(
+            async () => execution.runSdk(() => typeof bot._placeBlockWithOptions === "function"
+              ? bot._placeBlockWithOptions(supportNow.block, face, { swingArm: "right", forceLook: "ignore" })
+              : bot.placeBlock?.(supportNow.block, face)),
+            execution.signal,
+            () => { placeInvoked = true; }
           );
-          placeInvoked = true;
+          // Prevent unhandled rejection if attemptTimer wins the race and placePromise rejects later.
+          placePromise.catch(() => undefined);
           let attemptTimer: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
-              raceWithSignal(() => placePromise, execution.signal, () => {}),
+              placePromise,
               new Promise<void>((resolve) => {
                 attemptTimer = setTimeout(resolve, 450);
               }),
@@ -3855,7 +3880,7 @@ export async function executePillarStep(
           }
         }
       } finally {
-        bot.setControlState?.("jump", false);
+        release = lease.release();
       }
       await waitForCondition(
         execution,
@@ -3883,12 +3908,9 @@ export async function executePillarStep(
     } else {
       sdkError = error;
     }
-  } finally {
-    lease.release();
   }
-  const release = lease.release();
 
-  if (interrupted === null && !apexReachedAny) {
+  if (interrupted === null && sdkError === null && !apexReachedAny) {
     const nearbyCeilingCells: string[] = [];
     const seenCells = new Set([cellKey(headroom)]);
     for (const dx of [-0.45, 0.45]) {
@@ -3983,7 +4005,7 @@ export async function executePillarStep(
     : interrupted ?? (changed ? "pillar_not_ascended" : sdkError !== null ? "sdk_error" : "place_unconfirmed");
   return Object.freeze({
     status,
-    sdkOutcome: placeInvoked ? (sdkError !== null ? "threw" : "returned") : "not_invoked",
+    sdkOutcome: sdkError !== null ? "threw" : placeInvoked ? "returned" : "not_invoked",
     observedOutcome: completed ? "confirmed" : "not_observed",
     stopReason,
     expectedEffects,

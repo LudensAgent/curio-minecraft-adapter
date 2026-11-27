@@ -6,6 +6,8 @@
  * package.
  */
 
+import type { Vec3 } from "vec3";
+
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftControlKey } from "./types.ts";
 
@@ -64,6 +66,7 @@ export interface MinecraftActionBotView {
   blockAt?(position: MinecraftBlockPosition): unknown;
   blockAtCursor?(maxDistance?: number): unknown;
   look?(yaw: number, pitch: number, force?: boolean): Promise<void> | void;
+  lookAt?(point: Vec3, force?: boolean): Promise<void> | void;
   waitForTicks?(ticks: number): Promise<void>;
   setControlState?(key: MinecraftControlKey, state: boolean): void;
   getControlState?(key: MinecraftControlKey): boolean | undefined;
@@ -72,6 +75,11 @@ export interface MinecraftActionBotView {
   dig?(block: unknown, forceLook?: boolean): Promise<void> | void;
   stopDigging?(): void;
   placeBlock?(reference: unknown, face: MinecraftActionVec3): Promise<void> | void;
+  _placeBlockWithOptions?(
+    referenceBlock: unknown,
+    faceVector: Vec3,
+    options: Record<string, unknown>
+  ): Promise<void> | void;
   activateBlock?(block: unknown): Promise<void> | void;
   activateEntity?(entity: unknown): Promise<void> | void;
   activateItem?(offHand?: boolean): void;
