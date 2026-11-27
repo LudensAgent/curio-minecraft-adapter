@@ -2032,6 +2032,40 @@ test("item.merge rejects destination_full and no_matching_sources cleanly before
   await adapter.shutdown();
 });
 
+test("item.merge matches destination and sources by identity even when item.count is passed", async () => {
+  const { adapter, bot } = await setup({
+    items: [
+      item("gold_ingot", 1, 16, 266),
+      item("gold_ingot", 1, 22, 266),
+      item("gold_ingot", 1, 26, 266),
+      item("copper_ingot", 1, 18, 267),
+    ],
+  });
+
+  const merged = await adapter.actions.merge({
+    sources: [
+      { namespace: "player", slot: 22 },
+      { namespace: "player", slot: 26 },
+    ],
+    destination: { namespace: "player", slot: 16 },
+    item: { name: "gold_ingot", count: 3 },
+  });
+  assert.equal(merged.status, "completed");
+  assert.equal(bot.inventory.slots[16]?.count, 3);
+  assert.equal(bot.inventory.slots[22], null);
+  assert.equal(bot.inventory.slots[26], null);
+
+  const mismatch = await adapter.actions.merge({
+    sources: [{ namespace: "player", slot: 16 }],
+    destination: { namespace: "player", slot: 18 },
+    item: { name: "gold_ingot", count: 3 },
+  });
+  assert.equal(mismatch.status, "rejected");
+  assert.equal(mismatch.stopReason, "destination_mismatch");
+
+  await adapter.shutdown();
+});
+
 test("item.toss reports terminal slot_refilled/failed on synced refill instead of leaking unknown, and keeps genuine sync/cursor failures unknown", async (t) => {
   await t.test("synced ground-drop refill returns failed + slot_refilled with factual slot summary and no fake consumption", async () => {
     const { adapter, bot } = await setup({

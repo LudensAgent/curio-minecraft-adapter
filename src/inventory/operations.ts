@@ -1264,6 +1264,7 @@ export async function executeMerge(
       context,
     });
   }
+  const { count: _ignoredMergeCount, ...mergeIdentity } = request.item;
   const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
   let destinationIndex: number;
   let destination: MinecraftObservedItem | null;
@@ -1277,7 +1278,7 @@ export async function executeMerge(
     if (resolvedDestItem === undefined) {
       reject("destination_slot_unreadable", "the destination cannot be read");
     }
-    if (resolvedDestItem !== null && !itemMatchesConstraint(resolvedDestItem, request.item)) {
+    if (resolvedDestItem !== null && !itemMatchesConstraint(resolvedDestItem, mergeIdentity)) {
       reject("destination_mismatch", "the destination does not hold the requested identity");
     }
     const cursor = transaction.cursor();
@@ -1293,7 +1294,7 @@ export async function executeMerge(
       const idx = transaction.resolve(sourceRef);
       if (idx === null || idx === resolvedDestination) return false;
       const item = transaction.itemAt(idx);
-      return item !== undefined && item !== null && itemMatchesConstraint(item, request.item);
+      return item !== undefined && item !== null && itemMatchesConstraint(item, mergeIdentity);
     });
     if (!hasMatchingSource) {
       reject(
@@ -1327,7 +1328,7 @@ export async function executeMerge(
       if (sourceIndex === null || sourceIndex === destinationIndex) continue;
       const source = transaction.itemAt(sourceIndex);
       if (source === undefined || source === null) continue;
-      if (!itemMatchesConstraint(source, request.item)) continue;
+      if (!itemMatchesConstraint(source, mergeIdentity)) continue;
       const count = Math.min(source.count, capacity);
       const result = await moveExact(
         transaction,
