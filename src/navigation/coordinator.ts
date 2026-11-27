@@ -16,7 +16,9 @@ import type {
   MinecraftActionResult,
   MinecraftWaypointProgress,
 } from "../actions/types.ts";
-import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type { CollisionShape } from "curio-minecraft-3d-memory";
+import { standingTargetSnapshotOptions, type MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import { blockStateOfSample } from "../spatial/ingest.ts";
 import type {
   MinecraftRouteBoundary,
   MinecraftRouteFrontierResult,
@@ -2612,332 +2614,218 @@ export function createMinecraftNavigation(
     };
   }
 
+  /** Read the nominal body and every candidate from one live capture, retaining unknown cells as gaps. */
+  function observeStandingTarget(
+    targetPosition: MinecraftNavigationVec3,
+    targetKind: "feet" | "cell",
+    startFeet?: MinecraftNavigationVec3,
+    candidates: readonly MinecraftNavigationVec3[] = []
+  ) {
+    const tx = Math.floor(targetPosition.x);
+    const ty = Math.floor(targetPosition.y);
+    const tz = Math.floor(targetPosition.z);
+    const stance = targetKind === "feet" ? targetPosition : vec(tx + 0.5, targetPosition.y, tz + 0.5);
+    const columns = standingFootprintCells(stance);
+    const bodyTop = Math.ceil(stance.y + 1.8 - 1e-6) - 1;
+    const floors = columns.map(({ x, z }) => vec(x, ty - 1, z));
+    const bodyCells = columns.flatMap(({ x, z }) =>
+      Array.from({ length: bodyTop - ty + 1 }, (_, i) => vec(x, ty + i, z))
+    );
+    const aboveHead = vec(tx, ty + 2, tz);
+    const startHead = startFeet !== undefined && ty > Math.floor(startFeet.y)
+      ? vec(Math.floor(startFeet.x), Math.floor(startFeet.y) + 2, Math.floor(startFeet.z))
+      : null;
+    const cells = [
+      ...bodyCells, ...floors, aboveHead, ...(startHead === null ? [] : [startHead]),
+      ...candidates.flatMap(({ x, y, z }) =>
+        [-1, 0, 1].map(dy => vec(Math.floor(x), y + dy, Math.floor(z)))
+      ),
+    ];
+    const sampleCells = [...new Map(cells.map(cell => [formatCell(cell), cell])).values()];
+    let snapshot: MinecraftObservationSnapshot;
+    try {
+      snapshot = body.captureSnapshot(standingTargetSnapshotOptions(sampleCells));
+    } catch {
+      return null;
+    }
+    const blocks = new Map<string, { name: string; liquid: boolean; shape: CollisionShape }>();
+    const unresolvedShapes = new Map<string, string>();
+    for (const observation of snapshot.observations) {
+      if (observation.status !== "observed" || observation.subject.kind !== "block" ||
+          (observation.origin !== "local_sensor" && observation.origin !== "current_view")) continue;
+      const cell = observation.subject.position;
+      const sample = blockStateOfSample(observation, cell);
+      if (sample === null) continue;
+      const liquid = /^(?:minecraft:)?(?:water|lava|bubble_column)$/.test(sample.state.name);
+      const key = formatCell(cell);
+      if (!sample.stateComplete && !liquid) {
+        unresolvedShapes.set(key, sample.state.name);
+        continue;
+      }
+      const resolution = minecraftCollisionShapeProvider.resolve(sample.state, cell, {
+        cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
+      });
+      if (resolution.kind === "shape") {
+        blocks.set(key, { name: sample.state.name, liquid, shape: resolution.shape });
+      } else {
+        unresolvedShapes.set(key, sample.state.name);
+      }
+    }
+
+    function intersectsFootprint(
+      feet: MinecraftNavigationVec3,
+      cell: MinecraftNavigationVec3,
+      box: { minX: number; maxX: number; minZ: number; maxZ: number }
+    ) {
+      return cell.x + box.maxX > feet.x - 0.3 + 1e-6 && cell.x + box.minX < feet.x + 0.3 - 1e-6 &&
+        cell.z + box.maxZ > feet.z - 0.3 + 1e-6 && cell.z + box.minZ < feet.z + 0.3 - 1e-6;
+    }
+
+    function obstructs(feet: MinecraftNavigationVec3, cell: MinecraftNavigationVec3, verticalTolerance = 0) {
+      const block = blocks.get(formatCell(cell));
+      return block?.liquid || block?.shape.boxes.some(box =>
+        box.maxY > 0.0625 && cell.y + box.maxY > feet.y + verticalTolerance + 1e-6 &&
+        cell.y + box.minY < feet.y + 1.8 - verticalTolerance - 1e-6 && intersectsFootprint(feet, cell, box)
+      );
+    }
+
+    function supports(feet: MinecraftNavigationVec3, cell: MinecraftNavigationVec3, verticalTolerance = 0) {
+      const block = blocks.get(formatCell(cell));
+      return block !== undefined && !block.liquid && block.shape.supportFaces.some(face =>
+        Math.abs(cell.y + face.top - feet.y) <= verticalTolerance + 1e-6 && intersectsFootprint(feet, cell, face)
+      );
+    }
+
+    function standableAt(feet: MinecraftNavigationVec3) {
+      const x = Math.floor(feet.x);
+      const z = Math.floor(feet.z);
+      const floor = vec(x, feet.y - 1, z);
+      const foot = vec(x, feet.y, z);
+      const head = vec(x, feet.y + 1, z);
+      if (![floor, foot, head].every(cell => blocks.has(formatCell(cell)))) return null;
+      if (supports(feet, floor) && !obstructs(feet, floor) && !obstructs(feet, foot) && !obstructs(feet, head)) return true;
+      // A slab or projecting support may admit fractional feet in the same arrival cell.
+      const raisedSurface = [floor, foot].some(cell => blocks.get(formatCell(cell))!.shape.supportFaces.some(face =>
+        cell.y + face.top > feet.y && cell.y + face.top < feet.y + 1 && intersectsFootprint(feet, cell, face)
+      ));
+      return raisedSurface ? null : false;
+    }
+
+    function diagnose(reportUnobserved: boolean, requireComplete: boolean) {
+      const floor = floors[0]!;
+      const missing = [...bodyCells, floor].find(cell => !blocks.has(formatCell(cell)));
+      if (requireComplete && missing !== undefined) return null;
+      const verticalTolerance = requireComplete ? (targetKind === "feet" ? 0.05 : 0.01) : 0;
+      const blocked = bodyCells.find(cell => obstructs(stance, cell, verticalTolerance));
+      if (blocked !== undefined) {
+        const name = blocks.get(formatCell(blocked))!.name;
+        if (blocked.x !== tx || blocked.z !== tz) {
+          return `TARGET_FEET_WALL_OVERLAP: feet (${round2(stance.x)},${round2(stance.y)},${round2(stance.z)}) overlaps ${name} at ${formatCell(blocked)}; cell (${tx},${ty},${tz}) is open — use target.kind="cell" or feet (${tx + 0.5},${ty},${tz + 0.5})`;
+        }
+        if (blocked.y !== ty) {
+          return `TARGET_HEADROOM_BLOCKED: ${formatCell(blocked)} is blocked by ${name}; standing feet at (${tx},${ty},${tz}) require 2 air cells`;
+        }
+        const top = vec(tx + 0.5, ty + 1, tz + 0.5);
+        if (standableAt(top)) {
+          return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${name}; to stand on top of (${tx},${ty},${tz}), target (${tx},${ty + 1},${tz})`;
+        }
+        return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${name}; standing feet require air at (${tx},${ty},${tz}) and (${tx},${ty + 1},${tz}) with solid support at (${tx},${ty - 1},${tz})`;
+      }
+      const supportCells = [...floors, ...bodyCells.filter(cell => cell.y === ty)];
+      if (supportCells.every(cell => blocks.has(formatCell(cell)) && !supports(stance, cell, verticalTolerance))) {
+        return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${blocks.get(formatCell(floor))!.name}; no solid floor beneath target feet (${tx},${ty},${tz})`;
+      }
+      if (reportUnobserved && missing !== undefined) {
+        const name = unresolvedShapes.get(formatCell(missing));
+        if (name !== undefined) return `TARGET_UNOBSERVED: standing geometry of ${name} at ${formatCell(missing)} is unknown`;
+        return `TARGET_UNOBSERVED: cell ${formatCell(missing)} required for standing at (${tx},${ty},${tz}) was not observed`;
+      }
+      // A ceiling at the start describes one movement constraint, not an impossible target.
+      if (!requireComplete && startHead !== null && startFeet !== undefined &&
+          obstructs(vec(Math.floor(startFeet.x) + 0.5, startHead.y, Math.floor(startFeet.z) + 0.5), startHead)) {
+        return `START_HEADROOM_BLOCKED: ${formatCell(startHead)} is blocked by ${blocks.get(formatCell(startHead))!.name}; climbing/jumping up from y=${Math.floor(startFeet.y)} requires air at y=${startHead.y}`;
+      }
+      return null;
+    }
+    return { standableAt, diagnose };
+  }
+
   function diagnoseStandingTargetCell(
     targetPosition: MinecraftNavigationVec3,
     startFeet?: MinecraftNavigationVec3,
     reportUnobserved = false,
-    targetKind: "feet" | "cell" = "cell"
+    targetKind: "feet" | "cell" = "cell",
+    requireComplete = false
   ): string | null {
-    const tx = Math.floor(targetPosition.x);
-    const ty = Math.floor(targetPosition.y);
-    const tz = Math.floor(targetPosition.z);
-    const feetCell = { x: tx, y: ty, z: tz };
-    const headCell = { x: tx, y: ty + 1, z: tz };
-    const aboveHeadCell = { x: tx, y: ty + 2, z: tz };
-    const supportCell = { x: tx, y: ty - 1, z: tz };
-    const checkStartJumpHeadroom =
-      startFeet !== undefined && ty > Math.floor(startFeet.y);
-    const startJumpHeadCell = checkStartJumpHeadroom
-      ? {
-          x: Math.floor(startFeet!.x),
-          y: Math.floor(startFeet!.y) + 2,
-          z: Math.floor(startFeet!.z),
-        }
-      : null;
-    const minX = targetPosition.x - 0.3;
-    const maxX = targetPosition.x + 0.3;
-    const minY = targetPosition.y;
-    const maxY = targetPosition.y + 1.8;
-    const minZ = targetPosition.z - 0.3;
-    const maxZ = targetPosition.z + 0.3;
-    const overlappedNeighborCells: { x: number; y: number; z: number }[] = [];
-    if (targetKind === "feet") {
-      const minCellX = Math.floor(minX + 1e-6);
-      const maxCellX = Math.floor(maxX - 1e-6);
-      const minCellY = Math.floor(minY + 1e-6);
-      const maxCellY = Math.floor(maxY - 1e-6);
-      const minCellZ = Math.floor(minZ + 1e-6);
-      const maxCellZ = Math.floor(maxZ - 1e-6);
-      for (let nx = minCellX; nx <= maxCellX; nx += 1) {
-        for (let nz = minCellZ; nz <= maxCellZ; nz += 1) {
-          if (nx === tx && nz === tz) continue;
-          for (let ny = minCellY; ny <= maxCellY; ny += 1) {
-            overlappedNeighborCells.push({ x: nx, y: ny, z: nz });
-          }
-        }
-      }
-      overlappedNeighborCells.sort(
-        (a, b) =>
-          Math.abs(a.x - tx) +
-          Math.abs(a.z - tz) -
-          (Math.abs(b.x - tx) + Math.abs(b.z - tz))
-      );
-    }
-    const sampleCells = [
-      feetCell,
-      headCell,
-      aboveHeadCell,
-      supportCell,
-      ...(startJumpHeadCell === null ? [] : [startJumpHeadCell]),
-      ...overlappedNeighborCells,
-    ];
-    let snap: MinecraftObservationSnapshot;
-    try {
-      snap = body.captureSnapshot({
-        radius: 0,
-        maxEntities: 0,
-        sampleCells,
-      });
-    } catch {
-      return null;
-    }
-    type SampledBlock = {
-      readonly name: string;
-      readonly properties: Record<string, string>;
-    };
-    const blockAtCell = (
-      cell: { x: number; y: number; z: number }
-    ): SampledBlock | null => {
-      for (const obs of snap.observations) {
-        if (
-          obs.subject.kind === "block" &&
-          obs.subject.position.x === cell.x &&
-          obs.subject.position.y === cell.y &&
-          obs.subject.position.z === cell.z &&
-          obs.status === "observed" &&
-          obs.value !== undefined &&
-          obs.value.type === "json" &&
-          typeof obs.value.value === "object" &&
-          obs.value.value !== null &&
-          "name" in obs.value.value &&
-          typeof (obs.value.value as { name?: unknown }).name === "string"
-        ) {
-          const record = obs.value.value as {
-            name: string;
-            properties?: unknown;
-          };
-          const props: Record<string, string> = {};
-          if (
-            typeof record.properties === "object" &&
-            record.properties !== null &&
-            !Array.isArray(record.properties)
-          ) {
-            for (const [k, v] of Object.entries(record.properties)) {
-              props[k] = String(v);
-            }
-          }
-          return { name: record.name, properties: props };
-        }
-      }
-      return null;
-    };
-    const isLiquid = (name: string): boolean => {
-      const normalized = name.replace(/^minecraft:/, "");
-      return (
-        normalized === "water" ||
-        normalized === "lava" ||
-        normalized === "bubble_column"
-      );
-    };
-    const resolveStandingShape = (
-      block: SampledBlock,
-      cell: { x: number; y: number; z: number }
-    ) =>
-      minecraftCollisionShapeProvider.resolve(block, cell, {
-        cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
-      });
-    const isPassableStandingCell = (
-      block: SampledBlock,
-      cell: { x: number; y: number; z: number }
-    ): boolean => {
-      if (isLiquid(block.name)) return false;
-      const resolution = resolveStandingShape(block, cell);
-      if (resolution.kind !== "shape") return false;
-      if (resolution.shape.boxes.length === 0) return true;
-      // Centered 0.6-wide standing body spans [0.2, 0.8] on X and Z; thin
-      // wall-mounted shapes (e.g. ladder) or carpet-thin floors do not block it.
-      return resolution.shape.boxes.every(
-        (box) =>
-          box.maxY <= 0.0625 ||
-          box.maxX <= 0.2 ||
-          box.minX >= 0.8 ||
-          box.maxZ <= 0.2 ||
-          box.minZ >= 0.8
-      );
-    };
-    const feetBlock = blockAtCell(feetCell);
-    const headBlock = blockAtCell(headCell);
-    const aboveHeadBlock = blockAtCell(aboveHeadCell);
-    if (feetBlock !== null && !isPassableStandingCell(feetBlock, feetCell)) {
-      const feetShape = resolveStandingShape(feetBlock, feetCell);
-      const canStandOnTop =
-        !isLiquid(feetBlock.name) &&
-        feetShape.kind === "shape" &&
-        feetShape.shape.supportFaces.length > 0 &&
-        headBlock !== null &&
-        isPassableStandingCell(headBlock, headCell) &&
-        aboveHeadBlock !== null &&
-        isPassableStandingCell(aboveHeadBlock, aboveHeadCell);
-      if (canStandOnTop) {
-        return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${feetBlock.name}; to stand on top of (${tx},${ty},${tz}), target (${tx},${ty + 1},${tz})`;
-      }
-      return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${feetBlock.name}; standing feet require air at (${tx},${ty},${tz}) and (${tx},${ty + 1},${tz}) with solid support at (${tx},${ty - 1},${tz})`;
-    }
-    if (headBlock !== null && !isPassableStandingCell(headBlock, headCell)) {
-      return `TARGET_HEADROOM_BLOCKED: (${tx},${ty + 1},${tz}) is blocked by ${headBlock.name}; standing feet at (${tx},${ty},${tz}) require 2 air cells`;
-    }
-    const supportBlock = blockAtCell(supportCell);
-    if (
-      supportBlock !== null &&
-      (isPassableStandingCell(supportBlock, supportCell) ||
-        isLiquid(supportBlock.name))
-    ) {
-      return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${supportBlock.name}; no solid floor beneath target feet (${tx},${ty},${tz})`;
-    }
-    if (reportUnobserved && (feetBlock === null || headBlock === null || supportBlock === null)) {
-      const missingY = feetBlock === null ? ty : headBlock === null ? ty + 1 : ty - 1;
-      return `TARGET_UNOBSERVED: cell (${tx},${missingY},${tz}) required for standing at (${tx},${ty},${tz}) was not observed`;
-    }
-    for (const neighborCell of overlappedNeighborCells) {
-      const neighborBlock = blockAtCell(neighborCell);
-      if (neighborBlock === null || isLiquid(neighborBlock.name)) continue;
-      const shape = resolveStandingShape(neighborBlock, neighborCell);
-      const collides =
-        shape.kind !== "shape" ||
-        shape.shape.boxes.some(
-          (box) =>
-            neighborCell.x + box.maxX > minX + 1e-6 &&
-            neighborCell.x + box.minX < maxX - 1e-6 &&
-            neighborCell.y + box.maxY > minY + 1e-6 &&
-            neighborCell.y + box.minY < maxY - 1e-6 &&
-            neighborCell.z + box.maxZ > minZ + 1e-6 &&
-            neighborCell.z + box.minZ < maxZ - 1e-6
-        );
-      if (collides) {
-        return `TARGET_FEET_WALL_OVERLAP: feet (${round2(targetPosition.x)},${round2(targetPosition.y)},${round2(targetPosition.z)}) overlaps ${neighborBlock.name} at (${neighborCell.x},${neighborCell.y},${neighborCell.z}); cell (${tx},${ty},${tz}) is open — use target.kind="cell" or feet (${tx + 0.5},${ty},${tz + 0.5})`;
-      }
-    }
-    if (startJumpHeadCell !== null) {
-      const jumpHeadBlock = blockAtCell(startJumpHeadCell);
-      if (
-        jumpHeadBlock !== null &&
-        !isPassableStandingCell(jumpHeadBlock, startJumpHeadCell)
-      ) {
-        return `START_HEADROOM_BLOCKED: (${startJumpHeadCell.x},${startJumpHeadCell.y},${startJumpHeadCell.z}) is blocked by ${jumpHeadBlock.name}; climbing/jumping up from y=${Math.floor(startFeet!.y)} requires air at y=${startJumpHeadCell.y}`;
-      }
-    }
-    return null;
+    return observeStandingTarget(targetPosition, targetKind, startFeet)?.diagnose(reportUnobserved, requireComplete) ?? null;
   }
 
-  /**
-   * For a caller-requested `near` travel target whose exact integer cell is
-   * occupied (e.g. ground block instead of feet) or unsupported (e.g. 1-2 cells
-   * in the air), resolves a live-observed standable cell strictly within the
-   * caller's `arrival.radius` and `arrival.metric`. Never moves the target
-   * outside the caller's delegated arrival volume.
-   */
   function resolveStandableNearTarget(
-    intent: FrozenTravelIntent
-  ): MinecraftNavigationVec3 | null {
-    if (
-      intent.arrival.kind !== "near" ||
-      (intent.target.kind !== "feet" && intent.target.kind !== "cell")
-    ) {
-      return null;
-    }
-    const tx = Math.floor(intent.target.position.x);
-    const ty = Math.floor(intent.target.position.y);
-    const tz = Math.floor(intent.target.position.z);
-    const sampleCells: { x: number; y: number; z: number }[] = [];
-    for (let y = ty - 3; y <= ty + 3; y += 1) {
-      sampleCells.push({ x: tx, y, z: tz });
-    }
-    let snap: MinecraftObservationSnapshot;
-    try {
-      snap = body.captureSnapshot({
-        radius: 0,
-        maxEntities: 0,
-        sampleCells,
-      });
-    } catch {
-      return null;
-    }
-    type SampledBlock = {
-      readonly name: string;
-      readonly properties: Record<string, string>;
-    };
-    const byY = new Map<number, SampledBlock>();
-    for (const obs of snap.observations) {
-      if (
-        obs.subject.kind === "block" &&
-        obs.subject.position.x === tx &&
-        obs.subject.position.z === tz &&
-        obs.status === "observed" &&
-        obs.value !== undefined &&
-        obs.value.type === "json" &&
-        typeof obs.value.value === "object" &&
-        obs.value.value !== null &&
-        "name" in obs.value.value &&
-        typeof (obs.value.value as { name?: unknown }).name === "string"
-      ) {
-        const record = obs.value.value as { name: string; properties?: unknown };
-        const props: Record<string, string> = {};
-        if (
-          typeof record.properties === "object" &&
-          record.properties !== null &&
-          !Array.isArray(record.properties)
-        ) {
-          for (const [k, v] of Object.entries(record.properties)) {
-            props[k] = String(v);
+    intent: FrozenTravelIntent,
+    feet: MinecraftNavigationVec3,
+    precheck: boolean
+  ): { anchor: MinecraftNavigationVec3; unique: boolean } | { blocker: string } | null {
+    const { target, arrival } = intent;
+    if (arrival.kind !== "near" || target.kind === "reach-block" || (precheck && arrival.radius > 2.5)) return null;
+    const reference = target.kind === "cell"
+      ? vec(target.position.x + 0.5, target.position.y, target.position.z + 0.5)
+      : target.position;
+    const nominal = vec(Math.floor(reference.x) + 0.5, Math.floor(reference.y), Math.floor(reference.z) + 0.5);
+    const metric = arrival.metric ?? "3d";
+    const candidates: MinecraftNavigationVec3[] = [];
+    if (precheck) {
+      const extent = Math.floor(arrival.radius);
+      const vertical = metric === "horizontal" ? 2 : extent;
+      for (let dx = -extent; dx <= extent; dx++) {
+        for (let dz = -extent; dz <= extent; dz++) {
+          for (let dy = -vertical; dy <= vertical; dy++) {
+            const candidate = vec(nominal.x + dx, nominal.y + dy, nominal.z + dz);
+            if (arrivalDistance(reference, metric, candidate) <= arrival.radius) candidates.push(candidate);
           }
         }
-        byY.set(obs.subject.position.y, { name: record.name, properties: props });
+      }
+      const offColumn = (point: MinecraftNavigationVec3) => Number(point.x !== nominal.x || point.z !== nominal.z);
+      candidates.sort((a, b) => offColumn(a) - offColumn(b) ||
+        distance3d(a, nominal) - distance3d(b, nominal) || b.y - a.y);
+    } else {
+      // Preserve the bounded, post-search column retry for larger or inconclusive volumes.
+      for (const dy of [0, 1, -1, -2]) {
+        const candidate = vec(nominal.x, nominal.y + dy, nominal.z);
+        if (arrivalDistance(reference, metric, candidate) <= arrival.radius) candidates.push(candidate);
       }
     }
-    const isLiquid = (name: string): boolean => {
-      const normalized = name.replace(/^minecraft:/, "");
-      return (
-        normalized === "water" ||
-        normalized === "lava" ||
-        normalized === "bubble_column"
-      );
-    };
-    const isPassableAt = (y: number): boolean | null => {
-      const block = byY.get(y);
-      if (block === undefined) return null;
-      if (isLiquid(block.name)) return false;
-      const res = minecraftCollisionShapeProvider.resolve(
-        block,
-        { x: tx, y, z: tz },
-        { cell: (x, cy, z) => ({ pos: { x, y: cy, z }, kind: "unobserved" }) }
-      );
-      if (res.kind !== "shape") return false;
-      if (res.shape.boxes.length === 0) return true;
-      return res.shape.boxes.every(
-        (box) =>
-          box.maxY <= 0.0625 ||
-          box.maxX <= 0.2 ||
-          box.minX >= 0.8 ||
-          box.maxZ <= 0.2 ||
-          box.minZ >= 0.8
-      );
-    };
-    const isStandable = (y: number): boolean => {
-      const supportBlock = byY.get(y - 1);
-      if (supportBlock === undefined || isLiquid(supportBlock.name)) return false;
-      const supportPassable = isPassableAt(y - 1);
-      if (supportPassable !== false) return false;
-      return isPassableAt(y) === true && isPassableAt(y + 1) === true;
-    };
-    if (isStandable(ty)) return null;
-    const targetCenter =
-      intent.target.kind === "cell"
-        ? vec(
-            intent.target.position.x + 0.5,
-            intent.target.position.y,
-            intent.target.position.z + 0.5
-          )
-        : intent.target.position;
-    const metric = intent.arrival.metric ?? "3d";
-    for (const dy of [1, -1, -2] as const) {
-      const candidateY = ty + dy;
-      if (!isStandable(candidateY)) continue;
-      const candidateFeet = vec(tx + 0.5, candidateY, tz + 0.5);
-      if (arrivalDistance(targetCenter, metric, candidateFeet) <= intent.arrival.radius) {
-        return candidateFeet;
-      }
+    if (candidates.length === 0) return null;
+    const evidence = observeStandingTarget(target.position, target.kind, feet, candidates);
+    if (evidence === null) return null;
+    const standings = candidates.map(candidate => evidence.standableAt(candidate));
+    const nominalIndex = candidates.findIndex(
+      candidate => candidate.x === nominal.x && candidate.y === nominal.y && candidate.z === nominal.z
+    );
+    if ((nominalIndex >= 0 && standings[nominalIndex] === true) || (precheck && standings.includes(null))) return null;
+    const best = standings.indexOf(true);
+    if (best >= 0) {
+      const unique = precheck && metric !== "horizontal" &&
+        standings.indexOf(true, best + 1) === -1 &&
+        !(target.kind === "feet" && nominalIndex < 0);
+      return { anchor: candidates[best]!, unique };
     }
-    return null;
+    // A horizontal arrival admits every elevation. A bounded scan can identify an anchor there,
+    // but cannot rule out standable terrain above or below the sampled band.
+    if (!precheck || metric === "horizontal") return null;
+    // A fractional feet target can still stand at `target.position` when its cell center fell outside radius.
+    if (target.kind === "feet" && nominalIndex < 0 && evidence.diagnose(false, true) === null) return null;
+    const detail = evidence.diagnose(false, false);
+    const radiusDetail = `no standable cell within arrival radius ${arrival.radius}`;
+    return { blocker: detail === null ? radiusDetail : `${detail}; ${radiusDetail}` };
+  }
+
+  function checkExactTarget(state: RunState, intent: FrozenTravelIntent, feet: MinecraftNavigationVec3) {
+    if (intent.target.kind === "reach-block") return;
+    const blocker = diagnoseStandingTargetCell(intent.target.position, feet, false, intent.target.kind, true);
+    if (blocker !== null) {
+      state.lastStopDetail = blocker;
+      throw new NavigationStop("NO_PATH", "no_path_geometry");
+    }
   }
 
   function buildTravel(
@@ -3460,7 +3348,7 @@ export function createMinecraftNavigation(
   ): string | null {
     const prefix = search?.prefix;
     const endpoint = prefix && !prefix.atStart ? prefix.endpoint : feet;
-    const details: string[] = [];
+    const details: string[] = targetDiag === null ? [] : [targetDiag];
     if (stopReason !== "maxSearchEdges") {
       if (
         search?.status === "BUDGET_EXHAUSTED" &&
@@ -3469,7 +3357,10 @@ export function createMinecraftNavigation(
         search.reason !== "budget_exhausted" &&
         !/\bBLOCKED:/.test(search.reason)
       ) {
-        details.push(truncateDetail(search.reason));
+        const reason = targetDiag === null ? search.reason : search.reason.replace(targetDiag, "");
+        for (const part of reason.split(/;\s*/)) {
+          if (part.length > 0) details.push(part);
+        }
       }
     } else if (
       search?.status === "BUDGET_EXHAUSTED" &&
@@ -3486,9 +3377,6 @@ export function createMinecraftNavigation(
           `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`
         );
       }
-    }
-    if (targetDiag !== null && !details.some((detail) => detail.includes(targetDiag))) {
-      details.push(targetDiag);
     }
     if (stopReason !== "maxSearchEdges") {
       details.push(
@@ -3619,6 +3507,10 @@ export function createMinecraftNavigation(
           ? exactAlignmentPoint(intent, feet)
           : null;
       if (alignmentPoint !== null) {
+        if (intent.kind === "travel" && intent.editAuthorization === null &&
+            state.shaftWaypoints?.[state.shaftWaypointIndex] === undefined) {
+          checkExactTarget(state, intent, feet);
+        }
         if (state.exactAlignmentAttempts >= MAX_EXACT_ALIGNMENT_ATTEMPTS) {
           throw new NavigationStop(
             "blocked",
@@ -3716,6 +3608,11 @@ export function createMinecraftNavigation(
         let searchArrival: RouteSearchArrival;
         let goalMetric: "3d" | "horizontal";
         let shaftWaypoint: MinecraftNavigationVec3 | undefined;
+        let delegatedFallback: {
+          readonly target: MinecraftNavigationVec3;
+          readonly arrival: RouteSearchArrival;
+          readonly goalMetric: "3d" | "horizontal";
+        } | null = null;
         if (intent.kind === "travel") {
           if (
             !state.feetTargetOffsetChecked &&
@@ -3795,6 +3692,28 @@ export function createMinecraftNavigation(
         }
 
         assertDispatchAllowed(state, signal);
+        if (intent.kind === "travel" && shaftWaypoint === undefined && intent.target.kind !== "reach-block" &&
+            intent.editAuthorization === null && distance3d(feet, intent.target.position) <= 32) {
+          if (intent.arrival.kind === "exact") {
+            checkExactTarget(state, intent, feet);
+          } else if (intent.arrival.kind === "near") {
+            const observed = resolveStandableNearTarget(intent, feet, true);
+            if (observed !== null && "blocker" in observed) {
+              state.lastStopDetail = observed.blocker;
+              throw new NavigationStop("NO_PATH", "no_path_geometry");
+            }
+            if (observed !== null) {
+              if (!observed.unique) {
+                delegatedFallback = { target: searchTarget, arrival: searchArrival, goalMetric };
+              }
+              searchTarget = observed.anchor;
+              searchArrival = { kind: "near", radius: Math.min(0.75, intent.arrival.radius), coordinates: "cell" };
+              goalMetric = "3d";
+              state.anchoredNearTargetTried = true;
+              state.diagnostics.push(`anchored near target to standable ${formatCell(observed.anchor)}`);
+            }
+          }
+        }
         const searchField = exhaustedSearchField(state.limits, state.used);
         if (searchField !== null) {
           if (intent.kind === "travel") {
@@ -4036,6 +3955,43 @@ export function createMinecraftNavigation(
             continue;
           }
           if (
+            delegatedFallback !== null &&
+            exhaustedSearchField(state.limits, state.used) === null &&
+            scheduleRemaining(state) > 0
+          ) {
+            // The single heuristic anchor may be unreachable while another stance
+            // inside the caller's delegated near volume is reachable; search the full volume.
+            const fullVolume = await searchOnce(
+              state,
+              intent,
+              delegatedFallback.target,
+              delegatedFallback.arrival,
+              delegatedFallback.goalMetric,
+              exploreCorridor,
+              signal,
+              maxYCap === undefined ? undefined : { maxYCap }
+            );
+            assertDispatchAllowed(state, signal);
+            if (fullVolume.status === "CANCELLED") {
+              throw new NavigationStop("cancelled", "cancelled");
+            }
+            const fullTransitions = travelSearchTransitions(
+              fullVolume, feet, intent.target.position, state.diagnostics
+            );
+            if (fullTransitions.length > 0) {
+              search = fullVolume;
+              state.lastSearch = fullVolume;
+              executableTransitions = fullTransitions;
+              searchReturnedPrefix = fullVolume.status !== "FOUND";
+              state.lastStopDetail = null;
+            } else if (fullVolume.status !== "INVALIDATED") {
+              search = fullVolume;
+              state.lastSearch = fullVolume;
+              state.lastStopDetail = searchStopDetail(fullVolume, feet);
+            }
+          }
+          if (
+            executableTransitions.length === 0 &&
             (search.status === "NO_PATH_IN_MEMORY" ||
               search.status === "BUDGET_EXHAUSTED") &&
             !state.anchoredNearTargetTried &&
@@ -4043,8 +3999,9 @@ export function createMinecraftNavigation(
             exhaustedSearchField(state.limits, state.used) === null
           ) {
             state.anchoredNearTargetTried = true;
-            const standable = resolveStandableNearTarget(intent);
-            if (standable !== null) {
+            const resolved = resolveStandableNearTarget(intent, feet, false);
+            if (resolved !== null && "anchor" in resolved) {
+              const standable = resolved.anchor;
               const anchoredSearch = await searchOnce(
                 state,
                 intent,

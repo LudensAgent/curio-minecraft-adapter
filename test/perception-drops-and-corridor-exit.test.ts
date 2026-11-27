@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createMinecraftAdapterModule, type MinecraftAdapterHost } from "../src/module.ts";
+import { createMinecraftAdapterModule, MINECRAFT_ADAPTER_ID, type MinecraftAdapterHost } from "../src/module.ts";
 import { isEntityOccludedByTerrain } from "../src/perception/blocks.ts";
 import { DEFAULT_ENTITY_VISIBILITY_CONFIG, scanMinecraftEntities } from "../src/perception/entity-visibility.ts";
 import { castVisibilityRay, type MinecraftVisibilityBlockSample } from "../src/perception/visibility.ts";
@@ -146,9 +146,12 @@ for (const [label, upperCells, expected] of [
   });
 }
 
-test("Spatial memory reports the exit of the current corridor alongside the deepest visit", async () => {
+test("Spatial memory stays stable as the current corridor exit changes with the player's position", async () => {
   const directory = await mkdtemp(join(tmpdir(), "corridor-exit-"));
-  const transport = createActionTransport({ dimension: "overworld", onGround: false });
+  const transport = createActionTransport({
+    dimension: "overworld", onGround: false,
+    blocks: [block("crafting_table", { x: -110, y: 73, z: -56 })],
+  });
   const module = createMinecraftAdapterModule({ createBot: transport.createBot, spatial: true });
   let now = 1_700_000_000_000;
   const host = await module.createHost({
@@ -168,12 +171,30 @@ test("Spatial memory reports the exit of the current corridor alongside the deep
       bot.entity.onGround = true;
       host.subscribeObservations?.(() => {})?.();
     }
-    bot.setPosition(currentPosition.x + 0.5, currentPosition.y, currentPosition.z + 0.5);
+    await waitFor(() => host.readRunObservations?.().some(observation =>
+      observation.id === "minecraft:spatial_memory:overworld" && observation.summary.includes("1 stations/places")
+    ) === true, "the recorded crafting table");
     const readsBefore = bot.calls.filter(({ method }) => method === "blockAt").length;
-    const observation = host.readRunObservations?.().find(({ id }) => id === "minecraft:spatial_memory:overworld");
-    assert.ok(observation);
-    assert.match(observation.summary, /deepest y=-61 @\(-127,-61,-117\)/);
-    assert.match(observation.summary, /current corridor exit @\(-97,67,-56\) 29m W \+31y/);
+    let memorySummary: string | undefined;
+    for (const [label, position, exit] of [
+      ["inside corridor", currentPosition, "current corridor exit @(-97,67,-56) 29m W +31y"],
+      ["closer to exit", { x: -94, y: 62, z: -57 }, "current corridor exit @(-97,67,-56) 3m W +5y"],
+      ["near surface", { x: -94, y: 63, z: -57 }, undefined],
+    ] as const) {
+      bot.setPosition(position.x + 0.5, position.y, position.z + 0.5);
+      const observations = host.readRunObservations?.() ?? [];
+      const memory = observations.find(({ id }) => id === "minecraft:spatial_memory:overworld");
+      const corridor = observations.find(({ id }) => id === "minecraft:corridor_exit:overworld");
+      assert.ok(memory, label);
+      assert.equal(memory.source, MINECRAFT_ADAPTER_ID, label);
+      assert.match(memory.summary, /1 stations\/places/, label);
+      assert.match(memory.summary, /deepest y=-61 @\(-127,-61,-117\)/, label);
+      assert.doesNotMatch(memory.summary, /resident sections|corridor exit/, label);
+      memorySummary ??= memory.summary;
+      assert.equal(memory.summary, memorySummary, label);
+      assert.equal(corridor?.summary, exit, label);
+      if (exit !== undefined) assert.equal(corridor?.source, MINECRAFT_ADAPTER_ID, label);
+    }
     assert.equal(bot.calls.filter(({ method }) => method === "blockAt").length, readsBefore);
   } finally {
     await host.shutdown();

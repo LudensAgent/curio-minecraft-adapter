@@ -207,7 +207,7 @@ test("travel skips uphill search prefixes and executes complete routes over the 
             const result = await harness.memory.searchRouteCandidate(request);
             const initialEmpty =
               searches.length === 1 &&
-              (row.mode === "fallback" || row.mode === "anchored" || row.mode === "capless");
+              (row.mode === "fallback" || row.mode === "capless");
             if (
               row.mode === "complete" || row.mode === "timeout" ||
               (row.mode === "fallback" && searches.length > 1)
@@ -260,7 +260,7 @@ test("travel skips uphill search prefixes and executes complete routes over the 
         assert.deepEqual(result.lastPosition, feet);
       }
       if (withEdit) assert.deepEqual(searches, [68, undefined]);
-      if (row.mode === "anchored") assert.equal(searches.length, 2);
+      if (row.mode === "anchored") assert.equal(searches.length, 1);
       if (row.mode === "timeout") {
         assert.equal(result.segments[0]?.stopReason, "timeout");
         assert.equal(result.segments[0]?.measuredTo?.y, 65);
@@ -274,7 +274,7 @@ test("travel stop details prefer a neighboring blocker over a four-block drop", 
   const harness = await createNavigationHarness();
   t.after(() => harness.dispose());
   const target = { x: 4.5, y: 59, z: 0.5 };
-  const body = createFakeBody({ position: feet });
+  const body = createFakeBody({ position: feet, solid: (x, y) => y === (x === 4 ? 58 : 63) });
   const navigation = createMinecraftNavigation({
     body,
     spatial: {

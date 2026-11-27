@@ -260,7 +260,14 @@ test("travel follows a partial route through a small elevation change when it ga
           target: endpoint, allowed: allowedModes, clock: () => NAVIGATION_NOW,
         });
         assert.equal(route.status, "FOUND", route.reason);
-        const body = createFakeBody({ position: start, solid: (x, y, z) => z === 0 && y < footY(x) });
+        const body = createFakeBody({
+          position: start,
+          solid: (x, y, z) => {
+            if (z !== 0) return false;
+            if (x === Math.floor(target.x) && y >= target.y - 1 && y <= target.y + 1) return y === target.y - 1;
+            return y < footY(x);
+          },
+        });
         const navigation = createMinecraftNavigation({
           body,
           spatial: {

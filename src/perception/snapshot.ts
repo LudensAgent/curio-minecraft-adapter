@@ -238,6 +238,9 @@ const MAX_ENTITIES = 128;
 const MAX_INVENTORY_SLOTS = 46;
 const MAX_OBSERVATIONS = 2_000;
 const MAX_NAVIGATION_SAMPLES = 1_500;
+const STANDING_TARGET_SNAPSHOT = Symbol("standing target snapshot");
+// A radius of 2.5 cells spans five columns per axis and up to seven floor/body/head layers.
+const MAX_STANDING_TARGET_SAMPLES = 5 * 5 * 7;
 const CURSOR_DISTANCE = 4;
 const SNAPSHOT_DOMAINS: readonly MinecraftObservationDomain[] = Object.freeze([
   "environment",
@@ -2285,10 +2288,10 @@ function unavailableSnapshot(
  * no I/O, starts no background work and never mutates the game. Options are
  * validated here because this module owns the bound.
  */
-function assertSampleCells(cells: unknown): void {
+function assertSampleCells(cells: unknown, limit: number): void {
   if (cells === undefined) return;
-  if (!Array.isArray(cells) || cells.length > 16) {
-    throw new TypeError("snapshot sampleCells must contain at most 16 cells");
+  if (!Array.isArray(cells) || cells.length > limit) {
+    throw new TypeError(`snapshot sampleCells must contain at most ${limit} cells`);
   }
   for (const cell of cells) {
     if (
@@ -2302,11 +2305,17 @@ function assertSampleCells(cells: unknown): void {
   }
 }
 
+/** Internal navigation capture of a single standing target volume. */
+export function standingTargetSnapshotOptions(sampleCells: readonly MinecraftBlockPosition[]): MinecraftSnapshotOptions {
+  return Object.freeze({ radius: 0, maxEntities: 0, sampleCells, [STANDING_TARGET_SNAPSHOT]: true });
+}
+
 export function captureMinecraftSnapshot(
   input: CaptureMinecraftSnapshotInput
 ): MinecraftObservationSnapshot {
-  const { radius, maxEntities } = resolveSnapshotBounds(input.options);
-  assertSampleCells(input.options?.sampleCells);
+  const standingTarget = input.options !== undefined && STANDING_TARGET_SNAPSHOT in input.options;
+  const { radius, maxEntities } = standingTarget ? { radius: 0, maxEntities: 0 } : resolveSnapshotBounds(input.options);
+  assertSampleCells(input.options?.sampleCells, standingTarget ? MAX_STANDING_TARGET_SAMPLES : 16);
   if (!isFiniteNumber(input.capturedAt)) {
     throw new TypeError("capturedAt must be a finite Unix millisecond value");
   }

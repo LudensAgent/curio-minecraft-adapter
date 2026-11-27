@@ -171,7 +171,10 @@ test("navigation bounds route searches by the delegated descent", async (t) => {
     await t.test(row.name, async () => {
       const { harness, body } = await setup({
         world: { ...FLAT, floorY: row.startY - 1, airTop: row.startY + 3 },
-        body: { position: { x: 0.5, y: row.startY, z: 0.5 }, grounded: true },
+        body: {
+          position: { x: 0.5, y: row.startY, z: 0.5 }, grounded: true,
+          solid: (x, y) => y === (x === 3 && row.targetY !== undefined ? row.targetY : row.startY) - 1,
+        },
       });
       try {
         const limits: (number | undefined)[] = [];
@@ -1282,22 +1285,22 @@ test("travelTo refreshes stale observed boundary cells without exploring unknown
     assert.equal(refreshed.segments.length, 1, refreshed.summary);
 
     // Beyond x=2 is genuinely unobserved (UNKNOWN); travelTo refreshes only the
-    // remaining stale x=2 column, advances to x=2.5, and stops at x=3 without
-    // probing unobserved cells.
+    // remaining stale x=2 column, then stops at the unknown frontier. The
+    // delegated target is beyond the local standing-volume check.
     const unknownTarget = await navigation.travelTo({
       delegationId: "travel-never-explores-unknown",
-      target: { kind: "feet", position: { x: 6.5, y: 64, z: 0.5 } },
+      target: { kind: "feet", position: { x: 40.5, y: 64, z: 0.5 } },
       arrival: { kind: "exact" },
     });
     assert.equal(unknownTarget.status, "INSUFFICIENT_EVIDENCE", unknownTarget.summary);
     assert.match(unknownTarget.summary, /detail=/, unknownTarget.summary);
 
-    // Repeating from the now-fresh x=2.5 frontier toward unobserved x=6.5 must
+    // Repeating from the now-fresh x=2.5 frontier toward the same target must
     // perform zero boundary samples.
     const sampledAtUnknownFrontier = body.calls.sampledCells;
     const repeatedAtUnknown = await navigation.travelTo({
       delegationId: "travel-unknown-frontier-no-probe",
-      target: { kind: "feet", position: { x: 6.5, y: 64, z: 0.5 } },
+      target: { kind: "feet", position: { x: 40.5, y: 64, z: 0.5 } },
       arrival: { kind: "exact" },
     });
     assert.equal(
@@ -2283,17 +2286,17 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves the edge count, targe
     await harness.observe([
       ...flatWorldObservations({
         minX: -4,
-        maxX: 8,
+        maxX: 38,
         minZ: -4,
         maxZ: 4,
         floorY: 63,
         airTop: 66,
       }),
-      blockStateObservation({ x: 6, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 36, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
     ]);
     const body = createFakeBody({
       position: { x: 0.5, y: 64, z: 0.5 },
-      solid: (x, y, z) => y === 63 || (x === 6 && y === 64 && z === 0),
+      solid: (x, y, z) => y === 63 || (x === 36 && y === 64 && z === 0),
     });
     const navigation = createMinecraftNavigation({
       body,
@@ -2302,13 +2305,13 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves the edge count, targe
     });
     const result = await navigation.travelTo({
       delegationId: "travel-budget-target-diag",
-      target: { kind: "cell", position: { x: 6, y: 64, z: 0 } },
+      target: { kind: "cell", position: { x: 36, y: 64, z: 0 } },
       arrival: { kind: "exact" },
       budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
     });
     assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
     assert.match(result.summary, /searchEdges=/);
-    assert.match(result.summary, /TARGET_OCCUPIED: target cell \(6,64,0\) is occupied by stone; to stand on top of \(6,64,0\), target \(6,65,0\)/);
+    assert.match(result.summary, /TARGET_OCCUPIED: target cell \(36,64,0\) is occupied by stone; to stand on top of \(36,64,0\), target \(36,65,0\)/);
     assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), result.summary);
   } finally {
     await harness.dispose();
@@ -2835,7 +2838,7 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         solid: (x: number, y: number, z: number) => y === 63 || (x === 6 && y === 64 && z === 0),
         ignoreSampleCells: false,
         target: { x: 6, y: 64, z: 0 },
-        expectedDiag: /TARGET_OCCUPIED:/,
+        expectedDiag: /TARGET_OCCUPIED:/, expectedReason: "no_path_geometry",
         expectEditHint: true,
       },
       {
@@ -2851,7 +2854,7 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         solid: (_x: number, y: number) => y === 63,
         ignoreSampleCells: true,
         target: { x: 18, y: 64, z: 0 },
-        expectedDiag: /TARGET_UNOBSERVED:/,
+        expectedDiag: /TARGET_UNOBSERVED:/, expectedReason: "maxSearchEdges",
         expectEditHint: false,
       },
     ] as const;
@@ -2875,9 +2878,14 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
           arrival: { kind: "exact" },
           budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
         });
-        assert.equal(result.status, "BUDGET_EXHAUSTED", `${tc.label}: ${result.summary}`);
-        assert.equal(result.stopReason, "maxSearchEdges", `${tc.label}: ${result.summary}`);
-        assert.match(result.summary, /searchEdges=\d+\/24/, `${tc.label}: ${result.summary}`);
+        assert.equal(result.stopReason, tc.expectedReason, result.summary);
+        if (tc.expectedReason === "no_path_geometry") {
+          assert.equal(result.status, "NO_PATH", tc.label);
+          assert.equal(result.budget.used.searchRuns, 0, tc.label);
+        } else {
+          assert.equal(result.status, "BUDGET_EXHAUSTED", tc.label);
+          assert.match(result.summary, /searchEdges=\d+\/24/, tc.label);
+        }
         assert.match(result.summary, tc.expectedDiag, `${tc.label}: ${result.summary}`);
         assert.doesNotMatch(result.summary, /no route found within/, `${tc.label}: ${result.summary}`);
         if (tc.expectEditHint) {
@@ -3159,7 +3167,8 @@ test("INC-048: descending travelTo that cannot reach deep target reports deepest
             x <= 3 &&
             y >= 64 - x &&
             y <= 66 - x + 1;
-          const isSolid = !isStairShaft;
+          const isSealedTarget = x === -12 && z === 0 && (y === 61 || y === 62);
+          const isSolid = !isStairShaft && !isSealedTarget;
           obs.push(blockStateObservation({ x, y, z }, isSolid ? "stone" : "air"));
         }
       }
@@ -3174,7 +3183,8 @@ test("INC-048: descending travelTo that cannot reach deep target reports deepest
           x <= 3 &&
           y >= 64 - x &&
           y <= 66 - x + 1;
-        return !isStairShaft;
+        const isSealedTarget = x === -12 && z === 0 && (y === 61 || y === 62);
+        return !isStairShaft && !isSealedTarget;
       },
     });
     const nav = createMinecraftNavigation({

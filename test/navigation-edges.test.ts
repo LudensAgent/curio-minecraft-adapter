@@ -26,11 +26,14 @@ import {
 import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody } from "./fixtures/navigation-body.ts";
 import { createCapabilityBody } from "./fixtures/capability-body.ts";
+import { block, createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";
 
 const DIG_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
 const BRIDGE_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
+
+const eastStep = (x: number, y: number) => y === (x === 1 ? 64 : 63);
 
 function transition(
   kind: "walk" | "step" | "drop" | "jump" | "ladder",
@@ -400,11 +403,7 @@ function bodyWithScriptedStep(
   return body;
 }
 
-/** A body whose measured walk window position and reached count are scripted. */
-interface CapturedSnapshotOptions {
-  readonly sampleCells?: readonly MinecraftNavigationVec3[];
-  readonly navigationSampleRadius?: 0 | 1 | 2;
-}
+type CapturedSnapshotOptions = NonNullable<Parameters<ReturnType<typeof createFakeBody>["captureSnapshot"]>[0]>;
 
 /** A body wrapper that records the explicit sample cells each capture asks for. */
 function bodyRecordingSamples(base: ReturnType<typeof createFakeBody>): {
@@ -814,7 +813,7 @@ test("travel search budget stops retain the search evidence and report the sampl
           ? walkRoute(body.feet, 1, target)
           : { ...searchStatus("BUDGET_EXHAUSTED"), reason: entry.searchReason }
       );
-      const navigation = navigationFor(createFakeBody(entry.body), spatial);
+      const navigation = navigationFor(createFakeBody({ position: { x: -40.5, y: 64, z: 0.5 }, ...entry.body }), spatial);
       const result = await navigation.travelTo({
         delegationId: "target-at-search-limit",
         target: {
@@ -826,7 +825,7 @@ test("travel search budget stops retain the search evidence and report the sampl
       });
       assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
       assert.equal(result.stopReason, entry.searchReason === null ? "maxSearchEdges" : "search_budget", result.summary);
-      assert.ok(result.summary.includes(entry.searchReason ?? "searchEdges=1/1"), result.summary);
+      assert.ok(result.summary.includes(entry.searchReason === null ? "searchEdges=1/1" : edgeLimit), result.summary);
       if (entry.detail === null) {
         assert.doesNotMatch(result.summary, /TARGET_/);
       } else {
@@ -1160,7 +1159,7 @@ test("travelTo refreshes a STALE boundary without evidenceCells using only its f
   const body = {
     ...base,
     captureSnapshot: (options?: Parameters<typeof base.captureSnapshot>[0]) => {
-      if (options?.sampleCells !== undefined) sampled.push(...options.sampleCells);
+      if (options?.sampleCells !== undefined && options.radius !== 0) sampled.push(...options.sampleCells);
       return base.captureSnapshot(options);
     },
   };
@@ -1556,7 +1555,7 @@ test("a descent-limit retry rejects downward-ending prefixes and only follows pr
     { label: "horizontal metric without 3d progress", length: 1, endY: 64, remaining: 9, metric: "horizontal", follow: false },
   ] as const) {
     const spatial = createScriptedSpatial();
-    const body = createFakeBody({ solid: (x, y) => y === (x < length ? 63 : endY - 1) });
+    const body = createFakeBody({ solid: (x, y) => y === (x === 10 ? 65 : x < length ? 63 : endY - 1) });
     spatial.setSearch(({ body: { feet }, minY }) => {
       const blocked = { ...searchStatus("NO_PATH_IN_MEMORY"), target, reason: "descent_limit" };
       if (minY !== undefined) return blocked;
@@ -1649,10 +1648,10 @@ test("NO_PATH names the exact missing footing even when the destination also has
       target,
       boundaries: [{ from: feet, to: { x: -0.5, y: 64, z: 0.5 }, status: "BLOCKED", reason }],
     }));
-    const body = createFakeBody({ solid: (x, y) => x === -3 && y === 64 || x >= 0 && y === 63 });
+    const body = createFakeBody({ solid: (x, y) => x === -36 && y === 64 || x >= 0 && y === 63 });
     const result = await navigationFor(body, spatial).travelTo({
       delegationId: reason,
-      target: { kind: "feet", position: { x: -2.5, y: 64, z: 0.5 } },
+      target: { kind: "feet", position: { x: -35.5, y: 64, z: 0.5 } },
     });
     assert.equal(result.status, "NO_PATH", result.summary);
     assert.match(result.summary, /\(-1,63,0\)/);
@@ -1706,6 +1705,7 @@ test("an unconfirmed landing is not treated as a reached step", async () => {
   const navigation = createMinecraftNavigation({
     body: (landingBody = createFakeBody({
       position: { x: 0.5, y: 64, z: 0.5 },
+      solid: eastStep,
       grounded: false,
       press: async () => {
         landingBody.setPosition({ x: 1.5, y: 65, z: 0.5 });
@@ -1760,6 +1760,7 @@ test("an airborne off-cell landing is unconfirmed, not a deviation", async () =>
     const navigation = createMinecraftNavigation({
       body: (landingBody = createFakeBody({
         position: { x: 0.5, y: 64, z: 0.5 },
+        solid: eastStep,
         grounded: entry.grounded,
         press: async () => {
           // One cell away, outside the near-cell landing tolerance.
@@ -1800,6 +1801,7 @@ test("a near-cell landing advances and reanchors to the target", async () => {
   let moves = 0;
   body = createFakeBody({
     position: start,
+    solid: eastStep,
     press: async () => {
       body.setPosition({ x: 2.0, y: 65, z: 0.5 });
       return receipt("completed", null, "press_keys");
@@ -1833,6 +1835,7 @@ test("a long per-segment timeout is clamped to each action's bound", async () =>
   let body: ReturnType<typeof createFakeBody>;
   body = createFakeBody({
     position: feet,
+    solid: eastStep,
     look: async (request) => {
       timeouts.push(request.timeoutMs ?? 0);
       return receipt("completed", null, "look");
@@ -1934,6 +1937,7 @@ test("a failed non-walk action is classified before another segment", async () =
     const navigation = navigationFor(
       createFakeBody({
         position: { x: 0.5, y: 64, z: 0.5 },
+        solid: eastStep,
         press: async () => receipt(status, null, "press_keys"),
         look: async () => receipt("completed", null, "look"),
       }),
@@ -2177,7 +2181,7 @@ test("distance and action limits are enforced before dispatch", async () => {
       ]),
     })
   );
-  const stepBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const stepBody = createFakeBody({ solid: eastStep });
   const stepNavigation = navigationFor(stepBody, stepSpatial);
   const actions = await stepNavigation.travelTo({
     delegationId: "hard-actions",
@@ -2386,11 +2390,11 @@ test("unsupported ladder candidates stop with a capability reason, not a replan 
       ]),
     })
   );
-  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const body = createFakeBody({ solid: eastStep });
   const navigation = navigationFor(body, spatial);
   const result = await navigation.travelTo({
     delegationId: "ladder",
-    target: { kind: "feet", position: { x: 0.5, y: 65, z: 0.5 } },
+    target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
   });
   assert.equal(result.status, "BLOCKED");
   assert.ok(result.stopReason.includes("unsupported_segment"), result.stopReason);
@@ -2457,6 +2461,7 @@ test("step verification keeps the planned column start", async () => {
   let body: ReturnType<typeof createFakeBody>;
   body = createFakeBody({
     position: feet,
+    solid: eastStep,
     look: async () => receipt("completed", null, "look"),
     press: async () => {
       body.setPosition(landing);
@@ -3430,7 +3435,7 @@ test("a known diagonal obstruction is not sampled", async () => {
     return openVerdict(diagonal ? "BLOCKED" : "OPEN");
   });
   const base = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
-  const { body, sampled, optionsSeen } = bodyRecordingSamples(base);
+  const { body, optionsSeen } = bodyRecordingSamples(base);
   const navigation = createMinecraftNavigation({
     body,
     spatial,
@@ -3443,7 +3448,7 @@ test("a known diagonal obstruction is not sampled", async () => {
   });
   assert.equal(result.status, "ARRIVED", result.summary);
   assert.equal(
-    sampled.filter((entry) => entry !== undefined).length,
+    optionsSeen.filter(options => options?.sampleCells !== undefined && options.radius !== 0).length,
     0
   );
 });
@@ -3805,7 +3810,7 @@ test("synthesis requires two same-height unit orthogonal walks", async () => {
       checks.push(request);
       return openVerdict();
     });
-    const body = createFakeBody({ position: feet });
+    const body = createFakeBody({ position: feet, solid: eastStep });
     const navigation = navigationFor(body, spatial);
     const result = await navigation.travelTo({
       delegationId: `synthesis-shape-${label}`,
@@ -4311,6 +4316,306 @@ test("feet near travel uses cell coordinates in route search to match floored ar
   });
 });
 
+test("travelTo rejects fully observed unstandable arrival volumes before spending its search budget", async (t) => {
+  const nominal = { x: -97, y: 51, z: -33 };
+  for (const [label, kind, position, arrival, obstacle, name, detail] of [
+    ["andesite inside a 0.6m radius", "cell", nominal, { kind: "near", radius: 0.6 }, nominal,
+      "andesite", /TARGET_OCCUPIED:.*andesite.*no standable cell within arrival radius 0\.6/],
+    ["water at exact feet", "cell", nominal, { kind: "exact" }, nominal,
+      "water", /TARGET_OCCUPIED:.*water/],
+    ["blocked head", "cell", nominal, { kind: "exact" }, { ...nominal, y: 52 },
+      "andesite", /TARGET_HEADROOM_BLOCKED:.*andesite/],
+    ["liquid floor", "cell", nominal, { kind: "exact" }, { ...nominal, y: 50 },
+      "lava", /TARGET_NO_SUPPORT:.*lava/],
+    ["fractional feet overlap", "feet", { x: -96.9, y: 51, z: -32.5 }, { kind: "exact" }, { ...nominal, x: -98 },
+      "andesite", /TARGET_FEET_WALL_OVERLAP:.*andesite at \(-98,51,-33\)/],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({ position: { x: -99.5, y: 51, z: -32.5 } });
+      const body = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY });
+      const bot = await startActionAdapter(body, transport);
+      t.after(() => body.shutdown());
+      for (const x of [-98, -97]) {
+        for (const y of [50, 51, 52, 53]) {
+          bot.setBlock(block(y === 50 ? "stone" : "air", { x, y, z: -33 }));
+        }
+      }
+      bot.setBlock(block(name, obstacle));
+      const spatial = createScriptedSpatial();
+      spatial.setDiagnostics(() => diagnostics({ sourceEpoch: body.readEnvironmentIdentity().sourceEpoch }));
+      spatial.setSearch(() => ({ ...searchStatus("BUDGET_EXHAUSTED"), budget: "nodes" }));
+      const result = await createMinecraftNavigation({ body, spatial }).travelTo({
+        delegationId: label, target: { kind, position }, arrival, budget: { maxSearchRuns: 1 },
+      });
+      assert.equal(result.status, "NO_PATH", result.summary);
+      assert.equal(result.stopReason, "no_path_geometry");
+      assert.equal(spatial.calls.search, 0);
+      assert.equal(result.budget.used.searchNodes, 0);
+      assert.equal(result.actions.length, 0);
+      assert.match(result.summary, detail);
+    });
+  }
+});
+
+test("travelTo keeps searching when the target check lacks proof or falls outside its scope", async (t) => {
+  const waypoint = { x: 4.5, y: 76, z: 0.5 };
+  for (const [label, kind, target, edit, shaft, missing, samples] of [
+    ["occupied feet with unread head", "cell", { x: 6, y: 64, z: 0 }, false, false, [6, 65, 0], 1],
+    ["unread fractional overlap", "feet", { x: 6.1, y: 64, z: 0.5 }, false, false, [5, 65, 0], 1],
+    ["beyond 32 meters", "cell", { x: 33, y: 64, z: 0 }, false, false, null, 0],
+    ["caller authorized editing", "cell", { x: 6, y: 64, z: 0 }, true, false, null, 0],
+    ["intermediate shaft waypoint", "cell", { x: 6, y: 85, z: 0 }, false, true, null, 0],
+    ["block reach", "reach-block", { x: 6, y: 64, z: 0 }, false, false, null, 0],
+  ] as const) {
+    await t.test(label, async () => {
+      const live = createFakeBody({ solid: () => true });
+      const spatial = createScriptedSpatial();
+      let captures = 0;
+      let searched: MinecraftNavigationVec3 | undefined;
+      spatial.setSearch(request => {
+        searched = request.target;
+        return searchStatus("CANCELLED");
+      });
+      const navigation = createMinecraftNavigation({
+        body: {
+          ...live,
+          captureSnapshot(options) {
+            const snapshot = live.captureSnapshot(options);
+            if (options?.sampleCells === undefined) return snapshot;
+            captures++;
+            if (missing === null) return snapshot;
+            return { ...snapshot, observations: snapshot.observations.filter(({ subject }) =>
+              subject.kind !== "block" || subject.position.x !== missing[0] ||
+              subject.position.y !== missing[1] || subject.position.z !== missing[2]
+            ) };
+          },
+        },
+        spatial: { ...spatial, ...(shaft ? { resolveShaftWaypoints: () => [waypoint] } : {}) },
+      });
+      const result = await navigation.travelTo({
+        delegationId: label, target: { kind, position: target },
+        ...(edit ? { editAuthorization: { dig: true, maxEdits: 1 } } : {}),
+      });
+      assert.equal(result.status, "CANCELLED", result.summary);
+      assert.equal(spatial.calls.search, 1);
+      assert.equal(captures, samples);
+      if (shaft) assert.deepEqual(searched, waypoint);
+      assert.equal(result.actions.length, 0);
+    });
+  }
+});
+
+test("travelTo preserves the observed block name when standing geometry is unknown", async (t) => {
+  for (const [label, arrival, value, name] of [
+    ["name-only stairs", { kind: "exact" }, { type: "string", value: "oak_stairs" }, "oak_stairs"],
+    ["unresolved portal shape", { kind: "near", radius: 0.6 },
+      { type: "json", schemaId: "minecraft.block_state.v1", value: { name: "nether_portal", properties: { axis: "x" } } }, "nether_portal"],
+  ] as const) {
+    await t.test(label, async () => {
+      const live = createFakeBody();
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() => searchStatus("BUDGET_EXHAUSTED"));
+      const navigation = createMinecraftNavigation({
+        spatial,
+        body: {
+          ...live,
+          captureSnapshot(options) {
+            const snapshot = live.captureSnapshot(options);
+            return { ...snapshot, observations: snapshot.observations.map(observation => {
+              const subject = observation.subject;
+              return subject.kind === "block" && subject.position.x === 6 && subject.position.y === 64
+                ? { ...observation, value } : observation;
+            }) };
+          },
+        },
+      });
+      const result = await navigation.travelTo({
+        delegationId: label, target: { kind: "cell", position: { x: 6, y: 64, z: 0 } },
+        arrival, budget: { maxSearchRuns: 1 },
+      });
+      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+      assert.equal(spatial.calls.search, 1);
+      assert.ok(result.summary.includes(`standing geometry of ${name} at (6,64,0) is unknown`), result.summary);
+    });
+  }
+});
+
+test("near travel chooses its first search stance from the live, delegated arrival volume", async (t) => {
+  const target = { kind: "feet", position: { x: -96.95, y: 51, z: -32.95 } } as const;
+  const reason = "backend search limit ".repeat(16);
+  for (const [label, radius, metric, clearFeet, unload, expected] of [
+    ["nominal stance stays first", 1, "3d", [[-97, 51, -33], [-96, 51, -33]], null, "original"],
+    ["vertical column takes precedence", 2.5, "3d", [[-97, 53, -33], [-96, 51, -33]], null, [-96.5, 53, -32.5]],
+    ["closest horizontal stance first", 2.5, "3d", [[-95, 51, -33], [-96, 51, -33]], null, [-95.5, 51, -32.5]],
+    ["negative fractional feet on the one-cell boundary", 1, "3d", [[-96, 51, -33]], null, [-95.5, 51, -32.5]],
+    ["offset in all three axes inside 2.5", 2.5, "3d", [[-95, 52, -32]], null, [-94.5, 52, -31.5]],
+    ["same stance outside 2.4", 2.4, "3d", [[-95, 52, -32]], null, "blocked"],
+    ["horizontal radius admits another elevation", 0.6, "horizontal", [[-97, 53, -33]], null, [-96.5, 53, -32.5]],
+    ["horizontal column extends beyond the sampled heights", 0.6, "horizontal", [], null, "original"],
+    ["one unloaded floor despite a known nearby stance", 1, "3d", [[-96, 51, -33]], [-98, 50, -33], "original"],
+    ["larger volumes defer to search", 3, "3d", [[-97, 52, -33]], null, "original"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({ position: { x: -101.5, y: 51, z: -32.5 } });
+      const owner = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY });
+      const bot = await startActionAdapter(owner, transport);
+      t.after(() => owner.shutdown());
+      for (let x = -99; x <= -95; x++) {
+        for (let z = -35; z <= -31; z++) {
+          for (let y = 48; y <= 54; y++) bot.setBlock(block("andesite", { x, y, z }));
+        }
+      }
+      for (const [x, y, z] of clearFeet) {
+        bot.setBlock(block("air", { x, y, z }));
+        bot.setBlock(block("air", { x, y: y + 1, z }));
+      }
+      if (unload !== null) bot.removeBlock({ x: unload[0], y: unload[1], z: unload[2] });
+      const captures: number[] = [];
+      const requests: MinecraftRouteSearchRequest[] = [];
+      const spatial = createScriptedSpatial();
+      spatial.setDiagnostics(() => diagnostics({ sourceEpoch: owner.readEnvironmentIdentity().sourceEpoch }));
+      spatial.setSearch(request => {
+        assert.equal(captures.length, radius > 2.5 ? 0 : 1, "target captures before A*");
+        requests.push(request);
+        return { ...searchStatus("BUDGET_EXHAUSTED"), reason, budget: "nodes" };
+      });
+      const navigation = createMinecraftNavigation({
+        spatial,
+        body: {
+          actions: owner.actions,
+          readEnvironmentIdentity: owner.readEnvironmentIdentity,
+          captureSnapshot(options) {
+            if (options?.sampleCells !== undefined) {
+              assert.equal(options.radius, 0);
+              assert.equal(options.maxEntities, 0);
+              captures.push(options.sampleCells.length);
+            }
+            return owner.captureSnapshot(options);
+          },
+        },
+      });
+      const arrival = { kind: "near", radius, metric } as const;
+      const result = await navigation.travelTo({ delegationId: label, target, arrival, budget: { maxSearchRuns: 1 } });
+      assert.deepEqual(result.originalTarget, target);
+      assert.deepEqual(result.arrival, arrival);
+      if (radius === 2.5) assert.ok(captures[0]! > 16, "exercises the complete production volume capture");
+      if (expected === "blocked") {
+        assert.equal(captures.length, 1);
+        assert.equal(requests.length, 0);
+        assert.equal(result.stopReason, "no_path_geometry", result.summary);
+        assert.match(result.summary, /TARGET_OCCUPIED:.*no standable cell within arrival radius 2\.4/);
+      } else {
+        assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+        assert.equal(requests.length, 1);
+        const [request] = requests;
+        assert.deepEqual(request!.target, expected === "original" ? target.position : {
+          x: expected[0], y: expected[1], z: expected[2],
+        });
+        assert.deepEqual(request!.arrival, {
+          kind: "near", radius: expected === "original" ? radius : Math.min(0.75, radius), coordinates: "cell",
+        });
+        assert.equal(request!.goalMetric, expected === "original" ? metric : "3d");
+        assert.equal(result.diagnostics.some(line => line.includes("anchored near target")), expected !== "original");
+        if (unload !== null) {
+          assert.match(result.summary, /TARGET_OCCUPIED: target cell \(-97,51,-33\) is occupied by andesite.*backend search limit/);
+        }
+      }
+    });
+  }
+});
+
+test("travelTo defers to search for attainable fractional standing heights", async (t) => {
+  const transport = createActionTransport({ position: { x: 0.5, y: 64, z: 0.5 } });
+  const body = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY });
+  const bot = await startActionAdapter(body, transport);
+  t.after(() => body.shutdown());
+  for (const y of [62, 63, 64, 65, 66]) {
+    bot.setBlock(block(y <= 63 ? "stone" : "air", { x: 5, y, z: 0 }));
+  }
+  const spatial = createScriptedSpatial();
+  spatial.setDiagnostics(() => diagnostics({ sourceEpoch: body.readEnvironmentIdentity().sourceEpoch }));
+  spatial.setSearch(() => searchStatus("CANCELLED"));
+  const navigation = createMinecraftNavigation({ body, spatial });
+  for (const [label, y, arrival] of [
+    ["just below a solid floor's top", 63.96, { kind: "exact" }],
+    ["just above a solid floor's top", 64.04, { kind: "exact" }],
+    ["near cell with a bottom slab", 64, { kind: "near", radius: 0.6 }],
+  ] as const) {
+    if (arrival.kind === "near") {
+      bot.setBlock(block("stone_slab", { x: 5, y: 64, z: 0 }, { props: { type: "bottom" } }));
+    }
+    const result = await navigation.travelTo({
+      delegationId: label, target: { kind: "feet", position: { x: 5.5, y, z: 0.5 } }, arrival,
+    });
+    assert.equal(result.status, "CANCELLED", `${label}: ${result.summary}`);
+    assert.equal(result.budget.used.searchRuns, 1, label);
+  }
+});
+
+test("travelTo does not falsely reject fractional corner feet targets and falls back to full delegated near volume when heuristic anchor is unreachable", async (t) => {
+  await t.test("fractional feet near cell corner with radius 0.5 on open flat terrain defers to search", async (t) => {
+    const transport = createActionTransport({ position: { x: -99.5, y: 51, z: -32.5 } });
+    const body = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY });
+    const bot = await startActionAdapter(body, transport);
+    t.after(() => body.shutdown());
+    for (let x = -100; x <= -96; x++) {
+      for (let z = -34; z <= -32; z++) {
+        for (const y of [50, 51, 52, 53]) {
+          bot.setBlock(block(y === 50 ? "stone" : "air", { x, y, z }));
+        }
+      }
+    }
+    const spatial = createScriptedSpatial();
+    spatial.setDiagnostics(() => diagnostics({ sourceEpoch: body.readEnvironmentIdentity().sourceEpoch }));
+    spatial.setSearch(() => searchStatus("CANCELLED"));
+    const result = await createMinecraftNavigation({ body, spatial }).travelTo({
+      delegationId: "corner-feet-small-radius",
+      target: { kind: "feet", position: { x: -96.95, y: 51, z: -32.95 } },
+      arrival: { kind: "near", radius: 0.5, metric: "3d" },
+    });
+    assert.equal(result.status, "CANCELLED", result.summary);
+    assert.equal(spatial.calls.search, 1);
+  });
+
+  await t.test("unreachable precheck anchor falls back to the caller's full delegated near volume", async (t) => {
+    const transport = createActionTransport({ position: { x: -99.5, y: 51, z: -32.5 } });
+    const body = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY });
+    const bot = await startActionAdapter(body, transport);
+    t.after(() => body.shutdown());
+    for (let x = -100; x <= -95; x++) {
+      for (let z = -35; z <= -31; z++) {
+        for (const y of [49, 50, 51, 52, 53, 54]) {
+          bot.setBlock(block(y <= 50 ? "stone" : "air", { x, y, z }));
+        }
+      }
+    }
+    // Nominal cell (-97,51,-33) is solid stone so same-column y+1 (-97,52,-33) is chosen as precheck anchor.
+    bot.setBlock(block("stone", { x: -97, y: 51, z: -33 }));
+    const seenRequests: Array<{ target: { x: number; y: number; z: number }; arrival: unknown }> = [];
+    const spatial = createScriptedSpatial();
+    spatial.setDiagnostics(() => diagnostics({ sourceEpoch: body.readEnvironmentIdentity().sourceEpoch }));
+    spatial.setSearch((req) => {
+      seenRequests.push({ target: req.target, arrival: req.arrival });
+      if (seenRequests.length === 1) {
+        // First search to heuristic anchor (-97.5, 52, -32.5) is unreachable.
+        return searchStatus("NO_PATH_IN_MEMORY");
+      }
+      // Second search must be the caller's full delegated near volume.
+      return searchStatus("CANCELLED");
+    });
+    const result = await createMinecraftNavigation({ body, spatial }).travelTo({
+      delegationId: "precheck-anchor-fallback",
+      target: { kind: "cell", position: { x: -97, y: 51, z: -33 } },
+      arrival: { kind: "near", radius: 1.5, metric: "3d" },
+      budget: { maxSearchRuns: 4 },
+    });
+    assert.equal(result.status, "CANCELLED", result.summary);
+    assert.equal(seenRequests.length, 2);
+    assert.deepEqual(seenRequests[0]!.target, { x: -96.5, y: 52, z: -32.5 });
+    assert.deepEqual(seenRequests[1]!.arrival, { kind: "near", radius: 1.5, coordinates: "cell" });
+  });
+});
+
 test("NO_PATH diagnostics report closed doors and start jump-headroom blockers", async () => {
   // 1) Closed door blocker includes an actionable door hint.
   const doorSpatial = createScriptedSpatial();
@@ -4446,9 +4751,10 @@ test("per-search slice timeout maps to search_budget instead of false maxWallTim
           reason: "descent_limit",
         });
       }
-      return walkRoute(req.body.feet, 4, req.target);
+      // The ledge at x=3 is grounded and within the horizontal one-cell arrival.
+      return walkRoute(req.body.feet, 3, req.target);
     });
-    const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const body = createFakeBody({ solid: (x, y) => y === (x === 4 ? 62 : 63) });
     const nav = createMinecraftNavigation({
       body,
       spatial,
@@ -4472,7 +4778,7 @@ test("per-search slice timeout maps to search_budget instead of false maxWallTim
       deepSeenMinY.push(req.minY);
       return searchStatus("NO_PATH_IN_MEMORY");
     });
-    const deepBody = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const deepBody = createFakeBody({ solid: (x, y) => y === (x === 4 ? 49 : 63) });
     const deepRes = await navigationFor(deepBody, deepSpatial).travelTo({
       delegationId: "deep-descent-unconstrained",
       target: { kind: "feet", position: { x: 4.5, y: 50, z: 0.5 } },
@@ -4727,7 +5033,7 @@ test("per-search slice timeout maps to search_budget instead of false maxWallTim
     let centerWalkCalls = 0;
     const stopBody = createFakeBody({
       position: { x: -80.64, y: 26, z: 202.9 },
-      solid: () => true,
+      solid: (x, y, z) => !(x === -81 && z === 204 && (y === 27 || y === 28)),
     });
     stopBody.actions.walkWaypoints = async () => {
       centerWalkCalls += 1;

@@ -2603,9 +2603,6 @@ class Host implements MinecraftAdapterHost {
           if (spatialSummary.restoredVoxelBaseline) {
             parts.push("persisted voxel map restored");
           }
-          if (spatialSummary.residentSections > 0) {
-            parts.push(`${spatialSummary.residentSections} resident sections`);
-          }
           if (spatialSummary.stationsAndPlaces > 0) {
             parts.push(`${spatialSummary.stationsAndPlaces} stations/places`);
           }
@@ -2617,23 +2614,6 @@ class Host implements MinecraftAdapterHost {
           }
           if (visitedExtent !== null) {
             parts.push(formatVisitedExtentSummary(visitedExtent));
-            const pose = readMinecraftVisibilitySeam(this.owner)?.readPose() ?? null;
-            if (pose !== null) {
-              const feetCell = {
-                x: Math.floor(pose.eye.x),
-                y: Math.floor(pose.eye.y - 1.62 + 0.05),
-                z: Math.floor(pose.eye.z),
-              };
-              const corridorExit = resolveConnectedSurfaceExit(footprints, {
-                dimension: dim,
-                currentPosition: feetCell,
-                readBlocks,
-              });
-              if (corridorExit !== null) {
-                const { position: { x, y, z }, horizontalDistance, bearing, verticalDelta } = corridorExit;
-                parts.push(`current corridor exit @(${x},${y},${z}) ${horizontalDistance}m ${bearing} +${verticalDelta}y`);
-              }
-            }
           }
           const freshnessNote = formatSpatialMemoryFreshnessNote(spatialSummary);
           observations.push(
@@ -2644,6 +2624,27 @@ class Host implements MinecraftAdapterHost {
               source: MINECRAFT_ADAPTER_ID,
             })
           );
+          const pose = visitedExtent === null ? null : readMinecraftVisibilitySeam(this.owner)?.readPose();
+          if (pose != null) {
+            const corridorExit = resolveConnectedSurfaceExit(footprints, {
+              dimension: dim,
+              currentPosition: {
+                x: Math.floor(pose.eye.x),
+                y: Math.floor(pose.eye.y - 1.62 + 0.05),
+                z: Math.floor(pose.eye.z),
+              },
+              readBlocks,
+            });
+            if (corridorExit !== null) {
+              const { position: { x, y, z }, horizontalDistance, bearing, verticalDelta } = corridorExit;
+              observations.push(Object.freeze({
+                id: `minecraft:corridor_exit:${dim}`,
+                summary: `current corridor exit @(${x},${y},${z}) ${horizontalDistance}m ${bearing} +${verticalDelta}y`,
+                observedAt: this.clock(),
+                source: MINECRAFT_ADAPTER_ID,
+              }));
+            }
+          }
         }
       }
     }

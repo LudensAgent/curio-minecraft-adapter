@@ -361,7 +361,7 @@ export function mapSnapshotObservations(
   };
 }
 
-function blockStateOfSample(
+export function blockStateOfSample(
   sample: MinecraftObservation,
   position: MinecraftBlockPosition
 ): { state: BlockState; stateComplete: boolean } | null {
