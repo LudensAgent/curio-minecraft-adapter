@@ -112,9 +112,6 @@ export function actionIsUnknown(receipt: MinecraftActionResult): boolean {
   return receipt.status === "unknown" || !receipt.effectsKnown;
 }
 
-const TRAVEL_EDIT_AUTHORIZATION_HINT =
-  "editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4 } to authorize clearing blocking cells)";
-
 /**
  * Rewrites the B09 travel_to missing-editAuthorization hint for capabilities
  * whose input contract does not accept `editAuthorization`.
@@ -123,11 +120,12 @@ export function rewriteNavEditAuthorizationHint(
   detail: string,
   capabilityName: string
 ): string {
-  if (!detail.includes(TRAVEL_EDIT_AUTHORIZATION_HINT)) return detail;
   return detail.replaceAll(
-    TRAVEL_EDIT_AUTHORIZATION_HINT,
-    () =>
-      `${capabilityName} does not accept editAuthorization (use move.travel_to with editAuthorization: { dig: true, maxEdits: 4 } or clear blocking cells with block.mine)`
+    /editAuthorization not supplied \(pass editAuthorization: (\{[^()]*?\}) to authorize (bridging gaps|clearing blocking cells)\)/g,
+    (_hint, authorization: string, purpose: string) => {
+      const alternative = purpose === "bridging gaps" ? "place floor support with block.place" : "clear blocking cells with block.mine";
+      return `${capabilityName} does not accept editAuthorization (use move.travel_to with editAuthorization: ${authorization} or ${alternative})`;
+    }
   );
 }
 

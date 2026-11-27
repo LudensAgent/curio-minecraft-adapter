@@ -142,8 +142,11 @@ const PLAYER_EYE_HEIGHT = 1.62;
 const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
 const MAX_STOP_DETAIL_CHARS = 220;
-const MISSING_EDIT_AUTHORIZATION_HINT =
+const DIG_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
+const BRIDGE_AUTHORIZATION_HINT =
+  'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
+const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
 
 function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
@@ -152,14 +155,18 @@ function truncateDetail(detail: string): string {
 }
 
 function withMissingEditAuthorizationHint(detail: string): string {
-  if (detail.includes(MISSING_EDIT_AUTHORIZATION_HINT)) return detail;
-  const hint = `; ${MISSING_EDIT_AUTHORIZATION_HINT}`;
+  const message = MISSING_SUPPORT_DETAIL.test(detail) ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT;
+  const hints = [DIG_AUTHORIZATION_HINT, BRIDGE_AUTHORIZATION_HINT];
+  for (const existing of hints) {
+    if (detail.includes(existing)) return detail.replace(existing, message);
+  }
+  const hint = `; ${message}`;
   // The bounded search detail can end partway through the hint.
   const suffixStart = detail.lastIndexOf(";");
   if (
     detail.endsWith("...") &&
     suffixStart >= 0 &&
-    hint.startsWith(detail.slice(suffixStart, -3))
+    hints.some(existing => `; ${existing}`.startsWith(detail.slice(suffixStart, -3)))
   ) {
     return detail.slice(0, suffixStart) + hint;
   }
@@ -2890,7 +2897,7 @@ export function createMinecraftNavigation(
             status === "BUDGET_EXHAUSTED" ||
             status === "BLOCKED" ||
             status === "INSUFFICIENT_EVIDENCE") &&
-          /BLOCKED:|TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail)
+          (/BLOCKED:|TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail) || MISSING_SUPPORT_DETAIL.test(detail))
         ) {
           detail = withMissingEditAuthorizationHint(detail);
         }

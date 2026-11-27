@@ -18,6 +18,8 @@ import {
   ADAPTER_OWNER_ID,
   ADAPTER_WORLD_IDENTITY,
   EPOCH,
+  GENERATION,
+  createSpatialHarness,
 } from "./fixtures/spatial-fixtures.ts";
 
 const FLAT = {
@@ -31,6 +33,46 @@ const FLAT = {
 
 const DIG_AUTHORIZATION_HINT =
   '; editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
+
+test("travel_to builds an authorized crossing between isolated platforms using place_cell", async (t) => {
+  const blocks = [];
+  for (let x = -2; x <= 5; x++) {
+    for (let z = -2; z <= 2; z++) {
+      for (let y = 59; y <= 67; y++) {
+        const platform = y === 63 && z === 0 && (x === 0 || x === 3);
+        blocks.push(block(platform ? "stone" : "air", { x, y, z }));
+      }
+    }
+  }
+  const transport = createActionTransport({ blocks, items: [{ name: "cobblestone", count: 4, slot: 36 }] });
+  const adapter = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY, worldGeneration: GENERATION });
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  bot.moveSpeed = 0.11;
+  const snapshot = adapter.captureSnapshot();
+  const harness = await createSpatialHarness({ sourceEpoch: snapshot.sourceEpoch });
+  t.after(() => harness.dispose());
+  await harness.memory.initialize();
+  const seeded = await harness.memory.ingestSnapshot({
+    ...snapshot,
+    observations: blocks.map(cell => blockStateObservation(cell.position, cell.name, {}, { observedAt: snapshot.capturedAt })),
+  });
+  assert.ok(seeded.ok);
+  const navigation = createMinecraftNavigation({ body: adapter, spatial: harness.memory });
+  const result = await navigation.travelTo({
+    delegationId: "open-chasm", target: { kind: "cell", position: { x: 3, y: 64, z: 0 } },
+    arrival: { kind: "exact" }, allowedModes: ["walk"],
+    editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 },
+  });
+  assert.equal(result.status, "ARRIVED", `${result.summary} ${result.diagnostics.join(" ")}`);
+  assert.deepEqual([1, 2].map(x => bot.getBlock({ x, y: 63, z: 0 })?.name), ["cobblestone", "cobblestone"]);
+  assert.equal(bot.items[0]?.count, 2);
+  assert.deepEqual(result.actions.filter(a => a.actionType === "place_cell").map(a => a.status), ["completed", "completed"]);
+  assert.equal(result.actions.some(a => a.actionType === "mine_cell"), false);
+  assert.match(result.summary, /edits=2/);
+  assert.equal(Math.floor(bot.getPosition().x), 3);
+  assert.equal(bot.getPosition().y, 64);
+});
 
 async function setup(
   options: {

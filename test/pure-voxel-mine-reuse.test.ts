@@ -144,7 +144,8 @@ test("an exact floor material bridges one air cell only with passable headroom a
     { name: "replaceable grass floor", dy: 0, floor: "short_grass", head: "air", face: true, item: true, placed: true },
     { name: "upward step through a torch", dy: 1, floor: "air", head: "torch", face: true, item: true, placed: true },
     { name: "downward step", dy: -1, floor: "air", head: "air", face: true, item: true, placed: true },
-    { name: "hidden face", dy: 0, floor: "air", head: "air", face: false, item: true, placed: false },
+    { name: "standing face exposed from the ledge", dy: 0, floor: "air", head: "air", face: false, item: true, placed: true },
+    { name: "standing face stays hidden when movement is blocked", dy: 0, floor: "air", head: "air", face: false, item: true, placed: false, immobile: true },
     { name: "fluid floor", dy: 0, floor: "water", head: "air", face: true, item: true, placed: false },
     { name: "solid headroom", dy: 0, floor: "air", head: "stone", face: true, item: true, placed: false },
     { name: "different material in inventory", dy: 0, floor: "air", head: "air", face: true, item: false, placed: false },
@@ -168,6 +169,7 @@ test("an exact floor material bridges one air cell only with passable headroom a
       const adapter = createActionAdapter(transport);
       const bot = await startActionAdapter(adapter, transport);
       t.after(() => adapter.shutdown());
+      bot.autoMove = !row.immobile;
       const outcome = await attemptAuthorizedLocalEdit({
         body: adapter, snapshot: adapter.captureSnapshot(), feet, auth, remainingEdits: 1,
         boundary: { from: feet, to: { x: 1.5, y: ty, z: 0.5 }, status: "BLOCKED", reason: "missing_support" },

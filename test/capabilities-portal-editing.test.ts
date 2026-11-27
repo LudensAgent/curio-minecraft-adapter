@@ -854,16 +854,16 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
   const retreat = "move:W:0.45";
   for (const scenario of [
     {
-      name: "hidden support face is visible after one retreat",
+      name: "the delegated floor can be placed from the ledge before advancing",
       status: "completed",
       reason: null,
-      placementReason: "support_face_not_visible",
-      calls: [...mined, place, retreat, place, "walk:1.5"],
+      fromLedge: true,
+      calls: [...mined, place, "walk:1.5"],
     },
     {
-      name: "a still-hidden face stops after the single retry",
+      name: "a hidden horizontal floor face stops at the ledge without retreat",
       status: "partial", reason: "support_face_not_visible", placementReason: "support_face_not_visible",
-      calls: [...mined, place, retreat, place],
+      calls: [...mined, place],
     },
     {
       name: "body overlap retreats once and retries before advancing",
@@ -919,7 +919,7 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
           if (scenario.abortAfterDig && position.y === 64) controller.abort();
           return "completed";
         },
-        place: (_position, _item, state) => scenario.loseSupport || (state.position.x === 0.05 && scenario.reason !== "support_face_not_visible")
+        place: (_position, _item, state) => scenario.loseSupport || scenario.fromLedge || state.position.x === 0.05
           ? "completed"
           : "partial",
       });
@@ -927,6 +927,7 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
       let lastPlacement: Awaited<ReturnType<typeof placeCell>> | undefined;
       body.actions.placeCell = async (request) => {
         assert.equal(request.item, "cobblestone");
+        assert.equal(request.sneak, true);
         assert.equal(request.signal, controller.signal);
         lastPlacement = await placeCell(request);
         if (scenario.loseSupport) body.setBlock(support, "air");
@@ -981,11 +982,10 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
       assert.equal(result.residual, scenario.status === "completed" ? 0 : 1);
       assert.deepEqual(result.cells, [{ x: 1, y: 65, z: 0 }, { x: 1, y: 64, z: 0 }]);
       assert.deepEqual(body.calls.filter((call) => /^(mine|place|move|walk):/.test(call)), scenario.calls);
-      assert.deepEqual(body.state.position, { ...start, x: scenario.status === "completed" ? 1.5 : scenario.reason === "support_face_not_visible" ? 0.05 : start.x });
+      assert.deepEqual(body.state.position, { ...start, x: scenario.status === "completed" ? 1.5 : start.x });
       if (scenario.reason === "support_face_not_visible") {
         assert.match(result.summary, /blocking cells were cleared first/);
         assert.match(result.summary, /\(1,63,0\) still has no physically visible clickable support face/);
-        assert.match(result.summary, /open cavity or cliff.*change direction.*sneak and block\.place/);
       }
     });
   }

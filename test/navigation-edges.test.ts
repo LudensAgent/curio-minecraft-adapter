@@ -29,6 +29,8 @@ import { createCapabilityBody } from "./fixtures/capability-body.ts";
 
 const DIG_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
+const BRIDGE_AUTHORIZATION_HINT =
+  'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
 
 function transition(
   kind: "walk" | "step" | "drop" | "jump" | "ladder",
@@ -1172,6 +1174,7 @@ test("explore reports an exhausted frontier probe budget", async () => {
 test("explore reports the full missing authorization hint once after the blocked detail", async (t) => {
   const cases = [
     ["long detail", "collision with stone ".repeat(20), false, `...; ${DIG_AUTHORIZATION_HINT}`],
+    ["gap with no support", "no support within the requested step/drop range", false, `; ${BRIDGE_AUTHORIZATION_HINT}`],
     ["hint already present", `stone wall; ${DIG_AUTHORIZATION_HINT}`, false, `stone wall; ${DIG_AUTHORIZATION_HINT}`],
     ["hint cut off in the detail", `${"stone wall ".repeat(15)}blocked; ${DIG_AUTHORIZATION_HINT}`, false, `blocked; ${DIG_AUTHORIZATION_HINT}`],
     ["authorization supplied", "stone wall", true, "; detail=stone wall"],
@@ -1515,6 +1518,8 @@ test("NO_PATH names the exact missing footing even when the destination also has
     assert.equal(result.status, "NO_PATH", result.summary);
     assert.match(result.summary, /\(-1,63,0\)/);
     assert.match(result.summary, /TARGET_OCCUPIED/);
+    assert.ok(result.summary.endsWith(BRIDGE_AUTHORIZATION_HINT), result.summary);
+    assert.doesNotMatch(result.summary, /dig: true/);
   }
 });
 

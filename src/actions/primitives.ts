@@ -3162,6 +3162,12 @@ export async function executePlaceCell(
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
   const { bot } = execution;
   const eye = selfEyePosition(bot);
+  const feet = request.sneak === true && typeof bot.look === "function" &&
+    typeof bot.setControlState === "function" && isRecord(bot.entity) && bot.entity.onGround === true
+    ? selfPosition(bot) : null;
+  const ledgeFloor = feet !== null && position.y === Math.floor(feet.y) - 1 &&
+    Math.abs(position.x - Math.floor(feet.x)) + Math.abs(position.z - Math.floor(feet.z)) === 1
+    ? { x: Math.floor(feet.x), y: position.y, z: Math.floor(feet.z) } : null;
   const describeFaceAwayGeometry = (
     eyePoint: Point3D,
     supportCell: MinecraftBlockPosition,
@@ -3286,12 +3292,16 @@ export async function executePlaceCell(
       };
       const read = readBlock(bot, candidateSupport);
       if (read.status === "observed" && isSolid(read.block)) {
-        if (
-          eye !== null &&
-          !checkPlaceFaceVisibility(bot, eye, candidateSupport, candidateFace, position).visible
-        ) {
-          foundHiddenSolid = true;
-          continue;
+        if (eye !== null) {
+          const visibility = checkPlaceFaceVisibility(bot, eye, candidateSupport, candidateFace, position);
+          if (!visibility.visible) {
+            foundHiddenSolid = true;
+            // Keep the standing face as a fallback while looking for a face clickable in place.
+            if (visibility.reason === "face_away" && ledgeFloor !== null && cellKey(candidateSupport) === cellKey(ledgeFloor)) {
+              resolved = { support: candidateSupport, face: candidateFace };
+            }
+            continue;
+          }
         }
         resolved = { support: candidateSupport, face: candidateFace };
         break;
@@ -3372,8 +3382,31 @@ export async function executePlaceCell(
       `the body at ${feetLabel} overlaps target (${cellKey(position)}) (horizontal bbox ±0.30, height 1.80); step outside (${cellKey(position)}) or use block.pillar to jump-place beneath your feet`
     );
   }
+  const ledgeClearance = 0.04;
+  const ledgeVisibility = (point: Point3D): PlaceFaceVisibility => {
+    // A projected eye can be inside a wall. The normal raycast skips its origin cell.
+    const origin = { x: Math.floor(point.x), y: Math.floor(point.y), z: Math.floor(point.z) };
+    const read = readBlock(bot, origin);
+    if (read.status === "observed" && isSolid(read.block)) {
+      return { visible: false, reason: "occluded", occluder: { ...origin, name: blockNameOf(read.block) ?? "solid_block" } };
+    }
+    return checkPlaceFaceVisibility(bot, point, support, face, position);
+  };
+  let edgeToFace = false;
   if (eye !== null) {
-    const visibility = checkPlaceFaceVisibility(bot, eye, support, face, position);
+    let visibility = checkPlaceFaceVisibility(bot, eye, support, face, position);
+    if (!visibility.visible && visibility.reason === "face_away" &&
+        ledgeFloor !== null && cellKey(support) === cellKey(ledgeFloor)) {
+      // The backface check precedes the raycast. Rule out a wall between the lip and the face
+      // before moving, then require a fresh ray from the actual settled eye before placing.
+      const lipEye = {
+        x: faceVector.x === 0 ? eye.x : support.x + 0.5 + (0.5 + ledgeClearance) * faceVector.x,
+        y: eye.y,
+        z: faceVector.z === 0 ? eye.z : support.z + 0.5 + (0.5 + ledgeClearance) * faceVector.z,
+      };
+      visibility = ledgeVisibility(lipEye);
+      edgeToFace = visibility.visible;
+    }
     if (!visibility.visible) {
       if (visibility.reason === "face_away") {
         reject(
@@ -3412,7 +3445,6 @@ export async function executePlaceCell(
   execution.checkContext();
   let interrupted: string | null = null;
   let sdkError: unknown = null;
-  let itemInvoked = false;
   let placeInvoked = false;
 
   const prepared = await prepareHeldItem(
@@ -3433,16 +3465,78 @@ export async function executePlaceCell(
       ]),
     });
   }
-  itemInvoked = prepared.preparedWrite;
   const beforeItems = prepared.resourceBefore;
 
+  let sneakLease;
+  if (edgeToFace) {
+    const { x: dx, z: dz } = faceVector;
+    const readStance = (minY: number) => {
+      execution.checkContext();
+      ensureNotAborted(execution);
+      const feet = selfPosition(bot);
+      const eye = selfEyePosition(bot);
+      if (feet === null || eye === null) return { safe: false, ready: false, detail: "unreadable feet or eye" };
+      const x = feet.x - (support.x + 0.5);
+      const z = feet.z - (support.z + 0.5);
+      const overhang = x * dx + z * dz - 0.5;
+      const lateral = Math.abs(x * dz - z * dx);
+      const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
+      const visibility = ledgeVisibility(eye);
+      const occluder = !visibility.visible && visibility.reason === "occluded" ? visibility.occluder : null;
+      return {
+        safe: grounded && feet.y >= minY && lateral <= 0.35 && overhang <= 0.28 && occluder === null,
+        ready: overhang >= ledgeClearance && visibility.visible,
+        detail: `feet=(${feet.x.toFixed(2)},${feet.y.toFixed(2)},${feet.z.toFixed(2)}), grounded=${grounded}, overhang=${overhang.toFixed(2)}, lateral=${lateral.toFixed(2)}` +
+          (occluder === null ? "" : `, blocked by ${occluder.name} at (${cellKey(occluder)})`),
+      };
+    };
+    const floorTop = support.y + 1;
+    execution.checkContext();
+    ensureNotAborted(execution);
+    sneakLease = execution.acquireControls(["sneak"]);
+    let stance;
+    try {
+      await raceWithSignal(
+        () => execution.runSdk(() => Promise.resolve(bot.look?.(Math.atan2(-dx, -dz), 0, true))),
+        execution.signal
+      );
+      stance = readStance(floorTop - 0.1);
+      if (stance.safe && !stance.ready) {
+        sneakLease = execution.acquireControls(["forward"], sneakLease);
+        const until = performance.now() + 900;
+        do {
+          await execution.sleep(20);
+          stance = readStance(floorTop - 0.1);
+        } while (stance.safe && !stance.ready && performance.now() < until);
+        execution.runSdk(() => bot.setControlState?.("forward", false));
+      }
+      if (stance.safe && stance.ready) {
+        await execution.sleep(40);
+        stance = readStance(floorTop - 0.05);
+      }
+    } catch (error) {
+      ensureNotAborted(execution);
+      throw error;
+    }
+    if (!stance.safe || !stance.ready) {
+      return {
+        status: "failed", stopReason: "support_face_not_visible", sdkOutcome: "returned",
+        observedOutcome: "not_observed", effectsKnown: true, attribution: "not_observed",
+        expectedEffects, observedEffects: [observedBefore],
+        evidenceRefs: [`readback:${execution.actionId}:ledge_stance`],
+        summary: `place_cell stopped before placing at (${cellKey(position)}): no safe view of the ${face} face of (${cellKey(support)}) within the ledge bound (${stance.detail})`,
+      };
+    }
+  }
+
+  const preparationOutcome = prepared.preparedWrite || edgeToFace ? "returned" : "not_invoked";
   const targetNow = readBlock(bot, position);
   const targetNowName = targetNow.status === "observed" ? blockNameOf(targetNow.block) : null;
   if (targetNowName !== targetBeforeName) {
     const readbackKnown = targetNow.status === "observed";
     return Object.freeze({
       status: "failed",
-      sdkOutcome: itemInvoked ? "returned" : "not_invoked",
+      sdkOutcome: preparationOutcome,
       observedOutcome: readbackKnown ? "not_observed" : "unknown",
       stopReason: readbackKnown ? "stale_target" : "target_unreadable",
       expectedEffects,
@@ -3457,7 +3551,7 @@ export async function executePlaceCell(
   if (supportNow.status !== "observed" || !isSolid(supportNow.block)) {
     return Object.freeze({
       status: "failed",
-      sdkOutcome: itemInvoked ? "returned" : "not_invoked",
+      sdkOutcome: preparationOutcome,
       observedOutcome: "unknown",
       stopReason: supportNow.status === "observed" ? "stale_support" : "support_unreadable",
       expectedEffects,
@@ -3469,8 +3563,7 @@ export async function executePlaceCell(
     });
   }
 
-  const sneakLease =
-    request.sneak === true ? execution.acquireControls(["sneak"]) : null;
+  sneakLease ??= request.sneak === true ? execution.acquireControls(["sneak"]) : null;
   try {
     execution.checkContext();
     await raceWithSignal(

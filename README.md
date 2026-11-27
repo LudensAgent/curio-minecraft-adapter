@@ -102,7 +102,13 @@ surface, and the B06 durable operation ledger:
   edge or unreadable terrain (unreadable cells are `terrain_unknown`, never
   air). `mineCell` and
   `placeCell` use exact integer cells and read the target back before and
-  after. `interact` uses an exact block position or entity id. `useItem`
+  after. For an adjacent horizontal floor placement, `sneak: true` lets a
+  grounded player turn and creep toward the edge of the supporting block for
+  up to 900 ms to expose its outward face. The player stops moving forward
+  and holds sneak through placement. Loss of footing, excessive drift, an
+  obstructed face, or cancellation stops the attempt. A visible attachment
+  already in reach takes priority when the caller omits the support and face.
+  `interact` uses an exact block position or entity id. `useItem`
   requires the exact item and an explicit target. `hitEntity` sends one
   attack and reports the attack without claiming its causal effect.
 - The manifest declares `observation.snapshot`, `observation.event_source`,
@@ -313,14 +319,15 @@ surface, and the B06 durable operation ledger:
   distance and allowed-mode budgets. Farther or vertically offset fractional
   targets are still refused as `unsupported_continuous_feet_target` before
   search/action and must use a `cell` or `near` arrival.
-- Navigation never digs, places, changes tools or materials, chooses a
-  destination/bearing, or creates a second VoxelMap, path search, Operation
-  Ledger, Executor or SQLite session. Each segment uses the local B05
+- Navigation uses the caller's destination or bearing. Digging and bridging
+  require explicit edit authorization. For example,
+  `editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 }`
+  allows up to four local floor placements using available cobblestone.
+  Excavation can request the same sneaking placement with its `floorBlock` input.
+  Each movement segment uses the local B05
   `look`/`moveStep`/`walkWaypoints`/`pressKeys` surface. A formal public navigation Base invoke
   with one L4 `operationId` and B06 persistence is still composition work;
-  internal segments carry local action/segment ids and evidence, not a second
-  ledger. `editAuthorization` accepts only `false`/absent; authorized make-way
-  construction remains for a later batch.
+  internal segments carry local action/segment ids and evidence.
 
 Mineflayer 4.39.0 returns `null` from `blockAtCursor`/`entityAtCursor` when
 pitch or yaw is exactly zero or the entity height is missing. The snapshot

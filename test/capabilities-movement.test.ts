@@ -635,6 +635,15 @@ test("approach rewrites travel_to editAuthorization hint without authorizing dig
         "approach NO_PATH: no_path_geometry; position=-805.34,89,-167.37; remaining=10.16; segments=0; detail=BLOCKED: solid block stone at (-804,89,-167); move.approach does not accept editAuthorization (use move.travel_to with editAuthorization: { dig: true, maxEdits: 4 } or clear blocking cells with block.mine)",
     },
     {
+      label: "a missing floor keeps the bridge authorization on move.travel_to",
+      status: "NO_PATH" as const,
+      stopReason: "no_path_geometry",
+      navSummary:
+        'travel_to NO_PATH (no_path_geometry); detail=BLOCKED: missing support at (1,63,0); editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)',
+      expectedSummary:
+        'approach NO_PATH: no_path_geometry; detail=BLOCKED: missing support at (1,63,0); move.approach does not accept editAuthorization (use move.travel_to with editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } or place floor support with block.place)',
+    },
+    {
       label: "non-blocked summary without editAuthorization hint passes through unchanged",
       status: "BUDGET_EXHAUSTED" as const,
       stopReason: "maxReplans",

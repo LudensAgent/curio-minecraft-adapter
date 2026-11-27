@@ -1222,23 +1222,24 @@ export async function excavate(
           displacedTool = { ...held, name: held.name };
         }
         const resolvedFloorSlot = activeFloorBlock.inventorySlot ?? resolveExcavationSlot(beforeFloor, activeFloorBlock.item);
-        let floorReceipt = await deps.body.actions.placeCell({
+        const floorRequest = {
           position: support,
           item: activeFloorBlock.item,
           expectedPlacedBlock: activeFloorBlock.item,
+          sneak: true,
           ...(resolvedFloorSlot === undefined
             ? {}
             : { inventorySlot: resolvedFloorSlot }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
-        });
+        };
+        let floorReceipt = await deps.body.actions.placeCell(floorRequest);
         actions.push(actionRef(floorReceipt));
-        // A step lip or the body can obstruct this face. Back off once within
-        // budget, then recheck visibility for the same support cell.
+        // A single backoff can clear body overlap. It cannot expose the far face of a ledge.
         const retreatDir = OPPOSITE_DIRECTION[request.direction];
         if (
           floorReceipt.status === "rejected" &&
           floorReceipt.sdkOutcome === "not_invoked" &&
-          (floorReceipt.stopReason === "body_in_target" || floorReceipt.stopReason === "support_face_not_visible") &&
+          floorReceipt.stopReason === "body_in_target" &&
           !request.signal?.aborted &&
           retreatDir !== undefined &&
           deps.body.actions.moveStep !== undefined &&
@@ -1263,15 +1264,7 @@ export async function excavate(
               return finish(beforeRetry.status, beforeRetry.stopReason, "excavate stopped before retrying the floor placement",
                 { startCell, planned: length, lastBlock }, null);
             }
-            floorReceipt = await deps.body.actions.placeCell({
-              position: support,
-              item: activeFloorBlock.item,
-              expectedPlacedBlock: activeFloorBlock.item,
-              ...(resolvedFloorSlot === undefined
-                ? {}
-                : { inventorySlot: resolvedFloorSlot }),
-              ...(request.signal === undefined ? {} : { signal: request.signal }),
-            });
+            floorReceipt = await deps.body.actions.placeCell(floorRequest);
             actions.push(actionRef(floorReceipt));
           } else if (stepBack.status === "cancelled" || request.signal?.aborted) {
             await flushSpatial();
@@ -1293,7 +1286,7 @@ export async function excavate(
             : "The step was already clear";
           const visibilityNote =
             mappedFloor.stopReason === "support_face_not_visible"
-              ? ` ${clearanceNote}, but (${support.x},${support.y},${support.z}) still has no physically visible clickable support face from the current stance. At an open cavity or cliff, change direction or bridge manually using sneak and block.place before resuming excavation.`
+              ? ` ${clearanceNote}, but (${support.x},${support.y},${support.z}) still has no physically visible clickable support face from the current stance.`
               : "";
           return finish(
             cells.length + floorBlocksPlaced > 0 ? "partial" : mappedFloor.status,

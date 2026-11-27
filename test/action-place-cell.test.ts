@@ -29,6 +29,144 @@ function placeTransport(
   return base;
 }
 
+test("place_cell bridges from the center of a lone support while holding sneak", async (t) => {
+  const support = { x: 0, y: 63, z: 0 };
+  for (const [face, x, z, attachment] of [
+    ["east", 1, 0, {}],
+    ["west", -1, 0, { support, face: "west" }],
+    ["south", 0, 1, { support }],
+    ["north", 0, -1, { face: "north" }],
+  ] as const) {
+    await t.test(face, async (t) => {
+      const position = { x, y: 63, z };
+      const transport = placeTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: [block("stone", support), block("air", position)],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.moveSpeed = 0.11;
+      const place = bot.placeBlock.bind(bot);
+      bot.placeBlock = async (reference, normal) => {
+        const feet = bot.getPosition();
+        const outward = x !== 0 ? (feet.x - 0.5) * x : (feet.z - 0.5) * z;
+        assert.ok(outward >= 0.54 && outward <= 0.78, `unexpected stance ${JSON.stringify(feet)}`);
+        assert.equal(feet.y, 64);
+        assert.equal(bot.controls.sneak, true);
+        assert.equal(bot.controls.forward, false);
+        return place(reference, normal);
+      };
+      const result = await adapter.actions.placeCell({ position, item: "stone", sneak: true, ...attachment });
+      assert.equal(result.status, "completed", `${result.stopReason}: ${result.summary}`);
+      assert.equal(bot.getBlock(position)?.name, "stone");
+      assert.equal(bot.items[0]?.count, 3);
+      const presses = bot.calls.filter((call) => call.method === "setControlState" && call.args[1]);
+      assert.deepEqual(presses.map((call) => call.args[0]), ["sneak", "forward"]);
+      assert.equal(result.controlState?.releaseConfirmed, true);
+      assert.equal(Object.values(bot.controls).some(Boolean), false);
+    });
+  }
+});
+
+test("place_cell only approaches a grounded, authorized and unobstructed ledge face", async (t) => {
+  const support = { x: 0, y: 63, z: 0 };
+  const position = { x: 1, y: 63, z: 0 };
+  const wall = block("cobblestone", { x: 1, y: 64, z: 0 });
+  for (const row of [
+    { name: "sneak omitted", request: {} },
+    { name: "sneak false", request: { sneak: false } },
+    { name: "not grounded", request: { sneak: true }, airborne: true },
+    { name: "control transport unavailable", request: { sneak: true }, missing: "setControlState" },
+    { name: "aim unavailable", request: { sneak: true }, missing: "look" },
+    { name: "wall between lip and face", request: { sneak: true }, wall: true },
+    { name: "projected eye inside a wall", request: { sneak: true }, overhead: true },
+    { name: "different explicit face", request: { sneak: true, support: wall.position, face: "down" }, wall: true },
+  ] as const) {
+    await t.test(row.name, async (t) => {
+      const transport = placeTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        onGround: !row.airborne,
+        blocks: [block("stone", support), block("air", position), ...(row.wall ? [wall] : []),
+          ...(row.overhead ? [block("stone", { x: 1, y: 65, z: 0 })] : [])],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      if (row.missing) Object.defineProperty(bot, row.missing, { value: undefined });
+      const result = await adapter.actions.placeCell({ position, item: "stone", ...row.request });
+      assert.equal(result.stopReason, "support_face_not_visible", result.summary);
+      assert.equal(result.status, "rejected");
+      assert.equal(result.startedAt, null);
+      assert.deepEqual(bot.getPosition(), { x: 0.5, y: 64, z: 0.5 });
+      assert.equal(methods(bot).some(method => ["look", "setControlState", "placeBlock"].includes(method)), false);
+      if (row.name === "wall between lip and face") assert.match(result.summary, /cobblestone at \(1,64,0\)/);
+      if (row.overhead) assert.match(result.summary, /stone at \(1,65,0\)/);
+    });
+  }
+});
+
+test("place_cell stops a bounded ledge approach and releases the controls before returning", async (t) => {
+  for (const row of [
+    { name: "immobile", detail: /overhang=-0\.50/ },
+    { name: "aborted during movement", abort: true },
+    { name: "owner timeout during movement", timeoutMs: 180 },
+    { name: "no longer grounded", airborne: true, detail: /grounded=false/ },
+    { name: "vertical drop", moved: [0.8, 63.85, 0.5], detail: /63\.85/ },
+    { name: "lateral drift", moved: [1.08, 64, 0.9], detail: /lateral=0\.40/ },
+    { name: "excessive overhang", moved: [1.29, 64, 0.5], detail: /overhang=0\.29/ },
+    { name: "lower after settling", moved: [1.08, 64, 0.5], settled: [1.08, 63.94, 0.5], detail: /63\.94/ },
+    { name: "lost view while settling", moved: [1.08, 64, 0.5], settled: [0.98, 64, 0.5], detail: /overhang=-0\.02/ },
+    { name: "new occlusion", moved: [1.08, 64, 0.5], wall: true, detail: /cobblestone at \(1,64,0\)/ },
+    { name: "target changed at the lip", moved: [1.08, 64, 0.5], stale: "stale_target" },
+    { name: "support changed at the lip", moved: [1.08, 64, 0.5], stale: "stale_support" },
+  ] as const) {
+    await t.test(row.name, async (t) => {
+      const position = { x: 1, y: 63, z: 0 };
+      const transport = placeTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: [block("stone", { x: 0, y: 63, z: 0 }), block("air", position)],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const controller = new AbortController();
+      bot.autoMove = false;
+      bot.setQuickBarSlot(0);
+      const control = bot.setControlState.bind(bot);
+      bot.setControlState = (key, pressed) => {
+        control(key, pressed);
+        if (key !== "forward") return;
+        const pose = pressed ? row.moved : row.settled;
+        if (pose) bot.setPosition(pose[0], pose[1], pose[2]);
+        if (pressed) {
+          if (row.abort) controller.abort();
+          if (row.airborne) bot.entity.onGround = false;
+          if (row.wall) bot.setBlock(block("cobblestone", { x: 1, y: 64, z: 0 }));
+        } else if (row.stale === "stale_target") {
+          bot.setBlock(block("dirt", position));
+        } else if (row.stale === "stale_support") {
+          bot.setBlock(block("air", { x: 0, y: 63, z: 0 }));
+        }
+      };
+      const result = await adapter.actions.placeCell({
+        position, item: "stone", sneak: true, signal: controller.signal,
+        timeoutMs: row.timeoutMs ?? 3_000,
+      });
+      assert.notEqual(result.startedAt, null, result.summary);
+      const reason = row.stale ?? (row.abort ? "aborted" : row.timeoutMs ? "timeout" : "support_face_not_visible");
+      assert.equal(result.stopReason, reason, result.summary);
+      if (row.stale) assert.equal(result.sdkOutcome, "returned", "turning and moving already invoked the SDK");
+      if (row.detail) assert.match(result.summary, row.detail);
+      assert.equal(result.controlState?.releaseConfirmed, true);
+      assert.equal(Object.values(bot.controls).some(Boolean), false);
+      assert.equal(methods(bot).includes("placeBlock"), false);
+      assert.equal(bot.getBlock(position)?.name, row.stale === "stale_target" ? "dirt" : "air");
+      assert.equal(bot.items[0]?.count, 4);
+    });
+  }
+});
+
 test("place_cell rejects an inexact support face and malformed inputs", async (t) => {
   const cases = [
     {
@@ -587,16 +725,16 @@ test("place_cell enforces vanilla visible-face physics: rejects hidden underside
     });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
-    const placed = await adapter.actions.placeCell({
-      position: { x: 1, y: 63, z: 0 },
-      item: "stone",
-    });
-    assert.equal(placed.status, "completed", placed.summary);
-    const effect = placed.expectedEffects.find((e) => e.kind === "block.placed");
-    assert.deepEqual(
-      (effect?.expected as { support: string; face: string } | undefined),
-      { item: "stone", support: "2,63,0", face: "west", block: { not: "air" } }
-    );
+    const position = { x: 1, y: 63, z: 0 };
+    for (const sneak of [undefined, true]) {
+      bot.setBlock(block("air", position));
+      const placed = await adapter.actions.placeCell({ position, item: "stone", sneak });
+      assert.equal(placed.status, "completed", placed.summary);
+      const effect = placed.expectedEffects.find((e) => e.kind === "block.placed");
+      assert.deepEqual(effect?.expected, { item: "stone", support: "2,63,0", face: "west", block: { not: "air" } });
+      assert.deepEqual(bot.getPosition(), { x: 0.5, y: 64, z: 0.5 });
+      assert.equal(bot.calls.some(call => call.method === "setControlState" && call.args[0] === "forward"), false);
+    }
     await adapter.shutdown();
   });
 
