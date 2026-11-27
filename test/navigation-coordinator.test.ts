@@ -210,6 +210,91 @@ test("navigation bounds route searches by the delegated descent", async (t) => {
   }
 });
 
+test("exploreToward applies the delegated Y-axis limits on observed stairs", async (t) => {
+  const cases = [
+    {
+      name: "default descent cap",
+      rise: -1,
+      request: {},
+      status: "BLOCKED",
+      reason: "descent_limit",
+      maxDescent: 8,
+      maxAscent: null,
+      lastY: 56,
+      hint: /descend=true/,
+    },
+    {
+      name: "unrestricted descent",
+      rise: -1,
+      request: { descend: true },
+      status: "STOPPED",
+      reason: "distance_met",
+      maxDescent: null,
+      maxAscent: null,
+      lastY: 54,
+    },
+    {
+      name: "explicit ascent cap",
+      rise: 1,
+      request: { maxAscent: 2 },
+      status: "BLOCKED",
+      reason: "ascent_limit",
+      maxDescent: 8,
+      maxAscent: 2,
+      lastY: 66,
+      hint: /maxAscent=2/,
+    },
+    {
+      name: "unrestricted ascent",
+      rise: 1,
+      request: {},
+      status: "STOPPED",
+      reason: "distance_met",
+      maxDescent: 8,
+      maxAscent: null,
+      lastY: 74,
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.name, async () => {
+      const harness = await createNavigationHarness();
+      try {
+        const solid = (x: number, y: number) => y < 64 + row.rise * Math.min(10, Math.max(0, x));
+        const observations: ReturnType<typeof blockStateObservation>[] = [];
+        for (let x = -2; x <= 14; x += 1) {
+          for (let z = -2; z <= 2; z += 1) {
+            for (let y = 51; y <= 77; y += 1) {
+              observations.push(blockStateObservation({ x, y, z }, solid(x, y) ? "stone" : "air"));
+            }
+          }
+        }
+        await harness.observe(observations);
+        const navigation = createMinecraftNavigation({
+          body: createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 }, solid }),
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW,
+        });
+        const result = await navigation.exploreToward({
+          delegationId: row.name,
+          direction: "E",
+          distance: 11,
+          maxLateral: 0,
+          allowedModes: ["walk", "step", "drop"],
+          ...row.request,
+        });
+        assert.equal(result.status, row.status, result.summary);
+        assert.equal(result.stopReason, row.reason, result.summary);
+        if (row.hint !== undefined) assert.match(result.summary, row.hint);
+        assert.equal(result.maxDescent, row.maxDescent, result.summary);
+        assert.equal(result.maxAscent, row.maxAscent, result.summary);
+        assert.equal(result.lastPosition?.y, row.lastY, result.summary);
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+});
+
 test("climbing travel skips a downward dead-end prefix and blocked drop edits", async () => {
   const from = { x: 0.5, y: 57, z: 0.5 };
   const drop = { x: 1.5, y: 56, z: 0.5 };

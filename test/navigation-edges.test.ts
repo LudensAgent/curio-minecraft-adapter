@@ -946,11 +946,11 @@ test("verification budget, distance and wall time stop the delegation", async ()
   assert.equal(timedResult.status, "TIMEOUT", timedResult.summary);
 });
 
-function frontierAt(cellX: number): MinecraftRouteFrontierResult {
+function frontierAt(cellX: number, y = 64): MinecraftRouteFrontierResult {
   return Object.freeze({
     frontier: Object.freeze({
-      feet: Object.freeze({ x: cellX + 0.5, y: 64, z: 0.5 }),
-      cell: Object.freeze({ x: cellX, y: 64, z: 0 }),
+      feet: Object.freeze({ x: cellX + 0.5, y, z: 0.5 }),
+      cell: Object.freeze({ x: cellX, y, z: 0 }),
       along: cellX,
       lateral: 0,
       unknownNeighbors: 1,
@@ -1016,6 +1016,65 @@ function boundarySearch(index: number): MinecraftRouteSearchResult {
     }),
   });
 }
+
+test("explore does not pursue a probed frontier outside the vertical corridor", async () => {
+  const cases = [
+    { label: "below default descent cap", y: 55, limits: {} },
+    { label: "above explicit ascent cap", y: 67, limits: { maxAscent: 2 } },
+  ];
+  for (const { label, y, limits } of cases) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(request => spatial.calls.search === 1
+      ? searchStatus("INSUFFICIENT_EVIDENCE")
+      : walkRoute(request.body.feet, 2, request.target));
+    spatial.setProbe(async () => frontierAt(2, y));
+    const result = await navigationFor(undefined, spatial).exploreToward({
+      delegationId: label,
+      direction: "E",
+      distance: 4,
+      maxLateral: 1,
+      ...limits,
+    });
+    assert.equal(result.status, "INSUFFICIENT_EVIDENCE", `${label}: ${result.summary}`);
+    assert.equal(result.stopReason, "unknown_boundary", label);
+    assert.equal(result.frontier.probes, 1, label);
+    assert.equal(result.frontier.last?.feet.y, y, label);
+    assert.equal(result.actions.length, 0, label);
+    assert.equal(result.progress.along, 0, label);
+    assert.equal(spatial.calls.search, 1, label);
+  }
+});
+
+test("explore cap guidance survives long boundary diagnostics", async () => {
+  const cases = [
+    ["descent_limit", "descent cap maxDescent=8 reached (pass descend=true or higher maxDescent in a new delegation)"],
+    ["ascent_limit", "ascent cap maxAscent=2 reached (omit maxAscent or pass higher maxAscent in a new delegation)"],
+  ] as const;
+  for (const [reason, hint] of cases) {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(({ body }) => ({
+      ...searchStatus("NO_PATH_IN_MEMORY"),
+      reason,
+      boundaries: [{
+        from: body.feet,
+        to: { x: 1.5, y: 64, z: 0.5 },
+        status: "BLOCKED",
+        reason: `collision with ${"stone ".repeat(40)}`,
+      }],
+    }));
+    const result = await navigationFor(undefined, spatial).exploreToward({
+      delegationId: reason,
+      direction: "E",
+      distance: 4,
+      maxLateral: 1,
+      maxAscent: 2,
+    });
+    assert.equal(result.status, "BLOCKED", result.summary);
+    assert.equal(result.stopReason, reason);
+    assert.ok(result.summary.includes(hint), result.summary);
+    assert.match(result.summary, /BLOCKED: collision with stone/);
+  }
+});
 
 test("boundary observation shares the cumulative frontier budget", async () => {
   const spatial = createScriptedSpatial();
@@ -1245,6 +1304,31 @@ test("explore reports lateral drift and descent without correcting them", async 
   });
   assert.equal(descent.status, "BLOCKED");
   assert.equal(descent.stopReason, "descent_limit");
+});
+
+test("explore stops at the next measurement after movement exceeds the ascent cap", async () => {
+  const body = createFakeBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    grounded: true,
+    walk: async (request) => {
+      body.setPosition({ x: 4.5, y: 65, z: 0.5 });
+      return receipt("completed", null, "walk_waypoints", {
+        reached: request.waypoints.length,
+        total: request.waypoints.length,
+      });
+    },
+  });
+  const result = await navigationFor(body).exploreToward({
+    delegationId: "explore-live-ascent-limit",
+    direction: "E",
+    distance: 4,
+    maxLateral: 0,
+    maxAscent: 0,
+  });
+  assert.equal(result.status, "BLOCKED", result.summary);
+  assert.equal(result.stopReason, "ascent_limit");
+  assert.equal(result.lastPosition?.y, 65);
+  assert.equal(result.segments.length, 1);
 });
 
 test("continuation rejects unknown, completed, mismatched and reduced delegations", async () => {
@@ -1962,6 +2046,36 @@ test("additional explore validation branches fail closed", async () => {
   }
 });
 
+test("explore validates vertical limits at the request boundary", async () => {
+  const spatial = createScriptedSpatial();
+  const navigation = navigationFor(undefined, spatial);
+  const request = { delegationId: "explore-limits", direction: "E", distance: 4, maxLateral: 1 } as const;
+  const invalid = [
+    { input: { descend: true, maxDescent: 4 }, error: "descend=true cannot be combined with maxDescent" },
+    { input: { descend: "true" }, error: "descend must be a boolean" },
+    ...[-1, 129, Number.NaN, "2"].map(maxAscent => ({
+      input: { maxAscent },
+      error: "maxAscent must be a finite number in [0, 128]",
+    })),
+  ];
+  for (const { input, error } of invalid) {
+    const result = await navigation.exploreToward({ ...request, ...input } as never);
+    const label = `${Object.keys(input).join(", ")}=${Object.values(input).join(", ")}`;
+    assert.equal(result.status, "FAILED", `${label}: ${result.summary}`);
+    assert.equal(result.stopReason, "invalid_request", label);
+    assert.ok(result.diagnostics.includes(error), `${label}: ${result.summary}`);
+  }
+  assert.equal(spatial.calls.search, 0);
+
+  const accepted = await navigation.exploreToward({
+    ...request, descend: false, maxDescent: 4, maxAscent: 128,
+  });
+  assert.equal(accepted.status, "STOPPED", accepted.summary);
+  assert.equal(accepted.stopReason, "distance_met", accepted.summary);
+  assert.equal(accepted.maxDescent, 4);
+  assert.equal(accepted.maxAscent, 128);
+});
+
 test("reach-block travel can arrive at geometric reach of the exact block", async () => {
   const spatial = createScriptedSpatial();
   const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
@@ -2450,29 +2564,40 @@ test("cancellation or epoch change during ingest is not reported as ARRIVED", as
   }
 });
 
-test("an explore continuation recovers the frozen origin when omitted", async () => {
+test("an explore continuation recovers the frozen origin and rejects changed vertical limits", async () => {
   const spatial = createScriptedSpatial();
   const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
   const navigation = navigationFor(body, spatial);
-  const first = await navigation.exploreToward({
+  const request = {
     delegationId: "explore-cont",
     direction: "E",
     distance: 16,
     maxLateral: 1,
+    maxAscent: 2,
+  } as const;
+  const first = await navigation.exploreToward({
+    ...request,
     budget: { maxSegments: 1 },
   });
   assert.equal(first.status, "BUDGET_EXHAUSTED", first.summary);
   assert.equal(first.continuation?.eligible, true);
   assert.ok((first.lastPosition?.x ?? 0) > 8);
-  const second = await navigation.exploreToward({
+  const continuation = {
     delegationId: "explore-cont",
-    direction: "E",
-    distance: 16,
-    maxLateral: 1,
-    continuation: {
-      delegationId: "explore-cont",
-      extendBudget: { maxSegments: 8 },
-    },
+    extendBudget: { maxSegments: 8 },
+  };
+  for (const change of [{ maxAscent: 3 }, { descend: true }]) {
+    const result = await navigation.exploreToward({ ...request, ...change, continuation });
+    const label = JSON.stringify(change);
+    assert.equal(result.status, "FAILED", `${label}: ${result.summary}`);
+    assert.equal(result.stopReason, "intent_mismatch", label);
+    assert.equal(result.actions.length, 0, label);
+  }
+  const second = await navigation.exploreToward({
+    ...request,
+    descend: false,
+    maxDescent: 8,
+    continuation,
   });
   assert.notEqual(second.stopReason, "intent_mismatch", second.summary);
   assert.equal(second.status, "STOPPED", second.summary);
@@ -3867,6 +3992,7 @@ test("explore boundary violations stop before verification or dispatch", async (
       readonly distance: number;
       readonly maxLateral: number;
       readonly maxDescent?: number;
+      readonly maxAscent?: number;
     },
     readonly MinecraftRouteTransition[],
     string,
@@ -3885,6 +4011,13 @@ test("explore boundary violations stop before verification or dispatch", async (
       [transition("drop", feet, { x: 0.5, y: 63, z: 1.5 })],
       "BLOCKED",
       "descent_limit",
+    ],
+    [
+      "ascent",
+      { direction: "E", distance: 4, maxLateral: 1, maxAscent: 0 },
+      [transition("step", feet, { x: 1.5, y: 65, z: 0.5 })],
+      "BLOCKED",
+      "ascent_limit",
     ],
     [
       "distance",
@@ -3918,6 +4051,49 @@ test("explore boundary violations stop before verification or dispatch", async (
     assert.equal(body.calls.moveStep, 0, label);
     assert.equal(body.calls.pressKeys, 0, label);
     assert.equal(spatial.calls.verify, 0, label);
+  }
+});
+
+test("explore only clears a step landing within the authorized ascent", async () => {
+  const cases = [
+    { maxAscent: 0, expectedMined: [], status: "BLOCKED", reason: "no_path_geometry" },
+    { maxAscent: 1, expectedMined: [{ x: 1, y: 65, z: 0 }], status: "STOPPED", reason: "distance_met" },
+  ];
+  for (const { maxAscent, expectedMined, status, reason } of cases) {
+    const feet = { x: 0.5, y: 64, z: 0.5 };
+    const landing = { x: 1.5, y: 65, z: 0.5 };
+    const spatial = createScriptedSpatial();
+    let dirtPresent = true;
+    spatial.setSearch(({ target }) => dirtPresent
+      ? {
+          ...searchStatus("NO_PATH_IN_MEMORY"),
+          boundaries: [{ from: feet, to: landing, status: "BLOCKED", reason: "collision with dirt" }],
+        }
+      : routeFrom(feet, [transition("step", feet, landing)], target));
+    const blockAt = (x: number, y: number, z: number) =>
+      y <= 63 || (x === 1 && y === 64 && z === 0) ? "stone" :
+        dirtPresent && x === 1 && y === 65 && z === 0 ? "dirt" : "air";
+    const body = createFakeBody({ position: feet, solid: (x, y, z) => blockAt(x, y, z) !== "air" });
+    body.readBlocks = createCapabilityBody({ blockAt }).readBlocks;
+    const mined: MinecraftNavigationVec3[] = [];
+    body.actions.mineCell = async ({ position }) => {
+      mined.push(position);
+      dirtPresent = false;
+      return receipt("completed", null, "mine_cell");
+    };
+    const result = await navigationFor(body, spatial).exploreToward({
+      delegationId: `explore-step-edit-${maxAscent}`,
+      direction: "E",
+      distance: 1,
+      maxLateral: 0,
+      maxAscent,
+      allowedModes: ["step"],
+      unknownFrontierPolicy: "stop",
+      editAuthorization: { dig: true, maxEdits: 1 },
+    });
+    assert.deepEqual(mined, expectedMined, `maxAscent=${maxAscent}: ${result.summary}`);
+    assert.equal(result.status, status, `maxAscent=${maxAscent}: ${result.summary}`);
+    assert.equal(result.stopReason, reason, result.summary);
   }
 });
 

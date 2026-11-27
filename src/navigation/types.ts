@@ -245,8 +245,21 @@ export interface MinecraftExploreRequest {
   /** Frozen origin; when absent it is the measured start feet position. */
   readonly origin?: MinecraftNavigationVec3;
   readonly maxLateral: number;
-  /** Maximum net descent below the frozen foot height; default 8. */
+  /**
+   * Maximum net descent below the frozen foot Y in [0, 128]. Defaults to 8
+   * when descend is false or omitted. Mutually exclusive with descend: true.
+   */
   readonly maxDescent?: number;
+  /**
+   * True removes the descent cap and reports maxDescent: null. False or
+   * omitted uses maxDescent ?? 8.
+   */
+  readonly descend?: boolean;
+  /**
+   * Maximum net ascent above the frozen foot Y in [0, 128]. Omit for
+   * unrestricted ascent, reported as maxAscent: null.
+   */
+  readonly maxAscent?: number;
   readonly stop?: MinecraftExploreStop;
   readonly allowedModes?: readonly MinecraftNavigationMode[];
   readonly unknownFrontierPolicy?: "probe" | "stop";
@@ -412,6 +425,7 @@ export interface MinecraftExploreResult {
   readonly distance: number;
   readonly maxLateral: number;
   readonly maxDescent: number | null;
+  readonly maxAscent: number | null;
   readonly stop: MinecraftExploreStop;
   readonly allowedModes: readonly MinecraftNavigationMode[];
   readonly scope: MinecraftNavigationScope | null;

@@ -494,6 +494,7 @@ interface FrozenExploreIntent {
   readonly distance: number;
   readonly maxLateral: number;
   readonly maxDescent: number | null;
+  readonly maxAscent: number | null;
   readonly stop: NonNullable<MinecraftExploreRequest["stop"]>;
   readonly allowedModes: readonly MinecraftNavigationMode[];
   readonly frontierPolicy: "probe" | "stop";
@@ -531,6 +532,7 @@ interface ExploreCorridor {
   readonly maxLateral: number;
   readonly distance: number;
   readonly maxDescent: number | null;
+  readonly maxAscent: number | null;
 }
 
 interface TransitionCheck {
@@ -795,6 +797,12 @@ function normalizeExplore(
   ) {
     return "maxLateral must be a finite number in [0, 128]";
   }
+  if (request.descend !== undefined && typeof request.descend !== "boolean") {
+    return "descend must be a boolean";
+  }
+  if (request.descend === true && request.maxDescent !== undefined) {
+    return "descend=true cannot be combined with maxDescent";
+  }
   if (
     request.maxDescent !== undefined &&
     (typeof request.maxDescent !== "number" ||
@@ -803,6 +811,15 @@ function normalizeExplore(
       request.maxDescent > 128)
   ) {
     return "maxDescent must be a finite number in [0, 128]";
+  }
+  if (
+    request.maxAscent !== undefined &&
+    (typeof request.maxAscent !== "number" ||
+      !Number.isFinite(request.maxAscent) ||
+      request.maxAscent < 0 ||
+      request.maxAscent > 128)
+  ) {
+    return "maxAscent must be a finite number in [0, 128]";
   }
   let origin: MinecraftNavigationVec3;
   if (request.origin === undefined) {
@@ -855,7 +872,8 @@ function normalizeExplore(
     origin,
     distance: request.distance,
     maxLateral: request.maxLateral,
-    maxDescent: request.maxDescent ?? 8,
+    maxDescent: request.descend === true ? null : (request.maxDescent ?? 8),
+    maxAscent: request.maxAscent ?? null,
     stop,
     allowedModes,
     frontierPolicy: request.unknownFrontierPolicy ?? "probe",
@@ -930,6 +948,7 @@ function intentKeyOf(intent: FrozenTravelIntent | FrozenExploreIntent): string {
     distance: intent.distance,
     maxLateral: intent.maxLateral,
     maxDescent: intent.maxDescent,
+    maxAscent: intent.maxAscent,
     stop: intent.stop,
     allowedModes: intent.allowedModes,
     frontierPolicy: intent.frontierPolicy,
@@ -953,7 +972,7 @@ function usageOf(state: RunState, now: number): MinecraftNavigationUsage {
 }
 
 function stopStatusExplore(reason: string): MinecraftExploreStatus {
-  return reason === "lateral_drift" || reason === "descent_limit"
+  return reason === "lateral_drift" || reason === "descent_limit" || reason === "ascent_limit"
     ? "BLOCKED"
     : "STOPPED";
 }
@@ -1430,6 +1449,12 @@ export function createMinecraftNavigation(
         : target.y >= feet.y - 2.05
           ? Math.floor(Math.min(feet.y, target.y)) - 2
           : undefined;
+    const exploreMaxY = intent.kind === "explore" && intent.maxAscent !== null
+      ? intent.origin.y + intent.maxAscent
+      : undefined;
+    const maxY = exploreMaxY === undefined || options?.maxYCap === undefined
+      ? exploreMaxY ?? options?.maxYCap
+      : Math.min(exploreMaxY, options.maxYCap);
     const perSearchMs = Math.min(
       options?.ignoreTravelDescentLimit === true ? 600 : 1_500,
       remaining
@@ -1449,7 +1474,7 @@ export function createMinecraftNavigation(
       goalMetric,
       allowed: intent.allowedModes,
       ...(minY === undefined ? {} : { minY }),
-      ...(options?.maxYCap === undefined ? {} : { maxY: options.maxYCap }),
+      ...(maxY === undefined ? {} : { maxY }),
       ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
       geometryLimits: { maxJumpDistance: MAX_JUMP_DISTANCE },
       budget: {
@@ -1598,6 +1623,9 @@ export function createMinecraftNavigation(
         intent.origin.y - point.y > intent.maxDescent
       ) {
         return "descent_limit";
+      }
+      if (intent.maxAscent !== null && point.y - intent.origin.y > intent.maxAscent) {
+        return "ascent_limit";
       }
     }
     return null;
@@ -1774,7 +1802,7 @@ export function createMinecraftNavigation(
     if (length > remainingDistance + 1e-9) return null;
     if (corridor !== undefined) {
       // The corridor is a convex strip; check the synthesized endpoint before
-      // spending a live verification. Lateral, along and descent limits match
+      // spending a live verification. Lateral, along and vertical limits match
       // the pre-dispatch guard.
       const projection = project(corridor.origin, corridor.bearing, destination);
       if (projection.lateral > corridor.maxLateral + 0.05) return null;
@@ -1783,6 +1811,9 @@ export function createMinecraftNavigation(
         corridor.maxDescent !== null &&
         corridor.origin.y - destination.y > corridor.maxDescent
       ) {
+        return null;
+      }
+      if (corridor.maxAscent !== null && destination.y - corridor.origin.y > corridor.maxAscent) {
         return null;
       }
     }
@@ -3039,6 +3070,7 @@ export function createMinecraftNavigation(
       distance: intent.distance,
       maxLateral: intent.maxLateral,
       maxDescent: intent.maxDescent,
+      maxAscent: intent.maxAscent,
       stop: intent.stop,
       allowedModes: intent.allowedModes,
       scope: state.scope,
@@ -3489,6 +3521,7 @@ export function createMinecraftNavigation(
               maxLateral: intent.maxLateral,
               distance: intent.distance,
               maxDescent: intent.maxDescent,
+              maxAscent: intent.maxAscent,
             })
           : undefined;
 
@@ -3506,6 +3539,9 @@ export function createMinecraftNavigation(
           intent.origin.y - feet.y > intent.maxDescent
         ) {
           throw new NavigationStop("stopped", "descent_limit");
+        }
+        if (intent.maxAscent !== null && feet.y - intent.origin.y > intent.maxAscent) {
+          throw new NavigationStop("stopped", "ascent_limit");
         }
         if (
           projection.along >= intent.distance - 0.5 &&
@@ -3861,12 +3897,20 @@ export function createMinecraftNavigation(
               throw new NavigationStop("blocked", "unsupported_route");
             }
             if (search.status === "NO_PATH_IN_MEMORY" && search.reason === "descent_limit") {
-              const descentNote = `descent cap maxDescent=${intent.maxDescent} reached`;
+              const descentNote = `descent cap maxDescent=${intent.maxDescent} reached (pass descend=true or higher maxDescent in a new delegation)`;
               state.lastStopDetail =
                 state.lastStopDetail !== null && state.lastStopDetail.length > 0
-                  ? truncateDetail(`${state.lastStopDetail}; ${descentNote}`)
+                  ? truncateDetail(`${descentNote}; ${state.lastStopDetail}`)
                   : descentNote;
               throw new NavigationStop("blocked", "descent_limit");
+            }
+            if (search.status === "NO_PATH_IN_MEMORY" && search.reason === "ascent_limit") {
+              const ascentNote = `ascent cap maxAscent=${intent.maxAscent} reached (omit maxAscent or pass higher maxAscent in a new delegation)`;
+              state.lastStopDetail =
+                state.lastStopDetail !== null && state.lastStopDetail.length > 0
+                  ? truncateDetail(`${ascentNote}; ${state.lastStopDetail}`)
+                  : ascentNote;
+              throw new NavigationStop("blocked", "ascent_limit");
             }
             const failure = await handleExploreNoPath(state, intent, search.status, signal);
             if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
@@ -4742,6 +4786,7 @@ export function createMinecraftNavigation(
         if (nextProj.along <= currentProj.along + 0.1) return;
         if (nextProj.lateral > intent.maxLateral + 0.5) return;
         if (intent.maxDescent !== null && intent.origin.y - ty > intent.maxDescent) return;
+        if (intent.maxAscent !== null && ty - intent.origin.y > intent.maxAscent) return;
         score += -nextProj.along + nextProj.lateral * 0.5 + Math.abs(stepDy) * 0.25;
       }
       seen.add(key);
@@ -5086,6 +5131,13 @@ export function createMinecraftNavigation(
       }
       return stop;
     }
+    const frontierY = result.frontier.feet.y;
+    if (
+      (intent.maxDescent !== null && intent.origin.y - frontierY > intent.maxDescent) ||
+      (intent.maxAscent !== null && frontierY - intent.origin.y > intent.maxAscent)
+    ) {
+      return stop;
+    }
     const frontierKey = `${Math.floor(feet.x)},${Math.floor(feet.y)},${Math.floor(feet.z)}->${result.frontier.cell.x},${result.frontier.cell.y},${result.frontier.cell.z}`;
     if (state.triedFrontierKeys.has(frontierKey)) {
       return stop;
@@ -5258,6 +5310,7 @@ export function createMinecraftNavigation(
       distance: 1,
       maxLateral: 0,
       maxDescent: 8,
+      maxAscent: null,
       stop: Object.freeze({ kind: "distance" }),
       allowedModes: DEFAULT_TRAVEL_MODES,
       frontierPolicy: "probe",
