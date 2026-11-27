@@ -1119,7 +1119,7 @@
         {
           "path": "skills/base/engage-entity.skill.json",
           "skillId": "entity.engage",
-          "version": "1.0.0",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/engage_entity",
           "implementationId": "minecraft.base.engage_entity",
           "implementationVersion": "1.0.0"
@@ -1231,7 +1231,7 @@
         {
           "path": "skills/base/use-item-hold.skill.json",
           "skillId": "item.use_hold",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/use_item_hold",
           "implementationId": "minecraft.base.use_item_hold",
           "implementationVersion": "1.0.0"
@@ -1239,7 +1239,7 @@
         {
           "path": "skills/base/use-item.skill.json",
           "skillId": "item.use",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/use_item",
           "implementationId": "minecraft.base.use_item",
           "implementationVersion": "1.0.0"
@@ -1287,7 +1287,7 @@
         {
           "path": "skills/base/retreat.skill.json",
           "skillId": "move.retreat",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/retreat",
           "implementationId": "minecraft.base.retreat",
           "implementationVersion": "1.0.0"
@@ -1327,7 +1327,7 @@
         {
           "path": "skills/base/player-status.skill.json",
           "skillId": "player.status",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/player_status",
           "implementationId": "minecraft.base.player_status",
           "implementationVersion": "1.0.0"
@@ -1359,7 +1359,7 @@
         {
           "path": "skills/base/shield-guard.skill.json",
           "skillId": "shield.guard",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/shield_guard",
           "implementationId": "minecraft.base.shield_guard",
           "implementationVersion": "1.0.0"
@@ -1555,13 +1555,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/engage-entity.input.contract.json",
-        "sha256": "sha256:da7ee6e4346e300b29aaf1413dd410324fc9e1e8e23d7129e380652707385923",
-        "bytes": 1643
+        "sha256": "sha256:e36256d69fc7388c707b508a8d0eb7baf90fb6752daf45d7f0a9863968d7f51c",
+        "bytes": 1948
       },
       {
         "path": "contracts/minecraft-java-1.20.1/engage-entity.output.contract.json",
-        "sha256": "sha256:e6cb48bc21fe9c06dd0f2f1217338c43fe794e632be66ec1b11ebcff8c951fe9",
-        "bytes": 1471
+        "sha256": "sha256:f6c1434d9e3f910f237d2df7562b587d8448f2468169dbec7c96963b481d5ef8",
+        "bytes": 1637
       },
       {
         "path": "contracts/minecraft-java-1.20.1/entity-observe.input.contract.json",
@@ -2165,8 +2165,8 @@
       },
       {
         "path": "skills/base/engage-entity.skill.json",
-        "sha256": "sha256:3289ea2de3c8bc4001995a9610f8ff1469a84ded21646827d7a92ba10849635a",
-        "bytes": 1260
+        "sha256": "sha256:3525d6b3dfb000bd3c31c3f46005e06d19a817603d68171b6b0bb5225d647c66",
+        "bytes": 1377
       },
       {
         "path": "skills/base/entity-observe.skill.json",
@@ -2270,7 +2270,7 @@
       },
       {
         "path": "skills/base/player-status.skill.json",
-        "sha256": "sha256:0bab6bddd5fda4c6712439b6d7c0a9abf466e9bda91d576a561d4484e3d2d93f",
+        "sha256": "sha256:069cc63d3952088eca61178c3e7a48df8734e74aa0426de56d9540ef4cde9d79",
         "bytes": 1209
       },
       {
@@ -2290,13 +2290,13 @@
       },
       {
         "path": "skills/base/retreat.skill.json",
-        "sha256": "sha256:e8317debff5fb8b61a35ddea0f73af493850a15ca14ec133a7d643eae235a907",
-        "bytes": 1168
+        "sha256": "sha256:d12c30de92c7844e330ad8a8271aea960e08ef8de32d40b648a6fd4db3b04817",
+        "bytes": 1259
       },
       {
         "path": "skills/base/shield-guard.skill.json",
-        "sha256": "sha256:3da19ef50ec8d0da2ea4e39e851324dcf8f896bdbe866ad4dae95613c4bcc368",
-        "bytes": 1220
+        "sha256": "sha256:fa3079995d3c89e0178480c53e93143208593e610b95e7b0d9e226fe1100ede4",
+        "bytes": 1404
       },
       {
         "path": "skills/base/spatial-query.skill.json",
@@ -2335,13 +2335,13 @@
       },
       {
         "path": "skills/base/use-item-hold.skill.json",
-        "sha256": "sha256:56b0034c0dc14822e5fddfcf0b7fb11d9621c93f857c05d3c321534aaad77ccb",
-        "bytes": 1147
+        "sha256": "sha256:9d3c596cad948eb313db81c0f77e296b7a945e47f4e540791aaa8a8b903de708",
+        "bytes": 1272
       },
       {
         "path": "skills/base/use-item.skill.json",
-        "sha256": "sha256:cf80b6b5db4bc3066e6067c5526cb4228cdf4cc65c42f8750a80f34435eb5859",
-        "bytes": 1154
+        "sha256": "sha256:502e9a845efd4d37cd0f7b3bee32c9faa54c7f3252f77030b06d0b7a58689b93",
+        "bytes": 1225
       },
       {
         "path": "skills/base/walk-waypoints.skill.json",

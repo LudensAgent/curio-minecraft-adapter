@@ -1777,6 +1777,7 @@ interface EngageEntityInput {
   readonly maxSwings?: number;
   readonly maxDurationMs?: number;
   readonly minHealth?: number;
+  readonly useOffHandShield?: boolean;
 }
 
 function readEngageEntityInput(
@@ -1785,7 +1786,7 @@ function readEngageEntityInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["entityId", "expectedName", "tool", "maxSwings", "maxDurationMs", "minHealth"],
+    ["entityId", "expectedName", "tool", "maxSwings", "maxDurationMs", "minHealth", "useOffHandShield"],
     ["entityId"]
   );
   const tool =
@@ -1827,6 +1828,7 @@ function readEngageEntityInput(
     raw.minHealth === undefined
       ? undefined
       : readFiniteNumber(raw.minHealth, "inputs.minHealth", 0, 19);
+  const useOffHandShield = readOptionalBoolean(raw.useOffHandShield, "inputs.useOffHandShield");
   return {
     entityId: readEntityId(raw.entityId, "inputs.entityId"),
     ...(expectedName === undefined ? {} : { expectedName }),
@@ -1834,6 +1836,7 @@ function readEngageEntityInput(
     ...(maxSwings === undefined ? {} : { maxSwings }),
     ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
     ...(minHealth === undefined ? {} : { minHealth }),
+    ...(useOffHandShield === undefined ? {} : { useOffHandShield }),
   };
 }
 
@@ -3452,9 +3455,11 @@ export function createCapabilityTemplates(
         maxSwings: "optional integer 1–12 (default 4)",
         maxDurationMs: "optional integer 1000–15000 (default 8000)",
         minHealth: "optional number 0–19 early-stop safety floor",
+        useOffHandShield: "optional boolean (default false), requires a shield already equipped in off-hand (slot 45)",
       },
       evidence: [
         "swings, hitsConfirmed, targetRemoved, finalDistance, finalHealth and action receipts",
+        "shieldRaises and observed shieldWearDelta when off-hand guard is authorized",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readEngageEntityInput,
@@ -3467,6 +3472,7 @@ export function createCapabilityTemplates(
           ...(input.maxSwings === undefined ? {} : { maxSwings: input.maxSwings }),
           ...(input.maxDurationMs === undefined ? {} : { maxDurationMs: input.maxDurationMs }),
           ...(input.minHealth === undefined ? {} : { minHealth: input.minHealth }),
+          ...(input.useOffHandShield === undefined ? {} : { useOffHandShield: input.useOffHandShield }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         return {
@@ -3480,6 +3486,8 @@ export function createCapabilityTemplates(
             ...(result.diagnostics.length > 0 && { diagnostics: result.diagnostics }),
             ...(result.finalDistance === null ? {} : { finalDistance: result.finalDistance }),
             ...(result.finalHealth === null ? {} : { finalHealth: result.finalHealth }),
+            ...(result.shieldRaises === undefined ? {} : { shieldRaises: result.shieldRaises }),
+            ...(result.shieldWearDelta === undefined ? {} : { shieldWearDelta: result.shieldWearDelta }),
           },
           effectsKnown: result.status !== "unknown",
         };

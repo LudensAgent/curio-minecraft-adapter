@@ -55,6 +55,12 @@
       "finalHealth": {
         "type": "number"
       },
+      "shieldRaises": {
+        "type": "number"
+      },
+      "shieldWearDelta": {
+        "type": "number"
+      },
       "stopReason": {
         "type": "string"
       },
@@ -73,6 +79,8 @@
       "expectedName",
       "finalDistance",
       "finalHealth",
+      "shieldRaises",
+      "shieldWearDelta",
       "stopReason",
       "summary",
       "diagnostics"

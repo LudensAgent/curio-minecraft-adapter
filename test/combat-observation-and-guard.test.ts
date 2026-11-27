@@ -5,6 +5,7 @@ import { isRecord } from "../src/base/input.ts";
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { block, createActionAdapter, createActionTransport, methods, startActionAdapter } from "./fixtures/action-owner.ts";
+import { createCapabilityBody, stubNavigation } from "./fixtures/capability-body.ts";
 
 async function invoke(skill: ReturnType<ReturnType<typeof baseSkills>>, inputs: Record<string, unknown>, signal?: AbortSignal) {
   const { output } = await skill.invoke({ operationId: "combat", inputs, signal, reservedEffects: [] });
@@ -12,8 +13,10 @@ async function invoke(skill: ReturnType<ReturnType<typeof baseSkills>>, inputs: 
   return output;
 }
 
-function baseSkills(adapter: ReturnType<typeof createActionAdapter>) {
-  const capabilities = createMinecraftCapabilities({ body: adapter });
+function baseSkills(
+  adapter: ReturnType<typeof createActionAdapter>,
+  capabilities = createMinecraftCapabilities({ body: adapter }),
+) {
   const templates = createMinecraftBaseTemplates({
     actions: adapter.actions, capabilities: () => capabilities,
     environment: () => ({ ...adapter.readEnvironmentIdentity(), worldGeneration: "test" }),
@@ -348,6 +351,178 @@ test("engagement reports vertical reach and observed fire hazards without starti
       } else {
         assert.deepEqual(result.diagnostics, []);
       }
+    });
+  }
+});
+
+test("entity.engage only uses an explicitly authorized, already equipped off-hand shield", async (t) => {
+  for (const [label, shieldSlot, option, status, stopReason] of [
+    ["omitted", 45, {}, "partial", "max_swings_reached"],
+    ["false", 45, { useOffHandShield: false }, "partial", "max_swings_reached"],
+    ["non-boolean", 45, { useOffHandShield: "true" }, "rejected", "invalid_input"],
+    ["backpack only", 9, { useOffHandShield: true }, "blocked", "missing_offhand_shield"],
+    ["explicit main-hand shield tool", 9, { tool: { item: "shield", inventorySlot: 9 } }, "partial", "max_swings_reached"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        items: [{ name: "iron_sword", count: 1, slot: 36 }, { name: "shield", count: 1, slot: shieldSlot }],
+        blocks: [0, 1].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+        entities: [{ id: 42, type: "hostile", name: "skeleton", isValid: true, position: { x: 1.5, y: 64, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+      const inputs = { entityId: 42, tool: { item: "iron_sword", inventorySlot: 36 }, maxSwings: 2, ...option };
+      const engage = baseSkills(adapter)("engage_entity");
+      assert.equal(engage.validateInputs?.(inputs).ok, label !== "non-boolean");
+      const result = await createMinecraftCapabilities({ body: adapter })
+        .engageEntity({ delegationId: "combat", ...inputs } as never);
+      assert.equal(result.status, status, result.summary);
+      assert.equal(result.stopReason, stopReason);
+      assert.equal(methods(bot).includes("activateItem"), false);
+      assert.equal(result.actions.some(({ actionType }) => actionType === "shield_guard"), false);
+      assert.equal(adapter.actions.blocking, false);
+      if (status === "partial") {
+        assert.equal(result.swings, 2);
+        if (label === "explicit main-hand shield tool") assert.equal(bot.heldItem?.name, "shield");
+        assert.equal(Object.hasOwn(result, "shieldRaises"), false);
+        assert.equal(Object.hasOwn(result, "shieldWearDelta"), false);
+      } else {
+        assert.equal(methods(bot).includes("equip"), false);
+        assert.equal(methods(bot).includes("setQuickBarSlot"), false);
+      }
+    });
+  }
+});
+
+test("entity.engage preserves a caller-raised guard when health stops it at entry", async (t) => {
+  const transport = createActionTransport({
+    items: [{ name: "shield", count: 1, slot: 45 }],
+    blocks: [0, 1].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+    entities: [{ id: 42, type: "hostile", name: "skeleton", isValid: true, position: { x: 1.5, y: 64, z: 0.5 } }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  bot.health = 15;
+
+  const skills = baseSkills(adapter);
+  const guard = await invoke(skills("shield_guard"), { state: "raise", hand: "off-hand" });
+  assert.equal(guard.status, "completed", String(guard.summary));
+  assert.equal(adapter.actions.blocking, true);
+
+  const result = await invoke(skills("engage_entity"), { entityId: 42, useOffHandShield: true, minHealth: 19 });
+  assert.equal(result.status, "rejected", String(result.summary));
+  assert.equal(result.stopReason, "min_health_reached");
+  assert.equal(result.shieldRaises, 0);
+  assert.equal(adapter.actions.blocking, true);
+  assert.equal(methods(bot).includes("deactivateItem"), false);
+});
+
+test("entity.engage guards the authorized approach and cooldown and releases at the engagement boundary", async (t) => {
+  for (const [label, stopReason, swings, expectedRaises, expectedWearDelta, expectedOrder] of [
+    ["two swings", "max_swings_reached", 2, 2, 4, ["raise", "approach", "lower", "hit", "raise", "lower", "hit"]],
+    ["reacquisition between swings", "max_swings_reached", 2, 2, 4, ["raise", "approach", "lower", "hit", "raise", "lower", "hit"]],
+    ["shield removed between swings", "max_swings_reached", 2, 1, undefined, ["raise", "approach", "lower", "hit", "hit"]],
+    ["minimum health after approach", "min_health_reached", 0, 1, 2, ["raise", "approach", "lower"]],
+    ["abort during approach", "aborted", 0, 1, 2, ["raise", "approach", "lower"]],
+    ["target removed during guarded cooldown", null, 1, 2, 4, ["raise", "approach", "lower", "hit", "raise", "lower"]],
+    ["approach ends out of reach", "out_of_reach", 0, 1, 2, [
+      "raise", "approach", "approach", "approach", "approach", "approach", "approach", "lower",
+    ]],
+    ["timeout during approach", "timeout", 0, 1, 2, ["raise", "approach", "lower"]],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        items: [
+          { name: "shield", slot: 9, count: 1, durabilityUsed: 0 },
+          { name: "iron_sword", slot: 36, count: 1 },
+          { name: "iron_pickaxe", slot: 37, count: 1 },
+          { name: "shield", slot: 45, count: 1, durabilityUsed: 4 },
+        ],
+        blocks: [0, 1, 2, 3, 4, 5].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+        entities: [{ id: 42, type: "hostile", name: "skeleton", isValid: true, position: { x: 5.5, y: 64, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(1);
+      assert.equal(bot.heldItem?.name, "iron_pickaxe");
+      const shield = bot.inventory.slots[45];
+      assert.ok(shield);
+      const controller = new AbortController();
+      const order: string[] = [];
+      let hitCount = 0;
+      let blockingWhenTargetRemoved: boolean | undefined;
+      let now = 1_000;
+      bot.activateItem = (offHand = false) => {
+        assert.equal(offHand, true);
+        assert.equal(bot.heldItem?.name, "iron_sword", "weapon equipped before raising");
+        assert.ok(methods(bot).includes("look"), "aimed before raising");
+        if (label === "reacquisition between swings" && hitCount === 1) {
+          bot.entities[42].position = { x: 5.5, y: 64, z: 0.5 };
+        }
+        if (label === "target removed during guarded cooldown" && hitCount === 1) {
+          setImmediate(() => {
+            blockingWhenTargetRemoved = adapter.actions.blocking;
+            delete bot.entities[42];
+          });
+        }
+        order.push("raise");
+      };
+      const deactivate = bot.deactivateItem.bind(bot);
+      bot.deactivateItem = () => {
+        order.push("lower");
+        shield.durabilityUsed = (shield.durabilityUsed ?? 0) + 2;
+        deactivate();
+      };
+      bot.attack = (entity) => {
+        order.push("hit");
+        assert.equal(adapter.actions.blocking, false, "released before striking");
+        bot.emit("entityHurt", entity, bot.entity);
+        hitCount += 1;
+        if (hitCount === 1 && label === "reacquisition between swings") {
+          entity.position = { x: 60, y: 64, z: 0.5 };
+        }
+        if (hitCount === 1 && label === "shield removed between swings") {
+          bot.inventory.slots[45] = null;
+          const slot = bot.items.findIndex((item) => item.slot === 45);
+          assert.ok(slot >= 0);
+          bot.items.splice(slot, 1);
+        }
+      };
+      const navigation = stubNavigation(createCapabilityBody(), {
+        status: label === "abort during approach" ? "CANCELLED" : "ARRIVED",
+        after: () => {
+          order.push("approach");
+          assert.equal(adapter.actions.blocking, true, "guard active while approaching");
+          if (label !== "approach ends out of reach") bot.entity.position = { x: 3.5, y: 64, z: 0.5 };
+          if (label === "timeout during approach") now += 8_000;
+          if (label === "minimum health after approach") bot.health = 5;
+          if (label === "abort during approach") controller.abort();
+        },
+        ...(label === "abort during approach" && { stopReason: "aborted" }),
+      });
+      const capabilities = createMinecraftCapabilities({ body: adapter, navigation, now: () => now });
+      const result = await invoke(baseSkills(adapter, capabilities)("engage_entity"), {
+        entityId: 42, tool: { item: "iron_sword", inventorySlot: 36 }, useOffHandShield: true,
+        minHealth: 5, maxSwings: 2, maxDurationMs: 8_000,
+      }, controller.signal);
+      if (stopReason === null) {
+        assert.equal(result.status, "completed", String(result.summary));
+        assert.equal(result.targetRemoved, true);
+        assert.equal(result.hitsConfirmed, 1);
+        assert.equal(blockingWhenTargetRemoved, true);
+      }
+      assert.equal(result.stopReason ?? null, stopReason, String(result.summary));
+      assert.equal(result.swings, swings);
+      assert.equal(adapter.actions.blocking, false);
+      assert.deepEqual(order, expectedOrder);
+      assert.equal(navigation.requests.length, expectedOrder.filter((step) => step === "approach").length);
+      assert.equal(result.shieldRaises, expectedRaises);
+      assert.equal(result.shieldWearDelta, expectedWearDelta);
+      assert.equal(bot.calls.some(({ method, args }) => method === "equip" && args[1] === "off-hand"), false);
     });
   }
 });

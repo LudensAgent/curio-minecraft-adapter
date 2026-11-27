@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "entity.engage",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Approach and strike the selected entity within 3.2 blocks, subject to the requested tool, swing limit, duration and health floor. Brief loss of observation allows up to 1.2 seconds to reacquire the same entity. Attacks require a current observation. Reports vertical melee reach limits and observed fire or lava at the player's position when stopping.",
+    "description": "Approach and melee attack the selected entity within 3.2 blocks in combat, subject to the requested weapon tool, optional useOffHandShield guard during approach and swing cooldowns, swing limit, duration, and minHealth floor. Brief loss of observation allows up to 1.2s to reacquire the same entity; each strike requires a current observation. Reports vertical melee reach limits, authorized shield guard counts/wear, and fire or lava hazards at the player's position.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.entity.engage.input",
       "version": "1"

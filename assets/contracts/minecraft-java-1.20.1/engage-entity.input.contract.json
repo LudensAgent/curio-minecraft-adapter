@@ -51,6 +51,10 @@
         "minimum": 0,
         "maximum": 19,
         "description": "optional Agent-chosen early-stop health floor"
+      },
+      "useOffHandShield": {
+        "type": "boolean",
+        "description": "Agent-authorized guard after weapon equip, during approach, target reacquisition and swing cooldowns (>=300ms). Lowers on exit. Requires a shield already in off-hand slot 45. Default false."
       }
     },
     "optional": [
@@ -58,7 +62,8 @@
       "tool",
       "maxSwings",
       "maxDurationMs",
-      "minHealth"
+      "minHealth",
+      "useOffHandShield"
     ]
   },
   "output": {

@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "move.retreat",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Move away horizontally from a caller-supplied entity id or position up to a bounded distance using look and control primitives, stopping on arrival, lava/cliff hazard, wall, timeout, or cancellation. Compatible with reflex $event bindings; never triggers itself or chooses a goal.",
+    "description": "Flee, evade, or escape horizontally away from a caller-supplied hostile or other entity id or position up to a bounded distance using look and movement controls (turning yaw away from the origin rather than facing it), stopping on arrival, lava/cliff hazard, wall, timeout, or cancellation. Compatible with reflex $event bindings; never triggers itself or chooses a goal.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.move.retreat.input",
       "version": "1"

@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "item.use_hold",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Continuously use/hold the exact item for the requested bounded duration — use this to eat/consume food and restore hunger/food (~1800ms), drink a potion (~1800ms), draw a bow, or raise a shield — and report the observed holding facts.",
+    "description": "Continuously use/hold the exact item for the requested bounded duration and release on return — use this to eat/consume food and restore hunger/food (~1800ms), drink a potion (~1800ms), draw a bow, or block with a shield for a fixed interval (for a sustained shield posture across subsequent movement use shield.guard) — and report the observed holding facts.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.item.use_hold.input",
       "version": "1"

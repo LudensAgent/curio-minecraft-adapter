@@ -7,7 +7,7 @@
  * Seeing a drop is not a pickup, and an unreadable inventory is not zero.
  */
 
-import { isRecord } from "../actions/targets.ts";
+import { finiteNumber, isRecord } from "../actions/targets.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftTravelRequest } from "../navigation/types.ts";
 import type {
@@ -712,8 +712,8 @@ const MAX_ENGAGE_APPROACH_ATTEMPTS = 6;
  * Controlled, Agent-delegated melee engagement against one exact entity ID.
  *
  * Execution assistance only: acts strictly on the caller-selected `entityId`
- * and optional explicit `tool`. Never selects or switches targets, never
- * equips an unrequested weapon, and never runs a flee/eat/rescue strategy.
+ * and optional explicit `tool` and `useOffHandShield`. Never selects or switches
+ * targets, equips an unrequested weapon, or runs a flee/eat/rescue strategy.
  * Stops early on target disappearance, navigation block, caller `minHealth`,
  * `maxSwings`, `maxDurationMs`, or abort signal.
  */
@@ -728,14 +728,39 @@ export async function engageEntity(
   const diagnostics: string[] = [];
   let swings = 0;
   let hitsConfirmed = 0;
+  let useOffHandShield = false;
+  let shieldRaises = 0;
+  let guardRaisedByEngagement = false;
 
-  const finish = (
+  const captureTargetSnapshot = () => deps.body.captureSnapshot({
+    includeNotableBlocks: false,
+    checkEntityTrackedId: request.entityId,
+  });
+  const offHandShieldOf = (snapshot: MinecraftObservationSnapshot) => {
+    const stack = jsonValue(snapshot, "inventory.slot.45", "minecraft.inventory_slot.v1");
+    return isRecord(stack) && stack.name === "shield" ? stack : null;
+  };
+  let initialShield: ReturnType<typeof offHandShieldOf> = null;
+
+  const finish = async (
     status: MinecraftCapabilityStatus,
     stopReason: string | null,
     summary: string,
     targetRemoved: boolean,
     after: MinecraftObservationSnapshot | null
-  ): MinecraftEngageEntityResult => {
+  ): Promise<MinecraftEngageEntityResult> => {
+    if (guardRaisedByEngagement && deps.body.actions.blocking === true && deps.body.actions.shieldGuard !== undefined) {
+      // Release even if the caller's signal has already aborted.
+      const lowered = await deps.body.actions.shieldGuard({ state: "lower", hand: "off-hand" });
+      actions.push(actionRef(lowered));
+      if (lowered.status !== "completed") diagnostics.push(`shield release: ${lowered.summary}`);
+      after = captureTargetSnapshot();
+    }
+    const beforeWear = finiteNumber(initialShield?.durabilityUsed);
+    const afterWear = beforeWear === null || after === null
+      ? null
+      : finiteNumber(offHandShieldOf(after)?.durabilityUsed);
+    const shieldWearDelta = beforeWear === null || afterWear === null ? null : finiteNumber(afterWear - beforeWear);
     const snap = after ?? before;
     const finalHealth = snap === null ? null : healthOf(snap);
     const feet = snap === null ? null : feetOf(snap);
@@ -778,6 +803,8 @@ export async function engageEntity(
       targetRemoved,
       finalDistance,
       finalHealth,
+      ...(useOffHandShield && { shieldRaises }),
+      ...(shieldWearDelta === null ? {} : { shieldWearDelta }),
     });
   };
 
@@ -785,6 +812,10 @@ export async function engageEntity(
     if (!Number.isInteger(request.entityId) || request.entityId < 0) {
       throw new TypeError("entityId must be a non-negative integer");
     }
+    if (request.useOffHandShield !== undefined && typeof request.useOffHandShield !== "boolean") {
+      throw new TypeError("useOffHandShield must be a boolean");
+    }
+    useOffHandShield = request.useOffHandShield ?? false;
     const delegationId = nonEmptyString(request.delegationId, "delegationId");
     const expectedName =
       request.expectedName === undefined
@@ -809,11 +840,19 @@ export async function engageEntity(
       }
     }
 
-    const captureTargetSnapshot = () => deps.body.captureSnapshot({
-      includeNotableBlocks: false,
-      checkEntityTrackedId: request.entityId,
-    });
     before = captureTargetSnapshot();
+    if (useOffHandShield) {
+      initialShield = offHandShieldOf(before);
+      if (initialShield === null) {
+        return finish(
+          "blocked",
+          "missing_offhand_shield",
+          "useOffHandShield requires a shield equipped in off-hand (slot 45)",
+          false,
+          before
+        );
+      }
+    }
     const initialHealth = healthOf(before);
     if (
       minHealth !== undefined &&
@@ -913,7 +952,7 @@ export async function engageEntity(
       snap: MinecraftObservationSnapshot,
       causeDetail: string,
       removalObserved = false
-    ): MinecraftEngageEntityResult => {
+    ) => {
       if (removalObserved) {
         return finish(
           "completed",
@@ -956,6 +995,38 @@ export async function engageEntity(
     let occlusionPolls = 0;
     let graceEnds = 0;
 
+    async function raiseOffHandGuard(
+      feet: MinecraftCapabilityVec3 | null,
+      targetPos: MinecraftCapabilityVec3,
+      skipLook = false
+    ) {
+      const { actions: bodyActions } = deps.body;
+      if (bodyActions.shieldGuard === undefined || bodyActions.blocking === true ||
+        dispatchBlocker(context, request.signal, deadline, actions.length > 0) !== null) return;
+      const signal = request.signal === undefined ? {} : { signal: request.signal };
+      if (!skipLook && feet !== null) {
+        const look = await bodyActions.look({
+          yaw: yawToward(feet, targetPos),
+          pitch: Math.atan2(targetPos.y - feet.y, Math.hypot(targetPos.x - feet.x, targetPos.z - feet.z)),
+          timeoutMs: Math.max(1, Math.min(1_000, Math.floor(deadline - clock()))),
+          ...signal,
+        });
+        actions.push(actionRef(look));
+        if (look.status !== "completed" || dispatchBlocker(context, request.signal, deadline, true) !== null) return;
+      }
+      const guard = await bodyActions.shieldGuard({
+        state: "raise",
+        hand: "off-hand",
+        // Restrict the primitive's equipment fallback to the equipped slot.
+        inventorySlot: 45,
+        maxDurationMs: Math.min(120_000, Math.max(1_000, Math.ceil(deadline - clock()) + 1_000)),
+        ...signal,
+      });
+      actions.push(actionRef(guard));
+      if (guard.status === "completed") shieldRaises += 1;
+      if (guard.status === "completed" || deps.body.actions.blocking === true) guardRaisedByEngagement = true;
+    }
+
     async function reacquire(snapshot: MinecraftObservationSnapshot, cause: string) {
       const stopIfInterruptedOrRemoved = () => {
         const blocker = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
@@ -990,6 +1061,7 @@ export async function engageEntity(
           }
         }
         occlusionPolls += 1;
+        if (useOffHandShield) await raiseOffHandGuard(feet, lastPosition, occlusionPolls === 1);
         if (!await sleep(Math.min(400, Math.max(0, graceEnds - clock())), request.signal)) {
           return finish("cancelled", "aborted", "engagement cancelled during target reacquisition", false, snapshot);
         }
@@ -1098,6 +1170,10 @@ export async function engageEntity(
           );
         }
         approachAttempts += 1;
+        if (useOffHandShield) {
+          await raiseOffHandGuard(feet, target.position);
+          if (dispatchBlocker(context, request.signal, deadline, actions.length > 0) !== null) continue;
+        }
         const remainingMs = Math.max(500, deadline - clock());
         const navResult = await deps.navigation.travelTo({
           delegationId: `${delegationId}:approach-${approachAttempts}`,
@@ -1248,7 +1324,10 @@ export async function engageEntity(
           Math.max(0, deadline - clock())
         );
         if (waitMs > 0) {
-          const slept = await sleep(waitMs, request.signal);
+          if (useOffHandShield && waitMs >= 300) {
+            await raiseOffHandGuard(feetOf(postHit), entityById(postHit, request.entityId)?.position ?? lastPosition);
+          }
+          const slept = await sleep(Math.min(waitMs, Math.max(0, deadline - clock())), request.signal);
           if (!slept || request.signal?.aborted === true) {
             const afterAbort = captureTargetSnapshot();
             return finish(

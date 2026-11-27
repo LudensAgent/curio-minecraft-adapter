@@ -105,13 +105,19 @@ test("committed Base declarations parse and match the manifest summary", async (
     "move.travel_to",
     "move.explore_toward",
     "spatial.query",
+    "shield.guard",
+    "move.retreat",
+    "item.use",
+    "item.use_hold",
+    "player.status",
   ]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
-      upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"
+      asset.declaration.definition.skillId === "entity.engage" ? "1.0.2"
+        : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"
     );
     assert.equal(asset.declaration.definition.lineage, null);
     assert.deepEqual(asset.declaration.definition.dependencyRefs, []);

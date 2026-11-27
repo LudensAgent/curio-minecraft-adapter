@@ -108,7 +108,7 @@ export type MinecraftCapabilityActions = Pick<
   | "equip"
   | "dismount"
 > &
-  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep">>;
+  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep" | "shieldGuard">>;
 
 export interface MinecraftCapabilityIdentity {
   readonly worldIdentity: string;
@@ -891,6 +891,7 @@ export interface MinecraftEngageEntityRequest {
   readonly maxSwings?: number;
   readonly maxDurationMs?: number;
   readonly minHealth?: number;
+  readonly useOffHandShield?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -902,6 +903,8 @@ export interface MinecraftEngageEntityResult extends MinecraftCapabilityResultBa
   readonly targetRemoved: boolean;
   readonly finalDistance: number | null;
   readonly finalHealth: number | null;
+  readonly shieldRaises?: number;
+  readonly shieldWearDelta?: number;
 }
 
 /* --------------------------------------------------------------- build batch */
