@@ -2946,6 +2946,14 @@ export function createMinecraftNavigation(
         ) {
           detail = withMissingEditAuthorizationHint(detail);
         }
+        const scopeNote = "; note: travel_to routes only within observed spatial memory and does not probe unobserved terrain (explore_toward probes unobserved terrain along a bearing)";
+        const unknownTerrain =
+          (status === "INSUFFICIENT_EVIDENCE" && ["unknown_boundary", "insufficient_evidence", "target_not_observed"].includes(stopReason)) ||
+          ((status === "NO_PATH" || status === "BUDGET_EXHAUSTED") &&
+            (detail.includes("TARGET_UNOBSERVED") || detail.includes("UNKNOWN:") ||
+              state.lastSearch?.boundaries.some(boundary => boundary.status === "UNKNOWN")));
+        // Consumers match the trailing detail, including the authorization hint.
+        const terrainNote = unknownTerrain && !detail.includes(scopeNote) ? scopeNote : "";
         const deepestNote =
           status !== "ARRIVED" &&
           status !== "CANCELLED" &&
@@ -2955,7 +2963,7 @@ export function createMinecraftNavigation(
           state.deepestReachable.y < feet.y - 0.5
             ? `; deepestReachable=(${Math.floor(state.deepestReachable.x)},${Math.floor(state.deepestReachable.y)},${Math.floor(state.deepestReachable.z)}) (y=${Math.floor(state.deepestReachable.y)}, ${round2(feet.y - state.deepestReachable.y)}m below current pos)`
             : "";
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${detail}${deepestNote}`;
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${deepestNote}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
         }
@@ -4679,7 +4687,7 @@ export function createMinecraftNavigation(
     const fz = Math.floor(feet.z);
 
     const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
-    const candidates: { boundary: MinecraftRouteBoundary; key: string; score: number }[] = [];
+    const candidates: { boundary: MinecraftRouteBoundary; mode: MinecraftNavigationMode; longJump: boolean; key: string; score: number }[] = [];
     const seen = new Set<string>();
     const pushCandidate = (
       boundary: MinecraftRouteBoundary,
@@ -4691,12 +4699,20 @@ export function createMinecraftNavigation(
       const stepDx = Math.abs(tx - fx);
       const stepDz = Math.abs(tz - fz);
       const stepDy = ty - fy;
-      if (stepDx + stepDz === 0 || stepDx > 1 || stepDz > 1 || Math.abs(stepDy) > 1) {
-        return;
-      }
-      const mode = stepDy === 0 ? "walk" : stepDy > 0 ? "step" : "drop";
+      const span = stepDx + stepDz;
+      const axial = stepDx === 0 || stepDz === 0;
+      const longJump = axial && span === 2;
+      if (span === 0 || Math.abs(stepDy) > 1) return;
+      // The backend includes the collision cell in the reason when a blocked
+      // boundary has no structured evidence cells.
+      const collision = /collision with .*? at \(-?\d+,\s*(-?\d+),\s*-?\d+\)/.exec(boundary.reason);
+      const overhead = boundary.evidenceCells?.some(cell => cell.y >= fy + 2) || (collision && Number(collision[1]) >= fy + 2);
+      const jump = auth.dig && intent.allowedModes.includes("jump") && stepDy === 0 && axial && span <= 2 &&
+        (longJump || overhead || !intent.allowedModes.includes("walk"));
+      if (!jump && (stepDx > 1 || stepDz > 1)) return;
+      const mode = jump ? "jump" : stepDy === 0 ? "walk" : stepDy > 0 ? "step" : "drop";
       if (!intent.allowedModes.includes(mode)) return;
-      const key = `${fx},${fy},${fz}->${tx},${ty},${tz}`;
+      const key = `${fx},${fy},${fz}->${tx},${ty},${tz}:${mode}`;
       if (seen.has(key) || state.triedEditKeys.has(key)) return;
       const toCenter = vec(tx + 0.5, ty, tz + 0.5);
       // Prefer a reported boundary and an orthogonal landing at comparable distances.
@@ -4726,7 +4742,7 @@ export function createMinecraftNavigation(
         score += -nextProj.along + nextProj.lateral * 0.5 + Math.abs(stepDy) * 0.25;
       }
       seen.add(key);
-      candidates.push({ boundary, key, score: source === "target" ? 0 : score });
+      candidates.push({ boundary, mode, longJump, key, score: source === "target" ? 0 : score });
     };
 
     for (const boundary of search.boundaries) {
@@ -4773,12 +4789,14 @@ export function createMinecraftNavigation(
         }, "adjacent");
       }
     }
-    candidates.sort((left, right) => left.score - right.score);
+    candidates.sort((left, right) => Number(left.longJump) - Number(right.longJump) || left.score - right.score);
 
     let actionAttempts = 0;
     let budgetStop: "maxActions" | "edit_budget_exhausted" | undefined;
     // A rejected precheck only inspects a landing. A failed action still spends an attempt.
-    for (const { boundary, key } of candidates.slice(0, 6)) {
+    // Keep the existing six adjacent prechecks. A reported long jump can
+    // still cross a trench when all of those adjacent landings lack support.
+    for (const { boundary, mode, key } of candidates.filter((candidate, i) => i < 6 || candidate.longJump)) {
       if (actionAttempts >= 2) break;
       const tx = Math.floor(boundary.to.x);
       const ty = Math.floor(boundary.to.y);
@@ -4796,7 +4814,7 @@ export function createMinecraftNavigation(
       let editAuth = auth;
       if (auth.placeItem !== undefined && effectiveEdits > 0) {
         const verdict = await verifyLiveTransition(state, {
-          kind: ty === fy ? "walk" : ty > fy ? "step" : "drop",
+          kind: mode,
           from: feet,
           to: boundary.to,
         }, signal);
@@ -4822,6 +4840,7 @@ export function createMinecraftNavigation(
         snapshot,
         feet,
         boundary,
+        mode,
         auth: editAuth,
         remainingEdits: effectiveEdits,
         signal,
@@ -4843,13 +4862,15 @@ export function createMinecraftNavigation(
       assertScopeAndSignal(state, signal);
       if (outcome.applied) {
         if (auth.placeItem !== undefined && !editAuth.place) state.triedEditKeys.delete(key);
-        const sampleCells = [
+        const refreshCells = [
+          ...(outcome.editedCells ?? []),
           { x: tx, y: ty - 1, z: tz },
           { x: tx, y: ty, z: tz },
           { x: tx, y: ty + 1, z: tz },
           ...(ty > fy ? [{ x: fx, y: fy + 2, z: fz }] : []),
           ...(ty < fy ? [{ x: tx, y: fy + 1, z: tz }] : []),
         ];
+        const sampleCells = [...new Map(refreshCells.map(cell => [`${cell.x},${cell.y},${cell.z}`, cell])).values()].slice(0, 16);
         try {
           const fresh = body.captureSnapshot({ sampleCells });
           await ingest(state, fresh);

@@ -611,6 +611,8 @@ test("unobserved terrain returns insufficient evidence and no segment", async ()
       target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
     });
     assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
+    assert.match(result.summary, /travel_to routes only within observed spatial memory.*explore_toward probes unobserved terrain along a bearing/);
+    assert.doesNotMatch(result.summary, /\b(should|must|recommend)\b/i);
     assert.equal(result.segments.length, 0);
     assert.equal(result.actions.length, 0);
   } finally {
@@ -2732,6 +2734,7 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         if (tc.expectEditHint) {
           assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), `${tc.label}: ${result.summary}`);
         } else {
+          assert.match(result.summary, /routes only within observed spatial memory/, result.summary);
           assert.doesNotMatch(result.summary, /editAuthorization/, `${tc.label}: ${result.summary}`);
         }
       } finally {

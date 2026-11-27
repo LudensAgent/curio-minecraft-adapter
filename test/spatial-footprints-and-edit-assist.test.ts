@@ -890,6 +890,40 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     }
   }
 
+  const jumpBoundary = { ...boundary, to: { x: 2.5, y: 64, z: 0.5 } };
+  const leaves = [{ x: 1, y: 66, z: 0 }, { x: 2, y: 67, z: 0 }];
+  for (const row of [
+    { label: "clears near foliage first", allowed: true },
+    { label: "dig disabled", auth: authPlace, diagnostic: /dig is not authorized/ },
+    { label: "bare hand cannot harvest stone", landing: "stone", diagnostic: /bare-handed/ },
+    { label: "water beside landing leaf", hazard: true, diagnostic: /adjacent water/ },
+    { label: "two leaves exceed one edit", budget: 1, diagnostic: /exceeds remaining/ },
+    { label: "cannot bridge distant landing", floor: "air", auth: { ...authPlace, dig: true }, diagnostic: /floor support/ },
+  ]) {
+    const world = new Map([
+      ["2,63,0", row.floor ?? "stone"], ["1,66,0", "oak_leaves"], ["2,67,0", row.landing ?? "oak_leaves"],
+    ]);
+    if (row.hazard) world.set("2,67,1", "water");
+    const env = makeBody(world);
+    const result = await attemptAuthorizedLocalEdit({
+      body: env.body, snapshot: makeSnapshot(feet), feet, boundary: jumpBoundary,
+      auth: row.auth ?? bareDig, remainingEdits: row.budget ?? 4,
+    });
+    assert.deepEqual(env.mined, row.allowed ? leaves : [], row.label);
+    assert.deepEqual(env.placed, [], row.label);
+    assert.deepEqual(result.editedCells ?? [], env.mined, row.label);
+    assert.equal(result.budgetExhausted, row.budget === 1, row.label);
+    if (row.diagnostic) assert.match(result.diagnostic ?? "", row.diagnostic, row.label);
+  }
+
+  for (const mode of ["walk", "jump"] as const) {
+    const env = makeBody(new Map([["1,63,0", "stone"], ["0,66,0", "oak_leaves"], ["1,67,0", "oak_leaves"]]));
+    await attemptAuthorizedLocalEdit({
+      body: env.body, snapshot: makeSnapshot(feet), feet, boundary, mode, auth: bareDig, remainingEdits: 4,
+    });
+    assert.deepEqual(env.mined, mode === "walk" ? [] : [{ x: 0, y: 66, z: 0 }, { x: 1, y: 67, z: 0 }], mode);
+  }
+
   // 1. Pre-aborted signal returns without action
   const abortCtrl = new AbortController();
   abortCtrl.abort("stop");
@@ -1178,6 +1212,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
   });
   assert.equal(midCancelOut.applied, true);
   assert.equal(midCancelOut.editsSpent, 1);
+  assert.deepEqual(midCancelOut.editedCells, [{ x: 1, y: 64, z: 0 }]);
   assert.match(midCancelOut.diagnostic ?? "", /cancelled/i);
 
   // Missing floor when place is not authorized
@@ -1307,6 +1342,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
   });
   assert.equal(comboOut.applied, true);
   assert.equal(comboOut.editsSpent, 3);
+  assert.deepEqual(comboOut.editedCells, [{ x: 1, y: 64, z: 0 }, { x: 1, y: 65, z: 0 }, { x: 1, y: 63, z: 0 }]);
   assert.equal(comboRes.mined.length, 2);
   assert.equal(comboRes.placed.length, 1);
 });
@@ -1395,9 +1431,6 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
         mineCell: async (req) => {
           mined.push(req.position);
           world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
-          await harness.observe([
-            blockStateObservation(req.position, "air", {}, { observedAt: NAVIGATION_NOW + (obsTick += 1) }),
-          ]);
           return makeActionReceipt("mine_cell", "completed", "mined");
         },
         placeCell: async (req) => {
@@ -1428,6 +1461,44 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
       counts: () => ({ mineCalls: mined.length, placeCalls }),
     };
   };
+
+  for (const [label, authorized] of [["travel", true], ["explore", true], ["unauthorized travel", false]] as const) {
+    await t.test(`jump over a trench with overhead foliage: ${label}`, async (subtest) => {
+      const blocks = new Map<string, string>();
+      for (let x = -2; x <= 6; x++) {
+        for (let z = -2; z <= 2; z++) blocks.set(`${x},63,${z}`, "air");
+      }
+      blocks.set("0,63,0", "stone");
+      blocks.set("2,63,0", "stone");
+      blocks.set("1,66,0", "oak_leaves");
+      blocks.set("2,67,0", "oak_leaves");
+      const env = await makeWorldNav(blocks);
+      subtest.after(() => env.harness.dispose());
+      // The fake body advances one horizontal cell per press. Simulate both
+      // cells of the long jump on a single forward+jump dispatch.
+      const advance = env.body.actions.pressKeys;
+      env.body.actions.pressKeys = async request => {
+        assert.equal(request.keys.forward, true);
+        assert.equal(request.keys.jump, true);
+        assert.equal(request.durationMs, 600);
+        await advance(request);
+        return advance(request);
+      };
+      const target = { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } } as const;
+      const request = {
+        delegationId: label,
+        allowedModes: label === "explore" ? ["jump"] as const : ["walk", "jump"] as const,
+        ...(authorized ? { editAuthorization: { dig: true, maxEdits: 4 } } : {}),
+      } as const;
+      const result = label === "explore"
+        ? await env.navigation.exploreToward({ ...request, direction: "E", distance: 2, maxLateral: 1 })
+        : await env.navigation.travelTo({ ...request, target, arrival: { kind: "exact" } });
+      if (result.taskKind === "travel") assert.deepEqual(result.originalTarget, target);
+      assert.deepEqual(env.mined, authorized ? [{ x: 1, y: 66, z: 0 }, { x: 2, y: 67, z: 0 }] : [], result.summary);
+      assert.deepEqual(result.lastPosition, authorized ? target.position : { x: 0.5, y: 64, z: 0.5 }, result.summary);
+      if (authorized) assert.equal(result.stopReason, label === "explore" ? "distance_met" : "arrived", result.summary);
+    });
+  }
 
   const makeLedge = (floorY: number) => {
     const blocks = new Map<string, string>();

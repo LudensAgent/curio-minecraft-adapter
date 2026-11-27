@@ -4,7 +4,7 @@
  *
  * Pure-voxel A* runs first so existing corridors can be reused without edits.
  * When the search stalls, an explicitly authorized dig or placement can clear
- * one adjacent landing within the caller's edit budget.
+ * one local transition within the caller's edit budget.
  */
 
 import type { MinecraftActionResult } from "../actions/types.ts";
@@ -18,6 +18,7 @@ import type {
   MinecraftNavigationBody,
   MinecraftNavigationEditAuthorization,
   MinecraftNavigationVec3,
+  MinecraftNavigationMode,
 } from "./types.ts";
 
 export const MAX_NAVIGATION_EDIT_CAP = 24;
@@ -289,6 +290,7 @@ function sixNeighbors(cell: MinecraftBlockPosition): readonly MinecraftBlockPosi
 export interface LocalEditAssistOutcome {
   readonly applied: boolean;
   readonly editsSpent: number;
+  readonly editedCells?: readonly MinecraftBlockPosition[];
   readonly actions: readonly MinecraftActionResult[];
   readonly budgetExhausted: boolean;
   readonly diagnostic: string | null;
@@ -305,6 +307,7 @@ export async function attemptAuthorizedLocalEdit(input: {
   readonly snapshot: MinecraftObservationSnapshot;
   readonly feet: MinecraftNavigationVec3;
   readonly boundary: MinecraftRouteBoundary;
+  readonly mode?: MinecraftNavigationMode;
   readonly auth: NormalizedNavigationEditAuthorization;
   readonly remainingEdits: number;
   readonly signal?: AbortSignal;
@@ -348,44 +351,44 @@ export async function attemptAuthorizedLocalEdit(input: {
   const stepDx = Math.abs(tx - fx);
   const stepDz = Math.abs(tz - fz);
   const stepDy = ty - fy;
-  // Local edit only operates on an immediately adjacent 1-block step.
-  if (stepDx + stepDz === 0 || stepDx > 1 || stepDz > 1 || Math.abs(stepDy) > 1) {
+  const span = stepDx + stepDz;
+  const horizontalJump = stepDy === 0 && (stepDx === 0 || stepDz === 0) && span >= 1 && span <= 2;
+  const jump = input.mode === "jump" || (input.mode === undefined && horizontalJump && span === 2);
+  const adjacent = span > 0 && stepDx <= 1 && stepDz <= 1 && Math.abs(stepDy) <= 1;
+  if (jump ? !horizontalJump : !adjacent) {
     return Object.freeze({
       applied: false,
       editsSpent: 0,
       actions: Object.freeze([]),
       budgetExhausted: false,
-      diagnostic: `blocked boundary (${tx},${ty},${tz}) is not a 1-block local step from (${fx},${fy},${fz})`,
+      diagnostic: `blocked boundary (${tx},${ty},${tz}) is not a 1-block local step or supported jump from (${fx},${fy},${fz})`,
     });
   }
 
   const toFloor: MinecraftBlockPosition = { x: tx, y: ty - 1, z: tz };
-  const toFeet: MinecraftBlockPosition = { x: tx, y: ty, z: tz };
-  const toHead: MinecraftBlockPosition = { x: tx, y: ty + 1, z: tz };
-  const stepUpHead: MinecraftBlockPosition | null =
-    stepDy === 1 ? { x: fx, y: fy + 2, z: fz } : null;
-  const dropEntryHead = stepDy === -1 ? { x: tx, y: fy + 1, z: tz } : null;
-  const sweepHead = stepUpHead ?? dropEntryHead;
-
-  const inspectPositions: MinecraftBlockPosition[] = [toFloor, toFeet, toHead];
-  if (sweepHead !== null) inspectPositions.push(sweepHead);
-
-  const inspected = body.readBlocks(inspectPositions).facts;
-  const floorFact = inspected[0];
-  const feetFact = inspected[1];
-  const headFact = inspected[2];
-  const sweepHeadFact = inspected[3];
-
-  if (
-    floorFact?.status !== "observed" ||
-    feetFact?.status !== "observed" ||
-    headFact?.status !== "observed" ||
-    floorFact.block === null ||
-    feetFact.block === null ||
-    headFact.block === null ||
-    (sweepHead !== null &&
-      (sweepHeadFact?.status !== "observed" || sweepHeadFact.block === null))
-  ) {
+  const dropEntryHead: MinecraftBlockPosition | null =
+    stepDy === -1 ? { x: tx, y: fy + 1, z: tz } : null;
+  const clearance = [
+    ...(stepDy === 1 ? [{ x: fx, y: fy + 2, z: fz }] : []),
+    ...(dropEntryHead !== null ? [dropEntryHead] : []),
+    { x: tx, y: ty, z: tz },
+    { x: tx, y: ty + 1, z: tz },
+  ];
+  if (jump) {
+    clearance.push(
+      { x: fx, y: fy + 2, z: fz }, { x: fx, y: fy + 3, z: fz },
+      { x: tx, y: ty + 2, z: tz }, { x: tx, y: ty + 3, z: tz },
+    );
+    if (span === 2) {
+      clearance.push(...[1, 2, 3].map(dy => ({ x: (fx + tx) / 2, y: fy + dy, z: (fz + tz) / 2 })));
+    }
+  }
+  const inspected = body.readBlocks([toFloor, ...clearance]).facts;
+  const observed = inspected.flatMap(fact =>
+    fact.status === "observed" && fact.block !== null ? [{ ...fact, block: fact.block }] : []
+  );
+  const [floorFact, ...clearanceFacts] = observed;
+  if (!floorFact || observed.length !== clearance.length + 1) {
     return Object.freeze({
       applied: false,
       editsSpent: 0,
@@ -395,9 +398,9 @@ export async function attemptAuthorizedLocalEdit(input: {
     });
   }
 
-  // 1. Identify blocking dig targets in the landing and elevation sweep.
-  const digTargets: { readonly pos: MinecraftBlockPosition; readonly block: string }[] = [];
-  const passable = (name: string, fact: typeof feetFact): boolean => {
+  // 1. Identify blocking dig targets in the landing, elevation sweep, and jump arc.
+  const passable = (fact: (typeof clearanceFacts)[number]): boolean => {
+    const name = fact.block;
     if (AIR_BLOCKS.has(name)) return true;
     if (auth.placeItem === undefined || FLUID_BLOCKS.has(name)) return false;
     const properties = Object.fromEntries(
@@ -412,32 +415,27 @@ export async function attemptAuthorizedLocalEdit(input: {
       box.maxX <= 0.2 || box.minX >= 0.8 || box.maxZ <= 0.2 || box.minZ >= 0.8
     );
   };
-  // Clear step-up origin headroom before the landing head:
-  // in a 2-high tunnel, the ray from eye height fy + 1.62 to toHead crosses
-  // y = fy + 2 inside (fx, fy + 2, fz) and would fail with target_occluded.
-  if (
-    sweepHead !== null &&
-    sweepHeadFact?.block != null &&
-    !passable(sweepHeadFact.block, sweepHeadFact)
-  ) {
-    digTargets.push({ pos: sweepHead, block: sweepHeadFact.block });
-  }
-  if (!passable(feetFact.block, feetFact)) {
-    digTargets.push({ pos: toFeet, block: feetFact.block });
-  }
-  if (!passable(headFact.block, headFact)) {
-    digTargets.push({ pos: toHead, block: headFact.block });
+  // Adjacent steps clear takeoff/drop-entry headroom before landing head. On a
+  // jump, nearer blockers are cleared first so they do not occlude farther leaves.
+  const digTargets = clearanceFacts
+    .filter(fact => !passable(fact))
+    .map(fact => ({ pos: fact.position, block: fact.block }));
+  if (jump) {
+    digTargets.sort((a, b) => cellDistanceFromEye(feet, a.pos) - cellDistanceFromEye(feet, b.pos) || a.pos.y - b.pos.y);
   }
 
   // 2. Check if floor needs bridging.
   const needsBridge =
     (REPLACEABLE_BLOCKS.has(floorFact.block) && !FLUID_BLOCKS.has(floorFact.block)) ||
-    (auth.placeItem === undefined && FLUID_BLOCKS.has(floorFact.block));
+    ((auth.placeItem === undefined || (jump && span === 2)) && FLUID_BLOCKS.has(floorFact.block));
 
   // Check that the landing can be supported before clearing its headroom.
   let placeBridge: (() => Promise<MinecraftActionResult>) | undefined;
   if (needsBridge) {
     const noEdit = { applied: false, editsSpent: 0, actions: Object.freeze([]), budgetExhausted: false };
+    if (jump && span === 2) {
+      return Object.freeze({ ...noEdit, diagnostic: "two-block jump landing is missing floor support" });
+    }
     if (!auth.place || typeof body.actions.placeCell !== "function") {
       const reason = auth.place ? "placeCell is unavailable" : "place is not authorized";
       return Object.freeze({
@@ -471,7 +469,7 @@ export async function attemptAuthorizedLocalEdit(input: {
   }
 
   const actions: MinecraftActionResult[] = [];
-  let editsSpent = 0;
+  const editedCells: MinecraftBlockPosition[] = [];
   const isAborted = (): boolean => signal?.aborted === true;
 
   // If digging is needed, verify authorization, budget, reach, and hazards.
@@ -516,7 +514,10 @@ export async function attemptAuthorizedLocalEdit(input: {
         });
       }
       if (
-        target.pos === dropEntryHead &&
+        dropEntryHead !== null &&
+        target.pos.x === dropEntryHead.x &&
+        target.pos.y === dropEntryHead.y &&
+        target.pos.z === dropEntryHead.z &&
         DROP_ENTRY_HAZARD_BLOCKS.has(target.block.replace(/^minecraft:/, "").toLowerCase())
       ) {
         return Object.freeze({
@@ -568,8 +569,9 @@ export async function attemptAuthorizedLocalEdit(input: {
     for (const target of digTargets) {
       if (isAborted()) {
         return Object.freeze({
-          applied: editsSpent > 0,
-          editsSpent,
+          applied: editedCells.length > 0,
+          editsSpent: editedCells.length,
+          editedCells: Object.freeze(editedCells),
           actions: Object.freeze(actions),
           budgetExhausted: false,
           diagnostic: "cancelled during authorized dig",
@@ -583,11 +585,12 @@ export async function attemptAuthorizedLocalEdit(input: {
       });
       actions.push(receipt);
       if (receipt.status === "completed") {
-        editsSpent += 1;
+        editedCells.push(target.pos);
       } else {
         return Object.freeze({
-          applied: editsSpent > 0,
-          editsSpent,
+          applied: editedCells.length > 0,
+          editsSpent: editedCells.length,
+          editedCells: Object.freeze(editedCells),
           actions: Object.freeze(actions),
           budgetExhausted: false,
           diagnostic: `authorized mineCell failed at (${target.pos.x},${target.pos.y},${target.pos.z}): ${receipt.summary || receipt.stopReason || receipt.status}`,
@@ -596,8 +599,9 @@ export async function attemptAuthorizedLocalEdit(input: {
     }
     if (!needsBridge) {
       return Object.freeze({
-        applied: editsSpent > 0,
-        editsSpent,
+        applied: editedCells.length > 0,
+        editsSpent: editedCells.length,
+        editedCells: Object.freeze(editedCells),
         actions: Object.freeze(actions),
         budgetExhausted: false,
         diagnostic: null,
@@ -609,8 +613,9 @@ export async function attemptAuthorizedLocalEdit(input: {
   if (placeBridge !== undefined) {
     if (isAborted()) {
       return Object.freeze({
-        applied: editsSpent > 0,
-        editsSpent,
+        applied: editedCells.length > 0,
+        editsSpent: editedCells.length,
+        editedCells: Object.freeze(editedCells),
         actions: Object.freeze(actions),
         budgetExhausted: false,
         diagnostic: "cancelled before authorized bridge",
@@ -620,10 +625,11 @@ export async function attemptAuthorizedLocalEdit(input: {
     const receipt = await placeBridge();
     actions.push(receipt);
     const completed = receipt.status === "completed";
-    if (completed) editsSpent += 1;
+    if (completed) editedCells.push(toFloor);
     return Object.freeze({
-      applied: editsSpent > 0,
-      editsSpent,
+      applied: editedCells.length > 0,
+      editsSpent: editedCells.length,
+      editedCells: Object.freeze(editedCells),
       actions: Object.freeze(actions),
       budgetExhausted: false,
       diagnostic: completed
