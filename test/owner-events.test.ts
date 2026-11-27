@@ -668,7 +668,8 @@ test("entity.approached emits for visible close-range mobs, suppresses occluded 
   bot.emit("entityMoved", creeper);
   assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 0);
 
-  // Wall removed -> visible at 4.0 blocks -> emits high-urgency entity.approached with flat reflex fields.
+  // After the stationary occlusion retry window, the removed wall exposes the mob.
+  clockMs += 200;
   wallAtX2 = false;
   bot.emit("entityMoved", creeper);
   const approached = source.events.filter((e) => e.facts.type === "entity.approached");

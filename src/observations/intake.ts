@@ -261,8 +261,36 @@ function assertionOf(
   };
 }
 
-function serializedBytes(value: unknown): number {
-  return new TextEncoder().encode(JSON.stringify(value)).length;
+function batchAssertions(
+  world: WorldIdentity,
+  assertions: readonly WorldAssertionObservation[],
+  oversized: "reject" | "isolate"
+): WorldObservationBatch[] {
+  const emptyBytes = Buffer.byteLength(JSON.stringify({ world, observations: [] }), "utf8");
+  const { maxObservations, maxSerializedBytes } = WORLD_BATCH_LIMITS;
+  const batches: WorldObservationBatch[] = [];
+  let current: WorldAssertionObservation[] = [];
+  let currentBytes = emptyBytes;
+  for (const assertion of assertions) {
+    const itemBytes = Buffer.byteLength(JSON.stringify(assertion), "utf8");
+    if (oversized === "reject" && emptyBytes + itemBytes > maxSerializedBytes) {
+      throw new Error("one observation exceeds the L5 serialized batch limit");
+    }
+    if (
+      current.length > 0 &&
+      (current.length >= maxObservations || currentBytes + 1 + itemBytes > maxSerializedBytes)
+    ) {
+      batches.push({ world, observations: current });
+      current = [];
+      currentBytes = emptyBytes;
+    }
+    currentBytes += (current.length > 0 ? 1 : 0) + itemBytes;
+    current.push(assertion);
+  }
+  if (current.length > 0) {
+    batches.push({ world, observations: current });
+  }
+  return batches;
 }
 
 /**
@@ -281,34 +309,7 @@ export function mapMinecraftSnapshotToBatches(
     )
     .map((observation) => assertionOf(observation, snapshot, config, trusted));
 
-  const batches: WorldObservationBatch[] = [];
-  let current: WorldAssertionObservation[] = [];
-  for (const assertion of assertions) {
-    if (current.length >= WORLD_BATCH_LIMITS.maxObservations) {
-      batches.push({ world: trusted.world, observations: current });
-      current = [];
-    }
-    const candidate = [...current, assertion];
-    const candidateBatch = { world: trusted.world, observations: candidate };
-    if (
-      serializedBytes(candidateBatch) > WORLD_BATCH_LIMITS.maxSerializedBytes
-    ) {
-      if (current.length > 0) {
-        batches.push({ world: trusted.world, observations: current });
-      }
-      const single = { world: trusted.world, observations: [assertion] };
-      if (serializedBytes(single) > WORLD_BATCH_LIMITS.maxSerializedBytes) {
-        throw new Error("one observation exceeds the L5 serialized batch limit");
-      }
-      current = [assertion];
-      continue;
-    }
-    current = candidate;
-  }
-  if (current.length > 0) {
-    batches.push({ world: trusted.world, observations: current });
-  }
-  return batches;
+  return batchAssertions(trusted.world, assertions, "reject");
 }
 
 /**
@@ -401,30 +402,7 @@ export function mapContainerFactsToBatches(
       idempotencyKey: observationId,
     });
   }
-  const batches: WorldObservationBatch[] = [];
-  let current: WorldAssertionObservation[] = [];
-  for (const assertion of assertions) {
-    if (current.length >= WORLD_BATCH_LIMITS.maxObservations) {
-      batches.push({ world, observations: current });
-      current = [];
-    }
-    const candidate = [...current, assertion];
-    if (
-      serializedBytes({ world, observations: candidate }) >
-      WORLD_BATCH_LIMITS.maxSerializedBytes
-    ) {
-      if (current.length > 0) {
-        batches.push({ world, observations: current });
-      }
-      current = [assertion];
-      continue;
-    }
-    current = candidate;
-  }
-  if (current.length > 0) {
-    batches.push({ world, observations: current });
-  }
-  return batches;
+  return batchAssertions(world, assertions, "isolate");
 }
 
 const EMPTY_COUNTS: Readonly<Record<WorldIngestionStatus, number>> = Object.freeze({

@@ -741,6 +741,7 @@ function selfEntityIdOf(bot: MinecraftSnapshotBotView): number | null {
 const ENTITY_APPROACH_ENTER_RADIUS = 6;
 const ENTITY_APPROACH_EXIT_RADIUS = 8;
 const ENTITY_APPROACH_COOLDOWN_MS = 4_000;
+const ENTITY_APPROACH_OCCLUSION_RETRY_MS = 200;
 const ENTITY_APPROACH_TRACKER_MAX = 64;
 const ENTITY_APPROACH_MOVE_SCAN_MS = 250;
 const CREEPER_FUSE_VISUAL_MAX_DISTANCE = 12;
@@ -748,6 +749,10 @@ const CREEPER_FUSE_SOUND_MAX_DISTANCE = 10;
 const CREEPER_FUSE_COOLDOWN_MS = 1_500;
 const CREEPER_FUSE_METADATA_INDEX = 16;
 const PLAYER_EYE_HEIGHT = 1.62;
+
+function quarterBlockKey({ x, y, z }: MinecraftVec3): string {
+  return `${Math.round(x * 4)},${Math.round(y * 4)},${Math.round(z * 4)}`;
+}
 
 function readBlockNameAt(
   bot: MinecraftSnapshotBotView,
@@ -767,10 +772,10 @@ function readBlockNameAt(
 function isEntityVisuallyUnoccluded(
   bot: MinecraftSnapshotBotView,
   entity: unknown,
-  entityPosition: MinecraftVec3
+  entityPosition: MinecraftVec3,
+  selfPos = entityPositionOf(bot)
 ): boolean {
   if (typeof bot.blockAt !== "function") return false;
-  const selfPos = entityPositionOf(bot);
   if (selfPos === null) return false;
   const eye = {
     x: selfPos.x,
@@ -798,9 +803,10 @@ function creeperFuseStateOf(entity: unknown): number | null {
 /** Bounded entity fact for events; excludes self, objects and distant entities. */
 function eventEntityFact(
   bot: MinecraftSnapshotBotView,
-  entity: unknown
+  entity: unknown,
+  selfPos = entityPositionOf(bot)
 ): MinecraftEntityFact | null {
-  const fact = minecraftEntityFact(entity, entityPositionOf(bot));
+  const fact = minecraftEntityFact(entity, selfPos);
   if (fact === null) return null;
   const selfId = selfEntityIdOf(bot);
   if (selfId !== null && fact.entityId === String(selfId)) return null;
@@ -1051,6 +1057,7 @@ export function createMinecraftAdapter(
   let lastHurtAt = 0;
   let lastApproachMoveScanAt = 0;
   const approachedEntities = new Map<string, { inside: boolean; lastEmittedAt: number }>();
+  const approachOcclusionChecks = new Map<string, { poses: string; checkedAt: number }>();
   const ignitedCreepers = new Map<string, number>();
   const lastCreeperSwellState = new Map<string, number>();
   let snapshotSeq = 0;
@@ -1112,6 +1119,7 @@ export function createMinecraftAdapter(
 
   function clearProximityTracking(): void {
     approachedEntities.clear();
+    approachOcclusionChecks.clear();
     ignitedCreepers.clear();
     lastCreeperSwellState.clear();
     lastApproachMoveScanAt = 0;
@@ -1199,21 +1207,37 @@ export function createMinecraftAdapter(
   }
 
   function maybeRecordEntityApproached(bot: MinecraftSnapshotBotView, entity: unknown): void {
-    const fact = eventEntityFact(bot, entity);
+    const selfPos = entityPositionOf(bot);
+    if (selfPos === null) return;
+    const fact = eventEntityFact(bot, entity, selfPos);
     if (fact === null || fact.position === null || fact.distance === null) return;
     const prev = approachedEntities.get(fact.entityId);
     if (fact.distance > ENTITY_APPROACH_EXIT_RADIUS) {
       if (prev !== undefined) {
         approachedEntities.delete(fact.entityId);
       }
+      approachOcclusionChecks.delete(fact.entityId);
       return;
     }
     if (fact.distance > ENTITY_APPROACH_ENTER_RADIUS) return;
-    if (!isEntityVisuallyUnoccluded(bot, entity, fact.position)) return;
     const ts = now();
     if (prev !== undefined && prev.inside && ts - prev.lastEmittedAt < ENTITY_APPROACH_COOLDOWN_MS) {
       return;
     }
+    const poses = `${quarterBlockKey(fact.position)}:${quarterBlockKey({
+      ...selfPos,
+      y: selfPos.y + PLAYER_EYE_HEIGHT,
+    })}`;
+    const check = approachOcclusionChecks.get(fact.entityId);
+    if (check?.poses === poses && ts - check.checkedAt < ENTITY_APPROACH_OCCLUSION_RETRY_MS) {
+      return;
+    }
+    if (check === undefined) {
+      pruneBoundedMap(approachOcclusionChecks, ENTITY_APPROACH_TRACKER_MAX);
+    }
+    approachOcclusionChecks.set(fact.entityId, { poses, checkedAt: ts });
+    if (!isEntityVisuallyUnoccluded(bot, entity, fact.position, selfPos)) return;
+    approachOcclusionChecks.delete(fact.entityId);
     if (prev === undefined) {
       pruneBoundedMap(approachedEntities, ENTITY_APPROACH_TRACKER_MAX);
     }
@@ -1615,6 +1639,7 @@ export function createMinecraftAdapter(
           if (rawId !== null && Number.isInteger(rawId)) {
             const key = String(rawId);
             approachedEntities.delete(key);
+            approachOcclusionChecks.delete(key);
             ignitedCreepers.delete(key);
             lastCreeperSwellState.delete(key);
           }

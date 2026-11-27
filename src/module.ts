@@ -816,6 +816,9 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
 }
 
 type SnapshotMode = "light" | "full";
+const HURT_PHYSICS_GRACE_MS = 250;
+const HURT_SNAPSHOT_DELAY_MS = 220;
+const LIGHT_CONTAINER_REFRESH_MS = 2_000;
 
 const DEFAULT_SPATIAL_CHECKPOINT_INTERVAL_MS = 30_000;
 
@@ -870,8 +873,11 @@ class Host implements MinecraftAdapterHost {
   private spatialReady = false;
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private snapshotDueAt: number | null = null;
+  private snapshotWaitsForHurt = false;
   private pendingSnapshotMode: SnapshotMode | null = null;
   private lastFullSnapshotAt = 0;
+  private lastContainerRefreshAt = -Infinity;
+  private hurtPhysicsUntil = 0;
   private currentEpoch = 0;
   private visibilityScheduler: MinecraftVisibilityScheduler | null = null;
   private entityScheduler: MinecraftVisibilityScheduler | null = null;
@@ -1554,9 +1560,6 @@ class Host implements MinecraftAdapterHost {
       for (const listener of this.listeners) {
         listener(forwarded);
       }
-      // Keep Mineflayer's 50ms physics tick loop completely free of synchronous
-      // 3D notable-block DDA scans and SQLite spatial writes on high-frequency
-      // non-structural events (hurt, health regen, entity spawn/gone, chat).
       const isUrgentHealthDrop = (() => {
         if (type !== "player.health_changed" || typeof raw !== "object" || raw === null || !("facts" in raw)) {
           return false;
@@ -1581,12 +1584,13 @@ class Host implements MinecraftAdapterHost {
             (typeof facts.previousOxygen === "number" && facts.oxygen < facts.previousOxygen));
         return healthDropped || lowOxygenDropped;
       })();
-      if (
-        type === "player.hurt" ||
+      if (type === "player.hurt" || isUrgentHealthDrop) {
+        this.hurtPhysicsUntil = Date.now() + HURT_PHYSICS_GRACE_MS;
+        this.scheduleSnapshot("light", HURT_SNAPSHOT_DELAY_MS, true);
+      } else if (
         type === "player.death" ||
         type === "entity.approached" ||
         type === "entity.fuse" ||
-        isUrgentHealthDrop ||
         type === "connection.spawned" ||
         type === "connection.ended" ||
         type === "connection.kicked"
@@ -1599,7 +1603,7 @@ class Host implements MinecraftAdapterHost {
         this.scheduleSnapshot("full", 0);
       } else {
         // Coalesce frequent health-regen, entity spawn/despawn, and chat bursts.
-        this.scheduleSnapshot("light", 200);
+        this.scheduleSnapshot("light", 200, true);
       }
     });
   }
@@ -1610,37 +1614,45 @@ class Host implements MinecraftAdapterHost {
       this.snapshotTimer = null;
     }
     this.snapshotDueAt = null;
+    this.snapshotWaitsForHurt = false;
     this.pendingSnapshotMode = null;
+    this.hurtPhysicsUntil = 0;
+    this.lastContainerRefreshAt = -Infinity;
   }
 
   /**
-   * Refreshes the observation stream asynchronously via `setTimeout` instead of
-   * `queueMicrotask` so Mineflayer's 50ms physics/knockback loop is never
-   * stalled on the main thread. Light snapshots skip the 8-block 3D DDA scan
-   * and SQLite spatial ingest; full snapshots are throttled to >=500ms.
+   * Refreshes the observation stream on a timer to give Mineflayer's 50ms
+   * physics loop room to run. Light snapshots skip the notable-block DDA
+   * scan and spatial snapshot ingest. Full snapshots are spaced at least 500ms apart.
    */
   private scheduleSnapshot(
     mode: SnapshotMode = "light",
-    delayMs = 0
+    delayMs = 0,
+    deferForHurt = false
   ): void {
     if (this.closed) return;
     if (mode === "full" || this.pendingSnapshotMode === null) {
       this.pendingSnapshotMode = mode;
     }
-    const targetDueAt = Date.now() + delayMs;
-    if (this.snapshotTimer !== null) {
-      if (this.snapshotDueAt !== null && targetDueAt < this.snapshotDueAt) {
-        clearTimeout(this.snapshotTimer);
-        this.snapshotTimer = null;
-        this.snapshotDueAt = null;
-      } else {
+    const now = Date.now();
+    const hurtRefreshAt = this.hurtPhysicsUntil - HURT_PHYSICS_GRACE_MS + HURT_SNAPSHOT_DELAY_MS;
+    const targetDueAt = deferForHurt ? Math.max(now + delayMs, hurtRefreshAt) : now + delayMs;
+    if (this.snapshotTimer !== null && this.snapshotDueAt !== null) {
+      // A new hit can postpone a waiting routine refresh. Urgent events keep
+      // their earlier deadline when they share the same pending snapshot.
+      const postpone = deferForHurt && this.snapshotWaitsForHurt && this.snapshotDueAt < hurtRefreshAt;
+      if (targetDueAt >= this.snapshotDueAt && !postpone) {
+        if (!deferForHurt) this.snapshotWaitsForHurt = false;
         return;
       }
+      clearTimeout(this.snapshotTimer);
     }
     this.snapshotDueAt = targetDueAt;
+    this.snapshotWaitsForHurt = deferForHurt;
     this.snapshotTimer = setTimeout(() => {
       this.snapshotTimer = null;
       this.snapshotDueAt = null;
+      this.snapshotWaitsForHurt = false;
       const requestedMode = this.pendingSnapshotMode ?? "light";
       this.pendingSnapshotMode = null;
       if (this.closed) return;
@@ -1672,7 +1684,7 @@ class Host implements MinecraftAdapterHost {
         // Keep the event path and lifecycle intact; the next snapshot may
         // succeed once the connection state is readable again.
       }
-    }, delayMs);
+    }, targetDueAt - now);
   }
 
   private markHealth(state: AdapterHealth["state"], detail?: string): void {
@@ -1864,6 +1876,10 @@ class Host implements MinecraftAdapterHost {
   ): Promise<void> {
     const options = this.visibilityOptions;
     if (options === undefined) return;
+    if (Date.now() < this.hurtPhysicsUntil) {
+      this.skipVisibility("hurt physics grace window");
+      return;
+    }
     const owner = this.owner;
     const seam = readMinecraftVisibilitySeam(owner);
     if (seam === undefined) {
@@ -1894,7 +1910,7 @@ class Host implements MinecraftAdapterHost {
       config: options.limits,
       readBlock: (position) => seam.readBlock(position),
       now: this.clock,
-      yieldControl: () => new Promise<void>((resolve) => setImmediate(resolve)),
+      yieldControl: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
       isScopeCurrent: () =>
         this.perceptionScopeCurrent(owner, pose.scope, signal),
       signal,
@@ -2242,6 +2258,11 @@ class Host implements MinecraftAdapterHost {
   ): Promise<void> {
     const options = this.entityOptions;
     if (options === undefined) return;
+    if (Date.now() < this.hurtPhysicsUntil) {
+      this.entitySkipped += 1;
+      this.lastEntitySkip = "hurt physics grace window";
+      return;
+    }
     const owner = this.owner;
     const seam = readMinecraftVisibilitySeam(owner);
     if (seam === undefined) {
@@ -2273,8 +2294,7 @@ class Host implements MinecraftAdapterHost {
           readBlock: (position) => seam.readBlock(position),
         }),
       now: () => performance.now(),
-      yieldControl: () =>
-        new Promise<void>((resolve) => setImmediate(resolve)),
+      yieldControl: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
       isScopeCurrent: () =>
         this.perceptionScopeCurrent(owner, pose.scope, signal),
       signal,
@@ -2861,7 +2881,12 @@ class Host implements MinecraftAdapterHost {
       adapterId: snapshot.sourceId,
     };
     const recordedAt = this.clock();
-    const containerFacts = this.owner.readContainerFacts();
+    const now = Date.now();
+    // The subscription baseline also refreshes the ledger for new listeners.
+    const refreshContainers = options?.fullBlockScan !== false ||
+      now - this.lastContainerRefreshAt >= LIGHT_CONTAINER_REFRESH_MS;
+    const containerFacts = refreshContainers ? this.owner.readContainerFacts() : [];
+    if (refreshContainers) this.lastContainerRefreshAt = now;
     if (this.spatial !== undefined && this.spatialReady && !this.closed) {
       for (const fact of containerFacts) {
         const key = `${fact.dimension}:${fact.position.x},${fact.position.y},${fact.position.z}`;
