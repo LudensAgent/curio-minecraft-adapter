@@ -1975,8 +1975,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/crop-farming.md",
-        "sha256": "sha256:6fc1d9fdadfeee727389a28e4ba92a91bd607a2227ad4acf5b6aefe64ae402f8",
-        "bytes": 4020
+        "sha256": "sha256:b9a24c4ce8954700b1ab53b75d451ad0062b51ae0fcd897b0f3a75adca1ca5e8",
+        "bytes": 4895
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
@@ -2045,8 +2045,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/mining-and-drops.md",
-        "sha256": "sha256:a9fcf8d01a95ecf058f2240841ddfe9001d5fe9d8d326f3f7a0c3cf95370c110",
-        "bytes": 2929
+        "sha256": "sha256:bf683243f7114f799b0b5414a5e54a6feaacc8c9512cbf604f86cc56c9c67a77",
+        "bytes": 3565
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/nether-exploration.md",
@@ -2095,8 +2095,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/tree-planting.md",
-        "sha256": "sha256:c17bfdc230d2debadea89884c654d2a8bc14fb36685176b3adab300106b4d335",
-        "bytes": 3418
+        "sha256": "sha256:306cb4a79c7e46956442cdaa45603a52b5c67fd0d5db199ac4e297a961b90e6a",
+        "bytes": 3903
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/villagers-and-trading.md",

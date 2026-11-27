@@ -10,11 +10,13 @@
 | Reviewed | 2026-11-02 |
 
 ## Search terms
-树苗、植树与树木生长 · 树苗 · 植树 · 种树 · 种树苗 · 树 · 树木 · 原木 · 木材 · 可再生 · 树叶 · 骨粉 · 橡树 · 云杉 · 白桦 · 丛林 · 金合欢 · 深色橡树 · 樱花树 · sapling · tree · wood · log · leaves · bone_meal · oak_sapling · spruce_sapling · birch_sapling · jungle_sapling · acacia_sapling · dark_oak_sapling · cherry_sapling · 树与 · 与树 · 木生 · 生长 · 可再 · 再生 · 金合 · 合欢 · 深色 · 色橡 · 樱花 · 花树
+树苗、植树与树木生长 · 树苗 · 植树 · 种树 · 种树苗 · 树 · 树木 · 原木 · 木材 · 可再生 · 树叶 · 骨粉 · 橡树 · 云杉 · 白桦 · 丛林 · 金合欢 · 深色橡树 · 樱花树 · sapling · tree · wood · log · leaves · bone_meal · oak_sapling · spruce_sapling · birch_sapling · jungle_sapling · acacia_sapling · dark_oak_sapling · cherry_sapling · 苹果 · 木棍 · 剪刀 · apple · stick · shears · oak_leaves · dark_oak_leaves · 树与 · 与树 · 木生 · 生长 · 可再 · 再生 · 金合 · 合欢 · 深色 · 色橡 · 樱花 · 花树
 
 ## obtain | 树叶掉落树苗与拾取
 
-树苗可以从树叶获得：树叶自然凋落，或被徒手、非精准采集工具破坏时，会以一定概率掉落对应树种的树苗（普通树叶约 5%，丛林树叶约 2.5%）；时运附魔会提高这一概率。橡树树叶还可能掉落苹果与木棍。树苗方块本身被打掉时总是掉落自身。掉落的树苗以物品实体落在地面，需走近拾取进背包后才能使用。[树叶](https://minecraft.wiki/w/Leaves)、[树苗](https://minecraft.wiki/w/Sapling)。
+树叶自然凋落、被徒手破坏或被既非剪刀也无精准采集附魔的物品破坏时，掉落按各自概率判定。会掉落对应树苗的树叶基础概率通常为 5%，丛林树叶（`jungle_leaves`）为 2.5%。杜鹃树叶和盛开的杜鹃树叶则有机会掉落对应的 `azalea` 和 `flowering_azalea`。木棍（`stick`）的基础掉落概率为 2%，触发时掉落 1–2 根。橡树树叶（`oak_leaves`）和深色橡树树叶（`dark_oak_leaves`）还可能掉落 `apple`（苹果），基础概率为 0.5%（1/200）。时运提高这些概率。剪刀（`shears`）或带精准采集附魔的工具破坏 `*_leaves` 时，只掉落树叶方块本身，不掉落树苗、木棍或苹果。
+
+树苗方块被破坏时掉落自身。掉落的树苗是可拾取的物品实体。[树叶](https://minecraft.wiki/w/Leaves)、[树苗](https://minecraft.wiki/w/Sapling)。
 
 ## planting | 树苗可放置的方块
 

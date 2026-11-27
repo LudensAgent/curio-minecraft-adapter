@@ -10,7 +10,7 @@
 | Reviewed | 2026-11-15 |
 
 ## Search terms
-耕地、作物生长与收获 · 种植 · 农田 · 耕地 · 麦田 · 灌溉 · 成熟 · 小麦种子 · 胡萝卜 · 马铃薯 · 甜菜 · 骨粉 · 锄头 · 踩踏 · 干燥 · 变回 · 泥土 · farmland · wheat_seeds · carrot · potato · beetroot_seeds · bone_meal · hoe · till · grass_block · trample · 作物 · 物生 · 生长 · 长与 · 与收 · 收获 · 小麦 · 麦种 · 种子 · 胡萝 · 萝卜 · 马铃 · 铃薯
+耕地、作物生长与收获 · 种植 · 农田 · 耕地 · 麦田 · 灌溉 · 成熟 · 小麦种子 · 胡萝卜 · 马铃薯 · 甜菜 · 骨粉 · 锄头 · 踩踏 · 干燥 · 变回 · 泥土 · farmland · wheat_seeds · carrot · potato · beetroot_seeds · bone_meal · hoe · till · grass_block · trample · 草 · 矮草 · 高草 · 草丛 · 蕨 · 剪刀 · grass · tall_grass · fern · large_fern · shears · 作物 · 物生 · 生长 · 长与 · 与收 · 收获 · 小麦 · 麦种 · 种子 · 胡萝 · 萝卜 · 马铃 · 铃薯
 
 ## planting | 耕地种植、作物材料与水源位置
 
@@ -24,6 +24,10 @@
 
 作物可以提前打掉，但未成熟时通常只能回收种植材料，无法得到成熟收获。成熟的小麦产出小麦与种子，胡萝卜和马铃薯得到可再次种植的作物，甜菜得到甜菜与种子；产量受具体掉落规则影响。耕地会在这些情况下变回泥土并破坏上方作物：没有水且没有种作物时随机刻回退；上方被放置完整方块；玩家或生物从上方落到耕地上（下落超过半格即踩踏）。收下成品不会自动补种；不同作物还可用于[动物繁殖](knowledge:animal-husbandry#food-and-following)、烹饪或交易。[耕地](https://minecraft.wiki/w/Farmland)、[种植与收获](https://minecraft.wiki/w/Tutorial%3ACrop_farming)、[马铃薯](https://minecraft.wiki/w/Potatoes)。
 
+## seeds | 小麦种子的草丛掉落与剪刀规则
+
+在 Java 1.20.1 中，矮草（`grass`）是可长在泥土或草方块（`grass_block`）上的独立植物方块。徒手或用剪刀以外的物品破坏 `grass`、`tall_grass`、`fern` 或 `large_fern` 时，有 12.5%（1/8）的基础概率掉落 `wheat_seeds`（小麦种子），基础数量为 1 个。高草和大型蕨的掉落判定要求另一半仍存在。时运只提高 `grass` 和 `fern` 触发掉落时的种子数量上限。剪刀（`shears`）破坏这四种植物时，`grass` 和 `fern` 各掉落 1 个自身物品，`tall_grass` 掉落 2 个 `grass`，`large_fern` 掉落 2 个 `fern`，均不掉落小麦种子。
+
 ## Version Notes
 只说明 Java 1.20.1 已有的小麦、胡萝卜、马铃薯与甜菜；当前来源含后续植物，本篇未纳入。作物数量与等待时长不作为保证。未取得来源修订号。
 
@@ -33,5 +37,6 @@
 - Minecraft Wiki: Tutorial:Crop farming — https://minecraft.wiki/w/Tutorial%3ACrop_farming
 - Minecraft Wiki: Bone Meal — https://minecraft.wiki/w/Bonemeal
 - Minecraft Wiki: Potato — https://minecraft.wiki/w/Potatoes
+- Minecraft Wiki: Wheat Seeds — https://minecraft.wiki/w/Wheat_Seeds
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.

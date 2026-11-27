@@ -99,6 +99,31 @@ function normalizeElytra(body) {
   ].join("\n");
 }
 
+function overlaySection(body, heading, render) {
+  const lines = body.split("\n");
+  const start = lines.indexOf(heading);
+  if (start === -1) throw new Error(`Expected source heading: ${heading}`);
+  const next = lines.findIndex((line, index) => index > start && line.startsWith("## "));
+  const end = next === -1 ? lines.length : next;
+  return [
+    ...lines.slice(0, start + 1),
+    "",
+    render(lines.slice(start + 1, end).join("\n").trim()),
+    "",
+    ...lines.slice(end),
+  ].join("\n").trimEnd();
+}
+
+const LEAF_DROPS = `树叶自然凋落、被徒手破坏或被既非剪刀也无精准采集附魔的物品破坏时，掉落按各自概率判定。会掉落对应树苗的树叶基础概率通常为 5%，丛林树叶（\`jungle_leaves\`）为 2.5%。杜鹃树叶和盛开的杜鹃树叶则有机会掉落对应的 \`azalea\` 和 \`flowering_azalea\`。木棍（\`stick\`）的基础掉落概率为 2%，触发时掉落 1–2 根。橡树树叶（\`oak_leaves\`）和深色橡树树叶（\`dark_oak_leaves\`）还可能掉落 \`apple\`（苹果），基础概率为 0.5%（1/200）。时运提高这些概率。剪刀（\`shears\`）或带精准采集附魔的工具破坏 \`*_leaves\` 时，只掉落树叶方块本身，不掉落树苗、木棍或苹果。
+
+树苗方块被破坏时掉落自身。掉落的树苗是可拾取的物品实体。[树叶](https://minecraft.wiki/w/Leaves)、[树苗](https://minecraft.wiki/w/Sapling)。`;
+
+const GRASS_SEED_DROPS = `## seeds | 小麦种子的草丛掉落与剪刀规则
+
+在 Java 1.20.1 中，矮草（\`grass\`）是可长在泥土或草方块（\`grass_block\`）上的独立植物方块。徒手或用剪刀以外的物品破坏 \`grass\`、\`tall_grass\`、\`fern\` 或 \`large_fern\` 时，有 12.5%（1/8）的基础概率掉落 \`wheat_seeds\`（小麦种子），基础数量为 1 个。高草和大型蕨的掉落判定要求另一半仍存在。时运只提高 \`grass\` 和 \`fern\` 触发掉落时的种子数量上限。剪刀（\`shears\`）破坏这四种植物时，\`grass\` 和 \`fern\` 各掉落 1 个自身物品，\`tall_grass\` 掉落 2 个 \`grass\`，\`large_fern\` 掉落 2 个 \`fern\`，均不掉落小麦种子。`;
+
+const SHEAR_DROPS = `剪刀（\`shears\`）改变 \`*_leaves\`、\`grass\`、\`tall_grass\`、\`fern\`、\`large_fern\`、\`dead_bush\`、\`vine\`、\`seagrass\` 和 \`glow_lichen\` 的破坏掉落规则，掉落物为方块本身或对应的植物物品。其中 \`tall_grass\` 掉落 2 个 \`grass\`，\`large_fern\` 掉落 2 个 \`fern\`。剪刀的掉落规则取代徒手或普通工具下的结果，例如树苗、苹果（\`apple\`）、木棍或小麦种子（\`wheat_seeds\`）。`;
+
 const ORE_ADDITIONS = `
 ## additional-ore-distributions | 其他矿物分布与深层参数
 
@@ -134,7 +159,7 @@ function renderAsset({ file, metadata, body }) {
   const title = requireString(metadata.title, "title", file);
   const edition = requireString(metadata.edition, "edition", file);
   const versions = requireStringArray(metadata.versions, "versions", file);
-  const aliases = requireStringArray(metadata.aliases, "aliases", file);
+  const aliases = [...requireStringArray(metadata.aliases, "aliases", file)];
   const sources = metadata.sources;
   if (!Array.isArray(sources) || sources.length === 0) {
     throw new Error(`${file}: sources must be a non-empty array`);
@@ -150,6 +175,25 @@ function renderAsset({ file, metadata, body }) {
     }
     return `- ${source.title} — ${source.url}`;
   });
+
+  if (metadata.id === "tree-planting") {
+    aliases.push("苹果", "木棍", "剪刀", "apple", "stick", "shears", "oak_leaves", "dark_oak_leaves");
+    mechanism = overlaySection(mechanism, "## obtain | 树叶掉落树苗与拾取", () => LEAF_DROPS);
+  }
+  if (metadata.id === "crop-farming") {
+    aliases.push("草", "矮草", "高草", "草丛", "蕨", "剪刀", "grass", "tall_grass", "fern", "large_fern", "shears");
+    mechanism = `${mechanism}\n\n${GRASS_SEED_DROPS}`;
+    sourceLines.push("- Minecraft Wiki: Wheat Seeds — https://minecraft.wiki/w/Wheat_Seeds");
+  }
+  if (metadata.id === "mining-and-drops") {
+    aliases.push("剪刀", "树叶", "草", "苹果", "小麦种子", "shears", "leaves", "grass", "apple", "wheat_seeds");
+    mechanism = overlaySection(
+      mechanism,
+      "## results | 方块变化、掉落物与物资取得",
+      (section) => `${section}\n\n${SHEAR_DROPS}`
+    );
+    sourceLines.push("- Minecraft Wiki: Shears — https://minecraft.wiki/w/Shears");
+  }
   const reviewedAt = metadata.reviewedAt ?? "not recorded";
   const versionNote = typeof metadata.versionNote === "string" ? metadata.versionNote : undefined;
   const searchTerms = [

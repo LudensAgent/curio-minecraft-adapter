@@ -10,7 +10,7 @@
 | Reviewed | 2026-10-28 |
 
 ## Search terms
-采矿、工具等级与掉落 · 采矿 · 挖矿 · 掉落 · 采收 · 镐 · 工具等级 · 精准采集 · 时运 · pickaxe · harvest · silk touch · fortune · raw_iron · diamond_ore · 工具 · 具等 · 等级 · 级与 · 与掉 · 精准 · 准采 · 采集
+采矿、工具等级与掉落 · 采矿 · 挖矿 · 掉落 · 采收 · 镐 · 工具等级 · 精准采集 · 时运 · pickaxe · harvest · silk touch · fortune · raw_iron · diamond_ore · 剪刀 · 树叶 · 草 · 苹果 · 小麦种子 · shears · leaves · grass · apple · wheat_seeds · 工具 · 具等 · 等级 · 级与 · 与掉 · 精准 · 准采 · 采集 · 小麦 · 麦种 · 种子
 
 ## tools | 挖得掉、挖得快与采得到
 
@@ -24,6 +24,8 @@
 
 掉落类型由具体方块决定，掉落物可能不同于方块本体：玻璃通常破坏后无掉落，草方块通常得到泥土，石头通常得到圆石。产生物品实体与拾取入包是不同过程。工具不合适、附魔不同或掉落未拾取，都可能造成方块已被破坏但背包中没有对应物资。粗铁变成铁锭涉及[冶炼](knowledge:crafting-and-smelting#furnaces)。[掉落规则](https://minecraft.wiki/w/Drops)。
 
+剪刀（`shears`）改变 `*_leaves`、`grass`、`tall_grass`、`fern`、`large_fern`、`dead_bush`、`vine`、`seagrass` 和 `glow_lichen` 的破坏掉落规则，掉落物为方块本身或对应的植物物品。其中 `tall_grass` 掉落 2 个 `grass`，`large_fern` 掉落 2 个 `fern`。剪刀的掉落规则取代徒手或普通工具下的结果，例如树苗、苹果（`apple`）、木棍或小麦种子（`wheat_seeds`）。
+
 ## Version Notes
 只收录 Java 1.20.1 已有的采收与附魔规则；来源当前页面包含铜工具等后续内容，本篇不采用其新增物品、矿物分布或时间表。未取得来源修订号。
 
@@ -33,5 +35,6 @@
 - Minecraft Wiki: Diamond Ore — https://minecraft.wiki/w/Diamond_ore
 - Minecraft Wiki: Silk Touch — https://minecraft.wiki/w/Silk_Touch
 - Minecraft Wiki: Drops — https://minecraft.wiki/w/Drops
+- Minecraft Wiki: Shears — https://minecraft.wiki/w/Shears
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.

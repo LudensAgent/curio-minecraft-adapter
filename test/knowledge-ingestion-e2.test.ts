@@ -43,15 +43,17 @@ function resultByAsset(
   return item.result;
 }
 
-test("E2: explicit ingestion, discovery, search and exact reads over real L5.2", async () => {
+test("E2: explicit ingestion, discovery, search and exact reads over real L5.2", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "b11-knowledge-e2-"));
   const filePath = join(directory, "knowledge.sqlite");
-  let provider: SqliteKnowledgeProvider | null = null;
+  let activeProvider: SqliteKnowledgeProvider | null = null;
   try {
-    provider = await createSqliteKnowledgeProvider({
+    const provider = await createSqliteKnowledgeProvider({
       filePath,
       providerId: "minecraft-knowledge",
     });
+
+    activeProvider = provider;
 
     const plan = await packagePlan();
     assert.equal(plan.entries.length, 34);
@@ -129,6 +131,51 @@ test("E2: explicit ingestion, discovery, search and exact reads over real L5.2",
     assert.ok(documentRead.content.includes("## Applicability"));
     assert.ok(documentRead.content.length > chunkRead.content.length);
     assert.ok(hit.snippet.length < documentRead.content.length, "snippet must not be the full document");
+
+    const leafDrops = {
+      heading: "obtain | 树叶掉落树苗与拾取",
+      mechanics: [
+        /`oak_leaves`.*`dark_oak_leaves`.*`apple`.*0\.5%/,
+        /剪刀.*精准采集.*掉落树叶方块本身.*不掉落树苗、木棍或苹果/,
+      ],
+    };
+    const seedDrops = {
+      heading: "seeds | 小麦种子的草丛掉落与剪刀规则",
+      mechanics: [
+        /`grass`.*`tall_grass`.*`fern`.*`large_fern`.*12\.5%.*`wheat_seeds`/,
+        /时运只提高 `grass` 和 `fern` .*种子数量上限/,
+        /剪刀.*`tall_grass` 掉落 2 个 `grass`.*`large_fern` 掉落 2 个 `fern`.*不掉落小麦种子/,
+      ],
+    };
+    const shearDrops = {
+      heading: "results | 方块变化、掉落物与物资取得",
+      mechanics: [/剪刀.*`dead_bush`.*`vine`.*`seagrass`.*`glow_lichen`.*掉落.*本身/],
+    };
+    const queries = [
+      { query: "苹果", expected: [leafDrops] },
+      { query: "apple", expected: [leafDrops] },
+      { query: "oak_leaves", expected: [leafDrops] },
+      { query: "wheat_seeds", expected: [seedDrops] },
+      { query: "tall_grass", expected: [seedDrops] },
+      { query: "小麦种子", expected: [seedDrops] },
+      { query: "shears", expected: [leafDrops, seedDrops, shearDrops] },
+      { query: "剪刀", expected: [leafDrops, seedDrops, shearDrops] },
+    ];
+    for (const { query, expected } of queries) {
+      await t.test(`FTS query ${query}`, async () => {
+        const result = await provider.search({ query, limit: 20 }, CONTEXT);
+        assert.equal(result.diagnostics.completeness, "complete");
+        for (const { heading, mechanics } of expected) {
+          const hit = result.items.find((item) => item.headingPath?.at(-1) === heading);
+          assert.ok(hit, `missing mechanics chunk for ${heading}`);
+          const chunk = await provider.read({ ref: hit.ref }, CONTEXT);
+          assert.ok(chunk, heading);
+          assert.equal(chunk.ref.resourceType, "chunk");
+          assert.deepEqual(chunk.ref, hit.ref);
+          for (const pattern of mechanics) assert.match(chunk.content, pattern, heading);
+        }
+      });
+    }
 
     // A table block is kept whole and the heading hierarchy is preserved.
     const tableHit = (
@@ -282,7 +329,7 @@ test("E2: explicit ingestion, discovery, search and exact reads over real L5.2",
     );
     assert.equal(afterFailure.items.length, 34);
   } finally {
-    if (provider !== null) await provider.close?.();
+    await activeProvider?.close?.();
     await rm(directory, { recursive: true, force: true });
   }
 });
