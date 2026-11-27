@@ -96,6 +96,7 @@ test("container ledger distinguishes persisted prior-session entries from live-s
     assert.equal(liveRead[0]!.fromPriorSession, false);
 
     // Reloading in a new process marks persisted entries both stale and fromPriorSession.
+    ledger1.flush();
     const ledger2 = createMinecraftContainerLedger({
       filePath,
       staleAfterMs: 60_000,
@@ -119,6 +120,7 @@ test("container ledger distinguishes persisted prior-session entries from live-s
     const refreshed = ledger2.readAll(8_000);
     assert.equal(refreshed[0]!.stale, false);
     assert.equal(refreshed[0]!.fromPriorSession, false);
+    ledger2.flush();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -652,6 +654,7 @@ test("reconcileLoadedContainers prunes broken or replaced containers while prese
     assert.doesNotMatch(obs.summary, /iron_ingot/);
 
     // Persisted cleanup survives reload from disk.
+    ledger.flush();
     const reloaded = createMinecraftContainerLedger({
       filePath,
       staleAfterMs: 60_000,

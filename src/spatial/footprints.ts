@@ -8,9 +8,9 @@
  * against currently loaded voxels — never selecting destinations or strategies.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 
+import { createLedgerFileWriter } from "../inventory/ledger.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import { compassLabelFromBearing } from "../perception/sound.ts";
 import { AIR_BLOCKS, FLUID_BLOCKS } from "../capabilities/observe.ts";
@@ -226,7 +226,6 @@ export function createMinecraftFootprintLedger(
     Math.floor(config.persistThrottleMs ?? DEFAULT_PERSIST_THROTTLE_MS)
   );
   const buckets = new Map<string, StoredBucket>();
-  let dirty = false;
   let lastPersistAt = 0;
 
   if (config.filePath !== undefined && existsSync(config.filePath)) {
@@ -274,8 +273,7 @@ export function createMinecraftFootprintLedger(
     }
   }
 
-  function persistNow(): void {
-    if (!dirty || config.filePath === undefined) return;
+  const writer = createLedgerFileWriter(config.filePath, () => {
     const payload: PersistedFootprintsFile = {
       version: 1,
       worldIdentity: config.worldIdentity,
@@ -288,16 +286,8 @@ export function createMinecraftFootprintLedger(
         visitedAt: entry.visitedAt,
       })),
     };
-    try {
-      mkdirSync(dirname(config.filePath), { recursive: true });
-      const tmp = `${config.filePath}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync(tmp, JSON.stringify(payload), "utf8");
-      renameSync(tmp, config.filePath);
-      dirty = false;
-    } catch {
-      // Persistence failure never interrupts live gameplay.
-    }
-  }
+    return JSON.stringify(payload);
+  });
 
   return Object.freeze({
     record(
@@ -365,11 +355,9 @@ export function createMinecraftFootprintLedger(
           })
         );
       }
-      dirty = true;
-      if (persistThrottleMs === 0 || visitedAt - lastPersistAt >= persistThrottleMs) {
-        lastPersistAt = visitedAt;
-        persistNow();
-      }
+      const schedule = persistThrottleMs === 0 || visitedAt - lastPersistAt >= persistThrottleMs;
+      if (schedule) lastPersistAt = visitedAt;
+      writer.markDirty(schedule);
       return true;
     },
 
@@ -387,9 +375,7 @@ export function createMinecraftFootprintLedger(
       );
     },
 
-    flush(): void {
-      persistNow();
-    },
+    flush: writer.flush,
   });
 }
 

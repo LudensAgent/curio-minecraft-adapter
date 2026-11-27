@@ -7,8 +7,10 @@
  * re-observed in the current session.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { setTimeout } from "node:timers/promises";
 
 import type {
   MinecraftContainerFact,
@@ -43,6 +45,101 @@ export interface MinecraftContainerLedger {
       readonly position: { readonly x: number; readonly y: number; readonly z: number };
     }[]
   ): number;
+  flush(): void;
+}
+
+let writeSeq = 0;
+const MAX_RENAME_ATTEMPTS = 3;
+
+function isTransientRenameError(error: unknown): boolean {
+  return error instanceof Error && "code" in error &&
+    (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES");
+}
+
+/** Internal file writer shared by the container and footprint ledgers. */
+export function createLedgerFileWriter(filePath: string | undefined, serialize: () => string) {
+  let dirty = false;
+  let scheduled = false;
+  let activeWrite: { path: string; renaming: boolean; superseded: boolean } | undefined;
+
+  async function drain(path: string): Promise<void> {
+    try {
+      writes: while (scheduled) {
+        scheduled = false;
+        const write = { path: `${path}.tmp-${process.pid}-${++writeSeq}`, renaming: false, superseded: false };
+        activeWrite = write;
+        try {
+          await Promise.resolve();
+          if (write.superseded) continue;
+          await mkdir(dirname(path), { recursive: true });
+          if (write.superseded) continue;
+          scheduled = false;
+          dirty = false;
+          await writeFile(write.path, serialize(), "utf8");
+          for (let attempt = 1; !write.superseded; attempt += 1) {
+            write.renaming = true;
+            try {
+              await rename(write.path, path);
+              continue writes;
+            } catch (error) {
+              if (attempt === MAX_RENAME_ATTEMPTS || !isTransientRenameError(error)) throw error;
+            } finally {
+              write.renaming = false;
+            }
+            if (!write.superseded) await setTimeout(10 * attempt);
+          }
+        } catch {
+          // Retry a failed snapshot on a later mutation or flush.
+        }
+        await rm(write.path, { force: true }).catch(() => {});
+        if (!write.superseded) dirty = true;
+      }
+    } finally {
+      activeWrite = undefined;
+    }
+  }
+
+  return {
+    markDirty(schedule: boolean): void {
+      if (filePath === undefined) return;
+      dirty = true;
+      if (!schedule) return;
+      scheduled = true;
+      if (activeWrite === undefined) void drain(filePath);
+    },
+
+    flush(): void {
+      if (filePath === undefined || (!dirty && activeWrite?.superseded !== false)) return;
+      const tmpPath = `${filePath}.tmp-${process.pid}-${++writeSeq}`;
+      try {
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeFileSync(tmpPath, serialize(), "utf8");
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            if (activeWrite !== undefined && !activeWrite.superseded) {
+              // A submitted rename may complete before this unlink or fail after it.
+              // Either way it cannot publish an older snapshot after the sync rename.
+              if (activeWrite.renaming) rmSync(activeWrite.path, { force: true });
+              activeWrite.superseded = true;
+            }
+            renameSync(tmpPath, filePath);
+            dirty = false;
+            scheduled = false;
+            return;
+          } catch (error) {
+            if (attempt === MAX_RENAME_ATTEMPTS || !isTransientRenameError(error)) throw error;
+          }
+        }
+      } catch {
+        dirty = true;
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          // Preserve best-effort persistence when the filesystem is unavailable.
+        }
+      }
+    },
+  };
 }
 
 function entryKey(
@@ -194,21 +291,13 @@ export function createMinecraftContainerLedger(
     }
   }
 
-  function persist(): void {
-    if (filePath === undefined) return;
-    try {
-      mkdirSync(dirname(filePath), { recursive: true });
-      const payload: PersistedLedgerFile = {
-        version: 1,
-        entries: [...entries.values()].map((entry) => entry.fact),
-      };
-      const tmpPath = `${filePath}.tmp`;
-      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      renameSync(tmpPath, filePath);
-    } catch {
-      // Persistence failure never blocks live container interaction.
-    }
-  }
+  const writer = createLedgerFileWriter(filePath, () => {
+    const payload: PersistedLedgerFile = {
+      version: 1,
+      entries: [...entries.values()].map((entry) => entry.fact),
+    };
+    return `${JSON.stringify(payload, null, 2)}\n`;
+  });
 
   return Object.freeze({
     record(fact: MinecraftContainerFact): void {
@@ -222,7 +311,7 @@ export function createMinecraftContainerLedger(
         fact,
         persistedFromPriorRun: false,
       });
-      persist();
+      writer.markDirty(true);
     },
 
     readAll(nowMs: number): readonly MinecraftContainerFact[] {
@@ -248,7 +337,7 @@ export function createMinecraftContainerLedger(
         position
       );
       const removed = entries.delete(key);
-      if (removed) persist();
+      if (removed) writer.markDirty(true);
       return removed;
     },
 
@@ -270,9 +359,11 @@ export function createMinecraftContainerLedger(
           removedCount += 1;
         }
       }
-      if (removedCount > 0) persist();
+      if (removedCount > 0) writer.markDirty(true);
       return removedCount;
     },
+
+    flush: writer.flush,
   });
 }
 

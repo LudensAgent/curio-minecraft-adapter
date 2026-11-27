@@ -1833,6 +1833,7 @@ test("Batch 35: container ledger persists across restarts with honest stale flag
     assert.equal(live[0]!.slots[0]!.item?.count, 14);
 
     // Simulated process restart: reloaded entries MUST report stale=true even within staleAfterMs.
+    ledger1.flush();
     const ledger2 = createMinecraftContainerLedger({
       filePath,
       staleAfterMs: 60_000,
