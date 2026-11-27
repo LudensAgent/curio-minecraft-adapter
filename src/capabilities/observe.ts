@@ -351,6 +351,7 @@ export function inventorySlotOf(
 
 export interface MinecraftEntityView {
   readonly entityId: string;
+  readonly category?: string;
   readonly type: string | null;
   readonly name: string | null;
   readonly position: MinecraftCapabilityVec3 | null;
@@ -366,6 +367,7 @@ export function entityViews(
     string,
     {
       type: string | null;
+      category?: string;
       name: string | null;
       position: MinecraftCapabilityVec3 | null;
       distance: number | null;
@@ -388,6 +390,7 @@ export function entityViews(
     };
     entry.observedAt = Math.max(entry.observedAt, observation.observedAt);
     if (field === "type" && observation.value?.type === "string") entry.type = observation.value.value;
+    if (field === "category" && observation.value?.type === "string") entry.category = observation.value.value;
     if (field === "name" && observation.value?.type === "string") entry.name = observation.value.value;
     if (field === "position") entry.position = finiteVec3(observation.value?.value);
     if (field === "distance" && observation.value?.type === "number") {

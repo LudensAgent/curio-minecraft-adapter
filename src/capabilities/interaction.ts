@@ -11,6 +11,8 @@ import { isRecord } from "../actions/targets.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftTravelRequest } from "../navigation/types.ts";
 import type {
+  MinecraftObserveEntitiesRequest,
+  MinecraftObserveEntitiesResult,
   MinecraftCapabilityStatus,
   MinecraftCapabilityVec3,
   MinecraftEngageEntityRequest,
@@ -44,7 +46,9 @@ import {
   yawToward,
 } from "./common.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
+import { OBSERVED_ENTITY_TYPES } from "./types.ts";
 import {
+  booleanValue,
   entityById,
   entityMatchesName,
   entityViews,
@@ -54,6 +58,7 @@ import {
   inventoryCounts,
   jsonValue,
   numberValue,
+  stringValue,
   observationOf,
   isWaterBlock,
   usableInventoryCapacityFor,
@@ -594,6 +599,50 @@ export async function fishOnce(
   }
 }
 
+export function observeEntities(
+  deps: MinecraftCapabilityDependencies,
+  { filterType = "all", nameContains = "", maxDistance = 32, limit = 16 }: MinecraftObserveEntitiesRequest
+): MinecraftObserveEntitiesResult {
+  const context = createCapabilityContext(deps.body, deps);
+  const empty = { playerPosition: null, dimension: null, totalObserved: null, truncated: null, entities: [] };
+  if (!OBSERVED_ENTITY_TYPES.includes(filterType) || typeof nameContains !== "string" || nameContains.length > 128 ||
+      !Number.isFinite(maxDistance) || maxDistance < 1 || maxDistance > 64 ||
+      !Number.isInteger(limit) || limit < 1 || limit > 32) {
+    return { ...empty, ...capabilityResultBase(context, { status: "rejected", stopReason: "invalid_input",
+      summary: "Invalid entity observation filter, distance or limit", beforeCaptureId: null, afterCaptureId: null, actions: [] }) };
+  }
+  const snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+  const capture = { beforeCaptureId: snapshot.captureId, afterCaptureId: snapshot.captureId, actions: [] };
+  if (snapshot.onlineState !== "online") {
+    return { ...empty, ...capabilityResultBase(context, { ...capture, status: "unknown",
+      stopReason: snapshot.onlineState === "unknown" ? "connection_unknown" : "offline",
+      summary: `Cannot observe live entities while the connection is ${snapshot.onlineState}` }) };
+  }
+  // entityViews supplies only current snapshot facts, ordered by distance then numeric id.
+  const observed = entityViews(snapshot);
+  const needle = nameContains.toLowerCase();
+  const matches = observed.flatMap<MinecraftObserveEntitiesResult["entities"][number]>((entity) => {
+    if (entity.position === null || entity.distance === null || entity.distance > maxDistance ||
+        !(entity.name ?? "").toLowerCase().includes(needle)) return [];
+    let type: MinecraftObserveEntitiesResult["entities"][number]["type"] = "other";
+    if (entity.item !== null || entity.name === "item" || entity.type === "item") type = "item";
+    else if (entity.category === "Hostile mobs" || entity.type === "hostile") type = "hostile";
+    else if (entity.category === "Passive mobs" || ["passive", "animal", "ambient", "water_creature"].includes(entity.type ?? "")) type = "passive";
+    else if (entity.type === "player") type = "player";
+    if (filterType !== "all" && type !== filterType) return [];
+    return [{
+      entityId: Number(entity.entityId), name: entity.name ?? "unknown", type,
+      position: entity.position, distance: entity.distance,
+      ...(entity.item && { itemName: entity.item.name }),
+    }];
+  });
+  const entities = matches.slice(0, limit);
+  return { ...capabilityResultBase(context, { ...capture, status: "completed", stopReason: null,
+    summary: `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` }),
+    playerPosition: feetOf(snapshot), dimension: snapshot.dimension === "unknown" ? null : snapshot.dimension,
+    totalObserved: observed.length, truncated: matches.length > entities.length, entities };
+}
+
 /** Read one capture of the player's current body, equipment and usable storage. */
 export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPlayerStatusResult {
   const context = createCapabilityContext(deps.body, deps);
@@ -627,6 +676,7 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
       summary: `player.status observed connection state ${snapshot.onlineState}`,
       beforeCaptureId: snapshot.captureId, afterCaptureId: snapshot.captureId, actions: [],
     }),
+    ...(online && deps.body.actions.blocking !== undefined && { blocking: deps.body.actions.blocking }),
     online, position: feetOf(snapshot), dimension: online && snapshot.dimension !== "unknown" ? snapshot.dimension : null,
     health: healthOf(snapshot), maxHealth: numberValue(snapshot, "self.max_health"), food: numberValue(snapshot, "self.food"),
     saturation: numberValue(snapshot, "self.food_saturation"), oxygen: numberValue(snapshot, "self.oxygen"),
@@ -638,6 +688,7 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
 }
 
 const MELEE_ENGAGE_REACH = 3.2;
+const ENGAGE_APPROACH_RADIUS = 2.2;
 const MELEE_SWING_COOLDOWN_MS = 600;
 const MAX_ENGAGE_APPROACH_ATTEMPTS = 6;
 
@@ -677,6 +728,23 @@ export async function engageEntity(
       feet !== null && entity?.position !== null && entity?.position !== undefined
         ? Math.round(distance(feet, entity.position) * 100) / 100
         : null;
+    if (snap?.onlineState === "online") {
+      const hazards: string[] = [];
+      if (booleanValue(snap, "self.on_fire") === true) hazards.push("player is burning");
+      if (booleanValue(snap, "self.in_lava") === true) hazards.push("player is in lava");
+      if (feet !== null) {
+        // Body and support are sampled at y + 0.5 and y - 0.05. Select the cell containing the feet.
+        const key = Math.floor(feet.y + 0.5) === Math.floor(feet.y) ? "world.body_cell_block" : "world.support_block";
+        const state = jsonValue(snap, key, "minecraft.block_state.v1");
+        const block = isRecord(state) ? state.name : stringValue(snap, key);
+        if (block === "fire" || block === "soul_fire" || block === "lava") hazards.push(`${block} at feet`);
+      }
+      if (hazards.length > 0) {
+        const detail = hazards.join(", ");
+        diagnostics.push(detail);
+        summary += `. Observed hazard: ${detail}`;
+      }
+    }
     return Object.freeze({
       ...capabilityResultBase(context, {
         status,
@@ -987,6 +1055,14 @@ export async function engageEntity(
       lastPosition = target.position;
       const dist = distance(feet, target.position);
       if (dist > MELEE_ENGAGE_REACH) {
+        const dy = target.position.y - feet.y;
+        const horizontal = Math.hypot(target.position.x - feet.x, target.position.z - feet.z);
+        if (horizontal <= ENGAGE_APPROACH_RADIUS && Math.abs(dy) > ENGAGE_APPROACH_RADIUS) {
+          return finish(unfinishedStatus(), "out_of_reach",
+            `Target ${request.entityId} is ${dy > 0 ? "above" : "below"} melee reach ` +
+            `(dy=${dy.toFixed(1)}m, horiz=${horizontal.toFixed(1)}m, 3d=${dist.toFixed(1)}m > ${MELEE_ENGAGE_REACH}m)`,
+            false, current);
+        }
         if (deps.navigation === undefined) {
           return finish(
             unfinishedStatus(),
@@ -1017,7 +1093,7 @@ export async function engageEntity(
               z: Math.floor(target.position.z),
             },
           },
-          arrival: { kind: "near", radius: 2.2, metric: "horizontal" },
+          arrival: { kind: "near", radius: ENGAGE_APPROACH_RADIUS, metric: "horizontal" },
           allowedModes: ["walk", "step", "drop", "jump"],
           targetSource: { kind: "agent", ref: delegationId, revision: "1" },
           budget: {

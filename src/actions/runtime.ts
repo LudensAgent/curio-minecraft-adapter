@@ -10,6 +10,7 @@
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftRawEvent } from "../events/source.ts";
 import type { MinecraftActionBotView } from "./bot.ts";
+import { createShieldGuard } from "./shield-guard.ts";
 import {
   executeDismount,
   executeEquip,
@@ -144,6 +145,10 @@ const DEFAULT_IDLE_WINDOW_CLOSE_MS = 4_000;
 const MAX_DIAGNOSTICS = 32;
 const MAX_EVENT_REFS = 32;
 const MAX_DIAGNOSTIC_TEXT = 512;
+
+const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
+  "hit_entity", "use_item", "use_item_hold", "mine_cell", "place_cell", "pillar_step", "interact",
+]);
 
 /**
  * Non-window actions that should automatically close a lingering container
@@ -282,6 +287,10 @@ export function createMinecraftActionRuntime(
   const diagnostics: MinecraftActionDiagnostic[] = [];
   const abortListeners = new Set<(cause: MinecraftActionAbortCause, detail: string) => void>();
   const permitScope = createActionWritePermitScope();
+  const shield = createShieldGuard((actionId, error) => recordDiagnostic({
+    kind: "control_release_unconfirmed", actionType: "shield_guard", actionId,
+    detail: truncateText(`Failed to release sustained shield use: ${describeError(error)}`),
+  }));
   const idleWindowCloseMs =
     options.idleWindowCloseMs ?? DEFAULT_IDLE_WINDOW_CLOSE_MS;
   let active: ActiveAction | null = null;
@@ -551,6 +560,12 @@ export function createMinecraftActionRuntime(
         },
         runSdk<T>(task: () => T): T {
           sdkInvoked = true;
+          // Release on the first actual hand operation. Input refusals and movement retain the posture.
+          if (shield.blocking && (HAND_ACTIONS.has(request.actionType) ||
+            (request.actionType === "equip" && (request.inputs.destination === "hand" || request.inputs.destination === "off-hand")) ||
+            (request.actionType === "shield_guard" && request.inputs.state === "raise"))) {
+            shield.release();
+          }
           return action.permit.run(task);
         },
         runCleanup<T>(packets: readonly string[], task: () => T): T {
@@ -775,6 +790,7 @@ export function createMinecraftActionRuntime(
   }
 
   function abortActive(cause: MinecraftActionAbortCause, detail: string): void {
+    shield.cancel();
     if (cause === "shutdown" || cause === "environment_changed") {
       clearIdleWindowTimer();
     }
@@ -833,6 +849,13 @@ export function createMinecraftActionRuntime(
   }
 
   const portShape: MinecraftActionPort = {
+    get blocking() { return shield.blocking; },
+    shieldGuard: (request) => run(
+      requestFor("shield_guard", { kind: "self" }, {
+        state: request.state, hand: request.hand, inventorySlot: request.inventorySlot, maxDurationMs: request.maxDurationMs,
+      }, request),
+      (execution) => shield.execute(execution, request)
+    ),
     look: (request) =>
       run(
         requestFor("look", null, { yaw: request.yaw, pitch: request.pitch }, request),

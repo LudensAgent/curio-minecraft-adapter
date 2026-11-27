@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "entity.observe",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Read entities in the current bounded observation snapshot, sorted by distance then entity ID. Optional filters apply to observed type, name and distance. Returns no previous sightings and issues no gameplay actions.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.entity.observe.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.entity.observe.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.entity_observe",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/entity_observe",
+    "implementationId": "minecraft.base.entity_observe",
+    "implementationVersion": "1.0.0"
+  }
+}

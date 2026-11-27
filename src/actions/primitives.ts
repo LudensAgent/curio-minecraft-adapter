@@ -6582,7 +6582,10 @@ export async function executeEquip(
       });
     }
   }
-  const itemToEquip = resolveInventoryItem(bot, request.item, request.inventorySlot);
+  // Mineflayer's inventory.items() excludes the equipped off-hand slot.
+  const offHand = request.inventorySlot === 45 ? readEquipmentSlot(bot, "off-hand") : null;
+  const itemToEquip = isRecord(offHand) && offHand.name === request.item
+    ? offHand : resolveInventoryItem(bot, request.item, request.inventorySlot);
   const sourceSlot = itemSlotOf(itemToEquip);
   const isPureHotbarHandSwitch =
     request.destination === "hand" &&

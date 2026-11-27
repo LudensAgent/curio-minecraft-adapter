@@ -27,6 +27,7 @@ export type MinecraftActionType =
   | "interact"
   | "use_item"
   | "use_item_hold"
+  | "shield_guard"
   | "hit_entity"
   | "equip"
   | "dismount"
@@ -277,6 +278,13 @@ export interface MinecraftUseItemHoldActionRequest extends MinecraftActionReques
   readonly hand?: MinecraftUseHand;
   /** Continuous-use hold time in milliseconds, 50-30000. */
   readonly durationMs: number;
+}
+
+export interface MinecraftShieldGuardActionRequest extends MinecraftActionRequestBase {
+  readonly state: "raise" | "lower";
+  readonly hand?: MinecraftUseHand;
+  readonly inventorySlot?: number;
+  readonly maxDurationMs?: number;
 }
 
 export interface MinecraftHitEntityActionRequest extends MinecraftActionRequestBase {
@@ -544,6 +552,9 @@ export interface MinecraftActionDiagnostic {
 export type MinecraftRespawnActionRequest = MinecraftActionRequestBase;
 
 export interface MinecraftActionPort {
+  /** Current owner-tracked sustained shield posture; unavailable after an unconfirmed release. */
+  readonly blocking?: boolean;
+  shieldGuard(request: MinecraftShieldGuardActionRequest): Promise<MinecraftActionResult>;
   look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
   moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;

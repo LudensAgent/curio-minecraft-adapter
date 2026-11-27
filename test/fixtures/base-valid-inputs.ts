@@ -48,6 +48,8 @@ export const BASE_VALID_INPUTS: Readonly<
     timeoutMs: 1_000,
   },
   "minecraft-mineflayer/base/player_status": {},
+  "minecraft-mineflayer/base/entity_observe": { filterType: "hostile", nameContains: "blaze", maxDistance: 12, limit: 4 },
+  "minecraft-mineflayer/base/shield_guard": { state: "raise", hand: "off-hand", inventorySlot: 45, maxDurationMs: 4_000 },
   "minecraft-mineflayer/base/excavate": {
     direction: "E",
     mode: "tunnel",

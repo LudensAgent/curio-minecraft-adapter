@@ -344,6 +344,7 @@ test("operation port rejects a third caller while a single-slot handoff is waiti
     const firstId = makeIdentity("first3");
     const secondId = makeIdentity("second3");
     const thirdId = makeIdentity("third3");
+    const observationId = makeIdentity("entity_observe");
     let releaseFirstReady!: () => void;
     const firstReady = new Promise<void>((resolve) => {
       releaseFirstReady = resolve;
@@ -384,6 +385,14 @@ test("operation port rejects a third caller while a single-slot handoff is waiti
             return makeReceipt(request.operationId, "completed");
           },
         },
+        {
+          identity: observationId,
+          readOnly: true,
+          async invoke(request) {
+            finishFirst();
+            return makeReceipt(request.operationId, "completed");
+          },
+        },
       ],
       getEnvironment: async () => ENV,
       now: () => (now += 1),
@@ -420,8 +429,13 @@ test("operation port rejects a third caller while a single-slot handoff is waiti
     assert.equal(thirdRes.error?.code, "handoff_slot_occupied");
     assert.equal(thirdInvoked, false);
 
+    const observation = (await port.getBaseImplementation(observationId))!;
+    const observed = await observation.invoke({
+      operationId: "op-observe", implementation: observationId, inputs: {}, reservedEffects: [],
+    });
     finishFirst();
     const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+    assert.equal(observed.status, "completed", observed.error?.code);
     assert.equal(firstRes.status, "completed");
     assert.equal(secondRes.status, "completed");
   } finally {

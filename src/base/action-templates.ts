@@ -12,6 +12,7 @@ import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 import type {
   MinecraftActionPort,
   MinecraftActionResult,
+  MinecraftShieldGuardActionRequest,
 } from "../actions/types.ts";
 import type {
   MinecraftBaseActionOutcome,
@@ -1442,6 +1443,34 @@ export function createActionTemplates(
           ...signalOf(request),
         }),
       output: (input) => ({ item: input.item, durationMs: input.durationMs }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/shield_guard",
+      implementationId: "minecraft.base.shield_guard",
+      operationName: "Raise or lower a sustained shield",
+      noun: "shield posture",
+      preconditions: ["raising requires an equipped or uniquely identifiable shield in the selected slot or inventory"],
+      inputConstraints: {
+        state: "raise starts a guard immediately; lower releases it",
+        hand: "off-hand (default) or main",
+        inventorySlot: "optional explicit shield slot 0–45 on raise",
+        maxDurationMs: "1000–120000 ms on raise (default 60000)",
+      },
+      evidence: ["tracked shield posture; lowering reports held duration and durability used when both readings are available"],
+      read: (inputs): MinecraftShieldGuardActionRequest => {
+        const raw = readObject(inputs, "inputs", ["state", "hand", "inventorySlot", "maxDurationMs"], ["state"]);
+        return {
+          state: readEnumString(raw.state, "inputs.state", ["raise", "lower"]) as "raise" | "lower",
+          hand: raw.hand === undefined ? undefined : readEnumString(raw.hand, "inputs.hand", ["off-hand", "main"]) as "main" | "off-hand",
+          inventorySlot: readOptionalInteger(raw.inventorySlot, "inputs.inventorySlot", 0, 45),
+          maxDurationMs: readOptionalInteger(raw.maxDurationMs, "inputs.maxDurationMs", 1_000, 120_000),
+        };
+      },
+      invoke: (input, request) => actions.shieldGuard({ ...input, ...signalOf(request) }),
+      output: (input, receipt) => {
+        const facts = receipt.observedEffects.find((effect) => effect.kind === "self.shield_guard")?.observed;
+        return { state: input.state, ...(isRecord(facts) && facts) };
+      },
     }),
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/hit_entity",

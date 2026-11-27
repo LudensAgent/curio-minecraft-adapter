@@ -1,0 +1,294 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { isRecord } from "../src/base/input.ts";
+import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { block, createActionAdapter, createActionTransport, methods, startActionAdapter } from "./fixtures/action-owner.ts";
+
+async function invoke(skill: ReturnType<ReturnType<typeof baseSkills>>, inputs: Record<string, unknown>, signal?: AbortSignal) {
+  const { output } = await skill.invoke({ operationId: "combat", inputs, signal, reservedEffects: [] });
+  assert.ok(isRecord(output));
+  return output;
+}
+
+function baseSkills(adapter: ReturnType<typeof createActionAdapter>) {
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+  const templates = createMinecraftBaseTemplates({
+    actions: adapter.actions, capabilities: () => capabilities,
+    environment: () => ({ ...adapter.readEnvironmentIdentity(), worldGeneration: "test" }),
+  });
+  return (id: string) => {
+    const template = templates.find((entry) => entry.implementationId === `minecraft.base.${id}`);
+    assert.ok(template, id);
+    return template;
+  };
+}
+
+test("entity.observe filters only currently observed entities and preserves distance and id order", async (t) => {
+  const entity = (id: number, type: string, name: string, x: number, z: number) => ({
+    id, name, type, isValid: true, position: { x, y: 64, z },
+  });
+  const transport = createActionTransport({
+    blocks: [64, 65, 66].flatMap((y) => [0, 1, 2, 3, 4, 5].flatMap((x) =>
+      [0, 1, 2].map((z) => block(x === 3 ? "stone" : "air", { x, y, z })))),
+    entities: [
+      entity(10, "hostile", "zombie", 2.5, 0.5),
+      entity(7, "animal", "cow", 0.5, 2.5),
+      entity(3, "player", "player", 1.5, 0.5),
+      entity(20, "other", "item", 1.5, 1.5),
+      entity(24, "projectile", "arrow", 2.5, 2.5),
+      entity(60, "hostile", "zombie", 5.5, 0.5),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const observe = baseSkills(adapter)("entity_observe");
+  assert.equal(observe.readOnly, true);
+  assert.deepEqual(observe.declareEffects?.({}), []);
+  const starting = adapter.initialize();
+  const bot = transport.bots[0];
+  t.after(() => adapter.shutdown());
+  const request = (inputs: Record<string, unknown>) =>
+    observe.invoke({ operationId: "observe", reservedEffects: [], inputs });
+  const pending = await request({});
+  assert.equal(pending.receipt.status, "unknown");
+  assert.equal(pending.receipt.stopReason, "connection_unknown");
+  bot.emit("spawn");
+  await starting;
+  Object.assign(bot.entities[20], { getDroppedItem: () => ({ name: "flint", count: 1 }) });
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+  for (const invalid of [{ filterType: "allies" }, { maxDistance: 65 }, { limit: 1.5 }, { nameContains: "x".repeat(129) }]) {
+    assert.equal(observe.validateInputs?.(invalid).ok, false);
+    assert.equal(capabilities.observeEntities(invalid as never).stopReason, "invalid_input");
+  }
+  for (const [inputs, ids, truncated] of [
+    [{}, [3, 20, 7, 10, 24], false],
+    [{ filterType: "all", limit: 3 }, [3, 20, 7], true],
+    [{ filterType: "hostile" }, [10], false],
+    [{ filterType: "passive" }, [7], false],
+    [{ filterType: "player" }, [3], false],
+    [{ filterType: "item" }, [20], false],
+    [{ filterType: "other" }, [24], false],
+    [{ nameContains: "OMb", maxDistance: 2 }, [10], false],
+    [{ nameContains: "zombie", maxDistance: 1.9 }, [], false],
+  ] as const) {
+    const { output } = await request(inputs);
+    assert.ok(isRecord(output) && Array.isArray(output.entities));
+    assert.equal(output.status, "completed");
+    assert.equal(output.dimension, "overworld");
+    assert.deepEqual(output.playerPosition, { x: 0.5, y: 64, z: 0.5 });
+    assert.equal(output.totalObserved, 5);
+    assert.equal(output.truncated, truncated, JSON.stringify(inputs));
+    assert.deepEqual(output.entities.map((entry) => entry.entityId), ids, JSON.stringify(inputs));
+    if (ids[0] === 20) assert.deepEqual(output.entities[0], {
+      entityId: 20, type: "item", name: "item", itemName: "flint",
+      position: { x: 1.5, y: 64, z: 1.5 }, distance: Math.SQRT2,
+    });
+  }
+  assert.equal(methods(bot).includes("attack"), false);
+  Object.assign(bot.entities[10], { type: "mob", name: "ghast", kind: "Hostile mobs" });
+  Object.assign(bot.entities[7], { type: "mob", name: "iron_golem", kind: "Passive mobs" });
+  assert.deepEqual(capabilities.observeEntities({ filterType: "hostile" }).entities.map((entry) => entry.name), ["ghast"]);
+  assert.deepEqual(capabilities.observeEntities({ filterType: "passive" }).entities.map((entry) => entry.name), ["iron_golem"]);
+  await adapter.shutdown();
+  const offline = capabilities.observeEntities();
+  assert.equal(offline.stopReason, "offline");
+  assert.equal(offline.totalObserved, null);
+  assert.equal(offline.truncated, null);
+});
+
+test("shield.guard leaves the foreground free and measures the explicit guard interval", async (t) => {
+  for (const [label, slot, hand, equip] of [
+    ["already equipped off-hand", 45, undefined, false],
+    ["selected storage shield to off-hand", 9, "off-hand", true],
+    ["selected hotbar shield to main", 37, "main", true],
+  ] as const) {
+    await t.test(label, async (t) => {
+      let now = 1000;
+      const transport = createActionTransport({
+        items: [{ name: "iron_sword", slot: 36, count: 1 }, { name: "shield", slot, count: 1, durabilityUsed: 4 }],
+        blocks: [0, 1, 2, 3].flatMap((x) => [63, 64, 65].map((y) =>
+          block(y === 63 ? "stone" : "air", { x, y, z: 0 }))),
+      });
+      const adapter = createActionAdapter(transport, { now: () => now });
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      const activated: boolean[] = [];
+      bot.activateItem = (offHand = false) => { activated.push(offHand); };
+      const skill = baseSkills(adapter);
+      const guard = skill("shield_guard");
+      const status = skill("player_status");
+      assert.equal((await invoke(status, {})).blocking, false);
+      const raised = await invoke(guard, { state: "raise", ...(hand && { hand, inventorySlot: slot }) });
+      assert.equal(raised.status, "completed", String(raised.summary));
+      assert.equal(raised.blocking, true);
+      assert.deepEqual(activated, [hand !== "main"]);
+      assert.equal(methods(bot).includes("equip"), equip);
+      assert.ok(Array.isArray(raised.evidenceRefs));
+      assert.equal(raised.evidenceRefs.some((ref) => ref.endsWith(":equipment")), equip);
+      for (const receipt of [
+        await adapter.actions.look({ yaw: 1, pitch: 0 }),
+        await adapter.actions.moveStep({ direction: "E", distance: 1 }),
+        await adapter.actions.walkWaypoints({ waypoints: [{ x: 2.5, y: 64, z: 0.5 }] }),
+      ]) assert.equal(receipt.status, "completed", receipt.summary);
+      assert.equal((await invoke(status, {})).blocking, true);
+      assert.equal(methods(bot).includes("deactivateItem"), false);
+      const shield = hand === "main" ? bot.heldItem : bot.inventory.slots[45];
+      assert.ok(shield);
+      shield.durabilityUsed = 7;
+      now += 1250;
+      const lowered = await invoke(guard, { state: "lower" });
+      assert.equal(lowered.status, "completed");
+      assert.equal(lowered.blocking, false);
+      assert.equal(lowered.wasRaised, true);
+      assert.equal(lowered.heldDurationMs, 1250);
+      assert.equal(lowered.shieldWearDelta, 3);
+      assert.equal(methods(bot).filter((method) => method === "deactivateItem").length, 1);
+      assert.equal((await invoke(status, {})).blocking, false);
+      const again = await invoke(guard, { state: "lower" });
+      assert.equal(again.wasRaised, false);
+      assert.equal(again.heldDurationMs, 0);
+    });
+  }
+});
+
+test("shield.guard releases once at its ceiling, on interruption, or before an incompatible action", async (t) => {
+  for (const end of ["ceiling", "default ceiling", "renew", "abort", "death", "disconnect", "shutdown",
+    "hitEntity", "useItem", "useItemHold", "mineCell"] as const) {
+    await t.test(end, async (t) => {
+      const cell = { x: 1, y: 64, z: 0 };
+      const transport = createActionTransport({
+        items: [{ name: "shield", count: 1, slot: 45 }, { name: "snowball", count: 3, slot: 36 }],
+        blocks: [block("stone", cell), block("air", { x: 0, y: 65, z: 0 }), block("air", { x: 1, y: 65, z: 0 })],
+        entities: [{ id: 42, type: "hostile", name: "blaze", isValid: true, position: { x: 1.5, y: 64, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      bot.deactivateItemWritePacket = "block_dig";
+      const timed = end === "ceiling" || end === "default ceiling" || end === "renew";
+      if (timed) t.mock.timers.enable({ apis: ["setTimeout"] });
+      const controller = new AbortController();
+      const guard = baseSkills(adapter)("shield_guard");
+      const { actions } = adapter;
+      const raised = await invoke(guard, { state: "raise", ...(end !== "default ceiling" && { maxDurationMs: 1000 }) }, controller.signal);
+      assert.equal(raised.status, "completed", String(raised.summary));
+      if (timed) {
+        const ceiling = end === "default ceiling" ? 60_000 : 1_000;
+        t.mock.timers.tick(ceiling - 1);
+        if (end === "renew") {
+          assert.equal((await invoke(guard, { state: "raise", maxDurationMs: 1_000 })).status, "completed");
+          controller.abort();
+          t.mock.timers.tick(999);
+        }
+        assert.equal(actions.blocking, true);
+        t.mock.timers.tick(1);
+      } else if (end === "abort") controller.abort();
+      else if (end === "death") bot.emit("death");
+      else if (end === "disconnect") bot.emit("end", "closed");
+      else if (end === "shutdown") await adapter.shutdown();
+      else {
+        const start = bot.calls.length;
+        if (end === "hitEntity") await actions.hitEntity({ entityId: 42 });
+        if (end === "useItem") await actions.useItem({ item: "snowball", target: { kind: "self" } });
+        if (end === "useItemHold") await actions.useItemHold({ item: "shield", hand: "off-hand", durationMs: 50 });
+        if (end === "mineCell") await actions.mineCell({ position: cell });
+        const order = methods(bot).slice(start);
+        const effect = end === "hitEntity" ? "attack" : end === "mineCell" ? "dig" : "activateItem";
+        assert.ok(order.indexOf("deactivateItem") >= 0 && order.indexOf(effect) > order.indexOf("deactivateItem"), order.join(", "));
+      }
+      assert.equal(actions.blocking, false);
+      const releases = methods(bot).filter((name) => name === "deactivateItem").length;
+      assert.equal(releases, ["renew", "useItem", "useItemHold"].includes(end) ? 2 : 1);
+      assert.ok(bot._client.writes.some(({ name }) => name === "block_dig"), "bounded release packet reached transport");
+      controller.abort();
+      if (timed) t.mock.timers.tick(120_000);
+      assert.equal(methods(bot).filter((name) => name === "deactivateItem").length, releases);
+    });
+  }
+});
+
+test("shield.guard validates the requested shield and preserves unknown release evidence", async (t) => {
+  const transport = createActionTransport({ items: [{ name: "iron_sword", count: 1, slot: 36 }] });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  const skill = baseSkills(adapter);
+  const guard = skill("shield_guard");
+  const status = skill("player_status");
+  for (const [request, reason] of [
+    [{ state: "raise" }, "missing_item"],
+    [{ state: "raise", inventorySlot: 36 }, "inventory_slot_mismatch"],
+    [{ state: "raise", inventorySlot: 10 }, "inventory_slot_empty"],
+  ] as const) {
+    const result = await invoke(guard, request);
+    assert.equal(result.stopReason, reason, JSON.stringify(request));
+  }
+  for (const invalid of [{ state: "invalid" }, { state: "raise", hand: "left" }, { state: "raise", inventorySlot: -1 },
+    { state: "raise", maxDurationMs: 999 }, { state: "raise", maxDurationMs: 120001 }]) {
+    assert.equal(guard.validateInputs?.(invalid).ok, false);
+    assert.equal((await adapter.actions.shieldGuard(invalid as never)).stopReason, "invalid_input");
+  }
+  assert.equal(methods(bot).includes("activateItem"), false);
+  Object.assign(bot.inventory.slots, { 45: { name: "shield", count: 1, slot: 45 } });
+  const controller = new AbortController();
+  const release = bot.deactivateItem.bind(bot);
+  bot.deactivateItem = () => { throw new Error("release write failed"); };
+  assert.equal((await invoke(guard, { state: "raise" }, controller.signal)).status, "completed");
+  controller.abort();
+  assert.equal((await invoke(status, {})).blocking, undefined);
+  bot.deactivateItem = release;
+  assert.equal((await invoke(guard, { state: "lower" })).blocking, false);
+  const activate = bot.activateItem.bind(bot);
+  const releasesBefore = methods(bot).filter((name) => name === "deactivateItem").length;
+  bot.activateItem = () => { throw new Error("activation write failed"); };
+  assert.equal((await invoke(guard, { state: "raise" })).status, "unknown");
+  assert.equal(methods(bot).filter((name) => name === "deactivateItem").length, releasesBefore + 1);
+  Object.assign(bot, { activateItem: undefined });
+  assert.equal((await invoke(guard, { state: "raise" })).stopReason, "unsupported");
+  bot.activateItem = activate;
+  Object.assign(bot, { deactivateItem: undefined });
+  assert.equal((await invoke(guard, { state: "lower" })).stopReason, "unsupported");
+  bot.deactivateItem = release;
+});
+
+test("engagement reports vertical reach and observed fire hazards without starting an approach", async (t) => {
+  for (const [label, dy, feetBlock, flags, inLava, hazard] of [
+    ["above", 4, "air", undefined, false, undefined],
+    ["below while burning", -4, "air", 9, false, "burning"],
+    ["fire at feet", 4, "fire", 0, false, "fire at feet"],
+    ["soul fire at feet", 4, "soul_fire", undefined, false, "soul_fire at feet"],
+    ["lava at feet", 4, "lava", undefined, false, "lava at feet"],
+    ["submerged in lava", 4, "air", undefined, true, "in lava"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        blocks: [block(feetBlock, { x: 0, y: 64, z: 0 })],
+        entities: [{ id: 42, type: "hostile", name: "blaze", isValid: true, position: { x: 2.5, y: 64 + dy, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      Object.assign(bot.entity, { metadata: flags === undefined ? [] : [flags], isInLava: inLava });
+      let approaches = 0;
+      const navigation = { travelTo: async () => { approaches++; throw new Error("unexpected horizontal approach"); } };
+      const result = await createMinecraftCapabilities({ body: adapter, navigation }).engageEntity({
+        delegationId: "elevated", entityId: 42,
+      });
+      assert.equal(result.status, "blocked", result.summary);
+      assert.equal(result.stopReason, "out_of_reach");
+      assert.equal(approaches, 0);
+      assert.equal(result.swings, 0);
+      assert.deepEqual(result.actions, []);
+      assert.ok(result.summary.includes(`dy=${dy}.0m, horiz=2.0m, 3d=4.5m > 3.2m`), result.summary);
+      if (hazard) {
+        assert.ok(result.diagnostics.some((line) => line.includes(hazard)), result.summary);
+        assert.ok(result.summary.includes(hazard), result.summary);
+      } else {
+        assert.deepEqual(result.diagnostics, []);
+      }
+    });
+  }
+});

@@ -60,6 +60,13 @@
       },
       "summary": {
         "type": "string"
+      },
+      "diagnostics": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "string"
+        }
       }
     },
     "optional": [
@@ -67,7 +74,8 @@
       "finalDistance",
       "finalHealth",
       "stopReason",
-      "summary"
+      "summary",
+      "diagnostics"
     ]
   }
 }

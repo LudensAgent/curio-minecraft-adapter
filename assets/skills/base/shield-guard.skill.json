@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "shield.guard",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Raise an existing shield in the selected hand or explicitly lower it. Raising returns immediately and permits movement and looking. The safety ceiling, cancellation, death, disconnect, shutdown or a conflicting hand action releases the guard. Lowering reports tracked duration and observed shield wear when available.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.shield.guard.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.shield.guard.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.shield_guard",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/shield_guard",
+    "implementationId": "minecraft.base.shield_guard",
+    "implementationVersion": "1.0.0"
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.shield.guard.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "state": {
+        "type": "string",
+        "enum": [
+          "raise",
+          "lower"
+        ]
+      },
+      "hand": {
+        "type": "string",
+        "enum": [
+          "off-hand",
+          "main"
+        ],
+        "description": "Hand to use on raise (default off-hand)"
+      },
+      "inventorySlot": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45,
+        "description": "Exact shield selection on raise"
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 120000,
+        "unit": "ms",
+        "description": "Safety release ceiling on raise (default 60000)"
+      }
+    },
+    "optional": [
+      "hand",
+      "inventorySlot",
+      "maxDurationMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

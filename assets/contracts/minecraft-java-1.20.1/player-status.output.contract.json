@@ -307,6 +307,10 @@
       },
       "summary": {
         "type": "string"
+      },
+      "blocking": {
+        "type": "boolean",
+        "description": "Current owner-tracked sustained shield guard posture"
       }
     },
     "optional": [
@@ -324,7 +328,8 @@
       "offHand",
       "armor",
       "stopReason",
-      "summary"
+      "summary",
+      "blocking"
     ]
   }
 }

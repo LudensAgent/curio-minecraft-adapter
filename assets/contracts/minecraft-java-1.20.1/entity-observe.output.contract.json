@@ -1,0 +1,129 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.entity.observe.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "playerPosition": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "dimension": {
+        "type": "string"
+      },
+      "totalObserved": {
+        "type": "number",
+        "integer": true,
+        "description": "Observed entities in this snapshot before query filters"
+      },
+      "truncated": {
+        "type": "boolean",
+        "description": "More entities matched the filters than the requested limit"
+      },
+      "entities": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "object",
+          "fields": {
+            "entityId": {
+              "type": "number",
+              "integer": true
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "hostile",
+                "passive",
+                "player",
+                "item",
+                "other"
+              ]
+            },
+            "position": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "distance": {
+              "type": "number"
+            },
+            "itemName": {
+              "type": "string"
+            }
+          },
+          "optional": [
+            "itemName"
+          ]
+        }
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "playerPosition",
+      "dimension",
+      "totalObserved",
+      "truncated",
+      "entities",
+      "stopReason",
+      "summary"
+    ]
+  }
+}

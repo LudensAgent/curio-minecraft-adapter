@@ -257,14 +257,11 @@ export function createMinecraftOperationPort(
         // instead of rejecting immediately with busy. Fail closed if another
         // handoff waiter already occupies the slot, or if the predecessor does
         // not complete cleanly or exceeds the handoff window.
-        let predecessor: ActivePortOperation | null = null;
-        for (const op of activeOperations) {
-          if (op.operationId !== request.operationId && op.nearEndObserved) {
-            predecessor = op;
-            break;
-          }
-        }
-        if (predecessor !== null) {
+        // Read-only observations can sample the body while a handoff is occupied.
+        const predecessor = raw.readOnly === true ? undefined : [...activeOperations].find(
+          (op) => op.operationId !== request.operationId && op.nearEndObserved
+        );
+        if (predecessor !== undefined) {
           if (predecessor.waitingHandoff) {
             return rejectedResult(
               request.operationId,

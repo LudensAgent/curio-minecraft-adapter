@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Read current connection, position, dimension, health, food, saturation, oxygen, empty storage slots, carried edible stacks, and equipped hands and armor with observed durability. Equipment states distinguish empty slots from unavailable observations.",
+    "description": "Read current connection, position, dimension, health, food, saturation, oxygen, empty storage slots, carried edible stacks, and equipped hands and armor with observed durability. Equipment states distinguish empty slots from unavailable observations. Reports sustained shield blocking when available.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.player.status.input",
       "version": "1"

@@ -16,6 +16,10 @@ import {
   type RegistryContext,
 } from "@ludens/capabilities/registry";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+import {
+  computeFixedDescriptionFingerprint,
+  type FixedExecutionNode,
+} from "@ludens/capabilities/resolution/fixed-description";
 
 import {
   applyMinecraftBaseRegistrations,
@@ -133,13 +137,16 @@ async function registeredDeclarations(): Promise<{
   return { declarations, context, registry, contractValues };
 }
 
-test("E2: travel_to and place_torch run through L4 and their real owners", async () => {
+test("E2: derived entity observation, guarding, navigation and placement use their registered L4 owners", async () => {
   const registered = await registeredDeclarations();
   const directory = await mkdtemp(join(tmpdir(), "b18-e2-groups-"));
   const transport = createActionTransport({
     position: { x: 0.5, y: 64, z: 0.5 },
-    blocks: [...floorBlocks(), block("air", { x: 1, y: 64, z: 1 })],
-    items: [{ slot: 36, name: "torch", count: 2 }],
+    blocks: floorBlocks().flatMap((floor) => [
+      floor, ...[64, 65, 66].map((y) => block("air", { ...floor.position, y })),
+    ]),
+    items: [{ slot: 36, name: "torch", count: 2 }, { slot: 45, name: "shield", count: 1 }],
+    entities: [{ id: 18, name: "zombie", type: "hostile", isValid: true, position: { x: 2.5, y: 64, z: 0.5 } }],
   });
   let actions: MinecraftActionPort | null = null;
   let navigation: MinecraftNavigation | undefined;
@@ -231,13 +238,14 @@ test("E2: travel_to and place_torch run through L4 and their real owners", async
       const run = async (
         skillId: string,
         executionId: string,
-        inputs: Record<string, unknown>
+        inputs: Record<string, unknown>,
+        derivedCode?: string
       ): Promise<Record<string, unknown>> => {
         const binding = bindings.find(
           (entry) => entry.declaration.definition.skillId === skillId
         );
         assert.ok(binding, skillId);
-        const description = baseDescription({
+        let description = baseDescription({
           namespace: binding.declaration.definition.namespace,
           skillId: binding.declaration.definition.skillId,
           implementation: {
@@ -255,6 +263,29 @@ test("E2: travel_to and place_torch run through L4 and their real owners", async
           environment,
           inputs,
         });
+        if (derivedCode !== undefined) {
+          const base = description.nodes[0]!;
+          const ref = { ...base.ref, skillId: "test.observe_entities", contentHash: `sha256:${"a".repeat(64)}` };
+          const resolver = createMinecraftBaseContractResolver(registered.contractValues);
+          const inputContract = await resolver.resolve(binding.declaration.definition.inputContract);
+          assert.ok(inputContract);
+          const derived: FixedExecutionNode = {
+            kind: "derived", ref, gameVersionRequirement: base.gameVersionRequirement, versionMatch: base.versionMatch,
+            derived: {
+              kind: "js", artifactId: "observe-test", artifactVersion: "1", jsSchemaVersion: 1,
+              js: { format: "ludens.skill-js", schemaVersion: 1, code: derivedCode, dependencies: { observe: base.ref } },
+              dependencyInputSchemas: { observe: inputContract.input },
+              outputSchema: { type: "object", fields: { id: { type: "number" } } },
+              maxDepth: 2, callSites: 1, maxCalls: 1, maxDurationMs: 3_000,
+            },
+          };
+          const { fingerprint: _fingerprint, ...body } = description;
+          const fixed = {
+            ...body, root: ref, nodes: [base, derived], edges: [{ from: ref, to: base.ref }], order: [ref, base.ref],
+            budget: { ...body.budget, request: { ...body.budget.request, closureNodes: 2, maxDepth: 2, runtimeEnforcementRequired: true } },
+          };
+          description = { ...fixed, fingerprint: computeFixedDescriptionFingerprint(fixed) };
+        }
         const material = await createMaterial({
           description,
           binding: port.binding,
@@ -275,18 +306,30 @@ test("E2: travel_to and place_torch run through L4 and their real owners", async
         );
         const stored = await fixture.store.findByExecutionId(executionId);
         assert.ok(stored);
-        return stored.program.calls["root"]?.output as Record<string, unknown>;
+        return stored.report?.output as Record<string, unknown>;
       };
 
+      const observed = await run("entity.observe", "e2-observe", { filterType: "hostile" },
+        "const r = await api.call('observe', inputs); return {id: r.output.entities[0].entityId};");
+      assert.deepEqual(observed, { id: 18 });
+      assert.equal((await run("shield.guard", "e2-raise", { state: "raise" })).blocking, true);
       const travel = await run("move.travel_to", "b18-e2-travel", {
         target: {
           kind: "feet",
           position: { x: 1.5, y: 64, z: 0.5 },
         },
-        arrival: { kind: "near", radius: 1, metric: "horizontal" },
+        arrival: { kind: "near", radius: 0.3, metric: "horizontal" },
         budget: { maxWallTimeMs: 15_000, maxSegments: 8 },
       });
       assert.equal(travel.status, "completed");
+      assert.equal((await run("player.status", "e2-status-travel", {})).blocking, true);
+      const retreat = await run("move.retreat", "e2-retreat", {
+        fromPosition: { x: 0.5, y: 64, z: 0.5 }, distance: 2, sprint: false,
+      });
+      assert.equal(retreat.status, "completed", String(retreat.summary));
+      assert.ok(typeof retreat.distanceAchieved === "number" && retreat.distanceAchieved > 0);
+      assert.equal((await run("player.status", "e2-status-retreat", {})).blocking, true);
+      assert.equal((await run("shield.guard", "e2-lower", { state: "lower" })).wasRaised, true);
 
       const torch = await run("block.place_torch", "b18-e2-torch", {
         position: { x: 1, y: 64, z: 1 },

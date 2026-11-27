@@ -170,6 +170,7 @@ export type {
   MinecraftPressKeysActionRequest,
   MinecraftUseItemActionRequest,
   MinecraftUseItemHoldActionRequest,
+  MinecraftShieldGuardActionRequest,
   MinecraftUseItemTarget,
   MinecraftWalkWaypoint,
   MinecraftWalkWaypointsActionRequest,

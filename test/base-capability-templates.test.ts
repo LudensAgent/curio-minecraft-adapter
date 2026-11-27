@@ -1540,6 +1540,7 @@ test("only strictly read-only zero-effect observation templates expose readOnly:
     .map((entry) => entry.bindingKey)
     .sort();
   assert.deepEqual(readOnlyKeys, [
+    "minecraft-mineflayer/base/entity_observe",
     "minecraft-mineflayer/base/find_item",
     "minecraft-mineflayer/base/inspect_box",
     "minecraft-mineflayer/base/player_status",
@@ -1550,8 +1551,9 @@ test("only strictly read-only zero-effect observation templates expose readOnly:
       assert.deepEqual(entry.effects, [], `${entry.bindingKey} must declare zero effects`);
     }
   }
-  assert.equal(templates.length, 47);
+  assert.equal(templates.length, 49);
   const writableSpotChecks = [
+    "minecraft-mineflayer/base/shield_guard",
     "minecraft-mineflayer/base/toss",
     "minecraft-mineflayer/base/look",
     "minecraft-mineflayer/base/furnace",

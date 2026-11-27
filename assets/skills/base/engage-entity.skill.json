@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Approach and strike the selected entity within 3.2 blocks, subject to the requested tool, swing limit, duration and health floor. Brief loss of observation allows up to 1.2 seconds to reacquire the same entity. Attacks require a current observation.",
+    "description": "Approach and strike the selected entity within 3.2 blocks, subject to the requested tool, swing limit, duration and health floor. Brief loss of observation allows up to 1.2 seconds to reacquire the same entity. Attacks require a current observation. Reports vertical melee reach limits and observed fire or lava at the player's position when stopping.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.entity.engage.input",
       "version": "1"

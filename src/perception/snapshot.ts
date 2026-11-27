@@ -1633,6 +1633,13 @@ function entityObservations(
       observedAt
     ),
   ];
+  const category = sample.entity.kind;
+  if (category === "Hostile mobs" || category === "Passive mobs") {
+    observations.push(observation({
+      key: `${keyPrefix}.category`, subject, propertyName: "entity.category",
+      origin: "reported", method: "entity.kind", value: { type: "string", value: category },
+    }, observedAt));
+  }
   const dropped = droppedItemOf(sample.entity);
   if (dropped !== null) {
     observations.push(
@@ -2337,6 +2344,13 @@ export function captureMinecraftSnapshot(
   observations.push(
     booleanObservation("self.alive", { kind: "self" }, "self.alive", "reported", "bot.isAlive", bot.isAlive, observedAt)
   );
+  // Java 1.20.1 entity metadata index 0 is the shared flags byte; bit 0 means on fire.
+  const metadata = entity?.metadata;
+  const sharedFlags = Array.isArray(metadata) ? metadata[0] : recordOf(metadata)?.["0"];
+  if (typeof sharedFlags === "number" && Number.isInteger(sharedFlags)) {
+    observations.push(booleanObservation("self.on_fire", { kind: "self" }, "self.on_fire",
+      "reported", "bot.entity.metadata[0]", (sharedFlags & 1) !== 0, observedAt));
+  }
   // B10 movement facts. Each is read from the entity/vehicle view and stays
   // `unknown` when the transport does not expose it; none is inferred from
   // another field.
@@ -2495,10 +2509,14 @@ export function captureMinecraftSnapshot(
           });
         })()
       : entities.samples;
-  const boundedEntities = Math.min(maxEntities, Math.floor(entityBudget / 4));
-  const selected = samples.slice(0, boundedEntities);
-  for (const sample of selected) {
-    observations.push(...entityObservations(sample, observedAt));
+  let observedEntities = 0;
+  let remainingEntityBudget = entityBudget;
+  for (const sample of samples.slice(0, maxEntities)) {
+    const facts = entityObservations(sample, observedAt);
+    if (facts.length > remainingEntityBudget) break;
+    observations.push(...facts);
+    remainingEntityBudget -= facts.length;
+    observedEntities++;
   }
   if (isRecord(bot.entities)) {
     const MAX_NEARBY_SUMMARY = 6;
@@ -2788,7 +2806,7 @@ export function captureMinecraftSnapshot(
     );
   }
 
-  const truncated = inventory.truncated || samples.length > selected.length;
+  const truncated = inventory.truncated || samples.length > observedEntities;
   const hasGap = observations.some((item) => item.status !== "observed");
   return Object.freeze({
     captureId: input.captureId,

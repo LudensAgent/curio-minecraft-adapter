@@ -1,0 +1,50 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.entity.observe.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "filterType": {
+        "type": "string",
+        "enum": [
+          "all",
+          "hostile",
+          "passive",
+          "player",
+          "item",
+          "other"
+        ],
+        "description": "Observed entity category (default all)"
+      },
+      "nameContains": {
+        "type": "string",
+        "description": "Case-insensitive entity name substring, up to 128 characters"
+      },
+      "maxDistance": {
+        "type": "number",
+        "minimum": 1,
+        "maximum": 64,
+        "unit": "block",
+        "description": "Within the current snapshot range (default 32)"
+      },
+      "limit": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 32,
+        "description": "Maximum matching entities to return (default 16)"
+      }
+    },
+    "optional": [
+      "filterType",
+      "nameContains",
+      "maxDistance",
+      "limit"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

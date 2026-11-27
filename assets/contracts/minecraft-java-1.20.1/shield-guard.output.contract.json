@@ -1,0 +1,85 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.shield.guard.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "state": {
+        "type": "string",
+        "enum": [
+          "raise",
+          "lower"
+        ]
+      },
+      "blocking": {
+        "type": "boolean"
+      },
+      "hand": {
+        "type": "string",
+        "enum": [
+          "off-hand",
+          "main"
+        ]
+      },
+      "wasRaised": {
+        "type": "boolean"
+      },
+      "heldDurationMs": {
+        "type": "number"
+      },
+      "shieldWearBefore": {
+        "type": "number"
+      },
+      "shieldWearDelta": {
+        "type": "number",
+        "description": "Change in observed durability used during this guard interval"
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "blocking",
+      "hand",
+      "wasRaised",
+      "heldDurationMs",
+      "shieldWearBefore",
+      "shieldWearDelta",
+      "stopReason",
+      "summary"
+    ]
+  }
+}

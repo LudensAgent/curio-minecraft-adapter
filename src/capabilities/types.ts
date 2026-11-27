@@ -96,6 +96,7 @@ export interface MinecraftCapabilityResultBase {
 /** The B05 actions a B10 capability may call; the port stays the source of truth. */
 export type MinecraftCapabilityActions = Pick<
   MinecraftActionPort,
+  | "blocking"
   | "look"
   | "pressKeys"
   | "mineCell"
@@ -968,7 +969,32 @@ export interface MinecraftPlayerEquipment {
   readonly maxDurability?: number;
 }
 
+export const OBSERVED_ENTITY_TYPES = ["all", "hostile", "passive", "player", "item", "other"] as const;
+
+export interface MinecraftObserveEntitiesRequest {
+  readonly filterType?: typeof OBSERVED_ENTITY_TYPES[number];
+  readonly nameContains?: string;
+  readonly maxDistance?: number;
+  readonly limit?: number;
+}
+
+export interface MinecraftObserveEntitiesResult extends MinecraftCapabilityResultBase {
+  readonly playerPosition: MinecraftCapabilityVec3 | null;
+  readonly dimension: string | null;
+  readonly totalObserved: number | null;
+  readonly truncated: boolean | null;
+  readonly entities: readonly {
+    readonly entityId: number;
+    readonly name: string;
+    readonly type: Exclude<typeof OBSERVED_ENTITY_TYPES[number], "all">;
+    readonly position: MinecraftCapabilityVec3;
+    readonly distance: number;
+    readonly itemName?: string;
+  }[];
+}
+
 export interface MinecraftPlayerStatusResult extends MinecraftCapabilityResultBase {
+  readonly blocking?: boolean;
   readonly online: boolean | null;
   readonly position: MinecraftCapabilityVec3 | null;
   readonly dimension: string | null;
@@ -985,6 +1011,7 @@ export interface MinecraftPlayerStatusResult extends MinecraftCapabilityResultBa
 }
 
 export interface MinecraftCapabilities {
+  readonly observeEntities: (request?: MinecraftObserveEntitiesRequest) => MinecraftObserveEntitiesResult;
   readonly playerStatus: () => MinecraftPlayerStatusResult;
   readonly approach: (request: MinecraftApproachRequest) => Promise<MinecraftApproachResult>;
   /** Enforces the entity target's current-view crosshair evidence. */

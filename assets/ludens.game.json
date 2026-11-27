@@ -664,6 +664,16 @@
         "path": "contracts/minecraft-java-1.20.1/hit-entity.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.entity.observe.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/entity-observe.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.entity.observe.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/entity-observe.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.fish.once.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/fish-once.input.contract.json"
@@ -934,6 +944,16 @@
         "path": "contracts/minecraft-java-1.20.1/press-keys.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.shield.guard.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/shield-guard.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.shield.guard.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/shield-guard.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.spatial.query.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json"
@@ -1110,6 +1130,14 @@
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/hit_entity",
           "implementationId": "minecraft.base.hit_entity",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/entity-observe.skill.json",
+          "skillId": "entity.observe",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/entity_observe",
+          "implementationId": "minecraft.base.entity_observe",
           "implementationVersion": "1.0.0"
         },
         {
@@ -1329,6 +1357,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/shield-guard.skill.json",
+          "skillId": "shield.guard",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/shield_guard",
+          "implementationId": "minecraft.base.shield_guard",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
           "version": "1.0.1",
@@ -1524,8 +1560,18 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/engage-entity.output.contract.json",
-        "sha256": "sha256:5546d9577a53dac40ac201cb43a92d14f1cba30d486e82c7c901ba18587309dc",
-        "bytes": 1313
+        "sha256": "sha256:e6cb48bc21fe9c06dd0f2f1217338c43fe794e632be66ec1b11ebcff8c951fe9",
+        "bytes": 1471
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/entity-observe.input.contract.json",
+        "sha256": "sha256:89c1187be6ba5feb93471c9e6a0241965e04e4e962a956363976a8334255ed86",
+        "bytes": 1110
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/entity-observe.output.contract.json",
+        "sha256": "sha256:522d0fac0cc3741aeaafd5d47608f36008056678bb3588ab1894d2fa607a729b",
+        "bytes": 2706
       },
       {
         "path": "contracts/minecraft-java-1.20.1/equip.input.contract.json",
@@ -1729,8 +1775,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/player-status.output.contract.json",
-        "sha256": "sha256:a1a25b2c318fc2d196f424c21ae142408fae844af404b2ef3c00f20787cfd03e",
-        "bytes": 7347
+        "sha256": "sha256:f842ebcebd19f37b287a145bffc42da6c4cbd7c6f4e87931a860dc006d4db31d",
+        "bytes": 7499
       },
       {
         "path": "contracts/minecraft-java-1.20.1/press-keys.input.contract.json",
@@ -1771,6 +1817,16 @@
         "path": "contracts/minecraft-java-1.20.1/retreat.output.contract.json",
         "sha256": "sha256:a6f5454a723d7e41a43a1a491f5ae410c7e9e58e89cc8e16b411e964628864ce",
         "bytes": 1306
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/shield-guard.input.contract.json",
+        "sha256": "sha256:cdda4b76c10927fb49be5d0ffc68f9aba2c6addd98070835dbea3acb05f54e28",
+        "bytes": 1004
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/shield-guard.output.contract.json",
+        "sha256": "sha256:5931eeceec4b8878a315472c1b0b321e17c1e7ff4a1d31435f7098408ea898fa",
+        "bytes": 1590
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
@@ -2109,8 +2165,13 @@
       },
       {
         "path": "skills/base/engage-entity.skill.json",
-        "sha256": "sha256:f53b88245f195d93ecd44b4ba9ae17194d9e18fc31ef140df39f6ef67455dd20",
-        "bytes": 1158
+        "sha256": "sha256:3289ea2de3c8bc4001995a9610f8ff1469a84ded21646827d7a92ba10849635a",
+        "bytes": 1260
+      },
+      {
+        "path": "skills/base/entity-observe.skill.json",
+        "sha256": "sha256:dfb01a10d4113f026d63662768d68e32e31535f9fefeabb7c446767acc657e2c",
+        "bytes": 1130
       },
       {
         "path": "skills/base/equip.skill.json",
@@ -2209,8 +2270,8 @@
       },
       {
         "path": "skills/base/player-status.skill.json",
-        "sha256": "sha256:9e142050e20cd99466c3ba1569097af654483b74878737ec836edbf8c0c70829",
-        "bytes": 1159
+        "sha256": "sha256:0bab6bddd5fda4c6712439b6d7c0a9abf466e9bda91d576a561d4484e3d2d93f",
+        "bytes": 1209
       },
       {
         "path": "skills/base/press-keys.skill.json",
@@ -2231,6 +2292,11 @@
         "path": "skills/base/retreat.skill.json",
         "sha256": "sha256:e8317debff5fb8b61a35ddea0f73af493850a15ca14ec133a7d643eae235a907",
         "bytes": 1168
+      },
+      {
+        "path": "skills/base/shield-guard.skill.json",
+        "sha256": "sha256:3da19ef50ec8d0da2ea4e39e851324dcf8f896bdbe866ad4dae95613c4bcc368",
+        "bytes": 1220
       },
       {
         "path": "skills/base/spatial-query.skill.json",

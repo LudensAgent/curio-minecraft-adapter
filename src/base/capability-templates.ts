@@ -11,6 +11,7 @@ import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type { MinecraftBlockFace } from "../actions/types.ts";
 import { DEFAULT_DRIVE_MAX_DURATION_MS } from "../capabilities/vehicle.ts";
+import { OBSERVED_ENTITY_TYPES, type MinecraftObserveEntitiesRequest } from "../capabilities/types.ts";
 import type {
   MinecraftBuildBatchStep,
   MinecraftCapabilities,
@@ -3327,6 +3328,41 @@ export function createCapabilityTemplates(
       },
     }),
     capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/entity_observe",
+      implementationId: "minecraft.base.entity_observe",
+      operationName: "Observe nearby entities",
+      noun: "entity observation", seam: "capabilities", readOnly: true,
+      preconditions: ["a current online snapshot is available"],
+      inputConstraints: {
+        filterType: "all (default), hostile, passive, player, item or other",
+        nameContains: "case-insensitive name substring, up to 128 characters",
+        maxDistance: "1–64 blocks (default 32), within the snapshot's perception range",
+        limit: "1–32 entities (default 16)",
+      },
+      evidence: ["current snapshot entities sorted by distance then id; totalObserved counts all observed entities before filtering"],
+      read: (inputs): MinecraftObserveEntitiesRequest => {
+        const raw = readObject(inputs, "inputs", ["filterType", "nameContains", "maxDistance", "limit"], []);
+        const { nameContains } = raw;
+        if (nameContains !== undefined && (typeof nameContains !== "string" || nameContains.length > 128)) {
+          inputFail("inputs.nameContains", "must be a string of at most 128 characters");
+        }
+        return {
+          filterType: raw.filterType === undefined ? undefined :
+            readEnumString(raw.filterType, "inputs.filterType", OBSERVED_ENTITY_TYPES) as MinecraftObserveEntitiesRequest["filterType"],
+          nameContains, maxDistance: raw.maxDistance === undefined ? undefined : readFiniteNumber(raw.maxDistance, "inputs.maxDistance", 1, 64),
+          limit: readOptionalInteger(raw.limit, "inputs.limit", 1, 32),
+        };
+      },
+      run: async (surface, input) => {
+        const result = (surface as MinecraftCapabilities).observeEntities(input);
+        const { playerPosition, dimension, totalObserved, truncated, entities } = result;
+        return { result, output: result.status === "completed" ? {
+          ...optional(playerPosition ?? undefined, "playerPosition"), ...optional(dimension ?? undefined, "dimension"),
+          totalObserved, truncated, entities,
+        } : {}, effectsKnown: true };
+      },
+    }),
+    capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/player_status",
       implementationId: "minecraft.base.player_status",
       operationName: "Read current player status",
@@ -3341,7 +3377,7 @@ export function createCapabilityTemplates(
           carriedEdibleItems, mainHand, offHand, armor } = result;
         return {
           result: result as CapabilityResultView,
-          output: Object.fromEntries(Object.entries({ online, position, dimension, health, maxHealth, food, saturation,
+          output: Object.fromEntries(Object.entries({ online, ...optional(result.blocking, "blocking"), position, dimension, health, maxHealth, food, saturation,
             oxygen, emptyInventorySlots, carriedEdibleItems, mainHand, offHand, armor }).filter(([, value]) => value !== null)),
           effectsKnown: true,
         };
@@ -3441,6 +3477,7 @@ export function createCapabilityTemplates(
             swings: result.swings,
             hitsConfirmed: result.hitsConfirmed,
             targetRemoved: result.targetRemoved,
+            ...(result.diagnostics.length > 0 && { diagnostics: result.diagnostics }),
             ...(result.finalDistance === null ? {} : { finalDistance: result.finalDistance }),
             ...(result.finalHealth === null ? {} : { finalHealth: result.finalHealth }),
           },
