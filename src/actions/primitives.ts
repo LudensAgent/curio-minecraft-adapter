@@ -1661,18 +1661,6 @@ export async function executeWalkWaypoints(
   const requestedWaypoints = Object.freeze(
     waypoints.map((waypoint) => ({ ...waypoint }))
   );
-  const expectedEffects = Object.freeze([
-    Object.freeze({
-      kind: "self.position",
-      target: "self",
-      expected: { waypoints: requestedWaypoints },
-    }),
-    Object.freeze({
-      kind: "self.controls",
-      target: "self",
-      expected: { keys: ["forward"], released: true },
-    }),
-  ]);
   const evidenceRefs = [
     `readback:${execution.actionId}:start`,
     `readback:${execution.actionId}:end`,
@@ -1707,8 +1695,9 @@ export async function executeWalkWaypoints(
   }
   let lastLookYaw = initialYaw;
   ensureNotAborted(execution);
-  const lease = execution.acquireControls(["forward"]);
+  let lease = execution.acquireControls(["forward"]);
   let forwardHeld = true;
+  let sneakHeld = false;
   let jumpHeld = false;
   let backHeld = false;
   let flushRecoveryAttempted = false;
@@ -1788,6 +1777,29 @@ export async function executeWalkWaypoints(
     });
   }
 
+  function holdSneak(held: boolean): void {
+    if (sneakHeld === held) return;
+    if (held && !lease.keys.includes("sneak")) {
+      lease = execution.acquireControls(["sneak"], lease);
+    } else {
+      execution.runSdk(() => bot.setControlState?.("sneak", held));
+    }
+    sneakHeld = held;
+  }
+
+  function hasExposedRim(target: MinecraftWalkWaypoint, ux: number, uz: number, nextIsStepDown: boolean): boolean {
+    const overshoot = 0.75;
+    const firstExit = cellExitDistance(target, Math.floor(target.x), Math.floor(target.z), ux, uz);
+    // The braking path can cross one X and one Z boundary. Sample each entered
+    // column at the waypoint's feet height, including the first one on a diagonal.
+    const probes = firstExit < overshoot ? [Math.min(firstExit + 0.000001, overshoot), overshoot] : [overshoot];
+    return probes.some((distance) => {
+      const point = { x: target.x + ux * distance, y: target.y, z: target.z + uz * distance };
+      const problem = walkSafetyProblem(bot, point, ux, uz, 0, nextIsStepDown);
+      return problem === "edge" || problem === "hazard";
+    });
+  }
+
   /**
    * Stops input and waits a bounded time for the pending window. The caller
    * re-presses only for a real continuation.
@@ -1839,15 +1851,21 @@ export async function executeWalkWaypoints(
   if (nextWindow !== undefined) requestWindow();
 
   try {
-    while (execution.now() < controlDeadline && execution.now() < execution.deadline) {
+    for (
+      let firstPoll = true;
+      execution.now() < controlDeadline && execution.now() < execution.deadline;
+      firstPoll = false
+    ) {
       execution.checkContext();
-      await execution.sleep(WAYPOINT_POLL_MS);
+      // A short first waypoint can be reached on the very next physics tick.
+      if (!firstPoll) await execution.sleep(WAYPOINT_POLL_MS);
       const current = selfPosition(bot);
       if (current === null) {
         stopReason = "position_unreadable";
         break;
       }
       lastSpeed = selfHorizontalSpeed(bot);
+      const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
       if (rollingSettled) {
         rollingSettled = false;
         rollingPending = false;
@@ -1959,7 +1977,13 @@ export async function executeWalkWaypoints(
           stopReason = "next_window_invalid";
           break;
         }
-        if (rollingExhausted && !rollingPending) break;
+        if (rollingExhausted && !rollingPending) {
+          // The provider can confirm the final waypoint on the tick that reaches it.
+          if (grounded && !jumpHeld && !sneakHeld) {
+            holdSneak(hasExposedRim(segmentStart, -Math.sin(lastLookYaw), -Math.cos(lastLookYaw), false));
+          }
+          break;
+        }
         holdJump(false);
         const outcome = await awaitContinuation();
         if (outcome === "ready") {
@@ -2013,6 +2037,7 @@ export async function executeWalkWaypoints(
         // forward and hold yaw so gravity settles straight onto the step
         // instead of overshooting into the far wall and reversing 180 deg.
         holdForward(false);
+        holdSneak(false);
         if (jumpHeld) holdJump(false);
         continue;
       }
@@ -2033,8 +2058,19 @@ export async function executeWalkWaypoints(
       );
       if (safety !== null) {
         stopReason = safety;
+        if (safety === "edge" || safety === "hazard") {
+          holdForward(false);
+          holdJump(false);
+          holdSneak(grounded);
+        }
         break;
       }
+      const stopsOrTurns = nextTarget === undefined
+        ? rollingExhausted
+        : ux * (nextTarget.x - target.x) + uz * (nextTarget.z - target.z) <
+          0.5 * horizontalDistance(target, nextTarget);
+      holdSneak(grounded && !jumpHeld && !steppingUp && !steppingDown &&
+        remaining <= 0.85 && stopsOrTurns && hasExposedRim(target, ux, uz, approachingStepDown));
       const progress = signedProgress(segmentStart, current, { x: segUx, z: segUz });
       const desiredYaw = Math.atan2(-vx, -vz);
       if (Math.abs(normalizeYaw(desiredYaw - lastLookYaw)) > 0.08) {
@@ -2049,7 +2085,6 @@ export async function executeWalkWaypoints(
       // target block column (or on horizontal collision) while keeping forward
       // held so the body arcs cleanly onto 1-block steps without stalling.
       if (steppingUp) {
-        const groundedNow = isRecord(bot.entity) && bot.entity.onGround === true;
         const collidedHorizontally =
           isRecord(bot.entity) && bot.entity.isCollidedHorizontally === true;
         const tx = Math.floor(target.x);
@@ -2058,7 +2093,7 @@ export async function executeWalkWaypoints(
         const dzBox = Math.max(tz - current.z, 0, current.z - (tz + 1));
         const aabbDist = Math.hypot(dxBox, dzBox);
         if (
-          groundedNow &&
+          grounded &&
           !flushRecoveryAttempted &&
           aabbDist <= 0.36 &&
           execution.now() - lastProgressAt >= 400 &&
@@ -2100,7 +2135,7 @@ export async function executeWalkWaypoints(
           continue;
         }
         const jumpLead = Math.max(0.65, 0.35 + 4.5 * (lastSpeed ?? 0.215));
-        holdJump(groundedNow && (aabbDist <= jumpLead || collidedHorizontally));
+        holdJump(grounded && (aabbDist <= jumpLead || collidedHorizontally));
       } else if (jumpHeld) {
         holdJump(false);
       }
@@ -2111,6 +2146,15 @@ export async function executeWalkWaypoints(
         }
         lastProgress = progress;
         lastProgressAt = execution.now();
+      }
+    }
+    if (sneakHeld) {
+      holdForward(false);
+      // Keep the grounded ledge clamp through residual motion, at most four physics ticks.
+      const settleUntil = Math.min(execution.now() + 200, controlDeadline, execution.deadline);
+      while (execution.now() < settleUntil && (selfHorizontalSpeed(bot) ?? Infinity) > 0.03) {
+        await execution.sleep(Math.min(WAYPOINT_POLL_MS, settleUntil - execution.now()));
+        execution.checkContext();
       }
     }
     if (stopReason === null) {
@@ -2260,7 +2304,10 @@ export async function executeWalkWaypoints(
         : "not_observed"
       : "unknown",
     stopReason: stopReason ?? (release.releaseConfirmed ? null : "control_release_unconfirmed"),
-    expectedEffects,
+    expectedEffects: Object.freeze([
+      Object.freeze({ kind: "self.position", target: "self", expected: { waypoints: requestedWaypoints } }),
+      Object.freeze({ kind: "self.controls", target: "self", expected: { keys: lease.keys, released: true } }),
+    ]),
     observedEffects,
     effectsKnown: receiptKnown,
     attribution: targetAchieved

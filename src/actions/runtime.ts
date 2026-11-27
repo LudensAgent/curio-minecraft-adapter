@@ -556,8 +556,9 @@ export function createMinecraftActionRuntime(
         runCleanup<T>(packets: readonly string[], task: () => T): T {
           return action.permit.runCleanup(packets, task);
         },
-        acquireControls(keys: readonly MinecraftControlKey[]): MinecraftControlLease {
-          const lease = createControlLease(bot, keys, (key, error) => {
+        acquireControls(keys: readonly MinecraftControlKey[], previous?: MinecraftControlLease): MinecraftControlLease {
+          const ownedKeys = previous ? [...previous.keys, ...keys] : keys;
+          const lease = createControlLease(bot, ownedKeys, (key, error) => {
             recordDiagnostic({
               kind: "control_release_unconfirmed",
               detail: truncateText(`failed to release control ${key}: ${describeError(error)}`),

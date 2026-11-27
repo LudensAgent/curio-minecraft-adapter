@@ -66,7 +66,8 @@ export interface MinecraftActionExecution {
   abortCause(): MinecraftActionAbortCause | null;
   checkContext(): void;
   sleep(ms: number): Promise<void>;
-  acquireControls(keys: readonly MinecraftControlKey[]): MinecraftControlLease;
+  /** Presses the new keys and takes over cleanup of any keys in the previous lease. */
+  acquireControls(keys: readonly MinecraftControlKey[], previous?: MinecraftControlLease): MinecraftControlLease;
   /**
    * Runs a side-effecting SDK call in this action's write-permit context.
    * The write seam drops packets from a permit revoked by cancellation.

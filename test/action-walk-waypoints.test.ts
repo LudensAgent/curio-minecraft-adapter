@@ -180,6 +180,7 @@ test("walk_waypoints holds forward across successive waypoints", async () => {
   assert.deepEqual(progress, { reached: 2, total: 2 });
   assert.equal(controlCalls(bot, "forward", true), 1);
   assert.equal(controlCalls(bot, "forward", false), 1);
+  assert.equal(controlCalls(bot, "sneak", true), 0, "flat corridor");
   assert.equal(bot.controls.forward, false);
   assert.ok(bot.getPosition().z >= 4.4, JSON.stringify(bot.getPosition()));
   const waypointEvidence = result.observedEffects.find(
@@ -495,6 +496,7 @@ test("walk_waypoints re-aims at a turn without releasing forward", async () => {
   assert.equal(controlCalls(bot, "forward", true), 1);
   assert.equal(controlCalls(bot, "forward", false), 1);
   const yaws = lookYaws(bot);
+  assert.equal(controlCalls(bot, "sneak", true), 0, "turn with solid floor beyond it");
   assert.ok(yaws.length >= 2, JSON.stringify(yaws));
   assert.ok(
     Math.abs(Math.abs(yaws[0]!) - Math.PI) < 0.2,
@@ -567,6 +569,83 @@ test("walk_waypoints stops at a missing support edge", async () => {
   assert.equal(bot.controls.forward, false);
   assert.ok(result.observedEffects.some((effect) => effect.kind === "self.position"));
   await adapter.shutdown();
+});
+
+test("walk_waypoints holds sneak while settling a grounded edge or hazard stop", async (t) => {
+  for (const [label, reason, obstacle, speedKnown] of [
+    ["edge", "edge", "air", true], ["hazard", "hazard", "lava", true],
+    ["edge with unreadable speed", "edge", "air", false],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({ blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
+        block(obstacle, { x: 0, y: 64, z: 2 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: 63, z: 2 }),
+      ] });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.2;
+      if (speedKnown) bot.entity.velocity = { x: 0, y: 0, z: 0.215 };
+      else delete bot.entity.velocity;
+      const setControl = bot.setControlState.bind(bot);
+      let brakingTick: Promise<boolean[]> | undefined;
+      bot.setControlState = (key, held) => {
+        setControl(key, held);
+        if (key === "forward" && !held && !brakingTick) {
+          brakingTick = new Promise((resolve) => setTimeout(() => {
+            resolve([bot.controls.forward, bot.controls.jump, bot.controls.sneak]);
+            if (speedKnown) bot.entity.velocity = { x: 0, y: 0, z: 0.01 };
+          }, 50));
+        }
+      };
+      const result = await adapter.actions.walkWaypoints({ waypoints: [
+        { x: 0.5, y: 64, z: 1.5 }, { x: 0.5, y: 64, z: 2.5 },
+      ] });
+      assert.equal(result.status, "partial", result.summary);
+      assert.equal(result.stopReason, reason);
+      assert.deepEqual(result.waypointProgress, { reached: 1, total: 2 });
+      assert.deepEqual(await brakingTick, [false, false, true], "controls on the braking tick");
+      assert.equal(bot.controls.sneak, false);
+      assert.deepEqual(result.controlState?.keys, ["forward", "sneak"]);
+      assert.equal(result.controlState?.releaseConfirmed, true);
+      assert.deepEqual(result.expectedEffects.find((effect) => effect.kind === "self.controls")?.expected,
+        { keys: ["forward", "sneak"], released: true });
+    });
+  }
+});
+
+test("walk_waypoints releases the braking controls synchronously on abort", async (t) => {
+  const transport = createActionTransport({ blocks: [
+    ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
+    block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 }),
+  ] });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  bot.entity.velocity = { x: 0, y: 0, z: 0.215 };
+  const controller = new AbortController();
+  let notifyBraking: () => void;
+  const braking = new Promise<void>((resolve) => { notifyBraking = resolve; });
+  const setControl = bot.setControlState.bind(bot);
+  bot.setControlState = (key, held) => {
+    setControl(key, held);
+    if (bot.controls.sneak && !bot.controls.forward) notifyBraking();
+  };
+  const running = adapter.actions.walkWaypoints({
+    waypoints: [{ x: 0.5, y: 64, z: 1.5 }, { x: 0.5, y: 64, z: 2.5 }], signal: controller.signal,
+  });
+  assert.equal(await Promise.race([braking.then(() => "braking"), running.then(() => "finished")]), "braking");
+  controller.abort();
+  assert.equal(bot.controls.sneak, false);
+  assert.equal(bot.controls.forward, false);
+  assert.equal(bot.controls.jump, false);
+  const result = await running;
+  assert.equal(result.status, "partial", result.summary);
+  assert.equal(result.stopReason, "aborted");
+  assert.deepEqual(result.waypointProgress, { reached: 1, total: 2 });
+  assert.equal(result.controlState?.releaseConfirmed, true);
 });
 
 test("walk_waypoints stops on hazards, unknown terrain and no progress", async () => {
@@ -867,6 +946,138 @@ test("walk_waypoints clamps safety lookahead on an intermediate turn before a dr
   await adapter.shutdown();
 });
 
+test("walk_waypoints slows its approach to an exposed final waypoint or turn", async (t) => {
+  for (const turn of [false, true]) {
+    for (const rim of ["cliff", "lava"]) {
+      await t.test(`${turn ? "turn" : "final"} before ${rim}`, async (t) => {
+        const target = { x: 0.5, y: 64, z: 1.6 };
+        const waypoints = turn ? [target, { ...target, x: 1.5 }] : [target];
+        const transport = createActionTransport({ blocks: [
+          ...floor({ x: 0, z: 0 }, { x: 2, z: 1 }),
+          block(rim === "cliff" ? "air" : "lava", { x: 0, y: 64, z: 2 }, { boundingBox: "empty" }),
+          block(rim === "cliff" ? "air" : "stone", { x: 0, y: 63, z: 2 }),
+          block("air", { x: 0, y: 62, z: 2 }),
+        ] });
+        const adapter = createActionAdapter(transport);
+        t.after(() => adapter.shutdown());
+        const bot = await startActionAdapter(adapter, transport);
+        bot.autoMove = false;
+        let vx = 0;
+        let vz = 0;
+        let approachZ: number | undefined;
+        let furthestZ = bot.getPosition().z;
+        // Retain horizontal momentum after direction and key changes, including after the receipt.
+        const physicsTick = () => {
+          const { x, y, z } = bot.getPosition();
+          const speed = bot.controls.forward ? (bot.controls.sneak ? 0.065 : 0.215) : 0;
+          if (bot.controls.forward && bot.controls.sneak && !bot.controls.jump && x < 0.51) {
+            approachZ ??= z;
+          }
+          const yaw = Number(bot.entity.yaw);
+          vx = 0.6 * vx - 0.4 * speed * Math.sin(yaw);
+          vz = 0.6 * vz - 0.4 * speed * Math.cos(yaw);
+          bot.entity.velocity = { x: vx, y: 0, z: vz };
+          bot.setPosition(x + vx, y, z + vz);
+          furthestZ = Math.max(furthestZ, z + vz);
+        };
+        const timer = setInterval(physicsTick, 50);
+        t.after(() => clearInterval(timer));
+        const result = await walkContinuation(adapter.actions, {
+          waypoints, maxDurationMs: 3000,
+          ...(!turn && rim === "lava" ? { nextWindow: async () => null } : {}),
+        });
+        clearInterval(timer);
+        for (let tick = 0; tick < 10; tick++) physicsTick();
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.stopReason, null);
+        assert.deepEqual(result.waypointProgress, { reached: waypoints.length, total: waypoints.length });
+        assert.ok(furthestZ + 0.3 < 2, `body reached the exposed column at z=${furthestZ}`);
+        assert.ok(approachZ !== undefined && approachZ < target.z, `sneak approach at z=${approachZ}`);
+        assert.equal(bot.controls.forward, false);
+        assert.equal(bot.controls.sneak, false);
+      });
+    }
+  }
+});
+
+test("walk_waypoints clamps short exposed approaches on the first movement or arrival tick", async (t) => {
+  const cliff = {
+    start: { x: 0.5, z: 1.5 }, target: { x: 0.5, y: 64, z: 1.6 },
+    blocks: [...floor({ x: 0, z: 1 }, { x: 0, z: 1 }),
+      block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 })],
+  };
+  const cases = [
+    { label: "straight cliff", ...cliff, rolling: false },
+    { label: "rolling end confirmed on arrival", ...cliff, rolling: true },
+    { label: "diagonal crosses lava before solid ground", rolling: false, start: { x: 1.71, z: 1.43 }, target: { x: 1.8, y: 64, z: 1.55 },
+      blocks: [...floor({ x: 1, z: 1 }, { x: 2, z: 2 }), block("lava", { x: 2, y: 64, z: 1 })] },
+  ];
+  for (const { label, start, target, blocks, rolling } of cases) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({ position: { ...start, y: 64 }, blocks });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.autoMove = false;
+      bot.entity.velocity = { x: 0, y: 0, z: 0.215 };
+      const setControl = bot.setControlState.bind(bot);
+      let firstTick: Promise<boolean> | undefined;
+      let brakingTick: Promise<boolean> | undefined;
+      bot.setControlState = (key, held) => {
+        setControl(key, held);
+        if (key === "forward" && held && !firstTick) {
+          firstTick = Promise.resolve().then(() => {
+            bot.setPosition(target.x, target.y, target.z);
+            return bot.controls.sneak;
+          });
+        } else if (key === "forward" && !held && !brakingTick) {
+          brakingTick = Promise.resolve().then(() => {
+            bot.entity.velocity = { x: 0, y: 0, z: 0.01 };
+            return bot.controls.sneak;
+          });
+        }
+      };
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [target], ...(rolling ? { nextWindow: async () => null } : {}),
+      });
+      assert.equal(result.status, "completed", result.summary);
+      if (!rolling) assert.equal(await firstTick, true);
+      assert.equal(await brakingTick, true);
+      assert.equal(bot.controls.sneak, false);
+    });
+  }
+});
+
+test("walk_waypoints takes a planned one-block descent around a corner", async (t) => {
+  for (const beyondCorner of ["one-block shelf", "deep cliff"]) {
+    await t.test(beyondCorner, async (t) => {
+      const transport = createActionTransport({ blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
+        ...floor({ x: 1, z: 1 }, { x: 2, z: 1 }, 62),
+        ...[1, 2].map((x) => block("air", { x, y: 64, z: 1 })),
+        block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 }),
+        block(beyondCorner === "deep cliff" ? "air" : "stone", { x: 0, y: 62, z: 2 }),
+      ] });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.2;
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, y, z) => {
+        if (x >= 1 && y === 64 && bot.controls.sneak) return;
+        setPosition(x, x >= 1 ? 63 : y, z);
+      };
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [{ x: 0.5, y: 64, z: 1.5 }, { x: 1.5, y: 63, z: 1.5 }], allowStepDown: true,
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+      assert.equal(controlCalls(bot, "sneak", true), beyondCorner === "deep cliff" ? 1 : 0);
+      assert.equal(bot.controls.sneak, false);
+    });
+  }
+});
+
 test("walk_waypoints preflight does not probe past a short first waypoint into a drop-off and preserves deep-cliff edge rejection", async (t) => {
   await t.test("off-center short approach to turn before drop-off completes", async () => {
     // Bot starts at z=1.15 heading 0.35 blocks to (0.5,64,1.5) before turning east;
@@ -929,6 +1140,7 @@ test("walk_waypoints preflight does not probe past a short first waypoint into a
       });
       assert.equal(result.status, "completed", result.summary);
       assert.deepEqual(result.waypointProgress, { reached: 2, total: 2 });
+      assert.equal(controlCalls(bot, "sneak", true), 0, "verified one-block descent");
     } finally {
       clearInterval(stepTimer);
       await adapter.shutdown();
