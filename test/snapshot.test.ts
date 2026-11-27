@@ -1069,6 +1069,75 @@ test("self.status_summary annotates crop maturity age and farmland moisture in f
   await closing;
 });
 
+test("nearby_blocks reports visible fluid sources even with closer flowing cells", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  bot.entity = { position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 };
+  t.after(() => {
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    return closing;
+  });
+
+  const plants = new Map([
+    ["-1,-1", "wheat"], ["0,-1", "carrots"], ["1,-1", "potatoes"], ["-1,0", "beetroots"],
+    ["1,0", "sugar_cane"], ["-1,1", "fern"], ["0,1", "grass"], ["1,1", "tall_grass"],
+  ]);
+  for (const fluid of ["water", "lava"]) {
+    for (const scene of [
+      { label: "nearest of two visible sources", sources: [3, 5], terrain: "air", visibleSource: true },
+      { label: "flowing only", sources: [], terrain: "air", visibleSource: false },
+      { label: "source behind stone", sources: [3], terrain: "wall", visibleSource: false },
+      { label: "eye inside stone", sources: [3], terrain: "blocked eye", visibleSource: false },
+      { label: "source in a crowded eight-entry summary", sources: [3], terrain: "plants", visibleSource: true },
+      ...(fluid === "water"
+        ? [{ label: "only water cells are loaded", sources: [3], terrain: "water", visibleSource: true }]
+        : []),
+    ]) {
+      await t.test(`${fluid}: ${scene.label}`, () => {
+        Object.assign(bot, {
+          blockAt: ({ x, y, z }: { x: number; y: number; z: number }) => {
+            if (scene.terrain === "water") {
+              if (x !== 0 || y !== 65 || z < 0 || z > 4) return null;
+              return { ...block(fluid, x, y, z), metadata: z === 3 ? 0 : 7 };
+            }
+            if (scene.terrain === "wall" && z === 2) return block("stone", x, y, z);
+            if (scene.terrain === "blocked eye" && x === 0 && y === 65 && z === 0) return block("stone", x, y, z);
+            if (x === 0 && y === 64 && scene.sources.includes(z)) {
+              return { ...block(fluid, x, y, z), getProperties: () => ({ level: "0" }) };
+            }
+            // Ten flowing cells are closer than the source at (0,64,3).
+            if ((x === 0 && y === 64 && z === -1) ||
+                (Math.abs(x) <= 1 && Math.abs(y - 64) <= 1 && z === -2)) {
+              return { ...block(fluid, x, y, z), getProperties: () => ({ level: 7 }) };
+            }
+            const plant = scene.terrain === "plants" && y === 65 ? plants.get(`${x},${z}`) : undefined;
+            return block(plant ?? "air", x, y, z);
+          },
+        });
+        const snapshot = adapter.captureSnapshot({ includeNotableBlockObservations: true });
+        const summary = byKey(snapshot).get("self.status_summary")?.value;
+        assert.ok(summary?.type === "string");
+        const nearby = /nearby_blocks=\[([^\]]*)\]/.exec(summary.value)?.[1] ?? "";
+        const submerged = scene.terrain === "water";
+        const expected = scene.terrain === "blocked eye" ? [] :
+          [[`${fluid}(flowing,level=7)`, submerged ? "0,65,0" : "0,64,-1"]];
+        if (scene.visibleSource) expected.push([`${fluid}(source)`, submerged ? "0,65,3" : "0,64,3"]);
+        if (scene.terrain === "plants") assert.equal(nearby.match(/@\(/g)?.length, 8);
+        assert.deepEqual(nearby.match(/(?:water|lava)\([^)]+\)@\([^)]+\)/g)?.sort() ?? [],
+          expected.map(([label, pos]) => `${label}@(${pos})`).sort());
+        const notables = snapshot.observations.filter((obs) => obs.key.startsWith("world.notable_block.") &&
+          (scene.terrain !== "plants" || (obs.value?.type === "string" && obs.value.value === fluid)));
+        assert.deepEqual(notables.map((obs) => obs.key).sort(),
+          expected.map(([, pos]) => `world.notable_block.${pos}`).sort());
+        for (const obs of notables) assert.deepEqual(obs.value, { type: "string", value: fluid });
+      });
+    }
+  }
+});
+
 test("light snapshot bounds bot.blockAt calls via shared flat block cache", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });

@@ -23,6 +23,42 @@ function openAirCorridor() {
   return air;
 }
 
+function createEngagementTransport() {
+  return createActionTransport({
+    blocks: [...openAirCorridor(), ...[64, 65].map((y) => block("stone", { x: 4, y, z: 0 }))],
+    entities: [{ id: 42, type: "mob", name: "skeleton", position: { x: 2, y: 64, z: 0.5 }, isValid: true }],
+  });
+}
+
+test("a requested tracking check distinguishes online absence from an unavailable transport", async (t) => {
+  const transport = createActionTransport();
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const capture = (checkEntityTrackedId?: number) =>
+    adapter.captureSnapshot({ includeNotableBlocks: false, checkEntityTrackedId });
+  assert.equal(Object.hasOwn(adapter.captureSnapshot(), "checkedEntityTracked"), false, "default offline snapshot");
+  assert.equal(capture(42).checkedEntityTracked, null, "before spawn");
+  const bot = await startActionAdapter(adapter, transport);
+  for (const [label, entityId, entities, expected] of [
+    ["valid target", 42, { 42: { isValid: true } }, true],
+    ["entity ID zero", 0, { 0: { isValid: true } }, true],
+    ["no validity flag", 42, { 42: {} }, true],
+    ["invalid target", 42, { 42: { isValid: false } }, false],
+    ["only another entity is tracked", 42, { 43: { isValid: true } }, false],
+    ["unsupported table", 42, undefined, null],
+    ["malformed table", 42, [], null],
+  ] as const) {
+    Object.assign(bot, { entities });
+    assert.equal(capture(entityId).checkedEntityTracked, expected, label);
+  }
+  for (const id of [undefined, -1, 1.5]) {
+    assert.equal(Object.hasOwn(capture(id), "checkedEntityTracked"), false, `no check for ${id}`);
+  }
+  bot.entities = {};
+  bot.emit("end", "disconnected");
+  assert.equal(capture(42).checkedEntityTracked, null, "disconnected with an empty table");
+});
+
 test("entity.engage observes exposed skeletons while respecting solid terrain", async (t) => {
   const cells = (name: string, x: number, z: number) =>
     [64, 65].map((y) => block(name, { x, y, z }));
@@ -127,6 +163,128 @@ test("entity.engage delegates a terrain approach to the observed entity cell", a
   }
 });
 
+test("entity.engage checks live tracking after a confirmed hit and during reacquisition", { concurrency: true }, async (t) => {
+  const cases = [
+    ["removed during cooldown", "live", 0, "completed", 0],
+    ["removed during the final cooldown", "live", 0, "completed", 0, true],
+    ["removed on the first reacquisition poll", "live", 1, "completed", 1],
+    ["removed on the last reacquisition poll", "live", 3, "completed", 3],
+    ["still tracked behind a wall", "live", null, "partial", 3],
+    ["tracking unavailable", "unavailable", 0, "partial", 3],
+    ["tracking field omitted", "omitted", 0, "partial", 3],
+  ] as const;
+  await Promise.all(cases.map(([label, tracking, removalPoll, status, expectedPolls, budgetEnds = false]) =>
+    t.test(label, async (t) => {
+      const transport = createEngagementTransport();
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      let now = 1_000;
+      bot.attack = (entity) => {
+        bot.emit("entityHurt", entity, bot.entity);
+        // The hit receipt and post-hit snapshot settle before this cooldown update.
+        setImmediate(() => {
+          if (budgetEnds) now += 8_000;
+          if (tracking === "unavailable") Object.assign(bot, { entities: undefined });
+          else if (removalPoll === 0) delete bot.entities[entity.id];
+          else entity.position = { x: 5.5, y: 64, z: 0.5 };
+        });
+      };
+      let looking = false;
+      let polls = 0;
+      const result = await createMinecraftCapabilities({
+        now: () => now,
+        body: {
+          ...adapter,
+          actions: {
+            ...adapter.actions,
+            look(request) {
+              looking = true;
+              return adapter.actions.look(request);
+            },
+          },
+          captureSnapshot(options) {
+            if (looking) {
+              polls += 1;
+              if (polls === removalPoll) delete bot.entities[42];
+            }
+            const readOptions = tracking === "omitted" ? { ...options, checkEntityTrackedId: undefined } : options;
+            return adapter.captureSnapshot(readOptions);
+          },
+        },
+      }).engageEntity({ delegationId: "delayed-removal", entityId: 42, maxSwings: 2, maxDurationMs: 8_000 });
+
+      assert.equal(result.status, status, result.summary);
+      assert.equal(result.stopReason, status === "completed" ? null : "target_no_longer_observed");
+      assert.equal(result.targetRemoved, status === "completed");
+      assert.equal(result.hitsConfirmed, 1);
+      assert.equal(result.swings, 1);
+      const looks = result.actions.filter(({ actionType }) => actionType === "look");
+      assert.equal(looks.length, expectedPolls === 0 ? 0 : 1);
+      assert.equal(polls, expectedPolls);
+      if (status === "completed") assert.equal(result.summary, "entity 42 was no longer tracked after 1 confirmed hit(s)");
+    })
+  ));
+});
+
+test("entity.engage uses the strike receipt when live tracking is unavailable", { concurrency: true }, async (t) => {
+  const cases = [
+    ["entity_gone after a confirmed hit", "confirmed", "before", "completed", null, 1],
+    ["unknown follow-up swing observes removal", "confirmed", "during", "completed", null, 2],
+    ["unknown follow-up sees an invalid entity with a visible position", "confirmed", "invalidate", "completed", null, 2],
+    ["entity_gone after an unverified swing", "unverified", "before", "unknown", "target_no_longer_observed", 1],
+    ["removal during the first unverified swing", "none", "during", "unknown", "target_no_longer_observed", 1],
+    ["entity_gone before any swing", "none", "before", "blocked", "target_lost", 0],
+  ] as const;
+  await Promise.all(cases.map(([label, prior, removal, status, stopReason, swings]) =>
+    t.test(label, async (t) => {
+      const transport = createEngagementTransport();
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      let strike = 0;
+      const removalStrike = prior === "none" ? 1 : 2;
+      bot.attack = (entity) => {
+        if (strike === removalStrike) {
+          if (removal === "invalidate") entity.isValid = false;
+          else delete bot.entities[entity.id];
+        } else if (prior === "confirmed") {
+          bot.emit("entityHurt", entity, bot.entity);
+        }
+      };
+      const result = await createMinecraftCapabilities({
+        body: {
+          ...adapter,
+          captureSnapshot(options) {
+            return adapter.captureSnapshot({ ...options, checkEntityTrackedId: undefined });
+          },
+          actions: {
+            ...adapter.actions,
+            hitEntity(request) {
+              strike += 1;
+              if (removal === "before" && strike === removalStrike) delete bot.entities[request.entityId];
+              return adapter.actions.hitEntity(request);
+            },
+          },
+        },
+      }).engageEntity({ delegationId: "strike-removal", entityId: 42, maxSwings: 2 });
+
+      const lastStrike = result.actions.filter(({ actionType }) => actionType === "hit_entity").at(-1);
+      assert.equal(lastStrike?.stopReason, removal === "before" ? "entity_gone" : "effect_unattributed");
+      assert.equal(result.status, status, result.summary);
+      assert.equal(result.stopReason, stopReason);
+      assert.equal(result.targetRemoved, status === "completed");
+      assert.equal(result.swings, swings);
+      assert.equal(result.hitsConfirmed, prior === "confirmed" ? 1 : 0);
+      if (status === "completed") {
+        assert.equal(result.finalDistance, null);
+        assert.equal(result.actions.some(({ actionType }) => actionType === "look"), false);
+        assert.equal(result.summary, "entity 42 was no longer tracked after 1 confirmed hit(s)");
+      }
+    })
+  ));
+});
+
 test("entity.engage closes distance, honors evidence and abort semantics, enforces minHealth, and never switches targets", async (t) => {
   await t.test(
     "closes distance via navigation, equips requested weapon, and reports unknown/target_no_longer_observed when unverified Mineflayer swings precede disappearance",
@@ -202,21 +360,7 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
     async (t) => {
       for (const removed of [true, false]) {
         await t.test(removed ? "target removed" : "target moves behind a wall", async (t) => {
-          const transport = createActionTransport({
-            blocks: [
-              ...openAirCorridor(),
-              ...[64, 65].map((y) => block("stone", { x: 4, y, z: 0 })),
-            ],
-            entities: [
-              {
-                id: 42,
-                type: "mob",
-                name: "skeleton",
-                position: { x: 2.0, y: 64, z: 0.5 },
-                isValid: true,
-              },
-            ],
-          });
+          const transport = createEngagementTransport();
           const adapter = createActionAdapter(transport);
           const bot = await startActionAdapter(adapter, transport);
           t.after(() => adapter.shutdown());

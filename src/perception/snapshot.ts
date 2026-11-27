@@ -131,12 +131,19 @@ export interface MinecraftObservationSnapshot {
   readonly worldIdentity: string;
   readonly dimension: string;
   readonly onlineState: MinecraftSnapshotOnlineState;
+  /**
+   * For the requested entity ID, true means tracked and valid, false means
+   * absent or invalid in the live table, and null means tracking is unavailable.
+   */
+  readonly checkedEntityTracked?: boolean | null;
   readonly scope: MinecraftSnapshotScope;
   readonly completeness: MinecraftSnapshotCompleteness;
   readonly observations: readonly MinecraftObservation[];
 }
 
 export interface MinecraftSnapshotOptions {
+  /** Check one non-negative integer entity ID in the transport table, independently of visibility. */
+  readonly checkEntityTrackedId?: number;
   /** Include effective max health and classify carried food from the live game registry. */
   readonly includePlayerStatus?: boolean;
   /** Local Euclidean sampling radius in blocks. Defaults to 16 (max 32). */
@@ -633,7 +640,7 @@ interface SnapshotBlockCache {
  * string-key allocations, falling back to a packed-integer Map for farther
  * entity-occlusion ray cells.
  */
-function createSnapshotBlockCache(
+export function createSnapshotBlockCache(
   bot: MinecraftSnapshotBotView,
   originX: number,
   originY: number,
@@ -732,6 +739,35 @@ function readBlockPropsSafe(block: unknown): Readonly<Record<string, unknown>> |
   }
 }
 
+/** A missing level is unknown, including on a block whose name is water or lava. */
+export function readFluidLevel(block: unknown): number | null {
+  const raw = readBlockPropsSafe(block)?.level;
+  const level = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+  return finiteNumberOrNull(level) ?? (isRecord(block) ? finiteNumberOrNull(block.metadata) : null);
+}
+
+export function isFluidVisuallyObserved(
+  readName: SnapshotBlockCache["readName"],
+  eye: MinecraftVec3,
+  target: MinecraftBlockPosition
+): boolean {
+  const x = Math.floor(eye.x);
+  const y = Math.floor(eye.y);
+  const z = Math.floor(eye.z);
+  const origin = readName(x, y, z);
+  if (origin === null) return false;
+  // The block ray skips its starting voxel. An opaque eye cell can expose only itself.
+  if (isOpaqueOcclusionBlock(origin)) return target.x === x && target.y === y && target.z === z;
+  return isBlockVisuallyObserved(readName, eye, target);
+}
+
+function observedBlockLabel(name: string, block: unknown): string {
+  const props = name === "water" || name === "lava"
+    ? { level: readFluidLevel(block) }
+    : readBlockPropsSafe(block);
+  return formatBlockLabelWithState(name, props);
+}
+
 function normalizeOxygenLevel(raw: unknown): number | null {
   const value = finiteNumberOrNull(raw);
   if (value === null) return null;
@@ -821,7 +857,7 @@ function selfStatusSummaryObservation(
         blockCache !== undefined
           ? blockCache.readRaw(x, y, z)
           : bot.blockAt(new Vec3(x, y, z));
-      return formatBlockLabelWithState(name, readBlockPropsSafe(raw));
+      return observedBlockLabel(name, raw);
     } catch {
       return name;
     }
@@ -840,7 +876,7 @@ function selfStatusSummaryObservation(
       feetBlockName = blockNameOf(feetBlock);
       if (feetBlockName !== null) {
         feetBlockLabel = hasStateLabelAnnotation(feetBlockName)
-          ? formatBlockLabelWithState(feetBlockName, readBlockPropsSafe(feetBlock))
+          ? observedBlockLabel(feetBlockName, feetBlock)
           : feetBlockName;
       }
     } catch {
@@ -1043,41 +1079,8 @@ function selfStatusSummaryObservation(
       };
       // Reuse the shared per-snapshot flat block cache when available so cells
       // already read by feet/light checks are never queried twice.
-      const readCachedName =
-        blockCache !== undefined
-          ? blockCache.readName
-          : (() => {
-              const minX = bx - 9;
-              const minY = by - 4;
-              const minZ = bz - 9;
-              const spanXZ = 19;
-              const spanY = 11;
-              const strideY = spanXZ * spanXZ;
-              const localBlockCache = new Array<string | null | undefined>(
-                spanXZ * spanXZ * spanY
-              );
-              return (x: number, y: number, z: number): string | null => {
-                const ix = x - minX;
-                const iy = y - minY;
-                const iz = z - minZ;
-                if (
-                  ix >= 0 &&
-                  ix < spanXZ &&
-                  iz >= 0 &&
-                  iz < spanXZ &&
-                  iy >= 0 &&
-                  iy < spanY
-                ) {
-                  const idx = ix + iz * spanXZ + iy * strideY;
-                  const cached = localBlockCache[idx];
-                  if (cached !== undefined) return cached;
-                  const name = readName(x, y, z);
-                  localBlockCache[idx] = name;
-                  return name;
-                }
-                return readName(x, y, z);
-              };
-            })();
+      const { readName: readCachedName, readRaw } =
+        blockCache ?? createSnapshotBlockCache(bot, bx, by, bz);
       const notableCandidates = new Map<
         string,
         Array<{ readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }>
@@ -1134,48 +1137,52 @@ function selfStatusSummaryObservation(
           }
         }
       }
-      // Require at least 2 distinct observed block names so uniform synthetic mock
-      // worlds in unit tests stay free of spurious summaries.
-      if (distinctSampledNames.size >= 2 && notableCandidates.size > 0) {
-        const notableNearest = new Map<
-          string,
-          { readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }
-        >();
+      // A pool can contain distinct fluid levels even when every loaded cell has the same name.
+      const hasFluid = notableCandidates.has("water") || notableCandidates.has("lava");
+      if (notableCandidates.size > 0 && (distinctSampledNames.size >= 2 || hasFluid)) {
+        const notableNearest: Array<MinecraftBlockPosition & {
+          name: string;
+          distSq: number;
+          isSource: boolean;
+        }> = [];
         const MAX_LOS_CHECKS_PER_TYPE = 8;
         for (const [bName, candidates] of notableCandidates) {
           candidates.sort((left, right) => left.distSq - right.distSq);
-          const limit = Math.min(candidates.length, MAX_LOS_CHECKS_PER_TYPE);
+          const isFluid = bName === "water" || bName === "lava";
+          const isVisible = isFluid ? isFluidVisuallyObserved : isBlockVisuallyObserved;
+          const limit = isFluid
+            ? candidates.length
+            : Math.min(candidates.length, MAX_LOS_CHECKS_PER_TYPE);
+          let sawNonSource = false;
           for (let i = 0; i < limit; i += 1) {
             const candidate = candidates[i]!;
-            if (isBlockVisuallyObserved(readCachedName, eye, candidate)) {
-              notableNearest.set(bName, candidate);
-              break;
-            }
+            const isSource = isFluid &&
+              readFluidLevel(readRaw(candidate.x, candidate.y, candidate.z)) === 0;
+            if (sawNonSource && !isSource) continue;
+            if (!isVisible(readCachedName, eye, candidate)) continue;
+            notableNearest.push({ ...candidate, name: bName, isSource });
+            if (!isFluid || isSource) break;
+            sawNonSource = true;
           }
         }
-        if (notableNearest.size > 0) {
-          const sortedNotables = [...notableNearest.entries()].sort(
-            (left, right) => left[1].distSq - right[1].distSq
-          );
+        if (notableNearest.length > 0) {
+          // Reserve room for visible sources, then display the selected facts by distance.
+          notableNearest.sort((a, b) => Number(b.isSource) - Number(a.isSource) || a.distSq - b.distSq);
+          const nearestWithinBudget = (limit: number) =>
+            notableNearest.slice(0, limit).sort((a, b) => a.distSq - b.distSq);
           if (observedNotables !== undefined) {
-            for (const [name, info] of sortedNotables.slice(0, 12)) {
+            for (const { name, x, y, z } of nearestWithinBudget(12)) {
               observedNotables.push({
                 name,
-                position: Object.freeze({ x: info.x, y: info.y, z: info.z }),
+                position: Object.freeze({ x, y, z }),
               });
             }
           }
-          const entries = sortedNotables
-            .slice(0, 8)
-            .map(([name, info]) => {
-              const rel = relativeBearingTag(position, {
-                x: info.x + 0.5,
-                y: info.y,
-                z: info.z + 0.5,
-              });
-              const display = readAnnotatedLabel(name, info.x, info.y, info.z);
-              return `${display}@(${info.x},${info.y},${info.z}) ${Math.sqrt(info.distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
-            });
+          const entries = nearestWithinBudget(8).map(({ name, x, y, z, distSq }) => {
+            const rel = relativeBearingTag(position, { x: x + 0.5, y, z: z + 0.5 });
+            const display = readAnnotatedLabel(name, x, y, z);
+            return `${display}@(${x},${y},${z}) ${Math.sqrt(distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+          });
           parts.push(`nearby_blocks=[${entries.join(", ")}]`);
         }
       }
@@ -2122,6 +2129,15 @@ function selfEntityIdOf(bot: MinecraftSnapshotBotView | null): number | null {
   return id !== null && Number.isInteger(id) ? id : null;
 }
 
+function entityTrackingCheck(input: CaptureMinecraftSnapshotInput) {
+  const id = input.options?.checkEntityTrackedId;
+  if (id === undefined || !Number.isInteger(id) || id < 0) return;
+  const entities = input.onlineState === "online" ? input.bot?.entities : undefined;
+  if (!isRecord(entities)) return { checkedEntityTracked: null };
+  const entity = entities[id];
+  return { checkedEntityTracked: isRecord(entity) && entity.isValid !== false };
+}
+
 function unavailableSnapshot(
   input: CaptureMinecraftSnapshotInput,
   radius: number,
@@ -2162,6 +2178,7 @@ function unavailableSnapshot(
     worldIdentity: input.worldIdentity,
     dimension: "unknown",
     onlineState: input.onlineState,
+    ...entityTrackingCheck(input),
     scope: Object.freeze({
       radius,
       maxEntities,
@@ -2778,6 +2795,7 @@ export function captureMinecraftSnapshot(
     worldIdentity: input.worldIdentity,
     dimension,
     onlineState: "online",
+    ...entityTrackingCheck(input),
     scope: Object.freeze({
       radius,
       maxEntities,

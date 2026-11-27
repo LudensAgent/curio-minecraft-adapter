@@ -619,17 +619,84 @@ test("use_item supports water and lava fluid scoop/pour and enforces fluid preco
     }
   });
 
-  await t.test("reject flowing water or lava scoop with not_fluid_source", async () => {
-    for (const fluid of ["water", "lava"] as const) {
+  for (const scene of [
+    {
+      label: "report the three nearest visible water sources in order",
+      fluid: "water", level: "7", observed: "flowing water (level 7)", barrier: "stone",
+      sources: [[3, 65, 0], [-3, 64, 0], [0, 65, -2], [1, 65, 0], [0, 65, 2]],
+      hint: "; observed water source(s) within reach: (1,65,0), (0,65,-2), (-3,64,0)",
+    },
+    {
+      label: "report the lava source exactly 4.5m away and exclude the one just beyond reach",
+      fluid: "lava", level: 8, metadataOnly: true, observed: "falling lava (level 8)", barrier: "air",
+      sources: [[-5, 65, 0], [4, 65, -1]],
+      hint: "; observed lava source(s) within reach: (-5,65,0)",
+    },
+    {
+      label: "no observed water source through stone or beyond vertical reach",
+      fluid: "water", level: 2, observed: "flowing water (level 2)", barrier: "stone",
+      sources: [[0, 65, 3], [0, 60, 0]],
+      hint: "; no observed water source (level 0) within 4.5m reach",
+    },
+    {
+      label: "no observed lava source across unloaded cells",
+      fluid: "lava", level: 12, observed: "falling lava (level 12)", barrier: "unloaded",
+      sources: [[0, 65, 3]],
+      hint: "; no observed lava source (level 0) within 4.5m reach",
+    },
+    {
+      label: "no observed water source through a stone ceiling",
+      fluid: "water", level: 3, observed: "flowing water (level 3)", barrier: "ceiling",
+      sources: [[0, 68, 0]],
+      hint: "; no observed water source (level 0) within 4.5m reach",
+    },
+    {
+      label: "no observed water source from inside stone",
+      fluid: "water", level: 7, observed: "flowing water (level 7)", barrier: "blocked eye",
+      sources: [[2, 65, 0]],
+      hint: "; no observed water source (level 0) within 4.5m reach",
+    },
+    {
+      label: "no observed source from an unloaded eye cell",
+      fluid: "water", level: 7, observed: "flowing water (level 7)", barrier: "unloaded eye",
+      sources: [[1, 65, 0]],
+      hint: "; no observed water source (level 0) within 4.5m reach",
+    },
+    {
+      label: "omit the reach claim when the eye position is unknown",
+      fluid: "water", level: 1, observed: "flowing water (level 1)", barrier: "air",
+      sources: [[1, 65, 0]], unknownEye: true, hint: "",
+    },
+  ] as const) {
+    await t.test(scene.label, async (t) => {
       const fluidPos = { x: 2, y: 64, z: 0 };
+      const targetState = "metadataOnly" in scene
+        ? { metadata: scene.level }
+        : { props: { level: scene.level } };
       const transport = useTransport({
+        position: { x: 0, y: 64, z: 0.5 },
         items: [{ name: "bucket", count: 1, slot: 36 }],
         blocks: [
-          block(fluid, fluidPos, { boundingBox: "empty", props: { level: 4 } }),
+          { ...block(scene.fluid, fluidPos, { boundingBox: "empty" }), ...targetState },
+          ...scene.sources.map(([x, y, z]) =>
+            block(scene.fluid, { x, y, z }, { boundingBox: "empty", props: { level: "0" } })),
+          block(scene.fluid, { x: -1, y: 65, z: -1 }, { boundingBox: "empty" }),
+          block(scene.fluid === "water" ? "lava" : "water", { x: 0, y: 66, z: 0 }, { props: { level: 0 } }),
         ],
       });
       const adapter = createActionAdapter(transport);
       const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.entity.eyeHeight = "unknownEye" in scene ? undefined : 1.5;
+      const read = bot.blockAt.bind(bot);
+      bot.blockAt = (pos) => {
+        const eyeCell = pos.x === 0 && pos.y === 65 && pos.z === 0;
+        if ((pos.z === 1 && scene.barrier === "unloaded") || (eyeCell && scene.barrier === "unloaded eye")) return null;
+        if ((pos.y === 66 && scene.barrier === "ceiling") || (eyeCell && scene.barrier === "blocked eye")) {
+          return block("stone", pos);
+        }
+        return read(pos) ?? block(pos.z === 1 && scene.barrier === "stone" ? "stone" : "air", pos);
+      };
       const result = await adapter.actions.useItem({
         item: "bucket",
         inventorySlot: 36,
@@ -637,10 +704,13 @@ test("use_item supports water and lava fluid scoop/pour and enforces fluid preco
       });
       assert.equal(result.status, "rejected");
       assert.equal(result.stopReason, "not_fluid_source");
-      assert.equal(methods(bot).includes("activateItem"), false);
-      await adapter.shutdown();
-    }
-  });
+      assert.equal(result.summary,
+        `cannot scoop ${scene.observed} at (2,64,0); target a source block (level 0)${scene.hint}`);
+      assert.equal(result.sdkOutcome, "not_invoked");
+      assert.deepEqual(methods(bot).filter((name) =>
+        ["look", "equip", "activateBlock", "activateItem"].includes(name)), []);
+    });
+  }
 
   await t.test("pour water_bucket and lava_bucket into empty cell with floor support and onto solid block", async () => {
     for (const entry of [

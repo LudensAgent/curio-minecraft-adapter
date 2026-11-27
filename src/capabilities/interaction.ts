@@ -672,7 +672,7 @@ export async function engageEntity(
     const snap = after ?? before;
     const finalHealth = snap === null ? null : healthOf(snap);
     const feet = snap === null ? null : feetOf(snap);
-    const entity = snap === null ? null : entityById(snap, request.entityId);
+    const entity = snap === null || targetRemoved ? null : entityById(snap, request.entityId);
     const finalDistance =
       feet !== null && entity?.position !== null && entity?.position !== undefined
         ? Math.round(distance(feet, entity.position) * 100) / 100
@@ -725,7 +725,11 @@ export async function engageEntity(
       }
     }
 
-    before = deps.body.captureSnapshot({ includeNotableBlocks: false });
+    const captureTargetSnapshot = () => deps.body.captureSnapshot({
+      includeNotableBlocks: false,
+      checkEntityTrackedId: request.entityId,
+    });
+    before = captureTargetSnapshot();
     const initialHealth = healthOf(before);
     if (
       minHealth !== undefined &&
@@ -806,9 +810,7 @@ export async function engageEntity(
         });
         actions.push(actionRef(equipReceipt));
         if (equipReceipt.status !== "completed") {
-          const afterEquip = deps.body.captureSnapshot({
-            includeNotableBlocks: false,
-          });
+          const afterEquip = captureTargetSnapshot();
           const mapped = mapActionReceiptStatus(equipReceipt);
           return finish(
             mapped.status,
@@ -832,7 +834,7 @@ export async function engageEntity(
         return finish(
           "completed",
           null,
-          `entity ${request.entityId} was no longer tracked after the confirmed strike (${hitsConfirmed}/${swings} hits confirmed)`,
+          `entity ${request.entityId} was no longer tracked after ${hitsConfirmed} confirmed hit(s)`,
           true,
           snap
         );
@@ -871,8 +873,7 @@ export async function engageEntity(
     let graceEnds = 0;
 
     async function reacquire(snapshot: MinecraftObservationSnapshot, cause: string) {
-      if (occlusionPolls === 0) graceEnds = Math.min(deadline, clock() + 1_200);
-      while (occlusionPolls < 3 && clock() < graceEnds) {
+      const stopIfInterruptedOrRemoved = () => {
         const blocker = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
         if (blocker !== null) {
           return finish(blocker.status, blocker.stopReason, "engagement interrupted during target reacquisition", false, snapshot);
@@ -881,6 +882,15 @@ export async function engageEntity(
         if (minHealth !== undefined && health !== null && health <= minHealth) {
           return finish(unfinishedStatus(), "min_health_reached", `stopped at health ${health} during target reacquisition`, false, snapshot);
         }
+        if (hitsConfirmed > 0 && snapshot.checkedEntityTracked === false) {
+          return finishTargetNotObserved(snapshot, cause, true);
+        }
+        return null;
+      };
+      const beforeLook = stopIfInterruptedOrRemoved();
+      if (beforeLook !== null) return beforeLook;
+      if (occlusionPolls === 0) graceEnds = Math.min(deadline, clock() + 1_200);
+      while (occlusionPolls < 3 && clock() < graceEnds) {
         const feet = feetOf(snapshot);
         if (occlusionPolls === 0 && feet !== null) {
           const look = await deps.body.actions.look({
@@ -899,9 +909,9 @@ export async function engageEntity(
         if (!await sleep(Math.min(400, Math.max(0, graceEnds - clock())), request.signal)) {
           return finish("cancelled", "aborted", "engagement cancelled during target reacquisition", false, snapshot);
         }
-        snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
-        const afterWait = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
-        if (afterWait !== null) return finish(afterWait.status, afterWait.stopReason, "engagement interrupted while observing the target", false, snapshot);
+        snapshot = captureTargetSnapshot();
+        const afterWait = stopIfInterruptedOrRemoved();
+        if (afterWait !== null) return afterWait;
         const found = entityById(snapshot, request.entityId);
         if (found?.position != null) {
           if (expectedName !== undefined && !entityMatchesName(found, expectedName)) {
@@ -922,7 +932,7 @@ export async function engageEntity(
         actions.length > 0
       );
       if (blocker !== null) {
-        const snap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        const snap = captureTargetSnapshot();
         return finish(
           blocker.status,
           blocker.stopReason,
@@ -932,7 +942,7 @@ export async function engageEntity(
         );
       }
 
-      const current = deps.body.captureSnapshot({ includeNotableBlocks: false });
+      const current = captureTargetSnapshot();
       const currentHealth = healthOf(current);
       if (
         minHealth !== undefined &&
@@ -1018,9 +1028,7 @@ export async function engageEntity(
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         if (navResult.status === "CANCELLED") {
-          const afterCancel = deps.body.captureSnapshot({
-            includeNotableBlocks: false,
-          });
+          const afterCancel = captureTargetSnapshot();
           return finish(
             "cancelled",
             navResult.stopReason ?? "aborted",
@@ -1029,9 +1037,7 @@ export async function engageEntity(
             afterCancel
           );
         }
-        const postNav = deps.body.captureSnapshot({
-          includeNotableBlocks: false,
-        });
+        const postNav = captureTargetSnapshot();
         const postTarget = entityById(postNav, request.entityId);
         const postFeet = feetOf(postNav);
         if (postTarget === null || postTarget.position === null) {
@@ -1080,9 +1086,7 @@ export async function engageEntity(
       }
 
       if (hitReceipt.status === "cancelled") {
-        const afterCancel = deps.body.captureSnapshot({
-          includeNotableBlocks: false,
-        });
+        const afterCancel = captureTargetSnapshot();
         return finish(
           "cancelled",
           hitReceipt.stopReason ?? "aborted",
@@ -1098,9 +1102,10 @@ export async function engageEntity(
         hitReceipt.stopReason === "target_not_observed" ||
         hitReceipt.stopReason === "occluded"
       ) {
-        const afterGone = deps.body.captureSnapshot({
-          includeNotableBlocks: false,
-        });
+        const afterGone = captureTargetSnapshot();
+        if (hitsConfirmed > 0 && hitReceipt.stopReason === "entity_gone") {
+          return finishTargetNotObserved(afterGone, "entity_gone", true);
+        }
         const stopped = await reacquire(afterGone, hitReceipt.stopReason);
         if (stopped !== null) return stopped;
         continue;
@@ -1114,9 +1119,7 @@ export async function engageEntity(
           `swing ${swings}: ${hitReceipt.stopReason ?? "damage_not_observable"}`
         );
       } else {
-        const afterErr = deps.body.captureSnapshot({
-          includeNotableBlocks: false,
-        });
+        const afterErr = captureTargetSnapshot();
         return finish(
           hitsConfirmed > 0
             ? "partial"
@@ -1130,19 +1133,15 @@ export async function engageEntity(
         );
       }
 
-      const postHit = deps.body.captureSnapshot({ includeNotableBlocks: false });
-      const postHitTarget = entityById(postHit, request.entityId);
-      if (postHitTarget?.position == null) {
-        // A visibility-filtered snapshot can lose sight of a living entity.
-        const removalObserved =
-          hitReceipt.status === "completed" &&
-          hitReceipt.observedEffects.some(
-            (effect) =>
-              effect.kind === "entity.present" &&
-              effect.target === `entity:${request.entityId}` &&
-              effect.observed === null
-          );
-        if (removalObserved) return finishTargetNotObserved(postHit, "absent after strike", true);
+      const postHit = captureTargetSnapshot();
+      const removalObserved = hitsConfirmed > 0 && hitReceipt.observedEffects.some(
+        (effect) =>
+          effect.kind === "entity.present" &&
+          effect.target === `entity:${request.entityId}` &&
+          effect.observed === null
+      );
+      if (removalObserved) return finishTargetNotObserved(postHit, "absent after strike", true);
+      if (entityById(postHit, request.entityId)?.position == null) {
         const stopped = await reacquire(postHit, "absent after strike");
         if (stopped !== null) return stopped;
       }
@@ -1159,9 +1158,7 @@ export async function engageEntity(
         if (waitMs > 0) {
           const slept = await sleep(waitMs, request.signal);
           if (!slept || request.signal?.aborted === true) {
-            const afterAbort = deps.body.captureSnapshot({
-              includeNotableBlocks: false,
-            });
+            const afterAbort = captureTargetSnapshot();
             return finish(
               "cancelled",
               "aborted",
@@ -1174,7 +1171,7 @@ export async function engageEntity(
       }
     }
 
-    const after = deps.body.captureSnapshot({ includeNotableBlocks: false });
+    const after = captureTargetSnapshot();
     if (request.signal?.aborted === true) {
       return finish(
         "cancelled",
@@ -1184,8 +1181,10 @@ export async function engageEntity(
         after
       );
     }
-    if (entityById(after, request.entityId)?.position == null) {
-      return finishTargetNotObserved(after, "absent at engagement end");
+    const finalRemovalObserved =
+      hitsConfirmed > 0 && after.checkedEntityTracked === false && capabilityScopeCurrent(context);
+    if (finalRemovalObserved || entityById(after, request.entityId)?.position == null) {
+      return finishTargetNotObserved(after, "absent at engagement end", finalRemovalObserved);
     }
     const stopReason = swings >= maxSwings ? "max_swings_reached" : "timeout";
     return finish(

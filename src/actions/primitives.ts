@@ -9,7 +9,12 @@
 import { Vec3 } from "vec3";
 
 import { requireEmptyCursor } from "../inventory/window.ts";
-import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import {
+  createSnapshotBlockCache,
+  isFluidVisuallyObserved,
+  readFluidLevel,
+  type MinecraftBlockPosition,
+} from "../perception/snapshot.ts";
 import type {
   MinecraftActionBotItem,
   MinecraftActionBotView,
@@ -5041,23 +5046,36 @@ function readHeldDurability(bot: MinecraftActionBotView): number | null {
   return null;
 }
 
-function isFluidSourceBlock(block: unknown): boolean {
-  if (!isRecord(block)) return true;
-  if (typeof block.getProperties === "function") {
-    try {
-      const props = (block as { getProperties(): unknown }).getProperties();
-      if (isRecord(props) && props.level !== undefined) {
-        const level = Number(props.level);
-        if (Number.isFinite(level)) return level === 0;
+function observedFluidSourceHint(
+  bot: MinecraftActionBotView,
+  eye: MinecraftActionVec3 | null,
+  fluid: string
+): string {
+  if (eye === null || typeof bot.blockAt !== "function") return "";
+  const { readName, readRaw } = createSnapshotBlockCache(
+    bot, Math.floor(eye.x), Math.floor(eye.y), Math.floor(eye.z)
+  );
+  const candidates: Array<{ position: MinecraftBlockPosition; range: number }> = [];
+  for (let x = Math.floor(eye.x - INTERACT_REACH); x <= eye.x + INTERACT_REACH; x += 1) {
+    for (let y = Math.floor(eye.y - INTERACT_REACH); y <= eye.y + INTERACT_REACH; y += 1) {
+      for (let z = Math.floor(eye.z - INTERACT_REACH); z <= eye.z + INTERACT_REACH; z += 1) {
+        const position = { x, y, z };
+        const range = distance(eye, blockCenter(position));
+        if (range > INTERACT_REACH || readName(x, y, z) !== fluid) continue;
+        if (readFluidLevel(readRaw(x, y, z)) === 0) candidates.push({ position, range });
       }
-    } catch {
-      // Fall through to metadata inspection.
     }
   }
-  if (typeof block.metadata === "number" && Number.isFinite(block.metadata)) {
-    return block.metadata === 0;
+  candidates.sort((a, b) => a.range - b.range);
+  const visible: string[] = [];
+  for (const { position } of candidates) {
+    if (!isFluidVisuallyObserved(readName, eye, position)) continue;
+    visible.push(`(${cellKey(position)})`);
+    if (visible.length === 3) break;
   }
-  return true;
+  return visible.length > 0
+    ? `; observed ${fluid} source(s) within reach: ${visible.join(", ")}`
+    : `; no observed ${fluid} source (level 0) within ${INTERACT_REACH}m reach`;
 }
 
 function isSolidFluidSupport(read: ReturnType<typeof readBlock>): boolean {
@@ -5261,10 +5279,12 @@ export async function executeUseItem(
     }
     const pourFluid = FLUID_POUR_BUCKETS[request.item];
     if (request.item === "bucket" && FLUID_BLOCKS.has(name)) {
-      if (!isFluidSourceBlock(read.block)) {
+      const level = readFluidLevel(read.block);
+      if (level !== null && level !== 0) {
         reject(
           "not_fluid_source",
-          `cannot scoop flowing ${name} at (${cellKey(position)}); target a source block (level 0)`
+          `cannot scoop ${level >= 8 ? "falling" : "flowing"} ${name} (level ${level}) at (${cellKey(position)}); target a source block (level 0)` +
+            observedFluidSourceHint(bot, eye, name)
         );
       }
       fluidInteraction = {
