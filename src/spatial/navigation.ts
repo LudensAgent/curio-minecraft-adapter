@@ -320,10 +320,8 @@ export interface TimeBudgetPrefixTracker {
 }
 
 /**
- * Tracks relaxed open transitions observed by `edgePolicy` so a per-search
- * wall-time slice stop (`BUDGET_EXHAUSTED`, `budget: "time"` — where the
- * backend skips `buildPrefix` once `clock() >= deadline`) still retains the
- * closest reached prefix for downstream live `evidenceGate` verification.
+ * Tracks relaxed open transitions observed by `edgePolicy` so a budget stop
+ * can retain the closest reached prefix when the backend omits one.
  */
 export function createTimeBudgetPrefixTracker(options: {
   readonly start: MinecraftRouteVec3;
@@ -1084,7 +1082,8 @@ export async function searchRouteCandidate(
             return alongDecision ?? { allow: true as const };
           },
         });
-  const currentEvidenceMode = (request.evidenceMode ?? "current") === "current";
+  const allowTrackedPrefix =
+    (request.evidenceMode ?? "current") === "current" || !runtime.staleRestoredEvidence;
   const prefixTracker = createTimeBudgetPrefixTracker({
     start: bodyFeet,
     target,
@@ -1105,7 +1104,7 @@ export async function searchRouteCandidate(
           edge.from !== undefined && edge.to.y - edge.from.y < -1.05
             ? (edge.from.y - edge.to.y - 1) * 12
             : 0;
-        if (currentEvidenceMode) {
+        if (allowTrackedPrefix) {
           prefixTracker.recordEdge(edge, extraCost);
         }
         if (extraCost > 0) {
@@ -1230,16 +1229,17 @@ export async function searchRouteCandidate(
         } else {
           uniqueBudgetExhausted = true;
         }
-      } else if (
-        currentEvidenceMode &&
+      }
+      if (
+        allowTrackedPrefix &&
         !request.signal?.aborted &&
         !view.mutatedDuringSearch &&
-        outcome.status !== "CANCELLED" &&
-        outcome.status !== "INVALIDATED"
+        (uniqueBudgetExhausted ||
+          (outcome.status !== "CANCELLED" && outcome.status !== "INVALIDATED"))
       ) {
         const candidatePrefix =
           outcome.prefix ??
-          (outcome.status === "BUDGET_EXHAUSTED" && outcome.budget !== "reads"
+          (uniqueBudgetExhausted || outcome.status === "BUDGET_EXHAUSTED"
             ? prefixTracker.build()
             : undefined);
         if (
@@ -1356,12 +1356,10 @@ export async function searchRouteCandidate(
       ? [result.from]
       : result.points;
   let gatedPrefix =
-    concurrentInvalidated || uniqueBudgetExhausted
+    concurrentInvalidated
       ? undefined
       : (result.prefix ??
-        (result.status === "BUDGET_EXHAUSTED" && result.budget !== "reads"
-          ? lastValidPrefix
-          : undefined));
+        (gatedStatus === "BUDGET_EXHAUSTED" ? lastValidPrefix : undefined));
   const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
   // Edge policy rejections limit the search without implying unsupported
   // movement. Preserve genuine unsupported boundaries when reported.

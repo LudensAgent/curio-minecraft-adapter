@@ -3385,6 +3385,56 @@ export function createMinecraftNavigation(
     }
   }
 
+  function travelSearchBudgetDetail(
+    stopReason: string,
+    search: MinecraftRouteSearchResult | null,
+    feet: MinecraftNavigationVec3,
+    target: MinecraftNavigationVec3,
+    targetDiag: string | null
+  ): string | null {
+    const prefix = search?.prefix;
+    const endpoint = prefix && !prefix.atStart ? prefix.endpoint : feet;
+    const details: string[] = [];
+    if (stopReason !== "maxSearchEdges") {
+      details.push(
+        `SEARCH_HORIZON: search exhausted ${stopReason} before reaching target (corridor is not proven blocked; try a closer intermediate waypoint)`
+      );
+      if (
+        search?.status === "BUDGET_EXHAUSTED" &&
+        search.reason.length > 0 &&
+        search.reason !== "edges" &&
+        search.reason !== "budget_exhausted" &&
+        !/\bBLOCKED:/.test(search.reason)
+      ) {
+        details.push(truncateDetail(search.reason));
+      }
+    } else if (
+      search?.status === "BUDGET_EXHAUSTED" &&
+      Math.abs(target.y - endpoint.y) <= 4
+    ) {
+      const blocked = selectBlockedBoundary(search, feet);
+      if (
+        blocked !== undefined &&
+        Math.abs(Math.floor(blocked.from.x) - Math.floor(endpoint.x)) <= 1 &&
+        Math.abs(Math.floor(blocked.from.y) - Math.floor(endpoint.y)) <= 1 &&
+        Math.abs(Math.floor(blocked.from.z) - Math.floor(endpoint.z)) <= 1
+      ) {
+        details.push(
+          `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`
+        );
+      }
+    }
+    if (targetDiag !== null && !details.some((detail) => detail.includes(targetDiag))) {
+      details.push(targetDiag);
+    }
+    if (prefix && !prefix.atStart) {
+      details.push(
+        `closestReachable=(${round2(endpoint.x)},${round2(endpoint.y)},${round2(endpoint.z)}) rem=${round2(prefix.distanceToTarget)}`
+      );
+    }
+    return details.length > 0 ? truncateDetail(details.join("; ")) : null;
+  }
+
   async function runLoop(
     state: RunState,
     intent: FrozenTravelIntent | FrozenExploreIntent,
@@ -3659,20 +3709,9 @@ export function createMinecraftNavigation(
                     intent.target.kind
                   )
                 : null;
-            if (targetDiag !== null) {
-              state.lastStopDetail = truncateDetail(targetDiag);
-            } else if (
-              searchField === "maxSearchEdges" &&
-              state.lastSearch !== null &&
-              state.lastSearch.status === "BUDGET_EXHAUSTED"
-            ) {
-              const blocked = selectBlockedBoundary(state.lastSearch, feet);
-              if (blocked !== undefined) {
-                state.lastStopDetail = truncateDetail(
-                  `BLOCKED: ${blocked.reason} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`
-                );
-              }
-            }
+            state.lastStopDetail = travelSearchBudgetDetail(
+              searchField, state.lastSearch, feet, intent.target.position, targetDiag
+            );
           }
           throw new NavigationStop("budget", searchField);
         }
@@ -3949,61 +3988,25 @@ export function createMinecraftNavigation(
               (failure.status === "NO_PATH" ||
                 failure.status === "BUDGET_EXHAUSTED" ||
                 failure.status === "BLOCKED") &&
-              intent.kind === "travel" &&
-              (intent.target.kind === "feet" || intent.target.kind === "cell")
+              intent.kind === "travel"
             ) {
-              const diagParts: string[] = [];
               const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
-              const targetDiag = diagnoseStandingTargetCell(
-                intent.target.position,
-                feet,
-                budgetExhausted,
-                intent.target.kind
-              );
-              if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
-                diagParts.push(targetDiag);
-              }
-              const hasBareOrEmptyDetail =
-                state.lastStopDetail === null ||
-                state.lastStopDetail.length === 0 ||
-                state.lastStopDetail === "edges" ||
-                state.lastStopDetail === "budget_exhausted";
-              if (
-                budgetExhausted &&
-                (hasBareOrEmptyDetail || !state.lastStopDetail!.includes("BLOCKED:"))
-              ) {
-                const blocked = selectBlockedBoundary(search, feet);
-                if (blocked !== undefined) {
-                  const blockedDetail = `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
-                  if (hasBareOrEmptyDetail) {
-                    state.lastStopDetail = truncateDetail(blockedDetail);
-                  } else {
-                    diagParts.push(blockedDetail);
-                  }
-                }
-              }
-              if (
-                budgetExhausted &&
-                search.prefix !== null &&
-                !search.prefix.atStart
-              ) {
-                const ep = search.prefix.endpoint;
-                diagParts.push(
-                  `closestReachable=(${round2(ep.x)},${round2(ep.y)},${round2(ep.z)}) rem=${round2(search.prefix.distanceToTarget)}`
+              const targetDiag =
+                intent.target.kind === "feet" || intent.target.kind === "cell"
+                  ? diagnoseStandingTargetCell(intent.target.position, feet, budgetExhausted, intent.target.kind)
+                  : null;
+              if (budgetExhausted) {
+                state.lastStopDetail = travelSearchBudgetDetail(
+                  failure.reason, search, feet, intent.target.position, targetDiag
                 );
-              }
-              if (diagParts.length > 0) {
+              } else if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
+                const diagParts = [targetDiag];
                 if (state.lastStopDetail?.startsWith("BLOCKED:") && failure.status === "NO_PATH") {
                   diagParts.unshift(state.lastStopDetail);
                 } else if (
-                  (budgetExhausted || failure.status === "BLOCKED") &&
+                  failure.status === "BLOCKED" &&
                   state.lastStopDetail !== null &&
-                  state.lastStopDetail.length > 0 &&
-                  !(
-                    budgetExhausted &&
-                    (state.lastStopDetail === "edges" ||
-                      state.lastStopDetail === "budget_exhausted")
-                  )
+                  state.lastStopDetail.length > 0
                 ) {
                   diagParts.push(state.lastStopDetail);
                 }
