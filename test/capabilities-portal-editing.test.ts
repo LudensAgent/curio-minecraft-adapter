@@ -1107,6 +1107,24 @@ test("excavate stops immediately with exposed_fluid before advancing when mining
 });
 
 test("excavate supports stairs_down, reports explicit elevation delta, and appends non-blocking undercut fact on same-column 180-degree reversal", async (t) => {
+  const reversalBlocks = (x: number, y: number, z: number) => {
+    if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
+    if (x === 0 && z === 1 && (y === 65 || y === 66 || y === 67)) return "air";
+    if (x === 0 && z === 2 && (y === 66 || y === 67)) return "air";
+    return "stone";
+  };
+  const reversalUndercut = {
+    expectUndercutNote: "note: step 1 mined stair support at (0,64,1), leaving a >=2-block drop from (0,66,2)",
+    expectedUndercutDiagnostics: ["stair_undercut: step 1 mined (0,64,1), >=2-block drop from (0,66,2)"],
+  };
+  const stepTwoUndercutBlocks = (x: number, y: number, z: number) => {
+    if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
+    if (x === 0 && z === -1 && y === 64) return "air";
+    if (x === 0 && z === -2 && (y === 66 || y === 67 || y === 68)) return "air";
+    if (x === 0 && z === -3 && (y === 67 || y === 68 || y === 69)) return "air";
+    return "stone";
+  };
+  const stepTwoSupport = { x: 0, y: 65, z: -2 };
   for (const tc of [
     {
       name: "stairs_down descends 1 Y/step without undercut note on normal hillside",
@@ -1114,7 +1132,6 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
       direction: "S" as const,
       blocks: (_x: number, y: number, _z: number) => (y <= 63 ? "stone" : "air"),
       expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
-      expectUndercutNote: false,
     },
     {
       name: "stairs_up ascends 1 Y/step with explicit ascending profile",
@@ -1123,21 +1140,39 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
       blocks: (_x: number, y: number, z: number) =>
         z <= -1 && y <= 66 ? "stone" : y <= 63 ? "stone" : "air",
       expectedSnippet: "ascending (+1 Y/step, y 64 -> 65)",
-      expectUndercutNote: false,
     },
     {
       name: "same-column 180-degree stairs_down reversal completes and notes cut upper stair support",
       mode: "stairs_down" as const,
       direction: "S" as const,
-      blocks: (x: number, y: number, z: number) => {
-        if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
-        if (x === 0 && z === 1 && (y === 65 || y === 66 || y === 67)) return "air";
-        if (x === 0 && z === 2 && (y === 66 || y === 67)) return "air";
-        return "stone";
-      },
+      blocks: reversalBlocks,
       expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
-      expectUndercutNote: "note: step 1 mined stair support at (0,64,1), leaving a >=2-block drop from (0,66,2)",
+      ...reversalUndercut,
       length: 1,
+    },
+    {
+      name: "stairs_down retains the step-1 undercut after running out of actions in step 2",
+      mode: "stairs_down" as const,
+      direction: "S" as const,
+      blocks: reversalBlocks,
+      expectedSnippet: "action budget after 1/3 stairs_down step(s)",
+      ...reversalUndercut,
+      expectedStop: "action_budget",
+      length: 3,
+      maxActions: 3,
+      expectedCells: [{ x: 0, y: 64, z: 1 }, { x: 0, y: 63, z: 1 }, { x: 0, y: 64, z: 2 }],
+    },
+    {
+      name: "stairs_down retains the step-1 undercut when step 2 lacks floor support",
+      mode: "stairs_down" as const,
+      direction: "S" as const,
+      blocks: (x: number, y: number, z: number) =>
+        x === 0 && z === 2 && (y === 61 || y === 63) ? "air" : reversalBlocks(x, y, z),
+      expectedSnippet: "has no observed solid support at (0,61,2)",
+      ...reversalUndercut,
+      expectedStop: "support_missing",
+      length: 3,
+      expectedCells: [{ x: 0, y: 64, z: 1 }, { x: 0, y: 63, z: 1 }],
     },
     {
       name: "tunnel into bottom of ascending staircase (length 1) notes 2-block stair undercut",
@@ -1151,6 +1186,7 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
       },
       expectedSnippet: "tunnel step(s) N",
       expectUndercutNote: "note: step 1 mined stair support at (0,64,-1), leaving a >=2-block drop from (0,66,-2)",
+      expectedUndercutDiagnostics: ["stair_undercut: step 1 mined (0,64,-1), >=2-block drop from (0,66,-2)"],
       length: 1,
     },
     {
@@ -1166,7 +1202,35 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
       },
       expectedSnippet: "tunnel step(s) N",
       expectUndercutNote: "note: step 2 mined stair support at (0,65,-2), leaving a >=2-block drop from (0,67,-3)",
+      expectedUndercutDiagnostics: [
+        "stair_undercut: step 1 mined (0,64,-1), >=2-block drop from (0,66,-2)",
+        "stair_undercut: step 2 mined (0,65,-2), >=2-block drop from (0,67,-3)",
+      ],
       length: 2,
+    },
+    {
+      name: "tunnel spends its budget before breaking the step-2 stair support",
+      mode: "tunnel" as const,
+      direction: "N" as const,
+      blocks: stepTwoUndercutBlocks,
+      expectedSnippet: "action budget after 1/2 tunnel step(s)",
+      expectedStop: "action_budget",
+      length: 2,
+      maxActions: 1,
+      expectedCells: [{ x: 0, y: 65, z: -1 }],
+      intactSupport: stepTwoSupport,
+    },
+    {
+      name: "tunnel receives an incomplete mining receipt for the step-2 stair support",
+      mode: "tunnel" as const,
+      direction: "N" as const,
+      blocks: stepTwoUndercutBlocks,
+      mine: ({ z }: { z: number }) => z === -2 ? "partial" as const : "completed" as const,
+      expectedSnippet: "excavate stopped at step 2",
+      expectedStop: "partial",
+      length: 2,
+      expectedCells: [{ x: 0, y: 65, z: -1 }],
+      intactSupport: stepTwoSupport,
     },
     {
       name: "normal solid-ceiling tunnel emits no stair undercut warning",
@@ -1175,7 +1239,6 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
       blocks: (x: number, y: number, z: number) =>
         x === 0 && z === 0 && (y === 64 || y === 65) ? "air" : "stone",
       expectedSnippet: "tunnel step(s) N",
-      expectUndercutNote: null,
       length: 2,
     },
   ]) {
@@ -1185,22 +1248,32 @@ test("excavate supports stairs_down, reports explicit elevation delta, and appen
         heldItem: { name: "iron_pickaxe", count: 1 },
         slots: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
         blockAt: tc.blocks,
+        ...(tc.mine === undefined ? {} : { mine: tc.mine }),
       });
       const res = await capabilities(body).excavate({
         direction: tc.direction,
         mode: tc.mode,
         length: tc.length ?? 1,
-        authorization: { edit: true, maxActions: 12 },
+        authorization: { edit: true, maxActions: tc.maxActions ?? 12 },
         tool: { item: "iron_pickaxe", inventorySlot: 36 },
       });
-      assert.equal(res.status, "completed", res.summary);
+      assert.equal(res.status, tc.expectedStop ? "partial" : "completed", res.summary);
+      assert.equal(res.stopReason, tc.expectedStop ?? null, res.summary);
       assert.equal(res.mode, tc.mode);
       assert.ok(res.summary.includes(tc.expectedSnippet), res.summary);
-      if (typeof tc.expectUndercutNote !== "string") {
+      if (tc.expectedCells !== undefined) assert.deepEqual(res.cells, tc.expectedCells);
+      if (tc.intactSupport !== undefined) {
+        assert.equal(body.readBlocks([tc.intactSupport]).facts[0]?.block, "stone");
+      }
+      if (tc.expectUndercutNote === undefined) {
         assert.doesNotMatch(res.summary, /mined stair support/, res.summary);
       } else {
-        assert.ok(res.summary.includes(tc.expectUndercutNote), res.summary);
+        assert.equal(res.summary.split(tc.expectUndercutNote).length, 2, res.summary);
       }
+      assert.deepEqual(
+        res.diagnostics.filter((entry) => entry.startsWith("stair_undercut:")),
+        tc.expectedUndercutDiagnostics ?? []
+      );
     });
   }
 });
