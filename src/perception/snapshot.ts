@@ -477,6 +477,11 @@ function vehicleObservation(
   );
 }
 
+function inventorySlotIndex(value: unknown): number | null {
+  const slot = finiteNumberOrNull(value);
+  return slot !== null && Number.isInteger(slot) && slot >= 0 && slot <= 45 ? slot : null;
+}
+
 /**
  * B10 main-hand fact. `null` is a confirmed empty hand; an absent `heldItem`
  * field means the transport does not expose it and stays unknown.
@@ -517,7 +522,7 @@ function heldItemObservation(
   }
   const durabilityUsed = finiteNumberOrNull(record?.durabilityUsed);
   const maxDurability = finiteNumberOrNull(record?.maxDurability);
-  const slotIndex = finiteNumberOrNull(record?.slot);
+  const slotIndex = inventorySlotIndex(record?.slot);
   const enchanted = record?.enchants;
   const customName = nonEmptyStringOrNull(record?.customName);
   return observation(
@@ -529,9 +534,7 @@ function heldItemObservation(
         value: {
           name,
           count,
-          ...(slotIndex !== null && Number.isInteger(slotIndex) && slotIndex >= 0 && slotIndex <= 45
-            ? { slot: slotIndex }
-            : {}),
+          ...(slotIndex === null ? {} : { slot: slotIndex }),
           ...(durabilityUsed === null ? {} : { durabilityUsed }),
           ...(maxDurability === null ? {} : { maxDurability }),
           ...(Array.isArray(enchanted) && enchanted.length > 0
@@ -587,9 +590,11 @@ function heldItemSummaryObservation(
     durabilityUsed !== null && maxDurability !== null
       ? ` (durability ${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
       : "";
+  const slotIndex = inventorySlotIndex(record?.slot);
+  const slot = slotIndex === null ? "" : ` [s${slotIndex}, in inventory]`;
   const offHandSuffix = readOffHandSummarySuffix(bot);
   return observation(
-    { ...base, value: { type: "string", value: `${name} x${count}${durability}${offHandSuffix}` } },
+    { ...base, value: { type: "string", value: `${name} x${count}${durability}${slot}${offHandSuffix}` } },
     observedAt
   );
 }

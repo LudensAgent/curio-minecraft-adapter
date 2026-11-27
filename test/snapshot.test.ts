@@ -557,6 +557,34 @@ test("captureSnapshot emits bounded inventory.summary and nearby.summary aggrega
   await closing;
 });
 
+test("self.held_item_summary identifies the inventory entry only when the held slot is readable", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  const stack = { name: "obsidian", count: 7 };
+  const slots: unknown[] = Array(46).fill(null);
+  slots[38] = stack;
+  Object.assign(bot, { inventory: { slots } });
+  for (const [label, fields, expected] of [
+    ["hotbar", { slot: 38 }, "obsidian x7 [s38, in inventory]; off-hand: empty"],
+    ["omitted", {}, "obsidian x7; off-hand: empty"],
+    ["fractional", { slot: 38.5 }, "obsidian x7; off-hand: empty"],
+    ["negative", { slot: -1 }, "obsidian x7; off-hand: empty"],
+    ["out of range", { slot: 46 }, "obsidian x7; off-hand: empty"],
+  ] as const) {
+    Object.assign(bot, { heldItem: { ...stack, ...fields } });
+    const facts = byKey(adapter.captureSnapshot());
+    assert.deepEqual(facts.get("self.held_item_summary")?.value, { type: "string", value: expected }, label);
+    assert.deepEqual(facts.get("inventory.summary")?.value, {
+      type: "string", value: "obsidian x7 [s38] (35 empty, e.g. s9,s10)",
+    }, label);
+  }
+  const closing = adapter.shutdown();
+  bot.emit("end", "client");
+  await closing;
+});
+
 test("nearby.summary still lists closest entities when a full inventory exhausts entityBudget", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });

@@ -256,7 +256,7 @@ test("snapshot self.held_item_summary and inventory.summary explicitly expose of
   );
   assert.equal(
     heldSummary?.value?.type === "string" ? heldSummary.value.value : "",
-    "iron_sword x1 (durability 240/250); off-hand: shield x1 (durability 320/336)"
+    "iron_sword x1 (durability 240/250) [s36, in inventory]; off-hand: shield x1 (durability 320/336)"
   );
   assert.match(
     invSummary?.value?.type === "string" ? invSummary.value.value : "",

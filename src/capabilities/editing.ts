@@ -7,6 +7,7 @@
  * or continue after an unconfirmed effect.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type {
   MinecraftActionResult,
   MinecraftBlockFace,
@@ -70,9 +71,11 @@ import {
   feetOf,
   heldItemOf,
   inventoryCounts,
+  inventorySlotOf,
   jsonValue,
   isPassableBlock,
   isSupportBlock,
+  observationOf,
   usableInventoryCapacityFor,
 } from "./observe.ts";
 
@@ -3246,6 +3249,21 @@ export async function gather(
 
 const DEFAULT_BUILD_BATCH_MAX_DURATION_MS = 20_000;
 
+function observedBatchHand(snapshot: MinecraftObservationSnapshot) {
+  const hand = observationOf(snapshot, "self.held_item");
+  if (
+    hand?.status !== "observed" || hand.value?.type !== "json" ||
+    hand.value.schemaId !== "minecraft.inventory_slot.v1"
+  ) return undefined;
+  const item = hand.value.value;
+  if (item === null) return null;
+  if (!isRecord(item) || typeof item.name !== "string" || typeof item.count !== "number") return undefined;
+  const { slot, ...stack } = item;
+  const hotbarSlot = typeof slot === "number" && Number.isInteger(slot) && slot >= 36 && slot <= 44
+    ? slot : undefined;
+  return { stack, hotbarSlot };
+}
+
 export async function applyBuildBatch(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftBuildBatchRequest
@@ -3436,6 +3454,22 @@ export async function applyBuildBatch(
     before = deps.body.captureSnapshot();
     let lastSnap: MinecraftObservationSnapshot = before;
     let completedCount = 0;
+    const relocatedSlots = new Map<string, number>();
+    for (const step of validatedSteps) {
+      if (step.kind === "mine" || step.inventorySlot === undefined) continue;
+      if (step.inventorySlot < 36 || step.inventorySlot > 44) continue;
+      const key = `${step.item}:${step.inventorySlot}`;
+      if (relocatedSlots.has(key)) continue;
+      const occupant = inventorySlotOf(before, step.inventorySlot);
+      if (!occupant.known || occupant.item?.name === step.item) {
+        relocatedSlots.set(key, step.inventorySlot);
+      }
+    }
+    const unavailableSlots = new Map<string, "inventory_slot_empty" | "inventory_slot_mismatch">();
+    const lastPinnedIndex = validatedSteps.reduce(
+      (last, step, index) => step.kind !== "mine" && step.inventorySlot !== undefined ? index : last,
+      -1
+    );
     const touchedCells: MinecraftBlockPosition[] = [];
     const touchedKeys = new Set<string>();
     const recordTouched = (pos: MinecraftBlockPosition, includeAbove = false): void => {
@@ -3530,12 +3564,51 @@ export async function applyBuildBatch(
         }
       }
 
+      let slotKey: string | undefined;
+      let effectiveSlot: number | undefined;
+      if (step.kind !== "mine" && step.inventorySlot !== undefined) {
+        slotKey = `${step.item}:${step.inventorySlot}`;
+        effectiveSlot = relocatedSlots.get(slotKey) ?? step.inventorySlot;
+        let stopReason: string | undefined = unavailableSlots.get(slotKey);
+        if (stopReason === undefined && effectiveSlot >= 9 && effectiveSlot <= 35) {
+          const held = observedBatchHand(lastSnap);
+          if (held?.hotbarSlot !== undefined && held.stack.name === step.item) {
+            const source = jsonValue(lastSnap, `inventory.slot.${effectiveSlot}`, "minecraft.inventory_slot.v1");
+            // The primitive can reuse an indistinguishable held stack for a main-inventory pin.
+            if (isDeepStrictEqual(held.stack, source)) stopReason = "ambiguous_stack_identity";
+          }
+        }
+        if (stopReason !== undefined) {
+          const detail = stopReason === "ambiguous_stack_identity"
+            ? "is indistinguishable from the stack already held"
+            : stopReason === "inventory_slot_empty" ? "was consumed" : "was displaced";
+          const message = `step[${i}] (${step.kind}): the ${step.item} stack pinned to slot ${step.inventorySlot} ${detail}`;
+          stepOutcomes.push({
+            index: i,
+            kind: step.kind,
+            position: step.position,
+            status: "blocked",
+            alreadySatisfied: false,
+            stopReason,
+            observedBlock: preFact?.status === "observed" ? preFact.block : null,
+          });
+          diagnostics.push(message);
+          return finish(
+            completedCount > 0 ? "partial" : "blocked",
+            stopReason,
+            `build.apply_batch completed ${completedCount}/${requestedSteps} steps; stopped at ${message}`,
+            completedCount,
+            i,
+            await captureAndFlushSpatial()
+          );
+        }
+      }
       let receipt: MinecraftActionResult;
       if (step.kind === "place") {
         receipt = await deps.body.actions.placeCell({
           position: step.position,
           item: step.item,
-          ...(step.inventorySlot === undefined ? {} : { inventorySlot: step.inventorySlot }),
+          ...(effectiveSlot === undefined ? {} : { inventorySlot: effectiveSlot }),
           ...(step.support === undefined ? {} : { support: step.support }),
           ...(step.face === undefined ? {} : { face: step.face }),
           ...(step.expectedPlacedBlock === undefined
@@ -3554,7 +3627,7 @@ export async function applyBuildBatch(
       } else {
         receipt = await deps.body.actions.useItem({
           item: step.item,
-          ...(step.inventorySlot === undefined ? {} : { inventorySlot: step.inventorySlot }),
+          ...(effectiveSlot === undefined ? {} : { inventorySlot: effectiveSlot }),
           target: {
             kind: "block",
             position: step.position,
@@ -3623,6 +3696,31 @@ export async function applyBuildBatch(
         });
         completedCount += 1;
         recordTouched(step.position, step.kind === "use_item");
+        if (i < lastPinnedIndex) {
+          lastSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const held = observedBatchHand(lastSnap);
+          const sourceSlot = step.kind === "mine" ? step.tool?.inventorySlot : effectiveSlot;
+          // Even an unpinned intervening step can empty or replace a tracked stack.
+          for (const [key, trackedSlot] of relocatedSlots) {
+            if (key === slotKey) continue;
+            const occupant = inventorySlotOf(lastSnap, trackedSlot);
+            const itemName = key.slice(0, key.lastIndexOf(":"));
+            const claimed = trackedSlot === held?.hotbarSlot && sourceSlot !== undefined && sourceSlot !== trackedSlot;
+            if (claimed || (occupant.known && occupant.item?.name !== itemName)) {
+              relocatedSlots.delete(key);
+              unavailableSlots.set(key, "inventory_slot_mismatch");
+            }
+          }
+          if (step.kind !== "mine" && slotKey !== undefined && held !== undefined) {
+            const empty = held === null || held.stack.count === 0;
+            if (empty || held.stack.name !== step.item) {
+              relocatedSlots.delete(slotKey);
+              unavailableSlots.set(slotKey, empty ? "inventory_slot_empty" : "inventory_slot_mismatch");
+            } else if (held.hotbarSlot !== undefined && held.hotbarSlot !== effectiveSlot) {
+              relocatedSlots.set(slotKey, held.hotbarSlot);
+            }
+          }
+        }
         continue;
       }
 
