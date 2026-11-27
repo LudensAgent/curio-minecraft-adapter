@@ -747,7 +747,17 @@ export async function executeTransfer(
       reject("destination_slot_unreadable", "the destination slot cannot be read");
     }
     if (resolvedDestinationBefore !== null && !sameItemState(resolvedDestinationBefore, resolvedSourceItem)) {
-      reject("destination_mismatch", "the destination holds a different item identity");
+      const storageSlotCount = openedSnapshot?.inventoryStart ?? 0;
+      const fullContainer =
+        request.destination.namespace === "window" &&
+        resolvedDestination < storageSlotCount &&
+        openedSnapshot?.slots.filter(
+          ({ slot, item }) => slot < storageSlotCount && item !== null && item.count > 0
+        ).length === storageSlotCount;
+      reject(
+        "destination_mismatch",
+        `the destination holds a different item identity${fullContainer ? " and the container has no empty slots (full)" : ""}`
+      );
     }
     const capacity = 64 - (resolvedDestinationBefore?.count ?? 0);
     if (request.count > capacity) {

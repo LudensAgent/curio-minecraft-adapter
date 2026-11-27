@@ -428,6 +428,10 @@ export function reconcileLoadedContainers(
 }
 
 const MAX_STORAGE_SUMMARY_ITEMS = 16;
+const STORAGE_BLOCKS = new Set([
+  "chest", "trapped_chest", "ender_chest", "barrel",
+  "shulker_box", "hopper", "dispenser", "dropper",
+]);
 
 /**
  * Formats a compact, bounded, factual summary of remembered container storage
@@ -442,8 +446,10 @@ export function formatRememberedStorageObservation(
   const sameDim = facts.filter((fact) => fact.dimension === dimension);
   if (sameDim.length === 0) return null;
 
-  const verifiedTotals = new Map<string, number>();
-  const unverifiedTotals = new Map<string, number>();
+  const byFreshness = {
+    verified: { items: new Map<string, number>(), storageWithSlots: 0, fullStorage: 0 },
+    unverified: { items: new Map<string, number>(), storageWithSlots: 0, fullStorage: 0 },
+  };
   let nonEmptyContainers = 0;
   let emptyContainers = 0;
   let priorSessionCount = 0;
@@ -452,23 +458,25 @@ export function formatRememberedStorageObservation(
   for (const fact of sameDim) {
     if (fact.observedAt > latestObservedAt) latestObservedAt = fact.observedAt;
     if (fact.fromPriorSession === true) priorSessionCount += 1;
-    const itemTotals =
-      fact.fromPriorSession === true || fact.stale === true ? unverifiedTotals : verifiedTotals;
-    let hasWindowItems = false;
-    for (const slot of fact.slots) {
-      if (slot.namespace !== "window" || slot.item === null || slot.item.count <= 0) {
-        continue;
-      }
-      hasWindowItems = true;
-      itemTotals.set(
-        slot.item.name,
-        (itemTotals.get(slot.item.name) ?? 0) + slot.item.count
-      );
+    const group = fact.fromPriorSession || fact.stale ? byFreshness.unverified : byFreshness.verified;
+    let observedWindowSlots = 0;
+    let occupiedSlots = 0;
+    for (const { namespace, item } of fact.slots) {
+      if (namespace !== "window") continue;
+      observedWindowSlots += 1;
+      if (item === null || item.count <= 0) continue;
+      occupiedSlots += 1;
+      group.items.set(item.name, (group.items.get(item.name) ?? 0) + item.count);
     }
-    if (hasWindowItems) {
+    if (occupiedSlots > 0) {
       nonEmptyContainers += 1;
     } else {
       emptyContainers += 1;
+    }
+    const blockName = fact.blockName.replace(/^minecraft:/, "");
+    if (observedWindowSlots > 0 && (STORAGE_BLOCKS.has(blockName) || blockName.endsWith("_shulker_box"))) {
+      group.storageWithSlots += 1;
+      if (occupiedSlots === observedWindowSlots) group.fullStorage += 1;
     }
   }
 
@@ -476,6 +484,12 @@ export function formatRememberedStorageObservation(
   const headerDetails: string[] = [
     `${sameDim.length} containers: ${nonEmptyContainers} non-empty, ${emptyContainers} empty`,
   ];
+  if (byFreshness.verified.fullStorage > 0 || byFreshness.unverified.fullStorage > 0) {
+    const counts = Object.entries(byFreshness)
+      .filter(([, group]) => group.storageWithSlots > 0)
+      .map(([freshness, group]) => `${group.fullStorage}/${group.storageWithSlots} ${freshness}`);
+    headerDetails.push(`storage last seen full (0 free slots): ${counts.join(", ")}`);
+  }
   if (priorSessionCount > 0) {
     headerDetails.push(`${priorSessionCount} from prior session`);
   }
@@ -483,6 +497,8 @@ export function formatRememberedStorageObservation(
     headerDetails.push(`+${otherDimCount} other-dim`);
   }
   const header = `Remembered storage (${dimension}, ${headerDetails.join("; ")})`;
+  const verifiedTotals = byFreshness.verified.items;
+  const unverifiedTotals = byFreshness.unverified.items;
   const freshnessNote =
     priorSessionCount > 0 && unverifiedTotals.size === 0
       ? "prior-session entries are unverified since restart until re-opened; "

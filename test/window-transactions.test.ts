@@ -2575,6 +2575,7 @@ test("item.transfer includes bounded observed container slot summaries only when
       readonly expectedStopReason: string;
       readonly expectedEmptyFragment: string;
       readonly expectedOccupiedFragment: string;
+      readonly expectedMismatchReason?: string;
       readonly emptyClauseLimit?: number;
     }[] = [
       {
@@ -2605,6 +2606,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         containerSlots: sparseSlots(),
         destinationSlot: 10,
         expectedStopReason: "destination_mismatch",
+        expectedMismatchReason: "the destination holds a different item identity",
         expectedOccupiedFragment: "w10:oak_planks x16",
         expectedEmptyFragment: "empty: w8, w9, w11, w13, w14, w15, w16, w17 (+9 more)",
       },
@@ -2626,10 +2628,11 @@ test("item.transfer includes bounded observed container slot summaries only when
         emptyClauseLimit: 200,
       },
       {
-        label: "full chest reports empty: none on destination_mismatch",
-        containerSlots: fullSlots(),
+        label: "full chest reports no empty slots on destination_mismatch even with a matching partial stack",
+        containerSlots: [...fullSlots().slice(0, 26), item("cobblestone", 4, 26, 4)],
         destinationSlot: 1,
         expectedStopReason: "destination_mismatch",
+        expectedMismatchReason: "the destination holds a different item identity and the container has no empty slots (full)",
         expectedOccupiedFragment: "w15:dirt x64, +11 more",
         expectedEmptyFragment: "empty: none",
         emptyClauseLimit: 200,
@@ -2652,6 +2655,12 @@ test("item.transfer includes bounded observed container slot summaries only when
       assert.equal(result.status, "failed", `${tc.label}: ${result.summary}`);
       assert.equal(result.effectsKnown, true, tc.label);
       assert.equal(result.stopReason, tc.expectedStopReason, tc.label);
+      if (tc.expectedMismatchReason !== undefined) {
+        assert.ok(
+          result.summary.startsWith(`${tc.expectedMismatchReason} (container slots:`),
+          `${tc.label}: ${result.summary}`
+        );
+      }
       assert.ok(
         result.summary.includes(tc.expectedOccupiedFragment),
         `${tc.label}: expected "${tc.expectedOccupiedFragment}" in "${result.summary}"`
@@ -2800,6 +2809,34 @@ test("item.transfer includes bounded observed container slot summaries only when
         tc.label
       );
     }
+  });
+
+  await t.test("a full open chest reports capacity only for destinations in its storage slots", async () => {
+    const { adapter, bot } = await setup({
+      items: [item("stone", 4, 36, 1), item("dirt", 1, 9, 3)],
+      containers: {
+        [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array.from({ length: 27 }, (_, slot) => item("dirt", 1, slot, 3)),
+      },
+    });
+    const chest = await bot.openBlock(block("chest", CHEST));
+    const cases = [
+      { label: "chest slot", destination: { namespace: "window", slot: 0 }, full: true },
+      { label: "player slot", destination: { namespace: "player", slot: 9 }, full: false },
+      { label: "player slot by window index", destination: { namespace: "window", slot: 27 }, full: false },
+    ] as const;
+    for (const { label, destination, full } of cases) {
+      const result = await adapter.actions.transfer({
+        source: { namespace: "player", slot: 36 }, destination, count: 1,
+      });
+      assert.equal(result.status, "rejected", label);
+      assert.equal(result.stopReason, "destination_mismatch", label);
+      assert.equal(
+        result.summary.includes("the container has no empty slots (full)"), full, `${label}: ${result.summary}`
+      );
+    }
+    assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+    assert.equal(bot.currentWindow, chest);
+    await adapter.shutdown();
   });
 
   await t.test("player-only transfer and unsynced container transfer omit container slot summaries", async () => {

@@ -220,6 +220,72 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   }
 });
 
+test("remembered storage reports full containers by freshness and observed storage slots", () => {
+  const occupied = Array.from({ length: 27 }, (_, slot) => windowSlot(slot, "stone", 1));
+  const fullChest = { slots: [...occupied, { namespace: "player" as const, slot: 36, item: null }] };
+  const withRoom = {
+    slots: [...occupied.slice(0, 26), { namespace: "window" as const, slot: 26, item: null }],
+  };
+  const stations = ["furnace", "minecraft:smoker", "blast_furnace"].map((blockName) => ({
+    blockName,
+    slots: occupied.slice(0, 3),
+  }));
+  const cases = [
+    {
+      label: "only local storage with observed window slots contributes to capacity",
+      records: [
+        fullChest, withRoom, ...stations,
+        { confirmedEmpty: true, slots: occupied.map(({ namespace, slot }) => ({ namespace, slot, item: null })) },
+        { slots: [] }, { slots: [playerSlot(36, "stone", 1)] },
+        { ...fullChest, dimension: "the_nether" },
+      ],
+      counts: "1/3 verified",
+    },
+    {
+      label: "no capacity phrase for a free slot, a zero-count stack or a full smelting station",
+      records: [withRoom, { slots: [...occupied.slice(0, 26), windowSlot(26, "stone", 0)] }, ...stations],
+      counts: null,
+    },
+    {
+      label: "a five-slot hopper and a colored shulker box are storage",
+      records: [
+        { blockName: "hopper", slots: occupied.slice(0, 5) },
+        { ...fullChest, blockName: "minecraft:red_shulker_box" },
+      ],
+      counts: "2/2 verified",
+    },
+    {
+      label: "stale and prior-session capacity are both unverified",
+      records: [
+        fullChest, { ...fullChest, stale: true },
+        { ...fullChest, fromPriorSession: true }, { ...withRoom, stale: true },
+      ],
+      counts: "1/1 verified, 2/3 unverified",
+    },
+    {
+      label: "only prior-session storage is full",
+      records: [{ ...fullChest, stale: true, fromPriorSession: true }],
+      counts: "1/1 unverified",
+    },
+  ];
+  for (const { label, records, counts } of cases) {
+    const facts = records.map((record, x) =>
+      makeContainerFact({ position: { x, y: 64, z: 0 }, ...record })
+    );
+    const observation = formatRememberedStorageObservation(facts, "overworld");
+    assert.ok(observation, label);
+    if (counts === null) {
+      assert.doesNotMatch(observation.summary, /full/, label);
+    } else {
+      assert.equal(
+        observation.summary.match(/; storage last seen full \(0 free slots\): ([^;)]+)/)?.[1],
+        counts,
+        `${label}: ${observation.summary}`
+      );
+    }
+  }
+});
+
 test("findItem reports wildcard breakdowns and bases request sufficiency on verified counts", async (t) => {
   const containerFacts: MinecraftContainerFact[] = [
     makeContainerFact({
