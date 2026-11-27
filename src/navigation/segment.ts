@@ -9,6 +9,7 @@
 
 import {
   compassOfDelta,
+  horizontalDistance,
   isIntegralDelta,
   vec,
   MAX_JUMP_DISTANCE,
@@ -107,6 +108,10 @@ function stepLength(dx: number, dz: number): number {
   return Math.hypot(dx, dz);
 }
 
+export function isWalkWaypointDistance(length: number): boolean {
+  return length >= 0.05 && length <= 2;
+}
+
 /**
  * Selects the next executable segment from a candidate. Returns null when the
  * candidate's first transition is not a unit land transition.
@@ -201,9 +206,7 @@ export function planWalkWindow(
   const allowElevation = options?.allowElevationSteps === true;
   const transitions: MinecraftRouteTransition[] = [];
   const waypoints: MinecraftNavigationVec3[] = [];
-  let x = actualFeet.x;
-  let y = actualFeet.y;
-  let z = actualFeet.z;
+  let previousFeet = actualFeet;
   let total = 0;
   let hasStepUp = false;
   let hasStepDown = false;
@@ -215,9 +218,16 @@ export function planWalkWindow(
         (transition.kind === "drop" &&
           Math.abs(transition.to.y - transition.from.y) <= 1.05));
     if (transition.kind !== "walk" && !isSingleElevation) break;
-    if (segmentUnsupportedReason(transition) !== null) break;
     const delta = transitionDelta(transition);
     if (delta === null) break;
+    const waypoint = vec(
+      previousFeet.x + delta.dx,
+      previousFeet.y + delta.dy,
+      previousFeet.z + delta.dz
+    );
+    const length = horizontalDistance(previousFeet, waypoint);
+    if (!isWalkWaypointDistance(length) || total + length > maxSegmentDistance + 1e-9) break;
+    if (segmentUnsupportedReason(transition) !== null) break;
     if (
       transition.kind === "step" &&
       (delta.dy <= 0 || delta.dy > 1.05)
@@ -239,16 +249,12 @@ export function planWalkWindow(
     ) {
       break;
     }
-    const length = Math.hypot(delta.dx, delta.dz);
-    if (total + length > maxSegmentDistance + 1e-9) break;
-    x += delta.dx;
-    y += delta.dy;
-    z += delta.dz;
+    previousFeet = waypoint;
     total += length;
     if (transition.kind === "step") hasStepUp = true;
     if (transition.kind === "drop") hasStepDown = true;
     transitions.push(transition);
-    waypoints.push(vec(x, y, z));
+    waypoints.push(waypoint);
   }
   if (transitions.length === 0) return null;
   return Object.freeze({

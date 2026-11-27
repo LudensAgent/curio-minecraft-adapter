@@ -66,6 +66,7 @@ import {
   minecraftCollisionShapeProvider,
 } from "./rules.ts";
 import {
+  isWalkWaypointDistance,
   planSegment,
   planWalkWindow,
   segmentUnsupportedReason,
@@ -554,6 +555,8 @@ interface RunState {
   centeredCells: Set<string>;
   /** Consecutive grounded partial-progress execution replans in explore mode. */
   executionReplans: number;
+  /** At most one retry of a stale walk window before the next movement. */
+  staleWalkRetry: "pending" | "used" | null;
   /** Initial measured remaining distance for progress-based near_end reporting. */
   initialRemainingDistance: number | null;
   /** Whether a progress-based near_end update has already been emitted. */
@@ -591,6 +594,13 @@ interface SegmentExecution {
   readonly receipt: MinecraftNavigationSegmentReceipt;
   /** Measured waypoint progress for a multi-cell walk window; null otherwise. */
   readonly progress: MinecraftWaypointProgress | null;
+}
+
+function walkWindowDistance(
+  start: MinecraftNavigationVec3,
+  points: readonly MinecraftNavigationVec3[]
+): number {
+  return points.reduce((sum, point, i) => sum + horizontalDistance(points[i - 1] ?? start, point), 0);
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -1155,6 +1165,23 @@ export function createMinecraftNavigation(
 
   function discardRoute(state: RunState): void {
     state.route = null;
+  }
+
+  function beginStaleWalkRetry(state: RunState): boolean {
+    if (state.staleWalkRetry !== "pending") return false;
+    if (state.used.replans >= state.limits.maxReplans) throw new NavigationStop("budget", "maxReplans");
+    charge(state, { replans: 1 });
+    state.staleWalkRetry = "used";
+    return true;
+  }
+
+  function invalidateWalkWindow(state: RunState, detail: string): null {
+    discardRoute(state);
+    state.lastStopDetail = detail;
+    state.diagnostics.push(detail);
+    if (state.staleWalkRetry !== null) throw new NavigationStop("blocked", "stale_walk_window");
+    state.staleWalkRetry = "pending";
+    return null;
   }
 
   /**
@@ -1769,14 +1796,14 @@ export function createMinecraftNavigation(
     });
   }
 
+  /** A null result asks the loop to remeasure without recording a segment or action. */
   async function executePlan(
     state: RunState,
     plan: SegmentPlan,
     actual: MinecraftNavigationVec3,
     signal: AbortSignal,
-    index: number,
     intent: FrozenTravelIntent | FrozenExploreIntent
-  ): Promise<SegmentExecution> {
+  ): Promise<SegmentExecution | null> {
     const actionIds: string[] = [];
     const actionStatuses: string[] = [];
     const timeoutMs = Math.max(
@@ -1799,17 +1826,10 @@ export function createMinecraftNavigation(
     const takeRollingTask = ():
       | Promise<readonly MinecraftNavigationVec3[] | null>
       | null => rollingTask;
-    const rollingTransitions: MinecraftRouteTransition[] = [];
+    const suppliedWaypoints: MinecraftNavigationVec3[] = [];
+    let staleRollingWindow = false;
     assertDispatchAllowed(state, signal);
     if (plan.kind === "walk") {
-      if (state.used.actions + 1 > state.limits.maxActions) {
-        throw new NavigationStop("budget", "maxActions");
-      }
-      assertDispatchAllowed(state, signal);
-      const actionMaxDurationMs = Math.max(100, Math.min(timeoutMs, 5_000));
-      // Each B05 action has its own timeout bound; keep the per-segment
-      // budget from producing a rejected action.
-      const actionTimeoutMs = Math.max(100, Math.min(timeoutMs, 15_000));
       const routeHasStepUp =
         continuousElevation &&
         (plan.hasStepUp === true ||
@@ -1830,17 +1850,100 @@ export function createMinecraftNavigation(
                   t.kind === "drop" && Math.abs(t.to.y - t.from.y) <= 1.05
               )));
       const allowRollingElevation = routeHasStepUp || routeHasStepDown;
-      if (plan.waypoints !== undefined) {
+      let waypoints = plan.waypoints;
+      // Take a fresh stance after verification. A moving body can land or
+      // slide while the route is being checked.
+      if (waypoints !== undefined || state.lastMeasure?.onGround !== true) {
+        const settleDeadline = now() + Math.min(350, scheduleRemaining(state));
+        for (let poll = 0; !signal.aborted; poll += 1) {
+          state.lastMeasure = measureOf(body.captureSnapshot({}));
+          const remaining = settleDeadline - now();
+          if (state.lastMeasure.onGround === true || poll === 7 || remaining <= 0) break;
+          await sleep(Math.min(50, remaining), signal);
+        }
+        assertDispatchAllowed(state, signal);
+      }
+      if (waypoints !== undefined) {
+        const liveFeet = state.lastMeasure?.feet;
+        if (liveFeet == null || state.lastMeasure?.onlineState !== "online") {
+          throw new NavigationStop("unavailable", "measure_unavailable");
+        }
+        if (state.lastMeasure.onGround !== true) {
+          throw new NavigationStop("blocked", "not_grounded");
+        }
+        const first = waypoints.findIndex((waypoint) =>
+          horizontalDistance(liveFeet, waypoint) >= 0.05 ||
+          Math.abs(waypoint.y - liveFeet.y) > 0.05
+        );
+        const skipped = first < 0 ? waypoints.length : first;
+        const verifiedFrom = waypoints[skipped - 1] ?? actual;
+        actual = liveFeet;
+        if (skipped > 0) {
+          state.diagnostics.push(`settled feet already reached ${skipped} leading waypoint(s)`);
+          advanceRetainedBy(state, Math.min(skipped, plan.transitions.length));
+          if (first < 0) return null;
+          waypoints = waypoints.slice(skipped);
+          plan = {
+            ...plan,
+            cells: waypoints.length,
+            transitions: plan.transitions.slice(skipped),
+            waypoints,
+          };
+        }
+        // Flat windows share the action's start height, including extensions.
+        // Elevation windows check the enabled directions on each individual leg.
+        const invalidWaypointIndex = (from: MinecraftNavigationVec3, points: readonly MinecraftNavigationVec3[]) =>
+          points.findIndex((point, i) => {
+            const previous = points[i - 1] ?? from;
+            const dy = point.y - (allowRollingElevation ? previous.y : actual.y);
+            return !isWalkWaypointDistance(horizontalDistance(previous, point)) ||
+              dy > (routeHasStepUp ? 1.05 : 0.05) ||
+              dy < (routeHasStepDown ? -1.05 : -0.05);
+          });
+        const invalid = invalidWaypointIndex(liveFeet, waypoints);
+        if (invalid >= 0) {
+          const from = waypoints[invalid - 1] ?? liveFeet;
+          const to = waypoints[invalid]!;
+          return invalidateWalkWindow(state,
+            `stale walk waypoint ${invalid + 1} from settled stance: horizontal=${round2(horizontalDistance(from, to))}, dy=${round2(to.y - from.y)}`);
+        }
+        if (distance3d(verifiedFrom, liveFeet) > 0) {
+          const transition = plan.transitions[0];
+          const elevation = transition?.kind === "step" || transition?.kind === "drop";
+          const verdict = await verifyLiveTransition(state, {
+            kind: elevation ? transition.kind : "walk",
+            from: liveFeet,
+            to: waypoints[0]!,
+            ...(elevation ? { plannedFrom: transition.from } : {}),
+          }, signal);
+          assertDispatchAllowed(state, signal);
+          if (verdict.status !== "OPEN") {
+            return invalidateWalkWindow(state, `walk from settled feet could not be verified: ${verdict.status}`);
+          }
+          state.lastMeasure = measureOf(body.captureSnapshot({}));
+          assertDispatchAllowed(state, signal);
+          if (state.lastMeasure.feet === null || state.lastMeasure.onlineState !== "online") {
+            throw new NavigationStop("unavailable", "measure_unavailable");
+          }
+          actual = state.lastMeasure.feet;
+          if (
+            state.lastMeasure.onGround !== true ||
+            distance3d(liveFeet, actual) > 0.05 ||
+            invalidWaypointIndex(actual, waypoints) >= 0
+          ) {
+            return invalidateWalkWindow(state, "body moved while verifying the settled walk");
+          }
+        }
+        const planDistance = walkWindowDistance(actual, waypoints);
+        if (state.used.distance + planDistance > state.limits.maxDistance + 1e-9) {
+          return invalidateWalkWindow(state, "walk window from settled feet exceeds the remaining distance");
+        }
+        suppliedWaypoints.push(...waypoints);
         const routeAtPlan = state.route;
         const planStart = routeAtPlan?.nextIndex ?? 0;
         const planEnd = planStart + plan.cells;
         const planLast = plan.transitions[plan.transitions.length - 1];
         const routeLast = routeAtPlan?.transitions[planEnd - 1];
-        const planDistance = plan.transitions.reduce(
-          (sum, transition) =>
-            sum + horizontalDistance(transition.from, transition.to),
-          0
-        );
         if (
           routeAtPlan !== null &&
           planLast !== undefined &&
@@ -1907,7 +2010,15 @@ export function createMinecraftNavigation(
               MAX_WALK_WINDOW_CELLS,
               ...(allowRollingElevation ? [{ allowElevationSteps: true }] : [])
             );
-            if (window === null || window.cells === 0) return null;
+            const waypoints = window?.waypoints;
+            if (
+              !isWalkWaypointDistance(horizontalDistance(first.from, first.to)) ||
+              (waypoints !== undefined && invalidWaypointIndex(chainEnd, waypoints) >= 0)
+            ) {
+              staleRollingWindow = true;
+              return null;
+            }
+            if (window === null || waypoints === undefined) return null;
             if (window.hasStepUp && !routeHasStepUp) return null;
             if (window.hasStepDown && !routeHasStepDown) return null;
             if (intent.kind === "explore") {
@@ -1919,8 +2030,6 @@ export function createMinecraftNavigation(
                 return null;
               }
             }
-            const waypoints = window.waypoints;
-            if (waypoints === undefined) return null;
             let verdict: { readonly ok: boolean; readonly detail: string };
             try {
               verdict = await verifyPlan(
@@ -1943,14 +2052,10 @@ export function createMinecraftNavigation(
               );
               return null;
             }
-            rollingTransitions.push(...window.transitions);
+            suppliedWaypoints.push(...waypoints);
             cursor += window.cells;
+            rollingDistance += walkWindowDistance(chainEnd, waypoints);
             chainEnd = window.expectedTo;
-            rollingDistance += window.transitions.reduce(
-              (sum, transition) =>
-                sum + horizontalDistance(transition.from, transition.to),
-              0
-            );
             return waypoints;
           };
           nextWindow = () => {
@@ -1960,27 +2065,17 @@ export function createMinecraftNavigation(
           };
         }
       }
-      // Allow a brief ground-settle wait when the body is momentarily airborne
-      // after a preceding drop/step-up so walk_waypoints/move_step does not
-      // immediately reject with not_grounded on segment boundaries.
-      if (state.lastMeasure?.onGround !== true && !signal.aborted) {
-        const settleDeadline = now() + Math.min(350, scheduleRemaining(state));
-        let settleChecks = 0;
-        while (settleChecks < 7 && now() < settleDeadline && !signal.aborted) {
-          settleChecks += 1;
-          const check = measureOf(body.captureSnapshot({}));
-          if (check.onGround === true) {
-            state.lastMeasure = check;
-            break;
-          }
-          await sleep(50, signal);
-        }
-      }
       let action: MinecraftActionResult;
-      if (plan.waypoints !== undefined) {
+      if (state.used.actions + 1 > state.limits.maxActions) {
+        throw new NavigationStop("budget", "maxActions");
+      }
+      const remainingMs = Math.min(timeoutMs, scheduleRemaining(state));
+      const actionMaxDurationMs = Math.max(100, Math.min(remainingMs, 5_000));
+      const actionTimeoutMs = Math.max(100, Math.min(remainingMs, 15_000));
+      if (waypoints !== undefined) {
         try {
           action = await body.actions.walkWaypoints({
-            waypoints: plan.waypoints,
+            waypoints,
             ...(routeHasStepUp ? { allowStepUp: true } : {}),
             ...(routeHasStepDown ? { allowStepDown: true } : {}),
             maxDurationMs: actionMaxDurationMs,
@@ -1999,10 +2094,9 @@ export function createMinecraftNavigation(
         // Only measured progress advances the cursor; an executor that omits
         // `waypointProgress` is treated as having crossed no checkpoint. A
         // rolling action may report checkpoints from appended windows.
-        const supplied = plan.cells + rollingTransitions.length;
         windowReached = Math.max(
           0,
-          Math.min(supplied, action.waypointProgress?.reached ?? 0)
+          Math.min(suppliedWaypoints.length, action.waypointProgress?.reached ?? 0)
         );
       } else {
         // planSegment is the only producer of a direction-bearing walk plan
@@ -2165,7 +2259,7 @@ export function createMinecraftNavigation(
             // is then the last reached checkpoint of the appended windows.
             const rolledEnd =
               windowReached > plan.cells
-                ? rollingTransitions[windowReached - plan.cells - 1]?.to
+                ? suppliedWaypoints[windowReached - 1]
                 : plan.expectedTo;
             if (rolledEnd !== undefined) segmentExpectedTo = rolledEnd;
             deviation = distance3d(feet, segmentExpectedTo);
@@ -2228,17 +2322,7 @@ export function createMinecraftNavigation(
       // The distance budget counts the path actually walked through reached
       // checkpoints, not the smaller straight-line displacement. A rolling
       // action may also have crossed appended windows.
-      const traversed = [
-        ...plan.transitions.slice(0, Math.min(windowReached, plan.cells)),
-        ...rollingTransitions.slice(
-          0,
-          Math.max(0, windowReached - plan.cells)
-        ),
-      ].reduce(
-        (sum, transition) =>
-          sum + horizontalDistance(transition.from, transition.to),
-        0
-      );
+      const traversed = walkWindowDistance(actual, suppliedWaypoints.slice(0, windowReached));
       chargedDistance = Math.max(traversed, moved ?? 0);
     }
     charge(
@@ -2248,7 +2332,7 @@ export function createMinecraftNavigation(
         : { segments: 1, distance: chargedDistance }
     );
     const receipt: MinecraftNavigationSegmentReceipt = Object.freeze({
-      index,
+      index: state.segments.length,
       kind: plan.kind,
       from: copyVec(actual),
       expectedTo: copyVec(segmentExpectedTo),
@@ -2261,6 +2345,8 @@ export function createMinecraftNavigation(
       ingest: ingestSummary,
     });
     state.segments.push(receipt);
+    state.staleWalkRetry = null;
+    if (staleRollingWindow) invalidateWalkWindow(state, "rolling walk window no longer fits its endpoint");
     return Object.freeze({
       stopReason,
       measure: measured?.measure ?? null,
@@ -3134,6 +3220,7 @@ export function createMinecraftNavigation(
       lastSearch: null,
       centeredCells: new Set<string>(),
       executionReplans: 0,
+      staleWalkRetry: null,
       initialRemainingDistance: null,
       nearEndEmitted: false,
       editsUsed,
@@ -3245,7 +3332,6 @@ export function createMinecraftNavigation(
     onProgress?: (progress: MinecraftNavigationProgressUpdate) => void
   ): Promise<void> {
     const signal = controller.signal;
-    let segmentIndex = 0;
     for (;;) {
       state.lastStopDetail = null;
       if (signal.aborted) {
@@ -3363,6 +3449,7 @@ export function createMinecraftNavigation(
         ) {
           throw new NavigationStop("budget", "maxDistance");
         }
+        beginStaleWalkRetry(state);
         state.exactAlignmentAttempts += 1;
         const alignmentPlan: SegmentPlan = Object.freeze({
           kind: "walk",
@@ -3406,10 +3493,9 @@ export function createMinecraftNavigation(
           alignmentPlan,
           feet,
           signal,
-          segmentIndex,
           intent
         );
-        segmentIndex += 1;
+        if (execution === null) continue;
         if (execution.stopReason !== null) {
           if (execution.stopReason === "cancelled") {
             throw new NavigationStop("cancelled", "cancelled");
@@ -3441,6 +3527,7 @@ export function createMinecraftNavigation(
 
       let executableTransitions = takeRetainedTransitions(state, feet);
       let searchReturnedPrefix = false;
+      let chargedStaleRetry = false;
       if (executableTransitions === null) {
         let searchTarget: MinecraftNavigationVec3;
         let searchArrival: RouteSearchArrival;
@@ -3529,6 +3616,7 @@ export function createMinecraftNavigation(
           }
           throw new NavigationStop("budget", searchField);
         }
+        chargedStaleRetry = beginStaleWalkRetry(state);
         let search = await searchOnce(
           state,
           intent,
@@ -3581,7 +3669,7 @@ export function createMinecraftNavigation(
         }
         if (search.status === "INVALIDATED") {
           state.diagnostics.push("search candidate was invalidated; bounded re-search");
-          charge(state, { replans: 1 });
+          if (!chargedStaleRetry) charge(state, { replans: 1 });
           if (state.used.replans >= state.limits.maxReplans) {
             throw new NavigationStop("budget", "maxReplans");
           }
@@ -3642,11 +3730,9 @@ export function createMinecraftNavigation(
                 intent,
                 search,
                 feet,
-                signal,
-                segmentIndex
+                signal
               )
             ) {
-              segmentIndex += 1;
               state.lastStopDetail = null;
               continue;
             }
@@ -3704,11 +3790,9 @@ export function createMinecraftNavigation(
               intent,
               search,
               feet,
-              signal,
-              segmentIndex
+              signal
             ))
           ) {
-            segmentIndex += 1;
             state.lastStopDetail = null;
             continue;
           }
@@ -3919,7 +4003,7 @@ export function createMinecraftNavigation(
           throw new NavigationStop("blocked", `unsupported_segment:${unsupported}`);
         }
         discardRoute(state);
-        charge(state, { replans: 1 });
+        if (!chargedStaleRetry) charge(state, { replans: 1 });
         if (state.used.replans >= state.limits.maxReplans) {
           throw new NavigationStop("budget", "maxReplans");
         }
@@ -3942,7 +4026,7 @@ export function createMinecraftNavigation(
         state.lastStopDetail = truncateDetail(verification.detail);
         state.diagnostics.push(`route invalidated: ${verification.detail}`);
         discardRoute(state);
-        charge(state, { replans: 1 });
+        if (!chargedStaleRetry) charge(state, { replans: 1 });
         if (state.used.replans >= state.limits.maxReplans) {
           throw new NavigationStop("budget", "maxReplans");
         }
@@ -3950,7 +4034,7 @@ export function createMinecraftNavigation(
         continue;
       }
       state.lastStopDetail = null;
-      if (searchReturnedPrefix) {
+      if (searchReturnedPrefix && !chargedStaleRetry) {
         charge(state, { replans: 1 });
       }
       const execution = await executePlan(
@@ -3958,10 +4042,9 @@ export function createMinecraftNavigation(
         plan,
         feet,
         signal,
-        segmentIndex,
         intent
       );
-      segmentIndex += 1;
+      if (execution === null) continue;
       const canContinueWalk =
         execution.stopReason === "timeout" &&
         plan.kind === "walk" &&
@@ -4072,10 +4155,9 @@ export function createMinecraftNavigation(
                 centerPlan,
                 measuredFeet,
                 signal,
-                segmentIndex,
                 intent
               );
-              segmentIndex += 1;
+              if (centerExec === null) break;
               if (centerExec.measure !== null) {
                 state.lastMeasure = centerExec.measure;
               }
@@ -4227,8 +4309,7 @@ export function createMinecraftNavigation(
     intent: FrozenTravelIntent | FrozenExploreIntent,
     search: MinecraftRouteSearchResult,
     feet: MinecraftNavigationVec3,
-    signal: AbortSignal,
-    segmentIndex: number
+    signal: AbortSignal
   ): Promise<boolean> {
     if (!intent.allowedModes.includes("walk")) return false;
     if (state.lastMeasure?.onGround !== true) return false;
@@ -4476,9 +4557,9 @@ export function createMinecraftNavigation(
         centerPlan,
         feet,
         signal,
-        segmentIndex,
         intent
       );
+      if (execution === null) return true;
       if (execution.measure !== null) {
         state.lastMeasure = execution.measure;
       }

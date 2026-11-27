@@ -8,6 +8,7 @@ import type {
 import { measureOf, findVisibleEntity } from "../src/navigation/observation.ts";
 import {
   planSegment,
+  planWalkWindow,
   segmentUnsupportedReason,
   transitionDelta,
   walkVerificationEndpoints,
@@ -188,6 +189,18 @@ function route(transitions: readonly {
   });
   return { transitions: mapped };
 }
+
+test("walk windows stop before a transition outside the waypoint distance limits", () => {
+  const feet = { x: 0.5, y: 64, z: 0.5 };
+  const east = { kind: "walk", dx: 1, dy: 0, dz: 0 } as const;
+  for (const [label, dx] of [["duplicate", 0], ["short", 0.02], ["long", 2.15], ["three cells", 3]] as const) {
+    const invalid = { ...east, dx };
+    assert.equal(planWalkWindow(route([invalid, east]), feet, 8, 8), null, label);
+    const prefix = planWalkWindow(route([east, invalid, east]), feet, 8, 8);
+    assert.deepEqual(prefix?.waypoints, [{ x: 1.5, y: 64, z: 0.5 }], label);
+    assert.equal(prefix?.cells, 1, label);
+  }
+});
 
 test("segment planning rejects non-unit, ladder and inconsistent transitions", () => {
   const feet = { x: 0.5, y: 64, z: 0.5 };

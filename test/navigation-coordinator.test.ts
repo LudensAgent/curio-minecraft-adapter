@@ -12,6 +12,7 @@ import {
   type NavigationHarness,
 } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody, type FakeBodyOptions } from "./fixtures/navigation-body.ts";
+import { block, createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";
 import { createCapabilityBody } from "./fixtures/capability-body.ts";
 import {
   ADAPTER_OWNER_ID,
@@ -275,6 +276,242 @@ test("a long walk rolls verified windows without a boundary release", async () =
     assert.ok(Math.abs((result.lastPosition?.x ?? 0) - 20.5) < 0.01);
   } finally {
     await harness.dispose();
+  }
+});
+
+test("travel_to validates waypoints from the settled feet before dispatch", async (t) => {
+  const target = { kind: "cell", position: { x: 4, y: 64, z: 0 } } as const;
+  for (const row of [
+    {
+      name: "landed 0.02 from the first waypoint", target, settledX: 1.52, settledY: 64,
+      first: [2.5], searches: [[0.5, 64]],
+    },
+    {
+      name: "landed 2.15 from the first waypoint", target, settledX: -0.65, settledY: 64,
+      first: [0.35], searches: [[0.5, 64], [-0.65, 64]],
+    },
+    {
+      name: "landed exactly two blocks from the first waypoint", target, settledX: -0.5, settledY: 64,
+      first: [1.5], searches: [[0.5, 64]],
+    },
+    {
+      name: "landed below the first waypoint", target, settledX: 1.52, settledY: 60,
+      first: [2.52], searches: [[0.5, 64], [1.52, 60]],
+    },
+    {
+      name: "landed at the only exact alignment waypoint",
+      target: { kind: "feet" as const, position: { x: 1.3, y: 64, z: 0.5 } },
+      settledY: 64, settledX: 1.29, first: [], searches: [],
+    },
+  ]) {
+    await t.test(row.name, async (t) => {
+      const { harness } = await setup();
+      t.after(() => harness.dispose());
+      if (row.settledY === 60) {
+        await harness.observe(flatWorldObservations({ ...FLAT, floorY: 59, airTop: 62 }));
+      }
+      const transport = createActionTransport();
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.moveSpeed = 0.2;
+      const solid = (_x: number, y: number) => y === 63 || y === 59;
+      bot.blockAt = (position) => block(solid(position.x, position.y) ? "stone" : "air", position);
+      let landed = false;
+      let verified = false;
+      const body = createFakeBody({ solid, get grounded() { return landed; } });
+      const searchStarts: number[][] = [];
+      const firstWaypoints: number[] = [];
+      const navigation = createMinecraftNavigation({
+        body: {
+          ...body,
+          captureSnapshot(options) {
+            if (verified && !landed) {
+              bot.setPosition(row.settledX, row.settledY, 0.5);
+              landed = true;
+            }
+            body.setPosition(bot.getPosition());
+            return body.captureSnapshot(options);
+          },
+          actions: {
+            ...body.actions,
+            walkWaypoints(request) {
+              firstWaypoints.push(request.waypoints[0]!.x);
+              return adapter.actions.walkWaypoints(request);
+            },
+          },
+        },
+        spatial: {
+          ...harness.memory,
+          searchRouteCandidate(request) {
+            searchStarts.push([request.body.feet.x, request.body.feet.y]);
+            return harness.memory.searchRouteCandidate(request);
+          },
+          verifyRouteTransition(request) {
+            verified = true;
+            return harness.memory.verifyRouteTransition(request);
+          },
+        },
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.name,
+        target: row.target,
+        arrival: row.settledY === 60
+          ? { kind: "near", radius: 1, metric: "horizontal" }
+          : { kind: "exact" },
+        budget: { maxReplans: 1, maxActions: 1 },
+      });
+      assert.equal(result.status, "ARRIVED", result.summary);
+      assert.deepEqual(firstWaypoints, row.first);
+      assert.deepEqual(searchStarts, row.searches);
+      assert.equal(result.actions.some((action) => action.stopReason === "invalid_input"), false);
+      assert.equal(result.budget.used.replans, row.searches.length === 2 ? 1 : 0);
+      assert.equal(result.segments.length, row.first.length);
+      if (row.first.length === 0) {
+        assert.equal(result.budget.used.distance, 0);
+        assert.match(result.diagnostics.join("\n"), /already reached/);
+      } else {
+        assert.deepEqual(result.segments[0]?.from, { x: row.settledX, y: row.settledY, z: 0.5 });
+      }
+    });
+  }
+});
+
+test("travel_to bounds stale walk replans and honors cancellation before dispatch", async (t) => {
+  for (const row of [
+    { name: "a second stale window stops", maxSearchRuns: 4, cancelAt: 0,
+      searches: 2, landings: 2, status: "BLOCKED", reason: "stale_walk_window" },
+    { name: "the search budget is exhausted", maxSearchRuns: 1, cancelAt: 0,
+      searches: 1, landings: 1, status: "BUDGET_EXHAUSTED", reason: "maxSearchRuns" },
+    { name: "the last replan returns an invalidated candidate", maxSearchRuns: 4, cancelAt: 0, invalidateRetry: true,
+      searches: 2, landings: 1, status: "BUDGET_EXHAUSTED", reason: "maxReplans" },
+    { name: "cancelled while the retry settles", maxSearchRuns: 4, cancelAt: 2,
+      searches: 2, landings: 2, status: "CANCELLED", reason: "cancelled" },
+  ]) {
+    await t.test(row.name, async (t) => {
+      const { harness, body } = await setup();
+      t.after(() => harness.dispose());
+      const controller = new AbortController();
+      let searches = 0;
+      let landings = 0;
+      let driftPending = false;
+      const navigation = createMinecraftNavigation({
+        body: {
+          ...body,
+          captureSnapshot(options) {
+            if (driftPending) {
+              driftPending = false;
+              body.setPosition({ ...body.position, x: body.position.x - 1.15 });
+              landings += 1;
+              if (landings === row.cancelAt) controller.abort();
+            }
+            return body.captureSnapshot(options);
+          },
+        },
+        spatial: {
+          ...harness.memory,
+          async searchRouteCandidate(request) {
+            searches += 1;
+            const candidate = await harness.memory.searchRouteCandidate(request);
+            return row.invalidateRetry && searches === 2 ? { ...candidate, status: "INVALIDATED" } : candidate;
+          },
+          verifyRouteTransition(request) {
+            driftPending = true;
+            return harness.memory.verifyRouteTransition(request);
+          },
+        },
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.name,
+        target: { kind: "cell", position: { x: 4, y: 64, z: 0 } },
+        budget: { maxReplans: 1, maxSearchRuns: row.maxSearchRuns },
+        signal: controller.signal,
+      });
+      assert.equal(result.status, row.status, result.summary);
+      assert.equal(result.stopReason, row.reason);
+      assert.equal(searches, row.searches);
+      assert.equal(landings, row.landings);
+      assert.equal(result.budget.used.replans, row.searches - 1);
+      assert.equal(body.calls.walkWaypoints, 0);
+      assert.deepEqual(result.segments, []);
+    });
+  }
+});
+
+test("rolling windows respect the remaining distance from the settled stance", async (t) => {
+  for (const row of [
+    { name: "longer first leg", x: -0.4, first: 1.5, end: 11.5, walked: 11.9 },
+    { name: "first waypoint already reached", x: 1.52, first: 2.5, end: 13.5, walked: 11.98 },
+  ]) {
+    await t.test(row.name, async (t) => {
+      const { harness, body } = await setup();
+      t.after(() => harness.dispose());
+      let drifted = false;
+      const checkedFromLanding: number[] = [];
+      const navigation = createMinecraftNavigation({
+        body,
+        spatial: {
+          ...harness.memory,
+          verifyRouteTransition(request) {
+            if (request.from.x === row.x) checkedFromLanding.push(request.to.x);
+            if (!drifted) {
+              body.setPosition({ ...body.position, x: row.x });
+              drifted = true;
+            }
+            return harness.memory.verifyRouteTransition(request);
+          },
+        },
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.name,
+        target: { kind: "cell", position: { x: 20, y: 64, z: 0 } },
+        budget: { maxDistance: 12 },
+      });
+      assert.equal(result.stopReason, "maxDistance", result.summary);
+      assert.equal(body.calls.rolledWindows, 1);
+      assert.equal(result.lastPosition?.x, row.end);
+      assert.equal(result.budget.used.distance, row.walked);
+      assert.deepEqual(checkedFromLanding, [row.first]);
+    });
+  }
+});
+
+test("rolling windows stop before an invalid extension and replan from the reached endpoint", async (t) => {
+  for (const [label, dx] of [["short leg", 0.02], ["long leg", 2.15]] as const) {
+    await t.test(label, async (t) => {
+      const { harness, body } = await setup();
+      t.after(() => harness.dispose());
+      const starts: number[] = [];
+      const navigation = createMinecraftNavigation({
+        body,
+        spatial: {
+          ...harness.memory,
+          async searchRouteCandidate(request) {
+            starts.push(request.body.feet.x);
+            const route = await harness.memory.searchRouteCandidate(request);
+            if (starts.length > 1) return route;
+            const next = route.transitions[8]!;
+            return { ...route, transitions: [
+              ...route.transitions.slice(0, 8),
+              { ...next, to: { ...next.to, x: next.from.x + dx } },
+            ] };
+          },
+        },
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.travelTo({
+        delegationId: label,
+        target: { kind: "cell", position: { x: 10, y: 64, z: 0 } },
+      });
+      assert.equal(result.status, "ARRIVED", result.summary);
+      assert.equal(body.calls.windowProviders, 1);
+      assert.equal(body.calls.rolledWindows, 0);
+      assert.deepEqual(starts, [0.5, 8.5]);
+      assert.equal(result.budget.used.replans, 1);
+    });
   }
 });
 
