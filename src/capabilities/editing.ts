@@ -585,6 +585,62 @@ export async function excavate(
     let activeFloorBlock =
       request.floorBlock === undefined ? undefined : { ...request.floorBlock };
 
+    const startCenterX = startCell.x + 0.5;
+    const startCenterZ = startCell.z + 0.5;
+    const shiftedX = startCell.x !== rawCellX;
+    const shiftedZ = startCell.z !== rawCellZ;
+    const perpendicularOffset =
+      unit.x === 0 ? Math.abs(startCenterX - start.x) : Math.abs(startCenterZ - start.z);
+    if (
+      (perpendicularOffset > 0.15 || shiftedX || shiftedZ) &&
+      booleanValue(before, "self.on_ground") !== false &&
+      typeof deps.body.actions.walkWaypoints === "function"
+    ) {
+      const [supportFact, feetFact, headFact] = deps.body.readBlocks([
+        { ...startCell, y: startY - 1 },
+        startCell,
+        { ...startCell, y: startY + 1 },
+      ]).facts;
+      if (
+        supportFact !== undefined && isSupportBlock(supportFact) &&
+        feetFact !== undefined && isPassableBlock(feetFact) &&
+        headFact !== undefined && isPassableBlock(headFact)
+      ) {
+        const blockedBeforeAlign = dispatchBlocker(context, request.signal, undefined, false);
+        if (blockedBeforeAlign !== null) {
+          return finish(
+            blockedBeforeAlign.status,
+            blockedBeforeAlign.stopReason,
+            "excavate stopped before centering the starting stance",
+            { startCell, planned: length, lastBlock },
+            blockedBeforeAlign.status === "cancelled" ? before : null
+          );
+        }
+        const alignReceipt = await deps.body.actions.walkWaypoints({
+          waypoints: [{
+            x: unit.x === 0 || shiftedX ? startCenterX : start.x,
+            y: start.y,
+            z: unit.z === 0 || shiftedZ ? startCenterZ : start.z,
+          }],
+          maxDurationMs: 1_500,
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(alignReceipt));
+        const mappedAlign = mapActionReceiptStatus(alignReceipt);
+        if (mappedAlign.status === "cancelled" || mappedAlign.status === "unknown") {
+          return finish(
+            mappedAlign.status,
+            mappedAlign.stopReason,
+            `excavate stopped while centering the starting stance: ${alignReceipt.summary}`,
+            { startCell, planned: length, lastBlock },
+            mappedAlign.status === "cancelled" ? deps.body.captureSnapshot() : null
+          );
+        }
+        stepSnapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+      }
+    }
+    const preDigMovementActions = actions.length;
+
     for (let step = 1; step <= length; step += 1) {
       if (request.signal?.aborted) {
         await flushSpatial();
@@ -1122,6 +1178,10 @@ export async function excavate(
         displacedTool = undefined;
         cells.push(target.position);
         minedThisStep.push(target.position);
+        // Queue each confirmed edit before a later dig, support check, or advance can stop the step.
+        if (deps.spatial !== undefined) {
+          spatialCells.push(target.position);
+        }
         if (
           pendingUndercut !== null &&
           target.position.x === pendingUndercut.supportCell.x &&
@@ -1155,7 +1215,7 @@ export async function excavate(
           lastBlock = lowerFact.block;
           if (lowerFact.block !== null && LIQUID_BLOCKS.has(lowerFact.block)) {
             if (deps.spatial !== undefined) {
-              spatialCells.push(...minedThisStep, lowerPos);
+              spatialCells.push(lowerPos);
             }
             await flushSpatial();
             const stopSnap = deps.body.captureSnapshot();
@@ -1222,9 +1282,6 @@ export async function excavate(
       // Clear occluding blocks while standing on the current support, then
       // place and verify the delegated floor before advancing.
       if (needsFloorPlacement && activeFloorBlock !== undefined) {
-        if (deps.spatial !== undefined) {
-          spatialCells.push(...minedThisStep);
-        }
         const blockedBeforeFloor = dispatchBlocker(
           context,
           request.signal,
@@ -1279,7 +1336,7 @@ export async function excavate(
           !request.signal?.aborted &&
           retreatDir !== undefined &&
           deps.body.actions.moveStep !== undefined &&
-          actions.length + 2 <= maxActions
+          actions.length - preDigMovementActions + 2 <= maxActions
         ) {
           const beforeBackoff = dispatchBlocker(context, request.signal, undefined, true);
           if (beforeBackoff !== null) {
@@ -1365,16 +1422,17 @@ export async function excavate(
         }
       }
 
-      // Queue freshly excavated (or traversed) cells plus ceiling and prior-step
-      // support for a single batched spatial ingest on exit so dig -> walk ->
-      // travel_to never hits unobserved support-surface gaps.
+      // Sample both ends of the transition, including the prior cell's
+      // headroom and crown for a return step or drop.
       if (deps.spatial !== undefined) {
         spatialCells.push(
           ...columnCells,
           ceiling,
           support,
           prevCell,
-          { x: prevCell.x, y: prevCell.y - 1, z: prevCell.z }
+          { ...prevCell, y: prevCell.y - 1 },
+          { ...prevCell, y: prevCell.y + 1 },
+          { ...prevCell, y: prevCell.y + 2 }
         );
       }
 

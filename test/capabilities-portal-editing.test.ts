@@ -872,6 +872,14 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
       calls: [...mined, place, retreat, place, "walk:1.5"],
     },
     {
+      name: "pre-dig alignment leaves enough budget for the delegated floor retry",
+      status: "completed",
+      reason: null,
+      startZ: 0.18,
+      maxActions: 5,
+      calls: ["align", ...mined, place, retreat, place, "walk:1.5"],
+    },
+    {
       name: "cancellation after digging prevents placement",
       status: "cancelled",
       reason: "aborted",
@@ -902,7 +910,7 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
   ]) {
     await t.test(scenario.name, async () => {
       const controller = new AbortController();
-      const start = { x: 0.5, y: 64, z: 0.5 };
+      const start = { x: 0.5, y: 64, z: scenario.startZ ?? 0.5 };
       const support = { x: 1, y: 63, z: 0 };
       const body = createCapabilityBody({
         position: start,
@@ -948,7 +956,7 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
           controller.abort();
           return { ...lastPlacement, actionType: "move_step", status: "cancelled", stopReason: "aborted" };
         }
-        body.setPosition({ ...start, x: 0.05 });
+        body.setPosition({ ...body.state.position, x: 0.05 });
         return {
           ...lastPlacement,
           actionType: "move_step",
@@ -959,6 +967,14 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
         };
       };
       body.actions.walkWaypoints = async (request) => {
+        if (request.maxDurationMs === 1_500) {
+          const target = { ...start, z: 0.5 };
+          assert.deepEqual(request.waypoints, [target]);
+          const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+          body.calls.push("align");
+          body.setPosition(target);
+          return { ...movementReceipt, actionType: "walk_waypoints" };
+        }
         assert.ok(lastPlacement);
         assert.equal(body.readBlocks([support]).facts[0]?.block, "cobblestone");
         const target = request.waypoints.at(-1);
@@ -981,8 +997,8 @@ test("excavate verifies deferred floor placement before advancing", async (t) =>
       assert.equal(result.stopReason, scenario.reason, result.summary);
       assert.equal(result.residual, scenario.status === "completed" ? 0 : 1);
       assert.deepEqual(result.cells, [{ x: 1, y: 65, z: 0 }, { x: 1, y: 64, z: 0 }]);
-      assert.deepEqual(body.calls.filter((call) => /^(mine|place|move|walk):/.test(call)), scenario.calls);
-      assert.deepEqual(body.state.position, { ...start, x: scenario.status === "completed" ? 1.5 : start.x });
+      assert.deepEqual(body.calls.filter((call) => call !== "look"), scenario.calls);
+      assert.deepEqual(body.state.position, scenario.status === "completed" ? { x: 1.5, y: 64, z: 0.5 } : start);
       if (scenario.reason === "support_face_not_visible") {
         assert.match(result.summary, /blocking cells were cleared first/);
         assert.match(result.summary, /\(1,63,0\) still has no physically visible clickable support face/);
@@ -1102,6 +1118,111 @@ test("excavate stops immediately with exposed_fluid before advancing when mining
         entry.expectReplaceableNote,
         result.summary
       );
+    });
+  }
+});
+
+test("excavate centers a descending staircase entrance and ingests observed voxel evidence", async (t) => {
+  const center = { x: 0.5, y: 64, z: 0.5 };
+  const landing = { x: 0.5, y: 63, z: 1.5 };
+  const mined = ["mine:0,65,1", "mine:0,64,1", "mine:0,63,1"];
+  for (const scenario of [
+    { name: "off-center stance aligns before mining with a three-edit budget", x: 0.18, calls: ["align", ...mined, "advance"] },
+    { name: "centered stance advances after mining without aligning", x: 0.5, calls: [...mined, "advance"] },
+    { name: "a straddled stance aligns over its observed supporting cell", x: -0.18, calls: ["align", ...mined, "advance"] },
+    { name: "an aborted request cannot dispatch alignment", x: 0.18, aborted: true, reason: "aborted", status: "cancelled", calls: [] },
+    { name: "cancelled alignment prevents digging", x: 0.18, alignment: "cancelled", reason: "aborted", status: "cancelled", calls: ["align"] },
+    { name: "unconfirmed alignment prevents digging", x: 0.18, alignment: "unknown", reason: "effect_unknown", status: "unknown", calls: ["align"] },
+    { name: "budget stop still ingests the first mined cell", x: 0.5, maxActions: 1, reason: "action_budget", status: "partial", calls: mined.slice(0, 1) },
+    { name: "revealed missing support still ingests both mined headroom cells", x: 0.5, missingSupport: true, reason: "support_missing", status: "partial", calls: mined.slice(0, 2) },
+    { name: "failed advance still ingests the cleared column", x: 0.5, failAdvance: true, reason: "advance_off_target", status: "partial", calls: [...mined, "advance"] },
+  ] as const) {
+    await t.test(scenario.name, async () => {
+      const controller = new AbortController();
+      const body = createCapabilityBody({
+        position: { ...center, x: scenario.x },
+        heldItem: { name: "iron_pickaxe", count: 1 },
+        blockAt: (x, y, z) => {
+          if (x === 0 && z === 0 && y >= 64 && y <= 66) return "air";
+          if (x === -1 && z === 0 && y === 63) return "air";
+          if ("missingSupport" in scenario && x === 0 && y === 62 && z === 1) return "air";
+          return "stone";
+        },
+      });
+      const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+      const captureSnapshot = body.captureSnapshot;
+      const sampleKey = ({ x, y, z }: { x: number; y: number; z: number }) => `${x},${y},${z}`;
+      const samples = new WeakMap<
+        ReturnType<typeof captureSnapshot>,
+        ReturnType<typeof body.readBlocks>["facts"]
+      >();
+      body.captureSnapshot = (options) => {
+        const snapshot = captureSnapshot(options);
+        if (options?.sampleCells !== undefined) {
+          samples.set(snapshot, body.readBlocks(options.sampleCells).facts);
+        }
+        return snapshot;
+      };
+      const ingested = new Map<string, string | null>();
+      const service = createMinecraftCapabilities({
+        body,
+        worldGeneration: "generation-1",
+        spatial: {
+          async ingestSnapshot(snapshot) {
+            for (const fact of samples.get(snapshot) ?? []) {
+              if (fact.status === "observed") ingested.set(sampleKey(fact.position), fact.block);
+            }
+            return { ok: true };
+          },
+        },
+      });
+      body.actions.walkWaypoints = async (request) => {
+        const aligning = request.maxDurationMs === 1_500;
+        const actionId = aligning ? "align" : "advance";
+        body.calls.push(actionId);
+        assert.equal(request.signal, controller.signal);
+        assert.deepEqual(request.waypoints, aligning ? [center] : [landing]);
+        const status = (aligning ? scenario.alignment : undefined) ?? "completed";
+        if (status === "completed" && !("failAdvance" in scenario)) {
+          body.setPosition(aligning ? center : landing);
+        }
+        return { ...movementReceipt, actionId, actionType: "walk_waypoints", status, effectsKnown: status !== "unknown" };
+      };
+      if ("aborted" in scenario) controller.abort();
+
+      const result = await service.excavate({
+        direction: "S",
+        mode: "stairs_down",
+        length: 1,
+        authorization: { edit: true, maxActions: scenario.maxActions ?? 3 },
+        signal: controller.signal,
+      });
+
+      assert.equal(result.status, "status" in scenario ? scenario.status : "completed", result.summary);
+      assert.equal(result.stopReason, "reason" in scenario ? scenario.reason : null, result.summary);
+      assert.deepEqual(result.startCell, { x: 0, y: 64, z: 0 });
+      assert.deepEqual(body.calls.filter((call) => call !== "look"), scenario.calls);
+      assert.deepEqual(
+        result.actions.filter((action) => action.actionType === "walk_waypoints").map((action) => action.actionId),
+        scenario.calls.filter((call) => call === "align" || call === "advance"),
+      );
+      if (scenario.calls.some((call) => call === "advance")) {
+        assert.deepEqual(
+          ["0,63,0", "0,64,0", "0,65,0", "0,66,0"].map((key) => ingested.get(key)),
+          ["stone", "air", "air", "air"],
+          "the entrance support, feet, head and crown reach spatial memory",
+        );
+      }
+      for (const call of scenario.calls.filter((call) => call.startsWith("mine:"))) {
+        const cell = call.slice("mine:".length);
+        assert.equal(ingested.get(cell), "air", `spatial memory receives the mined cell at ${cell}`);
+      }
+      if ("maxActions" in scenario) {
+        assert.equal(ingested.has("0,64,1"), false);
+      }
+      if ("missingSupport" in scenario) {
+        assert.equal(ingested.has("0,63,1"), false);
+      }
     });
   }
 });
