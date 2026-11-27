@@ -3658,9 +3658,11 @@ export function createMinecraftNavigation(
           assertDispatchAllowed(state, signal);
           const prefix = unconstrained.prefix;
           const progressThreshold = distance3d(feet, searchTarget) - 1;
+          const minPrefixY = Math.min(feet.y, searchTarget.y) - 0.5;
           progressingDescentPrefix =
             prefix !== null && !prefix.atStart &&
             prefix.transitions.length > 0 &&
+            prefix.endpoint.y >= minPrefixY &&
             prefix.distanceToTarget < progressThreshold &&
             distance3d(prefix.endpoint, searchTarget) < progressThreshold;
           if (unconstrained.status === "FOUND" || progressingDescentPrefix) {
@@ -3691,13 +3693,16 @@ export function createMinecraftNavigation(
           intent.kind === "travel" &&
           searchReturnedPrefix &&
           !progressingDescentPrefix &&
-          intent.target.position.y >= feet.y - 0.05 &&
           search.prefix !== null &&
-          search.prefix.endpoint.y < feet.y - 0.5
+          search.prefix.endpoint.y < Math.min(feet.y, intent.target.position.y) - 0.5
         ) {
           executableTransitions = [];
+          const reasonDetail =
+            intent.target.position.y >= feet.y - 0.05
+              ? `while target y=${round2(intent.target.position.y)} >= current y=${round2(feet.y)}`
+              : `below target y=${round2(intent.target.position.y)} (current y=${round2(feet.y)})`;
           state.diagnostics.push(
-            `skipped downward partial prefix to y=${round2(search.prefix.endpoint.y)} while target y=${round2(intent.target.position.y)} >= current y=${round2(feet.y)}`
+            `skipped downward partial prefix to y=${round2(search.prefix.endpoint.y)} ${reasonDetail}`
           );
         }
         if (executableTransitions.length === 0) {
@@ -3833,9 +3838,9 @@ export function createMinecraftNavigation(
                   : anchoredSearch.prefix?.transitions ?? [];
               const skipDownwardAnchored =
                 anchoredSearch.status !== "FOUND" &&
-                intent.target.position.y >= feet.y - 0.05 &&
                 anchoredSearch.prefix !== null &&
-                anchoredSearch.prefix.endpoint.y < feet.y - 0.5;
+                anchoredSearch.prefix.endpoint.y <
+                  Math.min(feet.y, intent.target.position.y) - 0.5;
               if (anchoredTransitions.length > 0 && !skipDownwardAnchored) {
                 search = anchoredSearch;
                 state.lastSearch = anchoredSearch;
@@ -4534,10 +4539,8 @@ export function createMinecraftNavigation(
               !centeredSearch.prefix.atStart &&
               centeredSearch.prefix.transitions.length > prevPrefixLen &&
               centeredSearch.prefix.distanceToTarget < prevBestDist - 0.75 &&
-              !(
-                intent.target.position.y >= feet.y - 0.05 &&
-                centeredSearch.prefix.endpoint.y < feet.y - 0.5
-              );
+              centeredSearch.prefix.endpoint.y >=
+                Math.min(feet.y, intent.target.position.y) - 0.5;
             if (centeredSearch.status === "FOUND" || centeredImprovesPrefix) {
               preVerifiedWalkToCenter = true;
               clearsBlocker = true;

@@ -1463,23 +1463,24 @@ test("travel and explore expose unexpected search errors in the summary and diag
   }
 });
 
-test("a descent-limit retry follows a downward prefix only when it closes more than one block of 3D distance", async () => {
+test("a descent-limit retry rejects downward-ending prefixes and only follows prefixes that climb back to the floor", async () => {
   const target = { x: 10.5, y: 66, z: 0.5 };
-  for (const { length, remaining, metric, follow } of [
-    { length: 2, remaining: 8.544, metric: "3d", follow: true },
-    { length: 1, remaining: 9.487, metric: "3d", follow: false },
-    { length: 1, remaining: 9, metric: "horizontal", follow: false },
+  for (const { label, length, endY, remaining, metric, follow } of [
+    { label: "climbs back up after dip (3d)", length: 2, endY: 64, remaining: 8.246, metric: "3d", follow: true },
+    { label: "ends below floor even when 3d distance shrinks", length: 2, endY: 63, remaining: 8.544, metric: "3d", follow: false },
+    { label: "insufficient 3d progress", length: 1, endY: 64, remaining: 9.22, metric: "3d", follow: false },
+    { label: "horizontal metric without 3d progress", length: 1, endY: 64, remaining: 9, metric: "horizontal", follow: false },
   ] as const) {
     const spatial = createScriptedSpatial();
-    const body = createFakeBody({ solid: (x, y) => y === (x < length ? 63 : 62) });
+    const body = createFakeBody({ solid: (x, y) => y === (x < length ? 63 : endY - 1) });
     spatial.setSearch(({ body: { feet }, minY }) => {
       const blocked = { ...searchStatus("NO_PATH_IN_MEMORY"), target, reason: "descent_limit" };
       if (minY !== undefined) return blocked;
-      const beforeDrop = { ...feet, x: length - 0.5 };
-      const endpoint = { ...feet, x: length + 0.5, y: 63 };
+      const beforeEnd = { ...feet, x: length - 0.5 };
+      const endpoint = { ...feet, x: length + 0.5, y: endY };
       const steps = [
-        ...(length === 2 ? [transition("walk", feet, beforeDrop)] : []),
-        transition("drop", beforeDrop, endpoint),
+        ...(length === 2 ? [transition("walk", feet, beforeEnd)] : []),
+        transition(endY < feet.y ? "drop" : "walk", beforeEnd, endpoint),
       ];
       return {
         ...blocked,
@@ -1492,13 +1493,67 @@ test("a descent-limit retry follows a downward prefix only when it closes more t
       };
     });
     const result = await navigationFor(body, spatial).travelTo({
-      delegationId: `upward-prefix-${length}-${metric}`,
+      delegationId: `upward-prefix-${label}`,
       target: { kind: "feet", position: target },
       arrival: { kind: "near", radius: 0.25, metric },
       budget: { maxSearchRuns: 2 },
     });
-    assert.equal(spatial.calls.search, 2, result.summary);
-    assert.deepEqual(result.lastPosition, follow ? { x: 2.5, y: 63, z: 0.5 } : { x: 0.5, y: 64, z: 0.5 }, result.summary);
+    assert.equal(spatial.calls.search, 2, `${label}: ${result.summary}`);
+    assert.deepEqual(
+      result.lastPosition,
+      follow ? { x: length + 0.5, y: endY, z: 0.5 } : { x: 0.5, y: 64, z: 0.5 },
+      `${label}: ${result.summary}`
+    );
+  }
+
+  // Mine-exit regression: exiting a mine shaft at y=67 toward a slightly lower
+  // surface target at y=65 must never walk back down the shaft (y=47) on a
+  // partial prefix, even though moving down-shaft toward the target shrinks 3D
+  // distance from 50.72 to 40.63. Same when starting on a hill (y=69) where
+  // minY is unconstrained.
+  for (const { label, startY, hitDescentLimit } of [
+    { label: "near-level surface target via descent_limit retry", startY: 67, hitDescentLimit: true },
+    { label: "hilltop exit to lower surface target with unconstrained search", startY: 69, hitDescentLimit: false },
+  ] as const) {
+    const start = { x: -68.5, y: startY, z: -91.5 };
+    const surfaceTarget = { x: -100, y: 65, z: -52 };
+    const shaftBottom = { x: -68.5, y: 47, z: -70.5 };
+    const spatial = createScriptedSpatial();
+    const body = createFakeBody({ position: start });
+    spatial.setSearch(({ body: { feet }, minY }) => {
+      if (hitDescentLimit && minY !== undefined) {
+        return { ...searchStatus("NO_PATH_IN_MEMORY"), target: surfaceTarget, reason: "descent_limit" };
+      }
+      const step = transition("drop", feet, shaftBottom);
+      return {
+        ...searchStatus("NO_PATH_IN_MEMORY"),
+        target: surfaceTarget,
+        prefix: {
+          atStart: false,
+          atTarget: false,
+          endpoint: shaftBottom,
+          transitions: [step],
+          points: [feet, shaftBottom],
+          distanceToTarget: 40.63,
+        },
+      };
+    });
+    const result = await navigationFor(body, spatial).travelTo({
+      delegationId: `mine-exit-no-reentry-${startY}`,
+      target: { kind: "feet", position: surfaceTarget },
+      arrival: { kind: "near", radius: 2.5, metric: "3d" },
+      budget: { maxSearchRuns: 2 },
+    });
+    assert.notEqual(result.status, "ARRIVED", `${label}: ${result.summary}`);
+    assert.equal(result.segments.length, 0, `${label}: must not descend back into shaft`);
+    assert.deepEqual(result.lastPosition, start, `${label}: ${result.summary}`);
+    if (!hitDescentLimit) {
+      assert.match(
+        result.diagnostics.join("\n"),
+        /skipped downward partial prefix to y=47 below target y=65 \(current y=69\)/,
+        label
+      );
+    }
   }
 });
 
