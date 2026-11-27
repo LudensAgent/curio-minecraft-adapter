@@ -544,6 +544,31 @@ test("visited staircase footprints expose upper shaft entry in extent summary an
     spatialDeepest.summary,
     /\(-126,-61,-116\) y=-61 h=66\.9m entry=@\(-93,63,-54\)\(8m\) \[dry_solid\] \(prior_session\)/
   );
+
+  // 3. Buried shallow cave (-110, 60, -56) and underground shaft steps (-94, 60, -54), (-96, 64, -51)
+  // beneath higher visited hillside ground (y=72) and separated by >7m rock wall from the deep shaft
+  // are neither bridged nor selected as surface mouths; instead the true surface collar (-101, 72, -46)
+  // is reported without climbing onto the y=78 roof above it.
+  const hillySurface: MinecraftFootprintFact[] = [
+    { dimension: "overworld", position: { x: -102, y: 64, z: -48 }, visitedAt: 100, stale: true, fromPriorSession: true },
+    { dimension: "overworld", position: { x: -109, y: 72, z: -56 }, visitedAt: 110, stale: false, fromPriorSession: false },
+    { dimension: "overworld", position: { x: -94, y: 72, z: -54 }, visitedAt: 111, stale: false, fromPriorSession: false },
+    { dimension: "overworld", position: { x: -96, y: 72, z: -51 }, visitedAt: 112, stale: false, fromPriorSession: false },
+    // Buried shallow dead-end pit beneath y=72 hill (8+ blocks away from real shaft)
+    { dimension: "overworld", position: { x: -110, y: 60, z: -56 }, visitedAt: 120, stale: false, fromPriorSession: false },
+    { dimension: "overworld", position: { x: -110, y: 52, z: -52 }, visitedAt: 121, stale: false, fromPriorSession: false },
+    // True shaft climbing from (-94,60,-54) up to surface collar (-101,72,-46) (3 steps of 4y)
+    { dimension: "overworld", position: { x: -96, y: 64, z: -51 }, visitedAt: 196, stale: true, fromPriorSession: true },
+    { dimension: "overworld", position: { x: -99, y: 68, z: -48 }, visitedAt: 197, stale: true, fromPriorSession: true },
+    { dimension: "overworld", position: { x: -101, y: 72, z: -46 }, visitedAt: 198, stale: true, fromPriorSession: true },
+    // Roof visit above collar — BFS must stop at ground collar (-101,72,-46) rather than climbing onto roof
+    { dimension: "overworld", position: { x: -101, y: 78, z: -46 }, visitedAt: 199, stale: false, fromPriorSession: false },
+    ...stairSteps,
+    bottom,
+  ];
+  const hillyExtent = summarizeVisitedExtent(hillySurface, { dimension: "overworld" });
+  assert.ok(hillyExtent?.deepestEntry !== undefined);
+  assert.deepEqual(hillyExtent.deepestEntry.position, { x: -101, y: 72, z: -46 });
 });
 
 test("formatSpatialMemoryFreshnessNote distinguishes routable restored voxel corridors from strict stale mode", () => {

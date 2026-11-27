@@ -22,7 +22,15 @@ import {
   extendNavigationLimits,
   resolveNavigationLimits,
 } from "../src/navigation/budget.ts";
+import { VoxelMap } from "curio-minecraft-3d-memory";
 import { landingReached } from "../src/navigation/coordinates.ts";
+import { createMinecraftNavigationRules } from "../src/navigation/rules.ts";
+import {
+  createTimeBudgetPrefixTracker,
+  searchRouteCandidate,
+} from "../src/spatial/navigation.ts";
+import type { SpatialReadRuntime } from "../src/spatial/read.ts";
+import { MINECRAFT_SPATIAL_PROVIDER_ID } from "../src/spatial/types.ts";
 import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
 
 function snapshot(
@@ -374,4 +382,423 @@ test("a step/drop/jump landing tolerates one near cell but not a far one", () =>
   assert.equal(landingReached({ x: 1.5, y: 65.4, z: 0.5 }, expected), true);
   assert.equal(landingReached({ x: 2.5, y: 65, z: 0.5 }, expected), false);
   assert.equal(landingReached({ x: 1.5, y: 66, z: 0.5 }, expected), false);
+});
+
+test("createTimeBudgetPrefixTracker reconstructs shortest closest-to-target prefix on time-slice exhaustion", () => {
+  const start = { x: -108.5, y: 52, z: -48.5 };
+  const target = { x: -110.5, y: -59, z: -32.5 };
+  const tracker = createTimeBudgetPrefixTracker({
+    start,
+    target,
+    arrival: { kind: "near", radius: 2, coordinates: "cell" },
+    goalMetric: "3d",
+  });
+  assert.equal(tracker.build(), undefined, "no moves recorded yields undefined");
+
+  // Ignore incomplete or disconnected edges
+  tracker.recordEdge({ to: { x: -108.5, y: 51, z: -47.5 } }, 0);
+  tracker.recordEdge({ kind: "walk", from: { x: 99, y: 52, z: 99 }, to: { x: 100, y: 52, z: 99 } }, 0);
+  tracker.recordEdge({ kind: "walk", from: start, to: { x: -107.5, y: 52, z: -48.5 }, baseCost: Number.NaN }, 0);
+  assert.equal(tracker.build(), undefined);
+
+  // Record a detour first, then a shorter staircase descending toward target down to y=49
+  const detour = { x: -109.5, y: 52, z: -48.5 };
+  const p1 = { x: -108.5, y: 51, z: -47.5 };
+  const p2 = { x: -108.5, y: 50, z: -46.5 };
+  const p3 = { x: -108.5, y: 49, z: -45.5 };
+  tracker.recordEdge({ kind: "walk", from: start, to: detour, baseCost: 1 }, 0);
+  tracker.recordEdge({ kind: "drop", from: detour, to: p1, baseCost: 5 }, 0);
+  // Shorter direct edge to p1 replaces parent of p1 (`closest === prev`)
+  tracker.recordEdge({ kind: "drop", from: start, to: p1, baseCost: 3 }, 0);
+  tracker.recordEdge({ kind: "drop", from: p1, to: p2, baseCost: 3 }, 0);
+  // Equal-metric sibling at same cell distance (|dx|=2 from target x=-110.5) with lower path cost g
+  const p2FasterEqualMetric = { x: -112.5, y: 50, z: -46.5 };
+  tracker.recordEdge({ kind: "drop", from: start, to: p2FasterEqualMetric, baseCost: 4 }, 0);
+  assert.deepEqual(tracker.build()?.endpoint, p2FasterEqualMetric, "equal-metric lower-g replaces closest");
+
+  tracker.recordEdge({ kind: "drop", from: p1, to: p2, baseCost: 10 }, 12); // worse duplicate ignored
+  tracker.recordEdge({ kind: "drop", from: p2, to: p3, baseCost: 3 }, 0);
+
+  const built = tracker.build();
+  assert.ok(built !== undefined);
+  assert.equal(built.atStart, false);
+  assert.equal(built.atTarget, false);
+  assert.deepEqual(built.endpoint, p3);
+  assert.equal(built.transitions.length, 3);
+  assert.deepEqual(
+    built.transitions.map((t) => t.to),
+    [p1, p2, p3]
+  );
+
+  tracker.reset();
+  assert.equal(tracker.build(), undefined, "reset clears prior run edges");
+
+  // Exact horizontal arrival, default near radius, maxNodes, and maxRoutePoints caps
+  const exactHorizontalHit = createTimeBudgetPrefixTracker({
+    start: { x: 0.5, y: 64, z: 0.5 },
+    target: { x: 1.5, y: 20, z: 0.5 },
+    arrival: { kind: "exact" },
+    goalMetric: "horizontal",
+  });
+  exactHorizontalHit.recordEdge({ kind: "walk", from: { x: 0.5, y: 64, z: 0.5 }, to: { x: 1.5, y: 64, z: 0.5 } });
+  assert.equal(exactHorizontalHit.build()?.atTarget, true);
+
+  const exactTracker = createTimeBudgetPrefixTracker({
+    start: { x: 0.5, y: 64, z: 0.5 },
+    target: { x: 2.5, y: 64, z: 0.5 },
+    arrival: { kind: "exact" },
+    goalMetric: "3d",
+    maxRoutePoints: 2,
+    maxNodes: 3,
+  });
+  exactTracker.recordEdge({ kind: "walk", from: { x: 0.5, y: 64, z: 0.5 }, to: { x: 1.5, y: 64, z: 0.5 } });
+  const oneStep = exactTracker.build();
+  assert.equal(oneStep?.atTarget, false);
+  exactTracker.recordEdge({ kind: "walk", from: { x: 1.5, y: 64, z: 0.5 }, to: { x: 2.5, y: 64, z: 0.5 } });
+  assert.equal(exactTracker.build(), undefined, "chain exceeding maxRoutePoints returns undefined");
+
+  const defaultNear = createTimeBudgetPrefixTracker({
+    start: { x: 0.5, y: 64, z: 0.5 },
+    target: { x: 3.5, y: 64, z: 0.5 },
+    arrival: { kind: "near" },
+    goalMetric: "3d",
+    maxNodes: 2,
+  });
+  defaultNear.recordEdge({ kind: "walk", from: { x: 0.5, y: 64, z: 0.5 }, to: { x: 1.5, y: 64, z: 0.5 } });
+  defaultNear.recordEdge({ kind: "walk", from: { x: 1.5, y: 64, z: 0.5 }, to: { x: 2.5, y: 64, z: 0.5 } });
+  const capped = defaultNear.build();
+  assert.deepEqual(capped?.endpoint, { x: 1.5, y: 64, z: 0.5 }, "maxNodes bounds newly inserted nodes");
+  assert.equal(capped?.atTarget, true, "endpoint within default radius=2 marks atTarget=true");
+});
+
+test("searchRouteCandidate retains gated prefix on time-slice BUDGET_EXHAUSTED and suppresses prefix on reads budget", async () => {
+  const map = new VoxelMap("unit-world", {
+    now: () => NAVIGATION_NOW,
+    validityWindowMs: 60_000,
+  });
+  let seq = 0;
+  for (let x = -1; x <= 8; x += 1) {
+    for (let z = -1; z <= 1; z += 1) {
+      for (let y = 62; y <= 67; y += 1) {
+        seq += 1;
+        map.observe({
+          worldId: "unit-world",
+          dim: "overworld",
+          pos: { x, y, z },
+          state: { name: y <= 63 ? "stone" : "air", properties: {} },
+          stateComplete: true,
+          evidence: "seen",
+          source: "vision",
+          observedAt: NAVIGATION_NOW,
+          sessionId: "unit-session",
+          sequence: seq,
+        });
+      }
+    }
+  }
+  const runtime: SpatialReadRuntime = {
+    map,
+    manager: null,
+    releasePins: () => {},
+    maxPrepareBatchSections: 16,
+    config: {
+      databasePath: "memory://unit-world",
+      world: {
+        worldId: "unit-world",
+        generation: "gen-1",
+        adapterWorldIdentity: "unit:world",
+      },
+      backendWorldId: "unit-world",
+      gameVersion: "1.20.4",
+      providerId: MINECRAFT_SPATIAL_PROVIDER_ID,
+      residency: undefined,
+      timeoutMs: 5_000,
+      staleRestoredEvidence: true,
+    },
+    sourceEpoch: 1,
+    sessionId: "unit-session",
+    staleRestoredEvidence: true,
+  };
+  const rules = createMinecraftNavigationRules();
+
+  // Advance clock past maxSearchMs once x >= 3.5 is evaluated so backend skips buildPrefix (`clock() >= deadline`).
+  let fakeClock = NAVIGATION_NOW;
+  const timeSliced = await searchRouteCandidate(runtime, {
+    dim: "overworld",
+    body: {
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      width: 0.6,
+      height: 1.8,
+      pose: "standing",
+    },
+    target: { x: 7.5, y: 64, z: 0.5 },
+    arrival: { kind: "exact" },
+    rules,
+    budget: { maxSearchMs: 500 },
+    clock: () => {
+      fakeClock += 4;
+      return fakeClock;
+    },
+  });
+  assert.equal(timeSliced.status, "BUDGET_EXHAUSTED");
+  assert.equal(timeSliced.budget, "time");
+  assert.ok(timeSliced.prefix !== null, "time-sliced search must retain verified prefix");
+  assert.equal(timeSliced.prefix.atStart, false);
+  assert.ok(timeSliced.prefix.transitions.length >= 1);
+  assert.ok(timeSliced.prefix.endpoint.x > 0.5);
+
+  // Surface-read budget exhaustion must still return prefix: null.
+  const readExhausted = await searchRouteCandidate(runtime, {
+    dim: "overworld",
+    body: {
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      width: 0.6,
+      height: 1.8,
+      pose: "standing",
+    },
+    target: { x: 7.5, y: 64, z: 0.5 },
+    arrival: { kind: "exact" },
+    rules,
+    budget: { maxSurfaceReads: 2 },
+    clock: () => NAVIGATION_NOW,
+  });
+  assert.equal(readExhausted.status, "BUDGET_EXHAUSTED");
+  assert.equal(readExhausted.budget, "reads");
+  assert.equal(readExhausted.prefix, null);
+
+  // Negative 1: remembered evidenceMode never publishes a prefix even on time-slice exhaustion.
+  let rememberedClock = NAVIGATION_NOW;
+  const rememberedSliced = await searchRouteCandidate(runtime, {
+    dim: "overworld",
+    body: {
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      width: 0.6,
+      height: 1.8,
+      pose: "standing",
+    },
+    target: { x: 7.5, y: 64, z: 0.5 },
+    arrival: { kind: "exact" },
+    evidenceMode: "remembered",
+    rules,
+    budget: { maxSearchMs: 500 },
+    clock: () => {
+      rememberedClock += 4;
+      return rememberedClock;
+    },
+  });
+  assert.equal(rememberedSliced.status, "BUDGET_EXHAUSTED");
+  assert.equal(rememberedSliced.prefix, null);
+
+  // Negative 2: aborting request.signal after edges were recorded yields CANCELLED with prefix: null.
+  const abortController = new AbortController();
+  let abortClock = NAVIGATION_NOW;
+  const cancelled = await searchRouteCandidate(runtime, {
+    dim: "overworld",
+    body: {
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      width: 0.6,
+      height: 1.8,
+      pose: "standing",
+    },
+    target: { x: 7.5, y: 64, z: 0.5 },
+    arrival: { kind: "exact" },
+    rules,
+    signal: abortController.signal,
+    budget: { maxSearchMs: 2_000 },
+    clock: () => {
+      abortClock += 4;
+      if (abortClock > NAVIGATION_NOW + 300) abortController.abort();
+      return abortClock;
+    },
+  });
+  assert.equal(cancelled.status, "CANCELLED");
+  assert.equal(cancelled.prefix, null);
+
+  // Negative 3: concurrent map mutation during search yields INVALIDATED with prefix: null.
+  let mutateClock = NAVIGATION_NOW;
+  let mutatedOnce = false;
+  const invalidated = await searchRouteCandidate(runtime, {
+    dim: "overworld",
+    body: {
+      feet: { x: 0.5, y: 64, z: 0.5 },
+      width: 0.6,
+      height: 1.8,
+      pose: "standing",
+    },
+    target: { x: 7.5, y: 64, z: 0.5 },
+    arrival: { kind: "exact" },
+    rules,
+    budget: { maxSearchMs: 2_000 },
+    clock: () => {
+      mutateClock += 4;
+      if (!mutatedOnce && mutateClock > NAVIGATION_NOW + 300) {
+        mutatedOnce = true;
+        seq += 1;
+        map.observe({
+          worldId: "unit-world",
+          dim: "overworld",
+          pos: { x: 1, y: 64, z: 0 },
+          state: { name: "stone", properties: {} },
+          stateComplete: true,
+          evidence: "seen",
+          source: "vision",
+          observedAt: NAVIGATION_NOW + 1,
+          sessionId: "unit-session",
+          sequence: seq,
+        });
+      }
+      return mutateClock;
+    },
+  });
+  assert.equal(invalidated.status, "INVALIDATED");
+  assert.equal(invalidated.prefix, null);
+
+  // Negative 4: multi-run retry resets lastValidPrefix so run #1's prefix never leaks when run #2 exhausts reads or invalidates.
+  const retryMap = new VoxelMap("unit-world", {
+    manualResidency: true,
+    now: () => NAVIGATION_NOW,
+    validityWindowMs: 60_000,
+  });
+  const coldKey = { worldId: "unit-world", dim: "overworld", cx: 1, cz: 0, sy: 4 };
+  retryMap.installDirectorySummary(
+    { sections: 1, observedCells: 1, paletteEntries: 1, bytes: 64, maxSeq: 0 },
+    [coldKey]
+  );
+  let retrySeq = 0;
+  for (let x = 0; x <= 15; x += 1) {
+    for (let z = -1; z <= 1; z += 1) {
+      for (let y = 62; y <= 67; y += 1) {
+        retrySeq += 1;
+        retryMap.observe({
+          worldId: "unit-world",
+          dim: "overworld",
+          pos: { x, y, z },
+          state: { name: y <= 63 ? "stone" : "air", properties: {} },
+          stateComplete: true,
+          evidence: "seen",
+          source: "vision",
+          observedAt: NAVIGATION_NOW,
+          sessionId: "unit-session",
+          sequence: retrySeq,
+        });
+      }
+    }
+  }
+  let prepareCalls = 0;
+  const retryRuntime: SpatialReadRuntime = {
+    ...runtime,
+    map: retryMap,
+    manager: {
+      async prepare(batch: readonly typeof coldKey[]) {
+        prepareCalls += 1;
+        return {
+          status: "ok" as const,
+          prepared: [...batch],
+          alreadyResident: [],
+          noRecord: [],
+          notReady: [],
+          evicted: [],
+          lease: { token: "lease-1", keys: [...batch] },
+        };
+      },
+    } as unknown as NonNullable<SpatialReadRuntime["manager"]>,
+  };
+  let retryMutated = false;
+  let retryClock = NAVIGATION_NOW;
+  let run2Ticks = 0;
+  const retriedInvalidated = await searchRouteCandidate(retryRuntime, {
+    dim: "overworld",
+    body: {
+      feet: { x: 13.5, y: 64, z: 0.5 },
+      width: 0.6,
+      height: 1.8,
+      pose: "standing",
+    },
+    target: { x: 17.5, y: 64, z: 0.5 },
+    arrival: { kind: "exact" },
+    rules,
+    budget: { maxSearchMs: 2_000 },
+    clock: () => {
+      retryClock += 1;
+      if (prepareCalls === 1) run2Ticks += 1;
+      if (run2Ticks === 30 && !retryMutated) {
+        retryMutated = true;
+        retrySeq += 1;
+        retryMap.observe({
+          worldId: "unit-world",
+          dim: "overworld",
+          pos: { x: 14, y: 64, z: 0 },
+          state: { name: "stone", properties: {} },
+          stateComplete: true,
+          evidence: "seen",
+          source: "vision",
+          observedAt: NAVIGATION_NOW + 1,
+          sessionId: "unit-session",
+          sequence: retrySeq,
+        });
+      }
+      return retryClock;
+    },
+  });
+  assert.equal(retriedInvalidated.searches, 2);
+  assert.equal(retriedInvalidated.status, "INVALIDATED");
+  assert.equal(retriedInvalidated.prefix, null, "run #1 prefix must not leak after run #2 invalidation");
+
+  // Negative 5: when run #1 records a valid prefix and run #2 immediately hits deadline before expanding any edge,
+  // run #2's BUDGET_EXHAUSTED must not leak run #1's stale pre-prepare prefix.
+  retrySeq += 1;
+  retryMap.observe({
+    worldId: "unit-world",
+    dim: "overworld",
+    pos: { x: 14, y: 64, z: 0 },
+    state: { name: "air", properties: {} },
+    stateComplete: true,
+    evidence: "seen",
+    source: "vision",
+    observedAt: NAVIGATION_NOW + 2,
+    sessionId: "unit-session",
+    sequence: retrySeq,
+  });
+  let prepareCalls2 = 0;
+  let retryClock2 = NAVIGATION_NOW + 2;
+  const retriedTimeExhaustedAtZero = await searchRouteCandidate(
+    {
+      ...retryRuntime,
+      manager: {
+        async prepare(batch: readonly typeof coldKey[]) {
+          prepareCalls2 += 1;
+          return {
+            status: "ok" as const,
+            prepared: [...batch],
+            alreadyResident: [],
+            noRecord: [],
+            notReady: [],
+            evicted: [],
+            lease: { token: "lease-2", keys: [...batch] },
+          };
+        },
+      } as unknown as NonNullable<SpatialReadRuntime["manager"]>,
+    },
+    {
+      dim: "overworld",
+      body: {
+        feet: { x: 13.5, y: 64, z: 0.5 },
+        width: 0.6,
+        height: 1.8,
+        pose: "standing",
+      },
+      target: { x: 17.5, y: 64, z: 0.5 },
+      arrival: { kind: "exact" },
+      rules,
+      budget: { maxSearchMs: 1_000 },
+      clock: () => {
+        // Run #1 runs within maxSearchMs; as soon as run #2 starts (after prepareCalls2 === 1), jump past maxSearchMs.
+        retryClock2 += prepareCalls2 === 0 ? 1 : 1_500;
+        return retryClock2;
+      },
+    }
+  );
+  assert.equal(retriedTimeExhaustedAtZero.searches, 2);
+  assert.equal(retriedTimeExhaustedAtZero.status, "BUDGET_EXHAUSTED");
+  assert.equal(retriedTimeExhaustedAtZero.prefix, null, "run #1 prefix must be reset before run #2");
 });

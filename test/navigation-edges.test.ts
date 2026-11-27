@@ -4570,4 +4570,53 @@ test("per-search slice timeout maps to search_budget instead of false maxWallTim
     assert.equal(stopRes.status, "NO_PATH", stopRes.summary);
     assert.equal(centerWalkCalls, 1, "must not dispatch a second centering move from stale feet");
   });
+
+  await t.test("time-sliced BUDGET_EXHAUSTED search with retained prefix advances down deep staircase and arrives on next slice", async () => {
+    const body = createFakeBody({
+      position: { x: -108.5, y: 52, z: -48.5 },
+      solid: (_x, y, z) => y <= 51 - (z + 49),
+    });
+    const spatial = createScriptedSpatial();
+    let searchCalls = 0;
+    spatial.setSearch((req) => {
+      searchCalls += 1;
+      if (searchCalls === 1) {
+        const p1 = { x: -108.5, y: 51, z: -47.5 };
+        const p2 = { x: -108.5, y: 50, z: -46.5 };
+        return Object.freeze({
+          ...searchStatus("BUDGET_EXHAUSTED"),
+          from: { ...req.body.feet },
+          target: { ...req.target },
+          budget: "time" as const,
+          reason: "search stopped within its original cancellation or work budget",
+          prefix: Object.freeze({
+            endpoint: p2,
+            points: Object.freeze([{ ...req.body.feet }, p1, p2]),
+            transitions: Object.freeze([
+              transition("drop", req.body.feet, p1),
+              transition("drop", p1, p2),
+            ]),
+            distanceToTarget: Math.hypot(p2.x - req.target.x, p2.y - req.target.y, p2.z - req.target.z),
+            atTarget: false,
+            atStart: false,
+          }),
+        });
+      }
+      const p3 = { x: -108.5, y: 49, z: -45.5 };
+      return Object.freeze({
+        ...walkRoute(req.body.feet, 0, req.target),
+        points: Object.freeze([{ ...req.body.feet }, p3]),
+        transitions: Object.freeze([transition("drop", req.body.feet, p3)]),
+        cost: 3,
+      });
+    });
+    const res = await navigationFor(body, spatial).travelTo({
+      delegationId: "time-slice-prefix-descent",
+      target: { kind: "cell", position: { x: -109, y: 49, z: -46 } },
+      arrival: { kind: "near", radius: 1, metric: "3d" },
+    });
+    assert.equal(res.status, "ARRIVED", res.summary);
+    assert.equal(searchCalls, 2);
+    assert.equal(res.segments.length, 3);
+  });
 });

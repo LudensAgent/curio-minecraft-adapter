@@ -93,12 +93,16 @@ function compareRecentVisits(a: MinecraftFootprintFact, b: MinecraftFootprintFac
 
 const MIN_SHAFT_DEPTH = 16;
 const SHAFT_COLLAR_DROP = 8;
+const MAX_SHAFT_STEP_DISTANCE = 7.0;
+const SURFACE_MOUTH_ROOF_TOLERANCE = 3;
 
 /**
- * Resolves the nearest connected upper-level visited bucket (`y > ref.y - 8`)
- * for deep underground footprints (`y <= ref.y - 16`) in `O(B)` across all
- * 4x4x4 footprint buckets in the dimension. Pure objective geometry — never
- * selects targets or strategies.
+ * Resolves the nearest connected surface-level visited shaft mouth for deep
+ * underground footprints (`y <= ref.y - 16`) in `O(B)` across 4x4x4 footprint
+ * buckets. Prevents bridging across solid rock between separate shafts
+ * (`<= 7.0m` 3D stance step) and skips buried cells beneath higher visited
+ * surface ground (`y >= secondHighestNeighborColumnY - 3`, ignoring single-column
+ * tree/pillar outliers).
  */
 function createUpperEntryResolver(
   visited: readonly MinecraftFootprintFact[],
@@ -115,10 +119,16 @@ function createUpperEntryResolver(
     maxFact: MinecraftFootprintFact;
   };
   const byBucket = new Map<string, IndexedBucket>();
+  const exactColTop = new Map<string, number>();
   for (const fact of visited) {
     const bx = Math.floor(fact.position.x / BUCKET_SIZE);
     const by = Math.floor(fact.position.y / BUCKET_SIZE);
     const bz = Math.floor(fact.position.z / BUCKET_SIZE);
+    const ck = `${bx},${bz}`;
+    const prevTop = exactColTop.get(ck);
+    if (prevTop === undefined || fact.position.y > prevTop) {
+      exactColTop.set(ck, fact.position.y);
+    }
     const key = `${bx},${by},${bz}`;
     const prev = byBucket.get(key);
     if (prev === undefined) {
@@ -138,6 +148,44 @@ function createUpperEntryResolver(
       prev.maxFact = fact;
     }
   }
+  const localSurfaceTop = (bx: number, bz: number, fallbackY: number): number => {
+    let top1 = Number.NEGATIVE_INFINITY;
+    let top2 = Number.NEGATIVE_INFINITY;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dz = -1; dz <= 1; dz += 1) {
+        const y = exactColTop.get(`${bx + dx},${bz + dz}`);
+        if (y === undefined) continue;
+        if (y >= top1) {
+          top2 = top1;
+          top1 = y;
+        } else if (y > top2) {
+          top2 = y;
+        }
+      }
+    }
+    if (top2 !== Number.NEGATIVE_INFINITY) return top2;
+    if (top1 !== Number.NEGATIVE_INFINITY) return top1;
+    return fallbackY;
+  };
+  const isSurfaceMouth = (bucket: IndexedBucket, mouthFact: MinecraftFootprintFact): boolean => {
+    const localTop = localSurfaceTop(bucket.bx, bucket.bz, mouthFact.position.y);
+    return (
+      mouthFact.position.y > collarMaxY &&
+      mouthFact.position.y >= localTop - SURFACE_MOUTH_ROOF_TOLERANCE
+    );
+  };
+  const stepWithinShaft = (a: IndexedBucket, b: IndexedBucket): boolean => {
+    const aMin = a.minFact.position;
+    const aMax = a.maxFact.position;
+    const bMin = b.minFact.position;
+    const bMax = b.maxFact.position;
+    return (
+      Math.hypot(bMin.x - aMin.x, bMin.y - aMin.y, bMin.z - aMin.z) <= MAX_SHAFT_STEP_DISTANCE ||
+      Math.hypot(bMax.x - aMin.x, bMax.y - aMin.y, bMax.z - aMin.z) <= MAX_SHAFT_STEP_DISTANCE ||
+      Math.hypot(bMin.x - aMax.x, bMin.y - aMax.y, bMin.z - aMax.z) <= MAX_SHAFT_STEP_DISTANCE ||
+      Math.hypot(bMax.x - aMax.x, bMax.y - aMax.y, bMax.z - aMax.z) <= MAX_SHAFT_STEP_DISTANCE
+    );
+  };
   const cache = new Map<string, VisitedUpperEntry | null>();
   return (point: MinecraftBlockPosition): VisitedUpperEntry | undefined => {
     if (ref.y - point.y < MIN_SHAFT_DEPTH) return undefined;
@@ -146,7 +194,7 @@ function createUpperEntryResolver(
       return cache.get(startKey) ?? undefined;
     }
     const start = byBucket.get(startKey);
-    if (start === undefined || start.minFact.position.y > collarMaxY) {
+    if (start === undefined || isSurfaceMouth(start, start.minFact)) {
       cache.set(startKey, null);
       return undefined;
     }
@@ -172,7 +220,7 @@ function createUpperEntryResolver(
     };
     while (queue.length > 0) {
       const cur = queue.pop()!;
-      if (cur.maxFact.position.y > collarMaxY) {
+      if (isSurfaceMouth(cur, cur.maxFact)) {
         considerMouth(cur.maxFact);
       }
       for (let dx = -1; dx <= 1; dx += 1) {
@@ -182,11 +230,11 @@ function createUpperEntryResolver(
             const nk = `${cur.bx + dx},${cur.by + dy},${cur.bz + dz}`;
             const nb = byBucket.get(nk);
             if (nb === undefined || seen.has(nk)) continue;
+            if (!stepWithinShaft(cur, nb)) continue;
             seen.add(nk);
-            if (nb.maxFact.position.y > collarMaxY) {
+            if (isSurfaceMouth(nb, nb.maxFact)) {
               considerMouth(nb.maxFact);
-            }
-            if (nb.minFact.position.y <= collarMaxY) {
+            } else {
               componentKeys.push(nk);
               queue.push(nb);
             }

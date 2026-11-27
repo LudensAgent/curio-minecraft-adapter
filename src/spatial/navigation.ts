@@ -280,6 +280,176 @@ function mapBoundary(boundary: RawRouteBoundary): MinecraftRouteBoundary {
   });
 }
 
+export interface RawTrackedEdge {
+  readonly kind?: MinecraftRouteMovementKind;
+  readonly from?: MinecraftRouteVec3;
+  readonly to: MinecraftRouteVec3;
+  readonly baseCost?: number;
+  readonly hazards?: readonly {
+    readonly kind: string;
+    readonly pos: MinecraftRouteVec3;
+    readonly basis: "observed" | "derived";
+    readonly detail: string;
+  }[];
+}
+
+export interface RawTrackedPrefix {
+  readonly endpoint: MinecraftRouteVec3;
+  readonly points: readonly MinecraftRouteVec3[];
+  readonly transitions: readonly {
+    readonly kind: MinecraftRouteMovementKind;
+    readonly from: MinecraftRouteVec3;
+    readonly to: MinecraftRouteVec3;
+    readonly cost: number;
+    readonly hazards: readonly {
+      readonly kind: string;
+      readonly pos: MinecraftRouteVec3;
+      readonly basis: "observed" | "derived";
+      readonly detail: string;
+    }[];
+  }[];
+  readonly distanceToTarget: number;
+  readonly atTarget: boolean;
+  readonly atStart: boolean;
+}
+
+export interface TimeBudgetPrefixTracker {
+  reset(): void;
+  recordEdge(edge: RawTrackedEdge, extraCost?: number): void;
+  build(): RawTrackedPrefix | undefined;
+}
+
+/**
+ * Tracks relaxed open transitions observed by `edgePolicy` so a per-search
+ * wall-time slice stop (`BUDGET_EXHAUSTED`, `budget: "time"` — where the
+ * backend skips `buildPrefix` once `clock() >= deadline`) still retains the
+ * closest reached prefix for downstream live `evidenceGate` verification.
+ */
+export function createTimeBudgetPrefixTracker(options: {
+  readonly start: MinecraftRouteVec3;
+  readonly target: MinecraftRouteVec3;
+  readonly arrival: MinecraftRouteArrival;
+  readonly goalMetric: "3d" | "horizontal";
+  readonly maxRoutePoints?: number;
+  readonly maxNodes?: number;
+}): TimeBudgetPrefixTracker {
+  const { start, target, arrival, goalMetric } = options;
+  const maxRoutePoints = options.maxRoutePoints ?? 2048;
+  const maxNodes = options.maxNodes ?? 2048;
+  const nearRadius = arrival.kind === "near" ? (arrival.radius ?? 2) : 0;
+  const cellCoordinates =
+    arrival.kind === "near" && arrival.coordinates === "cell";
+  const coordDelta = (from: number, to: number): number =>
+    cellCoordinates ? Math.floor(from) - Math.floor(to) : from - to;
+  const targetDistance = (point: MinecraftRouteVec3): number =>
+    Math.hypot(
+      coordDelta(point.x, target.x),
+      goalMetric === "horizontal" ? 0 : coordDelta(point.y, target.y),
+      coordDelta(point.z, target.z)
+    );
+  const remainingMetric = (point: MinecraftRouteVec3): number =>
+    arrival.kind === "near"
+      ? Math.max(0, targetDistance(point) - nearRadius)
+      : targetDistance(point);
+  const reached = (point: MinecraftRouteVec3): boolean =>
+    arrival.kind === "exact"
+      ? Math.abs(point.x - target.x) <= 1e-9 &&
+        (goalMetric === "horizontal" || Math.abs(point.y - target.y) <= 1e-9) &&
+        Math.abs(point.z - target.z) <= 1e-9
+      : targetDistance(point) <= nearRadius + 1e-9;
+  const keyOf = (point: MinecraftRouteVec3): string =>
+    `${Math.round(point.x - start.x)},${point.y},${Math.round(point.z - start.z)}`;
+
+  type TrackedNode = {
+    readonly point: MinecraftRouteVec3;
+    readonly g: number;
+    readonly parent: TrackedNode | null;
+    readonly via: RawTrackedPrefix["transitions"][number] | null;
+  };
+
+  let nodes = new Map<string, TrackedNode>();
+  let closest: TrackedNode = { point: start, g: 0, parent: null, via: null };
+  let closestMetric = remainingMetric(start);
+
+  const reset = (): void => {
+    const startNode: TrackedNode = {
+      point: { x: start.x, y: start.y, z: start.z },
+      g: 0,
+      parent: null,
+      via: null,
+    };
+    nodes = new Map([[keyOf(start), startNode]]);
+    closest = startNode;
+    closestMetric = remainingMetric(start);
+  };
+  reset();
+
+  return Object.freeze({
+    reset,
+    recordEdge(edge: RawTrackedEdge, extraCost = 0): void {
+      if (edge.from === undefined || edge.kind === undefined) return;
+      const fromNode = nodes.get(keyOf(edge.from));
+      if (fromNode === undefined) return;
+      const stepCost = (edge.baseCost ?? 1) + extraCost;
+      const nextG = fromNode.g + stepCost;
+      if (!Number.isFinite(nextG)) return;
+      const toKey = keyOf(edge.to);
+      const prev = nodes.get(toKey);
+      if (prev !== undefined && nextG >= prev.g) return;
+      if (prev === undefined && nodes.size >= maxNodes) return;
+      const nextNode: TrackedNode = {
+        point: { x: edge.to.x, y: edge.to.y, z: edge.to.z },
+        g: nextG,
+        parent: fromNode,
+        via: {
+          kind: edge.kind,
+          from: { x: edge.from.x, y: edge.from.y, z: edge.from.z },
+          to: { x: edge.to.x, y: edge.to.y, z: edge.to.z },
+          cost: stepCost,
+          hazards: edge.hazards ?? [],
+        },
+      };
+      nodes.set(toKey, nextNode);
+      const rem = remainingMetric(edge.to);
+      if (
+        closest === prev ||
+        rem < closestMetric - 1e-6 ||
+        (Math.abs(rem - closestMetric) <= 1e-6 &&
+          closest.parent !== null &&
+          nextG < closest.g)
+      ) {
+        closest = nextNode;
+        closestMetric = rem;
+      }
+    },
+    build(): RawTrackedPrefix | undefined {
+      if (closest.parent === null) return undefined;
+      const chain: TrackedNode[] = [];
+      let cursor: TrackedNode | null = closest;
+      while (cursor !== null) {
+        chain.push(cursor);
+        if (chain.length > maxRoutePoints) return undefined;
+        cursor = cursor.parent;
+      }
+      chain.reverse();
+      const endpoint = { ...chain[chain.length - 1]!.point };
+      const points = chain.map((node) => ({ ...node.point }));
+      const transitions: RawTrackedPrefix["transitions"][number][] = [];
+      for (const node of chain) {
+        if (node.via !== null) transitions.push(node.via);
+      }
+      return {
+        endpoint,
+        points,
+        transitions,
+        distanceToTarget: targetDistance(endpoint),
+        atTarget: reached(endpoint),
+        atStart: false,
+      };
+    },
+  });
+}
+
 function mapPrefix(prefix: {
   readonly endpoint: MinecraftRouteVec3;
   readonly points: readonly MinecraftRouteVec3[];
@@ -904,14 +1074,32 @@ export async function searchRouteCandidate(
             return alongDecision ?? { allow: true as const };
           },
         });
+  const currentEvidenceMode = (request.evidenceMode ?? "current") === "current";
+  const prefixTracker = createTimeBudgetPrefixTracker({
+    start: bodyFeet,
+    target,
+    arrival: landArrival,
+    goalMetric: request.goalMetric ?? "3d",
+    ...(budget.maxRoutePoints === undefined
+      ? {}
+      : { maxRoutePoints: budget.maxRoutePoints }),
+    ...(budget.maxNodes === undefined ? {} : { maxNodes: budget.maxNodes }),
+  });
   const edgePolicy = Object.freeze({
     version: baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1",
-    evaluate(edge: { readonly from?: MinecraftRouteVec3; readonly to: MinecraftRouteVec3 }) {
+    evaluate(edge: RawTrackedEdge) {
       const decision = baseEdgePolicy?.evaluate(edge) ?? { allow: true as const };
       if (decision.allow) {
         recordReachableDepth(edge.to);
-        if (edge.from !== undefined && edge.to.y - edge.from.y < -1.05) {
-          return { allow: true as const, extraCost: (edge.from.y - edge.to.y - 1) * 12 };
+        const extraCost =
+          edge.from !== undefined && edge.to.y - edge.from.y < -1.05
+            ? (edge.from.y - edge.to.y - 1) * 12
+            : 0;
+        if (currentEvidenceMode) {
+          prefixTracker.recordEdge(edge, extraCost);
+        }
+        if (extraCost > 0) {
+          return { allow: true as const, extraCost };
         }
       }
       return decision;
@@ -982,9 +1170,12 @@ export async function searchRouteCandidate(
   let totalRawSurfaceReads = 0;
   let uniqueBudgetExhausted = false;
   let concurrentInvalidated = false;
+  let lastValidPrefix: RawTrackedPrefix | undefined;
   const run = async () => {
     searches += 1;
     deepestReachable = null;
+    lastValidPrefix = undefined;
+    prefixTracker.reset();
     const view = createSearchMapView(
       runtime.map,
       dim,
@@ -1028,6 +1219,25 @@ export async function searchRouteCandidate(
           concurrentInvalidated = true;
         } else {
           uniqueBudgetExhausted = true;
+        }
+      } else if (
+        currentEvidenceMode &&
+        !request.signal?.aborted &&
+        !view.mutatedDuringSearch &&
+        outcome.status !== "CANCELLED" &&
+        outcome.status !== "INVALIDATED"
+      ) {
+        const candidatePrefix =
+          outcome.prefix ??
+          (outcome.status === "BUDGET_EXHAUSTED" && outcome.budget !== "reads"
+            ? prefixTracker.build()
+            : undefined);
+        if (
+          candidatePrefix !== undefined &&
+          !candidatePrefix.atStart &&
+          candidatePrefix.transitions.length > 0
+        ) {
+          lastValidPrefix = candidatePrefix;
         }
       }
       return outcome;
@@ -1136,7 +1346,12 @@ export async function searchRouteCandidate(
       ? [result.from]
       : result.points;
   let gatedPrefix =
-    concurrentInvalidated || uniqueBudgetExhausted ? undefined : result.prefix;
+    concurrentInvalidated || uniqueBudgetExhausted
+      ? undefined
+      : (result.prefix ??
+        (result.status === "BUDGET_EXHAUSTED" && result.budget !== "reads"
+          ? lastValidPrefix
+          : undefined));
   const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
   // Edge policy rejections limit the search without implying unsupported
   // movement. Preserve genuine unsupported boundaries when reported.
