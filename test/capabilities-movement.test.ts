@@ -350,6 +350,241 @@ test("swim reaches a caller-supplied water point without inventing a shore", asy
   assert.equal(result.dryFooting, false);
 });
 
+test("swim steers to the requested dry shore and reports the caller's target", async (t) => {
+  const cases = [
+    {
+      label: "negative integer cell aims at its center",
+      start: { x: -88.3, y: 31.2, z: -60.2 },
+      target: { x: -88, y: 31, z: -60 },
+      landing: { x: -87.5, y: 31, z: -59.5 },
+      yaw: -2.2896263264,
+    },
+    {
+      label: "fractional point stays exact",
+      start: { x: 0.5, y: 62, z: 0.5 },
+      target: { x: 3.25, y: 62, z: 0.75 },
+      landing: { x: 3.25, y: 62, z: 0.75 },
+      yaw: -1.6614562140,
+    },
+    {
+      label: "one integer horizontal coordinate still denotes an exact point",
+      start: { x: 0.5, y: 62, z: 0.75 },
+      target: { x: 3, y: 62, z: 0.75 },
+      landing: { x: 3, y: 62, z: 0.75 },
+      yaw: -Math.PI / 2,
+    },
+  ];
+  for (const { label, start, target, landing, yaw } of cases) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({
+        position: start,
+        inWater: true,
+        onGround: false,
+        blockAt: (_x, y) => y < landing.y ? "stone" : "air",
+        press: (keys, _duration, state) => {
+          if (keys.forward) {
+            state.position = landing;
+            state.onGround = true;
+            state.inWater = false;
+          }
+        },
+      });
+      body.setBlock({ x: Math.floor(start.x), y: Math.floor(start.y), z: Math.floor(start.z) }, "water");
+      const result = await capabilities(body).swim({ mode: "dry_shore", target, maxActions: 3 });
+      assert.ok(Math.abs(body.state.yaw - yaw) < 1e-8, `expected yaw ${yaw}, got ${body.state.yaw}`);
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.landed, true);
+      assert.deepEqual(result.position, landing);
+      assert.equal(result.distanceToTarget, 0);
+      assert.deepEqual(result.target, target);
+    });
+  }
+});
+
+test("swim uses the integer cell center for the arrival radius and blocks ahead", async (t) => {
+  const besideStep = { x: 2.7, y: 62.2, z: -0.1 };
+  const cases = [
+    {
+      label: "within one block of the corner but outside the center's arrival radius",
+      position: { x: -88.3, y: 31.2, z: -60.2 }, target: { x: -88, y: 31, z: -60 },
+      yaw: -2.29, action: "press:forward",
+    },
+    {
+      label: "climbs a wet step on the heading to the center",
+      position: besideStep, target: { x: 5, y: 62, z: 0 },
+      yaw: -1.78, action: "press:forward,jump",
+    },
+    {
+      label: "rises before a wall on the heading to an elevated center",
+      position: besideStep, target: { x: 5, y: 65, z: 0 },
+      yaw: -1.78, action: "press:jump",
+    },
+  ];
+  for (const { label, position, target, yaw, action } of cases) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({
+        position, yaw, inWater: true, onGround: false,
+        blockAt: () => "water", press: () => undefined,
+      });
+      body.setBlock({ x: 3, y: 62, z: 0 }, "cobblestone");
+      const result = await capabilities(body).swim({ mode: "water_point", target, maxActions: 1 });
+      assert.equal(result.stopReason, "not_arrived:action_budget", result.summary);
+      assert.deepEqual(body.calls, [action]);
+    });
+  }
+});
+
+test("swim reports the observed end state when a budget expires", async (t) => {
+  const cases = [
+    { reason: "not_arrived:action_budget", mode: "water_point", maxActions: 1, elapsed: 0, dry: false },
+    { reason: "not_arrived:time_limit", mode: "water_point", maxActions: 4, elapsed: 1000, dry: false },
+    { reason: "not_surfaced:action_budget", mode: "surface", maxActions: 1, elapsed: 0, dry: false },
+    { reason: "not_surfaced:time_limit", mode: "surface", maxActions: 4, elapsed: 1000, dry: true },
+  ] as const;
+  for (const { reason, mode, maxActions, elapsed, dry } of cases) {
+    await t.test(reason, async () => {
+      const end = { x: 2.7, y: 62.2, z: -0.1 };
+      let now = 0;
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 62, z: 0.5 },
+        yaw: -Math.PI / 2,
+        inWater: true,
+        onGround: false,
+        oxygen: 8,
+        blockAt: (_x, y) => y < 62 ? "stone" : y <= 63 ? "water" : "air",
+        press: (_keys, _duration, state) => {
+          state.position = end;
+          state.inWater = !dry;
+          state.onGround = dry;
+          now = elapsed;
+        },
+      });
+      body.setBlock({ x: 3, y: 62, z: 0 }, "cobblestone");
+      body.setBlock({ x: 2, y: 64, z: -1 }, "andesite");
+      if (dry) {
+        body.setBlock({ x: 2, y: 62, z: -1 }, "air");
+        body.setBlock({ x: 2, y: 63, z: -1 }, "air");
+      }
+      const result = await capabilities(body, { now: () => now }).swim({
+        mode,
+        ...(mode === "water_point" ? { target: { x: 5, y: 62, z: 0 } } : {}),
+        maxActions,
+        maxDurationMs: 1000,
+      });
+      assert.equal(result.status, "partial", result.summary);
+      assert.equal(result.stopReason, reason);
+      assert.equal(result.actions.length, 1);
+      assert.deepEqual(result.position, end);
+      assert.match(result.summary, /position=\(2\.7,62\.2,-0\.1\)/);
+      assert.equal(result.inWater, !dry);
+      assert.equal(result.dryFooting, dry);
+      assert.ok(result.summary.includes(`inWater=${!dry}`), result.summary);
+      assert.ok(result.summary.includes(`dryFooting=${dry}`), result.summary);
+      if (mode === "water_point") {
+        assert.ok(Math.abs((result.distanceToTarget ?? 0) - 2.86356421) < 1e-7);
+        assert.match(result.summary, /distanceToTarget=2\.9/);
+        assert.match(result.summary, /ahead=cobblestone at \(3,62,0\)/);
+      } else {
+        assert.equal(result.distanceToTarget, null);
+        assert.doesNotMatch(result.summary, /distanceToTarget|ahead=/);
+      }
+      assert.equal(result.surfaced, dry);
+      if (dry) assert.doesNotMatch(result.summary, /overhead=/);
+      else assert.match(result.summary, /overhead=andesite at \(2,64,-1\)/);
+    });
+  }
+  await t.test("the final post-action observation still reports in_lava, distance_budget, and confirmed completion", async () => {
+    const lavaBody = createCapabilityBody({
+      position: { x: 0.5, y: 62, z: 0.5 }, yaw: -Math.PI / 2, inWater: true,
+      blockAt: (x) => (x === 1 ? "lava" : "water"),
+      press: (_keys, _duration, state) => {
+        state.position = { x: 1.5, y: 62, z: 0.5 };
+        state.inWater = false;
+      },
+    });
+    const lavaResult = await capabilities(lavaBody).swim({
+      mode: "water_point", target: { x: 5, y: 62, z: 0 }, maxActions: 1,
+    });
+    assert.equal(lavaResult.status, "blocked", lavaResult.summary);
+    assert.equal(lavaResult.stopReason, "in_lava");
+
+    const surfaceBody = createCapabilityBody({
+      position: { x: 0.5, y: 62, z: 0.5 }, inWater: true, oxygen: 20,
+      blockAt: (_x, y) => (y === 62 ? "water" : y <= 61 ? "stone" : "air"),
+      press: () => {},
+    });
+    let clockMs = 1_000;
+    const origNow = Date.now;
+    Date.now = () => {
+      const current = clockMs;
+      clockMs += 150;
+      return current;
+    };
+    try {
+      const surfaceResult = await capabilities(surfaceBody).swim({
+        mode: "surface", maxActions: 1, maxDurationMs: 2000,
+      });
+      assert.equal(surfaceResult.status, "completed", surfaceResult.summary);
+      assert.equal(surfaceResult.stopReason, null);
+    } finally {
+      Date.now = origNow;
+    }
+  });
+  for (const endX of [5.5, 5.2]) {
+    await t.test(`the final stroke reaches x=${endX} in the target cell before stability confirmation`, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 62, z: 0.5 }, yaw: -Math.PI / 2, inWater: true,
+        blockAt: () => "water",
+        press: (_keys, _duration, state) => { state.position = { x: endX, y: 62, z: 0.5 }; },
+      });
+      body.setBlock({ x: 5, y: 63, z: 0 }, "granite");
+      const result = await capabilities(body).swim({
+        mode: "water_point", target: { x: 5, y: 62, z: 0 }, maxActions: 1,
+      });
+      assert.equal(result.stopReason, "not_arrived:action_budget", result.summary);
+      assert.equal(result.arrived, false);
+      assert.doesNotMatch(result.summary, /ahead=/);
+      assert.match(result.summary, /overhead=granite at \(5,63,0\)/);
+    });
+  }
+  await t.test("an unreadable end position leaves the posture and geometry unknown", async () => {
+    const body = createCapabilityBody({
+      inWater: true, oxygen: 8, blockAt: () => "water", positionUnknownAt: 3,
+    });
+    const result = await capabilities(body).swim({ mode: "surface", maxActions: 1 });
+    assert.equal(result.status, "partial", result.summary);
+    assert.equal(result.stopReason, "not_surfaced:action_budget");
+    assert.equal(result.position, null);
+    assert.equal(result.dryFooting, null);
+    assert.equal(result.surfaced, null);
+    assert.equal(result.submerged, null);
+    assert.doesNotMatch(result.summary, /position=\(|ahead=|overhead=/);
+  });
+});
+
+test("interrupted swims report the centered distance from the last observation", async (t) => {
+  for (const [reason, status] of [["aborted", "cancelled"], ["scope_changed", "unknown"]] as const) {
+    await t.test(reason, async () => {
+      const controller = new AbortController();
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 62, z: 0.5 }, yaw: -Math.PI / 2, inWater: true,
+        blockAt: () => "water",
+        press: (_keys, _duration, state) => {
+          if (reason === "aborted") controller.abort();
+          else state.dimension = "the_nether";
+        },
+      });
+      const result = await capabilities(body).swim({
+        mode: "water_point", target: { x: 5, y: 62, z: 0 }, signal: controller.signal,
+      });
+      assert.equal(result.status, status, result.summary);
+      assert.equal(result.stopReason, reason);
+      assert.equal(result.distanceToTarget, 5);
+      assert.deepEqual(body.calls, ["press:forward"]);
+    });
+  }
+});
+
 test("surface never treats unknown oxygen as a successful breath", async () => {
   const body = createCapabilityBody({
     position: { x: 0.5, y: 62, z: 0.5 },

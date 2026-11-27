@@ -1570,21 +1570,18 @@ export async function retreat(
 const SWIM_BLOCK_MS = 450;
 const MAX_SWIM_DURATION = 45_000;
 
-function isSolidCeilingAbove(
+function isSolidSwimBlock(fact: MinecraftBlockReadFact): boolean {
+  return fact.status === "observed" && fact.block !== null && !isPassableBlock(fact) && !isWaterBlock(fact);
+}
+
+function solidCeilingAbove(
   body: MinecraftCapabilityDependencies["body"],
   feetCell: MinecraftBlockPosition
-): boolean {
-  const facts = body.readBlocks([
+) {
+  return body.readBlocks([
     { x: feetCell.x, y: feetCell.y + 1, z: feetCell.z },
     { x: feetCell.x, y: feetCell.y + 2, z: feetCell.z },
-  ]).facts;
-  return facts.some(
-    (ceiling) =>
-      ceiling !== undefined &&
-      ceiling.status === "observed" &&
-      !isPassableBlock(ceiling) &&
-      !isWaterBlock(ceiling)
-  );
+  ]).facts.find(isSolidSwimBlock);
 }
 
 function hasClimbableStepAheadInWater(
@@ -1610,9 +1607,7 @@ function hasClimbableStepAheadInWater(
   const stepHead2 = facts[2];
   return (
     stepFeet !== undefined &&
-    stepFeet.status === "observed" &&
-    !isPassableBlock(stepFeet) &&
-    !isWaterBlock(stepFeet) &&
+    isSolidSwimBlock(stepFeet) &&
     stepHead1 !== undefined &&
     stepHead1.status === "observed" &&
     (isPassableBlock(stepHead1) || isWaterBlock(stepHead1)) &&
@@ -1624,30 +1619,23 @@ function hasClimbableStepAheadInWater(
   );
 }
 
-function isWallAheadInWater(
+function wallAheadInWater(
   body: MinecraftCapabilityDependencies["body"],
   position: MinecraftCapabilityVec3,
   feetCell: MinecraftBlockPosition,
   target: MinecraftCapabilityVec3
-): boolean {
+) {
   const dx = target.x - position.x;
   const dz = target.z - position.z;
   const dist = Math.hypot(dx, dz);
-  if (dist < 0.15) return false;
+  if (dist < 0.15) return undefined;
   const aheadX = Math.floor(position.x + (dx / dist) * 0.65);
   const aheadZ = Math.floor(position.z + (dz / dist) * 0.65);
-  if (aheadX === feetCell.x && aheadZ === feetCell.z) return false;
-  const facts = body.readBlocks([
+  if (aheadX === feetCell.x && aheadZ === feetCell.z) return undefined;
+  return body.readBlocks([
     { x: aheadX, y: feetCell.y, z: aheadZ },
     { x: aheadX, y: feetCell.y + 1, z: aheadZ },
-  ]).facts;
-  return facts.some(
-    (fact) =>
-      fact !== undefined &&
-      fact.status === "observed" &&
-      !isPassableBlock(fact) &&
-      !isWaterBlock(fact)
-  );
+  ]).facts.find(isSolidSwimBlock);
 }
 
 /**
@@ -1765,6 +1753,7 @@ export async function swim(
   request: MinecraftSwimRequest
 ): Promise<MinecraftSwimResult> {
   const context = createCapabilityContext(deps.body, deps);
+  const target = finiteVec3(request.target);
   const actions: MinecraftCapabilityActionRef[] = [];
   const diagnostics: string[] = [];
   let before: MinecraftObservationSnapshot | null = null;
@@ -1797,7 +1786,7 @@ export async function swim(
         diagnostics,
       }),
       mode: request.mode,
-      target: request.target === undefined ? null : finiteVec3(request.target),
+      target,
       position: fields.position,
       onGround: fields.onGround,
       inWater: fields.inWater,
@@ -1832,10 +1821,12 @@ export async function swim(
       }
       throw new TypeError(`${request.mode} requires a target${nearbyHint}`);
     }
-    const target = request.target === undefined ? null : finiteVec3(request.target);
     if (request.mode !== "surface" && target === null) {
       throw new TypeError("target must be a finite {x,y,z} vector");
     }
+    const steerTarget = target !== null && Number.isInteger(target.x) && Number.isInteger(target.z)
+      ? { x: target.x + 0.5, y: target.y, z: target.z + 0.5 }
+      : target;
     const maxDurationMs = boundedInteger(
       request.maxDurationMs,
       "maxDurationMs",
@@ -1879,6 +1870,7 @@ export async function swim(
       }
     }
 
+    let targetDistance = steerTarget === null ? null : horizontalDistance(start, steerTarget);
     if (target !== null) {
       const targetCell: MinecraftBlockPosition = {
         x: Math.floor(target.x),
@@ -1895,7 +1887,7 @@ export async function swim(
         return finish("blocked", "target_not_observed", "the water target cell is not currently loaded", {
           position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
           dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
-          distanceToTarget: horizontalDistance(start, target),
+          distanceToTarget: targetDistance,
         }, before);
       }
       if (request.mode === "water_point" && !isWaterBlock(feetFact)) {
@@ -1906,7 +1898,7 @@ export async function swim(
           `the target cell is ${feetFact.block ?? "unknown"}, not water${nearbyHint}`,
           { position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
             dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
-            distanceToTarget: horizontalDistance(start, target) },
+            distanceToTarget: targetDistance },
           before
         );
       }
@@ -1930,7 +1922,7 @@ export async function swim(
             shoreMessage,
             { position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
               dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
-              distanceToTarget: horizontalDistance(start, target) },
+              distanceToTarget: targetDistance },
             before
           );
         }
@@ -1942,7 +1934,7 @@ export async function swim(
           return finish("blocked", "shore_support_missing", `the shore target has no observed solid support${nearbyHint}`, {
             position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
             dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
-            distanceToTarget: horizontalDistance(start, target),
+            distanceToTarget: targetDistance,
           }, before);
         }
       }
@@ -1960,28 +1952,40 @@ export async function swim(
     let lastPosition: MinecraftCapabilityVec3 | null = start;
     let lastOnGround: boolean | null = onGroundOf(before);
     let lastOxygen: number | null = startOxygen;
+    let endEvidence = "";
 
-    while (actions.length < maxActions && context.now() < deadline) {
+    while (true) {
+      // Take one final observation after the last authorized action.
+      const budgetExhausted = actions.length >= maxActions || context.now() >= deadline;
       if (request.signal?.aborted) {
         return finish("cancelled", "aborted", "swim was cancelled", {
           position: lastPosition, onGround: lastOnGround, inWater, surfaced, dryFooting,
           oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null || lastPosition === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, last);
       }
       if (!capabilityScopeCurrent(context)) {
         return finish("unknown", "scope_changed", "the environment changed during swim", {
           position: lastPosition, onGround: lastOnGround, inWater, surfaced, dryFooting,
           oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null || lastPosition === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, last);
       }
       last = deps.body.captureSnapshot();
       lastPosition = feetOf(last);
+      targetDistance = steerTarget === null || lastPosition === null
+        ? null
+        : horizontalDistance(lastPosition, steerTarget);
       lastOnGround = onGroundOf(last);
       lastOxygen = oxygenOf(last);
       inWater = booleanValue(last, "self.in_water");
       if (lastPosition === null) {
+        if (budgetExhausted) {
+          surfaced = null;
+          lastSubmerged = null;
+          dryFooting = null;
+          break;
+        }
         await sleep(SWIM_BLOCK_MS, request.signal);
         continue;
       }
@@ -1997,7 +2001,7 @@ export async function swim(
         return finish("blocked", "in_lava", "the body is in lava; no further swim control is dispatched", {
           position: lastPosition, onGround: lastOnGround, inWater: false, surfaced: null,
           dryFooting: false, oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, last);
       }
       const waterFeet = inWater === true || isWaterBlock(feetFact);
@@ -2030,7 +2034,7 @@ export async function swim(
         return finish("unknown", "oxygen_unavailable", "oxygen is unreadable while a minimum oxygen budget is required", {
           position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
           dryFooting, oxygen: null, enteredWater,
-          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, last);
       }
       if (
@@ -2042,19 +2046,17 @@ export async function swim(
         return finish("partial", "oxygen_budget", `measured oxygen ${lastOxygen} is below the authorized minimum`, {
           position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
           dryFooting, oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, last);
       }
       if (lastPosition !== null && horizontalDistance(start, lastPosition) > maxDistance) {
         return finish("partial", "distance_budget", "swim exceeded the authorized horizontal distance", {
           position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
           dryFooting, oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, last);
       }
-      const targetDistance =
-        target === null ? null : horizontalDistance(lastPosition, target);
-      const verticalGap = target === null ? 0 : Math.abs(target.y - lastPosition.y);
+      const verticalGap = steerTarget === null ? 0 : Math.abs(steerTarget.y - lastPosition.y);
       let reached = false;
       if (request.mode === "surface") {
         reached =
@@ -2079,7 +2081,28 @@ export async function swim(
         stableSince ??= context.now();
         const elapsed = context.now() - stableSince;
         const confirmMs = request.mode === "surface" ? 300 : 600;
-        if (elapsed < confirmMs) {
+        if (elapsed >= confirmMs) {
+          const surfaceSummary =
+            request.mode === "surface"
+              ? actions.length === 0
+                ? `head is already above water at (${Math.floor(lastPosition.x)},${Math.floor(lastPosition.y)},${Math.floor(lastPosition.z)}) with oxygen ${lastOxygen ?? "unknown"}/20 (surface mode only treads vertically; use dry_shore or water_point with a target to leave water${scanNearbySwimTargets(deps.body, lastPosition, "dry_shore")})`
+                : "swim surfaced with measured oxygen recovery"
+              : request.mode === "water_point"
+                ? "swim reached the requested water point"
+                : "swim reached the requested dry shore";
+          return finish(
+            "completed",
+            null,
+            surfaceSummary,
+            {
+              position: lastPosition, onGround: lastOnGround, inWater: waterFeet,
+              surfaced, dryFooting, oxygen: lastOxygen, enteredWater,
+              distanceToTarget: targetDistance,
+            },
+            last
+          );
+        }
+        if (!budgetExhausted) {
           // Stay in place for one more sample; the completed status requires
           // a stable target state, not a single passing frame.
           // While surfacing in water, keep pulsing jump instead of sleeping
@@ -2132,33 +2155,35 @@ export async function swim(
           }
           continue;
         }
-        if (elapsed >= confirmMs) {
-          const surfaceSummary =
-            request.mode === "surface"
-              ? actions.length === 0
-                ? `head is already above water at (${Math.floor(lastPosition.x)},${Math.floor(lastPosition.y)},${Math.floor(lastPosition.z)}) with oxygen ${lastOxygen ?? "unknown"}/20 (surface mode only treads vertically; use dry_shore or water_point with a target to leave water${scanNearbySwimTargets(deps.body, lastPosition, "dry_shore")})`
-                : "swim surfaced with measured oxygen recovery"
-              : request.mode === "water_point"
-                ? "swim reached the requested water point"
-                : "swim reached the requested dry shore";
-          return finish(
-            "completed",
-            null,
-            surfaceSummary,
-            {
-              position: lastPosition, onGround: lastOnGround, inWater: waterFeet,
-              surfaced, dryFooting, oxygen: lastOxygen, enteredWater,
-              distanceToTarget: targetDistance,
-            },
-            last
-          );
-        }
       } else {
         stableSince = null;
       }
 
+      if (budgetExhausted) {
+        if (waterFeet) inWater = true;
+        surfaced = headOut;
+        const details = [
+          `position=(${lastPosition.x.toFixed(1)},${lastPosition.y.toFixed(1)},${lastPosition.z.toFixed(1)})`,
+          ...(targetDistance === null ? [] : [`distanceToTarget=${targetDistance.toFixed(1)}`]),
+          `inWater=${inWater ?? "unknown"}`,
+          `dryFooting=${dryFooting}`,
+        ];
+        const ahead = steerTarget === null
+          ? undefined
+          : wallAheadInWater(deps.body, lastPosition, feetCell, steerTarget);
+        const overhead = waterFeet ? solidCeilingAbove(deps.body, feetCell) : undefined;
+        for (const [direction, block] of [["ahead", ahead], ["overhead", overhead]] as const) {
+          if (block !== undefined) {
+            const { x, y, z } = block.position;
+            details.push(`solid ${direction}=${block.block} at (${x},${y},${z})`);
+          }
+        }
+        endEvidence = `. ${details.join(", ")}`;
+        break;
+      }
+
       const ceilingBlocked =
-        waterFeet && headOut !== true && isSolidCeilingAbove(deps.body, feetCell);
+        waterFeet && headOut !== true && solidCeilingAbove(deps.body, feetCell) !== undefined;
       if (request.mode === "surface" && ceilingBlocked) {
         return finish(
           "blocked",
@@ -2172,8 +2197,8 @@ export async function swim(
         );
       }
 
-      if (target !== null) {
-        const yaw = yawToward(lastPosition, target);
+      if (steerTarget !== null) {
+        const yaw = yawToward(lastPosition, steerTarget);
         const currentYaw = readYaw(last);
         if (currentYaw === null || Math.abs(angleDelta(currentYaw, yaw)) > 0.18) {
           const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
@@ -2185,7 +2210,7 @@ export async function swim(
           }
           const look = await deps.body.actions.look({
             yaw,
-            pitch: target.y > lastPosition.y + 0.5 ? -0.5 : 0.2,
+            pitch: steerTarget.y > lastPosition.y + 0.5 ? -0.5 : 0.2,
             ...(request.signal === undefined ? {} : { signal: request.signal }),
           });
           actions.push(actionRef(look));
@@ -2204,34 +2229,34 @@ export async function swim(
         }
       }
 
+      if (actions.length >= maxActions) continue;
       const wantRise =
         !ceilingBlocked &&
         (request.mode === "surface" ||
-          (target !== null &&
-            (target.y > lastPosition.y + 0.2 ||
+          (steerTarget !== null &&
+            (steerTarget.y > lastPosition.y + 0.2 ||
               (request.mode === "dry_shore" &&
                 waterFeet &&
-                target.y >= lastPosition.y - 0.15) ||
+                steerTarget.y >= lastPosition.y - 0.15) ||
               (waterFeet &&
-                hasClimbableStepAheadInWater(deps.body, lastPosition, feetCell, target)))));
+                hasClimbableStepAheadInWater(deps.body, lastPosition, feetCell, steerTarget)))));
       const riseFirst =
-        target !== null &&
+        steerTarget !== null &&
         waterFeet &&
         !ceilingBlocked &&
-        target.y > lastPosition.y + 0.8 &&
-        isWallAheadInWater(deps.body, lastPosition, feetCell, target);
-      if (actions.length >= maxActions) break;
+        steerTarget.y > lastPosition.y + 0.8 &&
+        wallAheadInWater(deps.body, lastPosition, feetCell, steerTarget) !== undefined;
       const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
       if (blockedBeforePress !== null) {
         return finish(blockedBeforePress.status, blockedBeforePress.stopReason, "swim stopped before the movement dispatch", {
           position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
           dryFooting, oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, last);
       }
       const press = await deps.body.actions.pressKeys({
         keys:
-          target === null || riseFirst
+          steerTarget === null || riseFirst
             ? { jump: true }
             : { forward: true, ...(wantRise ? { jump: true } : {}) },
         durationMs: SWIM_BLOCK_MS,
@@ -2242,14 +2267,14 @@ export async function swim(
         return finish("cancelled", press.stopReason ?? "aborted", "swim was cancelled while moving", {
           position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
           dryFooting, oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, null);
       }
       if (actionIsUnknown(press)) {
         return finish("unknown", press.stopReason ?? "movement_unknown", "the swim movement result is unknown", {
           position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
           dryFooting, oxygen: lastOxygen, enteredWater,
-          distanceToTarget: target === null ? null : horizontalDistance(lastPosition, target),
+          distanceToTarget: targetDistance,
         }, null);
       }
     }
@@ -2258,7 +2283,7 @@ export async function swim(
     return finish(
       "partial",
       request.mode === "surface" ? `not_surfaced:${exhausted}` : `not_arrived:${exhausted}`,
-      `swim ended at ${exhausted} without confirming the target`,
+      `swim ended at ${exhausted} without confirming the target${endEvidence}`,
       {
         position: lastPosition,
         onGround: lastOnGround,
@@ -2267,8 +2292,7 @@ export async function swim(
         dryFooting,
         oxygen: lastOxygen,
         enteredWater,
-        distanceToTarget:
-          target === null || lastPosition === null ? null : horizontalDistance(lastPosition, target),
+        distanceToTarget: targetDistance,
       },
       last
     );
