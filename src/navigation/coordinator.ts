@@ -228,13 +228,46 @@ function selectBlockedBoundary(
       verticalBias = 2;
     }
     if (Math.abs(dy) > 1) {
-      verticalBias += Math.abs(dy) * 3;
+      verticalBias += 40 + Math.abs(dy) * 4;
     }
     const horizontalBias =
       fx === bx && fz === bz ? 0.5 : 0;
     return base + verticalBias + horizontalBias;
   };
   return [...candidates].sort((a, b) => score(a) - score(b))[0];
+}
+
+function travelSearchTransitions(
+  search: MinecraftRouteSearchResult,
+  feet: MinecraftNavigationVec3,
+  target: MinecraftNavigationVec3,
+  diagnostics: string[],
+  progressingDescentPrefix = false
+): readonly MinecraftRouteTransition[] {
+  if (search.status === "FOUND") return search.transitions;
+  const prefix = search.prefix;
+  if (prefix === null || search.status === "CANCELLED" || search.status === "INVALIDATED") return [];
+  const maxY = Math.max(feet.y, target.y);
+  if (prefix.endpoint.y > maxY + 1.5) {
+    diagnostics.push(
+      `skipped upward partial prefix to y=${round2(prefix.endpoint.y)} above max(current,target) y=${round2(maxY)}`
+    );
+    return [];
+  }
+  if (
+    !progressingDescentPrefix &&
+    prefix.endpoint.y < Math.min(feet.y, target.y) - 0.5
+  ) {
+    const reasonDetail =
+      target.y >= feet.y - 0.05
+        ? `while target y=${round2(target.y)} >= current y=${round2(feet.y)}`
+        : `below target y=${round2(target.y)} (current y=${round2(feet.y)})`;
+    diagnostics.push(
+      `skipped downward partial prefix to y=${round2(prefix.endpoint.y)} ${reasonDetail}`
+    );
+    return [];
+  }
+  return prefix.transitions;
 }
 
 function searchStopDetail(
@@ -1364,6 +1397,7 @@ export function createMinecraftNavigation(
       readonly ignoreTravelDescentLimit?: boolean;
       readonly feetOverride?: MinecraftNavigationVec3;
       readonly maxNodesCap?: number;
+      readonly maxYCap?: number;
     }
   ): Promise<MinecraftRouteSearchResult> {
     const remaining = Math.max(1, scheduleRemaining(state));
@@ -1415,6 +1449,7 @@ export function createMinecraftNavigation(
       goalMetric,
       allowed: intent.allowedModes,
       ...(minY === undefined ? {} : { minY }),
+      ...(options?.maxYCap === undefined ? {} : { maxY: options.maxYCap }),
       ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
       geometryLimits: { maxJumpDistance: MAX_JUMP_DISTANCE },
       budget: {
@@ -2076,10 +2111,19 @@ export function createMinecraftNavigation(
       if (state.used.actions + 1 > state.limits.maxActions) {
         throw new NavigationStop("budget", "maxActions");
       }
-      const remainingMs = Math.min(timeoutMs, scheduleRemaining(state));
-      const actionMaxDurationMs = Math.max(100, Math.min(remainingMs, 5_000));
-      const actionTimeoutMs = Math.max(100, Math.min(remainingMs, 15_000));
       if (waypoints !== undefined) {
+        const remainingMs = Math.min(timeoutMs, Math.floor(scheduleRemaining(state)));
+        const actionTimeoutMs = Math.max(100, Math.min(remainingMs, 15_000));
+        // Reserve 1000ms for control release, landing settle, and readback when
+        // the available window is >= 2000ms so soft window expiry reports time_limit
+        // instead of racing execution.deadline (timeout).
+        const actionMaxDurationMs = Math.max(
+          100,
+          Math.min(
+            actionTimeoutMs >= 2_000 ? actionTimeoutMs - 1_000 : actionTimeoutMs,
+            5_000
+          )
+        );
         try {
           action = await body.actions.walkWaypoints({
             waypoints,
@@ -2110,11 +2154,12 @@ export function createMinecraftNavigation(
         // without waypoints; planWalkWindow always sets waypoints.
         const direction = plan.direction!;
         const diagonal = plan.delta.x !== 0 && plan.delta.z !== 0;
+        const remainingMs = Math.min(timeoutMs, scheduleRemaining(state));
         action = await body.actions.moveStep({
           direction,
           distance: plan.cells * (diagonal ? Math.SQRT2 : 1),
-          maxDurationMs: actionMaxDurationMs,
-          timeoutMs: Math.max(100, Math.min(actionTimeoutMs, 8_000)),
+          maxDurationMs: Math.max(100, Math.min(remainingMs, 5_000)),
+          timeoutMs: Math.max(100, Math.min(remainingMs, 8_000)),
           signal,
         });
       }
@@ -3624,6 +3669,13 @@ export function createMinecraftNavigation(
           throw new NavigationStop("budget", searchField);
         }
         chargedStaleRetry = beginStaleWalkRetry(state);
+        const maxYCap =
+          intent.kind === "travel" &&
+          intent.editAuthorization !== null &&
+          distance3d(feet, searchTarget) <= 8 &&
+          Math.abs(searchTarget.y - feet.y) <= 3
+            ? Math.ceil(Math.max(feet.y, searchTarget.y)) + 4
+            : undefined;
         let search = await searchOnce(
           state,
           intent,
@@ -3631,7 +3683,8 @@ export function createMinecraftNavigation(
           searchArrival,
           goalMetric,
           exploreCorridor,
-          signal
+          signal,
+          maxYCap === undefined ? undefined : { maxYCap }
         );
         state.lastSearch = search;
         assertDispatchAllowed(state, signal);
@@ -3653,7 +3706,7 @@ export function createMinecraftNavigation(
             goalMetric,
             exploreCorridor,
             signal,
-            { ignoreTravelDescentLimit: true }
+            { ignoreTravelDescentLimit: true, ...(maxYCap === undefined ? {} : { maxYCap }) }
           );
           assertDispatchAllowed(state, signal);
           const prefix = unconstrained.prefix;
@@ -3684,27 +3737,14 @@ export function createMinecraftNavigation(
           }
           continue;
         }
-        executableTransitions =
-          search.status === "FOUND"
+        executableTransitions = intent.kind === "travel"
+          ? travelSearchTransitions(
+              search, feet, intent.target.position, state.diagnostics, progressingDescentPrefix
+            )
+          : search.status === "FOUND"
             ? search.transitions
             : search.prefix?.transitions ?? [];
         searchReturnedPrefix = search.status !== "FOUND";
-        if (
-          intent.kind === "travel" &&
-          searchReturnedPrefix &&
-          !progressingDescentPrefix &&
-          search.prefix !== null &&
-          search.prefix.endpoint.y < Math.min(feet.y, intent.target.position.y) - 0.5
-        ) {
-          executableTransitions = [];
-          const reasonDetail =
-            intent.target.position.y >= feet.y - 0.05
-              ? `while target y=${round2(intent.target.position.y)} >= current y=${round2(feet.y)}`
-              : `below target y=${round2(intent.target.position.y)} (current y=${round2(feet.y)})`;
-          state.diagnostics.push(
-            `skipped downward partial prefix to y=${round2(search.prefix.endpoint.y)} ${reasonDetail}`
-          );
-        }
         if (executableTransitions.length === 0) {
           state.lastStopDetail = searchStopDetail(search, feet);
           if (intent.kind === "explore") {
@@ -3832,16 +3872,10 @@ export function createMinecraftNavigation(
                 signal
               );
               assertDispatchAllowed(state, signal);
-              const anchoredTransitions =
-                anchoredSearch.status === "FOUND"
-                  ? anchoredSearch.transitions
-                  : anchoredSearch.prefix?.transitions ?? [];
-              const skipDownwardAnchored =
-                anchoredSearch.status !== "FOUND" &&
-                anchoredSearch.prefix !== null &&
-                anchoredSearch.prefix.endpoint.y <
-                  Math.min(feet.y, intent.target.position.y) - 0.5;
-              if (anchoredTransitions.length > 0 && !skipDownwardAnchored) {
+              const anchoredTransitions = travelSearchTransitions(
+                anchoredSearch, feet, intent.target.position, state.diagnostics
+              );
+              if (anchoredTransitions.length > 0) {
                 search = anchoredSearch;
                 state.lastSearch = anchoredSearch;
                 executableTransitions = anchoredTransitions;
@@ -3853,8 +3887,8 @@ export function createMinecraftNavigation(
               }
             }
           }
-          if (executableTransitions.length === 0) {
           if (
+            executableTransitions.length === 0 &&
             intent.editAuthorization !== null &&
             (search.status === "NO_PATH_IN_MEMORY" ||
               search.status === "INSUFFICIENT_EVIDENCE" ||
@@ -3872,73 +3906,103 @@ export function createMinecraftNavigation(
             state.lastStopDetail = null;
             continue;
           }
-          const failure = stopFromSearch(search, state);
           if (
-            (failure.status === "NO_PATH" ||
-              failure.status === "BUDGET_EXHAUSTED" ||
-              failure.status === "BLOCKED") &&
-            intent.kind === "travel" &&
-            (intent.target.kind === "feet" || intent.target.kind === "cell")
+            executableTransitions.length === 0 &&
+            maxYCap !== undefined &&
+            exhaustedSearchField(state.limits, state.used) === null &&
+            scheduleRemaining(state) > 0
           ) {
-            const diagParts: string[] = [];
-            const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
-            const targetDiag = diagnoseStandingTargetCell(
-              intent.target.position,
-              feet,
-              budgetExhausted,
-              intent.target.kind
+            // A nearby goal can still require an uphill detour when live edits are inapplicable.
+            const fallback = await searchOnce(
+              state, intent, searchTarget, searchArrival, goalMetric, exploreCorridor, signal
             );
-            if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
-              diagParts.push(targetDiag);
+            assertDispatchAllowed(state, signal);
+            if (fallback.status === "CANCELLED") {
+              throw new NavigationStop("cancelled", "cancelled");
             }
-            const hasBareOrEmptyDetail =
-              state.lastStopDetail === null ||
-              state.lastStopDetail.length === 0 ||
-              state.lastStopDetail === "edges" ||
-              state.lastStopDetail === "budget_exhausted";
-            if (
-              budgetExhausted &&
-              (hasBareOrEmptyDetail || !state.lastStopDetail!.includes("BLOCKED:"))
-            ) {
-              const blocked = selectBlockedBoundary(search, feet);
-              if (blocked !== undefined) {
-                const blockedDetail = `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
-                if (hasBareOrEmptyDetail) {
-                  state.lastStopDetail = truncateDetail(blockedDetail);
-                } else {
-                  diagParts.push(blockedDetail);
-                }
-              }
-            }
-            if (
-              budgetExhausted &&
-              search.prefix !== null &&
-              !search.prefix.atStart
-            ) {
-              const ep = search.prefix.endpoint;
-              diagParts.push(
-                `closestReachable=(${round2(ep.x)},${round2(ep.y)},${round2(ep.z)}) rem=${round2(search.prefix.distanceToTarget)}`
-              );
-            }
-            if (diagParts.length > 0) {
-              if (state.lastStopDetail?.startsWith("BLOCKED:") && failure.status === "NO_PATH") {
-                diagParts.unshift(state.lastStopDetail);
-              } else if (
-                (budgetExhausted || failure.status === "BLOCKED") &&
-                state.lastStopDetail !== null &&
-                state.lastStopDetail.length > 0 &&
-                !(
-                  budgetExhausted &&
-                  (state.lastStopDetail === "edges" ||
-                    state.lastStopDetail === "budget_exhausted")
-                )
-              ) {
-                diagParts.push(state.lastStopDetail);
-              }
-              state.lastStopDetail = truncateDetail(diagParts.join("; "));
+            const fallbackTransitions = travelSearchTransitions(
+              fallback, feet, intent.target.position, state.diagnostics
+            );
+            if (fallbackTransitions.length > 0) {
+              search = fallback;
+              state.lastSearch = fallback;
+              executableTransitions = fallbackTransitions;
+              searchReturnedPrefix = fallback.status !== "FOUND";
+              state.lastStopDetail = null;
+            } else if (fallback.status !== "INVALIDATED") {
+              search = fallback;
+              state.lastSearch = fallback;
+              state.lastStopDetail = searchStopDetail(fallback, feet);
             }
           }
-          throw new NavigationStop(failure.status, failure.reason);
+          if (executableTransitions.length === 0) {
+            const failure = stopFromSearch(search, state);
+            if (
+              (failure.status === "NO_PATH" ||
+                failure.status === "BUDGET_EXHAUSTED" ||
+                failure.status === "BLOCKED") &&
+              intent.kind === "travel" &&
+              (intent.target.kind === "feet" || intent.target.kind === "cell")
+            ) {
+              const diagParts: string[] = [];
+              const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
+              const targetDiag = diagnoseStandingTargetCell(
+                intent.target.position,
+                feet,
+                budgetExhausted,
+                intent.target.kind
+              );
+              if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
+                diagParts.push(targetDiag);
+              }
+              const hasBareOrEmptyDetail =
+                state.lastStopDetail === null ||
+                state.lastStopDetail.length === 0 ||
+                state.lastStopDetail === "edges" ||
+                state.lastStopDetail === "budget_exhausted";
+              if (
+                budgetExhausted &&
+                (hasBareOrEmptyDetail || !state.lastStopDetail!.includes("BLOCKED:"))
+              ) {
+                const blocked = selectBlockedBoundary(search, feet);
+                if (blocked !== undefined) {
+                  const blockedDetail = `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
+                  if (hasBareOrEmptyDetail) {
+                    state.lastStopDetail = truncateDetail(blockedDetail);
+                  } else {
+                    diagParts.push(blockedDetail);
+                  }
+                }
+              }
+              if (
+                budgetExhausted &&
+                search.prefix !== null &&
+                !search.prefix.atStart
+              ) {
+                const ep = search.prefix.endpoint;
+                diagParts.push(
+                  `closestReachable=(${round2(ep.x)},${round2(ep.y)},${round2(ep.z)}) rem=${round2(search.prefix.distanceToTarget)}`
+                );
+              }
+              if (diagParts.length > 0) {
+                if (state.lastStopDetail?.startsWith("BLOCKED:") && failure.status === "NO_PATH") {
+                  diagParts.unshift(state.lastStopDetail);
+                } else if (
+                  (budgetExhausted || failure.status === "BLOCKED") &&
+                  state.lastStopDetail !== null &&
+                  state.lastStopDetail.length > 0 &&
+                  !(
+                    budgetExhausted &&
+                    (state.lastStopDetail === "edges" ||
+                      state.lastStopDetail === "budget_exhausted")
+                  )
+                ) {
+                  diagParts.push(state.lastStopDetail);
+                }
+                state.lastStopDetail = truncateDetail(diagParts.join("; "));
+              }
+            }
+            throw new NavigationStop(failure.status, failure.reason);
           }
         }
         state.route = { transitions: executableTransitions, nextIndex: 0 };
@@ -4062,7 +4126,8 @@ export function createMinecraftNavigation(
         plan.kind === "walk" &&
         execution.measure?.feet != null &&
         ((execution.receipt.movedHorizontal ?? 0) >= 1.5 ||
-          (execution.progress?.reached ?? 0) >= 2) &&
+          (execution.progress?.reached ?? 0) >= 2 ||
+          (plan.hasStepUp === true && (execution.progress?.reached ?? 0) >= 1)) &&
         scheduleRemaining(state) > 0;
       if (execution.stopReason !== null && !canContinueWalk) {
         if (execution.stopReason === "cancelled") {
@@ -4616,7 +4681,10 @@ export function createMinecraftNavigation(
     const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
     const candidates: { boundary: MinecraftRouteBoundary; key: string; score: number }[] = [];
     const seen = new Set<string>();
-    const pushCandidate = (boundary: MinecraftRouteBoundary, synthesized = false): void => {
+    const pushCandidate = (
+      boundary: MinecraftRouteBoundary,
+      source: "search" | "adjacent" | "target" = "search"
+    ): void => {
       const tx = Math.floor(boundary.to.x);
       const ty = Math.floor(boundary.to.y);
       const tz = Math.floor(boundary.to.z);
@@ -4632,7 +4700,7 @@ export function createMinecraftNavigation(
       if (seen.has(key) || state.triedEditKeys.has(key)) return;
       const toCenter = vec(tx + 0.5, ty, tz + 0.5);
       // Prefer a reported boundary and an orthogonal landing at comparable distances.
-      let score = (synthesized ? 0.1 : 0) + (stepDx + stepDz === 1 ? 0 : 0.75);
+      let score = (source === "search" ? 0 : 0.1) + (stepDx + stepDz === 1 ? 0 : 0.75);
       if (intent.kind === "travel") {
         if (intent.target.position.y > fy + 0.25 && ty < fy) return;
         const currentDist = distance3d(fromCenter, intent.target.position);
@@ -4644,7 +4712,8 @@ export function createMinecraftNavigation(
           ty >= fy && nextHoriz <= currentHoriz - 0.25 && nextDist < currentDist;
         const climbingStep = stepDy === 1 && intent.target.position.y > fy + 0.75;
         const switchback = climbingStep && nextHoriz <= Math.max(3, currentHoriz + 1.5);
-        if (!improves3d && !improvesHorizWithoutDrop && !switchback) return;
+        // The direct fallback advances toward the target cell by construction.
+        if (source !== "target" && !improves3d && !improvesHorizWithoutDrop && !switchback) return;
         score += nextDist;
         if (climbingStep && nextHoriz > currentHoriz) score += 0.25;
         if (intent.target.position.y >= fy - 0.25 && ty < fy) score += 4;
@@ -4657,7 +4726,7 @@ export function createMinecraftNavigation(
         score += -nextProj.along + nextProj.lateral * 0.5 + Math.abs(stepDy) * 0.25;
       }
       seen.add(key);
-      candidates.push({ boundary, key, score });
+      candidates.push({ boundary, key, score: source === "target" ? 0 : score });
     };
 
     for (const boundary of search.boundaries) {
@@ -4670,6 +4739,21 @@ export function createMinecraftNavigation(
         continue;
       }
       pushCandidate(boundary);
+    }
+
+    if (candidates.length === 0 && intent.kind === "travel") {
+      const target = intent.target.position;
+      const stepDx = Math.sign(Math.floor(target.x) - fx);
+      const stepDy = Math.max(-1, Math.min(1, Math.floor(target.y) - fy));
+      const stepDz = Math.sign(Math.floor(target.z) - fz);
+      if (stepDx !== 0 || stepDz !== 0) {
+        pushCandidate({
+          from: fromCenter,
+          to: vec(fx + stepDx + 0.5, fy + stepDy, fz + stepDz + 0.5),
+          status: "BLOCKED",
+          reason: "local_target_blocked",
+        }, "target");
+      }
     }
 
     const dx = intent.kind === "travel" ? intent.target.position.x - feet.x : intent.bearing.x;
@@ -4686,7 +4770,7 @@ export function createMinecraftNavigation(
           to: vec(fromCenter.x + sx, fy + sy, fromCenter.z + sz),
           status: "BLOCKED",
           reason: "blocked",
-        }, true);
+        }, "adjacent");
       }
     }
     candidates.sort((left, right) => left.score - right.score);
@@ -4764,6 +4848,7 @@ export function createMinecraftNavigation(
           { x: tx, y: ty, z: tz },
           { x: tx, y: ty + 1, z: tz },
           ...(ty > fy ? [{ x: fx, y: fy + 2, z: fz }] : []),
+          ...(ty < fy ? [{ x: tx, y: fy + 1, z: tz }] : []),
         ];
         try {
           const fresh = body.captureSnapshot({ sampleCells });

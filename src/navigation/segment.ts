@@ -25,6 +25,8 @@ import type {
   MinecraftRouteTransition,
 } from "../spatial/navigation-types.ts";
 
+const MAX_STEP_UPS_PER_WINDOW = 6;
+
 export interface SegmentPlan {
   readonly kind: MinecraftNavigationMode;
   readonly direction: MinecraftCompassDirection | null;
@@ -208,10 +210,11 @@ export function planWalkWindow(
   const waypoints: MinecraftNavigationVec3[] = [];
   let previousFeet = actualFeet;
   let total = 0;
-  let hasStepUp = false;
+  let stepUpCount = 0;
   let hasStepDown = false;
   for (const transition of route.transitions) {
     if (transitions.length >= maxCells) break;
+    if (transition.kind === "step" && stepUpCount >= MAX_STEP_UPS_PER_WINDOW) break;
     const isSingleElevation =
       allowElevation &&
       (transition.kind === "step" ||
@@ -251,7 +254,7 @@ export function planWalkWindow(
     }
     previousFeet = waypoint;
     total += length;
-    if (transition.kind === "step") hasStepUp = true;
+    if (transition.kind === "step") stepUpCount += 1;
     if (transition.kind === "drop") hasStepDown = true;
     transitions.push(transition);
     waypoints.push(waypoint);
@@ -265,7 +268,7 @@ export function planWalkWindow(
     expectedTo: waypoints[waypoints.length - 1]!,
     transitions: Object.freeze(transitions),
     waypoints: Object.freeze(waypoints),
-    ...(hasStepUp ? { hasStepUp: true } : {}),
+    ...(stepUpCount > 0 ? { hasStepUp: true } : {}),
     ...(hasStepDown ? { hasStepDown: true } : {}),
   });
 }

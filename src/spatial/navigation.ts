@@ -888,6 +888,11 @@ export async function searchRouteCandidate(
   const target = requirePoint(request.target, "target");
   const minY =
     request.minY === undefined ? undefined : requireFinite(request.minY, "minY");
+  const maxY =
+    request.maxY === undefined ? undefined : requireFinite(request.maxY, "maxY");
+  if (minY !== undefined && maxY !== undefined && minY > maxY) {
+    throw new MinecraftSpatialError("invalid_request", "minY must be at most maxY");
+  }
   const body = request.body;
   if (body === null || typeof body !== "object") {
     throw new MinecraftSpatialError("invalid_request", "body is required");
@@ -1041,6 +1046,7 @@ export async function searchRouteCandidate(
         })();
 
   let descentRejected = false;
+  let ascentRejected = false;
   let deepestReachable: MinecraftRouteVec3 | null = null;
   const recordReachableDepth = (pt: MinecraftRouteVec3): void => {
     if (pt.y >= bodyFeet.y - 0.5) return;
@@ -1061,15 +1067,19 @@ export async function searchRouteCandidate(
     }
   };
   const baseEdgePolicy =
-    minY === undefined
+    minY === undefined && maxY === undefined
       ? alongEdgePolicy
       : Object.freeze({
-          version: "minecraft-descent-limit/v1",
+          version: "minecraft-elevation-limits/v1",
           evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
             const alongDecision = alongEdgePolicy?.evaluate(edge);
-            if (edge.to.y < minY - GATE_EPS) {
+            if (minY !== undefined && edge.to.y < minY - GATE_EPS) {
               if (alongDecision?.allow !== false) descentRejected = true;
               return { allow: false as const, reason: "descent_limit" };
+            }
+            if (maxY !== undefined && edge.to.y > maxY + GATE_EPS) {
+              if (alongDecision?.allow !== false) ascentRejected = true;
+              return { allow: false as const, reason: "ascent_limit" };
             }
             return alongDecision ?? { allow: true as const };
           },
@@ -1371,8 +1381,9 @@ export async function searchRouteCandidate(
     gatedReason =
       "no candidate was found within the available geometry, requested movement kinds and requested corridor";
   }
-  if (gatedStatus === "NO_PATH_IN_MEMORY" && descentRejected) {
-    gatedReason = "descent_limit";
+  if (gatedStatus === "NO_PATH_IN_MEMORY") {
+    if (descentRejected) gatedReason = "descent_limit";
+    else if (ascentRejected) gatedReason = "ascent_limit";
   }
   const currentEvidence = searchRequest.evidenceMode === "current";
   const wasBudgetExhausted = gatedStatus === "BUDGET_EXHAUSTED";

@@ -159,6 +159,7 @@ test("an exact floor material bridges one air cell only with passable headroom a
         blocks: [
           block("stone", { x: 0, y: 63, z: 0 }),
           block("air", { x: 0, y: 66, z: 0 }, air),
+          ...(row.dy === -1 ? [block("air", { x: 1, y: 65, z: 0 }, air)] : []),
           block(row.floor, floor, air),
           block("air", { x: 1, y: ty, z: 0 }, air),
           block(row.head, { x: 1, y: ty + 1, z: 0 }, row.head === "stone" ? {} : air),

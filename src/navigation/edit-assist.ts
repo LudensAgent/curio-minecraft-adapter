@@ -22,6 +22,15 @@ import type {
 
 export const MAX_NAVIGATION_EDIT_CAP = 24;
 const MAX_EDIT_REACH_BLOCKS = 4.2;
+const DROP_ENTRY_HAZARD_BLOCKS: ReadonlySet<string> = new Set([
+  "fire",
+  "soul_fire",
+  "magma_block",
+  "campfire",
+  "soul_campfire",
+  "cactus",
+  "powder_snow",
+]);
 
 /**
  * Blocks that navigation edit assistance must never break (unbreakables,
@@ -355,15 +364,17 @@ export async function attemptAuthorizedLocalEdit(input: {
   const toHead: MinecraftBlockPosition = { x: tx, y: ty + 1, z: tz };
   const stepUpHead: MinecraftBlockPosition | null =
     stepDy === 1 ? { x: fx, y: fy + 2, z: fz } : null;
+  const dropEntryHead = stepDy === -1 ? { x: tx, y: fy + 1, z: tz } : null;
+  const sweepHead = stepUpHead ?? dropEntryHead;
 
   const inspectPositions: MinecraftBlockPosition[] = [toFloor, toFeet, toHead];
-  if (stepUpHead !== null) inspectPositions.push(stepUpHead);
+  if (sweepHead !== null) inspectPositions.push(sweepHead);
 
   const inspected = body.readBlocks(inspectPositions).facts;
   const floorFact = inspected[0];
   const feetFact = inspected[1];
   const headFact = inspected[2];
-  const stepUpFact = stepUpHead !== null ? inspected[3] : undefined;
+  const sweepHeadFact = inspected[3];
 
   if (
     floorFact?.status !== "observed" ||
@@ -372,8 +383,8 @@ export async function attemptAuthorizedLocalEdit(input: {
     floorFact.block === null ||
     feetFact.block === null ||
     headFact.block === null ||
-    (stepUpHead !== null &&
-      (stepUpFact?.status !== "observed" || stepUpFact.block === null))
+    (sweepHead !== null &&
+      (sweepHeadFact?.status !== "observed" || sweepHeadFact.block === null))
   ) {
     return Object.freeze({
       applied: false,
@@ -384,7 +395,7 @@ export async function attemptAuthorizedLocalEdit(input: {
     });
   }
 
-  // 1. Identify blocking dig targets (feet, head, and optional step-up headroom).
+  // 1. Identify blocking dig targets in the landing and elevation sweep.
   const digTargets: { readonly pos: MinecraftBlockPosition; readonly block: string }[] = [];
   const passable = (name: string, fact: typeof feetFact): boolean => {
     if (AIR_BLOCKS.has(name)) return true;
@@ -401,16 +412,15 @@ export async function attemptAuthorizedLocalEdit(input: {
       box.maxX <= 0.2 || box.minX >= 0.8 || box.maxZ <= 0.2 || box.minZ >= 0.8
     );
   };
-  // Clear overhead step-up headroom (fx, fy + 2, fz) before (tx, fy + 2, tz):
+  // Clear step-up origin headroom before the landing head:
   // in a 2-high tunnel, the ray from eye height fy + 1.62 to toHead crosses
   // y = fy + 2 inside (fx, fy + 2, fz) and would fail with target_occluded.
   if (
-    stepUpHead !== null &&
-    stepUpFact?.block !== null &&
-    stepUpFact !== undefined &&
-    !passable(stepUpFact.block, stepUpFact)
+    sweepHead !== null &&
+    sweepHeadFact?.block != null &&
+    !passable(sweepHeadFact.block, sweepHeadFact)
   ) {
-    digTargets.push({ pos: stepUpHead, block: stepUpFact.block });
+    digTargets.push({ pos: sweepHead, block: sweepHeadFact.block });
   }
   if (!passable(feetFact.block, feetFact)) {
     digTargets.push({ pos: toFeet, block: feetFact.block });
@@ -503,6 +513,18 @@ export async function attemptAuthorizedLocalEdit(input: {
           actions: Object.freeze([]),
           budgetExhausted: false,
           diagnostic: `refused to mine protected block ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z})`,
+        });
+      }
+      if (
+        target.pos === dropEntryHead &&
+        DROP_ENTRY_HAZARD_BLOCKS.has(target.block.replace(/^minecraft:/, "").toLowerCase())
+      ) {
+        return Object.freeze({
+          applied: false,
+          editsSpent: 0,
+          actions: Object.freeze([]),
+          budgetExhausted: false,
+          diagnostic: `refused to mine hazardous block ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z})`,
         });
       }
       if (cellDistanceFromEye(feet, target.pos) > MAX_EDIT_REACH_BLOCKS) {

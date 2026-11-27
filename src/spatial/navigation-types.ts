@@ -181,6 +181,8 @@ export interface MinecraftRouteSearchRequest {
   readonly allowed?: readonly MinecraftRouteMovementKind[];
   /** Minimum permitted destination feet Y for each route edge. */
   readonly minY?: number;
+  /** Maximum permitted destination feet Y for each route edge. */
+  readonly maxY?: number;
   readonly corridor?: MinecraftRouteCorridor;
   readonly geometryLimits?: MinecraftRouteGeometryLimits;
   readonly budget?: MinecraftRouteSearchBudget;
