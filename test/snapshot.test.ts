@@ -701,33 +701,18 @@ test("oxygenLevel raw Minecraft air ticks (>20..300) normalize cleanly to 0..20 
   await closing;
 });
 
-test("self.status_summary reports food/20, saturation, and natural_regen=inactive when injured with food<18", async (t) => {
+test("self.status_summary preserves vitals and reports inactive regeneration for substantial injuries", async (t) => {
   const cases = [
-    {
-      label: "injured with food 17/20 reports natural_regen=inactive(food<18)",
-      health: 2,
-      food: 17,
-      foodSaturation: 0,
-      expectFood: /food=17\/20, sat=0\.0, natural_regen=inactive\(food<18\)/,
-      expectInactive: true,
-    },
-    {
-      label: "injured with food 18/20 does not report natural_regen=inactive",
-      health: 10,
-      food: 18,
-      foodSaturation: 2.5,
-      expectFood: /food=18\/20, sat=2\.5/,
-      expectInactive: false,
-    },
-    {
-      label: "full health with food 15/20 does not report natural_regen=inactive",
-      health: 20,
-      food: 15,
-      foodSaturation: 0,
-      expectFood: /food=15\/20, sat=0\.0/,
-      expectInactive: false,
-    },
-  ] as const;
+    { label: "minor fall at 19 health", health: 19, food: 16, sat: "0.0", isAlive: true, inactive: false },
+    { label: "just above 14 health", health: 14.1, food: 17, sat: "0.0", isAlive: true, inactive: false },
+    { label: "exactly three hearts missing", health: 14, food: 17, sat: "0.0", isAlive: true, inactive: true },
+    { label: "severe injury and low food", health: 2, food: 17, sat: "0.0", isAlive: true, inactive: true },
+    { label: "food at regeneration threshold", health: 10, food: 18, sat: "2.5", isAlive: true, inactive: false },
+    { label: "full health with low food", health: 20, food: 15, sat: "0.0", isAlive: true, inactive: false },
+    { label: "zero health before the alive flag updates", health: 0, food: 10, sat: "0.0", isAlive: true, inactive: false },
+    { label: "dead flag with a stale positive health value", health: 10, food: 10, sat: "0.0", isAlive: false, inactive: false },
+    { label: "dead at zero health", health: 0, food: 10, sat: "0.0", isAlive: false, inactive: false },
+  ];
 
   for (const item of cases) {
     await t.test(item.label, async () => {
@@ -737,15 +722,17 @@ test("self.status_summary reports food/20, saturation, and natural_regen=inactiv
       Object.assign(transport.bots[0], {
         health: item.health,
         food: item.food,
-        foodSaturation: item.foodSaturation,
+        foodSaturation: Number(item.sat),
+        isAlive: item.isAlive,
       });
-      const snapshot = adapter.captureSnapshot();
-      const map = byKey(snapshot);
+      const map = byKey(adapter.captureSnapshot());
       const summary = map.get("self.status_summary")?.value;
-      assert.equal(summary?.type, "string", item.label);
-      const text = summary?.type === "string" ? summary.value : "";
-      assert.match(text, item.expectFood, item.label);
-      assert.equal(text.includes("natural_regen=inactive"), item.expectInactive, item.label);
+      assert.ok(summary?.type === "string");
+      assert.deepEqual(map.get("self.health")?.value, { type: "number", value: item.health });
+      const food = `food=${item.food}/20, sat=${item.sat}`;
+      assert.ok(summary.value.includes(food), summary.value);
+      assert.equal(summary.value.includes(", natural_regen=inactive(food<18)"), item.inactive, summary.value);
+      assert.ok(summary.value.includes(`health=${item.health}/20`), summary.value);
       const closing = adapter.shutdown();
       transport.bots[0].emit("end", "client");
       await closing;

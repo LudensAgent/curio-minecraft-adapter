@@ -906,13 +906,14 @@ function selfStatusSummaryObservation(
   if (bot.isAlive === false || (healthVal !== null && healthVal <= 0)) {
     parts.push("dead (auto-respawn disabled; call player.respawn to respawn)");
   }
+  if (healthVal !== null) parts.push(`health=${healthVal}/20`);
   if (foodVal !== null) {
     const satPart = satVal !== null ? `, sat=${satVal.toFixed(1)}` : "";
     const regenPart =
       bot.isAlive !== false &&
       healthVal !== null &&
       healthVal > 0 &&
-      healthVal < 20 &&
+      healthVal <= 14 &&
       foodVal < 18
         ? ", natural_regen=inactive(food<18)"
         : "";

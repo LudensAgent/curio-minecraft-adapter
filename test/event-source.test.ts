@@ -121,7 +121,7 @@ const FACT_CASES: ReadonlyArray<{
       previousFood: 18,
     },
     summary: "player health changed from 14 to 16",
-    urgency: "normal",
+    urgency: "low",
   },
   {
     facts: {
@@ -629,6 +629,134 @@ test("Core session binding accepts the current epoch and rejects a stale handove
 
   await binding.dispose();
   assert.equal(source.isShutdown(), false, "Session dispose must not close the shared source");
+});
+
+test("damage urgency preserves hurt and health transition signals", async (t) => {
+  const cases: ReadonlyArray<{
+    label: string;
+    damageType: string | null;
+    health?: number | null;
+    previousHealth?: number;
+    sourceEntityId?: string;
+    sourceName?: string;
+    directSourceName?: string;
+    oxygen?: number;
+    previousOxygen?: number;
+    expected: readonly ["normal" | "high", "low" | "normal" | "high"];
+    expectedHealthCoalesceKey?: string;
+    summaries?: readonly [string, string];
+  }> = [
+    { label: "one HP fall without attribution", damageType: "fall", expected: ["normal", "normal"] },
+    {
+      label: "namespaced fall preserves both reports",
+      damageType: "minecraft:fall",
+      expected: ["normal", "normal"],
+      summaries: [
+        "player was hurt by fall (environmental, no attacker); health is 19",
+        "player health changed from 20 to 19 (by fall (environmental, no attacker))",
+      ],
+    },
+    { label: "sweet berry bush chip", damageType: "sweet_berry_bush", expected: ["normal", "normal"] },
+    { label: "cactus chip", damageType: "cactus", expected: ["normal", "normal"] },
+    { label: "stalagmite chip", damageType: "stalagmite", expected: ["normal", "normal"] },
+    { label: "elytra wall chip", damageType: "fly_into_wall", expected: ["normal", "normal"] },
+    { label: "one heart from full health", damageType: "fall", health: 18, expected: ["normal", "normal"] },
+    { label: "one heart ends at 15 HP", damageType: "fall", previousHealth: 17, health: 15, expected: ["normal", "normal"] },
+    { label: "larger fall with 16 HP remaining", damageType: "fall", health: 16, expected: ["normal", "high"] },
+    { label: "chip takes health below 15 HP", damageType: "fall", previousHealth: 16, health: 14.5, expected: ["high", "high"] },
+    { label: "attacker ID accompanies fall damage", damageType: "fall", sourceEntityId: "7", expected: ["high", "high"] },
+    { label: "attacker name accompanies fall damage", damageType: "fall", sourceName: "zombie", expected: ["high", "high"] },
+    { label: "direct source accompanies fall damage", damageType: "fall", directSourceName: "arrow", expected: ["high", "high"] },
+    { label: "no known damage type", damageType: null, expected: ["high", "high"] },
+    { label: "fall with unknown health", damageType: "fall", health: null, expected: ["high", "normal"] },
+    { label: "oxygen already at six during fall chip", damageType: "fall", oxygen: 6, previousOxygen: 6, expected: ["normal", "high"] },
+    { label: "oxygen drops to seven during fall chip", damageType: "fall", oxygen: 7, previousOxygen: 8, expected: ["normal", "normal"] },
+    { label: "healing with stale damage context", damageType: "fall", previousHealth: 18, expected: ["normal", "low"] },
+    {
+      label: "healing as oxygen drops to ten",
+      damageType: "fall",
+      previousHealth: 18,
+      health: 19,
+      previousOxygen: 11,
+      oxygen: 10,
+      expected: ["normal", "high"],
+      expectedHealthCoalesceKey: "player.oxygen_low",
+    },
+    ...["lava", "in_fire", "on_fire", "drown", "starve", "in_wall", "unknown_damage"].map((damageType) => ({
+      label: `one HP from ${damageType}`,
+      damageType,
+      expected: ["high", "high"] as const,
+    })),
+  ];
+  const source = createMinecraftEventSource({
+    sourceId: SOURCE_ID,
+    sourceInstanceId: "owner-chip",
+    readEpoch: () => 1,
+    now: () => 10_000,
+  });
+  t.after(() => source.shutdown());
+  const raws: unknown[] = [];
+  await source.subscribe((raw) => { raws.push(raw); });
+  const normalizer = createMinecraftEventNormalizer({
+    sourceId: SOURCE_ID,
+    gameId: GAME_ID,
+    sessionId: SESSION_ID,
+  });
+
+  for (const row of cases) {
+    await t.test(row.label, () => {
+      const {
+        health = 19,
+        previousHealth = 20,
+        damageType,
+        sourceEntityId = null,
+        sourceName = null,
+        directSourceName,
+        oxygen,
+        previousOxygen,
+      } = row;
+      const hurt = { type: "player.hurt", health, damageType, sourceEntityId, sourceName, directSourceName } as const;
+      const changed = {
+        type: "player.health_changed",
+        health, previousHealth, food: 16, previousFood: 16, damageType,
+        damageSourceEntityId: sourceEntityId,
+        damageSourceName: sourceName,
+        directSourceName, oxygen, previousOxygen,
+      } as const;
+      source.record(hurt);
+      source.record(changed);
+      const signals = raws.splice(0, 2).map((raw) => normalizer.normalize(raw));
+      assert.equal(signals.length, 2);
+      assert.equal(raws.length, 0);
+      const [hurtSignal, healthSignal] = signals;
+      assert.ok(hurtSignal && !Array.isArray(hurtSignal));
+      assert.ok(healthSignal && !Array.isArray(healthSignal));
+      assert.equal(hurtSignal.type, "player.hurt");
+      assert.equal(healthSignal.type, "player.health_changed");
+      assert.deepEqual([hurtSignal.urgency, healthSignal.urgency], row.expected);
+      assert.deepEqual(
+        [hurtSignal.handlingHint, healthSignal.handlingHint],
+        row.expected.map((urgency) => urgency === "high" ? "fast_wakeup" : "passive")
+      );
+      assert.equal(hurtSignal.coalesceKey, "player.hurt");
+      assert.equal(
+        healthSignal.coalesceKey,
+        row.expectedHealthCoalesceKey ?? (health !== null && health < previousHealth ? "player.health_decreased" : undefined)
+      );
+      assert.deepEqual(hurtSignal.payload, { ...hurt, cause: damageType, entityId: sourceEntityId });
+      assert.deepEqual(healthSignal.payload, {
+        ...changed, cause: damageType, sourceName, sourceEntityId, entityId: sourceEntityId,
+      });
+      if (row.summaries !== undefined) {
+        assert.deepEqual([hurtSignal.summary, healthSignal.summary], row.summaries);
+        for (const signal of [hurtSignal, healthSignal]) {
+          assert.equal(signal.sourceEpoch, `${SOURCE_ID}:owner-chip:epoch:1`);
+          assert.equal(signal.sourceEventId, `${SOURCE_ID}:owner-chip:1:${signal.sequence}`);
+          assert.deepEqual(signal.evidence, { source: "game_event", observedAt: 10_000 });
+        }
+      }
+    });
+  }
 });
 
 test("INC-047: player.hurt and player.health_changed attribute environmental and entity damage causes clearly", () => {

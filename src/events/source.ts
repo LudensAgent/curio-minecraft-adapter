@@ -340,6 +340,27 @@ const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object
   "chat.message": "normal",
 });
 
+const MINOR_ENVIRONMENTAL_CHIP_DAMAGE_TYPES = new Set([
+  "fall",
+  "sweet_berry_bush",
+  "cactus",
+  "stalagmite",
+  "fly_into_wall",
+]);
+
+function isMinorEnvironmentalChip(
+  damageType: string | null | undefined,
+  health: number | null
+): boolean {
+  return (
+    health !== null &&
+    Number.isFinite(health) &&
+    health >= 15 &&
+    damageType != null &&
+    MINOR_ENVIRONMENTAL_CHIP_DAMAGE_TYPES.has(damageType.replace(/^minecraft:/, ""))
+  );
+}
+
 function isHealthDecrease(
   facts: Extract<MinecraftEventFacts, { readonly type: "player.health_changed" }>
 ): boolean {
@@ -364,11 +385,33 @@ function isLowOxygenDrop(
 }
 
 function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
+  if (facts.type === "player.hurt") {
+    if (
+      facts.sourceEntityId == null &&
+      facts.sourceName == null &&
+      facts.directSourceName == null &&
+      isMinorEnvironmentalChip(facts.damageType, facts.health)
+    ) {
+      return "normal";
+    }
+  }
   if (facts.type === "player.health_changed") {
-    if (isHealthDecrease(facts) || isLowOxygenDrop(facts)) {
+    const { health, previousHealth, oxygen } = facts;
+    if (health !== null && previousHealth !== null && health !== previousHealth) {
+      if (health > previousHealth) return isLowOxygenDrop(facts) ? "high" : "low";
+      if (oxygen != null && oxygen <= 6) return "high";
+      if (
+        facts.damageSourceEntityId == null &&
+        facts.damageSourceName == null &&
+        facts.directSourceName == null &&
+        previousHealth - health <= 2 &&
+        isMinorEnvironmentalChip(facts.damageType, health)
+      ) {
+        return "normal";
+      }
       return "high";
     }
-    return "normal";
+    if (isLowOxygenDrop(facts)) return "high";
   }
   return EVENT_URGENCY[facts.type];
 }
