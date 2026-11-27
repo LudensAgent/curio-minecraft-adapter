@@ -4899,17 +4899,38 @@ export async function executeInteract(
     }
     const abovePosition = { x: position.x, y: position.y + 1, z: position.z };
     const aboveBeforeRead = readBlock(bot, abovePosition);
+    const aboveBeforeName =
+      aboveBeforeRead.status === "observed" ? blockNameOf(aboveBeforeRead.block) : null;
     if (
       request.item !== null &&
       request.item.endsWith("_hoe") &&
       (name === "dirt" || name === "grass_block" || name === "dirt_path") &&
       aboveBeforeRead.status === "observed" &&
-      isSolidFluidSupport(aboveBeforeRead)
+      (isSolidFluidSupport(aboveBeforeRead) ||
+        (aboveBeforeName !== null && !AIR_BLOCKS.has(aboveBeforeName)))
     ) {
       reject(
         "blocked_above",
-        `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePosition)}) is occupied by ${blockNameOf(aboveBeforeRead.block) ?? "solid"}; clear it first`
+        `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePosition)}) is occupied by ${aboveBeforeName ?? "solid"} (tilling requires air above); clear it first`
       );
+    }
+    if (request.item !== null && FARMLAND_CROP_ITEMS.has(request.item)) {
+      if (name !== "farmland") {
+        reject(
+          "not_plantable",
+          `cannot plant ${request.item} on ${name} at (${cellKey(position)}): requires farmland (till dirt/grass_block with a hoe first, then plant on farmland with block.place at (${cellKey(abovePosition)}) support=(${cellKey(position)}) face="up")`
+        );
+      }
+      if (
+        aboveBeforeRead.status === "observed" &&
+        aboveBeforeName !== null &&
+        !AIR_BLOCKS.has(aboveBeforeName)
+      ) {
+        reject(
+          "blocked_above",
+          `cannot plant ${request.item} on farmland (${cellKey(position)}): cell above (${cellKey(abovePosition)}) is occupied by ${aboveBeforeName}`
+        );
+      }
     }
     expectedEffects.push({
       kind: "block.identity",
@@ -5024,14 +5045,18 @@ export async function executeInteract(
     const afterBlock = afterRead.status === "observed" ? afterRead.block : null;
     const aboveAfterRead =
       aboveBeforeSignature !== null ? readBlock(bot, abovePosition) : null;
+    const aboveAfterBlock =
+      aboveAfterRead !== null && aboveAfterRead.status === "observed"
+        ? aboveAfterRead.block
+        : null;
+    const targetBlockChanged =
+      afterRead.status === "observed" && blockSignature(afterBlock) !== beforeSignature;
     const aboveBlockChanged =
       aboveBeforeSignature !== null &&
       aboveAfterRead !== null &&
       aboveAfterRead.status === "observed" &&
-      blockSignature(aboveAfterRead.block) !== aboveBeforeSignature;
-    const blockChanged =
-      (afterRead.status === "observed" && blockSignature(afterBlock) !== beforeSignature) ||
-      aboveBlockChanged;
+      blockSignature(aboveAfterBlock) !== aboveBeforeSignature;
+    const blockChanged = targetBlockChanged || aboveBlockChanged;
     const changed = blockChanged || windowOpened;
     const afterItems = countSignature(bot);
     const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
@@ -5048,6 +5073,17 @@ export async function executeInteract(
               observedAt: execution.now(),
             }),
           ]),
+      ...(aboveBlockChanged && aboveAfterBlock !== null
+        ? [
+            Object.freeze({
+              kind: "block.identity",
+              target: cellKey(abovePosition),
+              observed: blockReadback(aboveAfterBlock),
+              source: "readback" as const,
+              observedAt: execution.now(),
+            }),
+          ]
+        : []),
       ...(resourceChanges.length > 0
         ? [
             Object.freeze({
@@ -5091,11 +5127,13 @@ export async function executeInteract(
         `readback:${execution.actionId}:target_after`,
       ]),
       resourceChanges,
-      summary: blockChanged
+      summary: targetBlockChanged
         ? `interact changed ${name} at (${cellKey(position)})`
-        : windowOpened
-          ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
-          : `interact returned without an observed change at (${cellKey(position)})`,
+        : aboveBlockChanged
+          ? `interact changed (${cellKey(abovePosition)}) above ${name} at (${cellKey(position)}) to ${blockNameOf(aboveAfterBlock) ?? "unknown"}`
+          : windowOpened
+            ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
+            : `interact returned without an observed change at (${cellKey(position)})`,
     });
   }
 

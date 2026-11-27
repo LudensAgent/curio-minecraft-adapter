@@ -307,3 +307,91 @@ test("interact closes merchant windows and reports trading support for the entit
     });
   }
 });
+
+test("interact prechecks crop planting and hoe tilling above-cell blockers and reports planted above-cell evidence", async (t) => {
+  const TARGET = { x: 1, y: 63, z: 0 };
+  const ABOVE = { x: 1, y: 64, z: 0 };
+
+  const rejectedCases = [
+    {
+      label: "planting wheat_seeds on dirt rejects not_plantable before activateBlock",
+      item: "wheat_seeds",
+      targetBlock: "dirt",
+      aboveBlock: "air",
+      reason: "not_plantable",
+      pattern: /cannot plant wheat_seeds on dirt at \(1,63,0\): requires farmland/,
+    },
+    {
+      label: "planting wheat_seeds on occupied farmland rejects blocked_above before activateBlock",
+      item: "wheat_seeds",
+      targetBlock: "farmland",
+      aboveBlock: "wheat",
+      reason: "blocked_above",
+      pattern: /cannot plant wheat_seeds on farmland \(1,63,0\): cell above \(1,64,0\) is occupied by wheat/,
+    },
+    {
+      label: "tilling dirt with non-solid short_grass above rejects blocked_above before activateBlock",
+      item: "wooden_hoe",
+      targetBlock: "dirt",
+      aboveBlock: "short_grass",
+      reason: "blocked_above",
+      pattern: /cannot till dirt at \(1,63,0\): cell above \(1,64,0\) is occupied by short_grass/,
+    },
+  ] as const;
+
+  for (const row of rejectedCases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        blocks: [block(row.targetBlock, TARGET), block(row.aboveBlock, ABOVE)],
+        items: [{ name: row.item, count: 2, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: TARGET, expectedBlock: row.targetBlock },
+        item: row.item,
+        inventorySlot: 36,
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, row.reason);
+      assert.match(result.summary, row.pattern);
+      assert.equal(methods(bot).includes("activateBlock"), false);
+    });
+  }
+
+  await t.test("planting wheat_seeds on empty farmland reports the planted wheat above in observedEffects and summary", async (t) => {
+    const transport = interactTransport({
+      blocks: [block("farmland", TARGET), block("air", ABOVE)],
+      items: [{ name: "wheat_seeds", count: 2, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.activateBlock = async () => {
+      bot.calls.push({ method: "activateBlock", args: [TARGET] });
+      bot.setBlock(block("wheat", ABOVE));
+      bot.items[0] = { ...bot.items[0], count: 1 };
+    };
+
+    const result = await adapter.actions.interact({
+      target: { kind: "block", position: TARGET, expectedBlock: "farmland" },
+      item: "wheat_seeds",
+      inventorySlot: 36,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.observedOutcome, "confirmed");
+    assert.equal(result.stopReason, null);
+    assert.equal(result.summary, "interact changed (1,64,0) above farmland at (1,63,0) to wheat");
+    assert.ok(
+      result.observedEffects.some(
+        (effect) =>
+          effect.kind === "block.identity" &&
+          effect.target === "1,64,0" &&
+          (effect.observed as { name?: string })?.name === "wheat"
+      ),
+      "expected above-cell wheat readback in observedEffects"
+    );
+  });
+});
