@@ -97,6 +97,65 @@ test("entity.observe filters only currently observed entities and preserves dist
   assert.equal(offline.truncated, null);
 });
 
+test("entity.observe samples the requested range before applying distance and type filters", async (t) => {
+  const mob = (id: number, type: string, name: string, distance: number) => ({
+    id, type, name, isValid: true, position: { x: distance + 0.5, y: 64, z: 0.5 },
+  });
+  const transport = createActionTransport({
+    blocks: [64, 65, 66].flatMap((y) => Array.from({ length: 65 }, (_, x) =>
+      block(x === 58 ? "stone" : "air", { x, y, z: 0 }))),
+    entities: [
+      ...Array.from({ length: 30 }, (_, index) => mob(100 + index, "other", "item", 2)),
+      mob(10, "hostile", "zombie", 25),
+      mob(11, "animal", "sheep", 45),
+      mob(12, "hostile", "skeleton", 55),
+      mob(13, "hostile", "spider", 55.5),
+      mob(14, "animal", "cow", 60),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  await startActionAdapter(adapter, transport);
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+  for (const [request, names, sampledRadius, observed] of [
+    [{ filterType: "hostile", maxDistance: 1 }, [], 16, 30],
+    [{ filterType: "hostile" }, ["zombie"], 32, 31],
+    [{ filterType: "hostile", maxDistance: 55.2 }, ["zombie", "skeleton"], 56, 34],
+    [{ filterType: "passive", maxDistance: 64 }, ["sheep"], 64, 34],
+  ] as const) {
+    const result = capabilities.observeEntities(request);
+    assert.deepEqual(result.entities.map((entity) => entity.name), names, JSON.stringify(request));
+    assert.equal(result.totalObserved, observed);
+    assert.equal(result.truncated, false);
+    assert.match(result.summary, new RegExp(`Returned ${names.length} of ${names.length} matching entities`));
+    assert.ok(result.summary.includes(`${sampledRadius}m`));
+    assert.match(result.summary, /line-of-sight/i);
+    assert.match(result.summary, /occlu/i);
+    assert.match(result.summary, /loaded/i);
+  }
+});
+
+for (const count of [128, 129]) {
+  test(`entity.observe reports pre-filter truncation accurately for ${count} loaded entities`, async (t) => {
+    const transport = createActionTransport({
+      blocks: [0, 1, 2].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+      entities: Array.from({ length: count }, (_, index) => ({
+        id: 100 + index, type: "other", name: "item", isValid: true, position: { x: 2.5, y: 64, z: 0.5 },
+      })),
+    });
+    const adapter = createActionAdapter(transport);
+    t.after(() => adapter.shutdown());
+    const bot = await startActionAdapter(adapter, transport);
+    bot.inventory.slots.push(null); // Inventory truncation alone must not report an entity cap.
+    const result = createMinecraftCapabilities({ body: adapter }).observeEntities({ filterType: "passive" });
+    assert.deepEqual(result.entities, []);
+    assert.equal(result.totalObserved, 128);
+    assert.equal(result.truncated, false);
+    if (count > 128) assert.match(result.summary, /snapshot entity cap 128 reached/i);
+    else assert.doesNotMatch(result.summary, /cap.*reached/i);
+  });
+}
+
 test("shield.guard leaves the foreground free and measures the explicit guard interval", async (t) => {
   for (const [label, slot, hand, equip] of [
     ["already equipped off-hand", 45, undefined, false],

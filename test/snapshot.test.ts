@@ -325,7 +325,7 @@ test("entity sampling is bounded by radius and count and reports truncation", as
   assert.equal(snapshot.completeness, "partial");
 
   assert.throws(() => adapter.captureSnapshot({ radius: 0 }), TypeError);
-  assert.throws(() => adapter.captureSnapshot({ maxEntities: 65 }), TypeError);
+  assert.throws(() => adapter.captureSnapshot({ maxEntities: 129 }), TypeError);
 });
 
 test("a closing connection is unknown until the SDK confirms end", async () => {

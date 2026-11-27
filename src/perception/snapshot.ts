@@ -146,9 +146,9 @@ export interface MinecraftSnapshotOptions {
   readonly checkEntityTrackedId?: number;
   /** Include effective max health and classify carried food from the live game registry. */
   readonly includePlayerStatus?: boolean;
-  /** Local Euclidean sampling radius in blocks. Defaults to 16 (max 32). */
+  /** Local Euclidean sampling radius in blocks. Defaults to 16 (max 64). */
   readonly radius?: number;
-  /** Maximum nearby entities sampled. Defaults to 24 (max 64). */
+  /** Maximum nearby entities sampled. Defaults to 24 (max 128). */
   readonly maxEntities?: number;
   /**
    * B09: sample a bounded 3D block neighbourhood around the standing body
@@ -226,9 +226,9 @@ export interface CaptureMinecraftSnapshotInput {
 }
 
 const DEFAULT_RADIUS = 16;
-const MAX_RADIUS = 32;
+const MAX_RADIUS = 64;
 const DEFAULT_MAX_ENTITIES = 24;
-const MAX_ENTITIES = 64;
+const MAX_ENTITIES = 128;
 const MAX_INVENTORY_SLOTS = 46;
 const MAX_OBSERVATIONS = 2_000;
 const MAX_NAVIGATION_SAMPLES = 1_500;

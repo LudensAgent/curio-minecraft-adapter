@@ -611,7 +611,11 @@ export function observeEntities(
     return { ...empty, ...capabilityResultBase(context, { status: "rejected", stopReason: "invalid_input",
       summary: "Invalid entity observation filter, distance or limit", beforeCaptureId: null, afterCaptureId: null, actions: [] }) };
   }
-  const snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+  const snapshotRadius = Math.min(64, Math.max(16, Math.ceil(maxDistance)));
+  const snapshotMaxEntities = 128;
+  const snapshot = deps.body.captureSnapshot({
+    includeNotableBlocks: false, radius: snapshotRadius, maxEntities: snapshotMaxEntities,
+  });
   const capture = { beforeCaptureId: snapshot.captureId, afterCaptureId: snapshot.captureId, actions: [] };
   if (snapshot.onlineState !== "online") {
     return { ...empty, ...capabilityResultBase(context, { ...capture, status: "unknown",
@@ -620,6 +624,11 @@ export function observeEntities(
   }
   // entityViews supplies only current snapshot facts, ordered by distance then numeric id.
   const observed = entityViews(snapshot);
+  const entityCap = snapshot.scope?.maxEntities ?? snapshotMaxEntities;
+  const totalInRadius = numberValue(snapshot, "world.entities.count");
+  const entityCapReached = totalInRadius !== null
+    ? totalInRadius > observed.length
+    : snapshot.scope?.truncated === true && observed.length >= entityCap;
   const needle = nameContains.toLowerCase();
   const matches = observed.flatMap<MinecraftObserveEntitiesResult["entities"][number]>((entity) => {
     if (entity.position === null || entity.distance === null || entity.distance > maxDistance ||
@@ -637,8 +646,15 @@ export function observeEntities(
     }];
   });
   const entities = matches.slice(0, limit);
+  let samplingNote = "";
+  if (entityCapReached) {
+    samplingNote = observed.length >= entityCap
+      ? `. Snapshot entity cap ${entityCap} reached`
+      : `. Snapshot sampled ${observed.length} of ${totalInRadius} entities before filtering`;
+  }
   return { ...capabilityResultBase(context, { ...capture, status: "completed", stopReason: null,
-    summary: `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` }),
+    summary: `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` +
+      ` (loaded entities within ${snapshotRadius}m, line-of-sight filter excludes observed terrain occlusion)${samplingNote}` }),
     playerPosition: feetOf(snapshot), dimension: snapshot.dimension === "unknown" ? null : snapshot.dimension,
     totalObserved: observed.length, truncated: matches.length > entities.length, entities };
 }

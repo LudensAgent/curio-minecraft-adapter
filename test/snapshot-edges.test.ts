@@ -384,7 +384,7 @@ test("entity samples skip malformed ids and positions and keep unknown fields ex
 
 test("the observation budget bounds entity sampling before the L5 batch limit", () => {
   const entities: Record<string, unknown> = {};
-  for (let index = 0; index < 72; index += 1) {
+  for (let index = 0; index < 129; index += 1) {
     entities[String(index)] = {
       id: index,
       name: `mob_${index}`,
@@ -398,7 +398,7 @@ test("the observation budget bounds entity sampling before the L5 batch limit", 
         ...(baseInput().bot as object),
         entities,
       },
-      options: { radius: 32, maxEntities: 64 },
+      options: { radius: 64, maxEntities: 128 },
     })
   );
   const entityIds = new Set(
@@ -408,7 +408,7 @@ test("the observation budget bounds entity sampling before the L5 batch limit", 
         observation.subject.kind === "entity" ? observation.subject.entityId : ""
       )
   );
-  assert.equal(entityIds.size, 64);
+  assert.equal(entityIds.size, 128);
   assert.equal(snapshot.scope.truncated, true);
   assert.equal(snapshot.completeness, "partial");
 });
@@ -428,7 +428,7 @@ test("the default online state requires both online and a bot view", () => {
 });
 
 test("malformed SDK shapes and explicit self identity are rejected without guesses", () => {
-  assert.throws(() => captureMinecraftSnapshot(baseInput({ options: { radius: 33 } })), TypeError);
+  assert.throws(() => captureMinecraftSnapshot(baseInput({ options: { radius: 65 } })), TypeError);
   assert.throws(() => captureMinecraftSnapshot(baseInput({ options: { maxEntities: 0 } })), TypeError);
 
   const partialBlock = byKey(
