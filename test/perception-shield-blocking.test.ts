@@ -1,0 +1,224 @@
+// Snapshot capture covers posture facts and hand summaries. The adapter fixture
+// covers owner state and disconnect handling against a controlled transport.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  captureMinecraftSnapshot,
+  type CaptureMinecraftSnapshotInput,
+  type MinecraftObservationSnapshot,
+} from "../src/perception/snapshot.ts";
+import { block, createActionAdapter, createActionTransport, startActionAdapter, type FakeItem } from "./fixtures/action-owner.ts";
+
+const shield = { name: "shield", count: 1 };
+const fullDurability = { durabilityUsed: 0, maxDurability: 336 };
+const offHandShield = { ...shield, ...fullDurability, slot: 45 };
+const pickaxe = { name: "iron_pickaxe", count: 1, slot: 36 };
+
+function observation(snapshot: MinecraftObservationSnapshot, key: string) {
+  return snapshot.observations.find((entry) => entry.key === key);
+}
+
+function assertPosture(snapshot: MinecraftObservationSnapshot, expected: boolean | null, label?: string) {
+  assert.deepEqual(observation(snapshot, "self.shield_blocking"), {
+    key: "self.shield_blocking",
+    subject: { kind: "self" },
+    property: { namespace: "minecraft", name: "self.shield_blocking" },
+    origin: "local_sensor",
+    method: "actions.blocking",
+    observedAt: snapshot.capturedAt,
+    evidenceRef: "self.shield_blocking",
+    ...(expected === null
+      ? { status: "unknown", diagnostic: "sustained shield release unconfirmed" }
+      : { status: "observed", value: { type: "boolean", value: expected } }),
+  }, label);
+}
+
+function heldSummary(snapshot: MinecraftObservationSnapshot) {
+  return observation(snapshot, "self.held_item_summary")?.value;
+}
+
+const snapshotInput = {
+  onlineState: "online",
+  capturedAt: 10_000,
+  captureId: "cap-shield",
+  snapshotSeq: 1,
+  sourceId: "test-source",
+  sourceEpoch: 1,
+  environmentRevision: "rev-1",
+  worldIdentity: "world-1",
+  dimension: "overworld",
+  observedGameVersion: "1.20.1",
+  configuredGameVersion: "1.20.1",
+  selfEntityId: 1,
+  options: { includeNotableBlocks: false },
+  bot: {
+    entity: {
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0.5,
+      pitch: -0.2,
+      eyeHeight: 1.62,
+      height: 1.8,
+      onGround: true,
+      isInWater: false,
+      isInLava: false,
+      elytraFlying: false,
+    },
+    health: 20,
+    food: 20,
+    foodSaturation: 5,
+    oxygenLevel: 20,
+    isAlive: true,
+    vehicle: null,
+    entities: {},
+    blockAt: (position) => ({ name: position.y === 63 ? "stone" : "air", position }),
+    blockAtCursor: () => null,
+    entityAtCursor: () => null,
+  },
+} satisfies CaptureMinecraftSnapshotInput;
+
+function hands(heldItem: FakeItem, offHand: FakeItem) {
+  const slots = Array.from({ length: 46 }, (_, index) =>
+    index === 36 ? heldItem : index === 45 ? offHand : null
+  );
+  return { ...snapshotInput.bot, heldItem, inventory: { slots } };
+}
+
+test("snapshot omits unsupplied and offline shield posture", () => {
+  const bot = hands(pickaxe, offHandShield);
+  const standalone = captureMinecraftSnapshot({ ...snapshotInput, bot, shieldBlocking: undefined });
+  assert.equal(observation(standalone, "self.shield_blocking"), undefined);
+  assert.deepEqual(heldSummary(standalone), {
+    type: "string",
+    value: "iron_pickaxe x1 [s36, in inventory]; off-hand: shield x1 (durability 336/336)",
+  });
+
+  const offline = captureMinecraftSnapshot({ ...snapshotInput, bot, onlineState: "offline", shieldBlocking: true });
+  assert.equal(observation(offline, "self.shield_blocking"), undefined);
+  assert.equal(heldSummary(offline), undefined);
+});
+
+test("snapshot reports shield posture for each hand and preserves other item summaries", () => {
+  const loadouts = [
+    {
+      label: "off-hand shield with durability",
+      bot: hands(pickaxe, offHandShield),
+      summary: "iron_pickaxe x1 [s36, in inventory]; off-hand: shield x1 (durability 336/336, POSTURE)",
+    },
+    {
+      label: "off-hand shield without durability",
+      bot: hands(pickaxe, { ...shield, slot: 45 }),
+      summary: "iron_pickaxe x1 [s36, in inventory]; off-hand: shield x1 (POSTURE)",
+    },
+    {
+      label: "main-hand shield with durability",
+      bot: hands({ ...shield, ...fullDurability, slot: 36 }, { name: "torch", count: 1, slot: 45 }),
+      summary: "shield x1 (durability 336/336, POSTURE) [s36, in inventory]; off-hand: torch x1",
+    },
+    {
+      label: "main-hand shield without durability",
+      bot: hands({ ...shield, slot: 36 }, { name: "torch", count: 1, slot: 45 }),
+      summary: "shield x1 (POSTURE) [s36, in inventory]; off-hand: torch x1",
+    },
+    {
+      label: "no shield in either hand",
+      bot: hands(pickaxe, { name: "totem_of_undying", count: 1, slot: 45 }),
+      summary: "iron_pickaxe x1 [s36, in inventory]; off-hand: totem_of_undying x1",
+    },
+  ];
+  const postures = [
+    [false, "blocking=false", "complete"],
+    [true, "blocking=true", "complete"],
+    [null, "blocking=unknown", "partial"],
+  ] as const;
+
+  for (const { label, bot, summary } of loadouts) {
+    for (const [shieldBlocking, detail, completeness] of postures) {
+      const description = `${label}, ${detail}`;
+      const snapshot = captureMinecraftSnapshot({ ...snapshotInput, bot, shieldBlocking });
+      assertPosture(snapshot, shieldBlocking, description);
+      assert.deepEqual(heldSummary(snapshot), { type: "string", value: summary.replace("POSTURE", detail) }, description);
+      assert.equal(snapshot.completeness, completeness, `${description}; unavailable observations: ${
+        snapshot.observations.filter((entry) => entry.status !== "observed").map((entry) => entry.key).join(", ")
+      }`);
+    }
+  }
+});
+
+test("adapter snapshots follow sustained shield guard across release and shutdown", async (t) => {
+  const transport = createActionTransport({
+    items: [offHandShield],
+    blocks: [block("air", { x: 0, y: 65, z: 0 }), block("air", { x: 1, y: 65, z: 0 })],
+  });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  bot.entities[42] = {
+    id: 42,
+    type: "hostile",
+    name: "zombie",
+    isValid: true,
+    position: { x: 1.5, y: 64, z: 0.5 },
+  };
+  bot.attack = (entity) => {
+    bot.emit("entityHurt", entity, bot.entity);
+  };
+
+  const stages = [
+    { label: "initial", posture: false, summary: "blocking=false", act: undefined },
+    {
+      label: "raised",
+      posture: true,
+      summary: "blocking=true",
+      act: async () => {
+        assert.equal((await adapter.actions.shieldGuard({ state: "raise" })).status, "completed");
+      },
+    },
+    {
+      label: "released by hitEntity",
+      posture: false,
+      summary: "blocking=false",
+      act: async () => {
+        const receipt = await adapter.actions.hitEntity({ entityId: 42 });
+        assert.equal(receipt.status, "completed", receipt.summary);
+      },
+    },
+    {
+      label: "lowered",
+      posture: false,
+      summary: "blocking=false",
+      act: async () => {
+        assert.equal((await adapter.actions.shieldGuard({ state: "raise" })).status, "completed");
+        assert.equal((await adapter.actions.shieldGuard({ state: "lower" })).status, "completed");
+      },
+    },
+    {
+      label: "release unconfirmed",
+      posture: null,
+      summary: "blocking=unknown",
+      act: async () => {
+        bot.deactivateItem = () => { throw new Error("release write failed"); };
+        assert.equal((await adapter.actions.shieldGuard({ state: "raise" })).status, "completed");
+        await adapter.actions.shieldGuard({ state: "lower" });
+        assert.equal(adapter.actions.blocking, undefined);
+      },
+    },
+  ] as const;
+  for (const { label, posture, summary, act } of stages) {
+    await act?.();
+    const snapshot = adapter.captureSnapshot({ includeNotableBlocks: false });
+    assert.equal(snapshot.onlineState, "online", label);
+    assertPosture(snapshot, posture, label);
+    assert.deepEqual(heldSummary(snapshot), {
+      type: "string",
+      value: `empty (bare hand); off-hand: shield x1 (durability 336/336, ${summary})`,
+    }, label);
+  }
+
+  await adapter.shutdown();
+  const offline = adapter.captureSnapshot();
+  assert.equal(offline.onlineState, "offline");
+  assert.equal(observation(offline, "self.shield_blocking"), undefined);
+  assert.equal(heldSummary(offline), undefined);
+});

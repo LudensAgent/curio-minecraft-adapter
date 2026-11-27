@@ -1902,6 +1902,7 @@ export function createMinecraftAdapter(
       observedGameVersion: observedVersion,
       configuredGameVersion: settings.version,
       selfEntityId: null,
+      ...(bot === null ? {} : { shieldBlocking: actionRuntime.port.blocking ?? null }),
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),
     };

@@ -220,6 +220,12 @@ export interface CaptureMinecraftSnapshotInput {
   readonly observedGameVersion: string | null;
   readonly configuredGameVersion: string;
   readonly selfEntityId: number | null;
+  /**
+   * Owner-tracked sustained shield guard posture when connected:
+   * `true` = raised/blocking, `false` = lowered, `null` = unconfirmed after a failed release,
+   * `undefined` = not supplied by the caller (omit posture claims).
+   */
+  readonly shieldBlocking?: boolean | null;
   /** Why a non-online capture has no world view; defaults to offline. */
   readonly unavailableReason?: "starting" | "closing" | "offline";
   readonly options?: MinecraftSnapshotOptions;
@@ -548,10 +554,18 @@ function heldItemObservation(
   );
 }
 
+function heldItemDetails(name: string, durability: string | undefined, blockingLabel: string | undefined): string {
+  const details = [durability, name === "shield" ? blockingLabel : undefined]
+    .filter((detail) => detail !== undefined)
+    .join(", ");
+  return details === "" ? "" : ` (${details})`;
+}
+
 /** Human-readable main-hand summary for the State Snapshot slot. */
 function heldItemSummaryObservation(
   bot: MinecraftSnapshotBotView,
-  observedAt: number
+  observedAt: number,
+  blockingLabel: string | undefined
 ): MinecraftObservation {
   const key = "self.held_item_summary";
   const base = {
@@ -569,7 +583,7 @@ function heldItemSummaryObservation(
   }
   const held = bot.heldItem;
   if (held === null) {
-    const offHandSuffix = readOffHandSummarySuffix(bot);
+    const offHandSuffix = readOffHandSummarySuffix(bot, blockingLabel);
     return observation(
       { ...base, value: { type: "string", value: `empty (bare hand)${offHandSuffix}` } },
       observedAt
@@ -588,18 +602,19 @@ function heldItemSummaryObservation(
   const maxDurability = finiteNumberOrNull(record?.maxDurability);
   const durability =
     durabilityUsed !== null && maxDurability !== null
-      ? ` (durability ${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
-      : "";
+      ? `durability ${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability}`
+      : undefined;
+  const details = heldItemDetails(name, durability, blockingLabel);
   const slotIndex = inventorySlotIndex(record?.slot);
   const slot = slotIndex === null ? "" : ` [s${slotIndex}, in inventory]`;
-  const offHandSuffix = readOffHandSummarySuffix(bot);
+  const offHandSuffix = readOffHandSummarySuffix(bot, blockingLabel);
   return observation(
-    { ...base, value: { type: "string", value: `${name} x${count}${durability}${slot}${offHandSuffix}` } },
+    { ...base, value: { type: "string", value: `${name} x${count}${details}${slot}${offHandSuffix}` } },
     observedAt
   );
 }
 
-function readOffHandSummarySuffix(bot: MinecraftSnapshotBotView): string {
+function readOffHandSummarySuffix(bot: MinecraftSnapshotBotView, blockingLabel: string | undefined): string {
   const inventoryRecord = recordOf(bot.inventory);
   if (inventoryRecord === null || !Array.isArray(inventoryRecord.slots)) {
     return "";
@@ -617,9 +632,9 @@ function readOffHandSummarySuffix(bot: MinecraftSnapshotBotView): string {
   const offMax = finiteNumberOrNull(rec?.maxDurability);
   const offDur =
     offUsed !== null && offMax !== null && offMax > 0
-      ? ` (durability ${Math.max(0, offMax - offUsed)}/${offMax})`
-      : "";
-  return `; off-hand: ${offName} x${offCount}${offDur}`;
+      ? `durability ${Math.max(0, offMax - offUsed)}/${offMax}`
+      : undefined;
+  return `; off-hand: ${offName} x${offCount}${heldItemDetails(offName, offDur, blockingLabel)}`;
 }
 
 /**
@@ -2528,7 +2543,22 @@ export function captureMinecraftSnapshot(
     }
   }
   observations.push(heldItemObservation(bot, observedAt));
-  observations.push(heldItemSummaryObservation(bot, observedAt));
+  const { shieldBlocking } = input;
+  const blockingLabel = shieldBlocking === undefined ? undefined : `blocking=${shieldBlocking ?? "unknown"}`;
+  observations.push(heldItemSummaryObservation(bot, observedAt, blockingLabel));
+  if (shieldBlocking !== undefined) {
+    const key = "self.shield_blocking";
+    observations.push(observation({
+      key,
+      subject: { kind: "self" },
+      propertyName: key,
+      origin: "local_sensor",
+      method: "actions.blocking",
+      ...(shieldBlocking === null
+        ? { status: "unknown", diagnostic: "sustained shield release unconfirmed" }
+        : { value: { type: "boolean", value: shieldBlocking } }),
+    }, observedAt));
+  }
 
   const playerStatusRequested = input.options?.includePlayerStatus === true;
   const inventory = inventoryObservations(bot.inventory, observedAt, playerStatusRequested
