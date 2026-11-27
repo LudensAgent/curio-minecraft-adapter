@@ -3913,7 +3913,28 @@ export function createMinecraftNavigation(
               throw new NavigationStop("blocked", "ascent_limit");
             }
             const failure = await handleExploreNoPath(state, intent, search.status, signal);
-            if (failure !== null) throw new NavigationStop(failure.status, failure.reason);
+            if (failure !== null) {
+              const rejected = search.elevationRejected;
+              if (rejected !== undefined) {
+                const notes: string[] = [];
+                if (rejected.descent && intent.maxDescent !== null) {
+                  notes.push(`downward routes exceeded maxDescent=${intent.maxDescent} (pass descend=true or higher maxDescent in a new delegation)`);
+                }
+                if (rejected.ascent && intent.maxAscent !== null) {
+                  notes.push(`upward routes exceeded maxAscent=${intent.maxAscent} (omit maxAscent or pass higher maxAscent in a new delegation)`);
+                }
+                if (notes.length > 0) {
+                  const elevationNote = notes.join("; ");
+                  state.diagnostics.push(elevationNote);
+                  state.lastStopDetail = truncateDetail(
+                    state.lastStopDetail
+                      ? `${elevationNote}; ${state.lastStopDetail}`
+                      : elevationNote
+                  );
+                }
+              }
+              throw new NavigationStop(failure.status, failure.reason);
+            }
             state.lastStopDetail = null;
             continue;
           }

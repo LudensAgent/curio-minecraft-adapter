@@ -295,6 +295,70 @@ test("exploreToward applies the delegated Y-axis limits on observed stairs", asy
   }
 });
 
+test("exploreToward reports elevation rejections at an unknown side frontier", async (t) => {
+  for (const row of [
+    {
+      name: "default descent cap",
+      rise: -1,
+      limits: {},
+      lastY: 56,
+      note: "downward routes exceeded maxDescent=8 (pass descend=true or higher maxDescent in a new delegation)",
+    },
+    {
+      name: "explicit ascent cap",
+      rise: 1,
+      limits: { maxAscent: 2 },
+      lastY: 66,
+      note: "upward routes exceeded maxAscent=2 (omit maxAscent or pass higher maxAscent in a new delegation)",
+    },
+  ]) {
+    await t.test(row.name, async (t) => {
+      const harness = await createNavigationHarness();
+      t.after(() => harness.dispose());
+      const solid = (x: number, y: number) => y < 64 + row.rise * Math.min(10, Math.max(0, x));
+      const observations: ReturnType<typeof blockStateObservation>[] = [];
+      for (let x = -2; x <= 14; x += 1) {
+        // The eastbound stairs are known. The south side is unobserved.
+        for (let z = -2; z <= 0; z += 1) {
+          for (let y = 51; y <= 77; y += 1) {
+            observations.push(blockStateObservation({ x, y, z }, solid(x, y) ? "stone" : "air"));
+          }
+        }
+      }
+      await harness.observe(observations);
+      const request = {
+        direction: "E",
+        distance: 11,
+        maxLateral: 1,
+        allowedModes: ["walk", "step", "drop"],
+        unknownFrontierPolicy: "stop",
+      } as const;
+      const explore = (delegationId: string, limits: { descend?: boolean; maxAscent?: number }) =>
+        createMinecraftNavigation({
+          body: createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 }, solid, ignoreSampleCells: true }),
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW,
+        }).exploreToward({ delegationId, ...request, ...limits });
+
+      const limited = await explore(row.name, row.limits);
+      assert.equal(limited.evidence.spatialSearchRuns.at(-1)?.status, "INSUFFICIENT_EVIDENCE", limited.summary);
+      assert.equal(limited.status, "INSUFFICIENT_EVIDENCE", limited.summary);
+      assert.equal(limited.stopReason, "unknown_boundary", limited.summary);
+      assert.equal(limited.lastPosition?.y, row.lastY, limited.summary);
+
+      if (row.rise === -1) {
+        const unrestricted = await explore("descend freely", { descend: true });
+        assert.equal(unrestricted.status, "STOPPED", unrestricted.summary);
+        assert.equal(unrestricted.stopReason, "distance_met", unrestricted.summary);
+        assert.equal(unrestricted.lastPosition?.y, 54, unrestricted.summary);
+      }
+
+      assert.ok(limited.summary.includes(row.note), limited.summary);
+      assert.ok(limited.diagnostics.includes(row.note), limited.diagnostics.join("\n"));
+    });
+  }
+});
+
 test("climbing travel skips a downward dead-end prefix and blocked drop edits", async () => {
   const from = { x: 0.5, y: 57, z: 0.5 };
   const drop = { x: 1.5, y: 56, z: 0.5 };

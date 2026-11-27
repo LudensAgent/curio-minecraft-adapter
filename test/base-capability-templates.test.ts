@@ -165,7 +165,7 @@ test("capability status maps to the receipt status without inventing success", (
   }
 });
 
-test("navigation templates delegate the exact target and project progress", async () => {
+test("navigation templates delegate the exact target and project progress", async (t) => {
   const travels: unknown[] = [];
   const explores: unknown[] = [];
   const templates = createMinecraftBaseTemplates({
@@ -234,6 +234,44 @@ test("navigation templates delegate the exact target and project progress", asyn
   assert.equal((explores[0] as { direction: string }).direction, "E");
   assert.equal(exploreOutcome.output.along, 5);
   assert.equal(exploreOutcome.output.changedCells, 9);
+
+  for (const [label, inputs, expected] of [
+    ["unrestricted descent", { descend: true }, { descend: true }],
+    ["explicit descent cap", { descend: false, maxDescent: 3 }, { descend: false, maxDescent: 3 }],
+    ["explicit ascent cap", { maxAscent: 0 }, { maxAscent: 0 }],
+  ] as const) {
+    await t.test(label, async () => {
+      await explore.invoke({
+        operationId: "op-explore-elevation",
+        inputs: { direction: "E", distance: 8, maxLateral: 2, ...inputs },
+        reservedEffects: [],
+      });
+      assert.deepEqual(explores.at(-1), {
+        delegationId: "op-explore-elevation",
+        direction: "E",
+        distance: 8,
+        maxLateral: 2,
+        ...expected,
+      });
+    });
+  }
+
+  for (const [label, inputs, message] of [
+    ["conflicting descent controls", { descend: true, maxDescent: 0 }, "inputs.descend: cannot be true when inputs.maxDescent is specified"],
+    ["non-boolean descend", { descend: "true" }, "inputs.descend: must be a boolean"],
+    ["ascent cap below zero", { maxAscent: -1 }, "inputs.maxAscent: must be a number between 0 and 128"],
+    ["ascent cap above 128", { maxAscent: 129 }, "inputs.maxAscent: must be a number between 0 and 128"],
+  ] as const) {
+    await t.test(label, async () => {
+      const before = explores.length;
+      await assert.rejects(explore.invoke({
+        operationId: "op-explore-invalid-elevation",
+        inputs: { direction: "E", distance: 8, maxLateral: 2, ...inputs },
+        reservedEffects: [],
+      }), { message });
+      assert.equal(explores.length, before);
+    });
+  }
 });
 
 test("capability templates delegate and reject a missing seam without dispatch", async () => {

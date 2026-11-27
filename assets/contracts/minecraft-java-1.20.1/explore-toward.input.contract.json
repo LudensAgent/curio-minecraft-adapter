@@ -50,7 +50,19 @@
         "type": "number",
         "minimum": 0,
         "maximum": 128,
-        "unit": "block"
+        "unit": "block",
+        "description": "maximum net descent below start foot Y in [0, 128] blocks (default 8 keeps exploration near start/surface level; mutually exclusive with descend=true)"
+      },
+      "descend": {
+        "type": "boolean",
+        "description": "true removes the maxDescent cap so exploration may descend freely into caves or ravines; mutually exclusive with maxDescent"
+      },
+      "maxAscent": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 128,
+        "unit": "block",
+        "description": "optional maximum net ascent above start foot Y in [0, 128] blocks (omit for unrestricted hill climbing; set e.g. 8 underground to stay underground)"
       },
       "stop": {
         "type": "object",
@@ -261,6 +273,8 @@
       "origin",
       "maxLateral",
       "maxDescent",
+      "descend",
+      "maxAscent",
       "stop",
       "allowedModes",
       "unknownFrontierPolicy",

@@ -1271,7 +1271,7 @@
         {
           "path": "skills/base/explore-toward.skill.json",
           "skillId": "move.explore_toward",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/explore_toward",
           "implementationId": "minecraft.base.explore_toward",
           "implementationVersion": "1.0.0"
@@ -1595,8 +1595,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:33b438c82e9a5abdec5f36cad3f7d8d4e4785f1cccf9e76163267c7a346cd2e8",
-        "bytes": 6458
+        "sha256": "sha256:693e116da97929af9cbbd26d2ff92da5d8c5c219057c66c6df2dc3ac0b915a36",
+        "bytes": 7175
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
@@ -2185,8 +2185,8 @@
       },
       {
         "path": "skills/base/explore-toward.skill.json",
-        "sha256": "sha256:b679e1268df76aa39a3b32e3c0c5b9170c001cef400550bc8ddbd2d2d435a49a",
-        "bytes": 1369
+        "sha256": "sha256:021cbc1a7654bbfeaaa90d66689ced6d45a871eaedcf46b32f85accfff337030",
+        "bytes": 1600
       },
       {
         "path": "skills/base/find-item.skill.json",

@@ -103,7 +103,6 @@ test("committed Base declarations parse and match the manifest summary", async (
   );
   const upgradedTo101 = new Set([
     "move.travel_to",
-    "move.explore_toward",
     "spatial.query",
     "shield.guard",
     "move.retreat",
@@ -111,12 +110,13 @@ test("committed Base declarations parse and match the manifest summary", async (
     "item.use_hold",
     "player.status",
   ]);
+  const upgradedTo102 = new Set(["entity.engage", "move.explore_toward"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
-      asset.declaration.definition.skillId === "entity.engage" ? "1.0.2"
+      upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"
     );
     assert.equal(asset.declaration.definition.lineage, null);

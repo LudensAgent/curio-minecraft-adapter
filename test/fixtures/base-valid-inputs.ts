@@ -224,6 +224,8 @@ export const BASE_VALID_INPUTS: Readonly<
     origin: FEET,
     maxLateral: 2,
     maxDescent: 1,
+    descend: false,
+    maxAscent: 4,
     stop: { kind: "until-visible", target: "stone", maxDistance: 8 },
     allowedModes: ["walk"],
     unknownFrontierPolicy: "probe",

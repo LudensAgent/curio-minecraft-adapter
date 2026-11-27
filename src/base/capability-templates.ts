@@ -567,6 +567,8 @@ interface ExploreInput {
   readonly origin?: { readonly x: number; readonly y: number; readonly z: number };
   readonly maxLateral: number;
   readonly maxDescent?: number;
+  readonly descend?: boolean;
+  readonly maxAscent?: number;
   readonly stop?: {
     readonly kind: string;
     readonly target?: string;
@@ -621,6 +623,8 @@ function readExploreInput(
       "origin",
       "maxLateral",
       "maxDescent",
+      "descend",
+      "maxAscent",
       "stop",
       "allowedModes",
       "unknownFrontierPolicy",
@@ -638,6 +642,13 @@ function readExploreInput(
   if (distance <= 0) {
     inputFail("inputs.distance", "must be greater than 0 and at most 2048");
   }
+  const descend = readOptionalBoolean(raw.descend, "inputs.descend");
+  if (descend === true && raw.maxDescent !== undefined) {
+    inputFail("inputs.descend", "cannot be true when inputs.maxDescent is specified");
+  }
+  const maxAscent = raw.maxAscent === undefined
+    ? undefined
+    : readFiniteNumber(raw.maxAscent, "inputs.maxAscent", 0, 128);
   const stop =
     raw.stop === undefined
       ? undefined
@@ -708,6 +719,8 @@ function readExploreInput(
             128
           ),
         }),
+    ...(descend === undefined ? {} : { descend }),
+    ...(maxAscent === undefined ? {} : { maxAscent }),
     ...(stop === undefined ? {} : { stop }),
     ...(raw.allowedModes === undefined
       ? {}
@@ -2265,7 +2278,9 @@ export function createCapabilityTemplates(
         direction: "N/NE/E/SE/S/SW/W/NW",
         distance: "(0, 2048] blocks",
         maxLateral: "[0, 128] blocks",
-        maxDescent: "[0, 128] blocks",
+        maxDescent: "[0, 128] blocks (default 8; mutually exclusive with descend=true)",
+        descend: "optional boolean (true removes maxDescent cap)",
+        maxAscent: "[0, 128] blocks",
         stop: "distance | until-visible(target 1–64 chars, maxDistance (0, 128])",
         unknownFrontierPolicy: "probe | stop",
         budget: "bounded counters",
@@ -2305,6 +2320,8 @@ export function createCapabilityTemplates(
               ...(input.maxDescent === undefined
                 ? {}
                 : { maxDescent: input.maxDescent }),
+              ...(input.descend === undefined ? {} : { descend: input.descend }),
+              ...(input.maxAscent === undefined ? {} : { maxAscent: input.maxAscent }),
               ...(input.stop === undefined ? {} : { stop: input.stop as never }),
               ...(input.allowedModes === undefined
                 ? {}
