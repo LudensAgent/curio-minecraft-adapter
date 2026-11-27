@@ -554,19 +554,17 @@ function readEquipInput(
       `must be one of ${EQUIPMENT_DESTINATIONS.join(", ")}`
     );
   }
+  const item = readRequiredString(raw.item, "inputs.item");
+  if (item === "empty" && raw.destination !== "hand" && raw.inventorySlot !== undefined) {
+    inputFail("inputs.inventorySlot", "applies only to destination hand when item is empty");
+  }
+  const inventorySlot = readOptionalInteger(
+    raw.inventorySlot, "inputs.inventorySlot", item === "empty" ? 36 : 0, item === "empty" ? 44 : 45
+  );
   return {
-    item: readRequiredString(raw.item, "inputs.item"),
+    item,
     destination: raw.destination as string,
-    ...(raw.inventorySlot === undefined
-      ? {}
-      : {
-          inventorySlot: readInteger(
-            raw.inventorySlot,
-            "inputs.inventorySlot",
-            0,
-            45
-          ),
-        }),
+    ...(inventorySlot === undefined ? {} : { inventorySlot }),
     ...(raw.timeoutMs === undefined
       ? {}
       : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 5_000) }),
@@ -1505,16 +1503,17 @@ export function createActionTemplates(
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/equip",
       implementationId: "minecraft.base.equip",
-      operationName: "Equip one exact item",
+      operationName: "Equip an exact item or clear an equipment slot",
       noun: "equipment",
       preconditions: [
-        "the supplied item and optional slot exist",
+        'the supplied inventory item and optional source slot exist',
+        'item: "empty" clears hand via an empty hotbar slot or unequip, or unequips off-hand or armor into inventory',
         "the destination slot is one of hand/off-hand/head/torso/legs/feet",
       ],
       inputConstraints: {
-        item: "inventory item name",
+        item: 'inventory item name or "empty" to clear the destination',
         destination: "hand | off-hand | head | torso | legs | feet",
-        inventorySlot: "0–45",
+        inventorySlot: 'optional source slot 0–45 for an item; with "empty", only an unoccupied hotbar slot 36–44 for destination hand',
         timeoutMs: TIMEOUT(5_000),
       },
       evidence: [

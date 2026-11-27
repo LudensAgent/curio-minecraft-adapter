@@ -308,7 +308,7 @@ export function itemCountOf(item: unknown): number | null {
 }
 
 export type MinecraftHandReadback =
-  | { readonly known: true; readonly item: MinecraftActionBotItem | null }
+  | { readonly known: true; readonly item: (MinecraftActionBotItem & { readonly name: string }) | null }
   | { readonly known: false };
 
 /** Distinguishes an empty main hand from a transport without hand readback. */
@@ -317,7 +317,34 @@ export function handReadback(bot: MinecraftActionBotView): MinecraftHandReadback
   if (held === undefined) return { known: false };
   if (held === null) return { known: true, item: null };
   if (!isRecord(held) || typeof held.name !== "string") return { known: false };
-  return { known: true, item: held as MinecraftActionBotItem };
+  return { known: true, item: held as typeof held & { readonly name: string } };
+}
+
+/** Vanilla Java 1.20.1 loot rules, independent of whether a drop was observed. */
+export function shearsHarvestNote(block: string): string | null {
+  const guidance = 'for non-shear drops where available, pass tool: { item: "empty" } or a non-shears item';
+  if (block.endsWith("_leaves")) {
+    return `shears harvest the ${block} block itself and suppress non-shear drops such as saplings or apples; ${guidance}`;
+  }
+  switch (block) {
+    case "grass":
+    case "fern":
+      return `shears harvest the ${block} block itself and suppress wheat seed drops; ${guidance}`;
+    case "tall_grass":
+    case "large_fern":
+      return `shears harvest two ${block === "tall_grass" ? "grass" : "fern"} items from ${block} and suppress wheat seed drops; ${guidance}`;
+    case "dead_bush":
+      return `shears harvest the dead_bush block itself and suppress stick drops; ${guidance}`;
+    case "vine":
+    case "seagrass":
+    case "glow_lichen":
+    case "hanging_roots":
+      return `shears harvest the ${block} block itself`;
+    case "tall_seagrass":
+      return "shears harvest two seagrass items from tall_seagrass";
+    default:
+      return null;
+  }
 }
 
 export function findItemAtSlot(

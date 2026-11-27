@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "block.gather",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Gather up to count already-observed blocks of the exact caller-specified block name within maxRadius, walking into reach when needed and collecting nearby drops from mined blocks. Never substitutes blocks, crafts items, or chooses tools.",
+    "description": "Gather up to count observed blocks of one exact name within maxRadius, moving into reach and collecting nearby drops when enabled. Pass tool: { item: \"empty\" } to dig bare-handed. Omitting tool keeps self.held_item, including shears.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.gather.input",
       "version": "1"

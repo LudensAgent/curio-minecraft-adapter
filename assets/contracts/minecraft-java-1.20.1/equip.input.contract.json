@@ -8,7 +8,7 @@
     "fields": {
       "item": {
         "type": "string",
-        "description": "inventory item name"
+        "description": "inventory item name or \"empty\" to clear the hand, off-hand, or an armor slot"
       },
       "destination": {
         "type": "string",
@@ -25,7 +25,8 @@
         "type": "number",
         "integer": true,
         "minimum": 0,
-        "maximum": 45
+        "maximum": 45,
+        "description": "source slot 0–45; with item \"empty\" only destination hand accepts an unoccupied hotbar slot 36–44"
       },
       "timeoutMs": {
         "type": "number",

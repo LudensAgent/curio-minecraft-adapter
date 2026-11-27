@@ -102,6 +102,9 @@ test("committed Base declarations parse and match the manifest summary", async (
     49
   );
   const upgradedTo101 = new Set([
+    "block.gather",
+    "block.mine",
+    "item.equip",
     "move.travel_to",
     "spatial.query",
     "shield.guard",
@@ -839,4 +842,35 @@ test("manifest consistency rejects duplicate and orphan entries", async () => {
     () => assertMinecraftBaseManifestConsistency(wrongBinding, assets),
     (error: unknown) => (error as { code?: string }).code === "invalid_declaration"
   );
+});
+
+test("empty-hand Base inputs retain their contract and declare only operation effects", async (t) => {
+  const { declarations } = await readBaseAssets();
+  const templates = createMinecraftBaseTemplates({ actions: {} as never });
+  const cases = [
+    { skillId: "block.mine", inputs: { position: { x: 1, y: 64, z: 0 }, tool: { item: "empty", inventorySlot: 36 } },
+      invalid: { position: { x: 1, y: 64, z: 0 }, tool: { item: "empty", inventorySlot: 35 } },
+      effects: [{ effectKey: "block:edit", amount: 1 }] },
+    { skillId: "block.gather", inputs: { block: "grass", count: 2, tool: { item: "empty" } },
+      invalid: { block: "grass", tool: { item: "empty", inventorySlot: 45 } },
+      effects: [{ effectKey: "block:edit", amount: 2 }] },
+    { skillId: "item.equip", inputs: { item: "empty", destination: "hand", inventorySlot: 44 },
+      invalid: { item: "empty", destination: "off-hand", inventorySlot: 36 }, effects: [] },
+    { skillId: "item.equip", inputs: { item: "empty", destination: "head" },
+      invalid: { item: "empty", destination: "hand", inventorySlot: 10 }, effects: [] },
+  ];
+  for (const scenario of cases) {
+    await t.test(JSON.stringify(scenario.inputs), () => {
+      const declaration = declarations.find(({ definition }) => definition.skillId === scenario.skillId);
+      assert.ok(declaration);
+      const template = templates.find(({ bindingKey }) => bindingKey === declaration.implementation.bindingKey);
+      assert.ok(template);
+      assert.deepEqual(template.validateInputs?.(scenario.inputs), { ok: true });
+      assert.equal(template.validateInputs?.(scenario.invalid).ok, false);
+      assert.deepEqual(template.declareEffects?.(scenario.inputs), scenario.effects);
+      assert.equal(declaration.definition.version, "1.0.1");
+      assert.equal(declaration.definition.inputContract.version, "1");
+      assert.equal(declaration.implementation.implementationVersion, "1.0.0");
+    });
+  }
 });

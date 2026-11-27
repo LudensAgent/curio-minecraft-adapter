@@ -77,7 +77,7 @@ test("production knowledge package produces a valid install plan", async () => {
     (skill) => skill.skillId === "block.mine"
   );
   assert.ok(mine);
-  assert.equal(mine.version, "1.0.0");
+  assert.equal(mine.version, "1.0.1");
   assert.equal(mine.bindingKey, "minecraft-mineflayer/base/dig_block");
   assert.equal(mine.implementationId, "minecraft.base.dig_block");
   assert.equal(mine.implementationVersion, "1.0.0");

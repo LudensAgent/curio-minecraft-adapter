@@ -195,6 +195,16 @@ export function readOptionalInteger(
   return value;
 }
 
+export function readOptionalMiningTool(value: unknown) {
+  if (value === undefined) return undefined;
+  const raw = readObject(value, "inputs.tool", ["item", "inventorySlot"], ["item"]);
+  const item = readRequiredString(raw.item, "inputs.tool.item");
+  const minimum = item === "empty" ? 36 : 0;
+  const maximum = item === "empty" ? 44 : 45;
+  const inventorySlot = readOptionalInteger(raw.inventorySlot, "inputs.tool.inventorySlot", minimum, maximum);
+  return inventorySlot === undefined ? { item } : { item, inventorySlot };
+}
+
 export function readInteger(
   value: unknown,
   field: string,

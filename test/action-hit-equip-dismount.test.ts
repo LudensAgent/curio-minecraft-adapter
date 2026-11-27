@@ -574,3 +574,139 @@ test("equip closes a stale open window when cursor is empty and rejects cursor_o
     await adapter.shutdown();
   });
 });
+
+test("equip clears the requested equipment destination with confirmed readback", async (t) => {
+  const cases: readonly {
+    label: string;
+    destination: "hand" | "off-hand" | "head";
+    heldSlot?: number;
+    fill?: number;
+    matchingStackCounts?: readonly number[];
+    openWindow?: boolean;
+    abort?: "unequip" | "closeWindow";
+    missingUnequip?: boolean;
+    unchangedHotbar?: boolean;
+    inventorySlot?: number;
+    method?: string;
+    argument?: number | string;
+    summary?: string;
+    reason?: string;
+    throws?: boolean;
+  }[] = [
+    { label: "already empty hand", destination: "hand", summary: "hand is already empty" },
+    { label: "empty hotbar slot", destination: "hand", heldSlot: 36, method: "setQuickBarSlot", argument: 1, summary: "emptied hand" },
+    { label: "pinned empty hotbar slot from already empty hand", destination: "hand", inventorySlot: 42, method: "setQuickBarSlot", argument: 6, summary: "emptied hand" },
+    { label: "full hotbar", destination: "hand", heldSlot: 36, fill: 8, method: "unequip", argument: "hand", summary: "emptied hand" },
+    { label: "full storage leaves the container window open", destination: "hand", heldSlot: 36, fill: 35,
+      openWindow: true, reason: "inventory_full" },
+    { label: "unconfirmed switch to a pinned slot stops without unequip", destination: "hand", heldSlot: 36,
+      inventorySlot: 40, unchangedHotbar: true, method: "setQuickBarSlot", argument: 4, reason: "equip_unconfirmed" },
+    { label: "cancellation after closing the container and before emptying the hand", destination: "hand",
+      heldSlot: 36, openWindow: true, abort: "closeWindow", reason: "aborted" },
+    { label: "pinned occupied hotbar slot", destination: "hand", heldSlot: 36, inventorySlot: 36, reason: "inventory_slot_not_empty" },
+    { label: "pinned main inventory slot", destination: "hand", inventorySlot: 10, reason: "invalid_input" },
+    { label: "shield off-hand", destination: "off-hand", heldSlot: 45, method: "unequip", argument: "off-hand", summary: "unequipped off-hand" },
+    { label: "iron helmet", destination: "head", heldSlot: 5, method: "unequip", argument: "head", summary: "unequipped head" },
+    { label: "already empty off-hand", destination: "off-hand", summary: "off-hand is already empty" },
+    { label: "already empty head", destination: "head", summary: "head is already empty" },
+    { label: "off-hand with a pinned slot", destination: "off-hand", inventorySlot: 40, reason: "invalid_input" },
+    { label: "head with a pinned slot", destination: "head", inventorySlot: 40, reason: "invalid_input" },
+    { label: "off-hand item cannot be stored in a full inventory", destination: "off-hand", heldSlot: 45, fill: 36, reason: "inventory_full" },
+    { label: "four free stack spaces cannot store 32 off-hand torches", destination: "off-hand",
+      heldSlot: 45, fill: 36, matchingStackCounts: [60], reason: "inventory_full" },
+    { label: "32 free stack spaces can store 32 off-hand torches", destination: "off-hand",
+      heldSlot: 45, fill: 36, matchingStackCounts: [32], method: "unequip", argument: "off-hand", summary: "unequipped off-hand" },
+    { label: "free space across matching stacks can store 32 off-hand torches", destination: "off-hand",
+      heldSlot: 45, fill: 36, matchingStackCounts: [48, 48], method: "unequip", argument: "off-hand", summary: "unequipped off-hand" },
+    { label: "transport lacks unequip", destination: "head", heldSlot: 5, missingUnequip: true, reason: "unsupported" },
+    { label: "cancellation during unequip", destination: "head", heldSlot: 5, method: "unequip", argument: "head", abort: "unequip", reason: "aborted" },
+    { label: "unequip throws", destination: "off-hand", heldSlot: 45, method: "unequip", argument: "off-hand", throws: true, reason: "sdk_error" },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.label, async (t) => {
+      const stackableItem = scenario.matchingStackCounts === undefined ? null : { name: "torch", count: 32, stackSize: 64 };
+      const heldItem = stackableItem ?? {
+        name: scenario.destination === "hand" ? "shears" : scenario.destination === "off-hand" ? "shield" : "iron_helmet",
+        count: 1,
+      };
+      const transport = createActionTransport({
+        items: [
+          ...(scenario.heldSlot === undefined ? [] : [{ ...heldItem, slot: scenario.heldSlot }]),
+          ...Array.from({ length: scenario.fill ?? 0 }, (_, index) => {
+            const slot = scenario.destination === "hand" && index < 8 ? 37 + index
+              : 9 + (scenario.destination === "hand" ? index - 8 : index);
+            const matchingCount = scenario.matchingStackCounts?.[index];
+            return matchingCount === undefined
+              ? { name: "stone", count: 64, slot }
+              : { name: "torch", count: matchingCount, stackSize: 64, slot };
+          }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      if (scenario.destination === "hand") bot.heldItem = bot.inventory.slots[36];
+      bot.unequipThrows = scenario.throws ?? false;
+      const openWindow = scenario.openWindow ? { ...bot.inventory, id: 1, slots: [...bot.inventory.slots] } : null;
+      bot.currentWindow = openWindow;
+      const controller = new AbortController();
+      if (scenario.abort === "closeWindow") {
+        const closeWindow = bot.closeWindow.bind(bot);
+        bot.closeWindow = (window) => {
+          closeWindow(window);
+          controller.abort();
+        };
+      }
+      if (scenario.unchangedHotbar) {
+        bot.setQuickBarSlot = (slot) => { bot.calls.push({ method: "setQuickBarSlot", args: [slot] }); };
+      }
+      const unequip = bot.unequip.bind(bot);
+      bot.unequip = async (destination) => {
+        if (scenario.abort === "unequip") {
+          bot.calls.push({ method: "unequip", args: [destination] });
+          controller.abort();
+          return;
+        }
+        await unequip(destination);
+        if (destination === "off-hand") bot.inventory.slots[45] = null;
+        if (destination === "head") bot.inventory.slots[5] = null;
+      };
+      if (scenario.missingUnequip) Reflect.set(bot, "unequip", undefined);
+      const result = await adapter.actions.equip({
+        item: "empty", destination: scenario.destination, inventorySlot: scenario.inventorySlot, signal: controller.signal,
+      });
+      assert.deepEqual(
+        bot.calls.filter(({ method }) => ["equip", "unequip", "setQuickBarSlot"].includes(method))
+          .map(({ method, args }) => [method, ...args]),
+        scenario.method === undefined ? [] : [[scenario.method, scenario.argument]],
+        result.summary
+      );
+      if (openWindow !== null) {
+        const closed = scenario.abort === "closeWindow";
+        assert.equal(bot._client.writes.some(({ name }) => name === "close_window"), closed);
+        assert.equal(bot.currentWindow, closed ? null : openWindow);
+      }
+      if (scenario.reason !== undefined) {
+        const status = scenario.abort ? "cancelled" : scenario.throws || scenario.unchangedHotbar ? "failed" : "rejected";
+        assert.equal(result.status, status, result.summary);
+        assert.equal(result.stopReason, scenario.reason);
+        const sdkOutcome = scenario.abort ? "unknown" : scenario.throws ? "threw"
+          : scenario.unchangedHotbar ? "returned" : "not_invoked";
+        assert.equal(result.sdkOutcome, sdkOutcome);
+        if (scenario.abort) assert.equal(result.observedOutcome, "unknown");
+        if (openWindow !== null && status === "rejected") assert.equal(result.startedAt, null);
+        return;
+      }
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.sdkOutcome, scenario.method === undefined ? "not_invoked" : "returned");
+      assert.equal(result.observedOutcome, "confirmed");
+      assert.equal(result.summary, scenario.summary);
+      assert.deepEqual(result.expectedEffects, [{
+        kind: "equipment.destination", target: scenario.destination, expected: null,
+      }]);
+      assert.deepEqual(result.observedEffects.map(({ kind, target, observed }) => ({ kind, target, observed })), [{
+        kind: "equipment.destination", target: scenario.destination, observed: null,
+      }]);
+    });
+  }
+});

@@ -39,7 +39,8 @@
         "type": "object",
         "fields": {
           "item": {
-            "type": "string"
+            "type": "string",
+            "description": "exact inventory item name or \"empty\" to dig bare-handed"
           },
           "inventorySlot": {
             "type": "number",
@@ -50,7 +51,8 @@
         },
         "optional": [
           "inventorySlot"
-        ]
+        ],
+        "description": "omitting tool keeps self.held_item (including shears); with item \"empty\", inventorySlot must be an unoccupied hotbar slot 36–44 if supplied"
       },
       "timeoutMs": {
         "type": "number",

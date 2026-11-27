@@ -66,6 +66,7 @@ import {
   selfHorizontalSpeed,
   selfPosition,
   selfRotation,
+  shearsHarvestNote,
   vec3Of,
 } from "./targets.ts";
 import type {
@@ -2823,7 +2824,7 @@ export async function executeMineCell(
   if (request.tool !== undefined) {
     const prepared = await prepareHeldItem(
       execution,
-      request.tool.item,
+      request.tool.item === "empty" ? null : request.tool.item,
       request.tool.inventorySlot,
       "tool_equip_unconfirmed"
     );
@@ -2880,6 +2881,9 @@ export async function executeMineCell(
   const preDigItemEntityIds: ReadonlySet<number> = new Set(
     readNearbyDropEntities(bot, center).map(({ entityId }) => entityId)
   );
+  const heldUsed = handReadback(bot);
+  const heldObservedAt = execution.now();
+  const heldUsedName = heldUsed.known ? heldUsed.item?.name ?? "empty" : null;
   try {
     execution.checkContext();
     // `bot.dig(block, true)` handles smooth head aim to the target face;
@@ -3003,20 +3007,19 @@ export async function executeMineCell(
       ? "target_postcondition_unmet"
       : interrupted ?? (sdkError === null ? "target_unchanged" : "sdk_error");
   let noDropNote = "";
-  let dropEffect: MinecraftActionOutcome["observedEffects"][number] | null = null;
-  if (removed && isRecord(before.block) && typeof before.block.canHarvest === "function") {
-    const heldAfter = handReadback(bot);
-    const heldItem = heldAfter.known ? heldAfter.item : null;
+  let canHarvest: boolean | undefined;
+  const observedHarvestTools: Array<{ readonly name: string; readonly slot: number | null }> = [];
+  if (removed && heldUsed.known && isRecord(before.block) && typeof before.block.canHarvest === "function") {
+    const heldItem = heldUsed.item;
     const heldType = heldItem !== null ? finiteNumber(heldItem.type) : null;
     try {
       const canHarvestFn = before.block.canHarvest as (
         this: unknown,
         t: number | null
       ) => boolean;
-      const canHarvest = canHarvestFn.call(before.block, heldType);
+      canHarvest = canHarvestFn.call(before.block, heldType);
       if (!canHarvest) {
-        const toolLabel = heldItem !== null ? heldItem.name : "empty hand";
-        const observedHarvestTools: Array<{ readonly name: string; readonly slot: number | null }> = [];
+        const toolLabel = heldUsedName === "empty" ? "empty hand" : heldUsedName;
         const items = inventoryItems(bot);
         if (items !== null) {
           const seenKeys = new Set<string>();
@@ -3057,30 +3060,25 @@ export async function executeMineCell(
                 .join(", ")} — pass tool: { item, inventorySlot } to block.mine or call item.equip first`
             : "";
         noDropNote = ` (broke with ${toolLabel}; no item drop — requires proper pickaxe/tool tier to harvest${toolHint})`;
-        dropEffect = Object.freeze({
-          kind: "block.harvest",
-          target: cellKey(position),
-          observed: Object.freeze({
-            canHarvest: false,
-            heldItem: toolLabel,
-            ...(observedHarvestTools.length === 0
-              ? {}
-              : {
-                  observedHarvestTools: Object.freeze(
-                    observedHarvestTools.map((entry) =>
-                      Object.freeze({ name: entry.name, slot: entry.slot })
-                    )
-                  ),
-                }),
-          }),
-          source: "readback" as const,
-          observedAt: execution.now(),
-        });
       }
     } catch {
       // Ignore if transport block does not implement canHarvest cleanly.
     }
   }
+  const harvestEffect = removed && digInvoked ? Object.freeze({
+    kind: "block.harvest",
+    target: cellKey(position),
+    observed: Object.freeze({
+      heldItem: heldUsedName,
+      ...(canHarvest === undefined ? {} : { canHarvest }),
+      ...(observedHarvestTools.length === 0
+        ? {}
+        : { observedHarvestTools: Object.freeze(observedHarvestTools.map((entry) => Object.freeze(entry))) }),
+    }),
+    source: "readback" as const,
+    observedAt: heldObservedAt,
+  }) : null;
+  let dropEffect: MinecraftActionOutcome["observedEffects"][number] | null = null;
   let dropNote = "";
   const feetPos = removed && noDropNote === "" ? selfPosition(bot) : null;
   if (feetPos !== null) {
@@ -3162,10 +3160,12 @@ export async function executeMineCell(
       exposedFluidNote = ` (exposed adjacent ${shown} — ${sealHint})`;
     }
   }
-  const finalObservedEffects =
-    dropEffect === null
-      ? observedEffects
-      : Object.freeze([...observedEffects, dropEffect]);
+  const finalObservedEffects = Object.freeze([
+    ...observedEffects,
+    ...(harvestEffect === null ? [] : [harvestEffect]),
+    ...(dropEffect === null ? [] : [dropEffect]),
+  ]);
+  const shearsNote = removed && digInvoked && heldUsedName === "shears" ? shearsHarvestNote(beforeName) : null;
   return Object.freeze({
     status,
     sdkOutcome,
@@ -3185,7 +3185,7 @@ export async function executeMineCell(
       `readback:${execution.actionId}:target_after`,
     ]),
     summary: removed
-      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}${exposedFluidNote}${dropNote}`
+      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}${exposedFluidNote}${dropNote}${shearsNote === null ? "" : ` (mined with shears: ${shearsNote})`}`
       : changed
         ? `mine_cell changed ${cellKey(position)} from ${beforeName} to ${afterName ?? "unknown"}, which is not the requested removal`
         : `mine_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}`,
@@ -4319,7 +4319,10 @@ function reusableHeld(
 async function ensureNoOpenContainerWindow(
   execution: MinecraftActionExecution,
   operation: string,
-  options?: { readonly allowOccupiedCursorWhenClosed?: boolean }
+  options?: {
+    readonly allowOccupiedCursorWhenClosed?: boolean;
+    readonly onCloseInvoked?: () => void;
+  }
 ): Promise<boolean> {
   const bot = execution.bot;
   const open = bot.currentWindow;
@@ -4330,15 +4333,17 @@ async function ensureNoOpenContainerWindow(
   }
   if (open === null || open === undefined) return false;
   let invoked = false;
+  const onInvoked = () => {
+    invoked = true;
+    options?.onCloseInvoked?.();
+  };
   let closeError: unknown = null;
   if (typeof bot.closeWindow === "function") {
     try {
       await raceWithSignal(
         () => execution.runSdk(() => Promise.resolve(bot.closeWindow?.(open))),
         execution.signal,
-        () => {
-          invoked = true;
-        }
+        onInvoked
       );
     } catch (error) {
       if (error instanceof MinecraftActionInterruption) throw error;
@@ -4349,9 +4354,7 @@ async function ensureNoOpenContainerWindow(
       await raceWithSignal(
         () => execution.runSdk(() => Promise.resolve((open.close as () => unknown)())),
         execution.signal,
-        () => {
-          invoked = true;
-        }
+        onInvoked
       );
     } catch (error) {
       if (error instanceof MinecraftActionInterruption) throw error;
@@ -4423,6 +4426,91 @@ async function swapMainSlotToHandAtomically(
   bot.updateHeldItem?.();
 }
 
+function emptyHandHotbarSlot(
+  items: readonly MinecraftActionBotItem[],
+  pinnedSlot: number | undefined
+): number | undefined {
+  if (pinnedSlot !== undefined) {
+    if (!isHotbarSlot(pinnedSlot)) {
+      reject("invalid_input", "inventorySlot must be a hotbar slot (36–44) for an empty hand");
+    }
+    const occupied = items.find((item) => itemSlotOf(item) === pinnedSlot);
+    if (occupied !== undefined) {
+      reject("inventory_slot_not_empty", `inventorySlot ${pinnedSlot} contains ${String(occupied.name)}`);
+    }
+    return pinnedSlot;
+  }
+  for (let slot = HOTBAR_START; slot < HOTBAR_END; slot += 1) {
+    if (!items.some((item) => itemSlotOf(item) === slot)) return slot;
+  }
+  return undefined;
+}
+
+function hasEmptyStorageSlot(items: readonly MinecraftActionBotItem[]): boolean {
+  const slots = new Set(items.map(itemSlotOf).filter((slot) => slot !== null && slot >= 9 && slot < HOTBAR_END));
+  return slots.size < HOTBAR_END - 9;
+}
+
+function canUnequipMainHand(
+  bot: MinecraftActionBotView,
+  items: readonly MinecraftActionBotItem[],
+  pinnedSlot: number | undefined
+): boolean {
+  // Mineflayer unequip selects the first free hotbar slot when one is available.
+  return typeof bot.unequip === "function" &&
+    (pinnedSlot === undefined || emptyHandHotbarSlot(items, undefined) === pinnedSlot);
+}
+
+function assertEmptyMainHandPreflight(
+  bot: MinecraftActionBotView,
+  items: readonly MinecraftActionBotItem[],
+  hotbarSlot: number | undefined,
+  pinnedSlot: number | undefined,
+  unavailableReason: "unsupported" | "empty_hand_unavailable"
+): void {
+  if (hotbarSlot !== undefined && typeof bot.setQuickBarSlot === "function") return;
+  if (!canUnequipMainHand(bot, items, pinnedSlot)) {
+    reject(unavailableReason, "the transport cannot empty the main hand as requested");
+  }
+  // With all 36 storage slots occupied, Mineflayer's fallback tosses the held stack.
+  if (hotbarSlot === undefined && !hasEmptyStorageSlot(items)) {
+    reject(
+      unavailableReason === "unsupported" ? "inventory_full" : "empty_hand_unavailable",
+      "all main inventory and hotbar slots are occupied; the held item cannot be stored"
+    );
+  }
+}
+
+async function emptyMainHand(
+  execution: MinecraftActionExecution,
+  items: readonly MinecraftActionBotItem[],
+  hotbarSlot: number | undefined,
+  pinnedSlot: number | undefined,
+  onInvoked: () => void
+): Promise<void> {
+  const { bot } = execution;
+  const canSwitch = hotbarSlot !== undefined && typeof bot.setQuickBarSlot === "function";
+  if (canSwitch) {
+    await raceWithSignal(
+      () => execution.runSdk(() => Promise.resolve(bot.setQuickBarSlot?.(hotbarSlot - HOTBAR_START))),
+      execution.signal,
+      onInvoked
+    );
+    const hand = handReadback(bot);
+    if (hand.known && hand.item === null && (pinnedSlot === undefined || bot.quickBarSlot === pinnedSlot - HOTBAR_START)) {
+      return;
+    }
+  }
+
+  if (!canUnequipMainHand(bot, items, pinnedSlot) ||
+      (hotbarSlot === undefined && !hasEmptyStorageSlot(items))) return;
+  await raceWithSignal(
+    () => execution.runSdk(() => Promise.resolve(bot.unequip?.("hand"))),
+    execution.signal,
+    onInvoked
+  );
+}
+
 async function prepareHeldItem(
   execution: MinecraftActionExecution,
   itemName: string | null,
@@ -4446,9 +4534,9 @@ async function prepareHeldItem(
   if (itemName === null) {
     const before = handReadback(bot);
     if (!before.known) reject("hand_unreadable", "the main hand cannot be read");
-    if (before.item !== null && typeof bot.unequip !== "function") {
-      reject("empty_hand_unavailable", "the transport cannot empty the main hand");
-    }
+    const hotbarSlot = emptyHandHotbarSlot(items, slot);
+    const needsEmptying = before.item !== null || (slot !== undefined && bot.quickBarSlot !== slot - HOTBAR_START);
+    if (needsEmptying) assertEmptyMainHandPreflight(bot, items, hotbarSlot, slot, "empty_hand_unavailable");
     try {
       if (
         await ensureNoOpenContainerWindow(
@@ -4472,16 +4560,13 @@ async function prepareHeldItem(
       }
       throw error;
     }
-    if (before.item !== null) {
+    if (needsEmptying) {
       let invoked = false;
+      let sdkError: unknown = null;
       try {
-        await raceWithSignal(
-          () => execution.runSdk(() => Promise.resolve(bot.unequip?.("hand"))),
-          execution.signal,
-          () => {
-            invoked = true;
-          }
-        );
+        await emptyMainHand(execution, items, hotbarSlot, slot, () => {
+          invoked = true;
+        });
       } catch (error) {
         if (error instanceof MinecraftActionInterruption) {
           return {
@@ -4494,19 +4579,35 @@ async function prepareHeldItem(
             ),
           };
         }
-        throw error;
+        sdkError = error;
       }
       const after = handReadback(bot);
-      if (!after.known || after.item !== null) {
+      if (!after.known || after.item !== null || sdkError !== null ||
+          (slot !== undefined && bot.quickBarSlot !== slot - HOTBAR_START)) {
+        const unconfirmed = preparationUnconfirmed(
+          execution,
+          null,
+          after.known,
+          preparedWrite || invoked,
+          sdkError === null
+            ? slot === undefined
+              ? "the main hand could not be confirmed empty"
+              : `the main hand could not be confirmed empty in slot ${slot}`
+            : `the main hand could not be confirmed empty (${describeError(sdkError)})`,
+          unconfirmedStopReason
+        );
         return {
           kind: "outcome",
-          outcome: preparationUnconfirmed(
-            execution,
-            null,
-            after.known,
-            preparedWrite || invoked,
-            "the main hand could not be confirmed empty"
-          ),
+          outcome: sdkError === null ? unconfirmed : {
+            ...unconfirmed,
+            status: "unknown",
+            sdkOutcome: "threw",
+            observedOutcome: "unknown",
+            stopReason: "sdk_error",
+            effectsKnown: false,
+            attribution: "unknown",
+            diagnostics: Object.freeze([describeError(sdkError)]),
+          },
         };
       }
       preparedWrite = preparedWrite || invoked;
@@ -6594,56 +6695,89 @@ export async function executeEquip(
   if (!destinations.includes(request.destination)) {
     reject("invalid_input", `destination must be one of ${destinations.join(", ")}`);
   }
-  validateInventorySlot(request.inventorySlot);
+  const slot = validateInventorySlot(request.inventorySlot);
   assertTimeoutBound(request.timeoutMs, 5000, "timeoutMs");
   const { bot } = execution;
-  if (typeof bot.equip !== "function") {
+  const { destination } = request;
+  const clearing = request.item === "empty";
+  if (!clearing && typeof bot.equip !== "function") {
     reject("unsupported", "the transport does not support equipping");
   }
-  const readDestination = (): unknown =>
-    request.destination === "hand"
-      ? bot.heldItem
-      : readEquipmentSlot(bot, request.destination);
+  if (clearing && destination !== "hand") {
+    if (slot !== undefined) reject("invalid_input", "inventorySlot applies only to destination hand when item is empty");
+    if (typeof bot.unequip !== "function") reject("unsupported", "the transport does not support unequipping");
+  }
+
+  const readDestination = (): unknown => {
+    if (destination === "hand") return bot.heldItem;
+    if (clearing && (!isRecord(bot.inventory) || !Array.isArray(bot.inventory.slots))) return undefined;
+    return readEquipmentSlot(bot, destination);
+  };
+  const destinationName = (item: unknown) =>
+    isRecord(item) && typeof item.name === "string" ? item.name : null;
+  const matchesDestination = (item: unknown) =>
+    clearing
+      ? item === null && (slot === undefined || bot.quickBarSlot === slot - HOTBAR_START)
+      : destinationName(item) === request.item;
   const expectedEffects = Object.freeze([
     Object.freeze({
       kind: "equipment.destination",
-      target: request.destination,
-      expected: request.item,
+      target: destination,
+      expected: clearing ? null : request.item,
     }),
   ]);
-  if (request.inventorySlot === undefined) {
-    const alreadyEquipped = readDestination();
-    const alreadyName =
-      isRecord(alreadyEquipped) && typeof alreadyEquipped.name === "string"
-        ? alreadyEquipped.name
-        : null;
-    if (alreadyName === request.item) {
-      return Object.freeze({
-        status: "completed",
-        sdkOutcome: "not_invoked",
-        observedOutcome: "confirmed",
-        stopReason: null,
-        expectedEffects,
-        observedEffects: Object.freeze([
-          Object.freeze({
-            kind: "equipment.destination",
-            target: request.destination,
-            observed: alreadyName,
-            source: "readback" as const,
-            observedAt: execution.now(),
-          }),
-        ]),
-        effectsKnown: true,
-        attribution: "exact_target_effect",
-        evidenceRefs: Object.freeze([`readback:${execution.actionId}:equipment`]),
-        summary: `${request.item} is already equipped in ${request.destination}`,
-      });
+  const before = readDestination();
+  const items = clearing && (slot !== undefined || !matchesDestination(before))
+    ? inventoryItems(bot)
+    : null;
+  if (clearing && slot !== undefined && items === null) reject("inventory_unreadable", "the inventory cannot be read");
+  const hotbarSlot = clearing && destination === "hand" && items !== null
+    ? emptyHandHotbarSlot(items, slot)
+    : undefined;
+  if (clearing && before !== null && destinationName(before) === null) {
+    reject(destination === "hand" ? "hand_unreadable" : "equipment_unreadable", `${destination} cannot be read`);
+  }
+  if ((clearing || slot === undefined) && matchesDestination(before)) {
+    return Object.freeze({
+      status: "completed",
+      sdkOutcome: "not_invoked",
+      observedOutcome: "confirmed",
+      stopReason: null,
+      expectedEffects,
+      observedEffects: Object.freeze([
+        readbackEffect(execution, "equipment.destination", destination, destinationName(before)),
+      ]),
+      effectsKnown: true,
+      attribution: "exact_target_effect",
+      evidenceRefs: Object.freeze([`readback:${execution.actionId}:equipment`]),
+      summary: clearing ? `${destination} is already empty` : `${request.item} is already equipped in ${destination}`,
+    });
+  }
+  if (clearing && items === null) reject("inventory_unreadable", "the inventory cannot be read");
+  if (clearing && destination === "hand" && items !== null) {
+    assertEmptyMainHandPreflight(bot, items, hotbarSlot, slot, "unsupported");
+  }
+  if (clearing && destination !== "hand" && items !== null && !hasEmptyStorageSlot(items)) {
+    // Without room, Mineflayer's putAway fallback can drop the equipment.
+    const beforeCount = itemCountOf(before);
+    const availableCapacity = items.reduce((capacity, item) => {
+      const itemSlot = itemSlotOf(item);
+      const count = itemCountOf(item);
+      const stackSize = finiteNumber(item.stackSize);
+      if (itemSlot !== null && itemSlot >= 9 && itemSlot < HOTBAR_END &&
+          count !== null && stackSize !== null && count < stackSize && sameItemIdentity(before, item)) {
+        return capacity + stackSize - count;
+      }
+      return capacity;
+    }, 0);
+    if (beforeCount === null || beforeCount <= 0 || availableCapacity < beforeCount) {
+      reject("inventory_full", `${destination} cannot be stored in the full inventory`);
     }
   }
   // Mineflayer's inventory.items() excludes the equipped off-hand slot.
-  const offHand = request.inventorySlot === 45 ? readEquipmentSlot(bot, "off-hand") : null;
-  const itemToEquip = isRecord(offHand) && offHand.name === request.item
-    ? offHand : resolveInventoryItem(bot, request.item, request.inventorySlot);
+  const offHand = slot === 45 ? readEquipmentSlot(bot, "off-hand") : null;
+  const itemToEquip = clearing ? null : isRecord(offHand) && offHand.name === request.item
+    ? offHand : resolveInventoryItem(bot, request.item, slot);
   const sourceSlot = itemSlotOf(itemToEquip);
   const isPureHotbarHandSwitch =
     request.destination === "hand" &&
@@ -6655,31 +6789,40 @@ export async function executeEquip(
   execution.checkContext();
   let sdkError: unknown = null;
   let interrupted: string | null = null;
+  let windowCloseInvoked = false;
   let equipInvoked = false;
   try {
     await ensureNoOpenContainerWindow(execution, "equipping", {
       allowOccupiedCursorWhenClosed: isPureHotbarHandSwitch,
+      onCloseInvoked: () => {
+        windowCloseInvoked = true;
+      },
     });
     const useAtomicSwap =
       request.destination === "hand" &&
       sourceSlot !== null &&
       canAtomicHotbarSwap(bot, sourceSlot);
-    await raceWithSignal(
-      () =>
-        execution.runSdk(() =>
-          useAtomicSwap
-            ? swapMainSlotToHandAtomically(bot, sourceSlot)
-            : Promise.resolve(bot.equip?.(itemToEquip, request.destination))
-        ),
-      execution.signal,
-      () => {
-        equipInvoked = true;
-      }
-    );
-  } catch (error) {
-    if (error instanceof MinecraftActionRejection) {
-      throw error;
+    const onInvoked = () => {
+      equipInvoked = true;
+    };
+    if (clearing && destination === "hand" && items !== null) {
+      await emptyMainHand(execution, items, hotbarSlot, slot, onInvoked);
+    } else {
+      await raceWithSignal(
+        () =>
+          execution.runSdk(() =>
+            clearing
+              ? Promise.resolve(bot.unequip?.(destination))
+              : useAtomicSwap
+                ? swapMainSlotToHandAtomically(bot, sourceSlot)
+                : Promise.resolve(bot.equip?.(itemToEquip, destination))
+          ),
+        execution.signal,
+        onInvoked
+      );
     }
+  } catch (error) {
+    if (error instanceof MinecraftActionRejection) throw error;
     if (error instanceof MinecraftActionInterruption) {
       interrupted = interruptionCause(execution);
     } else {
@@ -6687,21 +6830,13 @@ export async function executeEquip(
     }
   }
   let observedItem = readDestination();
-  let observedName =
-    isRecord(observedItem) && typeof observedItem.name === "string"
-      ? observedItem.name
-      : null;
-  if (sdkError === null && interrupted === null && observedName !== request.item) {
+  if (sdkError === null && interrupted === null && !matchesDestination(observedItem)) {
     try {
       await waitForCondition(
         execution,
         () => {
           observedItem = readDestination();
-          observedName =
-            isRecord(observedItem) && typeof observedItem.name === "string"
-              ? observedItem.name
-              : null;
-          return observedName === request.item;
+          return matchesDestination(observedItem);
         },
         500
       );
@@ -6710,47 +6845,47 @@ export async function executeEquip(
       interrupted = interruptionCause(execution);
     }
   }
-  // The requested stack identity is part of the target, not only its name.
-  const confirmed =
-    observedName === request.item &&
-    sameItemIdentity(observedItem, itemToEquip) &&
-    itemCountOf(observedItem) === itemCountOf(itemToEquip);
-  const observedEffects = Object.freeze([
-    Object.freeze({
-      kind: "equipment.destination",
-      target: request.destination,
-      observed: observedName,
-      source: "readback" as const,
-      observedAt: execution.now(),
-    }),
+  // Equipping an item also requires readback of the exact stack identity.
+  const confirmed = matchesDestination(observedItem) &&
+    (clearing || (sameItemIdentity(observedItem, itemToEquip) && itemCountOf(observedItem) === itemCountOf(itemToEquip)));
+  const observedName = destinationName(observedItem);
+  const effectsKnown = !clearing || confirmed ||
+    (interrupted === null && (observedItem === null || observedName !== null));
+  const observedEffects = Object.freeze(clearing && observedItem !== null && observedName === null ? [] : [
+    readbackEffect(execution, "equipment.destination", destination, observedName),
   ]);
   const status = confirmed
     ? "completed"
     : interrupted !== null
       ? "cancelled"
-      : "failed";
+      : effectsKnown ? "failed" : "unknown";
+  const anyWriteInvoked = windowCloseInvoked || equipInvoked;
   return Object.freeze({
     status,
-    sdkOutcome: equipInvoked
+    sdkOutcome: anyWriteInvoked
       ? sdkError !== null
         ? "threw"
         : interrupted === null
           ? "returned"
           : "unknown"
       : "not_invoked",
-    observedOutcome: confirmed ? "confirmed" : "not_observed",
+    observedOutcome: confirmed ? "confirmed" : effectsKnown ? "not_observed" : "unknown",
     stopReason: confirmed
       ? null
       : interrupted ?? (sdkError === null ? "equip_unconfirmed" : "sdk_error"),
     expectedEffects,
     observedEffects,
-    effectsKnown: true,
-    attribution: confirmed ? "exact_target_effect" : "not_observed",
+    effectsKnown,
+    attribution: confirmed ? "exact_target_effect" : effectsKnown ? "not_observed" : "unknown",
     diagnostics: confirmed ? afterEffectNote(interrupted, sdkError) : undefined,
     evidenceRefs: Object.freeze([`readback:${execution.actionId}:equipment`]),
-    summary: confirmed
-      ? `equip placed ${request.item} in ${request.destination}`
-      : `equip did not confirm ${request.item} in ${request.destination}`,
+    summary: clearing
+      ? confirmed
+        ? destination === "hand" ? "emptied hand" : `unequipped ${destination}`
+        : `equip did not confirm ${destination} was empty${sdkError === null ? "" : ` (${describeError(sdkError)})`}`
+      : confirmed
+        ? `equip placed ${request.item} in ${destination}`
+        : `equip did not confirm ${request.item} in ${destination}`,
   });
 }
 

@@ -96,7 +96,7 @@ test("interact rejects inexact, stale, unreachable or missing targets", async (t
   }
 });
 
-test("interact with an empty hand explicitly unequips and verifies the block change", async () => {
+test("interact explicitly switches to an empty hand and verifies the block change", async () => {
   const transport = interactTransport();
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
@@ -112,7 +112,9 @@ test("interact with an empty hand explicitly unequips and verifies the block cha
   assert.equal(result.attribution, "exact_target_effect");
   assert.equal(bot.heldItem, null);
   assert.equal(bot.getBlock(DOOR)?.props.open, true);
-  assert.equal(methods(bot).includes("unequip"), true);
+  assert.ok(methods(bot).indexOf("setQuickBarSlot") < methods(bot).indexOf("activateBlock"));
+  assert.equal(bot.quickBarSlot, 1);
+  assert.equal(bot.inventory.slots[36]?.name, "stone");
   assert.equal(bot.calls.filter((call) => call.method === "activateBlock").length, 1);
   assert.equal(methods(bot).includes("mount"), false);
   assert.equal(methods(bot).includes("lookAt"), false);

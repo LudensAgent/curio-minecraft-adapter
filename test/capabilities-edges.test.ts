@@ -5,6 +5,12 @@ import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import type { MinecraftCapabilityDependencies } from "../src/capabilities/index.ts";
 import { readMinecraftBlocks } from "../src/perception/blocks.ts";
 import {
+  block,
+  createActionAdapter,
+  createActionTransport,
+  startActionAdapter,
+} from "./fixtures/action-owner.ts";
+import {
   createCapabilityBody,
   stubNavigation,
   type CapabilityBody,
@@ -1561,4 +1567,62 @@ test("excavate advances step-by-step down stairs when moveStep is available and 
   assert.equal(bareResult.stopReason, "tool_required_for_harvest");
   assert.equal(bareMineCalls, 0);
   assert.match(bareResult.summary, /empty hand/);
+});
+
+test("gather reports the hand used for flora and only clears it on request", async (t) => {
+  const cases = [
+    { label: "oak leaves with omitted tool", blockName: "oak_leaves", bareHand: false },
+    { label: "grass with omitted tool", blockName: "grass", bareHand: false },
+    { label: "oak leaves with empty hand", blockName: "oak_leaves", bareHand: true },
+    { label: "grass with empty hand", blockName: "grass", bareHand: true, inventorySlot: 40 },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.label, async (t) => {
+      const transport = createActionTransport({
+        blocks: [
+          block(scenario.blockName, { x: 1, y: 64, z: 0 }),
+          block(scenario.blockName, { x: 2, y: 65, z: 1 }),
+        ],
+        items: [{ name: "shears", count: 1, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.inventory.slots[36];
+      const blockAt = bot.blockAt.bind(bot);
+      bot.blockAt = (position, extraInfos) =>
+        blockAt(position, extraInfos) ?? block("air", position);
+      const handsAtDig: string[] = [];
+      const dig = bot.dig.bind(bot);
+      bot.dig = (target) => {
+        handsAtDig.push(bot.heldItem?.name ?? "empty");
+        return dig(target);
+      };
+
+      const result = await createMinecraftCapabilities({ body: adapter }).gather({
+        block: scenario.blockName, count: 2, maxRadius: 4, collectDrops: false,
+        authorization: { edit: true },
+        ...(scenario.bareHand ? { tool: { item: "empty", inventorySlot: scenario.inventorySlot } } : {}),
+      });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.minedCount, 2);
+      assert.deepEqual(handsAtDig, scenario.bareHand ? ["empty", "empty"] : ["shears", "shears"]);
+      assert.deepEqual(
+        bot.calls.filter(({ method }) => ["equip", "unequip", "setQuickBarSlot"].includes(method))
+          .map(({ method, args }) => [method, ...args]),
+        scenario.bareHand ? [["setQuickBarSlot", scenario.inventorySlot === undefined ? 1 : 4]] : []
+      );
+      if (scenario.bareHand) {
+        assert.match(result.summary, /with empty hand/);
+        assert.doesNotMatch(result.summary, /shears harvest/);
+        assert.ok(result.diagnostics.every((note) => !note.includes("shears harvest")));
+      } else {
+        const note = `shears harvest the ${scenario.blockName} block itself`;
+        assert.match(result.summary, /with shears/);
+        assert.ok(result.summary.includes(note), result.summary);
+        assert.ok(result.diagnostics.some((diagnostic) => diagnostic.includes(note)));
+      }
+    });
+  }
 });

@@ -40,6 +40,7 @@ import {
   readObject,
   readOptionalBoolean,
   readOptionalInteger,
+  readOptionalMiningTool,
   readOptionalString,
   readPosition,
   readEnumString,
@@ -1642,30 +1643,7 @@ function readGatherInput(
     ["block", "count", "maxRadius", "tool", "collectDrops"],
     ["block"]
   );
-  const tool =
-    raw.tool === undefined
-      ? undefined
-      : (() => {
-          const value = readObject(
-            raw.tool,
-            "inputs.tool",
-            ["item", "inventorySlot"],
-            ["item"]
-          );
-          return {
-            item: readRequiredString(value.item, "inputs.tool.item"),
-            ...(value.inventorySlot === undefined
-              ? {}
-              : {
-                  inventorySlot: readInteger(
-                    value.inventorySlot,
-                    "inputs.tool.inventorySlot",
-                    0,
-                    45
-                  ),
-                }),
-          };
-        })();
+  const tool = readOptionalMiningTool(raw.tool);
   const collectDrops = readOptionalBoolean(
     raw.collectDrops,
     "inputs.collectDrops"
@@ -2826,13 +2804,14 @@ export function createCapabilityTemplates(
       preconditions: [
         "the exact target block name is supplied by the caller",
         "only already-loaded blocks matching the exact name within maxRadius are targeted",
-        "when tool is supplied, only that exact tool is equipped",
+        'omit tool to keep self.held_item, including shears, without switching',
+        'tool: { item: "empty" } explicitly clears the main hand for each dig',
       ],
       inputConstraints: {
         block: "exact Minecraft block name (e.g. oak_log, birch_log, stone, iron_ore)",
         count: "1–16 blocks (default 1)",
         maxRadius: "1–16 blocks (default 10)",
-        tool: "item plus optional slot",
+        tool: 'optional { item, inventorySlot? } for an exact inventory item (slot 0–45), or { item: "empty", inventorySlot? } to dig bare-handed (empty hotbar slot 36–44 if supplied for the first dig); omission keeps self.held_item',
         collectDrops: "boolean (default true)",
       },
       effects: [

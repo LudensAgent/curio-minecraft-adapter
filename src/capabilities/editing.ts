@@ -19,6 +19,7 @@ import {
   isRecord,
   REPLACEABLE_BLOCKS,
   resolveOptionalSupportAndFace,
+  shearsHarvestNote,
 } from "../actions/targets.ts";
 import { sameCell } from "../navigation/coordinates.ts";
 import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
@@ -2781,10 +2782,12 @@ export async function gather(
 ): Promise<MinecraftGatherResult> {
   const context = createCapabilityContext(deps.body, deps);
   let before: MinecraftObservationSnapshot | null = null;
+  let requestedCount = 1;
   let beforeInv: ReadonlyMap<string, number> | null = null;
   const actions: ReturnType<typeof actionRef>[] = [];
   const diagnostics: string[] = [];
   const minedCells: MinecraftBlockPosition[] = [];
+  const heldItemsUsed = new Set<string>();
   let failedDropPickups = 0;
   let lastPickupStopReason: string | null = null;
 
@@ -2797,6 +2800,17 @@ export async function gather(
   ): MinecraftGatherResult {
     const afterInv = after === null ? null : inventoryCounts(after);
     const collectedItems = diffPositiveInventory(beforeInv, afterInv);
+    if (minedCells.length > 0) {
+      const heldLabel = [...heldItemsUsed].join(", ");
+      const collectedLabel = Object.entries(collectedItems).map(([name, delta]) => `${name} +${delta}`).join(", ");
+      const detail = summary === "" ? "" : `; ${summary}`;
+      summary = `gather mined ${minedCells.length}/${fields.requestedCount} ${fields.block} with ${heldLabel} (collected: ${collectedLabel || "none"})${detail}`;
+      const shearsNote = heldItemsUsed.has("shears") ? shearsHarvestNote(fields.block) : null;
+      if (shearsNote !== null) {
+        diagnostics.push(shearsNote);
+        summary += `; ${shearsNote}`;
+      }
+    }
     if (
       minedCells.length > 0 && failedDropPickups > 0 &&
       beforeInv !== null && afterInv !== null && Object.keys(collectedItems).length === 0
@@ -2825,6 +2839,7 @@ export async function gather(
   try {
     const block = nonEmptyString(request.block, "block");
     const count = boundedInteger(request.count, "count", 1, 16, 1);
+    requestedCount = count;
     const maxRadius = boundedInteger(request.maxRadius, "maxRadius", 1, 16, 10);
     const collectDrops = request.collectDrops !== false;
     if (!authorizationChecked(request.authorization)) {
@@ -2911,7 +2926,7 @@ export async function gather(
         return finish(
           minedCells.length > 0 ? "partial" : "blocked",
           "action_budget",
-          `gather stopped at action budget after mining ${minedCells.length}/${count} ${block}`,
+          "gather stopped at action budget",
           { block, requestedCount: count },
           lastSnap
         );
@@ -2920,7 +2935,7 @@ export async function gather(
         return finish(
           minedCells.length > 0 ? "partial" : "cancelled",
           "aborted",
-          `gather was cancelled after mining ${minedCells.length}/${count} ${block}`,
+          "gather was cancelled",
           { block, requestedCount: count },
           deps.body.captureSnapshot()
         );
@@ -3032,7 +3047,7 @@ export async function gather(
           status,
           lastBlockerReason ?? "no_observed_target",
           minedCells.length > 0
-            ? `gather mined ${minedCells.length}/${count} ${block}; no more reachable ${block} in direct line of sight within ${maxRadius} blocks`
+            ? `no more reachable ${block} in direct line of sight within ${maxRadius} blocks`
             : lastBlockerMessage ??
                 `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${spatialHint}${versionNameHint})`,
           { block, requestedCount: count },
@@ -3119,7 +3134,7 @@ export async function gather(
         return finish(
           minedCells.length > 0 ? "partial" : "cancelled",
           mineReceipt.stopReason ?? "aborted",
-          `gather was cancelled after mining ${minedCells.length}/${count} ${block}`,
+          "gather was cancelled",
           { block, requestedCount: count },
           lastSnap
         );
@@ -3150,9 +3165,9 @@ export async function gather(
         continue;
       }
 
-      // If caller passed a main-inventory slot for tool, mineCell moved it to hotbar;
-      // drop the pinned slot on subsequent digs while keeping the exact item name.
-      if (activeTool?.inventorySlot !== undefined && activeTool.inventorySlot < 36) {
+      // The slot selects the first empty hand or a tool moved from main inventory.
+      // Keep the explicit item across subsequent digs in the batch.
+      if (activeTool?.inventorySlot !== undefined && (activeTool.item === "empty" || activeTool.inventorySlot < 36)) {
         activeTool = { item: activeTool.item };
       }
 
@@ -3167,40 +3182,27 @@ export async function gather(
         }
       }
 
-      // Surface factual harvest-tier mismatch from mine_cell immediately so the
-      // caller does not waste actions breaking more blocks for zero drops. Never
-      // auto-selects or auto-equips a replacement tool.
-      const unsuitableTool = (() => {
-        const harvestEffect = mineReceipt.observedEffects?.find(
-          (effect) => effect.kind === "block.harvest"
-        );
-        if (
-          harvestEffect !== undefined &&
-          typeof harvestEffect.observed === "object" &&
-          harvestEffect.observed !== null &&
-          (harvestEffect.observed as { canHarvest?: unknown }).canHarvest === false
-        ) {
-          const held = (harvestEffect.observed as { heldItem?: unknown }).heldItem;
-          return typeof held === "string" && held.length > 0 ? held : "current held item";
-        }
-        const summaryMatch = /\(broke with ([^;]+); no item drop/i.exec(
-          mineReceipt.summary ?? ""
-        );
-        return summaryMatch?.[1]?.trim() ?? null;
-      })();
+      const harvest = mineReceipt.observedEffects?.find(({ kind }) => kind === "block.harvest")?.observed;
+      const harvestEvidence = isRecord(harvest) ? harvest : null;
+      const observedHeld = harvestEvidence?.heldItem;
+      const held = observedHeld === undefined ? heldItemOf(lastSnap) : null;
+      const heldName = typeof observedHeld === "string" ? observedHeld
+        : held?.known ? held.item?.name ?? "empty" : "unknown held item";
+      const heldLabel = heldName === "empty" ? "empty hand" : heldName;
+      heldItemsUsed.add(heldLabel);
+
+      // Stop on factual harvest-tier mismatch without choosing a replacement tool.
+      const unsuitableTool = harvestEvidence?.canHarvest === false
+        ? heldLabel
+        : /\(broke with ([^;]+); no item drop/i.exec(mineReceipt.summary ?? "")?.[1]?.trim() ?? null;
       if (unsuitableTool !== null) {
         const note = `broke ${block} at (${cellKeyOf(target)}) with ${unsuitableTool}; no item drop — requires proper pickaxe/tool tier to harvest`;
         diagnostics.push(note);
         lastSnap = deps.body.captureSnapshot();
-        const afterInv = inventoryCounts(lastSnap);
-        const gained = diffPositiveInventory(beforeInv, afterInv);
-        const gainedSummary = Object.entries(gained)
-          .map(([name, delta]) => `${name} +${delta}`)
-          .join(", ");
         return finish(
           "partial",
           "tool_requirement_unmet",
-          `gather mined ${minedCells.length}/${count} ${block} (collected: ${gainedSummary.length > 0 ? gainedSummary : "none"}); stopped: ${note}`,
+          `stopped after ${note}`,
           { block, requestedCount: count },
           lastSnap
         );
@@ -3247,32 +3249,23 @@ export async function gather(
     lastSnap = deps.body.captureSnapshot();
     const afterInv = inventoryCounts(lastSnap);
     const gained = diffPositiveInventory(beforeInv, afterInv);
-    const gainedSummary = Object.entries(gained)
-      .map(([name, delta]) => `${name} +${delta}`)
-      .join(", ");
     const done = minedCells.length >= count;
-    const collectedLabel =
-      minedCells.length > 0
-        ? ` (collected: ${gainedSummary.length > 0 ? gainedSummary : "none"})`
-        : "";
     let inventoryFullNote = "";
-    if (minedCells.length > 0 && gainedSummary.length === 0) {
+    if (minedCells.length > 0 && Object.keys(gained).length === 0) {
       if (lastBlockerReason === "inventory_full" && lastBlockerMessage !== null) {
-        inventoryFullNote = `; ${lastBlockerMessage}`;
+        inventoryFullNote = lastBlockerMessage;
       } else {
         const cap = usableInventoryCapacityFor(lastSnap, block);
         if (cap !== null && cap.emptyUsable === 0) {
           inventoryFullNote =
-            "; note: player inventory (slots 9..44) has 0 empty slots — toss or store an unwanted stack if the drop cannot stack";
+            "note: player inventory (slots 9..44) has 0 empty slots — toss or store an unwanted stack if the drop cannot stack";
         }
       }
     }
     return finish(
       done ? "completed" : minedCells.length > 0 ? "partial" : "blocked",
       done ? null : lastBlockerReason ?? "no_observed_target",
-      done
-        ? `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}${inventoryFullNote}`
-        : `gather mined ${minedCells.length}/${count} ${block}${collectedLabel}${lastBlockerMessage ? `; ${lastBlockerMessage}` : inventoryFullNote}`,
+      done ? inventoryFullNote : lastBlockerMessage ?? (minedCells.length > 0 ? inventoryFullNote : `gather found no reachable ${block}`),
       { block, requestedCount: count },
       lastSnap
     );
@@ -3282,7 +3275,7 @@ export async function gather(
       dispatched ? "unknown" : "rejected",
       dispatched ? "internal_error" : "invalid_input",
       error instanceof Error ? error.message : String(error),
-      { block: typeof request.block === "string" ? request.block : "", requestedCount: 1 },
+      { block: typeof request.block === "string" ? request.block : "", requestedCount },
       before
     );
   }

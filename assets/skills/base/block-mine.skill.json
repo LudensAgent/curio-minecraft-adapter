@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "block.mine",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Break one observed block at the supplied cell within 4.5 blocks of the eyes to its nearest face. The caller may supply a tool. The action verifies the block after the dig.",
+    "description": "Break one observed block at the supplied cell within 4.5 blocks of the eyes to its nearest face and verify removal. Pass tool: { item: \"empty\" } to dig bare-handed. Omitting tool keeps self.held_item, including shears.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.mine.input",
       "version": "1"

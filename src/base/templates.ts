@@ -40,6 +40,7 @@ import {
   readObject,
   readOptionalBoolean,
   readOptionalInteger,
+  readOptionalMiningTool,
   readOptionalString,
   readPosition,
   readRequiredString,
@@ -165,30 +166,7 @@ export function readMinecraftBlockMineInput(
     ["position", "expectedBlock", "expectedStateId", "tool", "timeoutMs"],
     ["position"]
   );
-  const tool =
-    raw.tool === undefined
-      ? undefined
-      : (() => {
-          const rawTool = readObject(
-            raw.tool,
-            "inputs.tool",
-            ["item", "inventorySlot"],
-            ["item"]
-          );
-          return {
-            item: readRequiredString(rawTool.item, "inputs.tool.item"),
-            ...(rawTool.inventorySlot === undefined
-              ? {}
-              : {
-                  inventorySlot: readOptionalInteger(
-                    rawTool.inventorySlot,
-                    "inputs.tool.inventorySlot",
-                    0,
-                    45
-                  )!,
-                }),
-          };
-        })();
+  const tool = readOptionalMiningTool(raw.tool);
   const expectedBlock = readOptionalString(
     raw.expectedBlock,
     "inputs.expectedBlock"
@@ -423,7 +401,8 @@ export function createMinecraftBaseTemplates(
       "the target cell is loaded and its block identity is readable",
       "when expectedBlock or expectedStateId is supplied, the observed block matches it before digging",
       "the block is diggable and within the adapter's reach limit",
-      "when tool is supplied, the exact item and optional slot exist; the adapter equips only that item",
+      'omit tool to dig with self.held_item, including shears, without switching',
+      'tool: { item: "empty" } explicitly clears the main hand before digging',
     ],
     effects: [
       {
@@ -435,7 +414,7 @@ export function createMinecraftBaseTemplates(
       position: "integer x/y/z",
       expectedBlock: "observed block name",
       expectedStateId: "non-negative integer",
-      tool: "optional { item, inventorySlot? (0–45) } to equip before digging; omitted digs with the currently held item (never auto-switches; stone/ore without a proper tool takes longer and yields no drop)",
+      tool: 'optional { item, inventorySlot? } for an exact inventory item (slot 0–45), or { item: "empty", inventorySlot? } to dig bare-handed (empty hotbar slot 36–44 if supplied); omission keeps self.held_item',
       timeoutMs: "1–30000 ms",
     },
     authorization: GRANT_AUTHORIZATION,

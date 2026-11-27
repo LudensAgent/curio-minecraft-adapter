@@ -107,7 +107,9 @@ test("interact reports SDK failures without retrying either target kind", async 
   });
 
   await t.test("empty hand cannot be prepared", async () => {
-    const transport = interactTransport();
+    const transport = interactTransport({
+      items: Array.from({ length: 9 }, (_, index) => ({ name: "stone", count: 64, slot: 36 + index })),
+    });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
     bot.heldItem = bot.items[0];
@@ -118,6 +120,8 @@ test("interact reports SDK failures without retrying either target kind", async 
     });
     assert.equal(result.status, "unknown");
     assert.equal(result.stopReason, "sdk_error");
+    assert.equal(methods(bot).includes("unequip"), true);
+    assert.equal(methods(bot).includes("activateBlock"), false);
     await adapter.shutdown();
   });
 

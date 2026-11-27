@@ -667,3 +667,113 @@ test("evaluateCellSealability, formatFluidSealHint, and executeRespawn handle ov
     await adapter.shutdown();
   });
 });
+
+test("mine_cell honors explicit empty-hand requests and reports the hand used", async (t) => {
+  const cases: readonly {
+    label: string;
+    blockName: string;
+    item?: string;
+    slot?: number;
+    fill?: number;
+    method?: string;
+    argument?: string | number;
+    reason?: string;
+    throws?: boolean;
+    breakShears?: boolean;
+    noHotbarSwitch?: boolean;
+    openWindow?: boolean;
+    unchanged?: boolean;
+    sdkCalls?: readonly (readonly (string | number)[])[];
+    note?: string;
+  }[] = [
+    { label: "first empty hotbar slot", blockName: "oak_leaves", item: "empty", method: "setQuickBarSlot", argument: 1 },
+    { label: "explicit empty hotbar slot", blockName: "grass", item: "empty", slot: 40, method: "setQuickBarSlot", argument: 4 },
+    { label: "transport without a hotbar switch uses unequip", blockName: "grass", item: "empty", noHotbarSwitch: true,
+      method: "unequip", argument: "hand" },
+    { label: "unconfirmed hotbar switch uses unequip", blockName: "grass", item: "empty", unchanged: true,
+      sdkCalls: [["setQuickBarSlot", 1], ["unequip", "hand"]] },
+    { label: "an unconfirmed request for another empty slot stops", blockName: "grass", item: "empty", slot: 40,
+      unchanged: true, method: "setQuickBarSlot", argument: 4, reason: "tool_equip_unconfirmed" },
+    { label: "full hotbar with space in main inventory", blockName: "grass", item: "empty", fill: 8, method: "unequip", argument: "hand" },
+    { label: "main inventory slot", blockName: "oak_leaves", item: "empty", slot: 35, reason: "invalid_input" },
+    { label: "off-hand slot", blockName: "oak_leaves", item: "empty", slot: 45, reason: "invalid_input" },
+    { label: "occupied pinned slot", blockName: "grass", item: "empty", slot: 36, reason: "inventory_slot_not_empty" },
+    { label: "leaves with implicit held shears", blockName: "oak_leaves" },
+    { label: "grass with implicit held shears", blockName: "grass" },
+    { label: "shears break during the dig", blockName: "oak_leaves", breakShears: true },
+    { label: "sheared tall grass drops the shorter plant", blockName: "tall_grass",
+      note: "shears harvest two grass items from tall_grass and suppress wheat seed drops" },
+    { label: "all storage slots occupied", blockName: "grass", item: "empty", fill: 35, reason: "empty_hand_unavailable" },
+    { label: "full storage leaves the container window open", blockName: "grass", item: "empty", fill: 35,
+      openWindow: true, reason: "empty_hand_unavailable" },
+    { label: "fallback throws", blockName: "oak_leaves", item: "empty", fill: 8, throws: true, method: "unequip", argument: "hand", reason: "sdk_error" },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.label, async (t) => {
+      const transport = mineTransport({
+        blocks: [block(scenario.blockName, TARGET)],
+        items: [
+          { name: "shears", count: 1, slot: 36 },
+          ...Array.from({ length: scenario.fill ?? 0 }, (_, index) => ({
+            name: "stone", count: 64, slot: index < 8 ? 37 + index : 9 + (index - 8),
+          })),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.inventory.slots[36];
+      const openWindow = scenario.openWindow ? { ...bot.inventory, id: 1, slots: [...bot.inventory.slots] } : null;
+      bot.currentWindow = openWindow;
+      bot.unequipThrows = scenario.throws ?? false;
+      if (scenario.noHotbarSwitch) Reflect.set(bot, "setQuickBarSlot", undefined);
+      if (scenario.unchanged) {
+        bot.setQuickBarSlot = (slot) => { bot.calls.push({ method: "setQuickBarSlot", args: [slot] }); };
+      }
+      const handsAtDig: string[] = [];
+      const dig = bot.dig.bind(bot);
+      bot.dig = async (target) => {
+        handsAtDig.push(bot.heldItem?.name ?? "empty");
+        await dig(target);
+        if (scenario.breakShears) bot.heldItem = null;
+      };
+
+      const result = await adapter.actions.mineCell({
+        position: TARGET,
+        ...(scenario.item === undefined ? {} : { tool: { item: scenario.item, inventorySlot: scenario.slot } }),
+      });
+
+      assert.deepEqual(
+        bot.calls.filter(({ method }) => ["equip", "unequip", "setQuickBarSlot"].includes(method))
+          .map(({ method, args }) => [method, ...args]),
+        scenario.sdkCalls ?? (scenario.method === undefined ? [] : [[scenario.method, scenario.argument]]),
+        result.summary
+      );
+      if (openWindow !== null) {
+        assert.equal(result.sdkOutcome, "not_invoked");
+        assert.equal(bot._client.writes.some(({ name }) => name === "close_window"), false);
+        assert.equal(bot.currentWindow, openWindow);
+      }
+      if (scenario.unchanged && scenario.reason !== undefined) assert.equal(result.sdkOutcome, "returned");
+      if (scenario.reason !== undefined) {
+        assert.equal(result.status, scenario.throws ? "unknown" : scenario.unchanged ? "failed" : "rejected", result.summary);
+        assert.equal(result.stopReason, scenario.reason);
+        assert.deepEqual(handsAtDig, []);
+        if (scenario.reason === "inventory_slot_not_empty") assert.match(result.summary, /36.*shears/);
+        return;
+      }
+      assert.equal(result.status, "completed", result.summary);
+      const held = scenario.item ?? "shears";
+      assert.deepEqual(handsAtDig, [held]);
+      assert.deepEqual(result.observedEffects.find(({ kind }) => kind === "block.harvest")?.observed,
+        { heldItem: held });
+      assert.match(result.summary, /^mine_cell removed /);
+      if (held === "shears") {
+        assert.ok(result.summary.includes(scenario.note ?? `shears harvest the ${scenario.blockName} block itself`), result.summary);
+        assert.match(result.summary, /item: "empty"/);
+      } else {
+        assert.doesNotMatch(result.summary, /shears harvest/);
+      }
+    });
+  }
+});
