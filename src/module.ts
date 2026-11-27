@@ -72,6 +72,7 @@ import { formatRememberedStorageObservation } from "./inventory/ledger.ts";
 import {
   formatSpatialMemoryFreshnessNote,
   formatVisitedExtentSummary,
+  resolveConnectedSurfaceExit,
   summarizeVisitedExtent,
 } from "./spatial/footprints.ts";
 import {
@@ -325,6 +326,9 @@ interface ResolvedSoundOptions {
 export interface MinecraftPerceptionSummaryEntity {
   readonly name: string;
   readonly type: string | null;
+  readonly entityId?: number;
+  readonly position?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly item?: { readonly name: string; readonly count: number } | null;
   readonly distance: number;
   readonly distanceBand: MinecraftSoundDistanceBand;
   readonly bearingRadians: number;
@@ -467,6 +471,15 @@ function formatEntityObservation(
   entity: MinecraftPerceptionSummaryEntity
 ): string {
   const direction = entity.sectorLabel ?? "direction unknown";
+  if (entity.item != null || entity.name === "item" || entity.type === "item") {
+    const name = entity.item == null ? "item" : `item:${entity.item.name} x${entity.item.count}`;
+    const id = entity.entityId === undefined ? "" : ` (id=${entity.entityId})`;
+    const position = entity.position;
+    const cell = position === undefined
+      ? ""
+      : ` @(${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)})`;
+    return `${name}${id}, ${direction}, ~${Math.round(entity.distance)}m (${entity.distanceBand} blocks)${cell}, ${formatEvidenceAge(entity.ageMs)} ago`;
+  }
   return `${entity.name} (${entity.type ?? "type unknown"}), ${direction}, ${entity.distanceBand} blocks, ${formatEvidenceAge(entity.ageMs)} ago`;
 }
 
@@ -2415,6 +2428,9 @@ class Host implements MinecraftAdapterHost {
             Object.freeze({
               name: entity.name,
               type: entity.type,
+              entityId: entity.entityId,
+              position: entity.position,
+              ...(entity.item === undefined ? {} : { item: entity.item }),
               distance: entity.distance,
               distanceBand: soundDistanceBand(entity.distance),
               bearingRadians: entity.bearingRadians,
@@ -2561,8 +2577,9 @@ class Host implements MinecraftAdapterHost {
       const dim = this.owner.readEnvironmentIdentity().dimension;
       if (dim !== "unknown") {
         const spatialSummary = this.spatial.readSummary(dim);
+        const footprints = this.owner.readFootprints();
         // The earliest retained visit in this dimension keeps bearings independent of live feet.
-        const visitedExtent = summarizeVisitedExtent(this.owner.readFootprints(), { dimension: dim });
+        const visitedExtent = summarizeVisitedExtent(footprints, { dimension: dim });
         const hasRecordedMemory =
           visitedExtent !== null ||
           spatialSummary.restoredVoxelBaseline ||
@@ -2588,6 +2605,19 @@ class Host implements MinecraftAdapterHost {
           }
           if (visitedExtent !== null) {
             parts.push(formatVisitedExtentSummary(visitedExtent));
+            const pose = readMinecraftVisibilitySeam(this.owner)?.readPose() ?? null;
+            if (pose !== null) {
+              const feetCell = {
+                x: Math.floor(pose.eye.x),
+                y: Math.floor(pose.eye.y - 1.62 + 0.05),
+                z: Math.floor(pose.eye.z),
+              };
+              const corridorExit = resolveConnectedSurfaceExit(footprints, { dimension: dim, currentPosition: feetCell });
+              if (corridorExit !== null) {
+                const { position: { x, y, z }, horizontalDistance, bearing, verticalDelta } = corridorExit;
+                parts.push(`current corridor exit @(${x},${y},${z}) ${horizontalDistance}m ${bearing} +${verticalDelta}y`);
+              }
+            }
           }
           const freshnessNote = formatSpatialMemoryFreshnessNote(spatialSummary);
           observations.push(

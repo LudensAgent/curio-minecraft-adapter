@@ -147,6 +147,19 @@ export function readMinecraftVisibilityEntities(
       typeof entity.type === "string" && entity.type.length > 0
         ? entity.type
         : null;
+    let item: MinecraftEntityCandidate["item"];
+    try {
+      const getDroppedItem = entity.getDroppedItem;
+      const stack = callable(getDroppedItem) ? getDroppedItem.call(entity) : null;
+      if (isRecord(stack)) {
+        const { name: itemName, count } = stack;
+        if (typeof itemName === "string" && itemName.length > 0 && finite(count) && count > 0) {
+          item = Object.freeze({ name: itemName, count: Math.trunc(count) });
+        }
+      }
+    } catch {
+      // Stack metadata can be unavailable even while the entity is synchronized.
+    }
     candidates.push({
       entityId: id,
       name,
@@ -154,6 +167,7 @@ export function readMinecraftVisibilityEntities(
       position,
       height: heightOf(entity, isRecord(byName?.[name]) ? byName[name] : null),
       observedAt,
+      ...(item === undefined ? {} : { item }),
     });
   }
   const distanceOf = (candidate: MinecraftEntityCandidate): number =>

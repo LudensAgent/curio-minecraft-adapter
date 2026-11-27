@@ -62,6 +62,13 @@ export interface VisitedUpperEntry {
   readonly horizontalDistance: number;
 }
 
+export interface VisitedCorridorExit {
+  readonly position: MinecraftBlockPosition;
+  readonly horizontalDistance: number;
+  readonly verticalDelta: number;
+  readonly bearing: string;
+}
+
 interface VisitedExtent {
   readonly bucketCount: number;
   readonly minX: number;
@@ -92,38 +99,50 @@ function compareRecentVisits(a: MinecraftFootprintFact, b: MinecraftFootprintFac
 }
 
 const MIN_SHAFT_DEPTH = 16;
+const MIN_CORRIDOR_EXIT_DEPTH = 12;
 const SHAFT_COLLAR_DROP = 8;
 const MAX_SHAFT_STEP_DISTANCE = 7.0;
 const SURFACE_MOUTH_ROOF_TOLERANCE = 3;
 
-/**
- * Resolves the nearest connected surface-level visited shaft mouth for deep
- * underground footprints (`y <= ref.y - 16`) in `O(B)` across 4x4x4 footprint
- * buckets. Prevents bridging across solid rock between separate shafts
- * (`<= 7.0m` 3D stance step) and skips buried cells beneath higher visited
- * surface ground (`y >= secondHighestNeighborColumnY - 3`, ignoring single-column
- * tree/pillar outliers).
- */
-function createUpperEntryResolver(
+type IndexedBucket = {
+  readonly key: string;
+  readonly bx: number;
+  readonly by: number;
+  readonly bz: number;
+  minFact: MinecraftFootprintFact;
+  maxFact: MinecraftFootprintFact;
+};
+
+function bucketCoordinates({ x, y, z }: MinecraftBlockPosition) {
+  return { bx: Math.floor(x / BUCKET_SIZE), by: Math.floor(y / BUCKET_SIZE), bz: Math.floor(z / BUCKET_SIZE) };
+}
+
+function stanceDistance(a: MinecraftBlockPosition, b: MinecraftBlockPosition): number {
+  return Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+}
+
+function stepWithinShaft(a: IndexedBucket, b: IndexedBucket): boolean {
+  const aMin = a.minFact.position;
+  const aMax = a.maxFact.position;
+  const bMin = b.minFact.position;
+  const bMax = b.maxFact.position;
+  return (
+    stanceDistance(aMin, bMin) <= MAX_SHAFT_STEP_DISTANCE ||
+    stanceDistance(aMin, bMax) <= MAX_SHAFT_STEP_DISTANCE ||
+    stanceDistance(aMax, bMin) <= MAX_SHAFT_STEP_DISTANCE ||
+    stanceDistance(aMax, bMax) <= MAX_SHAFT_STEP_DISTANCE
+  );
+}
+
+function indexShaftBuckets(
   visited: readonly MinecraftFootprintFact[],
-  ref: { readonly x: number; readonly y: number; readonly z: number },
-  roundDistance: (dist: number) => number
-): (point: MinecraftBlockPosition) => VisitedUpperEntry | undefined {
-  const collarMaxY = Math.floor(ref.y) - SHAFT_COLLAR_DROP;
-  type IndexedBucket = {
-    readonly key: string;
-    readonly bx: number;
-    readonly by: number;
-    readonly bz: number;
-    minFact: MinecraftFootprintFact;
-    maxFact: MinecraftFootprintFact;
-  };
+  referenceY: number
+) {
+  const collarMaxY = Math.floor(referenceY) - SHAFT_COLLAR_DROP;
   const byBucket = new Map<string, IndexedBucket>();
   const exactColTop = new Map<string, number>();
   for (const fact of visited) {
-    const bx = Math.floor(fact.position.x / BUCKET_SIZE);
-    const by = Math.floor(fact.position.y / BUCKET_SIZE);
-    const bz = Math.floor(fact.position.z / BUCKET_SIZE);
+    const { bx, by, bz } = bucketCoordinates(fact.position);
     const ck = `${bx},${bz}`;
     const prevTop = exactColTop.get(ck);
     if (prevTop === undefined || fact.position.y > prevTop) {
@@ -174,22 +193,39 @@ function createUpperEntryResolver(
       mouthFact.position.y >= localTop - SURFACE_MOUTH_ROOF_TOLERANCE
     );
   };
-  const stepWithinShaft = (a: IndexedBucket, b: IndexedBucket): boolean => {
-    const aMin = a.minFact.position;
-    const aMax = a.maxFact.position;
-    const bMin = b.minFact.position;
-    const bMax = b.maxFact.position;
-    return (
-      Math.hypot(bMin.x - aMin.x, bMin.y - aMin.y, bMin.z - aMin.z) <= MAX_SHAFT_STEP_DISTANCE ||
-      Math.hypot(bMax.x - aMin.x, bMax.y - aMin.y, bMax.z - aMin.z) <= MAX_SHAFT_STEP_DISTANCE ||
-      Math.hypot(bMin.x - aMax.x, bMin.y - aMax.y, bMin.z - aMax.z) <= MAX_SHAFT_STEP_DISTANCE ||
-      Math.hypot(bMax.x - aMax.x, bMax.y - aMax.y, bMax.z - aMax.z) <= MAX_SHAFT_STEP_DISTANCE
-    );
-  };
+
+  function* nearbyBuckets({ bx, by, bz }: ReturnType<typeof bucketCoordinates>) {
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dz = -1; dz <= 1; dz += 1) {
+          const neighbor = byBucket.get(`${bx + dx},${by + dy},${bz + dz}`);
+          if (neighbor !== undefined) yield neighbor;
+        }
+      }
+    }
+  }
+  return { byBucket, nearbyBuckets, isSurfaceMouth };
+}
+
+/**
+ * Resolves the nearest connected surface-level visited shaft mouth for deep
+ * underground footprints (`y <= ref.y - 16`) in `O(B)` across 4x4x4 footprint
+ * buckets. Adjacent buckets require a stance step of at most 7.0m in 3D.
+ * The surface check skips buried cells beneath higher visited
+ * surface ground (`y >= secondHighestNeighborColumnY - 3`, ignoring single-column
+ * tree/pillar outliers).
+ */
+function createUpperEntryResolver(
+  visited: readonly MinecraftFootprintFact[],
+  ref: MinecraftBlockPosition,
+  roundDistance: (dist: number) => number
+): (point: MinecraftBlockPosition) => VisitedUpperEntry | undefined {
+  const { byBucket, nearbyBuckets, isSurfaceMouth } = indexShaftBuckets(visited, ref.y);
   const cache = new Map<string, VisitedUpperEntry | null>();
   return (point: MinecraftBlockPosition): VisitedUpperEntry | undefined => {
     if (ref.y - point.y < MIN_SHAFT_DEPTH) return undefined;
-    const startKey = `${Math.floor(point.x / BUCKET_SIZE)},${Math.floor(point.y / BUCKET_SIZE)},${Math.floor(point.z / BUCKET_SIZE)}`;
+    const { bx, by, bz } = bucketCoordinates(point);
+    const startKey = `${bx},${by},${bz}`;
     if (cache.has(startKey)) {
       return cache.get(startKey) ?? undefined;
     }
@@ -223,22 +259,14 @@ function createUpperEntryResolver(
       if (isSurfaceMouth(cur, cur.maxFact)) {
         considerMouth(cur.maxFact);
       }
-      for (let dx = -1; dx <= 1; dx += 1) {
-        for (let dy = -1; dy <= 1; dy += 1) {
-          for (let dz = -1; dz <= 1; dz += 1) {
-            if (dx === 0 && dy === 0 && dz === 0) continue;
-            const nk = `${cur.bx + dx},${cur.by + dy},${cur.bz + dz}`;
-            const nb = byBucket.get(nk);
-            if (nb === undefined || seen.has(nk)) continue;
-            if (!stepWithinShaft(cur, nb)) continue;
-            seen.add(nk);
-            if (isSurfaceMouth(nb, nb.maxFact)) {
-              considerMouth(nb.maxFact);
-            } else {
-              componentKeys.push(nk);
-              queue.push(nb);
-            }
-          }
+      for (const neighbor of nearbyBuckets(cur)) {
+        if (seen.has(neighbor.key) || !stepWithinShaft(cur, neighbor)) continue;
+        seen.add(neighbor.key);
+        if (isSurfaceMouth(neighbor, neighbor.maxFact)) {
+          considerMouth(neighbor.maxFact);
+        } else {
+          componentKeys.push(neighbor.key);
+          queue.push(neighbor);
         }
       }
     }
@@ -257,6 +285,77 @@ function createUpperEntryResolver(
   };
 }
 
+function oldestVisitedPosition(visited: readonly MinecraftFootprintFact[]): MinecraftBlockPosition {
+  return visited.reduce((oldest, entry) => {
+    const order = entry.visitedAt - oldest.visitedAt || compareCoordinates(entry, oldest);
+    return order < 0 ? entry : oldest;
+  }).position;
+}
+
+/**
+ * Finds the closest surface mouth in the current footprint component.
+ * Connectivity is based on retained stances.
+ */
+export function resolveConnectedSurfaceExit(
+  entries: readonly MinecraftFootprintFact[],
+  options: {
+    readonly dimension: string;
+    readonly currentPosition: MinecraftBlockPosition;
+    readonly anchor?: MinecraftBlockPosition | null;
+  }
+): VisitedCorridorExit | null {
+  const visited = entries.filter((entry) => entry.dimension === options.dimension);
+  if (visited.length === 0) return null;
+  const reference = options.anchor ?? oldestVisitedPosition(visited);
+  const current = options.currentPosition;
+  if (reference.y - current.y < MIN_CORRIDOR_EXIT_DEPTH) return null;
+
+  const { byBucket, nearbyBuckets, isSurfaceMouth } = indexShaftBuckets(visited, reference.y);
+  const bucket = bucketCoordinates(current);
+  const exact = byBucket.get(`${bucket.bx},${bucket.by},${bucket.bz}`);
+  const queue = exact === undefined
+    ? [...nearbyBuckets(bucket)].filter((neighbor) =>
+        stanceDistance(neighbor.minFact.position, current) <= MAX_SHAFT_STEP_DISTANCE ||
+        stanceDistance(neighbor.maxFact.position, current) <= MAX_SHAFT_STEP_DISTANCE
+      )
+    : [exact];
+  if (queue.some((seed) => isSurfaceMouth(seed, seed.minFact))) return null;
+
+  const seen = new Set(queue.map((seed) => seed.key));
+  let best: { fact: MinecraftFootprintFact; distance: number } | null = null;
+  for (const currentBucket of queue) {
+    const fact = currentBucket.maxFact;
+    if (isSurfaceMouth(currentBucket, fact)) {
+      const distance = Math.hypot(fact.position.x - current.x, fact.position.z - current.z);
+      if (
+        best === null || distance < best.distance ||
+        (distance === best.distance && (
+          fact.position.y > best.fact.position.y ||
+          (fact.position.y === best.fact.position.y && compareRecentVisits(fact, best.fact) < 0)
+        ))
+      ) {
+        best = { fact, distance };
+      }
+      continue;
+    }
+    for (const neighbor of nearbyBuckets(currentBucket)) {
+      if (seen.has(neighbor.key) || !stepWithinShaft(currentBucket, neighbor)) continue;
+      seen.add(neighbor.key);
+      queue.push(neighbor);
+    }
+  }
+  if (best === null) return null;
+  const { position } = best.fact;
+  const dx = position.x - current.x;
+  const dz = position.z - current.z;
+  return Object.freeze({
+    position,
+    horizontalDistance: Math.round(best.distance),
+    verticalDelta: position.y - current.y,
+    bearing: dx === 0 && dz === 0 ? "here" : compassLabelFromBearing(Math.atan2(-dx, -dz)) ?? "here",
+  });
+}
+
 /**
  * Measures horizontal distances from the supplied anchor or the earliest
  * retained visit in this dimension. Bucket refresh or eviction can change that visit.
@@ -271,10 +370,7 @@ export function summarizeVisitedExtent(
 ): VisitedExtent | null {
   const visited = entries.filter((entry) => entry.dimension === options.dimension);
   if (visited.length === 0) return null;
-  const reference = options.anchor ?? visited.reduce((oldest, entry) => {
-    const order = entry.visitedAt - oldest.visitedAt || compareCoordinates(entry, oldest);
-    return order < 0 ? entry : oldest;
-  }).position;
+  const reference = options.anchor ?? oldestVisitedPosition(visited);
 
   let deepest = visited[0]!;
   let { x: minX, y: minY, z: minZ } = deepest.position;

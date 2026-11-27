@@ -426,7 +426,7 @@ export function isEntityOccludedByTerrain(
   const sideOffset = 0.28;
   const perpX = horiz > 1e-4 ? (-dz / horiz) * sideOffset : sideOffset;
   const perpZ = horiz > 1e-4 ? (dx / horiz) * sideOffset : 0;
-  const samplePoints = [
+  let samplePoints = [
     { x: entityPosition.x, y: headY, z: entityPosition.z },
     { x: entityPosition.x, y: midY, z: entityPosition.z },
     { x: entityPosition.x, y: feetY, z: entityPosition.z },
@@ -435,6 +435,24 @@ export function isEntityOccludedByTerrain(
     { x: entityPosition.x + perpX, y: midY, z: entityPosition.z + perpZ },
     { x: entityPosition.x - perpX, y: midY, z: entityPosition.z - perpZ },
   ];
+  if (entityHeight !== null && Number.isFinite(entityHeight) && entityHeight > 0 && entityHeight <= 0.5) {
+    const cellX = Math.floor(entityPosition.x);
+    const cellY = Math.floor(entityPosition.y);
+    const cellZ = Math.floor(entityPosition.z);
+    samplePoints.push({
+      x: entityPosition.x,
+      y: Math.min(cellY + 0.85, entityPosition.y + 0.45),
+      z: entityPosition.z,
+    });
+    // A compact entity's body and edge samples must stay inside its voxel.
+    const clampToCell = (value: number, cell: number) =>
+      Math.max(cell, Math.min(value, cell + 1 - 1e-6));
+    samplePoints = samplePoints.map(({ x, y, z }) => ({
+      x: clampToCell(x, cellX),
+      y: clampToCell(y, cellY),
+      z: clampToCell(z, cellZ),
+    }));
+  }
   return samplePoints.every((point) =>
     rayBlockedByObservedOpaqueBlock(readName, eye, point)
   );

@@ -3,9 +3,10 @@
  *
  * The scanner receives already-synchronized entity candidates from the owner,
  * filters them by distance and the current camera FOV, and casts a small
- * number of LOS rays at the 50% and 90% body heights. Only a point that the
- * shared AVS geometry proves clear becomes `seen`. Unloaded blocks, unknown
- * shapes and exhausted budgets stay unconfirmed instead of becoming visible.
+ * number of LOS rays at body heights. Compact drops get an upper sample
+ * within the same block cell. Only a point that the shared AVS geometry
+ * proves clear becomes `seen`. Unloaded blocks, unknown shapes and
+ * exhausted budgets stay unconfirmed instead of becoming visible.
  */
 
 import {
@@ -25,6 +26,7 @@ export interface MinecraftEntityCandidate {
   readonly type: string | null;
   readonly position: MinecraftVisibilityVec3;
   readonly height: number | null;
+  readonly item?: { readonly name: string; readonly count: number } | null;
   /** Read time of this synchronized entity view. */
   readonly observedAt: number;
 }
@@ -61,6 +63,7 @@ export interface MinecraftSeenEntity {
   readonly name: string;
   readonly type: string | null;
   readonly position: MinecraftVisibilityVec3;
+  readonly item?: { readonly name: string; readonly count: number } | null;
   readonly distance: number;
   /** Normalized eye-to-entity direction. */
   readonly direction: MinecraftVisibilityVec3;
@@ -382,21 +385,22 @@ export async function scanMinecraftEntities(
     let fovPoints = 0;
     let blockedPoints = 0;
     let unconfirmedPoints = 0;
-    const points: readonly { readonly fraction: number; readonly label: MinecraftEntityPoint }[] = [
-      { fraction: 0.5, label: "body_50" },
-      { fraction: 0.9, label: "body_90" },
-    ];
+    const { x, y, z } = candidate.position;
+    // A compact drop can bob above a step edge while remaining in its cell.
+    const compact = height <= 0.4;
+    const cellTop = compact ? Math.floor(y) + 1 - 1e-6 : Infinity;
+    const upperOffset = compact ? Math.min(0.45, Math.max(height * 0.9, 0.35)) : height * 0.9;
+    const points = [
+      { y: Math.min(cellTop, y + height * 0.5), label: "body_50" },
+      { y: Math.min(cellTop, y + upperOffset), label: "body_90" },
+    ] as const;
     for (const point of points.slice(0, config.maxRaysPerCandidate)) {
       if (rays >= config.maxRays) {
         coverage.rayBudget += 1;
         partialReason = "ray_budget";
         break outer;
       }
-      const target = {
-        x: candidate.position.x,
-        y: candidate.position.y + height * point.fraction,
-        z: candidate.position.z,
-      };
+      const target = { x, y: point.y, z };
       const offset = visibilityViewOffset(pose.eye, target, basis);
       if (offset === null) continue;
       if (!inFov(offset, config)) {
@@ -425,6 +429,7 @@ export async function scanMinecraftEntities(
           entityId: candidate.entityId,
           name: candidate.name,
           type: candidate.type,
+          ...(candidate.item === undefined ? {} : { item: candidate.item }),
           position: Object.freeze({ ...candidate.position }),
           distance,
           direction: directionBetween(pose.eye, candidate.position),
