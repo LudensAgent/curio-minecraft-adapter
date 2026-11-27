@@ -109,6 +109,121 @@ test("search rejects malformed requests at the owner boundary", async () => {
   }
 });
 
+test("route search reports elevation-limit edge rejections", async (t) => {
+  const cases = [
+    {
+      label: "observed descent blocked by minY",
+      landingFloorY: 61,
+      limits: { minY: 63 },
+      status: "NO_PATH_IN_MEMORY",
+      reason: "descent_limit",
+      elevationRejected: { descent: true, ascent: false },
+    },
+    {
+      label: "descent blocked by minY with an unobserved frontier",
+      landingFloorY: 61,
+      limits: { minY: 63 },
+      partiallyObserved: true,
+      status: "INSUFFICIENT_EVIDENCE",
+      elevationRejected: { descent: true, ascent: false },
+    },
+    {
+      label: "observed ascent blocked by maxY",
+      landingFloorY: 64,
+      limits: { maxY: 64 },
+      status: "NO_PATH_IN_MEMORY",
+      reason: "ascent_limit",
+      elevationRejected: { descent: false, ascent: true },
+    },
+    {
+      label: "ascent blocked by maxY with an unobserved frontier",
+      landingFloorY: 64,
+      limits: { maxY: 64 },
+      partiallyObserved: true,
+      status: "INSUFFICIENT_EVIDENCE",
+      elevationRejected: { descent: false, ascent: true },
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const h = await createNavigationHarness();
+      t.after(() => h.dispose());
+      await h.observe([
+        ...flatWorldObservations({
+          ...WORLD,
+          maxX: 1,
+          minZ: -2,
+          maxZ: row.partiallyObserved ? 0 : 2,
+        }),
+        ...flatWorldObservations({
+          ...WORLD,
+          minX: 2,
+          minZ: -2,
+          maxZ: 2,
+          floorY: row.landingFloorY,
+        }),
+      ]);
+
+      const result = await h.memory.searchRouteCandidate({
+        ...searchRequest(h),
+        target: { x: 4.5, y: row.landingFloorY + 1, z: 0.5 },
+        corridor: {
+          origin: NAVIGATION_BODY.feet,
+          bearing: { x: 1, z: 0 },
+          maxLateral: 1,
+          minAlong: 0,
+          maxAlong: 5,
+        },
+        ...row.limits,
+      });
+
+      assert.equal(result.status, row.status, result.reason);
+      if (row.reason !== undefined) assert.equal(result.reason, row.reason);
+      if (row.partiallyObserved) {
+        assert.ok(result.boundaries.some((boundary) => boundary.status === "UNKNOWN"));
+      }
+      assert.deepEqual(result.elevationRejected, row.elevationRejected);
+      assert.ok(Object.isFrozen(result.elevationRejected));
+    });
+  }
+});
+
+test("route search omits elevation evidence when no edge is rejected by an elevation limit", async (t) => {
+  const h = await harness();
+  t.after(() => h.dispose());
+  const request = {
+    ...searchRequest(h),
+    minY: 64,
+    maxY: 64,
+    corridor: {
+      origin: NAVIGATION_BODY.feet,
+      bearing: { x: 1, z: 0 },
+      maxLateral: 0,
+      minAlong: 0,
+      maxAlong: 5,
+    },
+  };
+
+  await t.test("open route", async () => {
+    const result = await h.memory.searchRouteCandidate(request);
+    assert.equal(result.status, "FOUND", result.reason);
+    assert.equal(result.elevationRejected, undefined);
+    assert.equal(Object.hasOwn(result, "elevationRejected"), false);
+  });
+
+  await t.test("wall block", async () => {
+    const observedAt = NAVIGATION_NOW + 1;
+    await h.observe([
+      blockStateObservation({ x: 1, y: 64, z: 0 }, "stone", {}, { observedAt }),
+      blockStateObservation({ x: 1, y: 65, z: 0 }, "stone", {}, { observedAt }),
+    ]);
+    const result = await h.memory.searchRouteCandidate({ ...request, clock: () => observedAt });
+    assert.equal(result.status, "NO_PATH_IN_MEMORY", result.reason);
+    assert.equal(result.elevationRejected, undefined);
+    assert.equal(Object.hasOwn(result, "elevationRejected"), false);
+  });
+});
+
 test("remembered search is reported as historical geometry", async () => {
   const h = await harness();
   try {

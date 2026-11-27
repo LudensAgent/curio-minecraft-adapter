@@ -1582,6 +1582,9 @@ export async function searchRouteCandidate(
       concurrentInvalidated || deepestReachable === null
         ? null
         : frozenPoint(deepestReachable),
+    ...(!concurrentInvalidated && (descentRejected || ascentRejected)
+      ? { elevationRejected: Object.freeze({ descent: descentRejected, ascent: ascentRejected }) }
+      : {}),
   });
 }
 

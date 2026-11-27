@@ -217,6 +217,11 @@ export interface MinecraftRouteSearchResult {
   readonly searches: number;
   /** Lowest-Y reachable point expanded during this search (below start Y), if any. */
   readonly deepestReachable?: MinecraftRouteVec3 | null;
+  /** Elevation-policy edge rejections recorded during search, preserved even when unobserved boundaries also remain. */
+  readonly elevationRejected?: {
+    readonly descent: boolean;
+    readonly ascent: boolean;
+  };
 }
 
 export interface MinecraftRouteTransitionRequest {
