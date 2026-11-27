@@ -66,6 +66,7 @@ import {
   minecraftCollisionShapeProvider,
 } from "./rules.ts";
 import {
+  isSubCellCenteringWalk,
   isWalkWaypointDistance,
   planSegment,
   planWalkWindow,
@@ -247,8 +248,11 @@ function travelSearchTransitions(
   if (search.status === "FOUND") return search.transitions;
   const prefix = search.prefix;
   if (prefix === null || search.status === "CANCELLED" || search.status === "INVALIDATED") return [];
+  const makesProgress = Math.abs(target.y - feet.y) >= 4 &&
+    !prefix.atStart && prefix.transitions.length > 0 &&
+    prefix.distanceToTarget < distance3d(feet, target) - 1.0;
   const maxY = Math.max(feet.y, target.y);
-  if (prefix.endpoint.y > maxY + 1.5) {
+  if (prefix.endpoint.y > maxY + (makesProgress ? 4.5 : 1.5)) {
     diagnostics.push(
       `skipped upward partial prefix to y=${round2(prefix.endpoint.y)} above max(current,target) y=${round2(maxY)}`
     );
@@ -256,7 +260,7 @@ function travelSearchTransitions(
   }
   if (
     !progressingDescentPrefix &&
-    prefix.endpoint.y < Math.min(feet.y, target.y) - 0.5
+    prefix.endpoint.y < Math.min(feet.y, target.y) - (makesProgress ? 4.5 : 0.5)
   ) {
     const reasonDetail =
       target.y >= feet.y - 0.05
@@ -562,6 +566,8 @@ interface RunState {
   used: MinecraftNavigationUsage;
   /** Candidate to consume before searching again; null means search next. */
   route: RetainedRoute | null;
+  shaftWaypoints: readonly MinecraftNavigationVec3[] | null;
+  shaftWaypointIndex: number;
   readonly runStartedAt: number;
   readonly trace: MinecraftNavigationVec3[];
   readonly segments: MinecraftNavigationSegmentReceipt[];
@@ -1302,8 +1308,7 @@ export function createMinecraftNavigation(
       };
       return;
     }
-    // `planSegment` only emits a walk plan for an integer unit delta, so the
-    // length is 1 or sqrt(2); a zero delta cannot be a walk.
+    // Waypoint plans advance through measured waypoint progress instead.
     const length = Math.hypot(plan.delta.x, plan.delta.z);
     const ux = plan.delta.x / length;
     const uz = plan.delta.z / length;
@@ -1404,6 +1409,16 @@ export function createMinecraftNavigation(
     state.used = addNavigationUsage(state.used, delta);
   }
 
+  function canCalibrateTravelSearch(
+    state: RunState,
+    feet: MinecraftNavigationVec3,
+    targetY: number
+  ): boolean {
+    // Shallow travel uses the measured lattice and centers when blocked.
+    return Math.abs(targetY - feet.y) >= 4 &&
+      !state.centeredCells.has(`${Math.floor(feet.x)},${Math.floor(feet.y)},${Math.floor(feet.z)}`);
+  }
+
   async function searchOnce(
     state: RunState,
     intent: FrozenTravelIntent | FrozenExploreIntent,
@@ -1473,6 +1488,7 @@ export function createMinecraftNavigation(
       arrival,
       goalMetric,
       allowed: intent.allowedModes,
+      calibrate: intent.kind === "travel" && canCalibrateTravelSearch(state, feet, target.y),
       ...(minY === undefined ? {} : { minY }),
       ...(maxY === undefined ? {} : { maxY }),
       ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
@@ -1963,6 +1979,13 @@ export function createMinecraftNavigation(
             waypoints,
           };
         }
+        const transition = plan.transitions[0];
+        if (
+          transition !== undefined && isSubCellCenteringWalk(transition) &&
+          horizontalDistance(transition.from, liveFeet) > ROUTE_REANCHOR_HORIZONTAL
+        ) {
+          return invalidateWalkWindow(state, "body moved away from the planned cell centering stance");
+        }
         // Flat windows share the action's start height, including extensions.
         // Elevation windows check the enabled directions on each individual leg.
         const invalidWaypointIndex = (from: MinecraftNavigationVec3, points: readonly MinecraftNavigationVec3[]) =>
@@ -1981,7 +2004,6 @@ export function createMinecraftNavigation(
             `stale walk waypoint ${invalid + 1} from settled stance: horizontal=${round2(horizontalDistance(from, to))}, dy=${round2(to.y - from.y)}`);
         }
         if (distance3d(verifiedFrom, liveFeet) > 0) {
-          const transition = plan.transitions[0];
           const elevation = transition?.kind === "step" || transition?.kind === "drop";
           const verdict = await verifyLiveTransition(state, {
             kind: elevation ? transition.kind : "walk",
@@ -2397,6 +2419,14 @@ export function createMinecraftNavigation(
       }
     }
 
+    const firstTransition = plan.transitions[0];
+    if (firstTransition !== undefined && isSubCellCenteringWalk(firstTransition)) {
+      if (windowReached !== null && windowReached > 0 && measured?.measure.feet != null) {
+        state.diagnostics.push(`centered in cell ${formatCell(firstTransition.to)} from offset ${round2(horizontalDistance(actual, firstTransition.to))}`);
+      } else if (stopReason !== null) {
+        state.diagnostics.push(`cell centering stopped (${stopReason})`);
+      }
+    }
     if (actionDispatched && moved === null) {
       state.displacementUnknown = true;
     }
@@ -2512,6 +2542,7 @@ export function createMinecraftNavigation(
   }
 
   function travelSearchTarget(
+    state: RunState,
     intent: FrozenTravelIntent,
     feet: MinecraftNavigationVec3
   ): {
@@ -2543,7 +2574,8 @@ export function createMinecraftNavigation(
       return {
         target: cellTargetStance(
           { x: target.x, z: target.z, footY: target.y },
-          feet
+          feet,
+          { alignToCenter: intent.allowedModes.includes("walk") && canCalibrateTravelSearch(state, feet, target.y) }
         ),
         arrival:
           intent.arrival.kind === "near"
@@ -3287,6 +3319,8 @@ export function createMinecraftNavigation(
       limits,
       used,
       route: null,
+      shaftWaypoints: null,
+      shaftWaypointIndex: 0,
       runStartedAt: now(),
       trace: [],
       segments: [],
@@ -3428,9 +3462,6 @@ export function createMinecraftNavigation(
     const endpoint = prefix && !prefix.atStart ? prefix.endpoint : feet;
     const details: string[] = [];
     if (stopReason !== "maxSearchEdges") {
-      details.push(
-        `SEARCH_HORIZON: search exhausted ${stopReason} before reaching target (corridor is not proven blocked; try a closer intermediate waypoint)`
-      );
       if (
         search?.status === "BUDGET_EXHAUSTED" &&
         search.reason.length > 0 &&
@@ -3459,6 +3490,11 @@ export function createMinecraftNavigation(
     if (targetDiag !== null && !details.some((detail) => detail.includes(targetDiag))) {
       details.push(targetDiag);
     }
+    if (stopReason !== "maxSearchEdges") {
+      details.push(
+        `SEARCH_HORIZON: search exhausted ${stopReason} before reaching target (corridor is not proven blocked; try a closer intermediate waypoint)`
+      );
+    }
     if (prefix && !prefix.atStart) {
       details.push(
         `closestReachable=(${round2(endpoint.x)},${round2(endpoint.y)},${round2(endpoint.z)}) rem=${round2(prefix.distanceToTarget)}`
@@ -3474,6 +3510,7 @@ export function createMinecraftNavigation(
     onProgress?: (progress: MinecraftNavigationProgressUpdate) => void
   ): Promise<void> {
     const signal = controller.signal;
+    let unreachableShaftWaypoints = 0;
     for (;;) {
       state.lastStopDetail = null;
       if (signal.aborted) {
@@ -3678,6 +3715,7 @@ export function createMinecraftNavigation(
         let searchTarget: MinecraftNavigationVec3;
         let searchArrival: RouteSearchArrival;
         let goalMetric: "3d" | "horizontal";
+        let shaftWaypoint: MinecraftNavigationVec3 | undefined;
         if (intent.kind === "travel") {
           if (
             !state.feetTargetOffsetChecked &&
@@ -3704,10 +3742,34 @@ export function createMinecraftNavigation(
               );
             }
           }
-          const planned = travelSearchTarget(intent, feet);
-          searchTarget = planned.target;
-          searchArrival = planned.arrival;
-          goalMetric = planned.goalMetric;
+          const planned = travelSearchTarget(state, intent, feet);
+          const verticalDelta = planned.target.y - feet.y;
+          if (state.shaftWaypoints === null && Math.abs(verticalDelta) >= 20 &&
+            typeof spatial.resolveShaftWaypoints === "function") {
+            state.shaftWaypoints = spatial.resolveShaftWaypoints({
+              dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
+              from: feet,
+              to: planned.target,
+              maxVerticalStep: 14,
+            });
+          }
+          shaftWaypoint = state.shaftWaypoints?.[state.shaftWaypointIndex];
+          while (shaftWaypoint !== undefined && (
+            distance3d(feet, shaftWaypoint) <= 2.25 ||
+            (horizontalDistance(feet, shaftWaypoint) <= 4.5 && (
+              (verticalDelta < -2 && feet.y <= shaftWaypoint.y + 1.05) ||
+              (verticalDelta > 2 && feet.y >= shaftWaypoint.y - 1.05)
+            ))
+          )) {
+            state.shaftWaypointIndex += 1;
+            shaftWaypoint = state.shaftWaypoints?.[state.shaftWaypointIndex];
+            unreachableShaftWaypoints = 0;
+          }
+          searchTarget = shaftWaypoint ?? planned.target;
+          searchArrival = shaftWaypoint === undefined
+            ? planned.arrival
+            : { kind: "near", radius: 1.5, coordinates: "continuous" };
+          goalMetric = shaftWaypoint === undefined ? planned.goalMetric : "3d";
         } else {
           const projection = project(intent.origin, intent.bearing, feet);
           if (state.pendingFrontier !== null) {
@@ -3812,7 +3874,7 @@ export function createMinecraftNavigation(
           // explore loop's NavigationStop vocabulary is lowercase.
           throw new NavigationStop("cancelled", "cancelled");
         }
-        if (search.status === "INVALIDATED") {
+        if (search.status === "INVALIDATED" && shaftWaypoint === undefined) {
           state.diagnostics.push("search candidate was invalidated; bounded re-search");
           if (!chargedStaleRetry) charge(state, { replans: 1 });
           if (state.used.replans >= state.limits.maxReplans) {
@@ -3822,7 +3884,7 @@ export function createMinecraftNavigation(
         }
         executableTransitions = intent.kind === "travel"
           ? travelSearchTransitions(
-              search, feet, intent.target.position, state.diagnostics, progressingDescentPrefix
+              search, feet, shaftWaypoint ?? intent.target.position, state.diagnostics, progressingDescentPrefix
             )
           : search.status === "FOUND"
             ? search.transitions
@@ -3960,6 +4022,19 @@ export function createMinecraftNavigation(
             state.lastStopDetail = null;
             continue;
           }
+          if (shaftWaypoint !== undefined) {
+            const { x, y, z } = shaftWaypoint;
+            state.diagnostics.push(
+              `skipped unreachable shaft waypoint (${round2(x)},${round2(y)},${round2(z)}): ${search.status}`
+            );
+            unreachableShaftWaypoints += 1;
+            state.shaftWaypointIndex = unreachableShaftWaypoints >= 2
+              ? state.shaftWaypoints!.length
+              : state.shaftWaypointIndex + 1;
+            state.lastSearch = null;
+            state.lastStopDetail = null;
+            continue;
+          }
           if (
             (search.status === "NO_PATH_IN_MEMORY" ||
               search.status === "BUDGET_EXHAUSTED") &&
@@ -4081,6 +4156,7 @@ export function createMinecraftNavigation(
             throw new NavigationStop(failure.status, failure.reason);
           }
         }
+        if (shaftWaypoint !== undefined) unreachableShaftWaypoints = 0;
         state.route = { transitions: executableTransitions, nextIndex: 0 };
       }
 
@@ -4211,6 +4287,18 @@ export function createMinecraftNavigation(
         }
         if (execution.stopReason === "timeout") {
           throw new NavigationStop("timeout", "action_timeout");
+        }
+        if (
+          isSubCellCenteringWalk(firstTransition) &&
+          state.used.replans < state.limits.maxReplans
+        ) {
+          const center = firstTransition.to;
+          state.centeredCells.add(`${Math.floor(center.x)},${Math.floor(center.y)},${Math.floor(center.z)}`);
+          state.centeredCells.add(`${Math.floor(feet.x)},${Math.floor(feet.y)},${Math.floor(feet.z)}`);
+          discardRoute(state);
+          charge(state, { replans: 1 });
+          state.lastMeasure = execution.measure;
+          continue;
         }
         const measuredFeet = execution.measure?.feet ?? null;
         const canReplanBlocked =
@@ -4654,7 +4742,7 @@ export function createMinecraftNavigation(
             exhaustedSearchField(state.limits, state.used) === null &&
             scheduleRemaining(state) > 0
           ) {
-            const planned = travelSearchTarget(intent, center);
+            const planned = travelSearchTarget(state, intent, center);
             const centeredSearch = await searchOnce(
               state,
               intent,

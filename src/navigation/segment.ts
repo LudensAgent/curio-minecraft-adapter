@@ -1,10 +1,9 @@
 /**
  * Segment planning over a bounded route candidate.
  *
- * A plan is one bounded same-height walk run of `maxSegmentDistance` blocks
- * (straight or with turns) or one non-walk transition. Endpoints are derived
- * from the actual measured feet, so a fractional start offset is preserved
- * instead of snapped to a cell center.
+ * A plan is a bounded walk window or a single non-walk transition. Walk
+ * windows preserve the measured horizontal offset on flat terrain and can
+ * follow the route's centered lattice on elevation changes.
  */
 
 import {
@@ -64,6 +63,19 @@ export function transitionDelta(
   return { dx: Math.round(dx), dy, dz: Math.round(dz) };
 }
 
+function isCellCenteredHorizontal(point: MinecraftNavigationVec3): boolean {
+  return Math.abs(point.x - (Math.floor(point.x) + 0.5)) <= 1e-6 &&
+    Math.abs(point.z - (Math.floor(point.z) + 0.5)) <= 1e-6;
+}
+
+export function isSubCellCenteringWalk(transition: MinecraftRouteTransition): boolean {
+  if (transition.kind !== "walk" ||
+    Math.abs(transition.to.y - transition.from.y) > 1e-6 ||
+    !isCellCenteredHorizontal(transition.to)) return false;
+  const length = horizontalDistance(transition.from, transition.to);
+  return length >= 0.05 - 1e-9 && length <= 0.85;
+}
+
 /**
  * A declared backend transition this body controller cannot consume yet.
  * Returning a reason stops the delegation with a capability limit instead of
@@ -72,6 +84,7 @@ export function transitionDelta(
 export function segmentUnsupportedReason(
   transition: MinecraftRouteTransition
 ): string | null {
+  if (isSubCellCenteringWalk(transition)) return null;
   const delta = transitionDelta(transition);
   if (delta === null) return "non_integer_horizontal";
   const horizontal = Math.abs(delta.dx) + Math.abs(delta.dz);
@@ -116,7 +129,7 @@ export function isWalkWaypointDistance(length: number): boolean {
 
 /**
  * Selects the next executable segment from a candidate. Returns null when the
- * candidate's first transition is not a unit land transition.
+ * candidate's first transition cannot be executed from the measured feet.
  */
 export function planSegment(
   route: Pick<MinecraftRouteSearchResult, "transitions">,
@@ -125,6 +138,23 @@ export function planSegment(
 ): SegmentPlan | null {
   const first = route.transitions[0];
   if (first === undefined) return null;
+  if (isSubCellCenteringWalk(first)) {
+    const length = horizontalDistance(actualFeet, first.to);
+    if (
+      length > maxSegmentDistance + 1e-9 || !isWalkWaypointDistance(length) ||
+      Math.abs(actualFeet.y - first.to.y) > 0.05
+    ) return null;
+    const waypoint = vec(first.to.x, first.to.y, first.to.z);
+    return Object.freeze({
+      kind: "walk",
+      direction: null,
+      cells: 1,
+      delta: vec(0, 0, 0),
+      expectedTo: waypoint,
+      transitions: Object.freeze([first]),
+      waypoints: Object.freeze([waypoint]),
+    });
+  }
   const firstDelta = transitionDelta(first);
   if (firstDelta === null) return null;
   if (first.kind === "ladder") return null;
@@ -222,27 +252,23 @@ export function planWalkWindow(
           Math.abs(transition.to.y - transition.from.y) <= 1.05));
     if (transition.kind !== "walk" && !isSingleElevation) break;
     const delta = transitionDelta(transition);
-    if (delta === null) break;
-    const waypoint = vec(
-      previousFeet.x + delta.dx,
-      previousFeet.y + delta.dy,
-      previousFeet.z + delta.dz
-    );
+    let waypoint: MinecraftNavigationVec3;
+    if (delta === null) {
+      if (transitions.length !== 0 || !isSubCellCenteringWalk(transition) ||
+        Math.abs(transition.to.y - previousFeet.y) > 0.05) break;
+      waypoint = vec(transition.to.x, transition.to.y, transition.to.z);
+    } else {
+      if (segmentUnsupportedReason(transition) !== null) break;
+      const y = previousFeet.y + delta.dy;
+      const centered = isSingleElevation && isCellCenteredHorizontal(transition.from) &&
+        isCellCenteredHorizontal(transition.to) &&
+        isWalkWaypointDistance(horizontalDistance(previousFeet, transition.to));
+      waypoint = centered
+        ? vec(transition.to.x, y, transition.to.z)
+        : vec(previousFeet.x + delta.dx, y, previousFeet.z + delta.dz);
+    }
     const length = horizontalDistance(previousFeet, waypoint);
     if (!isWalkWaypointDistance(length) || total + length > maxSegmentDistance + 1e-9) break;
-    if (segmentUnsupportedReason(transition) !== null) break;
-    if (
-      transition.kind === "step" &&
-      (delta.dy <= 0 || delta.dy > 1.05)
-    ) {
-      break;
-    }
-    if (
-      transition.kind === "drop" &&
-      (delta.dy >= 0 || delta.dy < -1.05)
-    ) {
-      break;
-    }
     const previous = transitions[transitions.length - 1];
     if (
       previous !== undefined &&

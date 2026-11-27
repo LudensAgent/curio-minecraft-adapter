@@ -167,8 +167,12 @@ export function arrivalDistance(
 
 export function cellTargetStance(
   cell: { readonly x: number; readonly z: number; readonly footY: number },
-  from: MinecraftNavigationVec3
+  from: MinecraftNavigationVec3,
+  options?: { readonly alignToCenter?: boolean }
 ): MinecraftNavigationVec3 {
+  if (options?.alignToCenter === true) {
+    return vec(Math.floor(cell.x) + 0.5, cell.footY, Math.floor(cell.z) + 0.5);
+  }
   return vec(
     from.x + (Math.floor(cell.x) - Math.floor(from.x)),
     cell.footY,
