@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import { compassLabelFromBearing } from "../perception/sound.ts";
 import { AIR_BLOCKS, FLUID_BLOCKS } from "../capabilities/observe.ts";
 
 const BUCKET_SIZE = 4;
@@ -54,6 +55,119 @@ export interface MinecraftFootprintFact {
   readonly visitedAt: number;
   readonly stale: boolean;
   readonly fromPriorSession: boolean;
+}
+
+interface VisitedExtent {
+  readonly bucketCount: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly minZ: number;
+  readonly maxZ: number;
+  readonly spanX: number;
+  readonly spanZ: number;
+  readonly deepest: MinecraftFootprintFact;
+  readonly reference: MinecraftBlockPosition;
+  readonly maxRadius: number;
+  readonly farthestByBearing: readonly {
+    readonly bearing: string;
+    readonly distance: number;
+    readonly entry: MinecraftFootprintFact;
+  }[];
+}
+
+function compareCoordinates(a: MinecraftFootprintFact, b: MinecraftFootprintFact): number {
+  return a.position.x - b.position.x || a.position.y - b.position.y || a.position.z - b.position.z;
+}
+
+function compareRecentVisits(a: MinecraftFootprintFact, b: MinecraftFootprintFact): number {
+  return b.visitedAt - a.visitedAt || compareCoordinates(a, b);
+}
+
+/**
+ * Measures horizontal distances from the supplied anchor or the earliest
+ * retained visit in this dimension. Bucket refresh or eviction can change that visit.
+ */
+export function summarizeVisitedExtent(
+  entries: readonly MinecraftFootprintFact[],
+  options: {
+    readonly dimension: string;
+    readonly anchor?: MinecraftBlockPosition | null;
+    readonly maxBearings?: number;
+  }
+): VisitedExtent | null {
+  const visited = entries.filter((entry) => entry.dimension === options.dimension);
+  if (visited.length === 0) return null;
+  const reference = options.anchor ?? visited.reduce((oldest, entry) => {
+    const order = entry.visitedAt - oldest.visitedAt || compareCoordinates(entry, oldest);
+    return order < 0 ? entry : oldest;
+  }).position;
+
+  let deepest = visited[0]!;
+  let { x: minX, y: minY, z: minZ } = deepest.position;
+  let { x: maxX, y: maxY, z: maxZ } = deepest.position;
+  let maxRadius = 0;
+  const byBearing = new Map<string, { distanceSquared: number; entry: MinecraftFootprintFact }>();
+  for (const entry of visited) {
+    const { x, y, z } = entry.position;
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+    if (y < deepest.position.y || (y === deepest.position.y && compareRecentVisits(entry, deepest) < 0)) {
+      deepest = entry;
+    }
+    const dx = x - reference.x;
+    const dz = z - reference.z;
+    maxRadius = Math.max(maxRadius, Math.hypot(dx, dz));
+    // Compare squared distances so equal radii share a tie before display rounding.
+    const distanceSquared = dx * dx + dz * dz;
+    if (distanceSquared < BUCKET_SIZE ** 2) continue;
+    const bearing = compassLabelFromBearing(Math.atan2(-dx, -dz))!;
+    const previous = byBearing.get(bearing);
+    if (
+      previous === undefined || distanceSquared > previous.distanceSquared ||
+      (distanceSquared === previous.distanceSquared && compareRecentVisits(entry, previous.entry) < 0)
+    ) {
+      byBearing.set(bearing, { distanceSquared, entry });
+    }
+  }
+
+  const farthestByBearing = [...byBearing]
+    .sort(([, a], [, b]) => b.distanceSquared - a.distanceSquared || compareRecentVisits(a.entry, b.entry))
+    .slice(0, Math.max(0, options.maxBearings ?? 4))
+    .map(([bearing, { distanceSquared, entry }]) => ({
+      bearing, distance: Math.round(Math.sqrt(distanceSquared)), entry,
+    }));
+  return {
+    bucketCount: visited.length, minX, maxX, minY, maxY, minZ, maxZ,
+    spanX: maxX - minX, spanZ: maxZ - minZ, deepest, reference,
+    maxRadius: Math.round(maxRadius), farthestByBearing,
+  };
+}
+
+export function formatVisitedExtentSummary(summary: VisitedExtent): string {
+  const { minX, maxX, minY, maxY, minZ, maxZ, reference, deepest, maxRadius, farthestByBearing } = summary;
+  const coords = ({ x, y, z }: MinecraftBlockPosition) => `(${x},${y},${z})`;
+  const bounds = `visited extent: x=${minX}..${maxX} z=${minZ}..${maxZ} y=${minY}..${maxY}`;
+  const origin = `from ${coords(reference)}`;
+  const suffix = `; deepest y=${minY} @${coords(deepest.position)})`;
+  if (farthestByBearing.length === 0) return `${bounds} (${maxRadius}m radius ${origin}${suffix}`;
+
+  const prefix = `${bounds} (max ${maxRadius}m ${origin}; farthest `;
+  const labels = farthestByBearing.map(({ bearing, distance }) => `${bearing} ${distance}m`);
+  let remaining = 180 - prefix.length - labels.join(", ").length - suffix.length;
+  for (const [index, { entry }] of farthestByBearing.entries()) {
+    const position = ` @${coords(entry.position)}`;
+    if (position.length <= remaining) {
+      labels[index] += position;
+      remaining -= position.length;
+    }
+  }
+  return prefix + labels.join(", ") + suffix;
 }
 
 export interface MinecraftFootprintLedgerConfig {

@@ -260,6 +260,51 @@ test("the observation stream publishes a bounded batch for a subscriber", async 
   }
 });
 
+test("spatial memory reports grounded visits without landmarks and keeps the earliest retained reference", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-visited-extent-"));
+  const transport = createActionTransport({ dimension: "the_nether", onGround: false });
+  const module = createMinecraftAdapterModule({ createBot: transport.createBot, spatial: true });
+  let now = 1_700_000_000_000;
+  const host = await module.createHost({
+    ...(await moduleHostInput(directory, transport)),
+    clock: () => now,
+  });
+  const memory = () => host.readRunObservations?.().find(
+    (obs) => obs.id === "minecraft:spatial_memory:the_nether"
+  );
+  try {
+    const lease = host.openLease({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.();
+    await waitFor(() => transport.bots.length === 1, "the bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+    assert.equal(memory(), undefined, "an airborne pose alone adds no visited extent");
+
+    const north = "max 166m from (-3,65,23); farthest N 166m @(-8,67,-143)";
+    for (const [label, x, y, z, grounded, expected] of [
+      ["first grounded visit", -3, 65, 23, true, "0m radius from (-3,65,23)"],
+      ["second grounded visit", -8, 67, -143, true, north],
+      ["airborne beyond the visited extent", 150, 100, -143, false, north],
+    ] as const) {
+      now += 1000;
+      bot.setPosition(x, y, z);
+      bot.entity.onGround = grounded;
+      // A new observation subscriber receives a fresh owner snapshot.
+      const unsubscribe = host.subscribeObservations?.(() => {});
+      unsubscribe?.();
+      const observation = memory();
+      assert.ok(observation, label);
+      assert.ok(observation.summary.includes("visited extent:") && observation.summary.includes(expected),
+        `${label}: ${observation.summary}`);
+      assert.ok(observation.summary.includes('spatial.query mode="anchors"|"deepest"|"farthest"'), label);
+    }
+  } finally {
+    await host.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("spatial is exposed only when enabled and declared supported", async () => {
   const directory = await mkdtemp(join(tmpdir(), "module-spatial-"));
   const transport = createActionTransport();

@@ -69,6 +69,7 @@ import {
   mapMinecraftSnapshotToBatches,
 } from "./observations/intake.ts";
 import { formatRememberedStorageObservation } from "./inventory/ledger.ts";
+import { formatVisitedExtentSummary, summarizeVisitedExtent } from "./spatial/footprints.ts";
 import {
   createMinecraftSpatialMemory,
   MINECRAFT_SPATIAL_FRAME_ID,
@@ -2536,7 +2537,10 @@ class Host implements MinecraftAdapterHost {
       const dim = this.owner.readEnvironmentIdentity().dimension;
       if (dim !== "unknown") {
         const spatialSummary = this.spatial.readSummary(dim);
+        // The earliest retained visit in this dimension keeps bearings independent of live feet.
+        const visitedExtent = summarizeVisitedExtent(this.owner.readFootprints(), { dimension: dim });
         const hasRecordedMemory =
+          visitedExtent !== null ||
           spatialSummary.restoredVoxelBaseline ||
           spatialSummary.stationsAndPlaces > 0 ||
           spatialSummary.containers > 0 ||
@@ -2558,6 +2562,9 @@ class Host implements MinecraftAdapterHost {
           if (spatialSummary.resources > 0) {
             parts.push(`${spatialSummary.resources} resources`);
           }
+          if (visitedExtent !== null) {
+            parts.push(formatVisitedExtentSummary(visitedExtent));
+          }
           const freshnessNote =
             spatialSummary.restoredVoxelBaseline || spatialSummary.hasRestoredFacts
               ? "remembered/restored facts may be stale until re-observed; "
@@ -2565,7 +2572,7 @@ class Host implements MinecraftAdapterHost {
           observations.push(
             Object.freeze({
               id: `minecraft:spatial_memory:${dim}`,
-              summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/voxels on demand via resource__query source="spatial" or spatial.query)`,
+              summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/voxels via resource__query source="spatial" or spatial.query mode="anchors"|"deepest"|"farthest")`,
               observedAt: this.clock(),
               source: MINECRAFT_ADAPTER_ID,
             })

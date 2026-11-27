@@ -26,9 +26,12 @@ import type { MinecraftActionResult } from "../src/actions/types.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
 import {
   createMinecraftFootprintLedger,
+  formatVisitedExtentSummary,
   queryDeepestFootprints,
   queryFarthestFootprints,
+  summarizeVisitedExtent,
   type BlockReadSeam,
+  type MinecraftFootprintFact,
 } from "../src/spatial/footprints.ts";
 import {
   NAVIGATION_NOW,
@@ -156,6 +159,109 @@ function makeActionReceipt(
 }
 
 /* ------------------------------------------------------------------ Phase 1 */
+
+function footprint(
+  x: number, y: number, z: number, visitedAt: number, dimension = "the_nether"
+): MinecraftFootprintFact {
+  return { dimension, position: { x, y, z }, visitedAt, stale: false, fromPriorSession: false };
+}
+
+test("visited extent isolates the dimension and reports a compact grounded cluster", () => {
+  const origin = footprint(-3, 68, 23, 10);
+  const lowest = footprint(-1, 64, 26, 20);
+  const elsewhere = footprint(900, -48, 800, 1, "overworld");
+  for (const [label, entries] of [
+    ["empty", []],
+    ["other dimension only", [elsewhere]],
+  ] as const) {
+    assert.equal(summarizeVisitedExtent(entries, { dimension: "the_nether" }), null, label);
+  }
+
+  const nearby = summarizeVisitedExtent([lowest, elsewhere, origin], { dimension: "the_nether", anchor: null });
+  assert.ok(nearby);
+  assert.deepEqual(nearby, {
+    bucketCount: 2, minX: -3, maxX: -1, minY: 64, maxY: 68, minZ: 23, maxZ: 26,
+    spanX: 2, spanZ: 3, reference: origin.position, maxRadius: 4, deepest: lowest, farthestByBearing: [],
+  });
+  assert.equal(formatVisitedExtentSummary(nearby),
+    "visited extent: x=-3..-1 z=23..26 y=64..68 (4m radius from (-3,68,23); deepest y=64 @(-1,64,26))");
+});
+
+test("visited extent reports the farthest grounded position in each occupied compass octant", () => {
+  const portal = footprint(-3, 65, 23, 10);
+  const north = footprint(-8, 67, -143, 20);
+  const east = footprint(65, 72, 21, 30);
+  const eastNearer = footprint(35, 67, 29, 40);
+  const southeast = footprint(35, 67, 61, 50);
+  const shaft = { ...footprint(-11, 54, -67, 60), stale: true, fromPriorSession: true };
+  const entries = [shaft, eastNearer, north, southeast, portal, east];
+  const extent = summarizeVisitedExtent(entries, { dimension: "the_nether" });
+  assert.ok(extent);
+  assert.deepEqual(extent, {
+    bucketCount: 6, minX: -11, maxX: 65, minY: 54, maxY: 72, minZ: -143, maxZ: 61,
+    spanX: 76, spanZ: 204, reference: portal.position, maxRadius: 166, deepest: shaft,
+    farthestByBearing: [
+      { bearing: "N", distance: 166, entry: north },
+      { bearing: "E", distance: 68, entry: east },
+      { bearing: "SE", distance: 54, entry: southeast },
+    ],
+  });
+  const clause = formatVisitedExtentSummary(extent);
+  assert.equal(clause,
+    "visited extent: x=-11..65 z=-143..61 y=54..72 (max 166m from (-3,65,23); " +
+    "farthest N 166m @(-8,67,-143), E 68m @(65,72,21), SE 54m @(35,67,61); deepest y=54 @(-11,54,-67))");
+  assert.doesNotMatch(clause, /\b(should|explore|avoid|target|recommend)\b/i);
+  assert.ok(clause.length <= 180);
+});
+
+test("visited extent ranks all eight octants around a supplied anchor and keeps the default clause compact", () => {
+  const anchor = { x: 1000, y: 80, z: 1000 };
+  const entries = [
+    footprint(1000, 66, 996, 8), footprint(1040, 65, 960, 7),
+    footprint(1064, 64, 1000, 6), footprint(1050, 63, 1050, 5),
+    footprint(1000, 62, 1080, 4), footprint(940, 61, 1060, 3),
+    footprint(908, 60, 1000, 2), footprint(930, 59, 930, 1),
+  ];
+  for (const [label, options, bearings] of [
+    ["default four", {}, ["NW 99m", "W 92m", "SW 85m", "S 80m"]],
+    ["all eight including the 4m boundary", { maxBearings: 8 },
+      ["NW 99m", "W 92m", "SW 85m", "S 80m", "SE 71m", "E 64m", "NE 57m", "N 4m"]],
+    ["one", { maxBearings: 1 }, ["NW 99m"]],
+    ["none", { maxBearings: 0 }, []],
+  ] as const) {
+    const extent = summarizeVisitedExtent(entries, { dimension: "the_nether", anchor, ...options });
+    assert.ok(extent, label);
+    assert.deepEqual(extent.reference, anchor, label);
+    assert.equal(extent.maxRadius, 99, label);
+    assert.deepEqual(extent.farthestByBearing.map(({ bearing, distance }) => `${bearing} ${distance}m`), bearings, label);
+    const clause = formatVisitedExtentSummary(extent);
+    for (const bearing of bearings) assert.ok(clause.includes(bearing), `${label}: ${bearing}`);
+    if (label === "default four") assert.ok(clause.length <= 180, clause);
+  }
+});
+
+test("visited extent resolves ties independently of ledger order and ranks before rounding", () => {
+  const origin = footprint(0, 70, 0, 1);
+  const east = footprint(20, 52, -1, 30);
+  const west = footprint(-20, 68, 1, 29);
+  const south = footprint(1, 68, 20, 29);
+  const north = footprint(0, 68, -20, 50);
+  const entries = [
+    footprint(0, 70, 4, 1), footprint(4, 52, 4, 20),
+    footprint(20, 56, 1, 20), footprint(20, 52, 1, 30),
+    footprint(20, 64, 0, 40), south, north, west, east, origin,
+  ];
+  for (const [label, order] of [["recorded", entries], ["reversed", [...entries].reverse()]] as const) {
+    const extent = summarizeVisitedExtent(order, { dimension: "the_nether" });
+    assert.ok(extent, label);
+    assert.deepEqual(extent.reference, origin.position, label);
+    assert.deepEqual(extent.deepest, east, label);
+    assert.deepEqual(extent.farthestByBearing, [
+      { bearing: "E", distance: 20, entry: east }, { bearing: "W", distance: 20, entry: west },
+      { bearing: "S", distance: 20, entry: south }, { bearing: "N", distance: 20, entry: north },
+    ], label);
+  }
+});
 
 test("footprint ledger buckets into 4x4x4 cells, persists atomically, reloads, and isolates worlds", () => {
   const dir = mkdtempSync(join(tmpdir(), "ludens-footprints-"));
