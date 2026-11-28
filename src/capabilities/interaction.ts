@@ -685,11 +685,35 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
     (food: unknown): food is { slot: number; name: string; count: number } =>
       isRecord(food) && typeof food.slot === "number" && typeof food.name === "string" && typeof food.count === "number"
   ) ? foods : null;
+  const daylightObs = observationOf(snapshot, "environment.daylight");
+  const daylight =
+    daylightObs?.status === "observed" && daylightObs.value?.type === "enum"
+      ? daylightObs.value.value
+      : null;
+  const dayTicks = numberValue(snapshot, "environment.time_of_day_ticks");
+  let daylightNote = "";
+  if (online === true && daylight !== null) {
+    if (daylight === "night" && dayTicks !== null && Number.isFinite(dayTicks)) {
+      const t = ((Math.trunc(dayTicks) % 24_000) + 24_000) % 24_000;
+      if (t >= 13_000 && t < 23_000) {
+        const secondsLeft = Math.max(1, Math.round((23_000 - t) / 20));
+        const eta =
+          secondsLeft >= 60
+            ? `~${(secondsLeft / 60).toFixed(1).replace(/\.0$/, "")}m until dawn`
+            : `~${secondsLeft}s until dawn`;
+        daylightNote = ` (daylight=night, ${eta})`;
+      } else {
+        daylightNote = " (daylight=night)";
+      }
+    } else {
+      daylightNote = ` (daylight=${daylight})`;
+    }
+  }
   return {
     ...capabilityResultBase(context, {
       status: online === null ? "unknown" : "completed",
       stopReason: online === null ? "connection_unknown" : null,
-      summary: `player.status observed connection state ${snapshot.onlineState}`,
+      summary: `player.status observed connection state ${snapshot.onlineState}${daylightNote}`,
       beforeCaptureId: snapshot.captureId, afterCaptureId: snapshot.captureId, actions: [],
     }),
     ...(online && deps.body.actions.blocking !== undefined && { blocking: deps.body.actions.blocking }),
@@ -946,8 +970,17 @@ export async function engageEntity(
       }
     }
 
-    const unfinishedStatus = () =>
-      hitsConfirmed > 0 ? "partial" : swings > 0 ? "unknown" : "blocked";
+    // When the target is still observed present in the post-action snapshot,
+    // dispatched swings are observed partial progress rather than an unreadable
+    // effect boundary ("unknown" is reserved for lost or unreadable state).
+    const unfinishedStatus = (targetObserved: boolean) =>
+      hitsConfirmed > 0
+        ? "partial"
+        : swings > 0
+          ? targetObserved
+            ? "partial"
+            : "unknown"
+          : "blocked";
     const finishTargetNotObserved = (
       snap: MinecraftObservationSnapshot,
       causeDetail: string,
@@ -1035,7 +1068,13 @@ export async function engageEntity(
         }
         const health = healthOf(snapshot);
         if (minHealth !== undefined && health !== null && health <= minHealth) {
-          return finish(unfinishedStatus(), "min_health_reached", `stopped at health ${health} during target reacquisition`, false, snapshot);
+          return finish(
+            unfinishedStatus(entityById(snapshot, request.entityId)?.position != null),
+            "min_health_reached",
+            `stopped at health ${health} during target reacquisition`,
+            false,
+            snapshot
+          );
         }
         if (hitsConfirmed > 0 && snapshot.checkedEntityTracked === false) {
           return finishTargetNotObserved(snapshot, cause, true);
@@ -1071,7 +1110,7 @@ export async function engageEntity(
         const found = entityById(snapshot, request.entityId);
         if (found?.position != null) {
           if (expectedName !== undefined && !entityMatchesName(found, expectedName)) {
-            return finish(unfinishedStatus(), "target_mismatch", `entity ${request.entityId} changed identity`, false, snapshot);
+            return finish(unfinishedStatus(true), "target_mismatch", `entity ${request.entityId} changed identity`, false, snapshot);
           }
           lastPosition = found.position;
           return null;
@@ -1106,7 +1145,7 @@ export async function engageEntity(
         currentHealth <= minHealth
       ) {
         return finish(
-          unfinishedStatus(),
+          unfinishedStatus(entityById(current, request.entityId)?.position != null),
           "min_health_reached",
           `stopped at health ${currentHealth} (<= minHealth ${minHealth}) after ${hitsConfirmed} hit(s)`,
           false,
@@ -1122,7 +1161,7 @@ export async function engageEntity(
       }
       if (expectedName !== undefined && !entityMatchesName(target, expectedName)) {
         return finish(
-          unfinishedStatus(),
+          unfinishedStatus(true),
           "target_mismatch",
           `entity ${request.entityId} changed identity to ${target.name ?? "unknown"}`,
           false,
@@ -1133,7 +1172,7 @@ export async function engageEntity(
       const feet = feetOf(current);
       if (feet === null) {
         return finish(
-          unfinishedStatus(),
+          unfinishedStatus(false),
           "position_unreadable",
           "cannot measure distance to target because player position is unreadable",
           false,
@@ -1146,14 +1185,14 @@ export async function engageEntity(
         const dy = target.position.y - feet.y;
         const horizontal = Math.hypot(target.position.x - feet.x, target.position.z - feet.z);
         if (horizontal <= ENGAGE_APPROACH_RADIUS && Math.abs(dy) > ENGAGE_APPROACH_RADIUS) {
-          return finish(unfinishedStatus(), "out_of_reach",
+          return finish(unfinishedStatus(true), "out_of_reach",
             `Target ${request.entityId} is ${dy > 0 ? "above" : "below"} melee reach ` +
             `(dy=${dy.toFixed(1)}m, horiz=${horizontal.toFixed(1)}m, 3d=${dist.toFixed(1)}m > ${MELEE_ENGAGE_REACH}m)`,
             false, current);
         }
         if (deps.navigation === undefined) {
           return finish(
-            unfinishedStatus(),
+            unfinishedStatus(true),
             "out_of_reach",
             `entity ${request.entityId} is ${dist.toFixed(1)}m away (> ${MELEE_ENGAGE_REACH}m melee reach) and navigation is unavailable`,
             false,
@@ -1162,7 +1201,7 @@ export async function engageEntity(
         }
         if (approachAttempts >= MAX_ENGAGE_APPROACH_ATTEMPTS) {
           return finish(
-            unfinishedStatus(),
+            unfinishedStatus(true),
             "out_of_reach",
             `entity ${request.entityId} remained ${dist.toFixed(1)}m away after ${approachAttempts} approach step(s)`,
             false,
@@ -1359,7 +1398,7 @@ export async function engageEntity(
     }
     const stopReason = swings >= maxSwings ? "max_swings_reached" : "timeout";
     return finish(
-      unfinishedStatus(),
+      unfinishedStatus(true),
       stopReason,
       `engaged entity ${request.entityId} (${hitsConfirmed}/${swings} hits confirmed; stopped: ${stopReason})`,
       false,

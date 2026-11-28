@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createMinecraftBaseTemplates } from "../src/base/index.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { createCapabilityBody, stubNavigation } from "./fixtures/capability-body.ts";
 import {
@@ -389,7 +390,7 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
   );
 
   await t.test(
-    "reports unknown (not blocked) when maxSwings is reached with unverified swings and target still present",
+    "reports partial (not unknown) when maxSwings is reached with unverified swings and target still present",
     async () => {
       const transport = createActionTransport({
         blocks: openAirCorridor(),
@@ -415,12 +416,111 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
         maxDurationMs: 5_000,
       });
 
-      assert.equal(result.status, "unknown");
+      assert.equal(result.status, "partial");
       assert.equal(result.stopReason, "max_swings_reached");
       assert.equal(result.targetRemoved, false);
       assert.equal(result.swings, 2);
       assert.equal(result.hitsConfirmed, 0);
       await adapter.shutdown();
+    }
+  );
+
+  await t.test(
+    "keeps unknown when target disappears after unverified swings without confirmed hit",
+    async (t) => {
+      const transport = createEngagementTransport();
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const attack = bot.attack.bind(bot);
+      bot.attackHasNoEffect = true;
+      bot.attack = (entity) => {
+        entity.position = { x: 5.5, y: 64, z: 0.5 };
+        attack(entity);
+      };
+
+      const result = await createMinecraftCapabilities({ body: adapter }).engageEntity({
+        delegationId: "op-engage-unverified-lost",
+        entityId: 42,
+        maxSwings: 2,
+      });
+      assert.equal(result.status, "unknown", result.summary);
+      assert.equal(result.stopReason, "target_no_longer_observed");
+      assert.equal(result.targetRemoved, false);
+      assert.equal(result.swings, 1);
+      assert.equal(result.hitsConfirmed, 0);
+    }
+  );
+
+  await t.test(
+    "keeps unknown on min_health_reached during reacquisition after unverified swing when target is absent",
+    async (t) => {
+      const transport = createEngagementTransport();
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const attack = bot.attack.bind(bot);
+      bot.attackHasNoEffect = true;
+      bot.attack = (entity) => {
+        entity.position = { x: 5.5, y: 64, z: 0.5 };
+        bot.health = 4;
+        attack(entity);
+      };
+
+      const result = await createMinecraftCapabilities({ body: adapter }).engageEntity({
+        delegationId: "op-engage-minhealth-absent",
+        entityId: 42,
+        maxSwings: 2,
+        minHealth: 6,
+      });
+      assert.equal(result.status, "unknown", result.summary);
+      assert.equal(result.stopReason, "min_health_reached");
+      assert.equal(result.targetRemoved, false);
+      assert.equal(result.swings, 1);
+      assert.equal(result.hitsConfirmed, 0);
+    }
+  );
+
+  await t.test(
+    "entity.engage base template reports effectsKnown=true when maxSwings ends with target still observed",
+    async (t) => {
+      const transport = createActionTransport({
+        blocks: openAirCorridor(),
+        entities: [
+          {
+            id: 42,
+            type: "mob",
+            name: "spider",
+            position: { x: 2.0, y: 64, z: 0.5 },
+            isValid: true,
+          },
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.attackHasNoEffect = true;
+      const capabilities = createMinecraftCapabilities({ body: adapter });
+      const engageTemplate = createMinecraftBaseTemplates({
+        actions: adapter.actions,
+        capabilities: () => capabilities,
+        environment: () => ({
+          ...adapter.readEnvironmentIdentity(),
+          worldGeneration: "gen-1",
+        }),
+      }).find((entry) => entry.bindingKey === "minecraft-mineflayer/base/engage_entity");
+      assert.ok(engageTemplate);
+
+      const outcome = await engageTemplate.invoke({
+        operationId: "op-template-engage-partial",
+        inputs: { entityId: 42, maxSwings: 1 },
+        reservedEffects: [],
+      });
+      assert.equal(outcome.receipt.status, "partial");
+      assert.equal(outcome.receipt.effectsKnown, true);
+      assert.equal((outcome.output as Record<string, unknown>)?.swings, 1);
+      assert.equal((outcome.output as Record<string, unknown>)?.hitsConfirmed, 0);
+      assert.equal((outcome.output as Record<string, unknown>)?.targetRemoved, false);
     }
   );
 
@@ -586,5 +686,41 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
     assert.equal(result.stopReason, "min_health_reached");
     assert.match(result.summary, /player health is 0 \(dead\)/);
     assert.deepEqual(body.calls, []);
+  });
+
+  await t.test("player.status reports dawn ETA only during night without polluting default snapshots or adding daytime countdowns", async (t) => {
+    const transport = createActionTransport({ blocks: openAirCorridor() });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    const capabilities = createMinecraftCapabilities({ body: adapter });
+
+    for (const [label, timeOfDay, expected, expectCountdown] of [
+      ["early night", 15_000, "(daylight=night, ~6.7m until dawn)", true],
+      ["late night", 22_300, "(daylight=night, ~35s until dawn)", true],
+      ["midday", 6_000, "(daylight=day)", false],
+      ["near dusk", 9_600, "(daylight=day)", false],
+      ["dusk", 12_400, "(daylight=dusk)", false],
+      ["dawn", 23_400, "(daylight=dawn)", false],
+    ] as const) {
+      (bot as unknown as Record<string, unknown>).time = {
+        timeOfDay,
+        isDay: timeOfDay < 12_000 || timeOfDay >= 23_000,
+      };
+      const defaultSnap = adapter.captureSnapshot({ includeNotableBlocks: false });
+      assert.equal(
+        defaultSnap.observations.some((obs) => obs.key === "environment.time_of_day_ticks"),
+        false,
+        `${label}: default snapshot must not include ticking time_of_day_ticks`
+      );
+      const status = capabilities.playerStatus();
+      assert.equal(status.status, "completed", label);
+      assert.ok(status.summary.includes(expected), `${label}: got "${status.summary}"`);
+      assert.equal(
+        /until/i.test(status.summary),
+        expectCountdown,
+        `${label}: unexpected countdown in "${status.summary}"`
+      );
+    }
   });
 });

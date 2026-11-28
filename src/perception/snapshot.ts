@@ -832,6 +832,7 @@ type ObservedDaylightPhase = "day" | "dusk" | "night" | "dawn";
 
 interface ObservedWorldDaylight {
   readonly daylight: ObservedDaylightPhase | null;
+  readonly timeOfDayTicks: number | null;
   readonly weather: "clear" | "rain" | "thunder" | null;
 }
 
@@ -839,10 +840,12 @@ function readObservedWorldDaylight(bot: MinecraftSnapshotBotView): ObservedWorld
   const time = recordOf(bot.time);
   const rawTimeOfDay = time === null ? null : finiteNumberOrNull(time.timeOfDay);
   let daylight: ObservedDaylightPhase | null = null;
+  let timeOfDayTicks: number | null = null;
   if (rawTimeOfDay !== null) {
     const t =
       ((Math.trunc(rawTimeOfDay) % MINECRAFT_DAY_TICKS) + MINECRAFT_DAY_TICKS) %
       MINECRAFT_DAY_TICKS;
+    timeOfDayTicks = t;
     if (t < 12_000) {
       daylight = "day";
     } else if (t < 13_000) {
@@ -864,7 +867,7 @@ function readObservedWorldDaylight(bot: MinecraftSnapshotBotView): ObservedWorld
       weather = thunder !== null && thunder > 0 ? "thunder" : "rain";
     }
   }
-  return { daylight, weather };
+  return { daylight, timeOfDayTicks, weather };
 }
 
 function formatWorldDaylightSummary(
@@ -2380,6 +2383,25 @@ export function captureMinecraftSnapshot(
           origin: "reported",
           method: "bot.time",
           value: { type: "enum", value: worldDaylight.daylight, namespace: "minecraft" },
+        },
+        observedAt
+      )
+    );
+  }
+  if (
+    input.options?.includePlayerStatus === true &&
+    worldDaylight.timeOfDayTicks !== null &&
+    (dimension === "overworld" || dimension === "unknown")
+  ) {
+    observations.push(
+      observation(
+        {
+          key: "environment.time_of_day_ticks",
+          subject: { kind: "world" },
+          propertyName: "environment.time_of_day_ticks",
+          origin: "reported",
+          method: "bot.time",
+          value: { type: "number", value: worldDaylight.timeOfDayTicks },
         },
         observedAt
       )
