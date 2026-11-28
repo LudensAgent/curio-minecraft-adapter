@@ -1903,3 +1903,174 @@ test("walk_waypoints end-support readback handles grounded recessed farmland and
     });
   }
 });
+
+test("walk_waypoints tolerates vanilla jump-apex height above planned floor without weakening edge or hazard safety", async (t) => {
+  const cases = [
+    {
+      label: "step-up onto flat continuation through y+0.25 jump apex completes",
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 3 }, 64),
+        block("grass_block", { x: 0, y: 65, z: 1 }),
+        block("grass_block", { x: 0, y: 65, z: 2 }),
+        block("grass_block", { x: 0, y: 65, z: 3 }),
+      ],
+      waypoints: [
+        { x: 0.5, y: 66, z: 1.5 },
+        { x: 0.5, y: 66, z: 2.5 },
+      ],
+      allowStepDown: false,
+      apexY: 66.25,
+      apexRange: [0.65, 1.85] as const,
+      landY: 66,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "consecutive 1-block step-ups through y+0.22 jump apex complete",
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 3 }, 64),
+        ...[0, 1, 2, 3].flatMap((z) => [68, 69].map((y) => block("air", { x: 0, y, z }))),
+        block("grass_block", { x: 0, y: 65, z: 1 }),
+        block("grass_block", { x: 0, y: 65, z: 2 }),
+        block("grass_block", { x: 0, y: 66, z: 2 }),
+        block("grass_block", { x: 0, y: 65, z: 3 }),
+        block("grass_block", { x: 0, y: 66, z: 3 }),
+      ],
+      waypoints: [
+        { x: 0.5, y: 66, z: 1.5 },
+        { x: 0.5, y: 67, z: 2.5 },
+      ],
+      allowStepDown: false,
+      apexY: 67.22,
+      apexRange: [1.65, 2.25] as const,
+      landY: 67,
+      midStepRange: [0.65, 1.65] as const,
+      midStepY: 66,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "step-up into planned 1-block step-down across y+0.25 crest apex completes",
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 3 }, 64),
+        block("grass_block", { x: 0, y: 65, z: 1 }),
+      ],
+      waypoints: [
+        { x: 0.5, y: 66, z: 1.5 },
+        { x: 0.5, y: 65, z: 2.5 },
+      ],
+      allowStepDown: true,
+      apexY: 66.25,
+      apexRange: [0.65, 2.3] as const,
+      landY: 65,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "negative safety: jump apex before unplanned 1-block drop stops with edge when allowStepDown is false",
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 3 }, 64),
+        block("grass_block", { x: 0, y: 65, z: 1 }),
+      ],
+      waypoints: [
+        { x: 0.5, y: 66, z: 1.5 },
+        { x: 0.5, y: 66, z: 2.5 },
+      ],
+      allowStepDown: false,
+      apexY: 66.25,
+      apexRange: [0.65, 1.85] as const,
+      landY: 66,
+      expectStatus: "partial" as const,
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: jump apex before 2-block cliff stops with edge even when allowStepDown is true",
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 3 }, 63),
+        ...[0, 1, 2, 3].flatMap((z) => [67, 68].map((y) => block("air", { x: 0, y, z }))),
+        block("stone", { x: 0, y: 64, z: 0 }),
+        block("stone", { x: 0, y: 64, z: 1 }),
+        block("grass_block", { x: 0, y: 65, z: 1 }),
+      ],
+      waypoints: [
+        { x: 0.5, y: 66, z: 1.5 },
+        { x: 0.5, y: 65, z: 2.5 },
+      ],
+      allowStepDown: true,
+      apexY: 66.25,
+      apexRange: [0.65, 1.85] as const,
+      landY: 65,
+      expectStatus: "partial" as const,
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: jump apex before lava hazard still stops with hazard",
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 3 }, 64),
+        block("grass_block", { x: 0, y: 65, z: 1 }),
+        block("grass_block", { x: 0, y: 65, z: 2 }),
+        block("lava", { x: 0, y: 66, z: 2 }, { boundingBox: "empty" }),
+      ],
+      waypoints: [
+        { x: 0.5, y: 66, z: 1.5 },
+        { x: 0.5, y: 66, z: 2.5 },
+      ],
+      allowStepDown: false,
+      apexY: 66.25,
+      apexRange: [0.65, 1.85] as const,
+      landY: 66,
+      expectStatus: "partial" as const,
+      expectStopReason: "hazard",
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 65, z: 0.5 },
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.08;
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, _y, z) => {
+        const inApex = z >= row.apexRange[0] && z <= row.apexRange[1];
+        if (inApex) {
+          setPosition(x, row.apexY, z);
+          bot.entity.onGround = false;
+        } else if (z > row.apexRange[1]) {
+          setPosition(x, row.landY, z);
+          bot.entity.onGround = true;
+        } else if (row.midStepY !== undefined && row.midStepRange !== undefined && z >= row.midStepRange[0]) {
+          setPosition(x, row.midStepY, z);
+          bot.entity.onGround = true;
+        } else {
+          setPosition(x, 65, z);
+          bot.entity.onGround = true;
+        }
+      };
+      const origSetControl = bot.setControlState.bind(bot);
+      bot.setControlState = (control: string, state: boolean) => {
+        origSetControl(control, state);
+        if (control === "jump" && state) {
+          const pos = bot.getPosition();
+          if (row.midStepY !== undefined && pos.y < row.midStepY) {
+            bot.setPosition(pos.x, row.midStepY, pos.z);
+          } else if (pos.y < row.apexY) {
+            setPosition(pos.x, row.apexY, pos.z);
+            bot.entity.onGround = false;
+          }
+        }
+      };
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: row.waypoints,
+        allowStepUp: true,
+        allowStepDown: row.allowStepDown,
+        maxDurationMs: 2_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});

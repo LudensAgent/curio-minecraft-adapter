@@ -1189,6 +1189,12 @@ const PLAYER_HALF_WIDTH = 0.3;
 const PLAYER_HEIGHT = 1.8;
 const AUTO_STEP_HEIGHT = 0.6 + MOVEMENT_EPSILON;
 const MAX_STEP_HEIGHT = 1.15;
+/**
+ * Vanilla 1.20.1 jump apex adds +1.252m above takeoff (+0.252m above a +1m full
+ * block, up to +0.377m above a recessed soul_sand/farmland landing). Stay
+ * strictly below 0.5m (slab height) so jump-apex settling never masks real drops.
+ */
+const JUMP_APEX_SETTLE_MARGIN = 0.4;
 const MOVEMENT_FLUIDS = new Set(["water", "lava", "bubble_column"]);
 const MOVEMENT_PORTALS = new Set(["nether_portal", "end_portal", "end_gateway"]);
 const PARTIAL_MOVEMENT_BLOCK = /^(farmland|dirt_path|chest|trapped_chest|soul_sand|.+_(carpet|slab|stairs|door|trapdoor|fence_gate|bed|fence|wall))$/;
@@ -1681,7 +1687,8 @@ function walkSafetyProblem(
   allowStepDown = false,
   allowStepUp = false,
   remainingDistance = maxLookahead,
-  departingFloorY?: number
+  departingFloorY?: number,
+  jumpSettleY?: number
 ): string | null {
   const feet = movementCell(position);
   const lookahead = Math.min(0.7, remainingDistance, maxLookahead);
@@ -1697,6 +1704,22 @@ function walkSafetyProblem(
     ahead.x === feet.x && ahead.z === feet.z;
   const terrain = stepTerrain(bot, position, probe, allowStepDown || canSettleFromJump, allowStepUp, departingFloorY);
   if (terrain.problem !== "edge" || terrain.obstruction !== null) return terrain.problem;
+  if (jumpSettleY !== undefined) {
+    // At a vanilla step-up jump apex, current.y rises up to +0.25..+0.38m above
+    // the planned landing floor (> FEET_CELL_SURFACE_TOLERANCE = 0.15m). Verify
+    // the ahead column relative to the planned floor height so airborne jump
+    // settling does not false-trigger "edge" while still rejecting real drops,
+    // cliffs, obstructions, hazards, and unloaded terrain.
+    const settledTerrain = stepTerrain(
+      bot,
+      { ...position, y: jumpSettleY },
+      { ...probe, y: jumpSettleY },
+      allowStepDown || canSettleFromJump,
+      allowStepUp,
+      departingFloorY
+    );
+    if (settledTerrain.problem !== "edge") return settledTerrain.problem;
+  }
   if (
     ahead.x === feet.x &&
     ahead.z === feet.z &&
@@ -1883,12 +1906,13 @@ export async function executeWalkWaypoints(
     lookahead: number,
     stepDown: boolean,
     stepUp: boolean,
-    departingFloorY?: number
+    departingFloorY?: number,
+    jumpSettleY?: number
   ) {
     const remaining = horizontalDistance(position, target);
     const ux = remaining === 0 ? 0 : (target.x - position.x) / remaining;
     const uz = remaining === 0 ? 0 : (target.z - position.z) / remaining;
-    const problem = walkSafetyProblem(bot, position, ux, uz, lookahead, stepDown, stepUp, remaining, departingFloorY);
+    const problem = walkSafetyProblem(bot, position, ux, uz, lookahead, stepDown, stepUp, remaining, departingFloorY, jumpSettleY);
     const direct = { problem, ux, uz };
     if (problem !== "blocked" || !isRecord(bot.entity) || bot.entity.onGround !== true) return direct;
 
@@ -2235,11 +2259,21 @@ export async function executeWalkWaypoints(
           const next = waypoints[targetIndex + 1]!;
           const nextDistance = horizontalDistance(current, next);
           if (nextDistance > MOVEMENT_EPSILON) {
+            const nextFloorY = next.y < target.y ? target.y : next.y;
+            const nextJumpSettleY =
+              allowStepUp &&
+              !grounded &&
+              current.y > nextFloorY + MOVEMENT_EPSILON &&
+              current.y <= nextFloorY + JUMP_APEX_SETTLE_MARGIN
+                ? nextFloorY
+                : undefined;
             reachedSection = walkSafetyProblem(
               bot, current, (next.x - current.x) / nextDistance, (next.z - current.z) / nextDistance, 0.7,
               allowStepDown && next.y < current.y - FEET_CELL_SURFACE_TOLERANCE,
               allowStepUp && next.y > current.y + AUTO_STEP_HEIGHT,
-              nextDistance
+              nextDistance,
+              undefined,
+              nextJumpSettleY
             ) === null;
           }
         }
@@ -2362,6 +2396,14 @@ export async function executeWalkWaypoints(
         steppingDown || onStepUpSegment
           ? Math.min(0.45, Math.max(0.15, remaining))
           : clampWalkLookahead(remaining);
+      const plannedFloorY = onStepDownSegment ? segmentStart.y : target.y;
+      const jumpSettleY =
+        allowStepUp &&
+        !grounded &&
+        current.y > plannedFloorY + MOVEMENT_EPSILON &&
+        current.y <= plannedFloorY + JUMP_APEX_SETTLE_MARGIN
+          ? plannedFloorY
+          : undefined;
       const { problem: safety, ux, uz } = walkHeading(
         current,
         target,
@@ -2370,7 +2412,8 @@ export async function executeWalkWaypoints(
         steppingDown || approachingStepDown,
         onStepUpSegment,
         // The body may still overlap the edge it is leaving while gravity settles it.
-        onStepDownSegment && !grounded && current.y < segmentStart.y ? segmentStart.y : undefined
+        onStepDownSegment && !grounded && current.y < segmentStart.y ? segmentStart.y : undefined,
+        jumpSettleY
       );
       if (safety !== null) {
         stopReason = safety;
