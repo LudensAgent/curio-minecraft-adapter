@@ -1273,12 +1273,10 @@ function boxKey(x: number, y: number, z: number): string {
 }
 
 /**
- * Bounded, strictly zero-x-ray region inspection.
- *
- * Reads at most 125 integer cells within 16 blocks of the player's eyes and
- * verifies physical line of sight via 3D DDA (`isBlockVisuallyObserved`).
- * Loaded cells blocked behind opaque terrain are reported honestly as
- * `occluded` with no block name or properties.
+ * Bounded region inspection using 3D DDA (`isBlockVisuallyObserved`) over
+ * at most 125 integer cells within 16 blocks of the player's eyes.
+ * Partial blocks can let sight through their voxel. Loaded cells blocked
+ * behind opaque terrain return `occluded` without a block name or properties.
  */
 export function inspectBox(
   deps: MinecraftCapabilityDependencies,
@@ -1395,7 +1393,7 @@ export function inspectBox(
       }
     }
 
-    const readName = (x: number, y: number, z: number): string | null => {
+    const readFact = (x: number, y: number, z: number) => {
       const key = boxKey(x, y, z);
       let fact = cache.get(key);
       if (fact === undefined) {
@@ -1405,8 +1403,11 @@ export function inspectBox(
           fact = fetched;
         }
       }
-      return fact !== undefined && fact.status === "observed" ? fact.block : null;
+      return fact?.status === "observed" ? fact : null;
     };
+
+    const readName = (x: number, y: number, z: number) => readFact(x, y, z)?.block ?? null;
+    const readProperties = (x: number, y: number, z: number) => readFact(x, y, z)?.properties ?? null;
 
     const cells: MinecraftInspectBoxCell[] = [];
     let observedCount = 0;
@@ -1426,7 +1427,7 @@ export function inspectBox(
         cells.push(Object.freeze({ position: pos, status: "unknown" as const }));
         continue;
       }
-      if (!isBlockVisuallyObserved(readName, eye, pos)) {
+      if (!isBlockVisuallyObserved(readName, eye, pos, readProperties)) {
         occludedCount += 1;
         cells.push(Object.freeze({ position: pos, status: "occluded" as const }));
         continue;

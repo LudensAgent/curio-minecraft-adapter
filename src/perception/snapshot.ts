@@ -19,6 +19,7 @@ import {
   isBlockVisuallyObserved,
   isEntityOccludedByTerrain,
   isOpaqueOcclusionBlock,
+  readOpenBlockState,
 } from "./blocks.ts";
 
 export interface MinecraftVec3 {
@@ -772,7 +773,8 @@ export function readFluidLevel(block: unknown): number | null {
 export function isFluidVisuallyObserved(
   readName: SnapshotBlockCache["readName"],
   eye: MinecraftVec3,
-  target: MinecraftBlockPosition
+  target: MinecraftBlockPosition,
+  readProperties?: (x: number, y: number, z: number) => Readonly<Record<string, unknown>> | null
 ): boolean {
   const x = Math.floor(eye.x);
   const y = Math.floor(eye.y);
@@ -780,8 +782,11 @@ export function isFluidVisuallyObserved(
   const origin = readName(x, y, z);
   if (origin === null) return false;
   // The block ray skips its starting voxel. An opaque eye cell can expose only itself.
-  if (isOpaqueOcclusionBlock(origin)) return target.x === x && target.y === y && target.z === z;
-  return isBlockVisuallyObserved(readName, eye, target);
+  if (isOpaqueOcclusionBlock(
+    origin,
+    readProperties === undefined ? undefined : () => readProperties(x, y, z)
+  )) return target.x === x && target.y === y && target.z === z;
+  return isBlockVisuallyObserved(readName, eye, target, readProperties);
 }
 
 function observedBlockLabel(name: string, block: unknown): string {
@@ -1011,36 +1016,37 @@ function selfStatusSummaryObservation(
     const bx = Math.floor(position.x);
     const by = Math.floor(position.y + 0.15);
     const bz = Math.floor(position.z);
-    const readName = (x: number, y: number, z: number): string | null => {
-      if (blockCache !== undefined) {
-        return blockCache.readName(x, y, z);
-      }
-      try {
-        return blockNameOf(bot.blockAt?.(new Vec3(x, y, z)));
-      } catch {
-        return null;
-      }
-    };
+    const { readName, readRaw } = blockCache ?? createSnapshotBlockCache(bot, bx, by, bz);
+    const readProperties = (x: number, y: number, z: number) => readBlockPropsSafe(readRaw(x, y, z));
+    const isAirLike = (name: string | null): boolean =>
+      name === "air" || name === "cave_air" || name === "void_air";
+    const isSolidLike = (name: string | null): boolean =>
+      name !== null && !isAirLike(name) && name !== "water" && name !== "lava";
     const horizDirs: ReadonlyArray<readonly [string, number, number]> = [
       ["N", 0, -1],
       ["E", 1, 0],
       ["S", 0, 1],
       ["W", -1, 0],
     ];
-    const feetAround: string[] = [];
-    let solidWallCount = 0;
-    for (const [label, dx, dz] of horizDirs) {
+    const neighbors = horizDirs.map(([label, dx, dz]) => {
       const x = bx + dx;
       const z = bz + dz;
-      const bName = readName(x, by, z);
-      if (bName !== null) {
-        const display = readAnnotatedLabel(bName, x, by, z);
-        feetAround.push(`${label}(${x},${by},${z}):${display}`);
-        if (bName !== "air" && bName !== "cave_air" && bName !== "void_air" && bName !== "water" && bName !== "lava") {
-          solidWallCount += 1;
-        }
-      }
-    }
+      const feetName = readName(x, by, z);
+      const headName = readName(x, by + 1, z);
+      const isDoor = feetName?.endsWith("_door") === true;
+      const openDoorOrGate = (isDoor || feetName?.endsWith("_fence_gate") === true) &&
+        readOpenBlockState(readProperties(x, by, z)) === true;
+      const openUpperDoor = isDoor && openDoorOrGate && headName === feetName &&
+        readOpenBlockState(readProperties(x, by + 1, z)) === true;
+      const atFloorLevel = isAirLike(feetName) || openDoorOrGate ||
+        feetName?.endsWith("_carpet") === true || feetName?.endsWith("_pressure_plate") === true;
+      const bottomSlabStep = feetName?.endsWith("_slab") === true &&
+        readProperties(x, by, z)?.type === "bottom" &&
+        isAirLike(headName) && isAirLike(readName(x, by + 2, z));
+      const countsAsWall = isSolidLike(feetName) && !atFloorLevel && !bottomSlabStep;
+      return { label, x, z, feetName, headName, openUpperDoor, atFloorLevel, countsAsWall };
+    });
+    const solidWallCount = neighbors.filter(({ countsAsWall }) => countsAsWall).length;
     if (inWaterObserved || solidWallCount >= 2) {
       const selfHeadName = readName(bx, by + 1, bz);
       if (
@@ -1054,13 +1060,15 @@ function selfStatusSummaryObservation(
           `head_block=${readAnnotatedLabel(selfHeadName, bx, by + 1, bz)}`
         );
       }
+      const feetAround = neighbors.flatMap(({ label, x, z, feetName }) =>
+        feetName === null ? [] : [`${label}(${x},${by},${z}):${readAnnotatedLabel(feetName, x, by, z)}`]
+      );
       if (feetAround.length > 0) {
         parts.push(`feet_around=[${feetAround.join(", ")}]`);
       }
       const headAround: string[] = [];
-      for (const [label, dx, dz] of horizDirs) {
-        const bName = readName(bx + dx, by + 1, bz + dz);
-        if (bName !== null) headAround.push(`${label}:${bName}`);
+      for (const { label, headName } of neighbors) {
+        if (headName !== null) headAround.push(`${label}:${headName}`);
       }
       const upName = readName(bx, by + 2, bz);
       if (headAround.length > 0) {
@@ -1074,15 +1082,8 @@ function selfStatusSummaryObservation(
         parts.push(`down(${bx},${by - 1},${bz}):${readAnnotatedLabel(downName, bx, by - 1, bz)}`);
       }
       const openFloor: string[] = [];
-      for (const [label, dx, dz] of horizDirs) {
-        const x = bx + dx;
-        const z = bz + dz;
-        const feetNeighbor = readName(x, by, z);
-        if (
-          feetNeighbor === "air" ||
-          feetNeighbor === "cave_air" ||
-          feetNeighbor === "void_air"
-        ) {
+      for (const { label, x, z, atFloorLevel } of neighbors) {
+        if (atFloorLevel) {
           const floorName = readName(x, by - 1, z);
           if (floorName !== null) {
             if (
@@ -1112,26 +1113,18 @@ function selfStatusSummaryObservation(
         parts.push(`open_floor=[${openFloor.join(", ")}]`);
       }
     } else {
-      const isAirLike = (name: string | null): boolean =>
-        name === "air" || name === "cave_air" || name === "void_air";
-      const isSolidLike = (name: string | null): boolean =>
-        name !== null && !isAirLike(name) && name !== "water" && name !== "lava";
       const adjacent: string[] = [];
-      for (const [label, dx, dz] of horizDirs) {
-        const x = bx + dx;
-        const z = bz + dz;
-        const feetName = readName(x, by, z);
-        const headName = readName(x, by + 1, z);
-        if (isSolidLike(feetName)) {
-          const display = readAnnotatedLabel(feetName!, x, by, z);
+      for (const { label, x, z, feetName, headName, openUpperDoor, atFloorLevel } of neighbors) {
+        if (!atFloorLevel && feetName !== null && isSolidLike(feetName)) {
+          const display = readAnnotatedLabel(feetName, x, by, z);
           const stepUpTop = readName(x, by + 2, z);
           if (isAirLike(headName) && isAirLike(stepUpTop)) {
             adjacent.push(`${label}(${x},${by},${z}):step_up(${display})`);
           } else {
             adjacent.push(`${label}(${x},${by},${z}):wall(${display})`);
           }
-        } else if (isAirLike(feetName)) {
-          if (isSolidLike(headName)) {
+        } else if (atFloorLevel) {
+          if (!openUpperDoor && isSolidLike(headName)) {
             adjacent.push(`${label}(${x},${by + 1},${z}):low_ceiling(${headName})`);
           }
           const floorName = readName(x, by - 1, z);
@@ -1157,17 +1150,14 @@ function selfStatusSummaryObservation(
     }
     // Bounded local scan of already-loaded notable blocks (resources, stations,
     // hazards) within 8 blocks horizontally that have an exposed face and clear
-    // physical line of sight from the eye — never x-raying through solid rock.
+    // voxel line of sight from the eye.
     if (includeNotableBlocks) {
       const eye = {
         x: position.x,
         y: position.y + (finiteNumberOrNull(entity?.eyeHeight) ?? 1.62),
         z: position.z,
       };
-      // Reuse the shared per-snapshot flat block cache when available so cells
-      // already read by feet/light checks are never queried twice.
-      const { readName: readCachedName, readRaw } =
-        blockCache ?? createSnapshotBlockCache(bot, bx, by, bz);
+
       const notableCandidates = new Map<
         string,
         Array<{ readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }>
@@ -1213,7 +1203,7 @@ function selfStatusSummaryObservation(
             if (distSq === 0 || distSq > 64) continue;
             const tx = bx + dx;
             const tz = bz + dz;
-            const bName = readCachedName(tx, y, tz);
+            const bName = readName(tx, y, tz);
             if (bName === null) continue;
             if (distinctSampledNames.size < 3) distinctSampledNames.add(bName);
             if (!isNotableBlock(bName)) continue;
@@ -1248,7 +1238,7 @@ function selfStatusSummaryObservation(
             const isSource = isFluid &&
               readFluidLevel(readRaw(candidate.x, candidate.y, candidate.z)) === 0;
             if (sawNonSource && !isSource) continue;
-            if (!isVisible(readCachedName, eye, candidate)) continue;
+            if (!isVisible(readName, eye, candidate, readProperties)) continue;
             notableNearest.push({ ...candidate, name: bName, isSource });
             if (!isFluid || isSource) break;
             sawNonSource = true;

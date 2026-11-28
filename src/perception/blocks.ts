@@ -89,6 +89,27 @@ const NON_OPAQUE_OCCLUSION_BLOCKS: ReadonlySet<string> = new Set([
   "redstone_wire",
 ]);
 
+type BlockProperties = Readonly<Record<string, unknown>>;
+
+const PARTIAL_VOLUME_BLOCKS: ReadonlySet<string> = new Set([
+  "chest",
+  "trapped_chest",
+  "ender_chest",
+  "enchanting_table",
+  "lectern",
+  "anvil",
+  "chipped_anvil",
+  "damaged_anvil",
+  "hopper",
+  "brewing_stand",
+  "cauldron",
+  "bell",
+  "daylight_detector",
+  "composter",
+  "grindstone",
+  "stonecutter",
+]);
+
 const FACE_NORMALS: ReadonlyArray<readonly [number, number, number]> = [
   [1, 0, 0],
   [-1, 0, 0],
@@ -101,9 +122,14 @@ const FACE_NORMALS: ReadonlyArray<readonly [number, number, number]> = [
 /**
  * Returns true when a block occludes physical line of sight (solid opaque
  * terrain, rock, ores, wood, etc.). Non-opaque air, fluids, foliage, glass,
- * torches, and thin attachments let sight pass through.
+ * torches, and thin attachments let sight pass through. A property reader
+ * enables partial-volume handling for block sight without changing name-only
+ * callers.
  */
-export function isOpaqueOcclusionBlock(name: string): boolean {
+export function isOpaqueOcclusionBlock(
+  name: string,
+  readProperties?: () => BlockProperties | null
+): boolean {
   if (NON_OPAQUE_OCCLUSION_BLOCKS.has(name)) return false;
   if (name === "tinted_glass") return true;
   if (
@@ -122,7 +148,31 @@ export function isOpaqueOcclusionBlock(name: string): boolean {
   ) {
     return false;
   }
+  if (readProperties !== undefined) {
+    // Partial blocks can expose a voxel face without a full shape raycast.
+    if (name.endsWith("_stairs") || name.endsWith("_bed") || PARTIAL_VOLUME_BLOCKS.has(name)) {
+      return false;
+    }
+    if (hasOpenBlockState(name)) {
+      return readOpenBlockState(readProperties()) !== true;
+    }
+    if (name.endsWith("_slab")) {
+      const type = readProperties()?.type;
+      return type !== "bottom" && type !== "top";
+    }
+  }
   return true;
+}
+
+function hasOpenBlockState(name: string): boolean {
+  return name.endsWith("_door") || name.endsWith("_trapdoor") || name.endsWith("_fence_gate");
+}
+
+export function readOpenBlockState(properties: BlockProperties | null | undefined): boolean | null {
+  const open = properties?.open;
+  if (open === true || open === "true") return true;
+  if (open === false || open === "false") return false;
+  return null;
 }
 
 const CROP_MAX_AGE: Readonly<Record<string, number>> = Object.freeze({
@@ -154,9 +204,8 @@ function nonNegativeIntProperty(
 }
 
 /**
- * Formats a concise block label with observable growth or moisture state for
- * crops and farmland so summaries expose maturity facts directly without
- * fabricating values when properties are unavailable.
+ * Formats a concise block label with known state. Missing or unrecognized
+ * properties leave the label unchanged.
  */
 export function formatBlockLabelWithState(
   name: string,
@@ -183,6 +232,18 @@ export function formatBlockLabelWithState(
       return `${name}(falling,level=${level})`;
     }
   }
+  if (hasOpenBlockState(name)) {
+    const open = readOpenBlockState(properties);
+    if (open !== null) return `${name}(${open ? "open" : "closed"})`;
+  }
+  if (name.endsWith("_slab")) {
+    const type = properties?.type;
+    if (type === "bottom" || type === "top" || type === "double") return `${name}(${type})`;
+  }
+  if (name.endsWith("_stairs")) {
+    const half = properties?.half;
+    if (half === "top" || half === "bottom") return `${name}(${half})`;
+  }
   return name;
 }
 
@@ -192,12 +253,15 @@ export function hasStateLabelAnnotation(name: string): boolean {
     name === "farmland" ||
     name === "water" ||
     name === "lava" ||
-    CROP_MAX_AGE[name] !== undefined
+    CROP_MAX_AGE[name] !== undefined ||
+    hasOpenBlockState(name) ||
+    name.endsWith("_slab") ||
+    name.endsWith("_stairs")
   );
 }
 
 function rayClearToBlock(
-  readName: (x: number, y: number, z: number) => string | null,
+  isOccludedAt: (x: number, y: number, z: number) => boolean,
   eye: { readonly x: number; readonly y: number; readonly z: number },
   targetPoint: { readonly x: number; readonly y: number; readonly z: number },
   targetBlock: MinecraftBlockPosition
@@ -237,13 +301,8 @@ function rayClearToBlock(
     if (vx === targetBlock.x && vy === targetBlock.y && vz === targetBlock.z) {
       return true;
     }
-    if (vx !== startX || vy !== startY || vz !== startZ) {
-      const name = readName(vx, vy, vz);
-      // Unloaded or opaque blocks fail closed: never see through solid rock
-      // or unverified chunks.
-      if (name === null || isOpaqueOcclusionBlock(name)) {
-        return false;
-      }
+    if ((vx !== startX || vy !== startY || vz !== startZ) && isOccludedAt(vx, vy, vz)) {
+      return false;
     }
     const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
     if (nextT > 1) return true;
@@ -278,7 +337,8 @@ const FACE_SAMPLE_OFFSETS: ReadonlyArray<readonly [number, number]> = [
 export function isBlockVisuallyObserved(
   readName: (x: number, y: number, z: number) => string | null,
   eye: { readonly x: number; readonly y: number; readonly z: number },
-  target: MinecraftBlockPosition
+  target: MinecraftBlockPosition,
+  readProperties?: (x: number, y: number, z: number) => BlockProperties | null
 ): boolean {
   if (
     Math.floor(eye.x) === target.x &&
@@ -287,6 +347,13 @@ export function isBlockVisuallyObserved(
   ) {
     return true;
   }
+  const isOccludedAt = (x: number, y: number, z: number): boolean => {
+    const name = readName(x, y, z);
+    return name === null || isOpaqueOcclusionBlock(
+      name,
+      readProperties === undefined ? undefined : () => readProperties(x, y, z)
+    );
+  };
   const exposedFaces: Array<{
     readonly nx: number;
     readonly ny: number;
@@ -294,8 +361,7 @@ export function isBlockVisuallyObserved(
     readonly distSq: number;
   }> = [];
   for (const [nx, ny, nz] of FACE_NORMALS) {
-    const neighbor = readName(target.x + nx, target.y + ny, target.z + nz);
-    if (neighbor === null || isOpaqueOcclusionBlock(neighbor)) continue;
+    if (isOccludedAt(target.x + nx, target.y + ny, target.z + nz)) continue;
     const fx = target.x + 0.5 + nx * 0.48;
     const fy = target.y + 0.5 + ny * 0.48;
     const fz = target.z + 0.5 + nz * 0.48;
@@ -312,7 +378,7 @@ export function isBlockVisuallyObserved(
           : face.ny !== 0
             ? { x: target.x + u, y: target.y + 0.5 + face.ny * 0.48, z: target.z + w }
             : { x: target.x + u, y: target.y + w, z: target.z + 0.5 + face.nz * 0.48 };
-      if (rayClearToBlock(readName, eye, point, target)) {
+      if (rayClearToBlock(isOccludedAt, eye, point, target)) {
         return true;
       }
     }
