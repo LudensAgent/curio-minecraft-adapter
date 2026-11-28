@@ -136,7 +136,7 @@ test("self.status_summary distinguishes a passable adjacent foot cell, a step, a
       feet: ["oak_door", { open: true, half: "lower" }],
       head: ["oak_door", { open: "true", half: "upper" }],
       floor: "water",
-      adjacent: "E(1,63,0):water",
+      adjacent: "E(1,64,0):open_passage(oak_door(open)), E(1,63,0):water",
     },
     {
       feet: ["oak_door", { open: false, half: "lower" }],
@@ -146,18 +146,18 @@ test("self.status_summary distinguishes a passable adjacent foot cell, a step, a
     {
       feet: ["oak_door", { open: true, half: "lower" }],
       head: ["oak_door", { half: "upper" }],
-      adjacent: "E(1,65,0):low_ceiling(oak_door)",
+      adjacent: "E(1,64,0):open_passage(oak_door(open)), E(1,65,0):low_ceiling(oak_door)",
     },
     {
       feet: ["oak_fence_gate", { open: "true" }],
       head: ["air"],
       floor: "stone",
-      adjacent: undefined,
+      adjacent: "E(1,64,0):open_passage(oak_fence_gate(open))",
     },
     {
       feet: ["oak_fence_gate", { open: true }],
       head: ["stone"],
-      adjacent: "E(1,65,0):low_ceiling(stone)",
+      adjacent: "E(1,64,0):open_passage(oak_fence_gate(open)), E(1,65,0):low_ceiling(stone)",
     },
     { feet: ["red_carpet"], head: ["air"], adjacent: undefined },
     { feet: ["oak_pressure_plate"], head: ["air"], adjacent: undefined },
@@ -228,7 +228,8 @@ test("self.status_summary checks block and fluid visibility against the loaded s
     const value = adapter.captureSnapshot().observations.find(({ key }) => key === "self.status_summary")?.value;
     assert.ok(value?.type === "string");
     if (label === undefined) {
-      assert.ok(!value.value.includes("nearby_blocks="), value.value);
+      const nearbyBlocks = value.value.match(/nearby_blocks=\[([^\]]*)\]/)?.[1];
+      assert.ok(!nearbyBlocks?.includes("@(2,65,0)"), value.value);
     } else {
       assert.ok(value.value.includes(label), value.value);
     }

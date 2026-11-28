@@ -164,6 +164,11 @@ export function isOpaqueOcclusionBlock(
   return true;
 }
 
+/** Whether the block has a 1.5-block collision height when closed or solid. */
+export function isTallBarrierBlock(name: string): boolean {
+  return name.endsWith("_fence") || name.endsWith("_fence_gate") || name.endsWith("_wall");
+}
+
 function hasOpenBlockState(name: string): boolean {
   return name.endsWith("_door") || name.endsWith("_trapdoor") || name.endsWith("_fence_gate");
 }

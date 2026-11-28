@@ -655,7 +655,9 @@ export function observeEntities(
   const preview = entities.slice(0, 8).map((entity) => {
     const label = entity.type === "item" && entity.itemName ? `item(${entity.itemName})` : entity.name;
     const { x, y, z } = entity.position;
-    return `${label}#${entity.entityId} ${entity.distance.toFixed(1)}m @(${Math.floor(x)},${Math.floor(y)},${Math.floor(z)})`;
+    const leashedTo = stringValue(snapshot, `entity.${entity.entityId}.leashed_to`);
+    const leashTag = leashedTo === null ? "" : `(leashed_to=${leashedTo})`;
+    return `${label}#${entity.entityId}${leashTag} ${entity.distance.toFixed(1)}m @(${Math.floor(x)},${Math.floor(y)},${Math.floor(z)})`;
   });
   if (entities.length > preview.length) preview.push(`+${entities.length - preview.length} more`);
   const summary = `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` +

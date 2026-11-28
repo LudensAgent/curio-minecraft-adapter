@@ -19,6 +19,7 @@ import {
   isBlockVisuallyObserved,
   isEntityOccludedByTerrain,
   isOpaqueOcclusionBlock,
+  isTallBarrierBlock,
   readOpenBlockState,
 } from "./blocks.ts";
 
@@ -221,6 +222,8 @@ export interface CaptureMinecraftSnapshotInput {
   readonly observedGameVersion: string | null;
   readonly configuredGameVersion: string;
   readonly selfEntityId: number | null;
+  /** Owner-tracked leash links from leashed entity id to holder entity id. */
+  readonly leashHolders?: ReadonlyMap<number, number>;
   /**
    * Owner-tracked sustained shield guard posture when connected:
    * `true` = raised/blocking, `false` = lowered, `null` = unconfirmed after a failed release,
@@ -892,11 +895,27 @@ function formatWorldDaylightSummary(
   return summary;
 }
 
+function trackedEntityOf(entities: unknown, id: number): Record<string, unknown> | null {
+  if (!isRecord(entities)) return null;
+  const indexed = recordOf(entities[id]);
+  if (indexed !== null && indexed.isValid !== false) return indexed;
+  return Object.values(entities).find((entry): entry is Record<string, unknown> =>
+    isRecord(entry) && entry.id === id && entry.isValid !== false
+  ) ?? null;
+}
+
+function leashHolderLabel(holderEntityId: number, selfEntityId: number | null, botEntities: unknown): string {
+  if (selfEntityId !== null && holderEntityId === selfEntityId) return "self";
+  const name = trackedEntityOf(botEntities, holderEntityId)?.name;
+  return name === "leash_knot" || name === "leash_hitch" ? "fence" : `entity#${holderEntityId}`;
+}
+
 function selfStatusSummaryObservation(
   bot: MinecraftSnapshotBotView,
   entity: Record<string, unknown> | null,
   position: MinecraftVec3 | null,
   observedAt: number,
+  { selfEntityId, leashHolders }: Pick<CaptureMinecraftSnapshotInput, "selfEntityId" | "leashHolders">,
   targetBlock?: MinecraftObservation,
   includeNotableBlocks = true,
   observedNotables?: ObservedNotableBlock[],
@@ -931,6 +950,27 @@ function selfStatusSummaryObservation(
     if (armor.length > 0) parts.push(`armor=[${armor.join(",")}]`);
   }
   parts.push(...formatWorldDaylightSummary(readObservedWorldDaylight(bot), dimension));
+  if (selfEntityId !== null && leashHolders !== undefined) {
+    const heldIds = [...leashHolders]
+      .filter(([id, holderId]) => holderId === selfEntityId && Number.isInteger(id) && id > 0)
+      .map(([id]) => id)
+      .sort((left, right) => left - right);
+    if (heldIds.length > 0) {
+      const entries = heldIds.slice(0, 6).map((id) => {
+        const target = trackedEntityOf(bot.entities, id);
+        const label = nonEmptyStringOrNull(target?.name) ?? nonEmptyStringOrNull(target?.type) ?? "entity";
+        const targetPosition = vec3OrNull(target?.position);
+        if (targetPosition === null) return `${label}#${id}`;
+        const { x, y, z } = targetPosition;
+        const coords = `${label}#${id}@(${Math.round(x)},${Math.round(y)},${Math.round(z)})`;
+        if (position === null) return coords;
+        const distance = Math.hypot(x - position.x, y - position.y, z - position.z);
+        return `${coords} ${distance.toFixed(1)}m`;
+      });
+      if (heldIds.length > entries.length) entries.push(`+${heldIds.length - entries.length} more`);
+      parts.push(`leashed=[${entries.join(", ")}]`);
+    }
+  }
   const inWater = typeof entity?.isInWater === "boolean" ? entity.isInWater : null;
   const inLava = typeof entity?.isInLava === "boolean" ? entity.isInLava : null;
   const onGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
@@ -1044,7 +1084,9 @@ function selfStatusSummaryObservation(
         readProperties(x, by, z)?.type === "bottom" &&
         isAirLike(headName) && isAirLike(readName(x, by + 2, z));
       const countsAsWall = isSolidLike(feetName) && !atFloorLevel && !bottomSlabStep;
-      return { label, x, z, feetName, headName, openUpperDoor, atFloorLevel, countsAsWall };
+      return {
+        label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel, countsAsWall,
+      };
     });
     const solidWallCount = neighbors.filter(({ countsAsWall }) => countsAsWall).length;
     if (inWaterObserved || solidWallCount >= 2) {
@@ -1114,16 +1156,19 @@ function selfStatusSummaryObservation(
       }
     } else {
       const adjacent: string[] = [];
-      for (const { label, x, z, feetName, headName, openUpperDoor, atFloorLevel } of neighbors) {
+      for (const { label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel } of neighbors) {
         if (!atFloorLevel && feetName !== null && isSolidLike(feetName)) {
           const display = readAnnotatedLabel(feetName, x, by, z);
           const stepUpTop = readName(x, by + 2, z);
-          if (isAirLike(headName) && isAirLike(stepUpTop)) {
+          if (!isTallBarrierBlock(feetName) && isAirLike(headName) && isAirLike(stepUpTop)) {
             adjacent.push(`${label}(${x},${by},${z}):step_up(${display})`);
           } else {
             adjacent.push(`${label}(${x},${by},${z}):wall(${display})`);
           }
         } else if (atFloorLevel) {
+          if (openDoorOrGate && feetName !== null) {
+            adjacent.push(`${label}(${x},${by},${z}):open_passage(${readAnnotatedLabel(feetName, x, by, z)})`);
+          }
           if (!openUpperDoor && isSolidLike(headName)) {
             adjacent.push(`${label}(${x},${by + 1},${z}):low_ceiling(${headName})`);
           }
@@ -1167,6 +1212,8 @@ function selfStatusSummaryObservation(
         name.endsWith("_stem") ||
         name.endsWith("_ore") ||
         name.endsWith("_bed") ||
+        name.endsWith("_fence_gate") ||
+        name.endsWith("_door") ||
         name === "respawn_anchor" ||
         name === "crafting_table" ||
         name === "furnace" ||
@@ -1651,7 +1698,8 @@ function collectEntities(
 
 function entityObservations(
   sample: EntitySample,
-  observedAt: number
+  observedAt: number,
+  leashedTo: string | null
 ): readonly MinecraftObservation[] {
   const keyPrefix = `entity.${sample.id}`;
   const subject: MinecraftObservationSubject = { kind: "entity", entityId: String(sample.id) };
@@ -1707,6 +1755,16 @@ function entityObservations(
       observedAt
     ),
   ];
+  if (leashedTo !== null) {
+    observations.push(observation({
+      key: `${keyPrefix}.leashed_to`,
+      subject,
+      propertyName: "entity.leashed_to",
+      origin: leashedTo === "self" ? "touch_or_interaction" : "current_view",
+      method: "protocol.attach_entity",
+      value: { type: "string", value: leashedTo },
+    }, observedAt));
+  }
   const category = sample.entity.kind;
   if (category === "Hostile mobs" || category === "Passive mobs") {
     observations.push(observation({
@@ -2416,6 +2474,8 @@ export function captureMinecraftSnapshot(
   }
 
   const entity = selfEntityView(bot);
+  const selfEntityId = input.selfEntityId ?? selfEntityIdOf(bot);
+  const { leashHolders } = input;
   const position = entity === null ? null : vec3OrNull(entity.position);
   const eyeHeight = entity === null ? null : finiteNumberOrNull(entity.eyeHeight);
   observations.push(selfVec3("self.position", "self.position", entity?.position, "bot.entity.position", observedAt));
@@ -2541,6 +2601,7 @@ export function captureMinecraftSnapshot(
       entity,
       position,
       observedAt,
+      { selfEntityId, leashHolders },
       targetBlockObs,
       includeNotableBlocks,
       observedNotables,
@@ -2616,12 +2677,11 @@ export function captureMinecraftSnapshot(
   // Reserve the entity count, nearby summary, cursor and body-block samples
   // appended after entities so the whole snapshot stays under MAX_OBSERVATIONS.
   const entityBudget = Math.max(0, MAX_OBSERVATIONS - observations.length - 6);
-  const entities = collectEntities(
-    bot.entities,
-    position,
-    input.selfEntityId ?? selfEntityIdOf(bot),
-    radius
-  );
+  const leashedToOf = (id: number): string | null => {
+    const holderId = leashHolders?.get(id);
+    return holderId === undefined ? null : leashHolderLabel(holderId, selfEntityId, bot.entities);
+  };
+  const entities = collectEntities(bot.entities, position, selfEntityId, radius);
   const vehicleId =
     isRecord(bot.vehicle) && isFiniteNumber(bot.vehicle.id)
       ? Math.trunc(bot.vehicle.id)
@@ -2645,6 +2705,8 @@ export function captureMinecraftSnapshot(
           }
           return entities.samples.filter((sample) => {
             if (vehicleId !== null && sample.id === vehicleId) return true;
+            // A lead held by the player establishes direct contact through occlusion.
+            if (selfEntityId !== null && leashHolders?.get(sample.id) === selfEntityId) return true;
             const height = finiteNumberOrNull(sample.entity.height);
             return !isEntityOccludedByTerrain(
               readBlockName,
@@ -2658,7 +2720,7 @@ export function captureMinecraftSnapshot(
   let observedEntities = 0;
   let remainingEntityBudget = entityBudget;
   for (const sample of samples.slice(0, maxEntities)) {
-    const facts = entityObservations(sample, observedAt);
+    const facts = entityObservations(sample, observedAt, leashedToOf(sample.id));
     if (facts.length > remainingEntityBudget) break;
     observations.push(...facts);
     remainingEntityBudget -= facts.length;
@@ -2676,7 +2738,9 @@ export function captureMinecraftSnapshot(
             "entity");
       const rel =
         position === null ? "" : relativeBearingTag(position, sample.position);
-      return `${label} id=${sample.id} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+      const leashedTo = leashedToOf(sample.id);
+      const leashTag = leashedTo === null ? "" : `(leashed_to=${leashedTo})`;
+      return `${label} id=${sample.id}${leashTag} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m${rel.length > 0 ? ` ${rel}` : ""}`;
     });
     const nearbyText =
       nearbyParts.length === 0
