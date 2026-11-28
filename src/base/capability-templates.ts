@@ -3501,7 +3501,7 @@ export function createCapabilityTemplates(
         "stops immediately on the first blocker, out-of-reach cell, missing item/tool, timeout, or cancellation",
       ],
       inputConstraints: {
-        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, sneak?, expectedBlock?, tool? } (omit support/face on place to auto-select any visible adjacent solid face; omit expectedBlock on mine/use_item unless strict block-type guarding is required)",
+        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, sneak?, expectedBlock?, tool? } (omit support/face on place to auto-select any visible adjacent solid face; set sneak:true on place to ledge-bridge onto the side face of the block beneath your feet; omit expectedBlock on mine/use_item unless strict block-type guarding is required)",
         maxDurationMs: "optional integer 500–60000 ms (default 20000)",
       },
       effects: [

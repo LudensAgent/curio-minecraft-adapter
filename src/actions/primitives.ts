@@ -3232,12 +3232,49 @@ export async function executePlaceCell(
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
   const { bot } = execution;
   const eye = selfEyePosition(bot);
-  const feet = request.sneak === true && typeof bot.look === "function" &&
+  const selfFeet = typeof bot.look === "function" &&
     typeof bot.setControlState === "function" && isRecord(bot.entity) && bot.entity.onGround === true
     ? selfPosition(bot) : null;
-  const ledgeFloor = feet !== null && position.y === Math.floor(feet.y) - 1 &&
-    Math.abs(position.x - Math.floor(feet.x)) + Math.abs(position.z - Math.floor(feet.z)) === 1
-    ? { x: Math.floor(feet.x), y: position.y, z: Math.floor(feet.z) } : null;
+  const standingLedgeFloor = selfFeet !== null && position.y === Math.floor(selfFeet.y) - 1 &&
+    Math.abs(position.x - Math.floor(selfFeet.x)) + Math.abs(position.z - Math.floor(selfFeet.z)) === 1
+    ? { x: Math.floor(selfFeet.x), y: position.y, z: Math.floor(selfFeet.z) } : null;
+  const ledgeFloor = request.sneak === true ? standingLedgeFloor : null;
+  const ledgeClearance = 0.04;
+  const ledgeVisibility = (
+    point: Point3D,
+    supportCell: MinecraftBlockPosition,
+    faceName: MinecraftBlockFace
+  ): PlaceFaceVisibility => {
+    // A projected eye can be inside a wall. The normal raycast skips its origin cell.
+    const origin = { x: Math.floor(point.x), y: Math.floor(point.y), z: Math.floor(point.z) };
+    const read = readBlock(bot, origin);
+    if (read.status === "observed" && isSolid(read.block)) {
+      return { visible: false, reason: "occluded", occluder: { ...origin, name: blockNameOf(read.block) ?? "solid_block" } };
+    }
+    return checkPlaceFaceVisibility(bot, point, supportCell, faceName, position);
+  };
+  const canSneakLedgeBridge = (
+    eyePoint: Point3D,
+    supportCell: MinecraftBlockPosition,
+    faceName: MinecraftBlockFace
+  ): boolean => {
+    if (
+      request.sneak === true ||
+      standingLedgeFloor === null ||
+      cellKey(supportCell) !== cellKey(standingLedgeFloor)
+    ) {
+      return false;
+    }
+    const vec = FACE_VECTORS[faceName];
+    if (vec.y !== 0) return false;
+    const lipEye = {
+      x: vec.x === 0 ? eyePoint.x : supportCell.x + 0.5 + (0.5 + ledgeClearance) * vec.x,
+      y: eyePoint.y,
+      z: vec.z === 0 ? eyePoint.z : supportCell.z + 0.5 + (0.5 + ledgeClearance) * vec.z,
+    };
+    return ledgeVisibility(lipEye, supportCell, faceName).visible;
+  };
+  const LEDGE_BRIDGE_HINT = "; pass sneak=true to ledge-bridge over your standing block edge";
   const describeFaceAwayGeometry = (
     eyePoint: Point3D,
     supportCell: MinecraftBlockPosition,
@@ -3291,8 +3328,11 @@ export async function executePlaceCell(
           if (vis.visible) {
             visibleValid.push(entry);
           } else if (vis.reason === "face_away") {
+            const bridgeNote = canSneakLedgeBridge(eye, candidate, faceName)
+              ? LEDGE_BRIDGE_HINT
+              : "";
             hiddenValid.push(
-              `${entry} [${describeFaceAwayGeometry(eye, candidate, faceName)}]`
+              `${entry} [${describeFaceAwayGeometry(eye, candidate, faceName)}${bridgeNote}]`
             );
           } else {
             hiddenValid.push(
@@ -3452,16 +3492,6 @@ export async function executePlaceCell(
       `the body at ${feetLabel} overlaps target (${cellKey(position)}) (horizontal bbox ±0.30, height 1.80); step outside (${cellKey(position)}) or use block.pillar to jump-place beneath your feet`
     );
   }
-  const ledgeClearance = 0.04;
-  const ledgeVisibility = (point: Point3D): PlaceFaceVisibility => {
-    // A projected eye can be inside a wall. The normal raycast skips its origin cell.
-    const origin = { x: Math.floor(point.x), y: Math.floor(point.y), z: Math.floor(point.z) };
-    const read = readBlock(bot, origin);
-    if (read.status === "observed" && isSolid(read.block)) {
-      return { visible: false, reason: "occluded", occluder: { ...origin, name: blockNameOf(read.block) ?? "solid_block" } };
-    }
-    return checkPlaceFaceVisibility(bot, point, support, face, position);
-  };
   let edgeToFace = false;
   if (eye !== null) {
     let visibility = checkPlaceFaceVisibility(bot, eye, support, face, position);
@@ -3474,14 +3504,17 @@ export async function executePlaceCell(
         y: eye.y,
         z: faceVector.z === 0 ? eye.z : support.z + 0.5 + (0.5 + ledgeClearance) * faceVector.z,
       };
-      visibility = ledgeVisibility(lipEye);
+      visibility = ledgeVisibility(lipEye, support, face);
       edgeToFace = visibility.visible;
     }
     if (!visibility.visible) {
       if (visibility.reason === "face_away") {
+        const bridgeNote = canSneakLedgeBridge(eye, support, face)
+          ? LEDGE_BRIDGE_HINT
+          : "";
         reject(
           "support_face_not_visible",
-          `support (${cellKey(support)}) face ${face} faces away from your eyes: ${describeFaceAwayGeometry(eye, support, face)}${solidSupportsHint()}`
+          `support (${cellKey(support)}) face ${face} faces away from your eyes: ${describeFaceAwayGeometry(eye, support, face)}${bridgeNote}${solidSupportsHint()}`
         );
       }
       reject(
@@ -3551,7 +3584,7 @@ export async function executePlaceCell(
       const overhang = x * dx + z * dz - 0.5;
       const lateral = Math.abs(x * dz - z * dx);
       const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
-      const visibility = ledgeVisibility(eye);
+      const visibility = ledgeVisibility(eye, support, face);
       const occluder = !visibility.visible && visibility.reason === "occluded" ? visibility.occluder : null;
       return {
         safe: grounded && feet.y >= minY && lateral <= 0.35 && overhang <= 0.28 && occluder === null,

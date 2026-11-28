@@ -673,7 +673,30 @@ test("place_cell enforces vanilla visible-face physics: rejects hidden underside
     });
     assert.equal(blocked.status, "rejected");
     assert.equal(blocked.stopReason, "support_face_not_visible");
+    assert.match(blocked.summary, /pass sneak=true to ledge-bridge over your standing block edge/);
     assert.equal(methods(bot).includes("placeBlock"), false);
+
+    // Auto-support omission also surfaces the ledge-bridge hint when the projected lip eye is clear.
+    const autoBlocked = await adapter.actions.placeCell({
+      position: { x: 1, y: 63, z: 0 },
+      item: "stone",
+    });
+    assert.equal(autoBlocked.status, "rejected");
+    assert.equal(autoBlocked.stopReason, "support_face_not_visible");
+    assert.match(autoBlocked.summary, /pass sneak=true to ledge-bridge over your standing block edge/);
+
+    // When a wall occupies the projected lip eye at (1,65,0), do NOT claim sneak=true can ledge-bridge.
+    bot.setBlock(block("cobblestone", { x: 1, y: 65, z: 0 }));
+    const wallBlocked = await adapter.actions.placeCell({
+      position: { x: 1, y: 63, z: 0 },
+      item: "stone",
+      support: { x: 0, y: 63, z: 0 },
+      face: "east",
+    });
+    assert.equal(wallBlocked.status, "rejected");
+    assert.equal(wallBlocked.stopReason, "support_face_not_visible");
+    assert.doesNotMatch(wallBlocked.summary, /pass sneak=true to ledge-bridge/);
+    bot.setBlock(block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }));
 
     // Leaning/sneaking past x=1.0 exposes the east face of (0,63,0) naturally.
     bot.entity.position = { x: 1.15, y: 64, z: 0.5 };
