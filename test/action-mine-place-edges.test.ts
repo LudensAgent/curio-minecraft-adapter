@@ -588,3 +588,57 @@ test("pillar_step reports the highest observed feet position and nearby ceiling 
   );
   assert.equal(methods(bot).includes("placeBlock"), false);
 });
+
+test("pillar_step holds sneak when pillaring off interactive supports so placement does not open station GUIs", async (t) => {
+  const feet = { x: 77, y: 68, z: -241 };
+  const support = { x: 77, y: 67, z: -241 };
+  const stance = { x: 77.5, y: 68, z: -240.5 };
+
+  for (const row of [
+    { label: "crafting_table acquires and releases sneak during placement", supportBlock: "crafting_table", expectSneak: true },
+    { label: "furnace acquires and releases sneak during placement", supportBlock: "furnace", expectSneak: true },
+    { label: "stone does not hold sneak during placement", supportBlock: "stone", expectSneak: false },
+  ] as const) {
+    await t.test(row.label, async (t) => {
+      const transport = createActionTransport({
+        position: stance,
+        blocks: [
+          block(row.supportBlock, support),
+          block("air", feet, { boundingBox: "empty" }),
+          block("air", { ...feet, y: 70 }, { boundingBox: "empty" }),
+        ],
+        items: [{ name: "dirt", count: 4, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      const setControlState = bot.setControlState.bind(bot);
+      bot.setControlState = (control, pressed) => {
+        setControlState(control, pressed);
+        if (control === "jump") {
+          bot.entity.onGround = !pressed;
+          const landedY = bot.getBlock(feet)?.name === "dirt" ? 69 : 68;
+          bot.setPosition(stance.x, pressed ? 69.15 : landedY, stance.z);
+        }
+      };
+      const place = bot.placeBlock.bind(bot);
+      let sneakDuringPlace: boolean | null = null;
+      bot.placeBlock = async (reference, face) => {
+        sneakDuringPlace = Boolean(bot.getControlState("sneak"));
+        if (row.expectSneak && !sneakDuringPlace) {
+          throw new Error("Server refused to place dirt at (77, 68, -241): the block is still air");
+        }
+        return place(reference, face);
+      };
+
+      assert.ok(adapter.actions.pillarStep);
+      const result = await adapter.actions.pillarStep({ item: "dirt", inventorySlot: 36 });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(sneakDuringPlace, row.expectSneak);
+      assert.equal(Boolean(bot.getControlState("sneak")), false);
+      assert.equal(Boolean(bot.getControlState("jump")), false);
+    });
+  }
+});

@@ -772,6 +772,12 @@ test("interact empty_hand_unavailable hints passing held item only for hand-agno
         'all main inventory and hotbar slots are occupied; the held item cannot be stored (interacting with lever does not require an empty hand; pass item="wheat" instead of emptyHand=true to activate it while keeping your held item)',
     },
     {
+      label: "white_bed includes pass item=wheat hint",
+      targetBlock: "white_bed",
+      expectedSummary:
+        'all main inventory and hotbar slots are occupied; the held item cannot be stored (interacting with white_bed does not require an empty hand; pass item="wheat" instead of emptyHand=true to activate it while keeping your held item)',
+    },
+    {
       label: "iron_door omits hand-agnostic hint (redstone only)",
       targetBlock: "iron_door",
       expectedSummary:

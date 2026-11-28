@@ -184,7 +184,7 @@ const HAND_AGNOSTIC_INTERACT_BLOCKS: ReadonlySet<string> = new Set([
 ]);
 
 const HAND_AGNOSTIC_INTERACT_SUFFIXES = [
-  "_door", "_trapdoor", "_fence_gate", "_button",
+  "_door", "_trapdoor", "_fence_gate", "_button", "_bed",
 ] as const;
 
 const REDSTONE_ONLY_DOOR_BLOCKS: ReadonlySet<string> = new Set([
@@ -4494,7 +4494,8 @@ export async function executePillarStep(
       }, execution.signal);
       execution.checkContext();
       ensureNotAborted(execution);
-      const lease = execution.acquireControls(["jump"]);
+      const interactiveSupport = isInteractivePlaceSupport(blockNameOf(supportNow.block));
+      const lease = execution.acquireControls(interactiveSupport ? ["jump", "sneak"] : ["jump"]);
       try {
         const jumpDeadline = Math.min(execution.deadline, execution.now() + 850);
         let apexReached = false;
