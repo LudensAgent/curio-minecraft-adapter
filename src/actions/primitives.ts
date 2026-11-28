@@ -5195,7 +5195,8 @@ async function prepareHeldItem(
   itemName: string | null,
   inventorySlot: number | undefined,
   unconfirmedStopReason?: string,
-  emptyHandFullHint?: (heldItemName: string | null) => string | undefined
+  emptyHandFullHint?: (heldItemName: string | null) => string | undefined,
+  missingItemHint = ""
 ): Promise<
   | {
       readonly kind: "ready";
@@ -5309,11 +5310,11 @@ async function prepareHeldItem(
       .filter((item) => item.name === itemName)
       .map(itemSlotOf)
       .filter((slot) => slot !== null);
-    if (matchingSlots.length === 0) return "";
-    const omitSlot =
-      reason === "inventory_slot_mismatch" || reason === "inventory_slot_empty"
-        ? `; omit inventorySlot to use any matching ${itemName} if one is held or the match is unambiguous`
-        : "";
+    const slotMismatchOrEmpty = reason === "inventory_slot_mismatch" || reason === "inventory_slot_empty";
+    if (matchingSlots.length === 0) return slotMismatchOrEmpty ? missingItemHint : "";
+    const omitSlot = slotMismatchOrEmpty
+      ? `; omit inventorySlot to use any matching ${itemName} if one is held or the match is unambiguous`
+      : "";
     return ` (matching stacks in slots: ${matchingSlots.join(", ")}${omitSlot})`;
   };
 
@@ -5328,7 +5329,7 @@ async function prepareHeldItem(
     }
     target = found.item;
   } else if (!items.some((item) => item.name === itemName)) {
-    reject("missing_item", `the inventory does not contain ${itemName}`);
+    reject("missing_item", `the inventory does not contain ${itemName}${missingItemHint}`);
   }
 
   const read = handReadback(bot);
@@ -6391,6 +6392,7 @@ export async function executeUseItem(
   let block: unknown = null;
   let blockPosition: MinecraftBlockPosition | null = null;
   let cropTarget: { position: MinecraftBlockPosition; block: unknown } | null = null;
+  let missingItemHint: string | undefined;
   let targetKey = "self";
   let fluidInteraction:
     | {
@@ -6570,6 +6572,9 @@ export async function executeUseItem(
       }
     }
     targetKey = cellKey(position);
+    if (isHandAgnosticInteractBlock(name) && isHandAgnosticInteractBlock(request.item)) {
+      missingItemHint = ` (item.use uses a held inventory item; to activate the placed ${name} at (${targetKey}), use interact with emptyHand: true or a held item)`;
+    }
   }
   const activateItem = bot.activateItem?.bind(bot);
   const deactivateItem = bot.deactivateItem?.bind(bot);
@@ -6599,7 +6604,7 @@ export async function executeUseItem(
       : null;
   execution.markStarted();
   execution.checkContext();
-  const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
+  const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot, undefined, undefined, missingItemHint);
   if (prepared.kind === "outcome") return prepared.outcome;
   const heldDurabilityBefore = readHeldDurability(bot);
 

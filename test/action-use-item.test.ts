@@ -101,6 +101,56 @@ test("use_item rejects a missing or mismatched item without choosing another", a
   });
 });
 
+test("use_item explains placed block interaction only for a relevant missing item", async (t) => {
+  const cases = [
+    { target: "white_bed", item: "white_bed", hint: true },
+    { target: "white_bed", item: "white_bed", slot: 36, reason: "inventory_slot_empty", hint: true },
+    {
+      target: "white_bed", item: "white_bed", slot: 36, reason: "inventory_slot_mismatch", hint: true,
+      items: [{ slot: 36, name: "cobblestone", count: 4 }],
+    },
+    { target: "oak_fence_gate", item: "oak_fence_gate", hint: true },
+    { target: "red_bed", item: "white_bed", hint: true },
+    { target: "lever", item: "lever", hint: true },
+    { target: "white_bed", item: "flint_and_steel", hint: false },
+    { target: "water", item: "bucket", hint: false },
+    { target: null, item: "white_bed", hint: false },
+    { target: "iron_door", item: "iron_door", hint: false },
+  ];
+
+  for (const { target, item, slot, hint, items = [], reason = "missing_item" } of cases) {
+    await t.test(`${item} on ${target ?? "self"}, slot ${slot ?? "unspecified"}: ${reason}`, async (t) => {
+      const transport = useTransport({
+        blocks: target === null ? [] : [block(target, DOOR)],
+        items,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const result = await adapter.actions.useItem({
+        item,
+        inventorySlot: slot,
+        target: target === null ? { kind: "self" } : { kind: "block", position: DOOR },
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, reason, result.summary);
+      if (hint) {
+        const prefix = reason === "missing_item" ? `the inventory does not contain ${item}` : `cannot use ${item}: ${reason}`;
+        assert.ok(result.summary.startsWith(prefix), result.summary);
+        assert.match(result.summary, /item\.use uses a held inventory item/);
+        assert.ok(result.summary.includes(`placed ${target} at (1,64,0)`), result.summary);
+        assert.match(result.summary, /interact with emptyHand: true or a held item/);
+      } else {
+        assert.equal(result.summary, `the inventory does not contain ${item}`);
+      }
+      assert.equal(result.sdkOutcome, "not_invoked");
+      assert.deepEqual(methods(bot).filter((name) =>
+        ["activateBlock", "activateItem", "equip", "clickWindow"].includes(name)
+      ), []);
+    });
+  }
+});
+
 test("use_item on self reports the observed resource change", async () => {
   const transport = useTransport();
   const adapter = createActionAdapter(transport);
