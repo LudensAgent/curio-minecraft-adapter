@@ -2838,25 +2838,34 @@ export function createMinecraftNavigation(
       const head = vec(x, y + 1, z);
       if (![floor, foot, head].every(cell => blocks.has(formatCell(cell)))) return null;
       if ((supports(feet, floor) || supports(feet, foot)) && standingClear(feet)) return true;
-      // A slab or projecting support may admit fractional feet in the same arrival cell.
+      // A slab, projecting support, or recessed full surface (e.g. farmland/soul_sand) may admit fractional feet.
       const raisedSurface = [floor, foot].some(cell => blocks.get(formatCell(cell))!.shape.supportFaces.some(face =>
         cell.y + face.top > feet.y && cell.y + face.top < feet.y + 1 && intersectsFootprint(feet, cell, face)
       ));
-      return raisedSurface ? null : false;
+      const floorBlock = blocks.get(formatCell(floor))!;
+      const recessedSurface = !floorBlock.liquid && floorBlock.shape.supportFaces.some(face => {
+        const top = floor.y + face.top;
+        return top < feet.y && top >= feet.y - FEET_CELL_SURFACE_TOLERANCE - 1e-6 &&
+          intersectsFootprint(feet, floor, face) && standingClear(vec(feet.x, top, feet.z));
+      });
+      return raisedSurface || recessedSurface ? null : false;
     }
 
     const hasTargetObservations = [...blocks.keys(), ...unresolvedShapes.keys()].some(key => targetCells.has(key));
 
-    function diagnose(reportUnobserved: boolean, requireComplete: boolean) {
-      const floor = floors[0]!;
-      const missing = [...bodyCells, floor].find(cell => !blocks.has(formatCell(cell)));
+    function diagnose(reportUnobserved: boolean, requireComplete: boolean, centered = false) {
+      const activeStance = centered ? vec(tx + 0.5, stance.y, tz + 0.5) : stance;
+      const activeFloors = centered ? [vec(tx, ty - 1, tz)] : floors;
+      const activeBodyCells = centered ? bodyCells.filter(cell => cell.x === tx && cell.z === tz) : bodyCells;
+      const floor = activeFloors.find(cell => cell.x === tx && cell.z === tz) ?? activeFloors[0]!;
+      const missing = [...activeBodyCells, floor].find(cell => !blocks.has(formatCell(cell)));
       if (requireComplete && missing !== undefined) return null;
       const verticalTolerance = requireComplete ? (targetKind === "feet" ? 0.05 : 0.01) : 0;
-      const blocked = bodyCells.find(cell => obstructs(stance, cell, verticalTolerance));
+      const blocked = activeBodyCells.find(cell => obstructs(activeStance, cell, verticalTolerance));
       if (blocked !== undefined) {
         const name = blocks.get(formatCell(blocked))!.name;
         if (blocked.x !== tx || blocked.z !== tz) {
-          return `TARGET_FEET_WALL_OVERLAP: feet (${round2(stance.x)},${round2(stance.y)},${round2(stance.z)}) overlaps ${name} at ${formatCell(blocked)}; cell (${tx},${ty},${tz}) is open — use target.kind="cell" or feet (${tx + 0.5},${ty},${tz + 0.5})`;
+          return `TARGET_FEET_WALL_OVERLAP: feet (${round2(activeStance.x)},${round2(activeStance.y)},${round2(activeStance.z)}) overlaps ${name} at ${formatCell(blocked)}; cell (${tx},${ty},${tz}) is open — use target.kind="cell" or feet (${tx + 0.5},${ty},${tz + 0.5})`;
         }
         if (blocked.y !== ty) {
           return `TARGET_HEADROOM_BLOCKED: ${formatCell(blocked)} is blocked by ${name}; standing feet at (${tx},${ty},${tz}) require 2 air cells`;
@@ -2867,8 +2876,8 @@ export function createMinecraftNavigation(
         }
         return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${name}; standing feet require air at (${tx},${ty},${tz}) and (${tx},${ty + 1},${tz}) with solid support at (${tx},${ty - 1},${tz})`;
       }
-      const supportCells = [...floors, ...bodyCells.filter(cell => cell.y === ty)];
-      if (supportCells.every(cell => blocks.has(formatCell(cell)) && !supports(stance, cell, verticalTolerance))) {
+      const supportCells = [...activeFloors, ...activeBodyCells.filter(cell => cell.y === ty)];
+      if (supportCells.every(cell => blocks.has(formatCell(cell)) && !supports(activeStance, cell, verticalTolerance))) {
         return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${blocks.get(formatCell(floor))!.name}; no solid floor beneath target feet (${tx},${ty},${tz})`;
       }
       if (reportUnobserved && missing !== undefined) {
@@ -2895,10 +2904,7 @@ export function createMinecraftNavigation(
       }
       if (targetKind === "feet" && arrival !== undefined && arrival.radius >= FEET_CELL_ALIGNMENT_RADIUS &&
           Number.isInteger(stance.x) && Number.isInteger(stance.z)) {
-        const blocker = diagnose(false, false);
-        if (blocker?.startsWith("TARGET_FEET_WALL_OVERLAP:") || blocker?.startsWith("TARGET_NO_SUPPORT:")) {
-          return surfaceAt(vec(tx + 0.5, stance.y, tz + 0.5), verticalRange);
-        }
+        return surfaceAt(vec(tx + 0.5, stance.y, tz + 0.5), verticalRange);
       }
       return undefined;
     }
@@ -2983,7 +2989,9 @@ export function createMinecraftNavigation(
     if (!precheck || !completeVolume) return null;
     // A fractional feet target can still stand at `target.position` when its cell center fell outside radius.
     if (target.kind === "feet" && nominalIndex < 0 && evidence.diagnose(false, true) === null) return null;
-    const detail = evidence.diagnose(false, false);
+    const cellAlignedFeet = target.kind === "feet" && arrival.radius >= FEET_CELL_ALIGNMENT_RADIUS &&
+      Number.isInteger(reference.x) && Number.isInteger(reference.z);
+    const detail = evidence.diagnose(false, false, cellAlignedFeet);
     const radiusDetail = `no standable cell within arrival radius ${arrival.radius}`;
     return { blocker: detail === null ? radiusDetail : `${detail}; ${radiusDetail}` };
   }

@@ -28,6 +28,7 @@ import {
 import { FLUID_BLOCKS } from "../capabilities/observe.ts";
 import {
   FEET_CELL_SURFACE_TOLERANCE,
+  feetCellY,
   isSubCellDropGeometry,
   MAX_FENCE_DISMOUNT_DROP,
   MAX_WALK_STEP_HEIGHT,
@@ -237,7 +238,7 @@ function routeTargetDistance(
   if (arrival.kind === "near" && arrival.coordinates === "cell") {
     return Math.hypot(
       Math.floor(point.x) - Math.floor(target.x),
-      goalMetric === "horizontal" ? 0 : Math.floor(point.y) - Math.floor(target.y),
+      goalMetric === "horizontal" ? 0 : feetCellY(point.y) - feetCellY(target.y),
       Math.floor(point.z) - Math.floor(target.z)
     );
   }

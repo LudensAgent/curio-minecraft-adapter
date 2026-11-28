@@ -87,7 +87,7 @@ export const MAX_FENCE_DISMOUNT_DROP = 1.5 + FEET_CELL_SURFACE_TOLERANCE;
 export function needsCellSurfaceMatch(
   feet: MinecraftNavigationVec3, target: MinecraftNavigationVec3, radius: number
 ): boolean {
-  if (feet.y - Math.floor(feet.y) <= FEET_CELL_SURFACE_TOLERANCE) return false;
+  if (Math.abs(feet.y - feetCellY(feet.y)) <= FEET_CELL_SURFACE_TOLERANCE) return false;
   const height = Math.abs(feet.y - target.y);
   if (radius < 1) return height > FEET_CELL_SURFACE_TOLERANCE;
   return Math.hypot(Math.floor(feet.x) - Math.floor(target.x), height,
@@ -188,8 +188,8 @@ export function sameCell(
 }
 
 /**
- * Arrival distance in source semantics: coordinates are floored before the
- * horizontal metric; `3d` also floors the vertical delta.
+ * Arrival distance in source semantics: horizontal coordinates are floored;
+ * `3d` compares standing feet cell Y (`feetCellY`) so recessed floors stay in their cell.
  */
 export function arrivalDistance(
   requested: MinecraftNavigationVec3,
@@ -204,7 +204,7 @@ export function arrivalDistance(
     ? horizontal
     : Math.hypot(
         horizontal,
-        Math.floor(measured.y) - Math.floor(requested.y)
+        feetCellY(measured.y) - feetCellY(requested.y)
       );
 }
 

@@ -240,26 +240,27 @@ test("travel uses the searched surface for a target outside live sampling range"
 });
 
 test("a far surface search cannot complete from the position measured before it", async (t) => {
-  const moved = point(-1.5, 64.9375, 0.5);
+  const moved = point(-1.5, 65.5, 0.5);
   const original = point(35, 65);
+  const slab = { type: "bottom", waterlogged: "false" } as const;
   const controller = new AbortController();
   const searchedTargets: MinecraftNavigationVec3[] = [];
-  const { navigation } = await terrain(t, point(0.5, 64.9375, 0.5), [
-    blockStateObservation(point(-2, 64), "farmland"),
-    blockStateObservation(point(0, 64), "farmland"),
-    blockStateObservation(point(35, 64), "farmland"),
+  const { navigation } = await terrain(t, point(0.5, 65.5, 0.5), [
+    blockStateObservation(point(-2, 65), "oak_slab", slab),
+    blockStateObservation(point(0, 65), "oak_slab", slab),
+    blockStateObservation(point(35, 65), "oak_slab", slab),
   ], { minX: -3, maxX: 37, minZ: -2, maxZ: 2, floorY: 64 }, (body, target) => {
     searchedTargets.push(target);
     if (searchedTargets.length === 1) body.setPosition(moved);
     else controller.abort();
   });
   const result = await navigation.travelTo({
-    delegationId: "moved-during-search", target: { kind: "feet", position: original },
+    delegationId: "moved-during-search", target: { kind: "cell", position: original },
     arrival: { kind: "near", radius: 35 }, signal: controller.signal,
     budget: { maxSearchRuns: 2 },
   });
   assert.equal(result.status, "CANCELLED", result.summary);
-  assert.deepEqual(searchedTargets, [original, point(35.5, 64.9375, 0.5)]);
+  assert.deepEqual(searchedTargets, [point(35.5, 65, 0.5), point(35.5, 65.5, 0.5)]);
   assert.deepEqual(result.lastPosition, moved);
   assert.equal(result.segments.length, 0);
 });
@@ -418,6 +419,133 @@ test("settled in-column drift before a recessed-surface walk verifies via planne
         /stale_walk_window|could not be verified: UNSUPPORTED/
       );
       assert.equal(result.budget.used.searchRuns, 1);
+    });
+  }
+});
+
+test("integer feet near targets resolve recessed surfaces next to full blocks or water and diagnose unstandable cells", async (t) => {
+  const cases = [
+    {
+      label: "default feet arrival onto farmland adjacent to grass_block arrives at 64.9375",
+      blocks: [
+        blockStateObservation(point(2, 64, 0), "farmland"),
+        blockStateObservation(point(2, 65, 0), "wheat", { age: "0" }),
+      ],
+      target: point(2, 65, 0),
+      arrival: undefined,
+      arrives: true,
+      expectedPos: point(2.5, 64.9375, 0.5),
+    },
+    {
+      label: "near radius 0.5 feet onto farmland adjacent to water and grass_block arrives at 64.9375",
+      blocks: [
+        blockStateObservation(point(1, 64, 0), "water", { level: "0" }),
+        blockStateObservation(point(2, 64, 0), "farmland"),
+        blockStateObservation(point(2, 64, -1), "grass_block"),
+      ],
+      target: point(2, 65, 0),
+      arrival: { kind: "near", radius: 0.5, metric: "3d" } as const,
+      arrives: true,
+      expectedPos: point(2.5, 64.9375, 0.5),
+    },
+    {
+      label: "near radius 0.5 feet onto soul_sand adjacent to grass_block arrives at 64.875",
+      blocks: [blockStateObservation(point(2, 64, 0), "soul_sand")],
+      target: point(2, 65, 0),
+      arrival: { kind: "near", radius: 0.5, metric: "3d" } as const,
+      arrives: true,
+      expectedPos: point(2.5, 64.875, 0.5),
+    },
+    {
+      label: "near radius 1 feet on water surrounded only by farmland arrives on adjacent farmland",
+      blocks: [
+        blockStateObservation(point(2, 64, 0), "water", { level: "0" }),
+        blockStateObservation(point(1, 64, 0), "farmland"),
+        blockStateObservation(point(3, 64, 0), "farmland"),
+        blockStateObservation(point(2, 64, -1), "farmland"),
+        blockStateObservation(point(2, 64, 1), "farmland"),
+      ],
+      target: point(2, 65, 0),
+      arrival: { kind: "near", radius: 1, metric: "3d" } as const,
+      arrives: true,
+      expectedPos: point(1.5, 64.9375, 0.5),
+    },
+    {
+      label: "near radius 1 cell on water surrounded only by farmland arrives on adjacent farmland",
+      targetKind: "cell" as const,
+      blocks: [
+        blockStateObservation(point(2, 64, 0), "water", { level: "0" }),
+        blockStateObservation(point(1, 64, 0), "farmland"),
+        blockStateObservation(point(3, 64, 0), "farmland"),
+        blockStateObservation(point(2, 64, -1), "farmland"),
+        blockStateObservation(point(2, 64, 1), "farmland"),
+      ],
+      target: point(2, 65, 0),
+      arrival: { kind: "near", radius: 1, metric: "3d" } as const,
+      arrives: true,
+      expectedPos: point(1.5, 64.9375, 0.5),
+    },
+    {
+      label: "negative: near radius 0.5 feet on water next to grass_block rejects with TARGET_NO_SUPPORT naming water",
+      blocks: [
+        blockStateObservation(point(2, 64, 0), "water", { level: "0" }),
+        blockStateObservation(point(1, 64, 0), "grass_block"),
+      ],
+      target: point(2, 65, 0),
+      arrival: { kind: "near", radius: 0.5, metric: "3d" } as const,
+      arrives: false,
+      detailPattern: /TARGET_NO_SUPPORT: \(2,64,0\) is water.*no standable cell within arrival radius 0\.5/,
+    },
+    {
+      label: "negative: near radius 0.5 feet on farmland occupied by stone rejects with TARGET_OCCUPIED",
+      blocks: [
+        blockStateObservation(point(2, 64, 0), "farmland"),
+        blockStateObservation(point(2, 65, 0), "stone"),
+      ],
+      target: point(2, 65, 0),
+      arrival: { kind: "near", radius: 0.5, metric: "3d" } as const,
+      arrives: false,
+      detailPattern: /TARGET_OCCUPIED:.*stone.*no standable cell within arrival radius 0\.5/,
+    },
+    {
+      label: "negative: near radius 1 feet on water surrounded by blocked farmland rejects before search",
+      blocks: [
+        blockStateObservation(point(2, 64, 0), "water", { level: "0" }),
+        blockStateObservation(point(1, 64, 0), "farmland"),
+        blockStateObservation(point(1, 65, 0), "stone"),
+        blockStateObservation(point(3, 64, 0), "farmland"),
+        blockStateObservation(point(3, 65, 0), "stone"),
+        blockStateObservation(point(2, 64, -1), "farmland"),
+        blockStateObservation(point(2, 65, -1), "stone"),
+        blockStateObservation(point(2, 64, 1), "farmland"),
+        blockStateObservation(point(2, 65, 1), "stone"),
+      ],
+      target: point(2, 65, 0),
+      arrival: { kind: "near", radius: 1, metric: "3d" } as const,
+      arrives: false,
+      detailPattern: /TARGET_NO_SUPPORT: \(2,64,0\) is water.*no standable cell within arrival radius 1/,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const { navigation } = await terrain(t, point(0.5, 65, 0.5), row.blocks, {
+        minX: -1, maxX: 4, minZ: -2, maxZ: 2, floorY: 64,
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.label,
+        target: { kind: "targetKind" in row ? row.targetKind : "feet", position: row.target },
+        ...(row.arrival === undefined ? {} : { arrival: row.arrival }),
+        allowedModes: ["walk", "jump"],
+      });
+      assert.equal(result.status === "ARRIVED", row.arrives, result.summary);
+      if (row.arrives) {
+        assert.deepEqual(result.lastPosition, row.expectedPos);
+      } else {
+        assert.equal(result.status, "NO_PATH", result.summary);
+        assert.equal(result.budget.used.searchRuns, 0);
+        assert.match(result.summary, row.detailPattern);
+      }
     });
   }
 });
