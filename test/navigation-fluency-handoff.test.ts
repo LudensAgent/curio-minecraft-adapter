@@ -443,6 +443,48 @@ test("operation port rejects a third caller while a single-slot handoff is waiti
   }
 });
 
+test("travel reports near_end only at a qualifying measured waypoint", async (t) => {
+  const harness = await createNavigationHarness();
+  t.after(() => harness.dispose());
+  await harness.observe(flatWorldObservations({ minX: -1, maxX: 25, minZ: -1, maxZ: 1, floorY: 63, airTop: 66 }));
+
+  for (const [distance, milestones] of [
+    [5, []],
+    [7, []],
+    [8, [["near_end", 0.5, 4]]],
+    [10, [["near_end", 0.5, 5]]],
+    [24, [["near_end", 0.75, 6]]],
+  ] as const) {
+    await t.test(`${distance}-block walk`, async () => {
+      const body = createFakeBody({
+        // Each walk window runs out of time after one measured waypoint.
+        walk: async ({ waypoints }) => {
+          body.setPosition(waypoints[0]!);
+          return {
+            ...makeReceipt(`walk-${body.calls.walkWaypoints}`, "partial"),
+            actionType: "walk_waypoints",
+            stopReason: "time_limit",
+            waypointProgress: { reached: 1, total: waypoints.length },
+          };
+        },
+      });
+      const navigation = createMinecraftNavigation({ body, spatial: harness.memory, now: () => NAVIGATION_NOW });
+      const updates: MinecraftNavigationProgressUpdate[] = [];
+      const result = await navigation.travelTo({
+        delegationId: `walk-${distance}`,
+        target: { kind: "feet", position: { x: distance + 0.5, y: 64, z: 0.5 } },
+        arrival: { kind: "exact" },
+        onProgress: (update) => updates.push(update),
+      });
+      assert.equal(result.status, "ARRIVED", result.summary);
+      assert.deepEqual(
+        updates.map(({ stage, fraction, remainingDistance }) => [stage, fraction, remainingDistance]),
+        milestones
+      );
+    });
+  }
+});
+
 test("navigation emits progress-based near_end once and resolves elevated reach-block targets in 3D", async () => {
   const harness = await createNavigationHarness();
   try {

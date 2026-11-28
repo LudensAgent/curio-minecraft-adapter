@@ -33,12 +33,12 @@ test("entity.observe filters only currently observed entities and preserves dist
     id, name, type, isValid: true, position: { x, y: 64, z },
   });
   const transport = createActionTransport({
-    blocks: [64, 65, 66].flatMap((y) => [0, 1, 2, 3, 4, 5].flatMap((x) =>
+    blocks: [64, 65, 66].flatMap((y) => [-1, 0, 1, 2, 3, 4, 5].flatMap((x) =>
       [0, 1, 2].map((z) => block(x === 3 ? "stone" : "air", { x, y, z })))),
     entities: [
       entity(10, "hostile", "zombie", 2.5, 0.5),
       entity(7, "animal", "cow", 0.5, 2.5),
-      entity(3, "player", "player", 1.5, 0.5),
+      entity(3, "player", "player", -0.5, 0.5),
       entity(20, "other", "item", 1.5, 1.5),
       entity(24, "projectile", "arrow", 2.5, 2.5),
       entity(60, "hostile", "zombie", 5.5, 0.5),
@@ -64,18 +64,22 @@ test("entity.observe filters only currently observed entities and preserves dist
     assert.equal(observe.validateInputs?.(invalid).ok, false);
     assert.equal(capabilities.observeEntities(invalid as never).stopReason, "invalid_input");
   }
-  for (const [inputs, ids, truncated] of [
+  for (const [inputs, ids, truncated, summary] of [
     [{}, [3, 20, 7, 10, 24], false],
-    [{ filterType: "all", limit: 3 }, [3, 20, 7], true],
+    [{ filterType: "all", limit: 3 }, [3, 20, 7], true,
+      "Returned 3 of 5 matching entities from 5 observed (loaded entities within 32m, line-of-sight filter excludes observed terrain occlusion)" +
+      ": [player#3 1.0m @(-1,64,0), item(flint)#20 1.4m @(1,64,1), cow#7 2.0m @(0,64,2)]"],
     [{ filterType: "hostile" }, [10], false],
     [{ filterType: "passive" }, [7], false],
     [{ filterType: "player" }, [3], false],
     [{ filterType: "item" }, [20], false],
     [{ filterType: "other" }, [24], false],
     [{ nameContains: "OMb", maxDistance: 2 }, [10], false],
-    [{ nameContains: "zombie", maxDistance: 1.9 }, [], false],
+    [{ nameContains: "zombie", maxDistance: 1.9 }, [], false,
+      "Returned 0 of 0 matching entities from 5 observed (loaded entities within 16m, line-of-sight filter excludes observed terrain occlusion)"],
   ] as const) {
-    const { output } = await request(inputs);
+    const { output, receipt } = await request(inputs);
+    if (summary !== undefined) assert.equal(receipt.summary, summary, JSON.stringify(inputs));
     assert.ok(isRecord(output) && Array.isArray(output.entities));
     assert.equal(output.status, "completed");
     assert.equal(output.dimension, "overworld");
@@ -138,7 +142,10 @@ test("entity.observe samples the requested range before applying distance and ty
   }
 });
 
-for (const count of [128, 129]) {
+for (const [count, limit, samplingNote, overflow] of [
+  [128, 8, "", ""],
+  [129, 10, ". Snapshot entity cap 128 reached", ", +2 more"],
+] as const) {
   test(`entity.observe reports pre-filter truncation accurately for ${count} loaded entities`, async (t) => {
     const transport = createActionTransport({
       blocks: [0, 1, 2].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
@@ -150,12 +157,16 @@ for (const count of [128, 129]) {
     t.after(() => adapter.shutdown());
     const bot = await startActionAdapter(adapter, transport);
     bot.inventory.slots.push(null); // Inventory truncation alone must not report an entity cap.
-    const result = createMinecraftCapabilities({ body: adapter }).observeEntities({ filterType: "passive" });
+    const capabilities = createMinecraftCapabilities({ body: adapter });
+    const result = capabilities.observeEntities({ filterType: "passive" });
     assert.deepEqual(result.entities, []);
     assert.equal(result.totalObserved, 128);
     assert.equal(result.truncated, false);
-    if (count > 128) assert.match(result.summary, /snapshot entity cap 128 reached/i);
-    else assert.doesNotMatch(result.summary, /cap.*reached/i);
+    const scope = ` (loaded entities within 32m, line-of-sight filter excludes observed terrain occlusion)${samplingNote}`;
+    assert.equal(result.summary, `Returned 0 of 0 matching entities from 128 observed${scope}`);
+    const items = capabilities.observeEntities({ filterType: "item", limit });
+    const preview = [100, 101, 102, 103, 104, 105, 106, 107].map((id) => `item#${id} 2.0m @(2,64,0)`).join(", ");
+    assert.equal(items.summary, `Returned ${limit} of 128 matching entities from 128 observed${scope}: [${preview}${overflow}]`);
   });
 }
 

@@ -652,9 +652,16 @@ export function observeEntities(
       ? `. Snapshot entity cap ${entityCap} reached`
       : `. Snapshot sampled ${observed.length} of ${totalInRadius} entities before filtering`;
   }
+  const preview = entities.slice(0, 8).map((entity) => {
+    const label = entity.type === "item" && entity.itemName ? `item(${entity.itemName})` : entity.name;
+    const { x, y, z } = entity.position;
+    return `${label}#${entity.entityId} ${entity.distance.toFixed(1)}m @(${Math.floor(x)},${Math.floor(y)},${Math.floor(z)})`;
+  });
+  if (entities.length > preview.length) preview.push(`+${entities.length - preview.length} more`);
+  const summary = `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` +
+    ` (loaded entities within ${snapshotRadius}m, line-of-sight filter excludes observed terrain occlusion)${samplingNote}`;
   return { ...capabilityResultBase(context, { ...capture, status: "completed", stopReason: null,
-    summary: `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` +
-      ` (loaded entities within ${snapshotRadius}m, line-of-sight filter excludes observed terrain occlusion)${samplingNote}` }),
+    summary: preview.length === 0 ? summary : `${summary}: [${preview.join(", ")}]` }),
     playerPosition: feetOf(snapshot), dimension: snapshot.dimension === "unknown" ? null : snapshot.dimension,
     totalObserved: observed.length, truncated: matches.length > entities.length, entities };
 }

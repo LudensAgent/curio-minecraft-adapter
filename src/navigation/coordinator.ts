@@ -432,7 +432,7 @@ function formatStopDetail(
   stopReason: string,
   state: RunState,
   used: MinecraftNavigationUsage,
-  taskKind: MinecraftNavigationTaskKind
+  intent: FrozenTravelIntent | FrozenExploreIntent
 ): string {
   if (
     status === "ARRIVED" ||
@@ -447,7 +447,7 @@ function formatStopDetail(
       ? budgetStopDetail(stopReason, state.limits, used)
       : null;
   const isTravelMaxSearchEdges =
-    taskKind === "travel" &&
+    intent.kind === "travel" &&
     status === "BUDGET_EXHAUSTED" &&
     stopReason === "maxSearchEdges";
   const rawLastStopDetail =
@@ -459,14 +459,19 @@ function formatStopDetail(
     rawLastStopDetail !== null &&
     /(?:^|;\s*)(?:TARGET_|BLOCKED:)/.test(rawLastStopDetail);
   const edgeExhaustionNote =
+    isTravelMaxSearchEdges && intent.editAuthorization?.dig === true
+      ? ". With dig: true, edits can open more 3D route branches through rock. " +
+        "Options include following observed corridors without dig authorization or using intermediate waypoints ~8-12 blocks apart."
+      : "";
+  const waypointNote =
     isTravelMaxSearchEdges && !hasTargetOrBlockedDetail
       ? `no route found within ${state.limits.maxSearchEdges} search edges (target may be behind a barrier, cliff, or unobserved gap; try a closer intermediate waypoint)`
       : null;
   const lastDetail =
-    edgeExhaustionNote !== null
+    waypointNote !== null
       ? rawLastStopDetail !== null && rawLastStopDetail.length > 0
-        ? truncateDetail(`${rawLastStopDetail}; ${edgeExhaustionNote}`)
-        : edgeExhaustionNote
+        ? truncateDetail(`${rawLastStopDetail}; ${waypointNote}`)
+        : waypointNote
       : rawLastStopDetail;
   const detail =
     budgetDetail !== null
@@ -482,7 +487,7 @@ function formatStopDetail(
   const latticeTip = detail.includes("start-relative horizontal lattice")
     ? " (use arrival: { kind: \"near\", radius: 1 } for non-grid targets)"
     : "";
-  return `; detail=${detail}${latticeTip}`;
+  return `; detail=${detail}${latticeTip}${edgeExhaustionNote}`;
 }
 
 class NavigationStop extends Error {
@@ -2905,7 +2910,7 @@ export function createMinecraftNavigation(
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
-        let detail = formatStopDetail(status, stopReason, state, used, "travel");
+        let detail = formatStopDetail(status, stopReason, state, used, intent);
         if (
           intent.editAuthorization === null &&
           (status === "NO_PATH" ||
@@ -2990,7 +2995,7 @@ export function createMinecraftNavigation(
       status === "FAILED" || status === "UNAVAILABLE" || status === "BUSY",
       completed
     );
-    let detail = formatStopDetail(status, stopReason, state, used, "explore");
+    let detail = formatStopDetail(status, stopReason, state, used, intent);
     if (
       status === "BLOCKED" &&
       (stopReason === "no_path_geometry" || stopReason === "blocked") &&
@@ -3284,10 +3289,10 @@ export function createMinecraftNavigation(
       total = intent.distance;
       label = `explore_toward ${intent.direction}`;
     }
-    if (remaining <= 0.5 || total <= 0.5) return;
+    if (remaining <= 0.5 || total < 8) return;
     const fraction = Math.max(0, Math.min(0.99, (total - remaining) / total));
-    const nearByFraction = fraction >= 0.55;
-    const nearByDistance = total > 4 && remaining <= 4.5;
+    const nearByFraction = fraction >= 0.75;
+    const nearByDistance = fraction >= 0.5 && remaining <= 5;
     if (!nearByFraction && !nearByDistance) return;
     state.nearEndEmitted = true;
     const pct = Math.round(fraction * 100);

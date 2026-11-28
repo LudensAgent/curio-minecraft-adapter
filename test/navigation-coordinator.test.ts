@@ -2280,7 +2280,7 @@ test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and 
   }
 });
 
-test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves the edge count, target occupancy and edit authorization hint", async () => {
+test("travelTo preserves target occupancy and reports edge exhaustion for the authorized edits", async (t) => {
   const harness = await createNavigationHarness();
   try {
     await harness.observe([
@@ -2294,25 +2294,38 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) preserves the edge count, targe
       }),
       blockStateObservation({ x: 36, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
     ]);
-    const body = createFakeBody({
-      position: { x: 0.5, y: 64, z: 0.5 },
-      solid: (x, y, z) => y === 63 || (x === 36 && y === 64 && z === 0),
-    });
-    const navigation = createMinecraftNavigation({
-      body,
-      spatial: harness.memory,
-      now: () => NAVIGATION_NOW,
-    });
-    const result = await navigation.travelTo({
-      delegationId: "travel-budget-target-diag",
-      target: { kind: "cell", position: { x: 36, y: 64, z: 0 } },
-      arrival: { kind: "exact" },
-      budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
-    });
-    assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
-    assert.match(result.summary, /searchEdges=/);
-    assert.match(result.summary, /TARGET_OCCUPIED: target cell \(36,64,0\) is occupied by stone; to stand on top of \(36,64,0\), target \(36,65,0\)/);
-    assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), result.summary);
+    for (const [label, editAuthorization] of [
+      ["no edits", undefined],
+      ["placement only", { dig: false, place: true, placeItem: "cobblestone", maxEdits: 1 }],
+      ["digging", { dig: true, maxEdits: 1 }],
+    ] as const) {
+      await t.test(label, async () => {
+        const body = createFakeBody({
+          position: { x: 0.5, y: 64, z: 0.5 },
+          solid: (x, y, z) => y === 63 || (x === 36 && y === 64 && z === 0),
+        });
+        const navigation = createMinecraftNavigation({ body, spatial: harness.memory, now: () => NAVIGATION_NOW });
+        const result = await navigation.travelTo({
+          delegationId: "travel-budget-target-diag",
+          target: { kind: "cell", position: { x: 36, y: 64, z: 0 } },
+          arrival: { kind: "exact" },
+          budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
+          editAuthorization,
+        });
+        assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+        assert.equal(result.stopReason, "maxSearchEdges", result.summary);
+        assert.match(result.summary, /searchEdges=\d+\/24/);
+        assert.match(result.summary, /TARGET_OCCUPIED: target cell \(36,64,0\) is occupied by stone; to stand on top of \(36,64,0\), target \(36,65,0\)/);
+        if (editAuthorization === undefined) assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), result.summary);
+        if (editAuthorization?.dig) {
+          assert.match(result.summary, /dig: true.*3D.*branch.*rock/);
+          assert.match(result.summary, /observed corridors without dig authorization/);
+          assert.match(result.summary, /waypoints ~8-12 blocks apart/);
+        } else {
+          assert.doesNotMatch(result.summary, /3D.*branch/);
+        }
+      });
+    }
   } finally {
     await harness.dispose();
   }

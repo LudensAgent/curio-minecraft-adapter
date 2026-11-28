@@ -2873,8 +2873,9 @@ test("a completed window without progress advances no checkpoint", async () => {
 test("timed-out walk windows resume only from measured progress within the delegation deadline", async (t) => {
   const start = { x: 0.5, y: 64, z: 0.5 };
   const target = { ...start, x: 30.5 };
-  for (const [label, measuredX, reached, elapsedMs, status] of [
-    ["18 of 30 rolling waypoints", 18.5, 18, 12_000, "ARRIVED"],
+  for (const [label, measuredX, reached, elapsedMs, status, expectedNearEnd] of [
+    ["18 of 30 rolling waypoints", 18.5, 18, 12_000, "ARRIVED", []],
+    ["23 of 30 rolling waypoints", 23.5, 23, 12_000, "ARRIVED", [23.5]],
     ["one checkpoint and 1.5 blocks", 2, 1, 12_000, "ARRIVED"],
     ["two checkpoints before sliding back", 1.9, 2, 12_000, "ARRIVED"],
     ["one checkpoint under 1.5 blocks", 1.9, 1, 12_000, "TIMEOUT"],
@@ -2919,7 +2920,7 @@ test("timed-out walk windows resume only from measured progress within the deleg
         assert.equal(result.segments[1]?.from.x, measuredX);
         assert.deepEqual(result.lastPosition, target);
         assert.equal(result.budget.used.replans, 0);
-        if (reached === 18) assert.deepEqual(nearEnd, [18.5]);
+        if (expectedNearEnd !== undefined) assert.deepEqual(nearEnd, expectedNearEnd);
       } else {
         assert.equal(result.stopReason, "action_timeout");
         assert.equal(result.actions.length, 1);
