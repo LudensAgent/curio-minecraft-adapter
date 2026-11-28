@@ -708,8 +708,8 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
         const secondsLeft = Math.max(1, Math.round((23_000 - t) / 20));
         const eta =
           secondsLeft >= 60
-            ? `~${(secondsLeft / 60).toFixed(1).replace(/\.0$/, "")}m until dawn`
-            : `~${secondsLeft}s until dawn`;
+            ? `~${Math.round(secondsLeft / 60)} real min until dawn`
+            : `~${secondsLeft} real sec until dawn`;
         daylightNote = ` (daylight=night, ${eta})`;
       } else {
         daylightNote = " (daylight=night)";

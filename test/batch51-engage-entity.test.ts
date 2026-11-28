@@ -862,8 +862,9 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
     const capabilities = createMinecraftCapabilities({ body: adapter });
 
     for (const [label, timeOfDay, expected, expectCountdown] of [
-      ["early night", 15_000, "(daylight=night, ~6.7m until dawn)", true],
-      ["late night", 22_300, "(daylight=night, ~35s until dawn)", true],
+      ["early night", 15_000, "(daylight=night, ~7 real min until dawn)", true],
+      ["near 1 min", 21_800, "(daylight=night, ~1 real min until dawn)", true],
+      ["late night", 22_300, "(daylight=night, ~35 real sec until dawn)", true],
       ["midday", 6_000, "(daylight=day)", false],
       ["near dusk", 9_600, "(daylight=day)", false],
       ["dusk", 12_400, "(daylight=dusk)", false],
