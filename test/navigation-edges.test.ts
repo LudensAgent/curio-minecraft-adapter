@@ -5102,3 +5102,86 @@ test("per-search slice timeout maps to search_budget instead of false maxWallTim
     assert.equal(res.segments.length, 3);
   });
 });
+
+test("INC-011: explore pendingFrontier uses 0.45 radius, recovers from 0-transition FOUND, and unexpected_found includes detail", async () => {
+  // Case 1: pendingFrontier uses radius 0.45 and recovers if frontier returns 0-transition FOUND
+  {
+    const spatial = createScriptedSpatial();
+    const seenRadii: number[] = [];
+    let calls = 0;
+    spatial.setProbe(async () =>
+      Object.freeze({
+        frontier: Object.freeze({
+          cell: { x: 1, y: 64, z: 0 },
+          feet: { x: 1.5, y: 64, z: 0.5 },
+          along: 1,
+          lateral: 0,
+          unknownNeighbors: 1,
+        }),
+        scan: Object.freeze({
+          columns: 2,
+          cells: 4,
+          knownBlocked: 0,
+          unknown: 1,
+          stale: 0,
+          unsupported: 0,
+          notResident: 0,
+        }),
+        truncated: false,
+        reason: "frontier_found",
+        preparation: null,
+      })
+    );
+    spatial.setSearch((req) => {
+      calls += 1;
+      if (req.arrival?.kind === "near" && req.arrival.radius !== undefined) {
+        seenRadii.push(req.arrival.radius);
+      }
+      if (calls === 1) {
+        return searchStatus("INSUFFICIENT_EVIDENCE");
+      }
+      if (calls === 2) {
+        return Object.freeze({
+          ...walkRoute(req.body.feet, 0, req.target),
+          transitions: Object.freeze([]),
+          reason: "start geometrically satisfies the target; measured arrival is still required",
+        });
+      }
+      return walkRoute(req.body.feet, 4, req.target);
+    });
+    const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const res = await navigationFor(body, spatial).exploreToward({
+      delegationId: "inc-011-pending-frontier",
+      direction: "E",
+      distance: 4,
+      maxLateral: 1,
+      unknownFrontierPolicy: "probe",
+    });
+    assert.equal(res.status, "STOPPED", res.summary);
+    assert.equal(res.stopReason, "distance_met", res.summary);
+    assert.equal(seenRadii[1], 0.45, `expected pendingFrontier radius 0.45, got ${JSON.stringify(seenRadii)}`);
+  }
+
+  // Case 2: non-frontier 0-transition FOUND while grounded below distance stops with BLOCKED unexpected_found + diagnostic detail
+  {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch((req) =>
+      Object.freeze({
+        ...walkRoute(req.body.feet, 0, req.target),
+        transitions: Object.freeze([]),
+        reason: "start geometrically satisfies the target; measured arrival is still required",
+      })
+    );
+    const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const res = await navigationFor(body, spatial).exploreToward({
+      delegationId: "inc-011-unexpected-found-detail",
+      direction: "E",
+      distance: 4,
+      maxLateral: 1,
+      unknownFrontierPolicy: "probe",
+    });
+    assert.equal(res.status, "BLOCKED", res.summary);
+    assert.equal(res.stopReason, "unexpected_found", res.summary);
+    assert.match(res.summary, /search returned FOUND with 0 transitions.*along=0\/4/, res.summary);
+  }
+});

@@ -111,6 +111,22 @@ import type {
 
 const MAX_SEGMENT_DISTANCE = 8;
 const MAX_WALK_WINDOW_CELLS = 8;
+/**
+ * Explore completion accepts stances within 0.5m of the requested distance, and
+ * corridor/plan caps permit up to +0.5m overshoot. Final-leg search places the
+ * target at `distance + (radius - 0.5)` (cardinal: +0.25 with radius 0.75;
+ * diagonal: +0.5 with radius 1.0 to cover diagonal cell-center lateral offset)
+ * so every accepted goal stance satisfies `along >= distance - 0.5` and no cell
+ * in `[distance - 0.75, distance - 0.5)` can falsely satisfy A* without
+ * satisfying measured explore completion.
+ */
+const EXPLORE_DISTANCE_TOLERANCE = 0.5;
+const EXPLORE_INTERMEDIATE_ARRIVAL_RADIUS = 0.75;
+const EXPLORE_FINAL_CARDINAL_OFFSET = 0.25;
+const EXPLORE_FINAL_CARDINAL_RADIUS = 0.75;
+const EXPLORE_FINAL_DIAGONAL_OFFSET = 0.5;
+const EXPLORE_FINAL_DIAGONAL_RADIUS = 1.0;
+const EXPLORE_FRONTIER_ARRIVAL_RADIUS = 0.45;
 /** Local exact-feet alignment band and its bounded retry count. */
 const EXACT_ALIGNMENT_MIN_DISTANCE = 0.05;
 const EXACT_ALIGNMENT_RADIUS = 1.0;
@@ -1456,7 +1472,10 @@ export function createMinecraftNavigation(
               bearing: corridor.bearing,
               maxLateral: corridor.maxLateral,
               minAlong: currentAlong - backtrackMargin,
-              maxAlong: Math.max(corridor.distance + 0.5, currentAlong + 0.5),
+              maxAlong: Math.max(
+                corridor.distance + EXPLORE_DISTANCE_TOLERANCE,
+                currentAlong + EXPLORE_DISTANCE_TOLERANCE
+              ),
             };
           })();
     const minY = intent.kind === "explore"
@@ -1633,7 +1652,7 @@ export function createMinecraftNavigation(
       }
       // Match the live completion tolerance: a stance at distance - 0.5 is
       // already "distance met", so a plan may end this far past the cap.
-      if (projection.along > intent.distance + 0.5) {
+      if (projection.along > intent.distance + EXPLORE_DISTANCE_TOLERANCE) {
         return "distance_limit";
       }
       if (
@@ -1824,7 +1843,7 @@ export function createMinecraftNavigation(
       // the pre-dispatch guard.
       const projection = project(corridor.origin, corridor.bearing, destination);
       if (projection.lateral > corridor.maxLateral + 0.05) return null;
-      if (projection.along > corridor.distance + 0.5) return null;
+      if (projection.along > corridor.distance + EXPLORE_DISTANCE_TOLERANCE) return null;
       if (
         corridor.maxDescent !== null &&
         corridor.origin.y - destination.y > corridor.maxDescent
@@ -3469,7 +3488,7 @@ export function createMinecraftNavigation(
           throw new NavigationStop("stopped", "ascent_limit");
         }
         if (
-          projection.along >= intent.distance - 0.5 &&
+          projection.along >= intent.distance - EXPLORE_DISTANCE_TOLERANCE &&
           measured.measure.onGround === true
         ) {
           if (intent.stop.kind === "distance") {
@@ -3613,6 +3632,7 @@ export function createMinecraftNavigation(
           readonly arrival: RouteSearchArrival;
           readonly goalMetric: "3d" | "horizontal";
         } | null = null;
+        let usedPendingFrontier = false;
         if (intent.kind === "travel") {
           if (
             !state.feetTargetOffsetChecked &&
@@ -3672,23 +3692,52 @@ export function createMinecraftNavigation(
           if (state.pendingFrontier !== null) {
             searchTarget = state.pendingFrontier;
             state.pendingFrontier = null;
+            usedPendingFrontier = true;
             goalMetric = "3d";
+            searchArrival = {
+              kind: "near",
+              radius: EXPLORE_FRONTIER_ARRIVAL_RADIUS,
+              coordinates: "continuous",
+            };
           } else {
-            const reach = Math.min(
-              intent.distance,
-              Math.max(0, projection.along) + MAX_SEGMENT_DISTANCE
-            );
+            const cardinalBearing = intent.bearing.x === 0 || intent.bearing.z === 0;
+            const finalReach =
+              intent.distance +
+              (cardinalBearing
+                ? EXPLORE_FINAL_CARDINAL_OFFSET
+                : EXPLORE_FINAL_DIAGONAL_OFFSET);
+            const stepReach = Math.max(0, projection.along) + MAX_SEGMENT_DISTANCE;
+            const targetingFinish = stepReach >= intent.distance - 1e-9;
+            const reach = targetingFinish ? finalReach : stepReach;
+            const snapLateralAxis = (coord: number, originCoord: number): number => {
+              const snapped = Math.floor(coord) + 0.5;
+              return Math.abs(snapped - originCoord) <= intent.maxLateral + 1e-9
+                ? snapped
+                : coord;
+            };
             searchTarget = vec(
-              intent.bearing.x === 0 ? feet.x : intent.origin.x + intent.bearing.x * reach,
+              intent.bearing.x === 0
+                ? snapLateralAxis(feet.x, intent.origin.x)
+                : intent.origin.x + intent.bearing.x * reach,
               feet.y,
-              intent.bearing.z === 0 ? feet.z : intent.origin.z + intent.bearing.z * reach
+              intent.bearing.z === 0
+                ? snapLateralAxis(feet.z, intent.origin.z)
+                : intent.origin.z + intent.bearing.z * reach
             );
             // The reach waypoint's Y is an unobserved elevation estimate; use
             // horizontal arrival so slopes and hills terminate on FOUND instead
             // of exhausting the observed map.
             goalMetric = "horizontal";
+            searchArrival = {
+              kind: "near",
+              radius: targetingFinish
+                ? cardinalBearing
+                  ? EXPLORE_FINAL_CARDINAL_RADIUS
+                  : EXPLORE_FINAL_DIAGONAL_RADIUS
+                : EXPLORE_INTERMEDIATE_ARRIVAL_RADIUS,
+              coordinates: "continuous",
+            };
           }
-          searchArrival = { kind: "near", radius: 0.75, coordinates: "continuous" };
         }
 
         assertDispatchAllowed(state, signal);
@@ -3892,6 +3941,26 @@ export function createMinecraftNavigation(
                   ? truncateDetail(`${ascentNote}; ${state.lastStopDetail}`)
                   : ascentNote;
               throw new NavigationStop("blocked", "ascent_limit");
+            }
+            if (search.status === "FOUND") {
+              if (usedPendingFrontier) {
+                state.lastStopDetail = null;
+                continue;
+              }
+              const projection = project(intent.origin, intent.bearing, feet);
+              if (
+                projection.along >= intent.distance - EXPLORE_DISTANCE_TOLERANCE &&
+                measured.measure.onGround !== true
+              ) {
+                state.lastStopDetail =
+                  "target distance reached while not grounded; grounded stance is required to confirm explore arrival";
+                throw new NavigationStop("blocked", "not_grounded");
+              }
+              state.lastStopDetail = truncateDetail(
+                `search returned FOUND with 0 transitions at (${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}) ` +
+                  `along=${round2(projection.along)}/${round2(intent.distance)} target=(${round2(searchTarget.x)},${round2(searchTarget.y)},${round2(searchTarget.z)})`
+              );
+              throw new NavigationStop("blocked", "unexpected_found");
             }
             const failure = await handleExploreNoPath(state, intent, search.status, signal);
             if (failure !== null) {

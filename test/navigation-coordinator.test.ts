@@ -3204,3 +3204,206 @@ test("INC-048: descending travelTo that cannot reach deep target reports deepest
     await harness.dispose();
   }
 });
+
+test("INC-011: explore_toward finish-line alignment avoids dead-zone unknown_boundary across cardinal, diagonal, step-up, wall, and ungrounded cases", async () => {
+  const cases = [
+    {
+      name: "cardinal S 0.62m short of distance (exact live 29.38/30 dead-zone)",
+      origin: { x: 0.5, y: 64, z: -0.88 },
+      start: { x: 0.5, y: 64, z: -0.5 },
+      direction: "S" as const,
+      distance: 1,
+      maxLateral: 1,
+      onGround: true,
+      stepUpZ: null as number | null,
+      wallZ: null as number | null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 0.5,
+      maxAlong: 1.5,
+    },
+    {
+      name: "cardinal E 0.73m short of distance (exact live 47.27/48 dead-zone)",
+      origin: { x: 0.23, y: 64, z: 0.5 },
+      start: { x: 0.5, y: 64, z: 0.5 },
+      direction: "E" as const,
+      distance: 1,
+      maxLateral: 1,
+      onGround: true,
+      stepUpZ: null,
+      wallZ: null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 0.5,
+      maxAlong: 1.5,
+    },
+    {
+      name: "diagonal SE origin (0,0) distance 3 finishes cleanly without dead-zone",
+      origin: { x: 0.0, y: 64, z: 0.0 },
+      start: { x: 0.0, y: 64, z: 0.0 },
+      direction: "SE" as const,
+      distance: 3,
+      maxLateral: 1,
+      onGround: true,
+      stepUpZ: null,
+      wallZ: null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 2.5,
+      maxAlong: 3.5,
+    },
+    {
+      name: "cardinal S 0.62m short with 1-block step up at final cell completes via step transition",
+      origin: { x: 0.5, y: 64, z: -0.88 },
+      start: { x: 0.5, y: 64, z: -0.5 },
+      direction: "S" as const,
+      distance: 1,
+      maxLateral: 1,
+      onGround: true,
+      stepUpZ: 0,
+      wallZ: null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 0.5,
+      maxAlong: 1.5,
+    },
+    {
+      name: "cardinal S 0.62m short with solid wall at final cell reports BLOCKED no_path_geometry (not unknown_boundary)",
+      origin: { x: 0.5, y: 64, z: -0.88 },
+      start: { x: 0.5, y: 64, z: -0.5 },
+      direction: "S" as const,
+      distance: 1,
+      maxLateral: 0,
+      onGround: true,
+      stepUpZ: null,
+      wallZ: 0,
+      expectedStatus: "BLOCKED",
+      expectedReason: "no_path_geometry",
+      minAlong: 0,
+      maxAlong: 0.5,
+    },
+    {
+      name: "cardinal S sub-cell feet (0.5,64,0.05) with origin z=-0.39 finishes cleanly instead of unexpected_found",
+      origin: { x: 0.5, y: 64, z: -0.39 },
+      start: { x: 0.5, y: 64, z: 0.05 },
+      direction: "S" as const,
+      distance: 1,
+      maxLateral: 1,
+      onGround: true,
+      stepUpZ: null,
+      wallZ: null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 0.5,
+      maxAlong: 1.5,
+    },
+    {
+      name: "diagonal SE sub-cell feet (2.01,64,1.49) near finish finishes cleanly instead of unexpected_found",
+      origin: { x: 1.6, y: 64, z: 1.08 },
+      start: { x: 2.01, y: 64, z: 1.49 },
+      direction: "SE" as const,
+      distance: 1.2,
+      maxLateral: 1,
+      onGround: true,
+      stepUpZ: null,
+      wallZ: null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 0.7,
+      maxAlong: 1.7,
+    },
+    {
+      name: "cardinal S off-center narrow maxLateral corridor keeps target in-corridor",
+      origin: { x: 0.2, y: 64, z: -0.88 },
+      start: { x: -0.25, y: 64, z: -0.5 },
+      direction: "S" as const,
+      distance: 1,
+      maxLateral: 0.5,
+      onGround: true,
+      stepUpZ: null,
+      wallZ: null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 0.5,
+      maxAlong: 1.5,
+    },
+    {
+      name: "multi-segment cardinal S distance=10 (> MAX_SEGMENT_DISTANCE) with fractional origin crosses finish cleanly",
+      origin: { x: 0.5, y: 64, z: -4.88 },
+      start: { x: 0.5, y: 64, z: -4.5 },
+      direction: "S" as const,
+      distance: 10,
+      maxLateral: 1,
+      onGround: true,
+      stepUpZ: null,
+      wallZ: null,
+      expectedStatus: "STOPPED",
+      expectedReason: "distance_met",
+      minAlong: 9.5,
+      maxAlong: 10.5,
+    },
+    {
+      name: "not grounded at distance reports BLOCKED not_grounded instead of unknown_boundary or false distance_met",
+      origin: { x: 0.5, y: 64, z: -0.1 },
+      start: { x: 0.5, y: 64, z: 0.5 },
+      direction: "S" as const,
+      distance: 1,
+      maxLateral: 1,
+      onGround: false,
+      stepUpZ: null,
+      wallZ: null,
+      expectedStatus: "BLOCKED",
+      expectedReason: "not_grounded",
+      minAlong: 0.5,
+      maxAlong: 1.5,
+    },
+  ];
+
+  for (const tc of cases) {
+    const harness = await createNavigationHarness();
+    try {
+      const obs: ReturnType<typeof blockStateObservation>[] = [];
+      for (let x = -3; x <= 8; x += 1) {
+        for (let z = -6; z <= 8; z += 1) {
+          const floorY = tc.stepUpZ !== null && z >= tc.stepUpZ ? 64 : 63;
+          for (let y = 63; y <= 67; y += 1) {
+            const isWall = tc.wallZ !== null && z >= tc.wallZ && y >= 64 && y <= 66;
+            const isSolid = y <= floorY || isWall;
+            obs.push(blockStateObservation({ x, y, z }, isSolid ? "stone" : "air"));
+          }
+        }
+      }
+      await harness.observe(obs);
+      const body = createFakeBody({
+        position: tc.start,
+        grounded: tc.onGround,
+        solid: (x, y, z) => {
+          const floorY = tc.stepUpZ !== null && z >= tc.stepUpZ ? 64 : 63;
+          const isWall = tc.wallZ !== null && z >= tc.wallZ && y >= 64 && y <= 66;
+          return y <= floorY || isWall;
+        },
+      });
+      const nav = createMinecraftNavigation({
+        body,
+        spatial: harness.memory,
+        now: () => NAVIGATION_NOW + 10,
+      });
+      const res = await nav.exploreToward({
+        delegationId: `inc-011-${tc.name}`,
+        direction: tc.direction,
+        distance: tc.distance,
+        maxLateral: tc.maxLateral,
+        origin: tc.origin,
+        unknownFrontierPolicy: "probe",
+      });
+      assert.equal(res.status, tc.expectedStatus, `${tc.name}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectedReason, `${tc.name}: ${res.summary}`);
+      assert.ok(
+        res.progress.along >= tc.minAlong - 1e-6 && res.progress.along <= tc.maxAlong + 1e-6,
+        `${tc.name}: expected along in [${tc.minAlong}, ${tc.maxAlong}], got ${res.progress.along} (${res.summary})`
+      );
+    } finally {
+      await harness.dispose();
+    }
+  }
+});
