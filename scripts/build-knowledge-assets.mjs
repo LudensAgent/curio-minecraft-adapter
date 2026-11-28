@@ -124,6 +124,10 @@ const GRASS_SEED_DROPS = `## seeds | 小麦种子的草丛掉落与剪刀规则
 
 const SHEAR_DROPS = `剪刀（\`shears\`）改变 \`*_leaves\`、\`grass\`、\`tall_grass\`、\`fern\`、\`large_fern\`、\`dead_bush\`、\`vine\`、\`seagrass\` 和 \`glow_lichen\` 的破坏掉落规则，掉落物为方块本身或对应的植物物品。其中 \`tall_grass\` 掉落 2 个 \`grass\`，\`large_fern\` 掉落 2 个 \`fern\`。剪刀的掉落规则取代徒手或普通工具下的结果，例如树苗、苹果（\`apple\`）、木棍或小麦种子（\`wheat_seeds\`）。`;
 
+const TOOL_CLASS_SPEED_AND_DURABILITY = `原木（\`*_log\`）、菌柄（\`*_stem\`）、木板（\`*_planks\`）、工作台（\`crafting_table\`）、箱子（\`chest\`）没有最低工具采收等级要求，徒手或手持任意物品破坏均可产生常规掉落物。斧（\`*_axe\`）加速破坏这些木质方块。锹（\`*_shovel\`）加速破坏泥土（\`dirt\`）、草方块（\`grass_block\`）、沙子（\`sand\`）和沙砾（\`gravel\`）。Java 1.20.1 中，无相关附魔或状态效果、站在地面且未在水下时，对应工具的基础速度倍率为木质 \`2\`、石质 \`4\`、铁质 \`6\`、钻石 \`8\`、下界合金 \`9\`、金质 \`12\`。徒手或使用非对应类别的物品破坏上述方块时，基础速度倍率为 \`1\`。以原木（砍树）为例，硬度 \`2.0\` 的 \`oak_log\` 和 \`acacia_log\`，徒手或持镐破坏约 \`3.0\` 秒/格，石斧（\`stone_axe\`）约 \`0.75\` 秒/格，铁斧（\`iron_axe\`）约 \`0.5\` 秒/格，钻石斧（\`diamond_axe\`）约 \`0.4\` 秒/格。[斧](https://minecraft.wiki/w/Axe)、[破坏与挖掘速度](https://minecraft.wiki/w/Breaking)。
+
+**耐久损耗**（durability）取决于方块硬度和所用物品。Java 1.20.1 生存模式中，镐（\`*_pickaxe\`）、斧（\`*_axe\`）、锹（\`*_shovel\`）或锄（\`*_hoe\`）在无耐久附魔（\`unbreaking\`）时，成功破坏硬度大于 \`0\` 的方块均消耗 \`1\` 点耐久，工具是否匹配或提供加速不影响损耗。相同条件下，剑（\`*_sword\`）或三叉戟（\`trident\`）破坏此类方块消耗 \`2\` 点耐久。徒手或手持无耐久属性的物品（如普通方块、木棍）破坏方块时没有耐久损耗。破坏硬度为 \`0\` 的方块（如 \`grass\`、\`tall_grass\`、\`torch\`、\`*_sapling\`）时，镐、斧、锹、锄、剑和三叉戟均不消耗耐久。剪刀（\`shears\`）破坏草丛等零硬度植物时仍消耗耐久。[物品耐久](https://minecraft.wiki/w/Item_durability)。`;
+
 const ORE_ADDITIONS = `
 ## additional-ore-distributions | 其他矿物分布与深层参数
 
@@ -192,7 +196,21 @@ function renderAsset({ file, metadata, body }) {
       "## results | 方块变化、掉落物与物资取得",
       (section) => `${section}\n\n${SHEAR_DROPS}`
     );
-    sourceLines.push("- Minecraft Wiki: Shears — https://minecraft.wiki/w/Shears");
+    aliases.push(
+      "斧", "木斧", "石斧", "铁斧", "钻石斧", "锹", "原木", "砍树", "挖掘速度", "耐久损耗",
+      "axe", "wooden_axe", "stone_axe", "iron_axe", "diamond_axe", "shovel", "oak_log", "acacia_log", "durability"
+    );
+    mechanism = overlaySection(
+      mechanism,
+      "## tools | 挖得掉、挖得快与采得到",
+      (section) => `${section}\n\n${TOOL_CLASS_SPEED_AND_DURABILITY}`
+    );
+    sourceLines.push(
+      "- Minecraft Wiki: Shears — https://minecraft.wiki/w/Shears",
+      "- Minecraft Wiki: Axe — https://minecraft.wiki/w/Axe",
+      "- Minecraft Wiki: Breaking — https://minecraft.wiki/w/Breaking",
+      "- Minecraft Wiki: Item durability — https://minecraft.wiki/w/Item_durability"
+    );
   }
   const reviewedAt = metadata.reviewedAt ?? "not recorded";
   const versionNote = typeof metadata.versionNote === "string" ? metadata.versionNote : undefined;
@@ -286,11 +304,11 @@ function main() {
   const declarations = [];
   for (const [file, entry] of generated) {
     const target = join(outputDirectory, file);
-    if (checkOnly) {
-      if (!existsSync(target) || readFileSync(target, "utf8") !== entry.content) {
-        throw new Error(`${file}: generated asset is out of date`);
-      }
-    } else {
+    const isCurrent = existsSync(target) && readFileSync(target, "utf8") === entry.content;
+    if (checkOnly && !isCurrent) {
+      throw new Error(`${file}: generated asset is out of date`);
+    }
+    if (!checkOnly && !isCurrent) {
       writeFileSync(target, entry.content);
     }
     declarations.push(assetDeclaration({ assetId: entry.assetId, file, title: entry.title }));

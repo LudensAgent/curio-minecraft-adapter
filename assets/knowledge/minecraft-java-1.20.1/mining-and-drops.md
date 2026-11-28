@@ -10,11 +10,15 @@
 | Reviewed | 2026-10-28 |
 
 ## Search terms
-采矿、工具等级与掉落 · 采矿 · 挖矿 · 掉落 · 采收 · 镐 · 工具等级 · 精准采集 · 时运 · pickaxe · harvest · silk touch · fortune · raw_iron · diamond_ore · 剪刀 · 树叶 · 草 · 苹果 · 小麦种子 · shears · leaves · grass · apple · wheat_seeds · 工具 · 具等 · 等级 · 级与 · 与掉 · 精准 · 准采 · 采集 · 小麦 · 麦种 · 种子
+采矿、工具等级与掉落 · 采矿 · 挖矿 · 掉落 · 采收 · 镐 · 工具等级 · 精准采集 · 时运 · pickaxe · harvest · silk touch · fortune · raw_iron · diamond_ore · 剪刀 · 树叶 · 草 · 苹果 · 小麦种子 · shears · leaves · grass · apple · wheat_seeds · 斧 · 木斧 · 石斧 · 铁斧 · 钻石斧 · 锹 · 原木 · 砍树 · 挖掘速度 · 耐久损耗 · axe · wooden_axe · stone_axe · iron_axe · diamond_axe · shovel · oak_log · acacia_log · durability · 工具 · 具等 · 等级 · 级与 · 与掉 · 精准 · 准采 · 采集 · 小麦 · 麦种 · 种子 · 钻石 · 挖掘 · 掘速 · 速度 · 耐久 · 久损 · 损耗
 
 ## tools | 挖得掉、挖得快与采得到
 
 方块被破坏不等于会产生目标掉落物。工具种类、采收等级和挖掘速度是不同条件；更快的金镐不能代替铁镐采收钻石矿石。Java 1.20.1 中，石头可由木镐等镐类采收；铁矿石和深层铁矿石需要石镐或更高采收等级，通常得到粗铁；钻石矿石需要铁镐、钻石镐或下界合金镐，通常得到钻石。[工具与采收](https://minecraft.wiki/w/Pickaxe)、[粗铁](https://minecraft.wiki/w/Raw_Iron)、[钻石矿石](https://minecraft.wiki/w/Diamond_ore)。
+
+原木（`*_log`）、菌柄（`*_stem`）、木板（`*_planks`）、工作台（`crafting_table`）、箱子（`chest`）没有最低工具采收等级要求，徒手或手持任意物品破坏均可产生常规掉落物。斧（`*_axe`）加速破坏这些木质方块。锹（`*_shovel`）加速破坏泥土（`dirt`）、草方块（`grass_block`）、沙子（`sand`）和沙砾（`gravel`）。Java 1.20.1 中，无相关附魔或状态效果、站在地面且未在水下时，对应工具的基础速度倍率为木质 `2`、石质 `4`、铁质 `6`、钻石 `8`、下界合金 `9`、金质 `12`。徒手或使用非对应类别的物品破坏上述方块时，基础速度倍率为 `1`。以原木（砍树）为例，硬度 `2.0` 的 `oak_log` 和 `acacia_log`，徒手或持镐破坏约 `3.0` 秒/格，石斧（`stone_axe`）约 `0.75` 秒/格，铁斧（`iron_axe`）约 `0.5` 秒/格，钻石斧（`diamond_axe`）约 `0.4` 秒/格。[斧](https://minecraft.wiki/w/Axe)、[破坏与挖掘速度](https://minecraft.wiki/w/Breaking)。
+
+**耐久损耗**（durability）取决于方块硬度和所用物品。Java 1.20.1 生存模式中，镐（`*_pickaxe`）、斧（`*_axe`）、锹（`*_shovel`）或锄（`*_hoe`）在无耐久附魔（`unbreaking`）时，成功破坏硬度大于 `0` 的方块均消耗 `1` 点耐久，工具是否匹配或提供加速不影响损耗。相同条件下，剑（`*_sword`）或三叉戟（`trident`）破坏此类方块消耗 `2` 点耐久。徒手或手持无耐久属性的物品（如普通方块、木棍）破坏方块时没有耐久损耗。破坏硬度为 `0` 的方块（如 `grass`、`tall_grass`、`torch`、`*_sapling`）时，镐、斧、锹、锄、剑和三叉戟均不消耗耐久。剪刀（`shears`）破坏草丛等零硬度植物时仍消耗耐久。[物品耐久](https://minecraft.wiki/w/Item_durability)。
 
 ## enchantments | 精准采集与时运改变什么
 
@@ -36,5 +40,8 @@
 - Minecraft Wiki: Silk Touch — https://minecraft.wiki/w/Silk_Touch
 - Minecraft Wiki: Drops — https://minecraft.wiki/w/Drops
 - Minecraft Wiki: Shears — https://minecraft.wiki/w/Shears
+- Minecraft Wiki: Axe — https://minecraft.wiki/w/Axe
+- Minecraft Wiki: Breaking — https://minecraft.wiki/w/Breaking
+- Minecraft Wiki: Item durability — https://minecraft.wiki/w/Item_durability
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.

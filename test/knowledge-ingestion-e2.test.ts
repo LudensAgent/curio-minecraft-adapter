@@ -151,7 +151,34 @@ test("E2: explicit ingestion, discovery, search and exact reads over real L5.2",
       heading: "results | 方块变化、掉落物与物资取得",
       mechanics: [/剪刀.*`dead_bush`.*`vine`.*`seagrass`.*`glow_lichen`.*掉落.*本身/],
     };
+    const toolSpeed = {
+      heading: "tools | 挖得掉、挖得快与采得到",
+      mechanics: [
+        /原木.*没有最低工具采收等级要求.*斧（`\*_axe`）/,
+        /锹（`\*_shovel`）.*泥土（`dirt`）/,
+        /木质 `2`、石质 `4`、铁质 `6`、钻石 `8`、下界合金 `9`、金质 `12`/,
+        /徒手或使用非对应类别的物品.*基础速度倍率为 `1`/,
+        /`oak_log`.*`acacia_log`.*`3\.0` 秒.*`stone_axe`.*`0\.75` 秒.*`iron_axe`.*`0\.5` 秒.*`diamond_axe`.*`0\.4` 秒/,
+      ],
+    };
+    const toolDurability = {
+      heading: toolSpeed.heading,
+      mechanics: [
+        /`\*_pickaxe`.*`\*_axe`.*`\*_shovel`.*`\*_hoe`.*硬度大于 `0`.*消耗 `1` 点耐久.*工具是否匹配或提供加速不影响损耗/,
+        /`\*_sword`.*`trident`.*消耗 `2` 点耐久/,
+        /徒手或手持无耐久属性的物品.*没有耐久损耗/,
+        /硬度为 `0`.*镐、斧、锹、锄、剑和三叉戟均不消耗耐久.*`shears`.*仍消耗耐久/,
+      ],
+    };
     const queries = [
+      { query: "石斧", expected: [toolSpeed] },
+      { query: "stone_axe", expected: [toolSpeed] },
+      { query: "砍树", expected: [toolSpeed] },
+      { query: "acacia_log", expected: [toolSpeed] },
+      { query: "锹", expected: [toolSpeed] },
+      { query: "shovel", expected: [toolSpeed] },
+      { query: "耐久损耗", expected: [toolDurability] },
+      { query: "durability", expected: [toolDurability] },
       { query: "苹果", expected: [leafDrops] },
       { query: "apple", expected: [leafDrops] },
       { query: "oak_leaves", expected: [leafDrops] },
@@ -166,13 +193,19 @@ test("E2: explicit ingestion, discovery, search and exact reads over real L5.2",
         const result = await provider.search({ query, limit: 20 }, CONTEXT);
         assert.equal(result.diagnostics.completeness, "complete");
         for (const { heading, mechanics } of expected) {
-          const hit = result.items.find((item) => item.headingPath?.at(-1) === heading);
-          assert.ok(hit, `missing mechanics chunk for ${heading}`);
-          const chunk = await provider.read({ ref: hit.ref }, CONTEXT);
-          assert.ok(chunk, heading);
-          assert.equal(chunk.ref.resourceType, "chunk");
-          assert.deepEqual(chunk.ref, hit.ref);
-          for (const pattern of mechanics) assert.match(chunk.content, pattern, heading);
+          const hits = result.items.filter((item) => item.headingPath?.at(-1) === heading);
+          assert.ok(hits.length > 0, `missing mechanics chunk for ${heading}`);
+          const chunks = await Promise.all(hits.map(async (hit) => {
+            const chunk = await provider.read({ ref: hit.ref }, CONTEXT);
+            assert.ok(chunk, heading);
+            assert.equal(chunk.ref.resourceType, "chunk");
+            assert.deepEqual(chunk.ref, hit.ref);
+            return chunk.content;
+          }));
+          assert.ok(
+            chunks.some((content) => mechanics.every((pattern) => pattern.test(content))),
+            `no chunk for ${heading} matched ${mechanics.join(", ")}`
+          );
         }
       });
     }
