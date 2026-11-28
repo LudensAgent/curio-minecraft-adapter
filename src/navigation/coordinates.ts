@@ -72,6 +72,18 @@ export const MIN_JUMP_DISTANCE = 1;
 export const MAX_JUMP_DISTANCE = 2;
 
 /** Near landing tolerance for a single step/drop/jump transition. */
+export const TARGET_SURFACE_Y_RANGE = 0.5625;
+
+/** Walking can cross carpet and recessed floors without a separate movement mode. */
+export const MAX_WALK_SURFACE_DELTA = 0.125;
+export const FEET_CELL_SURFACE_TOLERANCE = 0.15;
+export const MAX_WALK_STEP_HEIGHT = 1 + FEET_CELL_SURFACE_TOLERANCE;
+
+export function feetCellY(y: number): number {
+  return Math.floor(y + FEET_CELL_SURFACE_TOLERANCE);
+}
+
+/** Near landing tolerance for a single step/drop/jump transition. */
 export const LANDING_HORIZONTAL_TOLERANCE = 0.75;
 export const LANDING_VERTICAL_TOLERANCE = 0.5;
 
@@ -139,7 +151,7 @@ export function sameCell(
 ): boolean {
   return (
     Math.floor(a.x) === Math.floor(b.x) &&
-    Math.floor(a.y + 0.15) === Math.floor(b.y + 0.15) &&
+    feetCellY(a.y) === feetCellY(b.y) &&
     Math.floor(a.z) === Math.floor(b.z)
   );
 }

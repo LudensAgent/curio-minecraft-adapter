@@ -145,7 +145,9 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
       : Object.freeze({
           boxes: Object.freeze(mapped),
           supportFaces: Object.freeze(
-            mapped.map((box) =>
+            // Projecting collision boxes still block movement. The land backend
+            // only checks support faces in the feet cell or the cell below it.
+            mapped.filter(box => box.maxY <= 1).map((box) =>
               Object.freeze({
                 top: box.maxY,
                 minX: box.minX,

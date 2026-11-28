@@ -25,6 +25,7 @@ import {
 } from "curio-minecraft-3d-memory";
 
 import { FLUID_BLOCKS } from "../capabilities/observe.ts";
+import { FEET_CELL_SURFACE_TOLERANCE, MAX_WALK_STEP_HEIGHT, MAX_WALK_SURFACE_DELTA, TARGET_SURFACE_Y_RANGE } from "../navigation/coordinates.ts";
 import {
   prepareSections,
   releaseLeases,
@@ -194,7 +195,7 @@ function mapArrival(
     return Object.freeze({ kind: "exact" });
   }
   if (arrival.kind === "exact") {
-    return Object.freeze({ kind: "exact" });
+    return Object.freeze({ kind: "exact", ...(arrival.coordinates === "cell" ? { coordinates: "cell" } : {}) });
   }
   if (arrival.radius === undefined) {
     throw new MinecraftSpatialError(
@@ -250,6 +251,11 @@ function mapHazard(hazard: {
   });
 }
 
+function isMicroElevation(edge: RawTrackedEdge): boolean {
+  return (edge.kind === "step" || edge.kind === "drop") && edge.from !== undefined &&
+    Math.abs(edge.to.y - edge.from.y) <= MAX_WALK_SURFACE_DELTA + GATE_EPS;
+}
+
 function mapTransition(transition: {
   readonly kind: MinecraftRouteMovementKind;
   readonly from: MinecraftRouteVec3;
@@ -261,12 +267,13 @@ function mapTransition(transition: {
     readonly basis: "observed" | "derived";
     readonly detail: string;
   }[];
-}): MinecraftRouteTransition {
+}, normalizeMicro: boolean): MinecraftRouteTransition {
+  const microWalk = normalizeMicro && isMicroElevation(transition);
   return Object.freeze({
-    kind: transition.kind,
+    kind: microWalk ? "walk" : transition.kind,
     from: frozenPoint(transition.from),
     to: frozenPoint(transition.to),
-    cost: transition.cost,
+    cost: microWalk ? 1 : transition.cost,
     hazards: Object.freeze(transition.hazards.map(mapHazard)),
   });
 }
@@ -491,11 +498,11 @@ function mapPrefix(prefix: {
       | { readonly minY: number; readonly maxY: number }
       | undefined;
   };
-}): MinecraftRoutePrefix {
+}, normalizeMicro: boolean): MinecraftRoutePrefix {
   return Object.freeze({
     endpoint: frozenPoint(prefix.endpoint),
     points: Object.freeze(prefix.points.map(frozenPoint)),
-    transitions: Object.freeze(prefix.transitions.map(mapTransition)),
+    transitions: Object.freeze(prefix.transitions.map(transition => mapTransition(transition, normalizeMicro))),
     distanceToTarget: prefix.distanceToTarget,
     atTarget: prefix.atTarget,
     atStart: prefix.atStart,
@@ -609,13 +616,14 @@ function mapStepEvaluation(
 
 function mapLandEvaluation(
   evaluation: LandTransitionEvaluation,
-  preparation: MinecraftRoutePreparation | null
+  preparation: MinecraftRoutePreparation | null,
+  kind: MinecraftRouteMovementKind
 ): MinecraftRouteTransitionVerdict {
   return Object.freeze({
     status: evaluation.status as MinecraftRouteTransitionStatus,
     assurance: "geometry_only",
     executable: false,
-    kind: evaluation.kind,
+    kind,
     from: frozenPoint(evaluation.from),
     to: frozenPoint(evaluation.to),
     reasons: Object.freeze(
@@ -900,6 +908,9 @@ function snapStandableTarget(
   bodyHeight: number,
   horizontalRange: number,
   verticalRange: number,
+  allowSurfaceSnap: boolean,
+  exactCell: boolean,
+  withinLimits: (feet: MinecraftRouteVec3) => boolean,
   read: NeighborRead,
   shapeProvider: MinecraftRouteSearchRequest["rules"]["shapeProvider"],
   accepts: (feet: MinecraftRouteVec3) => boolean,
@@ -940,8 +951,9 @@ function snapStandableTarget(
       }
     }
   }
-  function* supportHeights(bounds: GateAabb, minY: number, maxY: number) {
+  function* supportHeights(bounds: GateAabb, minY: number, maxY: number, sameColumn = false) {
     for (const { x, z } of footprintCells(bounds)) {
+      if (sameColumn && (x !== Math.floor(target.x) || z !== Math.floor(target.z))) continue;
       for (let dy = 0; dy <= maxY - minY; dy += 1) {
         if (stopped()) return;
         const y = minY + dy;
@@ -966,10 +978,25 @@ function snapStandableTarget(
     }
     return true;
   };
-  const targetBounds = gateBodyAabb({ ...latticeTarget, y: y0 }, halfWidth, bodyHeight);
-  for (const y of supportHeights(targetBounds, y0 - 1, y0)) {
-    if (Math.abs(y - y0) <= GATE_EPS && clearBody(targetBounds)) return undefined;
+  const targetBounds = gateBodyAabb(latticeTarget, halfWidth, bodyHeight);
+  const columnHeights = [...new Set(supportHeights(targetBounds, y0 - 1, y0 + 1))];
+  if (columnHeights.some(y => Math.abs(y - latticeTarget.y) <= GATE_EPS) && clearBody(targetBounds)) {
+    return undefined;
   }
+  if (allowSurfaceSnap) {
+    const partialHeights = [...new Set(supportHeights(targetBounds, y0 - 1, y0 + 1, true))];
+    partialHeights.sort((a, b) => Math.abs(a - target.y) - Math.abs(b - target.y));
+    for (const y of partialHeights) {
+      const insideCell = exactCell && y >= y0 && y < y0 + 1;
+      const upperTread = exactCell && y === y0 + 1 &&
+        (shapeAt(Math.floor(target.x), y0, Math.floor(target.z))?.boxes.length ?? 0) > 1;
+      if (!upperTread && (Number.isInteger(y) ||
+          (!insideCell && Math.abs(y - target.y) > TARGET_SURFACE_Y_RANGE))) continue;
+      const feet = { ...latticeTarget, y };
+      if (withinLimits(feet) && clearBody(gateBodyAabb(feet, halfWidth, bodyHeight))) return feet;
+    }
+  }
+  if (verticalRange === 0) return undefined;
 
   const candidates: { feet: MinecraftRouteVec3; distance: number; headroom: boolean }[] = [];
   for (let dx = -horizontalRange; dx <= horizontalRange; dx += 1) {
@@ -1027,6 +1054,7 @@ export async function searchRouteCandidate(
     );
   }
   const arrival = mapArrival(request);
+  const exactCell = arrival.kind === "exact" && arrival.coordinates === "cell";
   const landArrival =
     arrival.kind === "exact"
       ? ({ kind: "exact" } as const)
@@ -1227,9 +1255,22 @@ export async function searchRouteCandidate(
   let prefixTracker = createTimeBudgetPrefixTracker(prefixOptions);
   const bodyHalfWidth = Math.max(0, body.width) / 2;
   let policyCellReader = cachedCellReader(runtime.map, dim, new Map());
+  const normalizeMicro = request.allowed === undefined || request.allowed.includes("walk");
+  const allowed = request.allowed === undefined || !normalizeMicro
+    ? request.allowed
+    : [...new Set([...request.allowed, "step", "drop"] as const)];
+  let movementBoundary: RawRouteBoundary | undefined;
   const edgePolicy = Object.freeze({
-    version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid/v1`,
+    version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid+walk-surface/v1`,
     evaluate(edge: RawTrackedEdge) {
+      if (edge.kind !== undefined && request.allowed !== undefined &&
+          !request.allowed.includes(edge.kind) && !(normalizeMicro && isMicroElevation(edge))) {
+        movementBoundary ??= {
+          from: edge.from ?? bodyFeet, to: edge.to, status: "UNSUPPORTED",
+          reason: edge.kind + " is outside the requested movement kinds",
+        };
+        return { allow: false as const, reason: "movement_kind_limit" };
+      }
       const decision = baseEdgePolicy?.evaluate(edge) ?? { allow: true as const };
       if (decision.allow) {
         const fluid = disallowedFluidHazard(
@@ -1254,7 +1295,7 @@ export async function searchRouteCandidate(
         }
         recordReachableDepth(edge.to);
         const extraCost =
-          edge.from !== undefined && edge.to.y - edge.from.y < -1.05
+          edge.from !== undefined && edge.to.y - edge.from.y < -MAX_WALK_STEP_HEIGHT
             ? (edge.from.y - edge.to.y - 1) * 12
             : 0;
         if (allowTrackedPrefix) {
@@ -1283,7 +1324,7 @@ export async function searchRouteCandidate(
     goalMetric: request.goalMetric ?? "3d",
     rules: request.rules,
     evidenceMode: request.evidenceMode ?? "current",
-    ...(request.allowed === undefined ? {} : { allowed: request.allowed }),
+    ...(allowed === undefined ? {} : { allowed }),
     ...(corridor === undefined
       ? {}
       : {
@@ -1333,12 +1374,18 @@ export async function searchRouteCandidate(
   let uniqueBudgetExhausted = false;
   let concurrentInvalidated = false;
   let lastValidPrefix: RawTrackedPrefix | undefined;
+  const onLattice = (start: MinecraftRouteVec3) => ({
+    x: Math.floor(target.x) + (start.x - Math.floor(start.x)),
+    y: target.y,
+    z: Math.floor(target.z) + (start.z - Math.floor(start.z)),
+  });
   const run = async (
     calibration?: MinecraftRouteTransition,
     snapped?: MinecraftRouteVec3,
     remaining?: { readonly maxNodes: number; readonly maxEdges: number; readonly maxSearchMs: number }
   ) => {
     searches += 1;
+    movementBoundary = undefined;
     descentRejected = false;
     ascentRejected = false;
     fluidRejection.first = null;
@@ -1346,8 +1393,13 @@ export async function searchRouteCandidate(
     lastValidPrefix = undefined;
     policyCellReader = cachedCellReader(runtime.map, dim, new Map());
     const start = calibration?.to ?? bodyFeet;
+    const goal = snapped ?? (exactCell ? onLattice(start) : target);
+    const goalArrival = snapped === undefined ? landArrival : { kind: "exact" as const };
+    const goalMetric = snapped === undefined ? searchRequest.goalMetric : "3d";
     const maxRoutePoints = (budget.maxRoutePoints ?? 2048) - (calibration === undefined ? 0 : 1);
-    prefixTracker = createTimeBudgetPrefixTracker({ ...prefixOptions, start, maxRoutePoints });
+    prefixTracker = createTimeBudgetPrefixTracker({
+      ...prefixOptions, start, target: goal, arrival: goalArrival, goalMetric, maxRoutePoints,
+    });
     const view = createSearchMapView(
       runtime.map,
       dim,
@@ -1381,7 +1433,7 @@ export async function searchRouteCandidate(
         {
           ...searchRequest,
           body: { ...searchRequest.body, feet: start },
-          ...(snapped === undefined ? {} : { to: snapped, arrival: { kind: "exact" }, goalMetric: "3d" }),
+          to: goal, arrival: goalArrival, goalMetric,
           ...(calibration === undefined ? {} : { maxRoutePoints }),
           ...remaining,
           ...(rawLimit === undefined ? {} : { maxSurfaceReads: rawLimit }),
@@ -1420,10 +1472,9 @@ export async function searchRouteCandidate(
       const withCalibration = (prefix: RawTrackedPrefix): RawTrackedPrefix | undefined => {
         if (calibration !== undefined && prefix.atStart) return undefined;
         const distanceToTarget = routeTargetDistance(prefix.endpoint, target, arrival, searchRequest.goalMetric);
-        const original = snapped === undefined ? prefix : {
+        const original = goal === target ? prefix : {
           ...prefix,
           distanceToTarget,
-          atTarget: distanceToTarget <= (arrival.radius ?? 0) + GATE_EPS,
         };
         return calibration === undefined ? original : {
           ...original,
@@ -1515,14 +1566,14 @@ export async function searchRouteCandidate(
     Math.abs(point.z - (Math.floor(point.z) + 0.5)) > tolerance;
   const currentEvidence = searchRequest.evidenceMode === "current";
   const halfWidth = Math.max(0, body.width) / 2;
-  const canCalibrate = request.calibrate === true && body.width > 0 && body.height > 0 &&
+  const boundedBody = body.width > 0 && body.height > 0 &&
     (Math.ceil(body.width) + 2) ** 2 * (Math.ceil(body.height) + 2) <= resolveLandLimits().maxCandidateCells;
+  const canCalibrate = request.calibrate === true && boundedBody;
   const canStartPreflight = () => canContinue() &&
     (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads);
   const canReadPreflight = (x: number, y: number, z: number) =>
     canContinue() && uniqueCells.tryAdd(dim, x, y, z, maxSurfaceReads);
   let calibration: MinecraftRouteTransition | undefined;
-  let snapped: MinecraftRouteVec3 | undefined;
   let preflightSurfaceReads = 0;
   let result: Awaited<ReturnType<typeof run>>;
   try {
@@ -1530,8 +1581,8 @@ export async function searchRouteCandidate(
       Math.hypot(target.x - bodyFeet.x, target.z - bodyFeet.z) <= 1.05 &&
       Math.abs(target.y - bodyFeet.y) <= 0.15;
     if (
-      canCalibrate && canStartPreflight() && !localExact &&
-      !(arrival.kind === "exact" && awayFromCenter(target, 1e-6)) &&
+      canCalibrate && canStartPreflight() && (!localExact || exactCell) &&
+      !(arrival.kind === "exact" && !exactCell && awayFromCenter(target, 1e-6)) &&
       awayFromCenter(bodyFeet, 0.05) &&
       (request.allowed === undefined || request.allowed.includes("walk")) &&
       (budget.maxRoutePoints ?? 2048) > 1 &&
@@ -1618,64 +1669,83 @@ export async function searchRouteCandidate(
       }
     }
     const radius = arrival.radius ?? 0;
-    if (canCalibrate && arrival.kind === "near" && radius > 0 && canStartPreflight()) {
-      const horizontalRange = Math.min(8, Math.ceil(radius) + 1);
-      const verticalRange = searchRequest.goalMetric === "horizontal" ? 8 : Math.min(6, Math.ceil(radius) + 2);
-      const start = calibration?.to ?? bodyFeet;
-      // A nearly centered or walk-disabled start still uses its original lattice.
-      const latticeTarget = {
-        x: Math.floor(target.x) + (start.x - Math.floor(start.x)),
-        y: target.y,
-        z: Math.floor(target.z) + (start.z - Math.floor(start.z)),
-      };
-      if (maxPrepareSections > 0) {
-        const bounds = gateBodyAabb(latticeTarget, halfWidth, body.height);
-        const lower = blockToSection(Math.floor(bounds.minX + GATE_EPS) - horizontalRange,
-          Math.floor(target.y) - verticalRange - 1, Math.floor(bounds.minZ + GATE_EPS) - horizontalRange);
-        const upper = blockToSection(Math.floor(bounds.maxX - GATE_EPS) + horizontalRange,
-          Math.floor(target.y) + verticalRange + Math.max(2, Math.ceil(body.height)),
-          Math.floor(bounds.maxZ - GATE_EPS) + horizontalRange);
-        const sections: MinecraftRouteSectionKey[] = [];
-        for (let dx = 0; dx <= upper.cx - lower.cx; dx += 1) {
-          for (let dz = 0; dz <= upper.cz - lower.cz; dz += 1) {
-            for (let dy = 0; dy <= upper.sy - lower.sy; dy += 1) {
-              sections.push({ dim, cx: lower.cx + dx, cz: lower.cz + dz, sy: lower.sy + dy });
-            }
+    const allowSurfaceSnap = boundedBody && (exactCell || Number.isInteger(target.y));
+    const scanNear = canCalibrate && arrival.kind === "near" && radius > 0;
+    const horizontalRange = scanNear ? Math.min(8, Math.ceil(radius) + 1) : 0;
+    const verticalRange = scanNear
+      ? searchRequest.goalMetric === "horizontal" ? 8 : Math.min(6, Math.ceil(radius) + 2)
+      : 0;
+    if (scanNear && maxPrepareSections > 0 && canStartPreflight()) {
+      const latticeTarget = onLattice(calibration?.to ?? bodyFeet);
+      const bounds = gateBodyAabb(latticeTarget, halfWidth, body.height);
+      const lower = blockToSection(Math.floor(bounds.minX + GATE_EPS) - horizontalRange,
+        Math.floor(target.y) - verticalRange - 1, Math.floor(bounds.minZ + GATE_EPS) - horizontalRange);
+      const upper = blockToSection(Math.floor(bounds.maxX - GATE_EPS) + horizontalRange,
+        Math.floor(target.y) + verticalRange + Math.max(2, Math.ceil(body.height)),
+        Math.floor(bounds.maxZ - GATE_EPS) + horizontalRange);
+      const sections: MinecraftRouteSectionKey[] = [];
+      for (let dx = 0; dx <= upper.cx - lower.cx; dx += 1) {
+        for (let dz = 0; dz <= upper.cz - lower.cz; dz += 1) {
+          for (let dy = 0; dy <= upper.sy - lower.sy; dy += 1) {
+            sections.push({ dim, cx: lower.cx + dx, cz: lower.cz + dz, sy: lower.sy + dy });
           }
         }
-        const center = blockToSection(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z));
-        const distance = (section: MinecraftRouteSectionKey) =>
-          Math.abs(section.cx - center.cx) + Math.abs(section.sy - center.sy) + Math.abs(section.cz - center.cz);
-        sections.sort((a, b) => distance(a) - distance(b));
-        await prepare(sections.slice(0, Math.min(16, maxPrepareSections)), true);
       }
-      if (canStartPreflight()) {
-        const accepts = (point: MinecraftRouteVec3) =>
-          routeTargetDistance(point, target, arrival, searchRequest.goalMetric) <= radius + GATE_EPS &&
-          withinElevation(point) && insideCorridor(point);
-        const read = cachedCellReader(runtime.map, dim, new Map());
-        const standable = snapStandableTarget(target, latticeTarget, halfWidth, body.height, horizontalRange, verticalRange,
-          neighborRead(runtime, (x, y, z) =>
-            canReadPreflight(x, y, z) ? read(x, y, z) : undefined,
-          !currentEvidence),
-          request.rules.shapeProvider,
-          accepts,
-          () => !canStartPreflight()
-        );
-        if (standable !== undefined && canContinue()) snapped = standable;
-      }
+      const center = blockToSection(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z));
+      const distance = (section: MinecraftRouteSectionKey) =>
+        Math.abs(section.cx - center.cx) + Math.abs(section.sy - center.sy) + Math.abs(section.cz - center.cz);
+      sections.sort((a, b) => distance(a) - distance(b));
+      await prepare(sections.slice(0, Math.min(16, maxPrepareSections)), true);
     }
+
+    const snapVerticalLimit = !exactCell && arrival.kind === "near" && searchRequest.goalMetric === "3d"
+      ? Math.max(FEET_CELL_SURFACE_TOLERANCE, radius) + GATE_EPS
+      : Number.POSITIVE_INFINITY;
     preflightSurfaceReads = uniqueCells.size;
-    result = await run(calibration, snapped);
+    const snapTarget = (start: MinecraftRouteVec3) => {
+      if (!(allowSurfaceSnap || scanNear) || !canStartPreflight()) return undefined;
+      const latticeTarget = arrival.kind === "exact" && !exactCell ? target : onLattice(start);
+      const readsBefore = uniqueCells.size;
+      const withinLimits = (point: MinecraftRouteVec3) => withinElevation(point) && insideCorridor(point) &&
+        Math.abs(point.y - target.y) <= snapVerticalLimit &&
+        (arrival.kind === "exact" ||
+          routeTargetDistance(point, target, arrival, "horizontal") <= radius + GATE_EPS);
+      const accepts = (point: MinecraftRouteVec3) =>
+        routeTargetDistance(point, target, arrival, searchRequest.goalMetric) <= radius + GATE_EPS &&
+        withinLimits(point);
+      const read = cachedCellReader(runtime.map, dim, new Map());
+      const standable = snapStandableTarget(target, latticeTarget, halfWidth, body.height, horizontalRange, verticalRange,
+        allowSurfaceSnap, exactCell, withinLimits,
+        neighborRead(runtime, (x, y, z) =>
+          canReadPreflight(x, y, z) ? read(x, y, z) : undefined,
+        !currentEvidence),
+        request.rules.shapeProvider,
+        accepts,
+        () => !canStartPreflight()
+      );
+      preflightSurfaceReads += uniqueCells.size - readsBefore;
+      return canContinue() ? standable : undefined;
+    };
+    // Keep the measured lattice for shallow routes that already pass.
+    const rawFirst = Math.abs(target.y - bodyFeet.y) < 4 &&
+      (exactCell || arrival.coordinates === "cell" || (corridor !== undefined && request.goalMetric === "horizontal"));
+    const primary = rawFirst ? undefined : calibration;
+    const alternative = rawFirst ? calibration : undefined;
+    const primaryStart = primary?.to ?? bodyFeet;
+    let snapped = snapTarget(primaryStart);
+    result = await run(primary, snapped);
     while (!uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
       result.status !== "FOUND" && result.unavailableSections.length > 0 &&
       (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads) &&
       await prepare(result.unavailableSections) && canContinue()
     ) {
-      result = await run(calibration, snapped);
+      snapped = snapTarget(primaryStart);
+      result = await run(primary, snapped);
     }
-    if (arrival.kind === "near" && (calibration !== undefined || snapped !== undefined) &&
-      (result.status === "NO_PATH_IN_MEMORY" || result.status === "UNSUPPORTED") &&
+    if ((calibration !== undefined || (arrival.kind === "near" && snapped !== undefined)) &&
+      (result.status === "NO_PATH_IN_MEMORY" || result.status === "UNSUPPORTED" ||
+        (rawFirst && calibration !== undefined && result.status === "INSUFFICIENT_EVIDENCE")) &&
+      !(rawFirst && corridor !== undefined && (result.prefix?.transitions.length ?? 0) > 0) &&
       !uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
       (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
     ) {
@@ -1684,7 +1754,8 @@ export async function searchRouteCandidate(
       const maxSearchMs = (budget.maxSearchMs ?? 1500) - result.stats.durationMs;
       if (maxNodes > 0 && maxEdges > 0 && maxSearchMs > 0) {
         const spent = result.stats;
-        const fallback = await run(undefined, undefined, { maxNodes, maxEdges, maxSearchMs });
+        const alternateTarget = calibration === undefined ? undefined : snapTarget(alternative?.to ?? bodyFeet);
+        const fallback = await run(alternative, alternateTarget, { maxNodes, maxEdges, maxSearchMs });
         result = {
           ...fallback,
           stats: {
@@ -1741,6 +1812,9 @@ export async function searchRouteCandidate(
       : (result.prefix ??
         (gatedStatus === "BUDGET_EXHAUSTED" ? lastValidPrefix : undefined));
   const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
+  if (movementBoundary !== undefined && gatedStatus === "UNSUPPORTED") {
+    gatedBoundaries.unshift(movementBoundary);
+  }
   // Edge policy rejections limit the search without implying unsupported
   // movement. Preserve genuine unsupported boundaries when reported.
   // Even when dense cave walls truncate `boundaries`, the backend emits its
@@ -1970,11 +2044,13 @@ export async function searchRouteCandidate(
     arrival: Object.freeze({ ...result.arrival }),
     goalMetric: result.goalMetric,
     points: Object.freeze(gatedPoints.map(frozenPoint)),
-    transitions: Object.freeze(gatedTransitions.map(mapTransition)),
-    cost: result.cost,
+    transitions: Object.freeze(gatedTransitions.map(transition => mapTransition(transition, normalizeMicro))),
+    cost: gatedStatus === "FOUND" && normalizeMicro
+      ? gatedTransitions.reduce((cost, transition) => cost + (isMicroElevation(transition) ? 1 : transition.cost), 0)
+      : result.cost,
     boundaries: Object.freeze(gatedBoundaries.map(mapBoundary)),
     prefix:
-      gatedPrefix === undefined ? null : mapPrefix(gatedPrefix),
+      gatedPrefix === undefined ? null : mapPrefix(gatedPrefix, normalizeMicro),
     corridorLimited: result.corridorLimited === true,
     unavailableSections: Object.freeze(unavailable),
     reason: gatedReason,
@@ -2504,13 +2580,16 @@ export async function verifyRouteTransition(
         );
   const now = (request.clock ?? Date.now)();
   const keys = sectionsAround(dim, from, to, maxPrepareSections);
+  const dy = to.y - from.y;
+  const kind = request.kind === "walk" && Math.abs(dy) > GATE_EPS &&
+    Math.abs(dy) <= MAX_WALK_SURFACE_DELTA + GATE_EPS ? (dy > 0 ? "step" : "drop") : request.kind;
 
   return withPreparedSections(runtime, keys, request.signal, async (preparation) => {
     request.signal?.throwIfAborted();
     const gate = evidenceGate(
       runtime,
       dim,
-      request.kind,
+      kind,
       bodyFeet,
       to,
       now,
@@ -2534,7 +2613,7 @@ export async function verifyRouteTransition(
         preparation,
       });
     }
-    if (request.kind === "walk") {
+    if (kind === "walk") {
       const dx = to.x - from.x;
       const dz = to.z - from.z;
       const direction =
@@ -2581,7 +2660,7 @@ export async function verifyRouteTransition(
         pose: "standing" as const,
       }),
       transition: Object.freeze({
-        kind: request.kind,
+        kind,
         from,
         to,
       }),
@@ -2596,7 +2675,7 @@ export async function verifyRouteTransition(
       now,
       resolveLandLimits()
     );
-    return mapLandEvaluation(evaluation, preparation);
+    return mapLandEvaluation(evaluation, preparation, request.kind);
   });
 }
 

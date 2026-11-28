@@ -12,6 +12,9 @@ import {
   isIntegralDelta,
   vec,
   MAX_JUMP_DISTANCE,
+  MAX_WALK_SURFACE_DELTA,
+  MAX_WALK_STEP_HEIGHT,
+  FEET_CELL_SURFACE_TOLERANCE,
   MIN_JUMP_DISTANCE,
 } from "./coordinates.ts";
 import type {
@@ -30,7 +33,7 @@ const MAX_STEP_UPS_PER_WINDOW = 6;
  * and soul_sand/mud (-0.125) when stepping onto a full block (+1.0625/+1.125)
  * or dropping onto one (-4.0625/-4.125).
  */
-const DEPRESSED_SURFACE_TOLERANCE = 0.15;
+const DEPRESSED_SURFACE_TOLERANCE = FEET_CELL_SURFACE_TOLERANCE;
 
 export interface SegmentPlan {
   readonly kind: MinecraftNavigationMode;
@@ -100,11 +103,11 @@ export function segmentUnsupportedReason(
     !(delta.dx === 0 && delta.dz === 0);
   switch (transition.kind) {
     case "walk":
-      return Math.abs(delta.dy) < 1e-9 && unitHorizontal
+      return Math.abs(delta.dy) <= MAX_WALK_SURFACE_DELTA + 1e-9 && unitHorizontal
         ? null
         : "walk_geometry";
     case "step":
-      return delta.dy > 0 && delta.dy <= 1 + DEPRESSED_SURFACE_TOLERANCE && unitHorizontal
+      return delta.dy > 0 && delta.dy <= MAX_WALK_STEP_HEIGHT && unitHorizontal
         ? null
         : "step_geometry";
     case "drop":
@@ -255,7 +258,7 @@ export function planWalkWindow(
       allowElevation &&
       (transition.kind === "step" ||
         (transition.kind === "drop" &&
-          Math.abs(transition.to.y - transition.from.y) <= 1 + DEPRESSED_SURFACE_TOLERANCE));
+          Math.abs(transition.to.y - transition.from.y) <= MAX_WALK_STEP_HEIGHT));
     if (transition.kind !== "walk" && !isSingleElevation) break;
     const delta = transitionDelta(transition);
     let waypoint: MinecraftNavigationVec3;
@@ -266,6 +269,8 @@ export function planWalkWindow(
     } else {
       if (segmentUnsupportedReason(transition) !== null) break;
       const y = previousFeet.y + delta.dy;
+      if (transition.kind === "walk" && stepUpCount === 0 && !hasStepDown &&
+          Math.abs(y - actualFeet.y) > FEET_CELL_SURFACE_TOLERANCE) break;
       const centered = isSingleElevation && isCellCenteredHorizontal(transition.from) &&
         isCellCenteredHorizontal(transition.to) &&
         isWalkWaypointDistance(horizontalDistance(previousFeet, transition.to));

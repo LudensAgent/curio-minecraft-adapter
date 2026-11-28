@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+
+import { createMinecraftNavigation } from "../src/navigation/index.ts";
+import type { MinecraftNavigationVec3, MinecraftTravelRequest } from "../src/navigation/types.ts";
+import { createFakeBody } from "./fixtures/navigation-body.ts";
+import {
+  NAVIGATION_BODY,
+  NAVIGATION_DIM,
+  NAVIGATION_NOW,
+  blockStateObservation,
+  createNavigationHarness,
+} from "./fixtures/navigation-fixtures.ts";
+
+const point = (x: number, y: number, z = 0) => ({ x, y, z });
+
+async function terrain(
+  t: TestContext,
+  start: MinecraftNavigationVec3,
+  blocks: readonly ReturnType<typeof blockStateObservation>[],
+  bounds = { minX: -2, maxX: 5, minZ: -2, maxZ: 2, floorY: 64 },
+  afterSearch?: (body: ReturnType<typeof createFakeBody>, target: MinecraftNavigationVec3) => void
+) {
+  const harness = await createNavigationHarness();
+  t.after(() => harness.dispose());
+  const cellKey = ({ x, y, z }: MinecraftNavigationVec3) => [x, y, z].join(",");
+  const overrides = new Map(blocks.flatMap(block =>
+    block.subject.kind === "block" ? [[cellKey(block.subject.position), block] as const] : []
+  ));
+  const observeCell = (position: MinecraftNavigationVec3) =>
+    overrides.get(cellKey(position)) ??
+    blockStateObservation(position, position.y <= bounds.floorY ? "grass_block" : "air");
+  const observations = [];
+  for (let x = bounds.minX; x <= bounds.maxX; x++) {
+    for (let z = bounds.minZ; z <= bounds.maxZ; z++) {
+      for (let y = bounds.floorY - 4; y <= bounds.floorY + 5; y++) {
+        observations.push(observeCell(point(x, y, z)));
+      }
+    }
+  }
+  await harness.observe(observations);
+  const body = createFakeBody({ position: start, grounded: true });
+  const navigation = createMinecraftNavigation({
+    body: {
+      ...body,
+      captureSnapshot(options) {
+        const snapshot = body.captureSnapshot(options);
+        return {
+          ...snapshot,
+          observations: snapshot.observations.map(observation =>
+            observation.subject.kind === "block" ? observeCell(observation.subject.position) : observation
+          ),
+        };
+      },
+    },
+    spatial: {
+      ...harness.memory,
+      async searchRouteCandidate(request) {
+        const result = await harness.memory.searchRouteCandidate(request);
+        afterSearch?.(body, request.target);
+        return result;
+      },
+    },
+    now: () => NAVIGATION_NOW,
+    continuousElevation: true,
+  });
+  return { body, harness, navigation };
+}
+
+test("travel resolves exact and near targets to observed partial-block surfaces", async (t) => {
+  const cases = [
+    { name: "farmland", blockY: 64, requestedY: 65, footY: 64.9375, properties: {} },
+    { name: "dirt_path", blockY: 64, requestedY: 65, footY: 64.9375, properties: {} },
+    { name: "chest", blockY: 64, requestedY: 65, footY: 64.875, properties: { type: "single", facing: "north", waterlogged: "false" } },
+    { name: "red_bed", blockY: 66, requestedY: 66, footY: 66.5625, properties: { part: "foot", facing: "north", occupied: "false" } },
+    { name: "white_carpet", blockY: 66, requestedY: 66, footY: 66.0625, properties: {} },
+    { name: "oak_slab", blockY: 66, requestedY: 66, footY: 66.5, properties: { type: "bottom", waterlogged: "false" } },
+    { name: "oak_stairs", blockY: 66, requestedY: 66, footY: 67, properties: { half: "bottom", facing: "east", waterlogged: "false" } },
+  ] as const;
+  for (const { name, blockY, requestedY, footY, properties } of cases) {
+    for (const arrival of [{ kind: "exact" }, { kind: "near", radius: 0.5 }] as const) {
+      await t.test(`${arrival.kind} onto and off ${name}`, async (t) => {
+        const start = point(0.5, requestedY, 0.5);
+        const { navigation, harness } = await terrain(t, start, [
+          blockStateObservation(point(2, blockY), name, properties),
+        ], { minX: -2, maxX: 5, minZ: -2, maxZ: 2, floorY: requestedY - 1 });
+        if (name === "oak_stairs" && arrival.kind === "exact") {
+          const route = await harness.memory.searchRouteCandidate({
+            dim: NAVIGATION_DIM, target: point(2, requestedY),
+            body: { ...NAVIGATION_BODY, feet: start }, rules: harness.rules,
+            arrival: { kind: "exact", coordinates: "cell" }, clock: () => NAVIGATION_NOW,
+          });
+          assert.equal(route.status, "FOUND", route.reason);
+          assert.deepEqual(route.points.at(-1), point(2.5, 67, 0.5));
+        }
+        const onto = await navigation.travelTo({
+          delegationId: "onto", target: { kind: "cell", position: point(2, requestedY) }, arrival,
+        });
+        assert.equal(onto.status, "ARRIVED", onto.summary);
+        assert.equal(onto.lastPosition?.y, footY);
+        const off = await navigation.travelTo({
+          delegationId: "off", target: { kind: "cell", position: point(0, requestedY) }, arrival,
+        });
+        assert.equal(off.status, "ARRIVED", off.summary);
+        assert.equal(off.lastPosition?.y, requestedY);
+      });
+    }
+  }
+});
+
+test("flat-ground calibration centers the route through a one-wide door", async (t) => {
+  for (const open of ["true", "false"] as const) {
+    for (const floor of ["grass_block", "farmland"] as const) {
+      await t.test(`${open === "true" ? "open" : "closed"} door from ${floor}`, async (t) => {
+        const y = floor === "farmland" ? 66.9375 : 67;
+        const start = point(77.82, y, -234.4);
+        const blocks = [
+          blockStateObservation(point(77, 67, -236), "oak_door", { open, facing: "south", hinge: "left", half: "lower" }),
+          blockStateObservation(point(77, 68, -236), "oak_door", { open, facing: "south", hinge: "left", half: "upper" }),
+        ];
+        for (let z = -240; z <= -232; z++) {
+          for (const x of [75, 76, 77, 78, 79]) {
+            if (x === 77 || (x === 78 && z >= -235)) {
+              blocks.push(blockStateObservation(point(x, 66, z), floor));
+              continue;
+            }
+            for (const by of [67, 68, 69]) blocks.push(blockStateObservation(point(x, by, z), "stone"));
+          }
+        }
+        const { navigation, harness } = await terrain(t, start, blocks,
+          { minX: 75, maxX: 79, minZ: -240, maxZ: -232, floorY: 66 });
+        const target = point(77, 67, -238);
+        const search = await harness.memory.searchRouteCandidate({
+          dim: NAVIGATION_DIM, target: point(77.82, 67, -237.4),
+          body: { ...NAVIGATION_BODY, feet: start },
+          rules: harness.rules, arrival: { kind: "exact", coordinates: "cell" },
+          allowed: ["walk"], calibrate: true, clock: () => NAVIGATION_NOW,
+        });
+        assert.equal(search.status === "FOUND", open === "true", search.reason);
+        if (open === "true") assert.deepEqual(search.transitions[0]?.to, point(77.5, y, -234.5));
+        const result = await navigation.travelTo({
+          delegationId: "door", target: { kind: "cell", position: target },
+          arrival: { kind: "exact" }, allowedModes: ["walk"],
+        });
+        assert.equal(result.status === "ARRIVED", open === "true", result.summary);
+        if (open === "true") assert.deepEqual(result.lastPosition, point(77.5, y, -237.5));
+      });
+    }
+  }
+});
+
+test("travel aligns a blocked integer feet corner to its own column for near arrival", async (t) => {
+  const rows = [
+    { name: "explicit near", arrival: { kind: "near", radius: 1 }, arrives: true },
+    { name: "default", arrival: undefined, arrives: true },
+    { name: "sub-half-block radius", arrival: { kind: "near", radius: 0.2 }, arrives: false },
+    { name: "explicit exact", arrival: { kind: "exact" }, arrives: false },
+    { name: "continuous near overlap", arrival: { kind: "near", radius: 0.5 }, z: -227.98, arrives: false },
+  ] as const satisfies readonly { name: string; arrival: MinecraftTravelRequest["arrival"]; z?: number; arrives: boolean }[];
+  for (const row of rows) {
+    await t.test(row.name, async (t) => {
+      const { navigation } = await terrain(t, point(76.5, 65, -227.5), [
+        blockStateObservation(point(79, 65, -229), "grass_block"),
+      ], { minX: 75, maxX: 81, minZ: -231, maxZ: -225, floorY: 64 });
+      const result = await navigation.travelTo({
+        delegationId: row.name, target: { kind: "feet", position: point(79, 65, "z" in row ? row.z : -228) },
+        ...(row.arrival === undefined ? {} : { arrival: row.arrival }), allowedModes: ["walk"],
+      });
+      assert.equal(result.status === "ARRIVED", row.arrives, result.summary);
+      if (row.arrives) {
+        assert.equal(result.lastPosition?.y, 65);
+        if (row.name === "default") assert.deepEqual(result.lastPosition, point(79.5, 65, -227.5));
+        assert.doesNotMatch(result.summary, /TARGET_FEET_WALL_OVERLAP/);
+      } else {
+        assert.match(result.summary, /TARGET_FEET_WALL_OVERLAP/);
+      }
+    });
+  }
+});
+
+test("3D feet arrival bounds partial-block snapping by the requested radius", async (t) => {
+  for (const [block, radius, landingY, arrives] of [
+    ["oak_slab", 0.2, 66.5, false],
+    ["white_carpet", 0.05, 66.0625, true],
+  ] as const) {
+    await t.test(block, async (t) => {
+      const start = point(0.5, 66, 0.5);
+      const target = point(2.5, 66, 0.5);
+      const arrival = { kind: "near", radius } as const;
+      const { navigation, harness } = await terrain(t, start, [
+        blockStateObservation(point(2, 66), block, block === "oak_slab" ? { type: "bottom", waterlogged: "false" } : {}),
+      ], { minX: -2, maxX: 5, minZ: -2, maxZ: 2, floorY: 65 });
+      const route = await harness.memory.searchRouteCandidate({
+        dim: NAVIGATION_DIM, target, body: { ...NAVIGATION_BODY, feet: start },
+        rules: harness.rules, arrival, clock: () => NAVIGATION_NOW,
+      });
+      assert.equal(route.status === "FOUND", arrives, route.reason);
+      if (arrives) assert.deepEqual(route.points.at(-1), point(2.5, landingY, 0.5));
+      const result = await navigation.travelTo({
+        delegationId: block, target: { kind: "feet", position: target }, arrival,
+      });
+      assert.equal(result.status === "ARRIVED", arrives, result.summary);
+      if (arrives) assert.deepEqual(result.lastPosition, point(2.5, landingY, 0.5));
+    });
+  }
+});
+
+test("travel uses the searched surface for a target outside live sampling range", async (t) => {
+  const target = { kind: "feet", position: point(35, 65) } as const;
+  const { navigation } = await terrain(t, point(0.5, 65, 0.5), [
+    blockStateObservation(point(35, 64), "farmland"),
+    blockStateObservation(point(35, 65, -1), "stone"),
+  ], { minX: -2, maxX: 37, minZ: -2, maxZ: 2, floorY: 64 });
+  const result = await navigation.travelTo({
+    delegationId: "far-farmland", target, allowedModes: ["walk"],
+    budget: { maxSearchRuns: 1 },
+  });
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.deepEqual(result.lastPosition, point(35.5, 64.9375, 0.5));
+  assert.deepEqual(result.originalTarget, target);
+  assert.equal(result.budget.used.searchRuns, 1);
+});
+
+test("a far surface search cannot complete from the position measured before it", async (t) => {
+  const moved = point(-1.5, 64.9375, 0.5);
+  const original = point(35, 65);
+  const controller = new AbortController();
+  const searchedTargets: MinecraftNavigationVec3[] = [];
+  const { navigation } = await terrain(t, point(0.5, 64.9375, 0.5), [
+    blockStateObservation(point(-2, 64), "farmland"),
+    blockStateObservation(point(0, 64), "farmland"),
+    blockStateObservation(point(35, 64), "farmland"),
+  ], { minX: -3, maxX: 37, minZ: -2, maxZ: 2, floorY: 64 }, (body, target) => {
+    searchedTargets.push(target);
+    if (searchedTargets.length === 1) body.setPosition(moved);
+    else controller.abort();
+  });
+  const result = await navigation.travelTo({
+    delegationId: "moved-during-search", target: { kind: "feet", position: original },
+    arrival: { kind: "near", radius: 35 }, signal: controller.signal,
+    budget: { maxSearchRuns: 2 },
+  });
+  assert.equal(result.status, "CANCELLED", result.summary);
+  assert.deepEqual(searchedTargets, [original, point(35.5, 64.9375, 0.5)]);
+  assert.deepEqual(result.lastPosition, moved);
+  assert.equal(result.segments.length, 0);
+});
+
+test("walking can traverse micro-elevations in either direction while preserving movement limits", async (t) => {
+  const rows = [
+    { name: "grass to farmland to carpet", from: point(0.5, 65, 0.5), to: point(2.5, 65.0625, 0.5), found: true },
+    { name: "carpet to farmland to grass", from: point(2.5, 65.0625, 0.5), to: point(0.5, 65, 0.5), found: true },
+    { name: "full-block ascent", from: point(3.5, 65, 0.5), to: point(4.5, 66, 0.5), found: false },
+    { name: "full-block descent", from: point(4.5, 66, 0.5), to: point(3.5, 65, 0.5), found: false },
+  ];
+  for (const { name, from, to, found } of rows) {
+    await t.test(name, async (t) => {
+      const { navigation, harness } = await terrain(t, from, [
+        blockStateObservation(point(1, 64), "farmland"),
+        blockStateObservation(point(2, 65), "white_carpet"),
+        blockStateObservation(point(4, 65), "grass_block"),
+      ]);
+      const route = await harness.memory.searchRouteCandidate({
+        dim: NAVIGATION_DIM, target: to, body: { ...NAVIGATION_BODY, feet: from },
+        rules: harness.rules, arrival: { kind: "exact" }, allowed: ["walk"],
+        corridor: { origin: from, maxLateral: 0, bearing: { x: 1, z: 0 } },
+        clock: () => NAVIGATION_NOW,
+      });
+      assert.equal(route.status === "FOUND", found, route.reason);
+      if (found) {
+        assert.deepEqual(route.transitions.map(({ kind, cost }) => [kind, cost]), [["walk", 1], ["walk", 1]]);
+        assert.equal(route.cost, 2);
+      }
+      const travel = await navigation.travelTo({
+        delegationId: name, target: { kind: "cell", position: point(Math.floor(to.x), to.y) },
+        arrival: { kind: "exact" }, allowedModes: ["walk"],
+      });
+      assert.equal(travel.status === "ARRIVED", found, travel.summary);
+      if (found) assert.deepEqual(travel.lastPosition, to);
+    });
+  }
+});
+
+test("a rolling travel walk window accepts step-downs onto recessed surfaces", async (t) => {
+  for (const [block, y] of [["farmland", 64.9375], ["soul_sand", 64.875]] as const) {
+    await t.test(block, async (t) => {
+      const blocks = Array.from({ length: 12 }, (_, x) => blockStateObservation(point(x - 2, 65), "grass_block"));
+      blocks.push(blockStateObservation(point(10, 64), block));
+      const { body, navigation } = await terrain(t, point(0.5, 66, 0.5), blocks,
+        { minX: -2, maxX: 13, minZ: -2, maxZ: 2, floorY: 64 });
+      const result = await navigation.travelTo({
+        delegationId: `drop-${block}`, target: { kind: "cell", position: point(10, 65) },
+        arrival: { kind: "exact" }, allowedModes: ["walk", "drop"],
+      });
+      assert.equal(result.status, "ARRIVED", result.summary);
+      assert.equal(result.lastPosition?.y, y);
+      assert.equal(body.calls.rolledWindows, 1);
+      assert.equal(body.calls.pressKeys, 0);
+      assert.doesNotMatch(result.diagnostics.join(" "), /stale.walk.window|stale walk waypoint/);
+    });
+  }
+});
