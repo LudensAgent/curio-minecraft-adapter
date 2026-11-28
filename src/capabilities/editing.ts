@@ -3721,6 +3721,7 @@ export async function applyBuildBatch(
       -1
     );
     const touchedCells = new Map<string, MinecraftBlockPosition>();
+    const placedInBatch = new Set<string>();
     const recordTouched = (pos: MinecraftBlockPosition): void => {
       touchedCells.set(cellKey(pos), pos);
     };
@@ -3935,6 +3936,9 @@ export async function applyBuildBatch(
         });
         completedCount += 1;
         recordTouched(step.position);
+        const stepPosKey = `${step.position.x},${step.position.y},${step.position.z}`;
+        if (step.kind === "place") placedInBatch.add(stepPosKey);
+        else if (step.kind === "mine") placedInBatch.delete(stepPosKey);
         if (step.kind === "use_item") {
           recordTouched({ ...step.position, y: step.position.y + 1 });
           if (isFarmlandCrop) recordTouched({ ...step.position, y: step.position.y - 1 });
@@ -3989,7 +3993,22 @@ export async function applyBuildBatch(
         settledNoEffect && step.kind === "use_item" && observedBlock !== null
           ? ` (observed at ${step.position.x},${step.position.y},${step.position.z}: ${observedBlock}${aboveBlock !== null ? `, above: ${aboveBlock}` : ""})`
           : "";
-      const stepDetail = `${receipt.summary || stopReason}${noEffectObservation}`;
+      let selfOcclusionNote = "";
+      if (
+        step.kind === "place" &&
+        stopReason === "support_face_not_visible" &&
+        placedInBatch.size > 0
+      ) {
+        const occluderRe = /blocked (?:from view )?by [^\s()[\]]+ at \((-?\d+),(-?\d+),(-?\d+)\)/g;
+        for (const match of (receipt.summary ?? "").matchAll(occluderRe)) {
+          const coord = `${match[1]},${match[2]},${match[3]}`;
+          if (placedInBatch.has(coord)) {
+            selfOcclusionNote = ` (occluding block (${coord}) was placed earlier in this same batch — order placements farthest-to-nearest from your eye to avoid self-occlusion)`;
+            break;
+          }
+        }
+      }
+      const stepDetail = `${receipt.summary || stopReason}${noEffectObservation}${selfOcclusionNote}`;
       diagnostics.push(
         `step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}) stopped: ${stepDetail}`
       );
