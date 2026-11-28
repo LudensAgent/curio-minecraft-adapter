@@ -1177,7 +1177,7 @@
         {
           "path": "skills/base/interact.skill.json",
           "skillId": "interact",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/interact",
           "implementationId": "minecraft.base.interact",
           "implementationVersion": "1.0.0"
@@ -2263,8 +2263,8 @@
       },
       {
         "path": "skills/base/interact.skill.json",
-        "sha256": "sha256:0c6f80722ac30a231038246aae46345a1bc3c1786d133f76f9572916dfe57ae2",
-        "bytes": 1022
+        "sha256": "sha256:6ede31e6bc8e135757792cfc4246519b30a68378254aa070dc9b31d2c5de3e13",
+        "bytes": 1062
       },
       {
         "path": "skills/base/look.skill.json",

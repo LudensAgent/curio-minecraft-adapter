@@ -13,17 +13,23 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import type { GameVersionRequirement } from "@ludens/capabilities/contracts";
+import { createSkillDiscovery } from "@ludens/capabilities/discovery";
+import { createSkillRegistry, type RegistryContext } from "@ludens/capabilities/registry";
 import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
 
 import {
+  applyMinecraftBaseRegistrations,
   assertMinecraftBaseManifestConsistency,
   createMinecraftBaseTemplates,
   minecraftBaseDefinitionIdentity,
   minecraftBaseProviderRegistrationRevision,
   parseMinecraftBaseDeclaration,
+  planMinecraftBaseRegistrations,
   type ParsedMinecraftBaseDeclaration,
 } from "../src/base/index.ts";
 import {
+  BASE_PROVIDER_ID,
   readBaseAssets,
   readJson,
   type BaseAssetManifest,
@@ -104,6 +110,7 @@ test("committed Base declarations parse and match the manifest summary", async (
   const upgradedTo101 = new Set([
     "block.gather",
     "block.mine",
+    "interact",
     "item.equip",
     "move.travel_to",
     "spatial.query",
@@ -153,6 +160,49 @@ test("committed Base declarations parse and match the manifest summary", async (
     templates.map(identityOf).sort(),
     manifest.assets.skills.base.map(identityOf).sort()
   );
+});
+
+test("interact exposes its targets in the capability preview", async () => {
+  const { declarations } = await readBaseAssets();
+  const interact = declarations.find(({ definition }) => definition.skillId === "interact");
+  assert.ok(interact);
+  const description = interact.definition.description.toLowerCase();
+  const preview = description.slice(0, 95);
+  for (const token of ["right-click", "use", "placed", "block", "bed", "sleep", "door", "fence_gate", "trapdoor", "lever", "button", "entity"]) {
+    assert.match(preview, new RegExp(`\\b${token}\\b`), `preview is missing ${token}`);
+  }
+  for (const token of ["activate", "held item", "empty hand"]) {
+    assert.ok(description.includes(token), `description is missing ${token}`);
+  }
+});
+
+test("Base skill discovery returns interact for block activation queries", async (t) => {
+  const { declarations } = await readBaseAssets();
+  const registry = createSkillRegistry({ store: createMemoryRegistryStore() });
+  await registry.open();
+  t.after(() => registry.close());
+  const context: RegistryContext = {
+    actorId: "installer",
+    source: "test",
+    permissions: ["registry.read", "registry.base.register"],
+    providerId: BASE_PROVIDER_ID,
+  };
+  const plan = await planMinecraftBaseRegistrations({ registry, context, declarations });
+  await applyMinecraftBaseRegistrations({
+    registry, context, plan,
+    mutationIdFor: ({ definition }) => `register:${definition.skillId}@${definition.version}`,
+  });
+  const discovery = createSkillDiscovery({ registry, context: { registryContext: context } });
+  for (const query of ["sleep bed night", "player sleep bed use", "bed sleep", "open door", "fence gate", "lever button"]) {
+    await t.test(query, async () => {
+      const { items } = await discovery.search({ query });
+      const ids = items.map(({ ref }) => ref.skillId);
+      assert.ok(ids.includes("interact"), `returned skills: ${ids.join(", ")}`);
+      if (query === "player sleep bed use") {
+        assert.ok(ids.indexOf("interact") < ids.indexOf("item.use"), `ranked skills: ${ids.join(", ")}`);
+      }
+    });
+  }
 });
 
 test("integrity covers every Base declaration and contract exactly", async () => {
