@@ -1904,6 +1904,60 @@ test("walk_waypoints end-support readback handles grounded recessed farmland and
   }
 });
 
+test("walk_waypoints checks landing clearance and support under a jump-apex ceiling", async (t) => {
+  const landingFloor = { x: 0, y: 23, z: 1 };
+  const cases = [
+    { label: "ceiling above settled head", stopReason: null },
+    { label: "low ceiling", obstacle: block("stone", { x: 0, y: 25, z: 1 }), stopReason: "blocked" },
+    { label: "wall at landing feet", obstacle: block("stone", { x: 0, y: 24, z: 1 }), stopReason: "blocked" },
+    { label: "hazard at apex head", obstacle: block("lava", { x: 0, y: 26, z: 1 }), stopReason: "hazard" },
+    { label: "drop below a grazed ceiling", obstacle: block("air", landingFloor), stopReason: "edge" },
+    { label: "unloaded floor below a grazed ceiling", unloadFloor: true, stopReason: "terrain_unknown" },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 23, z: 0.5 },
+        blocks: [
+          ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }, 22),
+          block("stone", landingFloor),
+          block("air", { x: 0, y: 26, z: 0 }),
+          block("stone", { x: 0, y: 26, z: 1 }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.moveSpeed = 0.08;
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, y, z) => {
+        const landed = y === 24.25 && z >= 1.35;
+        setPosition(x, landed ? 24 : y, z);
+        if (landed) bot.entity.onGround = true;
+      };
+      const setControlState = bot.setControlState.bind(bot);
+      bot.setControlState = (control, state) => {
+        setControlState(control, state);
+        if (control === "jump" && state && bot.getPosition().y === 23) {
+          // Reveal any new obstruction or missing floor after preflight succeeds.
+          if (row.obstacle !== undefined) bot.setBlock(row.obstacle);
+          if (row.unloadFloor) bot.removeBlock(landingFloor);
+          setPosition(0.5, 24.25, 0.8);
+          bot.entity.onGround = false;
+        }
+      };
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [{ x: 0.5, y: 24, z: 1.5 }],
+        allowStepUp: true,
+        maxDurationMs: 1_500,
+      });
+      assert.ok(controlCalls(bot, "jump", true) > 0, result.summary);
+      assert.equal(result.stopReason, row.stopReason, result.summary);
+      if (row.stopReason === null) assert.equal(result.status, "completed", result.summary);
+    });
+  }
+});
+
 test("walk_waypoints tolerates vanilla jump-apex height above planned floor without weakening edge or hazard safety", async (t) => {
   const cases = [
     {

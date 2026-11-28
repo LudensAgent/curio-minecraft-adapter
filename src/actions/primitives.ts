@@ -1901,10 +1901,13 @@ function walkSafetyProblem(
     ahead.x === feet.x && ahead.z === feet.z;
   const terrain = probeStep(bot, position, ux, uz, lookahead, remainingDistance,
     allowStepDown || canSettleFromJump, allowStepUp, departingFloor);
-  if (terrain.problem !== "edge" || terrain.obstruction !== null) return terrain.problem;
+  const ceilingGraze = jumpSettleY !== undefined && terrain.problem === "blocked" &&
+    terrain.obstruction?.problem === "blocked" &&
+    terrain.obstruction.bottom >= jumpSettleY + PLAYER_HEIGHT - MOVEMENT_EPSILON;
+  if (!ceilingGraze && (terrain.problem !== "edge" || terrain.obstruction !== null)) return terrain.problem;
   if (jumpSettleY !== undefined) {
-    // At the apex, probe relative to the planned floor once actual body
-    // clearance is established. A lower floor still requires step-down permission.
+    // The settled body can clear a ceiling that overlaps only at the apex.
+    // Probe from the planned floor to verify landing clearance and support.
     const settledTerrain = stepTerrain(
       bot,
       { ...position, y: jumpSettleY },
@@ -1914,7 +1917,7 @@ function walkSafetyProblem(
       departingFloor,
       true
     );
-    if (settledTerrain.problem !== "edge") return settledTerrain.problem;
+    if (ceilingGraze || settledTerrain.problem !== "edge") return settledTerrain.problem;
   }
   if (
     ahead.x === feet.x &&
