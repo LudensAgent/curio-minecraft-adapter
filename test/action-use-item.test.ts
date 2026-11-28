@@ -975,3 +975,281 @@ test("use_item rejects pickaxes/swords on blocks, hoes on non-tillable blocks, a
     });
   }
 });
+
+test("use_item synchronizes look tick before fluid activateItem, rejects occluded scoops, aims at visible water surface, and omits block.mine hint", async (t) => {
+  await t.test("scoop and pour wait for a physics tick after look before calling activateItem", async () => {
+    for (const mode of ["scoop", "pour"] as const) {
+      const targetPos = { x: 2, y: 64, z: 0 };
+      const transport = useTransport({
+        items: [{ name: mode === "scoop" ? "bucket" : "water_bucket", count: 1, slot: 36 }],
+        blocks:
+          mode === "scoop"
+            ? [block("water", targetPos, { boundingBox: "empty", props: { level: 0 } })]
+            : [
+                block("stone", { x: 2, y: 63, z: 0 }),
+                block("air", targetPos, { boundingBox: "empty" }),
+              ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.activateItem = () => {
+        bot.calls.push({ method: "activateItem", args: [] });
+        const nextItem = mode === "scoop" ? "water_bucket" : "bucket";
+        bot.setBlock(
+          block(mode === "scoop" ? "air" : "water", targetPos, {
+            boundingBox: "empty",
+            ...(mode === "scoop" ? {} : { props: { level: 0 } }),
+          })
+        );
+        bot.items.splice(0, bot.items.length, { name: nextItem, count: 1, slot: 36 });
+        bot.inventory.slots[36] = { name: nextItem, count: 1, slot: 36 };
+        bot.heldItem = bot.inventory.slots[36];
+      };
+      const result = await adapter.actions.useItem({
+        item: mode === "scoop" ? "bucket" : "water_bucket",
+        inventorySlot: 36,
+        target: { kind: "block", position: targetPos },
+      });
+      assert.equal(result.status, "completed", `${mode}: ${result.summary}`);
+      const seq = methods(bot);
+      const lookIdx = seq.indexOf("look");
+      const waitIdx = seq.indexOf("waitForTicks");
+      const activateIdx = seq.indexOf("activateItem");
+      assert.ok(lookIdx >= 0 && waitIdx > lookIdx && activateIdx > waitIdx,
+        `${mode}: expected look -> waitForTicks -> activateItem, got ${JSON.stringify(seq)}`);
+      await adapter.shutdown();
+    }
+  });
+
+  await t.test("cancellation during the look-sync wait stops before activateItem", async () => {
+    const waterPos = { x: 2, y: 64, z: 0 };
+    const transport = useTransport({
+      items: [{ name: "bucket", count: 1, slot: 36 }],
+      blocks: [block("water", waterPos, { boundingBox: "empty", props: { level: 0 } })],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const controller = new AbortController();
+    bot.waitForTicks = async (ticks) => {
+      bot.calls.push({ method: "waitForTicks", args: [ticks] });
+      controller.abort();
+      await new Promise(() => {});
+    };
+    const result = await adapter.actions.useItem({
+      item: "bucket",
+      inventorySlot: 36,
+      target: { kind: "block", position: waterPos },
+      signal: controller.signal,
+    });
+    assert.equal(result.status, "cancelled", result.summary);
+    assert.equal(methods(bot).includes("waitForTicks"), true);
+    assert.equal(methods(bot).includes("activateItem"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("occluded fluid scoop rejects target_occluded before look or activateItem", async () => {
+    const waterPos = { x: 2, y: 64, z: 0 };
+    const transport = useTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      items: [{ name: "bucket", count: 1, slot: 36 }],
+      blocks: [
+        block("crafting_table", { x: 1, y: 65, z: 0 }),
+        block("stone", { x: 1, y: 64, z: 0 }),
+        block("water", waterPos, { boundingBox: "empty", props: { level: 0 } }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.useItem({
+      item: "bucket",
+      inventorySlot: 36,
+      target: { kind: "block", position: waterPos, expectedBlock: "water" },
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "target_occluded");
+    assert.match(result.summary, /crafting_table.*\(1,65,0\)|stone.*\(1,64,0\)/);
+    assert.equal(methods(bot).includes("look"), false);
+    assert.equal(methods(bot).includes("activateItem"), false);
+    await adapter.shutdown();
+  });
+
+  await t.test("scoop over a solid ledge selects the unobstructed upper fluid surface aim point", async () => {
+    const waterPos = { x: 2, y: 63, z: 0 };
+    const transport = useTransport({
+      position: { x: 0.5, y: 63, z: 0.5 },
+      items: [{ name: "bucket", count: 1, slot: 36 }],
+      blocks: [
+        block("stone", { x: 1, y: 63, z: 0 }),
+        block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("water", waterPos, { boundingBox: "empty", props: { level: 0 } }),
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.activateItem = () => {
+      bot.calls.push({ method: "activateItem", args: [] });
+      bot.setBlock(block("air", waterPos, { boundingBox: "empty" }));
+      bot.items.splice(0, bot.items.length, { name: "water_bucket", count: 1, slot: 36 });
+      bot.inventory.slots[36] = { name: "water_bucket", count: 1, slot: 36 };
+      bot.heldItem = bot.inventory.slots[36];
+    };
+    const result = await adapter.actions.useItem({
+      item: "bucket",
+      inventorySlot: 36,
+      target: { kind: "block", position: waterPos, expectedBlock: "water" },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    const lookCall = bot.calls.find((c) => c.method === "look");
+    assert.ok(lookCall !== undefined);
+    const aimedPitch = lookCall.args[1] as number;
+    const centerPitch = Math.atan2(63.5 - 64.62, 2);
+    assert.ok(aimedPitch > centerPitch + 0.05, `expected surface pitch > center pitch (${aimedPitch} vs ${centerPitch})`);
+    await adapter.shutdown();
+  });
+
+  await t.test("fluid effect_unconfirmed summary omits misleading block.mine/block.place hint", async () => {
+    const waterPos = { x: 2, y: 64, z: 0 };
+    const transport = useTransport({
+      items: [{ name: "bucket", count: 1, slot: 36 }],
+      blocks: [block("water", waterPos, { boundingBox: "empty", props: { level: 0 } })],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    bot.activateItem = () => {
+      bot.calls.push({ method: "activateItem", args: [] });
+    };
+    const result = await adapter.actions.useItem({
+      item: "bucket",
+      inventorySlot: 36,
+      target: { kind: "block", position: waterPos },
+    });
+    assert.equal(result.status, "unknown", result.summary);
+    assert.equal(result.stopReason, "effect_unconfirmed");
+    assert.doesNotMatch(result.summary, /block\.mine|block\.place/);
+    await adapter.shutdown();
+  });
+
+  await t.test("fluid scoop falls back to bounded sleep when waitForTicks is absent", async () => {
+    const waterPos = { x: 2, y: 64, z: 0 };
+    const transport = useTransport({
+      items: [{ name: "bucket", count: 1, slot: 36 }],
+      blocks: [block("water", waterPos, { boundingBox: "empty", props: { level: 0 } })],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    (bot as { waitForTicks?: unknown }).waitForTicks = undefined;
+    bot.activateItem = () => {
+      bot.calls.push({ method: "activateItem", args: [] });
+      bot.setBlock(block("air", waterPos, { boundingBox: "empty" }));
+      bot.items.splice(0, bot.items.length, { name: "water_bucket", count: 1, slot: 36 });
+      bot.inventory.slots[36] = { name: "water_bucket", count: 1, slot: 36 };
+      bot.heldItem = bot.inventory.slots[36];
+    };
+    const startedAt = Date.now();
+    const result = await adapter.actions.useItem({
+      item: "bucket",
+      inventorySlot: 36,
+      target: { kind: "block", position: waterPos },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.ok(Date.now() - startedAt >= 45, "expected bounded look-sync fallback delay before activateItem");
+    await adapter.shutdown();
+  });
+});
+
+test("use_item_hold confirms container-transforming items while failing closed on unrelated hand changes", async (t) => {
+  for (const tc of [
+    {
+      label: "bucket scooped into water_bucket confirms completed",
+      item: "bucket",
+      replacement: "water_bucket",
+      consumeOriginal: true,
+      gainReplacement: true,
+      foodBefore: 20,
+      foodAfter: 20,
+      expectedStatus: "completed" as const,
+      expectedStopReason: null,
+    },
+    {
+      label: "potion consumed into glass_bottle confirms completed",
+      item: "potion",
+      replacement: "glass_bottle",
+      consumeOriginal: true,
+      gainReplacement: true,
+      foodBefore: 20,
+      foodAfter: 20,
+      expectedStatus: "completed" as const,
+      expectedStopReason: null,
+    },
+    {
+      label: "mushroom_stew eaten into bowl confirms completed with food delta",
+      item: "mushroom_stew",
+      replacement: "bowl",
+      consumeOriginal: true,
+      gainReplacement: true,
+      foodBefore: 10,
+      foodAfter: 16,
+      expectedStatus: "completed" as const,
+      expectedStopReason: null,
+    },
+    {
+      label: "unrelated hand swap without gaining the replacement item stays unknown",
+      item: "bucket",
+      replacement: "stone",
+      consumeOriginal: false,
+      gainReplacement: false,
+      foodBefore: 20,
+      foodAfter: 20,
+      expectedStatus: "unknown" as const,
+      expectedStopReason: "held_item_unconfirmed",
+    },
+    {
+      label: "consuming bucket while holding a pre-existing un-gained item stays unknown",
+      item: "bucket",
+      replacement: "stone",
+      consumeOriginal: true,
+      gainReplacement: false,
+      foodBefore: 20,
+      foodAfter: 20,
+      expectedStatus: "unknown" as const,
+      expectedStopReason: "held_item_unconfirmed",
+    },
+  ]) {
+    await t.test(tc.label, async () => {
+      const initialItems = [
+        { name: tc.item, count: 1, slot: 36 },
+        ...(!tc.gainReplacement ? [{ name: tc.replacement, count: 4, slot: 37 }] : []),
+      ];
+      const transport = useTransport({
+        items: initialItems,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.food = tc.foodBefore;
+      bot.activateItem = () => {
+        bot.calls.push({ method: "activateItem", args: [] });
+        bot.food = tc.foodAfter;
+        if (tc.consumeOriginal && tc.gainReplacement) {
+          const next = { name: tc.replacement, count: 1, slot: 36 };
+          bot.items.splice(0, bot.items.length, next);
+          bot.inventory.slots[36] = next;
+          bot.heldItem = next;
+        } else if (tc.consumeOriginal && !tc.gainReplacement) {
+          bot.items.splice(0, 1);
+          bot.inventory.slots[36] = null;
+          bot.heldItem = bot.inventory.slots[37];
+        } else {
+          bot.heldItem = bot.inventory.slots[37];
+        }
+      };
+      const result = await adapter.actions.useItemHold({
+        item: tc.item,
+        inventorySlot: 36,
+        durationMs: 60,
+      });
+      assert.equal(result.status, tc.expectedStatus, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectedStopReason, `${tc.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});

@@ -5646,10 +5646,38 @@ export async function executeUseItem(
             observedFluidSourceHint(bot, eye, name)
         );
       }
+      let aimPoint: MinecraftActionVec3 = blockCenter(position);
+      if (eye !== null) {
+        const scoopAimCandidates: readonly MinecraftActionVec3[] = [
+          blockCenter(position),
+          { x: position.x + 0.5, y: position.y + 0.85, z: position.z + 0.5 },
+          { x: position.x + 0.5, y: position.y + 0.25, z: position.z + 0.5 },
+        ];
+        let clearAim: MinecraftActionVec3 | null = null;
+        let firstOccluder: RayOccluder | null = null;
+        for (const candidate of scoopAimCandidates) {
+          if (distance(eye, candidate) > INTERACT_REACH) continue;
+          const occluder = findRayOccluder(bot, eye, candidate, position);
+          if (occluder === null) {
+            clearAim = candidate;
+            break;
+          }
+          if (firstOccluder === null) firstOccluder = occluder;
+        }
+        if (clearAim === null && firstOccluder !== null) {
+          reject(
+            "target_occluded",
+            `cannot scoop ${name} at (${cellKey(position)}): line of sight is occluded by ${firstOccluder.name} at (${firstOccluder.x},${firstOccluder.y},${firstOccluder.z}); move to an unobstructed angle`
+          );
+        }
+        if (clearAim !== null) {
+          aimPoint = clearAim;
+        }
+      }
       fluidInteraction = {
         kind: "scoop",
         fluid: name as "water" | "lava",
-        aimPoint: blockCenter(position),
+        aimPoint,
         expectedItem: FLUID_SCOOP_RESULT[name]!,
         observeCell: position,
       };
@@ -5831,6 +5859,17 @@ export async function executeUseItem(
           () => execution.runSdk(() => Promise.resolve(bot.look?.(yaw, pitch, true))),
           execution.signal
         );
+        // `bot.look(..., true)` updates local yaw/pitch immediately without waiting
+        // for `updatePosition` to transmit the look packet; wait one physics tick
+        // so the server receives the new facing angle before `activateItem`.
+        if (typeof bot.waitForTicks === "function") {
+          await raceWithSignal(
+            () => execution.runSdk(() => Promise.resolve(bot.waitForTicks?.(1))),
+            execution.signal
+          );
+        } else {
+          await execution.sleep(60);
+        }
       }
       ensureNotAborted(execution);
       useInvoked = true;
@@ -6011,7 +6050,13 @@ export async function executeUseItem(
       ? `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief use_item does not consume it (continuous hold is supported by item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
       : null;
   const blockActivationHint =
-    !changed && consumableHoldHint === null && block !== null && targetKnown && interrupted === null && sdkError === null
+    !changed &&
+    consumableHoldHint === null &&
+    fluidInteraction === null &&
+    block !== null &&
+    targetKnown &&
+    interrupted === null &&
+    sdkError === null
       ? "item.use performs right-click activation on an existing block; to break a block use block.mine, and to place a block use block.place"
       : null;
   if (consumableHoldHint !== null) {
@@ -6278,8 +6323,16 @@ export async function executeUseItemHold(
   const itemConsumed = resourceChanges.some(
     (change) => change.item === request.item && (change.delta ?? 0) < 0
   );
+  const heldReplacedByEffect =
+    itemConsumed &&
+    heldAfter !== null &&
+    resourceChanges.some(
+      (change) => change.item === heldAfter && (change.delta ?? 0) > 0
+    );
   const heldConfirmed =
-    heldAfter === request.item || (heldAfter === null && itemConsumed);
+    heldAfter === request.item ||
+    (heldAfter === null && itemConsumed) ||
+    heldReplacedByEffect;
   const effectsKnown = inventoryKnown && !releaseFailed;
   const observedEffects = Object.freeze([
     Object.freeze({
