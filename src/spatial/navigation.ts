@@ -1538,8 +1538,12 @@ export async function searchRouteCandidate(
   let anyPreparationFailed = false;
   const canContinue = () => !request.signal?.aborted &&
     (budget.deadlineMs === undefined || clock() < budget.deadlineMs);
-  const prepare = async (sections: readonly MinecraftRouteSectionKey[], onlyMissing = false) => {
-    const remainingCap = maxPrepareSections - totalPreparedRequested;
+  const prepare = async (
+    sections: readonly MinecraftRouteSectionKey[],
+    onlyMissing = false,
+    cap = maxPrepareSections
+  ) => {
+    const remainingCap = Math.min(cap, maxPrepareSections - totalPreparedRequested);
     if (remainingCap <= 0) return false;
     const entries: SectionKeyWithKey[] = [];
     for (const section of sections) {
@@ -1776,6 +1780,37 @@ export async function searchRouteCandidate(
         Math.abs(section.cx - center.cx) + Math.abs(section.sy - center.sy) + Math.abs(section.cz - center.cz);
       sections.sort((a, b) => distance(a) - distance(b));
       await prepare(sections.slice(0, Math.min(16, maxPrepareSections)), true);
+    }
+
+    const dx = target.x - bodyFeet.x;
+    const dz = target.z - bodyFeet.z;
+    const horizontalRangeToTarget = Math.hypot(dx, dz);
+    const preparationRemaining = maxPrepareSections - totalPreparedRequested;
+    if (maxPrepareSections > 16 && preparationRemaining > 0 && horizontalRangeToTarget > 16 && canStartPreflight()) {
+      // Reserve part of the budget for detours discovered during search.
+      const prefetchCap = Math.max(1, Math.floor(preparationRemaining * 0.8));
+      const minSy = Math.max(baseSection.sy - prefetchCap, Math.floor((Math.min(bodyFeet.y, target.y) - 8) / 16));
+      const maxSy = Math.min(baseSection.sy + prefetchCap, Math.floor((Math.max(bodyFeet.y, target.y) + 8) / 16));
+      const steps = Math.ceil(horizontalRangeToTarget / 16);
+      const sections = new Map<string, MinecraftRouteSectionKey>();
+      for (let i = 0; i <= Math.min(steps, prefetchCap) && canStartPreflight(); i += 1) {
+        const fraction = i / steps;
+        const cx = Math.floor((bodyFeet.x + fraction * dx) / 16);
+        const cz = Math.floor((bodyFeet.z + fraction * dz) / 16);
+        for (let ox = -1; ox <= 1; ox += 1) {
+          for (let oz = -1; oz <= 1; oz += 1) {
+            for (let oy = 0; oy <= maxSy - minSy; oy += 1) {
+              const sy = minSy + oy;
+              sections.set(`${cx + ox},${sy},${cz + oz}`, { dim, cx: cx + ox, sy, cz: cz + oz });
+            }
+          }
+        }
+      }
+      const distance = ({ cx, sy, cz }: MinecraftRouteSectionKey) =>
+        (cx - baseSection.cx) ** 2 + (sy - baseSection.sy) ** 2 + (cz - baseSection.cz) ** 2;
+      if (canStartPreflight()) {
+        await prepare([...sections.values()].sort((a, b) => distance(a) - distance(b)), true, prefetchCap);
+      }
     }
 
     const snapVerticalLimit = !exactCell && arrival.kind === "near" && searchRequest.goalMetric === "3d"

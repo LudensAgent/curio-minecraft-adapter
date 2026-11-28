@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+
+import { createMinecraftNavigation } from "../src/navigation/index.ts";
+import type { MinecraftRouteSearchRequest, MinecraftRouteSearchResult, MinecraftRouteTransition } from "../src/spatial/navigation-types.ts";
+import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
+import { createFakeBody } from "./fixtures/navigation-body.ts";
+import {
+  NAVIGATION_BODY,
+  NAVIGATION_DIM,
+  NAVIGATION_NOW,
+  createNavigationHarness,
+  flatWorldObservations,
+} from "./fixtures/navigation-fixtures.ts";
+
+const point = (x: number, y: number, z = 0.5) => ({ x, y, z });
+
+test("a long search loads its persisted corridor before the first A* run", async (t) => {
+  const h = await createNavigationHarness();
+  t.after(() => h.dispose());
+  await h.observe(flatWorldObservations({
+    minX: -1, maxX: 82, minZ: -1, maxZ: 1, floorY: 63, airTop: 67,
+  }));
+  await h.memory.checkpoint();
+  await h.memory.close();
+
+  const memory = createMinecraftSpatialMemory(h.config);
+  try {
+    await memory.initialize();
+    const target = point(80.5, 64);
+    const search = await memory.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      body: NAVIGATION_BODY,
+      target,
+      rules: h.rules,
+      allowed: ["walk"],
+      arrival: { kind: "exact" },
+      budget: { maxPrepareSections: 96 },
+      clock: () => NAVIGATION_NOW,
+    });
+    assert.equal(search.status, "FOUND", search.reason);
+    assert.deepEqual(search.points.at(-1), target);
+    assert.equal(search.searches, 1, "persisted sections should be ready before A*");
+  } finally {
+    await memory.close();
+  }
+});
+
+function resultFor(
+  request: MinecraftRouteSearchRequest,
+  overrides: Partial<MinecraftRouteSearchResult> = {}
+): MinecraftRouteSearchResult {
+  return {
+    status: "NO_PATH_IN_MEMORY",
+    assurance: "geometry_only",
+    evidenceMode: "current",
+    executable: false,
+    needsRevalidation: true,
+    from: request.body.feet,
+    target: request.target,
+    arrival: { kind: "exact" },
+    goalMetric: "3d",
+    points: [request.body.feet],
+    transitions: [],
+    cost: 0,
+    boundaries: [],
+    prefix: null,
+    corridorLimited: false,
+    unavailableSections: [],
+    reason: "no path",
+    budget: null,
+    evaluatedAt: NAVIGATION_NOW,
+    stats: {
+      nodesReached: 0, nodesExpanded: 0, edgesEvaluated: 0, surfaceReads: 0, sectionsRead: 0,
+      staleReads: 0, corridorSkipped: 0, boundariesTruncated: false, durationMs: 0, yieldCount: 0,
+      maxSyncSliceMs: 0,
+    },
+    preparation: null,
+    searches: 1,
+    ...overrides,
+  };
+}
+
+async function coordinator(
+  t: TestContext,
+  body: ReturnType<typeof createFakeBody>,
+  search: (request: MinecraftRouteSearchRequest) => MinecraftRouteSearchResult
+) {
+  const h = await createNavigationHarness();
+  t.after(() => h.dispose());
+  return createMinecraftNavigation({
+    body,
+    now: () => NAVIGATION_NOW,
+    continuousElevation: true,
+    spatial: {
+      ...h.memory,
+      async searchRouteCandidate(request) {
+        return search(request);
+      },
+      async verifyRouteTransition({ kind, from, to }) {
+        return {
+          status: "OPEN", assurance: "geometry_only", executable: false, kind, from, to,
+          reasons: [], hazards: [], dependencies: [], validUntil: NAVIGATION_NOW + 5_000,
+          evaluatedAt: NAVIGATION_NOW, preparation: null,
+        };
+      },
+    },
+  });
+}
+
+function eastRoute(start: ReturnType<typeof point>, endX: number, height: (x: number) => number) {
+  return Array.from({ length: endX - start.x }, (_, i): MinecraftRouteTransition => {
+    const from = i === 0 ? start : point(start.x + i, height(Math.floor(start.x + i)), start.z);
+    const to = point(from.x + 1, height(Math.floor(from.x + 1)), start.z);
+    return { kind: to.y < from.y ? "drop" : to.y > from.y ? "step" : "walk", from, to, cost: 1, hazards: [] };
+  });
+}
+
+test("mixed policy rejections allow a bounded retry across a valley", async (t) => {
+  const start = point(0.5, 68);
+  const target = point(60.5, 71);
+  const floor = (x: number) => Math.max(64, 68 - x, x - 60 + 71) - 1;
+  const body = createFakeBody({ position: start, solid: (x, y) => y === floor(x) });
+  const seen: Array<[number | undefined, number | undefined, number | undefined]> = [];
+  const navigation = await coordinator(t, body, (request) => {
+    seen.push([request.minY, request.budget?.maxSearchMs, request.budget?.maxPrepareSections]);
+    if (seen.length === 1) {
+      return resultFor(request, {
+        status: "UNSUPPORTED",
+        reason: "edge policy rejected competing routes",
+        elevationRejected: { descent: true, ascent: false },
+      });
+    }
+    const transitions = eastRoute(request.body.feet, target.x, x => floor(x) + 1);
+    return resultFor(request, {
+      status: "FOUND",
+      points: [request.body.feet, ...transitions.map(step => step.to)],
+      transitions,
+    });
+  });
+  const result = await navigation.travelTo({
+    delegationId: "mixed-rejections-valley",
+    target: { kind: "feet", position: target },
+    arrival: { kind: "exact" },
+    allowedModes: ["walk", "step", "drop"],
+    budget: { maxWallTimeMs: 15_000 },
+  });
+  assert.deepEqual(seen.slice(0, 2), [[66, 3000, 160], [undefined, 600, 96]]);
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.deepEqual(result.lastPosition, target);
+});
+
+test("partial travel crosses normal relief and rejects shafts and pit drops", async (t) => {
+  for (const { label, endpoint, remaining, retry, follows } of [
+    { label: "overland valley", endpoint: point(30.5, 62), remaining: 31.32, retry: false, follows: true },
+    { label: "retry crosses valley", endpoint: point(30.5, 62), remaining: 31.32, retry: true, follows: true },
+    { label: "shaft reentry", endpoint: point(30.5, 47), remaining: 38.42, retry: false, follows: false },
+    { label: "pit drop without horizontal progress", endpoint: point(0.5, 64), remaining: 60.41, retry: false, follows: false },
+  ]) {
+    await t.test(label, async (t) => {
+      const start = point(0.5, 68);
+      const target = point(60.5, 71);
+      const height = (x: number) => Math.max(endpoint.y, start.y - x);
+      const body = createFakeBody({ position: start, solid: (x, y) => y === height(x) - 1 });
+      const transitions = endpoint.x === start.x
+        ? [{ kind: "drop", from: start, to: endpoint, cost: 1, hazards: [] } as const]
+        : eastRoute(start, endpoint.x, height);
+      const navigation = await coordinator(t, body, (request) => {
+        if (retry && request.minY !== undefined) {
+          return resultFor(request, { status: "UNSUPPORTED", elevationRejected: { descent: true, ascent: false } });
+        }
+        return resultFor(request, {
+          status: "INSUFFICIENT_EVIDENCE",
+          prefix: {
+            endpoint, points: [start, ...transitions.map(step => step.to)], transitions,
+            distanceToTarget: remaining, atTarget: false, atStart: false,
+          },
+        });
+      });
+      const result = await navigation.travelTo({
+        delegationId: label,
+        target: { kind: "feet", position: target },
+        arrival: { kind: "exact" },
+        allowedModes: ["walk", "drop"],
+        budget: { maxSegments: 1, maxSearchRuns: retry ? 2 : 1 },
+      });
+      assert.equal(result.segments.length, follows ? 1 : 0, result.summary);
+      if (follows) assert.ok(body.position.y < start.y, result.summary);
+      else assert.deepEqual(body.position, start, result.summary);
+    });
+  }
+});
+
+test("standing-target diagnostics distinguish live gaps from distant targets", async (t) => {
+  for (const [x, reportsGap] of [[18.5, true], [64.5, true], [100.5, false]] as const) {
+    await t.test(`target at x=${x}`, async (t) => {
+      const navigation = await coordinator(t, createFakeBody({ ignoreSampleCells: true }), (request) =>
+        resultFor(request, { status: "BUDGET_EXHAUSTED", budget: "edges" })
+      );
+      const result = await navigation.travelTo({
+        delegationId: `missing-target-${x}`,
+        target: { kind: "feet", position: point(x, 64) },
+        arrival: { kind: "exact" },
+        budget: { maxSearchRuns: 1 },
+      });
+      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+      assert.equal(result.summary.includes("TARGET_UNOBSERVED:"), reportsGap, result.summary);
+    });
+  }
+});
+
+test("wide near arrival aligns wall-overlapping integer feet after an unsuccessful search", async (t) => {
+  const start = point(42.5, 67, -239.5);
+  const target = point(77, 67, -240);
+  const centered = point(77.5, 67, -239.5);
+  const body = createFakeBody({
+    position: start,
+    solid: (x, y, z) => y === 66 || (x === 76 && y === 67 && z === -241),
+  });
+  const searched: Array<ReturnType<typeof point>> = [];
+  const navigation = await coordinator(t, body, (request) => {
+    searched.push(request.target);
+    if (request.target.x !== centered.x || request.target.z !== centered.z) return resultFor(request);
+    const transitions = eastRoute(request.body.feet, centered.x, () => centered.y);
+    return resultFor(request, {
+      status: "FOUND", transitions, points: [request.body.feet, ...transitions.map(step => step.to)],
+    });
+  });
+  const result = await navigation.travelTo({
+    delegationId: "wide-near-integer-feet",
+    target: { kind: "feet", position: target },
+    arrival: { kind: "near", radius: 3 },
+    allowedModes: ["walk"],
+  });
+  assert.deepEqual(searched.slice(0, 2), [target, centered], result.summary);
+  assert.equal(result.status, "ARRIVED", result.summary);
+  assert.doesNotMatch(result.summary, /TARGET_FEET_WALL_OVERLAP/);
+});
