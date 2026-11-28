@@ -584,6 +584,7 @@ export async function excavate(
     let stepsAdvanced = 0;
     let activeFloorBlock =
       request.floorBlock === undefined ? undefined : { ...request.floorBlock };
+    let floorBlockExhausted = false;
 
     const startCenterX = startCell.x + 0.5;
     const startCenterZ = startCell.z + 0.5;
@@ -1149,6 +1150,39 @@ export async function excavate(
           }
         }
         lastBlock = target.fact.block;
+        let displacedFloorCandidate:
+          | {
+              readonly fromSlot: number;
+              readonly toSlot: number;
+              readonly stack: Record<string, unknown>;
+            }
+          | undefined;
+        if (
+          digTool?.inventorySlot !== undefined &&
+          (digTool.inventorySlot < 36 || digTool.inventorySlot > 44) &&
+          activeFloorBlock?.inventorySlot !== undefined &&
+          activeFloorBlock.inventorySlot >= 36 &&
+          activeFloorBlock.inventorySlot <= 44 &&
+          digTool.item !== activeFloorBlock.item
+        ) {
+          const preMineSnap =
+            mineIdx === 0
+              ? current
+              : deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const preMineHand = observedBatchHand(preMineSnap);
+          if (
+            preMineHand !== undefined &&
+            preMineHand !== null &&
+            preMineHand.hotbarSlot === activeFloorBlock.inventorySlot &&
+            preMineHand.stack.name === activeFloorBlock.item
+          ) {
+            displacedFloorCandidate = {
+              fromSlot: activeFloorBlock.inventorySlot,
+              toSlot: digTool.inventorySlot,
+              stack: preMineHand.stack,
+            };
+          }
+        }
         const receipt = await deps.body.actions.mineCell({
           position: target.position,
           ...(target.fact.block === null ? {} : { expectedBlock: target.fact.block }),
@@ -1164,15 +1198,47 @@ export async function excavate(
             startCell, planned: length, lastBlock,
           }, receipt.status === "unknown" ? null : deps.body.captureSnapshot());
         }
+        if (displacedFloorCandidate !== undefined && activeFloorBlock !== undefined && digTool !== undefined) {
+          const afterMine = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const afterFrom = jsonValue(
+            afterMine,
+            `inventory.slot.${displacedFloorCandidate.fromSlot}`,
+            "minecraft.inventory_slot.v1"
+          );
+          const afterTo = jsonValue(
+            afterMine,
+            `inventory.slot.${displacedFloorCandidate.toSlot}`,
+            "minecraft.inventory_slot.v1"
+          );
+          if (
+            (afterFrom === null || (isRecord(afterFrom) && afterFrom.name === digTool.item)) &&
+            isRecord(afterTo) &&
+            afterTo.name === activeFloorBlock.item &&
+            typeof afterTo.count === "number" &&
+            afterTo.count > 0 &&
+            afterTo.durabilityUsed === displacedFloorCandidate.stack.durabilityUsed &&
+            afterTo.maxDurability === displacedFloorCandidate.stack.maxDurability &&
+            afterTo.enchanted === displacedFloorCandidate.stack.enchanted &&
+            afterTo.customName === displacedFloorCandidate.stack.customName
+          ) {
+            activeFloorBlock = {
+              item: activeFloorBlock.item,
+              inventorySlot: displacedFloorCandidate.toSlot,
+            };
+          }
+        }
         if (
           !mainInventoryToolMoved &&
-          activeTool?.inventorySlot !== undefined &&
-          (activeTool.inventorySlot < 36 || activeTool.inventorySlot > 44)
+          digTool?.inventorySlot !== undefined &&
+          (digTool.inventorySlot < 36 || digTool.inventorySlot > 44) &&
+          activeTool !== undefined
         ) {
-          // Step 1 moved the delegated main-inventory tool into the hotbar and
-          // equipped it in hand; reuse the held tool on subsequent cells instead
-          // of re-querying the now-empty main-inventory source slot.
-          activeTool = { item: activeTool.item };
+          // Moving the delegated main-inventory tool into the hotbar equips it
+          // in hand; reuse the held tool on subsequent cells instead of
+          // re-querying the displaced main-inventory source slot.
+          if (activeTool.inventorySlot !== undefined) {
+            activeTool = { item: activeTool.item };
+          }
           mainInventoryToolMoved = true;
         }
         displacedTool = undefined;
@@ -1308,6 +1374,16 @@ export async function excavate(
             deps.body.captureSnapshot()
           );
         }
+        if (floorBlockExhausted) {
+          await flushSpatial();
+          return finish(
+            cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked",
+            "inventory_slot_empty",
+            `excavate stopped at step ${step}: pinned ${activeFloorBlock.item} floor stack was exhausted`,
+            { startCell, planned: length, lastBlock },
+            deps.body.captureSnapshot()
+          );
+        }
         const beforeFloor = deps.body.captureSnapshot({ includeNotableBlocks: false });
         const held = jsonValue(beforeFloor, "self.held_item", "minecraft.inventory_slot.v1");
         if (isRecord(held) && typeof held.name === "string" &&
@@ -1395,10 +1471,89 @@ export async function excavate(
           (activeFloorBlock.inventorySlot < 36 ||
             activeFloorBlock.inventorySlot > 44)
         ) {
-          // Step 1 moved the delegated main-inventory floor stack into the
-          // hotbar; reuse the item by name on subsequent placements instead
-          // of re-querying the now-empty main-inventory source slot.
-          activeFloorBlock = { item: activeFloorBlock.item };
+          const afterFloor = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const afterHand = observedBatchHand(afterFloor);
+          if (afterHand === null) {
+            // The pinned floor stack just ran out; stop before touching any spare stack.
+            floorBlockExhausted = true;
+          } else if (
+            afterHand !== undefined &&
+            afterHand.stack.name === activeFloorBlock.item
+          ) {
+            if (typeof afterHand.stack.count === "number" && afterHand.stack.count <= 0) {
+              floorBlockExhausted = true;
+            } else if (afterHand.hotbarSlot !== undefined) {
+              // Follow the pinned stack to the hotbar slot it swapped into so
+              // subsequent mine/place swaps track it without touching spare stacks.
+              activeFloorBlock = {
+                item: activeFloorBlock.item,
+                inventorySlot: afterHand.hotbarSlot,
+              };
+            } else {
+              floorBlockExhausted = true;
+            }
+          } else {
+            // Never unpin a caller-specified floorBlock slot. If the hand observation
+            // did not reflect the moved stack, follow it only to a uniquely newly
+            // populated hotbar slot or keep the original slot if still occupied;
+            // otherwise fail closed so pre-existing spare stacks are never consumed.
+            const sourceBefore = jsonValue(
+              beforeFloor,
+              `inventory.slot.${activeFloorBlock.inventorySlot}`,
+              "minecraft.inventory_slot.v1"
+            );
+            const relocatedHotbarSlots: number[] = [];
+            for (let hotbarSlot = 36; hotbarSlot <= 44; hotbarSlot += 1) {
+              const prevSlot = jsonValue(
+                beforeFloor,
+                `inventory.slot.${hotbarSlot}`,
+                "minecraft.inventory_slot.v1"
+              );
+              const nextSlot = jsonValue(
+                afterFloor,
+                `inventory.slot.${hotbarSlot}`,
+                "minecraft.inventory_slot.v1"
+              );
+              const hadItemBefore =
+                isRecord(prevSlot) &&
+                prevSlot.name === activeFloorBlock.item &&
+                typeof prevSlot.count === "number" &&
+                prevSlot.count > 0;
+              const hasRelocatedAfter =
+                isRecord(nextSlot) &&
+                nextSlot.name === activeFloorBlock.item &&
+                typeof nextSlot.count === "number" &&
+                nextSlot.count > 0 &&
+                (!isRecord(sourceBefore) ||
+                  (nextSlot.durabilityUsed === sourceBefore.durabilityUsed &&
+                    nextSlot.maxDurability === sourceBefore.maxDurability &&
+                    nextSlot.enchanted === sourceBefore.enchanted &&
+                    nextSlot.customName === sourceBefore.customName));
+              if (!hadItemBefore && hasRelocatedAfter) {
+                relocatedHotbarSlots.push(hotbarSlot);
+              }
+            }
+            if (relocatedHotbarSlots.length === 1) {
+              activeFloorBlock = {
+                item: activeFloorBlock.item,
+                inventorySlot: relocatedHotbarSlots[0]!,
+              };
+            } else {
+              const sourceAfter = jsonValue(
+                afterFloor,
+                `inventory.slot.${activeFloorBlock.inventorySlot}`,
+                "minecraft.inventory_slot.v1"
+              );
+              const stillInSource =
+                isRecord(sourceAfter) &&
+                sourceAfter.name === activeFloorBlock.item &&
+                typeof sourceAfter.count === "number" &&
+                sourceAfter.count > 0;
+              if (!stillInSource) {
+                floorBlockExhausted = true;
+              }
+            }
+          }
         }
         // Placing a floor block temporarily changes the held item; allow the
         // next mineCell to re-equip activeTool cleanly from the hotbar.

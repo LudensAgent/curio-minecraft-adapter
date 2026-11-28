@@ -306,3 +306,234 @@ test("excavate re-equips the previously held damaged pickaxe after placing floor
     });
   }
 });
+
+test("excavate tracks pinned floorBlock across main-inventory tool swaps and fails closed when exhausted or mismatched", async (t) => {
+  const cases = [
+    {
+      label: "main-inventory tool swaps held hotbar floorBlock across two steps without touching spares",
+      items: [
+        { name: "diamond_pickaxe", count: 1, slot: 22, durabilityUsed: 100, maxDurability: 1561 },
+        { name: "diamond_pickaxe", count: 1, slot: 15, durabilityUsed: 1542, maxDurability: 1561 },
+        { name: "cobblestone", count: 64, slot: 36 },
+        { name: "cobblestone", count: 20, slot: 37 },
+        { name: "cobblestone", count: 16, slot: 27, customName: "Lucky Cobble" },
+      ],
+      quickBarSlot: 0,
+      tool: { item: "diamond_pickaxe", inventorySlot: 22 },
+      floorBlock: { item: "cobblestone", inventorySlot: 36 },
+      expectedStatus: "completed" as const,
+      expectedStopReason: null,
+      expectedSteps: 2,
+      expectedPlaced: [true, true],
+      expectedSpares: [
+        { slot: 37, name: "cobblestone", count: 20 },
+        { slot: 27, name: "cobblestone", count: 16 },
+        { slot: 15, name: "diamond_pickaxe", count: 1, durabilityUsed: 1542 },
+      ],
+      expectedPinnedRemaining: { slot: 36, name: "cobblestone", count: 62 },
+    },
+    {
+      label: "both tool and floorBlock pinned in main inventory ping-pong across two steps without touching spare",
+      items: [
+        { name: "torch", count: 8, slot: 36 },
+        { name: "diamond_pickaxe", count: 1, slot: 22, durabilityUsed: 50, maxDurability: 1561 },
+        { name: "cobblestone", count: 10, slot: 21 },
+        { name: "cobblestone", count: 20, slot: 37 },
+      ],
+      quickBarSlot: 0,
+      tool: { item: "diamond_pickaxe", inventorySlot: 22 },
+      floorBlock: { item: "cobblestone", inventorySlot: 21 },
+      expectedStatus: "completed" as const,
+      expectedStopReason: null,
+      expectedSteps: 2,
+      expectedPlaced: [true, true],
+      expectedSpares: [{ slot: 37, name: "cobblestone", count: 20 }],
+      expectedPinnedRemaining: { slot: 36, name: "cobblestone", count: 8 },
+    },
+    {
+      label: "exhausted pinned hotbar floorBlock stops with inventory_slot_empty without consuming spare",
+      items: [
+        { name: "diamond_pickaxe", count: 1, slot: 22, durabilityUsed: 100, maxDurability: 1561 },
+        { name: "cobblestone", count: 1, slot: 36 },
+        { name: "cobblestone", count: 20, slot: 37 },
+      ],
+      quickBarSlot: 0,
+      tool: { item: "diamond_pickaxe", inventorySlot: 22 },
+      floorBlock: { item: "cobblestone", inventorySlot: 36 },
+      expectedStatus: "partial" as const,
+      expectedStopReason: "inventory_slot_empty",
+      expectedSteps: 1,
+      expectedPlaced: [true, false],
+      expectedSpares: [{ slot: 37, name: "cobblestone", count: 20 }],
+      expectedPinnedRemaining: null,
+    },
+    {
+      label: "exhausted pinned main-inventory floorBlock does not consume a spare swapped into its original slot",
+      items: [
+        { name: "diamond_pickaxe", count: 1, slot: 37, durabilityUsed: 100, maxDurability: 1561 },
+        { name: "cobblestone", count: 20, slot: 36 },
+        { name: "cobblestone", count: 1, slot: 21 },
+      ],
+      quickBarSlot: 0,
+      tool: { item: "diamond_pickaxe", inventorySlot: 37 },
+      floorBlock: { item: "cobblestone", inventorySlot: 21 },
+      expectedStatus: "partial" as const,
+      expectedStopReason: "inventory_slot_empty",
+      expectedSteps: 1,
+      expectedPlaced: [true, false],
+      expectedSpares: [{ slot: 36, name: "cobblestone", count: 20 }],
+      expectedPinnedRemaining: null,
+    },
+    {
+      label: "wrong pinned floorBlock slot fails closed with inventory_slot_mismatch even when held slot has cobblestone",
+      items: [
+        { name: "diamond_pickaxe", count: 1, slot: 22, durabilityUsed: 100, maxDurability: 1561 },
+        { name: "cobblestone", count: 32, slot: 36 },
+        { name: "lapis_lazuli", count: 12, slot: 21 },
+      ],
+      quickBarSlot: 0,
+      tool: { item: "diamond_pickaxe", inventorySlot: 22 },
+      floorBlock: { item: "cobblestone", inventorySlot: 21 },
+      expectedStatus: "partial" as const,
+      expectedStopReason: "inventory_slot_mismatch",
+      expectedSteps: 0,
+      expectedPlaced: [false, false],
+      expectedSpares: [{ slot: 21, name: "lapis_lazuli", count: 12 }],
+      expectedPinnedRemaining: null,
+    },
+    {
+      label: "exhausted pinned main-inventory stack reporting count 0 in hand fails closed without consuming spare",
+      items: [
+        { name: "diamond_pickaxe", count: 1, slot: 37, durabilityUsed: 100, maxDurability: 1561 },
+        { name: "cobblestone", count: 20, slot: 36 },
+        { name: "cobblestone", count: 1, slot: 21 },
+      ],
+      quickBarSlot: 0,
+      tool: { item: "diamond_pickaxe", inventorySlot: 37 },
+      floorBlock: { item: "cobblestone", inventorySlot: 21 },
+      keepZeroCountHeld: true,
+      expectedStatus: "partial" as const,
+      expectedStopReason: "inventory_slot_empty",
+      expectedSteps: 1,
+      expectedPlaced: [true, false],
+      expectedSpares: [{ slot: 36, name: "cobblestone", count: 20 }],
+      expectedPinnedRemaining: null,
+    },
+    {
+      label: "non-floor held_item after main-inventory placement with pre-existing spare fails closed instead of unpinning",
+      items: [
+        { name: "diamond_pickaxe", count: 1, slot: 37, durabilityUsed: 100, maxDurability: 1561 },
+        { name: "cobblestone", count: 20, slot: 36 },
+        { name: "cobblestone", count: 1, slot: 21 },
+      ],
+      quickBarSlot: 0,
+      tool: { item: "diamond_pickaxe", inventorySlot: 37 },
+      floorBlock: { item: "cobblestone", inventorySlot: 21 },
+      restoreToolAfterZeroFloor: true,
+      expectedStatus: "partial" as const,
+      expectedStopReason: "inventory_slot_empty",
+      expectedSteps: 1,
+      expectedPlaced: [true, false],
+      expectedSpares: [{ slot: 36, name: "cobblestone", count: 20 }],
+      expectedPinnedRemaining: null,
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.label, async (t) => {
+      const usedSlots = new Set(tc.items.map((item) => item.slot));
+      const hotbarFillers = Array.from({ length: 9 }, (_, i) => 36 + i)
+        .filter((slot) => !usedSlots.has(slot))
+        .map((slot) => ({ name: "dirt", count: 8, slot }));
+      const transport = createActionTransport({
+        items: [...hotbarFillers, ...tc.items],
+        blocks: [0, 1, 2].flatMap((x) =>
+          [62, 63, 64, 65, 66].map((y) => {
+            const name =
+              y === 62 || (y === 63 && x === 0) || (y === 64 && x > 0) || (y === 65 && x > 0)
+                ? "stone"
+                : "air";
+            return block(name, { x, y, z: 0 });
+          })
+        ),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const slots = bot.inventory.slots;
+      bot.inventory.items = () => slots.filter((item) => item !== null);
+      bot.quickBarSlot = tc.quickBarSlot;
+      bot.heldItem = slots[36 + tc.quickBarSlot];
+      bot.clickWindow = async (source, button, mode) => {
+        assert.equal(mode, 2);
+        const destination = 36 + button;
+        const from = slots[source];
+        const to = slots[destination];
+        slots[destination] = from && { ...from, slot: destination };
+        slots[source] = to && { ...to, slot: source };
+      };
+      const updateHeldItem = () => {
+        bot.heldItem = slots[36 + bot.quickBarSlot];
+      };
+      Object.assign(bot, { updateHeldItem });
+      bot.equip = async (item, destination) => {
+        assert.equal(destination, "hand");
+        assert.ok(item.slot >= 36 && item.slot <= 44);
+        bot.setQuickBarSlot(item.slot - 36);
+        updateHeldItem();
+      };
+      const origPlaceBlock = bot.placeBlock.bind(bot);
+      bot.placeBlock = async (...args) => {
+        await origPlaceBlock(...args);
+        if (bot.heldItem?.count === 0) {
+          if ("restoreToolAfterZeroFloor" in tc && tc.restoreToolAfterZeroFloor) {
+            slots[bot.heldItem.slot] = null;
+            bot.heldItem = slots[21];
+          } else if (!("keepZeroCountHeld" in tc && tc.keepZeroCountHeld)) {
+            slots[bot.heldItem.slot] = null;
+            bot.heldItem = null;
+          }
+        }
+      };
+      const origDig = bot.dig.bind(bot);
+      bot.dig = async (...args) => {
+        await origDig(...args);
+        if (bot.heldItem?.maxDurability !== undefined) {
+          bot.heldItem.durabilityUsed = (bot.heldItem.durabilityUsed ?? 0) + 1;
+          const slotItem = slots[bot.heldItem.slot];
+          if (slotItem !== null && slotItem !== undefined) {
+            slotItem.durabilityUsed = bot.heldItem.durabilityUsed;
+          }
+        }
+      };
+
+      const result = await createMinecraftCapabilities({ body: adapter }).excavate({
+        mode: "tunnel",
+        direction: "E",
+        length: 2,
+        authorization: { edit: true, maxActions: 12 },
+        tool: tc.tool,
+        floorBlock: tc.floorBlock,
+      });
+
+      assert.equal(result.status, tc.expectedStatus, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectedStopReason, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stepsCompleted, tc.expectedSteps, `${tc.label}: ${result.summary}`);
+      assert.equal(bot.getBlock({ x: 1, y: 63, z: 0 })?.name === "cobblestone", tc.expectedPlaced[0], tc.label);
+      assert.equal(bot.getBlock({ x: 2, y: 63, z: 0 })?.name === "cobblestone", tc.expectedPlaced[1], tc.label);
+      for (const spare of tc.expectedSpares) {
+        const observed = slots[spare.slot];
+        assert.equal(observed?.name, spare.name, `${tc.label}: spare slot ${spare.slot} name`);
+        assert.equal(observed?.count, spare.count, `${tc.label}: spare slot ${spare.slot} count`);
+        if ("durabilityUsed" in spare && spare.durabilityUsed !== undefined) {
+          assert.equal(observed?.durabilityUsed, spare.durabilityUsed, `${tc.label}: spare slot ${spare.slot} durability`);
+        }
+      }
+      if (tc.expectedPinnedRemaining !== null) {
+        const pinned = slots[tc.expectedPinnedRemaining.slot];
+        assert.equal(pinned?.name, tc.expectedPinnedRemaining.name, tc.label);
+        assert.equal(pinned?.count, tc.expectedPinnedRemaining.count, tc.label);
+      }
+    });
+  }
+});
