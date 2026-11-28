@@ -8,6 +8,12 @@
 
 import { Vec3 } from "vec3";
 
+import {
+  isSupportedMerchantEntityName,
+  observeEntityInteractionOffers,
+  summarizeMerchantOffers,
+  type MinecraftObservedMerchantOffer,
+} from "../inventory/merchant.ts";
 import { requireEmptyCursor } from "../inventory/window.ts";
 import {
   createSnapshotBlockCache,
@@ -5280,65 +5286,83 @@ export async function executeInteract(
   let interrupted: string | null = null;
   let sdkError: unknown = null;
   let activateEntityInvoked = false;
-  try {
-    execution.checkContext();
-    await raceWithSignal(
-      () => execution.runSdk(() => Promise.resolve(bot.activateEntity?.(currentEntity))),
-      execution.signal,
-      () => {
-        activateEntityInvoked = true;
-      }
-    );
-  } catch (error) {
-    if (error instanceof MinecraftActionInterruption) interrupted = interruptionCause(execution);
-    else sdkError = error;
-  }
-
-  try {
-    await waitForCondition(
-      execution,
-      () => {
-        const currentWindow = bot.currentWindow ?? null;
-        if (currentWindow !== null && currentWindow !== beforeWindow) {
-          return true;
-        }
-        const now = countSignature(bot);
-        return inventorySignature(now) !== inventorySignature(prepared.resourceBefore);
-      },
-      700
-    );
-  } catch (error) {
-    if (!(error instanceof MinecraftActionInterruption)) throw error;
-    interrupted ??= interruptionCause(execution);
-  }
-  const openedWindow = bot.currentWindow ?? null;
-  const windowOpened = openedWindow !== null && openedWindow !== beforeWindow;
-  const openedWindowType =
-    windowOpened &&
-    isRecord(openedWindow) &&
-    typeof openedWindow.type === "string" &&
-    openedWindow.type.length > 0
-      ? openedWindow.type
-      : null;
+  let windowOpened: boolean;
+  let openedWindowType: string | null;
+  let isMerchantWindow: boolean;
   let windowClosed = false;
-  if (
-    windowOpened &&
-    !(
-      isRecord(openedWindow) &&
-      "selectedItem" in openedWindow &&
-      openedWindow.selectedItem !== null &&
-      openedWindow.selectedItem !== undefined
-    ) &&
-    typeof bot.closeWindow === "function"
-  ) {
+  let merchantOffers: readonly MinecraftObservedMerchantOffer[] | null = null;
+  const offerObserver = observeEntityInteractionOffers(execution);
+  try {
     try {
-      execution.runCleanup(["close_window"], () =>
-        bot.closeWindow?.(openedWindow)
+      execution.checkContext();
+      await raceWithSignal(
+        () => execution.runSdk(() => Promise.resolve(bot.activateEntity?.(currentEntity))),
+        execution.signal,
+        () => {
+          activateEntityInvoked = true;
+        }
       );
-      windowClosed = bot.currentWindow === null || bot.currentWindow === undefined;
-    } catch {
-      // Best-effort cleanup so subsequent equip/toss/station calls are not blocked.
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) interrupted = interruptionCause(execution);
+      else sdkError = error;
     }
+
+    try {
+      await waitForCondition(
+        execution,
+        () => {
+          const currentWindow = bot.currentWindow ?? null;
+          if (currentWindow !== null && currentWindow !== beforeWindow) {
+            return true;
+          }
+          const now = countSignature(bot);
+          return inventorySignature(now) !== inventorySignature(prepared.resourceBefore);
+        },
+        700
+      );
+    } catch (error) {
+      if (!(error instanceof MinecraftActionInterruption)) throw error;
+      interrupted ??= interruptionCause(execution);
+    }
+    const openedWindow = bot.currentWindow ?? null;
+    windowOpened = openedWindow !== null && openedWindow !== beforeWindow;
+    openedWindowType =
+      windowOpened &&
+      isRecord(openedWindow) &&
+      typeof openedWindow.type === "string" &&
+      openedWindow.type.length > 0
+        ? openedWindow.type
+        : null;
+    isMerchantWindow = openedWindowType === "minecraft:merchant" || openedWindowType === "minecraft:villager";
+    if (windowOpened && isMerchantWindow && interrupted === null) {
+      try {
+        merchantOffers = await offerObserver.readOffers(openedWindow);
+      } catch (error) {
+        if (!(error instanceof MinecraftActionInterruption)) throw error;
+        interrupted ??= interruptionCause(execution);
+      }
+    }
+    if (
+      windowOpened &&
+      !(
+        isRecord(openedWindow) &&
+        "selectedItem" in openedWindow &&
+        openedWindow.selectedItem !== null &&
+        openedWindow.selectedItem !== undefined
+      ) &&
+      typeof bot.closeWindow === "function"
+    ) {
+      try {
+        execution.runCleanup(["close_window"], () =>
+          bot.closeWindow?.(openedWindow)
+        );
+        windowClosed = bot.currentWindow === null || bot.currentWindow === undefined;
+      } catch {
+        // Best-effort cleanup so subsequent equip/toss/station calls are not blocked.
+      }
+    }
+  } finally {
+    offerObserver.dispose();
   }
   const afterItems = countSignature(bot);
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
@@ -5372,6 +5396,17 @@ export async function executeInteract(
           }),
         ]
       : []),
+    ...(merchantOffers !== null
+      ? [
+          Object.freeze({
+            kind: "merchant.offers",
+            target: `entity:${entityId}`,
+            observed: merchantOffers,
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
+      : []),
     ...(resourceChanges.length > 0
       ? [
           Object.freeze({
@@ -5394,16 +5429,19 @@ export async function executeInteract(
         : sdkError !== null
           ? "failed"
           : "unknown";
-  const normalizedName = name?.toLowerCase().replace(/^minecraft:/, "");
-  const isWanderingTrader = normalizedName === "wandering_trader";
-  const isSupportedMerchant =
-    !isWanderingTrader &&
-    (openedWindowType === "minecraft:merchant" || normalizedName === "villager");
-  const tradeGuidance = isWanderingTrader
-    ? " (wandering_trader trades are unsupported by the current transport; trade.offer only supports villager)"
-    : isSupportedMerchant
-      ? " (use trade.offer directly to inspect or execute trades)"
-      : "";
+  const isMerchantEntity = isSupportedMerchantEntityName(name);
+  const tradeGuidance = merchantOffers?.length === 0
+    ? ""
+    : " (use trade.offer with entityId, offerIndex, times, expectedOffer)";
+  const merchantSummary = windowOpened && (isMerchantWindow || isMerchantEntity)
+    ? `; ${summarizeMerchantOffers(merchantOffers)}${tradeGuidance}`
+    : "";
+  const normalizedName = name?.trim().toLowerCase().replace(/^minecraft:/, "");
+  const noMerchantWindow = !changed && interrupted === null && sdkError === null && isMerchantEntity
+    ? ` (${normalizedName} did not open a merchant window${normalizedName === "villager"
+        ? "; unemployed, nitwit, or baby villagers expose no trades"
+        : ""})`
+    : "";
   return Object.freeze({
     status,
     sdkOutcome: activateEntityInvoked
@@ -5438,10 +5476,10 @@ export async function executeInteract(
     summary: windowOpened
       ? `interact opened ${openedWindowType ?? "entity"} window on entity ${entityId} ${
           windowClosed ? "and closed it" : "(window remains open)"
-        }${tradeGuidance}`
+        }${merchantSummary}`
       : inventoryChanged
         ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}`
-        : `interact returned without an observed effect on entity ${entityId}`,
+        : `interact returned without an observed effect on entity ${entityId}${noMerchantWindow}`,
   });
 }
 

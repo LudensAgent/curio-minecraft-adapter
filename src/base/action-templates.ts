@@ -1883,7 +1883,7 @@ export function createActionTemplates(
       operationName: "Execute one exact trade offer",
       noun: "trade",
       preconditions: [
-        "the exact villager entity is loaded and its offers are readable",
+        "the exact villager or wandering_trader entity is loaded and its offers are readable",
         "the live offer still matches the caller-supplied expectation",
       ],
       inputConstraints: {

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import {
@@ -7,6 +9,7 @@ import {
   createActionTransport,
   methods,
   startActionAdapter,
+  type ActionFakeBot,
 } from "./fixtures/action-owner.ts";
 
 const DOOR = { x: 1, y: 64, z: 0 };
@@ -251,39 +254,61 @@ test("cancelling an interaction stops the SDK call and does not retry", async ()
   await adapter.shutdown();
 });
 
+const VILLAGER = {
+  id: 19,
+  name: "villager",
+  type: "mob",
+  isValid: true,
+  position: { x: 1, y: 64, z: 0 },
+  height: 1.95,
+};
+
 test("interact closes merchant windows and reports trading support for the entity", async (t) => {
-  const cases = [
+  const breadOffer = {
+    inputItem1: { name: "emerald", count: 2 },
+    outputItem: { name: "bread", count: 6 },
+    nbTradeUses: 0,
+    maximumNbTradeUses: 16,
+  };
+  const tradeOffers = [
     {
-      name: "wandering_trader",
-      guidance: /wandering_trader trades are unsupported by the current transport/,
+      ...breadOffer,
+      inputItem2: { name: "wheat", count: 3 },
+      hasItem2: true,
+      realPrice: 4,
+      nbTradeUses: 16,
+      tradeDisabled: true,
     },
+    ...Array.from({ length: 12 }, () => breadOffer),
+  ];
+  const cases = [
+    { label: "villager", name: "villager", tradeOffers },
+    { label: "wandering trader", name: "wandering_trader", tradeOffers },
+    { label: "empty offer list", name: "villager", tradeOffers: [] },
     {
-      name: "villager",
-      guidance: /use trade\.offer directly/,
+      label: "legacy window type on a custom merchant",
+      name: "custom_merchant",
+      windowType: "minecraft:villager",
+      tradeOffers,
     },
   ];
-  for (const { name, guidance } of cases) {
-    await t.test(name, async (t) => {
-      const entity = {
-        id: 19,
-        name,
-        type: "mob",
-        isValid: true,
-        position: { x: 1, y: 64, z: 0 },
-        height: 1.95,
-      };
-      const transport = interactTransport({ entities: [entity] });
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const entity = { ...VILLAGER, name: row.name };
+      const windowType = row.windowType ?? "minecraft:merchant";
+      const transport = interactTransport({ entities: [entity], tradeOffers: row.tradeOffers });
       const adapter = createActionAdapter(transport);
       const bot = await startActionAdapter(adapter, transport);
       t.after(() => adapter.shutdown());
-      const origActivateEntity = bot.activateEntity.bind(bot);
+      const activateEntity = bot.activateEntity.bind(bot);
       bot.activateEntity = async (target) => {
-        await origActivateEntity(target);
-        await bot.openEntity(target);
+        await activateEntity(target);
+        const window = await bot.openEntity(target);
+        window.type = windowType;
       };
 
       const result = await adapter.actions.interact({
-        target: { kind: "entity", entityId: entity.id, expectedName: name },
+        target: { kind: "entity", entityId: entity.id, expectedName: row.name },
         item: null,
       });
 
@@ -292,18 +317,193 @@ test("interact closes merchant windows and reports trading support for the entit
       assert.equal(result.stopReason, null);
       assert.equal(result.attribution, "exact_target_effect");
       assert.equal(bot.currentWindow, null, "opened merchant window should be closed after interact");
-      assert.ok(
-        result.observedEffects.some(
-          (effect) => effect.kind === "window.opened" && effect.observed === "minecraft:merchant"
-        ),
-        "expected window.opened observed effect"
-      );
-      assert.match(result.summary, /minecraft:merchant/);
-      assert.match(result.summary, /and closed it/);
-      assert.match(result.summary, guidance);
-      if (name === "wandering_trader") {
-        assert.doesNotMatch(result.summary, /use trade\.offer directly/);
+      assert.partialDeepStrictEqual(result.observedEffects, [
+        { kind: "window.opened", target: "entity:19", observed: windowType, source: "readback" },
+        { kind: "merchant.offers", target: "entity:19", source: "readback" },
+      ]);
+      const observed = result.observedEffects.find((effect) => effect.kind === "merchant.offers")?.observed;
+      assert.ok(result.summary.startsWith(`interact opened ${windowType} window on entity 19 and closed it;`));
+      if (row.tradeOffers.length === 0) {
+        assert.deepEqual(observed, []);
+        assert.match(result.summary, /; offers: none$/);
+        assert.doesNotMatch(result.summary, /use trade\.offer/);
+      } else {
+        assert.ok(Array.isArray(observed));
+        assert.equal(observed.length, 13);
+        assert.partialDeepStrictEqual(observed[0], {
+          offerIndex: 0,
+          input: { name: "emerald", count: 2 },
+          second: { name: "wheat", count: 3 },
+          output: { name: "bread", count: 6 },
+          price: 4,
+          basePrice: 2,
+          uses: 16,
+          maxUses: 16,
+          disabled: true,
+        });
+        assert.ok(result.summary.includes("#0 emerald x4 (base 2) + wheat x3 -> bread x6 (16/16 uses, disabled)"));
+        assert.doesNotMatch(result.summary, /#12 /);
+        assert.ok(result.summary.endsWith("; +1 more (use trade.offer with entityId, offerIndex, times, expectedOffer)"));
       }
+      assert.doesNotMatch(result.summary, /unsupported/);
+    });
+  }
+});
+
+function attachTradeListEvents(client: ActionFakeBot["_client"]) {
+  const events = new EventEmitter();
+  const on = client.on.bind(client);
+  const emit = client.emit.bind(client);
+  return Object.assign(client, {
+    on(event: string, listener: (...args: unknown[]) => void) {
+      if (event === "trade_list") events.on(event, listener);
+      else on(event, listener);
+    },
+    emit(event: string, ...args: unknown[]) {
+      emit(event, ...args);
+      events.emit(event, ...args);
+    },
+    removeListener: events.removeListener.bind(events),
+    listenerCount: events.listenerCount.bind(events),
+  });
+}
+
+test("interact waits for trade_list on the opened window and releases its listener", async (t) => {
+  const require = createRequire(import.meta.url);
+  const requireMineflayerDependency = createRequire(require.resolve("mineflayer"));
+  const registry = requireMineflayerDependency("minecraft-data")("1.20.1") as ActionFakeBot["registry"];
+  const trade = {
+    inputItem1: { present: true, itemId: registry.itemsByName.emerald.id, itemCount: 5 },
+    inputItem2: { present: true, itemId: registry.itemsByName.book.id, itemCount: 1 },
+    outputItem: {
+      present: true,
+      itemId: registry.itemsByName.enchanted_book.id,
+      itemCount: 1,
+      nbtData: {
+        type: "compound",
+        name: "",
+        value: {
+          StoredEnchantments: {
+            type: "list",
+            value: {
+              type: "compound",
+              value: [{ id: { type: "string", value: "minecraft:mending" }, lvl: { type: "short", value: 1 } }],
+            },
+          },
+        },
+      },
+    },
+    demand: 3,
+    priceMultiplier: 0.2,
+    specialPrice: -1,
+    nbTradeUses: 2,
+    maximumNbTradeUses: 12,
+    xp: 5,
+    tradeDisabled: false,
+  };
+  for (const [label, abort] of [["packet readback", false], ["interrupted readback", true]] as const) {
+    await t.test(label, async (t) => {
+      const transport = interactTransport({ entities: [VILLAGER] });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const client = attachTradeListEvents(bot._client);
+      bot.registry = registry;
+      const controller = new AbortController();
+      const activateEntity = bot.activateEntity.bind(bot);
+      bot.activateEntity = async (target) => {
+        await activateEntity(target);
+        const window = await bot.openEntity(target);
+        delete window.trades;
+        setImmediate(() => {
+          if (abort) controller.abort();
+          else client.emit("trade_list", {
+            windowId: window.id,
+            trades: [trade],
+            villagerLevel: 1,
+            experience: 2,
+            isRegularVillager: true,
+            canRestock: true,
+          });
+        });
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "entity", entityId: VILLAGER.id },
+        item: null,
+        signal: controller.signal,
+      });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.partialDeepStrictEqual(
+        result.observedEffects.find((effect) => effect.kind === "window.opened"),
+        { target: "entity:19", observed: "minecraft:merchant", source: "readback" },
+      );
+      const offers = result.observedEffects.find((effect) => effect.kind === "merchant.offers");
+      if (abort) {
+        assert.equal(offers, undefined);
+        assert.match(result.summary, /; offers: unreadable/);
+        assert.match(result.diagnostics?.join(" ") ?? "", /the target effect was observed before the interruption \(aborted\)/);
+      } else {
+        assert.partialDeepStrictEqual(offers, {
+          target: "entity:19",
+          source: "readback",
+          observed: [{
+            offerIndex: 0,
+            input: { name: "emerald", count: 5 },
+            second: { name: "book", count: 1 },
+            output: { name: "enchanted_book", count: 1, enchants: ["mending"] },
+            outputEnchantLabels: ["mending 1"],
+            price: 7,
+            basePrice: 5,
+            uses: 2,
+            maxUses: 12,
+            disabled: false,
+          }],
+        });
+        assert.ok(result.summary.includes("#0 emerald x7 (base 5) + book x1 -> enchanted_book[mending 1] x1 (2/12 uses)"));
+      }
+      assert.match(result.summary, /and closed it/);
+      assert.ok(result.summary.endsWith("(use trade.offer with entityId, offerIndex, times, expectedOffer)"));
+      assert.equal(bot.currentWindow, null);
+      assert.equal(client.listenerCount("trade_list"), 0);
+    });
+  }
+});
+
+test("interact reports when a merchant opens no window", async (t) => {
+  const cases = [
+    {
+      label: "villager without trades",
+      name: "villager",
+      note: "villager did not open a merchant window; unemployed, nitwit, or baby villagers expose no trades",
+    },
+    {
+      label: "wandering trader",
+      name: "minecraft:wandering_trader",
+      note: "wandering_trader did not open a merchant window",
+    },
+  ];
+  for (const { label, name, note } of cases) {
+    await t.test(label, async (t) => {
+      const entity = { ...VILLAGER, name };
+      const transport = interactTransport({ entities: [entity] });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const client = attachTradeListEvents(bot._client);
+
+      const result = await adapter.actions.interact({
+        target: { kind: "entity", entityId: entity.id },
+        item: null,
+      });
+
+      assert.equal(result.status, "unknown");
+      assert.equal(result.observedOutcome, "not_observed");
+      assert.equal(result.stopReason, "effect_unconfirmed");
+      assert.equal(result.summary, `interact returned without an observed effect on entity 19 (${note})`);
+      assert.equal(bot.currentWindow, null);
+      assert.equal(client.listenerCount("trade_list"), 0);
     });
   }
 });
