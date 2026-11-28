@@ -68,8 +68,22 @@ const PASSABLE_ABOVE_FARMLAND: ReadonlySet<string> = new Set([
 
 const FLUID_BLOCKS: ReadonlySet<string> = new Set(["water", "lava"]);
 
+const NON_SUPPORTING_BLOCKS: ReadonlySet<string> = new Set([
+  "empty", "air", "cave_air", "void_air",
+  "grass", "tall_grass", "fern", "large_fern", "dead_bush", "vine",
+  "torch", "wall_torch", ...FLUID_BLOCKS, ...CROP_BLOCKS,
+]);
+
 function keyOf(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
+}
+
+function adjacentKeys({ x, y, z }: SpatialCellCoord): string[] {
+  return [
+    keyOf(x - 1, y, z), keyOf(x + 1, y, z),
+    keyOf(x, y - 1, z), keyOf(x, y + 1, z),
+    keyOf(x, y, z - 1), keyOf(x, y, z + 1),
+  ];
 }
 
 export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
@@ -81,14 +95,20 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Include solid containment around any placed `water` (and a solid block below `water` and `farmland` so water never spills out or floats over a pit).",
   "   - Every `farmland` cell MUST have \"empty\" or a crop (`wheat`, `carrots`, `potatoes`, `beetroots`) directly above it at y+1; a solid block directly above farmland turns it back to dirt.",
   "   - Water/lava placement uses `item.use` with `water_bucket` / `lava_bucket` (after scooping a source block with an empty `bucket`). If `water_bucket` is not in availableMaterials and no natural water is observed at the chosen y level, list `water_bucket` (or `bucket` + water source) in `route.prerequisites` OR place the plot at observed natural water shoreline y.",
-  "3. Terrain leveling, enclosures, and structures:",
-  "   - Declare \"empty\" clearance cells above ground/floor/crops (at least 1-2 blocks high where headroom or sunlight is needed) so live reconciliation highlights bumps, leaves, or grass blocks to clear first.",
-  "   - Keep structures physically supported bottom-up (no floating solid cells without adjacent support in earlier phases).",
-  "   - For shelters/enclosures, include doorways (\"empty\" 1x2 openings) and interior lighting (`torch`) when relevant to the brief.",
-  "4. Resumable construction route design (`route.phases`):",
-  "   - Order phases by physical dependency: e.g., `p1_clear_level` (clear obstructions & fill holes/pad) -> `p2_water_or_foundation` (contain and pour water / lay base) -> `p3_till_or_build` (till farmland / build walls bottom-up) -> `p4_plant_or_finish` (plant crops / place torches/fences).",
-  "   - Assign EVERY cell in `cells[]` to a phase so live reconciliation tracks 100% of the blueprint.",
-  "   - Set `suggestedVantage` to a reachable adjacent standing position (player reach is ~4.5 blocks from eye) outside cells being placed or dug.",
+  "3. Terrain leveling and architectural components",
+  "   - Canopy (`*_leaves`, logs), `grass`/`tall_grass` and `fern`/`large_fern` can obstruct placement sightlines. Bumps and drops can leave a wall perimeter unsupported. If observations or the heightmap show either problem within the planned footprint, use `p1_clear_level` first to clear obstructions (`expect: \"empty\"`) and fill foundation gaps for a continuous solid base beneath walls, floors or farmland.",
+  "   - Declare 1-2 blocks of \"empty\" clearance over ground, floors or crops where headroom or sunlight is needed so reconciliation identifies obstructions.",
+  "   - For buildings, match components to `intent` and `availableMaterials`. A continuous foundation or floor can use `cobblestone`, `stone_bricks` or `*_planks`. For `*_log` and `*_wood` posts or beams, `properties.axis` is \"x\", \"y\" or \"z\". Infill walls can leave window openings or use `glass`, `glass_pane` or `*_fence`.",
+  "   - A 1x2 \"empty\" opening provides a doorway. A `*_door` has `facing`, `half` (\"lower\"/\"upper\"), `hinge` (\"left\"/\"right\") and `open` (true/false). Its lower half at y occupies y+1. Reserve y+1 as \"empty\" or declare the matching door with `properties: { half: \"upper\" }`. A lintel fits at y+2.",
+  "   - Stepped, pitched or overhanging roofs can use `*_stairs` with `properties` for `facing`, `half` (\"bottom\"/\"top\") and `shape` (e.g. \"straight\"), or `*_slab` with `properties.type` (\"bottom\"/\"top\"/\"double\").",
+  "   - `*_trapdoor`, `*_fence_gate`, `wall_torch` and `ladder` use horizontal `facing` (north/south/east/west). Other lighting options include `torch` and `lantern`.",
+  "   - The standing player hitbox is 0.6 blocks wide by 1.8 high. Reserving >= 3 blocks of \"empty\" headroom over walking space prevents ceiling suffocation and camera clipping. Allow separate space for fixtures such as `crafting_table`, `furnace` or `chest`. A `*_bed` spans 2 horizontal blocks.",
+  "4. Resumable construction and placement access (`route.phases`)",
+  "   - Assign every cell in `cells[]` to a phase. Order the chosen building components bottom-up from clearing, leveling and foundation through lower walls, upper walls, roof and interior fixtures. Each solid needs a face-connected path to existing terrain or earlier construction. On farms, containment precedes water and tilling precedes planting.",
+  "   - Roof overhangs and lintels placed early can hide lower wall supports (`support_face_not_visible`). From a fixed vantage, near floor cells can hide far supports. Place the far floor cells first when they share a sightline.",
+  "   - Set `suggestedVantage` to a reachable adjacent standing position outside the phase cells. On a surface with its top at feet.y, `eye.y = feet.y + 1.62`. Allow ~3.5-4.2 blocks of working placement reach from the eye to a visible face (survival limit ~4.5 blocks).",
+  "   - Clicking a full block's `up` face requires `eye.y > support.y + 1`. With feet at y, the highest cell placeable this way is y+1. At y+2 or higher, click a visible side face of an already-placed neighbor or step up.",
+  "   - Give layers >= 2 blocks above surrounding ground a dedicated upper phase. Choose an elevated, reachable `suggestedVantage` or describe temporary step-up/pillar access in `phase.note`.",
 ].join("\n");
 
 function validateMinecraftBlueprintDesign(input: {
@@ -244,6 +264,95 @@ function validateMinecraftBlueprintDesign(input: {
         message: `${uncovered} blueprint cell(s) are not assigned to any construction route phase.`,
       });
     }
+  }
+
+  // 6. Reserve upper halves bottom-up so a malformed upper cell cannot start another door.
+  const lowerDoors = [...plannedByKey.values()]
+    .filter(({ expect, properties }) => expect.endsWith("_door") && properties?.half !== "upper")
+    .sort((a, b) => a.y - b.y);
+  const upperDoorCells = new Set<string>();
+  for (const { x, y, z, expect } of lowerDoors) {
+    if (upperDoorCells.has(keyOf(x, y, z))) continue;
+    const aboveKey = keyOf(x, y + 1, z);
+    upperDoorCells.add(aboveKey);
+    const above = plannedByKey.get(aboveKey);
+    let blocker: string;
+    if (above !== undefined) {
+      if (above.expect === "empty" || (above.expect === expect && above.properties?.half === "upper")) continue;
+      blocker = `planned "${above.expect}"`;
+    } else {
+      const obsAbove = observedByKey.get(aboveKey);
+      if (obsAbove?.status !== "observed" || obsAbove.empty || obsAbove.actual === null ||
+          NON_SUPPORTING_BLOCKS.has(obsAbove.actual) || obsAbove.actual === expect) continue;
+      blocker = `observed "${obsAbove.actual}"`;
+    }
+    issues.push({
+      code: "door_headroom_blocked",
+      severity: "error",
+      cell: { x, y: y + 1, z },
+      message: `The lower "${expect}" at (${x},${y},${z}) has its upper half blocked by ${blocker} at (${x},${y + 1},${z}). Declare "empty" or the matching door with half "upper" at y+1 and place the lintel at y+2.`,
+    });
+  }
+
+  // 7. Check face-connected placement support at the time of each phase.
+  const placedSolids = new Set<string>();
+  const cleared = new Set<string>();
+  const phases = input.phases?.length ? input.phases : [{ phaseId: undefined, cells: input.cells }];
+  for (const { phaseId, cells } of phases) {
+    const phaseSolids = new Map<string, SpatialCellCoord>();
+    for (const { x, y, z } of cells) {
+      const key = keyOf(x, y, z);
+      const cell = plannedByKey.get(key);
+      if (cell === undefined) continue;
+      if (NON_SUPPORTING_BLOCKS.has(cell.expect)) {
+        cleared.add(key);
+        placedSolids.delete(key);
+      } else {
+        phaseSolids.set(key, cell);
+      }
+    }
+
+    const floating = new Map(phaseSolids);
+    const reachable: SpatialCellCoord[] = [];
+    for (const [key, cell] of phaseSolids) {
+      const anchored = placedSolids.has(key) || adjacentKeys(cell).some((neighbor) => {
+        if (placedSolids.has(neighbor)) return true;
+        // Same-phase solids acquire support through the traversal below.
+        if (phaseSolids.has(neighbor)) return false;
+        if (cleared.has(neighbor)) return false;
+        const obs = observedByKey.get(neighbor);
+        // Unread terrain may contain a support.
+        if (obs?.status !== "observed") return true;
+        return !obs.empty && obs.actual !== null && !NON_SUPPORTING_BLOCKS.has(obs.actual);
+      });
+      if (anchored) {
+        floating.delete(key);
+        reachable.push(cell);
+      }
+    }
+    // Each reachable placement exposes its faces to the rest of this phase.
+    for (let i = 0; i < reachable.length; i += 1) {
+      for (const neighbor of adjacentKeys(reachable[i])) {
+        const next = floating.get(neighbor);
+        if (next !== undefined) {
+          floating.delete(neighbor);
+          reachable.push(next);
+        }
+      }
+    }
+
+    const first = floating.values().next().value;
+    if (first !== undefined) {
+      const { x, y, z } = first;
+      const scope = phaseId === undefined ? "" : ` in phase "${phaseId}"`;
+      issues.push({
+        code: "unsupported_solid_cell",
+        severity: "error",
+        cell: { x, y, z },
+        message: `${floating.size} unsupported solid cell(s)${scope}. The first is (${x},${y},${z}), with no face-connected placement support. Add bottom-up support or reorder route.phases so supporting walls and foundations precede upper layers and roofs.`,
+      });
+    }
+    for (const key of phaseSolids.keys()) placedSolids.add(key);
   }
 
   return issues;
