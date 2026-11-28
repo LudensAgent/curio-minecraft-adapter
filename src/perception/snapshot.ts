@@ -167,10 +167,16 @@ export interface MinecraftSnapshotOptions {
    */
   readonly sampleCells?: readonly MinecraftBlockPosition[];
   /**
+   * Exact integer block cells the caller has verified by 3D DDA from the
+   * current eye pose (at most 128). Recorded as `current_view` evidence for
+   * both confirmed empty air and visible block materials and states.
+   */
+  readonly verifiedViewCells?: readonly MinecraftBlockPosition[];
+  /**
    * When false, omits the bounded 8-block notable-block scan from
    * `self.status_summary` to keep internal action/navigation/spatial captures
    * free of synchronous 3D blockAt loops. Defaults to true for plain status
-   * snapshots and false when `sampleCells` or `navigationSampleRadius > 0`.
+   * snapshots and false for explicit cell samples or navigation sampling.
    */
   readonly includeNotableBlocks?: boolean;
   /**
@@ -1434,7 +1440,9 @@ function nearbyBlockObservation(
   key: string,
   bot: MinecraftSnapshotBotView,
   position: MinecraftBlockPosition,
-  observedAt: number
+  observedAt: number,
+  origin: MinecraftObservationOrigin = "local_sensor",
+  method = "bot.blockAt"
 ): MinecraftObservation {
   if (typeof bot.blockAt !== "function") {
     return observation(
@@ -1442,8 +1450,8 @@ function nearbyBlockObservation(
         key,
         subject: { kind: "block", position },
         propertyName: key,
-        origin: "local_sensor",
-        method: "bot.blockAt",
+        origin,
+        method,
         status: "unknown",
       },
       observedAt
@@ -1458,8 +1466,8 @@ function nearbyBlockObservation(
         key,
         subject: { kind: "block", position },
         propertyName: key,
-        origin: "local_sensor",
-        method: "bot.blockAt",
+        origin,
+        method,
         status: "unknown",
         diagnostic: describeError(error),
       },
@@ -1472,8 +1480,8 @@ function nearbyBlockObservation(
         key,
         subject: { kind: "block", position },
         propertyName: key,
-        origin: "local_sensor",
-        method: "bot.blockAt",
+        origin,
+        method,
         status: "not_loaded",
       },
       observedAt
@@ -1487,8 +1495,8 @@ function nearbyBlockObservation(
         key,
         subject: { kind: "block", position: actual },
         propertyName: key,
-        origin: "local_sensor",
-        method: "bot.blockAt",
+        origin,
+        method,
         status: "unknown",
       },
       observedAt
@@ -1504,8 +1512,8 @@ function nearbyBlockObservation(
         key,
         subject: { kind: "block", position: actual },
         propertyName: key,
-        origin: "local_sensor",
-        method: "bot.blockAt",
+        origin,
+        method,
         value: {
           type: "json",
           schemaId: "minecraft.block_state.v1",
@@ -1520,8 +1528,8 @@ function nearbyBlockObservation(
       key,
       subject: { kind: "block", position: actual },
       propertyName: key,
-      origin: "local_sensor",
-      method: "bot.blockAt",
+      origin,
+      method,
       value: { type: "string", value: name },
     },
     observedAt
@@ -2343,10 +2351,10 @@ function unavailableSnapshot(
  * no I/O, starts no background work and never mutates the game. Options are
  * validated here because this module owns the bound.
  */
-function assertSampleCells(cells: unknown, limit: number): void {
+function assertSampleCells(cells: unknown, limit: number, option = "sampleCells"): void {
   if (cells === undefined) return;
   if (!Array.isArray(cells) || cells.length > limit) {
-    throw new TypeError(`snapshot sampleCells must contain at most ${limit} cells`);
+    throw new TypeError(`snapshot ${option} must contain at most ${limit} cells`);
   }
   for (const cell of cells) {
     if (
@@ -2355,7 +2363,7 @@ function assertSampleCells(cells: unknown, limit: number): void {
       !Number.isInteger(cell.y) ||
       !Number.isInteger(cell.z)
     ) {
-      throw new TypeError("snapshot sampleCells must be integer block positions");
+      throw new TypeError(`snapshot ${option} must be integer block positions`);
     }
   }
 }
@@ -2371,6 +2379,7 @@ export function captureMinecraftSnapshot(
   const standingTarget = input.options !== undefined && STANDING_TARGET_SNAPSHOT in input.options;
   const { radius, maxEntities } = standingTarget ? { radius: 0, maxEntities: 0 } : resolveSnapshotBounds(input.options);
   assertSampleCells(input.options?.sampleCells, standingTarget ? MAX_STANDING_TARGET_SAMPLES : 16);
+  assertSampleCells(input.options?.verifiedViewCells, 128, "verifiedViewCells");
   if (!isFiniteNumber(input.capturedAt)) {
     throw new TypeError("capturedAt must be a finite Unix millisecond value");
   }
@@ -2584,6 +2593,7 @@ export function captureMinecraftSnapshot(
   const includeNotableBlocks =
     input.options?.includeNotableBlocks ??
     (input.options?.sampleCells === undefined &&
+      input.options?.verifiedViewCells === undefined &&
       (input.options?.navigationSampleRadius ?? 0) === 0);
   const observedNotables: ObservedNotableBlock[] =
     includeNotableBlocks && input.options?.includeNotableBlockObservations === true
@@ -2974,6 +2984,26 @@ export function captureMinecraftSnapshot(
         for (const [nx, ny, nz] of NEIGHBORS) {
           enqueue(current.x + nx, current.y + ny, current.z + nz, false);
         }
+      }
+    }
+    if (input.options?.verifiedViewCells !== undefined) {
+      const seenVerified = new Set<string>();
+      for (const cell of input.options.verifiedViewCells) {
+        const key = `${cell.x},${cell.y},${cell.z}`;
+        if (seenVerified.has(key)) continue;
+        if (observations.length >= MAX_OBSERVATIONS) break;
+        observations.push(
+          nearbyBlockObservation(
+            `world.verified_view_block.${key}`,
+            bot,
+            cell,
+            observedAt,
+            "current_view",
+            "bot.blockAt.dda"
+          )
+        );
+        seenVerified.add(key);
+        sampled.set(key, null);
       }
     }
     const exactCells = input.options?.sampleCells ?? [];

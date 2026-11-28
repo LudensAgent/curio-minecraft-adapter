@@ -42,7 +42,12 @@ import {
 import { sameCell } from "../navigation/coordinates.ts";
 import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
-import { MAX_BLOCK_READS, type MinecraftBlockReadFact } from "../perception/blocks.ts";
+import {
+  isBlockVisuallyObserved,
+  isOpaqueOcclusionBlock,
+  MAX_BLOCK_READS,
+  type MinecraftBlockReadFact,
+} from "../perception/blocks.ts";
 import type {
   MinecraftBuildBatchRequest,
   MinecraftBuildBatchResult,
@@ -3648,10 +3653,54 @@ export async function applyBuildBatch(
     const captureAndFlushSpatial = async (): Promise<MinecraftObservationSnapshot> => {
       if (touchedCells.size === 0) return deps.body.captureSnapshot();
       const cells = [...touchedCells.values()];
-      let snap = lastSnap;
-      for (let offset = 0; offset < cells.length; offset += 16) {
-        snap = deps.body.captureSnapshot({ sampleCells: cells.slice(offset, offset + 16) });
-        if (deps.spatial !== undefined) {
+      const pose = deps.body.captureSnapshot({ includeNotableBlocks: false });
+      const feet = feetOf(pose);
+      const eye = finiteVec3(jsonValue(pose, "self.eye_position", "minecraft.vec3.v1")) ??
+        (feet === null ? null : { ...feet, y: feet.y + EYE_HEIGHT });
+      const verifiedCells: MinecraftBlockPosition[] = [];
+      const occludedCells: MinecraftBlockPosition[] = [];
+      if (eye === null) {
+        occludedCells.push(...cells);
+      } else {
+        const cache = new Map<string, MinecraftBlockReadFact | undefined>();
+        for (let offset = 0; offset < cells.length; offset += MAX_BLOCK_READS) {
+          for (const fact of deps.body.readBlocks(cells.slice(offset, offset + MAX_BLOCK_READS)).facts) {
+            cache.set(cellKey(fact.position), fact);
+          }
+        }
+        const readFact = (x: number, y: number, z: number) => {
+          const key = cellKey({ x, y, z });
+          if (!cache.has(key)) cache.set(key, deps.body.readBlocks([{ x, y, z }]).facts[0]);
+          const fact = cache.get(key);
+          return fact?.status === "observed" ? fact : undefined;
+        };
+        const readName = (x: number, y: number, z: number) => readFact(x, y, z)?.block ?? null;
+        const readProperties = (x: number, y: number, z: number) => readFact(x, y, z)?.properties ?? null;
+        const eyeCell = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) };
+        const eyeFact = readFact(eyeCell.x, eyeCell.y, eyeCell.z);
+        const eyeName = eyeFact?.block ?? null;
+        const eyeOpaque = eyeName !== null && isOpaqueOcclusionBlock(eyeName, () => eyeFact?.properties ?? null);
+
+        for (const pos of cells) {
+          const fact = cache.get(cellKey(pos));
+          const visible = fact?.status === "observed" && fact.block !== null &&
+            eyeName !== null && (!eyeOpaque || sameCell(pos, eyeCell)) &&
+            isBlockVisuallyObserved(readName, eye, pos, readProperties);
+          (visible ? verifiedCells : occludedCells).push(pos);
+        }
+      }
+      const snapshots = [];
+      // Finish sampling from the verified pose before awaiting spatial writes.
+      for (const [option, samples, limit] of [
+        ["verifiedViewCells", verifiedCells, 128],
+        ["sampleCells", occludedCells, 16],
+      ] as const) {
+        for (let offset = 0; offset < samples.length; offset += limit) {
+          snapshots.push(deps.body.captureSnapshot({ [option]: samples.slice(offset, offset + limit) }));
+        }
+      }
+      if (deps.spatial !== undefined) {
+        for (const snap of snapshots) {
           try {
             await deps.spatial.ingestSnapshot(snap);
           } catch {
@@ -3659,7 +3708,7 @@ export async function applyBuildBatch(
           }
         }
       }
-      return snap;
+      return snapshots.at(-1) ?? pose;
     };
 
     const indexedSteps = validatedSteps.map((step, index) => ({ step, index }));
@@ -3869,6 +3918,8 @@ export async function applyBuildBatch(
           stopReason: null,
           observedBlock: satisfactionFact.block,
         });
+        recordTouched(step.position);
+        if (aboveFarmland !== undefined) recordTouched(aboveFarmland);
         completedCount += 1;
         continue;
       }

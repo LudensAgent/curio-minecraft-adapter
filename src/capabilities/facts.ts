@@ -34,12 +34,14 @@ import {
   capabilityResultBase,
   createCapabilityContext,
   distance,
+  finiteVec3,
   nonEmptyString,
 } from "./common.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import {
   formatBlockLabelWithState,
   isBlockVisuallyObserved,
+  isOpaqueOcclusionBlock,
   MAX_BLOCK_READS,
   type MinecraftBlockReadFact,
 } from "../perception/blocks.ts";
@@ -58,6 +60,7 @@ import {
   inventoryCounts,
   isLavaBlock,
   isPassableBlock,
+  jsonValue,
   observationOf,
   onGroundOf,
   vehicleOf,
@@ -1344,7 +1347,8 @@ export function inspectBox(
         cells: Object.freeze([]),
       });
     }
-    const eye = { x: feet.x, y: feet.y + 1.62, z: feet.z };
+    const eye = finiteVec3(jsonValue(snapshot, "self.eye_position", "minecraft.vec3.v1")) ??
+      { x: feet.x, y: feet.y + 1.62, z: feet.z };
     const center = {
       x: (request.min.x + request.max.x + 1) / 2,
       y: (request.min.y + request.max.y + 1) / 2,
@@ -1408,8 +1412,15 @@ export function inspectBox(
 
     const readName = (x: number, y: number, z: number) => readFact(x, y, z)?.block ?? null;
     const readProperties = (x: number, y: number, z: number) => readFact(x, y, z)?.properties ?? null;
+    const ex = Math.floor(eye.x);
+    const ey = Math.floor(eye.y);
+    const ez = Math.floor(eye.z);
+    const eyeName = readName(ex, ey, ez);
+    const eyeOpaque = eyeName !== null && isOpaqueOcclusionBlock(eyeName, () => readProperties(ex, ey, ez));
+    const eyeKey = boxKey(ex, ey, ez);
 
     const cells: MinecraftInspectBoxCell[] = [];
+    const verifiedViewCells: MinecraftBlockPosition[] = [];
     let observedCount = 0;
     let emptyCount = 0;
     let occludedCount = 0;
@@ -1417,7 +1428,8 @@ export function inspectBox(
     const solidCoordsByBlock = new Map<string, string[]>();
 
     for (const pos of positions) {
-      const fact = cache.get(boxKey(pos.x, pos.y, pos.z));
+      const key = boxKey(pos.x, pos.y, pos.z);
+      const fact = cache.get(key);
       if (fact === undefined || fact.status === "not_loaded") {
         notLoadedCount += 1;
         cells.push(Object.freeze({ position: pos, status: "not_loaded" as const }));
@@ -1427,11 +1439,16 @@ export function inspectBox(
         cells.push(Object.freeze({ position: pos, status: "unknown" as const }));
         continue;
       }
-      if (!isBlockVisuallyObserved(readName, eye, pos, readProperties)) {
+      if (
+        eyeName === null ||
+        (eyeOpaque && key !== eyeKey) ||
+        !isBlockVisuallyObserved(readName, eye, pos, readProperties)
+      ) {
         occludedCount += 1;
         cells.push(Object.freeze({ position: pos, status: "occluded" as const }));
         continue;
       }
+      verifiedViewCells.push(pos);
       observedCount += 1;
       const empty = AIR_BLOCKS.has(fact.block);
       if (empty) {
@@ -1461,6 +1478,16 @@ export function inspectBox(
           ...(properties === undefined ? {} : { properties }),
         })
       );
+    }
+
+    if (deps.spatial !== undefined && verifiedViewCells.length > 0) {
+      try {
+        // The inspect box cap is 125 cells, within one verified snapshot.
+        const sampled = deps.body.captureSnapshot({ includeNotableBlocks: false, verifiedViewCells });
+        void deps.spatial.ingestSnapshot(sampled).catch(() => undefined);
+      } catch {
+        // Spatial evidence is a best-effort side effect of inspection.
+      }
     }
 
     const totalSolidCoords = [...solidCoordsByBlock.values()].reduce(

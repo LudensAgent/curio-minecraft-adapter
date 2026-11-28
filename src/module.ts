@@ -32,7 +32,11 @@ import type {
 } from "curio-minecraft-3d-memory/storage/sqlite";
 import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
 import type { AdapterSpatialOptions } from "@ludens/composition/adapter-module";
-import type { GameAdapterPort } from "@ludens/core/extensions";
+import type {
+  GameAdapterPort,
+  SpatialBlueprintBounds,
+  SpatialBlueprintObservedCell,
+} from "@ludens/core/extensions";
 import type {
   GameEventNormalizer,
   GameEventSource,
@@ -49,6 +53,7 @@ import {
   createMinecraftAdapter,
   minecraftAdapterManifest,
   type MinecraftAdapter,
+  type MinecraftBlockPosition,
   type MinecraftBotFactory,
   type MinecraftObservation,
 } from "./index.ts";
@@ -85,7 +90,11 @@ import {
 } from "./spatial/index.ts";
 import { createMinecraftNavigation } from "./navigation/index.ts";
 import type { MinecraftNavigation } from "./navigation/types.ts";
+import { cellKey } from "./actions/targets.ts";
+import { sameCell } from "./navigation/coordinates.ts";
+import { finiteVec3 } from "./capabilities/common.ts";
 import { createMinecraftCapabilities } from "./capabilities/index.ts";
+import { AIR_BLOCKS, feetOf, jsonValue } from "./capabilities/observe.ts";
 import type { MinecraftCapabilities } from "./capabilities/types.ts";
 import {
   resolveVisibilityLimits,
@@ -103,7 +112,12 @@ import {
   type MinecraftVisibilitySchedulerTimers,
 } from "./perception/visibility-scheduler.ts";
 import { readMinecraftVisibilitySeam } from "./perception/visibility-seam.ts";
-import { isOpaqueOcclusionBlock } from "./perception/blocks.ts";
+import {
+  isBlockVisuallyObserved,
+  isOpaqueOcclusionBlock,
+  MAX_BLOCK_READS,
+  type MinecraftBlockReadFact,
+} from "./perception/blocks.ts";
 import {
   resolveEntityVisibilityConfig,
   scanMinecraftEntities,
@@ -815,6 +829,11 @@ function rawEventType(raw: unknown): string | null {
 }
 
 export interface MinecraftAdapterHost extends GameAdapterHost {
+  /** Bounded line-of-sight evidence for a live blueprint region. */
+  observeSpatialRegion(
+    bounds: SpatialBlueprintBounds,
+    signal?: AbortSignal
+  ): Promise<readonly SpatialBlueprintObservedCell[]>;
   /** Replaces a terminal owner; the source object and its listeners persist. */
   reconnect(): Promise<void>;
   readonly hostEpoch: number;
@@ -1092,6 +1111,107 @@ class Host implements MinecraftAdapterHost {
 
   get spatialFacts(): SpatialFactsPort | undefined {
     return this.spatial;
+  }
+
+  async observeSpatialRegion(
+    bounds: SpatialBlueprintBounds,
+    signal?: AbortSignal
+  ): Promise<readonly SpatialBlueprintObservedCell[]> {
+    const owner = this.owner;
+    const stopped = () => this.closed || !this.connected || this.owner !== owner || signal?.aborted === true;
+    if (stopped()) return [];
+    const snapshot = owner.captureSnapshot({ includeNotableBlocks: false });
+    if (snapshot.onlineState !== "online") return [];
+    const feet = feetOf(snapshot);
+    const eye = finiteVec3(jsonValue(snapshot, "self.eye_position", "minecraft.vec3.v1")) ??
+      (feet === null ? null : { ...feet, y: feet.y + 1.62 });
+    if (eye === null) return [];
+
+    const minX = Math.max(Math.trunc(bounds.min.x), Math.floor(eye.x - 24));
+    const minY = Math.max(Math.trunc(bounds.min.y), Math.floor(eye.y - 24));
+    const minZ = Math.max(Math.trunc(bounds.min.z), Math.floor(eye.z - 24));
+    const maxX = Math.min(Math.trunc(bounds.max.x), Math.ceil(eye.x + 24));
+    const maxY = Math.min(Math.trunc(bounds.max.y), Math.ceil(eye.y + 24));
+    const maxZ = Math.min(Math.trunc(bounds.max.z), Math.ceil(eye.z + 24));
+    if (minX > maxX || minY > maxY || minZ > maxZ) return [];
+
+    const candidates: { position: MinecraftBlockPosition; distanceSquared: number }[] = [];
+    for (let x = minX; x <= maxX; x += 1) {
+      for (let y = minY; y <= maxY; y += 1) {
+        for (let z = minZ; z <= maxZ; z += 1) {
+          const distanceSquared = (x + 0.5 - eye.x) ** 2 + (y + 0.5 - eye.y) ** 2 + (z + 0.5 - eye.z) ** 2;
+          if (distanceSquared <= 24.5 ** 2) candidates.push({ position: { x, y, z }, distanceSquared });
+        }
+      }
+    }
+    if (candidates.length > 4_096) {
+      candidates.sort((a, b) => a.distanceSquared - b.distanceSquared);
+      candidates.length = 4_096;
+    }
+    const positions = candidates.map(({ position }) => position);
+    const cache = new Map<string, MinecraftBlockReadFact | undefined>();
+    for (let offset = 0; offset < positions.length; offset += MAX_BLOCK_READS) {
+      if (stopped()) return [];
+      for (const fact of owner.readBlocks(positions.slice(offset, offset + MAX_BLOCK_READS)).facts) {
+        cache.set(cellKey(fact.position), fact);
+      }
+    }
+    if (stopped()) return [];
+    const readFact = (x: number, y: number, z: number) => {
+      const key = cellKey({ x, y, z });
+      if (!cache.has(key)) cache.set(key, owner.readBlocks([{ x, y, z }]).facts[0]);
+      const fact = cache.get(key);
+      return fact?.status === "observed" ? fact : undefined;
+    };
+    const readName = (x: number, y: number, z: number) => readFact(x, y, z)?.block ?? null;
+    const readProperties = (x: number, y: number, z: number) => readFact(x, y, z)?.properties ?? null;
+    const eyeCell = { x: Math.floor(eye.x), y: Math.floor(eye.y), z: Math.floor(eye.z) };
+    const eyeName = readName(eyeCell.x, eyeCell.y, eyeCell.z);
+    if (eyeName === null) return [];
+    const eyeOpaque = isOpaqueOcclusionBlock(eyeName, () => readProperties(eyeCell.x, eyeCell.y, eyeCell.z));
+
+    const observed: SpatialBlueprintObservedCell[] = [];
+    const verifiedPositions: MinecraftBlockPosition[] = [];
+    for (const pos of positions) {
+      const fact = cache.get(cellKey(pos));
+      if (
+        fact?.status !== "observed" ||
+        fact.block === null ||
+        (eyeOpaque && !sameCell(eyeCell, pos)) ||
+        !isBlockVisuallyObserved(readName, eye, pos, readProperties)
+      ) {
+        continue;
+      }
+      const empty = AIR_BLOCKS.has(fact.block);
+      observed.push(Object.freeze({ ...pos, status: "observed" as const, actual: empty ? "empty" : fact.block, empty }));
+      verifiedPositions.push(pos);
+    }
+
+    const spatial = this.spatial;
+    if (spatial !== undefined && this.spatialReady) {
+      const samples = [];
+      // Capture each chunk at the verified pose before yielding to SQLite I/O.
+      for (let offset = 0; offset < verifiedPositions.length; offset += 128) {
+        if (stopped()) return [];
+        try {
+          samples.push(owner.captureSnapshot({
+            includeNotableBlocks: false,
+            verifiedViewCells: verifiedPositions.slice(offset, offset + 128),
+          }));
+        } catch {
+          // A failed sample does not invalidate the other live observations.
+        }
+      }
+      for (const sample of samples) {
+        if (stopped()) return [];
+        try {
+          await spatial.ingestSnapshot(sample);
+        } catch {
+          // The live result is available even when spatial ingestion fails.
+        }
+      }
+    }
+    return stopped() ? [] : observed;
   }
 
   /**
