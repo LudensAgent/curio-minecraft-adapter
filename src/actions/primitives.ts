@@ -165,6 +165,16 @@ export const FARMLAND_CROP_ITEMS: ReadonlySet<string> = new Set([
   "torchflower_seeds", "pitcher_pod", "carrot", "potato",
 ]);
 
+// Vanilla Minecraft crop blocks where an empty-hand right-click has no effect
+// (harvested by breaking/mining). Excludes right-click harvestable plants like
+// sweet_berry_bush and cave_vines, and still allows item uses such as bone_meal
+// or shears when request.item !== null.
+const BREAK_TO_HARVEST_CROP_BLOCKS: ReadonlySet<string> = new Set([
+  "wheat", "carrots", "potatoes", "beetroots", "nether_wart",
+  "melon", "pumpkin", "sugar_cane", "bamboo", "cocoa",
+  "torchflower_crop", "pitcher_crop",
+]);
+
 const DEFAULT_PLACED_BLOCK_BY_ITEM: Readonly<Record<string, string>> = Object.freeze({
   wheat_seeds: "wheat",
   beetroot_seeds: "beetroots",
@@ -5178,6 +5188,12 @@ export async function executeInteract(
           `cannot plant ${request.item} on farmland (${cellKey(position)}): cell above (${cellKey(abovePosition)}) is occupied by ${aboveBeforeName}`
         );
       }
+    }
+    if (request.item === null && BREAK_TO_HARVEST_CROP_BLOCKS.has(name)) {
+      reject(
+        "not_interactable",
+        `right-clicking ${name} at (${cellKey(position)}) with an empty hand has no effect in Minecraft (break/mine crops with block.mine or block.gather to harvest them)`
+      );
     }
     expectedEffects.push({
       kind: "block.identity",

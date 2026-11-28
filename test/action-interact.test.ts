@@ -595,3 +595,91 @@ test("interact prechecks crop planting and hoe tilling above-cell blockers and r
     );
   });
 });
+
+test("interact rejects empty-hand right-click on break-to-harvest crops while allowing bone_meal and right-click harvestable plants", async (t) => {
+  const CROP = { x: 1, y: 65, z: 0 };
+
+  const rejectedCrops = [
+    "wheat",
+    "carrots",
+    "potatoes",
+    "beetroots",
+    "nether_wart",
+    "pumpkin",
+  ] as const;
+
+  for (const crop of rejectedCrops) {
+    await t.test(`empty-hand interact on ${crop} rejects not_interactable before activateBlock`, async (t) => {
+      const transport = interactTransport({
+        blocks: [block(crop, CROP, { props: { age: 7 } })],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: CROP, expectedBlock: crop },
+        item: null,
+      });
+
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "not_interactable");
+      assert.equal(result.effectsKnown, true);
+      assert.equal(
+        result.summary,
+        `right-clicking ${crop} at (1,65,0) with an empty hand has no effect in Minecraft (break/mine crops with block.mine or block.gather to harvest them)`
+      );
+      assert.equal(methods(bot).includes("activateBlock"), false);
+    });
+  }
+
+  const allowedCases = [
+    {
+      label: "empty-hand interact on sweet_berry_bush still dispatches activateBlock",
+      crop: "sweet_berry_bush",
+      item: null as string | null,
+      inventorySlot: undefined as number | undefined,
+      items: [] as { name: string; count: number; slot: number }[],
+      beforeProps: { age: 3 },
+      afterProps: { age: 1 },
+    },
+    {
+      label: "bone_meal interact on wheat still dispatches activateBlock",
+      crop: "wheat",
+      item: "bone_meal" as string | null,
+      inventorySlot: 36 as number | undefined,
+      items: [{ name: "bone_meal", count: 2, slot: 36 }],
+      beforeProps: { age: 2 },
+      afterProps: { age: 5 },
+    },
+  ] as const;
+
+  for (const row of allowedCases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        blocks: [block(row.crop, CROP, { props: row.beforeProps })],
+        items: row.items.map((item) => ({ ...item })),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [CROP] });
+        bot.setBlock(block(row.crop, CROP, { props: row.afterProps }));
+        if (row.item !== null && bot.items[0] !== undefined) {
+          bot.items[0] = { ...bot.items[0], count: bot.items[0].count - 1 };
+        }
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: CROP, expectedBlock: row.crop },
+        item: row.item,
+        ...(row.inventorySlot === undefined ? {} : { inventorySlot: row.inventorySlot }),
+      });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.observedOutcome, "confirmed");
+      assert.equal(methods(bot).includes("activateBlock"), true);
+    });
+  }
+});
