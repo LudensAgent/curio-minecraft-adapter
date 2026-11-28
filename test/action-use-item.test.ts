@@ -1260,6 +1260,104 @@ test("use_item synchronizes look tick before fluid activateItem, rejects occlude
     assert.ok(Date.now() - startedAt >= 45, "expected bounded look-sync fallback delay before activateItem");
     await adapter.shutdown();
   });
+
+  await t.test("fluid scoop prefers unobstructed upper aim over outline blocks and reports ray blockers on effect_unconfirmed", async (st) => {
+    const waterPos = { x: 2, y: 63, z: 0 };
+    const cases = [
+      {
+        label: "wheat along center ray reports factual outline blocker on effect_unconfirmed without false target_occluded rejection",
+        blocks: [
+          block("wheat", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", props: { age: 7 } }),
+          block("wheat", { x: 1, y: 63, z: 0 }, { boundingBox: "empty", props: { age: 7 } }),
+          block("water", waterPos, { boundingBox: "empty", props: { level: 0 } }),
+        ],
+        expectMatch: /aim ray passed through wheat at \(1,64,0\)/,
+        expectNotMatch: null as RegExp | null,
+      },
+      {
+        label: "closer water source along ray reports water source blocker on effect_unconfirmed",
+        blocks: [
+          block("water", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", props: { level: 0 } }),
+          block("water", { x: 1, y: 63, z: 0 }, { boundingBox: "empty", props: { level: 0 } }),
+          block("water", waterPos, { boundingBox: "empty", props: { level: 0 } }),
+        ],
+        expectMatch: /aim ray passed through water source at \(1,64,0\)/,
+        expectNotMatch: null as RegExp | null,
+      },
+      {
+        label: "flowing water along ray is ignored by SOURCE_ONLY and omits blocker hint",
+        blocks: [
+          block("water", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", props: { level: 2 } }),
+          block("water", { x: 1, y: 63, z: 0 }, { boundingBox: "empty", props: { level: 2 } }),
+          block("water", waterPos, { boundingBox: "empty", props: { level: 0 } }),
+        ],
+        expectMatch: null as RegExp | null,
+        expectNotMatch: /aim ray passed through/,
+      },
+    ];
+    for (const row of cases) {
+      await st.test(row.label, async () => {
+        const transport = useTransport({
+          position: { x: 0.5, y: 63, z: 0.5 },
+          items: [{ name: "bucket", count: 1, slot: 36 }],
+          blocks: row.blocks,
+        });
+        const adapter = createActionAdapter(transport);
+        const bot = await startActionAdapter(adapter, transport);
+        bot.activateItem = () => {
+          bot.calls.push({ method: "activateItem", args: [] });
+        };
+        const result = await adapter.actions.useItem({
+          item: "bucket",
+          inventorySlot: 36,
+          target: { kind: "block", position: waterPos, expectedBlock: "water" },
+        });
+        assert.equal(result.status, "unknown", result.summary);
+        assert.equal(result.stopReason, "effect_unconfirmed");
+        assert.equal(methods(bot).includes("activateItem"), true);
+        if (row.expectMatch !== null) {
+          assert.match(result.summary, row.expectMatch);
+        }
+        if (row.expectNotMatch !== null) {
+          assert.doesNotMatch(result.summary, row.expectNotMatch);
+        }
+        await adapter.shutdown();
+      });
+    }
+
+    await st.test("wheat blocking only the lower center ray selects the clear upper water surface aim point", async () => {
+      const transport = useTransport({
+        position: { x: 0.5, y: 63, z: 0.5 },
+        items: [{ name: "bucket", count: 1, slot: 36 }],
+        blocks: [
+          block("wheat", { x: 1, y: 63, z: 0 }, { boundingBox: "empty", props: { age: 7 } }),
+          block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty" }),
+          block("water", waterPos, { boundingBox: "empty", props: { level: 0 } }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.activateItem = () => {
+        bot.calls.push({ method: "activateItem", args: [] });
+        bot.setBlock(block("air", waterPos, { boundingBox: "empty" }));
+        bot.items.splice(0, bot.items.length, { name: "water_bucket", count: 1, slot: 36 });
+        bot.inventory.slots[36] = { name: "water_bucket", count: 1, slot: 36 };
+        bot.heldItem = bot.inventory.slots[36];
+      };
+      const result = await adapter.actions.useItem({
+        item: "bucket",
+        inventorySlot: 36,
+        target: { kind: "block", position: waterPos, expectedBlock: "water" },
+      });
+      assert.equal(result.status, "completed", result.summary);
+      const lookCall = bot.calls.find((c) => c.method === "look");
+      assert.ok(lookCall !== undefined);
+      const aimedPitch = lookCall.args[1] as number;
+      const centerPitch = Math.atan2(63.5 - 64.62, 2);
+      assert.ok(aimedPitch > centerPitch + 0.05, `expected upper surface pitch > center pitch (${aimedPitch} vs ${centerPitch})`);
+      await adapter.shutdown();
+    });
+  });
 });
 
 test("use_item_hold confirms container-transforming items while failing closed on unrelated hand changes", async (t) => {

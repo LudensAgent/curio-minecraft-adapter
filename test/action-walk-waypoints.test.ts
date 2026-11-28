@@ -1829,3 +1829,77 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
     });
   }
 });
+
+test("walk_waypoints end-support readback handles grounded recessed farmland and airborne observed vs unloaded floors", async (t) => {
+  const cases = [
+    {
+      label: "grounded at integer y=65 over recessed farmland (top 64.9375) completes instead of unknown",
+      endY: 65,
+      onGround: true,
+      unloadedDestFloor: false,
+      destBlock: "farmland",
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "airborne slightly above observed stone floor reports partial landing_unconfirmed instead of unknown",
+      endY: 65.15,
+      onGround: false,
+      unloadedDestFloor: false,
+      destBlock: "stone",
+      expectStatus: "partial" as const,
+      expectStopReason: "landing_unconfirmed",
+    },
+    {
+      label: "airborne over unloaded destination floor stays unknown",
+      endY: 65.15,
+      onGround: false,
+      unloadedDestFloor: true,
+      destBlock: "stone",
+      expectStatus: "unknown" as const,
+      expectStopReason: "landing_unconfirmed",
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const blocks = [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 2 }, 64),
+      ];
+      if (row.destBlock === "farmland") {
+        blocks.push(
+          block("farmland", { x: 0, y: 64, z: 1 }, {
+            boundingBox: "block",
+            shapes: [[0, 0, 0, 1, 0.9375, 1]],
+          })
+        );
+      }
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 65, z: 0.5 },
+        blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.25;
+      const origBlockAt = bot.blockAt.bind(bot);
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, y, z) => {
+        const crossed = z >= 1.45;
+        setPosition(x, crossed ? row.endY : y, z);
+        if (crossed) {
+          bot.entity.onGround = row.onGround;
+          if (row.unloadedDestFloor) {
+            bot.blockAt = (pos) =>
+              pos.x === 0 && pos.y === 64 && pos.z === 1 ? null : origBlockAt(pos);
+          }
+        }
+      };
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});

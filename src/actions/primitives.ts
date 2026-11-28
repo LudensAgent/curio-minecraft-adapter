@@ -2521,10 +2521,29 @@ export async function executeWalkWaypoints(
   const travelled = end === null ? null : horizontalDistance(start, end);
   const entity = isRecord(bot.entity) ? bot.entity : null;
   const endedOnGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
-  const endSupport = end === null ? null : findHitboxSupport(bot, end.x, end.y, end.z);
+  const endSupport =
+    end === null
+      ? null
+      : (findHitboxSupport(bot, end.x, end.y, end.z) ??
+          (endedOnGround === true
+            ? (findMovementSurface(
+                bot,
+                end,
+                end.y - 0.13,
+                end.y,
+                false,
+                PLAYER_HALF_WIDTH + 0.005
+              )?.position ?? null)
+            : null));
   const supportKnown = endSupport !== null;
+  const supportObserved =
+    supportKnown ||
+    (end !== null &&
+      endedOnGround === false &&
+      readBlock(bot, { ...movementCell(end), y: Math.floor(end.y) - 1 }).status ===
+        "observed");
   const effectsKnown =
-    end !== null && endedOnGround !== null && supportKnown;
+    end !== null && endedOnGround !== null && supportObserved;
   const allReached = targetIndex >= waypoints.length;
   if (
     stopReason === null &&
@@ -6140,6 +6159,27 @@ function observedFluidSourceHint(
     : `; no observed ${fluid} source (level 0) within ${INTERACT_REACH}m reach`;
 }
 
+function fluidScoopOutlineBlockerAt(
+  bot: MinecraftActionBotView,
+  cell: MinecraftBlockPosition
+): string | null {
+  const read = readBlock(bot, cell);
+  if (read.status !== "observed") return null;
+  const name = blockNameOf(read.block);
+  if (
+    name === null ||
+    AIR_BLOCKS.has(name) ||
+    name === "light" ||
+    name === "structure_void"
+  ) {
+    return null;
+  }
+  if (FLUID_BLOCKS.has(name)) {
+    return readFluidLevel(read.block) === 0 ? `${name} source` : null;
+  }
+  return name;
+}
+
 function isSolidFluidSupport(read: ReturnType<typeof readBlock>): boolean {
   if (read.status !== "observed") return false;
   const name = blockNameOf(read.block);
@@ -6353,31 +6393,46 @@ export async function executeUseItem(
       }
       let aimPoint: MinecraftActionVec3 = blockCenter(position);
       if (eye !== null) {
+        const upperSurfaceAim: MinecraftActionVec3 = {
+          x: position.x + 0.5,
+          y: position.y + 0.85,
+          z: position.z + 0.5,
+        };
         const scoopAimCandidates: readonly MinecraftActionVec3[] = [
           blockCenter(position),
-          { x: position.x + 0.5, y: position.y + 0.85, z: position.z + 0.5 },
+          upperSurfaceAim,
           { x: position.x + 0.5, y: position.y + 0.25, z: position.z + 0.5 },
         ];
-        let clearAim: MinecraftActionVec3 | null = null;
+        let fullyClearAim: MinecraftActionVec3 | null = null;
+        let solidClearAim: MinecraftActionVec3 | null = null;
+        let solidClearUpper: MinecraftActionVec3 | null = null;
         let firstOccluder: RayOccluder | null = null;
         const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
+        const outlineBlockerAt = (cell: MinecraftBlockPosition) =>
+          fluidScoopOutlineBlockerAt(bot, cell);
         for (const candidate of scoopAimCandidates) {
           if (distance(eye, candidate) > INTERACT_REACH) continue;
-          const occluder = findRayOccluder(solidNameAt, eye, candidate, position);
-          if (occluder === null) {
-            clearAim = candidate;
+          const solidOccluder = findRayOccluder(solidNameAt, eye, candidate, position);
+          if (solidOccluder !== null) {
+            if (firstOccluder === null) firstOccluder = solidOccluder;
+            continue;
+          }
+          if (solidClearAim === null) solidClearAim = candidate;
+          if (candidate === upperSurfaceAim) solidClearUpper = candidate;
+          if (findRayOccluder(outlineBlockerAt, eye, candidate, position) === null) {
+            fullyClearAim = candidate;
             break;
           }
-          if (firstOccluder === null) firstOccluder = occluder;
         }
-        if (clearAim === null && firstOccluder !== null) {
+        const selectedAim = fullyClearAim ?? solidClearUpper ?? solidClearAim;
+        if (selectedAim === null && firstOccluder !== null) {
           reject(
             "target_occluded",
             `cannot scoop ${name} at (${cellKey(position)}): line of sight is occluded by ${firstOccluder.name} at (${firstOccluder.x},${firstOccluder.y},${firstOccluder.z}); move to an unobstructed angle`
           );
         }
-        if (clearAim !== null) {
-          aimPoint = clearAim;
+        if (selectedAim !== null) {
+          aimPoint = selectedAim;
         }
       }
       fluidInteraction = {
@@ -6769,6 +6824,28 @@ export async function executeUseItem(
     !changed && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(request.item)
       ? `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief use_item does not consume it (continuous hold is supported by item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
       : null;
+  const fluidScoopHint =
+    !changed &&
+    fluidInteraction?.kind === "scoop" &&
+    targetKnown &&
+    interrupted === null &&
+    sdkError === null
+      ? (() => {
+          const eyeAfter = selfEyePosition(bot);
+          const blocker =
+            eyeAfter === null
+              ? null
+              : findRayOccluder(
+                  (cell) => fluidScoopOutlineBlockerAt(bot, cell),
+                  eyeAfter,
+                  fluidInteraction.aimPoint,
+                  fluidInteraction.observeCell
+                );
+          return blocker === null
+            ? null
+            : `aim ray passed through ${blocker.name} at (${blocker.x},${blocker.y},${blocker.z}); blocks with outlines or closer fluid sources intercept bucket raycasts — move closer or to an unobstructed angle`;
+        })()
+      : null;
   const blockActivationHint =
     !changed &&
     consumableHoldHint === null &&
@@ -6781,6 +6858,8 @@ export async function executeUseItem(
       : null;
   if (consumableHoldHint !== null) {
     diagnostics.push(consumableHoldHint);
+  } else if (fluidScoopHint !== null) {
+    diagnostics.push(fluidScoopHint);
   } else if (blockActivationHint !== null) {
     diagnostics.push(blockActivationHint);
   }
@@ -6822,9 +6901,11 @@ export async function executeUseItem(
       ? `use_item ${request.item} had an observed effect on ${targetKey}`
       : consumableHoldHint !== null
         ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${consumableHoldHint})`
-        : blockActivationHint !== null
-          ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${blockActivationHint})`
-          : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
+        : fluidScoopHint !== null
+          ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${fluidScoopHint})`
+          : blockActivationHint !== null
+            ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${blockActivationHint})`
+            : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
   });
 }
 
