@@ -34,6 +34,12 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
     ["standing reach", [/eye\.y = feet\.y \+ 1\.62/, /3\.5-4\.2/, /eye\.y > support\.y \+ 1/, /y\+2.*side face/]],
     ["sightlines", [/overhang.*lower wall/, /support_face_not_visible/, /near floor.*far/i]],
     ["phase access", [/lower walls.*upper walls.*roof.*interior/, /suggestedVantage.*outside/, /layers >= 2 blocks/i, /elevated.*suggestedVantage/, /phase\.note/]],
+    ["temporary pillar cleanup", [
+      /temporary pillars.*final cleanup phase.*dependsOn.*upper wall.*roof/i,
+      /expect: "empty".*1-block exterior perimeter collar.*siteBounds.*ground \+ 1.*roof height/i,
+      /expect: "empty".*interior clearance/i,
+      /blueprint__plan.*leftover pillar blocks.*misplaced.*dismantl.*before completion/i,
+    ]],
   ] as const;
   for (const [topic, patterns] of rules) {
     for (const pattern of patterns) assert.match(designPrompt, pattern, `${topic} requires ${pattern}`);
