@@ -24,6 +24,7 @@ interface SpatialConstructionPhase {
   readonly phaseId: string;
   readonly title: string;
   readonly cells: readonly SpatialCellCoord[];
+  readonly suggestedVantage?: SpatialCellCoord;
 }
 
 export interface BlueprintDesignValidationIssue {
@@ -37,6 +38,7 @@ export interface BlueprintDesignDomainSpec {
   readonly domainId: string;
   readonly representation: string;
   readonly designPrompt: string;
+  readonly nonSupportingLabels?: readonly string[];
   readonly validateDesign?: (input: {
     readonly title: string;
     readonly cells: readonly SpatialBlueprintCell[];
@@ -68,10 +70,21 @@ const PASSABLE_ABOVE_FARMLAND: ReadonlySet<string> = new Set([
 
 const FLUID_BLOCKS: ReadonlySet<string> = new Set(["water", "lava"]);
 
-const NON_SUPPORTING_BLOCKS: ReadonlySet<string> = new Set([
+const CLEARABLE_DOOR_HEADROOM: ReadonlySet<string> = new Set([
   "empty", "air", "cave_air", "void_air",
   "grass", "tall_grass", "fern", "large_fern", "dead_bush", "vine",
   "torch", "wall_torch", ...FLUID_BLOCKS, ...CROP_BLOCKS,
+]);
+
+const NON_SUPPORTING_BLOCKS: ReadonlySet<string> = new Set([
+  ...CLEARABLE_DOOR_HEADROOM,
+  "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
+  "lily_of_the_valley", "wither_rose", "red_tulip", "orange_tulip", "white_tulip", "pink_tulip",
+  "sunflower", "lilac", "rose_bush", "peony", "pink_petals", "torchflower", "pitcher_plant", "snow",
+  "torchflower_crop", "pitcher_crop", "sweet_berry_bush", "sugar_cane", "nether_wart",
+  "oak_leaves", "spruce_leaves", "birch_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves",
+  "mangrove_leaves", "cherry_leaves", "azalea_leaves", "flowering_azalea_leaves",
+  "soul_torch", "soul_wall_torch", "redstone_torch", "redstone_wall_torch",
 ]);
 
 function keyOf(x: number, y: number, z: number): string {
@@ -86,6 +99,18 @@ function adjacentKeys({ x, y, z }: SpatialCellCoord): string[] {
   ];
 }
 
+function observedGap(obs: SpatialBlueprintObservedCell | undefined, nonSupporting = NON_SUPPORTING_BLOCKS) {
+  if (obs?.status === "observed" && (obs.empty || obs.actual === null || nonSupporting.has(obs.actual))) return obs;
+}
+
+function observedSolid(obs: SpatialBlueprintObservedCell | undefined) {
+  return obs?.status === "observed" && !obs.empty && obs.actual !== null && !NON_SUPPORTING_BLOCKS.has(obs.actual);
+}
+
+function isLowerDoor({ expect, properties }: SpatialBlueprintCell) {
+  return expect.endsWith("_door") && properties?.half !== "upper";
+}
+
 export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "Minecraft Java 1.20.1 Voxel Architecture & Terrain Rules (factual mechanics only):",
   "1. Block vocabulary: use exact lowercase Minecraft block ids (e.g., dirt, grass_block, farmland, water, lava, wheat, cobblestone, oak_planks, oak_log, oak_fence, oak_door, torch, glass, obsidian) or \"empty\" for required-empty air/clearance cells.",
@@ -96,7 +121,9 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Every `farmland` cell MUST have \"empty\" or a crop (`wheat`, `carrots`, `potatoes`, `beetroots`) directly above it at y+1; a solid block directly above farmland turns it back to dirt.",
   "   - Water/lava placement uses `item.use` with `water_bucket` / `lava_bucket` (after scooping a source block with an empty `bucket`). If `water_bucket` is not in availableMaterials and no natural water is observed at the chosen y level, list `water_bucket` (or `bucket` + water source) in `route.prerequisites` OR place the plot at observed natural water shoreline y.",
   "3. Terrain leveling and architectural components",
-  "   - Canopy (`*_leaves`, logs), `grass`/`tall_grass` and `fern`/`large_fern` can obstruct placement sightlines. Bumps and drops can leave a wall perimeter unsupported. If observations or the heightmap show either problem within the planned footprint, use `p1_clear_level` first to clear obstructions (`expect: \"empty\"`) and fill foundation gaps for a continuous solid base beneath walls, floors or farmland.",
+  "   - Inspect the footprint heightmap for depressions and check any reported perimeter apron drops. Canopy (`*_leaves`, logs), `grass`/`tall_grass` and `fern`/`large_fern` can obstruct placement sightlines. In `p1_clear_level`, clear obstructions (`expect: \"empty\"`) and backfill pits, holes and foundation gaps down to observed solid ground with blocks such as `dirt` or `cobblestone`. Never bridge a hollow wall ring, floor, `farmland` or `water` cell over an observed cavity or non-supporting vegetation.",
+  "   - Keep continuous solid footing beneath interior ground-floor walking space (`expect: \"empty\"`), each `*_door` sill and both entry and exit thresholds (along `facing` and its opposite), and each phase's `suggestedVantage` when used.",
+  "   - Grade bumps and fill pits within `siteBounds` around doorways and walkways. Where the observed perimeter apron drops just outside `siteBounds`, avoid an unguarded doorway or vantage leading into the pit and record the adjacent pit coordinates in `route.warnings`.",
   "   - Declare 1-2 blocks of \"empty\" clearance over ground, floors or crops where headroom or sunlight is needed so reconciliation identifies obstructions.",
   "   - For buildings, match components to `intent` and `availableMaterials`. A continuous foundation or floor can use `cobblestone`, `stone_bricks` or `*_planks`. For `*_log` and `*_wood` posts or beams, `properties.axis` is \"x\", \"y\" or \"z\". Infill walls can leave window openings or use `glass`, `glass_pane` or `*_fence`.",
   "   - A 1x2 \"empty\" opening provides a doorway. A `*_door` has `facing`, `half` (\"lower\"/\"upper\"), `hinge` (\"left\"/\"right\") and `open` (true/false). Its lower half at y occupies y+1. Reserve y+1 as \"empty\" or declare the matching door with `properties: { half: \"upper\" }`. A lintel fits at y+2.",
@@ -268,7 +295,7 @@ function validateMinecraftBlueprintDesign(input: {
 
   // 6. Reserve upper halves bottom-up so a malformed upper cell cannot start another door.
   const lowerDoors = [...plannedByKey.values()]
-    .filter(({ expect, properties }) => expect.endsWith("_door") && properties?.half !== "upper")
+    .filter(isLowerDoor)
     .sort((a, b) => a.y - b.y);
   const upperDoorCells = new Set<string>();
   for (const { x, y, z, expect } of lowerDoors) {
@@ -283,7 +310,7 @@ function validateMinecraftBlueprintDesign(input: {
     } else {
       const obsAbove = observedByKey.get(aboveKey);
       if (obsAbove?.status !== "observed" || obsAbove.empty || obsAbove.actual === null ||
-          NON_SUPPORTING_BLOCKS.has(obsAbove.actual) || obsAbove.actual === expect) continue;
+          CLEARABLE_DOOR_HEADROOM.has(obsAbove.actual) || obsAbove.actual === expect) continue;
       blocker = `observed "${obsAbove.actual}"`;
     }
     issues.push({
@@ -294,11 +321,135 @@ function validateMinecraftBlueprintDesign(input: {
     });
   }
 
-  // 7. Check face-connected placement support at the time of each phase.
+  const reportedPitKeys = new Set<string>();
+  const reportFootingPits = (use: string, pits: readonly SpatialCellCoord[]) => {
+    const unreported = pits.filter(({ x, y, z }) => {
+      const key = keyOf(x, y, z);
+      if (reportedPitKeys.has(key)) return false;
+      reportedPitKeys.add(key);
+      return true;
+    });
+    const [first] = unreported;
+    if (!first) return;
+    issues.push({
+      code: "unfilled_terrain_pit",
+      severity: "error",
+      cell: first,
+      message: `${unreported.length} ${use} cell(s) need solid footing. Backfill each gap, including (${first.x},${first.y},${first.z}), down to observed solid ground in p1_clear_level.`,
+    });
+  };
+  const plannedSolidAt = (key: string) => {
+    const cell = plannedByKey.get(key);
+    return cell !== undefined && !NON_SUPPORTING_BLOCKS.has(cell.expect);
+  };
+
+  const sillAndFarmPits: SpatialCellCoord[] = [];
+  for (const cell of plannedByKey.values()) {
+    const { x, y, z, expect } = cell;
+    if (expect !== "farmland" && expect !== "water" && !isLowerDoor(cell)) continue;
+    const belowKey = keyOf(x, y - 1, z);
+    const below = plannedByKey.get(belowKey);
+    if (below ? NON_SUPPORTING_BLOCKS.has(below.expect) : observedGap(observedByKey.get(belowKey))) {
+      sillAndFarmPits.push({ x, y: y - 1, z });
+    }
+  }
+  reportFootingPits("farm or door sill", sillAndFarmPits);
+
+  // Use the most common natural footing height, favoring the higher course in a tie.
+  const footingCounts = new Map<number, number>();
+  let groundCourseY = -Infinity;
+  let bestCount = 0;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const cell of plannedByKey.values()) {
+    const { x, y, z } = cell;
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+    if (NON_SUPPORTING_BLOCKS.has(cell.expect)) continue;
+    const belowKey = keyOf(x, y - 1, z);
+    if (!plannedByKey.has(belowKey) && observedSolid(observedByKey.get(belowKey))) {
+      const count = (footingCounts.get(y) ?? 0) + 1;
+      footingCounts.set(y, count);
+      if (count > bestCount || (count === bestCount && y > groundCourseY)) {
+        groundCourseY = y;
+        bestCount = count;
+      }
+    }
+  }
+  const distanceFromFootprint = (x: number, z: number) => Math.max(0, minX - x, x - maxX, minZ - z, z - maxZ);
+  const thresholdPits: SpatialCellCoord[] = [];
+  for (const { x, y, z, properties } of lowerDoors) {
+    const facing = properties?.facing;
+    const alongX = facing === "east" || facing === "west";
+    if (!alongX && facing !== "north" && facing !== "south") continue;
+    for (const delta of [-1, 1]) {
+      const tx = alongX ? x + delta : x;
+      const tz = alongX ? z : z + delta;
+      const belowKey = keyOf(tx, y - 1, tz);
+      const gap = observedGap(observedByKey.get(belowKey), FLUID_BLOCKS);
+      if (!gap || plannedSolidAt(keyOf(tx, y, tz)) || plannedSolidAt(belowKey)) continue;
+      const foot = { x: tx, y: y - 1, z: tz };
+      if (distanceFromFootprint(tx, tz) === 0) {
+        thresholdPits.push(foot);
+      } else if ((gap.actual !== null && FLUID_BLOCKS.has(gap.actual)) || !observedSolid(observedByKey.get(keyOf(tx, y - 2, tz)))) {
+        reportedPitKeys.add(belowKey);
+        issues.push({
+          code: "adjacent_perimeter_pit",
+          severity: "warning",
+          cell: foot,
+          message: `The doorway at (${x},${y},${z}) has no solid threshold at (${belowKey}) outside the footprint and no confirmed safe step down. Record this hazard in route.warnings.`,
+        });
+      }
+    }
+  }
+  reportFootingPits("doorway threshold", thresholdPits);
+
+  if (bestCount > 0) {
+    const foundationColumns = new Map<string, { x: number; z: number; minY: number; maxY: number }>();
+    for (const { x, y, z, expect } of plannedByKey.values()) {
+      if (y > groundCourseY || NON_SUPPORTING_BLOCKS.has(expect)) continue;
+      const key = `${x},${z}`;
+      const column = foundationColumns.get(key);
+      if (column) {
+        column.minY = Math.min(column.minY, y);
+        column.maxY = Math.max(column.maxY, y);
+      } else {
+        foundationColumns.set(key, { x, z, minY: y, maxY: y });
+      }
+    }
+    const foundationPits: SpatialCellCoord[] = [];
+    for (const { x, z, minY, maxY } of foundationColumns.values()) {
+      const belowKey = keyOf(x, minY - 1, z);
+      if (!plannedByKey.has(belowKey) && observedGap(observedByKey.get(belowKey))) {
+        foundationPits.push({ x, y: minY - 1, z });
+      }
+      for (let y = minY + 1; y < maxY; y += 1) {
+        const key = keyOf(x, y, z);
+        const planned = plannedByKey.get(key);
+        if (planned ? NON_SUPPORTING_BLOCKS.has(planned.expect) : observedGap(observedByKey.get(key))) {
+          foundationPits.push({ x, y, z });
+        }
+      }
+    }
+    reportFootingPits("foundation or floor", foundationPits);
+
+    const interiorPits: SpatialCellCoord[] = [];
+    for (const { x, y, z, expect } of plannedByKey.values()) {
+      if (expect !== "empty" || y !== groundCourseY) continue;
+      const belowKey = keyOf(x, y - 1, z);
+      if (!plannedSolidAt(belowKey) && observedGap(observedByKey.get(belowKey), FLUID_BLOCKS)) {
+        interiorPits.push({ x, y: y - 1, z });
+      }
+    }
+    reportFootingPits("ground-floor walking", interiorPits);
+  }
+
+  // Check face-connected placement support at the time of each phase.
   const placedSolids = new Set<string>();
   const cleared = new Set<string>();
-  const phases = input.phases?.length ? input.phases : [{ phaseId: undefined, cells: input.cells }];
-  for (const { phaseId, cells } of phases) {
+  const phases = input.phases?.length ? input.phases : [{ phaseId: undefined, cells: input.cells, suggestedVantage: undefined }];
+  for (const { phaseId, cells, suggestedVantage } of phases) {
     const phaseSolids = new Map<string, SpatialCellCoord>();
     for (const { x, y, z } of cells) {
       const key = keyOf(x, y, z);
@@ -320,10 +471,8 @@ function validateMinecraftBlueprintDesign(input: {
         // Same-phase solids acquire support through the traversal below.
         if (phaseSolids.has(neighbor)) return false;
         if (cleared.has(neighbor)) return false;
-        const obs = observedByKey.get(neighbor);
         // Unread terrain may contain a support.
-        if (obs?.status !== "observed") return true;
-        return !obs.empty && obs.actual !== null && !NON_SUPPORTING_BLOCKS.has(obs.actual);
+        return !observedGap(observedByKey.get(neighbor));
       });
       if (anchored) {
         floating.delete(key);
@@ -353,6 +502,42 @@ function validateMinecraftBlueprintDesign(input: {
       });
     }
     for (const key of phaseSolids.keys()) placedSolids.add(key);
+    if (suggestedVantage) {
+      const { x, y, z } = suggestedVantage;
+      const belowKey = keyOf(x, y - 1, z);
+      if (cleared.has(belowKey) || (!placedSolids.has(belowKey) && observedGap(observedByKey.get(belowKey)))) {
+        reportedPitKeys.add(belowKey);
+        issues.push({
+          code: "unfilled_terrain_pit",
+          severity: "error",
+          cell: { x, y: y - 1, z },
+          message: `The suggestedVantage at (${x},${y},${z}) in phase "${phaseId}" lacks footing at (${belowKey}). Provide solid footing by that phase or choose a supported vantage.`,
+        });
+      }
+    }
+  }
+
+  if (bestCount > 0) {
+    const groundFloorY = groundCourseY - 1;
+    const apronPits: SpatialCellCoord[] = [];
+    for (const [key, obs] of observedByKey) {
+      const { x, y, z } = obs;
+      if (y !== groundFloorY || reportedPitKeys.has(key)) continue;
+      const distance = distanceFromFootprint(x, z);
+      if (distance === 0 || distance > 2) continue;
+      if (observedGap(obs, FLUID_BLOCKS) && observedGap(observedByKey.get(keyOf(x, y - 1, z)))) {
+        apronPits.push({ x, y, z });
+      }
+    }
+    if (apronPits.length) {
+      const samples = apronPits.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
+      issues.push({
+        code: "adjacent_perimeter_pit",
+        severity: "warning",
+        cell: apronPits[0],
+        message: `${apronPits.length} perimeter apron column(s) have two surveyed levels without solid footing, starting at ${samples}. Record these adjacent pits in route.warnings.`,
+      });
+    }
   }
 
   return issues;
@@ -362,6 +547,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   domainId: "minecraft.voxel-3d",
   representation: "voxel-3d",
   designPrompt: MINECRAFT_BLUEPRINT_DESIGN_PROMPT,
+  nonSupportingLabels: Object.freeze([...NON_SUPPORTING_BLOCKS]),
   validateDesign: validateMinecraftBlueprintDesign,
   codec: MINECRAFT_BLUEPRINT_CODEC,
 });
