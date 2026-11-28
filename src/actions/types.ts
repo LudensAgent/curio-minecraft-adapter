@@ -213,6 +213,8 @@ export interface MinecraftPlaceCellActionRequest extends MinecraftActionRequestB
   readonly support?: MinecraftBlockPosition;
   /** Face of `support` that touches `position`; omit with `support` to use an observed adjacent solid face. */
   readonly face?: MinecraftBlockFace;
+  /** Allow a visible alternate attachment for face-invariant items if the supplied attachment fails precheck. */
+  readonly allowAlternateSupportFace?: boolean;
   /** When present the readback must match this block name. */
   readonly expectedPlacedBlock?: string;
   /** When true, hold sneak for the duration of placement (released safely in finally) to prevent slipping off an edge. */

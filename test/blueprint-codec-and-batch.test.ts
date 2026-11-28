@@ -614,6 +614,199 @@ test("build.apply_batch derives lone support/face via shared helper and keeps ex
   ]);
 });
 
+test("build.apply_batch uses visible live attachments only for face-invariant items", async (t) => {
+  const position = { x: 1, y: 64, z: 0 };
+  const floor = { x: 1, y: 63, z: 0 };
+  const side = { x: 0, y: 64, z: 0 };
+  const occluder = { x: 2, y: 64, z: 0 };
+  for (const row of [
+    { item: "acacia_planks", floorBlock: "stone", earlier: occluder, completes: true },
+    { item: "cobblestone", floorBlock: "air", earlier: side, completes: true },
+    ...["oak_stairs", "oak_log", "oak_door", "furnace", "torch", "deepslate", "white_glazed_terracotta",
+      "waxed_cut_copper_slab", "oak_fence_gate"].map((item) => ({
+      item, floorBlock: "stone", earlier: null, completes: false,
+    })),
+  ]) {
+    await t.test(row.item, async (t) => {
+      const transport = createActionTransport({
+        position: { x: 3.5, y: 64, z: 0.5 },
+        items: [{ name: row.item, count: 4, slot: 36 }],
+        blocks: [
+          block("air", position),
+          block(row.floorBlock, floor),
+          block(row.earlier === side ? "air" : "stone", side),
+          block(row.earlier === null ? "stone" : "air", occluder),
+          ...(row.earlier === null ? [] : [block("stone", { ...row.earlier, y: 63 })]),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      if (row.item === "acacia_planks") {
+        const place = bot.placeBlock.bind(bot);
+        bot.placeBlock = async (reference, face) => {
+          await place(reference, face);
+          // The fixture otherwise maps every plank item to oak planks.
+          bot.setBlock(block("acacia_planks", {
+            x: reference.position.x + face.x,
+            y: reference.position.y + face.y,
+            z: reference.position.z + face.z,
+          }));
+        };
+      }
+      const result = await applyBuildBatch({ body: adapter }, {
+        steps: [
+          ...(row.earlier === null ? [] : [{
+            kind: "place" as const,
+            position: row.earlier,
+            item: row.item,
+            support: { ...row.earlier, y: 63 },
+            face: "up" as const,
+          }]),
+          { kind: "place", position, item: row.item, support: floor, face: "up" },
+        ],
+      });
+      const placements = bot.calls.filter((call) => call.method === "placeBlock");
+      if (row.completes) {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(placements.length, 2);
+        assert.partialDeepStrictEqual(placements[1]?.args[0], { position: side });
+        assert.partialDeepStrictEqual(placements[1]?.args[1], { x: 1, y: 0, z: 0 });
+        assert.equal(result.completedCount, 2);
+        assert.equal(bot.getBlock(position)?.name, row.item);
+      } else {
+        assert.equal(result.stopReason, "support_face_not_visible", result.summary);
+        assert.match(result.summary, /visible clickable supports.*support=\(0,64,0\) face="east"/);
+        assert.equal(placements.length, 0);
+      }
+    });
+  }
+});
+
+test("build.apply_batch continues independent edits after a precheck rejection", async (t) => {
+  const far = { x: 8, y: 64, z: 0 };
+  const hidden = { x: 3, y: 64, z: 0 };
+  const bodyCell = { x: 0, y: 64, z: 0 };
+  const placeCell = { x: 1, y: 64, z: 0 };
+  const mineCell = { x: 0, y: 64, z: 2 };
+  const soil = { x: -2, y: 63, z: 0 };
+  const place = { kind: "place", position: placeCell, item: "cobblestone", face: "up" } as const;
+  for (const [reason, first, completeIndependent] of [
+    ["out_of_reach", { kind: "mine", position: far }, true],
+    ["target_occluded", { kind: "mine", position: hidden }, true],
+    ["body_in_target", { ...place, position: bodyCell }, true],
+    ["out_of_reach", { kind: "mine", position: far }, false],
+  ] as const) {
+    await t.test(completeIndependent ? reason : "no independent steps complete", async (t) => {
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        items: [{ name: "cobblestone", count: 4, slot: 36 }, { name: "wooden_hoe", count: 1, slot: 37 }],
+        blocks: [
+          block("stone", far), block("stone", hidden),
+          block("stone", { x: 2, y: 64, z: 0 }), block("stone", { x: 2, y: 65, z: 0 }),
+          block("air", bodyCell), block("stone", { ...bodyCell, y: 63 }),
+          block("air", placeCell), block("stone", { ...placeCell, y: 63 }),
+          block("stone", mineCell), block("dirt", soil),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const tilled: unknown[] = [];
+      bot.activateBlock = async (clicked) => {
+        tilled.push(clicked.position);
+        assert.equal(bot.heldItem?.name, "wooden_hoe");
+        bot.setBlock(block("farmland", clicked.position));
+        bot.heldItem!.durabilityUsed = 1;
+      };
+      const dependent = first.kind === "mine" ? [{ ...place, position: first.position }] : [];
+      const result = await applyBuildBatch({ body: adapter }, {
+        steps: [
+          first,
+          ...dependent,
+          ...(completeIndependent ? [place, { kind: "mine", position: mineCell } as const,
+            { kind: "use_item", position: soil, item: "wooden_hoe" } as const] : []),
+        ],
+      });
+      assert.equal(result.status, completeIndependent ? "partial" : "rejected", result.summary);
+      assert.equal(result.completedCount, completeIndependent ? 3 : 0);
+      assert.equal(result.failedIndex, 0);
+      assert.equal(result.stopReason, reason);
+      assert.equal(result.stepOutcomes.length, result.requestedSteps);
+      assert.deepEqual(result.stepOutcomes.map((step) => [step.status, step.stopReason]), [
+        ["rejected", reason],
+        ...dependent.map(() => ["rejected", "prior_step_at_position_failed"]),
+        ...(completeIndependent ? [["completed", null], ["completed", null], ["completed", null]] : []),
+      ]);
+      assert.equal(result.actions.length, completeIndependent ? 4 : 1);
+      assert.equal(bot.getBlock(placeCell)?.name, completeIndependent ? "cobblestone" : "air");
+      assert.equal(bot.getBlock(mineCell)?.name, completeIndependent ? "air" : "stone");
+      assert.deepEqual(tilled, completeIndependent ? [soil] : []);
+      if (completeIndependent) {
+        assert.match(result.summary, /completed 3\/[45] steps; first failure at step\[0\]/);
+      } else {
+        assert.equal(result.summary, "build.apply_batch completed 0/2 steps; stopped at step[0] (mine@8,64,0): block (8,64,0) is beyond 4.5 blocks");
+      }
+      if (dependent.length > 0) {
+        assert.ok(result.diagnostics.some((line) => line.includes("prior_step_at_position_failed")));
+        assert.equal(bot.getBlock(first.position)?.name, "stone");
+      }
+    });
+  }
+});
+
+test("build.apply_batch stops at SDK, inventory, guarded target and cancellation failures", async (t) => {
+  const firstCell = { x: 1, y: 64, z: 0 };
+  const laterCell = { x: 0, y: 64, z: 2 };
+  const far = { x: 8, y: 64, z: 0 };
+  const place = { kind: "place", position: firstCell, item: "cobblestone", face: "up" } as const;
+  for (const [label, step, stopReason] of [
+    ["SDK throws after an earlier geometry rejection", place, "sdk_error"],
+    ["missing item", { ...place, item: "glass" }, "missing_item"],
+    ["item_not_found receipt", { ...place, item: "glass" }, "item_not_found"],
+    ["expected block mismatch", { kind: "mine", position: far, expectedBlock: "dirt" }, "target_mismatch"],
+    ["out of reach with guarded mine", { kind: "mine", position: far, expectedBlock: "stone" }, "out_of_reach"],
+    ["aborted during placement", place, "aborted"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        items: [{ name: "cobblestone", count: 4, slot: 36 }],
+        blocks: [
+          block("air", firstCell), block("stone", { ...firstCell, y: 63 }),
+          block("air", laterCell), block("stone", { ...laterCell, y: 63 }), block("stone", far),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const controller = new AbortController();
+      bot.placeThrows = stopReason === "sdk_error";
+      if (stopReason === "aborted") {
+        bot.placeBlock = async () => { controller.abort(); };
+      }
+      const body = stopReason === "item_not_found" ? {
+        ...adapter,
+        actions: {
+          ...adapter.actions,
+          placeCell: async () => fakeReceipt("a-missing", "place_cell", "rejected", stopReason),
+        },
+      } : adapter;
+      const prefix = stopReason === "sdk_error" ? [{ kind: "mine", position: far } as const] : [];
+      const result = await applyBuildBatch({ body }, {
+        signal: controller.signal,
+        steps: [...prefix, step, { ...place, position: laterCell }],
+      });
+      assert.equal(result.stopReason, stopReason, result.summary);
+      assert.equal(result.failedIndex, prefix.length);
+      assert.equal(result.completedCount, 0);
+      assert.equal(result.stepOutcomes.length, prefix.length + 1);
+      assert.equal(result.actions.length, prefix.length + 1);
+      assert.equal(bot.getBlock(laterCell)?.name, "air");
+      if (stopReason === "aborted") assert.equal(result.status, "cancelled");
+    });
+  }
+});
+
 test("build.apply_batch settles returned effect_unconfirmed use_item as terminal blocked/partial while preserving genuine unknown", async (t) => {
   const cases = [
     {

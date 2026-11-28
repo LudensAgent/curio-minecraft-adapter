@@ -3317,6 +3317,34 @@ function isInteractivePlaceSupport(name: string | null): boolean {
   );
 }
 
+const FACE_INVARIANT_PLACE_ITEMS = new Set([
+  "dirt", "coarse_dirt", "rooted_dirt", "grass_block", "mud", "clay", "gravel", "sand", "red_sand",
+  "cobblestone", "mossy_cobblestone", "stone", "smooth_stone", "granite", "polished_granite",
+  "diorite", "polished_diorite", "andesite", "polished_andesite", "cobbled_deepslate", "polished_deepslate",
+  "deepslate_bricks", "deepslate_tiles", "tuff", "calcite", "bricks", "mud_bricks", "stone_bricks",
+  "mossy_stone_bricks", "cracked_stone_bricks", "chiseled_stone_bricks", "sandstone", "smooth_sandstone",
+  "red_sandstone", "smooth_red_sandstone", "prismarine", "prismarine_bricks", "dark_prismarine",
+  "netherrack", "nether_bricks", "red_nether_bricks", "blackstone", "polished_blackstone",
+  "polished_blackstone_bricks", "end_stone", "end_stone_bricks", "obsidian", "crying_obsidian",
+  "glowstone", "sea_lantern", "shroomlight", "glass", "tinted_glass", "iron_bars", "bookshelf",
+  "crafting_table", "glass_pane",
+]);
+const FACE_INVARIANT_PLACE_SUFFIXES = [
+  "_planks", "_wool", "_concrete", "_concrete_powder", "_stained_glass", "_stained_glass_pane", "_fence",
+];
+const FULL_COPPER_BLOCK = /^(?:waxed_)?(?:copper_block|cut_copper|(?:exposed|weathered|oxidized)_(?:cut_)?copper)$/;
+const PLACE_SUPPORT_FACE_ORDER = ["up", "north", "south", "east", "west", "down"] as const;
+
+export function isFaceInvariantPlaceItem(item: string): boolean {
+  const name = item.replace(/^minecraft:/, "");
+  return !name.includes(":") && (
+    FACE_INVARIANT_PLACE_ITEMS.has(name) ||
+    FACE_INVARIANT_PLACE_SUFFIXES.some((suffix) => name.endsWith(suffix)) ||
+    (name.endsWith("_terracotta") && !name.endsWith("_glazed_terracotta")) ||
+    FULL_COPPER_BLOCK.test(name)
+  );
+}
+
 export async function executePlaceCell(
   execution: MinecraftActionExecution,
   request: MinecraftPlaceCellActionRequest
@@ -3461,9 +3489,40 @@ export async function executePlaceCell(
     }
     return `; no adjacent solid support observed around (${cellKey(position)})`;
   };
+  const findAdjacentSupport = (excludedFace?: MinecraftBlockFace) => {
+    let resolved: { support: MinecraftBlockPosition; face: MinecraftBlockFace } | null = null;
+    let foundHiddenSolid = false;
+    for (const candidateFace of PLACE_SUPPORT_FACE_ORDER) {
+      if (candidateFace === excludedFace) continue;
+      const vec = FACE_VECTORS[candidateFace];
+      const candidateSupport = {
+        x: position.x - vec.x,
+        y: position.y - vec.y,
+        z: position.z - vec.z,
+      };
+      const read = readBlock(bot, candidateSupport);
+      if (read.status !== "observed" || !isSolid(read.block)) continue;
+      if (excludedFace !== undefined && request.sneak !== true && isInteractivePlaceSupport(blockNameOf(read.block))) continue;
+      if (eye !== null) {
+        const visibility = checkPlaceFaceVisibility(bot, eye, candidateSupport, candidateFace, position);
+        if (!visibility.visible) {
+          foundHiddenSolid = true;
+          // Preserve ledge placement for implicit attachments. Alternatives must be clickable in place.
+          if (excludedFace === undefined && visibility.reason === "face_away" && ledgeFloor !== null &&
+              cellKey(candidateSupport) === cellKey(ledgeFloor)) {
+            resolved = { support: candidateSupport, face: candidateFace };
+          }
+          continue;
+        }
+      }
+      return { resolved: { support: candidateSupport, face: candidateFace }, foundHiddenSolid };
+    }
+    return { resolved, foundHiddenSolid };
+  };
   let support: MinecraftBlockPosition;
   let face: MinecraftBlockFace;
-  if (request.support !== undefined || request.face !== undefined) {
+  const explicitAttachment = request.support !== undefined || request.face !== undefined;
+  if (explicitAttachment) {
     const rawSupport =
       request.support === undefined
         ? undefined
@@ -3491,43 +3550,7 @@ export async function executePlaceCell(
     support = resolvedPair.support;
     face = resolvedPair.face;
   } else {
-    // Deterministic adjacent solid support resolution when omitted (prefer
-    // visible floor face first, then visible walls/ceiling — never pick a
-    // hidden backface a vanilla player could not click).
-    const faceOrder: readonly MinecraftBlockFace[] = [
-      "up",
-      "north",
-      "south",
-      "east",
-      "west",
-      "down",
-    ];
-    let resolved: { support: MinecraftBlockPosition; face: MinecraftBlockFace } | null = null;
-    let foundHiddenSolid = false;
-    for (const candidateFace of faceOrder) {
-      const vec = FACE_VECTORS[candidateFace];
-      const candidateSupport = {
-        x: position.x - vec.x,
-        y: position.y - vec.y,
-        z: position.z - vec.z,
-      };
-      const read = readBlock(bot, candidateSupport);
-      if (read.status === "observed" && isSolid(read.block)) {
-        if (eye !== null) {
-          const visibility = checkPlaceFaceVisibility(bot, eye, candidateSupport, candidateFace, position);
-          if (!visibility.visible) {
-            foundHiddenSolid = true;
-            // Keep the standing face as a fallback while looking for a face clickable in place.
-            if (visibility.reason === "face_away" && ledgeFloor !== null && cellKey(candidateSupport) === cellKey(ledgeFloor)) {
-              resolved = { support: candidateSupport, face: candidateFace };
-            }
-            continue;
-          }
-        }
-        resolved = { support: candidateSupport, face: candidateFace };
-        break;
-      }
-    }
+    const { resolved, foundHiddenSolid } = findAdjacentSupport();
     if (resolved === null) {
       if (foundHiddenSolid) {
         reject(
@@ -3543,11 +3566,13 @@ export async function executePlaceCell(
     support = resolved.support;
     face = resolved.face;
   }
-  const faceVector = FACE_VECTORS[face];
+  const requestedSupport = support;
+  const requestedFace = face;
+  const requestedVector = FACE_VECTORS[face];
   const destination = {
-    x: support.x + faceVector.x,
-    y: support.y + faceVector.y,
-    z: support.z + faceVector.z,
+    x: support.x + requestedVector.x,
+    y: support.y + requestedVector.y,
+    z: support.z + requestedVector.z,
   };
   if (destination.x !== position.x || destination.y !== position.y || destination.z !== position.z) {
     reject(
@@ -3584,9 +3609,21 @@ export async function executePlaceCell(
     );
   }
   const supportRead = readBlock(bot, support);
-  if (supportRead.status === "not_loaded") reject("support_not_loaded", `support (${cellKey(support)}) is not loaded`);
+  const allowAlternate = explicitAttachment && request.allowAlternateSupportFace === true &&
+    isFaceInvariantPlaceItem(request.item);
+  const tryAlternateSupport = (): boolean => {
+    if (!allowAlternate) return false;
+    const { resolved } = findAdjacentSupport(face);
+    if (resolved === null) return false;
+    ({ support, face } = resolved);
+    return true;
+  };
   if (supportRead.status === "unknown") reject("support_unreadable", supportRead.diagnostic);
-  if (!isSolid(supportRead.block)) {
+  if (supportRead.status === "not_loaded") {
+    if (!tryAlternateSupport()) {
+      reject("support_not_loaded", `support (${cellKey(support)}) is not loaded${allowAlternate ? solidSupportsHint() : ""}`);
+    }
+  } else if (!isSolid(supportRead.block) && !tryAlternateSupport()) {
     reject("support_not_solid", `support (${cellKey(support)}) is not a solid block${solidSupportsHint()}`);
   }
   if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
@@ -3604,12 +3641,13 @@ export async function executePlaceCell(
     );
   }
   let edgeToFace = false;
-  if (eye !== null) {
+  if (eye !== null && face === requestedFace) {
     let visibility = checkPlaceFaceVisibility(bot, eye, support, face, position);
     if (!visibility.visible && visibility.reason === "face_away" &&
         ledgeFloor !== null && cellKey(support) === cellKey(ledgeFloor)) {
       // The backface check precedes the raycast. Rule out a wall between the lip and the face
       // before moving, then require a fresh ray from the actual settled eye before placing.
+      const faceVector = FACE_VECTORS[face];
       const lipEye = {
         x: faceVector.x === 0 ? eye.x : support.x + 0.5 + (0.5 + ledgeClearance) * faceVector.x,
         y: eye.y,
@@ -3618,7 +3656,7 @@ export async function executePlaceCell(
       visibility = ledgeVisibility(lipEye, support, face);
       edgeToFace = visibility.visible;
     }
-    if (!visibility.visible) {
+    if (!visibility.visible && !tryAlternateSupport()) {
       if (visibility.reason === "face_away") {
         const bridgeNote = canSneakLedgeBridge(eye, support, face)
           ? LEDGE_BRIDGE_HINT
@@ -3635,6 +3673,9 @@ export async function executePlaceCell(
     }
   }
 
+  const faceVector = FACE_VECTORS[face];
+  const alternateSupportNote = face === requestedFace ? null :
+    `selected alternate support (${cellKey(support)}) face ${face} for (${cellKey(position)}); requested support (${cellKey(requestedSupport)}) face ${requestedFace} failed precheck`;
   const expectedEffects = Object.freeze([
     Object.freeze({
       kind: "block.placed",
@@ -3659,7 +3700,7 @@ export async function executePlaceCell(
   execution.checkContext();
   let interrupted: string | null = null;
   let sdkError: unknown = null;
-  let placeInvoked = false;
+  let placeInvokedAt: number | null = null;
 
   const prepared = await prepareHeldItem(
     execution,
@@ -3677,6 +3718,9 @@ export async function executePlaceCell(
         observedBefore,
         ...prepared.outcome.observedEffects,
       ]),
+      diagnostics: alternateSupportNote === null
+        ? prepared.outcome.diagnostics
+        : [alternateSupportNote, ...(prepared.outcome.diagnostics ?? [])],
     });
   }
   const beforeItems = prepared.resourceBefore;
@@ -3757,6 +3801,7 @@ export async function executePlaceCell(
       observedEffects: Object.freeze([observedBefore]),
       effectsKnown: readbackKnown,
       attribution: readbackKnown ? "not_observed" : "unknown",
+      diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
       evidenceRefs: Object.freeze([`readback:${execution.actionId}:target_before_place`]),
       summary: "place_cell did not place: the target changed after the precheck",
     });
@@ -3772,6 +3817,7 @@ export async function executePlaceCell(
       observedEffects: Object.freeze([observedBefore]),
       effectsKnown: supportNow.status === "observed",
       attribution: "unknown",
+      diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
       evidenceRefs: Object.freeze([`readback:${execution.actionId}:support_before_place`]),
       summary: "place_cell did not place: the support changed after the precheck",
     });
@@ -3782,18 +3828,16 @@ export async function executePlaceCell(
     execution.checkContext();
     await raceWithSignal(
       () =>
-        execution.runSdk(() =>
-          Promise.resolve(
+        execution.runSdk(() => {
+          placeInvokedAt = execution.now();
+          return Promise.resolve(
             bot.placeBlock?.(
               supportNow.block,
               new Vec3(faceVector.x, faceVector.y, faceVector.z)
             )
-          )
-        ),
-      execution.signal,
-      () => {
-        placeInvoked = true;
-      }
+          );
+        }),
+      execution.signal
     );
   } catch (error) {
     if (error instanceof MinecraftActionInterruption) {
@@ -3899,6 +3943,15 @@ export async function executePlaceCell(
   }
   const observedEffects = Object.freeze([
     observedBefore,
+    ...(alternateSupportNote !== null && placeInvokedAt !== null
+      ? [Object.freeze({
+          kind: "block.place_invocation",
+          target: cellKey(position),
+          observed: { support: cellKey(support), face },
+          source: "sdk" as const,
+          observedAt: placeInvokedAt,
+        })]
+      : []),
     ...(observedAfter ? [observedAfter] : []),
     ...(observedPartner ? [observedPartner] : []),
     ...(resourceChanges.length > 0
@@ -3914,7 +3967,7 @@ export async function executePlaceCell(
       : []),
   ]);
   const readbackKnown = after.status === "observed";
-  const sdkOutcome = placeInvoked
+  const sdkOutcome = placeInvokedAt !== null
     ? sdkError !== null
       ? "threw"
       : interrupted === null
@@ -3932,6 +3985,7 @@ export async function executePlaceCell(
       observedEffects,
       effectsKnown: false,
       attribution: "unknown",
+      diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
       evidenceRefs: Object.freeze([
         `readback:${execution.actionId}:target_before`,
         `readback:${execution.actionId}:target_after`,
@@ -3962,6 +4016,7 @@ export async function executePlaceCell(
     ? `; support (${cellKey(support)}) is interactive (${supportName}) — pass sneak: true to place against it without activating it`
     : "";
   const diagnostics = [
+    ...(alternateSupportNote === null ? [] : [alternateSupportNote]),
     ...(changed ? (afterEffectNote(interrupted, sdkError) ?? []) : []),
     ...(inventoryReadable
       ? []

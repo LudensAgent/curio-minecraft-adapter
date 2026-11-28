@@ -312,6 +312,49 @@ test("place_cell fails closed on occupied, unsupported, unreachable or overlappi
   });
 });
 
+test("place_cell only retries an explicit attachment when opted in and the alternate is safe", async (t) => {
+  const floor = { ...TARGET, y: 63 };
+  for (const row of [
+    { label: "strict explicit attachment", alternate: "stone", reason: "support_not_loaded" },
+    { label: "unloaded floor", alternate: "stone", optIn: true, reason: null },
+    { label: "mismatched explicit face", alternate: "stone", optIn: true, mismatch: true, reason: "support_face_mismatch" },
+    { label: "interactive crafting table", alternate: "crafting_table", optIn: true, reason: "support_not_loaded" },
+    { label: "interactive chest", alternate: "chest", optIn: true, reason: "support_not_loaded" },
+    { label: "interactive chest with sneak", alternate: "chest", optIn: true, sneak: true, reason: null },
+  ]) {
+    await t.test(row.label, async (t) => {
+      const transport = placeTransport({ blocks: [block(row.alternate, SUPPORT), block("air", TARGET)] });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const result = await adapter.actions.placeCell({
+        position: TARGET,
+        support: floor,
+        face: row.mismatch ? "down" : "up",
+        item: "stone",
+        ...(row.optIn === true ? { allowAlternateSupportFace: true } : {}),
+        sneak: row.sneak,
+      });
+      assert.equal(result.stopReason, row.reason, result.summary);
+      if (row.reason !== null) {
+        assert.equal(result.sdkOutcome, "not_invoked");
+        assert.equal(methods(bot).includes("placeBlock"), false);
+        return;
+      }
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.expectedEffects.find((effect) => effect.kind === "block.placed")?.expected, {
+        item: "stone", support: "0,64,0", face: "east", block: { not: "air" },
+      });
+      assert.partialDeepStrictEqual(result.observedEffects.find((effect) => effect.kind === "block.place_invocation"), {
+        target: "1,64,0", source: "sdk", observed: { support: "0,64,0", face: "east" },
+      });
+      assert.match(result.diagnostics.join("\n"), /alternate support \(0,64,0\) face east/);
+      assert.equal(bot.getBlock(TARGET)?.name, "stone");
+      assert.equal(methods(bot).filter((method) => method === "placeBlock").length, 1);
+    });
+  }
+});
+
 test("place_cell reports only verified readbacks of both bed halves", async (t) => {
   const position = { x: 10, y: 64, z: 10 };
   const support = { x: 10, y: 63, z: 10 };

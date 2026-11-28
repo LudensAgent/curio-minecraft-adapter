@@ -8,7 +8,7 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
-import { defaultPlacedBlockForItem, FARMLAND_CROP_ITEMS } from "../actions/primitives.ts";
+import { defaultPlacedBlockForItem, FARMLAND_CROP_ITEMS, isFaceInvariantPlaceItem } from "../actions/primitives.ts";
 import type {
   MinecraftActionResult,
   MinecraftBlockFace,
@@ -3299,6 +3299,14 @@ export async function gather(
 }
 
 const DEFAULT_BUILD_BATCH_MAX_DURATION_MS = 20_000;
+const CONTINUABLE_GEOMETRY_STOP_REASONS = new Set([
+  "out_of_reach",
+  "support_face_not_visible",
+  "support_not_solid",
+  "body_in_target",
+  "target_occluded",
+  "target_not_replaceable",
+]);
 
 function observedBatchHand(snapshot: MinecraftObservationSnapshot) {
   const hand = observationOf(snapshot, "self.held_item");
@@ -3523,6 +3531,13 @@ export async function applyBuildBatch(
     );
     const touchedCells = new Map<string, MinecraftBlockPosition>();
     const placedInBatch = new Set<string>();
+    const blockedPositions = new Set<string>();
+    let firstFailure: {
+      index: number;
+      stopReason: string;
+      overallStatus: MinecraftCapabilityStatus;
+      detail: string;
+    } | null = null;
     const recordTouched = (pos: MinecraftBlockPosition): void => {
       touchedCells.set(cellKey(pos), pos);
     };
@@ -3567,6 +3582,23 @@ export async function applyBuildBatch(
           i,
           lastSnap
         );
+      }
+
+      const stepPosKey = cellKey(step.position);
+      const stepLabel = `step[${i}] (${step.kind}@${stepPosKey})`;
+      if (blockedPositions.has(stepPosKey)) {
+        const stopReason = "prior_step_at_position_failed";
+        stepOutcomes.push({
+          index: i,
+          kind: step.kind,
+          position: step.position,
+          status: "rejected",
+          alreadySatisfied: false,
+          stopReason,
+          observedBlock: null,
+        });
+        diagnostics.push(`${stepLabel} skipped: ${stopReason}`);
+        continue;
       }
 
       const preFact = deps.body.readBlocks([step.position]).facts[0];
@@ -3656,6 +3688,7 @@ export async function applyBuildBatch(
             ? { expectedPlacedBlock: expected }
             : {}),
           ...(step.sneak === undefined ? {} : { sneak: step.sneak }),
+          ...(isFaceInvariantPlaceItem(step.item) ? { allowAlternateSupportFace: true } : {}),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
       } else if (step.kind === "mine") {
@@ -3737,7 +3770,6 @@ export async function applyBuildBatch(
         });
         completedCount += 1;
         recordTouched(step.position);
-        const stepPosKey = `${step.position.x},${step.position.y},${step.position.z}`;
         if (step.kind === "place") placedInBatch.add(stepPosKey);
         else if (step.kind === "mine") placedInBatch.delete(stepPosKey);
         if (step.kind === "use_item") {
@@ -3812,10 +3844,8 @@ export async function applyBuildBatch(
       const stepDetail = selfOcclusionNote
         ? `${selfOcclusionNote}; ${receipt.summary || stopReason}${noEffectObservation}`
         : `${receipt.summary || stopReason}${noEffectObservation}`;
-      diagnostics.push(
-        `step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}) stopped: ${stepDetail}`
-      );
-      lastSnap = unknownOutcome ? lastSnap : await captureAndFlushSpatial();
+      const failureDetail = `${stepLabel}: ${stepDetail}`;
+      diagnostics.push(`${stepLabel} stopped: ${stepDetail}`);
       const overallStatus: MinecraftCapabilityStatus = unknownOutcome
         ? "unknown"
         : completedCount > 0
@@ -3823,10 +3853,22 @@ export async function applyBuildBatch(
           : settledNoEffect
             ? "blocked"
             : mapActionReceiptStatus(receipt).status;
+      if (
+        receipt.sdkOutcome === "not_invoked" &&
+        !unknownOutcome &&
+        receipt.status !== "cancelled" &&
+        CONTINUABLE_GEOMETRY_STOP_REASONS.has(stopReason) &&
+        (step.kind === "place" || step.expectedBlock === undefined)
+      ) {
+        firstFailure ??= { index: i, stopReason, overallStatus, detail: failureDetail };
+        blockedPositions.add(stepPosKey);
+        continue;
+      }
+      lastSnap = unknownOutcome ? lastSnap : await captureAndFlushSpatial();
       return finish(
         overallStatus,
         stopReason,
-        `build.apply_batch completed ${completedCount}/${requestedSteps} steps; stopped at step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}): ${stepDetail}`,
+        `build.apply_batch completed ${completedCount}/${requestedSteps} steps; stopped at ${failureDetail}`,
         completedCount,
         i,
         unknownOutcome ? null : lastSnap
@@ -3834,6 +3876,18 @@ export async function applyBuildBatch(
     }
 
     lastSnap = await captureAndFlushSpatial();
+    if (firstFailure !== null) {
+      return finish(
+        completedCount > 0 ? "partial" : firstFailure.overallStatus,
+        firstFailure.stopReason,
+        completedCount > 0
+          ? `build.apply_batch completed ${completedCount}/${requestedSteps} steps; first failure at ${firstFailure.detail}`
+          : `build.apply_batch completed 0/${requestedSteps} steps; stopped at ${firstFailure.detail}`,
+        completedCount,
+        firstFailure.index,
+        lastSnap
+      );
+    }
     return finish(
       "completed",
       null,
