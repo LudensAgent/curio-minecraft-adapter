@@ -57,6 +57,7 @@ import type {
   MinecraftWindowSlotRef,
   MinecraftWindowSnapshot,
 } from "./types.ts";
+import { openMerchantWindow, readMerchantOffers, summarizeMerchantOffers } from "./merchant.ts";
 import {
   CRAFTING_WINDOW_TYPES,
   closeIfActive,
@@ -3189,12 +3190,6 @@ export async function executeTrade(
   if (request.expectedName !== undefined && name !== request.expectedName) {
     reject("target_mismatch", `entity ${request.entityId} is ${name ?? "unknown"}`);
   }
-  if (name?.toLowerCase().replace(/^minecraft:/, "") === "wandering_trader") {
-    reject(
-      "unsupported",
-      "wandering_trader trading is unsupported by the current Mineflayer transport (openVillager only supports villager)"
-    );
-  }
   const eye = selfEyePosition(bot);
   const position = isRecord((entity as { position?: unknown }).position)
     ? (entity as { position: { x: number; y: number; z: number } }).position
@@ -3205,6 +3200,10 @@ export async function executeTrade(
   if (typeof bot.openVillager !== "function") {
     reject("unsupported", "the transport cannot open a merchant window");
   }
+  const trade = bot.trade;
+  if (typeof trade !== "function") {
+    reject("unsupported", "the transport cannot execute a trade");
+  }
   if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
     requireEmptyCursor(bot, "opening a merchant window");
     const closed = await closeIfActive(execution, bot.currentWindow);
@@ -3212,66 +3211,108 @@ export async function executeTrade(
       reject("window_already_open", "a window is already open");
     }
   }
-  await awaitWithSignal(
-    execution,
-    Promise.resolve(execution.runSdk(() => bot.openVillager?.(entity)))
-  );
-  const window = bot.currentWindow;
-  if (!isRecord(window)) reject("window_unavailable", "the merchant window did not open");
-  const type = (window as { type?: unknown }).type;
+  const cleanupUnexpectedOrResidualWindow = async (targetWindow: unknown, reason: string, summary: string) => {
+    const cursorEmpty = !isRecord(targetWindow) || targetWindow.selectedItem == null;
+    const closed = targetWindow != null && cursorEmpty && await closeIfActive(execution, targetWindow);
+    if (cursorEmpty && (targetWindow == null || closed || bot.currentWindow !== targetWindow)) {
+      return postOpenZeroClickFailure(reason, summary);
+    }
+    return outcome({
+      status: "unknown",
+      stopReason: reason,
+      diagnostics: Object.freeze([summary]),
+      summary,
+    });
+  };
+  const window = await openMerchantWindow(execution, entity);
+  if (!isRecord(window)) {
+    const summary = "the merchant window did not open (merchant may be unemployed, a nitwit, or a baby)";
+    return await cleanupUnexpectedOrResidualWindow(bot.currentWindow, "window_unavailable", summary);
+  }
+  const { type } = window;
   if (type !== "minecraft:merchant" && type !== "minecraft:villager") {
-    await closeIfActive(execution, window);
-    reject("unexpected_window", `merchant window type is ${String(type)}`);
+    const summary = `merchant window type is ${String(type)}`;
+    return await cleanupUnexpectedOrResidualWindow(window, "unexpected_window", summary);
   }
   const transaction = requireWindowTransaction(execution, context);
-  const fail = (reason: string, message: string): MinecraftActionRejection => {
-    // The close packet is sent synchronously; the rejection continues without
-    // waiting for a server acknowledgement.
-    void closeIfActive(execution, window);
-    return new MinecraftActionRejection(reason, message);
+  const failBeforeTrade = async (reason: string, message: string) => {
+    const liveOffers = readMerchantOffers(window, { registry: bot.registry });
+    const fullMessage = `${message} (${summarizeMerchantOffers(liveOffers)})`;
+    const cursorEmpty = transaction.cursor() === null;
+    const closed = cursorEmpty ? await closeIfActive(execution, window) : false;
+    if (cursorEmpty && (closed || bot.currentWindow !== window)) {
+      return postOpenZeroClickFailure(reason, fullMessage);
+    }
+    return outcome({
+      status: "unknown",
+      stopReason: reason,
+      window: transaction.evidence(false),
+      diagnostics: Object.freeze([fullMessage]),
+      summary: fullMessage,
+    });
   };
   const offer = tradeOfferAt(window, request.offerIndex);
-  if (offer === null) throw fail("offer_missing", "the merchant does not expose that offer index");
+  if (offer === null) {
+    return await failBeforeTrade("offer_missing", "the merchant does not expose that offer index");
+  }
   const input1 = observedItemOf(offer.inputItem1);
-  const input2 = offer.hasItem2 === true ? observedItemOf(offer.inputItem2) : null;
+  const input2 = offer.hasItem2 === true || offer.hasItem2 === undefined
+    ? observedItemOf(offer.inputItem2)
+    : null;
   const output = observedItemOf(offer.outputItem);
   const price = finiteNumber(offer.realPrice) ?? input1?.count ?? null;
   if (input1 === null || output === null) {
-    throw fail("offer_unreadable", "the merchant offer inputs or output are unreadable");
+    return await failBeforeTrade("offer_unreadable", "the merchant offer inputs or output are unreadable");
   }
-  if (!itemMatchesConstraint(input1, request.expectedOffer.input)) {
-    throw fail("offer_changed", "the live first input no longer matches the expected offer");
+  if (offer.hasItem2 === true && input2 === null) {
+    return await failBeforeTrade("offer_unreadable", "the second offer input is required but unreadable");
+  }
+  if (price === null || price <= 0) {
+    return await failBeforeTrade("offer_unreadable", "the merchant offer price is unreadable");
+  }
+  const { count: expectedInputCount, ...inputIdentityConstraint } = request.expectedOffer.input;
+  if (!itemMatchesConstraint(input1, inputIdentityConstraint)) {
+    return await failBeforeTrade("offer_changed", "the live first input no longer matches the expected offer");
+  }
+  const expectedPrice = request.expectedOffer.price;
+  const priceMatches = expectedPrice === undefined
+    ? expectedInputCount === undefined || price === expectedInputCount
+    : price === expectedPrice &&
+      (expectedInputCount === undefined || expectedInputCount === price || expectedInputCount === input1.count);
+  if (!priceMatches) {
+    return await failBeforeTrade("offer_changed", "the live price no longer matches the expected offer");
   }
   if (!itemMatchesConstraint(output, request.expectedOffer.output)) {
-    throw fail("offer_changed", "the live output no longer matches the expected offer");
+    return await failBeforeTrade("offer_changed", "the live output no longer matches the expected offer");
   }
   if (request.expectedOffer.second !== undefined) {
     if (input2 === null || !itemMatchesConstraint(input2, request.expectedOffer.second)) {
-      throw fail("offer_changed", "the live second input no longer matches the expected offer");
+      return await failBeforeTrade("offer_changed", "the live second input no longer matches the expected offer");
     }
+  } else if (input2 !== null) {
+    return await failBeforeTrade(
+      "offer_changed",
+      "the live offer requires a second input that was not authorized in expectedOffer.second"
+    );
   }
-  if (offer.hasItem2 === true && input2 === null) {
-    throw fail("offer_unreadable", "the second offer input is required but unreadable");
+  if (offer.tradeDisabled === true) {
+    return await failBeforeTrade("offer_disabled", "the offer is disabled");
   }
-  if (price === null || (request.expectedOffer.price !== undefined && price !== request.expectedOffer.price)) {
-    throw fail("offer_changed", "the live price no longer matches the expected offer");
-  }
-  if (offer.tradeDisabled === true) throw fail("offer_disabled", "the offer is disabled");
   const uses = finiteNumber(offer.nbTradeUses);
   const maxUses = finiteNumber(offer.maximumNbTradeUses);
   if (uses !== null && maxUses !== null && request.times > maxUses - uses) {
-    throw fail("offer_uses_exhausted", "the offer has fewer uses than requested");
+    return await failBeforeTrade("offer_uses_exhausted", "the offer has fewer uses than requested");
   }
   const snapshot = transaction.observe();
   const totals = playerTotals(snapshot);
   const needed1 = price * request.times;
   if ((totals.get(input1.name) ?? 0) < needed1) {
-    throw fail("insufficient_item", `the inventory has fewer than ${needed1} ${input1.name}`);
+    return await failBeforeTrade("insufficient_item", `the inventory has fewer than ${needed1} ${input1.name}`);
   }
   if (input2 !== null) {
     const needed2 = input2.count * request.times;
     if ((totals.get(input2.name) ?? 0) < needed2) {
-      throw fail("insufficient_item", `the inventory has fewer than ${needed2} ${input2.name}`);
+      return await failBeforeTrade("insufficient_item", `the inventory has fewer than ${needed2} ${input2.name}`);
     }
   }
   const levelBefore = xpLevelOf(bot);
@@ -3280,13 +3321,10 @@ export async function executeTrade(
   const diagnostics: string[] = [];
   let interrupted = false;
   try {
-    if (typeof bot.trade !== "function") {
-      reject("unsupported", "the transport cannot execute a trade");
-    }
     await awaitWithSignal(
       execution,
       Promise.resolve(
-        execution.runSdk(() => bot.trade?.(window, request.offerIndex, request.times))
+        execution.runSdk(() => trade.call(bot, window, request.offerIndex, request.times))
       )
     );
   } catch (error) {

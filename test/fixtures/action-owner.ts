@@ -6,6 +6,7 @@
  * snapshots and receipts all run in production code.
  */
 
+import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 
 import { createMinecraftAdapter } from "../../src/index.ts";
@@ -70,6 +71,7 @@ export interface FakeEntity {
   name: string;
   type: string;
   isValid: boolean;
+  entityType?: number;
   position: { x: number; y: number; z: number };
   width?: number;
   height?: number;
@@ -149,7 +151,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   registry: {
     itemsByName: Record<string, { id: number }>;
     items: Record<number, { name: string }>;
-    entitiesByName?: Record<string, { width?: number; height?: number }>;
+    entitiesByName?: Record<string, { id?: number; width?: number; height?: number }>;
   };
   readonly inventory: FakeWindow & { items(): FakeItem[] };
   entities: Record<number, FakeEntity> = {};
@@ -294,6 +296,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     };
     this.experience = { level: options.xpLevel ?? 30 };
     this.registry = {
+      entitiesByName: { villager: { id: 108 }, wandering_trader: { id: 110 } },
       itemsByName: {
         oak_planks: { id: 100 },
         stick: { id: 101 },
@@ -403,6 +406,10 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   }
 
   async openVillager(entity: FakeEntity): Promise<FakeWindow> {
+    const villagerType = this.registry.entitiesByName?.villager?.id;
+    if (typeof entity.entityType === "number" && villagerType !== undefined) {
+      assert.strictEqual(entity.entityType, villagerType);
+    }
     this.calls.push({ method: "openVillager", args: [entity] });
     return this.openEntity(entity);
   }

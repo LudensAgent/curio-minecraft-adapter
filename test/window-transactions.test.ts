@@ -899,50 +899,68 @@ test("furnace puts exact input and fuel, then takes the observed output", async 
   await adapter.shutdown();
 });
 
-test("trade rejects wandering traders before opening or closing a window", async (t) => {
-  for (const name of ["wandering_trader", "Minecraft:Wandering_Trader"]) {
+test("trade executes the selected offer for villagers and wandering traders", async (t) => {
+  for (const [name, entityType] of [
+    ["villager", 108],
+    ["wandering_trader", 110],
+    ["Minecraft:Wandering_Trader", 110],
+  ] as const) {
     await t.test(name, async (t) => {
-      const trader = { ...VILLAGER, name };
-      const { adapter, bot } = await setup({ entities: [trader] });
+      const trader = { ...VILLAGER, name, entityType };
+      const { adapter, bot } = await setup({
+        entities: [trader],
+        items: [item("emerald", 4, 36, 105)],
+        tradeOffers: [{
+          inputItem1: item("emerald", 2, 0, 105),
+          outputItem: item("sand", 3, 2, 106),
+          hasItem2: false,
+        }],
+      });
       t.after(() => adapter.shutdown());
-      const window = await bot.openEntity(trader);
+      await bot.openEntity(trader);
 
       const result = await adapter.actions.trade({
         entityId: trader.id,
         expectedName: name,
         offerIndex: 0,
-        times: 1,
+        times: 2,
         expectedOffer: {
-          input: { name: "emerald", count: 1 },
-          output: { name: "sand", count: 1 },
+          input: { name: "emerald", count: 2 },
+          output: { name: "sand", count: 3 },
         },
       });
 
-      assert.equal(result.status, "rejected", result.summary);
-      assert.equal(result.stopReason, "unsupported");
-      assert.match(result.summary, /wandering_trader.*villager/);
-      assert.equal(bot.calls.some(({ method }) => method === "openVillager"), false);
-      assert.equal(bot.calls.some(({ method }) => method === "closeWindow"), false);
-      assert.equal(bot.currentWindow, window);
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.effectAccounting?.consumed, [
+        { item: "emerald", before: 4, after: 0, delta: -4 },
+      ]);
+      assert.deepEqual(result.effectAccounting?.produced, [
+        { item: "sand", before: 0, after: 6, delta: 6 },
+      ]);
+      assert.equal(bot.currentWindow, null);
+      assert.equal(trader.entityType, entityType);
+      assert.equal(bot.entities[trader.id]?.entityType, entityType);
     });
   }
 });
 
-test("trade binds the live offer, price and uses before selecting it", async () => {
+test("trade binds the live offer, price and uses before selecting it", async (t) => {
   const offer = {
     inputItem1: item("snowball", 2, 0, 102),
+    inputItem2: item("stone", 1, 1, 103),
     outputItem: item("stick", 3, 2, 101),
-    hasItem2: false,
+    hasItem2: true,
     realPrice: 2,
     nbTradeUses: 0,
     maximumNbTradeUses: 12,
     tradeDisabled: false,
   };
   const { adapter } = await setup({
-    items: [item("snowball", 4, 36, 102)],
+    items: [item("snowball", 4, 36, 102), item("stone", 2, 37, 103)],
     entities: [VILLAGER],
     tradeOffers: [offer],
   });
+  t.after(() => adapter.shutdown());
   const request = {
     entityId: VILLAGER.id,
     expectedName: "villager",
@@ -950,6 +968,7 @@ test("trade binds the live offer, price and uses before selecting it", async () 
     times: 2,
     expectedOffer: {
       input: { name: "snowball", count: 2 },
+      second: { name: "stone", count: 1 },
       output: { name: "stick", count: 3 },
       price: 2,
     },
@@ -959,25 +978,257 @@ test("trade binds the live offer, price and uses before selecting it", async () 
   const after = result.window?.after.playerSlots ?? [];
   assert.equal(after.find((slot) => slot.item?.name === "snowball")?.item, undefined);
   assert.equal(after.find((slot) => slot.item?.name === "stick")?.item?.count, 6);
-  assert.equal(result.effectAccounting?.consumed[0]?.item, "snowball");
-  assert.equal(result.effectAccounting?.consumed[0]?.delta, -4);
-  await adapter.shutdown();
+  assert.deepEqual(result.effectAccounting?.consumed, [
+    { item: "snowball", before: 4, after: 0, delta: -4 },
+    { item: "stone", before: 2, after: 0, delta: -2 },
+  ]);
 
-  const second = await (async () => {
-    const next = await setup({
-      items: [item("snowball", 4, 36, 102)],
-      entities: [VILLAGER],
-      tradeOffers: [offer],
-    });
-    const changed = await next.adapter.actions.trade({
-      ...request,
-      expectedOffer: { ...request.expectedOffer, price: 1 },
-    });
-    await next.adapter.shutdown();
-    return changed;
-  })();
-  assert.equal(second.status, "unknown");
+  const next = await setup({
+    items: [item("snowball", 4, 36, 102)],
+    entities: [VILLAGER],
+    tradeOffers: [offer],
+  });
+  t.after(() => next.adapter.shutdown());
+  const second = await next.adapter.actions.trade({
+    ...request,
+    expectedOffer: { ...request.expectedOffer, price: 1 },
+  });
+  assert.equal(second.status, "failed", second.summary);
   assert.equal(second.stopReason, "offer_changed");
+  assert.equal(second.effectsKnown, true);
+  assert.match(second.summary, /#0 snowball x2 \+ stone x1 -> stick x3 \(0\/12 uses\)/);
+  assert.equal(next.bot._client.writes.some(({ name }) => name === "select_trade"), false);
+  assert.equal(next.bot.currentWindow, null);
+});
+
+test("trade matches the effective price and any authorized base count", async (t) => {
+  const cases = [
+    { label: "effective count only", realPrice: 20, count: 20, spent: 20 },
+    { label: "base count with explicit price", realPrice: 20, count: 24, price: 20, spent: 20 },
+    { label: "effective count with explicit price", realPrice: 28, count: 28, price: 28, spent: 28 },
+    { label: "explicit price only", realPrice: 28, price: 28, spent: 28 },
+    { label: "unapproved price increase", realPrice: 28, count: 24 },
+    { label: "unmatched count with explicit price", realPrice: 28, count: 20, price: 28 },
+  ];
+  for (const { label, realPrice, count, price, spent } of cases) {
+    await t.test(label, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("paper", 40, 36, 105)],
+        entities: [VILLAGER],
+        tradeOffers: [{
+          inputItem1: item("paper", 24, 0, 105),
+          outputItem: item("emerald", 1, 2, 106),
+          realPrice,
+        }],
+      });
+      t.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.trade({
+        entityId: VILLAGER.id,
+        offerIndex: 0,
+        times: 1,
+        expectedOffer: {
+          input: { name: "paper", count },
+          output: { name: "emerald", count: 1 },
+          price,
+        },
+      });
+
+      assert.equal(result.effectsKnown, true, result.summary);
+      assert.equal(bot.currentWindow, null);
+      if (spent === undefined) {
+        assert.equal(result.status, "failed", result.summary);
+        assert.equal(result.stopReason, "offer_changed");
+        assert.match(result.summary, /#0 paper x28 \(base 24\) -> emerald x1/);
+        assert.equal(bot._client.writes.some(({ name }) => name === "select_trade"), false);
+        assert.equal(bot.inventory.slots[36]?.count, 40);
+      } else {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.effectAccounting?.consumed[0]?.delta, -spent);
+        assert.equal(result.effectAccounting?.produced[0]?.delta, 1);
+      }
+    });
+  }
+});
+
+test("trade reports live offers and skips selection when pre-trade verification fails", async (t) => {
+  const second = { name: "stick", count: 3 };
+  const secondItem = item("stick", 3, 1, 101);
+  const liveOffer = /#0 paper x2 -> emerald x1/;
+  const secondOffer = /#0 paper x2 \+ stick x3 -> emerald x1/;
+  const unreadable = /offers: unreadable/;
+  const cases = [
+    { label: "missing index", offerIndex: 1, reason: "offer_missing", summary: liveOffer },
+    { label: "unreadable input", offer: { inputItem1: null }, reason: "offer_unreadable", summary: unreadable },
+    { label: "unreadable output", offer: { outputItem: null }, reason: "offer_unreadable", summary: unreadable },
+    { label: "required second input unreadable", offer: { hasItem2: true }, reason: "offer_unreadable", summary: unreadable },
+    { label: "nonpositive price", offer: { realPrice: 0 }, reason: "offer_unreadable", summary: unreadable },
+    { label: "first input identity mismatch", expected: { input: { name: "sand" } }, reason: "offer_changed", summary: liveOffer },
+    { label: "output count mismatch", expected: { output: { name: "emerald", count: 2 } }, reason: "offer_changed", summary: liveOffer },
+    { label: "authorized second input missing", expected: { second }, reason: "offer_changed", summary: liveOffer },
+    {
+      label: "second input count mismatch",
+      offer: { hasItem2: true, inputItem2: secondItem },
+      expected: { second: { name: "stick", count: 2 } },
+      reason: "offer_changed",
+      summary: secondOffer,
+    },
+    {
+      label: "unauthorized second input",
+      offer: { hasItem2: true, inputItem2: secondItem },
+      reason: "offer_changed",
+      summary: /not authorized in expectedOffer.second.*\+ stick x3/,
+      secondStock: 3,
+    },
+    {
+      label: "unauthorized second input without flag",
+      offer: { inputItem2: secondItem },
+      reason: "offer_changed",
+      summary: /not authorized in expectedOffer.second.*\+ stick x3/,
+      secondStock: 3,
+    },
+    { label: "disabled offer", offer: { tradeDisabled: true }, reason: "offer_disabled", summary: /#0 paper x2.*disabled/ },
+    { label: "exhausted uses", offer: { nbTradeUses: 12 }, reason: "offer_uses_exhausted", summary: /#0 paper x2.*12\/12 uses/ },
+    { label: "insufficient first input", firstStock: 1, reason: "insufficient_item", summary: /fewer than 2 paper.*#0 paper x2/ },
+    {
+      label: "insufficient second input",
+      offer: { hasItem2: true, inputItem2: secondItem },
+      expected: { second },
+      reason: "insufficient_item",
+      summary: /fewer than 3 stick.*\+ stick x3/,
+    },
+  ];
+
+  for (const { label, offer, offerIndex = 0, expected, firstStock = 2, secondStock, reason, summary } of cases) {
+    await t.test(label, async (t) => {
+      const { adapter, bot } = await setup({
+        entities: [VILLAGER],
+        items: [
+          item("paper", firstStock, 36, 105),
+          ...(secondStock === undefined ? [] : [item("stick", secondStock, 37, 101)]),
+        ],
+        tradeOffers: [{
+          inputItem1: item("paper", 2, 0, 105),
+          outputItem: item("emerald", 1, 2, 106),
+          nbTradeUses: 0,
+          maximumNbTradeUses: 12,
+          ...offer,
+        }],
+      });
+      t.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.trade({
+        entityId: VILLAGER.id,
+        offerIndex,
+        times: 1,
+        expectedOffer: {
+          input: { name: "paper", count: 2 },
+          output: { name: "emerald", count: 1 },
+          ...expected,
+        },
+      });
+
+      assert.equal(result.status, "failed", result.summary);
+      assert.equal(result.stopReason, reason);
+      assert.equal(result.effectsKnown, true);
+      assert.equal(result.sdkOutcome, "returned");
+      assert.equal(result.observedOutcome, "not_observed");
+      assert.equal(result.attribution, "not_observed");
+      assert.match(result.summary, summary);
+      assert.ok(result.diagnostics?.includes(result.summary));
+      assert.equal(bot._client.writes.some(({ name }) => name === "select_trade" || name === "window_click"), false);
+      assert.equal(bot.currentWindow, null);
+      assert.equal(bot.inventory.slots[36]?.count, firstStock);
+      assert.equal(bot.inventory.slots[37]?.count, secondStock);
+    });
+  }
+});
+
+test("trade checks transport support before closing the current window", async (t) => {
+  for (const [method, summary] of [
+    ["openVillager", "the transport cannot open a merchant window"],
+    ["trade", "the transport cannot execute a trade"],
+  ] as const) {
+    await t.test(method, async (t) => {
+      const { adapter, bot } = await setup({ entities: [VILLAGER] });
+      t.after(() => adapter.shutdown());
+      const window = await bot.openEntity(VILLAGER);
+      const writes = bot._client.writes.length;
+      Object.defineProperty(bot, method, { value: undefined });
+
+      const result = await adapter.actions.trade({
+        entityId: VILLAGER.id,
+        offerIndex: 0,
+        times: 1,
+        expectedOffer: { input: { name: "paper" }, output: { name: "emerald" } },
+      });
+
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "unsupported");
+      assert.equal(result.summary, summary);
+      assert.equal(bot._client.writes.length, writes);
+      assert.equal(bot.currentWindow, window);
+    });
+  }
+});
+
+test("trade reports window availability and unconfirmed cleanup before selection", async (t) => {
+  const cases = [
+    { label: "opener returns without a window", open: "empty", reason: "window_unavailable", closed: true, known: true },
+    { label: "opener times out without a window", open: "timeout", reason: "window_unavailable", closed: true, known: true },
+    { label: "unreadable result with a closable window", open: "unreadable", reason: "window_unavailable", closed: true, known: true },
+    { label: "unreadable result with unconfirmed close", open: "unreadable", reason: "window_unavailable", closed: false, known: false },
+    { label: "unreadable result with an occupied cursor", open: "unreadable", occupied: true, reason: "window_unavailable", closed: false, known: false },
+    { label: "unexpected empty window", type: "minecraft:anvil", reason: "unexpected_window", closed: true, known: true },
+    { label: "unexpected window with unconfirmed close", type: "minecraft:anvil", reason: "unexpected_window", closed: false, known: false },
+    { label: "unexpected window with an occupied cursor", type: "minecraft:anvil", occupied: true, reason: "unexpected_window", closed: false, known: false },
+    { label: "unexpected window with undefined selectedItem", type: "minecraft:anvil", omitSelectedItem: true, reason: "unexpected_window", closed: true, known: true },
+    { label: "merchant with an occupied cursor", occupied: true, reason: "offer_missing", closed: false, known: false },
+    { label: "merchant with unconfirmed close", reason: "offer_missing", closed: false, known: false },
+  ];
+  for (const { label, open, type, occupied, omitSelectedItem, reason, closed, known } of cases) {
+    await t.test(label, async (t) => {
+      const { adapter, bot } = await setup({ entities: [VILLAGER] });
+      t.after(() => adapter.shutdown());
+      t.mock.method(bot, "openVillager", async () => {
+        if (open === "timeout") return new Promise<never>(() => {});
+        if (open === "empty") return null;
+        const window = await bot.openEntity(VILLAGER);
+        if (type !== undefined) window.type = type;
+        if (occupied) window.selectedItem = item("stick", 1, -1, 101);
+        if (omitSelectedItem) delete (window as { selectedItem?: unknown }).selectedItem;
+        return open === "unreadable" ? false : window;
+      });
+      if (!closed && !occupied) t.mock.method(bot, "closeWindow", () => {});
+
+      const result = await adapter.actions.trade({
+        entityId: VILLAGER.id,
+        offerIndex: 0,
+        times: 1,
+        expectedOffer: { input: { name: "paper" }, output: { name: "emerald" } },
+      });
+
+      assert.equal(result.status, known ? "failed" : "unknown", result.summary);
+      assert.equal(result.stopReason, reason, result.summary);
+      assert.equal(result.effectsKnown, known);
+      assert.equal(bot.currentWindow === null, closed);
+      if (occupied) {
+        assert.equal(bot.currentWindow?.selectedItem?.name, "stick");
+        assert.equal(bot._client.writes.some(({ name }) => name === "close_window"), false);
+      }
+      assert.equal(bot._client.writes.some(({ name }) => name === "select_trade" || name === "window_click"), false);
+      if (reason === "window_unavailable") {
+        assert.match(result.summary, /the merchant window did not open/);
+      } else if (reason === "unexpected_window") {
+        assert.match(result.summary, /merchant window type is minecraft:anvil/);
+      } else {
+        assert.match(result.summary, /offers: none/);
+        assert.equal(result.window?.serverSynced, false);
+        assert.equal(result.window?.after.cursor?.name, occupied ? "stick" : undefined);
+      }
+      assert.ok(result.diagnostics?.includes(result.summary));
+    });
+  }
 });
 
 test("anvil rename verifies the result identity and XP readback", async () => {
