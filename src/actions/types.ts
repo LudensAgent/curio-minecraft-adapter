@@ -32,6 +32,7 @@ export type MinecraftActionType =
   | "equip"
   | "dismount"
   | "respawn"
+  | "chat_send"
   | "window_click"
   | "inventory_transfer"
   | "inventory_toss"
@@ -529,6 +530,8 @@ export interface MinecraftActionResult {
   readonly effectAccounting?: MinecraftActionEffectAccounting;
   /** Measured waypoint progress for `walk_waypoints`; absent for other actions. */
   readonly waypointProgress?: MinecraftWaypointProgress;
+  /** Public chat text submitted to the transport, when dispatch completed. */
+  readonly sentMessage?: string;
   readonly diagnostics: readonly string[];
   readonly summary: string;
 }
@@ -553,6 +556,12 @@ export interface MinecraftActionDiagnostic {
 
 export type MinecraftRespawnActionRequest = MinecraftActionRequestBase;
 
+export interface MinecraftChatSendActionRequest {
+  readonly message: string;
+  readonly signal?: AbortSignal;
+  readonly actionId?: string;
+}
+
 export interface MinecraftActionPort {
   /** Current owner-tracked sustained shield posture; unavailable after an unconfirmed release. */
   readonly blocking?: boolean;
@@ -574,6 +583,7 @@ export interface MinecraftActionPort {
   equip(request: MinecraftEquipActionRequest): Promise<MinecraftActionResult>;
   dismount(request: MinecraftDismountActionRequest): Promise<MinecraftActionResult>;
   respawn?(request: MinecraftRespawnActionRequest): Promise<MinecraftActionResult>;
+  chatSend?(request: MinecraftChatSendActionRequest): Promise<MinecraftActionResult>;
   windowClick(request: MinecraftWindowClickActionRequest): Promise<MinecraftActionResult>;
   transfer(request: MinecraftTransferActionRequest): Promise<MinecraftActionResult>;
   toss(request: MinecraftTossActionRequest): Promise<MinecraftActionResult>;

@@ -1,0 +1,19 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.chat.send.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "message": {
+        "type": "string",
+        "description": "1 to 256 Unicode code points after trimming. The adapter enforces this limit before dispatch."
+      }
+    },
+    "additional": false
+  },
+  "output": {
+    "type": "null"
+  }
+}

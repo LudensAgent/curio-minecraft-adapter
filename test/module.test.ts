@@ -255,6 +255,65 @@ test("the observation stream publishes a bounded batch for a subscriber", async 
   }
 });
 
+test("Run observations report online peers and the public chat capability", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "module-online-players-"));
+  const transport = createActionTransport();
+  const module = createMinecraftAdapterModule({ createBot: transport.createBot, spatial: false });
+  const now = 1_700_000_000_000;
+  const host = await module.createHost({
+    ...(await moduleHostInput(directory, transport)),
+    clock: () => now,
+  });
+  t.after(async () => {
+    await host.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const roster = () => host.readRunObservations?.().filter(
+    (observation) => observation.id.startsWith("minecraft:online_players:")
+  );
+  assert.deepEqual(roster(), [], "offline");
+
+  const lease = host.openLease({ portId: "port", scopeId: "scope" });
+  const initialized = lease.gameAdapterPort.initialize?.();
+  await waitFor(() => transport.bots.length === 1, "the bot");
+  const bot = transport.bots[0]!;
+  bot.emit("spawn");
+  await initialized;
+
+  const summaryPrefix = "Online players on server";
+  const chatHint = "(public chat available via chat.send)";
+  for (const { label, players, summary } of [
+    { label: "unavailable", players: undefined, summary: null },
+    { label: "solo", players: { Ludens: {}, ludens: {} }, summary: null },
+    {
+      label: "one peer",
+      players: { ludens: {}, Alex: { displayName: "\u00a7aOther" } },
+      summary: `${summaryPrefix} (1, excluding self): Alex ${chatHint}`,
+    },
+    {
+      label: "overflow after cleanup and deduplication",
+      players: {
+        ...Object.fromEntries([14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2].map(
+          (number) => [`Peer${String(number).padStart(2, "0")}`, {}]
+        )),
+        formatted: { username: "\u00a7aPeer01" },
+        duplicate: { username: "peer02" },
+        self: { username: "LUDENS" },
+      },
+      summary: `${summaryPrefix} (14, excluding self): Peer01, Peer02, Peer03, Peer04, Peer05, Peer06, Peer07, Peer08, Peer09, Peer10, Peer11, Peer12 (+2 more) ${chatHint}`,
+    },
+  ]) {
+    Object.assign(bot, { players });
+    assert.deepEqual(roster(), summary === null ? [] : [{
+      id: "minecraft:online_players:1700000000000",
+      summary,
+      observedAt: now,
+      source: "minecraft-mineflayer",
+    }], label);
+  }
+});
+
 test("spatial memory reports grounded visits without landmarks and keeps the earliest retained reference", async () => {
   const directory = await mkdtemp(join(tmpdir(), "module-visited-extent-"));
   const transport = createActionTransport({ dimension: "the_nether", onGround: false });

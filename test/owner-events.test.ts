@@ -51,6 +51,7 @@ test("the owner manifest declares the implemented event surface", async () => {
     "action.equip",
     "action.dismount",
     "action.respawn",
+    "action.chat_send",
     "action.window_click",
     "action.inventory_transfer",
     "action.inventory_toss",
@@ -62,6 +63,103 @@ test("the owner manifest declares the implemented event surface", async () => {
     "action.enchant_operate",
     "observation.window_inventory",
   ]);
+});
+
+test("the owner samples a read-only roster from the ready connection", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const offline = { status: "offline", otherPlayers: [], totalOtherCount: 0, observedAt: NOW };
+  assert.deepEqual(adapter.readOnlinePlayers(), offline);
+
+  await start(adapter, transport);
+  const bot = transport.bots[0]!;
+  t.after(async () => {
+    const closing = adapter.shutdown();
+    bot.emit("end");
+    await closing;
+    assert.deepEqual(adapter.readOnlinePlayers(), offline);
+  });
+
+  const unavailable = { status: "unavailable", otherPlayers: [], totalOtherCount: 0, observedAt: NOW };
+  assert.deepEqual(adapter.readOnlinePlayers(), unavailable, "missing roster");
+  for (const [label, players] of [
+    ["null", null],
+    ["array", ["Alex"]],
+    ["string", "Alex"],
+  ] as const) {
+    Object.assign(bot, { players });
+    assert.deepEqual(adapter.readOnlinePlayers(), unavailable, label);
+  }
+
+  for (const { label, username, players, expected } of [
+    {
+      label: "solo with the configured username fallback",
+      username: " ",
+      players: { Ludens: {}, ludens: {} },
+      expected: [],
+    },
+    {
+      label: "entry username, key fallback, first casing, control codes, and Unicode limit",
+      username: "  ActualLudens  ",
+      players: {
+        long: { username: "Z" + "\u{1F600}".repeat(48) },
+        first: { username: " BoB " },
+        duplicate: { username: "bob" },
+        self: { username: " \u00a7aACTUALLUDENS " },
+        Chloe: { username: " ", displayName: "Other" },
+        alpha: { username: " \u00a7aAl\u0000p\u0003ha\r\n\t \u00a0Beta\u007f\u00a7 " },
+        empty: { username: "\u00a7a\u0000\u007f\u00a7" },
+      },
+      expected: ["Alpha Beta", "BoB", "Chloe", "Z" + "\u{1F600}".repeat(47)],
+    },
+  ]) {
+    Object.assign(bot, { username, players });
+    const fact = adapter.readOnlinePlayers();
+    assert.deepEqual(fact, {
+      status: "online",
+      otherPlayers: expected,
+      totalOtherCount: expected.length,
+      observedAt: NOW,
+    }, label);
+    assert.ok(Object.isFrozen(fact) && Object.isFrozen(fact.otherPlayers), label);
+  }
+});
+
+test("public chat ignores self echoes and records only cleaned peer text", async (t) => {
+  for (const self of [
+    { label: "SDK username", username: "  ActualLudens  ", echo: " actuaLLUDENS ", formattedEcho: "§aActualLudens" },
+    { label: "configured username fallback", username: " ", echo: " lUDENS ", formattedEcho: "§rLudens" },
+  ]) {
+    await t.test(self.label, async () => {
+      const transport = createTransport("injected", { username: self.username });
+      const adapter = createAdapter(transport);
+      const source = rawEvents();
+      await source.subscribe(adapter);
+      await start(adapter, transport);
+      const bot = transport.bots[0];
+
+      bot.emit("chat", self.echo, "my own chat");
+      bot.emit("chat", self.formattedEcho, "my formatted chat");
+      bot.emit("chat", null, "no sender");
+      bot.emit("chat", "  ", "blank sender");
+      bot.emit("chat", "Alex", null);
+      bot.emit("chat", "Alex", "§c\u0000\u0003\u007f\r\n\t§");
+      bot.emit("chat", "§a\u0000§", "no visible sender");
+      bot.emit("chat", "  §bAl\u0000ex   Beta§r  ", "  §aHe\u0000ll\u0003o   \r\n\t  world!\u007f§ ");
+      bot.emit("chat", "Steve", "😀".repeat(513));
+      bot.emit("chat", "Steve", "a".repeat(511) + " b");
+
+      assert.deepEqual(source.events.filter((event) => event.facts.type === "chat.message").map((event) => event.facts), [
+        { type: "chat.message", username: "Alex Beta", text: "Hello world!" },
+        { type: "chat.message", username: "Steve", text: "😀".repeat(512) },
+        { type: "chat.message", username: "Steve", text: "a".repeat(511) },
+      ]);
+
+      const closing = adapter.shutdown();
+      bot.emit("end");
+      await closing;
+    });
+  }
 });
 
 test("connection, player and chat facts carry stable source identity", async () => {
@@ -406,12 +504,22 @@ test("spawn uses the observed username and pre-spawn game facts stay silent", as
   const bot = transport.bots[0];
   Object.assign(bot, { game: { dimension: "overworld" } });
   bot.emit("game");
+  bot.emit("chat", "Alex", "pre-spawn chat");
   bot.emit("spawn");
   await initialized;
 
   const spawned = source.events[0]?.facts;
   assert.equal(spawned?.type, "connection.spawned");
   assert.equal(spawned?.type === "connection.spawned" && spawned.username, "Curio");
+  assert.equal(source.events.length, 1);
+
+  bot.emit("messagestr", "Alex has made the advancement [Diamonds!]");
+  const selfAdvancement = "Curio has made the advancement [Getting an Upgrade]";
+  bot.emit("messagestr", selfAdvancement);
+  assert.deepEqual(source.events.slice(1).map((event) => event.facts), [
+    { type: "chat.message", username: null, text: selfAdvancement },
+  ]);
+
   const closing = adapter.shutdown();
   bot.emit("end");
   await closing;
@@ -457,7 +565,7 @@ test("malformed event inputs are dropped and missing metadata stays null", async
   bot.emit("entitySpawn", 42);
   bot.emit("entityGone", { id: 3 });
   bot.emit("entityHurt", bot.entity, null);
-  bot.emit("chat", null, "hello");
+  bot.emit("chat", "Alex", "hello");
 
   assert.deepEqual(
     source.events.map((event) => event.facts.type),
@@ -471,7 +579,7 @@ test("malformed event inputs are dropped and missing metadata stays null", async
   });
   assert.deepEqual(source.events[2]?.facts, {
     type: "chat.message",
-    username: null,
+    username: "Alex",
     text: "hello",
   });
 

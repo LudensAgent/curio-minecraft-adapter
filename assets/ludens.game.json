@@ -624,6 +624,16 @@
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.chat.send.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/chat-send.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.chat.send.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/chat-send.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.craft.recipe.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/craft.input.contract.json"
@@ -1101,6 +1111,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/chat-send.skill.json",
+          "skillId": "chat.send",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/chat_send",
+          "implementationId": "minecraft.base.chat_send",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/craft.skill.json",
           "skillId": "craft.recipe",
           "version": "1.0.0",
@@ -1502,6 +1520,16 @@
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json",
         "sha256": "sha256:023bc998bc544f4a5f2c9452a9e7b9375755195c06ea1aa466358f056a8e25cf",
         "bytes": 2402
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/chat-send.input.contract.json",
+        "sha256": "sha256:d79c5c3096a61eb74cedb72e5912e6334862846665342635025fb0ae7e1266b7",
+        "bytes": 395
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/chat-send.output.contract.json",
+        "sha256": "sha256:8619fe864b5de0732ac64b4eb87057cd00ad3f0454f4ce74295bcd90f15738ee",
+        "bytes": 922
       },
       {
         "path": "contracts/minecraft-java-1.20.1/craft.input.contract.json",
@@ -2137,6 +2165,11 @@
         "path": "skills/base/build-apply-batch.skill.json",
         "sha256": "sha256:e368fabb950a007a1b4bb21fd409bd6c4c2ff6f6e8fb907ca4c6509e2a94b542",
         "bytes": 1497
+      },
+      {
+        "path": "skills/base/chat-send.skill.json",
+        "sha256": "sha256:1efb35a09861efe8d5d30789324ff8baa175246dadbc00988fa70b211985b0bf",
+        "bytes": 1210
       },
       {
         "path": "skills/base/craft.skill.json",

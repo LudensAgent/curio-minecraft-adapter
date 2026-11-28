@@ -88,6 +88,7 @@ import {
   type MinecraftActionContext,
   type MinecraftActionRuntime,
 } from "./actions/runtime.ts";
+import { MAX_CHAT_SEND_CHARS } from "./actions/primitives.ts";
 import type { MinecraftActionBotView } from "./actions/bot.ts";
 import type {
   MinecraftActionDiagnostic,
@@ -146,6 +147,7 @@ export type {
   MinecraftActionType,
   MinecraftAnvilActionRequest,
   MinecraftBlockFace,
+  MinecraftChatSendActionRequest,
   MinecraftCraftActionRequest,
   MinecraftEnchantActionRequest,
   MinecraftFurnaceActionRequest,
@@ -223,6 +225,8 @@ export type {
   MinecraftVec3,
 } from "./perception/snapshot.ts";
 
+export const MAX_ONLINE_PLAYER_NAMES = 12;
+
 const ADAPTER_ID = "minecraft-mineflayer";
 const GAME_ID = "minecraft";
 const EXTENSION_VERSION = "0.1.0";
@@ -258,6 +262,7 @@ const GAMEPLAY_WRITE_PACKETS: ReadonlySet<string> = new Set([
   "name_item",
   "enchant_item",
   "select_trade",
+  "chat_message",
 ]);
 
 /**
@@ -297,6 +302,7 @@ export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
     "action.equip",
     "action.dismount",
     "action.respawn",
+    "action.chat_send",
     "action.window_click",
     "action.inventory_transfer",
     "action.inventory_toss",
@@ -333,10 +339,12 @@ export interface MinecraftBot {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   end(reason?: string): void;
   quit?(reason?: string): void;
+  chat?(message: string): void;
   /** Observed by Mineflayer after the protocol handshake. */
   readonly version?: string;
   /** Mineflayer's login/respawn world view. */
   readonly game?: { readonly dimension?: unknown };
+  readonly players?: unknown;
 }
 
 export type MinecraftBotFactory = (options: MinecraftCreateBotOptions) => MinecraftBot;
@@ -484,6 +492,13 @@ export interface MinecraftEnvironmentIdentity {
   readonly environmentRevision: string;
 }
 
+export interface MinecraftOnlinePlayersFact {
+  readonly status: "online" | "offline" | "unavailable";
+  readonly otherPlayers: readonly string[];
+  readonly totalOtherCount: number;
+  readonly observedAt: number;
+}
+
 export interface MinecraftAdapter extends GameAdapterPort {
   readonly manifest: GameAdapterManifest;
   /** Narrow Core view backed by the same owner state. */
@@ -529,6 +544,8 @@ export interface MinecraftAdapter extends GameAdapterPort {
    * It never converts wall-clock duration or a pause into game ticks.
    */
   sampleGameClock(): MinecraftGameClockSample;
+  /** Samples the connected SDK roster, excluding self, with a bounded list of names. */
+  readOnlinePlayers(): MinecraftOnlinePlayersFact;
   /**
    * Bounded single operations. Each call supplies an exact target and
    * parameters; the adapter never chooses a target, tool, item or route.
@@ -570,7 +587,12 @@ export interface MinecraftAdapter extends GameAdapterPort {
 }
 
 const defaultCreateBot: MinecraftBotFactory = (options) =>
-  createMineflayerBot(options) as unknown as MinecraftBot;
+  createMineflayerBot({
+    ...options,
+    // Mineflayer splits on UTF-16 units. Keep every validated message in one
+    // packet, including messages containing supplementary Unicode characters.
+    chatLengthLimit: MAX_CHAT_SEND_CHARS * 2,
+  }) as unknown as MinecraftBot;
 
 const IDENTITY_FIELDS = [
   "registrationId",
@@ -712,6 +734,16 @@ function describeReason(reason: unknown): string {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function sanitizeMinecraftText(value: string, maxCodePoints: number): string {
+  const cleaned = value
+    .replace(/\u00a7.|\u00a7/gu, "")
+    .replace(/[\t\n\v\f\r]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(cleaned).slice(0, maxCodePoints).join("").trim();
 }
 
 function recordOrNull(value: unknown): Record<string, unknown> | null {
@@ -1671,11 +1703,17 @@ export function createMinecraftAdapter(
         },
         chat: (username?: unknown, message?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;
-          ownerEventSource.record({
-            type: "chat.message",
-            username: isNonEmptyString(username) ? username : null,
-            text: String(message ?? "").slice(0, MAX_CHAT_CHARS),
-          });
+          if (typeof username !== "string" || typeof message !== "string") return;
+          const sender = sanitizeMinecraftText(username, 48);
+          if (sender.length === 0) return;
+          const selfName = sanitizeMinecraftText(
+            isNonEmptyString(bot.username) ? bot.username : settings.username,
+            48
+          );
+          if (sender.toLowerCase() === selfName.toLowerCase()) return;
+          const cleaned = sanitizeMinecraftText(message, MAX_CHAT_CHARS);
+          if (cleaned.length === 0) return;
+          ownerEventSource.record({ type: "chat.message", username: sender, text: cleaned });
         },
         messagestr: (message?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;
@@ -2476,6 +2514,50 @@ export function createMinecraftAdapter(
     return gameClock.sample(reading, now());
   }
 
+  function readOnlinePlayers(): MinecraftOnlinePlayersFact {
+    const observedAt = now();
+    if (state !== "ready" || active === null) {
+      return Object.freeze({
+        status: "offline",
+        otherPlayers: Object.freeze([]),
+        totalOtherCount: 0,
+        observedAt,
+      });
+    }
+    const players = recordOrNull(active.bot.players);
+    if (players === null) {
+      return Object.freeze({
+        status: "unavailable",
+        otherPlayers: Object.freeze([]),
+        totalOtherCount: 0,
+        observedAt,
+      });
+    }
+
+    const username = active.bot.username;
+    const selfLower = sanitizeMinecraftText(
+      isNonEmptyString(username) ? username : settings.username,
+      48
+    ).toLowerCase();
+    const names = new Map<string, string>();
+    for (const [key, rawEntry] of Object.entries(players)) {
+      const entryUsername = recordOrNull(rawEntry)?.username;
+      const rawName = isNonEmptyString(entryUsername) ? entryUsername : key;
+      const name = sanitizeMinecraftText(rawName, 48);
+      const lower = name.toLowerCase();
+      if (name.length === 0 || lower === selfLower || names.has(lower)) continue;
+      names.set(lower, name);
+    }
+
+    const sorted = [...names.values()].sort((a, b) => a.localeCompare(b, "en"));
+    return Object.freeze({
+      status: "online",
+      otherPlayers: Object.freeze(sorted.slice(0, MAX_ONLINE_PLAYER_NAMES)),
+      totalOtherCount: sorted.length,
+      observedAt,
+    });
+  }
+
   function createEventNormalizer(sessionId: string): GameEventNormalizer {
     return createMinecraftEventNormalizer({
       sourceId: ADAPTER_ID,
@@ -2567,6 +2649,7 @@ export function createMinecraftAdapter(
     readBlocks,
     findObservedBlocks,
     sampleGameClock,
+    readOnlinePlayers,
     actions: actionRuntime.port,
     readWindow,
     readContainerFacts,

@@ -53,11 +53,10 @@ surface, and the B06 durable operation ledger:
   stays `unknown`.
 - `respawn: false` is explicit and the adapter also drops the SDK's
   creative `win_game` respawn write; no automatic respawn, reconnect,
-  Viewer, periodic repair, tool selection or implicit Base Skill exists. The
-  only Base Skills are the three explicitly declared and registered B12
-  capabilities; they run only when L4 dispatches an exact registered
-  operation. A terminal connection cannot be re-initialized; the composition
-  must create a new owner for a new source.
+  Viewer, periodic repair, tool selection or implicit Base Skill exists.
+  Declared Base Skills run only when L4 dispatches an exact registered
+  operation. After a terminal disconnect, the composition creates a new
+  owner for a new source.
 - `actions` exposes twelve bounded B05 body primitives:
   `look`, `pressKeys`, `moveStep`, `walkWaypoints`, `mineCell`, `placeCell`,
   `interact`, `useItem`, `useItemHold`, `hitEntity`, `equip` and `dismount`.
@@ -72,9 +71,9 @@ surface, and the B06 durable operation ledger:
   upgrade, material, mount or attack follow-up.
 - Each receipt separates request admission (`acceptedAt`), the first SDK
   side effect (`startedAt`), the SDK outcome (`returned`/`threw`/`unknown`),
-  the observed target effect and `effectsKnown`. `status` is `completed`
-  only when the target effect was read back; otherwise it stays `partial`,
-  `cancelled`, `failed`, `rejected` or `unknown`. Receipts carry the
+  the observed target effect and `effectsKnown`. For actions with game
+  readback, `completed` means the target effect was observed. Chat
+  completion covers SDK dispatch. Receipts carry the
   action id, source epoch, environment revision, trusted world identity,
   generation and owner id, exact target, expected and
   observed effects, before/after B04 capture ids, window event ids and
@@ -111,6 +110,15 @@ surface, and the B06 durable operation ledger:
   `interact` uses an exact block position or entity id. `useItem`
   requires the exact item and an explicit target. `hitEntity` sends one
   attack and reports the attack without claiming its causal effect.
+- `actions.chatSend({ message, signal })` and the `chat.send` Base Skill
+  dispatch one caller-supplied public message. The adapter trims the text,
+  rejects slash commands and disallowed characters, and enforces a limit of
+  1–256 Unicode code points. Each owner enforces 2,500 ms between successful
+  dispatches and waits 15,000 ms before dispatching the same last message.
+  Cancellation before dispatch prevents the write. A completed chat receipt
+  records the submitted text and SDK dispatch. Server acceptance and peer
+  reception remain unconfirmed. The owner drops its own public-chat echoes
+  and sanitizes peer text before recording `chat.message` facts.
 - The manifest declares `observation.snapshot`, `observation.event_source`,
   `observation.game_clock`, `observation.blocks`, the B05 body actions
   (including `action.use_item_hold`), the B07 window/inventory actions and
@@ -988,7 +996,7 @@ create a task, activity, Skill call or action queue.
 
 ### Base Skills and L6 registration (B12)
 
-The package declares 36 bounded Minecraft Base Skills (B18). Each is one exact
+The package declares 50 bounded Minecraft Base Skills. Each is one exact
 caller-supplied operation with a closed input contract and a stable domain
 output; operations with a bounded world or item effect also declare an explicit
 effect set. No Skill chooses a target, item, slot, route, vehicle, portal,
@@ -996,6 +1004,7 @@ price or replacement:
 
 | Group | Skills |
 | --- | --- |
+| Public chat | `chat.send` |
 | Blocks | `block.mine`, `block.place`, `block.excavate`, `block.place_torch` |
 | View / input / movement | `look`, `press.keys`, `move.step`, `walk.waypoints`, `move.travel_to`, `move.explore_toward`, `move.approach`, `move.descend`, `move.swim`, `move.glide` |
 | Interaction / items | `interact`, `item.use`, `item.use_hold`, `item.equip`, `item.pickup`, `item.hold`, `fish.once`, `entity.hit`, `vehicle.dismount` |
@@ -1005,7 +1014,7 @@ price or replacement:
 The declarations in `assets/skills/base/` are authoritative. The manifest
 summary is derived by `scripts/build-base-assets.mjs`; a mismatch between the
 summary and a declaration fails closed. `assets/contracts/minecraft-java-1.20.1/`
-holds the 72 input/output contracts in L6's closed `SkillDataSchema` DSL.
+holds the 100 input/output contracts in L6's closed `SkillDataSchema` DSL.
 Nothing in a package declaration supplies `registrationId`, `contentHash`,
 `providerRegistrationRevision`, a provider identity or release state.
 

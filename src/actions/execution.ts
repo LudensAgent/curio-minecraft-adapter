@@ -95,6 +95,7 @@ export interface MinecraftActionOutcome {
   readonly window?: MinecraftWindowEvidence | null;
   readonly effectAccounting?: MinecraftActionEffectAccounting;
   readonly waypointProgress?: MinecraftWaypointProgress;
+  readonly sentMessage?: string;
   readonly diagnostics?: readonly string[];
   readonly summary: string;
 }

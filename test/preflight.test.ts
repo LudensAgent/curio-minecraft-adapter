@@ -58,7 +58,7 @@ test("production knowledge package produces a valid install plan", async () => {
   assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
   if (!result.ok) return;
   assert.deepEqual(result.plan.dependencies, []);
-  assert.equal(result.plan.contracts.length, 98);
+  assert.equal(result.plan.contracts.length, 100);
   assert.equal(
     result.plan.contracts.every((contract) => contract.kind === "contract"),
     true
@@ -72,7 +72,7 @@ test("production knowledge package produces a valid install plan", async () => {
     ),
     true
   );
-  assert.equal(result.plan.skills.base.length, 49);
+  assert.equal(result.plan.skills.base.length, 50);
   const mine = result.plan.skills.base.find(
     (skill) => skill.skillId === "block.mine"
   );
@@ -100,11 +100,11 @@ test("production knowledge package produces a valid install plan", async () => {
     result.plan.eventContracts[0]?.id,
     "ludens.minecraft.java.contract.player.death"
   );
-  assert.equal(result.plan.assets.length, 182);
-  assert.equal(result.plan.steps.length, 183);
+  assert.equal(result.plan.assets.length, 185);
+  assert.equal(result.plan.steps.length, 186);
   assert.deepEqual(
     result.plan.stages.map((stage) => stage.itemCount),
-    [34, 49, 1]
+    [34, 50, 1]
   );
   assert.equal(Object.isFrozen(result.plan), true);
   } finally {

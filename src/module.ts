@@ -2532,14 +2532,26 @@ class Host implements MinecraftAdapterHost {
   }
 
   /**
-   * Reads the already-completed, bounded entity and sound evidence once per
-   * Run. It never scans, waits for disk, or mutates the buffers. Stale,
-   * out-of-scope, unavailable, and empty evidence is omitted so a previous
-   * Run's facts are never re-presented as current.
+   * Reads bounded entity and sound evidence and the current online peer
+   * roster once per Run. It never scans, waits for disk, or mutates the
+   * buffers. Stale, out-of-scope, unavailable, and empty evidence is omitted.
    */
   readRunObservations(): readonly AdapterRunObservation[] {
     const summary = this.readPerceptionSummary();
     const observations: AdapterRunObservation[] = [];
+    const onlinePlayers = this.owner.readOnlinePlayers?.();
+    if (onlinePlayers?.status === "online" && onlinePlayers.totalOtherCount > 0) {
+      const more = onlinePlayers.totalOtherCount - onlinePlayers.otherPlayers.length;
+      const moreSuffix = more > 0 ? ` (+${more} more)` : "";
+      observations.push(
+        Object.freeze({
+          id: `minecraft:online_players:${onlinePlayers.observedAt}`,
+          summary: `Online players on server (${onlinePlayers.totalOtherCount}, excluding self): ${onlinePlayers.otherPlayers.join(", ")}${moreSuffix} (public chat available via chat.send)`,
+          observedAt: onlinePlayers.observedAt,
+          source: MINECRAFT_ADAPTER_ID,
+        })
+      );
+    }
     if (summary.enabled) {
       if (
         (summary.entityStatus === "fresh" ||

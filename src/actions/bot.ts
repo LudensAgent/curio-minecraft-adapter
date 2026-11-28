@@ -89,6 +89,7 @@ export interface MinecraftActionBotView {
   unequip?(destination: string): Promise<void> | void;
   dismount?(): void;
   respawn?(): void;
+  chat?(message: string): void;
   canDigBlock?(block: unknown): boolean;
   /** Window transaction seams. Only the bounded Adapter actions use them. */
   clickWindow?(

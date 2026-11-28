@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "chat.send",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Send one plain public chat message supplied by the caller. Slash commands are forbidden. Outbound dispatch has a 2,500 ms cooldown and suppresses a repeat of the last dispatched text for 15,000 ms. Dispatch does not confirm peer reception or agreement. The adapter never chooses recipients, wording, or conversation strategy.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.chat.send.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.chat.send.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.chat_send",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/chat_send",
+    "implementationId": "minecraft.base.chat_send",
+    "implementationVersion": "1.0.0"
+  }
+}

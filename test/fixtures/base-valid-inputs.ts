@@ -319,6 +319,7 @@ export const BASE_VALID_INPUTS: Readonly<
   "minecraft-mineflayer/base/dismount": {
     timeoutMs: 1_000,
   },
+  "minecraft-mineflayer/base/chat_send": { message: "hello team" },
   "minecraft-mineflayer/base/respawn": {
     timeoutMs: 1_000,
   },

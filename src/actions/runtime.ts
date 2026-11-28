@@ -12,6 +12,7 @@ import type { MinecraftRawEvent } from "../events/source.ts";
 import type { MinecraftActionBotView } from "./bot.ts";
 import { createShieldGuard } from "./shield-guard.ts";
 import {
+  executeChatSend,
   executeDismount,
   executeEquip,
   executeHitEntity,
@@ -64,6 +65,7 @@ import type {
   MinecraftActionStatus,
   MinecraftActionType,
   MinecraftAnvilActionRequest,
+  MinecraftChatSendActionRequest,
   MinecraftControlKey,
   MinecraftControlLeaseReport,
   MinecraftCraftActionRequest,
@@ -294,6 +296,7 @@ export function createMinecraftActionRuntime(
   const idleWindowCloseMs =
     options.idleWindowCloseMs ?? DEFAULT_IDLE_WINDOW_CLOSE_MS;
   let active: ActiveAction | null = null;
+  const chatState: { lastSent: { message: string; at: number } | null } = { lastSent: null };
   let idleWindowTimer: NodeJS.Timeout | null = null;
   let stopping = false;
   let sequence = 0;
@@ -679,7 +682,8 @@ export function createMinecraftActionRuntime(
             raw.error.stopReason,
             truncateText(raw.error.message)
           ),
-          acceptedAt,
+          // Chat refusals before dispatch are reported as unaccepted requests.
+          acceptedAt: request.actionType === "chat_send" && !started ? null : acceptedAt,
           startedAt,
           ...(started
             ? {
@@ -783,6 +787,7 @@ export function createMinecraftActionRuntime(
           ...(outcome.waypointProgress === undefined
             ? {}
             : { waypointProgress: outcome.waypointProgress }),
+          ...(outcome.sentMessage === undefined ? {} : { sentMessage: outcome.sentMessage }),
           diagnostics: Object.freeze(receiptDiagnostics),
         });
       }
@@ -1014,6 +1019,11 @@ export function createMinecraftActionRuntime(
       run(
         requestFor("respawn", null, {}, request),
         (execution) => executeRespawn(execution)
+      ),
+    chatSend: ({ message, signal }: MinecraftChatSendActionRequest) =>
+      run(
+        requestFor("chat_send", null, {}, { signal }),
+        (execution) => executeChatSend(execution, message, chatState)
       ),
     windowClick: (request: MinecraftWindowClickActionRequest) =>
       run(

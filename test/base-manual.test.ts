@@ -94,9 +94,17 @@ test("manuals derive purpose, inputs, effects, evidence and identity from real s
   const { bindings, contracts } = await setup();
   const result = plan(bindings, contracts);
 
-  assert.equal(result.manuals.length, 49);
+  assert.equal(result.manuals.length, 50);
   assert.deepEqual(result.deferred, []);
   assert.deepEqual(result.domain, DOMAIN);
+
+  const chat = result.manuals.find((manual) => manual.assetId === "manual-chat-send");
+  assert.ok(chat);
+  assert.match(chat.markdown, /1–256 Unicode code points after trimming/);
+  assert.match(chat.markdown, /chat\.send/);
+  assert.match(chat.markdown, /2,500 ms/);
+  assert.match(chat.markdown, /15,000 ms/);
+  assert.match(chat.markdown, /Dispatch does not confirm that the server accepted the message/);
 
   const mine = result.manuals.find(
     (manual) => manual.assetId === "manual-block-mine"

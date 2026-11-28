@@ -420,6 +420,100 @@ function ensureNotAborted(execution: MinecraftActionExecution): void {
   }
 }
 
+// ------------------------------------------------------------- chat_send
+
+export const MAX_CHAT_SEND_CHARS = 256;
+const CHAT_SEND_COOLDOWN_MS = 2_500;
+const CHAT_SEND_DUPLICATE_WINDOW_MS = 15_000;
+
+export function validateChatSendMessage(message: unknown) {
+  if (typeof message !== "string" || /[\u0000-\u001f\u007f\u0085\u00a7\u2028\u2029]/.test(message)) {
+    return {
+      stopReason: "invalid_input",
+      summary: "chat_send rejected: message must be text without control, newline or formatting characters",
+    } as const;
+  }
+
+  const trimmed = message.trim();
+  const codePoints = Array.from(trimmed).length;
+  if (codePoints === 0 || codePoints > MAX_CHAT_SEND_CHARS) {
+    return {
+      stopReason: "invalid_input",
+      summary: "chat_send rejected: trimmed message must contain 1 to 256 Unicode code points",
+    } as const;
+  }
+
+  if (trimmed.startsWith("/") || trimmed.startsWith("\uff0f")) {
+    return {
+      stopReason: "command_forbidden",
+      summary: "chat_send rejected: slash commands are forbidden; only plain public chat text is allowed",
+    } as const;
+  }
+  return { trimmed, codePoints } as const;
+}
+
+export async function executeChatSend(
+  execution: MinecraftActionExecution,
+  message: unknown,
+  state: { lastSent: { message: string; at: number } | null }
+): Promise<MinecraftActionOutcome> {
+  const { bot } = execution;
+  if (typeof bot.chat !== "function") {
+    reject("unsupported", "chat_send rejected: the transport does not support public chat");
+  }
+
+  const validated = validateChatSendMessage(message);
+  if (validated.stopReason !== undefined) reject(validated.stopReason, validated.summary);
+  const { trimmed, codePoints } = validated;
+
+  const now = execution.now();
+  const lastSent = state.lastSent;
+  if (lastSent !== null) {
+    const elapsed = now - lastSent.at;
+    if (trimmed === lastSent.message && elapsed < CHAT_SEND_DUPLICATE_WINDOW_MS) {
+      reject("duplicate_message", `identical chat message was sent recently; retry after ${CHAT_SEND_DUPLICATE_WINDOW_MS - elapsed} ms`);
+    }
+    if (elapsed < CHAT_SEND_COOLDOWN_MS) {
+      reject("rate_limited", `chat_send rejected: outbound cooldown; retry after ${CHAT_SEND_COOLDOWN_MS - elapsed} ms`);
+    }
+  }
+
+  ensureNotAborted(execution);
+  execution.checkContext();
+  execution.markStarted();
+  try {
+    execution.runSdk(() => bot.chat?.(trimmed));
+  } catch (error) {
+    return {
+      status: "failed",
+      sdkOutcome: "threw",
+      observedOutcome: "unknown",
+      stopReason: "sdk_error",
+      expectedEffects: [],
+      observedEffects: [],
+      effectsKnown: false,
+      attribution: "unknown",
+      evidenceRefs: [],
+      summary: `chat_send failed: ${describeError(error)}`,
+    };
+  }
+
+  state.lastSent = { message: trimmed, at: now };
+  return {
+    status: "completed",
+    sdkOutcome: "returned",
+    observedOutcome: "not_observed",
+    stopReason: null,
+    expectedEffects: [],
+    observedEffects: [],
+    effectsKnown: false,
+    attribution: "not_observed",
+    evidenceRefs: [`sdk:${execution.actionId}:chat_send`],
+    sentMessage: trimmed,
+    summary: `chat message dispatched (${codePoints} chars); peer reception or agreement is not confirmed by dispatch`,
+  };
+}
+
 // ------------------------------------------------------------------ look
 
 export async function executeLook(

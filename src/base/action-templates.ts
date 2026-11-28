@@ -9,6 +9,7 @@
 
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 
+import { validateChatSendMessage } from "../actions/primitives.ts";
 import type {
   MinecraftActionPort,
   MinecraftActionResult,
@@ -1575,6 +1576,52 @@ export function createActionTemplates(
       },
       output: (_input, receipt) => POSITION_OF_SELF(receipt),
     }),
+    {
+      ...actionTemplate(actions, {
+        bindingKey: "minecraft-mineflayer/base/chat_send",
+        implementationId: "minecraft.base.chat_send",
+        operationName: "chat_send",
+        noun: "public chat dispatch",
+        preconditions: [
+          "the player is alive and the transport supports public chat",
+          "at least 2,500 ms since the last dispatch and 15,000 ms to repeat the last dispatched text",
+        ],
+        inputConstraints: {
+          message: "1–256 Unicode code points after trimming, with no control, newline or section-sign formatting characters and no leading ASCII or fullwidth slash",
+        },
+        effects: [{ effectKey: "chat.send", description: "send one public chat message" }],
+        evidence: [
+          "the B05 transport dispatch receipt with the submitted text",
+          "the durable B06 operation record keyed by the L4 operationId",
+        ],
+        read: (inputs) => {
+          const { message } = readObject(inputs, "inputs", ["message"], ["message"]);
+          const validated = validateChatSendMessage(message);
+          if (validated.stopReason !== undefined) inputFail("message", validated.summary);
+          return validated.trimmed;
+        },
+        invoke: (message, request) => {
+          if (typeof actions.chatSend !== "function") {
+            throw new Error("the action port does not support public chat");
+          }
+          return actions.chatSend({ message, ...signalOf(request) });
+        },
+        output: (_message, receipt) => optional(receipt.sentMessage, "sentMessage"),
+        declareEffects: () => [{ effectKey: "chat.send", amount: 1 }],
+      }),
+      statusSemantics: [
+        { status: "completed", meaning: "the SDK returned after dispatching the supplied public chat text" },
+        { status: "rejected", meaning: "the stop reason describes the failed precondition before any SDK chat call" },
+        { status: "failed", meaning: "the SDK chat call threw and delivery is unknown" },
+        { status: "cancelled", meaning: "cancellation stopped the action before the SDK chat call" },
+        { status: "unknown", meaning: "the final transport effect could not be verified" },
+      ],
+      partialEvidenceSemantics:
+        "Dispatch does not confirm that the server accepted the message or that any player received, read, or agreed with it.",
+      cancellation: [
+        "An AbortSignal can prevent dispatch while the action is waiting to start. Dispatch cannot be undone.",
+      ],
+    },
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/window_click",
       implementationId: "minecraft.base.window_click",

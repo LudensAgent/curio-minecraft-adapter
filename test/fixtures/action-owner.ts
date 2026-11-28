@@ -1056,6 +1056,14 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     if (!this.failDismount) this.vehicle = null;
   }
 
+  chatThrows = false;
+
+  chat(message: string): void {
+    this.calls.push({ method: "chat", args: [message] });
+    if (this.chatThrows) throw new Error("chat failed");
+    this._client.write("chat_message", { message });
+  }
+
   failRespawn = false;
 
   respawn(): void {
