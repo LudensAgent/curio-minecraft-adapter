@@ -435,6 +435,104 @@ test("use_item requires farmland with air above for wheat seeds", async (t) => {
   }
 });
 
+test("use_item plants an exact crop cell only above reachable farmland", async (t) => {
+  const soil = { x: 2, y: 63, z: 0 };
+  const crop = { x: 2, y: 64, z: 0 };
+  for (const scenario of [
+    { label: "wheat at the crop cell", item: "wheat_seeds", planted: "wheat" },
+    { label: "carrot at explicitly expected cave air", item: "carrot", planted: "carrots", air: "cave_air", expectedBlock: "cave_air" },
+    { label: "air above dirt", support: "dirt", reason: "not_plantable" },
+    { label: "air above grass", support: "grass_block", reason: "not_plantable" },
+    { label: "dirt targeted directly", support: "dirt", position: soil, reason: "not_plantable" },
+    { label: "air above unloaded support", support: null, reason: "not_plantable" },
+    { label: "reachable air above unreachable support", feet: { x: 2.5, y: 66.5, z: 0.5 }, reason: "out_of_reach" },
+    { label: "explicit farmland expected at the crop cell", expectedBlock: "farmland", reason: "target_mismatch" },
+  ]) {
+    await t.test(scenario.label, async (t) => {
+      const item = scenario.item ?? "wheat_seeds";
+      const air = scenario.air ?? "air";
+      const support = scenario.support === undefined ? "farmland" : scenario.support;
+      const transport = useTransport({
+        position: scenario.feet,
+        items: [{ name: item, count: 2, slot: 36 }],
+        blocks: [
+          ...(support === null ? [] : [block(support, soil)]),
+          block(air, crop, { boundingBox: "empty" }),
+          block("farmland", { ...soil, x: 1 }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const clicks: unknown[] = [];
+      bot.activateBlock = async (clicked) => {
+        clicks.push({ block: clicked.name, position: clicked.position, item: bot.heldItem?.name });
+        if (scenario.planted && bot.heldItem) {
+          bot.setBlock(block(scenario.planted, crop, { boundingBox: "empty" }));
+          bot.heldItem.count -= 1;
+        }
+      };
+
+      const result = await adapter.actions.useItem({
+        item,
+        target: { kind: "block", position: scenario.position ?? crop, expectedBlock: scenario.expectedBlock },
+      });
+      if (scenario.reason !== undefined) {
+        assert.equal(result.status, "rejected", result.summary);
+        assert.equal(result.stopReason, scenario.reason);
+        assert.equal(result.sdkOutcome, "not_invoked");
+        assert.deepEqual(clicks, []);
+        assert.equal(bot.getBlock(soil)?.name ?? null, support);
+        assert.equal(bot.getBlock(crop)?.name, air);
+        assert.equal(bot.items[0].count, 2);
+      } else {
+        assert.equal(result.status, "completed", result.summary);
+        assert.deepEqual(clicks, [{ block: "farmland", position: soil, item }]);
+        assert.equal(result.observedOutcome, "confirmed");
+        const cropReadbacks = result.observedEffects.filter((effect) =>
+          effect.kind === "block.identity" && effect.target === "2,64,0");
+        assert.partialDeepStrictEqual(cropReadbacks.map((effect) => effect.observed), [
+          { name: air }, { name: scenario.planted },
+        ]);
+        assert.deepEqual(result.resourceChanges, [{ item, before: 2, after: 1, delta: -1 }]);
+      }
+    });
+  }
+});
+
+test("use_item rechecks both the crop cell and its farmland after equipping seeds", async (t) => {
+  const soil = { x: 2, y: 63, z: 0 };
+  const crop = { x: 2, y: 64, z: 0 };
+  for (const [label, position, replacement, reason] of [
+    ["crop cell becomes occupied", crop, "carrots", "stale_target"],
+    ["support becomes dirt", soil, "dirt", "stale_target"],
+    ["crop cell unloads", crop, null, "target_unreadable"],
+    ["support unloads", soil, null, "target_unreadable"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = useTransport({
+        items: [{ name: "wheat_seeds", count: 2, slot: 36 }],
+        blocks: [block("farmland", soil), block("air", crop)],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.afterEquip = () => {
+        if (replacement === null) bot.removeBlock(position);
+        else bot.setBlock(block(replacement, position));
+      };
+      const result = await adapter.actions.useItem({
+        item: "wheat_seeds", inventorySlot: 36, target: { kind: "block", position: crop, expectedBlock: "air" },
+      });
+      assert.equal(result.status, "failed", result.summary);
+      assert.equal(result.stopReason, reason);
+      assert.equal(result.expectedEffects[0]?.target, "2,64,0");
+      assert.equal(methods(bot).includes("activateBlock"), false);
+      assert.equal(bot.items[0].count, 2);
+    });
+  }
+});
+
 test("use_item and interact confirm crop planted in cell above farmland", async () => {
   const farmlandPos = { x: 2, y: 63, z: 0 };
   const cropPos = { x: 2, y: 64, z: 0 };
@@ -877,6 +975,13 @@ test("use_item rejects pickaxes/swords on blocks, hoes on non-tillable blocks, a
       blockName: "stone",
       expectedStopReason: "not_tillable",
       expectedHint: /dirt, grass_block/,
+    },
+    {
+      label: "wooden_hoe on existing farmland rejects not_tillable",
+      item: "wooden_hoe",
+      blockName: "farmland",
+      expectedStopReason: "not_tillable",
+      expectedHint: /cannot till farmland/,
     },
   ] as const) {
     await t.test(tc.label, async () => {

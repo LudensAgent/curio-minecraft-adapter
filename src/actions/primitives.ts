@@ -149,10 +149,31 @@ const CROP_PLANTING_ITEMS = new Set([
   "sweet_berries", "glow_berries", "cocoa_beans",
 ]);
 
-const FARMLAND_CROP_ITEMS = new Set([
+export const FARMLAND_CROP_ITEMS: ReadonlySet<string> = new Set([
   "wheat_seeds", "beetroot_seeds", "melon_seeds", "pumpkin_seeds",
   "torchflower_seeds", "pitcher_pod", "carrot", "potato",
 ]);
+
+const DEFAULT_PLACED_BLOCK_BY_ITEM: Readonly<Record<string, string>> = Object.freeze({
+  wheat_seeds: "wheat",
+  beetroot_seeds: "beetroots",
+  melon_seeds: "melon_stem",
+  pumpkin_seeds: "pumpkin_stem",
+  torchflower_seeds: "torchflower_crop",
+  pitcher_pod: "pitcher_crop",
+  carrot: "carrots",
+  potato: "potatoes",
+  sweet_berries: "sweet_berry_bush",
+  cocoa_beans: "cocoa",
+  nether_wart: "nether_wart",
+  redstone: "redstone_wire",
+  string: "tripwire",
+});
+
+export function defaultPlacedBlockForItem(item: string): string {
+  const name = item.replace(/^minecraft:/, "");
+  return Object.hasOwn(DEFAULT_PLACED_BLOCK_BY_ITEM, name) ? DEFAULT_PLACED_BLOCK_BY_ITEM[name] : item;
+}
 
 const MINE_REACH = 4.5;
 const INTERACT_REACH = 4.5;
@@ -5649,6 +5670,7 @@ export async function executeUseItem(
   const { bot } = execution;
   let block: unknown = null;
   let blockPosition: MinecraftBlockPosition | null = null;
+  let cropTarget: { position: MinecraftBlockPosition; block: unknown } | null = null;
   let targetKey = "self";
   let fluidInteraction:
     | {
@@ -5677,6 +5699,7 @@ export async function executeUseItem(
     if (target.expectedBlock !== undefined && name !== target.expectedBlock) {
       reject("target_mismatch", `block (${cellKey(position)}) is ${name}, expected ${target.expectedBlock}`);
     }
+    block = read.block;
     const eye = selfEyePosition(bot);
     if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
       reject("out_of_reach", `block (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
@@ -5781,23 +5804,35 @@ export async function executeUseItem(
       }
       if (FARMLAND_CROP_ITEMS.has(request.item)) {
         const abovePos = { x: position.x, y: position.y + 1, z: position.z };
-        if (name !== "farmland") {
+        if (name === "farmland") {
+          const aboveRead = readBlock(bot, abovePos);
+          const aboveName = aboveRead.status === "observed" ? blockNameOf(aboveRead.block) : null;
+          if (aboveName !== null && !AIR_BLOCKS.has(aboveName)) {
+            reject(
+              "blocked_above",
+              `cannot plant ${request.item} on farmland (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${aboveName}`
+            );
+          }
+        } else if (AIR_BLOCKS.has(name)) {
+          const below = { ...position, y: position.y - 1 };
+          const support = readBlock(bot, below);
+          if (support.status !== "observed" || blockNameOf(support.block) !== "farmland") {
+            reject("not_plantable", `cannot plant ${request.item} at (${cellKey(position)}): requires observed farmland directly below at (${cellKey(below)})`);
+          }
+          if (eye !== null && distance(eye, blockCenter(below)) > INTERACT_REACH) {
+            reject("out_of_reach", `farmland (${cellKey(below)}) is beyond ${INTERACT_REACH} blocks`);
+          }
+          cropTarget = { position, block: read.block };
+          block = support.block;
+          blockPosition = below;
+        } else {
           reject(
             "not_plantable",
             `cannot plant ${request.item} on ${name} at (${cellKey(position)}): requires farmland (till dirt/grass_block with a hoe first, then plant on farmland with block.place at (${cellKey(abovePos)}) support=(${cellKey(position)}) face="up")`
           );
         }
-        const aboveRead = readBlock(bot, abovePos);
-        const aboveName = aboveRead.status === "observed" ? blockNameOf(aboveRead.block) : null;
-        if (aboveRead.status === "observed" && aboveName !== null && !AIR_BLOCKS.has(aboveName)) {
-          reject(
-            "blocked_above",
-            `cannot plant ${request.item} on farmland (${cellKey(position)}): cell above (${cellKey(abovePos)}) is occupied by ${aboveName}`
-          );
-        }
       }
     }
-    block = read.block;
     targetKey = cellKey(position);
   }
   const activateItem = bot.activateItem?.bind(bot);
@@ -5807,7 +5842,7 @@ export async function executeUseItem(
     reject("unsupported", "the transport does not support item use");
   }
 
-  const observePosition = fluidInteraction !== null ? fluidInteraction.observeCell : blockPosition;
+  const observePosition = fluidInteraction?.observeCell ?? cropTarget?.position ?? blockPosition;
   const observeBeforeRead =
     fluidInteraction === null ? null : readBlock(bot, fluidInteraction.observeCell);
   const beforeSignature =
@@ -5815,11 +5850,9 @@ export async function executeUseItem(
       ? observeBeforeRead !== null && observeBeforeRead.status === "observed"
         ? blockSignature(observeBeforeRead.block)
         : null
-      : block === null
-        ? null
-        : blockSignature(block);
+      : blockSignature(cropTarget?.block ?? block);
   const abovePosition =
-    fluidInteraction !== null || blockPosition === null
+    fluidInteraction !== null || cropTarget !== null || blockPosition === null
       ? null
       : { x: blockPosition.x, y: blockPosition.y + 1, z: blockPosition.z };
   const aboveBeforeRead =
@@ -5837,8 +5870,12 @@ export async function executeUseItem(
   if (block !== null && blockPosition !== null) {
     const originalName = blockNameOf(block);
     const current = readBlock(bot, blockPosition);
-    if (current.status !== "observed" || blockNameOf(current.block) !== originalName) {
-      const readbackKnown = current.status === "observed";
+    const crop = cropTarget === null ? null : readBlock(bot, cropTarget.position);
+    if (
+      current.status !== "observed" || blockNameOf(current.block) !== originalName ||
+      (crop !== null && (crop.status !== "observed" || blockSignature(crop.block) !== beforeSignature))
+    ) {
+      const readbackKnown = current.status === "observed" && (crop === null || crop.status === "observed");
       return Object.freeze({
         status: "failed",
         sdkOutcome: "unknown",
@@ -5847,7 +5884,7 @@ export async function executeUseItem(
         expectedEffects: Object.freeze([
           Object.freeze({
             kind: "block.identity",
-            target: cellKey(blockPosition),
+            target: targetKey,
             expected: { item: request.item },
           }),
         ]),
@@ -5864,7 +5901,7 @@ export async function executeUseItem(
   const observedBefore = Object.freeze({
     kind: block === null ? "self.use_item" : "block.identity",
     target: targetKey,
-    observed: block === null ? request.item : blockReadback(block),
+    observed: block === null ? request.item : blockReadback(cropTarget?.block ?? block),
     source: "readback" as const,
     observedAt: execution.now(),
   });

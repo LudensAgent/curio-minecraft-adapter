@@ -6,13 +6,14 @@ import {
   type SpatialBlueprintCell,
 } from "../src/blueprint-codec.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";
-import { applyBuildBatch } from "../src/capabilities/editing.ts";
+import { applyBuildBatch, placeBlock } from "../src/capabilities/editing.ts";
 import type {
   MinecraftCapabilityBody,
   MinecraftCapabilityDependencies,
 } from "../src/capabilities/types.ts";
 import type { MinecraftActionResult } from "../src/actions/types.ts";
 import type { MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
+import { block, createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";
 
 function fakeSnapshot(id: string): MinecraftObservationSnapshot {
   return {
@@ -346,6 +347,208 @@ test("applyBuildBatch validates and executes explicit mine/place/use_item steps 
         assert.equal(result.summary, "build.apply_batch completed all 1/1 steps");
       }
     });
+  }
+});
+
+test("placeBlock verifies the placed block and measures consumption of the supplied item", async (t) => {
+  const position = { x: 2, y: 64, z: 0 };
+  for (const [item, placed, substrate] of [
+    ["wheat_seeds", "wheat", "farmland"],
+    ["beetroot_seeds", "beetroots", "farmland"],
+    ["melon_seeds", "melon_stem", "farmland"],
+    ["pumpkin_seeds", "pumpkin_stem", "farmland"],
+    ["torchflower_seeds", "torchflower_crop", "farmland"],
+    ["pitcher_pod", "pitcher_crop", "farmland"],
+    ["carrot", "carrots", "farmland"],
+    ["potato", "potatoes", "farmland"],
+    ["sweet_berries", "sweet_berry_bush", "grass_block"],
+    ["cocoa_beans", "cocoa", "jungle_log"],
+    ["nether_wart", "nether_wart", "soul_sand"],
+    ["redstone", "redstone_wire", "stone"],
+    ["string", "tripwire", "stone"],
+    ["dirt", "dirt", "stone"],
+  ]) {
+    await t.test(`${item} places ${placed}`, async (t) => {
+      const side = substrate === "jungle_log";
+      const support = side ? { ...position, x: 3 } : { ...position, y: 63 };
+      const transport = createActionTransport({
+        items: [{ name: item, count: 2, slot: 36 }],
+        blocks: [block("air", position), block(substrate, support)],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.placeBlock = async (reference, face) => {
+        bot.setBlock(block(placed, {
+          x: reference.position.x + face.x,
+          y: reference.position.y + face.y,
+          z: reference.position.z + face.z,
+        }));
+        assert.equal(bot.heldItem?.name, item);
+        bot.heldItem!.count -= 1;
+      };
+      const result = await placeBlock({ body: adapter }, {
+        position, item, support, face: side ? "west" : "up", authorization: { edit: true },
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.placedBlock, placed);
+      assert.equal(result.item, item);
+      assert.equal(result.consumed, 1);
+    });
+  }
+});
+
+test("build.apply_batch tills and plants the delegated plots and replays from either crop coordinate", async (t) => {
+  const soil = { x: 2, y: 63, z: 0 };
+  const wheat = { ...soil, y: 64 };
+  const otherSoil = { ...soil, z: 1 };
+  const carrots = { ...otherSoil, y: 64 };
+  const transport = createActionTransport({
+    blocks: [block("dirt", soil), block("air", wheat), block("farmland", otherSoil), block("air", carrots)],
+    items: [
+      { name: "wooden_hoe", slot: 36, count: 1, durabilityUsed: 0 },
+      { name: "wheat_seeds", slot: 37, count: 1 },
+      { name: "carrot", slot: 38, count: 1 },
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  bot.activateBlock = async (clicked) => {
+    const held = bot.heldItem;
+    assert.ok(held);
+    if (held.name === "wooden_hoe" && clicked.name === "dirt") {
+      bot.setBlock(block("farmland", clicked.position));
+      held.durabilityUsed = 1;
+    } else if (held.name === "wheat_seeds" && clicked.name === "farmland") {
+      bot.setBlock(block("wheat", { ...clicked.position, y: clicked.position.y + 1 }, { boundingBox: "empty" }));
+      held.count -= 1;
+    }
+  };
+  bot.placeBlock = async (support, face) => {
+    assert.equal(bot.heldItem?.name, "carrot");
+    assert.equal(support.name, "farmland");
+    bot.setBlock(block("carrots", {
+      x: support.position.x + face.x, y: support.position.y + face.y, z: support.position.z + face.z,
+    }, { boundingBox: "empty" }));
+    bot.heldItem!.count -= 1;
+  };
+  const till = { kind: "use_item", item: "wooden_hoe", position: soil } as const;
+  const sow = { kind: "use_item", item: "wheat_seeds", position: wheat } as const;
+  const place = { kind: "place", item: "carrot", position: carrots, support: otherSoil, face: "up" } as const;
+  const planted = await applyBuildBatch({ body: adapter }, { steps: [till, sow, place] });
+  assert.equal(planted.status, "completed", planted.summary);
+  assert.equal(planted.completedCount, 3);
+  assert.deepEqual(planted.stepOutcomes.map((s) => [s.alreadySatisfied, s.observedBlock]), [
+    [false, "farmland"], [false, "wheat"], [false, "carrots"],
+  ]);
+
+  for (const [label, steps] of [
+    ["same three steps", [till, sow, place]],
+    ["farmland target with namespaced items", [
+      { ...till, item: "minecraft:wooden_hoe" },
+      { ...sow, item: "minecraft:wheat_seeds", position: soil },
+      { ...place, item: "minecraft:carrot" },
+    ]],
+  ] as const) {
+    await t.test(label, async () => {
+      const replay = await applyBuildBatch({ body: adapter }, { steps });
+      assert.equal(replay.status, "completed", replay.summary);
+      assert.equal(replay.completedCount, 3);
+      assert.deepEqual(replay.stepOutcomes.map((s) => [s.alreadySatisfied, s.observedBlock]), [
+        [true, "farmland"], [true, "wheat"], [true, "carrots"],
+      ]);
+      assert.deepEqual(replay.actions, []);
+    });
+  }
+
+  for (const [label, step, reason] of [
+    ["hoe requires dirt", { ...till, expectedBlock: "dirt" }, "target_mismatch"],
+    ["hoe directly targets guarded farmland", { ...till, expectedBlock: "farmland" }, "not_tillable"],
+    ["crop cell requires air", { ...sow, expectedBlock: "air" }, "target_mismatch"],
+    ["guarded soil already has wheat above", { ...sow, position: soil, expectedBlock: "farmland" }, "blocked_above"],
+    ["soil has a different crop", { ...sow, position: otherSoil }, "blocked_above"],
+    ["place explicitly expects another block", { ...place, expectedPlacedBlock: "potatoes" }, "target_not_replaceable"],
+  ] as const) {
+    await t.test(label, async () => {
+      const guarded = await applyBuildBatch({ body: adapter }, { steps: [step] });
+      assert.equal(guarded.completedCount, 0);
+      assert.equal(guarded.stopReason, reason);
+      assert.equal(guarded.stepOutcomes[0]?.alreadySatisfied, false);
+    });
+  }
+});
+
+test("build.apply_batch verifies the mapped or explicitly selected placed block", async (t) => {
+  const position = { x: 2, y: 64, z: 0 };
+  for (const scenario of [
+    { label: "wrong crop read back", item: "carrot", observed: "potatoes", reason: "unexpected_block" },
+    { label: "explicit identity overrides crop default", item: "carrot", observed: "potatoes", expected: "potatoes" },
+    { label: "explicit identity equal to item is enforced", item: "carrot", observed: "carrots", expected: "carrot", reason: "unexpected_block" },
+    { label: "unmapped torch can still attach to a wall", item: "torch", observed: "wall_torch" },
+  ]) {
+    await t.test(scenario.label, async (t) => {
+      const wall = scenario.item === "torch";
+      const support = wall ? { ...position, x: 3 } : { ...position, y: 63 };
+      const transport = createActionTransport({
+        blocks: [block("air", position), block(wall ? "stone" : "farmland", support)],
+        items: [{ name: scenario.item, slot: 36, count: 1 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.placeBlock = async () => {
+        bot.setBlock(block(scenario.observed, position));
+        bot.items[0].count -= 1;
+      };
+      const result = await applyBuildBatch({ body: adapter }, { steps: [{
+        kind: "place", position, item: scenario.item, support, face: wall ? "west" : "up",
+        expectedPlacedBlock: scenario.expected,
+      }] });
+      assert.equal(result.stopReason, scenario.reason ?? null, result.summary);
+      assert.equal(result.status, scenario.reason ? "unknown" : "completed");
+      assert.equal(result.completedCount, scenario.reason ? 0 : 1);
+    });
+  }
+});
+
+test("build.apply_batch refreshes the soil and crop of every planted plot within the snapshot limit", async (t) => {
+  const plots = [-2, 0, 2].flatMap((x) => [-1, 1].map((z) => ({ x, y: 64, z })));
+  const transport = createActionTransport({
+    blocks: plots.flatMap((p) => [block("air", p), block("farmland", { ...p, y: 63 })]),
+    items: [{ name: "wheat_seeds", count: 6, slot: 36 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  bot.activateBlock = async (clicked) => {
+    if (clicked.name === "farmland") {
+      bot.setBlock(block("wheat", { ...clicked.position, y: 64 }, { boundingBox: "empty" }));
+      bot.items[0].count -= 1;
+    }
+  };
+  const snapshots: MinecraftObservationSnapshot[] = [];
+  const result = await applyBuildBatch({
+    body: adapter,
+    spatial: {
+      async ingestSnapshot(snapshot) {
+        snapshots.push(snapshot);
+        return { ok: true };
+      },
+    },
+  }, {
+    steps: plots.map((position) => ({ kind: "use_item", item: "wheat_seeds", position, expectedBlock: "air" })),
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.completedCount, 6);
+  const facts = snapshots.flatMap((snapshot) => snapshot.observations);
+  for (const { x, z } of plots) {
+    for (const [y, name] of [[63, "farmland"], [64, "wheat"]] as const) {
+      const key = `world.sample_block.${x},${y},${z}`;
+      assert.partialDeepStrictEqual(facts.find((fact) => fact.key === key), {
+        status: "observed", value: { value: { name } },
+      }, key);
+    }
   }
 });
 

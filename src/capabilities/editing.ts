@@ -8,12 +8,14 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
+import { defaultPlacedBlockForItem, FARMLAND_CROP_ITEMS } from "../actions/primitives.ts";
 import type {
   MinecraftActionResult,
   MinecraftBlockFace,
   MinecraftMoveDirection,
 } from "../actions/types.ts";
 import {
+  cellKey,
   evaluateCellSealability,
   formatFluidSealHint,
   isRecord,
@@ -1953,6 +1955,7 @@ export async function placeBlock(
     assertBlockPosition(request.position, "position");
     assertBlockPosition(request.support, "support");
     const item = nonEmptyString(request.item, "item");
+    const expectedPlacedBlock = defaultPlacedBlockForItem(item);
     if (!FACES.has(request.face)) {
       throw new TypeError("face must be up, down, north, south, east or west");
     }
@@ -2033,7 +2036,7 @@ export async function placeBlock(
       item,
       support: request.support,
       face: request.face,
-      expectedPlacedBlock: item,
+      expectedPlacedBlock,
       ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
@@ -2046,7 +2049,7 @@ export async function placeBlock(
     const placed =
       readback !== null &&
       readback.status === "observed" &&
-      readback.block === item;
+      readback.block === expectedPlacedBlock;
     const consumed = consumedOf(receipt, item);
     if (receipt.status === "cancelled") {
       return finish("cancelled", receipt.stopReason ?? "aborted", "placeBlock was cancelled", {
@@ -2055,7 +2058,7 @@ export async function placeBlock(
     }
     if (actionIsUnknown(receipt)) {
       return finish("unknown", receipt.stopReason ?? "placement_unknown", "the placement effect is unknown", {
-        beforeBlock: targetFact.block, placedBlock: placed ? item : null, consumed,
+        beforeBlock: targetFact.block, placedBlock: placed ? readback.block : null, consumed,
       }, after);
     }
     if (!placed) {
@@ -2078,7 +2081,7 @@ export async function placeBlock(
       }
     }
     return finish("completed", null, "placeBlock read back the requested block at the exact target", {
-      beforeBlock: targetFact.block, placedBlock: item, consumed,
+      beforeBlock: targetFact.block, placedBlock: readback.block, consumed,
     }, after);
   } catch (error) {
     const dispatched = actions.length > 0;
@@ -3717,33 +3720,22 @@ export async function applyBuildBatch(
       (last, step, index) => step.kind !== "mine" && step.inventorySlot !== undefined ? index : last,
       -1
     );
-    const touchedCells: MinecraftBlockPosition[] = [];
-    const touchedKeys = new Set<string>();
-    const recordTouched = (pos: MinecraftBlockPosition, includeAbove = false): void => {
-      const k = `${pos.x},${pos.y},${pos.z}`;
-      if (!touchedKeys.has(k)) {
-        touchedKeys.add(k);
-        touchedCells.push(pos);
-      }
-      if (includeAbove) {
-        const above = { x: pos.x, y: pos.y + 1, z: pos.z };
-        const ak = `${above.x},${above.y},${above.z}`;
-        if (!touchedKeys.has(ak)) {
-          touchedKeys.add(ak);
-          touchedCells.push(above);
-        }
-      }
+    const touchedCells = new Map<string, MinecraftBlockPosition>();
+    const recordTouched = (pos: MinecraftBlockPosition): void => {
+      touchedCells.set(cellKey(pos), pos);
     };
     const captureAndFlushSpatial = async (): Promise<MinecraftObservationSnapshot> => {
-      const snap =
-        touchedCells.length > 0
-          ? deps.body.captureSnapshot({ sampleCells: touchedCells })
-          : deps.body.captureSnapshot();
-      if (deps.spatial !== undefined && touchedCells.length > 0) {
-        try {
-          await deps.spatial.ingestSnapshot(snap);
-        } catch {
-          // Best-effort batched spatial update.
+      if (touchedCells.size === 0) return deps.body.captureSnapshot();
+      const cells = [...touchedCells.values()];
+      let snap = lastSnap;
+      for (let offset = 0; offset < cells.length; offset += 16) {
+        snap = deps.body.captureSnapshot({ sampleCells: cells.slice(offset, offset + 16) });
+        if (deps.spatial !== undefined) {
+          try {
+            await deps.spatial.ingestSnapshot(snap);
+          } catch {
+            // Best-effort batched spatial update.
+          }
         }
       }
       return snap;
@@ -3776,39 +3768,39 @@ export async function applyBuildBatch(
       }
 
       const preFact = deps.body.readBlocks([step.position]).facts[0];
+      const useItem = step.kind === "use_item" ? step.item.replace(/^minecraft:/, "") : undefined;
+      const isFarmlandCrop = useItem !== undefined && FARMLAND_CROP_ITEMS.has(useItem);
+      let satisfactionFact = preFact;
+      let expected: string | undefined;
       if (step.kind === "place") {
-        const expected = step.expectedPlacedBlock ?? step.item;
-        if (preFact?.status === "observed" && preFact.block === expected) {
-          stepOutcomes.push({
-            index: i,
-            kind: "place",
-            position: step.position,
-            status: "completed",
-            alreadySatisfied: true,
-            stopReason: null,
-            observedBlock: preFact.block,
-          });
-          completedCount += 1;
-          continue;
+        expected = step.expectedPlacedBlock ?? defaultPlacedBlockForItem(step.item);
+      } else if (step.kind === "use_item" && step.expectedBlock === undefined) {
+        if (isFarmlandCrop) {
+          expected = defaultPlacedBlockForItem(step.item);
+          if (preFact?.status === "observed" && preFact.block === "farmland") {
+            const above = { ...step.position, y: step.position.y + 1 };
+            satisfactionFact = deps.body.readBlocks([above]).facts[0];
+          }
+        } else if (useItem?.endsWith("_hoe")) {
+          expected = "farmland";
         }
-      } else if (step.kind === "mine") {
-        if (
-          preFact?.status === "observed" &&
-          preFact.block !== null &&
-          AIR_BLOCKS.has(preFact.block)
-        ) {
-          stepOutcomes.push({
-            index: i,
-            kind: "mine",
-            position: step.position,
-            status: "completed",
-            alreadySatisfied: true,
-            stopReason: null,
-            observedBlock: preFact.block,
-          });
-          completedCount += 1;
-          continue;
-        }
+      }
+      if (
+        satisfactionFact?.status === "observed" &&
+        satisfactionFact.block !== null &&
+        (step.kind === "mine" ? AIR_BLOCKS.has(satisfactionFact.block) : satisfactionFact.block === expected)
+      ) {
+        stepOutcomes.push({
+          index: i,
+          kind: step.kind,
+          position: step.position,
+          status: "completed",
+          alreadySatisfied: true,
+          stopReason: null,
+          observedBlock: satisfactionFact.block,
+        });
+        completedCount += 1;
+        continue;
       }
 
       let slotKey: string | undefined;
@@ -3858,9 +3850,9 @@ export async function applyBuildBatch(
           ...(effectiveSlot === undefined ? {} : { inventorySlot: effectiveSlot }),
           ...(step.support === undefined ? {} : { support: step.support }),
           ...(step.face === undefined ? {} : { face: step.face }),
-          ...(step.expectedPlacedBlock === undefined
-            ? {}
-            : { expectedPlacedBlock: step.expectedPlacedBlock }),
+          ...(step.expectedPlacedBlock !== undefined || expected !== step.item
+            ? { expectedPlacedBlock: expected }
+            : {}),
           ...(step.sneak === undefined ? {} : { sneak: step.sneak }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
@@ -3942,7 +3934,11 @@ export async function applyBuildBatch(
           observedBlock,
         });
         completedCount += 1;
-        recordTouched(step.position, step.kind === "use_item");
+        recordTouched(step.position);
+        if (step.kind === "use_item") {
+          recordTouched({ ...step.position, y: step.position.y + 1 });
+          if (isFarmlandCrop) recordTouched({ ...step.position, y: step.position.y - 1 });
+        }
         if (i < lastPinnedIndex) {
           lastSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
           const held = observedBatchHand(lastSnap);
