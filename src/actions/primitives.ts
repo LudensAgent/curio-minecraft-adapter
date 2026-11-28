@@ -295,10 +295,16 @@ function raceWithSignal<T>(
   });
 }
 
+// Covers floating-point jitter and recessed full-surface blocks such as
+// farmland/dirt_path/honey_block (0.9375) and soul_sand/mud/chest (0.875)
+// while keeping bottom slabs (0.5), beds (0.5625), carpets, and snow inside
+// their own cell.
+const FEET_CELL_SURFACE_TOLERANCE = 0.15;
+
 function supportPositionOf(position: { x: number; y: number; z: number }): MinecraftBlockPosition {
   return {
     x: Math.floor(position.x),
-    y: Math.floor(position.y + 0.05) - 1,
+    y: Math.floor(position.y + FEET_CELL_SURFACE_TOLERANCE) - 1,
     z: Math.floor(position.z),
   };
 }
@@ -306,7 +312,7 @@ function supportPositionOf(position: { x: number; y: number; z: number }): Minec
 function feetPositionOf(position: { x: number; y: number; z: number }): MinecraftBlockPosition {
   return {
     x: Math.floor(position.x),
-    y: Math.floor(position.y + 0.05),
+    y: Math.floor(position.y + FEET_CELL_SURFACE_TOLERANCE),
     z: Math.floor(position.z),
   };
 }
@@ -1584,13 +1590,16 @@ export async function executeWalkWaypoints(
   for (const waypoint of waypoints) {
     const dy = waypoint.y - previous.y;
     if (allowStepDown || allowStepUp) {
-      if (dy > (allowStepUp ? 1.05 : 0.05) || dy < (allowStepDown ? -1.05 : -0.05)) {
+      if (
+        dy > (allowStepUp ? 1 + FEET_CELL_SURFACE_TOLERANCE : FEET_CELL_SURFACE_TOLERANCE) ||
+        dy < (allowStepDown ? -(1 + FEET_CELL_SURFACE_TOLERANCE) : -FEET_CELL_SURFACE_TOLERANCE)
+      ) {
         reject(
           "invalid_input",
           "elevation waypoints may change by at most 1 block per step within enabled step directions"
         );
       }
-    } else if (Math.abs(waypoint.y - start.y) > 0.05) {
+    } else if (Math.abs(waypoint.y - start.y) > FEET_CELL_SURFACE_TOLERANCE) {
       reject("invalid_input", "waypoints must stay at the start height");
     }
     const step = horizontalDistance(previous, waypoint);
@@ -1607,12 +1616,12 @@ export async function executeWalkWaypoints(
     firstWaypoint.x - start.x,
     firstWaypoint.z - start.z
   );
-  const firstIsStepDown = allowStepDown && firstWaypoint.y < start.y - 0.05;
+  const firstIsStepDown = allowStepDown && firstWaypoint.y < start.y - FEET_CELL_SURFACE_TOLERANCE;
   const nextIsStepDown =
     allowStepDown &&
     waypoints.length > 1 &&
-    waypoints[1]!.y < firstWaypoint.y - 0.05;
-  const firstIsStepUp = allowStepUp && firstWaypoint.y > start.y + 0.05;
+    waypoints[1]!.y < firstWaypoint.y - FEET_CELL_SURFACE_TOLERANCE;
+  const firstIsStepUp = allowStepUp && firstWaypoint.y > start.y + FEET_CELL_SURFACE_TOLERANCE;
   const ux = (firstWaypoint.x - start.x) / firstLength;
   const uz = (firstWaypoint.z - start.z) / firstLength;
   const preflightLookahead = firstIsStepDown || firstIsStepUp
@@ -1740,10 +1749,13 @@ export async function executeWalkWaypoints(
       if (!isWalkWaypointValue(entry)) return null;
       const dy = entry.y - previous.y;
       if (allowStepDown || allowStepUp) {
-        if (dy > (allowStepUp ? 1.05 : 0.05) || dy < (allowStepDown ? -1.05 : -0.05)) {
+        if (
+          dy > (allowStepUp ? 1 + FEET_CELL_SURFACE_TOLERANCE : FEET_CELL_SURFACE_TOLERANCE) ||
+          dy < (allowStepDown ? -(1 + FEET_CELL_SURFACE_TOLERANCE) : -FEET_CELL_SURFACE_TOLERANCE)
+        ) {
           return null;
         }
-      } else if (Math.abs(entry.y - startY) > 0.05) {
+      } else if (Math.abs(entry.y - startY) > FEET_CELL_SURFACE_TOLERANCE) {
         return null;
       }
       const step = horizontalDistance(previous, entry);
@@ -2009,13 +2021,13 @@ export async function executeWalkWaypoints(
       const remaining = Math.hypot(vx, vz);
       const ux = remaining === 0 ? segUx : vx / remaining;
       const uz = remaining === 0 ? segUz : vz / remaining;
-      const steppingDown = allowStepDown && current.y > target.y + 0.05;
+      const steppingDown = allowStepDown && current.y > target.y + FEET_CELL_SURFACE_TOLERANCE;
       const nextTarget =
         targetIndex + 1 < waypoints.length ? waypoints[targetIndex + 1] : undefined;
       const approachingStepDown =
         allowStepDown &&
         nextTarget !== undefined &&
-        nextTarget.y < target.y - 0.05;
+        nextTarget.y < target.y - FEET_CELL_SURFACE_TOLERANCE;
       const onStepUpSegment =
         allowStepUp &&
         (target.y > segmentStart.y + 0.35 || target.y > current.y + 0.35);

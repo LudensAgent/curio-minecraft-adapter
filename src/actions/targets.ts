@@ -436,7 +436,7 @@ export function landingStateOf(
       ? null
       : {
           x: Math.floor(feet.x),
-          y: Math.floor(feet.y + 0.05) - 1,
+          y: Math.floor(feet.y + 0.15) - 1,
           z: Math.floor(feet.z),
         };
   const support =

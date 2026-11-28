@@ -1528,7 +1528,7 @@ export async function searchRouteCandidate(
   try {
     const localExact = arrival.kind === "exact" &&
       Math.hypot(target.x - bodyFeet.x, target.z - bodyFeet.z) <= 1.05 &&
-      Math.abs(target.y - bodyFeet.y) <= 0.05;
+      Math.abs(target.y - bodyFeet.y) <= 0.15;
     if (
       canCalibrate && canStartPreflight() && !localExact &&
       !(arrival.kind === "exact" && awayFromCenter(target, 1e-6)) &&
@@ -1926,9 +1926,9 @@ export async function searchRouteCandidate(
     const dy = entry.to.y - entry.from.y;
     const horiz = Math.hypot(entry.to.x - entry.from.x, entry.to.z - entry.from.z);
     const kind: MinecraftRouteMovementKind =
-      dy > 0.05
+      dy > 0.15
         ? "step"
-        : dy < -0.05
+        : dy < -0.15
           ? "drop"
           : horiz > 1.5
             ? "jump"
@@ -2099,7 +2099,7 @@ function disallowedFluidHazard(
   readCell?: (x: number, y: number, z: number) => SpatialCellView
 ): { readonly kind: "lava" | "water"; readonly cell: MinecraftRouteVec3 } | null {
   let waterCell: MinecraftRouteVec3 | null = null;
-  const steppingUp = from !== undefined && to.y > from.y + 0.05;
+  const steppingUp = from !== undefined && to.y > from.y + 0.15;
   if (hazards !== undefined) {
     for (const hazard of hazards) {
       if (hazard.kind === "lava_contact") {
@@ -3012,7 +3012,7 @@ export function recordMeasuredStance(
   const dimension = requireDim(dim);
   const cell = Object.freeze({
     x: Math.floor(point.x),
-    y: Math.floor(point.y + 0.05),
+    y: Math.floor(point.y + 0.15),
     z: Math.floor(point.z),
   });
   try {

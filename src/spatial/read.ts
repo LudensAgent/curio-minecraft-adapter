@@ -43,6 +43,10 @@ const SECTION_SIZE = 16;
 export interface SpatialReadRuntime {
   readonly map: VoxelMap;
   readonly manager: WorkingSetManager | null;
+  readonly prepareBatch?: (
+    batch: readonly SectionKey[],
+    signal?: AbortSignal
+  ) => Promise<Awaited<ReturnType<WorkingSetManager["prepare"]>>>;
   readonly releasePins: (tokens: readonly string[]) => void;
   readonly maxPrepareBatchSections: number;
   readonly config: ResolvedSpatialConfig;
@@ -218,7 +222,10 @@ export async function prepareSections(
       const batchSize = Math.max(1, runtime.maxPrepareBatchSections);
       for (let index = 0; index < toLoad.length; index += batchSize) {
         const batch = toLoad.slice(index, index + batchSize);
-        const prepared = await runtime.manager.prepare(batch);
+        const prepared =
+          runtime.prepareBatch !== undefined
+            ? await runtime.prepareBatch(batch, signal)
+            : await runtime.manager.prepare(batch);
         // Record the lease before any abort check: a cancellation after a
         // successful prepare must still release the acquired pins.
         if (prepared.lease.token.length > 0) leaseTokens.push(prepared.lease.token);

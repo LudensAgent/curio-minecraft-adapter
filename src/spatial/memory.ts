@@ -495,6 +495,7 @@ export function createMinecraftSpatialMemory(
   let unsubscribeMap: (() => void) | null = null;
   let pendingIngestions = 0;
   let ingestChain: Promise<unknown> = Promise.resolve();
+  let persistenceChain: Promise<unknown> = Promise.resolve();
   let initializeAttempt: Promise<void> | null = null;
   let closeAttempt: Promise<CloseResult> | null = null;
 
@@ -529,13 +530,33 @@ export function createMinecraftSpatialMemory(
         "spatial memory is not initialized"
       );
     }
+    const activeSession = session;
+    const activeManager = manager;
     return {
-      map: session.voxel,
-      manager,
+      map: activeSession.voxel,
+      manager: activeManager,
+      ...(activeManager === null
+        ? {}
+        : {
+            prepareBatch: (batch, signal) =>
+              serializePersistence(async () => {
+                if (
+                  lifecycle !== "open" ||
+                  session !== activeSession ||
+                  manager !== activeManager
+                ) {
+                  throw new DomainProviderError(
+                    "provider_unavailable",
+                    "spatial memory is not initialized"
+                  );
+                }
+                return activeManager.prepare(batch);
+              }, signal),
+          }),
       releasePins: (tokens) => {
         session?.releasePins(tokens);
       },
-      maxPrepareBatchSections: session.residencyLimits.maxLoadBatchSections,
+      maxPrepareBatchSections: activeSession.residencyLimits.maxLoadBatchSections,
       config: currentConfig(),
       sourceEpoch: currentEpoch,
       sessionId,
@@ -721,6 +742,57 @@ export function createMinecraftSpatialMemory(
     });
   }
 
+  /**
+   * Serializes backend persistence and working-set operations against
+   * SpatialSession's single-flight lock while remaining abort-responsive
+   * while queued. Once `operation()` begins, it always settles back to its
+   * caller so acquired pin leases are never orphaned on mid-flight abort.
+   */
+  async function serializePersistence<T>(
+    operation: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    const previous = persistenceChain;
+    let release!: () => void;
+    persistenceChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = false;
+    try {
+      if (signal === undefined) {
+        await previous;
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () =>
+            reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          previous.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+        if (signal.aborted) {
+          throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        }
+      }
+      started = true;
+      return await operation();
+    } finally {
+      if (started) {
+        release();
+      } else {
+        void previous.then(() => release());
+      }
+    }
+  }
+
   const PRESSURE_HIGH_WATER_RATIO = 0.8;
   const PRESSURE_TARGET_RATIO = 0.6;
   const BYTES_PER_OBSERVATION_ESTIMATE = 1_200;
@@ -807,17 +879,28 @@ export function createMinecraftSpatialMemory(
       if (lifecycle !== "open" || session !== active || manager !== activeManager) {
         return;
       }
-      const protectedKeys = incomingKeys.filter(
-        (key) => active.voxel.sectionResidency(key).residency === "resident"
-      );
-      let leaseToken = "";
       try {
-        if (protectedKeys.length > 0) {
-          leaseToken = active.pinSections(protectedKeys).token;
-        }
-        activeManager.free({
-          bytes: targetBytes,
-          sections: targetSections,
+        await serializePersistence(async () => {
+          if (lifecycle !== "open" || session !== active || manager !== activeManager) {
+            return;
+          }
+          const protectedKeys = incomingKeys.filter(
+            (key) => active.voxel.sectionResidency(key).residency === "resident"
+          );
+          let leaseToken = "";
+          try {
+            if (protectedKeys.length > 0) {
+              leaseToken = active.pinSections(protectedKeys).token;
+            }
+            activeManager.free({
+              bytes: targetBytes,
+              sections: targetSections,
+            });
+          } finally {
+            if (leaseToken.length > 0) {
+              releasePinTokensSafely(active, [leaseToken]);
+            }
+          }
         });
         return;
       } catch (error) {
@@ -830,10 +913,6 @@ export function createMinecraftSpatialMemory(
         // Unrecoverable or persistent busy gate: let the caller's write path
         // report any remaining backend rejection accurately.
         return;
-      } finally {
-        if (leaseToken.length > 0) {
-          releasePinTokensSafely(active, [leaseToken]);
-        }
       }
     }
   }
@@ -956,7 +1035,12 @@ export function createMinecraftSpatialMemory(
         return null;
       }
       try {
-        return await activeManager.prepare(batch);
+        return await serializePersistence(async () => {
+          if (lifecycle !== "open" || session !== active || manager !== activeManager) {
+            return null;
+          }
+          return activeManager.prepare(batch);
+        });
       } catch (error) {
         if (isWorkingSetBusyError(error) && attempt < WORKING_SET_BUSY_RETRIES) {
           await new Promise((resolve) =>
@@ -1092,7 +1176,10 @@ export function createMinecraftSpatialMemory(
                 }
               }
             } else {
-              await active.loadSections(batch);
+              await serializePersistence(async () => {
+                if (lifecycle !== "open" || session !== active) return;
+                await active.loadSections(batch);
+              });
               if (lifecycle !== "open" || session !== active) {
                 releaseAll();
                 return {
@@ -2306,8 +2393,15 @@ export function createMinecraftSpatialMemory(
       return inFlightCheckpoint;
     }
     const active = session;
-    const pending = active
-      .checkpoint()
+    const pending = serializePersistence(async () => {
+      if (lifecycle !== "open" || session !== active) {
+        throw new MinecraftSpatialError(
+          "not_initialized",
+          "spatial memory is not open"
+        );
+      }
+      return active.checkpoint();
+    })
       .then((result) => {
         if (session === active) {
           lastCheckpointId = result.checkpointId;
@@ -2348,10 +2442,12 @@ export function createMinecraftSpatialMemory(
     closeAttempt = (async () => {
       clearSubscriptions();
       changeQueue.length = 0;
-      // Wait for admitted ingestions and any in-flight checkpoint before
-      // closing the persistence channel so late writes cannot race shutdown.
+      // Wait for admitted ingestions and any in-flight persistence/checkpoint
+      // operations before closing the persistence channel so late writes cannot
+      // race shutdown.
       await ingestChain.catch(() => undefined);
       await inFlightCheckpoint?.catch(() => undefined);
+      await persistenceChain.catch(() => undefined);
       try {
         unsubscribeMap?.();
       } catch {

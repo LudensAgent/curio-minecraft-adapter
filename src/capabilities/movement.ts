@@ -795,12 +795,12 @@ export async function descend(
       if (lastOnGround === true && Math.abs(lastPosition.y - target.y) <= 0.6) {
         const feetCell = {
           x: Math.floor(lastPosition.x),
-          y: Math.floor(lastPosition.y + 0.05),
+          y: Math.floor(lastPosition.y + 0.15),
           z: Math.floor(lastPosition.z),
         };
         const headCell = {
           x: feetCell.x,
-          y: Math.floor(lastPosition.y + 1),
+          y: feetCell.y + 1,
           z: feetCell.z,
         };
         const [landedOn, headAt] = deps.body.readBlocks([feetCell, headCell]).facts;
@@ -916,7 +916,7 @@ function chooseRetreatHeading(
   const offsets: readonly number[] = allowFullTurn
     ? [...RETREAT_FAN_RADIANS, Math.PI]
     : RETREAT_FAN_RADIANS;
-  const feetY = Math.floor(feet.y + 0.05);
+  const feetY = Math.floor(feet.y + 0.15);
   const selfCellX = Math.floor(feet.x);
   const selfCellZ = Math.floor(feet.z);
   const candidates = offsets.map((offset) => {
@@ -1651,7 +1651,7 @@ function scanNearbySwimTargets(
   maxResults = 6
 ): string {
   const bx = Math.floor(center.x);
-  const by = Math.floor(center.y + 0.05);
+  const by = Math.floor(center.y + 0.15);
   const bz = Math.floor(center.z);
   const positions: MinecraftBlockPosition[] = [];
   const keyToIndex = new Map<string, number>();
@@ -1857,7 +1857,7 @@ export async function swim(
     if (request.mode === "surface") {
       const feetCell = {
         x: Math.floor(start.x),
-        y: Math.floor(start.y + 0.05),
+        y: Math.floor(start.y + 0.15),
         z: Math.floor(start.z),
       };
       const feetFact = deps.body.readBlocks([feetCell]).facts[0];
@@ -1991,7 +1991,7 @@ export async function swim(
       }
       const feetCell = {
         x: Math.floor(lastPosition.x),
-        y: Math.floor(lastPosition.y + 0.05),
+        y: Math.floor(lastPosition.y + 0.15),
         z: Math.floor(lastPosition.z),
       };
       const feetFact = deps.body.readBlocks([feetCell]).facts[0];

@@ -514,7 +514,7 @@ export async function excavate(
       }, before);
     }
     const rawCellX = Math.floor(start.x);
-    const startY = Math.floor(start.y + 0.05);
+    const startY = Math.floor(start.y + 0.15);
     const rawCellZ = Math.floor(start.z);
     const startXs =
       start.x - 0.3 < rawCellX
@@ -1734,11 +1734,11 @@ export async function excavate(
                 afterDig
               );
             }
-            const sameHeight = Math.abs(cell.y - liveFeet.y) <= 0.05;
+            const sameHeight = Math.abs(cell.y - liveFeet.y) <= 0.15;
             const singleStepDown =
-              cell.y <= liveFeet.y + 0.05 && liveFeet.y - cell.y <= 1.05;
+              cell.y <= liveFeet.y + 0.15 && liveFeet.y - cell.y <= 1.15;
             const singleStepUp =
-              cell.y > liveFeet.y + 0.05 && cell.y - liveFeet.y <= 1.05;
+              cell.y > liveFeet.y + 0.15 && cell.y - liveFeet.y <= 1.15;
             let moveReceipt: MinecraftActionResult | null = null;
             if (
               (singleStepDown || singleStepUp) &&
@@ -1755,7 +1755,7 @@ export async function excavate(
               const liveFootSupport = deps.body.readBlocks([
                 {
                   x: Math.floor(liveFeet.x),
-                  y: Math.floor(liveFeet.y + 0.05) - 1,
+                  y: Math.floor(liveFeet.y + 0.15) - 1,
                   z: Math.floor(liveFeet.z),
                 },
               ]).facts[0];
@@ -1993,7 +1993,7 @@ export async function placeBlock(
     if (feet !== null) {
       const feetCell = {
         x: Math.floor(feet.x),
-        y: Math.floor(feet.y + 0.05),
+        y: Math.floor(feet.y + 0.15),
         z: Math.floor(feet.z),
       };
       const bodyCells = [feetCell, { x: feetCell.x, y: feetCell.y + 1, z: feetCell.z }];
@@ -2847,7 +2847,7 @@ export async function pillar(
           ? null
           : {
               x: Math.floor(stepFeet.x),
-              y: Math.floor(stepFeet.y + 0.05),
+              y: Math.floor(stepFeet.y + 0.15),
               z: Math.floor(stepFeet.z),
             };
       if (
@@ -3175,7 +3175,7 @@ export async function gather(
       }
       const center: MinecraftBlockPosition = {
         x: Math.floor(feet.x),
-        y: Math.floor(feet.y + 0.05),
+        y: Math.floor(feet.y + 0.15),
         z: Math.floor(feet.z),
       };
       const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };

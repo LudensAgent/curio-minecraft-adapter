@@ -142,7 +142,7 @@ export function planSegment(
     const length = horizontalDistance(actualFeet, first.to);
     if (
       length > maxSegmentDistance + 1e-9 || !isWalkWaypointDistance(length) ||
-      Math.abs(actualFeet.y - first.to.y) > 0.05
+      Math.abs(actualFeet.y - first.to.y) > 0.15
     ) return null;
     const waypoint = vec(first.to.x, first.to.y, first.to.z);
     return Object.freeze({
@@ -249,13 +249,13 @@ export function planWalkWindow(
       allowElevation &&
       (transition.kind === "step" ||
         (transition.kind === "drop" &&
-          Math.abs(transition.to.y - transition.from.y) <= 1.05));
+          Math.abs(transition.to.y - transition.from.y) <= 1.15));
     if (transition.kind !== "walk" && !isSingleElevation) break;
     const delta = transitionDelta(transition);
     let waypoint: MinecraftNavigationVec3;
     if (delta === null) {
       if (transitions.length !== 0 || !isSubCellCenteringWalk(transition) ||
-        Math.abs(transition.to.y - previousFeet.y) > 0.05) break;
+        Math.abs(transition.to.y - previousFeet.y) > 0.15) break;
       waypoint = vec(transition.to.x, transition.to.y, transition.to.z);
     } else {
       if (segmentUnsupportedReason(transition) !== null) break;

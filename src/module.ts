@@ -2182,7 +2182,7 @@ class Host implements MinecraftAdapterHost {
     }
     if (pos === null) return;
     const bx = Math.floor(pos.x);
-    const by = Math.floor(pos.y + 0.05);
+    const by = Math.floor(pos.y + 0.15);
     const bz = Math.floor(pos.z);
     const cellKey = `${bx},${by},${bz}`;
     if (cellKey === this.lastSpatialCorridorCell) return;
@@ -2630,7 +2630,7 @@ class Host implements MinecraftAdapterHost {
               dimension: dim,
               currentPosition: {
                 x: Math.floor(pose.eye.x),
-                y: Math.floor(pose.eye.y - 1.62 + 0.05),
+                y: Math.floor(pose.eye.y - 1.62 + 0.15),
                 z: Math.floor(pose.eye.z),
               },
               readBlocks,

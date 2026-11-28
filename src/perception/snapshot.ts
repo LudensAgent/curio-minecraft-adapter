@@ -951,7 +951,7 @@ function selfStatusSummaryObservation(
   if (position !== null && typeof bot.blockAt === "function") {
     try {
       const fbx = Math.floor(position.x);
-      const fby = Math.floor(position.y + 0.05);
+      const fby = Math.floor(position.y + 0.15);
       const fbz = Math.floor(position.z);
       const feetBlock =
         blockCache !== undefined
@@ -972,7 +972,7 @@ function selfStatusSummaryObservation(
   const inLavaObserved = inLava === true || feetBlockName === "lava";
   if (position !== null) {
     const x = Math.floor(position.x);
-    const y = Math.floor(position.y + 0.05);
+    const y = Math.floor(position.y + 0.15);
     const z = Math.floor(position.z);
     parts.push(`cell=(${x},${y},${z})`);
     // Strict overlap matches placeCell: touching a block face occupies no volume.
@@ -1006,7 +1006,7 @@ function selfStatusSummaryObservation(
   }
   if (position !== null && typeof bot.blockAt === "function") {
     const bx = Math.floor(position.x);
-    const by = Math.floor(position.y + 0.05);
+    const by = Math.floor(position.y + 0.15);
     const bz = Math.floor(position.z);
     const readName = (x: number, y: number, z: number): string | null => {
       if (blockCache !== undefined) {
@@ -2517,7 +2517,7 @@ export function captureMinecraftSnapshot(
   let snapshotBlockCache: SnapshotBlockCache | undefined;
   if (position !== null) {
     const bx = Math.floor(position.x);
-    const by = Math.floor(position.y + 0.05);
+    const by = Math.floor(position.y + 0.15);
     const bz = Math.floor(position.z);
     snapshotBlockCache = createSnapshotBlockCache(bot, bx, by, bz);
   }
@@ -2784,7 +2784,7 @@ export function captureMinecraftSnapshot(
       }
     }
     if (sampleRadius > 0) {
-      const feetY = Math.floor(position.y + 0.05);
+      const feetY = Math.floor(position.y + 0.15);
       const baseX = Math.floor(position.x);
       const baseZ = Math.floor(position.z);
       // Sample down to dy = -5 (land-search default maxDrop=4 plus the support

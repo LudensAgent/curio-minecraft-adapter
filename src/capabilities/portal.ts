@@ -470,7 +470,7 @@ export async function traversePortal(
         feet:
           feet === null
             ? null
-            : { x: Math.floor(feet.x), y: Math.floor(feet.y + 0.05), z: Math.floor(feet.z) },
+            : { x: Math.floor(feet.x), y: Math.floor(feet.y + 0.15), z: Math.floor(feet.z) },
         head,
       };
     };
@@ -625,7 +625,7 @@ export async function traversePortal(
       const feetCell =
         position === null
           ? null
-          : { x: Math.floor(position.x), y: Math.floor(position.y + 0.05), z: Math.floor(position.z) };
+          : { x: Math.floor(position.x), y: Math.floor(position.y + 0.15), z: Math.floor(position.z) };
       const support =
         position === null
           ? null

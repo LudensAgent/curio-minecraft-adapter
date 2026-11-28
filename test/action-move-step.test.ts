@@ -723,3 +723,116 @@ test("move_step reports blocked (not edge) when ahead is a solid step or wall ab
   assert.match(result.summary, /1-block step-up; allowStepUp defaults to false/, result.summary);
   await adapter.shutdown();
 });
+
+test("recessed full-surface blocks (farmland 0.9375, soul_sand 0.875) resolve feet above the block without weakening cliff or slab safety", async (t) => {
+  const stepCases = [
+    {
+      label: "move_step S across farmland at y=71.9375 over air basement completes",
+      position: { x: -95.33, y: 71.9375, z: -60.25 },
+      direction: "S" as const,
+      blocks: [
+        block("farmland", { x: -96, y: 71, z: -61 }),
+        block("farmland", { x: -96, y: 71, z: -60 }),
+        block("farmland", { x: -96, y: 71, z: -59 }),
+        block("air", { x: -96, y: 70, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 70, z: -60 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 70, z: -59 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -60 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -59 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "move_step W from soul_sand at y=71.875 onto adjacent dirt completes",
+      position: { x: -95.5, y: 71.875, z: -60.5 },
+      direction: "W" as const,
+      blocks: [
+        block("soul_sand", { x: -96, y: 71, z: -61 }),
+        block("dirt", { x: -97, y: 71, z: -61 }),
+        block("air", { x: -96, y: 70, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -97, y: 70, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -97, y: 72, z: -61 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "negative safety: move_step S from farmland at y=71.9375 into a real 2-block cliff still stops with edge",
+      position: { x: -95.5, y: 71.9375, z: -60.5 },
+      direction: "S" as const,
+      blocks: [
+        block("farmland", { x: -96, y: 71, z: -61 }),
+        block("air", { x: -96, y: 72, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -60 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 71, z: -60 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 70, z: -60 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: -96, y: 69, z: -60 }),
+      ],
+      expectStatus: "failed",
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: standing on bottom slab at y=71.5 keeps feet cell at y=71 and stops on wall at y=71",
+      position: { x: 0.5, y: 71.5, z: 0.5 },
+      direction: "S" as const,
+      blocks: [
+        block("stone", { x: 0, y: 70, z: 0 }),
+        block("stone_slab", { x: 0, y: 71, z: 0 }),
+        block("air", { x: 0, y: 72, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 71, z: 1 }),
+        block("air", { x: 0, y: 70, z: 1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 72, z: 1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "failed",
+      expectStopReason: "blocked",
+    },
+  ] as const;
+
+  for (const tc of stepCases) {
+    await t.test(tc.label, async () => {
+      const transport = createActionTransport({
+        position: tc.position,
+        blocks: [...tc.blocks],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      if (tc.expectStopReason === "blocked") bot.autoMove = false;
+      const result = await adapter.actions.moveStep({
+        direction: tc.direction,
+        distance: 1,
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, tc.expectStatus, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectStopReason, `${tc.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+
+  await t.test("pillar_step while standing on farmland at y=71.9375 targets (-96,72,-61) instead of rejecting farmland", async () => {
+    const transport = createActionTransport({
+      position: { x: -95.5, y: 71.9375, z: -60.5 },
+      blocks: [
+        block("farmland", { x: -96, y: 71, z: -61 }),
+        block("air", { x: -96, y: 72, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 73, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 74, z: -61 }, { boundingBox: "empty", diggable: false }),
+      ],
+      items: [{ name: "cobblestone", count: 8, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const setControl = bot.setControlState.bind(bot);
+    bot.setControlState = (key, state) => {
+      setControl(key, state);
+      if (key === "jump") bot.setPosition(-95.5, state ? 73.15 : 73, -60.5);
+    };
+    assert.ok(adapter.actions.pillarStep !== undefined);
+    const result = await adapter.actions.pillarStep({ item: "cobblestone", inventorySlot: 36 });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.getBlock({ x: -96, y: 72, z: -61 })?.name, "cobblestone");
+    await adapter.shutdown();
+  });
+});

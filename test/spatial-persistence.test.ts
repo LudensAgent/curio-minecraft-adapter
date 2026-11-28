@@ -5,6 +5,10 @@ import test from "node:test";
 import Database from "better-sqlite3";
 
 import {
+  flatWorldObservations,
+} from "./fixtures/navigation-fixtures.ts";
+import { createMinecraftNavigationRules } from "../src/navigation/rules.ts";
+import {
   createMinecraftSpatialMemory,
   type MinecraftSpatialMemory,
 } from "../src/spatial/index.ts";
@@ -213,6 +217,173 @@ test("a failed section load blocks only that section and still accepts a new one
     second = null;
   } finally {
     if (second !== null) await second.close();
+    await first.dispose();
+  }
+});
+
+test("concurrent checkpoint, route search, section preparation, and window reads serialize without busy errors", async (t) => {
+  const first = await createSpatialHarness();
+  const databasePath = first.databasePath;
+  try {
+    await first.memory.initialize();
+    const seeded = await first.memory.ingestSnapshot(
+      snapshotOf(
+        flatWorldObservations({
+          minX: 0,
+          maxX: 48,
+          minZ: -2,
+          maxZ: 2,
+          floorY: 63,
+          airTop: 66,
+        }),
+        { capturedAt: BASE_TIME }
+      )
+    );
+    assert.equal(seeded.ok, true, JSON.stringify(seeded));
+    await first.memory.checkpoint();
+    await first.memory.close();
+
+    const reopen = async () => {
+      const mem = createMinecraftSpatialMemory({
+        databasePath,
+        sourceEpoch: EPOCH + 1,
+        sessionId: SESSION_ID,
+        world: {
+          worldId: WORLD_ID,
+          generation: GENERATION,
+          adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+        },
+      });
+      await mem.initialize();
+      const dirty = await mem.ingestSnapshot(
+        snapshotOf(
+          [blockObservation({ x: 96, y: 63, z: 96 }, "stone", { observedAt: BASE_TIME + 10_000 })],
+          { sourceEpoch: EPOCH + 1, capturedAt: BASE_TIME + 10_000 }
+        )
+      );
+      assert.equal(dirty.ok, true);
+      return mem;
+    };
+
+    await t.test("checkpoint racing with searchRouteCandidate, prepareRouteSections, and readWindow", async () => {
+      const second = await reopen();
+      try {
+        const ctx = contextFor(second, "overworld");
+        const [ckpt, route, prepared, win] = await Promise.all([
+          second.checkpoint(),
+          second.searchRouteCandidate({
+            dim: "overworld",
+            target: { x: 35.5, y: 64, z: 0.5 },
+            body: {
+              feet: { x: 0.5, y: 64, z: 0.5 },
+              width: 0.6,
+              height: 1.8,
+              pose: "standing",
+            },
+            rules: createMinecraftNavigationRules(),
+            allowed: ["walk", "step", "drop"],
+            arrival: { kind: "near", radius: 1.5, coordinates: "continuous" },
+            goalMetric: "3d",
+            budget: { maxNodes: 2_000, maxEdges: 8_000, maxSearchMs: 5_000, maxPrepareSections: 16 },
+            clock: () => BASE_TIME + 10_000,
+          }),
+          second.prepareRouteSections([{ dim: "overworld", cx: 2, cz: 0, sy: 3 }]),
+          second.readWindow(query(ctx.spatialScope), ctx),
+        ]);
+        assert.equal(typeof ckpt.checkpointId, "string");
+        assert.equal(route.status, "FOUND", JSON.stringify(route));
+        assert.equal(prepared.failed, false);
+        assert.equal(win.snapshot.elements.length, 6);
+      } finally {
+        await second.close();
+      }
+    });
+
+    await t.test("prepareRouteSections racing with checkpoint and an aborted queued prepare", async () => {
+      const second = await reopen();
+      try {
+        const abortController = new AbortController();
+        const ckptPromise = second.checkpoint();
+        const abortedPrepare = second.prepareRouteSections(
+          [{ dim: "overworld", cx: 1, cz: 0, sy: 4 }],
+          abortController.signal
+        );
+        const followUpPrepare = second.prepareRouteSections([
+          { dim: "overworld", cx: 0, cz: 0, sy: 3 },
+          { dim: "overworld", cx: 2, cz: 0, sy: 4 },
+        ]);
+        abortController.abort(new Error("caller cancelled while queued"));
+
+        const [ckpt, abortedResult, followUp] = await Promise.allSettled([
+          ckptPromise,
+          abortedPrepare,
+          followUpPrepare,
+        ]);
+        assert.equal(ckpt.status, "fulfilled", ckpt.status === "rejected" ? String(ckpt.reason) : "");
+        assert.equal(abortedResult.status, "rejected");
+        assert.equal(followUp.status, "fulfilled", followUp.status === "rejected" ? String(followUp.reason) : "");
+        if (followUp.status === "fulfilled") {
+          assert.equal(followUp.value.failed, false);
+        }
+      } finally {
+        await second.close();
+      }
+    });
+
+    await t.test("mid-flight abort during prepareRouteSections releases acquired pin leases and pre-aborted signal rejects asynchronously", async () => {
+      const tight = createMinecraftSpatialMemory({
+        databasePath,
+        sourceEpoch: EPOCH + 2,
+        sessionId: SESSION_ID,
+        residency: { maxResidentSections: 2, maxResidentBytes: 1_000_000 },
+        world: {
+          worldId: WORLD_ID,
+          generation: GENERATION,
+          adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+        },
+      });
+      await tight.initialize();
+      try {
+        const preAborted = new AbortController();
+        preAborted.abort(new Error("already aborted"));
+        let threwSync = false;
+        let preAbortedPromise: Promise<unknown> | null = null;
+        try {
+          preAbortedPromise = tight.prepareRouteSections(
+            [{ dim: "overworld", cx: 0, cz: 0, sy: 3 }],
+            preAborted.signal
+          );
+        } catch {
+          threwSync = true;
+        }
+        assert.equal(threwSync, false, "pre-aborted signal must reject asynchronously, not throw synchronously");
+        await assert.rejects(preAbortedPromise!, /already aborted/);
+
+        // Start prepareRouteSections with no prior queue blocker so activeManager.prepare()
+        // begins immediately, then abort on the next microtask while it is in flight.
+        const midFlight = new AbortController();
+        const inFlightPrepare = tight.prepareRouteSections(
+          [
+            { dim: "overworld", cx: 0, cz: 0, sy: 3 },
+            { dim: "overworld", cx: 1, cz: 0, sy: 3 },
+          ],
+          midFlight.signal
+        );
+        queueMicrotask(() => midFlight.abort(new Error("mid-flight abort")));
+        await assert.rejects(inFlightPrepare, /mid-flight abort/);
+
+        // If any pin lease leaked from the aborted prepare, maxResidentSections=2
+        // would block evicting (0,0,3)/(1,0,3) when preparing (2,0,3)/(3,0,3).
+        const afterAbort = await tight.prepareRouteSections([
+          { dim: "overworld", cx: 2, cz: 0, sy: 3 },
+          { dim: "overworld", cx: 3, cz: 0, sy: 3 },
+        ]);
+        assert.equal(afterAbort.failed, false, JSON.stringify(afterAbort));
+      } finally {
+        await tight.close();
+      }
+    });
+  } finally {
     await first.dispose();
   }
 });

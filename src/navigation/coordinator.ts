@@ -1745,7 +1745,7 @@ export function createMinecraftNavigation(
     const dz = Math.sign(destination.z - feet.z);
     const feetX = Math.floor(feet.x);
     const feetZ = Math.floor(feet.z);
-    const feetY = Math.floor(feet.y + 0.05);
+    const feetY = Math.floor(feet.y + 0.15);
     const columns: readonly [number, number][] = [
       [feetX + dx, feetZ],
       [feetX, feetZ + dz],
@@ -1983,7 +1983,7 @@ export function createMinecraftNavigation(
         }
         const first = waypoints.findIndex((waypoint) =>
           horizontalDistance(liveFeet, waypoint) >= 0.05 ||
-          Math.abs(waypoint.y - liveFeet.y) > 0.05
+          Math.abs(waypoint.y - liveFeet.y) > 0.15
         );
         const skipped = first < 0 ? waypoints.length : first;
         const verifiedFrom = waypoints[skipped - 1] ?? actual;
@@ -2014,8 +2014,8 @@ export function createMinecraftNavigation(
             const previous = points[i - 1] ?? from;
             const dy = point.y - (allowRollingElevation ? previous.y : actual.y);
             return !isWalkWaypointDistance(horizontalDistance(previous, point)) ||
-              dy > (routeHasStepUp ? 1.05 : 0.05) ||
-              dy < (routeHasStepDown ? -1.05 : -0.05);
+              dy > (routeHasStepUp ? 1.15 : 0.15) ||
+              dy < (routeHasStepDown ? -1.15 : -0.15);
           });
         const invalid = invalidWaypointIndex(liveFeet, waypoints);
         if (invalid >= 0) {
@@ -2103,7 +2103,7 @@ export function createMinecraftNavigation(
                 (routeHasStepUp && first.kind === "step") ||
                 (routeHasStepDown &&
                   first.kind === "drop" &&
-                  Math.abs(first.to.y - first.from.y) <= 1.05));
+                  Math.abs(first.to.y - first.from.y) <= 1.15));
             if (
               !firstAllowed ||
               // The plan is re-anchored at the measured feet, so the next
@@ -2112,7 +2112,7 @@ export function createMinecraftNavigation(
               // the previous window's planned end.
               horizontalDistance(first.from, chainEnd) >
                 ROUTE_REANCHOR_HORIZONTAL ||
-              Math.abs(first.from.y - chainEnd.y) > 0.05
+              Math.abs(first.from.y - chainEnd.y) > 0.15
             ) {
               return null;
             }
@@ -4654,7 +4654,7 @@ export function createMinecraftNavigation(
         seenTargets.add(key);
         const dy = ty - feet.y;
         const kind: MinecraftNavigationMode =
-          dy > 0.05 ? "step" : dy < -0.05 ? "drop" : "walk";
+          dy > 0.15 ? "step" : dy < -0.15 ? "drop" : "walk";
         if (!intent.allowedModes.includes(kind)) return;
         candidateTargets.push({
           tx,
@@ -5512,7 +5512,7 @@ export function createMinecraftNavigation(
         Number.isInteger(request.origin.y) &&
         Number.isInteger(request.origin.z) &&
         request.origin.x === Math.floor(feet.x) &&
-        request.origin.y === Math.floor(feet.y + 0.05) &&
+        request.origin.y === Math.floor(feet.y + 0.15) &&
         request.origin.z === Math.floor(feet.z);
       if (!sameFeetCell && drift > 1.0 && request.continuation === undefined) {
         if (drift <= 16.0) {

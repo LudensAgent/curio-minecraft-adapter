@@ -139,7 +139,7 @@ export function sameCell(
 ): boolean {
   return (
     Math.floor(a.x) === Math.floor(b.x) &&
-    Math.floor(a.y + 0.05) === Math.floor(b.y + 0.05) &&
+    Math.floor(a.y + 0.15) === Math.floor(b.y + 0.15) &&
     Math.floor(a.z) === Math.floor(b.z)
   );
 }

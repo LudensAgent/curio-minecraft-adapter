@@ -1538,3 +1538,65 @@ test("snapshot projects observed daylight phase and weather without tick details
     });
   }
 });
+
+test("self.status_summary resolves feet cell above farmland (0.9375) and soul_sand (0.875) while keeping bottom slabs inside their cell", async (t) => {
+  for (const tc of [
+    {
+      label: "farmland at y=71.9375 reports cell=(-96,72,-61) without feet_block=farmland",
+      position: { x: -95.33, y: 71.9375, z: -60.25 },
+      blockAt: (x: number, y: number, z: number) =>
+        x === -96 && y === 71 && z === -61 ? "farmland" : "air",
+      expectCell: "cell=(-96,72,-61)",
+      expectFeetBlockFarmland: false,
+    },
+    {
+      label: "soul_sand at y=71.875 reports cell=(0,72,0)",
+      position: { x: 0.5, y: 71.875, z: 0.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        x === 0 && y === 71 && z === 0 ? "soul_sand" : "air",
+      expectCell: "cell=(0,72,0)",
+      expectFeetBlockFarmland: false,
+    },
+    {
+      label: "bottom slab at y=71.5 keeps cell=(0,71,0)",
+      position: { x: 0.5, y: 71.5, z: 0.5 },
+      blockAt: (x: number, y: number, z: number) =>
+        x === 0 && y === 71 && z === 0 ? "stone_slab" : "air",
+      expectCell: "cell=(0,71,0)",
+      expectFeetBlockFarmland: false,
+    },
+  ]) {
+    await t.test(tc.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: tc.position,
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          height: 1.8,
+          eyeHeight: 1.62,
+        },
+        blockAt: (pos: { x: number; y: number; z: number }) => {
+          const x = Math.floor(pos.x);
+          const y = Math.floor(pos.y);
+          const z = Math.floor(pos.z);
+          const name = tc.blockAt(x, y, z);
+          return { name, type: name === "air" ? 0 : 1, position: { x, y, z } };
+        },
+      });
+      const map = byKey(adapter.captureSnapshot());
+      const summary = map.get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      assert.equal(text.includes(tc.expectCell), true, `${tc.label}: ${text}`);
+      assert.equal(text.includes("feet_block=farmland"), tc.expectFeetBlockFarmland, `${tc.label}: ${text}`);
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

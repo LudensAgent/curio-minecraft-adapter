@@ -1632,3 +1632,140 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     await deepAdapter.shutdown();
   });
 });
+
+test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) without false height rejections or step-down stalls", async (t) => {
+  const cases = [
+    {
+      label: "flat walk off farmland (71.9375) onto full dirt (72.0) over air basement",
+      start: { x: -95.33, y: 71.9375, z: -60.25 },
+      waypoints: [
+        { x: -95.5, y: 72, z: -59.5 },
+        { x: -95.5, y: 72, z: -58.5 },
+      ],
+      allowStepUp: false,
+      allowStepDown: false,
+      blocks: [
+        block("farmland", { x: -96, y: 71, z: -61 }),
+        block("farmland", { x: -96, y: 71, z: -60 }),
+        block("dirt", { x: -96, y: 71, z: -59 }),
+        block("air", { x: -96, y: 70, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 70, z: -60 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 70, z: -59 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -61 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -60 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -59 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "walk onto farmland (72.0 -> 71.9375) with allowStepDown does not stall in settlingStepDown",
+      start: { x: -95.5, y: 72, z: -58.5 },
+      waypoints: [{ x: -95.5, y: 71.9375, z: -59.5 }],
+      allowStepUp: false,
+      allowStepDown: true,
+      blocks: [
+        block("dirt", { x: -96, y: 71, z: -59 }),
+        block("farmland", { x: -96, y: 71, z: -60 }),
+        block("air", { x: -96, y: 72, z: -59 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -96, y: 72, z: -60 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "flat walk off soul_sand (71.875) onto stone (72.0)",
+      start: { x: 0.5, y: 71.875, z: 0.5 },
+      waypoints: [{ x: 0.5, y: 72, z: 1.5 }],
+      allowStepUp: false,
+      allowStepDown: false,
+      blocks: [
+        block("soul_sand", { x: 0, y: 71, z: 0 }),
+        block("stone", { x: 0, y: 71, z: 1 }),
+        block("air", { x: 0, y: 72, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 72, z: 1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "negative: flat walk with a 0.5-block vertical jump still rejects invalid_input",
+      start: { x: 0.5, y: 71.5, z: 0.5 },
+      waypoints: [{ x: 0.5, y: 72, z: 1.5 }],
+      allowStepUp: false,
+      allowStepDown: false,
+      blocks: [
+        block("stone_slab", { x: 0, y: 71, z: 0 }),
+        block("stone", { x: 0, y: 71, z: 1 }),
+        block("air", { x: 0, y: 72, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 72, z: 1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "rejected",
+      expectStopReason: "invalid_input",
+    },
+    {
+      label: "step-up of 1.125 blocks from soul_sand (71.875 -> 73.0) with allowStepUp is accepted",
+      start: { x: 0.5, y: 71.875, z: 0.5 },
+      waypoints: [{ x: 0.5, y: 73, z: 1.5 }],
+      allowStepUp: true,
+      allowStepDown: false,
+      blocks: [
+        block("soul_sand", { x: 0, y: 71, z: 0 }),
+        block("air", { x: 0, y: 72, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 73, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 74, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 72, z: 1 }),
+        block("air", { x: 0, y: 73, z: 1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 74, z: 1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "negative: 1.5-block drop (73.0 -> 71.5) still rejects invalid_input even with allowStepDown",
+      start: { x: 0.5, y: 73, z: 0.5 },
+      waypoints: [{ x: 0.5, y: 71.5, z: 1.5 }],
+      allowStepUp: false,
+      allowStepDown: true,
+      blocks: [
+        block("stone", { x: 0, y: 72, z: 0 }),
+        block("stone_slab", { x: 0, y: 71, z: 1 }),
+        block("air", { x: 0, y: 73, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 72, z: 1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "rejected",
+      expectStopReason: "invalid_input",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const transport = createActionTransport({
+        position: tc.start,
+        blocks: [...tc.blocks],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.2;
+      if (tc.allowStepUp && tc.expectStatus === "completed") {
+        const setControl = bot.setControlState.bind(bot);
+        bot.setControlState = (key, held) => {
+          setControl(key, held);
+          if (key === "jump" && held) {
+            const p = bot.getPosition();
+            bot.setPosition(p.x, tc.waypoints[0]!.y, p.z);
+          }
+        };
+      }
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [...tc.waypoints],
+        allowStepUp: tc.allowStepUp,
+        allowStepDown: tc.allowStepDown,
+        maxDurationMs: 2_000,
+      });
+      assert.equal(result.status, tc.expectStatus, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectStopReason, `${tc.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});
