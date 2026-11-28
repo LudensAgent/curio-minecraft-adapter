@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   evaluateCellSealability,
   formatFluidSealHint,
+  vanillaBlockMineDurabilityCost,
 } from "../src/actions/targets.ts";
 import {
   block,
@@ -775,5 +776,171 @@ test("mine_cell honors explicit empty-hand requests and reports the hand used", 
         assert.doesNotMatch(result.summary, /shears harvest/);
       }
     });
+  }
+});
+
+test("mine_cell reports non-matching tool wear from readback or the vanilla rule", async (t) => {
+  const cases = [
+    { blockName: "acacia_log", item: "diamond_pickaxe", readback: "updated", measured: 1, wear: 1 },
+    { blockName: "stripped_acacia_log", item: "diamond_pickaxe", readback: "unchanged", wear: 1, explicit: true },
+    { blockName: "warped_stem", item: "diamond_pickaxe", readback: "unchanged", wear: 1 },
+    { blockName: "warped_stem", item: "stone_sword", readback: "unchanged", wear: 2 },
+    { blockName: "warped_hyphae", item: "stone_sword", readback: "broken", measured: 1, wear: 1 },
+    { blockName: "acacia_log", item: "diamond_pickaxe", readback: "broken", preUsed: 98, wear: 1 },
+    { blockName: "acacia_log", item: "diamond_pickaxe", readback: "empty hand, occupied slot", preUsed: 99, wear: 1 },
+    { blockName: "dirt", item: "diamond_pickaxe", readback: "updated", measured: 1, wear: 1, toolClass: "shovel" },
+    { blockName: "iron_ore", item: "wooden_pickaxe", readback: "without canHarvest" },
+  ];
+  for (const scenario of cases) {
+    await t.test(`${scenario.item} on ${scenario.blockName} (${scenario.readback})`, async (t) => {
+      const target = block(scenario.blockName, TARGET);
+      const harvestableBlock = scenario.readback === "without canHarvest"
+        ? target
+        : { ...target, canHarvest: () => true };
+      const transport = mineTransport({
+        blocks: [harvestableBlock],
+        items: [{
+          name: scenario.item, count: 1, slot: 36,
+          durabilityUsed: scenario.preUsed ?? (scenario.readback === "broken" ? 99 : 20), maxDurability: 100,
+        }],
+      });
+      let now = 1_000;
+      const adapter = createActionAdapter(transport, { now: () => now });
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.inventory.slots[36];
+      bot.inventory.items = () => bot.inventory.slots.filter((item) => item !== null);
+      const dig = bot.dig.bind(bot);
+      bot.dig = async (target) => {
+        assert.equal(bot.heldItem?.name, scenario.item);
+        await dig(target);
+        now += 180;
+        if (scenario.readback === "updated" && bot.heldItem !== null) {
+          bot.heldItem.durabilityUsed = 21;
+        } else if (scenario.readback === "broken") {
+          bot.inventory.slots[36] = null;
+          bot.heldItem = null;
+        } else if (scenario.readback === "empty hand, occupied slot") {
+          bot.heldItem = null;
+        }
+      };
+
+      const result = await adapter.actions.mineCell({
+        position: TARGET,
+        ...(scenario.explicit ? { tool: { item: scenario.item, inventorySlot: 36 } } : {}),
+      });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(methods(bot).filter((method) => ["equip", "unequip", "setQuickBarSlot"].includes(method)), []);
+      const harvest = result.observedEffects.find(({ kind }) => kind === "block.harvest")?.observed;
+      if (scenario.wear === undefined) {
+        assert.doesNotMatch(result.summary, /bare-hand speed/);
+        assert.deepEqual(harvest, { heldItem: scenario.item });
+        return;
+      }
+      const toolClass = scenario.toolClass ?? "axe";
+      const expectedWear = scenario.measured === undefined ? "costs" : "spent";
+      assert.ok(result.summary.includes(
+        `non-matching ${scenario.item} at bare-hand speed, ${expectedWear} ${scenario.wear} durability without speed benefit`
+      ), result.summary);
+      assert.ok(result.summary.includes(`effective tool class: ${toolClass}; no ${toolClass} observed in inventory`), result.summary);
+      assert.match(result.summary, /pass tool: \{ item: "empty" \} to avoid tool wear/);
+      assert.deepEqual(harvest, {
+        heldItem: scenario.item,
+        canHarvest: true,
+        effectiveToolClass: toolClass,
+        toolClassMatched: false,
+        nonMatchingToolWear: scenario.wear,
+        ...(scenario.measured === undefined ? {} : { durabilitySpent: scenario.measured }),
+        digDurationMs: 180,
+      });
+    });
+  }
+});
+
+
+test("mine_cell reports effective tools observed in player storage without switching hands", async (t) => {
+  const cases = [
+    { blockName: "oak_log", held: "dirt", toolClass: "axe",
+      tools: [{ name: "iron_axe", slot: 9 }, { name: "stone_axe", slot: 37 },
+        { name: "diamond_axe", slot: 39 }, { name: "golden_axe", slot: 10 },
+        { name: "netherite_axe", slot: 45 }, { name: "netherite_axe", slot: 4 }],
+      observed: [{ name: "stone_axe", slot: 37 }, { name: "diamond_axe", slot: 39 }, { name: "iron_axe", slot: 9 }],
+      note: /axe in inventory: stone_axe slot 37, diamond_axe slot 39, iron_axe slot 9 — pass tool: \{ item, inventorySlot \} or call item\.equip/ },
+    { blockName: "oak_log", held: "empty", toolClass: "axe", tools: [{ name: "stone_axe", slot: 37 }],
+      observed: [{ name: "stone_axe", slot: 37 }], note: /axe in inventory: stone_axe slot 37/ },
+    { blockName: "oak_log", held: "empty", toolClass: "axe",
+      tools: [{ name: "iron_axe", slot: 45 }, { name: "stone_axe", slot: 4 }],
+      note: /no axe observed in inventory/ },
+    { blockName: "oak_log", held: "shears", toolClass: "axe", note: /no axe observed in inventory/ },
+    { blockName: "dirt", held: "empty", toolClass: "shovel", tools: [{ name: "stone_shovel", slot: 37 }],
+      observed: [{ name: "stone_shovel", slot: 37 }], note: /shovel in inventory: stone_shovel slot 37/ },
+    { blockName: "dirt", held: "empty" },
+    { blockName: "acacia_log", held: "stone_axe" },
+    { blockName: "stone", held: "iron_pickaxe" },
+    { blockName: "oak_leaves", held: "shears" },
+  ];
+  for (const scenario of cases) {
+    await t.test(`${scenario.held} on ${scenario.blockName} (${scenario.toolClass ?? "quiet"})`, async (t) => {
+      const transport = mineTransport({
+        blocks: [block(scenario.blockName, TARGET)],
+        items: [
+          ...(scenario.held === "empty" ? [] : [{ name: scenario.held, slot: 36, count: 1 }]),
+          ...(scenario.tools ?? []).map((tool) => ({ ...tool, count: 1 })),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.inventory.slots[36];
+      const items = bot.inventory.items.bind(bot.inventory);
+      bot.inventory.items = () => items().flatMap((item) => item.slot === 37 ? [item, item] : [item]);
+
+      const result = await adapter.actions.mineCell({ position: TARGET });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(methods(bot).filter((method) => ["equip", "unequip", "setQuickBarSlot"].includes(method)), []);
+      const harvest = result.observedEffects.find(({ kind }) => kind === "block.harvest")?.observed;
+      if (scenario.note === undefined) {
+        assert.doesNotMatch(result.summary, /effective tool class:/);
+        assert.deepEqual(harvest, { heldItem: scenario.held });
+      } else {
+        assert.match(result.summary, scenario.note);
+        assert.ok(result.summary.includes(`effective tool class: ${scenario.toolClass}`), result.summary);
+        assert.doesNotMatch(result.summary, /durability|non-matching/);
+        assert.ok(harvest !== null && typeof harvest === "object" && "digDurationMs" in harvest);
+        const { digDurationMs, ...toolEvidence } = harvest;
+        assert.ok(typeof digDurationMs === "number" && digDurationMs >= 0);
+        assert.deepEqual(toolEvidence, {
+          heldItem: scenario.held,
+          effectiveToolClass: scenario.toolClass,
+          toolClassMatched: false,
+          ...(scenario.observed === undefined ? {} : { observedEffectiveTools: scenario.observed }),
+        });
+      }
+    });
+  }
+});
+
+
+test("the vanilla mining wear rule separates instant blocks and item classes", () => {
+  const cases = [
+    ["diamond_pickaxe", "grass", 0],
+    ["stone_hoe", "minecraft:oak_sapling", 0],
+    ["iron_sword", "brown_mushroom", 0],
+    ["trident", "red_tulip", 0],
+    ["wooden_axe", "warped_fungus", 0],
+    ["stone_shovel", "slime_block", 0],
+    ["minecraft:diamond_pickaxe", "minecraft:acacia_log", 1],
+    ["trident", "stone", 2],
+    ["shears", "tall_grass", 1],
+    ["shears", "oak_leaves", 1],
+    ["shears", "red_wool", 1],
+    ["shears", "glow_lichen", 1],
+    ["shears", "stone", 0],
+    ["shield", "stone", 0],
+  ] as const;
+  for (const [item, target, expected] of cases) {
+    assert.equal(vanillaBlockMineDurabilityCost(item, target), expected, `${item} on ${target}`);
   }
 });

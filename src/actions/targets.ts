@@ -339,6 +339,332 @@ export function handReadback(bot: MinecraftActionBotView): MinecraftHandReadback
   return { known: true, item: held as typeof held & { readonly name: string } };
 }
 
+const WOOD_SUFFIXES: readonly string[] = [
+  "_log",
+  "_wood",
+  "_stem",
+  "_hyphae",
+  "_planks",
+  "_slab",
+  "_stairs",
+  "_fence",
+  "_fence_gate",
+  "_door",
+  "_trapdoor",
+  "_button",
+  "_pressure_plate",
+  "_sign",
+  "_hanging_sign",
+  "_mosaic",
+];
+
+const WOOD_PREFIXES: readonly string[] = [
+  "oak_",
+  "spruce_",
+  "birch_",
+  "jungle_",
+  "acacia_",
+  "dark_oak_",
+  "mangrove_",
+  "cherry_",
+  "bamboo_",
+  "crimson_",
+  "warped_",
+];
+
+const AXE_BLOCKS: ReadonlySet<string> = new Set([
+  "bookshelf",
+  "chest",
+  "barrel",
+  "crafting_table",
+  "fletching_table",
+  "cartography_table",
+  "smithing_table",
+  "loom",
+  "lectern",
+  "composter",
+  "note_block",
+  "jukebox",
+  "beehive",
+  "bee_nest",
+  "melon",
+  "pumpkin",
+  "mangrove_roots",
+  "ladder",
+  "carved_pumpkin",
+  "jack_o_lantern",
+  "campfire",
+  "soul_campfire",
+]);
+
+const PICKAXE_BLOCKS: ReadonlySet<string> = new Set([
+  "stone",
+  "cobblestone",
+  "deepslate",
+  "cobbled_deepslate",
+  "granite",
+  "diorite",
+  "andesite",
+  "tuff",
+  "calcite",
+  "basalt",
+  "blackstone",
+  "obsidian",
+  "crying_obsidian",
+  "netherrack",
+  "end_stone",
+  "netherite_block",
+  "iron_block",
+  "gold_block",
+  "copper_block",
+  "coal_block",
+  "raw_iron_block",
+  "raw_copper_block",
+  "raw_gold_block",
+  "amethyst_block",
+  "diamond_block",
+  "emerald_block",
+  "redstone_block",
+  "lapis_block",
+  "furnace",
+  "blast_furnace",
+  "stone_bricks",
+  "bricks",
+  "mossy_cobblestone",
+  "smooth_stone",
+  "sandstone",
+  "red_sandstone",
+  "quartz_block",
+  "prismarine",
+  "terracotta",
+  "glazed_terracotta",
+  "concrete",
+  "iron_bars",
+  "rail",
+  "anvil",
+  "enchanting_table",
+  "brewing_stand",
+  "cauldron",
+  "spawner",
+  "magma_block",
+  "nether_bricks",
+  "purpur_block",
+]);
+
+const SHOVEL_BLOCKS: ReadonlySet<string> = new Set([
+  "dirt",
+  "coarse_dirt",
+  "rooted_dirt",
+  "grass_block",
+  "podzol",
+  "mycelium",
+  "farmland",
+  "dirt_path",
+  "sand",
+  "red_sand",
+  "gravel",
+  "clay",
+  "snow",
+  "snow_block",
+  "soul_sand",
+  "soul_soil",
+  "mud",
+  "muddy_mangrove_roots",
+]);
+
+const SHEARS_BLOCKS: ReadonlySet<string> = new Set(["cobweb"]);
+
+const DIAMOND_TIER_BLOCKS: ReadonlySet<string> = new Set([
+  "obsidian",
+  "crying_obsidian",
+  "ancient_debris",
+  "netherite_block",
+]);
+
+const IRON_TIER_BLOCKS: ReadonlySet<string> = new Set([
+  "gold_block",
+  "diamond_block",
+  "emerald_block",
+  "raw_gold_block",
+]);
+
+const STONE_TIER_BLOCKS: ReadonlySet<string> = new Set([
+  "iron_block",
+  "copper_block",
+  "lapis_block",
+  "raw_iron_block",
+  "raw_copper_block",
+]);
+
+const IRON_TIER_SUFFIXES: readonly string[] = [
+  "diamond_ore",
+  "deepslate_diamond_ore",
+  "emerald_ore",
+  "deepslate_emerald_ore",
+  "gold_ore",
+  "deepslate_gold_ore",
+  "nether_gold_ore",
+  "redstone_ore",
+  "deepslate_redstone_ore",
+];
+
+const STONE_TIER_SUFFIXES: readonly string[] = [
+  "iron_ore",
+  "deepslate_iron_ore",
+  "copper_ore",
+  "deepslate_copper_ore",
+  "lapis_ore",
+  "deepslate_lapis_ore",
+];
+
+const TIER_ORDER: Readonly<Record<string, number>> = Object.freeze({
+  none: 0,
+  wooden: 1,
+  golden: 1,
+  stone: 2,
+  iron: 3,
+  diamond: 4,
+  netherite: 5,
+});
+
+type ToolRequirement = {
+  readonly toolClass: "pickaxe" | "axe" | "shovel" | "hoe" | "shears" | "none";
+  readonly minimumTier: "none" | "wooden" | "stone" | "iron" | "diamond" | "netherite";
+};
+
+export function toolRequirementFor(block: string): ToolRequirement | null {
+  const bare = block.startsWith("minecraft:") ? block.slice("minecraft:".length) : block;
+  const unstripped = bare.startsWith("stripped_") ? bare.slice("stripped_".length) : bare;
+  if (SHEARS_BLOCKS.has(bare)) return { toolClass: "shears", minimumTier: "none" };
+  if (bare.includes("leaves") || bare.endsWith("_wool")) {
+    return { toolClass: "shears", minimumTier: "none" };
+  }
+  const woodPrefixed =
+    WOOD_PREFIXES.some((prefix) => unstripped.startsWith(prefix)) &&
+    WOOD_SUFFIXES.some((suffix) => unstripped.endsWith(suffix));
+  if (woodPrefixed || unstripped === "bamboo_block" || AXE_BLOCKS.has(bare)) {
+    return { toolClass: "axe", minimumTier: "none" };
+  }
+  if (SHOVEL_BLOCKS.has(bare)) return { toolClass: "shovel", minimumTier: "none" };
+  if (DIAMOND_TIER_BLOCKS.has(bare)) {
+    return { toolClass: "pickaxe", minimumTier: "diamond" };
+  }
+  if (IRON_TIER_BLOCKS.has(bare)) {
+    return { toolClass: "pickaxe", minimumTier: "iron" };
+  }
+  if (STONE_TIER_BLOCKS.has(bare)) {
+    return { toolClass: "pickaxe", minimumTier: "stone" };
+  }
+  if (IRON_TIER_SUFFIXES.some((suffix) => bare === suffix || bare.endsWith(`_${suffix}`))) {
+    return { toolClass: "pickaxe", minimumTier: "iron" };
+  }
+  if (STONE_TIER_SUFFIXES.some((suffix) => bare === suffix || bare.endsWith(`_${suffix}`))) {
+    return { toolClass: "pickaxe", minimumTier: "stone" };
+  }
+  if (bare.endsWith("_ore") || bare === "coal_ore" || bare === "deepslate_coal_ore") {
+    return { toolClass: "pickaxe", minimumTier: "wooden" };
+  }
+  if (
+    PICKAXE_BLOCKS.has(bare) ||
+    bare.endsWith("_stone") ||
+    bare.endsWith("_bricks") ||
+    bare.endsWith("_terracotta") ||
+    bare.startsWith("deepslate_") ||
+    bare.startsWith("quartz_")
+  ) {
+    return { toolClass: "pickaxe", minimumTier: "wooden" };
+  }
+  if (bare === "sponge" || bare === "wet_sponge" || bare === "sculk") {
+    return { toolClass: "hoe", minimumTier: "none" };
+  }
+  // Unclassified blocks stay unknown instead of being reported as "no tool".
+  return null;
+}
+
+export function heldMatchesToolClass(itemName: string, toolClass: ToolRequirement["toolClass"]): boolean {
+  const heldName = itemName.startsWith("minecraft:") ? itemName.slice("minecraft:".length) : itemName;
+  if (toolClass === "none") return true;
+  if (toolClass === "shears") return heldName === "shears";
+  return heldName.endsWith(`_${toolClass}`) || heldName === toolClass;
+}
+
+export function heldMatchesToolRequirement(
+  itemName: string,
+  required: ToolRequirement
+): boolean {
+  if (required.toolClass === "none") return true;
+  if (!heldMatchesToolClass(itemName, required.toolClass)) return false;
+  if (required.minimumTier === "none") return true;
+  const heldName = itemName.startsWith("minecraft:") ? itemName.slice("minecraft:".length) : itemName;
+  const tierName = required.toolClass === "shears" ? "iron" : heldName.split("_")[0];
+  const heldTier = TIER_ORDER[tierName] ?? 0;
+  return heldTier >= (TIER_ORDER[required.minimumTier] ?? 0);
+}
+
+const INSTANT_MINE_BLOCKS: ReadonlySet<string> = new Set([
+  "grass", "short_grass", "tall_grass", "fern", "large_fern", "dead_bush",
+  "torch", "wall_torch", "soul_torch", "soul_wall_torch", "redstone_torch",
+  "redstone_wall_torch", "fire", "soul_fire", "sugar_cane", "wheat", "carrots",
+  "potatoes", "beetroots", "nether_wart", "redstone_wire", "tripwire",
+  "slime_block", "honey_block", "tnt", "scaffolding", "spore_blossom", "pink_petals",
+  "crimson_roots", "warped_roots", "nether_sprouts", "hanging_roots",
+  "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy",
+  "cornflower", "lily_of_the_valley", "wither_rose", "torchflower",
+  "lily_pad", "sweet_berry_bush", "sunflower", "lilac", "rose_bush", "peony",
+  "pitcher_plant", "seagrass", "tall_seagrass", "kelp", "kelp_plant",
+  "cave_vines", "cave_vines_plant", "twisting_vines", "twisting_vines_plant",
+  "weeping_vines", "weeping_vines_plant", "sculk_vein",
+]);
+
+const SHEARS_WEAR_BLOCKS: ReadonlySet<string> = new Set([
+  "grass", "short_grass", "tall_grass", "fern", "large_fern", "dead_bush",
+  "tripwire", "cobweb", "vine", "glow_lichen", "seagrass",
+]);
+
+/** Vanilla Java 1.20.1 durability cost before modifiers such as Unbreaking. */
+export function vanillaBlockMineDurabilityCost(itemName: string, blockName: string): number {
+  const item = itemName.startsWith("minecraft:") ? itemName.slice("minecraft:".length) : itemName;
+  const block = blockName.startsWith("minecraft:") ? blockName.slice("minecraft:".length) : blockName;
+  if (item === "shears") {
+    return SHEARS_WEAR_BLOCKS.has(block) || block.endsWith("_leaves") || block.endsWith("_wool") ? 1 : 0;
+  }
+  if (INSTANT_MINE_BLOCKS.has(block) || /_(sapling|mushroom|fungus|tulip)$/.test(block)) return 0;
+  if (/_(pickaxe|axe|shovel|hoe)$/.test(item)) return 1;
+  return item.endsWith("_sword") || item === "trident" ? 2 : 0;
+}
+
+type ObservedInventoryTool = { readonly name: string; readonly slot: number | null };
+
+export function matchingInventoryTools(
+  candidates: readonly ObservedInventoryTool[],
+  required: ToolRequirement
+): ObservedInventoryTool[] {
+  const slotRank = (slot: number | null): number => slot === null ? 45 : slot >= 36 ? slot - 36 : slot;
+  const seen = new Set<string>();
+  return candidates
+    .filter(({ name, slot }) =>
+      (slot === null || (Number.isInteger(slot) && slot >= 9 && slot <= 44)) &&
+      heldMatchesToolRequirement(name, required))
+    .sort((a, b) => slotRank(a.slot) - slotRank(b.slot))
+    .filter(({ name, slot }) => {
+      const key = `${name}:${slot ?? "?"}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 3);
+}
+
+export function observeInventoryToolsForRequirement(
+  bot: MinecraftActionBotView,
+  required: ToolRequirement
+): ObservedInventoryTool[] {
+  const candidates = (inventoryItems(bot) ?? []).flatMap((item) =>
+    typeof item.name === "string" ? [{ name: item.name, slot: itemSlotOf(item) }] : []
+  );
+  return matchingInventoryTools(candidates, required);
+}
+
 /** Vanilla Java 1.20.1 loot rules, independent of whether a drop was observed. */
 export function shearsHarvestNote(block: string): string | null {
   const guidance = 'for non-shear drops where available, pass tool: { item: "empty" } or a non-shears item';

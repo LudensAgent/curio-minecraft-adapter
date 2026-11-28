@@ -594,6 +594,14 @@ test("toolRequirement covers the declared tool classes and unloaded targets", ()
   const cases: readonly [string, string, string][] = [
     ["dirt", "shovel", "none"],
     ["oak_log", "axe", "none"],
+    ["minecraft:stripped_acacia_log", "axe", "none"],
+    ["stripped_bamboo_block", "axe", "none"],
+    ["mangrove_roots", "axe", "none"],
+    ["ladder", "axe", "none"],
+    ["carved_pumpkin", "axe", "none"],
+    ["jack_o_lantern", "axe", "none"],
+    ["campfire", "axe", "none"],
+    ["soul_campfire", "axe", "none"],
     ["oak_leaves", "shears", "none"],
     ["sculk", "hoe", "none"],
     ["stone", "pickaxe", "wooden"],
@@ -1622,6 +1630,89 @@ test("gather reports the hand used for flora and only clears it on request", asy
         assert.match(result.summary, /with shears/);
         assert.ok(result.summary.includes(note), result.summary);
         assert.ok(result.diagnostics.some((diagnostic) => diagnostic.includes(note)));
+      }
+    });
+  }
+});
+
+test("gather aggregates tool mismatch evidence without changing the held item", async (t) => {
+  const cases = [
+    { block: "acacia_log", held: "diamond_pickaxe", toolClass: "axe",
+      note: /non-matching diamond_pickaxe mined at bare-hand speed and cost 2 durability across 2 blocks without speed benefit.*pass tool: \{ item: "empty" \} to avoid tool wear.*no axe observed in inventory/ },
+    { block: "acacia_log", held: "dirt", toolClass: "axe",
+      tools: [{ name: "iron_axe", slot: 9 }, { name: "stone_axe", slot: 37 }],
+      note: /axe in inventory: stone_axe slot 37, iron_axe slot 9 — omitting tool keeps self\.held_item; pass tool: \{ item, inventorySlot \} or call item\.equip/ },
+    { block: "acacia_log", held: "empty", toolClass: "axe", note: /no axe observed in inventory/ },
+    { block: "dirt", held: "empty", toolClass: "shovel", tools: [{ name: "stone_shovel", slot: 37 }],
+      note: /shovel in inventory: stone_shovel slot 37/ },
+    { block: "dirt", held: "empty" },
+    { block: "acacia_log", held: "stone_axe" },
+    { block: "acacia_log", held: "stone_axe", breaksOnFirstDig: true, toolClass: "axe",
+      note: /^mined with empty hand at bare-hand speed; avg 0\.3s\/block;/ },
+    { block: "iron_ore", held: "wooden_pickaxe" },
+  ];
+  for (const scenario of cases) {
+    await t.test(`${scenario.held} on ${scenario.block} (${scenario.breaksOnFirstDig ? "breaks mid-batch" : scenario.toolClass ?? "quiet"})`, async (t) => {
+      const transport = createActionTransport({
+        blocks: [
+          block(scenario.block, { x: 1, y: 64, z: 0 }),
+          block(scenario.block, { x: 2, y: 65, z: 1 }),
+        ],
+        items: [
+          ...(scenario.held === "empty" ? [] : [{ name: scenario.held, count: 1, slot: 36, durabilityUsed: 0 }]),
+          ...(scenario.tools ?? []).map((tool) => ({ ...tool, count: 1 })),
+        ],
+      });
+      let actionNow = 1_000;
+      let gatherNow = 1_000;
+      const adapter = createActionAdapter(transport, { now: () => actionNow });
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.inventory.slots[36];
+      bot.inventory.items = () => bot.inventory.slots.filter((item) => item !== null);
+      const blockAt = bot.blockAt.bind(bot);
+      bot.blockAt = (position, extraInfos) => blockAt(position, extraInfos) ?? block("air", position);
+      const handsAtDig: string[] = [];
+      const dig = bot.dig.bind(bot);
+      bot.dig = async (target) => {
+        handsAtDig.push(bot.heldItem?.name ?? "empty");
+        await dig(target);
+        const firstDig = handsAtDig.length === 1;
+        if (scenario.breaksOnFirstDig) {
+          const duration = firstDig ? 50 : 300;
+          actionNow += duration;
+          gatherNow += duration;
+          if (firstDig) {
+            bot.inventory.slots[36] = null;
+            bot.heldItem = null;
+          }
+        } else {
+          actionNow += firstDig ? 200 : 400;
+          gatherNow += 500;
+        }
+        if (bot.heldItem?.name === "diamond_pickaxe" && handsAtDig.length === 1) {
+          bot.heldItem.durabilityUsed = 1;
+        }
+      };
+
+      const result = await createMinecraftCapabilities({ body: adapter, now: () => gatherNow }).gather({
+        block: scenario.block, count: 2, maxRadius: 4, collectDrops: false, authorization: { edit: true },
+      });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.minedCount, 2);
+      assert.deepEqual(handsAtDig, [scenario.held, scenario.breaksOnFirstDig ? "empty" : scenario.held]);
+      assert.equal(bot.calls.some(({ method }) => ["equip", "unequip", "setQuickBarSlot"].includes(method)), false);
+      const note = result.diagnostics.find((diagnostic) => diagnostic.includes("effective tool class:"));
+      if (scenario.note === undefined) {
+        assert.equal(note, undefined);
+        assert.doesNotMatch(result.summary, /effective tool class:/);
+      } else {
+        assert.ok(note, result.summary);
+        assert.match(note, scenario.note);
+        assert.ok(note.includes(`effective tool class: ${scenario.toolClass}`), note);
+        assert.match(note, /avg 0\.3s\/block/);
+        assert.ok(result.summary.includes(note), result.summary);
       }
     });
   }

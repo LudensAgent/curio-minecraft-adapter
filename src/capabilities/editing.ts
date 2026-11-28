@@ -17,11 +17,17 @@ import type {
 import {
   cellKey,
   evaluateCellSealability,
+  finiteNumber,
   formatFluidSealHint,
+  heldMatchesToolClass,
+  heldMatchesToolRequirement,
   isRecord,
+  matchingInventoryTools,
   REPLACEABLE_BLOCKS,
   resolveOptionalSupportAndFace,
   shearsHarvestNote,
+  toolRequirementFor,
+  vanillaBlockMineDurabilityCost,
 } from "../actions/targets.ts";
 import { sameCell } from "../navigation/coordinates.ts";
 import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
@@ -44,7 +50,6 @@ import type {
   MinecraftPlaceBlockResult,
   MinecraftPlaceTorchRequest,
   MinecraftPlaceTorchResult,
-  MinecraftToolClass,
   MinecraftToolRequirementRequest,
   MinecraftToolRequirementResult,
 } from "./types.ts";
@@ -1052,7 +1057,7 @@ export async function excavate(
             req !== null &&
             req.toolClass === "pickaxe" &&
             (effectiveToolName === null ||
-              !heldMatches(effectiveToolName, req));
+              !heldMatchesToolRequirement(effectiveToolName, req));
           if (hardNoPickaxe || tierMismatch) {
             await flushSpatial();
             const handLabel =
@@ -2363,253 +2368,6 @@ export async function placeTorch(
 
 /* --------------------------------------------------------- tool requirement */
 
-const WOOD_SUFFIXES: readonly string[] = [
-  "_log",
-  "_wood",
-  "_planks",
-  "_slab",
-  "_stairs",
-  "_fence",
-  "_fence_gate",
-  "_door",
-  "_trapdoor",
-  "_button",
-  "_pressure_plate",
-  "_sign",
-  "_hanging_sign",
-  "_mosaic",
-];
-
-const WOOD_PREFIXES: readonly string[] = [
-  "oak_",
-  "spruce_",
-  "birch_",
-  "jungle_",
-  "acacia_",
-  "dark_oak_",
-  "mangrove_",
-  "cherry_",
-  "bamboo_",
-  "crimson_",
-  "warped_",
-];
-
-const AXE_BLOCKS: ReadonlySet<string> = new Set([
-  "bookshelf",
-  "chest",
-  "barrel",
-  "crafting_table",
-  "fletching_table",
-  "cartography_table",
-  "smithing_table",
-  "loom",
-  "lectern",
-  "composter",
-  "note_block",
-  "jukebox",
-  "beehive",
-  "bee_nest",
-  "melon",
-  "pumpkin",
-]);
-
-const PICKAXE_BLOCKS: ReadonlySet<string> = new Set([
-  "stone",
-  "cobblestone",
-  "deepslate",
-  "cobbled_deepslate",
-  "granite",
-  "diorite",
-  "andesite",
-  "tuff",
-  "calcite",
-  "basalt",
-  "blackstone",
-  "obsidian",
-  "crying_obsidian",
-  "netherrack",
-  "end_stone",
-  "netherite_block",
-  "iron_block",
-  "gold_block",
-  "copper_block",
-  "coal_block",
-  "raw_iron_block",
-  "raw_copper_block",
-  "raw_gold_block",
-  "amethyst_block",
-  "diamond_block",
-  "emerald_block",
-  "redstone_block",
-  "lapis_block",
-  "furnace",
-  "blast_furnace",
-  "stone_bricks",
-  "bricks",
-  "mossy_cobblestone",
-  "smooth_stone",
-  "sandstone",
-  "red_sandstone",
-  "quartz_block",
-  "prismarine",
-  "terracotta",
-  "glazed_terracotta",
-  "concrete",
-  "iron_bars",
-  "rail",
-  "anvil",
-  "enchanting_table",
-  "brewing_stand",
-  "cauldron",
-  "spawner",
-  "magma_block",
-  "nether_bricks",
-  "purpur_block",
-  "amethyst_block",
-]);
-
-const SHOVEL_BLOCKS: ReadonlySet<string> = new Set([
-  "dirt",
-  "coarse_dirt",
-  "rooted_dirt",
-  "grass_block",
-  "podzol",
-  "mycelium",
-  "farmland",
-  "dirt_path",
-  "sand",
-  "red_sand",
-  "gravel",
-  "clay",
-  "snow",
-  "snow_block",
-  "soul_sand",
-  "soul_soil",
-  "mud",
-  "muddy_mangrove_roots",
-]);
-
-const SHEARS_BLOCKS: ReadonlySet<string> = new Set(["cobweb"]);
-
-const DIAMOND_TIER_BLOCKS: ReadonlySet<string> = new Set([
-  "obsidian",
-  "crying_obsidian",
-  "ancient_debris",
-  "netherite_block",
-]);
-
-const IRON_TIER_BLOCKS: ReadonlySet<string> = new Set([
-  "gold_block",
-  "diamond_block",
-  "emerald_block",
-  "raw_gold_block",
-]);
-
-const STONE_TIER_BLOCKS: ReadonlySet<string> = new Set([
-  "iron_block",
-  "copper_block",
-  "lapis_block",
-  "raw_iron_block",
-  "raw_copper_block",
-]);
-
-const IRON_TIER_SUFFIXES: readonly string[] = [
-  "diamond_ore",
-  "deepslate_diamond_ore",
-  "emerald_ore",
-  "deepslate_emerald_ore",
-  "gold_ore",
-  "deepslate_gold_ore",
-  "nether_gold_ore",
-  "redstone_ore",
-  "deepslate_redstone_ore",
-];
-
-const STONE_TIER_SUFFIXES: readonly string[] = [
-  "iron_ore",
-  "deepslate_iron_ore",
-  "copper_ore",
-  "deepslate_copper_ore",
-  "lapis_ore",
-  "deepslate_lapis_ore",
-];
-
-const TIER_ORDER: Readonly<Record<string, number>> = Object.freeze({
-  none: 0,
-  wooden: 1,
-  golden: 1,
-  stone: 2,
-  iron: 3,
-  diamond: 4,
-  netherite: 5,
-});
-
-function toolRequirementFor(block: string): {
-  toolClass: MinecraftToolClass;
-  minimumTier: "none" | "wooden" | "stone" | "iron" | "diamond" | "netherite";
-} | null {
-  if (SHEARS_BLOCKS.has(block)) return { toolClass: "shears", minimumTier: "none" };
-  if (block.includes("leaves") || block.endsWith("_wool")) {
-    return { toolClass: "shears", minimumTier: "none" };
-  }
-  const woodPrefixed =
-    WOOD_PREFIXES.some((prefix) => block.startsWith(prefix)) &&
-    WOOD_SUFFIXES.some((suffix) => block.endsWith(suffix));
-  if (woodPrefixed || AXE_BLOCKS.has(block)) {
-    return { toolClass: "axe", minimumTier: "none" };
-  }
-  if (SHOVEL_BLOCKS.has(block)) return { toolClass: "shovel", minimumTier: "none" };
-  if (DIAMOND_TIER_BLOCKS.has(block)) {
-    return { toolClass: "pickaxe", minimumTier: "diamond" };
-  }
-  if (IRON_TIER_BLOCKS.has(block)) {
-    return { toolClass: "pickaxe", minimumTier: "iron" };
-  }
-  if (STONE_TIER_BLOCKS.has(block)) {
-    return { toolClass: "pickaxe", minimumTier: "stone" };
-  }
-  if (IRON_TIER_SUFFIXES.some((suffix) => block === suffix || block.endsWith(`_${suffix}`))) {
-    return { toolClass: "pickaxe", minimumTier: "iron" };
-  }
-  if (STONE_TIER_SUFFIXES.some((suffix) => block === suffix || block.endsWith(`_${suffix}`))) {
-    return { toolClass: "pickaxe", minimumTier: "stone" };
-  }
-  if (block.endsWith("_ore") || block === "coal_ore" || block === "deepslate_coal_ore") {
-    return { toolClass: "pickaxe", minimumTier: "wooden" };
-  }
-  if (
-    PICKAXE_BLOCKS.has(block) ||
-    block.endsWith("_stone") ||
-    block.endsWith("_bricks") ||
-    block.endsWith("_terracotta") ||
-    block.startsWith("deepslate_") ||
-    block.startsWith("quartz_")
-  ) {
-    return { toolClass: "pickaxe", minimumTier: "wooden" };
-  }
-  if (block === "sponge" || block === "wet_sponge" || block === "sculk") {
-    return { toolClass: "hoe", minimumTier: "none" };
-  }
-  // Unclassified blocks stay unknown instead of being reported as "no tool".
-  return null;
-}
-
-function heldMatches(
-  heldName: string,
-  required: NonNullable<ReturnType<typeof toolRequirementFor>>
-): boolean {
-  if (required.toolClass === "none") return true;
-  const match =
-    required.toolClass === "shears"
-      ? heldName === "shears"
-      : heldName.endsWith(`_${required.toolClass}`) || heldName === required.toolClass;
-  if (!match) return false;
-  if (required.minimumTier === "none") return true;
-  const tierName = required.toolClass === "shears" ? "iron" : heldName.split("_")[0];
-  const heldTier = TIER_ORDER[tierName] ?? 0;
-  return heldTier >= (TIER_ORDER[required.minimumTier] ?? 0);
-}
-
 export function toolRequirement(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftToolRequirementRequest
@@ -2632,7 +2390,7 @@ export function toolRequirement(
           ? null
           : held.item === null
             ? required.toolClass === "none"
-            : heldMatches(held.item.name, required);
+            : heldMatchesToolRequirement(held.item.name, required);
     return Object.freeze({
       ...capabilityResultBase(context, {
         status: fact.status === "observed" ? "completed" : "blocked",
@@ -3004,6 +2762,11 @@ export async function gather(
   const diagnostics: string[] = [];
   const minedCells: MinecraftBlockPosition[] = [];
   const heldItemsUsed = new Set<string>();
+  const unmatchedToolsUsed = new Set<string>();
+  let required: ReturnType<typeof toolRequirementFor> = null;
+  let unmatchedDigDurationMs = 0;
+  let unmatchedCount = 0;
+  let totalNonMatchingWear = 0;
   let failedDropPickups = 0;
   let lastPickupStopReason: string | null = null;
 
@@ -3025,6 +2788,30 @@ export async function gather(
       if (shearsNote !== null) {
         diagnostics.push(shearsNote);
         summary += `; ${shearsNote}`;
+      }
+      if (required !== null && unmatchedCount > 0 && stopReason !== "tool_requirement_unmet") {
+        const candidates = after === null ? [] : Array.from({ length: 36 }, (_, index) => 9 + index)
+          .flatMap((slot) => {
+            const { item } = inventorySlotOf(after, slot);
+            return item === null ? [] : [{ name: item.name, slot }];
+          });
+        const observedInventoryTools = matchingInventoryTools(candidates, required);
+        const toolClass = required.toolClass;
+        if (totalNonMatchingWear > 0 || toolClass === "axe" || observedInventoryTools.length > 0) {
+          const unmatchedLabels = [...unmatchedToolsUsed].join(", ");
+          const speedNote = totalNonMatchingWear > 0
+            ? `non-matching ${unmatchedLabels} mined at bare-hand speed and cost ${totalNonMatchingWear} durability across ${unmatchedCount} ${unmatchedCount === 1 ? "block" : "blocks"} without speed benefit (pass tool: { item: "empty" } to avoid tool wear)`
+            : `mined with ${unmatchedLabels} at bare-hand speed`;
+          const timingNote = unmatchedDigDurationMs >= 100
+            ? `avg ${(unmatchedDigDurationMs / unmatchedCount / 1_000).toFixed(1)}s/block; `
+            : "";
+          const inventoryNote = observedInventoryTools.length > 0
+            ? `${toolClass} in inventory: ${observedInventoryTools.map(({ name, slot }) => `${name} slot ${slot}`).join(", ")} — omitting tool keeps self.held_item; pass tool: { item, inventorySlot } or call item.equip`
+            : `no ${toolClass} observed in inventory`;
+          const toolEfficiencyNote = `${speedNote}; ${timingNote}effective tool class: ${toolClass}; ${inventoryNote}`;
+          diagnostics.push(toolEfficiencyNote);
+          summary += `; ${toolEfficiencyNote}`;
+        }
       }
     }
     if (
@@ -3056,6 +2843,11 @@ export async function gather(
     const block = nonEmptyString(request.block, "block");
     const count = boundedInteger(request.count, "count", 1, 16, 1);
     requestedCount = count;
+    const requirement = toolRequirementFor(block);
+    if (requirement !== null &&
+        (requirement.toolClass === "axe" || requirement.toolClass === "shovel" || requirement.toolClass === "hoe")) {
+      required = requirement;
+    }
     const maxRadius = boundedInteger(request.maxRadius, "maxRadius", 1, 16, 10);
     const collectDrops = request.collectDrops !== false;
     if (!authorizationChecked(request.authorization)) {
@@ -3336,12 +3128,14 @@ export async function gather(
         continue;
       }
 
+      const mineStartedAt = context.now();
       const mineReceipt = await deps.body.actions.mineCell({
         position: target,
         expectedBlock: block,
         ...(activeTool === undefined ? {} : { tool: activeTool }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
+      const mineElapsedMs = Math.max(0, context.now() - mineStartedAt);
       actions.push(actionRef(mineReceipt));
       lastSnap =
         mineReceipt.status === "unknown" ? lastSnap : deps.body.captureSnapshot();
@@ -3403,9 +3197,16 @@ export async function gather(
       const observedHeld = harvestEvidence?.heldItem;
       const held = observedHeld === undefined ? heldItemOf(lastSnap) : null;
       const heldName = typeof observedHeld === "string" ? observedHeld
-        : held?.known ? held.item?.name ?? "empty" : "unknown held item";
-      const heldLabel = heldName === "empty" ? "empty hand" : heldName;
+        : held?.known ? held.item?.name ?? "empty" : null;
+      const heldLabel = heldName === "empty" ? "empty hand" : heldName ?? "unknown held item";
       heldItemsUsed.add(heldLabel);
+      if (required !== null && heldName !== null && !heldMatchesToolClass(heldName, required.toolClass)) {
+        unmatchedCount += 1;
+        unmatchedDigDurationMs += finiteNumber(harvestEvidence?.digDurationMs) ?? mineElapsedMs;
+        totalNonMatchingWear += finiteNumber(harvestEvidence?.durabilitySpent) ??
+          finiteNumber(harvestEvidence?.nonMatchingToolWear) ?? vanillaBlockMineDurabilityCost(heldName, block);
+        unmatchedToolsUsed.add(heldLabel);
+      }
 
       // Stop on factual harvest-tier mismatch without choosing a replacement tool.
       const unsuitableTool = harvestEvidence?.canHarvest === false
