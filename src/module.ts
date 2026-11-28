@@ -767,7 +767,7 @@ function templateFor(
 function bindImplementations(
   entries: readonly BaseSkillImplementation[],
   templates: readonly MinecraftBaseTemplate[],
-  onSettled?: (receipt?: MinecraftActionResult) => void
+  onSettled?: (receipt?: MinecraftActionResult) => void | Promise<void>
 ): readonly MinecraftBaseActionImplementation[] {
   return entries.map((entry) => {
     const template = templateFor(templates, entry.identity);
@@ -786,7 +786,7 @@ function bindImplementations(
           outcome = await template.invoke(request);
           return outcome;
         } finally {
-          onSettled?.(outcome?.receipt);
+          await onSettled?.(outcome?.receipt);
         }
       },
     };
@@ -1221,14 +1221,14 @@ class Host implements MinecraftAdapterHost {
     const implementations = bindImplementations(
       this.input.baseImplementations.entries,
       templates,
-      (receipt) => {
+      async (receipt) => {
         if (
           receipt !== undefined &&
           this.spatial !== undefined &&
           this.spatialReady &&
           !this.closed
         ) {
-          void this.spatial.ingestActionResult(receipt).catch(() => undefined);
+          await this.spatial.ingestActionResult(receipt).catch(() => undefined);
         }
         if (this.connected && !this.closed) {
           this.scheduleSnapshot("full");

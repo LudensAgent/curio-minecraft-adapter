@@ -41,6 +41,7 @@ import {
   FEET_CELL_SURFACE_TOLERANCE,
   MAX_JUMP_DISTANCE,
   MAX_WALK_STEP_HEIGHT,
+  MIN_SUBCELL_CENTERING_STEP,
   TARGET_SURFACE_Y_RANGE,
   arrivalDistance,
   cellTargetStance,
@@ -115,6 +116,7 @@ import type {
 
 const MAX_SEGMENT_DISTANCE = 8;
 const MAX_WALK_WINDOW_CELLS = 8;
+const MIN_WALK_WAYPOINT_STEP = 0.05;
 /**
  * Explore completion accepts stances within 0.5m of the requested distance, and
  * corridor/plan caps permit up to +0.5m overshoot. Final-leg search places the
@@ -1992,8 +1994,15 @@ export function createMinecraftNavigation(
         if (state.lastMeasure.onGround !== true) {
           throw new NavigationStop("blocked", "not_grounded");
         }
-        const first = waypoints.findIndex((waypoint) =>
-          horizontalDistance(liveFeet, waypoint) >= 0.05 ||
+        // Preserve the settled-waypoint tolerance unless the plan deliberately
+        // starts with a shorter, verified centering step.
+        const plannedFirstMinimum =
+          horizontalDistance(actual, waypoints[0]!) < MIN_WALK_WAYPOINT_STEP
+            ? MIN_SUBCELL_CENTERING_STEP
+            : MIN_WALK_WAYPOINT_STEP;
+        const first = waypoints.findIndex((waypoint, index) =>
+          horizontalDistance(liveFeet, waypoint) >=
+            (index === 0 ? plannedFirstMinimum : MIN_WALK_WAYPOINT_STEP) ||
           Math.abs(waypoint.y - liveFeet.y) > 0.15
         );
         const skipped = first < 0 ? waypoints.length : first;
@@ -2020,15 +2029,21 @@ export function createMinecraftNavigation(
         }
         // Flat windows share the action's start height, including extensions.
         // Elevation windows check the enabled directions on each individual leg.
-        const invalidWaypointIndex = (from: MinecraftNavigationVec3, points: readonly MinecraftNavigationVec3[]) =>
+        const invalidWaypointIndex = (
+          from: MinecraftNavigationVec3,
+          points: readonly MinecraftNavigationVec3[],
+          firstMinimum = MIN_WALK_WAYPOINT_STEP
+        ) =>
           points.findIndex((point, i) => {
             const previous = points[i - 1] ?? from;
             const dy = point.y - (allowRollingElevation ? previous.y : actual.y);
-            return !isWalkWaypointDistance(horizontalDistance(previous, point)) ||
+            const minimum = i === 0 ? firstMinimum : MIN_WALK_WAYPOINT_STEP;
+            return !isWalkWaypointDistance(horizontalDistance(previous, point), minimum) ||
               dy > (routeHasStepUp ? MAX_WALK_STEP_HEIGHT : 0.15) ||
               dy < (routeHasStepDown ? -MAX_WALK_STEP_HEIGHT : -0.15);
           });
-        const invalid = invalidWaypointIndex(liveFeet, waypoints);
+        const firstMinimum = skipped === 0 ? plannedFirstMinimum : MIN_WALK_WAYPOINT_STEP;
+        const invalid = invalidWaypointIndex(liveFeet, waypoints, firstMinimum);
         if (invalid >= 0) {
           const from = waypoints[invalid - 1] ?? liveFeet;
           const to = waypoints[invalid]!;
@@ -2056,7 +2071,7 @@ export function createMinecraftNavigation(
           if (
             state.lastMeasure.onGround !== true ||
             distance3d(liveFeet, actual) > 0.05 ||
-            invalidWaypointIndex(actual, waypoints) >= 0
+            invalidWaypointIndex(actual, waypoints, firstMinimum) >= 0
           ) {
             return invalidateWalkWindow(state, "body moved while verifying the settled walk");
           }
@@ -2139,7 +2154,7 @@ export function createMinecraftNavigation(
             );
             const waypoints = window?.waypoints;
             if (
-              !isWalkWaypointDistance(horizontalDistance(first.from, first.to)) ||
+              !isWalkWaypointDistance(horizontalDistance(first.from, first.to), MIN_WALK_WAYPOINT_STEP) ||
               (waypoints !== undefined && invalidWaypointIndex(chainEnd, waypoints) >= 0)
             ) {
               staleRollingWindow = true;
@@ -4483,9 +4498,9 @@ export function createMinecraftNavigation(
           measuredFeet !== null &&
           intent.allowedModes.includes("walk") &&
           (Math.abs(measuredFeet.x - (Math.floor(measuredFeet.x) + 0.5)) >
-            0.15 ||
+            MIN_SUBCELL_CENTERING_STEP ||
             Math.abs(measuredFeet.z - (Math.floor(measuredFeet.z) + 0.5)) >
-              0.15) &&
+              MIN_SUBCELL_CENTERING_STEP) &&
           !state.centeredCells.has(
             `${Math.floor(measuredFeet.x)},${feetCellY(measuredFeet.y)},${Math.floor(measuredFeet.z)}`
           );
@@ -4522,7 +4537,7 @@ export function createMinecraftNavigation(
                 project(intent.origin, intent.bearing, center).lateral <=
                   intent.maxLateral + 0.01;
               if (
-                offset <= 0.15 ||
+                offset <= MIN_SUBCELL_CENTERING_STEP ||
                 !withinExploreCorridor ||
                 state.centeredCells.has(cellKey) ||
                 state.used.segments >= state.limits.maxSegments ||
@@ -4617,8 +4632,8 @@ export function createMinecraftNavigation(
     const cellY = feetCellY(feet.y);
     const cellZ = Math.floor(feet.z);
     if (
-      Math.abs(feet.x - (cellX + 0.5)) <= 0.15 &&
-      Math.abs(feet.z - (cellZ + 0.5)) <= 0.15
+      Math.abs(feet.x - (cellX + 0.5)) <= MIN_SUBCELL_CENTERING_STEP &&
+      Math.abs(feet.z - (cellZ + 0.5)) <= MIN_SUBCELL_CENTERING_STEP
     ) {
       return [];
     }
@@ -4633,7 +4648,7 @@ export function createMinecraftNavigation(
       ) {
         continue;
       }
-      if (horizontalDistance(boundary.from, boundary.to) <= 0.05) {
+      if (horizontalDistance(boundary.from, boundary.to) <= MIN_SUBCELL_CENTERING_STEP) {
         continue;
       }
       const key = `${Math.floor(boundary.to.x)},${Math.floor(boundary.to.y)},${Math.floor(boundary.to.z)}`;
@@ -4722,8 +4737,8 @@ export function createMinecraftNavigation(
       const isPrimaryCell = cellX === baseCellX && cellZ === baseCellZ;
       const center = vec(cellX + 0.5, feet.y, cellZ + 0.5);
       const offCenter =
-        Math.abs(feet.x - center.x) > 0.15 ||
-        Math.abs(feet.z - center.z) > 0.15;
+        Math.abs(feet.x - center.x) > MIN_SUBCELL_CENTERING_STEP ||
+        Math.abs(feet.z - center.z) > MIN_SUBCELL_CENTERING_STEP;
       if (!offCenter) continue;
       const cellKey = `${cellX},${cellY},${cellZ}`;
       if (state.centeredCells.has(cellKey)) continue;

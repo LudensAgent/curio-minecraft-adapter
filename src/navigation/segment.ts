@@ -16,6 +16,7 @@ import {
   MAX_WALK_STEP_HEIGHT,
   FEET_CELL_SURFACE_TOLERANCE,
   MIN_JUMP_DISTANCE,
+  MIN_SUBCELL_CENTERING_STEP,
 } from "./coordinates.ts";
 import type {
   MinecraftCompassDirection,
@@ -82,7 +83,7 @@ export function isSubCellCenteringWalk(transition: MinecraftRouteTransition): bo
     Math.abs(transition.to.y - transition.from.y) > 1e-6 ||
     !isCellCenteredHorizontal(transition.to)) return false;
   const length = horizontalDistance(transition.from, transition.to);
-  return length >= 0.05 - 1e-9 && length <= 0.85;
+  return length >= MIN_SUBCELL_CENTERING_STEP - 1e-9 && length <= 0.85;
 }
 
 /**
@@ -132,8 +133,11 @@ function stepLength(dx: number, dz: number): number {
   return Math.hypot(dx, dz);
 }
 
-export function isWalkWaypointDistance(length: number): boolean {
-  return length >= 0.05 && length <= 2;
+export function isWalkWaypointDistance(
+  length: number,
+  minimum = MIN_SUBCELL_CENTERING_STEP
+): boolean {
+  return length >= minimum && length <= 2;
 }
 
 /**

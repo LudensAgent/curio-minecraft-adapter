@@ -25,7 +25,7 @@ import {
 } from "curio-minecraft-3d-memory";
 
 import { FLUID_BLOCKS } from "../capabilities/observe.ts";
-import { FEET_CELL_SURFACE_TOLERANCE, MAX_WALK_STEP_HEIGHT, MAX_WALK_SURFACE_DELTA, TARGET_SURFACE_Y_RANGE } from "../navigation/coordinates.ts";
+import { FEET_CELL_SURFACE_TOLERANCE, MAX_WALK_STEP_HEIGHT, MAX_WALK_SURFACE_DELTA, MIN_SUBCELL_CENTERING_STEP, TARGET_SURFACE_Y_RANGE } from "../navigation/coordinates.ts";
 import {
   prepareSections,
   releaseLeases,
@@ -1583,7 +1583,7 @@ export async function searchRouteCandidate(
     if (
       canCalibrate && canStartPreflight() && (!localExact || exactCell) &&
       !(arrival.kind === "exact" && !exactCell && awayFromCenter(target, 1e-6)) &&
-      awayFromCenter(bodyFeet, 0.05) &&
+      awayFromCenter(bodyFeet, MIN_SUBCELL_CENTERING_STEP) &&
       (request.allowed === undefined || request.allowed.includes("walk")) &&
       (budget.maxRoutePoints ?? 2048) > 1 &&
       insideCorridor(bodyFeet) && withinElevation(bodyFeet)
@@ -1726,9 +1726,11 @@ export async function searchRouteCandidate(
       preflightSurfaceReads += uniqueCells.size - readsBefore;
       return canContinue() ? standable : undefined;
     };
-    // Keep the measured lattice for shallow routes that already pass.
-    const rawFirst = Math.abs(target.y - bodyFeet.y) < 4 &&
-      (exactCell || arrival.coordinates === "cell" || (corridor !== undefined && request.goalMetric === "horizontal"));
+    // Keep the measured lattice for shallow routes that already pass. A short
+    // correction is also a fallback on elevation and near-target searches.
+    const rawFirst = (calibration !== undefined && !awayFromCenter(bodyFeet, 0.05)) ||
+      (Math.abs(target.y - bodyFeet.y) < 4 &&
+        (exactCell || arrival.coordinates === "cell" || (corridor !== undefined && request.goalMetric === "horizontal")));
     const primary = rawFirst ? undefined : calibration;
     const alternative = rawFirst ? calibration : undefined;
     const primaryStart = primary?.to ?? bodyFeet;

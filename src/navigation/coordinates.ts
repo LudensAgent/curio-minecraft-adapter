@@ -67,6 +67,9 @@ export function isIntegralDelta(value: number): boolean {
   return Math.abs(value - Math.round(value)) <= 1e-6;
 }
 
+// A centered 0.6-block-wide body has 0.0125 blocks of clearance from an open door leaf.
+export const MIN_SUBCELL_CENTERING_STEP = 0.01;
+
 /** Adapter capability limit for same-axis jumps. */
 export const MIN_JUMP_DISTANCE = 1;
 export const MAX_JUMP_DISTANCE = 2;

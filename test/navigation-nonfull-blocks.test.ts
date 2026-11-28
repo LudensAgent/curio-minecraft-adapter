@@ -109,18 +109,25 @@ test("travel resolves exact and near targets to observed partial-block surfaces"
 });
 
 test("flat-ground calibration centers the route through a one-wide door", async (t) => {
+  const stances = [
+    { floor: "grass_block", x: 77.82, z: -234.4, facing: "south", hinge: "left" },
+    { floor: "farmland", x: 77.82, z: -234.4, facing: "south", hinge: "left" },
+    { floor: "grass_block", x: 77.47, z: -234.5, facing: "north", hinge: "left" },
+    { floor: "grass_block", x: 77.53, z: -234.5, facing: "north", hinge: "right" },
+  ];
   for (const open of ["true", "false"] as const) {
-    for (const floor of ["grass_block", "farmland"] as const) {
-      await t.test(`${open === "true" ? "open" : "closed"} door from ${floor}`, async (t) => {
+    for (const { floor, x, z, facing, hinge } of stances) {
+      await t.test(`${open === "true" ? "open" : "closed"} ${hinge}-hinge door from ${floor} at x=${x}`, async (t) => {
         const y = floor === "farmland" ? 66.9375 : 67;
-        const start = point(77.82, y, -234.4);
+        const start = point(x, y, z);
         const blocks = [
-          blockStateObservation(point(77, 67, -236), "oak_door", { open, facing: "south", hinge: "left", half: "lower" }),
-          blockStateObservation(point(77, 68, -236), "oak_door", { open, facing: "south", hinge: "left", half: "upper" }),
+          blockStateObservation(point(77, 67, -236), "oak_door", { open, facing, hinge, half: "lower" }),
+          blockStateObservation(point(77, 68, -236), "oak_door", { open, facing, hinge, half: "upper" }),
         ];
         for (let z = -240; z <= -232; z++) {
           for (const x of [75, 76, 77, 78, 79]) {
-            if (x === 77 || (x === 78 && z >= -235)) {
+            if ((x === 77 && (facing === "south" || (z > -240 && z < -232))) ||
+              (facing === "south" && x === 78 && z >= -235)) {
               blocks.push(blockStateObservation(point(x, 66, z), floor));
               continue;
             }
@@ -130,20 +137,31 @@ test("flat-ground calibration centers the route through a one-wide door", async 
         const { navigation, harness } = await terrain(t, start, blocks,
           { minX: 75, maxX: 79, minZ: -240, maxZ: -232, floorY: 66 });
         const target = point(77, 67, -238);
-        const search = await harness.memory.searchRouteCandidate({
-          dim: NAVIGATION_DIM, target: point(77.82, 67, -237.4),
+        const request = {
+          dim: NAVIGATION_DIM, target: point(x, 67, z - 3),
           body: { ...NAVIGATION_BODY, feet: start },
           rules: harness.rules, arrival: { kind: "exact", coordinates: "cell" },
-          allowed: ["walk"], calibrate: true, clock: () => NAVIGATION_NOW,
-        });
+          allowed: ["walk"], clock: () => NAVIGATION_NOW,
+        } as const;
+        if (open === "true" && facing === "north") {
+          const raw = await harness.memory.searchRouteCandidate(request);
+          assert.equal(raw.status, "NO_PATH_IN_MEMORY", raw.reason);
+        }
+        const search = await harness.memory.searchRouteCandidate({ ...request, calibrate: true });
         assert.equal(search.status === "FOUND", open === "true", search.reason);
+        if (open === "false" && facing === "north") assert.equal(search.status, "NO_PATH_IN_MEMORY", search.reason);
         if (open === "true") assert.deepEqual(search.transitions[0]?.to, point(77.5, y, -234.5));
         const result = await navigation.travelTo({
           delegationId: "door", target: { kind: "cell", position: target },
           arrival: { kind: "exact" }, allowedModes: ["walk"],
         });
-        assert.equal(result.status === "ARRIVED", open === "true", result.summary);
-        if (open === "true") assert.deepEqual(result.lastPosition, point(77.5, y, -237.5));
+        if (open === "true") {
+          assert.equal(result.status, "ARRIVED", result.summary);
+          assert.deepEqual(result.lastPosition, point(77.5, y, -237.5));
+        } else {
+          assert.equal(result.status === "ARRIVED", false, result.summary);
+          if (facing === "north") assert.equal(result.status, "NO_PATH", result.summary);
+        }
       });
     }
   }
