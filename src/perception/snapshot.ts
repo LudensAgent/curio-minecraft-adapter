@@ -22,6 +22,7 @@ import {
   isTallBarrierBlock,
   readOpenBlockState,
 } from "./blocks.ts";
+import { formatLeashHolderTarget } from "./leash.ts";
 
 export interface MinecraftVec3 {
   readonly x: number;
@@ -905,9 +906,10 @@ function trackedEntityOf(entities: unknown, id: number): Record<string, unknown>
 }
 
 function leashHolderLabel(holderEntityId: number, selfEntityId: number | null, botEntities: unknown): string {
-  if (selfEntityId !== null && holderEntityId === selfEntityId) return "self";
-  const name = trackedEntityOf(botEntities, holderEntityId)?.name;
-  return name === "leash_knot" || name === "leash_hitch" ? "fence" : `entity#${holderEntityId}`;
+  return formatLeashHolderTarget(holderEntityId, selfEntityId, (id) => {
+    const found = trackedEntityOf(botEntities, id);
+    return typeof found?.name === "string" ? { name: found.name } : null;
+  });
 }
 
 function selfStatusSummaryObservation(

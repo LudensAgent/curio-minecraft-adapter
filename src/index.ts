@@ -1930,6 +1930,7 @@ export function createMinecraftAdapter(
       configuredGameVersion: settings.version,
       selfEntityId: null,
       ...(bot === null ? {} : { shieldBlocking: actionRuntime.port.blocking ?? null }),
+      ...(bot === null ? {} : { leashHolders: leashTracker.snapshot() }),
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),
     };

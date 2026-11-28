@@ -35,6 +35,7 @@ import {
   type MinecraftActionExecution,
   type MinecraftActionOutcome,
 } from "./execution.ts";
+import { observeEntityInteractionLeash } from "./leash.ts";
 import {
   AIR_BLOCKS,
   blockIsDiggable,
@@ -5429,10 +5430,13 @@ export async function executeInteract(
       request.inventorySlot,
       undefined,
       isHandAgnosticInteractBlock(name)
-        ? (heldItemName) =>
-            heldItemName !== null
-              ? `interacting with ${name} does not require an empty hand; pass item="${heldItemName}" instead of emptyHand=true to activate it while keeping your held item`
-              : undefined
+        ? (heldItemName) => {
+            if (heldItemName === null) return undefined;
+            if (Object.hasOwn(FLUID_POUR_BUCKETS, heldItemName) || FARMLAND_CROP_ITEMS.has(heldItemName)) {
+              return `held ${heldItemName} cannot activate ${name} safely; free a slot or equip a non-fluid, non-seed item to interact with ${name}`;
+            }
+            return `interacting with ${name} does not require an empty hand; pass item="${heldItemName}" instead of emptyHand=true to activate it while keeping your held item`;
+          }
         : undefined
     );
     if (prepared.kind === "outcome") return prepared.outcome;
@@ -5689,6 +5693,7 @@ export async function executeInteract(
   let windowClosed = false;
   let merchantOffers: readonly MinecraftObservedMerchantOffer[] | null = null;
   const offerObserver = observeEntityInteractionOffers(execution);
+  const leashObserver = observeEntityInteractionLeash(execution, entityId);
   try {
     try {
       execution.checkContext();
@@ -5708,6 +5713,7 @@ export async function executeInteract(
       await waitForCondition(
         execution,
         () => {
+          if (leashObserver.readChange() !== null) return true;
           const currentWindow = bot.currentWindow ?? null;
           if (currentWindow !== null && currentWindow !== beforeWindow) {
             return true;
@@ -5759,18 +5765,35 @@ export async function executeInteract(
       }
     }
   } finally {
+    leashObserver.dispose();
     offerObserver.dispose();
   }
+  const leashChange = leashObserver.readChange();
   const afterItems = countSignature(bot);
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
   const inventoryChanged =
     prepared.resourceBefore !== null &&
     afterItems !== null &&
     inventorySignature(afterItems) !== inventorySignature(prepared.resourceBefore);
-  const changed = inventoryChanged || windowOpened;
+  const leashChanged = leashChange !== null;
+  const changed = inventoryChanged || windowOpened || leashChanged;
   const stillPresent = findEntity(bot, entityId);
   const observedEffects = Object.freeze([
     observedBefore,
+    ...(leashChange !== null
+      ? [
+          Object.freeze({
+            kind: "entity.leash",
+            target: `entity:${entityId}`,
+            observed:
+              leashChange.kind === "attached"
+                ? Object.freeze({ leashed: true, holderEntityId: leashChange.holderEntityId, leashedTo: leashChange.leashedTo })
+                : Object.freeze({ leashed: false, holderEntityId: null }),
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]
+      : []),
     ...(stillPresent === null
       ? [
           Object.freeze({
@@ -5816,7 +5839,7 @@ export async function executeInteract(
         ]
       : []),
   ]);
-  const effectsKnown = windowOpened || (prepared.resourceBefore !== null && afterItems !== null);
+  const effectsKnown = windowOpened || leashChanged || (prepared.resourceBefore !== null && afterItems !== null);
   const status = !effectsKnown
     ? "unknown"
     : changed
@@ -5858,7 +5881,7 @@ export async function executeInteract(
     observedEffects,
     effectsKnown,
     attribution:
-      windowOpened && !inventoryChanged
+      (windowOpened && !inventoryChanged) || leashChanged
         ? "exact_target_effect"
         : inventoryChanged
           ? "observed_but_unattributed"
@@ -5868,15 +5891,20 @@ export async function executeInteract(
       `readback:${execution.actionId}:entity_before`,
       `readback:${execution.actionId}:inventory_after`,
       ...(windowOpened ? [`readback:${execution.actionId}:window_after`] : []),
+      ...(leashChanged ? [`readback:${execution.actionId}:leash_after`] : []),
     ]),
     resourceChanges,
     summary: windowOpened
       ? `interact opened ${openedWindowType ?? "entity"} window on entity ${entityId} ${
           windowClosed ? "and closed it" : "(window remains open)"
         }${merchantSummary}`
-      : inventoryChanged
-        ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}`
-        : `interact returned without an observed effect on entity ${entityId}${noMerchantWindow}`,
+      : leashChange?.kind === "attached"
+        ? `interact attached ${request.item ?? "lead"} to ${currentName ?? "entity"} (entity ${entityId}; leashed_to=${leashChange.leashedTo})`
+        : leashChange?.kind === "detached"
+          ? `interact detached lead from ${currentName ?? "entity"} (entity ${entityId}; unleashed)`
+          : inventoryChanged
+            ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}`
+            : `interact returned without an observed effect on entity ${entityId}${noMerchantWindow}`,
   });
 }
 
