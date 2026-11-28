@@ -1658,11 +1658,43 @@ interface CollectedEntities {
   readonly complete: boolean;
 }
 
+function sanitizePlayerUsername(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = Array.from(
+    raw
+      .replace(/\u00a7.|\u00a7/gu, "")
+      .replace(/[\t\n\v\f\r]+/g, " ")
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+  )
+    .slice(0, 48)
+    .join("")
+    .trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function spectatorNamesOf(rawPlayers: unknown): ReadonlySet<string> {
+  if (!isRecord(rawPlayers)) return new Set();
+  const names = new Set<string>();
+  for (const [key, rawEntry] of Object.entries(rawPlayers)) {
+    if (!isRecord(rawEntry) || rawEntry.gamemode !== 3) continue;
+    const candidate = sanitizePlayerUsername(
+      typeof rawEntry.username === "string" && rawEntry.username.trim().length > 0
+        ? rawEntry.username
+        : key
+    );
+    if (candidate !== null) names.add(candidate.toLowerCase());
+  }
+  return names;
+}
+
 function collectEntities(
   raw: unknown,
   selfPosition: MinecraftVec3 | null,
   selfEntityId: number | null,
-  radius: number
+  radius: number,
+  rawPlayers?: unknown
 ): CollectedEntities {
   if (!isRecord(raw)) return { samples: [], complete: false };
   const entries = Object.values(raw);
@@ -1671,6 +1703,7 @@ function collectEntities(
     // still a readable "no entities" fact; a non-empty one is incomplete.
     return { samples: [], complete: entries.length === 0 };
   }
+  const spectators = spectatorNamesOf(rawPlayers);
   const samples: EntitySample[] = [];
   const seen = new Set<number>();
   let skipped = 0;
@@ -1688,6 +1721,11 @@ function collectEntities(
     // produce two assertions with the same key.
     if (seen.has(id)) continue;
     if (selfEntityId !== null && id === selfEntityId) continue;
+    if (value.gamemode === 3) continue;
+    const playerUsername = sanitizePlayerUsername(value.username);
+    if (playerUsername !== null && spectators.has(playerUsername.toLowerCase())) {
+      continue;
+    }
     const position = vec3OrNull(value.position);
     if (position === null) {
       skipped += 1;
@@ -2693,7 +2731,13 @@ export function captureMinecraftSnapshot(
     const holderId = leashHolders?.get(id);
     return holderId === undefined ? null : leashHolderLabel(holderId, selfEntityId, bot.entities);
   };
-  const entities = collectEntities(bot.entities, position, selfEntityId, radius);
+  const entities = collectEntities(
+    bot.entities,
+    position,
+    selfEntityId,
+    radius,
+    (bot as { readonly players?: unknown }).players
+  );
   const vehicleId =
     isRecord(bot.vehicle) && isFiniteNumber(bot.vehicle.id)
       ? Math.trunc(bot.vehicle.id)
@@ -2742,12 +2786,16 @@ export function captureMinecraftSnapshot(
     const MAX_NEARBY_SUMMARY = 6;
     const nearbyParts = samples.slice(0, MAX_NEARBY_SUMMARY).map((sample) => {
       const dropped = droppedItemOf(sample.entity);
-      const label =
+      const baseLabel =
         dropped !== null
           ? `item:${dropped.name}x${dropped.count}`
           : (nonEmptyStringOrNull(sample.entity.name) ??
             nonEmptyStringOrNull(sample.entity.type) ??
             "entity");
+      const peerName =
+        dropped === null ? sanitizePlayerUsername(sample.entity.username) : null;
+      const label =
+        peerName !== null ? `${baseLabel}(${peerName})` : baseLabel;
       const rel =
         position === null ? "" : relativeBearingTag(position, sample.position);
       const leashedTo = leashedToOf(sample.id);

@@ -47,6 +47,7 @@ export interface MinecraftEntityFact {
   readonly entityId: string;
   readonly name: string | null;
   readonly type: string | null;
+  readonly username?: string | null;
   readonly position: MinecraftVec3 | null;
   readonly distance: number | null;
 }
@@ -211,6 +212,7 @@ function isFiniteVec3(value: unknown): value is MinecraftVec3 {
 function isEntityFact(value: unknown): value is MinecraftEntityFact {
   if (!isRecord(value) || typeof value.entityId !== "string") return false;
   if (!isNullableString(value.name) || !isNullableString(value.type)) return false;
+  if (value.username !== undefined && !isNullableString(value.username)) return false;
   if (!isNullableFinite(value.distance)) return false;
   if (value.position === null) return true;
   return isFiniteVec3(value.position);
@@ -321,7 +323,10 @@ export function isMinecraftRawEvent(
 }
 
 function entityLabel(entity: MinecraftEntityFact): string {
-  return entity.name ?? entity.type ?? `entity ${entity.entityId}`;
+  const base = entity.name ?? entity.type ?? `entity ${entity.entityId}`;
+  return typeof entity.username === "string" && entity.username.length > 0
+    ? `${base} (${entity.username})`
+    : base;
 }
 
 const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object.freeze({
@@ -844,10 +849,26 @@ export function minecraftEntityFact(
           (position.z - selfPosition.z) ** 2
         )
       : null;
+  const usernameRaw = stringOrNull(entity.username);
+  const username =
+    usernameRaw === null
+      ? null
+      : Array.from(
+          usernameRaw
+            .replace(/\u00a7.|\u00a7/gu, "")
+            .replace(/[\t\n\v\f\r]+/g, " ")
+            .replace(/[\u0000-\u001f\u007f]/g, "")
+            .replace(/\s+/g, " ")
+            .trim()
+        )
+          .slice(0, 48)
+          .join("")
+          .trim();
   return {
     entityId: String(id),
     name: stringOrNull(entity.name),
     type: stringOrNull(entity.type),
+    ...(username !== null && username.length > 0 ? { username } : {}),
     position,
     distance,
   };

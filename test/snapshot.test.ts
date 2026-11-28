@@ -520,8 +520,15 @@ test("captureSnapshot emits bounded inventory.summary and nearby.summary aggrega
       eyeHeight: 1.62,
     },
     inventory: { slots },
+    players: {
+      Decision01: { username: "Decision01", gamemode: 3 },
+      chatGPT: { username: "chatGPT", gamemode: 0 },
+    },
     entities: {
       1: { id: 1, name: "player", type: "player", position: { x: 10, y: 64, z: 20 } },
+      2: { id: 2, name: "player", type: "player", username: "Decision01", position: { x: 10.5, y: 64, z: 20 } },
+      3: { id: 3, name: "player", type: "player", username: "§bchatGPT§r", position: { x: 12, y: 64, z: 20 } },
+      4: { id: 4, name: "player", type: "player", username: "GhostCam", gamemode: 3, position: { x: 10.5, y: 64, z: 20 } },
       42: {
         id: 42,
         name: "item",
@@ -549,7 +556,7 @@ test("captureSnapshot emits bounded inventory.summary and nearby.summary aggrega
   assert.equal(nearbySummary?.status, "observed");
   assert.deepEqual(nearbySummary?.value, {
     type: "string",
-    value: "item:oak_planksx4 id=42 @(11,64,20) 1.0m E; cow id=99 @(13,64,20) 3.0m E",
+    value: "item:oak_planksx4 id=42 @(11,64,20) 1.0m E; player(chatGPT) id=3 @(12,64,20) 2.0m E; cow id=99 @(13,64,20) 3.0m E",
   });
 
   const closing = adapter.shutdown();

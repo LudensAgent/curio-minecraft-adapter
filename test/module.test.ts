@@ -282,13 +282,22 @@ test("Run observations report online peers and the public chat capability", asyn
   await initialized;
 
   const summaryPrefix = "Online players on server";
-  const chatHint = "(public chat available via chat.send)";
+  const chatHint = '(public chat via skill__execute or skill__queue_next: chat.send({ message: "<text>" }))';
   for (const { label, players, summary } of [
     { label: "unavailable", players: undefined, summary: null },
     { label: "solo", players: { Ludens: {}, ludens: {} }, summary: null },
     {
-      label: "one peer",
-      players: { ludens: {}, Alex: { displayName: "\u00a7aOther" } },
+      label: "solo when only spectator observer is present",
+      players: { ludens: {}, Decision01: { username: "Decision01", gamemode: 3 } },
+      summary: null,
+    },
+    {
+      label: "one peer excluding spectator",
+      players: {
+        ludens: {},
+        Decision01: { username: "Decision01", gamemode: 3 },
+        Alex: { displayName: "\u00a7aOther", gamemode: 0 },
+      },
       summary: `${summaryPrefix} (1, excluding self): Alex ${chatHint}`,
     },
     {

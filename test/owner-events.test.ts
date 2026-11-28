@@ -107,6 +107,7 @@ test("the owner samples a read-only roster from the ready connection", async (t)
         duplicate: { username: "bob" },
         self: { username: " \u00a7aACTUALLUDENS " },
         Chloe: { username: " ", displayName: "Other" },
+        spectator: { username: "Decision01", gamemode: 3 },
         alpha: { username: " \u00a7aAl\u0000p\u0003ha\r\n\t \u00a0Beta\u007f\u00a7 " },
         empty: { username: "\u00a7a\u0000\u007f\u00a7" },
       },
@@ -321,8 +322,23 @@ test("entity and hurt facts are bounded, self-excluding and radius-scoped", asyn
   Object.assign(bot, {
     entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
     entities: {},
+    players: { Decision01: { username: "Decision01", gamemode: 3 } },
   });
 
+  bot.emit("entitySpawn", {
+    id: 5,
+    name: "player",
+    type: "player",
+    username: "Decision01",
+    position: { x: 2.5, y: 64, z: 0.5 },
+  });
+  bot.emit("entitySpawn", {
+    id: 6,
+    name: "player",
+    type: "player",
+    username: "§achatGPT§r",
+    position: { x: 2.5, y: 64, z: 0.5 },
+  });
   bot.emit("entitySpawn", {
     id: 7,
     name: "zombie",
@@ -398,16 +414,26 @@ test("entity and hurt facts are bounded, self-excluding and radius-scoped", asyn
     [
       "connection.spawned",
       "entity.spawned",
+      "entity.spawned",
       "entity.removed",
       "player.hurt",
       "player.health_changed",
     ]
   );
-  const appeared = source.events[1]?.facts;
+  const peerSpawned = source.events[1]!;
+  assert.equal(
+    peerSpawned.facts.type === "entity.spawned" && peerSpawned.facts.entity.username,
+    "chatGPT"
+  );
+  const normalizer = adapter.createEventNormalizer("session-peer");
+  const normalizedPeer = normalizer.normalize(peerSpawned);
+  assert.ok(normalizedPeer && !Array.isArray(normalizedPeer));
+  assert.equal(normalizedPeer.summary, "player (chatGPT) appeared 2.0 blocks away");
+  const appeared = source.events[2]?.facts;
   assert.equal(appeared.type, "entity.spawned");
   assert.equal(appeared.type === "entity.spawned" && appeared.entity.entityId, "7");
   assert.equal(appeared.type === "entity.spawned" && appeared.entity.distance, 3);
-  const hurt = source.events[3]?.facts;
+  const hurt = source.events[4]?.facts;
   assert.equal(hurt.type, "player.hurt");
   assert.equal(hurt.type === "player.hurt" && hurt.sourceName, "zombie");
   assert.equal(hurt.type === "player.hurt" && hurt.health, 16);

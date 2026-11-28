@@ -2666,7 +2666,7 @@ class Host implements MinecraftAdapterHost {
       observations.push(
         Object.freeze({
           id: `minecraft:online_players:${onlinePlayers.observedAt}`,
-          summary: `Online players on server (${onlinePlayers.totalOtherCount}, excluding self): ${onlinePlayers.otherPlayers.join(", ")}${moreSuffix} (public chat available via chat.send)`,
+          summary: `Online players on server (${onlinePlayers.totalOtherCount}, excluding self): ${onlinePlayers.otherPlayers.join(", ")}${moreSuffix} (public chat via skill__execute or skill__queue_next: chat.send({ message: "<text>" }))`,
           observedAt: onlinePlayers.observedAt,
           source: MINECRAFT_ADAPTER_ID,
         })

@@ -839,7 +839,31 @@ function creeperFuseStateOf(entity: unknown): number | null {
   return finiteOrNull(metadata[CREEPER_FUSE_METADATA_INDEX]);
 }
 
-/** Bounded entity fact for events; excludes self, objects and distant entities. */
+function isSpectatorEntity(
+  bot: MinecraftSnapshotBotView,
+  entity: unknown
+): boolean {
+  const rec = recordOrNull(entity);
+  if (rec === null) return false;
+  if (rec.gamemode === 3) return true;
+  const username = isNonEmptyString(rec.username)
+    ? sanitizeMinecraftText(rec.username, 48).toLowerCase()
+    : null;
+  if (username === null || username.length === 0) return false;
+  const players = recordOrNull((bot as { readonly players?: unknown }).players);
+  if (players === null) return false;
+  for (const [key, rawEntry] of Object.entries(players)) {
+    const entry = recordOrNull(rawEntry);
+    if (entry?.gamemode !== 3) continue;
+    const rawName = isNonEmptyString(entry.username) ? entry.username : key;
+    if (sanitizeMinecraftText(rawName, 48).toLowerCase() === username) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Bounded entity fact for events; excludes self, spectators, objects and distant entities. */
 function eventEntityFact(
   bot: MinecraftSnapshotBotView,
   entity: unknown,
@@ -849,6 +873,7 @@ function eventEntityFact(
   if (fact === null) return null;
   const selfId = selfEntityIdOf(bot);
   if (selfId !== null && fact.entityId === String(selfId)) return null;
+  if (isSpectatorEntity(bot, entity)) return null;
   if (
     fact.type === "object" ||
     fact.name === "item" ||
@@ -2541,7 +2566,9 @@ export function createMinecraftAdapter(
     ).toLowerCase();
     const names = new Map<string, string>();
     for (const [key, rawEntry] of Object.entries(players)) {
-      const entryUsername = recordOrNull(rawEntry)?.username;
+      const entry = recordOrNull(rawEntry);
+      if (entry?.gamemode === 3) continue;
+      const entryUsername = entry?.username;
       const rawName = isNonEmptyString(entryUsername) ? entryUsername : key;
       const name = sanitizeMinecraftText(rawName, 48);
       const lower = name.toLowerCase();
