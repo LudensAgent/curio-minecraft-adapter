@@ -1212,3 +1212,62 @@ test("INC-047: host enriches player.hurt, player.health_changed, and player.deat
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("host deduplicates periodic checkpoint error logs and still logs close checkpoint failures", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-checkpoint-errors-"));
+  const transport = createActionTransport({
+    blocks: [
+      block("stone", { x: 0, y: 39, z: 0 }),
+      block("air", { x: 0, y: 40, z: 0 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 41, z: 0 }, { boundingBox: "empty", diggable: false }),
+    ],
+    position: { x: 0.5, y: 40, z: 0.5 },
+  });
+  const loggedErrors: string[] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args.map(String).join(" "));
+  };
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | null = null;
+  let manager: ReturnType<typeof createLeaseManager> | null = null;
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatialCheckpointIntervalMs: 25,
+      spatialSnapshotLimits: { maxBytes: 128 },
+    });
+    const host = await module.createHost(await moduleHostInput(directory, transport));
+    manager = createLeaseManager(host);
+    lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the first bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    await waitFor(
+      () => loggedErrors.some((line) => line.startsWith("[minecraft-spatial] periodic checkpoint failed:")),
+      "periodic checkpoint error logged"
+    );
+    // Let at least two more timer intervals elapse; identical periodic errors must stay deduplicated.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const periodicLogs = loggedErrors.filter((line) =>
+      line.startsWith("[minecraft-spatial] periodic checkpoint failed:")
+    );
+    assert.equal(periodicLogs.length, 1, JSON.stringify(loggedErrors));
+
+    await lease.gameAdapterPort.shutdown?.();
+    lease = null;
+    await manager.close();
+    manager = null;
+
+    const closeLogs = loggedErrors.filter((line) =>
+      line.startsWith("[minecraft-spatial] close checkpoint failed:")
+    );
+    assert.equal(closeLogs.length, 1, JSON.stringify(loggedErrors));
+  } finally {
+    console.error = originalConsoleError;
+    await lease?.gameAdapterPort.shutdown?.();
+    await manager?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

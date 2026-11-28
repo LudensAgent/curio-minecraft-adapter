@@ -23,6 +23,7 @@ import {
   openSpatialSession,
   WorkingSetManager,
   type CloseResult,
+  type SnapshotLimits,
   type SpatialCheckpointResult,
   type SpatialSession,
 } from "curio-minecraft-3d-memory/storage/sqlite";
@@ -564,8 +565,36 @@ function capabilitiesFor(): SpatialSpaceDescription["capabilities"] {
   ]);
 }
 
+export const DEFAULT_SPATIAL_SNAPSHOT_LIMITS: Required<SnapshotLimits> = Object.freeze({
+  maxVoxelSections: 320_000,
+  maxObservedCells: 32_000_000,
+  maxPaletteEntries: 6_400_000,
+  maxBytes: 2 * 1024 * 1024 * 1024,
+  maxFacts: 500_000,
+  maxFactBytes: 128 * 1024 * 1024,
+});
+
+const DEFAULT_SPATIAL_VOXEL_BATCH_MAX_BYTES = 64 * 1024 * 1024;
+
+function resolveSpatialSnapshotLimits(
+  overrides: SnapshotLimits | undefined
+): Required<SnapshotLimits> {
+  return {
+    maxVoxelSections:
+      overrides?.maxVoxelSections ?? DEFAULT_SPATIAL_SNAPSHOT_LIMITS.maxVoxelSections,
+    maxObservedCells:
+      overrides?.maxObservedCells ?? DEFAULT_SPATIAL_SNAPSHOT_LIMITS.maxObservedCells,
+    maxPaletteEntries:
+      overrides?.maxPaletteEntries ?? DEFAULT_SPATIAL_SNAPSHOT_LIMITS.maxPaletteEntries,
+    maxBytes: overrides?.maxBytes ?? DEFAULT_SPATIAL_SNAPSHOT_LIMITS.maxBytes,
+    maxFacts: overrides?.maxFacts ?? DEFAULT_SPATIAL_SNAPSHOT_LIMITS.maxFacts,
+    maxFactBytes: overrides?.maxFactBytes ?? DEFAULT_SPATIAL_SNAPSHOT_LIMITS.maxFactBytes,
+  };
+}
+
 export interface CreateMinecraftSpatialMemoryOptions extends MinecraftSpatialMemoryConfig {
   readonly readFootprints?: () => readonly MinecraftFootprintFact[];
+  readonly snapshotLimits?: SnapshotLimits;
 }
 
 /**
@@ -2499,12 +2528,19 @@ export function createMinecraftSpatialMemory(
       assertSupportedRuntime();
       let opened: SpatialSession | null = null;
       try {
+        const snapshotLimits = resolveSpatialSnapshotLimits(config.snapshotLimits);
+        const voxelBatchMaxBytes = Math.min(
+          DEFAULT_SPATIAL_VOXEL_BATCH_MAX_BYTES,
+          snapshotLimits.maxBytes
+        );
         opened = await openSpatialSession({
           databasePath: resolved.databasePath,
           worldId: resolved.backendWorldId,
           gameVersion: resolved.gameVersion,
           voxelLoading: "manual",
           timeoutMs: resolved.timeoutMs,
+          snapshotLimits,
+          voxelBatchMaxBytes,
           ...(resolved.residency === undefined
             ? {}
             : { residencyLimits: resolved.residency }),

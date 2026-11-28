@@ -450,3 +450,117 @@ test("concurrent checkpoint, route search, section preparation, and window reads
     await first.dispose();
   }
 });
+
+test("default 2 GiB snapshot budget reopens and checkpoints databases past the 64 MiB ceiling", async () => {
+  const first = await createSpatialHarness();
+  const databasePath = first.databasePath;
+  let reopened: MinecraftSpatialMemory | null = null;
+  try {
+    await first.memory.initialize();
+    const seeded = await first.memory.ingestSnapshot(snapshotOf(observations()));
+    assert.equal(seeded.ok, true);
+    await first.memory.checkpoint();
+    await first.memory.close();
+
+    // Seed committed section rows totaling > 64 MiB (67,108,864 bytes) to match
+    // long-running live worlds while keeping valid v2 section payloads.
+    const database = new Database(databasePath);
+    try {
+      const sample = database
+        .prepare("SELECT world_id, payload, observed_cells, palette_entries, revision, game_version FROM spatial_sections LIMIT 1")
+        .get() as {
+          world_id: string;
+          payload: string;
+          observed_cells: number;
+          palette_entries: number;
+          revision: number;
+          game_version: string;
+        };
+      const base = JSON.parse(sample.payload) as Record<string, unknown>;
+      const fillerState = `stone[note=${"x".repeat(65_536)}]`;
+      const palette = [...(base["palette"] as string[]), fillerState];
+      const bits = Math.ceil(Math.log2(palette.length));
+      const cells = Buffer.alloc(Math.ceil((4096 * bits) / 8), 0).toString("base64");
+      const insert = database.prepare(
+        "INSERT INTO spatial_sections (world_id, seq, id, payload, observed_cells, palette_entries, revision, dimension, cx, cz, sy, game_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      );
+      const tx = database.transaction(() => {
+        for (let i = 1; i <= 980; i += 1) {
+          const cx = -200 - i;
+          const cz = -200;
+          const sy = 4;
+          const payload = JSON.stringify({
+            ...base,
+            cx,
+            cz,
+            sy,
+            palette,
+            bits,
+            cells,
+          });
+          insert.run(
+            sample.world_id,
+            100 + i,
+            JSON.stringify(["overworld", cx, cz, sy]),
+            payload,
+            sample.observed_cells,
+            palette.length,
+            sample.revision,
+            "overworld",
+            cx,
+            cz,
+            sy,
+            sample.game_version
+          );
+        }
+      });
+      tx();
+      const bytesRow = database
+        .prepare("SELECT SUM(octet_length(payload)) AS totalBytes FROM spatial_sections WHERE world_id = ?")
+        .get(sample.world_id) as { totalBytes: number };
+      assert.ok(bytesRow.totalBytes > 64 * 1024 * 1024, `expected > 64 MiB, got ${bytesRow.totalBytes}`);
+    } finally {
+      database.close();
+    }
+
+    reopened = createMinecraftSpatialMemory({
+      databasePath,
+      sourceEpoch: EPOCH + 1,
+      sessionId: SESSION_ID,
+      world: {
+        worldId: WORLD_ID,
+        generation: GENERATION,
+        adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+      },
+    });
+    await reopened.initialize();
+    const underground = await reopened.ingestSnapshot(
+      snapshotOf(
+        [
+          blockObservation({ x: 102, y: -59, z: -205 }, "deepslate", {
+            observedAt: BASE_TIME + 90_000,
+          }),
+        ],
+        { sourceEpoch: EPOCH + 1, capturedAt: BASE_TIME + 90_000 }
+      )
+    );
+    assert.equal(underground.ok, true, JSON.stringify(underground));
+    const committed = await reopened.checkpoint();
+    assert.equal(typeof committed.checkpointId, "string");
+    await reopened.close();
+    reopened = null;
+
+    const verifyDb = new Database(databasePath, { readonly: true });
+    try {
+      const added = verifyDb
+        .prepare("SELECT observed_cells FROM spatial_sections WHERE dimension = 'overworld' AND cx = 6 AND cz = -13 AND sy = -4")
+        .get() as { observed_cells: number } | undefined;
+      assert.equal(added?.observed_cells, 1);
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
+    if (reopened !== null) await reopened.close();
+    await first.dispose();
+  }
+});

@@ -28,6 +28,7 @@ import type {
 import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
 import type {
   CloseResult,
+  SnapshotLimits,
   SpatialCheckpointResult,
 } from "curio-minecraft-3d-memory/storage/sqlite";
 import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
@@ -428,6 +429,8 @@ export interface MinecraftAdapterModuleOptions {
    * pass `0` to disable periodic checkpoints.
    */
   readonly spatialCheckpointIntervalMs?: number;
+  /** Optional SQLite snapshot capacity overrides for the spatial backend. */
+  readonly spatialSnapshotLimits?: SnapshotLimits;
   /**
    * Static spatial read window for the L5 spatial resource provider. The
    * provider is configured per Session and the current L5.4 provider has no
@@ -930,6 +933,7 @@ class Host implements MinecraftAdapterHost {
   private lastVisibilityClose: CloseResult | null = null;
   private lastVisibilityError: string | null = null;
   private lastVisibilityPersistenceError: string | null = null;
+  private lastLoggedPersistenceError: string | null = null;
   private lastVisibilityContext: MinecraftVisibilityHostDiagnostics["lastContext"] =
     null;
   private visibilitySkipped = 0;
@@ -1247,6 +1251,9 @@ class Host implements MinecraftAdapterHost {
       residency: {
         maxResidentBytes: DEFAULT_SPATIAL_MAX_RESIDENT_BYTES,
       },
+      ...(this.options.spatialSnapshotLimits === undefined
+        ? {}
+        : { snapshotLimits: this.options.spatialSnapshotLimits }),
     });
   }
 
@@ -2224,6 +2231,21 @@ class Host implements MinecraftAdapterHost {
     }
   }
 
+  private recordPersistenceError(
+    stage: "periodic" | "close",
+    error: unknown
+  ): void {
+    const detail = describeVisibilityError(error);
+    if (this.visibilityOptions !== undefined) {
+      this.lastVisibilityPersistenceError = detail;
+    }
+    const logKey = `${stage}:${detail}`;
+    if (stage === "close" || this.lastLoggedPersistenceError !== logKey) {
+      this.lastLoggedPersistenceError = logKey;
+      console.error(`[minecraft-spatial] ${stage} checkpoint failed: ${detail}`);
+    }
+  }
+
   private runPeriodicSpatialCheckpoint(): Promise<void> {
     const spatial = this.spatial;
     if (
@@ -2241,14 +2263,13 @@ class Host implements MinecraftAdapterHost {
     const task = spatial
       .checkpoint()
       .then((result) => {
+        this.lastLoggedPersistenceError = null;
         if (this.visibilityOptions !== undefined) {
           this.lastVisibilityCheckpoint = result;
         }
       })
       .catch((error) => {
-        if (this.visibilityOptions !== undefined) {
-          this.lastVisibilityPersistenceError = describeVisibilityError(error);
-        }
+        this.recordPersistenceError("periodic", error);
       })
       .finally(() => {
         if (this.spatialCheckpointInFlight === task) {
@@ -2365,13 +2386,12 @@ class Host implements MinecraftAdapterHost {
     if (this.spatialReady && (visibility || spatial.readDiagnostics().pendingChanges)) {
       try {
         const checkpointed = await spatial.checkpoint();
+        this.lastLoggedPersistenceError = null;
         if (visibility) {
           this.lastVisibilityCheckpoint = checkpointed;
         }
       } catch (error) {
-        if (visibility) {
-          this.lastVisibilityPersistenceError = describeVisibilityError(error);
-        }
+        this.recordPersistenceError("close", error);
       }
     }
     try {
