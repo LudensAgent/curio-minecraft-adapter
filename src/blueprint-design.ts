@@ -25,6 +25,7 @@ interface SpatialConstructionPhase {
   readonly title: string;
   readonly cells: readonly SpatialCellCoord[];
   readonly suggestedVantage?: SpatialCellCoord;
+  readonly dependsOn?: readonly string[];
 }
 
 export interface BlueprintDesignValidationIssue {
@@ -34,11 +35,17 @@ export interface BlueprintDesignValidationIssue {
   readonly cell?: SpatialCellCoord;
 }
 
+export interface BlueprintInPlaceTransformation {
+  readonly from: readonly string[];
+  readonly to: string;
+}
+
 export interface BlueprintDesignDomainSpec {
   readonly domainId: string;
   readonly representation: string;
   readonly designPrompt: string;
   readonly nonSupportingLabels?: readonly string[];
+  readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly validateDesign?: (input: {
     readonly title: string;
     readonly cells: readonly SpatialBlueprintCell[];
@@ -99,6 +106,11 @@ function adjacentKeys({ x, y, z }: SpatialCellCoord): string[] {
   ];
 }
 
+function hydrates(water: SpatialCellCoord, farmland: SpatialCellCoord): boolean {
+  return (water.y === farmland.y || water.y === farmland.y + 1) &&
+    Math.max(Math.abs(water.x - farmland.x), Math.abs(water.z - farmland.z)) <= 4;
+}
+
 function observedGap(obs: SpatialBlueprintObservedCell | undefined, nonSupporting = NON_SUPPORTING_BLOCKS) {
   if (obs?.status === "observed" && (obs.empty || obs.actual === null || nonSupporting.has(obs.actual))) return obs;
 }
@@ -115,10 +127,12 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "Minecraft Java 1.20.1 Voxel Architecture & Terrain Rules (factual mechanics only):",
   "1. Block vocabulary: use exact lowercase Minecraft block ids (e.g., dirt, grass_block, farmland, water, lava, wheat, cobblestone, oak_planks, oak_log, oak_fence, oak_door, torch, glass, obsidian) or \"empty\" for required-empty air/clearance cells.",
   "2. Farm & Irrigation mechanics:",
-  "   - Every `farmland` cell MUST be within Chebyshev horizontal distance <= 4 (max(|dx|,|dz|) <= 4) of a `water` block at the SAME y level (or y+1), otherwise dry farmland decays back to dirt.",
+  "   - To hydrate `farmland`, provide `water` within Chebyshev horizontal distance <= 4 (max(|dx|,|dz|) <= 4) at the same y level or y+1. Unhydrated farmland (moisture=0) without crops reverts on random ticks to `dirt`.",
   "   - A single central `water` source cell at (cx, y, cz) irrigates up to a 9x9 farmland area around it; larger farms or buildings (up to 16x16x16 / 16,384 cells) are fully supported via compact box `regions[]` + point `cells[]` overrides and optional block `properties` (e.g. `facing`, `half`, `axis`, `waterlogged`).",
   "   - Include solid containment around any placed `water` (and a solid block below `water` and `farmland` so water never spills out or floats over a pit).",
-  "   - Every `farmland` cell MUST have \"empty\" or a crop (`wheat`, `carrots`, `potatoes`, `beetroots`) directly above it at y+1; a solid block directly above farmland turns it back to dirt.",
+  "   - On flat ground, excavate recessed `water` basin cells at ground y. Preserve or build a solid floor at y-1 and solid containment on all four horizontal sides before pouring. Existing solid `dirt` and `grass_block` can contain the water.",
+  "   - Use a hoe to convert `dirt` or `grass_block` to `farmland` in place. For these conversions, never clear farmland targets to \"empty\" first.",
+  "   - Every `farmland` cell MUST have \"empty\" or a crop (`wheat`, `carrots`, `potatoes`, `beetroots`, `melon_stem`, `pumpkin_stem`) directly above it at y+1; a solid block directly above farmland turns it back to dirt.",
   "   - Water/lava placement uses `item.use` with `water_bucket` / `lava_bucket` (after scooping a source block with an empty `bucket`). If `water_bucket` is not in availableMaterials and no natural water is observed at the chosen y level, list `water_bucket` (or `bucket` + water source) in `route.prerequisites` OR place the plot at observed natural water shoreline y.",
   "3. Terrain leveling and architectural components",
   "   - Inspect the footprint heightmap for depressions and check any reported perimeter apron drops. Canopy (`*_leaves`, logs), `grass`/`tall_grass` and `fern`/`large_fern` can obstruct placement sightlines. In `p1_clear_level`, clear obstructions (`expect: \"empty\"`) and backfill pits, holes and foundation gaps down to observed solid ground with blocks such as `dirt` or `cobblestone`. Never bridge a hollow wall ring, floor, `farmland` or `water` cell over an observed cavity or non-supporting vegetation.",
@@ -131,7 +145,8 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - `*_trapdoor`, `*_fence_gate`, `wall_torch` and `ladder` use horizontal `facing` (north/south/east/west). Other lighting options include `torch` and `lantern`.",
   "   - The standing player hitbox is 0.6 blocks wide by 1.8 high. Reserving >= 3 blocks of \"empty\" headroom over walking space prevents ceiling suffocation and camera clipping. Allow separate space for fixtures such as `crafting_table`, `furnace` or `chest`. A `*_bed` spans 2 horizontal blocks.",
   "4. Resumable construction and placement access (`route.phases`)",
-  "   - Assign every cell in `cells[]` to a phase. Order the chosen building components bottom-up from clearing, leveling and foundation through lower walls, upper walls, roof and interior fixtures. Each solid needs a face-connected path to existing terrain or earlier construction. On farms, containment precedes water and tilling precedes planting.",
+  "   - Assign every cell in `cells[]` to a phase. Order the chosen building components bottom-up from clearing, leveling and foundation through lower walls, upper walls, roof and interior fixtures. Each solid needs a face-connected path to existing terrain or earlier construction.",
+  "   - For planned farm irrigation, excavate and contain the basin before pouring `water` in the water phase. Set `dependsOn` for the later tilling phase to include the water phase, and set `dependsOn` for the later planting phase to include the tilling phase. Never combine planned `water` with the `farmland` it irrigates, or planned `farmland` with its crops, in the same phase.",
   "   - Roof overhangs and lintels placed early can hide lower wall supports (`support_face_not_visible`). From a fixed vantage, near floor cells can hide far supports. Place the far floor cells first when they share a sightline.",
   "   - Set `suggestedVantage` to a reachable adjacent standing position outside the phase cells. On a surface with its top at feet.y, `eye.y = feet.y + 1.62`. Allow ~3.5-4.2 blocks of working placement reach from the eye to a visible face (survival limit ~4.5 blocks).",
   "   - Clicking a full block's `up` face requires `eye.y > support.y + 1`. With feet at y, the highest cell placeable this way is y+1. At y+2 or higher, click a visible side face of an already-placed neighbor or step up.",
@@ -148,7 +163,8 @@ function validateMinecraftBlueprintDesign(input: {
 }): readonly BlueprintDesignValidationIssue[] {
   const issues: BlueprintDesignValidationIssue[] = [];
   const plannedByKey = new Map<string, SpatialBlueprintCell>();
-  const waterPositions: SpatialCellCoord[] = [];
+  const clearedBeforeReplacement = new Set<string>();
+  const plannedWater: SpatialCellCoord[] = [];
   const farmlandCells: SpatialBlueprintCell[] = [];
   const cropCells: SpatialBlueprintCell[] = [];
 
@@ -165,9 +181,12 @@ function validateMinecraftBlueprintDesign(input: {
         cell: { x: cell.x, y: cell.y, z: cell.z },
       });
     }
-    plannedByKey.set(keyOf(cell.x, cell.y, cell.z), cell);
+    const key = keyOf(cell.x, cell.y, cell.z);
+    const previous = plannedByKey.get(key);
+    if (previous !== undefined && NON_SUPPORTING_BLOCKS.has(previous.expect)) clearedBeforeReplacement.add(key);
+    plannedByKey.set(key, cell);
     if (cell.expect === "water") {
-      waterPositions.push({ x: cell.x, y: cell.y, z: cell.z });
+      plannedWater.push(cell);
     } else if (cell.expect === "farmland") {
       farmlandCells.push(cell);
     } else if (CROP_BLOCKS.has(cell.expect)) {
@@ -175,28 +194,28 @@ function validateMinecraftBlueprintDesign(input: {
     }
   }
 
+  const plannedSolidAt = (key: string) => {
+    const cell = plannedByKey.get(key);
+    return cell !== undefined && !NON_SUPPORTING_BLOCKS.has(cell.expect);
+  };
   const observedByKey = new Map<string, SpatialBlueprintObservedCell>();
   for (const obs of input.observedCells ?? []) {
     observedByKey.set(keyOf(obs.x, obs.y, obs.z), obs);
-    if (
-      obs.status === "observed" &&
-      obs.actual === "water" &&
-      !plannedByKey.has(keyOf(obs.x, obs.y, obs.z))
-    ) {
-      waterPositions.push({ x: obs.x, y: obs.y, z: obs.z });
-    }
   }
+  const observedWater = [...observedByKey.values()].filter((obs) => obs.status === "observed" && obs.actual === "water");
 
   // 1. Every farmland cell must be irrigated (water within Chebyshev <= 4 at y or y+1).
+  const finalWater = [
+    ...plannedWater,
+    ...observedWater.filter(({ x, y, z }) => !plannedByKey.has(keyOf(x, y, z))),
+  ];
+  const hydratedFarmland: SpatialBlueprintCell[] = [];
   let unhydratedCount = 0;
   let firstUnhydrated: SpatialCellCoord | undefined;
   for (const cell of farmlandCells) {
-    const hydrated = waterPositions.some(
-      (w) =>
-        (w.y === cell.y || w.y === cell.y + 1) &&
-        Math.max(Math.abs(w.x - cell.x), Math.abs(w.z - cell.z)) <= 4
-    );
-    if (!hydrated) {
+    if (finalWater.some((water) => hydrates(water, cell))) {
+      hydratedFarmland.push(cell);
+    } else {
       unhydratedCount += 1;
       firstUnhydrated ??= { x: cell.x, y: cell.y, z: cell.z };
     }
@@ -279,18 +298,124 @@ function validateMinecraftBlueprintDesign(input: {
     }
   }
 
-  // 5. Warn if any blueprint cells are omitted from route phases.
-  if (input.phases !== undefined && input.phases.length > 0) {
-    const covered = new Set<string>();
-    for (const phase of input.phases) {
-      for (const c of phase.cells) covered.add(keyOf(c.x, c.y, c.z));
+  // 5. Check route coverage and farm prerequisites when construction phases are supplied.
+  if (input.phases?.length) {
+    // Match blueprint__plan: take the first ready phase, or fall back to the first remaining.
+    const remaining = [...input.phases];
+    const execRank = new Map<string, number>();
+    const phaseByKey = new Map<string, string>();
+    const clearedRankByKey = new Map<string, number>();
+    while (remaining.length > 0) {
+      const ready = remaining.findIndex((phase) => phase.dependsOn?.every((id) => execRank.has(id)) ?? true);
+      const [phase] = remaining.splice(Math.max(0, ready), 1);
+      execRank.set(phase.phaseId, execRank.size);
+      for (const { x, y, z } of phase.cells) {
+        const key = keyOf(x, y, z);
+        const earlierPhase = phaseByKey.get(key);
+        if (earlierPhase === undefined) {
+          phaseByKey.set(key, phase.phaseId);
+        } else if (earlierPhase !== phase.phaseId && clearedBeforeReplacement.has(key)) {
+          // A repeated cell with an explicit clearing target can be rebuilt by a later phase.
+          if (!clearedRankByKey.has(key)) clearedRankByKey.set(key, execRank.get(earlierPhase)!);
+          phaseByKey.set(key, phase.phaseId);
+        }
+      }
     }
-    const uncovered = input.cells.length - covered.size;
+
+    const uncovered = input.cells.length - phaseByKey.size;
     if (uncovered > 0) {
       issues.push({
         code: "phase_coverage_gap",
         severity: "warning",
         message: `${uncovered} blueprint cell(s) are not assigned to any construction route phase.`,
+      });
+    }
+
+    const rankOf = (id: string) => execRank.get(id)!;
+    const dependencies = new Map(input.phases.map(({ phaseId, dependsOn }) => [phaseId, dependsOn ?? []]));
+    const hasDependsOn = input.phases.some((phase) => (phase.dependsOn?.length ?? 0) > 0);
+    const ancestorsByPhase = new Map<string, Set<string>>();
+    const strictlyPrecedes = (earlierId: string, laterId: string): boolean => {
+      if (rankOf(earlierId) >= rankOf(laterId)) return false;
+      if (!hasDependsOn) return true;
+      let ancestors = ancestorsByPhase.get(laterId);
+      if (ancestors === undefined) {
+        ancestors = new Set<string>();
+        const pending = [...dependencies.get(laterId)!];
+        while (pending.length > 0) {
+          const id = pending.pop()!;
+          if (ancestors.has(id)) continue;
+          ancestors.add(id);
+          pending.push(...(dependencies.get(id) ?? []));
+        }
+        ancestorsByPhase.set(laterId, ancestors);
+      }
+      return ancestors.has(earlierId);
+    };
+
+    for (const { x, y, z } of plannedWater) {
+      const wPhase = phaseByKey.get(keyOf(x, y, z));
+      if (wPhase === undefined) continue;
+      const wRank = rankOf(wPhase);
+      const containment = [
+        keyOf(x, y - 1, z),
+        keyOf(x - 1, y, z), keyOf(x + 1, y, z),
+        keyOf(x, y, z - 1), keyOf(x, y, z + 1),
+      ];
+      const lateContainment = containment.find((key) => {
+        const phase = phaseByKey.get(key);
+        return plannedSolidAt(key) && phase !== undefined && rankOf(phase) > wRank &&
+          ((clearedRankByKey.get(key) ?? Infinity) <= wRank || observedGap(observedByKey.get(key)));
+      });
+      if (lateContainment === undefined) continue;
+      issues.push({
+        code: "farm_phase_order",
+        severity: "error",
+        cell: { x, y, z },
+        message: `Water at (${x},${y},${z}) needs solid bottom and rim containment. Build the containment at (${lateContainment}) in or before the water phase "${wPhase}" to prevent spills.`,
+      });
+      break;
+    }
+
+    const prematureFarmland = hydratedFarmland.find((cell) => {
+      const fPhase = phaseByKey.get(keyOf(cell.x, cell.y, cell.z));
+      const naturalWaterReady = observedWater.some((water) => {
+        if (!hydrates(water, cell)) return false;
+        const key = keyOf(water.x, water.y, water.z);
+        const replacement = plannedByKey.get(key);
+        if (replacement === undefined || replacement.expect === "water") return true;
+        const replacementPhase = phaseByKey.get(key);
+        return fPhase !== undefined && (replacementPhase === undefined || rankOf(replacementPhase) > rankOf(fPhase));
+      });
+      if (naturalWaterReady) return false;
+      return fPhase === undefined || !plannedWater.some((water) => {
+        const wPhase = phaseByKey.get(keyOf(water.x, water.y, water.z));
+        return wPhase !== undefined && hydrates(water, cell) && strictlyPrecedes(wPhase, fPhase);
+      });
+    });
+    if (prematureFarmland) {
+      const { x, y, z } = prematureFarmland;
+      issues.push({
+        code: "farm_phase_order",
+        severity: "error",
+        cell: { x, y, z },
+        message: `Farmland at (${x},${y},${z}) needs water when tilling starts. Place its irrigation water in an earlier phase and list that water phase in the tilling phase's dependsOn.`,
+      });
+    }
+    const prematureCrop = cropCells.find(({ x, y, z }) => {
+      const belowKey = keyOf(x, y - 1, z);
+      if (plannedByKey.get(belowKey)?.expect !== "farmland") return false;
+      const fPhase = phaseByKey.get(belowKey);
+      const cPhase = phaseByKey.get(keyOf(x, y, z));
+      return fPhase === undefined || cPhase === undefined || !strictlyPrecedes(fPhase, cPhase);
+    });
+    if (prematureCrop !== undefined) {
+      const { x, y, z, expect } = prematureCrop;
+      issues.push({
+        code: "farm_phase_order",
+        severity: "error",
+        cell: { x, y, z },
+        message: `Plant "${expect}" at (${x},${y},${z}) in a later phase and use dependsOn to require the farmland tilling phase below it.`,
       });
     }
   }
@@ -339,10 +464,6 @@ function validateMinecraftBlueprintDesign(input: {
       cell: first,
       message: `${unreported.length} ${use} cell(s) need solid footing. Backfill each gap, including (${first.x},${first.y},${first.z}), down to observed solid ground in p1_clear_level.`,
     });
-  };
-  const plannedSolidAt = (key: string) => {
-    const cell = plannedByKey.get(key);
-    return cell !== undefined && !NON_SUPPORTING_BLOCKS.has(cell.expect);
   };
 
   const sillAndFarmPits: SpatialCellCoord[] = [];
@@ -550,6 +671,10 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   representation: "voxel-3d",
   designPrompt: MINECRAFT_BLUEPRINT_DESIGN_PROMPT,
   nonSupportingLabels: Object.freeze([...NON_SUPPORTING_BLOCKS]),
+  inPlaceTransformations: Object.freeze([
+    { from: ["dirt", "grass_block", "dirt_path"], to: "farmland" },
+    { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path" },
+  ]),
   validateDesign: validateMinecraftBlueprintDesign,
   codec: MINECRAFT_BLUEPRINT_CODEC,
 });

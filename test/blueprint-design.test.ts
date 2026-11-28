@@ -15,6 +15,10 @@ function survey(cell: SpatialCellCoord, actual: string | null, status = "observe
   return { ...cell, status, actual, empty: actual === "air" };
 }
 
+function farmPhase(phaseId: string, cells: readonly SpatialCellCoord[], dependsOn?: readonly string[]) {
+  return { phaseId, title: phaseId, cells: cells.map(({ x, y, z }) => ({ x, y, z })), dependsOn };
+}
+
 test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factual prompt", () => {
   assert.ok(minecraftAdapterModule.blueprintDesign !== undefined);
   assert.equal(minecraftAdapterModule.blueprintDesign?.domainId, "minecraft.voxel-3d");
@@ -23,6 +27,14 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
   assert.equal(minecraftAdapterModule.blueprintDesign.designPrompt, designPrompt);
   const rules = [
     ["irrigation", [/Chebyshev horizontal distance <= 4/, /9x9/, /water_bucket/, /lava_bucket/]],
+    ["recessed irrigation and crop phases", [
+      /moisture=0.*without crops.*random ticks.*dirt/,
+      /flat ground.*excavate.*y-1.*all four horizontal sides/,
+      /hoe.*in place.*never clear.*"empty"/,
+      /dependsOn.*tilling phase.*water phase/,
+      /dependsOn.*planting phase.*tilling phase/,
+      /never combine.*water.*farmland.*farmland.*crops.*same phase/i,
+    ]],
     ["site preparation", [/heightmap/i, /\*_leaves/, /fern/, /p1_clear_level/, /expect: "empty"/, /foundation gaps/]],
     ["terrain pits", [/depressions/i, /backfill.*observed solid ground/i, /walking space/i, /sill/i, /threshold/i]],
     ["perimeter drops", [/perimeter apron/i, /siteBounds/, /adjacent pit coordinates/i, /route\.warnings/]],
@@ -44,6 +56,13 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
   for (const [topic, patterns] of rules) {
     for (const pattern of patterns) assert.match(designPrompt, pattern, `${topic} requires ${pattern}`);
   }
+  const transformations = [
+    { from: ["dirt", "grass_block", "dirt_path"], to: "farmland" },
+    { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path" },
+  ];
+  assert.deepEqual(MINECRAFT_BLUEPRINT_DESIGN_SPEC.inPlaceTransformations, transformations);
+  assert.ok("inPlaceTransformations" in minecraftAdapterModule.blueprintDesign);
+  assert.deepEqual(minecraftAdapterModule.blueprintDesign.inPlaceTransformations, transformations);
   const { nonSupportingLabels } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
   assert.ok(nonSupportingLabels);
   assert.ok("nonSupportingLabels" in minecraftAdapterModule.blueprintDesign);
@@ -75,7 +94,11 @@ test("minecraft blueprint static validator catches unhydrated farmland, blocked 
   const validIssues = validate({
     title: "Small irrigated farm",
     cells: validCells,
-    phases: [{ phaseId: "p1", title: "All", cells: validCells.map(({ x, y, z }) => ({ x, y, z })) }],
+    phases: [
+      farmPhase("p1_water", validCells.filter(({ expect }) => expect === "water")),
+      farmPhase("p2_till", validCells.filter(({ expect }) => expect === "farmland"), ["p1_water"]),
+      farmPhase("p3_crops", validCells.filter(({ expect }) => expect === "wheat"), ["p2_till"]),
+    ],
   });
   assert.equal(validIssues.filter((i) => i.severity === "error").length, 0);
 
@@ -129,6 +152,136 @@ test("minecraft blueprint static validator catches unhydrated farmland, blocked 
     ],
   });
   assert.ok(spillIssues.some((i) => i.code === "fluid_may_spill" && i.severity === "warning"));
+});
+
+test("a recessed 9 by 9 farm uses existing ground to contain water before tilling", () => {
+  const water = { x: 0, y: 70, z: 0, expect: "water" };
+  const axis = [-4, -3, -2, -1, 0, 1, 2, 3, 4];
+  const farmland = axis.flatMap((x) => axis.filter((z) => x !== 0 || z !== 0)
+    .map((z) => ({ x, y: 70, z, expect: "farmland" })));
+  const crops = farmland.map((cell) => ({ ...cell, y: 71, expect: "wheat" }));
+  const phases = [
+    farmPhase("p1_water", [water]),
+    farmPhase("p2_till", farmland, ["p1_water"]),
+    farmPhase("p3_crops", crops, ["p2_till"]),
+  ];
+  const observedCells = [
+    survey({ x: 0, y: 70, z: 0 }, "grass_block"),
+    ...[water, ...farmland].map(({ x, z }) => survey({ x, y: 69, z }, "dirt")),
+    ...farmland.map(({ x, y, z }) => survey({ x, y, z }, (x + z) % 2 === 0 ? "dirt" : "grass_block")),
+  ];
+  assert.deepEqual(validateDesign({
+    title: "Recessed farm", cells: [water, ...farmland, ...crops], phases, observedCells,
+  }), []);
+});
+
+test("farm phases enforce both execution rank and transitive dependencies", () => {
+  const source = { x: 0, y: 70, z: 0 };
+  const soil = { x: 1, y: 70, z: 0 };
+  const plant = { x: 1, y: 71, z: 0 };
+  const water = farmPhase("water", [source]);
+  const till = farmPhase("till", [soil]);
+  const crop = farmPhase("crop", [plant]);
+  const tillAfterWater = { ...till, dependsOn: ["water"] };
+  const cropAfterTill = { ...crop, dependsOn: ["till"] };
+  const cases = [
+    ["omitted phases", undefined, []],
+    ["empty phases", [], []],
+    ["ordered phases without dependencies", [water, till, crop], []],
+    ["dependencies override route list order", [cropAfterTill, tillAfterWater, water], []],
+    ["transitive water dependency", [cropAfterTill, { ...till, dependsOn: ["access"] }, farmPhase("access", [], ["water"]), water], []],
+    ["fall back to the first remaining blocked phase", [{ ...water, dependsOn: ["missing"] }, cropAfterTill, tillAfterWater], []],
+    ["fallback can run planting before its dependency", [cropAfterTill, { ...water, dependsOn: ["missing"] }, tillAfterWater], [plant]],
+    ["cycle without a water dependency fails", [water, { ...till, dependsOn: ["crop"] }, cropAfterTill], [soil]],
+    ["water shares the tilling phase", [farmPhase("till", [source, soil]), cropAfterTill], [soil]],
+    ["water follows tilling", [till, water, crop], [soil]],
+    ["water depends on tilling", [{ ...water, dependsOn: ["till"] }, till, cropAfterTill], [soil]],
+    ["tilling misses the water dependency", [water, till, cropAfterTill], [soil]],
+    ["tilling is unscheduled", [water, crop], [soil, plant]],
+    ["water is unscheduled", [till, crop], [soil]],
+    ["wheat shares the tilling phase", [water, farmPhase("till", [soil, plant], ["water"])], [plant]],
+    ["carrots precede tilling", [water, crop, till], [plant], "carrots"],
+    ["planting misses the tilling dependency", [water, tillAfterWater, crop], [plant]],
+    ["planting is unscheduled", [water, till], [plant]],
+  ] as const;
+  for (const [title, phases, offending, cropLabel = "wheat"] of cases) {
+    const cells = [
+      { ...source, expect: "water" },
+      { ...soil, expect: "farmland" },
+      { ...plant, expect: cropLabel },
+    ];
+    const errors = validateDesign({ title, cells, phases }).filter(({ severity }) => severity === "error");
+    assert.deepEqual(errors.map(({ code, cell }) => [code, cell]),
+      offending.map((cell) => ["farm_phase_order", cell]), title);
+    for (const { cell, message } of errors) {
+      assert.match(message, cell?.y === 70 ? /earlier phase.*water phase.*dependsOn/ : /later phase.*dependsOn.*tilling/, title);
+    }
+  }
+});
+
+test("observed irrigation and observed farmland can satisfy construction prerequisites", () => {
+  const shore = { x: 0, y: 70, z: 0 };
+  const soil = { x: 2, y: 70, z: 0 };
+  const plant = { x: 2, y: 71, z: 0 };
+  const replacementSource = { x: 4, y: 70, z: 0 };
+  const field = [{ ...soil, expect: "farmland" }, { ...plant, expect: "wheat" }];
+  const newWater = { ...replacementSource, expect: "water" };
+  const fillShore = { ...shore, expect: "dirt" };
+  const p1 = farmPhase("till", [soil]);
+  const p2 = farmPhase("crops", [plant], ["till"]);
+  const laterWater = farmPhase("water", [replacementSource], ["till"]);
+  const cases = [
+    ["shoreline farm", field, [p1, p2], [survey(shore, "water")], []],
+    ["unscheduled tilling still has observed water", [field[0]], [farmPhase("access", [])], [survey(shore, "water")], []],
+    ["existing water also declared as a later target", [...field, { ...shore, expect: "water" }], [p1, p2, farmPhase("water", [shore])], [survey(shore, "water")], []],
+    ["shore is filled during tilling, with no replacement irrigation", [...field, fillShore],
+      [farmPhase("till", [soil, shore]), p2], [survey(shore, "water")], ["unhydrated_farmland"]],
+    ["shore is filled during tilling, with replacement irrigation too late", [...field, fillShore, newWater],
+      [farmPhase("till", [soil, shore]), p2, laterWater], [survey(shore, "water")], ["farm_phase_order"]],
+    ["shore is filled after tilling", [...field, fillShore, newWater],
+      [p1, p2, laterWater, farmPhase("fill", [shore], ["water"])], [survey(shore, "water")], []],
+    ["shore water is out of irrigation range", [...field, newWater],
+      [p1, p2, laterWater], [survey({ ...shore, x: -3 }, "water")], ["farm_phase_order"]],
+    ["planting directly on observed farmland", [field[1]], [farmPhase("crops", [plant])], [survey(soil, "farmland")], []],
+  ] as const;
+  for (const [title, cells, phases, observedCells, expected] of cases) {
+    const errors = validateDesign({ title, cells, phases, observedCells }).filter(({ severity }) => severity === "error");
+    assert.deepEqual(errors.map(({ code }) => code), expected, title);
+    for (const { cell } of errors) assert.deepEqual(cell, soil, title);
+  }
+});
+
+test("planned basin containment must be solid when the water phase runs", () => {
+  const source = { x: 0, y: 70, z: 0 };
+  const rim = { x: 1, y: 70, z: 0 };
+  const bottom = { x: 0, y: 69, z: 0 };
+  const water = farmPhase("water", [source]);
+  const wall = farmPhase("rim", [rim]);
+  const footing = farmPhase("floor", [bottom]);
+  const cases = [
+    ["late rim over a surveyed gap", rim, [water, wall], "air", true],
+    ["early rim over a surveyed gap", rim, [wall, water], "air", false],
+    ["same-phase rim over a surveyed gap", rim, [farmPhase("water", [source, rim])], "air", false],
+    ["water depends on its rim even when listed first", rim, [{ ...water, dependsOn: ["rim"] }, wall], "air", false],
+    ["late rim on existing ground", rim, [water, wall], "dirt", false],
+    ["late rim on unsurveyed ground", rim, [water, wall], undefined, false],
+    ["late floor over a surveyed gap", bottom, [water, footing], "air", true],
+    ["early floor over a surveyed gap", bottom, [footing, water], "air", false],
+    ["late rim after existing ground is cleared", rim, [farmPhase("clear", [rim]), water, wall], "dirt", true, "empty"],
+    ["proposed later clearance leaves existing ground during watering", rim, [water, farmPhase("clear", [rim]), wall], "dirt", false, "empty"],
+    ["repeated rim placement can contain water from its first phase", rim, [wall, water, farmPhase("repeat", [rim])], "air", false],
+  ] as const;
+  for (const [title, containment, phases, actual, late, cleared] of cases) {
+    const cells = [
+      ...(cleared ? [{ ...containment, expect: cleared }] : []),
+      { ...source, expect: "water" },
+      { ...containment, expect: "cobblestone" },
+    ];
+    const observedCells = actual ? [survey(containment, actual)] : [];
+    const errors = validateDesign({ title, cells, phases, observedCells }).filter(({ severity }) => severity === "error");
+    assert.deepEqual(errors.map(({ code, cell }) => [code, cell]), late ? [["farm_phase_order", source]] : [], title);
+    if (late) assert.match(errors[0].message, /containment.*in or before.*water phase/, title);
+  }
 });
 
 test("door headroom reserves the upper cell of a two-block door", () => {
