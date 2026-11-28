@@ -91,7 +91,7 @@ test("descend refuses horizontal jumps, fluid landings, blocked bodies and missi
 
   const bodyBlocked = flat({
     blockAt: (x, y) =>
-      y <= 61 || (x === 2 && y === 62) ? "stone" : "air",
+      y <= 61 || (x === 2 && (y === 62 || y === 63)) ? "stone" : "air",
   });
   const blockedResult = await capabilities(bodyBlocked).descend({
     target: { x: 2, y: 62, z: 0 },

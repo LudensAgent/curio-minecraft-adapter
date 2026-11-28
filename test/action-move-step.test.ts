@@ -17,7 +17,10 @@ function floor(
   const blocks = [];
   for (let x = Math.min(from.x, to.x); x <= Math.max(from.x, to.x); x += 1) {
     for (let z = Math.min(from.z, to.z); z <= Math.max(from.z, to.z); z += 1) {
-      blocks.push(block("stone", { x, y, z }));
+      blocks.push(
+        block("stone", { x, y, z }),
+        ...[y + 1, y + 2, y + 3].map((airY) => block("air", { x, y: airY, z })),
+      );
     }
   }
   return blocks;
@@ -201,6 +204,7 @@ function stopFactsOf(result: {
 test("move_step allows a verified one-block step down", async () => {
   const blocks = [
     ...floor({ x: 0, z: 0 }, { x: 0, z: 0 }),
+    block("air", { x: 0, y: 65, z: -1 }),
     block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
     block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
     block("stone", { x: 0, y: 62, z: -1 }),
@@ -237,6 +241,7 @@ test("move_step refuses an unverified step down", async (t) => {
     {
       name: "landing hazard",
       blocks: [
+        block("air", { x: 0, y: 65, z: -1 }),
         block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
         block("lava", { x: 0, y: 63, z: -1 }, { boundingBox: "empty" }),
         block("stone", { x: 0, y: 62, z: -1 }),
@@ -246,6 +251,7 @@ test("move_step refuses an unverified step down", async (t) => {
     {
       name: "deeper drop",
       blocks: [
+        block("air", { x: 0, y: 65, z: -1 }),
         block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 62, z: -1 }, { boundingBox: "empty", diggable: false }),
@@ -256,6 +262,7 @@ test("move_step refuses an unverified step down", async (t) => {
     {
       name: "blocked headroom",
       blocks: [
+        block("air", { x: 0, y: 65, z: -1 }),
         block("stone", { x: 0, y: 64, z: -1 }),
         block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
         block("stone", { x: 0, y: 62, z: -1 }),
@@ -305,6 +312,7 @@ test("move_step refuses an unverified step down", async (t) => {
     const transport = createActionTransport({
       blocks: [
         ...floor({ x: 0, z: 0 }, { x: 0, z: 0 }),
+        block("air", { x: 0, y: 65, z: -1 }),
         block("air", { x: 0, y: 64, z: -1 }, {
           boundingBox: "empty",
           diggable: false,
@@ -330,7 +338,7 @@ test("move_step stops before a missing support edge or a hazard", async (t) => {
   await t.test("edge", async () => {
     const blocks = [
       ...floor({ x: 0, z: 0 }, { x: 0, z: 0 }),
-      block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
+      ...[63, 64, 65].map((y) => block("air", { x: 0, y, z: -1 })),
     ];
     const transport = createActionTransport({ blocks });
     const adapter = createActionAdapter(transport);
@@ -350,15 +358,18 @@ test("move_step stops before a missing support edge or a hazard", async (t) => {
     assert.deepEqual(facts?.ahead, { x: 0, y: 64, z: -1 });
     assert.equal(facts?.supportStatus, "observed");
     assert.equal(facts?.supportBlock, "air");
-    assert.equal(facts?.headStatus, "not_loaded");
-    assert.equal(facts?.headBlock, undefined);
+    assert.equal(facts?.headStatus, "observed");
+    assert.equal(facts?.headBlock, "air");
     assert.equal(facts?.drop, undefined, "the missing support is not a verified drop");
     await adapter.shutdown();
   });
 
   await t.test("hazard", async () => {
     const blocks = [...floor({ x: 0, z: 0 }, { x: 0, z: 0 })];
-    blocks.push(block("lava", { x: 0, y: 64, z: -1 }, { boundingBox: "empty" }));
+    blocks.push(
+      block("lava", { x: 0, y: 64, z: -1 }, { boundingBox: "empty" }),
+      block("air", { x: 0, y: 65, z: -1 }),
+    );
     const transport = createActionTransport({ blocks });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
@@ -449,10 +460,8 @@ test("a connection end during movement stops the segment without a replay", asyn
 
 test("move_step reports corner_blocker when center ahead is air but hitbox clips an adjacent solid block", async () => {
   const blocks = [
-    block("stone", { x: 0, y: 63, z: 0 }),
-    block("stone", { x: 0, y: 63, z: -1 }),
-    block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
-    block("air", { x: 0, y: 65, z: -1 }, { boundingBox: "empty", diggable: false }),
+    ...floor({ x: 0, z: -1 }, { x: 0, z: 0 }),
+    ...[-1, 0].flatMap((z) => [64, 65].map((y) => block("air", { x: 1, y, z }))),
     block("sand", { x: 1, y: 64, z: -1 }),
   ];
   const transport = createActionTransport({
@@ -505,6 +514,7 @@ test("pillar_step places on the solid part of the standing footprint", async () 
 test("move_step stop=edge includes verified drop depth and multi-block drop guidance in summary", async () => {
   const blocks = [
     ...floor({ x: 0, z: 0 }, { x: 0, z: 0 }),
+    block("air", { x: 0, y: 65, z: -1 }),
     block("air", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
     block("air", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
     block("air", { x: 0, y: 62, z: -1 }, { boundingBox: "empty", diggable: false }),
@@ -534,6 +544,8 @@ test("move_step grounded overhang recovery unsticks ledge stances without weaken
     const transport = createActionTransport({
       position: { x: -1163.94, y: 66, z: 386.21 },
       blocks: [
+        ...[-1165, -1164, -1163].flatMap((x) => [385, 386, 387, 388].flatMap((z) =>
+          [66, 67].map((y) => block("air", { x, y, z })))),
         block("stone", { x: -1165, y: 65, z: 386 }),
         block("stone", { x: -1165, y: 65, z: 387 }),
         block("stone", { x: -1164, y: 65, z: 387 }),
@@ -560,6 +572,8 @@ test("move_step grounded overhang recovery unsticks ledge stances without weaken
     const transport = createActionTransport({
       position: { x: -1163.94, y: 66, z: 386.21 },
       blocks: [
+        ...[-1165, -1164, -1163].flatMap((x) => [385, 386, 387, 388].flatMap((z) =>
+          [66, 67].map((y) => block("air", { x, y, z })))),
         block("stone", { x: -1165, y: 65, z: 386 }),
         block("stone", { x: -1163, y: 65, z: 386 }),
         block("air", { x: -1164, y: 66, z: 386 }, { boundingBox: "empty", diggable: false }),
@@ -583,6 +597,8 @@ test("move_step grounded overhang recovery unsticks ledge stances without weaken
     const transport = createActionTransport({
       position: { x: -1163.94, y: 66, z: 386.21 },
       blocks: [
+        ...[-1165, -1164, -1163].flatMap((x) => [385, 386, 387, 388].flatMap((z) =>
+          [66, 67].map((y) => block("air", { x, y, z })))),
         block("stone", { x: -1165, y: 65, z: 386 }),
         block("stone", { x: -1164, y: 66, z: 387 }),
         block("stone", { x: -1164, y: 65, z: 387 }),
@@ -746,6 +762,7 @@ test("recessed full-surface blocks (farmland 0.9375, soul_sand 0.875) resolve fe
     },
     {
       label: "move_step W from soul_sand at y=71.875 onto adjacent dirt completes",
+      landingY: 72,
       position: { x: -95.5, y: 71.875, z: -60.5 },
       direction: "W" as const,
       blocks: [
@@ -795,11 +812,18 @@ test("recessed full-surface blocks (farmland 0.9375, soul_sand 0.875) resolve fe
     await t.test(tc.label, async () => {
       const transport = createActionTransport({
         position: tc.position,
-        blocks: [...tc.blocks],
+        blocks: [
+          ...tc.blocks.flatMap(({ position: { x, z } }) => [73, 74].map((y) => block("air", { x, y, z }))),
+          ...tc.blocks,
+        ],
       });
       const adapter = createActionAdapter(transport);
       const bot = await startActionAdapter(adapter, transport);
       if (tc.expectStopReason === "blocked") bot.autoMove = false;
+      if ("landingY" in tc) {
+        const setPosition = bot.setPosition.bind(bot);
+        bot.setPosition = (x, y, z) => setPosition(x, x < -96 ? tc.landingY : y, z);
+      }
       const result = await adapter.actions.moveStep({
         direction: tc.direction,
         distance: 1,

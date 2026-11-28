@@ -18,8 +18,10 @@ function floor(
   const blocks = [];
   for (let x = Math.min(from.x, to.x); x <= Math.max(from.x, to.x); x += 1) {
     for (let z = Math.min(from.z, to.z); z <= Math.max(from.z, to.z); z += 1) {
-      blocks.push(block("stone", { x, y, z }));
-      blocks.push(block("air", { x, y: y + 1, z }));
+      blocks.push(
+        block("stone", { x, y, z }),
+        ...[y + 1, y + 2, y + 3].map((airY) => block("air", { x, y: airY, z })),
+      );
     }
   }
   return blocks;
@@ -74,8 +76,16 @@ test("walk_waypoints validates bounded input before pressing a key", async () =>
       { waypoints: [{ x: Number.NaN, y: 64, z: 1.5 }] },
     ],
     [
-      "height change",
-      { waypoints: [{ x: 0.5, y: 65, z: 1.5 }] },
+      "one-block rise with step up disabled",
+      { waypoints: [{ x: 0.5, y: 65, z: 1.5 }], allowStepUp: false },
+    ],
+    [
+      "half-block drop with step down disabled",
+      { waypoints: [{ x: 0.5, y: 63.5, z: 1.5 }], allowStepDown: false },
+    ],
+    [
+      "waypoint less than 0.01 blocks away",
+      { waypoints: [{ x: 0.505, y: 64, z: 0.5 }] },
     ],
     [
       "jump between waypoints",
@@ -548,7 +558,7 @@ test("walk_waypoints stops at a missing support edge", async () => {
   const transport = createActionTransport({
     blocks: [
       ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
-      block("air", { x: 0, y: 64, z: 2 }),
+      block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }),
       block("air", { x: 0, y: 63, z: 2 }),
     ],
   });
@@ -579,6 +589,7 @@ test("walk_waypoints holds sneak while settling a grounded edge or hazard stop",
     await t.test(label, async (t) => {
       const transport = createActionTransport({ blocks: [
         ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
+        block("air", { x: 0, y: 65, z: 2 }),
         block(obstacle, { x: 0, y: 64, z: 2 }, { boundingBox: "empty" }),
         block("air", { x: 0, y: 63, z: 2 }),
       ] });
@@ -618,7 +629,7 @@ test("walk_waypoints holds sneak while settling a grounded edge or hazard stop",
 test("walk_waypoints releases the braking controls synchronously on abort", async (t) => {
   const transport = createActionTransport({ blocks: [
     ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
-    block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 }),
+    block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 }),
   ] });
   const adapter = createActionAdapter(transport);
   t.after(() => adapter.shutdown());
@@ -928,7 +939,7 @@ test("walk_waypoints clamps safety lookahead on an intermediate turn before a dr
       ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
       ...floor({ x: 1, z: 1 }, { x: 1, z: 1 }),
       block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
-      block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+      block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
     ],
   });
   const adapter = createActionAdapter(transport);
@@ -954,6 +965,7 @@ test("walk_waypoints slows its approach to an exposed final waypoint or turn", a
         const waypoints = turn ? [target, { ...target, x: 1.5 }] : [target];
         const transport = createActionTransport({ blocks: [
           ...floor({ x: 0, z: 0 }, { x: 2, z: 1 }),
+          block("air", { x: 0, y: 65, z: 2 }),
           block(rim === "cliff" ? "air" : "lava", { x: 0, y: 64, z: 2 }, { boundingBox: "empty" }),
           block(rim === "cliff" ? "air" : "stone", { x: 0, y: 63, z: 2 }),
           block("air", { x: 0, y: 62, z: 2 }),
@@ -1004,12 +1016,12 @@ test("walk_waypoints clamps short exposed approaches on the first movement or ar
   const cliff = {
     start: { x: 0.5, z: 1.5 }, target: { x: 0.5, y: 64, z: 1.6 },
     blocks: [...floor({ x: 0, z: 1 }, { x: 0, z: 1 }),
-      block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 })],
+      block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 })],
   };
   const cases = [
     { label: "straight cliff", ...cliff, rolling: false },
     { label: "rolling end confirmed on arrival", ...cliff, rolling: true },
-    { label: "diagonal crosses lava before solid ground", rolling: false, start: { x: 1.71, z: 1.43 }, target: { x: 1.8, y: 64, z: 1.55 },
+    { label: "diagonal overshoot would cross lava before solid ground", rolling: false, start: { x: 1.59, z: 1.43 }, target: { x: 1.69, y: 64, z: 1.55 },
       blocks: [...floor({ x: 1, z: 1 }, { x: 2, z: 2 }), block("lava", { x: 2, y: 64, z: 1 })] },
   ];
   for (const { label, start, target, blocks, rolling } of cases) {
@@ -1054,8 +1066,7 @@ test("walk_waypoints takes a planned one-block descent around a corner", async (
       const transport = createActionTransport({ blocks: [
         ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }),
         ...floor({ x: 1, z: 1 }, { x: 2, z: 1 }, 62),
-        ...[1, 2].map((x) => block("air", { x, y: 64, z: 1 })),
-        block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 }),
+        block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }), block("air", { x: 0, y: 63, z: 2 }),
         block(beyondCorner === "deep cliff" ? "air" : "stone", { x: 0, y: 62, z: 2 }),
       ] });
       const adapter = createActionAdapter(transport);
@@ -1065,7 +1076,7 @@ test("walk_waypoints takes a planned one-block descent around a corner", async (
       const setPosition = bot.setPosition.bind(bot);
       bot.setPosition = (x, y, z) => {
         if (x >= 1 && y === 64 && bot.controls.sneak) return;
-        setPosition(x, x >= 1 ? 63 : y, z);
+        setPosition(x, x >= 1.3 ? 63 : y, z);
       };
       const result = await walkContinuation(adapter.actions, {
         waypoints: [{ x: 0.5, y: 64, z: 1.5 }, { x: 1.5, y: 63, z: 1.5 }], allowStepDown: true,
@@ -1085,9 +1096,10 @@ test("walk_waypoints preflight does not probe past a short first waypoint into a
     const transport = createActionTransport({
       position: { x: 0.5, y: 64, z: 1.15 },
       blocks: [
+        ...[64, 65].map((y) => block("air", { x: 0, y, z: 0 })),
         ...floor({ x: 0, z: 1 }, { x: 1, z: 1 }),
         block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
-        block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
       ],
     });
     const adapter = createActionAdapter(transport);
@@ -1109,8 +1121,9 @@ test("walk_waypoints preflight does not probe past a short first waypoint into a
     const transport = createActionTransport({
       position: { x: 0.5, y: 64, z: 1.15 },
       blocks: [
+        ...[64, 65].map((y) => block("air", { x: 0, y, z: 0 })),
         ...floor({ x: 0, z: 1 }, { x: 0, z: 1 }, 63),
-        block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
         block("stone", { x: 0, y: 62, z: 2 }),
       ],
@@ -1122,10 +1135,10 @@ test("walk_waypoints preflight does not probe past a short first waypoint into a
     bot.setControlState = (control: string, state: boolean) => {
       origSetControl(control, state);
     };
-    // Drop y to 63 once crossing z >= 2.0 into the lower landing cell.
+    // Drop after the trailing edge of the hitbox clears the upper floor.
     const stepTimer = setInterval(() => {
       const pos = bot.getPosition();
-      if (pos.z >= 2.0 && pos.y > 63) {
+      if (pos.z >= 2.3 && pos.y > 63) {
         bot.setPosition(pos.x, 63, pos.z);
       }
     }, 10);
@@ -1152,7 +1165,7 @@ test("walk_waypoints preflight does not probe past a short first waypoint into a
       position: { x: 0.5, y: 64, z: 1.5 },
       blocks: [
         ...floor({ x: 0, z: 1 }, { x: 0, z: 1 }, 63),
-        block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 65, z: 2 }), block("air", { x: 0, y: 64, z: 2 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 63, z: 2 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 62, z: 2 }, { boundingBox: "empty", diggable: false }),
         block("stone", { x: 0, y: 61, z: 2 }),
@@ -1192,6 +1205,11 @@ test("walk_waypoints pulses jump and holds forward across a verified 1-block ste
   const adapter = createActionAdapter(transport);
   const bot = await startActionAdapter(adapter, transport);
   bot.moveSpeed = 0.2;
+  const setPosition = bot.setPosition.bind(bot);
+  bot.setPosition = (x, y, z) => {
+    setPosition(x, y, z);
+    if (y >= 65) bot.entity.onGround = z >= 2;
+  };
   const origSetControl = bot.setControlState.bind(bot);
   bot.setControlState = (control: string, state: boolean) => {
     origSetControl(control, state);
@@ -1226,8 +1244,8 @@ test("walk_waypoints bounds flush step-up recovery and releases back on interrup
     ["cancellation while backing", "cancelled", 1],
   ] as const;
   await Promise.all(cases.map(([label, status, backPresses]) => t.test(label, async () => {
-    const start = { x: 0.05, y: 64, z: 1.7 };
-    const destination = { x: 0.4, y: 65, z: 2.5 };
+    const start = { x: backPresses === 0 ? 0.32 : 0.05, y: 64, z: 1.7 };
+    const destination = { x: backPresses === 0 ? 0.7 : 0.4, y: 65, z: 2.5 };
     const transport = createActionTransport({
       position: start,
       blocks: [
@@ -1235,6 +1253,7 @@ test("walk_waypoints bounds flush step-up recovery and releases back on interrup
         block(backPresses === 0 ? "lava" : "air", { x: -1, y: 64, z: 1 }),
         block("air", { x: 0, y: 66, z: 1 }),
         block("stone", { x: 0, y: 67, z: 1 }),
+        ...[64, 65, 66].map((y) => block("air", { x: -1, y, z: 2 })),
         block("stone", { x: 0, y: 64, z: 2 }),
         block("air", { x: 0, y: 65, z: 2 }),
         block("air", { x: 0, y: 66, z: 2 }),
@@ -1294,11 +1313,13 @@ test("walk_waypoints checks support at the outer edge of the player hitbox", asy
       const transport = createActionTransport({
         position: { x: -163.30, y: 65, z: -33.07 },
         blocks: [
-          ...floor({ x: -163, z: -33 }, { x: -163, z: -31 }, 64),
           ...[-35, -34, -33, -32, -31].flatMap((z) => [
+            block("air", { x: -164, y: 66, z }),
+            ...[65, 66].map((y) => block("air", { x: -163, y, z })),
             block("air", { x: -164, y: 64, z }, { boundingBox: "empty" }),
             block("air", { x: -164, y: 65, z }, { boundingBox: "empty" }),
           ]),
+          ...floor({ x: -163, z: -33 }, { x: -163, z: -31 }, 64),
         ],
       });
       const adapter = createActionAdapter(transport);
@@ -1330,6 +1351,8 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const transport = createActionTransport({
       position: { x: -1163.76, y: 65, z: 391.52 },
       blocks: [
+        ...[-1166, -1165, -1164, -1163].flatMap((x) => [391, 392].flatMap((z) =>
+          [65, 66].map((y) => block("air", { x, y, z })))),
         block("sand", { x: -1165, y: 64, z: 391 }),
         block("sand", { x: -1166, y: 64, z: 391 }),
         block("air", { x: -1165, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
@@ -1360,6 +1383,8 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const transport = createActionTransport({
       position: { x: -1163.76, y: 65, z: 391.52 },
       blocks: [
+        ...[-1166, -1165, -1164, -1163].flatMap((x) => [391, 392].flatMap((z) =>
+          [65, 66].map((y) => block("air", { x, y, z })))),
         block("sand", { x: -1165, y: 64, z: 391 }),
         block("sand", { x: -1163, y: 64, z: 391 }),
         block("air", { x: -1164, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
@@ -1384,6 +1409,7 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const transport = createActionTransport({
       position: { x: -1163.76, y: 65, z: 391.52 },
       blocks: [
+        ...[-1165, -1164].map((x) => block("air", { x, y: 66, z: 391 })),
         block("air", { x: -1165, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -1165, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -1165, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
@@ -1412,13 +1438,15 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const transport = createActionTransport({
       position: { x: -1163.76, y: 65, z: 391.52 },
       blocks: [
+        ...[-1166, -1165, -1164, -1163].flatMap((x) => [391, 392].flatMap((z) =>
+          [65, 66].map((y) => block("air", { x, y, z })))),
         block("sand", { x: -1165, y: 64, z: 391 }),
-        block("sand", { x: -1165, y: 64, z: 392 }),
         block("air", { x: -1164, y: 65, z: 391 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -1164, y: 64, z: 391 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -1164, y: 63, z: 391 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -1164, y: 65, z: 392 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -1164, y: 64, z: 392 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -1165, y: 64, z: 392 }),
         block("stone", { x: -1164, y: 63, z: 392 }),
       ],
     });
@@ -1427,7 +1455,7 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     bot.moveSpeed = 0.2;
     const stepTimer = setInterval(() => {
       const pos = bot.getPosition();
-      if (pos.z >= 392.0 && pos.y > 64) {
+      if (pos.z >= 392.3 && pos.y > 64) {
         bot.setPosition(pos.x, 64, pos.z);
       }
     }, 10);
@@ -1451,6 +1479,8 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const transport = createActionTransport({
       position: { x: -1163.76, y: 65, z: 391.52 },
       blocks: [
+        ...[-1166, -1165, -1164, -1163].flatMap((x) => [391, 392].flatMap((z) =>
+          [65, 66].map((y) => block("air", { x, y, z })))),
         block("sand", { x: -1165, y: 64, z: 391 }),
         block("stone", { x: -1164, y: 65, z: 392 }),
         block("stone", { x: -1164, y: 64, z: 392 }),
@@ -1479,6 +1509,8 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const transport = createActionTransport({
       position: { x: -1167.02, y: 64, z: 407.32 },
       blocks: [
+        ...[-1168, -1167].flatMap((x) => [405, 406, 407].flatMap((z) =>
+          [64, 65].map((y) => block("air", { x, y, z })))),
         block("stone", { x: -1167, y: 63, z: 407 }),
         block("stone", { x: -1167, y: 63, z: 406 }),
         block("stone", { x: -1167, y: 63, z: 405 }),
@@ -1509,6 +1541,8 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const cliffTransport = createActionTransport({
       position: { x: -1167.02, y: 64, z: 407.32 },
       blocks: [
+        ...[-1168, -1167].flatMap((x) => [405, 406, 407].flatMap((z) =>
+          [64, 65].map((y) => block("air", { x, y, z })))),
         block("stone", { x: -1167, y: 63, z: 407 }),
         block("air", { x: -1167, y: 63, z: 406 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -1167, y: 62, z: 406 }, { boundingBox: "empty", diggable: false }),
@@ -1545,6 +1579,7 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const transport = createActionTransport({
       position: { x: 0.5, y: 55, z: 0.5 },
       blocks: [
+        ...[0, 1].map((z) => block("air", { x: 0, y: 56, z })),
         block("stone", { x: 0, y: 54, z: 0 }),
         block("air", { x: 0, y: 55, z: 0 }, { boundingBox: "empty", diggable: false }),
         block("cobblestone", { x: 0, y: 55, z: 1 }),
@@ -1568,6 +1603,8 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const stepDownTransport = createActionTransport({
       position: { x: -168.85, y: 68, z: -10.85 },
       blocks: [
+        ...[-170, -169, -168].flatMap((x) => [-12, -11, -10].flatMap((z) =>
+          [67, 68, 69].map((y) => block("air", { x, y, z })))),
         block("stone", { x: -169, y: 67, z: -10 }),
         block("air", { x: -169, y: 68, z: -10 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -169, y: 69, z: -10 }, { boundingBox: "empty", diggable: false }),
@@ -1610,6 +1647,8 @@ test("walk_waypoints grounded overhang recovery unsticks ledge stances without w
     const deepDropTransport = createActionTransport({
       position: { x: -168.85, y: 68, z: -10.85 },
       blocks: [
+        ...[-170, -169, -168].flatMap((x) => [-12, -11, -10].flatMap((z) =>
+          [67, 68, 69].map((y) => block("air", { x, y, z })))),
         block("stone", { x: -169, y: 67, z: -10 }),
         block("air", { x: -169, y: 68, z: -10 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: -169, y: 66, z: -11 }, { boundingBox: "empty", diggable: false }),
@@ -1637,6 +1676,7 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
   const cases = [
     {
       label: "flat walk off farmland (71.9375) onto full dirt (72.0) over air basement",
+      surfaceTransitionZ: -59.3,
       start: { x: -95.33, y: 71.9375, z: -60.25 },
       waypoints: [
         { x: -95.5, y: 72, z: -59.5 },
@@ -1660,6 +1700,7 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
     },
     {
       label: "walk onto farmland (72.0 -> 71.9375) with allowStepDown does not stall in settlingStepDown",
+      surfaceTransitionZ: -59.3,
       start: { x: -95.5, y: 72, z: -58.5 },
       waypoints: [{ x: -95.5, y: 71.9375, z: -59.5 }],
       allowStepUp: false,
@@ -1675,6 +1716,7 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
     },
     {
       label: "flat walk off soul_sand (71.875) onto stone (72.0)",
+      surfaceTransitionZ: 0.7,
       start: { x: 0.5, y: 71.875, z: 0.5 },
       waypoints: [{ x: 0.5, y: 72, z: 1.5 }],
       allowStepUp: false,
@@ -1689,7 +1731,8 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
       expectStopReason: null,
     },
     {
-      label: "negative: flat walk with a 0.5-block vertical jump still rejects invalid_input",
+      label: "a 0.5-block rise off a slab auto-steps onto full stone",
+      surfaceTransitionZ: 0.7,
       start: { x: 0.5, y: 71.5, z: 0.5 },
       waypoints: [{ x: 0.5, y: 72, z: 1.5 }],
       allowStepUp: false,
@@ -1700,8 +1743,8 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
         block("air", { x: 0, y: 72, z: 0 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 72, z: 1 }, { boundingBox: "empty", diggable: false }),
       ],
-      expectStatus: "rejected",
-      expectStopReason: "invalid_input",
+      expectStatus: "completed",
+      expectStopReason: null,
     },
     {
       label: "step-up of 1.125 blocks from soul_sand (71.875 -> 73.0) with allowStepUp is accepted",
@@ -1714,6 +1757,7 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
         block("air", { x: 0, y: 72, z: 0 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 73, z: 0 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 74, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 71, z: 1 }),
         block("stone", { x: 0, y: 72, z: 1 }),
         block("air", { x: 0, y: 73, z: 1 }, { boundingBox: "empty", diggable: false }),
         block("air", { x: 0, y: 74, z: 1 }, { boundingBox: "empty", diggable: false }),
@@ -1742,12 +1786,20 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
     await t.test(tc.label, async () => {
       const transport = createActionTransport({
         position: tc.start,
-        blocks: [...tc.blocks],
+        blocks: [
+          ...tc.blocks.flatMap(({ position: { x, z } }) => [73, 74].map((y) => block("air", { x, y, z }))),
+          ...tc.blocks,
+        ],
       });
       const adapter = createActionAdapter(transport);
       const bot = await startActionAdapter(adapter, transport);
       bot.moveSpeed = 0.2;
       if (tc.allowStepUp && tc.expectStatus === "completed") {
+        const setPosition = bot.setPosition.bind(bot);
+        bot.setPosition = (x, y, z) => {
+          setPosition(x, y, z);
+          if (y === tc.waypoints[0]!.y) bot.entity.onGround = z >= 1;
+        };
         const setControl = bot.setControlState.bind(bot);
         bot.setControlState = (key, held) => {
           setControl(key, held);
@@ -1755,6 +1807,14 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
             const p = bot.getPosition();
             bot.setPosition(p.x, tc.waypoints[0]!.y, p.z);
           }
+        };
+      }
+      if ("surfaceTransitionZ" in tc) {
+        const destination = tc.waypoints[tc.waypoints.length - 1]!;
+        const setPosition = bot.setPosition.bind(bot);
+        bot.setPosition = (x, y, z) => {
+          const crossed = destination.z > tc.start.z ? z >= tc.surfaceTransitionZ : z <= tc.surfaceTransitionZ;
+          setPosition(x, crossed ? destination.y : y, z);
         };
       }
       const result = await walkContinuation(adapter.actions, {

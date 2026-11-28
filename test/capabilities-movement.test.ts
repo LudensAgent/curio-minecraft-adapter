@@ -1150,3 +1150,90 @@ test("INC-012: swim surface accepts dry footing recovery and 1-block shore climb
     assert.deepEqual(pressed[0], { forward: true, jump: true });
   });
 });
+
+
+test("descend resolves floor targets and stops forward input above the requested cell", async (t) => {
+  const cases = [
+    { name: "stone", surface: 62, targetY: 61 },
+    { name: "farmland", surface: 61.9375, targetY: 62 },
+    { name: "stone_slab", surface: 61.5, targetY: 61 },
+    { name: "white_carpet", surface: 61.0625, targetY: 61 },
+    { name: "oak_stairs", surface: 61.5, targetY: 61, landingZ: 0.85 },
+  ];
+  for (const { name, surface, targetY, landingZ = 0.5 } of cases) {
+    await t.test(name, async () => {
+      const durations: number[] = [];
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blockAt: (x, y) => y <= 60 ? "stone" : x === 1 && y === 61 ? name : "air",
+        press: (keys, duration, state) => {
+          assert.deepEqual(keys, { forward: true });
+          durations.push(duration);
+          assert.ok(durations.length <= 2, "no forward input over the landing cell");
+          state.position = { x: durations.length === 1 ? 0.8 : 1.15, y: 64, z: 0.5 };
+          state.onGround = durations.length === 1;
+          if (!state.onGround) setTimeout(() => {
+            state.position = { x: 1.25, y: surface, z: landingZ };
+            state.onGround = true;
+          }, 40);
+        },
+      });
+      const target = { x: 1, y: targetY, z: 0 };
+      const result = await capabilities(body).descend({ target, maxDrop: 3 });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.target, target);
+      assert.equal(result.position?.y, surface);
+      assert.deepEqual(result.landingCell, { x: 1, y: Math.floor(surface), z: 0 });
+      assert.equal(result.supportBlock, name);
+      assert.equal(result.diagnostics.some((note) => /normalized landing/.test(note)), targetY === 61);
+      assert.equal(durations.length, 2);
+      assert.ok(durations.every((duration) => duration <= 150));
+    });
+  }
+});
+
+test("dry-shore swim accepts the observed support as the requested target", async (t) => {
+  for (const [name, surface, landingZ] of [
+    ["grass_block", 70, 0.5],
+    ["stone_slab", 69.5, 0.5],
+    ["oak_stairs", 69.5, 0.85],
+  ] as const) {
+    await t.test(name, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 69, z: 0.5 },
+        inWater: true,
+        onGround: false,
+        blockAt: (x, y) => y < 69 ? "stone" : y === 69 && x === 1 ? name : y === 69 && x === 0 ? "water" : "air",
+        press: (keys, _duration, state) => {
+          assert.deepEqual(keys, { forward: true, jump: true });
+          state.position = { x: 1.5, y: surface, z: landingZ };
+          state.inWater = false;
+          state.onGround = true;
+        },
+      });
+      const target = { x: 1, y: 69, z: 0 };
+      const result = await capabilities(body).swim({ mode: "dry_shore", target });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.target, target);
+      assert.equal(result.position?.y, surface);
+      assert.equal(result.dryFooting, true);
+      assert.ok(result.diagnostics.some((note) => /normalized shore/.test(note)));
+    });
+  }
+});
+
+
+test("descend rejects a solid target whose top is level with the starting feet", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blockAt: (_x, y) => y <= 63 ? "stone" : "air",
+  });
+  const target = { x: 2, y: 63, z: 0 };
+  const result = await capabilities(body).descend({ target, maxDrop: 3 });
+  assert.equal(result.status, "blocked", result.summary);
+  assert.equal(result.stopReason, "landing_body_blocked");
+  assert.deepEqual(result.target, target);
+  assert.deepEqual(result.landingCell, { x: 0, y: 64, z: 0 });
+  assert.equal(result.diagnostics.some((note) => /normalized landing/.test(note)), false);
+  assert.equal(result.actions.length, 0);
+});

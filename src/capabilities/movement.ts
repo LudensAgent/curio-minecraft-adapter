@@ -9,6 +9,7 @@
 
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
+import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftTravelResult } from "../navigation/types.ts";
 import type {
   MinecraftApproachRequest,
@@ -471,6 +472,36 @@ export async function approach(
 const MAX_DESCEND_DROP = 16;
 const MAX_DESCEND_HORIZONTAL = 3;
 
+const LANDING_HEIGHT_TOLERANCE = 0.05;
+
+function dryStandingCell(fact: MinecraftBlockReadFact): boolean {
+  return isPassableBlock(fact) && !isWaterBlock(fact) && !isLavaBlock(fact);
+}
+
+function standingSurfaceY(fact: MinecraftBlockReadFact, x: number, z: number): number | null {
+  if (fact.block === null || !isSupportBlock(fact) || isWaterBlock(fact) || isLavaBlock(fact)) {
+    return null;
+  }
+  const properties = {
+    ...(fact.block.endsWith("_slab") ? { type: "bottom" } : {}),
+    ...(fact.block.endsWith("_stairs") ? { half: "bottom", shape: "straight" } : {}),
+    ...Object.fromEntries(Object.entries(fact.properties ?? {}).map(([key, value]) => [key, String(value)])),
+  };
+  const resolution = minecraftCollisionShapeProvider.resolve(
+    { name: fact.block, properties },
+    fact.position,
+    { cell: (x, y, z) => ({ kind: "unobserved", pos: { x, y, z } }) }
+  );
+  if (resolution.kind !== "shape") return null;
+  const localX = x - fact.position.x;
+  const localZ = z - fact.position.z;
+  const support = resolution.shape.supportFaces.filter(({ minX, maxX, minZ, maxZ }) =>
+    localX + 0.3 > minX && localX - 0.3 < maxX &&
+    localZ + 0.3 > minZ && localZ - 0.3 < maxZ
+  );
+  return support.length === 0 ? null : fact.position.y + Math.max(...support.map(({ top }) => top));
+}
+
 function descendBlock(
   deps: MinecraftCapabilityDependencies,
   position: MinecraftBlockPosition
@@ -486,6 +517,7 @@ export async function descend(
   let before: MinecraftObservationSnapshot | null = null;
   const actions: MinecraftCapabilityActionRef[] = [];
   const diagnostics: string[] = [];
+  let confirmedSupport: string | null = null;
   const finish = (
     status: MinecraftCapabilityStatus,
     stopReason: string | null,
@@ -511,7 +543,7 @@ export async function descend(
       startPosition: fields.startPosition,
       position: fields.position,
       onGround: fields.onGround,
-      supportBlock: after === null ? null : supportBlockOf(after),
+      supportBlock: confirmedSupport ?? (after === null ? null : supportBlockOf(after)),
       dropAchieved:
         fields.startPosition !== null && fields.position !== null
           ? fields.startPosition.y - fields.position.y
@@ -527,7 +559,7 @@ export async function descend(
     });
 
   try {
-    const target = request.target;
+    let target = request.target;
     if (
       target === null ||
       typeof target !== "object" ||
@@ -554,14 +586,28 @@ export async function descend(
         onGround: onGroundOf(before),
       }, before);
     }
-    const targetCenter: MinecraftCapabilityVec3 = {
-      x: target.x + 0.5,
-      y: target.y,
-      z: target.z + 0.5,
-    };
-    const drop = start.y - target.y;
+    const x = target.x + 0.5;
+    const z = target.z + 0.5;
+    let [support, feet, head] = deps.body.readBlocks([
+      { ...target, y: target.y - 1 },
+      target,
+      { ...target, y: target.y + 1 },
+    ]).facts;
+    const floorTargetY = standingSurfaceY(feet, x, z);
+    if (floorTargetY !== null && start.y - floorTargetY > LANDING_HEIGHT_TOLERANCE && dryStandingCell(head)) {
+      const upper = descendBlock(deps, { ...target, y: target.y + 2 });
+      if (dryStandingCell(upper)) {
+        support = feet;
+        feet = head;
+        head = upper;
+        target = { ...target, y: target.y + 1 };
+      }
+    }
+    const surfaceY = standingSurfaceY(support, x, z);
+    const targetCenter = { x, y: surfaceY ?? target.y, z };
+    const drop = start.y - targetCenter.y;
     const horizontal = horizontalDistance(start, targetCenter);
-    if (drop <= 0.05) {
+    if (drop <= LANDING_HEIGHT_TOLERANCE) {
       return finish("rejected", "target_not_below", "descend target must be below the measured feet", {
         startPosition: start,
         position: start,
@@ -593,9 +639,9 @@ export async function descend(
         before
       );
     }
-    const feet = descendBlock(deps, target);
-    const head = descendBlock(deps, { x: target.x, y: target.y + 1, z: target.z });
-    const support = descendBlock(deps, { x: target.x, y: target.y - 1, z: target.z });
+    if (target !== request.target) {
+      diagnostics.push(`normalized landing floor (${target.x},${target.y - 1},${target.z}) to standing surface y=${surfaceY} (clearance checked from cell (${target.x},${target.y},${target.z}))`);
+    }
     if (feet.status !== "observed" || head.status !== "observed" || support.status !== "observed") {
       diagnostics.push(
         `landing evidence: feet=${feet.status} head=${head.status} support=${support.status}`
@@ -617,7 +663,7 @@ export async function descend(
         before
       );
     }
-    if (isWaterBlock(feet) || isWaterBlock(support)) {
+    if (isWaterBlock(feet) || isWaterBlock(head) || isWaterBlock(support)) {
       return finish(
         "blocked",
         "landing_in_fluid",
@@ -635,7 +681,7 @@ export async function descend(
         before
       );
     }
-    if (!isSupportBlock(support)) {
+    if (surfaceY === null) {
       return finish(
         "blocked",
         "landing_support_missing",
@@ -644,7 +690,7 @@ export async function descend(
         before
       );
     }
-    const entryHeadTopY = Math.floor(start.y) + 1;
+    const entryHeadTopY = Math.ceil(start.y + 1.8) - 1;
     for (let y = target.y + 2; y <= entryHeadTopY; y += 1) {
       const entryCell = descendBlock(deps, { x: target.x, y, z: target.z });
       if (entryCell.status !== "observed") continue;
@@ -709,52 +755,11 @@ export async function descend(
         null
       );
     }
-    const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
-    if (blockedBeforePress !== null) {
-      return finish(
-        blockedBeforePress.status,
-        blockedBeforePress.stopReason,
-        "descend stopped before the movement dispatch: the delegation is no longer current",
-        { startPosition: start, position: start, onGround: onGroundOf(before) },
-        before
-      );
-    }
-    const pressMs = Math.round(Math.min(2000, Math.max(250, (horizontal / 3.5) * 1000 * 1.4)));
-    const press = await deps.body.actions.pressKeys({
-      keys: { forward: true },
-      durationMs: pressMs,
-      ...(request.signal === undefined ? {} : { signal: request.signal }),
-    });
-    actions.push(actionRef(press));
-    const postPress = dispatchBlocker(context, request.signal, deadline, true);
-    if (postPress !== null) {
-      return finish(postPress.status, postPress.stopReason, "descend stopped after moving: the delegation is no longer current", {
-        startPosition: start,
-        position: null,
-        onGround: null,
-      }, null);
-    }
-    if (press.status === "cancelled") {
-      const current = deps.body.captureSnapshot();
-      return finish("cancelled", press.stopReason ?? "aborted", "descend was cancelled while moving", {
-        startPosition: start,
-        position: feetOf(current),
-        onGround: onGroundOf(current),
-      }, current);
-    }
-    if (actionIsUnknown(press)) {
-      return finish("unknown", press.stopReason ?? "movement_unknown", "the movement result could not be confirmed", {
-        startPosition: start,
-        position: null,
-        onGround: null,
-      }, null);
-    }
-
-    let last: MinecraftObservationSnapshot | null = null;
-    let lastPosition: MinecraftCapabilityVec3 | null = null;
-    let lastOnGround: boolean | null = null;
-    let prevPolledPosition: MinecraftCapabilityVec3 | null = null;
+    let last = before;
+    let lastPosition: MinecraftCapabilityVec3 | null = start;
+    let lastOnGround = onGroundOf(before);
     let stationaryGroundPolls = 0;
+    let approaching = true;
     while (context.now() < deadline) {
       if (request.signal?.aborted) {
         last = deps.body.captureSnapshot();
@@ -775,15 +780,40 @@ export async function descend(
           last
         );
       }
-      await sleep(150, request.signal);
+      const previousPosition = lastPosition;
+      const remainingMs = Math.floor(deadline - context.now());
+      const canPress = approaching && previousPosition !== null && remainingMs >= 50;
+      if (canPress) {
+        // Sample between pulses and leave forward released once above the landing column.
+        const remaining = horizontalDistance(previousPosition, targetCenter);
+        const durationMs = Math.min(remainingMs, 150, Math.max(50, Math.round(remaining / 4.3 * 1000)));
+        const press = await deps.body.actions.pressKeys({
+          keys: { forward: true },
+          durationMs,
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(press));
+        const scopeCurrent = capabilityScopeCurrent(context);
+        if (!scopeCurrent || actionIsUnknown(press)) {
+          return finish("unknown", scopeCurrent ? press.stopReason ?? "movement_unknown" : "scope_changed",
+            "the movement result could not be confirmed", { startPosition: start, position: null, onGround: null }, null);
+        }
+        if (press.status !== "completed") {
+          const current = deps.body.captureSnapshot();
+          return finish(press.status === "cancelled" ? "cancelled" : "partial", press.stopReason ?? "movement_failed",
+            `descend stopped during movement: ${press.status}`,
+            { startPosition: start, position: feetOf(current), onGround: onGroundOf(current) }, current);
+        }
+      } else {
+        await sleep(Math.min(150, remainingMs), request.signal);
+      }
       const candidate = deps.body.captureSnapshot();
-      const postWait = dispatchBlocker(context, request.signal, deadline, true);
+      const postWait = dispatchBlocker(context, request.signal, undefined, true);
       if (postWait !== null) {
-        if (postWait.stopReason === "timeout") break;
         return finish(
           postWait.status,
           postWait.stopReason,
-          "descend stopped after waiting: the delegation is no longer current",
+          "descend stopped after sampling the landing: the delegation is no longer current",
           { startPosition: start, position: lastPosition, onGround: lastOnGround },
           last
         );
@@ -791,45 +821,16 @@ export async function descend(
       last = candidate;
       lastPosition = feetOf(last);
       lastOnGround = onGroundOf(last);
-      if (lastPosition === null) continue;
-      if (lastOnGround === true && Math.abs(lastPosition.y - target.y) <= 0.6) {
-        const feetCell = {
-          x: Math.floor(lastPosition.x),
-          y: Math.floor(lastPosition.y + 0.15),
-          z: Math.floor(lastPosition.z),
-        };
-        const headCell = {
-          x: feetCell.x,
-          y: feetCell.y + 1,
-          z: feetCell.z,
-        };
-        const [landedOn, headAt] = deps.body.readBlocks([feetCell, headCell]).facts;
-        if (isLavaBlock(landedOn) || isLavaBlock(headAt)) {
-          return finish("partial", "landing_in_lava", "the body landed in lava", {
-            startPosition: start,
-            position: lastPosition,
-            onGround: lastOnGround,
-          }, last);
-        }
-        if (isWaterBlock(landedOn)) {
-          return finish("partial", "landing_in_fluid", "the body landed in water", {
-            startPosition: start,
-            position: lastPosition,
-            onGround: lastOnGround,
-          }, last);
-        }
-        if (feetCell.x !== target.x || feetCell.z !== target.z) {
-          return finish("partial", "landing_off_target",
-            `descend landed in (${feetCell.x},${feetCell.y},${feetCell.z}); requested (${target.x},${target.y},${target.z})`,
-            { startPosition: start, position: lastPosition, onGround: true }, last);
-        }
-        return finish("completed", null, "descend measured the requested landing cell", {
-          startPosition: start,
-          position: lastPosition,
-          onGround: lastOnGround,
-        }, last);
+      if (lastPosition === null) {
+        approaching = false;
+        continue;
       }
-      if (lastPosition.y < start.y - maxDrop - 1) {
+      const inTargetColumn = Math.floor(lastPosition.x) === target.x && Math.floor(lastPosition.z) === target.z;
+      const passedTarget = (targetCenter.x - lastPosition.x) * (targetCenter.x - start.x) +
+        (targetCenter.z - lastPosition.z) * (targetCenter.z - start.z) <= 0;
+      approaching &&= !inTargetColumn && !passedTarget && lastPosition.y >= surfaceY - LANDING_HEIGHT_TOLERANCE;
+      const measuredDrop = start.y - lastPosition.y;
+      if (measuredDrop > maxDrop + 1e-6) {
         return finish(
           "partial",
           "exceeded_max_drop",
@@ -838,21 +839,57 @@ export async function descend(
           last
         );
       }
+      if (lastOnGround === true && measuredDrop > LANDING_HEIGHT_TOLERANCE &&
+        (inTargetColumn || Math.abs(lastPosition.y - surfaceY) <= LANDING_HEIGHT_TOLERANCE)) {
+        const feetCell = {
+          x: Math.floor(lastPosition.x),
+          y: Math.floor(lastPosition.y),
+          z: Math.floor(lastPosition.z),
+        };
+        const [landedAt, headAt, landedSupport] = deps.body.readBlocks([
+          feetCell,
+          { ...feetCell, y: Math.floor(lastPosition.y + 1.8 - 1e-6) },
+          support.position,
+        ]).facts;
+        if (isLavaBlock(landedAt) || isLavaBlock(headAt)) {
+          return finish("partial", "landing_in_lava", "the body landed in lava", {
+            startPosition: start,
+            position: lastPosition,
+            onGround: lastOnGround,
+          }, last);
+        }
+        if (isWaterBlock(landedAt) || isWaterBlock(headAt)) {
+          return finish("partial", "landing_in_fluid", "the body landed in water", {
+            startPosition: start,
+            position: lastPosition,
+            onGround: lastOnGround,
+          }, last);
+        }
+        if (!inTargetColumn) {
+          return finish("partial", "landing_off_target",
+            `descend landed in (${feetCell.x},${feetCell.y},${feetCell.z}); requested (${target.x},${target.y},${target.z})`,
+            { startPosition: start, position: lastPosition, onGround: true }, last);
+        }
+        const observedY = standingSurfaceY(landedSupport, lastPosition.x, lastPosition.z);
+        if (observedY === null || Math.abs(lastPosition.y - observedY) > LANDING_HEIGHT_TOLERANCE) break;
+        confirmedSupport = landedSupport.block;
+        return finish("completed", null, "descend measured the requested landing cell", {
+          startPosition: start,
+          position: lastPosition,
+          onGround: lastOnGround,
+        }, last);
+      }
       if (
         lastOnGround === true &&
-        prevPolledPosition !== null &&
-        Math.hypot(
-          lastPosition.x - prevPolledPosition.x,
-          lastPosition.y - prevPolledPosition.y,
-          lastPosition.z - prevPolledPosition.z
-        ) < 0.05
+        previousPosition !== null &&
+        distance(lastPosition, previousPosition) < 0.05
       ) {
+        approaching = false;
         stationaryGroundPolls += 1;
-        if (stationaryGroundPolls >= 2) break;
+        if (stationaryGroundPolls >= 3) break;
       } else {
         stationaryGroundPolls = 0;
       }
-      prevPolledPosition = lastPosition;
     }
     const posSummary =
       lastPosition === null
@@ -1824,7 +1861,8 @@ export async function swim(
     if (request.mode !== "surface" && target === null) {
       throw new TypeError("target must be a finite {x,y,z} vector");
     }
-    const steerTarget = target !== null && Number.isInteger(target.x) && Number.isInteger(target.z)
+    let normalizedShore: MinecraftBlockPosition | null = null;
+    let steerTarget = target !== null && Number.isInteger(target.x) && Number.isInteger(target.z)
       ? { x: target.x + 0.5, y: target.y, z: target.z + 0.5 }
       : target;
     const maxDurationMs = boundedInteger(
@@ -1872,7 +1910,7 @@ export async function swim(
 
     let targetDistance = steerTarget === null ? null : horizontalDistance(start, steerTarget);
     if (target !== null) {
-      const targetCell: MinecraftBlockPosition = {
+      let targetCell: MinecraftBlockPosition = {
         x: Math.floor(target.x),
         y: Math.floor(target.y),
         z: Math.floor(target.z),
@@ -1881,8 +1919,20 @@ export async function swim(
         targetCell,
         { x: targetCell.x, y: targetCell.y + 1, z: targetCell.z },
       ]).facts;
-      const feetFact = facts[0];
-      const headFact = facts[1];
+      let [feetFact, headFact] = facts;
+      let shoreSupport: MinecraftBlockReadFact | undefined;
+      if (request.mode === "dry_shore" && steerTarget !== null &&
+        standingSurfaceY(feetFact, steerTarget.x, steerTarget.z) !== null && dryStandingCell(headFact)) {
+        const upper = descendBlock(deps, { ...targetCell, y: targetCell.y + 2 });
+        if (dryStandingCell(upper)) {
+          shoreSupport = feetFact;
+          feetFact = headFact;
+          headFact = upper;
+          targetCell = { ...targetCell, y: targetCell.y + 1 };
+          normalizedShore = targetCell;
+          diagnostics.push(`normalized shore floor (${targetCell.x},${targetCell.y - 1},${targetCell.z}) to standing cell (${targetCell.x},${targetCell.y},${targetCell.z})`);
+        }
+      }
       if (feetFact.status !== "observed" || headFact.status !== "observed") {
         return finish("blocked", "target_not_observed", "the water target cell is not currently loaded", {
           position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
@@ -1903,13 +1953,7 @@ export async function swim(
         );
       }
       if (request.mode === "dry_shore") {
-        if (
-          isWaterBlock(feetFact) ||
-          isLavaBlock(feetFact) ||
-          isLavaBlock(headFact) ||
-          !isPassableBlock(feetFact) ||
-          !isPassableBlock(headFact)
-        ) {
+        if (!dryStandingCell(feetFact) || !dryStandingCell(headFact)) {
           const nearbyHint = scanNearbySwimTargets(deps.body, start, "dry_shore");
           const feetDryPassable =
             isPassableBlock(feetFact) && !isWaterBlock(feetFact) && !isLavaBlock(feetFact);
@@ -1926,10 +1970,9 @@ export async function swim(
             before
           );
         }
-        const support = deps.body.readBlocks([
-          { x: targetCell.x, y: targetCell.y - 1, z: targetCell.z },
-        ]).facts[0];
-        if (support.status !== "observed" || !isSupportBlock(support)) {
+        const support = shoreSupport ?? descendBlock(deps, { ...targetCell, y: targetCell.y - 1 });
+        const surfaceY = standingSurfaceY(support, steerTarget!.x, steerTarget!.z);
+        if (surfaceY === null) {
           const nearbyHint = scanNearbySwimTargets(deps.body, start, "dry_shore");
           return finish("blocked", "shore_support_missing", `the shore target has no observed solid support${nearbyHint}`, {
             position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
@@ -1937,6 +1980,7 @@ export async function swim(
             distanceToTarget: targetDistance,
           }, before);
         }
+        steerTarget = { ...steerTarget!, y: surfaceY };
       }
     }
 
@@ -1991,7 +2035,7 @@ export async function swim(
       }
       const feetCell = {
         x: Math.floor(lastPosition.x),
-        y: Math.floor(lastPosition.y + 0.15),
+        y: Math.floor(lastPosition.y),
         z: Math.floor(lastPosition.z),
       };
       const feetFact = deps.body.readBlocks([feetCell]).facts[0];
@@ -2022,13 +2066,14 @@ export async function swim(
       const supportFact = deps.body.readBlocks([
         { x: feetCell.x, y: feetCell.y - 1, z: feetCell.z },
       ]).facts[0];
+      const atFeetSurface = standingSurfaceY(feetFact, lastPosition.x, lastPosition.z);
       dryFooting =
         lastOnGround === true &&
         waterFeet === false &&
         lavaFeet === false &&
         headOut === true &&
-        !isLavaBlock(supportFact) &&
-        isSupportBlock(supportFact);
+        ((atFeetSurface !== null && Math.abs(lastPosition.y - atFeetSurface) <= LANDING_HEIGHT_TOLERANCE) ||
+          (isSupportBlock(supportFact) && !isLavaBlock(supportFact) && !isWaterBlock(supportFact)));
 
       if ((waterFeet || enteredWater) && minOxygen !== null && lastOxygen === null) {
         return finish("unknown", "oxygen_unavailable", "oxygen is unreadable while a minimum oxygen budget is required", {
@@ -2070,12 +2115,17 @@ export async function swim(
           targetDistance !== null &&
           targetDistance <= 1 &&
           verticalGap <= 1.5;
-      } else {
-        reached =
-          dryFooting === true &&
-          targetDistance !== null &&
-          targetDistance <= 1 &&
-          verticalGap <= 1.5;
+      } else if (dryFooting === true && targetDistance !== null && targetDistance <= 1) {
+        if (normalizedShore === null) {
+          reached = verticalGap <= 1.5;
+        } else if (feetCell.x === normalizedShore.x && feetCell.z === normalizedShore.z) {
+          const floorY = normalizedShore.y - 1;
+          const floor = feetCell.y === floorY ? feetFact : supportFact;
+          const observedY = floor.position.y === floorY
+            ? standingSurfaceY(floor, lastPosition.x, lastPosition.z)
+            : null;
+          reached = observedY !== null && Math.abs(lastPosition.y - observedY) <= LANDING_HEIGHT_TOLERANCE;
+        }
       }
       if (reached) {
         stableSince ??= context.now();
