@@ -1945,6 +1945,61 @@ function placementSupportShape(fact: MinecraftBlockReadFact) {
   );
 }
 
+const TORCH_UNSUPPORTED_BLOCKS: ReadonlySet<string> = new Set([
+  "dirt_path",
+  "farmland",
+  "ice",
+  "chest",
+  "trapped_chest",
+  "ender_chest",
+  "enchanting_table",
+  "daylight_detector",
+  "brewing_stand",
+  "cake",
+  "lily_pad",
+  "scaffolding",
+  "cactus",
+  "honey_block",
+  "amethyst_cluster",
+  "pointed_dripstone",
+]);
+
+const TORCH_UNSUPPORTED_SUFFIXES: readonly string[] = [
+  "_leaves",
+  "_bed",
+  "_carpet",
+  "_pressure_plate",
+  "_button",
+  "_door",
+  "_fence_gate",
+  "_sign",
+  "_banner",
+  "_head",
+  "_skull",
+  "_pane",
+];
+
+function isTorchSupport(
+  fact: MinecraftBlockReadFact,
+  face: "up" | "down" | "north" | "south" | "east" | "west"
+): boolean {
+  if (face === "down" || !isPlacementSupport(fact)) return false;
+  const block = fact.block;
+  if (block === null) return false;
+  if (
+    TORCH_UNSUPPORTED_BLOCKS.has(block) ||
+    TORCH_UNSUPPORTED_SUFFIXES.some((suffix) => block.endsWith(suffix))
+  ) {
+    return false;
+  }
+  // Vanilla MC 1.20.1 fences and walls support a floor torch on top (`up`),
+  // but their narrow side faces cannot support a `wall_torch`.
+  if (face !== "up" && (block.endsWith("_fence") || block.endsWith("_wall"))) {
+    return false;
+  }
+  return true;
+}
+
 function isPlacementSupport(fact: MinecraftBlockReadFact): boolean {
   const shape = placementSupportShape(fact);
   return shape !== null && (shape.kind !== "shape" || shape.shape.boxes.length > 0);
@@ -2307,9 +2362,9 @@ export async function placeTorch(
     const torchSupportHint = (): string => {
       const neighborFacts = deps.body.readBlocks(torchCandidates.map((c) => c.support)).facts;
       const valid = torchCandidates
-        .filter((_, idx) => {
+        .filter((c, idx) => {
           const fact = neighborFacts[idx];
-          return fact !== undefined && isPlacementSupport(fact);
+          return fact !== undefined && isTorchSupport(fact, c.face);
         })
         .slice(0, 3)
         .map((c) => `support=(${c.support.x},${c.support.y},${c.support.z}) face=${c.face}`);
@@ -2346,13 +2401,23 @@ export async function placeTorch(
           before
         );
       }
+      if (!isTorchSupport(supportFact, face!)) {
+        return finish(
+          "blocked",
+          "support_missing",
+          `the torch support cell (${support!.x},${support!.y},${support!.z}) is ${supportFact.block}, which cannot support a ${face === "up" ? "floor" : "wall"} torch in Minecraft${torchSupportHint()}`,
+          { alreadySatisfied: false, placed: false, consumed: null },
+          before
+        );
+      }
       attempts.push({ support: support!, face: face!, supportName: supportFact.block });
     } else {
       const neighborFacts = deps.body.readBlocks(torchCandidates.map((c) => c.support)).facts;
       for (let idx = 0; idx < torchCandidates.length; idx += 1) {
+        const candidate = torchCandidates[idx]!;
         const fact = neighborFacts[idx];
-        if (fact !== undefined && isPlacementSupport(fact)) {
-          attempts.push({ ...torchCandidates[idx]!, supportName: fact.block });
+        if (fact !== undefined && isTorchSupport(fact, candidate.face)) {
+          attempts.push({ ...candidate, supportName: fact.block });
         }
       }
       if (attempts.length === 0) {
@@ -2415,7 +2480,10 @@ export async function placeTorch(
       receipt = await placeAttempt(attempt);
       actions.push(actionRef(receipt));
     }
-    const after = receipt.status === "unknown" ? null : deps.body.captureSnapshot();
+    const after =
+      receipt.status === "unknown" && receipt.stopReason !== "unexpected_block"
+        ? null
+        : deps.body.captureSnapshot();
     const readback = after === null ? null : deps.body.readBlocks([request.position]).facts[0];
     const placed =
       readback !== null &&
@@ -2427,8 +2495,12 @@ export async function placeTorch(
         alreadySatisfied: false, placed: false, consumed,
       }, after);
     }
-    if (actionIsUnknown(receipt)) {
-      return finish("unknown", receipt.stopReason ?? "placement_unknown", "the torch placement effect is unknown", {
+    if (actionIsUnknown(receipt) && !placed) {
+      const receiptDetail =
+        typeof receipt.summary === "string" && receipt.summary.trim().length > 0
+          ? ` (${receipt.summary.trim()})`
+          : "";
+      return finish("unknown", receipt.stopReason ?? "placement_unknown", `the torch placement effect is unknown${receiptDetail}`, {
         alreadySatisfied: false, placed, consumed,
       }, after);
     }

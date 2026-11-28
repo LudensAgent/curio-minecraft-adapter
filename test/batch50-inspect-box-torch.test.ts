@@ -209,6 +209,157 @@ test("block.place_torch confirms the block produced by the successful support fa
   }
 });
 
+test("block.place_torch rejects non-torch-supporting blocks, skips dirt_path when auto-selecting, and accepts wall_torch snap", async (t) => {
+  const position = { x: 1, y: 64, z: 0 };
+  const supportCases = [
+    {
+      label: "explicit dirt_path floor rejects support_missing before SDK and suggests adjacent wall support",
+      floorBlock: "dirt_path",
+      wallBlock: "stone",
+      face: "up" as const,
+      support: { x: 1, y: 63, z: 0 } as { x: number; y: number; z: number } | undefined,
+      expectStatus: "blocked" as const,
+      expectReason: "support_missing" as string | null,
+      expectSummary: /dirt_path.*cannot support a floor torch.*valid solid supports: support=\(1,64,1\) face=north/,
+      expectPlaceCalls: 0,
+    },
+    {
+      label: "explicit farmland floor rejects support_missing before SDK",
+      floorBlock: "farmland",
+      wallBlock: "air",
+      face: "up" as const,
+      support: { x: 1, y: 63, z: 0 },
+      expectStatus: "blocked" as const,
+      expectReason: "support_missing",
+      expectSummary: /farmland.*cannot support a floor torch/,
+      expectPlaceCalls: 0,
+    },
+    {
+      label: "explicit oak_leaves floor rejects support_missing before SDK",
+      floorBlock: "oak_leaves",
+      wallBlock: "air",
+      face: "up" as const,
+      support: { x: 1, y: 63, z: 0 },
+      expectStatus: "blocked" as const,
+      expectReason: "support_missing",
+      expectSummary: /oak_leaves.*cannot support a floor torch/,
+      expectPlaceCalls: 0,
+    },
+    {
+      label: "explicit acacia_fence side rejects wall torch support_missing",
+      floorBlock: "air",
+      wallBlock: "acacia_fence",
+      face: "north" as const,
+      support: { x: 1, y: 64, z: 1 },
+      expectStatus: "blocked" as const,
+      expectReason: "support_missing",
+      expectSummary: /acacia_fence.*cannot support a wall torch/,
+      expectPlaceCalls: 0,
+    },
+    {
+      label: "explicit acacia_fence top allows floor torch placement",
+      floorBlock: "acacia_fence",
+      wallBlock: "air",
+      face: "up" as const,
+      support: { x: 1, y: 63, z: 0 },
+      expectStatus: "completed" as const,
+      expectReason: null,
+      expectSummary: /read back a torch/,
+      expectPlaceCalls: 1,
+    },
+    {
+      label: "omitted support above dirt_path skips dirt_path and places wall_torch on adjacent stone",
+      floorBlock: "dirt_path",
+      wallBlock: "stone",
+      face: undefined,
+      support: undefined,
+      expectStatus: "completed" as const,
+      expectReason: null,
+      expectSummary: /read back a torch/,
+      expectPlaceCalls: 1,
+    },
+  ];
+  for (const row of supportCases) {
+    await t.test(row.label, async (caseTest) => {
+      const transport = createActionTransport({
+        blocks: [
+          block("air", { x: 0, y: 64, z: 0 }),
+          block("air", { x: 0, y: 65, z: 0 }),
+          block("air", position),
+          block(row.floorBlock, { x: 1, y: 63, z: 0 }, { boundingBox: row.floorBlock === "air" ? "empty" : "block" }),
+          block(row.wallBlock, { x: 1, y: 64, z: 1 }, { boundingBox: row.wallBlock === "air" ? "empty" : "block" }),
+        ],
+        items: [{ name: "torch", count: 2, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      caseTest.after(() => adapter.shutdown());
+      const result = await createMinecraftCapabilities({ body: adapter }).placeTorch({
+        position,
+        ...(row.support === undefined ? {} : { support: row.support }),
+        ...(row.face === undefined ? {} : { face: row.face }),
+        inventorySlot: 36,
+        authorization: { edit: true },
+      });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectReason, result.summary);
+      assert.match(result.summary, row.expectSummary);
+      assert.equal(bot.calls.filter((call) => call.method === "placeBlock").length, row.expectPlaceCalls);
+    });
+  }
+
+  await t.test("server snapping floor torch onto adjacent wall as wall_torch confirms completed while non-torch unexpected_block stays unknown with receipt summary", async (caseTest) => {
+    const snapCases = [
+      {
+        label: "wall_torch snap at exact cell confirms completed",
+        placedName: "wall_torch",
+        expectStatus: "completed" as const,
+        expectStopReason: null as string | null,
+        expectPlaced: true,
+        expectSummary: /read back a torch/,
+      },
+      {
+        label: "non-torch redstone_wall_torch stays unknown and preserves receipt summary detail",
+        placedName: "redstone_wall_torch",
+        expectStatus: "unknown" as const,
+        expectStopReason: "unexpected_block",
+        expectPlaced: false,
+        expectSummary: /the torch placement effect is unknown \(.*redstone_wall_torch.*\)/,
+      },
+    ];
+    for (const row of snapCases) {
+      await caseTest.test(row.label, async (sub) => {
+        const transport = createActionTransport({
+          blocks: [
+            block("air", { x: 0, y: 64, z: 0 }),
+            block("air", { x: 0, y: 65, z: 0 }),
+            block("air", position),
+            block("stone", { x: 1, y: 63, z: 0 }),
+            block("stone", { x: 1, y: 64, z: 1 }),
+          ],
+          items: [{ name: "torch", count: 2, slot: 36 }],
+        });
+        const adapter = createActionAdapter(transport);
+        const bot = await startActionAdapter(adapter, transport);
+        sub.after(() => adapter.shutdown());
+        const setBlock = bot.setBlock.bind(bot);
+        bot.setBlock = (placed) => setBlock({ ...placed, name: row.placedName });
+        const result = await createMinecraftCapabilities({ body: adapter }).placeTorch({
+          position,
+          support: { x: 1, y: 63, z: 0 },
+          face: "up",
+          inventorySlot: 36,
+          authorization: { edit: true },
+        });
+        assert.equal(result.status, row.expectStatus, result.summary);
+        assert.equal(result.stopReason, row.expectStopReason, result.summary);
+        assert.equal(result.placed, row.expectPlaced, result.summary);
+        assert.match(result.summary, row.expectSummary);
+      });
+    }
+  });
+});
+
 test("excavate stairs_up steps back slightly when floorBlock placement hits body_in_target", async () => {
   const world = new Map<string, string>();
   for (let x = -2; x <= 2; x += 1) {
