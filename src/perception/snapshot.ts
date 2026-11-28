@@ -915,15 +915,15 @@ function selfStatusSummaryObservation(
   if (healthVal !== null) parts.push(`health=${healthVal}/20`);
   if (foodVal !== null) {
     const satPart = satVal !== null ? `, sat=${satVal.toFixed(1)}` : "";
-    const regenPart =
-      bot.isAlive !== false &&
-      healthVal !== null &&
-      healthVal > 0 &&
-      healthVal <= 14 &&
-      foodVal < 18
-        ? ", natural_regen=inactive(food<18)"
-        : "";
-    parts.push(`food=${foodVal}/20${satPart}${regenPart}`);
+    parts.push(`food=${foodVal}/20${satPart}`);
+  }
+  const slots = recordOf(bot.inventory)?.slots;
+  if (Array.isArray(slots)) {
+    const armor = ["head", "torso", "legs", "feet"].flatMap((slot, index) => {
+      const name = nonEmptyStringOrNull(recordOf(slots[5 + index])?.name);
+      return name === null ? [] : [`${slot}:${name}`];
+    });
+    if (armor.length > 0) parts.push(`armor=[${armor.join(",")}]`);
   }
   parts.push(...formatWorldDaylightSummary(readObservedWorldDaylight(bot), dimension));
   const inWater = typeof entity?.isInWater === "boolean" ? entity.isInWater : null;

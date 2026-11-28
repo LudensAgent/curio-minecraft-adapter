@@ -68,6 +68,77 @@ test("hit_entity refuses missing, mistyped, distant or occluded targets", async 
   }
 });
 
+test("hit_entity aims along the first clear in-range ray on the selected hitbox", async (t) => {
+  for (const [label, height, targetX, lowerBlock, upperBlock, aimOffset, reason] of [
+    ["upper hitbox above a low wall", 2.9, 3, "air", "air", 0.845, null],
+    ["lower hitbox under an overhang", 1.8, 3, "air", "air", -1.17, null],
+    ["all rays blocked", 2.9, 3, "obsidian", "stone", null, "occluded"],
+    ["clear lower ray beyond melee reach", 1.8, 3.65, "air", "air", null, "occluded"],
+    ["alternate ray crosses an unloaded cell", 2.9, 3, "air", null, null, "line_of_sight_unknown"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const target = { ...COW, height, position: { x: targetX, y: 64, z: 0.5 } };
+      const blocks = [0, 1, 2, 3].flatMap((x) => [64, 65, 66].flatMap((y) => {
+        const name = x !== 2 ? "air" : y === 65 ? "cobblestone" : y === 64 ? lowerBlock : upperBlock;
+        return name === null ? [] : [block(name, { x, y, z: 0 })];
+      }));
+      const transport = createActionTransport({ entities: [target], blocks });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const attack = bot.attack.bind(bot);
+      bot.attack = (entity) => {
+        bot.emit("entityHurt", entity, bot.entity);
+        attack(entity);
+      };
+      const result = await adapter.actions.hitEntity({ entityId: 7, expectedName: "cow" });
+      assert.equal(result.stopReason, reason, result.summary);
+      assert.equal(methods(bot).filter((method) => method === "attack").length, aimOffset === null ? 0 : 1);
+      if (aimOffset === null) {
+        assert.equal(result.status, "rejected");
+        if (reason === "occluded") assert.match(result.summary, /block \(2,65,0\) is cobblestone/);
+        return;
+      }
+      assert.equal(result.status, "completed", result.summary);
+      const look = bot.calls.find((call) => call.method === "look");
+      const pitch = look?.args[1];
+      assert.ok(typeof pitch === "number" && Math.abs(pitch - Math.atan2(aimOffset, 2.5)) < 1e-9);
+      assert.equal(look?.args[2], false);
+      const before = result.observedEffects.find((effect) => effect.kind === "entity.present")?.observed;
+      assert.ok(before && typeof before === "object" && "distance" in before && typeof before.distance === "number");
+      assert.partialDeepStrictEqual(before, {
+        position: target.position,
+        aimPoint: { x: targetX, y: aimOffset > 0 ? 66.465 : 64.45, z: 0.5 },
+      });
+      assert.ok(Math.abs(before.distance - Math.hypot(2.5, aimOffset)) < 1e-9);
+    });
+  }
+});
+
+test("hit_entity can strike through vegetation, thin fixtures, signs and banners", async (t) => {
+  const transport = createActionTransport({ entities: [{ ...COW }] });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  bot.attackHasNoEffect = true;
+  const attack = bot.attack.bind(bot);
+  bot.attack = (entity) => {
+    attack(entity);
+    bot.emit("entityHurt", entity, bot.entity);
+  };
+  for (const name of [
+    "cobweb", "snow", "oak_sapling", "oak_carpet", "rail", "dandelion", "soul_wall_torch",
+    "seagrass", "redstone_wire", "crimson_roots", "carrots", "weeping_vines_plant", "sculk_vein",
+    "pitcher_plant", "oak_button", "stone_pressure_plate", "oak_sign", "oak_wall_sign",
+    "oak_hanging_sign", "oak_wall_hanging_sign", "white_banner", "white_wall_banner",
+  ]) {
+    bot.blocks.set("0,65,0", block(name, { x: 0, y: 65, z: 0 }));
+    const result = await adapter.actions.hitEntity({ entityId: 7 });
+    assert.equal(result.status, "completed", `${name}: ${result.summary}`);
+    assert.equal(result.stopReason, null, name);
+  }
+});
+
 test("hit_entity sends exactly one attack and does not claim the disappearance as its cause", async () => {
   const transport = createActionTransport({
     entities: [{ ...COW }],

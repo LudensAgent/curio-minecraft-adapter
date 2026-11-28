@@ -54,7 +54,26 @@ export const PASSABLE_HIT_BLOCKS: ReadonlySet<string> = new Set([
   "vine",
   "torch",
   "wall_torch",
+  "soul_torch", "soul_wall_torch", "redstone_torch", "redstone_wall_torch",
+  "dead_bush", "seagrass", "tall_seagrass", "kelp", "kelp_plant",
+  "glow_lichen", "hanging_roots", "spore_blossom", "sugar_cane",
+  "cobweb", "snow", "fire", "soul_fire",
+  "redstone_wire", "tripwire", "tripwire_hook", "lever",
+  "rail", "powered_rail", "detector_rail", "activator_rail",
+  "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus",
+  "crimson_roots", "warped_roots", "nether_sprouts",
+  "wheat", "carrots", "potatoes", "beetroots", "sweet_berry_bush",
+  "cave_vines", "cave_vines_plant", "twisting_vines", "twisting_vines_plant",
+  "weeping_vines", "weeping_vines_plant", "sculk_vein", "pink_petals",
+  "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet",
+  "red_tulip", "orange_tulip", "white_tulip", "pink_tulip",
+  "oxeye_daisy", "cornflower", "lily_of_the_valley", "wither_rose", "torchflower",
+  "sunflower", "lilac", "rose_bush", "peony", "pitcher_plant",
 ]);
+
+export function isPassableHitBlock(blockName: string): boolean {
+  return PASSABLE_HIT_BLOCKS.has(blockName) || /_(?:sapling|carpet|button|pressure_plate|sign|banner)$/.test(blockName);
+}
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

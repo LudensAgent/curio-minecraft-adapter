@@ -701,17 +701,17 @@ test("oxygenLevel raw Minecraft air ticks (>20..300) normalize cleanly to 0..20 
   await closing;
 });
 
-test("self.status_summary preserves vitals and reports inactive regeneration for substantial injuries", async (t) => {
+test("self.status_summary reports measured health, food and saturation at every injury level", async (t) => {
   const cases = [
-    { label: "minor fall at 19 health", health: 19, food: 16, sat: "0.0", isAlive: true, inactive: false },
-    { label: "just above 14 health", health: 14.1, food: 17, sat: "0.0", isAlive: true, inactive: false },
-    { label: "exactly three hearts missing", health: 14, food: 17, sat: "0.0", isAlive: true, inactive: true },
-    { label: "severe injury and low food", health: 2, food: 17, sat: "0.0", isAlive: true, inactive: true },
-    { label: "food at regeneration threshold", health: 10, food: 18, sat: "2.5", isAlive: true, inactive: false },
-    { label: "full health with low food", health: 20, food: 15, sat: "0.0", isAlive: true, inactive: false },
-    { label: "zero health before the alive flag updates", health: 0, food: 10, sat: "0.0", isAlive: true, inactive: false },
-    { label: "dead flag with a stale positive health value", health: 10, food: 10, sat: "0.0", isAlive: false, inactive: false },
-    { label: "dead at zero health", health: 0, food: 10, sat: "0.0", isAlive: false, inactive: false },
+    { label: "minor fall at 19 health", health: 19, food: 16, sat: "0.0", isAlive: true },
+    { label: "just above 14 health", health: 14.1, food: 17, sat: "0.0", isAlive: true },
+    { label: "exactly three hearts missing", health: 14, food: 17, sat: "0.0", isAlive: true },
+    { label: "severe injury and low food", health: 2, food: 17, sat: "0.0", isAlive: true },
+    { label: "food at regeneration threshold", health: 10, food: 18, sat: "2.5", isAlive: true },
+    { label: "full health with low food", health: 20, food: 15, sat: "0.0", isAlive: true },
+    { label: "zero health before the alive flag updates", health: 0, food: 10, sat: "0.0", isAlive: true },
+    { label: "dead flag with a stale positive health value", health: 10, food: 10, sat: "0.0", isAlive: false },
+    { label: "dead at zero health", health: 0, food: 10, sat: "0.0", isAlive: false },
   ];
 
   for (const item of cases) {
@@ -731,12 +731,42 @@ test("self.status_summary preserves vitals and reports inactive regeneration for
       assert.deepEqual(map.get("self.health")?.value, { type: "number", value: item.health });
       const food = `food=${item.food}/20, sat=${item.sat}`;
       assert.ok(summary.value.includes(food), summary.value);
-      assert.equal(summary.value.includes(", natural_regen=inactive(food<18)"), item.inactive, summary.value);
+      assert.doesNotMatch(summary.value, /natural_regen/);
       assert.ok(summary.value.includes(`health=${item.health}/20`), summary.value);
       const closing = adapter.shutdown();
       transport.bots[0].emit("end", "client");
       await closing;
     });
+  }
+});
+
+test("self.status_summary lists only occupied armor slots in equipment order after food", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  t.after(() => {
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    return closing;
+  });
+  for (const [label, equipment, expected] of [
+    ["fully equipped", ["iron_helmet", "chainmail_chestplate", "diamond_leggings", "golden_boots"].map((name) => slotItem(name, 1)),
+      "armor=[head:iron_helmet,torso:chainmail_chestplate,legs:diamond_leggings,feet:golden_boots]"],
+    ["partial equipment", [null, { name: "elytra" }, { name: " " }, slotItem("leather_boots", 1)],
+      "armor=[torso:elytra,feet:leather_boots]"],
+    ["empty slots", [null, null, null, null], null],
+    ["malformed slots", [7, { name: "" }, { name: 5 }, {}], null],
+  ] as const) {
+    const slots = inventorySlots();
+    slots[4] = slots[9] = slotItem("iron_helmet", 1);
+    slots[45] = slotItem("shield", 1);
+    slots.splice(5, 4, ...equipment);
+    Object.assign(bot, { health: 10, food: 17, foodSaturation: 1.5, inventory: { slots } });
+    const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+    assert.ok(summary?.type === "string", label);
+    if (expected === null) assert.doesNotMatch(summary.value, /armor=/, label);
+    else assert.ok(summary.value.includes(`food=17/20, sat=1.5, ${expected}`), `${label}: ${summary.value}`);
   }
 });
 

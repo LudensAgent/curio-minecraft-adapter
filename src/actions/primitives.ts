@@ -50,13 +50,13 @@ import {
   inventoryItems,
   inventorySignature,
   isIntegerCell,
+  isPassableHitBlock,
   isRecord,
   itemCountOf,
   landingStateOf,
   itemIdentityOf,
   itemSlotOf,
   normalizeYaw,
-  PASSABLE_HIT_BLOCKS,
   readBlock,
   readEquipmentSlot,
   REPLACEABLE_BLOCKS,
@@ -6533,15 +6533,6 @@ export async function executeUseItemHold(
   });
 }
 
-function entityAimPoint(entity: unknown, eyeY: number): { x: number; y: number; z: number } | null {
-  const record = isRecord(entity) ? entity : null;
-  if (!record) return null;
-  const position = vec3Of(record.position);
-  if (position === null) return null;
-  const height = finiteNumber(record.height) ?? 1.6;
-  return { ...position, y: Math.min(position.y + height, Math.max(position.y, eyeY)) };
-}
-
 export async function executeHitEntity(
   execution: MinecraftActionExecution,
   request: MinecraftHitEntityActionRequest
@@ -6572,31 +6563,46 @@ export async function executeHitEntity(
     );
   }
   const eye = selfEyePosition(bot);
-  const aim = eye === null ? null : entityAimPoint(entity, eye.y);
-  if (eye === null || aim === null) {
+  const position = vec3Of(entity.position);
+  if (eye === null || position === null) {
     reject("target_unreadable", `entity ${request.entityId} position is unknown`);
   }
-  const reach = distance(eye, aim);
-  if (reach > MELEE_REACH) {
-    reject("out_of_reach", `entity ${request.entityId} is ${reach.toFixed(2)} blocks away`);
+  const height = finiteNumber(entity.height) ?? 1.6;
+  const primaryY = Math.min(position.y + height, Math.max(position.y, eye.y));
+  const candidates = [primaryY, position.y + height * 0.85, position.y + height * 0.25]
+    .filter((y, i, heights) => !heights.slice(0, i).some((prior) => Math.abs(prior - y) <= 1e-3))
+    .map((y) => {
+      const aim = { ...position, y };
+      return { aim, reach: distance(eye, aim) };
+    });
+  const inRange = candidates.filter(({ reach }) => reach <= MELEE_REACH);
+  if (inRange.length === 0) {
+    reject("out_of_reach", `entity ${request.entityId} is ${candidates[0].reach.toFixed(2)} blocks away`);
   }
-  for (let travelled = 0.2; travelled < reach - 0.1; travelled += 0.2) {
-    const ratio = travelled / reach;
-    const sample = {
-      x: Math.floor(eye.x + (aim.x - eye.x) * ratio),
-      y: Math.floor(eye.y + (aim.y - eye.y) * ratio),
-      z: Math.floor(eye.z + (aim.z - eye.z) * ratio),
-    };
-    const block = readBlock(bot, sample);
-    if (block.status === "unknown") reject("line_of_sight_unknown", block.diagnostic);
-    if (block.status === "not_loaded") {
-      reject("line_of_sight_unknown", `block (${cellKey(sample)}) is not loaded`);
+  let firstBlocker = "";
+  const clearRay = inRange.find(({ aim, reach }) => {
+    for (let travelled = 0.2; travelled < reach - 0.1; travelled += 0.2) {
+      const ratio = travelled / reach;
+      const sample = {
+        x: Math.floor(eye.x + (aim.x - eye.x) * ratio),
+        y: Math.floor(eye.y + (aim.y - eye.y) * ratio),
+        z: Math.floor(eye.z + (aim.z - eye.z) * ratio),
+      };
+      const block = readBlock(bot, sample);
+      if (block.status === "unknown") reject("line_of_sight_unknown", block.diagnostic);
+      if (block.status === "not_loaded") {
+        reject("line_of_sight_unknown", `block (${cellKey(sample)}) is not loaded`);
+      }
+      const blockName = blockNameOf(block.block);
+      if (blockName !== null && !isPassableHitBlock(blockName)) {
+        firstBlocker ||= `block (${cellKey(sample)}) is ${blockName}`;
+        return false;
+      }
     }
-    const blockName = blockNameOf(block.block);
-    if (blockName !== null && !PASSABLE_HIT_BLOCKS.has(blockName)) {
-      reject("occluded", `block (${cellKey(sample)}) is ${blockName}`);
-    }
-  }
+    return true;
+  });
+  if (clearRay === undefined) reject("occluded", firstBlocker);
+  const { aim, reach } = clearRay;
 
   const observedBefore = Object.freeze({
     kind: "entity.present",
@@ -6604,7 +6610,8 @@ export async function executeHitEntity(
     observed: {
       entityId: request.entityId,
       name,
-      position: vec3Of(entity.position),
+      position,
+      aimPoint: aim,
       distance: reach,
     },
     source: "readback" as const,

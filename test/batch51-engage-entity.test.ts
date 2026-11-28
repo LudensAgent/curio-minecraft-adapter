@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { createMinecraftBaseTemplates } from "../src/base/index.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { meleeSwingCooldownMsFor } from "../src/capabilities/interaction.ts";
 import { createCapabilityBody, stubNavigation } from "./fixtures/capability-body.ts";
 import {
   block,
@@ -30,6 +31,63 @@ function createEngagementTransport() {
     entities: [{ id: 42, type: "mob", name: "skeleton", position: { x: 2, y: 64, z: 0.5 }, isValid: true }],
   });
 }
+
+test("melee swing recovery respects weapon speed and the 600ms minimum", () => {
+  for (const [name, expectedMs] of [
+    ["wooden_axe", 1_250], ["stone_axe", 1_250], ["iron_axe", 1_115],
+    ["golden_axe", 1_000], ["diamond_axe", 1_000], ["netherite_axe", 1_000],
+    ["wooden_hoe", 1_000], ["golden_hoe", 1_000], ["diamond_shovel", 1_000],
+    ["trident", 910], ["iron_pickaxe", 835], ["stone_sword", 625],
+    ["stone_hoe", 600], ["iron_hoe", 600], ["diamond_hoe", 600], ["netherite_hoe", 600],
+    ["stick", 600], [null, 600], [undefined, 600],
+  ] as const) {
+    assert.equal(meleeSwingCooldownMsFor(name), expectedMs, String(name));
+  }
+});
+
+test("entity.engage charges the active main-hand weapon between strike starts", async (t) => {
+  for (const [label, initial, requested, postHit, remainingMs] of [
+    ["held wooden axe", "wooden_axe", undefined, "wooden_axe", 1_050],
+    ["observed sword supersedes requested axe", "stone_axe", "stone_axe", "iron_sword", 425],
+    ["requested weapon when the hand readback is missing", "stick", "iron_axe", null, 915],
+    ["initial weapon when the hand readback is missing", "stone_axe", undefined, null, 1_050],
+    ["unarmed", null, undefined, null, 400],
+  ] as const) {
+    await t.test(label, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+      const body = createCapabilityBody({
+        entities: [{ id: 42, type: "mob", name: "skeleton", position: { x: 2, y: 64, z: 0.5 } }],
+        heldItem: initial === null ? null : { name: initial, count: 1 },
+        slots: requested === undefined ? [] : [{ slot: 36, name: requested, count: 1 }],
+      });
+      const strikeTimes: number[] = [];
+      const engagement = createMinecraftCapabilities({
+        body: {
+          ...body,
+          actions: {
+            ...body.actions,
+            hitEntity(request) {
+              strikeTimes.push(Date.now());
+              t.mock.timers.tick(200);
+              body.state.heldItem = postHit === null ? null : { name: postHit, count: 1 };
+              return body.actions.hitEntity(request);
+            },
+          },
+        },
+      }).engageEntity({
+        delegationId: "charge", entityId: 42, maxSwings: 2,
+        ...(requested === undefined ? {} : { tool: { item: requested } }),
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(remainingMs - 1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(strikeTimes, [1_000], "a second strike must wait for full recovery");
+      t.mock.timers.tick(1);
+      assert.equal((await engagement).swings, 2);
+      assert.deepEqual(strikeTimes, [1_000, 1_200 + remainingMs]);
+    });
+  }
+});
 
 test("a requested tracking check distinguishes online absence from an unavailable transport", async (t) => {
   const transport = createActionTransport();
@@ -162,6 +220,114 @@ test("entity.engage delegates a terrain approach to the observed entity cell", a
       assert.deepEqual(approach.budget, { maxWallTimeMs: wallTime, maxSearchNodes: 1_200, maxSearchEdges: 6_400 });
     });
   }
+});
+
+test("entity.engage defaults to eight swings within ten seconds", async (t) => {
+  for (const [label, strikeEnds, expectedStarts, stopReason] of [
+    ["swing budget", [1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000, 8_000],
+      [0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000], "max_swings_reached"],
+    ["deadline", [9_999, 10_000], [0, 9_999], "timeout"],
+  ] as const) {
+    await t.test(label, async () => {
+      let elapsed = 0;
+      const starts: number[] = [];
+      const body = createCapabilityBody({
+        entities: [{ id: 42, type: "mob", name: "skeleton", position: { x: 2, y: 64, z: 0.5 } }],
+      });
+      const result = await createMinecraftCapabilities({
+        now: () => elapsed,
+        body: {
+          ...body,
+          actions: {
+            ...body.actions,
+            hitEntity(request) {
+              starts.push(elapsed);
+              elapsed = strikeEnds[starts.length - 1] ?? 15_000;
+              return body.actions.hitEntity(request);
+            },
+          },
+        },
+      }).engageEntity({ delegationId: "default-budget", entityId: 42 });
+      assert.deepEqual(starts, expectedStarts, result.summary);
+      assert.equal(result.swings, expectedStarts.length);
+      assert.equal(result.stopReason, stopReason);
+    });
+  }
+});
+
+test("entity.engage repositions only toward the observed occluded target within its approach budget", { concurrency: true }, async (t) => {
+  const cases = [
+    ["arrived with a clear strike", "ARRIVED", "clear", 1, "completed", null],
+    ["partial travel with a clear strike", "PARTIAL", "clear", 1, "completed", null],
+    ["selected ID changes identity before travel", "ARRIVED", "replaced", 0, "blocked", "target_mismatch"],
+    ["target lost during travel", "PARTIAL", "lost", 1, "blocked", "target_lost"],
+    ["health floor reached on arrival", "ARRIVED", "injured", 1, "blocked", "min_health_reached"],
+    ["no path", "NO_PATH", "blocked", 1, "blocked", "occluded"],
+    ["cancelled travel", "CANCELLED", "blocked", 1, "cancelled", "caller_cancelled"],
+    ["still occluded after every arrival", "ARRIVED", "blocked", 6, "blocked", "occluded"],
+    ["navigation unavailable", undefined, "blocked", 0, "blocked", "occluded"],
+  ] as const;
+  await Promise.all(cases.map(([label, navStatus, outcome, steps, status, reason]) =>
+    t.test(label, async (t) => {
+      const transport = createEngagementTransport();
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      for (const y of [64, 65]) bot.blocks.set(`1,${y},0`, block("glass", { x: 1, y, z: 0 }));
+      const attack = bot.attack.bind(bot);
+      bot.attack = (target) => {
+        bot.emit("entityHurt", target, bot.entity);
+        attack(target);
+      };
+      const signal = new AbortController().signal;
+      const nav = stubNavigation(createCapabilityBody(), {
+        status: navStatus,
+        stopReason: navStatus === "CANCELLED" ? "caller_cancelled" : undefined,
+        after() {
+          assert.ok(nav.requests.length <= 6, "reposition budget exceeded");
+          if (outcome === "clear") bot.entity.position = { x: 2.5, y: 64, z: 0.5 };
+          if (outcome === "lost") delete bot.entities[42];
+          if (outcome === "injured") bot.health = 6;
+        },
+      });
+      const result = await createMinecraftCapabilities({
+        body: {
+          ...adapter,
+          actions: {
+            ...adapter.actions,
+            async hitEntity(request) {
+              const receipt = await adapter.actions.hitEntity(request);
+              if (outcome === "replaced") bot.entities[42].name = "zombie";
+              return receipt;
+            },
+          },
+        },
+        navigation: navStatus === undefined ? undefined : nav,
+        now: () => 1_000,
+      }).engageEntity({
+        delegationId: "behind-glass", expectedName: "skeleton", entityId: 42, minHealth: 6, maxDurationMs: 2_000, signal,
+      });
+      assert.equal(result.status, status, result.summary);
+      assert.equal(result.stopReason, reason, result.summary);
+      assert.equal(result.swings, outcome === "clear" ? 1 : 0);
+      assert.equal(result.targetRemoved, outcome === "clear");
+      assert.equal(methods(bot).filter((method) => method === "attack").length, result.swings);
+      assert.equal(nav.requests.length, steps);
+      for (const [index, request] of nav.requests.entries()) {
+        assert.deepEqual(request, {
+          delegationId: `behind-glass:reposition-${index + 1}`,
+          target: { kind: "cell", position: { x: 2, y: 64, z: 0 } },
+          arrival: { kind: "near", radius: 1.5, metric: "3d" },
+          allowedModes: ["walk", "step", "drop", "jump"],
+          targetSource: { kind: "agent", ref: "behind-glass", revision: "1" },
+          budget: { maxWallTimeMs: 2_000, maxSearchNodes: 1_200, maxSearchEdges: 6_400 },
+          signal,
+        });
+        assert.equal(request.signal, signal);
+      }
+      if (navStatus === "NO_PATH") assert.match(result.diagnostics.join(" "), /no_path/i);
+    })
+  ));
 });
 
 test("entity.engage checks live tracking after a confirmed hit and during reacquisition", { concurrency: true }, async (t) => {

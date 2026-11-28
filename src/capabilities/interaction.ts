@@ -732,6 +732,29 @@ const ENGAGE_APPROACH_RADIUS = 2.2;
 const MELEE_SWING_COOLDOWN_MS = 600;
 const MAX_ENGAGE_APPROACH_ATTEMPTS = 6;
 
+/** Java 1.20.1 full-charge recovery with the engagement's minimum interval. */
+export function meleeSwingCooldownMsFor(itemName: string | null | undefined): number {
+  switch (itemName) {
+    case "wooden_axe":
+    case "stone_axe":
+      return 1_250;
+    case "iron_axe":
+      return 1_115;
+    case "golden_axe":
+    case "diamond_axe":
+    case "netherite_axe":
+    case "wooden_hoe":
+    case "golden_hoe":
+      return 1_000;
+    case "trident":
+      return 910;
+  }
+  if (itemName?.endsWith("_shovel")) return 1_000;
+  if (itemName?.endsWith("_pickaxe")) return 835;
+  if (itemName?.endsWith("_sword")) return 625;
+  return MELEE_SWING_COOLDOWN_MS;
+}
+
 /**
  * Controlled, Agent-delegated melee engagement against one exact entity ID.
  *
@@ -845,13 +868,13 @@ export async function engageEntity(
       request.expectedName === undefined
         ? undefined
         : nonEmptyString(request.expectedName, "expectedName");
-    const maxSwings = boundedInteger(request.maxSwings, "maxSwings", 1, 12, 4);
+    const maxSwings = boundedInteger(request.maxSwings, "maxSwings", 1, 12, 8);
     const maxDurationMs = boundedInteger(
       request.maxDurationMs,
       "maxDurationMs",
       1_000,
       15_000,
-      8_000
+      10_000
     );
     const minHealth =
       request.minHealth === undefined
@@ -1028,6 +1051,28 @@ export async function engageEntity(
     let occlusionPolls = 0;
     let graceEnds = 0;
 
+    function nextTravelStep(kind: "approach" | "reposition", position: MinecraftCapabilityVec3): MinecraftTravelRequest {
+      approachAttempts += 1;
+      return {
+        delegationId: `${delegationId}:${kind}-${approachAttempts}`,
+        target: {
+          kind: "cell",
+          position: { x: Math.floor(position.x), y: Math.floor(position.y), z: Math.floor(position.z) },
+        },
+        arrival: kind === "reposition"
+          ? { kind: "near", radius: 1.5, metric: "3d" }
+          : { kind: "near", radius: ENGAGE_APPROACH_RADIUS, metric: "horizontal" },
+        allowedModes: ["walk", "step", "drop", "jump"],
+        targetSource: { kind: "agent", ref: delegationId, revision: "1" },
+        budget: {
+          maxWallTimeMs: Math.min(2_500, Math.max(500, deadline - clock())),
+          maxSearchNodes: 1_200,
+          maxSearchEdges: 6_400,
+        },
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      };
+    }
+
     async function raiseOffHandGuard(
       feet: MinecraftCapabilityVec3 | null,
       targetPos: MinecraftCapabilityVec3,
@@ -1081,8 +1126,37 @@ export async function engageEntity(
         }
         return null;
       };
-      const beforeLook = stopIfInterruptedOrRemoved();
-      if (beforeLook !== null) return beforeLook;
+      const interrupted = stopIfInterruptedOrRemoved();
+      if (interrupted !== null) return interrupted;
+      const occludedTarget = cause === "occluded" ? entityById(snapshot, request.entityId) : null;
+      if (
+        occludedTarget?.position != null && deps.navigation !== undefined &&
+        approachAttempts < MAX_ENGAGE_APPROACH_ATTEMPTS && clock() < deadline
+      ) {
+        if (expectedName !== undefined && !entityMatchesName(occludedTarget, expectedName)) {
+          return finish(unfinishedStatus(true), "target_mismatch", `entity ${request.entityId} changed identity`, false, snapshot);
+        }
+        lastPosition = occludedTarget.position;
+        const travel = await deps.navigation.travelTo(nextTravelStep("reposition", lastPosition));
+        snapshot = captureTargetSnapshot();
+        if (travel.status === "CANCELLED") {
+          return finish("cancelled", travel.stopReason ?? "aborted", "engagement cancelled while repositioning", false, snapshot);
+        }
+        const afterTravel = stopIfInterruptedOrRemoved();
+        if (afterTravel !== null) return afterTravel;
+        const found = entityById(snapshot, request.entityId);
+        const progressed = travel.status === "ARRIVED" || travel.status === "PARTIAL";
+        if (!progressed) diagnostics.push(`reposition failed: ${travel.stopReason ?? travel.status}`);
+        if (found?.position != null) {
+          if (progressed) {
+            lastPosition = found.position;
+            return null;
+          }
+          return finish(unfinishedStatus(true), "occluded",
+            `could not reposition for a clear strike on entity ${request.entityId}: ${rewriteNavEditAuthorizationHint(travel.summary, "entity.engage")}`,
+            false, snapshot);
+        }
+      }
       if (occlusionPolls === 0) graceEnds = Math.min(deadline, clock() + 1_200);
       while (occlusionPolls < 3 && clock() < graceEnds) {
         const feet = feetOf(snapshot);
@@ -1115,6 +1189,9 @@ export async function engageEntity(
           lastPosition = found.position;
           return null;
         }
+      }
+      if (cause === "occluded" && entityById(snapshot, request.entityId)?.position != null) {
+        return finish(unfinishedStatus(true), "occluded", `entity ${request.entityId} remains observed with its melee line of sight blocked`, false, snapshot);
       }
       return finishTargetNotObserved(snapshot, cause);
     }
@@ -1208,32 +1285,11 @@ export async function engageEntity(
             current
           );
         }
-        approachAttempts += 1;
         if (useOffHandShield) {
           await raiseOffHandGuard(feet, target.position);
           if (dispatchBlocker(context, request.signal, deadline, actions.length > 0) !== null) continue;
         }
-        const remainingMs = Math.max(500, deadline - clock());
-        const navResult = await deps.navigation.travelTo({
-          delegationId: `${delegationId}:approach-${approachAttempts}`,
-          target: {
-            kind: "cell",
-            position: {
-              x: Math.floor(target.position.x),
-              y: Math.floor(target.position.y),
-              z: Math.floor(target.position.z),
-            },
-          },
-          arrival: { kind: "near", radius: ENGAGE_APPROACH_RADIUS, metric: "horizontal" },
-          allowedModes: ["walk", "step", "drop", "jump"],
-          targetSource: { kind: "agent", ref: delegationId, revision: "1" },
-          budget: {
-            maxWallTimeMs: Math.min(2_500, remainingMs),
-            maxSearchNodes: 1_200,
-            maxSearchEdges: 6_400,
-          },
-          ...(request.signal === undefined ? {} : { signal: request.signal }),
-        });
+        const navResult = await deps.navigation.travelTo(nextTravelStep("approach", target.position));
         if (navResult.status === "CANCELLED") {
           const afterCancel = captureTargetSnapshot();
           return finish(
@@ -1354,9 +1410,11 @@ export async function engageEntity(
       }
 
       if (swings < maxSwings && clock() < deadline) {
+        const activeItemName =
+          heldItemOf(postHit).item?.name ?? request.tool?.item ?? heldItemOf(before).item?.name ?? null;
         const remainingCooldownMs = Math.max(
           0,
-          MELEE_SWING_COOLDOWN_MS - (clock() - swingStartedAt)
+          meleeSwingCooldownMsFor(activeItemName) - (clock() - swingStartedAt)
         );
         const waitMs = Math.min(
           remainingCooldownMs,
