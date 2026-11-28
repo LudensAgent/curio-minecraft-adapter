@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
+import { createMinecraftBaseTemplates } from "../src/base/index.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { readDropFacts } from "../src/capabilities/facts.ts";
 import {
@@ -15,6 +18,14 @@ import {
   stubNavigation,
   type CapabilityBody,
 } from "./fixtures/capability-body.ts";
+import {
+  actionResult,
+  ADAPTER_WORLD_IDENTITY,
+  blockObservation,
+  createSpatialHarness,
+  GENERATION,
+  snapshotOf,
+} from "./fixtures/spatial-fixtures.ts";
 
 function capabilities(body: CapabilityBody, navigation?: ReturnType<typeof stubNavigation>) {
   return createMinecraftCapabilities({
@@ -23,6 +34,66 @@ function capabilities(body: CapabilityBody, navigation?: ReturnType<typeof stubN
     worldGeneration: "generation-1",
   });
 }
+
+test("spatial.query reports bed origin in its anchors, summary and declared Base output", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const foot = { x: 1, y: 64, z: 0 };
+  const village = { x: 4, y: 64, z: 0 };
+  const observedAt = 1_700_000_000_002;
+  assert.equal((await memory.ingestActionResult(actionResult({
+    actionType: "place_cell",
+    target: { position: foot },
+    observedEffects: [{
+      kind: "block.identity", target: "1,64,0", observed: { name: "red_bed" },
+      source: "readback", observedAt,
+    }],
+  }))).accepted, 1);
+  assert.equal((await memory.ingestSnapshot(snapshotOf([
+    blockObservation(village, "white_bed", { observedAt }),
+  ]))).accepted, 1);
+
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64.5, z: 0.5 },
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+  });
+  const capability = createMinecraftCapabilities({ body, spatial: memory, worldGeneration: GENERATION });
+  const inputs = { mode: "anchors", query: "bed" } as const;
+  const result = await capability.querySpatial(inputs);
+  assert.equal(result.status, "completed", result.summary);
+  const expected = [
+    { label: "red_bed", origin: "self_placed" },
+    { label: "white_bed", origin: "observed" },
+  ];
+  assert.deepEqual(result.anchors.map(({ label, origin }) => ({ label, origin })), expected);
+  assert.match(result.summary, /red_bed@\(1,64,0\) 1m \[self-placed\]/);
+  assert.match(result.summary, /white_bed@\(4,64,0\) 4m\]/);
+
+  const { mineCell, placeCell } = body.actions;
+  const { ownerId, ...environment } = body.readEnvironmentIdentity();
+  assert.ok(ownerId !== undefined);
+  const template = createMinecraftBaseTemplates({
+    actions: {
+      async moveStep() { assert.fail("read-only spatial.query attempted movement"); },
+      mineCell,
+      placeCell,
+    },
+    capabilities: () => capability,
+    environment: () => ({ ...environment, ownerId, worldGeneration: GENERATION }),
+  }).find((entry) => entry.implementationId === "minecraft.base.spatial_query");
+  assert.ok(template);
+  const { output } = await template.invoke({ operationId: "query-bed", inputs, reservedEffects: [] });
+  const asset = JSON.parse(await readFile(new URL(
+    "../assets/contracts/minecraft-java-1.20.1/spatial-query.output.contract.json", import.meta.url
+  ), "utf8"));
+  const contract = readContractDefinition(asset, {
+    id: "ludens.minecraft.java.contract.spatial.query.output", version: "1",
+  });
+  validateDataValue(contract.output, output, "spatial.query output");
+  assert.ok(output !== null && typeof output === "object" && "anchors" in output);
+  assert.deepEqual(output.anchors, result.anchors);
+});
 
 test("drop facts carry identity, position, time and current existence only", () => {
   const body = createCapabilityBody({

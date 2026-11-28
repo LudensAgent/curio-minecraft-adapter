@@ -1165,6 +1165,7 @@ export async function querySpatial(
           distance: dist,
           observedAt: anchor.observedAt,
           stale: anchor.stale === true,
+          ...(anchor.origin === undefined ? {} : { origin: anchor.origin }),
         })
       );
     }
@@ -1175,8 +1176,9 @@ export async function querySpatial(
       .slice(0, 6)
       .map((anchor) => {
         const distText = anchor.distance === null ? "" : ` ${anchor.distance}m`;
+        const originText = anchor.origin === "self_placed" ? " [self-placed]" : "";
         const staleText = anchor.stale ? " (stale)" : "";
-        return `${anchor.label}@(${anchor.position.x},${anchor.position.y},${anchor.position.z})${distText}${staleText}`;
+        return `${anchor.label}@(${anchor.position.x},${anchor.position.y},${anchor.position.z})${distText}${originText}${staleText}`;
       })
       .join(", ");
     const filterLabel = `${category}${query === null ? "" : `, "${query}"`}`;
@@ -1184,7 +1186,7 @@ export async function querySpatial(
       anchors.length === 0 &&
       query !== null &&
       /shaft|stair|tunnel|mine|cave|pit|deep|underground|corridor/i.test(query)
-        ? ' (anchors index observed stations/containers/ores only; use mode: "deepest" for lowest visited shaft/cave points or mode: "farthest" with direction for tunnel endpoints)'
+        ? ' (anchors index observed stations/beds/containers/ores only; use mode: "deepest" for lowest visited shaft/cave points or mode: "farthest" with direction for tunnel endpoints)'
         : "";
     const summary =
       anchors.length > 0

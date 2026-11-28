@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Read-only query over the Agent's persisted 3D spatial memory: mode=\"anchors\" (default) lists previously observed stations, containers, and resources; mode=\"deepest\" returns the lowest previously visited grounded points near a center (default radius 64) for reusing deep shafts; mode=\"farthest\" returns the farthest previously visited points along a caller-chosen direction (with optional yBand and adjacentUnknown frontier check). Never scans unseen blocks or chooses destinations.",
+    "description": "Read-only query over the Agent's persisted 3D spatial memory: mode=\"anchors\" (default) lists remembered stations, beds/places, containers, and resources with self_placed or observed origin; mode=\"deepest\" returns the lowest previously visited grounded points near a center (default radius 64) for reusing deep shafts; mode=\"farthest\" returns the farthest previously visited points along a caller-chosen direction (with optional yBand and adjacentUnknown frontier check). Never scans unseen blocks or chooses destinations.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.spatial.query.input",
       "version": "1"

@@ -13,6 +13,7 @@ import {
   type MinecraftSpatialMemory,
 } from "../src/spatial/index.ts";
 import {
+  actionResult,
   ADAPTER_WORLD_IDENTITY,
   blockObservation,
   containerFact,
@@ -26,6 +27,68 @@ import {
 } from "./fixtures/spatial-fixtures.ts";
 
 const BASE_TIME = 1_700_000_000_000;
+
+test("SQLite restores self-placed beds, stations and containers across observation sessions", async (t) => {
+  const first = await createSpatialHarness({ staleRestoredEvidence: true });
+  t.after(first.dispose);
+  await first.memory.initialize();
+  const fixtures = [
+    { name: "red_bed", position: { x: 2, y: 64, z: 1 }, properties: { part: "foot", facing: "west" } },
+    { name: "crafting_table", position: { x: 3, y: 64, z: 1 } },
+    { name: "chest", position: { x: 4, y: 64, z: 1 } },
+  ];
+  const head = { x: 1, y: 64, z: 1 };
+  const placedAt = BASE_TIME + 2;
+  for (const { name, position, properties } of fixtures) {
+    const effect = {
+      kind: "block.identity",
+      target: `${position.x},64,1`,
+      observed: { name, properties },
+      source: "readback" as const,
+      observedAt: placedAt,
+    };
+    const effects = name === "red_bed"
+      ? [effect, { ...effect, target: "1,64,1", observed: { name, properties: { part: "head", facing: "west" } } }]
+      : [effect];
+    const placed = await first.memory.ingestActionResult(actionResult({
+      actionId: `place-${name}`,
+      actionType: "place_cell",
+      target: { position },
+      observedEffects: effects,
+    }));
+    assert.equal(placed.accepted, effects.length, JSON.stringify(placed));
+  }
+  assert.equal((await first.memory.checkpoint()).factsCommitted, true);
+  assert.equal((await first.memory.close()).completed, true);
+
+  const second = createMinecraftSpatialMemory({ ...first.config, sourceEpoch: EPOCH + 1 });
+  try {
+    await second.initialize();
+    const context = contextFor(second);
+    const lookup = async () => {
+      const result = await second.searchAnchors({ scope: context.spatialScope, query: "self_placed" }, context);
+      return result.anchors.map(({ label, coordinates, observedAt, origin, stale }) =>
+        ({ label, coordinates, observedAt, origin, stale })
+      ).sort((left, right) => left.label.localeCompare(right.label));
+    };
+    const expected = [
+      { label: "chest", coordinates: [4, 64, 1], origin: "self_placed" },
+      { label: "crafting_table", coordinates: [3, 64, 1], origin: "self_placed" },
+      { label: "red_bed", coordinates: [2, 64, 1], origin: "self_placed" },
+    ];
+    assert.deepEqual(await lookup(), expected.map((anchor) => ({ ...anchor, observedAt: placedAt, stale: true })));
+
+    const observedAt = BASE_TIME + 10;
+    const refreshed = await second.ingestSnapshot(snapshotOf([
+      blockObservation(head, "red_bed", { observedAt }),
+      ...fixtures.slice(1).map(({ name, position }) => blockObservation(position, name, { observedAt })),
+    ], { capturedAt: observedAt, sourceEpoch: EPOCH + 1 }));
+    assert.equal(refreshed.accepted, 3, JSON.stringify(refreshed));
+    assert.deepEqual(await lookup(), expected.map((anchor) => ({ ...anchor, observedAt, stale: false })));
+  } finally {
+    await second.close();
+  }
+});
 
 function observations() {
   const out = [];

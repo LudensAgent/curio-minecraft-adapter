@@ -1835,8 +1835,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json",
-        "sha256": "sha256:9021a6cf28b073174ef5b241ee603ca38e36012d50b7077f4df138092cbec478",
-        "bytes": 3235
+        "sha256": "sha256:075425966d4773703538d5463ee039740f081bef072fc20e0c712cd604364726",
+        "bytes": 3327
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
@@ -2300,8 +2300,8 @@
       },
       {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:18bd9cd08563f752d7ee0142674432d5745462fb0ebcb21fea5fce3a4f12f6ae",
-        "bytes": 1396
+        "sha256": "sha256:23619c50c896e8791cce80f53fdf54c47973441711de262db619909c5144ae70",
+        "bytes": 1436
       },
       {
         "path": "skills/base/swim.skill.json",

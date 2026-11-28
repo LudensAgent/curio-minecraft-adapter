@@ -3232,7 +3232,7 @@ export function createCapabilityTemplates(
     capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/spatial_query",
       implementationId: "minecraft.base.spatial_query",
-      operationName: "Query remembered observed stations, containers and resources",
+      operationName: "Query remembered stations, beds, containers and resources",
       noun: "spatial query",
       seam: "capabilities",
       readOnly: true,
@@ -3302,6 +3302,7 @@ export function createCapabilityTemplates(
               ...(anchor.distance === null ? {} : { distance: anchor.distance }),
               observedAt: anchor.observedAt,
               stale: anchor.stale,
+              ...(anchor.origin === undefined ? {} : { origin: anchor.origin }),
             })),
             ...(result.points === undefined
               ? {}

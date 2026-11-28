@@ -813,6 +813,7 @@ export interface MinecraftSpatialQueryAnchor {
   readonly distance: number | null;
   readonly observedAt: number;
   readonly stale: boolean;
+  readonly origin?: "self_placed" | "observed";
 }
 
 export interface MinecraftSpatialQueryPoint {

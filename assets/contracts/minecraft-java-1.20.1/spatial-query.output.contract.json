@@ -82,10 +82,14 @@
             },
             "stale": {
               "type": "boolean"
+            },
+            "origin": {
+              "type": "string"
             }
           },
           "optional": [
-            "distance"
+            "distance",
+            "origin"
           ]
         },
         "maxItems": 32

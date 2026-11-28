@@ -12,8 +12,11 @@ import { randomUUID } from "node:crypto";
 import {
   blockToSection,
   type ChangeReport,
+  type ContainerAnchorFact,
+  type FactPage,
   type Observation,
   type ObservationGap,
+  type PlaceFact,
   type SectionKey,
 } from "curio-minecraft-3d-memory";
 import {
@@ -28,6 +31,10 @@ import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts"
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
 import { assertSpatialBinding } from "@ludens/cognitive-resources/spatial/contracts";
 import type {
+  SpatialAnchorFact,
+  SpatialAnchorOrigin,
+  SpatialAnchorSearchQuery,
+  SpatialAnchorSearchResult,
   SpatialChangeBatch,
   SpatialChangeListener,
   SpatialDescribeQuery,
@@ -45,29 +52,11 @@ import type {
   SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial/contracts";
 
-export interface SpatialAnchorFact {
-  readonly id: string;
-  readonly category: "station" | "container" | "resource" | "place";
-  readonly label: string;
-  readonly coordinates: readonly number[];
-  readonly observedAt: number;
-  readonly stale?: boolean;
-  readonly note?: string;
-}
-
-export interface SpatialAnchorSearchQuery {
-  readonly scope: SpatialScope;
-  readonly query?: string;
-  readonly center?: readonly number[];
-  readonly limit?: number;
-  readonly timeoutMs?: number;
-}
-
-export interface SpatialAnchorSearchResult {
-  readonly anchors: readonly SpatialAnchorFact[];
-  readonly truncated: boolean;
-  readonly diagnostics: ResourceDiagnostics;
-}
+export type {
+  SpatialAnchorFact,
+  SpatialAnchorSearchQuery,
+  SpatialAnchorSearchResult,
+} from "@ludens/cognitive-resources/spatial/contracts";
 
 export interface MinecraftSpatialMemorySummary {
   readonly initialized: boolean;
@@ -231,7 +220,7 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
     position: MinecraftRouteVec3,
     dim: string
   ): { readonly recorded: boolean; readonly reason: string | null };
-  /** Cross-distance lookup of previously observed stations, containers, and resources. */
+  /** Cross-distance lookup of remembered stations, places, containers, and resources. */
   searchAnchors(
     query: SpatialAnchorSearchQuery,
     context: SpatialFactsContext
@@ -409,6 +398,115 @@ function isResourceAnchorBlock(name: string): boolean {
 
 function isContainerAnchorBlock(name: string): boolean {
   return CONTAINER_BLOCKS.has(name) || name.endsWith("shulker_box");
+}
+
+function isPlaceFixtureBlock(name: string): boolean {
+  return name.endsWith("_bed") || name === "respawn_anchor";
+}
+
+function coordinateKey({ x, y, z }: MinecraftBlockPosition): string {
+  return `${x},${y},${z}`;
+}
+
+function* factPages<T>(readPage: (after: string | undefined) => FactPage<T>) {
+  let after: string | undefined;
+  do {
+    const page = readPage(after);
+    yield* page.items;
+    after = page.nextAfter;
+  } while (after !== undefined);
+}
+
+function containerBlockName(container: ContainerAnchorFact): string | undefined {
+  const name = container.hostData?.blockName;
+  if (typeof name === "string" && name.length > 0) return name;
+  if (container.externalRef.includes("@")) return container.externalRef.split("@")[0] || undefined;
+  return undefined;
+}
+
+const BED_OFFSETS = {
+  west: { x: -1, z: 0 },
+  north: { x: 0, z: -1 },
+  south: { x: 0, z: 1 },
+  east: { x: 1, z: 0 },
+} as const;
+
+function bedFacing(value: unknown): keyof typeof BED_OFFSETS | undefined {
+  if (value === "north" || value === "south" || value === "east" || value === "west") return value;
+  return undefined;
+}
+
+function bedPart(value: unknown): "foot" | "head" | undefined {
+  return value === "foot" || value === "head" ? value : undefined;
+}
+
+function collapseBedPlaces(places: Iterable<PlaceFact>, sessionId: string) {
+  const projected = Array.from(places, (place) => ({
+    place,
+    observedAt: place.observedAt,
+    stale: place.source.sessionId !== sessionId,
+    placedByAgent: place.hostData?.placedByAgent === true,
+  }));
+  const beds = projected.flatMap((anchor) => {
+    const { place } = anchor;
+    if (place.location.kind !== "exact" || !place.label.endsWith("_bed")) return [];
+    return [{
+      anchor,
+      pos: place.location.pos,
+      part: bedPart(place.hostData?.bedPart),
+      facing: bedFacing(place.hostData?.bedFacing),
+    }];
+  }).sort((left, right) =>
+    left.pos.x - right.pos.x || left.pos.y - right.pos.y || left.pos.z - right.pos.z
+  );
+  const byCell = new Map(beds.map((bed) => [coordinateKey(bed.pos), bed]));
+  const paired = new Set<string>();
+  const hidden = new Set<string>();
+
+  function merge(left: (typeof beds)[number], right: (typeof beds)[number]): void {
+    const leftRank = left.part === "foot" ? 2 : Number(left.anchor.placedByAgent);
+    const rightRank = right.part === "foot" ? 2 : Number(right.anchor.placedByAgent);
+    const lower = left.pos.x - right.pos.x || left.pos.y - right.pos.y || left.pos.z - right.pos.z;
+    const [canonical, partner] = leftRank > rightRank || (leftRank === rightRank && lower < 0)
+      ? [left.anchor, right.anchor]
+      : [right.anchor, left.anchor];
+    canonical.placedByAgent ||= partner.placedByAgent;
+    canonical.observedAt = Math.max(canonical.observedAt, partner.observedAt);
+    canonical.stale &&= partner.stale;
+    paired.add(canonical.place.id);
+    paired.add(partner.place.id);
+    hidden.add(partner.place.id);
+  }
+
+  for (const bed of beds) {
+    if (paired.has(bed.anchor.place.id) || bed.part === undefined || bed.facing === undefined) continue;
+    const { x, y, z } = bed.pos;
+    const offset = BED_OFFSETS[bed.facing];
+    const direction = bed.part === "foot" ? 1 : -1;
+    const partner = byCell.get(coordinateKey({ x: x + direction * offset.x, y, z: z + direction * offset.z }));
+    if (partner !== undefined &&
+        !paired.has(partner.anchor.place.id) &&
+        partner.anchor.place.label === bed.anchor.place.label &&
+        partner.part !== bed.part &&
+        (partner.facing === undefined || partner.facing === bed.facing)) {
+      merge(bed, partner);
+    }
+  }
+  // Resolve exact counterparts before using horizontal adjacency for name-only beds.
+  for (const bed of beds) {
+    if (paired.has(bed.anchor.place.id) || bed.facing !== undefined) continue;
+    const { x, y, z } = bed.pos;
+    const partner = Object.values(BED_OFFSETS)
+      .map((offset) => byCell.get(coordinateKey({ x: x + offset.x, y, z: z + offset.z })))
+      .find((candidate) =>
+        candidate !== undefined &&
+        !paired.has(candidate.anchor.place.id) &&
+        candidate.facing === undefined &&
+        candidate.anchor.place.label === bed.anchor.place.label
+      );
+    if (partner !== undefined) merge(bed, partner);
+  }
+  return projected.filter(({ place }) => !hidden.has(place.id));
 }
 
 function anchorTokens(rawQuery: string | undefined): readonly string[] {
@@ -1298,28 +1396,66 @@ export function createMinecraftSpatialMemory(
     return superseded;
   }
 
-  const trackedPlaceCells = new Map<string, string>();
+  const trackedPlaceCells = new Map<string, PlaceFact>();
   const trackedResourceCells = new Map<string, string>();
-  const trackedContainerCells = new Map<string, string>();
+  const trackedContainerCells = new Map<string, ContainerAnchorFact>();
 
   function seedTrackedAnchors(active: SpatialSession): void {
     trackedPlaceCells.clear();
     trackedResourceCells.clear();
     trackedContainerCells.clear();
-    for (const place of active.facts.places({ includeGone: false, limit: 500 }).items) {
+    for (const place of factPages((after) => active.facts.places({ after }))) {
       if (place.location.kind === "exact") {
-        const { x, y, z } = place.location.pos;
-        trackedPlaceCells.set(`${place.dim}:${x},${y},${z}`, place.id);
+        trackedPlaceCells.set(`${place.dim}:${coordinateKey(place.location.pos)}`, place);
       }
     }
     for (const resource of active.facts.resources({ includeGone: false, limit: 500 }).items) {
       const { x, y, z } = resource.sourceCell;
       trackedResourceCells.set(`${resource.dim}:${x},${y},${z}`, resource.id);
     }
-    for (const container of active.facts.containers({ includeGone: false, limit: 500 }).items) {
-      const { x, y, z } = container.pos;
-      trackedContainerCells.set(`${container.dim}:${x},${y},${z}`, container.id);
+    // A gone legacy container still reserves its externalRef in the store.
+    for (const container of factPages((after) => active.facts.containers({ after, includeGone: true }))) {
+      trackedContainerCells.set(`${container.dim}:${coordinateKey(container.pos)}`, container);
     }
+  }
+
+  function writeContainerAnchor(
+    active: SpatialSession,
+    incoming: ContainerAnchorFact,
+    blockName: string,
+    selfPlaced: boolean
+  ) {
+    const cellKey = `${incoming.dim}:${coordinateKey(incoming.pos)}`;
+    const existing = trackedContainerCells.get(cellKey);
+    const placedByAgent = selfPlaced || (
+      existing !== undefined &&
+      !existing.gone &&
+      containerBlockName(existing) === blockName &&
+      existing.hostData?.placedByAgent === true
+    );
+    const hostData = { blockName, ...(placedByAgent ? { placedByAgent: true } : {}) };
+    const { id, externalRef } = existing ?? incoming;
+    let { record, outcome } = active.facts.upsertContainer({ ...incoming, id, externalRef, hostData });
+    if (
+      outcome === "conflict" &&
+      record.id === id &&
+      record.externalRef === externalRef &&
+      !record.gone &&
+      record.observedAt === incoming.observedAt &&
+      containerBlockName(record) === blockName
+    ) {
+      // Vision, action and window observations can describe the same shell at
+      // one timestamp. Retain its fact identity and persist any added metadata.
+      const updated = active.facts.updateHostData("container", id, hostData);
+      record = { ...record, hostData: updated.record.hostData };
+      outcome = updated.outcome;
+    }
+    trackedContainerCells.set(cellKey, record);
+    return { record, outcome };
+  }
+
+  function readPlaceAnchors(active: SpatialSession, dim: string) {
+    return collapseBedPlaces(factPages((after) => active.facts.places({ dim, after })), sessionId);
   }
 
   function syncSemanticAnchors(
@@ -1328,29 +1464,62 @@ export function createMinecraftSpatialMemory(
   ): void {
     for (const obs of observations) {
       const rawName = obs.state.name.replace(/^minecraft:/, "");
-      const cellKey = `${obs.dim}:${obs.pos.x},${obs.pos.y},${obs.pos.z}`;
-      const provenance = { source: obs.source, sessionId };
+      const cellKey = `${obs.dim}:${coordinateKey(obs.pos)}`;
+      const provenance = { source: obs.source, sessionId: obs.sessionId };
       // Strict zero-x-ray boundary: only DDA-verified vision observations and
       // direct agent actions may create or refresh semantic anchors. Navigation
       // cube samples (`local_rescan`) read behind solid walls for collision
-      // planning and must NEVER index unseen ores, stations, or containers;
+      // planning and must NEVER index unseen ores, places, or containers;
       // they may only revoke already-tracked anchors when a cell changes.
       const mayIndexAnchor =
         obs.source === "vision" || obs.source === "agent_action";
       const isStation = STATION_BLOCKS.has(rawName);
+      const isPlaceFixture = isPlaceFixtureBlock(rawName);
       const isResource = isResourceAnchorBlock(rawName);
       const isContainer = isContainerAnchorBlock(rawName);
+      const indexesPlace = isStation || isPlaceFixture;
+      const existingPlace = trackedPlaceCells.get(cellKey);
+      const existingResourceId = trackedResourceCells.get(cellKey);
+      const existingContainer = trackedContainerCells.get(cellKey);
+      if (existingPlace === undefined && existingResourceId === undefined &&
+          (existingContainer === undefined || existingContainer.gone) &&
+          !(mayIndexAnchor && (indexesPlace || isResource || isContainer))) continue;
 
-      const existingPlaceId = trackedPlaceCells.get(cellKey);
-      if (isStation && mayIndexAnchor) {
-        const placeId = existingPlaceId ?? `station:${cellKey}`;
-        try {
-          active.facts.upsertPlace({
+      // Batch submission can succeed even when a cell retains newer evidence.
+      const cell = active.voxel.cellAt(obs.dim, obs.pos.x, obs.pos.y, obs.pos.z);
+      if (!cell.observed ||
+          cell.evidence.observation.observedAt !== obs.observedAt ||
+          cell.evidence.observation.state.name !== obs.state.name) continue;
+
+      const placeId = isPlaceFixture ? `place:${cellKey}` : `station:${cellKey}`;
+      try {
+        if (existingPlace !== undefined &&
+            (!indexesPlace || existingPlace.id !== placeId || (!mayIndexAnchor && existingPlace.label !== rawName))) {
+          const { record } = active.facts.markPlaceGone(existingPlace.id, {
+            observedAt: obs.observedAt,
+            source: provenance,
+          });
+          if (record.gone) trackedPlaceCells.delete(cellKey);
+        }
+        if (indexesPlace && mayIndexAnchor &&
+            (existingPlace === undefined || obs.observedAt >= existingPlace.observedAt)) {
+          const previousData = existingPlace?.label === rawName ? existingPlace.hostData : undefined;
+          const placedByAgent = obs.source === "agent_action" || previousData?.placedByAgent === true;
+          const part = rawName.endsWith("_bed")
+            ? bedPart(obs.state.properties.part) ?? bedPart(previousData?.bedPart)
+            : undefined;
+          const facing = rawName.endsWith("_bed")
+            ? bedFacing(obs.state.properties.facing) ?? bedFacing(previousData?.bedFacing)
+            : undefined;
+          const hostData = {
+            ...(placedByAgent ? { placedByAgent: true } : {}),
+            ...(part === undefined ? {} : { bedPart: part }),
+            ...(facing === undefined ? {} : { bedFacing: facing }),
+          };
+          let { record } = active.facts.upsertPlace({
             id: placeId,
-            kind:
-              rawName === "nether_portal" || rawName === "end_portal"
-                ? "portal"
-                : "station",
+            kind: isPlaceFixture ? "place"
+              : rawName === "nether_portal" || rawName === "end_portal" ? "portal" : "station",
             label: rawName,
             worldId: resolved.backendWorldId,
             dim: obs.dim,
@@ -1358,24 +1527,21 @@ export function createMinecraftSpatialMemory(
             observedAt: obs.observedAt,
             source: provenance,
             gone: false,
+            hostData,
           });
-          trackedPlaceCells.set(cellKey, placeId);
-        } catch {
-          // Semantic indexing must never break voxel ingestion.
+          if (!record.gone && record.label === rawName && record.observedAt === obs.observedAt) {
+            if (record.hostData?.placedByAgent !== hostData.placedByAgent ||
+                record.hostData?.bedPart !== part || record.hostData?.bedFacing !== facing) {
+              active.facts.updateHostData("place", placeId, hostData);
+              record = { ...record, hostData };
+            }
+            trackedPlaceCells.set(cellKey, record);
+          }
         }
-      } else if (!isStation && existingPlaceId !== undefined) {
-        try {
-          active.facts.markPlaceGone(existingPlaceId, {
-            observedAt: obs.observedAt,
-            source: provenance,
-          });
-        } catch {
-          // Ignore already-gone or mismatched records.
-        }
-        trackedPlaceCells.delete(cellKey);
+      } catch {
+        // Semantic indexing must never break voxel ingestion.
       }
 
-      const existingResourceId = trackedResourceCells.get(cellKey);
       if (isResource && mayIndexAnchor) {
         const resourceId = existingResourceId ?? `resource:${cellKey}`;
         try {
@@ -1405,34 +1571,32 @@ export function createMinecraftSpatialMemory(
         trackedResourceCells.delete(cellKey);
       }
 
-      const existingContainerId = trackedContainerCells.get(cellKey);
       if (isContainer && mayIndexAnchor) {
-        const containerId = existingContainerId ?? `container:${cellKey}`;
         try {
-          active.facts.upsertContainer({
-            id: containerId,
+          writeContainerAnchor(active, {
+            id: `container:${cellKey}`,
             worldId: resolved.backendWorldId,
             dim: obs.dim,
             pos: { ...obs.pos },
-            externalRef: `${rawName}@${obs.pos.x},${obs.pos.y},${obs.pos.z}`,
+            externalRef: cellKey,
             observedAt: obs.observedAt,
             source: provenance,
             gone: false,
-          });
-          trackedContainerCells.set(cellKey, containerId);
+          }, rawName, obs.source === "agent_action");
         } catch {
           // Semantic indexing must never break voxel ingestion.
         }
-      } else if (!isContainer && existingContainerId !== undefined) {
+      } else if (existingContainer !== undefined && !existingContainer.gone &&
+          (!isContainer || containerBlockName(existingContainer) !== rawName)) {
         try {
-          active.facts.markContainerGone(existingContainerId, {
+          const { record } = active.facts.markContainerGone(existingContainer.id, {
             observedAt: obs.observedAt,
             source: provenance,
           });
+          trackedContainerCells.set(cellKey, record);
         } catch {
           // Ignore already-gone or mismatched records.
         }
-        trackedContainerCells.delete(cellKey);
       }
     }
   }
@@ -1497,13 +1661,10 @@ export function createMinecraftSpatialMemory(
           prepared.detail ?? "section unavailable",
           prepared.blocked.length
         );
-        const accepted = preserveVisibleSource(
-          active,
-          observations.filter((observation) => !blocked.has(observation))
-        );
+        const accepted = observations.filter((observation) => !blocked.has(observation));
         if (accepted.length === 0) return { change: null, accepted: 0 };
         try {
-          const result = await observeBatchWithEviction(active, accepted, gaps);
+          const result = await observeBatchWithEviction(active, preserveVisibleSource(active, accepted), gaps);
           syncSemanticAnchors(active, accepted);
           return { change: result, accepted: accepted.length };
         } catch (error) {
@@ -1514,7 +1675,7 @@ export function createMinecraftSpatialMemory(
       const preserved = preserveVisibleSource(active, observations);
       try {
         const result = await observeBatchWithEviction(active, preserved, gaps);
-        syncSemanticAnchors(active, preserved);
+        syncSemanticAnchors(active, observations);
         return { change: result, accepted: preserved.length };
       } catch (error) {
         rejections.add("backend_rejected", String(error));
@@ -2075,7 +2236,9 @@ export function createMinecraftSpatialMemory(
               return visionRejection("closed", "spatial memory is not open");
             }
             try {
-              change = await observeBatchWithEviction(session, submitted, []);
+              const active = session;
+              change = await observeBatchWithEviction(active, submitted, []);
+              syncSemanticAnchors(active, submitted);
             } catch (error) {
               rejections.add("backend_rejected", String(error));
             }
@@ -2173,11 +2336,7 @@ export function createMinecraftSpatialMemory(
       });
     }
     try {
-      const written = session.facts.upsertContainer(anchor);
-      trackedContainerCells.set(
-        `${anchor.dim}:${anchor.pos.x},${anchor.pos.y},${anchor.pos.z}`,
-        written.record.id
-      );
+      const written = writeContainerAnchor(session, anchor, fact.blockName, false);
       return Object.freeze({
         outcome: written.outcome,
         id: written.record.id,
@@ -2519,11 +2678,11 @@ export function createMinecraftSpatialMemory(
     const persistence = session.getPersistenceState();
     const residentSections = session.voxel.residentSize().sections;
     const restoredVoxelBaseline = persistence.voxelBaselineCheckpointId !== null;
-    const places = session.facts.places({ dim, includeGone: false, limit: 500 }).items;
+    const places = readPlaceAnchors(session, dim);
     const containers = session.facts.containers({ dim, includeGone: false, limit: 500 }).items;
     const resources = session.facts.resources({ dim, includeGone: false, limit: 500 }).items;
     const hasRestoredFacts =
-      places.some((item) => item.source.sessionId !== sessionId) ||
+      places.some((item) => item.stale) ||
       containers.some((item) => item.source.sessionId !== sessionId) ||
       resources.some((item) => item.source.sessionId !== sessionId);
     return Object.freeze({
@@ -2709,9 +2868,10 @@ export function createMinecraftSpatialMemory(
         const dz = z - center[2]!;
         return dx * dx + dy * dy + dz * dz;
       };
-      const matchesTokens = (label: string, category: string): boolean => {
+      const matchesTokens = (label: string, category: string, origin: SpatialAnchorOrigin): boolean => {
         if (tokens.length === 0) return true;
-        const haystack = `${label} ${category}`.toLowerCase();
+        const originWords = origin === "self_placed" ? "self_placed self placed" : "observed";
+        const haystack = `${label} ${category} ${originWords}`.toLowerCase();
         return tokens.some((token) => haystack.includes(token));
       };
       const collectCandidates = (filterByTokens: boolean) => {
@@ -2726,18 +2886,10 @@ export function createMinecraftSpatialMemory(
           includeGone: false,
           limit: 500,
         }).items) {
-          const hostBlockName =
-            container.hostData !== undefined &&
-            typeof container.hostData.blockName === "string" &&
-            container.hostData.blockName.length > 0
-              ? container.hostData.blockName
-              : null;
-          const refLabel = container.externalRef.includes("@")
-            ? container.externalRef.split("@")[0] || null
-            : null;
-          const label = hostBlockName ?? refLabel ?? "container";
+          const label = containerBlockName(container) ?? "container";
+          const origin = container.hostData?.placedByAgent === true ? "self_placed" : "observed";
           containerPosKeys.add(`${container.pos.x},${container.pos.y},${container.pos.z}`);
-          if (filterByTokens && !matchesTokens(`${label} ${container.externalRef}`, "container")) {
+          if (filterByTokens && !matchesTokens(`${label} ${container.externalRef}`, "container", origin)) {
             continue;
           }
           list.push({
@@ -2752,16 +2904,13 @@ export function createMinecraftSpatialMemory(
               ]),
               observedAt: container.observedAt,
               stale: container.source.sessionId !== sessionId,
+              origin,
             }),
             distSq: distSqTo(container.pos.x, container.pos.y, container.pos.z),
             priority: 0,
           });
         }
-        for (const place of activeSession.facts.places({
-          dim,
-          includeGone: false,
-          limit: 500,
-        }).items) {
+        for (const { place, observedAt, stale, placedByAgent } of readPlaceAnchors(activeSession, dim)) {
           if (place.location.kind !== "exact") continue;
           const { x, y, z } = place.location.pos;
           const category = place.kind === "station" ? "station" : "place";
@@ -2769,15 +2918,17 @@ export function createMinecraftSpatialMemory(
             // Already surfaced as a container anchor (e.g. furnace); avoid duplicate row.
             continue;
           }
-          if (filterByTokens && !matchesTokens(place.label, `${category} ${place.kind}`)) continue;
+          const origin = placedByAgent ? "self_placed" : "observed";
+          if (filterByTokens && !matchesTokens(place.label, `${category} ${place.kind}`, origin)) continue;
           list.push({
             fact: Object.freeze({
               id: place.id,
               category,
               label: place.label,
               coordinates: Object.freeze([x, y, z]),
-              observedAt: place.observedAt,
-              stale: place.source.sessionId !== sessionId,
+              observedAt,
+              stale,
+              origin,
             }),
             distSq: distSqTo(x, y, z),
             priority: 0,
@@ -2788,7 +2939,7 @@ export function createMinecraftSpatialMemory(
           includeGone: false,
           limit: 500,
         }).items) {
-          if (filterByTokens && !matchesTokens(resource.label, "resource")) continue;
+          if (filterByTokens && !matchesTokens(resource.label, "resource", "observed")) continue;
           const { x, y, z } = resource.sourceCell;
           list.push({
             fact: Object.freeze({
@@ -2798,6 +2949,7 @@ export function createMinecraftSpatialMemory(
               coordinates: Object.freeze([x, y, z]),
               observedAt: resource.observedAt,
               stale: resource.source.sessionId !== sessionId,
+              origin: "observed",
             }),
             distSq: distSqTo(x, y, z),
             priority: 1,
