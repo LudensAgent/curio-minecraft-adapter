@@ -1034,3 +1034,119 @@ test("swim reports head-cell blocker on target_not_dry_shore and holds jump over
     assert.equal(pressedKeys.includes("forward+jump"), true, `expected forward+jump in ${pressedKeys.join(", ")}`);
   });
 });
+
+test("INC-012: swim surface accepts dry footing recovery and 1-block shore climbs press forward+jump", async (t) => {
+  await t.test("surface completes on dry footing after starting in water and skips dry-land jumps while oxygen refills", async () => {
+    const cases = [
+      {
+        name: "immediate full oxygen on dry footing",
+        startOxygen: 20,
+        dryOxygenByPoll: [20, 20, 20],
+        expectedStatus: "completed" as const,
+        expectedStopReason: null,
+        summaryPattern: /surfaced onto dry footing/,
+      },
+      {
+        name: "oxygen refills on dry footing without jumping",
+        startOxygen: 8,
+        dryOxygenByPoll: [10, 14, 16, 18],
+        expectedStatus: "completed" as const,
+        expectedStopReason: null,
+        summaryPattern: /surfaced onto dry footing/,
+      },
+      {
+        name: "dry footing without sufficient oxygen recovery fails closed on time_limit without jumping",
+        startOxygen: 8,
+        dryOxygenByPoll: [10, 10, 10],
+        expectedStatus: "partial" as const,
+        expectedStopReason: "not_surfaced:time_limit",
+        summaryPattern: /inWater=false, dryFooting=true/,
+      },
+    ];
+    for (const tc of cases) {
+      let poll = 0;
+      let pressCount = 0;
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 69, z: 0.5 },
+        inWater: true,
+        onGround: false,
+        oxygen: tc.startOxygen,
+        blockAt: (x, y) => {
+          if (x === 0 && y === 69) return "water";
+          if (y <= 68) return "stone";
+          return "air";
+        },
+        press: (_keys, _duration, state) => {
+          pressCount += 1;
+          // Simulate bobbing out of shallow water onto adjacent dry stone bank.
+          state.position = { x: 1.5, y: 69, z: 0.5 };
+          state.inWater = false;
+          state.onGround = true;
+        },
+      });
+      const origCapture = body.captureSnapshot.bind(body);
+      body.captureSnapshot = (req) => {
+        const snap = origCapture(req);
+        if (pressCount > 0) {
+          const nextOxy = tc.dryOxygenByPoll[Math.min(poll, tc.dryOxygenByPoll.length - 1)]!;
+          poll += 1;
+          return {
+            ...snap,
+            observations: snap.observations.map((obs) =>
+              obs.key === "self.oxygen"
+                ? { ...obs, value: { type: "number" as const, value: nextOxy } }
+                : obs
+            ),
+          };
+        }
+        return snap;
+      };
+      const res = await capabilities(body).swim({
+        mode: "surface",
+        maxActions: 8,
+        maxDurationMs: tc.expectedStatus === "partial" ? 1000 : 2500,
+      });
+      assert.equal(res.status, tc.expectedStatus, `${tc.name}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectedStopReason, `${tc.name}: ${res.summary}`);
+      assert.equal(res.dryFooting, true, `${tc.name}: ${res.summary}`);
+      assert.equal(res.inWater, false, `${tc.name}: ${res.summary}`);
+      assert.equal(pressCount, 1, `${tc.name}: must not jump again after landing on dry footing`);
+      assert.match(res.summary, tc.summaryPattern, `${tc.name}: ${res.summary}`);
+    }
+  });
+
+  await t.test("dry_shore from 1-block shallow water onto +1y shore presses forward+jump instead of jump-only", async () => {
+    const pressed: Array<Record<string, boolean>> = [];
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 69, z: 0.5 },
+      yaw: -Math.PI / 2,
+      inWater: true,
+      onGround: false,
+      oxygen: 20,
+      blockAt: (x, y) => {
+        if (x === 0 && y === 69) return "water";
+        if (x === 1 && y === 69) return "grass_block";
+        if (y <= 68) return "stone";
+        return "air";
+      },
+      press: (keys, _duration, state) => {
+        pressed.push({ ...keys });
+        if (keys.forward && keys.jump) {
+          state.position = { x: 1.5, y: 70, z: 0.5 };
+          state.inWater = false;
+          state.onGround = true;
+        }
+      },
+    });
+    const res = await capabilities(body).swim({
+      mode: "dry_shore",
+      target: { x: 1, y: 70, z: 0 },
+      maxActions: 6,
+      maxDurationMs: 2500,
+    });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.dryFooting, true);
+    assert.ok(pressed.length >= 1, "expected at least one movement press");
+    assert.deepEqual(pressed[0], { forward: true, jump: true });
+  });
+});

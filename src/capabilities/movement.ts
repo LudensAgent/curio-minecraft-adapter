@@ -2060,7 +2060,7 @@ export async function swim(
       let reached = false;
       if (request.mode === "surface") {
         reached =
-          waterFeet === true &&
+          (waterFeet === true || dryFooting === true) &&
           headOut === true &&
           lastOxygen !== null &&
           lastOxygen >= breathTarget;
@@ -2084,9 +2084,11 @@ export async function swim(
         if (elapsed >= confirmMs) {
           const surfaceSummary =
             request.mode === "surface"
-              ? actions.length === 0
-                ? `head is already above water at (${Math.floor(lastPosition.x)},${Math.floor(lastPosition.y)},${Math.floor(lastPosition.z)}) with oxygen ${lastOxygen ?? "unknown"}/20 (surface mode only treads vertically; use dry_shore or water_point with a target to leave water${scanNearbySwimTargets(deps.body, lastPosition, "dry_shore")})`
-                : "swim surfaced with measured oxygen recovery"
+              ? dryFooting === true && !waterFeet
+                ? "swim surfaced onto dry footing with measured oxygen recovery"
+                : actions.length === 0
+                  ? `head is already above water at (${Math.floor(lastPosition.x)},${Math.floor(lastPosition.y)},${Math.floor(lastPosition.z)}) with oxygen ${lastOxygen ?? "unknown"}/20 (surface mode only treads vertically; use dry_shore or water_point with a target to leave water${scanNearbySwimTargets(deps.body, lastPosition, "dry_shore")})`
+                  : "swim surfaced with measured oxygen recovery"
               : request.mode === "water_point"
                 ? "swim reached the requested water point"
                 : "swim reached the requested dry shore";
@@ -2197,6 +2199,11 @@ export async function swim(
         );
       }
 
+      if (request.mode === "surface" && dryFooting === true && !waterFeet && headOut === true) {
+        await sleep(SWIM_BLOCK_MS, request.signal);
+        continue;
+      }
+
       if (steerTarget !== null) {
         const yaw = yawToward(lastPosition, steerTarget);
         const currentYaw = readYaw(last);
@@ -2230,6 +2237,11 @@ export async function swim(
       }
 
       if (actions.length >= maxActions) continue;
+      const waterAboveFeet =
+        waterFeet &&
+        isWaterBlock(
+          deps.body.readBlocks([{ x: feetCell.x, y: feetCell.y + 1, z: feetCell.z }]).facts[0]
+        );
       const wantRise =
         !ceilingBlocked &&
         (request.mode === "surface" ||
@@ -2244,6 +2256,7 @@ export async function swim(
         steerTarget !== null &&
         waterFeet &&
         !ceilingBlocked &&
+        waterAboveFeet &&
         steerTarget.y > lastPosition.y + 0.8 &&
         wallAheadInWater(deps.body, lastPosition, feetCell, steerTarget) !== undefined;
       const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
