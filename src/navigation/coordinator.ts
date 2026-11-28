@@ -277,6 +277,13 @@ function selectBlockedBoundary(
   return [...candidates].sort((a, b) => score(a) - score(b))[0];
 }
 
+function prefixRemainingDistance(
+  prefix: NonNullable<MinecraftRouteSearchResult["prefix"]>,
+  target: MinecraftNavigationVec3
+): number {
+  return Math.max(prefix.distanceToTarget, distance3d(prefix.endpoint, target));
+}
+
 function travelPrefixRelief(
   feet: MinecraftNavigationVec3,
   target: MinecraftNavigationVec3,
@@ -300,8 +307,7 @@ function travelSearchTransitions(
   const prefix = search.prefix;
   if (prefix === null || search.status === "CANCELLED" || search.status === "INVALIDATED") return [];
   const relief = !prefix.atStart && prefix.transitions.length > 0
-    ? travelPrefixRelief(feet, target, prefix.endpoint,
-        Math.max(prefix.distanceToTarget, distance3d(prefix.endpoint, target)))
+    ? travelPrefixRelief(feet, target, prefix.endpoint, prefixRemainingDistance(prefix, target))
     : 0;
   const maxY = Math.max(feet.y, target.y);
   if (prefix.endpoint.y > maxY + Math.max(relief, 1.5)) {
@@ -2982,6 +2988,55 @@ export function createMinecraftNavigation(
     return { blocker: detail === null ? radiusDetail : `${detail}; ${radiusDetail}` };
   }
 
+  function diagnoseReachBlockTarget(
+    intent: FrozenTravelIntent,
+    feet: MinecraftNavigationVec3,
+    precheck: boolean
+  ): string | null {
+    if (intent.arrival.kind !== "reach-block") return null;
+    const radius = intent.arrival.radius ?? DEFAULT_REACH_RADIUS;
+    const tx = Math.floor(intent.target.position.x);
+    const ty = Math.floor(intent.target.position.y);
+    const tz = Math.floor(intent.target.position.z);
+    const minGroundTopReach = PLAYER_EYE_HEIGHT + 0.5;
+    const radiusHint = radius < minGroundTopReach - 1e-6
+      ? `TARGET_REACH_RADIUS: reach-block radius ${round2(radius)} < ${round2(minGroundTopReach)}m cannot be satisfied from on top of a flat ground block (eye height is ${PLAYER_EYE_HEIGHT}m above feet; omit arrival.radius for default ${DEFAULT_REACH_RADIUS}m or use target.kind="cell" at (${tx},${ty + 1},${tz}))`
+      : null;
+    const maxRadius = precheck ? 2.5 : 4.5;
+    if (radius > maxRadius || distance3d(feet, intent.target.position) > 32) {
+      return precheck ? null : radiusHint;
+    }
+    const center = vec(tx + 0.5, ty + 0.5, tz + 0.5);
+    const hExtent = Math.ceil(radius);
+    const minY = Math.floor(center.y - PLAYER_EYE_HEIGHT - radius);
+    const maxY = Math.ceil(center.y - PLAYER_EYE_HEIGHT + radius);
+    const candidates: MinecraftNavigationVec3[] = [];
+    for (let dx = -hExtent; dx <= hExtent; dx += 1) {
+      for (let dz = -hExtent; dz <= hExtent; dz += 1) {
+        for (let cy = minY; cy <= maxY; cy += 1) {
+          const eye = vec(tx + dx + 0.5, cy + PLAYER_EYE_HEIGHT, tz + dz + 0.5);
+          if (distance3d(eye, center) <= radius + 1e-6) {
+            candidates.push(vec(tx + dx + 0.5, cy, tz + dz + 0.5));
+          }
+        }
+      }
+    }
+    if (candidates.length === 0) return precheck ? null : radiusHint;
+    const topStance = vec(tx + 0.5, ty + 1, tz + 0.5);
+    const evidence = observeStandingTarget(vec(tx, ty, tz), "cell", feet, [...candidates, topStance]);
+    if (evidence === null || !evidence.hasTargetObservations) {
+      return precheck ? null : radiusHint;
+    }
+    const standings = candidates.map((candidate) => evidence.standableAt(candidate));
+    if (standings.includes(true) || standings.includes(null)) {
+      return precheck ? null : radiusHint;
+    }
+    if (evidence.standableAt(topStance) === true) {
+      return `TARGET_REACH_UNREACHABLE: no standable stance places eye within reach-block radius ${round2(radius)} of (${tx},${ty},${tz}) (standing on top at (${tx},${ty + 1},${tz}) has eye distance ${round2(minGroundTopReach)}m; omit arrival.radius for default ${DEFAULT_REACH_RADIUS}m, pass radius >= 2.2, or use target.kind="cell" at (${tx},${ty + 1},${tz}))`;
+    }
+    return `TARGET_REACH_UNREACHABLE: no observed standable stance places eye within reach-block radius ${round2(radius)} of (${tx},${ty},${tz}) (eye height is ${PLAYER_EYE_HEIGHT}m above feet; omit arrival.radius for default ${DEFAULT_REACH_RADIUS}m or target an exposed standable cell)`;
+  }
+
   function checkExactTarget(state: RunState, intent: FrozenTravelIntent, feet: MinecraftNavigationVec3) {
     if (intent.target.kind === "reach-block") return;
     const evidence = observeStandingTarget(intent.target.position, intent.target.kind, feet);
@@ -3549,7 +3604,7 @@ export function createMinecraftNavigation(
         );
       }
     }
-    if (stopReason !== "maxSearchEdges") {
+    if (stopReason !== "maxSearchEdges" && !targetDiag?.startsWith("TARGET_REACH_UNREACHABLE:")) {
       details.push(
         `SEARCH_HORIZON: search exhausted ${stopReason} before reaching target (corridor is not proven blocked; try a closer intermediate waypoint)`
       );
@@ -3899,10 +3954,16 @@ export function createMinecraftNavigation(
         }
 
         assertDispatchAllowed(state, signal);
-        if (intent.kind === "travel" && shaftWaypoint === undefined && intent.target.kind !== "reach-block" &&
+        if (intent.kind === "travel" && shaftWaypoint === undefined &&
             intent.editAuthorization === null &&
             distance3d(feet, intent.target.position) <= 32) {
-          if (intent.arrival.kind === "exact") {
+          if (intent.target.kind === "reach-block") {
+            const reachBlocker = diagnoseReachBlockTarget(intent, feet, true);
+            if (reachBlocker !== null) {
+              state.lastStopDetail = reachBlocker;
+              throw new NavigationStop("NO_PATH", "no_path_geometry");
+            }
+          } else if (intent.arrival.kind === "exact") {
             checkExactTarget(state, intent, feet);
           } else if (intent.arrival.kind === "near" && state.standingTarget === null) {
             const observed = resolveStandableNearTarget(intent, feet, true);
@@ -3942,7 +4003,7 @@ export function createMinecraftNavigation(
                     true,
                     intent.target.kind
                   )
-                : null;
+                : diagnoseReachBlockTarget(intent, feet, false);
             state.lastStopDetail = travelSearchBudgetDetail(
               searchField, state.lastSearch, feet, intent.target.position, targetDiag
             );
@@ -3994,12 +4055,12 @@ export function createMinecraftNavigation(
           const prefix = unconstrained.prefix;
           let progressingDescentPrefix = false;
           if (prefix !== null && !prefix.atStart && prefix.transitions.length > 0) {
-            const remaining = distance3d(prefix.endpoint, searchTarget);
+            const remaining = prefixRemainingDistance(prefix, searchTarget);
             const minY = Math.min(feet.y, searchTarget.y);
             const relief = travelPrefixRelief(feet, searchTarget, prefix.endpoint, remaining);
             // Preserve short staircases that regain the nominal floor before the prefix ends.
             const aboveFloor = prefix.endpoint.y >= minY - 0.5 &&
-              Math.max(prefix.distanceToTarget, remaining) < distance3d(feet, searchTarget) - 1;
+              remaining < distance3d(feet, searchTarget) - 1;
             progressingDescentPrefix = aboveFloor || (relief > 0 && prefix.endpoint.y >= minY - relief);
           }
           if (unconstrained.status === "FOUND" || progressingDescentPrefix) {
@@ -4367,7 +4428,7 @@ export function createMinecraftNavigation(
               const targetDiag =
                 intent.target.kind === "feet" || intent.target.kind === "cell"
                   ? diagnoseStandingTargetCell(intent.target.position, feet, budgetExhausted, intent.target.kind)
-                  : null;
+                  : diagnoseReachBlockTarget(intent, feet, false);
               if (budgetExhausted) {
                 state.lastStopDetail = travelSearchBudgetDetail(
                   failure.reason, search, feet, intent.target.position, targetDiag

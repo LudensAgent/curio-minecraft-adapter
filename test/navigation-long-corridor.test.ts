@@ -236,3 +236,157 @@ test("wide near arrival aligns wall-overlapping integer feet after an unsuccessf
   assert.equal(result.status, "ARRIVED", result.summary);
   assert.doesNotMatch(result.summary, /TARGET_FEET_WALL_OVERLAP/);
 });
+
+test("reach-block targets diagnose geometrically unreachable arrival spheres without misleading horizon hints", async (t) => {
+  const cases = [
+    {
+      label: "flat ground block with radius 2 stops before search with TARGET_REACH_UNREACHABLE",
+      start: point(0.5, 67, 0.5),
+      target: { x: 10, y: 66, z: 0 },
+      radius: 2,
+      solid: (_x: number, y: number) => y <= 66,
+      ignoreSampleCells: false,
+      editAuthorization: undefined,
+      searchStatus: "BUDGET_EXHAUSTED" as const,
+      expectStatus: "NO_PATH" as const,
+      expectSearches: 0,
+      expectMatch: /TARGET_REACH_UNREACHABLE:.*2\.12m.*default 3\.2m/,
+      expectNoMatch: /SEARCH_HORIZON:/,
+    },
+    {
+      label: "buried block with radius 4 reports TARGET_REACH_UNREACHABLE after budget stop instead of SEARCH_HORIZON",
+      start: point(0.5, 74, 0.5),
+      target: { x: 2, y: 70, z: 0 },
+      radius: 4,
+      solid: (_x: number, y: number) => y <= 73,
+      ignoreSampleCells: false,
+      editAuthorization: undefined,
+      searchStatus: "BUDGET_EXHAUSTED" as const,
+      expectStatus: "BUDGET_EXHAUSTED" as const,
+      expectSearches: 1,
+      expectMatch: /TARGET_REACH_UNREACHABLE:.*eye height is 1\.62m/,
+      expectNoMatch: /SEARCH_HORIZON:/,
+    },
+    {
+      label: "distant (>32m) reach-block radius 2 prepends TARGET_REACH_RADIUS on budget stop",
+      start: point(0.5, 67, 0.5),
+      target: { x: 80, y: 66, z: 0 },
+      radius: 2,
+      solid: (_x: number, y: number) => y <= 66,
+      ignoreSampleCells: true,
+      editAuthorization: undefined,
+      searchStatus: "BUDGET_EXHAUSTED" as const,
+      expectStatus: "BUDGET_EXHAUSTED" as const,
+      expectSearches: 1,
+      expectMatch: /TARGET_REACH_RADIUS:.*2\.12m.*default 3\.2m/,
+      expectNoMatch: undefined,
+    },
+    {
+      label: "reachable elevated wall block with radius 2 runs search and arrives",
+      start: point(0.5, 64, 0.5),
+      target: { x: 4, y: 65, z: 0 },
+      radius: 2,
+      solid: (x: number, y: number, z: number) => y <= 63 || (x === 4 && y === 65 && z === 0),
+      ignoreSampleCells: false,
+      editAuthorization: undefined,
+      searchStatus: "FOUND" as const,
+      expectStatus: "ARRIVED" as const,
+      expectSearches: 1,
+      expectMatch: /ARRIVED/,
+      expectNoMatch: /TARGET_REACH_UNREACHABLE/,
+    },
+    {
+      label: "unobserved reach-block sphere does not false-reject before search",
+      start: point(0.5, 67, 0.5),
+      target: { x: 10, y: 66, z: 0 },
+      radius: 2,
+      solid: (_x: number, y: number) => y <= 66,
+      ignoreSampleCells: true,
+      editAuthorization: undefined,
+      searchStatus: "BUDGET_EXHAUSTED" as const,
+      expectStatus: "BUDGET_EXHAUSTED" as const,
+      expectSearches: 1,
+      expectMatch: /TARGET_REACH_RADIUS:/,
+      expectNoMatch: /TARGET_REACH_UNREACHABLE:/,
+    },
+    {
+      label: "authorized digging bypasses reach-block unreachable precheck",
+      start: point(0.5, 67, 0.5),
+      target: { x: 10, y: 66, z: 0 },
+      radius: 2,
+      solid: (_x: number, y: number) => y <= 66,
+      ignoreSampleCells: false,
+      editAuthorization: { dig: true, maxEdits: 4 },
+      searchStatus: "NO_PATH_IN_MEMORY" as const,
+      expectStatus: "NO_PATH" as const,
+      expectSearches: 1,
+      expectMatch: /TARGET_REACH_UNREACHABLE:/,
+      expectNoMatch: undefined,
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const body = createFakeBody({
+        position: row.start,
+        solid: row.solid,
+        ignoreSampleCells: row.ignoreSampleCells,
+      });
+      let searches = 0;
+      const navigation = await coordinator(t, body, (request) => {
+        searches += 1;
+        if (row.searchStatus === "FOUND") {
+          const transitions = eastRoute(request.body.feet, row.target.x - 0.5, () => row.start.y);
+          return resultFor(request, {
+            status: "FOUND",
+            transitions,
+            points: [request.body.feet, ...transitions.map((step) => step.to)],
+          });
+        }
+        return resultFor(request, {
+          status: row.searchStatus,
+          budget: row.searchStatus === "BUDGET_EXHAUSTED" ? "time" : null,
+          reason: row.searchStatus === "BUDGET_EXHAUSTED"
+            ? "search stopped within its original cancellation or work budget"
+            : "no path",
+        });
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.label,
+        target: { kind: "reach-block", position: row.target },
+        arrival: { kind: "reach-block", radius: row.radius },
+        allowedModes: ["walk"],
+        ...(row.editAuthorization === undefined ? {} : { editAuthorization: row.editAuthorization }),
+        budget: { maxSearchRuns: 1 },
+      });
+      assert.equal(searches, row.expectSearches, result.summary);
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.match(result.summary, row.expectMatch, result.summary);
+      if (row.expectNoMatch !== undefined) {
+        assert.doesNotMatch(result.summary, row.expectNoMatch, result.summary);
+      }
+    });
+  }
+});
+
+test("searchRouteCandidate avoids excessive cooperative yielding on multi-chunk corridors", async (t) => {
+  const h = await createNavigationHarness();
+  t.after(() => h.dispose());
+  await h.observe(flatWorldObservations({
+    minX: -1, maxX: 82, minZ: -1, maxZ: 1, floorY: 63, airTop: 67,
+  }));
+  const search = await h.memory.searchRouteCandidate({
+    dim: NAVIGATION_DIM,
+    body: NAVIGATION_BODY,
+    target: point(80.5, 64),
+    rules: h.rules,
+    allowed: ["walk"],
+    arrival: { kind: "exact" },
+    budget: { maxPrepareSections: 96 },
+    clock: () => NAVIGATION_NOW,
+  });
+  assert.equal(search.status, "FOUND", search.reason);
+  assert.ok(
+    search.stats.yieldCount <= 60,
+    `expected bounded cooperative yields (<=60), got ${search.stats.yieldCount}`
+  );
+});

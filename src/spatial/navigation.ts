@@ -1367,6 +1367,8 @@ export async function searchRouteCandidate(
     ...(budget.deadlineMs === undefined
       ? {}
       : { deadlineMs: budget.deadlineMs }),
+    maxSliceMs: 5,
+    maxWorkPerSlice: 512,
     clock,
   };
 
