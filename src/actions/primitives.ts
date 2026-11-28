@@ -881,9 +881,16 @@ export async function executeMoveStep(
   let lease = execution.acquireControls([]);
   let stopReason: string | null = null;
   let stopFacts: MinecraftMoveStopFacts | null = null;
+  let stopObstruction: MovementObstruction | null = null;
+  let stoppedAtGap = false;
   let cornerBlockerHint = "";
   let forwardHeld = false;
   let jumpHeld = false;
+  let jumpLandingY: number | undefined;
+  let jumpAirborne = false;
+  let jumpSettleMargin = JUMP_APEX_SETTLE_MARGIN;
+  let flushRecoveryAttempted = false;
+  let previousY = start.y;
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
@@ -892,6 +899,7 @@ export async function executeMoveStep(
   const lateralAxis = vector.x === 0 ? "x" : "z";
   const cardinal = vector.x === 0 || vector.z === 0;
   const alignedCells = new Set<string>();
+  let lastGroundedPosition = start;
   let alignment: { from: number; to: number; key: "left" | "right" } | null = null;
 
   function hold(key: MinecraftControlKey, held: boolean): void {
@@ -923,12 +931,83 @@ export async function executeMoveStep(
       const feet = movementCell(current);
       const ahead = movementCell(aheadPoint);
       const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
-      const terrain = stepTerrain(bot, current, aheadPoint, true, allowStepUp);
+      if (grounded) lastGroundedPosition = current;
+      const departingFloor = !grounded && current.y < lastGroundedPosition.y ? lastGroundedPosition : undefined;
+      let terrain = probeStep(bot, current, vector.x, vector.z, lookahead, remainingStep, true, allowStepUp, departingFloor);
+      if (!grounded && jumpLandingY !== undefined &&
+        current.y > jumpLandingY && current.y <= jumpLandingY + jumpSettleMargin &&
+        terrain.obstruction === null && (terrain.problem === null || terrain.problem === "edge")) {
+        terrain = stepTerrain(bot, { ...current, y: jumpLandingY }, { ...aheadPoint, y: jumpLandingY }, false, false, undefined, true);
+      }
+      const collided = isRecord(bot.entity) && bot.entity.isCollidedHorizontally === true;
+      let step = terrain.problem === null && terrain.jumpFace !== null ? terrain : null;
+      if (allowStepUp && grounded && step === null && terrain.problem === null) {
+        const jumpLead = Math.max(0.7, 0.35 + 4.5 * (selfHorizontalSpeed(bot) ?? 0.215));
+        const lead = Math.min(remainingStep, jumpLead);
+        if (lead > lookahead) {
+          const probe = { x: current.x + vector.x * lead, y: current.y, z: current.z + vector.z * lead };
+          const predicted = stepTerrain(bot, current, probe, false, true);
+          if (predicted.problem === null && predicted.jumpFace !== null &&
+            (predicted.jumpFace.distance <= jumpLead || collided)) step = predicted;
+        }
+      }
+      if (jumpLandingY !== undefined) {
+        if (grounded && (jumpAirborne || step === null || current.y >= jumpLandingY - MOVEMENT_EPSILON)) {
+          jumpLandingY = undefined;
+        }
+        jumpAirborne = !grounded;
+      }
       let problem = terrain.problem;
       if (problem === "edge" && grounded && ahead.x === feet.x && ahead.z === feet.z) {
         problem = groundedOverhangExitProblem(bot, current, feet, vector.x, vector.z, remainingStep, true, allowStepUp);
       }
-      const stalled = execution.now() - lastProgressAt >= 250 && progress - lastProgress < 0.02;
+      if (progress - lastProgress >= 0.02) {
+        lastProgressAt = execution.now();
+        lastProgress = progress;
+      }
+      const idleMs = execution.now() - lastProgressAt;
+      const steppingUp = step !== null || jumpLandingY !== undefined;
+      const ascending = !grounded && current.y > previousY;
+      previousY = current.y;
+      const stalled = idleMs >= (steppingUp ? 550 : 250) && !(steppingUp && ascending);
+
+      if (problem === null && alignment === null && step?.jumpFace && !step.gapJump &&
+        step.jumpFace.distance <= 0.36 && grounded && !flushRecoveryAttempted && idleMs >= 300) {
+        const rear = {
+          x: current.x - vector.x * 0.35, y: current.y, z: current.z - vector.z * 0.35,
+        };
+        if (stepTerrain(bot, current, rear, false, false).problem === null) {
+          flushRecoveryAttempted = true;
+          if (forwardHeld) hold("forward", false);
+          if (jumpHeld) hold("jump", false);
+          forwardHeld = false;
+          jumpHeld = false;
+          jumpLandingY = undefined;
+          const backDeadline = Math.min(execution.now() + 125, controlDeadline, execution.deadline);
+          let backed = current;
+          try {
+            hold("back", true);
+            while (execution.now() < backDeadline) {
+              await execution.sleep(Math.min(25, backDeadline - execution.now()));
+              execution.checkContext();
+              const position = selfPosition(bot);
+              if (position === null) {
+                stopReason = "position_unreadable";
+                break;
+              }
+              backed = position;
+              if (signedProgress(position, current, vector) >= 0.18 ||
+                stepTerrain(bot, position, rear, false, false).problem !== null) break;
+            }
+          } finally {
+            hold("back", false);
+          }
+          if (stopReason !== null) break;
+          lastProgressAt = execution.now();
+          lastProgress = signedProgress(start, backed, vector);
+          continue;
+        }
+      }
 
       if (alignment !== null && problem !== "terrain_unknown" && problem !== "hazard") {
         const lateral = current[lateralAxis];
@@ -980,19 +1059,22 @@ export async function executeMoveStep(
       }
       if (problem !== null || stalled) {
         stopFacts = moveStopFacts(bot, current, feet, ahead);
+        stopObstruction = terrain.obstruction;
+        stoppedAtGap = terrain.gapJump && !allowStepUp;
         stopReason = problem ?? "blocked";
         break;
       }
 
-      if (execution.now() - lastProgressAt >= 250) {
-        lastProgress = progress;
-        lastProgressAt = execution.now();
-      }
       if (!forwardHeld) hold("forward", true);
       forwardHeld = true;
-      const shouldJump = grounded && terrain.rise > AUTO_STEP_HEIGHT && allowStepUp;
+      const jumping = grounded ? step : null;
+      const shouldJump = jumping !== null;
       if (shouldJump !== jumpHeld) hold("jump", shouldJump);
       jumpHeld = shouldJump;
+      if (jumping !== null && jumpLandingY === undefined) {
+        jumpLandingY = current.y + jumping.rise;
+        jumpSettleMargin = jumping.gapJump ? VANILLA_JUMP_RISE - jumping.rise + MOVEMENT_EPSILON : JUMP_APEX_SETTLE_MARGIN;
+      }
     }
     if (stopReason === null) {
       const current = selfPosition(bot);
@@ -1134,7 +1216,24 @@ export async function executeMoveStep(
               : "";
           const blockedHint = (() => {
             if (stopReason !== "blocked") return "";
+            if (stoppedAtGap) return " (the lower support ends before the step face; a jump requires allowStepUp)";
             if (stopFacts.headBlock?.endsWith("_door")) return " (the door panel obstructs the requested direction)";
+            const stanceY = (end ?? start).y;
+            const barrier = stopObstruction ??
+              [stopFacts.ahead, { ...stopFacts.ahead, y: stopFacts.ahead.y - 1 }].flatMap((cell) => {
+                const read = readBlock(bot, cell);
+                if (read.status !== "observed") return [];
+                const name = blockNameOf(read.block);
+                if (name === null) return [];
+                return movementShapes(read.block, name).map(([, minY, , , maxY]) =>
+                  ({ name, bottom: cell.y + minY, top: cell.y + maxY }));
+              }).find(({ bottom, top }) => bottom <= stanceY + AUTO_STEP_HEIGHT && top > stanceY + MAX_STEP_HEIGHT);
+            if (barrier !== undefined && barrier.bottom <= stanceY + AUTO_STEP_HEIGHT &&
+              barrier.top > stanceY + MAX_STEP_HEIGHT) {
+              return barrier.name.endsWith("_fence_gate")
+                ? ` (closed ${barrier.name} is 1.5 blocks tall and cannot be jumped over; interact to open or route around)`
+                : ` (${barrier.name} is ${(barrier.top - stanceY).toFixed(1)} blocks tall and cannot be jumped over from current height — route around, step from higher ground, or mine)`;
+            }
             const aheadRead = readBlock(bot, stopFacts.ahead);
             const aheadSolid =
               aheadRead.status === "observed" && isSolid(aheadRead.block);
@@ -1189,12 +1288,14 @@ const PLAYER_HALF_WIDTH = 0.3;
 const PLAYER_HEIGHT = 1.8;
 const AUTO_STEP_HEIGHT = 0.6 + MOVEMENT_EPSILON;
 const MAX_STEP_HEIGHT = 1.15;
+const MAX_FENCE_DISMOUNT_HEIGHT = 1.5 + FEET_CELL_SURFACE_TOLERANCE;
 /**
  * Vanilla 1.20.1 jump apex adds +1.252m above takeoff (+0.252m above a +1m full
  * block, up to +0.377m above a recessed soul_sand/farmland landing). Stay
  * strictly below 0.5m (slab height) so jump-apex settling never masks real drops.
  */
 const JUMP_APEX_SETTLE_MARGIN = 0.4;
+const VANILLA_JUMP_RISE = 1.252;
 const MOVEMENT_FLUIDS = new Set(["water", "lava", "bubble_column"]);
 const MOVEMENT_PORTALS = new Set(["nether_portal", "end_portal", "end_gateway"]);
 const PARTIAL_MOVEMENT_BLOCK = /^(farmland|dirt_path|chest|trapped_chest|soul_sand|.+_(carpet|slab|stairs|door|trapdoor|fence_gate|bed|fence|wall))$/;
@@ -1219,6 +1320,8 @@ function movementShapes(block: unknown, name: string): readonly MovementShape[] 
         shapes = blocks.fromProperties(name, {
           ...(name.endsWith("_slab") ? { type: "bottom" } : {}),
           ...(name.endsWith("_stairs") ? { half: "bottom", shape: "straight" } : {}),
+          ...(name.endsWith("_fence") ? { east: "false", north: "false", south: "false", west: "false", waterlogged: "false" } : {}),
+          ...(name.endsWith("_wall") ? { up: "true", east: "none", north: "none", south: "none", west: "none", waterlogged: "false" } : {}),
           ...(name.endsWith("_door") || name.endsWith("_trapdoor") || name.endsWith("_fence_gate") ? { open: false } : {}),
           ...properties,
         }, 0).shapes;
@@ -1291,6 +1394,8 @@ type MovementObstruction = {
   readonly name: string;
   readonly problem: "blocked" | "hazard";
   readonly entry: number;
+  readonly distance: number;
+  readonly bottom: number;
   readonly top: number;
 };
 
@@ -1322,7 +1427,13 @@ function movementObstruction(
           const [zEnter, zExit] = overlapTimes(from.z, to.z, z + minZ, z + maxZ);
           const entry = Math.max(0, xEnter, zEnter);
           if (entry >= Math.min(1, xExit, zExit)) continue;
-          const obstruction = { cell, name, problem: hazard ? "hazard" : "blocked", entry, top: y + maxY } as const;
+          const distance = Math.hypot(
+            Math.max(x + minX - from.x, 0, from.x - x - maxX),
+            Math.max(z + minZ - from.z, 0, from.z - z - maxZ)
+          );
+          const obstruction = Object.freeze({
+            cell, name, problem: hazard ? "hazard" : "blocked", entry, distance, bottom: y + minY, top: y + maxY,
+          } as const);
           if (first === null ||
             (first.problem !== "hazard" && (hazard || entry < first.entry))) first = obstruction;
         }
@@ -1332,24 +1443,54 @@ function movementObstruction(
   return first;
 }
 
+function maxStepDown(bot: MinecraftActionBotView, stance: Point3D, allowStepDown: boolean): number {
+  if (!allowStepDown) return FEET_CELL_SURFACE_TOLERANCE;
+  const { x, y, z } = stance;
+  const by = Math.floor(y) - 1;
+  for (let bx = Math.floor(x - PLAYER_HALF_WIDTH); bx <= Math.floor(x + PLAYER_HALF_WIDTH); bx += 1) {
+    for (let bz = Math.floor(z - PLAYER_HALF_WIDTH); bz <= Math.floor(z + PLAYER_HALF_WIDTH); bz += 1) {
+      const read = readBlock(bot, { x: bx, y: by, z: bz });
+      if (read.status !== "observed") continue;
+      const name = blockNameOf(read.block);
+      if (name === null || HAZARD_BLOCKS.has(name)) continue;
+      if (movementShapes(read.block, name).some(([minX, , minZ, maxX, top, maxZ]) =>
+        top > 1 && Math.abs(by + top - y) <= 0.06 &&
+        x + PLAYER_HALF_WIDTH > bx + minX + MOVEMENT_EPSILON &&
+        x - PLAYER_HALF_WIDTH < bx + maxX - MOVEMENT_EPSILON &&
+        z + PLAYER_HALF_WIDTH > bz + minZ + MOVEMENT_EPSILON &&
+        z - PLAYER_HALF_WIDTH < bz + maxZ - MOVEMENT_EPSILON
+      )) return MAX_FENCE_DISMOUNT_HEIGHT;
+    }
+  }
+  return MAX_STEP_HEIGHT;
+}
+
 function stepTerrain(
   bot: MinecraftActionBotView,
   current: Point3D,
   ahead: Point3D,
   allowStepDown: boolean,
   allowStepUp: boolean,
-  departingFloorY?: number
+  departingFloor?: Point3D,
+  settlingJump = false
 ) {
-  const obstruction = movementObstruction(bot, current, ahead, departingFloorY);
-  const columnSurface = findMovementSurface(bot, ahead, current.y - MAX_STEP_HEIGHT, current.y + MAX_STEP_HEIGHT, true);
+  const stance = departingFloor ?? current;
+  const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
+  const dropLimit = allowStepDown && !grounded && departingFloor === undefined
+    ? MAX_STEP_HEIGHT
+    : maxStepDown(bot, stance, allowStepDown);
+  const obstruction = movementObstruction(bot, current, ahead, departingFloor?.y);
+  const columnSurface = (settlingJump ? findMovementSurface(bot, ahead, current.y, current.y) : null) ??
+    findMovementSurface(bot, ahead, Math.min(current.y - MAX_STEP_HEIGHT, stance.y - dropLimit), current.y + MAX_STEP_HEIGHT, true);
   // The leading edge can reach a tread before the body center crosses into its column.
   const leadingSurface = obstruction?.problem === "blocked" && (columnSurface?.y ?? current.y) <= current.y
     ? findMovementSurface(bot, ahead, current.y + 2 * MOVEMENT_EPSILON, current.y + MAX_STEP_HEIGHT)
     : null;
   const surface = leadingSurface ?? columnSurface;
   const rise = surface === null ? 0 : surface.y - current.y;
-  const result = (problem: string | null, blocker = obstruction, stepRise = rise) =>
-    ({ problem, obstruction: blocker, rise: stepRise });
+  let gapJump = false;
+  const result = (problem: string | null, blocker = obstruction, stepRise = rise, jumpFace: MovementObstruction | null = null) =>
+    Object.freeze({ problem, obstruction: blocker, rise: stepRise, jumpFace, gapJump });
   if (obstruction?.problem === "hazard") return result("hazard");
   if (surface !== null && HAZARD_BLOCKS.has(surface.name)) return result("hazard");
   if (surface !== null && rise > MOVEMENT_EPSILON) {
@@ -1357,10 +1498,11 @@ function stepTerrain(
       // A stair's lower tread can be reached before the higher surface at the end of the probe.
       const treadRise = obstruction.top - current.y;
       if (treadRise > MOVEMENT_EPSILON && treadRise <= AUTO_STEP_HEIGHT) {
+        const inset = Math.min(1, obstruction.entry + 0.001 / horizontalDistance(current, ahead));
         const contact = {
-          x: current.x + (ahead.x - current.x) * obstruction.entry,
+          x: current.x + (ahead.x - current.x) * inset,
           y: obstruction.top,
-          z: current.z + (ahead.z - current.z) * obstruction.entry,
+          z: current.z + (ahead.z - current.z) * inset,
         };
         const raisedCurrent = { ...current, y: contact.y };
         if (movementObstruction(bot, raisedCurrent, contact) === null) {
@@ -1368,7 +1510,17 @@ function stepTerrain(
         }
       }
     }
-    if (rise > AUTO_STEP_HEIGHT) {
+    if (rise <= AUTO_STEP_HEIGHT && obstruction !== null) {
+      // Check for support immediately before the leading edge touches the step.
+      const beforeContact = Math.max(0, obstruction.entry - 0.001 / horizontalDistance(current, ahead));
+      const contact = {
+        x: current.x + (ahead.x - current.x) * beforeContact,
+        y: current.y,
+        z: current.z + (ahead.z - current.z) * beforeContact,
+      };
+      gapJump = findMovementSurface(bot, contact, current.y - FEET_CELL_SURFACE_TOLERANCE, current.y) === null;
+    }
+    if (rise > AUTO_STEP_HEIGHT || gapJump) {
       if (!allowStepUp) return result("blocked");
       const feet = movementCell(current);
       const landing = movementCell({ ...ahead, y: surface.y });
@@ -1387,7 +1539,11 @@ function stepTerrain(
       }
     }
     const raisedObstruction = movementObstruction(bot, { ...current, y: surface.y }, { ...ahead, y: surface.y });
-    return result(raisedObstruction?.problem ?? null, raisedObstruction);
+    const apexY = current.y + VANILLA_JUMP_RISE;
+    const jumpObstruction = raisedObstruction ?? (gapJump
+      ? movementObstruction(bot, { ...current, y: apexY }, { ...ahead, y: apexY })
+      : null);
+    return result(jumpObstruction?.problem ?? null, jumpObstruction, rise, gapJump || rise > AUTO_STEP_HEIGHT ? obstruction : null);
   }
   if (obstruction !== null) {
     // An obstructed lower landing keeps its edge refusal unless its current
@@ -1403,16 +1559,56 @@ function stepTerrain(
   const below = readBlock(bot, { ...center, y: Math.floor(current.y - MOVEMENT_EPSILON) });
   if (below.status !== "observed" && surface?.position.y !== center.y) return result("terrain_unknown");
   if (surface === null) return result("edge");
+  if (surface.y < stance.y - dropLimit) return result("edge");
   if (rise >= -MOVEMENT_EPSILON) return result(null);
-  if (rise < -(allowStepDown ? MAX_STEP_HEIGHT : FEET_CELL_SURFACE_TOLERANCE)) return result("edge");
 
   const landing = { ...ahead, y: surface.y };
-  const landingFoot = readBlock(bot, movementCell(landing));
-  if (landingFoot.status !== "observed") return result("terrain_unknown");
-  const landingName = blockNameOf(landingFoot.block);
-  if (landingName === null || MOVEMENT_FLUIDS.has(landingName)) return result("edge");
-  const landingObstruction = movementObstruction(bot, landing, landing, current.y);
+  const landingCell = movementCell(landing);
+  const extendedDismount = stance.y - surface.y > MAX_STEP_HEIGHT;
+  const topCell = extendedDismount ? Math.ceil(landing.y + PLAYER_HEIGHT) - 1 : landingCell.y;
+  for (let y = landingCell.y; y <= topCell; y += 1) {
+    const read = readBlock(bot, { ...landingCell, y });
+    if (read.status !== "observed") return result("terrain_unknown");
+    const name = blockNameOf(read.block);
+    if (name === null || MOVEMENT_FLUIDS.has(name)) return result("edge");
+  }
+  const landingObstruction = movementObstruction(bot, landing, landing, extendedDismount ? undefined : stance.y);
   return result(landingObstruction === null ? null : "edge");
+}
+
+function probeStep(
+  bot: MinecraftActionBotView,
+  current: Point3D,
+  ux: number,
+  uz: number,
+  lookahead: number,
+  remaining: number,
+  allowStepDown: boolean,
+  allowStepUp: boolean,
+  departingFloor?: Point3D
+) {
+  const ahead = { x: current.x + ux * lookahead, y: current.y, z: current.z + uz * lookahead };
+  const terrain = stepTerrain(bot, current, ahead, allowStepDown, allowStepUp, departingFloor);
+  const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
+  const lead = Math.min(remaining, lookahead + 0.35);
+  const stance = departingFloor ?? current;
+  if ((!grounded && departingFloor === undefined) || lead <= lookahead || terrain.obstruction !== null ||
+    (terrain.problem !== null && terrain.problem !== "edge") || terrain.jumpFace !== null ||
+    maxStepDown(bot, stance, true) !== MAX_FENCE_DISMOUNT_HEIGHT) return terrain;
+
+  // A narrow support can end before the next face or before there is room
+  // for the whole body to land on the lower floor.
+  const far = { x: current.x + ux * lead, y: current.y, z: current.z + uz * lead };
+  const further = stepTerrain(bot, current, far, allowStepDown, allowStepUp, departingFloor);
+  if (grounded && further.gapJump) return further;
+  if (allowStepDown && terrain.problem === "edge" && further.problem === null && further.rise < -MOVEMENT_EPSILON) {
+    const { x, z } = movementCell(stance);
+    const probeCell = movementCell(ahead);
+    const landingCell = movementCell(far);
+    if ((probeCell.x === landingCell.x && probeCell.z === landingCell.z) ||
+      (probeCell.x === x && probeCell.z === z)) return further;
+  }
+  return terrain;
 }
 
 function centeringLane(
@@ -1646,30 +1842,31 @@ function groundedOverhangExitProblem(
     }
     return "edge";
   }
-  if (
-    !(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance) ||
-    !findHitboxSupport(
+  const dismounting = maxStepDown(bot, position, allowStepDown) === MAX_FENCE_DISMOUNT_HEIGHT;
+  if (!(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance)) return "edge";
+  const supportedToExit =
+    findHitboxSupport(
       bot,
       position.x + ux * (tExit / 3),
       position.y,
       position.z + uz * (tExit / 3)
-    ) ||
-    !findHitboxSupport(
+    ) !== null &&
+    findHitboxSupport(
       bot,
       position.x + ux * ((2 * tExit) / 3),
       position.y,
       position.z + uz * ((2 * tExit) / 3)
-    )
-  ) {
-    return "edge";
-  }
+    ) !== null;
+  if (!supportedToExit && !dismounting) return "edge";
   const exit = {
     x: position.x + ux * (tExit + 0.05),
     y: position.y,
     z: position.z + uz * (tExit + 0.05),
   };
   if (readBlock(bot, movementCell(exit)).status !== "observed") return "terrain_unknown";
-  return stepTerrain(bot, position, exit, allowStepDown, allowStepUp).problem;
+  const terrain = stepTerrain(bot, position, exit, allowStepDown, allowStepUp);
+  if (!supportedToExit && terrain.problem === null && terrain.rise >= -FEET_CELL_SURFACE_TOLERANCE) return "edge";
+  return terrain.problem;
 }
 
 /**
@@ -1687,7 +1884,7 @@ function walkSafetyProblem(
   allowStepDown = false,
   allowStepUp = false,
   remainingDistance = maxLookahead,
-  departingFloorY?: number,
+  departingFloor?: Point3D,
   jumpSettleY?: number
 ): string | null {
   const feet = movementCell(position);
@@ -1702,21 +1899,20 @@ function walkSafetyProblem(
 
   const canSettleFromJump = allowStepUp && isRecord(bot.entity) && bot.entity.onGround === false &&
     ahead.x === feet.x && ahead.z === feet.z;
-  const terrain = stepTerrain(bot, position, probe, allowStepDown || canSettleFromJump, allowStepUp, departingFloorY);
+  const terrain = probeStep(bot, position, ux, uz, lookahead, remainingDistance,
+    allowStepDown || canSettleFromJump, allowStepUp, departingFloor);
   if (terrain.problem !== "edge" || terrain.obstruction !== null) return terrain.problem;
   if (jumpSettleY !== undefined) {
-    // At a vanilla step-up jump apex, current.y rises up to +0.25..+0.38m above
-    // the planned landing floor (> FEET_CELL_SURFACE_TOLERANCE = 0.15m). Verify
-    // the ahead column relative to the planned floor height so airborne jump
-    // settling does not false-trigger "edge" while still rejecting real drops,
-    // cliffs, obstructions, hazards, and unloaded terrain.
+    // At the apex, probe relative to the planned floor once actual body
+    // clearance is established. A lower floor still requires step-down permission.
     const settledTerrain = stepTerrain(
       bot,
       { ...position, y: jumpSettleY },
       { ...probe, y: jumpSettleY },
       allowStepDown || canSettleFromJump,
       allowStepUp,
-      departingFloorY
+      departingFloor,
+      true
     );
     if (settledTerrain.problem !== "edge") return settledTerrain.problem;
   }
@@ -1857,9 +2053,9 @@ export async function executeWalkWaypoints(
   }
   const allowStepDown = request.allowStepDown === true;
   const allowStepUp = request.allowStepUp === true;
-  const canChangeHeight = (dy: number) =>
-    dy <= (allowStepUp ? MAX_STEP_HEIGHT : AUTO_STEP_HEIGHT) &&
-    dy >= -(allowStepDown ? MAX_STEP_HEIGHT : FEET_CELL_SURFACE_TOLERANCE);
+  const canChangeHeight = (from: Point3D, y: number) =>
+    y - from.y <= (allowStepUp ? MAX_STEP_HEIGHT : AUTO_STEP_HEIGHT) &&
+    from.y - y <= maxStepDown(bot, from, allowStepDown);
   const validSegment = (from: Point3D, to: Point3D) => {
     const distance = horizontalDistance(from, to);
     return distance >= MIN_WAYPOINT_STEP && distance <= MAX_WAYPOINT_STEP;
@@ -1869,7 +2065,7 @@ export async function executeWalkWaypoints(
     const surfaceAt = (point: Point3D, centerColumn: boolean) => {
       const range = integerY ? 0.5625 : 0;
       const support = findMovementSurface(bot, point, point.y - range, point.y + range, centerColumn);
-      if (support === null || HAZARD_BLOCKS.has(support.name) || !canChangeHeight(support.y - previous.y)) return null;
+      if (support === null || HAZARD_BLOCKS.has(support.name) || !canChangeHeight(previous, support.y)) return null;
       const standing = { ...point, y: support.y };
       return movementObstruction(bot, standing) === null ? standing : null;
     };
@@ -1892,7 +2088,7 @@ export async function executeWalkWaypoints(
     if (waypoint === null || !validSegment(previous, waypoint)) {
       reject("invalid_input", `a waypoint must be ${MIN_WAYPOINT_STEP}-${MAX_WAYPOINT_STEP} blocks from the previous one`);
     }
-    if (!canChangeHeight(waypoint.y - previous.y)) {
+    if (!canChangeHeight(previous, waypoint.y)) {
       reject("invalid_input", "waypoint elevation exceeds the enabled step height");
     }
     waypoints[index] = waypoint;
@@ -1906,13 +2102,13 @@ export async function executeWalkWaypoints(
     lookahead: number,
     stepDown: boolean,
     stepUp: boolean,
-    departingFloorY?: number,
+    departingFloor?: Point3D,
     jumpSettleY?: number
   ) {
     const remaining = horizontalDistance(position, target);
     const ux = remaining === 0 ? 0 : (target.x - position.x) / remaining;
     const uz = remaining === 0 ? 0 : (target.z - position.z) / remaining;
-    const problem = walkSafetyProblem(bot, position, ux, uz, lookahead, stepDown, stepUp, remaining, departingFloorY, jumpSettleY);
+    const problem = walkSafetyProblem(bot, position, ux, uz, lookahead, stepDown, stepUp, remaining, departingFloor, jumpSettleY);
     const direct = { problem, ux, uz };
     if (problem !== "blocked" || !isRecord(bot.entity) || bot.entity.onGround !== true) return direct;
 
@@ -1922,7 +2118,7 @@ export async function executeWalkWaypoints(
       cell !== Math.floor(target[axis])) return direct;
     const distance = Math.min(0.7, remaining, lookahead);
     const ahead = { x: position.x + ux * distance, y: position.y, z: position.z + uz * distance };
-    const blocker = stepTerrain(bot, position, ahead, stepDown, stepUp, departingFloorY).obstruction;
+    const blocker = stepTerrain(bot, position, ahead, stepDown, stepUp, departingFloor).obstruction;
     if (blocker === null || (blocker.cell[axis] === cell && !blocker.name.endsWith("_door"))) return direct;
     const lane = centeringLane(bot, position, ahead, axis, stepDown, stepUp);
     if (lane === null) return direct;
@@ -1959,7 +2155,8 @@ export async function executeWalkWaypoints(
     ? Math.min(0.45, Math.max(0.15, firstLength))
     : Math.max(0.15, clampWalkLookahead(firstLength));
   const preflight = walkHeading(
-    start, firstWaypoint, start, preflightLookahead, firstIsStepDown || nextIsStepDown, firstIsStepUp
+    start, firstWaypoint, start, preflightLookahead, firstIsStepDown || nextIsStepDown,
+    allowStepUp && firstWaypoint.y > start.y + MOVEMENT_EPSILON
   );
   const preflightProblem = preflight.problem;
   if (preflightProblem !== null) {
@@ -2037,6 +2234,7 @@ export async function executeWalkWaypoints(
   let jumpHeld = false;
   let backHeld = false;
   let flushRecoveryAttempted = false;
+  let gapJumpApexY: number | undefined;
   let reached = 0;
   let targetIndex = 0;
   let segmentStart: { x: number; y: number; z: number } = { ...start };
@@ -2076,7 +2274,7 @@ export async function executeWalkWaypoints(
       if (!isWalkWaypointValue(entry)) return null;
       if (horizontalDistance(previousRaw, entry) > MAX_WAYPOINT_STEP) return null;
       const waypoint = normalizeWaypoint(entry, previous);
-      if (!validSegment(previous, waypoint) || !canChangeHeight(waypoint.y - previous.y)) return null;
+      if (!validSegment(previous, waypoint) || !canChangeHeight(previous, waypoint.y)) return null;
       normalized.push(waypoint);
       previous = waypoint;
       previousRaw = entry;
@@ -2289,6 +2487,7 @@ export async function executeWalkWaypoints(
       }
       if (advanced) {
         flushRecoveryAttempted = false;
+        gapJumpApexY = undefined;
         lastProgressAt = execution.now();
         lastProgress = 0;
       }
@@ -2401,18 +2600,19 @@ export async function executeWalkWaypoints(
         allowStepUp &&
         !grounded &&
         current.y > plannedFloorY + MOVEMENT_EPSILON &&
-        current.y <= plannedFloorY + JUMP_APEX_SETTLE_MARGIN
+        current.y <= (gapJumpApexY ?? plannedFloorY + JUMP_APEX_SETTLE_MARGIN)
           ? plannedFloorY
           : undefined;
+      // Keep checking the authorized descent from its departure height until landing.
+      const departingFloor = onStepDownSegment && !grounded && current.y < segmentStart.y ? segmentStart : undefined;
       const { problem: safety, ux, uz } = walkHeading(
         current,
         target,
         segmentStart,
         stepLookahead,
-        steppingDown || approachingStepDown,
-        onStepUpSegment,
-        // The body may still overlap the edge it is leaving while gravity settles it.
-        onStepDownSegment && !grounded && current.y < segmentStart.y ? segmentStart.y : undefined,
+        steppingDown || approachingStepDown || departingFloor !== undefined,
+        onStepUpSegment || (allowStepUp && target.y > segmentStart.y + MOVEMENT_EPSILON),
+        departingFloor,
         jumpSettleY
       );
       if (safety !== null) {
@@ -2428,7 +2628,10 @@ export async function executeWalkWaypoints(
         ? rollingExhausted
         : ux * (nextTarget.x - target.x) + uz * (nextTarget.z - target.z) <
           0.5 * horizontalDistance(target, nextTarget);
-      holdSneak(grounded && !jumpHeld && !steppingUp && !steppingDown &&
+      if (grounded) gapJumpApexY = undefined;
+      const gapJump = grounded && allowStepUp && target.y > current.y + MOVEMENT_EPSILON && !steppingUp &&
+        probeStep(bot, current, ux, uz, Math.min(0.7, stepLookahead, remaining), remaining, false, true).gapJump;
+      holdSneak(grounded && !jumpHeld && !steppingUp && !gapJump && !steppingDown &&
         remaining <= 0.85 && stopsOrTurns && hasExposedRim(target, ux, uz, approachingStepDown));
       const progress = signedProgress(segmentStart, current, { x: segUx, z: segUz });
       const desiredYaw = Math.atan2(-ux, -uz);
@@ -2496,6 +2699,9 @@ export async function executeWalkWaypoints(
         }
         const jumpLead = Math.max(0.65, 0.35 + 4.5 * (lastSpeed ?? 0.215));
         holdJump(grounded && (aabbDist <= jumpLead || collidedHorizontally));
+      } else if (gapJump) {
+        gapJumpApexY = current.y + VANILLA_JUMP_RISE + MOVEMENT_EPSILON;
+        holdJump(true);
       } else if (jumpHeld) {
         holdJump(false);
       }

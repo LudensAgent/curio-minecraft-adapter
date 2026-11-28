@@ -485,6 +485,8 @@ function standingSurfaceY(fact: MinecraftBlockReadFact, x: number, z: number): n
   const properties = {
     ...(fact.block.endsWith("_slab") ? { type: "bottom" } : {}),
     ...(fact.block.endsWith("_stairs") ? { half: "bottom", shape: "straight" } : {}),
+    ...(fact.block.endsWith("_fence") ? { east: "false", north: "false", south: "false", west: "false", waterlogged: "false" } : {}),
+    ...(fact.block.endsWith("_wall") ? { up: "true", east: "none", north: "none", south: "none", west: "none", waterlogged: "false" } : {}),
     ...Object.fromEntries(Object.entries(fact.properties ?? {}).map(([key, value]) => [key, String(value)])),
   };
   const resolution = minecraftCollisionShapeProvider.resolve(
@@ -495,11 +497,12 @@ function standingSurfaceY(fact: MinecraftBlockReadFact, x: number, z: number): n
   if (resolution.kind !== "shape") return null;
   const localX = x - fact.position.x;
   const localZ = z - fact.position.z;
-  const support = resolution.shape.supportFaces.filter(({ minX, maxX, minZ, maxZ }) =>
+  // Measure the observed box tops, including shapes that project into the feet cell.
+  const support = resolution.shape.boxes.filter(({ minX, maxX, minZ, maxZ }) =>
     localX + 0.3 > minX && localX - 0.3 < maxX &&
     localZ + 0.3 > minZ && localZ - 0.3 < maxZ
   );
-  return support.length === 0 ? null : fact.position.y + Math.max(...support.map(({ top }) => top));
+  return support.length === 0 ? null : fact.position.y + Math.max(...support.map(({ maxY }) => maxY));
 }
 
 function descendBlock(
