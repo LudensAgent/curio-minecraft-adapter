@@ -229,12 +229,15 @@ test("a hotbar-pinned stack displaced by another swap into the same hotbar slot 
   assert.equal(bot.inventory.slots[9]?.count, 3);
 });
 
-test("build.apply_batch reports intra-batch self-occlusion when an earlier placement blocks a later step", async (t) => {
+test("build.apply_batch front-loads intra-batch self-occlusion within the 300-char tool summary window", async (t) => {
   const rowCells = [1, 2, 3].map((x) => ({ x, y: 64, z: 0 }));
+  const sideCell = { x: 0, y: 64, z: 2 };
   const makeWorld = (preOccluded: boolean) =>
     createActionTransport({
       items: [{ name: "cobblestone", count: 16, slot: 38 }],
       blocks: [
+        block("stone", { ...sideCell, y: 63 }),
+        block("air", sideCell),
         ...rowCells.flatMap((pos) => [
           block("stone", { ...pos, y: 63 }),
           block(preOccluded && pos.x === 1 ? "cobblestone" : "air", pos),
@@ -265,14 +268,48 @@ test("build.apply_batch reports intra-batch self-occlusion when an earlier place
     assert.equal(result.status, "partial", `${label}: ${result.summary}`);
     assert.equal(result.completedCount, 1, label);
     assert.equal(result.stopReason, "support_face_not_visible", label);
-    assert.match(
-      result.summary,
-      /occluding block \(1,64,0\) was placed earlier in this same batch — order placements farthest-to-nearest/,
-      `${label}: ${result.summary}`
+    const expectedNote =
+      "self-occluded by (1,64,0) placed earlier in this batch (order placements farthest-to-nearest)";
+    const noteIndex = result.summary.indexOf(expectedNote);
+    assert.ok(noteIndex >= 0, `${label}: missing self-occlusion note in ${result.summary}`);
+    assert.ok(
+      noteIndex + expectedNote.length <= 240,
+      `${label}: self-occlusion note ends at char ${noteIndex + expectedNote.length}, risking 300-char summary truncation: ${result.summary}`
     );
+    if (explicitSupport) {
+      // Must not repeat the already-reported blocked (2,63,0) up face inside solidSupportsHint.
+      assert.doesNotMatch(result.summary, /support=\(2,63,0\) face="up"/, result.summary);
+    }
   }
 
-  // Case 2: pre-existing occluder at (1,64,0) was NOT placed earlier in the batch -> no false self-occlusion claim
+  // Case 1b: explicit support fails with no other adjacent solid supports -> compact "no other visible supports" suffix
+  {
+    const transport = makeWorld(true);
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.quickBarSlot = 2;
+    bot.heldItem = bot.inventory.slots[38];
+    const capabilities = createMinecraftCapabilities({ body: adapter });
+
+    // (3,64,0) has only (3,63,0) underneath; (1,64,0) occludes its up face from (0.5,65.62,0.5)
+    const result = await capabilities.applyBuildBatch({
+      steps: [
+        {
+          kind: "place",
+          position: { x: 3, y: 64, z: 0 },
+          item: "cobblestone",
+          support: { x: 3, y: 63, z: 0 },
+          face: "up",
+        },
+      ],
+    });
+    assert.equal(result.stopReason, "support_face_not_visible", result.summary);
+    assert.match(result.summary, /no other visible supports around \(3,64,0\)/, result.summary);
+    assert.doesNotMatch(result.summary, /support=\(3,63,0\) face="up"/, result.summary);
+  }
+
+  // Case 2: unrelated earlier placement in batch + pre-existing occluder at (1,64,0) -> no false self-occlusion claim
   {
     const transport = makeWorld(true);
     const adapter = createActionAdapter(transport);
@@ -286,6 +323,13 @@ test("build.apply_batch reports intra-batch self-occlusion when an earlier place
       steps: [
         {
           kind: "place",
+          position: sideCell,
+          item: "cobblestone",
+          support: { ...sideCell, y: 63 },
+          face: "up",
+        },
+        {
+          kind: "place",
           position: { x: 2, y: 64, z: 0 },
           item: "cobblestone",
           support: { x: 2, y: 63, z: 0 },
@@ -293,8 +337,9 @@ test("build.apply_batch reports intra-batch self-occlusion when an earlier place
         },
       ],
     });
+    assert.equal(result.completedCount, 1, result.summary);
     assert.equal(result.stopReason, "support_face_not_visible", result.summary);
-    assert.doesNotMatch(result.summary, /was placed earlier in this same batch/, result.summary);
+    assert.doesNotMatch(result.summary, /placed earlier in this batch/, result.summary);
   }
 
   // Case 3: farthest-to-nearest (x=2 then x=1) completes cleanly without occlusion

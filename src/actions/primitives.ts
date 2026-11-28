@@ -3409,7 +3409,7 @@ export async function executePlaceCell(
     const plane = supportCell.z;
     return `north face is at z=${plane.toFixed(2)} vs eye z=${eyePoint.z.toFixed(2)} (requires eye z < ${plane.toFixed(2)})`;
   };
-  const solidSupportsHint = (): string => {
+  const solidSupportsHint = (alreadyReportedFace?: MinecraftBlockFace): string => {
     const visibleValid: string[] = [];
     const hiddenValid: string[] = [];
     for (const [faceName, vec] of Object.entries(FACE_VECTORS) as Array<
@@ -3433,6 +3433,8 @@ export async function executePlaceCell(
           const vis = checkPlaceFaceVisibility(bot, eye, candidate, faceName, position);
           if (vis.visible) {
             visibleValid.push(entry);
+          } else if (faceName === alreadyReportedFace) {
+            continue;
           } else if (vis.reason === "face_away") {
             const bridgeNote = canSneakLedgeBridge(eye, candidate, faceName)
               ? LEDGE_BRIDGE_HINT
@@ -3453,6 +3455,9 @@ export async function executePlaceCell(
     }
     if (hiddenValid.length > 0) {
       return `; adjacent solid faces exist around (${cellKey(position)}) but none are visible from your current eye position (${hiddenValid.slice(0, 2).join("; ")})`;
+    }
+    if (alreadyReportedFace !== undefined) {
+      return `; no other visible supports around (${cellKey(position)})`;
     }
     return `; no adjacent solid support observed around (${cellKey(position)})`;
   };
@@ -3620,12 +3625,12 @@ export async function executePlaceCell(
           : "";
         reject(
           "support_face_not_visible",
-          `support (${cellKey(support)}) face ${face} faces away from your eyes: ${describeFaceAwayGeometry(eye, support, face)}${bridgeNote}${solidSupportsHint()}`
+          `support (${cellKey(support)}) face ${face} faces away from your eyes: ${describeFaceAwayGeometry(eye, support, face)}${bridgeNote}${solidSupportsHint(face)}`
         );
       }
       reject(
         "support_face_not_visible",
-        `support (${cellKey(support)}) face ${face} is blocked from view by ${visibility.occluder.name} at (${visibility.occluder.x},${visibility.occluder.y},${visibility.occluder.z})${solidSupportsHint()}`
+        `support (${cellKey(support)}) face ${face} is blocked from view by ${visibility.occluder.name} at (${visibility.occluder.x},${visibility.occluder.y},${visibility.occluder.z})${solidSupportsHint(face)}`
       );
     }
   }

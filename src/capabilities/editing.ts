@@ -3804,12 +3804,14 @@ export async function applyBuildBatch(
         for (const match of (receipt.summary ?? "").matchAll(occluderRe)) {
           const coord = `${match[1]},${match[2]},${match[3]}`;
           if (placedInBatch.has(coord)) {
-            selfOcclusionNote = ` (occluding block (${coord}) was placed earlier in this same batch — order placements farthest-to-nearest from your eye to avoid self-occlusion)`;
+            selfOcclusionNote = `self-occluded by (${coord}) placed earlier in this batch (order placements farthest-to-nearest)`;
             break;
           }
         }
       }
-      const stepDetail = `${receipt.summary || stopReason}${noEffectObservation}${selfOcclusionNote}`;
+      const stepDetail = selfOcclusionNote
+        ? `${selfOcclusionNote}; ${receipt.summary || stopReason}${noEffectObservation}`
+        : `${receipt.summary || stopReason}${noEffectObservation}`;
       diagnostics.push(
         `step[${i}] (${step.kind}@${step.position.x},${step.position.y},${step.position.z}) stopped: ${stepDetail}`
       );
