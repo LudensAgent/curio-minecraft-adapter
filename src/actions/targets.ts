@@ -105,6 +105,18 @@ export function cellKey(position: MinecraftBlockPosition): string {
   return `${position.x},${position.y},${position.z}`;
 }
 
+/** Overlap with a standing body's 0.60 by 1.80 block bounding box. */
+export function bodyOverlapsCell(feet: MinecraftActionVec3, position: MinecraftBlockPosition): boolean {
+  return (
+    feet.x + 0.3 > position.x &&
+    feet.x - 0.3 < position.x + 1 &&
+    feet.z + 0.3 > position.z &&
+    feet.z - 0.3 < position.z + 1 &&
+    feet.y + 1.8 > position.y &&
+    feet.y < position.y + 1
+  );
+}
+
 export const FACE_VECTORS: Readonly<
   Record<MinecraftBlockFace, { readonly x: number; readonly y: number; readonly z: number }>
 > = Object.freeze({

@@ -8,15 +8,25 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
-import { defaultPlacedBlockForItem, FARMLAND_CROP_ITEMS, isFaceInvariantPlaceItem } from "../actions/primitives.ts";
+import {
+  checkPlaceFaceVisibility,
+  defaultPlacedBlockForItem,
+  FARMLAND_CROP_ITEMS,
+  isFaceInvariantPlaceItem,
+  isInteractivePlaceSupport,
+  isNonCollidingPlaceItem,
+  PLACE_SUPPORT_FACE_ORDER,
+} from "../actions/primitives.ts";
 import type {
   MinecraftActionResult,
   MinecraftBlockFace,
   MinecraftMoveDirection,
 } from "../actions/types.ts";
 import {
+  bodyOverlapsCell,
   cellKey,
   evaluateCellSealability,
+  FACE_VECTORS,
   finiteNumber,
   formatFluidSealHint,
   heldMatchesToolClass,
@@ -32,7 +42,7 @@ import {
 import { sameCell } from "../navigation/coordinates.ts";
 import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
-import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
+import { MAX_BLOCK_READS, type MinecraftBlockReadFact } from "../perception/blocks.ts";
 import type {
   MinecraftBuildBatchRequest,
   MinecraftBuildBatchResult,
@@ -1918,9 +1928,76 @@ export async function excavate(
   }
 }
 
+function placementSupportShape(fact: MinecraftBlockReadFact) {
+  if (!isSupportBlock(fact) || fact.block === null || FLUID_BLOCKS.has(fact.block)) return null;
+  const properties = Object.fromEntries(
+    Object.entries(fact.properties ?? {}).map(([key, value]) => [key, String(value)])
+  );
+  return minecraftCollisionShapeProvider.resolve(
+    { name: fact.block, properties },
+    fact.position,
+    { cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }) }
+  );
+}
+
+function isPlacementSupport(fact: MinecraftBlockReadFact): boolean {
+  const shape = placementSupportShape(fact);
+  return shape !== null && (shape.kind !== "shape" || shape.shape.boxes.length > 0);
+}
+
+function adjacentPlacementSupports(position: MinecraftBlockPosition): MinecraftBlockPosition[] {
+  return Object.values(FACE_VECTORS).map(({ x, y, z }) => ({
+    x: position.x - x,
+    y: position.y - y,
+    z: position.z - z,
+  }));
+}
+
+function cropAlignmentNote(farmland: MinecraftBlockPosition, above: MinecraftBlockPosition): string {
+  return `aligned crop placement from farmland (${cellKey(farmland)}) to air cell above (${cellKey(above)})`;
+}
+
+function placementClearanceCenter(
+  body: MinecraftCapabilityDependencies["body"],
+  snapshot: MinecraftObservationSnapshot,
+  target: MinecraftBlockPosition,
+  item: string
+): MinecraftCapabilityVec3 | null {
+  if (isNonCollidingPlaceItem(item) || booleanValue(snapshot, "self.on_ground") !== true) return null;
+  const feet = feetOf(snapshot);
+  if (feet === null || !bodyOverlapsCell(feet, target)) return null;
+  const feetCell = {
+    x: Math.floor(feet.x),
+    y: Math.floor(feet.y + 0.15),
+    z: Math.floor(feet.z),
+  };
+  if (feetCell.x === target.x && feetCell.z === target.z) return null;
+  const center = { x: feetCell.x + 0.5, y: feet.y, z: feetCell.z + 0.5 };
+  const offset = Math.hypot(center.x - feet.x, center.z - feet.z);
+  if (offset < 0.01 || offset > 0.45 || bodyOverlapsCell(center, target)) return null;
+  const [floor, atFeet, atHead] = body.readBlocks([
+    { ...feetCell, y: feetCell.y - 1 },
+    feetCell,
+    { ...feetCell, y: feetCell.y + 1 },
+  ]).facts;
+  if (!isPassableBlock(atHead) || FLUID_BLOCKS.has(atHead.block ?? "")) return null;
+
+  const feetPassable = isPassableBlock(atFeet) && !FLUID_BLOCKS.has(atFeet.block ?? "");
+  const footing = feetPassable ? floor : atFeet;
+  const shape = placementSupportShape(footing);
+  if (shape?.kind !== "shape") return null;
+  const height = feet.y - footing.position.y;
+  // The center must rest on the observed surface at the current feet elevation.
+  const supported = shape.shape.supportFaces.some(({ top, minX, minZ, maxX, maxZ }) =>
+    Math.abs(top - height) <= 0.05 && minX <= 0.5 && minZ <= 0.5 && maxX >= 0.5 && maxZ >= 0.5
+  );
+  const feetClear = feetPassable || shape.shape.boxes.every(({ maxY }) => maxY <= height + 0.05);
+  return supported && feetClear ? center : null;
+}
+
 export async function placeBlock(
   deps: MinecraftCapabilityDependencies,
-  request: MinecraftPlaceBlockRequest
+  request: MinecraftPlaceBlockRequest & { readonly sneak?: boolean }
 ): Promise<MinecraftPlaceBlockResult> {
   const context = createCapabilityContext(deps.body, deps);
   let before: MinecraftObservationSnapshot | null = null;
@@ -1974,49 +2051,56 @@ export async function placeBlock(
       boundedInteger(request.authorization.maxActions, "authorization.maxActions", 1, 128, 1);
     }
     before = deps.body.captureSnapshot();
-    const facts = deps.body.readBlocks([request.position, request.support]).facts;
-    const targetFact = facts[0];
-    const supportFact = facts[1];
+    let { position, support } = request;
+    const { face } = request;
+    const [targetFact, originalSupportFact] = deps.body.readBlocks([position, support]).facts;
+    let supportFact = originalSupportFact;
+    const bareItem = item.replace(/^minecraft:/, "");
+    let placementTargetFact = targetFact;
+    if (
+      FARMLAND_CROP_ITEMS.has(bareItem) &&
+      targetFact.status === "observed" && targetFact.block === "farmland" &&
+      face === "up" && (sameCell(position, support) || sameCell({ ...position, y: position.y - 1 }, support))
+    ) {
+      const above = { ...position, y: position.y + 1 };
+      const [aboveFact] = deps.body.readBlocks([above]).facts;
+      if (aboveFact.status === "observed" && AIR_BLOCKS.has(aboveFact.block ?? "")) {
+        diagnostics.push(cropAlignmentNote(position, above));
+        support = position;
+        supportFact = targetFact;
+        position = above;
+        placementTargetFact = aboveFact;
+      }
+    }
     if (targetFact.status !== "observed" || supportFact.status !== "observed") {
       return finish("blocked", "cell_not_observed", "the target or support cell is not currently loaded", {
         beforeBlock: targetFact.block, placedBlock: null, consumed: null,
       }, before);
     }
-    if (targetFact.block !== null && !BODY_PASSABLE.has(targetFact.block)) {
+    if (placementTargetFact.block !== null && !BODY_PASSABLE.has(placementTargetFact.block)) {
       return finish("blocked", "target_occupied", `the target cell is ${targetFact.block}`, {
         beforeBlock: targetFact.block, placedBlock: null, consumed: null,
       }, before);
     }
-    if (targetFact.block !== null && LIQUID_BLOCKS.has(targetFact.block)) {
+    if (placementTargetFact.block !== null && LIQUID_BLOCKS.has(placementTargetFact.block)) {
       return finish("blocked", "target_liquid", "placing into liquid is not an authorized implicit bucket operation", {
         beforeBlock: targetFact.block, placedBlock: null, consumed: null,
       }, before);
     }
-    if (!isSupportBlock(supportFact)) {
+    if (!isPlacementSupport(supportFact)) {
       return finish("blocked", "support_missing", "the reference cell is not an observed solid support", {
         beforeBlock: targetFact.block, placedBlock: null, consumed: null,
       }, before);
     }
     const feet = feetOf(before);
-    if (feet !== null) {
-      const feetCell = {
-        x: Math.floor(feet.x),
-        y: Math.floor(feet.y + 0.15),
-        z: Math.floor(feet.z),
-      };
-      const bodyCells = [feetCell, { x: feetCell.x, y: feetCell.y + 1, z: feetCell.z }];
-      if (
-        bodyCells.some(
-          (cell) =>
-            cell.x === request.position.x &&
-            cell.y === request.position.y &&
-            cell.z === request.position.z
-        )
-      ) {
-        return finish("blocked", "target_overlaps_body", "the target cell overlaps the body; no self-placement is performed", {
-          beforeBlock: targetFact.block, placedBlock: null, consumed: null,
-        }, before);
-      }
+    if (
+      feet !== null && !isNonCollidingPlaceItem(bareItem) &&
+      Math.floor(feet.x) === position.x && Math.floor(feet.z) === position.z &&
+      bodyOverlapsCell(feet, position)
+    ) {
+      return finish("blocked", "target_overlaps_body", "the target cell overlaps the body; no self-placement is performed", {
+        beforeBlock: targetFact.block, placedBlock: null, consumed: null,
+      }, before);
     }
     const inventory = inventoryCounts(before);
     if (inventory === null) {
@@ -2036,12 +2120,33 @@ export async function placeBlock(
         beforeBlock: targetFact.block, placedBlock: null, consumed: null,
       }, before);
     }
+    if ((request.authorization.maxActions ?? 2) >= 2 && typeof deps.body.actions.walkWaypoints === "function") {
+      const center = placementClearanceCenter(deps.body, before, position, bareItem);
+      if (center !== null) {
+        const alignReceipt = await deps.body.actions.walkWaypoints({
+          waypoints: [center],
+          maxDurationMs: 1_500,
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(alignReceipt));
+        const alignment = mapActionReceiptStatus(alignReceipt);
+        const blockedAfterAlign = dispatchBlocker(context, request.signal, undefined, true);
+        const stopped = alignment.status === "cancelled" || alignment.status === "unknown" ? alignment : blockedAfterAlign;
+        if (stopped !== null) {
+          return finish(stopped.status, stopped.stopReason, `placeBlock stopped during in-cell clearance: ${alignReceipt.summary}`, {
+            beforeBlock: targetFact.block, placedBlock: null, consumed: null,
+          }, stopped.status === "unknown" ? null : deps.body.captureSnapshot());
+        }
+      }
+    }
+    const sneak = request.sneak ?? (isInteractivePlaceSupport(supportFact.block) ? true : undefined);
     const receipt = await deps.body.actions.placeCell({
-      position: request.position,
+      position,
       item,
-      support: request.support,
-      face: request.face,
+      support,
+      face,
       expectedPlacedBlock,
+      ...(sneak === undefined ? {} : { sneak }),
       ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
@@ -2050,7 +2155,7 @@ export async function placeBlock(
     const readback =
       after === null
         ? null
-        : deps.body.readBlocks([request.position]).facts[0];
+        : deps.body.readBlocks([position]).facts[0];
     const placed =
       readback !== null &&
       readback.status === "observed" &&
@@ -2078,7 +2183,7 @@ export async function placeBlock(
     if (deps.spatial !== undefined) {
       try {
         const sampled = deps.body.captureSnapshot({
-          sampleCells: [request.position, request.support],
+          sampleCells: [position, support],
         });
         await deps.spatial.ingestSnapshot(sampled);
       } catch {
@@ -2102,7 +2207,7 @@ export async function placeBlock(
 
 export async function placeTorch(
   deps: MinecraftCapabilityDependencies,
-  request: MinecraftPlaceTorchRequest
+  request: MinecraftPlaceTorchRequest & { readonly sneak?: boolean }
 ): Promise<MinecraftPlaceTorchResult> {
   const context = createCapabilityContext(deps.body, deps);
   let before: MinecraftObservationSnapshot | null = null;
@@ -2199,7 +2304,7 @@ export async function placeTorch(
       const valid = torchCandidates
         .filter((_, idx) => {
           const fact = neighborFacts[idx];
-          return fact !== undefined && isSupportBlock(fact);
+          return fact !== undefined && isPlacementSupport(fact);
         })
         .slice(0, 3)
         .map((c) => `support=(${c.support.x},${c.support.y},${c.support.z}) face=${c.face}`);
@@ -2209,6 +2314,7 @@ export async function placeTorch(
     const attempts: Array<{
       readonly support: MinecraftBlockPosition;
       readonly face: "up" | "down" | "north" | "south" | "east" | "west";
+      readonly supportName: string | null;
     }> = [];
     if (hasSupport && hasFace) {
       const supportFact = deps.body.readBlocks([support!]).facts[0];
@@ -2226,7 +2332,7 @@ export async function placeTorch(
           before
         );
       }
-      if (!isSupportBlock(supportFact)) {
+      if (!isPlacementSupport(supportFact)) {
         return finish(
           "blocked",
           "support_missing",
@@ -2235,13 +2341,13 @@ export async function placeTorch(
           before
         );
       }
-      attempts.push({ support: support!, face: face! });
+      attempts.push({ support: support!, face: face!, supportName: supportFact.block });
     } else {
       const neighborFacts = deps.body.readBlocks(torchCandidates.map((c) => c.support)).facts;
       for (let idx = 0; idx < torchCandidates.length; idx += 1) {
         const fact = neighborFacts[idx];
-        if (fact !== undefined && isSupportBlock(fact)) {
-          attempts.push(torchCandidates[idx]!);
+        if (fact !== undefined && isPlacementSupport(fact)) {
+          attempts.push({ ...torchCandidates[idx]!, supportName: fact.block });
         }
       }
       if (attempts.length === 0) {
@@ -2276,18 +2382,23 @@ export async function placeTorch(
         alreadySatisfied: false, placed: false, consumed: null,
       }, before);
     }
+    const placeAttempt = (attempt: (typeof attempts)[number]) => {
+      const sneak = request.sneak ?? (isInteractivePlaceSupport(attempt.supportName) ? true : undefined);
+      return deps.body.actions.placeCell({
+        position: request.position,
+        item: "torch",
+        support: attempt.support,
+        face: attempt.face,
+        expectedPlacedBlock: attempt.face === "up" ? "torch" : "wall_torch",
+        ...(sneak === undefined ? {} : { sneak }),
+        ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+    };
     let usedSupport = attempts[0]!.support;
-    let receipt = await deps.body.actions.placeCell({
-      position: request.position,
-      item: "torch",
-      support: usedSupport,
-      face: attempts[0]!.face,
-      expectedPlacedBlock: attempts[0]!.face === "up" ? "torch" : "wall_torch",
-      ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
-      ...(request.signal === undefined ? {} : { signal: request.signal }),
-    });
+    let receipt = await placeAttempt(attempts[0]!);
     actions.push(actionRef(receipt));
-    for (let idx = 1; idx < attempts.length; idx += 1) {
+    for (const attempt of attempts.slice(1)) {
       if (
         receipt.status !== "rejected" ||
         receipt.sdkOutcome !== "not_invoked" ||
@@ -2295,16 +2406,8 @@ export async function placeTorch(
       ) {
         break;
       }
-      usedSupport = attempts[idx]!.support;
-      receipt = await deps.body.actions.placeCell({
-        position: request.position,
-        item: "torch",
-        support: usedSupport,
-        face: attempts[idx]!.face,
-        expectedPlacedBlock: attempts[idx]!.face === "up" ? "torch" : "wall_torch",
-        ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
-        ...(request.signal === undefined ? {} : { signal: request.signal }),
-      });
+      usedSupport = attempt.support;
+      receipt = await placeAttempt(attempt);
       actions.push(actionRef(receipt));
     }
     const after = receipt.status === "unknown" ? null : deps.body.captureSnapshot();
@@ -3335,6 +3438,7 @@ export async function applyBuildBatch(
   const noHarvestHeldItems = new Set<string>();
   let noHarvestCount = 0;
   let requestedSteps = 0;
+  let currentIndex = 0;
 
   const finish = (
     status: MinecraftCapabilityStatus,
@@ -3358,7 +3462,7 @@ export async function applyBuildBatch(
     requestedSteps,
     completedCount,
     failedIndex,
-    stepOutcomes,
+    stepOutcomes: stepOutcomes.sort((a, b) => a.index - b.index),
   });
 
   try {
@@ -3558,8 +3662,135 @@ export async function applyBuildBatch(
       return snap;
     };
 
-    for (let i = 0; i < validatedSteps.length; i += 1) {
-      const step = validatedSteps[i]!;
+    const indexedSteps = validatedSteps.map((step, index) => ({ step, index }));
+    const deadline = context.startedAt + maxDurationMs;
+
+    function* orderedSteps() {
+      for (let start = 0; start < indexedSteps.length;) {
+        const entry = indexedSteps[start++]!;
+        if (entry.step.kind !== "place" || entry.step.inventorySlot !== undefined) {
+          yield entry;
+          continue;
+        }
+        const run = [{ index: entry.index, step: entry.step }];
+        while (start < indexedSteps.length) {
+          const next = indexedSteps[start]!;
+          if (next.step.kind !== "place" || next.step.inventorySlot !== undefined) break;
+          run.push({ index: next.index, step: next.step });
+          start += 1;
+        }
+        if (run.length < 2 || new Set(run.map(({ step }) => cellKey(step.position))).size !== run.length) {
+          yield* run;
+          continue;
+        }
+
+        // The preceding run or barrier may have moved the body.
+        if (entry.index > 0) lastSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        const feet = feetOf(lastSnap);
+        const eye = finiteVec3(jsonValue(lastSnap, "self.eye_position", "minecraft.vec3.v1")) ??
+          (feet === null ? null : { ...feet, y: feet.y + EYE_HEIGHT });
+        if (eye === null) {
+          yield* run;
+          continue;
+        }
+
+        const cells = new Map<string, MinecraftBlockPosition>();
+        const candidates = run.map(({ index, step }) => {
+          const key = cellKey(step.position);
+          cells.set(key, step.position);
+          const { x, y, z } = step.position;
+          const neighbors = PLACE_SUPPORT_FACE_ORDER.map((face) => {
+            const offset = FACE_VECTORS[face];
+            const support = { x: x - offset.x, y: y - offset.y, z: z - offset.z };
+            const key = cellKey(support);
+            cells.set(key, support);
+            return { support, face, key, alternate: step.support !== undefined };
+          });
+          let attachments = neighbors;
+          if (step.support !== undefined && step.face !== undefined) {
+            const supportKey = cellKey(step.support);
+            cells.set(supportKey, step.support);
+            const alternates = isFaceInvariantPlaceItem(step.item)
+              ? neighbors.filter(({ face }) => face !== step.face)
+              : [];
+            attachments = [{ support: step.support, face: step.face, key: supportKey, alternate: false }, ...alternates];
+          }
+          return {
+            index,
+            step,
+            key,
+            attachments,
+            block: step.expectedPlacedBlock ?? defaultPlacedBlockForItem(step.item),
+            collides: !isNonCollidingPlaceItem(step.item.replace(/^minecraft:/, "")),
+            distanceSquared: (x + 0.5 - eye.x) ** 2 + (y + 0.5 - eye.y) ** 2 + (z + 0.5 - eye.z) ** 2,
+          };
+        });
+        const initialSolid = new Map<string, string>();
+        const positions = [...cells.values()];
+        for (let offset = 0; offset < positions.length; offset += MAX_BLOCK_READS) {
+          for (const fact of deps.body.readBlocks(positions.slice(offset, offset + MAX_BLOCK_READS)).facts) {
+            if (fact.block !== null && isPlacementSupport(fact)) initialSolid.set(cellKey(fact.position), fact.block);
+          }
+        }
+
+        type Candidate = (typeof candidates)[number];
+        const scheduledSolid = new Map<string, Candidate>();
+        const solidNameAt = (cell: MinecraftBlockPosition) => {
+          const key = cellKey(cell);
+          return initialSolid.get(key) ?? scheduledSolid.get(key)?.block ?? null;
+        };
+        const hasVisibleSupport = (
+          candidate: Candidate,
+          attachments: Candidate["attachments"],
+          occluderNameAt: typeof solidNameAt
+        ) => attachments.some(({ support, face }) =>
+          checkPlaceFaceVisibility(occluderNameAt, eye, support, face, candidate.step.position).visible
+        );
+        const scheduled: typeof run = [];
+        while (candidates.length > 0) {
+          const ready = candidates.flatMap((candidate) => {
+            const attachments = candidate.attachments.filter(({ support, alternate }) => {
+              const name = solidNameAt(support);
+              return name !== null && (!alternate || candidate.step.sneak === true || !isInteractivePlaceSupport(name));
+            });
+            return attachments.length > 0 ? [{ candidate, attachments }] : [];
+          });
+          if (ready.length === 0) {
+            scheduled.push(...candidates);
+            break;
+          }
+          const visible = ready.flatMap(({ candidate, attachments }) => {
+            // A placement moved ahead of this step only supplies support when caller-order supports are absent.
+            const baseline = attachments.filter(({ key }) =>
+              initialSolid.has(key) || (scheduledSolid.get(key)?.index ?? Infinity) < candidate.index
+            );
+            const supports = baseline.length > 0 ? baseline : attachments;
+            return hasVisibleSupport(candidate, supports, solidNameAt) ? [{ candidate, supports }] : [];
+          });
+          let next = ready.find(({ candidate }) => {
+            if (!candidate.collides) return true;
+            const withCandidate = (cell: MinecraftBlockPosition) =>
+              sameCell(cell, candidate.step.position) ? candidate.block : solidNameAt(cell);
+            return visible.every(({ candidate: other, supports }) =>
+              other === candidate || hasVisibleSupport(other, supports, withCandidate)
+            );
+          })?.candidate;
+          if (next === undefined) {
+            const clickable = ready.filter(({ candidate, attachments }) => hasVisibleSupport(candidate, attachments, solidNameAt));
+            next = (clickable.length > 0 ? clickable : ready).reduce((farthest, entry) =>
+              entry.candidate.distanceSquared > farthest.candidate.distanceSquared ? entry : farthest
+            ).candidate;
+          }
+          candidates.splice(candidates.indexOf(next), 1);
+          scheduled.push(next);
+          if (next.collides) scheduledSolid.set(next.key, next);
+        }
+        yield* scheduled;
+      }
+    }
+
+    for (const { step, index: i } of orderedSteps()) {
+      currentIndex = i;
       if (request.signal?.aborted) {
         lastSnap = await captureAndFlushSpatial();
         return finish(
@@ -3602,20 +3833,25 @@ export async function applyBuildBatch(
       }
 
       const preFact = deps.body.readBlocks([step.position]).facts[0];
-      const useItem = step.kind === "use_item" ? step.item.replace(/^minecraft:/, "") : undefined;
-      const isFarmlandCrop = useItem !== undefined && FARMLAND_CROP_ITEMS.has(useItem);
+      const bareItem = step.kind === "mine" ? "" : step.item.replace(/^minecraft:/, "");
+      const isFarmlandCrop = FARMLAND_CROP_ITEMS.has(bareItem);
+      const canAlignCrop = step.kind === "use_item" || (step.kind === "place" &&
+        (step.face === undefined || step.face === "up") &&
+        (step.support === undefined || sameCell(step.support, step.position) ||
+          sameCell(step.support, { ...step.position, y: step.position.y - 1 })));
+      const aboveFarmland = canAlignCrop && isFarmlandCrop && preFact.status === "observed" && preFact.block === "farmland"
+        ? { ...step.position, y: step.position.y + 1 }
+        : undefined;
       let satisfactionFact = preFact;
       let expected: string | undefined;
       if (step.kind === "place") {
         expected = step.expectedPlacedBlock ?? defaultPlacedBlockForItem(step.item);
+        if (aboveFarmland !== undefined) satisfactionFact = deps.body.readBlocks([aboveFarmland]).facts[0];
       } else if (step.kind === "use_item" && step.expectedBlock === undefined) {
         if (isFarmlandCrop) {
           expected = defaultPlacedBlockForItem(step.item);
-          if (preFact?.status === "observed" && preFact.block === "farmland") {
-            const above = { ...step.position, y: step.position.y + 1 };
-            satisfactionFact = deps.body.readBlocks([above]).facts[0];
-          }
-        } else if (useItem?.endsWith("_hoe")) {
+          if (aboveFarmland !== undefined) satisfactionFact = deps.body.readBlocks([aboveFarmland]).facts[0];
+        } else if (bareItem.endsWith("_hoe")) {
           expected = "farmland";
         }
       }
@@ -3677,17 +3913,72 @@ export async function applyBuildBatch(
         }
       }
       let receipt: MinecraftActionResult;
+      let actionPosition = step.position;
       if (step.kind === "place") {
-        receipt = await deps.body.actions.placeCell({
-          position: step.position,
+        let { support, face } = step;
+        if (
+          aboveFarmland !== undefined &&
+          satisfactionFact.status === "observed" && AIR_BLOCKS.has(satisfactionFact.block ?? "")
+        ) {
+          diagnostics.push(cropAlignmentNote(step.position, aboveFarmland));
+          actionPosition = aboveFarmland;
+          support = step.position;
+          face = "up";
+        }
+        const supportFacts = deps.body.readBlocks(
+          support === undefined ? adjacentPlacementSupports(actionPosition) : [support]
+        ).facts.filter(isPlacementSupport);
+        const sneak = step.sneak ?? (supportFacts.some((fact) => isInteractivePlaceSupport(fact.block)) || undefined);
+        const canAlign = !isNonCollidingPlaceItem(bareItem) &&
+          preFact.status === "observed" && preFact.block !== null && REPLACEABLE_BLOCKS.has(preFact.block) &&
+          supportFacts.length > 0;
+        const blockedBeforePlace = dispatchBlocker(context, request.signal, deadline);
+        if (blockedBeforePlace !== null) {
+          return finish(
+            blockedBeforePlace.status === "unknown" ? "unknown" : completedCount > 0 ? "partial" : blockedBeforePlace.status,
+            blockedBeforePlace.stopReason,
+            `build.apply_batch stopped before placement at ${stepLabel}`,
+            completedCount, i, blockedBeforePlace.status === "unknown" ? null : await captureAndFlushSpatial()
+          );
+        }
+        let interruptedAlignment: MinecraftActionResult | undefined;
+        if (canAlign && typeof deps.body.actions.walkWaypoints === "function") {
+          lastSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const center = placementClearanceCenter(deps.body, lastSnap, actionPosition, bareItem);
+          const remainingMs = Math.floor(deadline - context.now());
+          if (center !== null && remainingMs >= 100) {
+            const alignReceipt = await deps.body.actions.walkWaypoints({
+              waypoints: [center],
+              maxDurationMs: Math.min(1_500, remainingMs),
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+            });
+            if (alignReceipt.status === "cancelled" || actionIsUnknown(alignReceipt)) {
+              interruptedAlignment = alignReceipt;
+            } else {
+              actions.push(actionRef(alignReceipt));
+              const blockedAfterAlign = dispatchBlocker(context, request.signal, deadline, true);
+              if (blockedAfterAlign !== null) {
+                return finish(
+                  blockedAfterAlign.status === "unknown" ? "unknown" : completedCount > 0 ? "partial" : blockedAfterAlign.status,
+                  blockedAfterAlign.stopReason,
+                  `build.apply_batch stopped before placement at ${stepLabel} after in-cell clearance`,
+                  completedCount, i, blockedAfterAlign.status === "unknown" ? null : await captureAndFlushSpatial()
+                );
+              }
+              lastSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+            }
+          }
+        }
+        receipt = interruptedAlignment ?? await deps.body.actions.placeCell({
+          position: actionPosition,
           item: step.item,
           ...(effectiveSlot === undefined ? {} : { inventorySlot: effectiveSlot }),
-          ...(step.support === undefined ? {} : { support: step.support }),
-          ...(step.face === undefined ? {} : { face: step.face }),
+          ...(support === undefined ? {} : { support }),
+          ...(face === undefined ? {} : { face }),
           ...(step.expectedPlacedBlock !== undefined || expected !== step.item
             ? { expectedPlacedBlock: expected }
             : {}),
-          ...(step.sneak === undefined ? {} : { sneak: step.sneak }),
+          ...(sneak === undefined ? {} : { sneak }),
           ...(isFaceInvariantPlaceItem(step.item) ? { allowAlternateSupportFace: true } : {}),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
@@ -3734,7 +4025,7 @@ export async function applyBuildBatch(
                 z: step.position.z,
               },
             ]
-          : [step.position];
+          : [actionPosition];
       const postFacts = unknownOutcome
         ? undefined
         : deps.body.readBlocks(readPositions).facts;
@@ -3769,8 +4060,8 @@ export async function applyBuildBatch(
           observedBlock,
         });
         completedCount += 1;
-        recordTouched(step.position);
-        if (step.kind === "place") placedInBatch.add(stepPosKey);
+        recordTouched(actionPosition);
+        if (step.kind === "place") placedInBatch.add(cellKey(actionPosition));
         else if (step.kind === "mine") placedInBatch.delete(stepPosKey);
         if (step.kind === "use_item") {
           recordTouched({ ...step.position, y: step.position.y + 1 });
@@ -3903,7 +4194,7 @@ export async function applyBuildBatch(
       dispatched ? "internal_error" : "invalid_input",
       error instanceof Error ? error.message : String(error),
       stepOutcomes.filter((s) => s.status === "completed").length,
-      stepOutcomes.length,
+      currentIndex,
       dispatched ? null : before
     );
   }

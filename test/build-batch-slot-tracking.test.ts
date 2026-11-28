@@ -262,6 +262,7 @@ test("build.apply_batch front-loads intra-batch self-occlusion within the 300-ch
       kind: "place" as const,
       position,
       item: "cobblestone",
+      inventorySlot: 38,
       ...(explicitSupport ? { support: { ...position, y: 63 }, face: "up" as const } : {}),
     }));
     const result = await capabilities.applyBuildBatch({ steps });

@@ -16,6 +16,7 @@ import {
   type MinecraftObservedMerchantOffer,
 } from "../inventory/merchant.ts";
 import { requireEmptyCursor } from "../inventory/window.ts";
+import { formatBlockLabelWithState } from "../perception/blocks.ts";
 import {
   createSnapshotBlockCache,
   isFluidVisuallyObserved,
@@ -41,6 +42,7 @@ import {
   blockPropertiesOf,
   blockReadback,
   blockStateIdOf,
+  bodyOverlapsCell,
   cellKey,
   countDelta,
   countSignature,
@@ -250,7 +252,7 @@ const NON_COLLIDING_PLACE_ITEMS: ReadonlySet<string> = new Set([
   "sculk_vein",
 ]);
 
-function isNonCollidingPlaceItem(item: string): boolean {
+export function isNonCollidingPlaceItem(item: string): boolean {
   return (
     NON_COLLIDING_PLACE_ITEMS.has(item) ||
     item.endsWith("_button") ||
@@ -2554,7 +2556,10 @@ function waterStopHint(
 }
 
 function isSolid(block: unknown): boolean {
-  return isRecord(block) && block.boundingBox === "block";
+  if (!isRecord(block)) return false;
+  const name = blockNameOf(block);
+  if (name !== null && (AIR_BLOCKS.has(name) || FLUID_BLOCKS.has(name))) return false;
+  return Array.isArray(block.shapes) ? block.shapes.length > 0 : block.boundingBox === "block";
 }
 
 /**
@@ -2701,8 +2706,13 @@ interface RayOccluder {
   readonly name: string;
 }
 
+function solidBlockNameAt(bot: MinecraftActionBotView, cell: MinecraftBlockPosition): string | null {
+  const read = readBlock(bot, cell);
+  return read.status === "observed" && isSolid(read.block) ? blockNameOf(read.block) ?? "solid_block" : null;
+}
+
 function findRayOccluder(
-  bot: MinecraftActionBotView,
+  solidNameAt: (cell: MinecraftBlockPosition) => string | null,
   origin: { readonly x: number; readonly y: number; readonly z: number },
   targetPoint: { readonly x: number; readonly y: number; readonly z: number },
   targetCell: MinecraftBlockPosition
@@ -2747,15 +2757,9 @@ function findRayOccluder(
       return null;
     }
     if (vx !== startX || vy !== startY || vz !== startZ) {
-      const cellRead = readBlock(bot, { x: vx, y: vy, z: vz });
-      if (cellRead.status === "observed" && isSolid(cellRead.block)) {
-        return {
-          x: vx,
-          y: vy,
-          z: vz,
-          name: blockNameOf(cellRead.block) ?? "solid_block",
-        };
-      }
+      const cell = { x: vx, y: vy, z: vz };
+      const name = solidNameAt(cell);
+      if (name !== null) return { ...cell, name };
     }
     const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
     if (nextT > 1) return null;
@@ -2807,8 +2811,9 @@ function findMineTargetOccluder(
     }
   }
   let firstOccluder: RayOccluder | null = null;
+  const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
   for (const point of candidates) {
-    const hit = findRayOccluder(bot, eye, point, position);
+    const hit = findRayOccluder(solidNameAt, eye, point, position);
     if (hit === null) return null;
     if (firstOccluder === null) firstOccluder = hit;
   }
@@ -2837,8 +2842,8 @@ const FACE_SAMPLE_UV: readonly (readonly [number, number])[] = Object.freeze([
  *      the adjacent replaceable `target` cell without passing through a solid
  *      occluder.
  */
-function checkPlaceFaceVisibility(
-  bot: MinecraftActionBotView,
+export function checkPlaceFaceVisibility(
+  solidNameAt: (cell: MinecraftBlockPosition) => string | null,
   eye: { readonly x: number; readonly y: number; readonly z: number },
   support: MinecraftBlockPosition,
   face: MinecraftBlockFace,
@@ -2876,7 +2881,7 @@ function checkPlaceFaceVisibility(
               y: support.y + w,
               z: support.z + (vec.z > 0 ? 1 + eps : -eps),
             };
-    const hit = findRayOccluder(bot, eye, point, target);
+    const hit = findRayOccluder(solidNameAt, eye, point, target);
     if (hit === null) {
       return { visible: true };
     }
@@ -3484,7 +3489,7 @@ export async function executeMineCell(
   });
 }
 
-function isInteractivePlaceSupport(name: string | null): boolean {
+export function isInteractivePlaceSupport(name: string | null): boolean {
   return name !== null && (
     INTERACTIVE_PLACE_SUPPORTS.has(name) ||
     INTERACTIVE_PLACE_SUPPORT_SUFFIXES.some((suffix) => name.endsWith(suffix))
@@ -3507,7 +3512,7 @@ const FACE_INVARIANT_PLACE_SUFFIXES = [
   "_planks", "_wool", "_concrete", "_concrete_powder", "_stained_glass", "_stained_glass_pane", "_fence",
 ];
 const FULL_COPPER_BLOCK = /^(?:waxed_)?(?:copper_block|cut_copper|(?:exposed|weathered|oxidized)_(?:cut_)?copper)$/;
-const PLACE_SUPPORT_FACE_ORDER = ["up", "north", "south", "east", "west", "down"] as const;
+export const PLACE_SUPPORT_FACE_ORDER = ["up", "north", "south", "east", "west", "down"] as const;
 
 export function isFaceInvariantPlaceItem(item: string): boolean {
   const name = item.replace(/^minecraft:/, "");
@@ -3540,6 +3545,7 @@ export async function executePlaceCell(
   assertTimeoutBound(request.timeoutMs, 10_000, "timeoutMs");
   const { bot } = execution;
   const eye = selfEyePosition(bot);
+  const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
   const selfFeet = typeof bot.look === "function" &&
     typeof bot.setControlState === "function" && isRecord(bot.entity) && bot.entity.onGround === true
     ? selfPosition(bot) : null;
@@ -3555,11 +3561,11 @@ export async function executePlaceCell(
   ): PlaceFaceVisibility => {
     // A projected eye can be inside a wall. The normal raycast skips its origin cell.
     const origin = { x: Math.floor(point.x), y: Math.floor(point.y), z: Math.floor(point.z) };
-    const read = readBlock(bot, origin);
-    if (read.status === "observed" && isSolid(read.block)) {
-      return { visible: false, reason: "occluded", occluder: { ...origin, name: blockNameOf(read.block) ?? "solid_block" } };
+    const name = solidNameAt(origin);
+    if (name !== null) {
+      return { visible: false, reason: "occluded", occluder: { ...origin, name } };
     }
-    return checkPlaceFaceVisibility(bot, point, supportCell, faceName, position);
+    return checkPlaceFaceVisibility(solidNameAt, point, supportCell, faceName, position);
   };
   const canSneakLedgeBridge = (
     eyePoint: Point3D,
@@ -3632,7 +3638,7 @@ export async function executePlaceCell(
         if (eye === null) {
           visibleValid.push(entry);
         } else {
-          const vis = checkPlaceFaceVisibility(bot, eye, candidate, faceName, position);
+          const vis = checkPlaceFaceVisibility(solidNameAt, eye, candidate, faceName, position);
           if (vis.visible) {
             visibleValid.push(entry);
           } else if (faceName === alreadyReportedFace) {
@@ -3678,7 +3684,7 @@ export async function executePlaceCell(
       if (read.status !== "observed" || !isSolid(read.block)) continue;
       if (excludedFace !== undefined && request.sneak !== true && isInteractivePlaceSupport(blockNameOf(read.block))) continue;
       if (eye !== null) {
-        const visibility = checkPlaceFaceVisibility(bot, eye, candidateSupport, candidateFace, position);
+        const visibility = checkPlaceFaceVisibility(solidNameAt, eye, candidateSupport, candidateFace, position);
         if (!visibility.visible) {
           foundHiddenSolid = true;
           // Preserve ledge placement for implicit attachments. Alternatives must be clickable in place.
@@ -3803,12 +3809,9 @@ export async function executePlaceCell(
   if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
     reject("out_of_reach", `target (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
   }
-  if (!isNonCollidingPlaceItem(request.item) && bodyOverlaps(bot, position)) {
-    const feet = selfPosition(bot);
-    const feetLabel =
-      feet === null
-        ? "current position"
-        : `(${feet.x.toFixed(2)},${feet.y.toFixed(2)},${feet.z.toFixed(2)})`;
+  const feet = selfPosition(bot);
+  if (feet !== null && !isNonCollidingPlaceItem(request.item) && bodyOverlapsCell(feet, position)) {
+    const feetLabel = `(${feet.x.toFixed(2)},${feet.y.toFixed(2)},${feet.z.toFixed(2)})`;
     reject(
       "body_in_target",
       `the body at ${feetLabel} overlaps target (${cellKey(position)}) (horizontal bbox ±0.30, height 1.80); step outside (${cellKey(position)}) or use block.pillar to jump-place beneath your feet`
@@ -3816,7 +3819,7 @@ export async function executePlaceCell(
   }
   let edgeToFace = false;
   if (eye !== null && face === requestedFace) {
-    let visibility = checkPlaceFaceVisibility(bot, eye, support, face, position);
+    let visibility = checkPlaceFaceVisibility(solidNameAt, eye, support, face, position);
     if (!visibility.visible && visibility.reason === "face_away" &&
         ledgeFloor !== null && cellKey(support) === cellKey(ledgeFloor)) {
       // The backface check precedes the raycast. Rule out a wall between the lip and the face
@@ -4594,19 +4597,6 @@ export async function executePillarStep(
       ? `pillar_step placed ${afterName ?? request.item} at (${cellKey(feet)}) and ascended to y=${end!.y.toFixed(2)}`
       : `pillar_step failed at (${cellKey(feet)}) (block=${afterName ?? "unknown"}, y=${end === null ? "unknown" : end.y.toFixed(2)})${stopReason ? `; stop=${stopReason}` : ""}${sdkError !== null ? `; err=${describeError(sdkError)}` : ""}`,
   });
-}
-
-function bodyOverlaps(bot: MinecraftActionBotView, position: MinecraftBlockPosition): boolean {
-  const body = selfPosition(bot);
-  if (body === null) return false;
-  return (
-    body.x + 0.3 > position.x &&
-    body.x - 0.3 < position.x + 1 &&
-    body.z + 0.3 > position.z &&
-    body.z - 0.3 < position.z + 1 &&
-    body.y + 1.8 > position.y &&
-    body.y < position.y + 1
-  );
 }
 
 async function waitForCondition(
@@ -5406,11 +5396,23 @@ export async function executeInteract(
       expected: target.expectedBlock ?? name,
     });
     const beforeSignature = blockSignature(read.block);
-    const aboveBeforeSignature =
-      aboveBeforeRead.status === "observed"
-        ? blockSignature(aboveBeforeRead.block)
-        : null;
     const beforeReadback = blockReadback(read.block);
+    const adjacentBefore = [{
+      position: abovePosition,
+      direction: "above",
+      signature: aboveBeforeRead.status === "observed" ? blockSignature(aboveBeforeRead.block) : null,
+    }];
+    if (name.endsWith("_door")) {
+      const belowPosition = { ...position, y: position.y - 1 };
+      const belowBeforeRead = readBlock(bot, belowPosition);
+      if (belowBeforeRead.status === "observed" && blockNameOf(belowBeforeRead.block) === name) {
+        adjacentBefore.push({
+          position: belowPosition,
+          direction: "below",
+          signature: blockSignature(belowBeforeRead.block),
+        });
+      }
+    }
     const observedBefore = Object.freeze({
       kind: "block.identity",
       target: cellKey(position),
@@ -5493,16 +5495,11 @@ export async function executeInteract(
           ) {
             return true;
           }
-          if (aboveBeforeSignature !== null) {
-            const aboveNow = readBlock(bot, abovePosition);
-            if (
-              aboveNow.status === "observed" &&
-              blockSignature(aboveNow.block) !== aboveBeforeSignature
-            ) {
-              return true;
-            }
-          }
-          return false;
+          return adjacentBefore.some(({ position: adjacent, signature }) => {
+            if (signature === null) return false;
+            const now = readBlock(bot, adjacent);
+            return now.status === "observed" && blockSignature(now.block) !== signature;
+          });
         },
         700
       );
@@ -5523,21 +5520,16 @@ export async function executeInteract(
     }
     const afterRead = readBlock(bot, position);
     const afterBlock = afterRead.status === "observed" ? afterRead.block : null;
-    const aboveAfterRead =
-      aboveBeforeSignature !== null ? readBlock(bot, abovePosition) : null;
-    const aboveAfterBlock =
-      aboveAfterRead !== null && aboveAfterRead.status === "observed"
-        ? aboveAfterRead.block
-        : null;
     const targetBlockChanged =
       afterRead.status === "observed" && blockSignature(afterBlock) !== beforeSignature;
-    const aboveBlockChanged =
-      aboveBeforeSignature !== null &&
-      aboveAfterRead !== null &&
-      aboveAfterRead.status === "observed" &&
-      blockSignature(aboveAfterBlock) !== aboveBeforeSignature;
-    const blockChanged = targetBlockChanged || aboveBlockChanged;
-    const changed = blockChanged || windowOpened;
+    const adjacentChanges = adjacentBefore.flatMap(({ position: adjacent, direction, signature }) => {
+      if (signature === null) return [];
+      const read = readBlock(bot, adjacent);
+      if (read.status !== "observed" || blockSignature(read.block) === signature) return [];
+      return [{ position: adjacent, direction, block: read.block }];
+    });
+    const adjacentChange = adjacentChanges[0];
+    const changed = targetBlockChanged || adjacentChange !== undefined || windowOpened;
     const afterItems = countSignature(bot);
     const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
     const afterReadback = afterBlock === null ? null : blockReadback(afterBlock);
@@ -5554,17 +5546,13 @@ export async function executeInteract(
               observedAt: execution.now(),
             }),
           ]),
-      ...(aboveBlockChanged && aboveAfterBlock !== null
-        ? [
-            Object.freeze({
-              kind: "block.identity",
-              target: cellKey(abovePosition),
-              observed: blockReadback(aboveAfterBlock),
-              source: "readback" as const,
-              observedAt: execution.now(),
-            }),
-          ]
-        : []),
+      ...adjacentChanges.map(({ position: adjacent, block }) => Object.freeze({
+        kind: "block.identity",
+        target: cellKey(adjacent),
+        observed: blockReadback(block),
+        source: "readback" as const,
+        observedAt: execution.now(),
+      })),
       ...(resourceChanges.length > 0
         ? [
             Object.freeze({
@@ -5610,8 +5598,8 @@ export async function executeInteract(
       resourceChanges,
       summary: targetBlockChanged
         ? `interact changed ${name} at (${cellKey(position)})${describeBlockChange(beforeReadback, afterReadback)}`
-        : aboveBlockChanged
-          ? `interact changed (${cellKey(abovePosition)}) above ${name} at (${cellKey(position)}) to ${blockNameOf(aboveAfterBlock) ?? "unknown"}`
+        : adjacentChange !== undefined
+          ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened
             ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
             : `interact returned without an observed change at (${cellKey(position)})`,
@@ -6170,9 +6158,10 @@ export async function executeUseItem(
         ];
         let clearAim: MinecraftActionVec3 | null = null;
         let firstOccluder: RayOccluder | null = null;
+        const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
         for (const candidate of scoopAimCandidates) {
           if (distance(eye, candidate) > INTERACT_REACH) continue;
-          const occluder = findRayOccluder(bot, eye, candidate, position);
+          const occluder = findRayOccluder(solidNameAt, eye, candidate, position);
           if (occluder === null) {
             clearAim = candidate;
             break;
