@@ -25,6 +25,12 @@ import type {
 } from "../spatial/navigation-types.ts";
 
 const MAX_STEP_UPS_PER_WINDOW = 6;
+/**
+ * Matches recessed full-surface blocks such as dirt_path/farmland (-0.0625)
+ * and soul_sand/mud (-0.125) when stepping onto a full block (+1.0625/+1.125)
+ * or dropping onto one (-4.0625/-4.125).
+ */
+const DEPRESSED_SURFACE_TOLERANCE = 0.15;
 
 export interface SegmentPlan {
   readonly kind: MinecraftNavigationMode;
@@ -98,11 +104,11 @@ export function segmentUnsupportedReason(
         ? null
         : "walk_geometry";
     case "step":
-      return delta.dy > 0 && delta.dy <= 1 && unitHorizontal
+      return delta.dy > 0 && delta.dy <= 1 + DEPRESSED_SURFACE_TOLERANCE && unitHorizontal
         ? null
         : "step_geometry";
     case "drop":
-      return delta.dy < 0 && delta.dy >= -4 && unitHorizontal
+      return delta.dy < 0 && delta.dy >= -(4 + DEPRESSED_SURFACE_TOLERANCE) && unitHorizontal
         ? null
         : "drop_geometry";
     case "jump":
@@ -142,7 +148,7 @@ export function planSegment(
     const length = horizontalDistance(actualFeet, first.to);
     if (
       length > maxSegmentDistance + 1e-9 || !isWalkWaypointDistance(length) ||
-      Math.abs(actualFeet.y - first.to.y) > 0.15
+      Math.abs(actualFeet.y - first.to.y) > DEPRESSED_SURFACE_TOLERANCE
     ) return null;
     const waypoint = vec(first.to.x, first.to.y, first.to.z);
     return Object.freeze({
@@ -249,13 +255,13 @@ export function planWalkWindow(
       allowElevation &&
       (transition.kind === "step" ||
         (transition.kind === "drop" &&
-          Math.abs(transition.to.y - transition.from.y) <= 1.15));
+          Math.abs(transition.to.y - transition.from.y) <= 1 + DEPRESSED_SURFACE_TOLERANCE));
     if (transition.kind !== "walk" && !isSingleElevation) break;
     const delta = transitionDelta(transition);
     let waypoint: MinecraftNavigationVec3;
     if (delta === null) {
       if (transitions.length !== 0 || !isSubCellCenteringWalk(transition) ||
-        Math.abs(transition.to.y - previousFeet.y) > 0.15) break;
+        Math.abs(transition.to.y - previousFeet.y) > DEPRESSED_SURFACE_TOLERANCE) break;
       waypoint = vec(transition.to.x, transition.to.y, transition.to.z);
     } else {
       if (segmentUnsupportedReason(transition) !== null) break;

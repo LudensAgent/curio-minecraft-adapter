@@ -315,6 +315,110 @@ test("segment planning rejects non-unit, ladder and inconsistent transitions", (
   );
 });
 
+test("segment planning accepts 1-block steps and 4-block drops across recessed full-surface blocks", () => {
+  const cases = [
+    {
+      label: "dirt_path step up to full block (+1.0625)",
+      kind: "step" as const,
+      fromY: 65.9375,
+      toY: 67,
+      expectedReason: null,
+      expectWalkWindow: true,
+    },
+    {
+      label: "soul_sand step up to full block (+1.125)",
+      kind: "step" as const,
+      fromY: 65.875,
+      toY: 67,
+      expectedReason: null,
+      expectWalkWindow: true,
+    },
+    {
+      label: "dirt_path same-level step onto full block (+0.0625)",
+      kind: "step" as const,
+      fromY: 65.9375,
+      toY: 66,
+      expectedReason: null,
+      expectWalkWindow: true,
+    },
+    {
+      label: "excessive step rise above depressed-surface tolerance (+1.2)",
+      kind: "step" as const,
+      fromY: 64,
+      toY: 65.2,
+      expectedReason: "step_geometry",
+      expectWalkWindow: false,
+    },
+    {
+      label: "dirt_path 1.5-block step rise (+1.5625)",
+      kind: "step" as const,
+      fromY: 65.9375,
+      toY: 67.5,
+      expectedReason: "step_geometry",
+      expectWalkWindow: false,
+    },
+    {
+      label: "1-block drop onto dirt_path (-1.0625)",
+      kind: "drop" as const,
+      fromY: 67,
+      toY: 65.9375,
+      expectedReason: null,
+      expectWalkWindow: true,
+    },
+    {
+      label: "4-block drop onto dirt_path (-4.0625)",
+      kind: "drop" as const,
+      fromY: 66,
+      toY: 61.9375,
+      expectedReason: null,
+      expectWalkWindow: false,
+    },
+    {
+      label: "4-block drop onto soul_sand (-4.125)",
+      kind: "drop" as const,
+      fromY: 66,
+      toY: 61.875,
+      expectedReason: null,
+      expectWalkWindow: false,
+    },
+    {
+      label: "excessive drop below depressed-surface tolerance (-4.5)",
+      kind: "drop" as const,
+      fromY: 66,
+      toY: 61.5,
+      expectedReason: "drop_geometry",
+      expectWalkWindow: false,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const from = { x: 84.5, y: row.fromY, z: -249.5 };
+    const to = { x: 85.5, y: row.toY, z: -249.5 };
+    const entry = { kind: row.kind, from, to, cost: 1, hazards: [] as const };
+    assert.equal(segmentUnsupportedReason(entry), row.expectedReason, row.label);
+
+    const single = planSegment({ transitions: [entry] }, from, 8);
+    if (row.expectedReason === null) {
+      assert.equal(single?.kind, row.kind, row.label);
+      assert.equal(single?.expectedTo.y, row.toY, row.label);
+    } else {
+      assert.equal(single, null, row.label);
+    }
+
+    const window = planWalkWindow({ transitions: [entry] }, from, 8, 8, {
+      allowElevationSteps: true,
+    });
+    if (row.expectWalkWindow) {
+      assert.equal(window?.cells, 1, row.label);
+      assert.equal(window?.expectedTo.y, row.toY, row.label);
+      assert.equal(window?.hasStepUp ?? false, row.kind === "step", row.label);
+      assert.equal(window?.hasStepDown ?? false, row.kind === "drop", row.label);
+    } else {
+      assert.equal(window, null, row.label);
+    }
+  }
+});
+
 test("navigation budget validation, extension and exhaustion are cumulative", () => {
   const limits = resolveNavigationLimits({ maxSegments: 2, maxWallTimeMs: 1000 });
   assert.equal(limits.maxSegments, 2);
