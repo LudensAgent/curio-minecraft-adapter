@@ -52,6 +52,12 @@ export interface MinecraftVisibilityOwnerSeam {
   readPose(): MinecraftVisibilityOwnerPose | null;
   /** Bounded synchronized entity candidates, nearest first. */
   readEntities(): MinecraftVisibilityEntitySnapshot;
+  /** Current leash links for this connection, with display labels for holders. */
+  readLeashState?(): {
+    readonly selfEntityId: number | null;
+    readonly holders: ReadonlyMap<number, number>;
+    readonly holderTarget: (holderEntityId: number) => string;
+  };
   /** One exact-cell read; never scans and never writes. */
   readBlock(position: MinecraftVisibilityVec3): MinecraftVisibilityBlockSample;
   /** Wakes the Host after the SDK reports a body/look update. */

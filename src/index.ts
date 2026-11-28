@@ -43,6 +43,10 @@ import {
   readMinecraftBlocks,
   type MinecraftBlockReadResult,
 } from "./perception/blocks.ts";
+import {
+  createMinecraftLeashTracker,
+  formatLeashHolderTarget,
+} from "./perception/leash.ts";
 import { parseSelfAdvancementMessage } from "./perception/progression.ts";
 import type {
   MinecraftSoundSignal,
@@ -345,6 +349,7 @@ interface MinecraftClientWrite {
   write?: (name: string, params?: unknown) => unknown;
   on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   prependListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
   readonly socket?: { destroy?: () => void };
 }
 
@@ -645,6 +650,7 @@ interface ConnectionHandlers {
   readonly entityMoved: (entity?: unknown) => void;
   readonly entityUpdate: (entity?: unknown) => void;
   readonly entityGone: (entity?: unknown) => void;
+  readonly attachEntityPacket: (packet?: unknown) => void;
   readonly chat: (username?: unknown, message?: unknown) => void;
   readonly messagestr: (message?: unknown) => void;
   readonly move: () => void;
@@ -955,6 +961,7 @@ export function createMinecraftAdapter(
   const worldIdentity = options.worldIdentity ?? serverIdentity;
   const ownerToken = randomUUID();
   const gameClock = createMinecraftGameClock();
+  const leashTracker = createMinecraftLeashTracker();
   const ownerEventSource = createMinecraftEventSource({
     sourceId: ADAPTER_ID,
     sourceInstanceId: ownerToken,
@@ -1126,7 +1133,18 @@ export function createMinecraftAdapter(
     lastApproachMoveScanAt = 0;
   }
 
+  function stopTrackingLeashes(connection: Connection | null): void {
+    if (connection !== null) {
+      const client = (connection.bot as MinecraftBotWithClient)._client;
+      if (typeof client?.removeListener === "function") {
+        client.removeListener("attach_entity", connection.handlers.attachEntityPacket);
+      }
+    }
+    leashTracker.clear();
+  }
+
   function retireConnection(connection: Connection): void {
+    stopTrackingLeashes(connection);
     notifyBotLifecycle("detached", connection.bot);
     clearProximityTracking();
     active = null;
@@ -1153,6 +1171,7 @@ export function createMinecraftAdapter(
       return;
     }
     if (dimension !== observedDimension) {
+      leashTracker.clear();
       observedDimension = dimension;
       if (rotateOnChange) sourceEpoch += 1;
     }
@@ -1192,7 +1211,7 @@ export function createMinecraftAdapter(
       // termination fact or revives the owner.
     }
 
-    // Listeners stay attached and are guarded by connection identity. A late
+    // Bot listeners stay attached and are guarded by connection identity. A late
     // error therefore cannot crash the host and a late spawn/kick/end cannot
     // mutate the owner; removal alone would be a weaker proof.
     if (ownedBot === connection.bot) ownedBot = null;
@@ -1470,6 +1489,7 @@ export function createMinecraftAdapter(
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
           if (!isActive(connection) || eventsClosing) return;
+          leashTracker.handleEntityGone(selfEntityIdOf(bot));
           const buildDeathFacts = () => {
             const entity = recordOrNull(bot.entity);
             const pos = recordOrNull(entity?.position);
@@ -1635,9 +1655,11 @@ export function createMinecraftAdapter(
           maybeRecordVisualCreeperFuse(bot, entity);
         },
         entityGone: (entity?: unknown) => {
-          if (!isActive(connection) || state !== "ready") return;
-          const rawId = finiteOrNull(recordOrNull(entity)?.id);
-          if (rawId !== null && Number.isInteger(rawId)) {
+          if (!isActive(connection)) return;
+          const rawId = recordOrNull(entity)?.id;
+          leashTracker.handleEntityGone(rawId);
+          if (state !== "ready") return;
+          if (typeof rawId === "number" && Number.isInteger(rawId)) {
             const key = String(rawId);
             approachedEntities.delete(key);
             approachOcclusionChecks.delete(key);
@@ -1735,6 +1757,10 @@ export function createMinecraftAdapter(
               : name;
           dispatchNamedSound(resolvedName, position, volume, pitch);
         },
+        attachEntityPacket: (packet) => {
+          if (!isActive(connection)) return;
+          leashTracker.handleAttachEntityPacket(packet);
+        },
         worldEvent: (packet) => {
           if (!isActive(connection) || state !== "ready") return;
           const record = recordOrNull(packet);
@@ -1801,6 +1827,7 @@ export function createMinecraftAdapter(
     }
     if (typeof client?.on === "function") {
       client.on("world_event", connection.handlers.worldEvent);
+      client.on("attach_entity", connection.handlers.attachEntityPacket);
     }
   }
 
@@ -2388,6 +2415,7 @@ export function createMinecraftAdapter(
     footprintLedger.flush();
     if (shutdownAttempt) return shutdownAttempt;
     eventsClosing = true;
+    stopTrackingLeashes(active);
     actionRuntime.stop("the adapter owner is shutting down");
     if (closedBy === null) closedBy = "owner";
     if (state === "idle") {
@@ -2486,6 +2514,21 @@ export function createMinecraftAdapter(
         return { candidates: [], truncated: false };
       }
       return readMinecraftVisibilityEntities(active.bot, now());
+    },
+    readLeashState() {
+      const bot = state === "ready" ? active?.bot : undefined;
+      const selfEntityId = bot === undefined ? null : selfEntityIdOf(bot);
+      const entities = recordOrNull(bot?.entities);
+      return {
+        selfEntityId,
+        holders: bot === undefined ? new Map<number, number>() : leashTracker.snapshot(),
+        holderTarget(holderEntityId) {
+          return formatLeashHolderTarget(holderEntityId, selfEntityId, (entityId) => {
+            const name = recordOrNull(entities?.[entityId])?.name;
+            return typeof name === "string" ? { name } : null;
+          });
+        },
+      };
     },
     readBlock(position) {
       if (state !== "ready" || active === null) {

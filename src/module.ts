@@ -331,6 +331,7 @@ export interface MinecraftPerceptionSummaryEntity {
   readonly entityId?: number;
   readonly position?: { readonly x: number; readonly y: number; readonly z: number };
   readonly item?: { readonly name: string; readonly count: number } | null;
+  readonly leashedTo?: string;
   readonly distance: number;
   readonly distanceBand: MinecraftSoundDistanceBand;
   readonly bearingRadians: number;
@@ -482,7 +483,8 @@ function formatEntityObservation(
       : ` @(${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)})`;
     return `${name}${id}, ${direction}, ~${Math.round(entity.distance)}m (${entity.distanceBand} blocks)${cell}, ${formatEvidenceAge(entity.ageMs)} ago`;
   }
-  return `${entity.name} (${entity.type ?? "type unknown"}), ${direction}, ${entity.distanceBand} blocks, ${formatEvidenceAge(entity.ageMs)} ago`;
+  const leash = entity.leashedTo === undefined ? "" : `, leashed_to=${entity.leashedTo}`;
+  return `${entity.name} (${entity.type ?? "type unknown"}), ${direction}, ${entity.distanceBand} blocks${leash}, ${formatEvidenceAge(entity.ageMs)} ago`;
 }
 
 function toPerceptionSummarySound(
@@ -2407,9 +2409,13 @@ class Host implements MinecraftAdapterHost {
         if (this.latestEntities.result.coverage.truncated > 0) {
           diagnostics.push("entity:candidate list truncated");
         }
+        const seam = readMinecraftVisibilitySeam(this.owner);
+        const leashState = seam?.readLeashState?.();
         const liveEntities = new Map(
-          (readMinecraftVisibilitySeam(this.owner)?.readEntities().candidates ??
-            []).map((candidate) => [candidate.entityId, candidate])
+          (seam?.readEntities().candidates ?? []).map((candidate) => [
+            candidate.entityId,
+            candidate,
+          ])
         );
         let invalidated = 0;
         for (const entity of [...this.latestEntities.result.seen]
@@ -2427,6 +2433,11 @@ class Host implements MinecraftAdapterHost {
             invalidated += 1;
             continue;
           }
+          let leashedTo: string | undefined;
+          if (leashState !== undefined) {
+            const holderId = leashState.holders.get(entity.entityId);
+            if (holderId !== undefined) leashedTo = leashState.holderTarget(holderId);
+          }
           entities.push(
             Object.freeze({
               name: entity.name,
@@ -2434,6 +2445,7 @@ class Host implements MinecraftAdapterHost {
               entityId: entity.entityId,
               position: entity.position,
               ...(entity.item === undefined ? {} : { item: entity.item }),
+              ...(leashedTo === undefined ? {} : { leashedTo }),
               distance: entity.distance,
               distanceBand: soundDistanceBand(entity.distance),
               bearingRadians: entity.bearingRadians,
