@@ -1176,6 +1176,8 @@ function selfStatusSummaryObservation(
         name.endsWith("_log") ||
         name.endsWith("_stem") ||
         name.endsWith("_ore") ||
+        name.endsWith("_bed") ||
+        name === "respawn_anchor" ||
         name === "crafting_table" ||
         name === "furnace" ||
         name === "blast_furnace" ||

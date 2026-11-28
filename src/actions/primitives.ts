@@ -37,6 +37,7 @@ import {
   AIR_BLOCKS,
   blockIsDiggable,
   blockNameOf,
+  blockPropertiesOf,
   blockReadback,
   blockStateIdOf,
   cellKey,
@@ -3721,16 +3722,16 @@ export async function executePlaceCell(
     sneakLease?.release();
   }
 
-  let after = readBlock(bot, position);
+  let afterRead = readBlock(bot, position);
   if (interrupted === null && sdkError === null) {
     try {
       await waitForCondition(
         execution,
         () => {
-          after = readBlock(bot, position);
+          afterRead = readBlock(bot, position);
           return (
-            after.status === "observed" &&
-            blockNameOf(after.block) !== targetBeforeName
+            afterRead.status === "observed" &&
+            blockNameOf(afterRead.block) !== targetBeforeName
           );
         },
         700
@@ -3741,6 +3742,7 @@ export async function executePlaceCell(
     }
   }
 
+  const after = afterRead;
   const afterName = after.status === "observed" ? blockNameOf(after.block) : null;
   const changed = after.status === "observed" && afterName !== null && afterName !== targetBeforeName;
   const expectedMatch =
@@ -3779,9 +3781,43 @@ export async function executePlaceCell(
           observedAt: execution.now(),
         })
       : null;
+  let observedPartner: typeof observedAfter = null;
+  if (changed && afterName.endsWith("_bed")) {
+    const { part, facing } = blockPropertiesOf(after.block) ?? {};
+    if (
+      (part === "foot" || part === "head") &&
+      (facing === "north" || facing === "south" || facing === "east" || facing === "west")
+    ) {
+      const offset = FACE_VECTORS[facing];
+      const direction = part === "foot" ? 1 : -1;
+      const expectedPartnerPart = part === "foot" ? "head" : "foot";
+      const partnerPosition = {
+        x: position.x + direction * offset.x,
+        y: position.y,
+        z: position.z + direction * offset.z,
+      };
+      const partnerRead = readBlock(bot, partnerPosition);
+      if (partnerRead.status === "observed" && blockNameOf(partnerRead.block) === afterName) {
+        const partnerProps = blockPropertiesOf(partnerRead.block);
+        if (
+          partnerProps?.part === expectedPartnerPart &&
+          (partnerProps.facing === undefined || partnerProps.facing === facing)
+        ) {
+          observedPartner = Object.freeze({
+            kind: "block.identity",
+            target: cellKey(partnerPosition),
+            observed: blockReadback(partnerRead.block),
+            source: "readback" as const,
+            observedAt: execution.now(),
+          });
+        }
+      }
+    }
+  }
   const observedEffects = Object.freeze([
     observedBefore,
     ...(observedAfter ? [observedAfter] : []),
+    ...(observedPartner ? [observedPartner] : []),
     ...(resourceChanges.length > 0
       ? [
           Object.freeze({
@@ -3873,6 +3909,7 @@ export async function executePlaceCell(
     evidenceRefs: Object.freeze([
       `readback:${execution.actionId}:target_before`,
       `readback:${execution.actionId}:target_after`,
+      ...(observedPartner ? [`readback:${execution.actionId}:partner_after`] : []),
       `readback:${execution.actionId}:inventory`,
     ]),
     resourceChanges,

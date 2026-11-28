@@ -312,6 +312,95 @@ test("place_cell fails closed on occupied, unsupported, unreachable or overlappi
   });
 });
 
+test("place_cell reports only verified readbacks of both bed halves", async (t) => {
+  const position = { x: 10, y: 64, z: 10 };
+  const support = { x: 10, y: 63, z: 10 };
+  const north = { x: 10, y: 64, z: 9 };
+  const northFoot = { part: "foot", facing: "north" };
+  const northHead = block("red_bed", north, { props: { part: "head", facing: "north" } });
+  const cases: {
+    label: string;
+    props: (typeof northHead)["props"];
+    partner: typeof northHead | null;
+    partnerTarget?: string;
+  }[] = [
+    { label: "north-facing foot", props: northFoot, partner: northHead, partnerTarget: "10,64,9" },
+    {
+      label: "east-facing head",
+      props: { part: "head", facing: "east" },
+      partner: block("red_bed", { x: 9, y: 64, z: 10 }, { props: { part: "foot", facing: "east" } }),
+      partnerTarget: "9,64,10",
+    },
+    {
+      label: "south-facing foot",
+      props: { part: "foot", facing: "south" },
+      partner: block("red_bed", { x: 10, y: 64, z: 11 }, { props: { part: "head", facing: "south" } }),
+      partnerTarget: "10,64,11",
+    },
+    {
+      label: "west-facing foot with no partner facing reported",
+      props: { part: "foot", facing: "west" },
+      partner: block("red_bed", { x: 9, y: 64, z: 10 }, { props: { part: "head" } }),
+      partnerTarget: "9,64,10",
+    },
+    { label: "missing primary part", props: { facing: "north" }, partner: northHead },
+    { label: "missing primary facing", props: { part: "foot" }, partner: northHead },
+    { label: "invalid primary facing", props: { part: "foot", facing: "up" }, partner: northHead },
+    { label: "partner is unloaded", props: northFoot, partner: null },
+    {
+      label: "partner has a different name",
+      props: northFoot,
+      partner: block("white_bed", north, { props: northHead.props }),
+    },
+    {
+      label: "partner has the same part",
+      props: northFoot,
+      partner: block("red_bed", north, { props: northFoot }),
+    },
+    {
+      label: "partner has a different facing",
+      props: northFoot,
+      partner: block("red_bed", north, { props: { part: "head", facing: "south" } }),
+    },
+  ];
+  for (const { label, props, partner, partnerTarget } of cases) {
+    await t.test(label, async (t) => {
+      const transport = placeTransport({
+        position: { x: 11.5, y: 64, z: 10.5 },
+        blocks: [block("stone", support), block("air", position)],
+        items: [{ name: "red_bed", count: 2, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const place = bot.placeBlock.bind(bot);
+      bot.placeBlock = async (reference, face) => {
+        await place(reference, face);
+        bot.setBlock(block("red_bed", position, { props }));
+        if (partner !== null) bot.setBlock(partner);
+      };
+
+      const result = await adapter.actions.placeCell({ position, item: "red_bed", support, face: "up" });
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.observedOutcome, "confirmed");
+      const effects = result.observedEffects.filter((effect) => effect.kind === "block.identity");
+      assert.deepEqual(effects.map(({ source, target, observed }) => ({ source, target, observed })), [
+        { source: "readback", target: "10,64,10", observed: { name: "air", stateId: 1, properties: {} } },
+        { source: "readback", target: "10,64,10", observed: { name: "red_bed", stateId: 1, properties: props } },
+        ...(partnerTarget && partner ? [{
+          source: "readback",
+          target: partnerTarget,
+          observed: { name: "red_bed", stateId: 1, properties: partner.props },
+        }] : []),
+      ]);
+      assert.equal(
+        result.evidenceRefs.includes(`readback:${result.actionId}:partner_after`),
+        partnerTarget !== undefined
+      );
+    });
+  }
+});
+
 test("occupied crop placements report only observed replaceable cells above the exact target", async (t) => {
   const position = { x: -149, y: 64, z: -29 };
   const above = { x: -149, y: 65, z: -29 };

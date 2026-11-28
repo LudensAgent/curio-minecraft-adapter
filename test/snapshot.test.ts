@@ -1183,6 +1183,49 @@ test("nearby_blocks reports visible fluid sources even with closer flowing cells
   }
 });
 
+test("nearby_blocks and notable observations report the nearest visible bed half and respawn anchors", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  bot.entity = { position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 };
+  t.after(() => {
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    return closing;
+  });
+
+  const cells = new Map<string, ReturnType<typeof block> & { getProperties?: () => unknown }>([
+    ["-3,64,0", { ...block("white_bed", -3, 64, 0), getProperties: () => ({ part: "foot", facing: "north" }) }],
+    ["-3,64,-1", { ...block("white_bed", -3, 64, -1), getProperties: () => ({ part: "head", facing: "north" }) }],
+    ["0,64,4", { ...block("red_bed", 0, 64, 4), getProperties: () => ({ part: "foot", facing: "south" }) }],
+    ["0,64,5", { ...block("red_bed", 0, 64, 5), getProperties: () => ({ part: "head", facing: "south" }) }],
+    ["2,64,0", block("respawn_anchor", 2, 64, 0)],
+  ]);
+  for (const [label, wall, expected] of [
+    ["both beds visible", false, [["respawn_anchor", "2,64,0"], ["white_bed", "-3,64,0"], ["red_bed", "0,64,4"]]],
+    ["red bed occluded", true, [["respawn_anchor", "2,64,0"], ["white_bed", "-3,64,0"]]],
+  ] as const) {
+    await t.test(label, () => {
+      Object.assign(bot, {
+        blockAt: ({ x, y, z }: { x: number; y: number; z: number }) => {
+          if (wall && z === 2 && Math.abs(x) <= 1 && y >= 64 && y <= 66) return block("stone", x, y, z);
+          return cells.get(`${x},${y},${z}`) ?? block("air", x, y, z);
+        },
+      });
+      const snapshot = adapter.captureSnapshot({ includeNotableBlockObservations: true });
+      const summary = byKey(snapshot).get("self.status_summary")?.value;
+      assert.ok(summary?.type === "string");
+      const nearby = /nearby_blocks=\[([^\]]*)\]/.exec(summary.value)?.[1] ?? "";
+      assert.deepEqual(nearby.match(/(?:\w+_bed|respawn_anchor)@\([^)]+\)/g) ?? [],
+        expected.map(([name, position]) => `${name}@(${position})`));
+      const notables = snapshot.observations.filter((obs) => obs.key.startsWith("world.notable_block."));
+      assert.deepEqual(notables.map(({ key, value }) => [key, value]),
+        expected.map(([name, position]) => [`world.notable_block.${position}`, { type: "string", value: name }]));
+    });
+  }
+});
+
 test("light snapshot bounds bot.blockAt calls via shared flat block cache", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
