@@ -1510,7 +1510,7 @@ function stepTerrain(
         }
       }
     }
-    if (rise <= AUTO_STEP_HEIGHT && obstruction !== null) {
+    if (grounded && rise <= AUTO_STEP_HEIGHT && obstruction !== null) {
       // Check for support immediately before the leading edge touches the step.
       const beforeContact = Math.max(0, obstruction.entry - 0.001 / horizontalDistance(current, ahead));
       const contact = {
@@ -1520,7 +1520,7 @@ function stepTerrain(
       };
       gapJump = findMovementSurface(bot, contact, current.y - FEET_CELL_SURFACE_TOLERANCE, current.y) === null;
     }
-    if (rise > AUTO_STEP_HEIGHT || gapJump) {
+    if (rise > AUTO_STEP_HEIGHT || gapJump || !grounded) {
       if (!allowStepUp) return result("blocked");
       const feet = movementCell(current);
       const landing = movementCell({ ...ahead, y: surface.y });

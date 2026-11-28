@@ -363,3 +363,127 @@ test("descend measures the observed top of supports with missing connection prop
     });
   }
 });
+
+test("airborne step-up ascent under a 3-block ceiling does not trigger a phantom mid-air gap jump", async (t) => {
+  const cases = [
+    {
+      label: "3-tall staircase ceiling at startY+3 (stone)",
+      ceilingY: 67,
+      ceilingBlock: "stone",
+      allowStepUp: true,
+      airborneStart: false,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "3-tall canopy ceiling at startY+3 (oak_leaves)",
+      ceilingY: 67,
+      ceilingBlock: "oak_leaves",
+      allowStepUp: true,
+      airborneStart: false,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "negative safety: 2-tall tunnel ceiling at startY+2 still blocks",
+      ceilingY: 66,
+      ceilingBlock: "stone",
+      allowStepUp: true,
+      airborneStart: false,
+      expectStatus: "blocked" as const,
+      expectStopReason: "blocked",
+    },
+    {
+      label: "negative safety: airborne unauthorized small rise with allowStepUp=false still blocks mid-walk",
+      ceilingY: null as number | null,
+      ceilingBlock: "stone",
+      allowStepUp: false,
+      airborneStart: true,
+      expectStatus: "blocked" as const,
+      expectStopReason: "blocked",
+    },
+  ] as const;
+  for (const scenario of cases) {
+    for (const action of ["moveStep", "walkWaypoints"] as const) {
+      await t.test(`${action}: ${scenario.label}`, async (t) => {
+        const stepZ = scenario.airborneStart ? 2 : 1;
+        const blocks = [
+          ...terrain(-1, 3),
+          // 1-block step up at stepZ (landing y=65); 3-tall ceiling above start cell z=0 (and ahead z=1 at y+1)
+          block("stone", { x: 0, y: 64, z: stepZ }),
+          block("stone", { x: 0, y: 64, z: stepZ + 1 }),
+          ...(scenario.ceilingY !== null
+            ? [
+                block(scenario.ceilingBlock, { x: 0, y: scenario.ceilingY, z: 0 }),
+                block(scenario.ceilingBlock, { x: 0, y: scenario.ceilingY + 1, z: 1 }),
+              ]
+            : []),
+        ];
+        const transport = createActionTransport({
+          position: { x: 0.5, y: 64, z: 0.3 },
+          blocks,
+        });
+        const adapter = createActionAdapter(transport);
+        const bot = await startActionAdapter(adapter, transport);
+        t.after(() => adapter.shutdown());
+        bot.moveSpeed = 0.1;
+        const setPosition = bot.setPosition.bind(bot);
+        let jumpTick = 0;
+        let jumped = false;
+        const offsets = [0.42, 0.75, 0.85, 1.0, 1.15, 1.2];
+        bot.setPosition = (x, y, z) => {
+          if (scenario.airborneStart && z >= 1.5 && y < 65) {
+            // Mid-walk airborne state with rise = 0.45 <= AUTO_STEP_HEIGHT facing stone at z=2.
+            bot.entity.onGround = false;
+            setPosition(x, 64.55, Math.min(z, 1.65));
+            return;
+          }
+          if (bot.controls.jump && y < 65) jumped = true;
+          if (jumped && jumpTick < offsets.length) {
+            jumpTick += 1;
+            bot.entity.onGround = false;
+            const nextY = 64 + offsets[jumpTick - 1]!;
+            const nextZ = nextY >= 65 ? Math.min(z, 1.2) : Math.min(z, 0.7);
+            setPosition(x, nextY, nextZ);
+            return;
+          }
+          if (jumped) {
+            bot.entity.onGround = true;
+            setPosition(x, 65, z);
+            return;
+          }
+          setPosition(x, y, Math.min(z, scenario.airborneStart ? 1.6 : 0.7));
+        };
+        const result = action === "moveStep"
+          ? await adapter.actions.moveStep({
+              direction: "S",
+              distance: scenario.airborneStart ? 2.2 : 1.2,
+              allowStepUp: scenario.allowStepUp,
+              maxDurationMs: 1_500,
+            })
+          : await adapter.actions.walkWaypoints({
+              waypoints: scenario.airborneStart
+                ? [
+                    { x: 0.5, y: 64, z: 1.5 },
+                    { x: 0.5, y: 64.5, z: 2.5 },
+                  ]
+                : [{ x: 0.5, y: 65, z: 1.5 }],
+              allowStepUp: scenario.allowStepUp,
+              maxDurationMs: 1_500,
+            });
+        if (scenario.expectStatus === "completed") {
+          assert.equal(result.status, "completed", result.summary);
+          assert.equal(result.stopReason, null, result.summary);
+          assert.equal(bot.getPosition().y, 65, result.summary);
+        } else {
+          assert.equal(result.stopReason, scenario.expectStopReason, result.summary);
+          assert.notEqual(result.status, "completed", result.summary);
+          if (scenario.airborneStart) {
+            assert.notEqual(result.status, "rejected", `should pass preflight and block mid-walk: ${result.summary}`);
+          }
+        }
+        assert.ok(Object.values(bot.controls).every((held) => !held), "releases all controls");
+      });
+    }
+  }
+});
