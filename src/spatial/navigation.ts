@@ -334,6 +334,7 @@ export interface RawTrackedPrefix {
   readonly distanceToTarget: number;
   readonly atTarget: boolean;
   readonly atStart: boolean;
+  readonly knownBlockerAhead?: RawRouteBoundary;
 }
 
 export interface TimeBudgetPrefixTracker {
@@ -1166,6 +1167,14 @@ export async function searchRouteCandidate(
 
   let descentRejected = false;
   let ascentRejected = false;
+  const fluidRejection: {
+    first: {
+      readonly kind: "water" | "lava";
+      readonly from: MinecraftRouteVec3;
+      readonly to: MinecraftRouteVec3;
+      readonly cell: MinecraftRouteVec3;
+    } | null;
+  } = { first: null };
   let deepestReachable: MinecraftRouteVec3 | null = null;
   const recordReachableDepth = (pt: MinecraftRouteVec3): void => {
     if (pt.y >= bodyFeet.y - 0.5) return;
@@ -1216,11 +1225,33 @@ export async function searchRouteCandidate(
     ...(budget.maxNodes === undefined ? {} : { maxNodes: budget.maxNodes }),
   };
   let prefixTracker = createTimeBudgetPrefixTracker(prefixOptions);
+  const bodyHalfWidth = Math.max(0, body.width) / 2;
+  let policyCellReader = cachedCellReader(runtime.map, dim, new Map());
   const edgePolicy = Object.freeze({
-    version: baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1",
+    version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid/v1`,
     evaluate(edge: RawTrackedEdge) {
       const decision = baseEdgePolicy?.evaluate(edge) ?? { allow: true as const };
       if (decision.allow) {
+        const fluid = disallowedFluidHazard(
+          edge.from,
+          edge.to,
+          edge.hazards,
+          bodyHalfWidth,
+          body.height,
+          policyCellReader
+        );
+        if (fluid !== null) {
+          fluidRejection.first ??= {
+            kind: fluid.kind,
+            from: edge.from ?? bodyFeet,
+            to: edge.to,
+            cell: fluid.cell,
+          };
+          return {
+            allow: false as const,
+            reason: fluid.kind === "lava" ? "lava_contact" : "water_contact",
+          };
+        }
         recordReachableDepth(edge.to);
         const extraCost =
           edge.from !== undefined && edge.to.y - edge.from.y < -1.05
@@ -1310,8 +1341,10 @@ export async function searchRouteCandidate(
     searches += 1;
     descentRejected = false;
     ascentRejected = false;
+    fluidRejection.first = null;
     deepestReachable = null;
     lastValidPrefix = undefined;
+    policyCellReader = cachedCellReader(runtime.map, dim, new Map());
     const start = calibration?.to ?? bodyFeet;
     const maxRoutePoints = (budget.maxRoutePoints ?? 2048) - (calibration === undefined ? 0 : 1);
     prefixTracker = createTimeBudgetPrefixTracker({ ...prefixOptions, start, maxRoutePoints });
@@ -1561,7 +1594,18 @@ export async function searchRouteCandidate(
             ? { axis: "x", sign: dx >= 0 ? 1 : -1 }
             : { axis: "z", sign: dz >= 0 ? 1 : -1 },
         }, to, request.rules.shapeProvider, now, { remembered: !currentEvidence });
-        if (evaluation.status === "OPEN" && canContinue()) {
+        if (
+          evaluation.status === "OPEN" &&
+          canContinue() &&
+          disallowedFluidHazard(
+            bodyFeet,
+            to,
+            evaluation.hazards,
+            halfWidth,
+            body.height,
+            readGateCell
+          ) === null
+        ) {
           calibration = {
             kind: "walk",
             from: bodyFeet,
@@ -1718,6 +1762,42 @@ export async function searchRouteCandidate(
   if (gatedStatus === "NO_PATH_IN_MEMORY") {
     if (descentRejected) gatedReason = "descent_limit";
     else if (ascentRejected) gatedReason = "ascent_limit";
+  }
+  const rejectedFluid = fluidRejection.first;
+  if (
+    gatedStatus !== "FOUND" &&
+    gatedStatus !== "CANCELLED" &&
+    gatedStatus !== "INVALIDATED" &&
+    !descentRejected &&
+    !ascentRejected &&
+    rejectedFluid !== null
+  ) {
+    const cell = rejectedFluid.cell;
+    const detail =
+      rejectedFluid.kind === "lava"
+        ? `route enters lava hazard at (${cell.x},${cell.y},${cell.z})`
+        : `route enters water at (${cell.x},${cell.y},${cell.z}) (land movement requires dry footing — use move.swim or seal/bridge water)`;
+    if (gatedStatus === "NO_PATH_IN_MEMORY") {
+      gatedReason = detail;
+    }
+    const fluidBoundary: RawRouteBoundary = {
+      from: rejectedFluid.from,
+      to: rejectedFluid.to,
+      status: "BLOCKED",
+      reason: detail,
+      evidenceCells: [cell],
+    };
+    gatedBoundaries.unshift(fluidBoundary);
+    if (
+      gatedPrefix !== undefined &&
+      Math.hypot(
+        gatedPrefix.endpoint.x - rejectedFluid.from.x,
+        gatedPrefix.endpoint.y - rejectedFluid.from.y,
+        gatedPrefix.endpoint.z - rejectedFluid.from.z
+      ) < 0.05
+    ) {
+      gatedPrefix = { ...gatedPrefix, knownBlockerAhead: fluidBoundary };
+    }
   }
   const wasBudgetExhausted = gatedStatus === "BUDGET_EXHAUSTED";
   const candidateSequence =
@@ -1948,6 +2028,118 @@ function gateBodyAabb(
     minZ: feet.z - halfWidth,
     maxZ: feet.z + halfWidth,
   };
+}
+
+function hazardIntersectsBody(
+  pos: MinecraftRouteVec3,
+  feet: MinecraftRouteVec3,
+  halfWidth: number,
+  bodyHeight: number
+): boolean {
+  const bounds = gateBodyAabb(feet, halfWidth, bodyHeight);
+  return (
+    pos.x >= Math.floor(bounds.minX + GATE_EPS) &&
+    pos.x <= Math.floor(bounds.maxX - GATE_EPS) &&
+    pos.y >= Math.floor(bounds.minY + GATE_EPS) &&
+    pos.y <= Math.floor(bounds.maxY - GATE_EPS) &&
+    pos.z >= Math.floor(bounds.minZ + GATE_EPS) &&
+    pos.z <= Math.floor(bounds.maxZ - GATE_EPS)
+  );
+}
+
+function bodyFluidAt(
+  feet: MinecraftRouteVec3,
+  halfWidth: number,
+  bodyHeight: number,
+  readCell: (x: number, y: number, z: number) => SpatialCellView
+): { readonly kind: "lava" | "water"; readonly cell: MinecraftRouteVec3 } | null {
+  const bounds = gateBodyAabb(feet, halfWidth, bodyHeight);
+  const minX = Math.floor(bounds.minX + GATE_EPS);
+  const maxX = Math.floor(bounds.maxX - GATE_EPS);
+  const minY = Math.floor(bounds.minY + GATE_EPS);
+  const maxY = Math.floor(bounds.maxY - GATE_EPS);
+  const minZ = Math.floor(bounds.minZ + GATE_EPS);
+  const maxZ = Math.floor(bounds.maxZ - GATE_EPS);
+  let waterCell: MinecraftRouteVec3 | null = null;
+  for (let x = minX; x <= maxX; x += 1) {
+    for (let z = minZ; z <= maxZ; z += 1) {
+      for (let y = minY; y <= maxY; y += 1) {
+        const view = readCell(x, y, z);
+        if (!view.observed) continue;
+        const state = view.evidence.observation.state;
+        const name = state.name.replace(/^minecraft:/, "");
+        if (name === "lava") {
+          return { kind: "lava", cell: { x, y, z } };
+        }
+        if (
+          name === "water" ||
+          name === "bubble_column" ||
+          state.properties.waterlogged === "true"
+        ) {
+          waterCell ??= { x, y, z };
+        }
+      }
+    }
+  }
+  return waterCell === null ? null : { kind: "water", cell: waterCell };
+}
+
+/**
+ * Land navigation cannot safely traverse lava or enter standing water (where
+ * walk_waypoints step-ups fail and land movement requires dry footing). Allows
+ * dry bridges above water, jumps over 1-block water streams onto dry land, and
+ * flat walks exiting shallow water onto dry land.
+ */
+function disallowedFluidHazard(
+  from: MinecraftRouteVec3 | undefined,
+  to: MinecraftRouteVec3,
+  hazards: readonly { readonly kind: string; readonly pos: MinecraftRouteVec3 }[] | undefined,
+  halfWidth: number,
+  bodyHeight: number,
+  readCell?: (x: number, y: number, z: number) => SpatialCellView
+): { readonly kind: "lava" | "water"; readonly cell: MinecraftRouteVec3 } | null {
+  let waterCell: MinecraftRouteVec3 | null = null;
+  const steppingUp = from !== undefined && to.y > from.y + 0.05;
+  if (hazards !== undefined) {
+    for (const hazard of hazards) {
+      if (hazard.kind === "lava_contact") {
+        return { kind: "lava", cell: hazard.pos };
+      }
+      if (hazard.kind === "submersion") {
+        waterCell ??= {
+          x: Math.floor(to.x),
+          y: Math.floor(to.y),
+          z: Math.floor(to.z),
+        };
+        continue;
+      }
+      if (hazard.kind === "water_contact" || hazard.kind === "bubble_column") {
+        if (
+          hazardIntersectsBody(hazard.pos, to, halfWidth, bodyHeight) ||
+          (steppingUp && from !== undefined && hazardIntersectsBody(hazard.pos, from, halfWidth, bodyHeight))
+        ) {
+          waterCell ??= hazard.pos;
+        }
+      }
+    }
+  }
+  if (readCell !== undefined) {
+    // `evaluateLandTransition` (step/drop/jump) omits liquid hazards; inspect
+    // the observed destination body cells (and source on step-up) directly.
+    const toFluid = bodyFluidAt(to, halfWidth, bodyHeight, readCell);
+    if (toFluid !== null) {
+      if (toFluid.kind === "lava") return toFluid;
+      waterCell ??= toFluid.cell;
+    }
+    if (steppingUp && from !== undefined) {
+      const fromFluid = bodyFluidAt(from, halfWidth, bodyHeight, readCell);
+      if (fromFluid !== null) {
+        if (fromFluid.kind === "lava") return fromFluid;
+        waterCell ??= fromFluid.cell;
+      }
+    }
+  }
+  return waterCell === null ? null : { kind: "water", cell: waterCell };
 }
 
 function gateUnionAabb(a: GateAabb, b: GateAabb): GateAabb {

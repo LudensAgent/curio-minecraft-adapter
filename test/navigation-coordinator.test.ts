@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMinecraftNavigation } from "../src/navigation/index.ts";
+import { createMinecraftNavigation, createMinecraftNavigationRules } from "../src/navigation/index.ts";
 import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import { captureMinecraftSnapshot } from "../src/perception/snapshot.ts";
 import {
@@ -3405,5 +3405,168 @@ test("INC-011: explore_toward finish-line alignment avoids dead-zone unknown_bou
     } finally {
       await harness.dispose();
     }
+  }
+});
+
+test("INC-013: land navigation detours around observed water/lava, rejects flooded corridors without stepping in, and still allows bridges/jumps/flat dry exits", async () => {
+  const cases = [
+    {
+      name: "detours on dry land around flooded 2-block puddle instead of walking into water",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 5, y: 64, z: 0 },
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if ((x === 2 || x === 3) && y === 64 && z === 0) return "water";
+        return "air";
+      },
+      expectedStatus: "ARRIVED" as const,
+      expectedReason: "arrived",
+      forbidWaterCell: { x: 2, y: 64, z: 0 },
+      summaryPattern: /ARRIVED/,
+    },
+    {
+      name: "flooded enclosed corridor stops on dry ground with water diagnostic instead of entering water",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 5, y: 64, z: 0 },
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (z !== 0 || x <= -1) return "stone";
+        if (x >= 2 && x <= 4 && y === 64 && z === 0) return "water";
+        return "air";
+      },
+      expectedStatus: "NO_PATH" as const,
+      expectedReason: "no_path_geometry",
+      forbidWaterCell: { x: 2, y: 64, z: 0 },
+      summaryPattern: /route enters water at \(2,64,0\)/,
+    },
+    {
+      name: "lava-blocked enclosed corridor stops on dry ground with lava diagnostic",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 5, y: 64, z: 0 },
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (z !== 0 || x <= -1) return "stone";
+        if (x >= 2 && x <= 4 && y === 64 && z === 0) return "lava";
+        return "air";
+      },
+      expectedStatus: "NO_PATH" as const,
+      expectedReason: "no_path_geometry",
+      forbidWaterCell: { x: 2, y: 64, z: 0 },
+      summaryPattern: /route enters lava hazard at \(2,64,0\)/,
+    },
+    {
+      name: "flooded +1y step-up starting in water is rejected instead of failing in walk_waypoints",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 1, y: 65, z: 0 },
+      blockAt: (x: number, y: number, z: number) => {
+        if (z !== 0 || x <= -1) return "stone";
+        if (x === 0 && y === 64) return "water";
+        if (x >= 1 && y === 64) return "stone";
+        if (y <= 63) return "stone";
+        return "air";
+      },
+      expectedStatus: "NO_PATH" as const,
+      expectedReason: "no_path_geometry",
+      forbidWaterCell: null,
+      summaryPattern: /route enters water at \(0,64,0\)/,
+    },
+    {
+      name: "dry bridge above water and flat step out of shallow water onto dry land remain allowed",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 3, y: 64, z: 0 },
+      blockAt: (x: number, y: number, z: number) => {
+        if (z !== 0) return "stone";
+        if (x === 0 && y === 64) return "water";
+        if (x === 2 && y === 62) return "water";
+        if (y <= 63) return "stone";
+        return "air";
+      },
+      expectedStatus: "ARRIVED" as const,
+      expectedReason: "arrived",
+      forbidWaterCell: null,
+      summaryPattern: /ARRIVED/,
+    },
+  ];
+
+  for (const tc of cases) {
+    const harness = await createNavigationHarness();
+    try {
+      const obs: ReturnType<typeof blockStateObservation>[] = [];
+      for (let x = -1; x <= 6; x += 1) {
+        for (let z = -2; z <= 2; z += 1) {
+          for (let y = 62; y <= 67; y += 1) {
+            obs.push(blockStateObservation({ x, y, z }, tc.blockAt(x, y, z)));
+          }
+        }
+      }
+      await harness.observe(obs);
+      const body = createFakeBody({
+        position: tc.start,
+        solid: (x, y, z) => tc.blockAt(x, y, z) === "stone",
+        ignoreSampleCells: true,
+      });
+      const nav = createMinecraftNavigation({
+        body,
+        spatial: harness.memory,
+        now: () => NAVIGATION_NOW + 20,
+      });
+      const res = await nav.travelTo({
+        delegationId: `inc-013-${tc.name}`,
+        target: { kind: "cell", position: tc.target },
+        arrival: { kind: "exact" },
+      });
+      assert.equal(res.status, tc.expectedStatus, `${tc.name}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectedReason, `${tc.name}: ${res.summary}`);
+      assert.match(res.summary, tc.summaryPattern, `${tc.name}: ${res.summary}`);
+      if (tc.forbidWaterCell !== null) {
+        const entered = res.trace.some(
+          (pt) =>
+            Math.floor(pt.x) === tc.forbidWaterCell!.x &&
+            Math.floor(pt.y) === tc.forbidWaterCell!.y &&
+            Math.floor(pt.z) === tc.forbidWaterCell!.z
+        );
+        assert.equal(entered, false, `${tc.name}: trace must not enter fluid cell (${JSON.stringify(res.trace)})`);
+      }
+    } finally {
+      await harness.dispose();
+    }
+  }
+
+  // Direct spatial search seam: jumping over a 1-block recessed water stream onto dry land remains FOUND.
+  const jumpHarness = await createNavigationHarness();
+  try {
+    const obs: ReturnType<typeof blockStateObservation>[] = [];
+    for (let x = -1; x <= 5; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 62; y <= 67; y += 1) {
+          const name =
+            z !== 0 || x <= -1
+              ? "stone"
+              : x === 2 && y === 63
+                ? "water"
+                : y <= 63
+                  ? "stone"
+                  : "air";
+          obs.push(blockStateObservation({ x, y, z }, name));
+        }
+      }
+    }
+    await jumpHarness.observe(obs);
+    const search = await jumpHarness.memory.searchRouteCandidate({
+      dim: "overworld",
+      target: { x: 4.5, y: 64, z: 0.5 },
+      body: { feet: { x: 0.5, y: 64, z: 0.5 }, width: 0.6, height: 1.8, pose: "standing" },
+      rules: createMinecraftNavigationRules(),
+      arrival: { kind: "exact" },
+      allowed: ["walk", "step", "drop", "jump"],
+      clock: () => NAVIGATION_NOW + 20,
+    });
+    assert.equal(search.status, "FOUND", search.reason);
+    assert.ok(
+      search.transitions.some((step) => step.kind === "jump" && step.to.x === 3.5 && step.to.y === 64),
+      `expected jump over (2,63,0) water stream, got ${JSON.stringify(search.transitions)}`
+    );
+  } finally {
+    await jumpHarness.dispose();
   }
 });
