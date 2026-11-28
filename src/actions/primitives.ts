@@ -176,6 +176,24 @@ const BREAK_TO_HARVEST_CROP_BLOCKS: ReadonlySet<string> = new Set([
   "torchflower_crop", "pitcher_crop",
 ]);
 
+const HAND_AGNOSTIC_INTERACT_BLOCKS: ReadonlySet<string> = new Set([
+  "lever", "repeater", "comparator", "bell", "note_block",
+]);
+
+const HAND_AGNOSTIC_INTERACT_SUFFIXES = [
+  "_door", "_trapdoor", "_fence_gate", "_button",
+] as const;
+
+const REDSTONE_ONLY_DOOR_BLOCKS: ReadonlySet<string> = new Set([
+  "iron_door", "iron_trapdoor",
+]);
+
+function isHandAgnosticInteractBlock(name: string): boolean {
+  if (REDSTONE_ONLY_DOOR_BLOCKS.has(name)) return false;
+  if (HAND_AGNOSTIC_INTERACT_BLOCKS.has(name)) return true;
+  return HAND_AGNOSTIC_INTERACT_SUFFIXES.some((suffix) => name.endsWith(suffix));
+}
+
 const DEFAULT_PLACED_BLOCK_BY_ITEM: Readonly<Record<string, string>> = Object.freeze({
   wheat_seeds: "wheat",
   beetroot_seeds: "beetroots",
@@ -4609,6 +4627,35 @@ function blockSignature(block: unknown): string | null {
   return readback === null ? null : JSON.stringify(readback);
 }
 
+function describeBlockChange(
+  before: Record<string, unknown> | null,
+  after: Record<string, unknown> | null
+): string {
+  if (before === null || after === null) return "";
+  if (typeof after.name === "string" && after.name !== before.name) {
+    return ` to ${after.name}`;
+  }
+  const beforeProps = isRecord(before.properties) ? before.properties : null;
+  const afterProps = isRecord(after.properties) ? after.properties : null;
+  if (beforeProps === null && afterProps === null) return "";
+  const keys = Array.from(
+    new Set([...Object.keys(beforeProps ?? {}), ...Object.keys(afterProps ?? {})])
+  ).sort();
+  const diffs: string[] = [];
+  for (const key of keys) {
+    const prev = beforeProps?.[key];
+    const next = afterProps?.[key];
+    if (prev === next) continue;
+    diffs.push(
+      prev === undefined
+        ? `${key}=${String(next)}`
+        : `${key}=${String(prev)}->${String(next)}`
+    );
+    if (diffs.length >= 4) break;
+  }
+  return diffs.length > 0 ? ` (${diffs.join(", ")})` : "";
+}
+
 function handExpectedEffect(itemName: string | null) {
   return Object.freeze({
     kind: "equipment.hand",
@@ -4869,7 +4916,8 @@ function assertEmptyMainHandPreflight(
   items: readonly MinecraftActionBotItem[],
   hotbarSlot: number | undefined,
   pinnedSlot: number | undefined,
-  unavailableReason: "unsupported" | "empty_hand_unavailable"
+  unavailableReason: "unsupported" | "empty_hand_unavailable",
+  fullInventoryHint?: string
 ): void {
   if (hotbarSlot !== undefined && typeof bot.setQuickBarSlot === "function") return;
   if (!canUnequipMainHand(bot, items, pinnedSlot)) {
@@ -4877,9 +4925,10 @@ function assertEmptyMainHandPreflight(
   }
   // With all 36 storage slots occupied, Mineflayer's fallback tosses the held stack.
   if (hotbarSlot === undefined && !hasEmptyStorageSlot(items)) {
+    const suffix = fullInventoryHint ? ` (${fullInventoryHint})` : "";
     reject(
       unavailableReason === "unsupported" ? "inventory_full" : "empty_hand_unavailable",
-      "all main inventory and hotbar slots are occupied; the held item cannot be stored"
+      `all main inventory and hotbar slots are occupied; the held item cannot be stored${suffix}`
     );
   }
 }
@@ -4918,7 +4967,8 @@ async function prepareHeldItem(
   execution: MinecraftActionExecution,
   itemName: string | null,
   inventorySlot: number | undefined,
-  unconfirmedStopReason?: string
+  unconfirmedStopReason?: string,
+  emptyHandFullHint?: (heldItemName: string | null) => string | undefined
 ): Promise<
   | {
       readonly kind: "ready";
@@ -4939,7 +4989,16 @@ async function prepareHeldItem(
     if (!before.known) reject("hand_unreadable", "the main hand cannot be read");
     const hotbarSlot = emptyHandHotbarSlot(items, slot);
     const needsEmptying = before.item !== null || (slot !== undefined && bot.quickBarSlot !== slot - HOTBAR_START);
-    if (needsEmptying) assertEmptyMainHandPreflight(bot, items, hotbarSlot, slot, "empty_hand_unavailable");
+    if (needsEmptying) {
+      assertEmptyMainHandPreflight(
+        bot,
+        items,
+        hotbarSlot,
+        slot,
+        "empty_hand_unavailable",
+        emptyHandFullHint?.(before.item?.name ?? null)
+      );
+    }
     try {
       if (
         await ensureNoOpenContainerWindow(
@@ -5351,17 +5410,29 @@ export async function executeInteract(
       aboveBeforeRead.status === "observed"
         ? blockSignature(aboveBeforeRead.block)
         : null;
+    const beforeReadback = blockReadback(read.block);
     const observedBefore = Object.freeze({
       kind: "block.identity",
       target: cellKey(position),
-      observed: blockReadback(read.block),
+      observed: beforeReadback,
       source: "readback" as const,
       observedAt: execution.now(),
     });
 
     execution.markStarted();
     execution.checkContext();
-    const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
+    const prepared = await prepareHeldItem(
+      execution,
+      request.item,
+      request.inventorySlot,
+      undefined,
+      isHandAgnosticInteractBlock(name)
+        ? (heldItemName) =>
+            heldItemName !== null
+              ? `interacting with ${name} does not require an empty hand; pass item="${heldItemName}" instead of emptyHand=true to activate it while keeping your held item`
+              : undefined
+        : undefined
+    );
     if (prepared.kind === "outcome") return prepared.outcome;
 
     const currentBlock = readBlock(bot, position);
@@ -5469,15 +5540,16 @@ export async function executeInteract(
     const changed = blockChanged || windowOpened;
     const afterItems = countSignature(bot);
     const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
+    const afterReadback = afterBlock === null ? null : blockReadback(afterBlock);
     const observedEffects = Object.freeze([
       observedBefore,
-      ...(afterBlock === null
+      ...(afterReadback === null
         ? []
         : [
             Object.freeze({
               kind: "block.identity",
               target: cellKey(position),
-              observed: blockReadback(afterBlock),
+              observed: afterReadback,
               source: "readback" as const,
               observedAt: execution.now(),
             }),
@@ -5537,7 +5609,7 @@ export async function executeInteract(
       ]),
       resourceChanges,
       summary: targetBlockChanged
-        ? `interact changed ${name} at (${cellKey(position)})`
+        ? `interact changed ${name} at (${cellKey(position)})${describeBlockChange(beforeReadback, afterReadback)}`
         : aboveBlockChanged
           ? `interact changed (${cellKey(abovePosition)}) above ${name} at (${cellKey(position)}) to ${blockNameOf(aboveAfterBlock) ?? "unknown"}`
           : windowOpened

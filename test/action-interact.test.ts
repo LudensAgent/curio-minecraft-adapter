@@ -683,3 +683,135 @@ test("interact rejects empty-hand right-click on break-to-harvest crops while al
     });
   }
 });
+
+test("interact reports observed block property and block identity transitions in summary", async (t) => {
+  const TARGET = { x: 1, y: 64, z: 0 };
+  const cases = [
+    {
+      label: "opening acacia_fence_gate reports open=false->true",
+      before: block("acacia_fence_gate", TARGET, { props: { facing: "west", open: false } }),
+      after: block("acacia_fence_gate", TARGET, { props: { facing: "west", open: true } }),
+      item: null as string | null,
+      items: [] as { name: string; count: number; slot: number }[],
+      expectedSummary: "interact changed acacia_fence_gate at (1,64,0) (open=false->true)",
+    },
+    {
+      label: "closing acacia_fence_gate reports open=true->false",
+      before: block("acacia_fence_gate", TARGET, { props: { facing: "west", open: true } }),
+      after: block("acacia_fence_gate", TARGET, { props: { facing: "west", open: false } }),
+      item: "wheat" as string | null,
+      items: [{ name: "wheat", count: 3, slot: 36 }],
+      expectedSummary: "interact changed acacia_fence_gate at (1,64,0) (open=true->false)",
+    },
+    {
+      label: "tilling dirt to farmland reports target block identity change",
+      before: block("dirt", TARGET),
+      after: block("farmland", TARGET, { props: { moisture: 0 } }),
+      item: "wooden_hoe" as string | null,
+      items: [{ name: "wooden_hoe", count: 1, slot: 36 }],
+      expectedSummary: "interact changed dirt at (1,64,0) to farmland",
+    },
+    {
+      label: "stateId-only change without property differences keeps concise summary",
+      before: { ...block("oak_door", TARGET), stateId: 100, props: undefined, getProperties: () => ({}) },
+      after: { ...block("oak_door", TARGET), stateId: 101, props: undefined, getProperties: () => ({}) },
+      item: null as string | null,
+      items: [] as { name: string; count: number; slot: number }[],
+      expectedSummary: "interact changed oak_door at (1,64,0)",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        blocks: [row.before as ReturnType<typeof block>, block("air", { x: 1, y: 65, z: 0 })],
+        items: row.items.map((item) => ({ ...item })),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [TARGET] });
+        bot.setBlock(row.after as ReturnType<typeof block>);
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: TARGET },
+        item: row.item,
+        ...(row.item === null ? {} : { inventorySlot: 36 }),
+      });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.summary, row.expectedSummary);
+    });
+  }
+});
+
+test("interact empty_hand_unavailable hints passing held item only for hand-agnostic toggle blocks", async (t) => {
+  const TARGET = { x: 1, y: 64, z: 0 };
+  const fullInventory = () => [
+    { name: "wheat", count: 4, slot: 36 },
+    ...Array.from({ length: 35 }, (_, index) => ({
+      name: "cobblestone",
+      count: 1,
+      slot: index < 27 ? 9 + index : 37 + (index - 27),
+    })),
+  ];
+
+  const cases = [
+    {
+      label: "acacia_fence_gate includes pass item=wheat hint",
+      targetBlock: "acacia_fence_gate",
+      expectedSummary:
+        'all main inventory and hotbar slots are occupied; the held item cannot be stored (interacting with acacia_fence_gate does not require an empty hand; pass item="wheat" instead of emptyHand=true to activate it while keeping your held item)',
+    },
+    {
+      label: "lever includes pass item=wheat hint",
+      targetBlock: "lever",
+      expectedSummary:
+        'all main inventory and hotbar slots are occupied; the held item cannot be stored (interacting with lever does not require an empty hand; pass item="wheat" instead of emptyHand=true to activate it while keeping your held item)',
+    },
+    {
+      label: "iron_door omits hand-agnostic hint (redstone only)",
+      targetBlock: "iron_door",
+      expectedSummary:
+        "all main inventory and hotbar slots are occupied; the held item cannot be stored",
+    },
+    {
+      label: "composter omits hand-agnostic hint (consumes held wheat)",
+      targetBlock: "composter",
+      expectedSummary:
+        "all main inventory and hotbar slots are occupied; the held item cannot be stored",
+    },
+    {
+      label: "stone omits hand-agnostic hint",
+      targetBlock: "stone",
+      expectedSummary:
+        "all main inventory and hotbar slots are occupied; the held item cannot be stored",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        blocks: [block(row.targetBlock, TARGET)],
+        items: fullInventory(),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.items[0];
+      bot.quickBarSlot = 0;
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: TARGET, expectedBlock: row.targetBlock },
+        item: null,
+      });
+
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "empty_hand_unavailable");
+      assert.equal(result.summary, row.expectedSummary);
+      assert.equal(methods(bot).includes("activateBlock"), false);
+    });
+  }
+});
