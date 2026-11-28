@@ -318,3 +318,106 @@ test("a rolling travel walk window accepts step-downs onto recessed surfaces", a
     });
   }
 });
+
+test("settled in-column drift before a recessed-surface walk verifies via plannedFrom without stale_walk_window", async (t) => {
+  const cases = [
+    {
+      label: "dirt_path (64.9375) stepping onto grass_block (65) after 3cm drift",
+      start: point(0.45, 64.9375, 0.48),
+      target: point(2, 65, 0),
+      blocks: [blockStateObservation(point(0, 64), "dirt_path")],
+    },
+    {
+      label: "soul_sand (64.875) stepping onto grass_block (65) after 3cm drift",
+      start: point(0.45, 64.875, 0.48),
+      target: point(2, 65, 0),
+      blocks: [blockStateObservation(point(0, 64), "soul_sand")],
+    },
+    {
+      label: "grass_block (65) stepping onto dirt_path (64.9375) after 3cm drift",
+      start: point(0.45, 65, 0.48),
+      target: point(2, 65, 0),
+      blocks: [blockStateObservation(point(1, 64), "dirt_path")],
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const harness = await createNavigationHarness();
+      t.after(() => harness.dispose());
+      const overrides = new Map(
+        row.blocks.flatMap((entry) =>
+          entry.subject.kind === "block"
+            ? [[`${entry.subject.position.x},${entry.subject.position.y},${entry.subject.position.z}`, entry] as const]
+            : []
+        )
+      );
+      const observeCell = (position: MinecraftNavigationVec3) =>
+        overrides.get(`${position.x},${position.y},${position.z}`) ??
+        blockStateObservation(position, position.y <= 64 ? "grass_block" : "air");
+      const observations = [];
+      for (let x = -2; x <= 4; x++) {
+        for (let z = -2; z <= 2; z++) {
+          for (let y = 60; y <= 69; y++) {
+            observations.push(observeCell(point(x, y, z)));
+          }
+        }
+      }
+      await harness.observe(observations);
+
+      const body = createFakeBody({ position: row.start, grounded: true });
+      let driftPending = false;
+      let drifted = false;
+      const navigation = createMinecraftNavigation({
+        body: {
+          ...body,
+          captureSnapshot(options) {
+            if (driftPending && !drifted) {
+              driftPending = false;
+              drifted = true;
+              body.setPosition({
+                x: body.position.x + 0.03,
+                y: body.position.y,
+                z: body.position.z + 0.02,
+              });
+            }
+            const snapshot = body.captureSnapshot(options);
+            return {
+              ...snapshot,
+              observations: snapshot.observations.map((observation) =>
+                observation.subject.kind === "block"
+                  ? observeCell(observation.subject.position)
+                  : observation
+              ),
+            };
+          },
+        },
+        spatial: {
+          ...harness.memory,
+          verifyRouteTransition(request) {
+            if (!drifted) driftPending = true;
+            return harness.memory.verifyRouteTransition(request);
+          },
+        },
+        now: () => NAVIGATION_NOW,
+        continuousElevation: true,
+      });
+
+      const result = await navigation.travelTo({
+        delegationId: row.label,
+        target: { kind: "cell", position: row.target },
+        arrival: { kind: "near", radius: 0.6 },
+        allowedModes: ["walk"],
+        budget: { maxSearchRuns: 2, maxReplans: 1 },
+      });
+
+      assert.equal(drifted, true, "expected settled-feet drift before dispatch");
+      assert.equal(result.status, "ARRIVED", result.summary);
+      assert.doesNotMatch(
+        result.diagnostics.join("\n"),
+        /stale_walk_window|could not be verified: UNSUPPORTED/
+      );
+      assert.equal(result.budget.used.searchRuns, 1);
+    });
+  }
+});

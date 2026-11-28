@@ -82,8 +82,10 @@ export function isSubCellCenteringWalk(transition: MinecraftRouteTransition): bo
   if (transition.kind !== "walk" ||
     Math.abs(transition.to.y - transition.from.y) > 1e-6 ||
     !isCellCenteredHorizontal(transition.to)) return false;
+  const dx = Math.abs(transition.to.x - transition.from.x);
+  const dz = Math.abs(transition.to.z - transition.from.z);
   const length = horizontalDistance(transition.from, transition.to);
-  return length >= MIN_SUBCELL_CENTERING_STEP - 1e-9 && length <= 0.85;
+  return length >= MIN_SUBCELL_CENTERING_STEP - 1e-9 && dx <= 0.85 && dz <= 0.85;
 }
 
 /**

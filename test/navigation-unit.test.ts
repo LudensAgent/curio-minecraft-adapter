@@ -315,6 +315,55 @@ test("segment planning rejects non-unit, ladder and inconsistent transitions", (
   );
 });
 
+test("segment planning accepts diagonal straddling sub-cell centering walks while rejecting out-of-range fractional steps", () => {
+  const cases = [
+    {
+      label: "live diagonal straddle (dx=0.75, dz=0.64, len=0.986)",
+      from: { x: 76.75, y: 68, z: -257.14 },
+      to: { x: 77.5, y: 68, z: -256.5 },
+      expectedReason: null,
+    },
+    {
+      label: "near-limit diagonal straddle (dx=0.79, dz=0.79, len=1.117)",
+      from: { x: 0.71, y: 64, z: 0.71 },
+      to: { x: 1.5, y: 64, z: 1.5 },
+      expectedReason: null,
+    },
+    {
+      label: "non-cell-centered fractional target rejected",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 0.5, y: 64, z: 0.6 },
+      expectedReason: "non_integer_horizontal",
+    },
+    {
+      label: "fractional step exceeding per-axis straddle bound (dx=1.1) rejected",
+      from: { x: 0.4, y: 64, z: 0.5 },
+      to: { x: 1.5, y: 64, z: 0.5 },
+      expectedReason: "non_integer_horizontal",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const transition = {
+      kind: "walk" as const,
+      from: row.from,
+      to: row.to,
+      cost: 1,
+      hazards: [],
+    };
+    assert.equal(segmentUnsupportedReason(transition), row.expectedReason, row.label);
+    const seg = planSegment({ transitions: [transition] }, row.from, 8);
+    const win = planWalkWindow({ transitions: [transition] }, row.from, 8, 8);
+    if (row.expectedReason === null) {
+      assert.deepEqual(seg?.waypoints, [row.to], row.label);
+      assert.deepEqual(win?.waypoints, [row.to], row.label);
+    } else {
+      assert.equal(seg, null, row.label);
+      assert.equal(win, null, row.label);
+    }
+  }
+});
+
 test("segment planning accepts 1-block steps and 4-block drops across recessed full-surface blocks", () => {
   const cases = [
     {

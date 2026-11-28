@@ -41,6 +41,7 @@ import {
   FEET_CELL_SURFACE_TOLERANCE,
   MAX_JUMP_DISTANCE,
   MAX_WALK_STEP_HEIGHT,
+  MAX_WALK_SURFACE_DELTA,
   MIN_SUBCELL_CENTERING_STEP,
   TARGET_SURFACE_Y_RANGE,
   arrivalDistance,
@@ -2052,11 +2053,28 @@ export function createMinecraftNavigation(
         }
         if (distance3d(verifiedFrom, liveFeet) > 0) {
           const elevation = transition?.kind === "step" || transition?.kind === "drop";
+          const targetWaypoint = waypoints[0]!;
+          const surfaceDelta = Math.abs(targetWaypoint.y - liveFeet.y);
+          const surfaceStep =
+            !elevation &&
+            transition?.kind === "walk" &&
+            surfaceDelta > 1e-6 &&
+            surfaceDelta <= MAX_WALK_SURFACE_DELTA + 1e-6;
+          const centeredTarget =
+            transition !== undefined &&
+            Math.abs(targetWaypoint.x - transition.to.x) <= 1e-6 &&
+            Math.abs(targetWaypoint.z - transition.to.z) <= 1e-6;
+          const plannedFrom =
+            (elevation || surfaceStep) && transition !== undefined
+              ? centeredTarget
+                ? transition.from
+                : verifiedFrom
+              : undefined;
           const verdict = await verifyLiveTransition(state, {
             kind: elevation ? transition.kind : "walk",
             from: liveFeet,
-            to: waypoints[0]!,
-            ...(elevation ? { plannedFrom: transition.from } : {}),
+            to: targetWaypoint,
+            ...(plannedFrom === undefined ? {} : { plannedFrom }),
           }, signal);
           assertDispatchAllowed(state, signal);
           if (verdict.status !== "OPEN") {
