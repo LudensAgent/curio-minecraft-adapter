@@ -22,10 +22,21 @@ import {
   type SectionKey,
   type StepEvaluation,
   type StepQuery,
+  type UnitBox,
 } from "curio-minecraft-3d-memory";
 
 import { FLUID_BLOCKS } from "../capabilities/observe.ts";
-import { FEET_CELL_SURFACE_TOLERANCE, MAX_WALK_STEP_HEIGHT, MAX_WALK_SURFACE_DELTA, MIN_SUBCELL_CENTERING_STEP, TARGET_SURFACE_Y_RANGE } from "../navigation/coordinates.ts";
+import {
+  FEET_CELL_SURFACE_TOLERANCE,
+  isSubCellDropGeometry,
+  MAX_FENCE_DISMOUNT_DROP,
+  MAX_WALK_STEP_HEIGHT,
+  MAX_WALK_SURFACE_DELTA,
+  MIN_SUBCELL_CENTERING_STEP,
+  needsCellSurfaceMatch,
+  TARGET_SURFACE_Y_RANGE,
+} from "../navigation/coordinates.ts";
+import { protrudingSupportFacesOf } from "../navigation/rules.ts";
 import {
   prepareSections,
   releaseLeases,
@@ -253,7 +264,8 @@ function mapHazard(hazard: {
 
 function isMicroElevation(edge: RawTrackedEdge): boolean {
   return (edge.kind === "step" || edge.kind === "drop") && edge.from !== undefined &&
-    Math.abs(edge.to.y - edge.from.y) <= MAX_WALK_SURFACE_DELTA + GATE_EPS;
+    Math.abs(edge.to.y - edge.from.y) <= MAX_WALK_SURFACE_DELTA + GATE_EPS &&
+    !(edge.kind === "drop" && isSubCellDropGeometry(edge.from, edge.to));
 }
 
 function mapTransition(transition: {
@@ -1379,6 +1391,9 @@ export async function searchRouteCandidate(
     y: target.y,
     z: Math.floor(target.z) + (start.z - Math.floor(start.z)),
   });
+  let stanceRules = request.rules;
+  const needsSurfaceArrival = (start: MinecraftRouteVec3) => arrival.coordinates === "cell" &&
+    searchRequest.goalMetric === "3d" && needsCellSurfaceMatch(start, target, arrival.radius ?? 0);
   const run = async (
     calibration?: MinecraftRouteTransition,
     snapped?: MinecraftRouteVec3,
@@ -1393,8 +1408,17 @@ export async function searchRouteCandidate(
     lastValidPrefix = undefined;
     policyCellReader = cachedCellReader(runtime.map, dim, new Map());
     const start = calibration?.to ?? bodyFeet;
-    const goal = snapped ?? (exactCell ? onLattice(start) : target);
-    const goalArrival = snapped === undefined ? landArrival : { kind: "exact" as const };
+    const surfaceMismatch = needsSurfaceArrival(start);
+    const exactSurface = surfaceMismatch && (arrival.radius ?? 0) < 1;
+    const goal = snapped ?? (exactCell || exactSurface
+      ? onLattice(start) : surfaceMismatch
+        ? { x: Math.floor(target.x) + 0.5, y: target.y, z: Math.floor(target.z) + 0.5 }
+        : target);
+    const goalArrival = snapped !== undefined || exactSurface
+      ? { kind: "exact" as const }
+      : surfaceMismatch && landArrival.kind === "near"
+        ? { ...landArrival, coordinates: "continuous" as const }
+        : landArrival;
     const goalMetric = snapped === undefined ? searchRequest.goalMetric : "3d";
     const maxRoutePoints = (budget.maxRoutePoints ?? 2048) - (calibration === undefined ? 0 : 1);
     prefixTracker = createTimeBudgetPrefixTracker({
@@ -1432,6 +1456,7 @@ export async function searchRouteCandidate(
         view.map,
         {
           ...searchRequest,
+          rules: calibration === undefined ? stanceRules : request.rules,
           body: { ...searchRequest.body, feet: start },
           to: goal, arrival: goalArrival, goalMetric,
           ...(calibration === undefined ? {} : { maxRoutePoints }),
@@ -1575,8 +1600,22 @@ export async function searchRouteCandidate(
     canContinue() && uniqueCells.tryAdd(dim, x, y, z, maxSurfaceReads);
   let calibration: MinecraftRouteTransition | undefined;
   let preflightSurfaceReads = 0;
+  const preflightCell = (x: number, y: number, z: number): SpatialCellView =>
+    canReadPreflight(x, y, z) ? runtime.map.cellAt(dim, x, y, z) : { observed: false };
   let result: Awaited<ReturnType<typeof run>>;
   try {
+    if (canStartPreflight() && body.width > 0 && body.width <= 1 &&
+        hasFractionalSupportHeight(bodyFeet)) {
+      if (maxPrepareSections > 0) {
+        const supportSections = [...stanceSupportCells(bodyFeet, halfWidth)]
+          .map(cell => sectionKeyOf(dim, cell.x, cell.y, cell.z));
+        await prepare(supportSections, true);
+      }
+      stanceRules = rulesWithStanceSupport(runtime, bodyFeet, halfWidth, request.rules, preflightCell, !currentEvidence);
+    }
+    const mayWalk = request.allowed === undefined || request.allowed.includes("walk");
+    const mayDismount = stanceRules !== request.rules &&
+      (request.allowed === undefined || request.allowed.includes("drop"));
     const localExact = arrival.kind === "exact" &&
       Math.hypot(target.x - bodyFeet.x, target.z - bodyFeet.z) <= 1.05 &&
       Math.abs(target.y - bodyFeet.y) <= 0.15;
@@ -1584,7 +1623,7 @@ export async function searchRouteCandidate(
       canCalibrate && canStartPreflight() && (!localExact || exactCell) &&
       !(arrival.kind === "exact" && !exactCell && awayFromCenter(target, 1e-6)) &&
       awayFromCenter(bodyFeet, MIN_SUBCELL_CENTERING_STEP) &&
-      (request.allowed === undefined || request.allowed.includes("walk")) &&
+      (mayWalk || mayDismount) &&
       (budget.maxRoutePoints ?? 2048) > 1 &&
       insideCorridor(bodyFeet) && withinElevation(bodyFeet)
     ) {
@@ -1630,12 +1669,21 @@ export async function searchRouteCandidate(
           };
         },
       });
-      for (const { x, y, z, cost } of centers) {
+      const readStance = neighborRead(runtime, readGateCell, !currentEvidence);
+      for (const { x, y, z, cost } of mayWalk ? centers : []) {
         const to = { x, y, z };
         if (!canStartPreflight()) break;
         if (!insideCorridor(to)) continue;
+        // The temporary start support is not a standable centering destination.
+        if (stanceRules !== request.rules && ![...supportCells(to, halfWidth)].some(cell => {
+          const view = readStance.cell(cell.x, cell.y, cell.z);
+          if (view.kind !== "observed") return false;
+          const shape = request.rules.shapeProvider.resolve(view.state, view.pos, readStance);
+          return shape.kind === "shape" && shape.shape.supportFaces.some(face =>
+            Math.abs(cell.y + face.top - to.y) <= GATE_EPS && overlapsFootprint(to, halfWidth, cell, face));
+        })) continue;
         if (currentEvidence && evidenceGate(runtime, dim, "walk", bodyFeet, to, now,
-          body.width, body.height, request.rules.shapeProvider, readGateCell) !== null) continue;
+          body.width, body.height, stanceRules.shapeProvider, readGateCell) !== null) continue;
         const dx = x - bodyFeet.x;
         const dz = z - bodyFeet.z;
         const evaluation = evaluateWalkTo(walkMap, {
@@ -1644,7 +1692,7 @@ export async function searchRouteCandidate(
           direction: Math.abs(dx) >= Math.abs(dz)
             ? { axis: "x", sign: dx >= 0 ? 1 : -1 }
             : { axis: "z", sign: dz >= 0 ? 1 : -1 },
-        }, to, request.rules.shapeProvider, now, { remembered: !currentEvidence });
+        }, to, stanceRules.shapeProvider, now, { remembered: !currentEvidence });
         if (
           evaluation.status === "OPEN" &&
           canContinue() &&
@@ -1665,6 +1713,38 @@ export async function searchRouteCandidate(
             hazards: (evaluation.hazards ?? []).map(mapHazard),
           };
           break;
+        }
+      }
+      if (calibration === undefined && mayDismount) {
+        const readCurrent = neighborRead(runtime, readGateCell);
+        const lowerY = bodyFeet.y - MAX_FENCE_DISMOUNT_DROP;
+        for (const { x, z, cost } of centers) {
+          if (!canStartPreflight()) break;
+          const cx = Math.floor(x);
+          const cz = Math.floor(z);
+          const heights = new Set<number>();
+          for (let y = Math.floor(lowerY - GATE_EPS); y <= Math.floor(bodyFeet.y); y += 1) {
+            const cell = readCurrent.cell(cx, y, cz);
+            if (cell.kind !== "observed") continue;
+            const shape = request.rules.shapeProvider.resolve(cell.state, cell.pos, readCurrent);
+            if (shape.kind !== "shape") continue;
+            for (const face of shape.shape.supportFaces) {
+              if (overlapsFootprint({ x, y, z }, halfWidth, cell.pos, face)) heights.add(y + face.top);
+            }
+          }
+          for (const y of [...heights].sort((a, b) => b - a)) {
+            if (!canStartPreflight()) break;
+            const to = { x, y, z };
+            const edge = { kind: "drop" as const, from: bodyFeet, to };
+            if (!isSubCellDropGeometry(bodyFeet, to) || !withinElevation(to) || !insideCorridor(to)) continue;
+            const verdict = evaluateSubCellDrop(runtime, dim, bodyFeet, to, now, body.width, body.height,
+              stanceRules.shapeProvider, readGateCell, null);
+            if (verdict.status === "OPEN" && canContinue()) {
+              calibration = { ...edge, cost: cost + bodyFeet.y - y, hazards: verdict.hazards };
+              break;
+            }
+          }
+          if (calibration !== undefined) break;
         }
       }
     }
@@ -1728,9 +1808,16 @@ export async function searchRouteCandidate(
     };
     // Keep the measured lattice for shallow routes that already pass. A short
     // correction is also a fallback on elevation and near-target searches.
-    const rawFirst = (calibration !== undefined && !awayFromCenter(bodyFeet, 0.05)) ||
-      (Math.abs(target.y - bodyFeet.y) < 4 &&
-        (exactCell || arrival.coordinates === "cell" || (corridor !== undefined && request.goalMetric === "horizontal")));
+    const alreadyArrived = calibration?.kind === "drop" && !needsSurfaceArrival(bodyFeet) &&
+      routeTargetDistance(bodyFeet, exactCell ? onLattice(bodyFeet) : target, arrival, searchRequest.goalMetric) <=
+        (arrival.radius ?? 0) + GATE_EPS;
+    const homeDismount = calibration?.kind === "drop" &&
+      Math.floor(calibration.to.x) === Math.floor(bodyFeet.x) &&
+      Math.floor(calibration.to.z) === Math.floor(bodyFeet.z);
+    const rawFirst = alreadyArrived || (!homeDismount &&
+      ((calibration !== undefined && !awayFromCenter(bodyFeet, 0.05)) ||
+        (Math.abs(target.y - bodyFeet.y) < 4 &&
+          (exactCell || arrival.coordinates === "cell" || (corridor !== undefined && request.goalMetric === "horizontal")))));
     const primary = rawFirst ? undefined : calibration;
     const alternative = rawFirst ? calibration : undefined;
     const primaryStart = primary?.to ?? bodyFeet;
@@ -1746,7 +1833,7 @@ export async function searchRouteCandidate(
     }
     if ((calibration !== undefined || (arrival.kind === "near" && snapped !== undefined)) &&
       (result.status === "NO_PATH_IN_MEMORY" || result.status === "UNSUPPORTED" ||
-        (rawFirst && calibration !== undefined && result.status === "INSUFFICIENT_EVIDENCE")) &&
+        (calibration !== undefined && (rawFirst || calibration.kind === "drop") && result.status === "INSUFFICIENT_EVIDENCE")) &&
       !(rawFirst && corridor !== undefined && (result.prefix?.transitions.length ?? 0) > 0) &&
       !uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
       (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
@@ -1780,10 +1867,6 @@ export async function searchRouteCandidate(
       releaseLeases(runtime, allLeaseTokens);
     }
   }
-
-  const totalSurfaceReads = uniqueBudgetExhausted
-    ? (maxSurfaceReads ?? uniqueCells.size)
-    : Math.min(preflightSurfaceReads + totalRawSurfaceReads, uniqueCells.size);
 
   // Current candidates stop at the first unverified footprint. Remembered
   // candidates describe historical geometry; execution verifies each live edge.
@@ -1896,7 +1979,7 @@ export async function searchRouteCandidate(
       now,
       body.width,
       body.height,
-      request.rules.shapeProvider,
+      index === 0 ? stanceRules.shapeProvider : request.rules.shapeProvider,
       readGateCell
     );
     if (gate === null) continue;
@@ -1985,12 +2068,46 @@ export async function searchRouteCandidate(
   // surfaced to boundary observation.
   const MAX_ENRICHED_BOUNDARIES = 16;
   let enrichedBoundaries = 0;
+  const supportRead = neighborRead(runtime, preflightCell, !currentEvidence);
+  const missingSupportCells = (feet: MinecraftRouteVec3) => {
+    const absent: MinecraftRouteVec3[] = [];
+    for (const cell of supportCells(feet, halfWidth)) {
+      const observed = supportRead.cell(cell.x, cell.y, cell.z);
+      if (observed.kind !== "observed") return undefined;
+      const resolved = stanceRules.shapeProvider.resolve(observed.state, observed.pos, supportRead);
+      if (resolved.kind !== "shape") return undefined;
+      if (resolved.shape.supportFaces.some(face => Math.abs(cell.y + face.top - feet.y) <= GATE_EPS &&
+        overlapsFootprint(feet, halfWidth, cell, face))) return [];
+      absent.push(cell);
+    }
+    return absent;
+  };
+  const readsBeforeDiagnostics = uniqueCells.size;
   for (
     let i = 0;
     currentEvidence && i < gatedBoundaries.length && enrichedBoundaries < MAX_ENRICHED_BOUNDARIES;
     i += 1
   ) {
     const entry = gatedBoundaries[i]!;
+    // The backend search retains the reason but drops the transition evidence cells.
+    if (entry.status === "BLOCKED" && boundedBody && canStartPreflight() &&
+        entry.reason === "no observed standable face at the exact required feet height" &&
+        entry.evidenceCells === undefined) {
+      enrichedBoundaries += 1;
+      const source = missingSupportCells(entry.from);
+      const destination = missingSupportCells(entry.to);
+      if (source !== undefined && destination !== undefined && source.length + destination.length > 0) {
+        const enriched = { ...entry, evidenceCells: [...source, ...destination] };
+        gatedBoundaries[i] = enriched;
+        const blocker = gatedPrefix?.knownBlockerAhead;
+        if (gatedPrefix !== undefined && blocker?.reason === entry.reason &&
+            blocker.from.x === entry.from.x && blocker.from.y === entry.from.y && blocker.from.z === entry.from.z &&
+            blocker.to.x === entry.to.x && blocker.to.y === entry.to.y && blocker.to.z === entry.to.z) {
+          gatedPrefix = { ...gatedPrefix, knownBlockerAhead: enriched };
+        }
+      }
+      continue;
+    }
     if (
       (entry.status !== "UNKNOWN" &&
         entry.status !== "STALE" &&
@@ -2035,6 +2152,10 @@ export async function searchRouteCandidate(
     };
   }
 
+  preflightSurfaceReads += uniqueCells.size - readsBeforeDiagnostics;
+  const totalSurfaceReads = uniqueBudgetExhausted
+    ? (maxSurfaceReads ?? uniqueCells.size)
+    : Math.min(preflightSurfaceReads + totalRawSurfaceReads, uniqueCells.size);
   return Object.freeze({
     status: gatedStatus as MinecraftRouteSearchStatus,
     assurance: result.assurance,
@@ -2125,6 +2246,14 @@ function hazardIntersectsBody(
   );
 }
 
+function cellFluid(view: SpatialCellView): "water" | "lava" | null {
+  if (!view.observed) return null;
+  const state = view.evidence.observation.state;
+  const name = state.name.replace(/^minecraft:/, "");
+  if (name === "lava") return "lava";
+  return name === "water" || name === "bubble_column" || state.properties.waterlogged === "true" ? "water" : null;
+}
+
 function bodyFluidAt(
   feet: MinecraftRouteVec3,
   halfWidth: number,
@@ -2142,20 +2271,9 @@ function bodyFluidAt(
   for (let x = minX; x <= maxX; x += 1) {
     for (let z = minZ; z <= maxZ; z += 1) {
       for (let y = minY; y <= maxY; y += 1) {
-        const view = readCell(x, y, z);
-        if (!view.observed) continue;
-        const state = view.evidence.observation.state;
-        const name = state.name.replace(/^minecraft:/, "");
-        if (name === "lava") {
-          return { kind: "lava", cell: { x, y, z } };
-        }
-        if (
-          name === "water" ||
-          name === "bubble_column" ||
-          state.properties.waterlogged === "true"
-        ) {
-          waterCell ??= { x, y, z };
-        }
+        const fluid = cellFluid(readCell(x, y, z));
+        if (fluid === "lava") return { kind: "lava", cell: { x, y, z } };
+        if (fluid === "water") waterCell ??= { x, y, z };
       }
     }
   }
@@ -2552,6 +2670,204 @@ function evidenceGate(
   return null;
 }
 
+function hasFractionalSupportHeight(feet: MinecraftRouteVec3): boolean {
+  return feet.y - Math.floor(feet.y) > FEET_CELL_SURFACE_TOLERANCE;
+}
+
+function* cellsInGateAabb(bounds: GateAabb) {
+  for (let x = Math.floor(bounds.minX + GATE_EPS); x <= Math.floor(bounds.maxX - GATE_EPS); x += 1) {
+    for (let z = Math.floor(bounds.minZ + GATE_EPS); z <= Math.floor(bounds.maxZ - GATE_EPS); z += 1) {
+      for (let y = Math.floor(bounds.minY + GATE_EPS); y <= Math.floor(bounds.maxY - GATE_EPS); y += 1) {
+        yield { x, y, z };
+      }
+    }
+  }
+}
+
+function stanceSupportCells(feet: MinecraftRouteVec3, halfWidth: number) {
+  return cellsInGateAabb(gateBodyAabb({ ...feet, y: Math.floor(feet.y) - 1 }, halfWidth, 1));
+}
+
+function supportCells(feet: MinecraftRouteVec3, halfWidth: number) {
+  return cellsInGateAabb({
+    ...gateBodyAabb(feet, halfWidth, 0),
+    minY: Math.floor(feet.y - GATE_EPS), maxY: Math.floor(feet.y + GATE_EPS) + 1,
+  });
+}
+
+function overlapsFootprint(
+  feet: MinecraftRouteVec3, halfWidth: number, cell: MinecraftRouteVec3,
+  face: Pick<GateAabb, "minX" | "maxX" | "minZ" | "maxZ">
+): boolean {
+  return cell.x + face.maxX > feet.x - halfWidth + GATE_EPS &&
+    cell.x + face.minX < feet.x + halfWidth - GATE_EPS &&
+    cell.z + face.maxZ > feet.z - halfWidth + GATE_EPS &&
+    cell.z + face.minZ < feet.z + halfWidth - GATE_EPS;
+}
+
+/** Projects only the independently confirmed support under the starting stance. */
+function rulesWithStanceSupport(
+  runtime: SpatialReadRuntime, feet: MinecraftRouteVec3, halfWidth: number,
+  rules: MinecraftRouteSearchRequest["rules"],
+  cellAt: (x: number, y: number, z: number) => SpatialCellView,
+  remembered = false
+): MinecraftRouteSearchRequest["rules"] {
+  if (!hasFractionalSupportHeight(feet) || !(halfWidth > 0 && halfWidth <= 0.5)) return rules;
+  const y = Math.floor(feet.y);
+  const confirmed = new Set<string>();
+  const read = neighborRead(runtime, cellAt, remembered);
+  const base = rules.shapeProvider;
+  const matches = (top: number) => Math.abs(y + top - feet.y) <= 0.05;
+  for (const cell of stanceSupportCells(feet, halfWidth)) {
+    const below = read.cell(cell.x, cell.y, cell.z);
+    if (below.kind !== "observed") continue;
+    const resolved = base.resolve(below.state, below.pos, read);
+    if (resolved.kind === "shape" && protrudingSupportFacesOf(resolved.shape).some(face =>
+      matches(face.top) && overlapsFootprint(feet, halfWidth, cell, face))) {
+      confirmed.add([cell.x, y, cell.z].join(","));
+    }
+  }
+  if (confirmed.size === 0) return rules;
+  return Object.freeze({
+    ...rules,
+    shapeProvider: Object.freeze({
+      version: base.version + "+stance-support/" + [...confirmed].sort().join(";"),
+      resolve(state: Parameters<typeof base.resolve>[0], cell: MinecraftRouteVec3, read: NeighborRead) {
+        const resolved = base.resolve(state, cell, read);
+        if (resolved.kind !== "shape" || cell.y !== y || !confirmed.has([cell.x, y, cell.z].join(","))) return resolved;
+        const below = read.cell(cell.x, y - 1, cell.z);
+        if (below.kind !== "observed") return resolved;
+        const support = base.resolve(below.state, below.pos, read);
+        if (support.kind !== "shape") return support;
+        const faces = protrudingSupportFacesOf(support.shape).filter(face => matches(face.top));
+        return Object.freeze({ kind: "shape" as const, shape: Object.freeze({
+          boxes: resolved.shape.boxes,
+          supportFaces: Object.freeze([...resolved.shape.supportFaces, ...faces]),
+        }) });
+      },
+    }),
+  });
+}
+
+/** Verifies a short horizontal exit followed by a vertical landing. */
+function evaluateSubCellDrop(
+  runtime: SpatialReadRuntime, dim: string, from: MinecraftRouteVec3, to: MinecraftRouteVec3,
+  now: number, width: number, height: number,
+  shapeProvider: MinecraftRouteSearchRequest["rules"]["shapeProvider"],
+  cellAt: (x: number, y: number, z: number) => SpatialCellView,
+  preparation: MinecraftRoutePreparation | null
+): MinecraftRouteTransitionVerdict {
+  const dependencies = new Map<string, MinecraftRouteDependency>();
+  const readCell = (x: number, y: number, z: number) => {
+    const view = cellAt(x, y, z);
+    if (view.observed) {
+      const ref = runtime.map.sectionRef(dim, x, y, z)!;
+      const section = sectionKeyOf(dim, x, y, z);
+      const key = sectionId(section);
+      const validUntil = Math.min(dependencies.get(key)?.validUntil ?? Infinity, view.evidence.validUntil);
+      dependencies.set(key, Object.freeze({
+        section, revision: ref.revision, residency: "resident",
+        generation: runtime.map.residencyGeneration(dim, section.cx, section.cz, section.sy), validUntil,
+      }));
+    }
+    return view;
+  };
+  const verdict = (status: MinecraftRouteTransitionStatus, reasons: readonly MinecraftRouteTransitionReason[] = [],
+    hazards: readonly MinecraftRouteHazard[] = []): MinecraftRouteTransitionVerdict => Object.freeze({
+    status, assurance: "geometry_only", executable: false, kind: "drop",
+    from: frozenPoint(from), to: frozenPoint(to), reasons: Object.freeze(reasons),
+    hazards: Object.freeze(hazards), dependencies: Object.freeze([...dependencies.values()]),
+    validUntil: status === "OPEN" ? Math.min(...[...dependencies.values()].map(dep => dep.validUntil)) : now,
+    evaluatedAt: now, preparation,
+  });
+  const reject = (status: MinecraftRouteTransitionStatus, kind: string, detail: string, cell: MinecraftRouteVec3) =>
+    verdict(status, [Object.freeze({ kind, detail, cells: Object.freeze([frozenPoint(cell)]) })]);
+  const gate = evidenceGate(runtime, dim, "drop", from, to, now, width, height, shapeProvider, readCell);
+  if (gate !== null) return verdict(gate.status, gate.reasons);
+
+  const half = width / 2;
+  const ledge = { ...to, y: from.y };
+  const read = neighborRead(runtime, readCell);
+  const resolve = (cell: MinecraftRouteVec3) => {
+    const view = read.cell(cell.x, cell.y, cell.z);
+    return view.kind === "observed" ? shapeProvider.resolve(view.state, view.pos, read) :
+      { kind: "neighbor_gap" as const, view };
+  };
+  const shapeProblem = (resolved: Exclude<ReturnType<typeof resolve>, { kind: "shape" }>, cell: MinecraftRouteVec3) => {
+    if (resolved.kind === "unsupported_shape") return reject("UNSUPPORTED", resolved.kind, resolved.detail, cell);
+    const { view } = resolved;
+    return reject(view.kind === "stale" ? "STALE" : view.kind === "incomplete" ? "INCOMPLETE" : "UNKNOWN",
+      view.kind, "required drop geometry lacks current complete evidence", view.pos);
+  };
+  const fullCell = { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 };
+  for (const [a, b] of [[from, ledge], [ledge, to]] as const) {
+    const bounds = gateUnionAabb(gateBodyAabb(a, half, height), gateBodyAabb(b, half, height));
+    const start = gateBodyAabb(a, half, height);
+    const hits = (cell: MinecraftRouteVec3, box: UnitBox) => {
+      let enter = 0;
+      let exit = 1;
+      for (const [min, max, delta, lo, hi] of [
+        [start.minX, start.maxX, b.x - a.x, cell.x + box.minX, cell.x + box.maxX],
+        [start.minY, start.maxY, b.y - a.y, cell.y + box.minY, cell.y + box.maxY],
+        [start.minZ, start.maxZ, b.z - a.z, cell.z + box.minZ, cell.z + box.maxZ],
+      ] as const) {
+        if (delta === 0) {
+          if (lo >= max - GATE_EPS || hi <= min + GATE_EPS) return false;
+          continue;
+        }
+        const first = (lo - max) / delta;
+        const last = (hi - min) / delta;
+        enter = Math.max(enter, Math.min(first, last));
+        exit = Math.min(exit, Math.max(first, last));
+      }
+      return exit - enter > GATE_EPS;
+    };
+    for (const cell of cellsInGateAabb(bounds)) {
+      if (!hits(cell, fullCell)) continue;
+      const fluid = cellFluid(readCell(cell.x, cell.y, cell.z));
+      if (fluid !== null) return reject("BLOCKED", fluid + "_contact", "drop intersects " + fluid, cell);
+    }
+    // Shapes may protrude into the swept body from the layer below its feet.
+    for (const cell of cellsInGateAabb({ ...bounds, minY: Math.floor(bounds.minY + GATE_EPS) - 1 })) {
+      const resolved = resolve(cell);
+      if (resolved.kind !== "shape") {
+        if (hits(cell, fullCell)) return shapeProblem(resolved, cell);
+        continue;
+      }
+      if (resolved.shape.boxes.some(box => hits(cell, box))) {
+        return reject("BLOCKED", "collision", "drop body intersects a collision box", cell);
+      }
+    }
+  }
+  for (const feet of [from, to]) {
+    const cells = [...supportCells(feet, half)];
+    let supportProblem: MinecraftRouteTransitionVerdict | undefined;
+    const supported = cells.some(cell => {
+      const resolved = resolve(cell);
+      if (resolved.kind !== "shape") {
+        supportProblem ??= shapeProblem(resolved, cell);
+        return false;
+      }
+      return resolved.shape.supportFaces.some(face => Math.abs(cell.y + face.top - feet.y) <= GATE_EPS &&
+        overlapsFootprint(feet, half, cell, face));
+    });
+    if (supported) continue;
+    if (feet === from && hasFractionalSupportHeight(from)) {
+      // Without a support witness, a gap below a fractional source could hide
+      // the protruding face. Such cells are optional when a witness exists.
+      for (const cell of stanceSupportCells(from, half)) {
+        const view = read.cell(cell.x, cell.y, cell.z);
+        if (view.kind !== "observed") supportProblem ??= shapeProblem({ kind: "neighbor_gap", view }, cell);
+      }
+    }
+    return supportProblem ?? reject("BLOCKED", "missing_support",
+      "no observed standable face at the exact required feet height", cells[0] ?? feet);
+  }
+  return verdict("OPEN", [], [mapHazard({
+    kind: "fall", pos: to, basis: "derived", detail: "declared drop of " + (from.y - to.y) + " block(s)",
+  })]);
+}
+
 /** Re-verifies one transition against current evidence before execution. */
 export async function verifyRouteTransition(
   runtime: SpatialReadRuntime,
@@ -2588,6 +2904,13 @@ export async function verifyRouteTransition(
 
   return withPreparedSections(runtime, keys, request.signal, async (preparation) => {
     request.signal?.throwIfAborted();
+    const cellAt = cachedCellReader(runtime.map, dim, new Map());
+    const rules = rulesWithStanceSupport(runtime, bodyFeet, request.body.width / 2, request.rules, cellAt);
+    if (request.kind === "drop" && request.body.width > 0 && request.body.width <= 1 && request.body.height > 0 &&
+        isSubCellDropGeometry(bodyFeet, to)) {
+      return evaluateSubCellDrop(runtime, dim, bodyFeet, to, now, request.body.width, request.body.height,
+        rules.shapeProvider, cellAt, preparation);
+    }
     const gate = evidenceGate(
       runtime,
       dim,
@@ -2597,7 +2920,8 @@ export async function verifyRouteTransition(
       now,
       request.body.width,
       request.body.height,
-      request.rules.shapeProvider
+      rules.shapeProvider,
+      cellAt
     );
     if (gate !== null) {
       return Object.freeze({
@@ -2645,7 +2969,7 @@ export async function verifyRouteTransition(
         runtime.map,
         query,
         to,
-        request.rules.shapeProvider,
+        rules.shapeProvider,
         now,
         { feetTolerance: 0.05 }
       );
@@ -2673,7 +2997,7 @@ export async function verifyRouteTransition(
     const evaluation = evaluateLandTransition(
       runtime.map,
       query,
-      request.rules,
+      rules,
       now,
       resolveLandLimits()
     );

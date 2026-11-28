@@ -185,7 +185,7 @@ test("the climb provider uses an explicit climbable set", () => {
 
 test("the rule set exposes versioned providers", () => {
   const rules = createMinecraftNavigationRules();
-  assert.equal(rules.shapeProvider.version, "minecraft-1.20.1-blockstates/v1");
+  assert.equal(rules.shapeProvider.version, "minecraft-1.20.1-blockstates/v2");
   assert.equal(rules.jumpModel?.version, "minecraft-java-1.20.1-standing-jump/v1");
   assert.equal(rules.climbProvider?.version, "minecraft-java-1.20.1-climbable/v1");
 });

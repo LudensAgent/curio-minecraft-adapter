@@ -43,6 +43,7 @@ import {
   MAX_WALK_STEP_HEIGHT,
   MAX_WALK_SURFACE_DELTA,
   MIN_SUBCELL_CENTERING_STEP,
+  needsCellSurfaceMatch,
   TARGET_SURFACE_Y_RANGE,
   arrivalDistance,
   cellTargetStance,
@@ -74,6 +75,7 @@ import {
   minecraftCollisionShapeProvider,
 } from "./rules.ts";
 import {
+  isSubCellCenteringDrop,
   isSubCellCenteringWalk,
   isWalkWaypointDistance,
   planSegment,
@@ -210,7 +212,18 @@ function missingSupportNote(boundary: MinecraftRouteBoundary): string {
     /missing_support|column_no_support|no (?:observed )?(?:support|standable (?:surface|face))/.test(boundary.reason);
   if (!missing) return "";
   const floorY = Math.ceil(boundary.to.y) - 1;
-  const cell = boundary.evidenceCells?.find(point => point.y === floorY) ?? { ...boundary.to, y: floorY };
+  const { from, to, evidenceCells } = boundary;
+  const inDestination = (cell: MinecraftNavigationVec3) =>
+    cell.x === Math.floor(to.x) && cell.z === Math.floor(to.z) &&
+    cell.y >= floorY && cell.y <= Math.floor(to.y);
+  if (boundary.supportColumn === undefined && evidenceCells !== undefined && evidenceCells.length > 0 &&
+      !evidenceCells.some(inDestination) && evidenceCells.every(cell =>
+        cell.y >= Math.ceil(from.y) - 1 && cell.y <= Math.floor(from.y) &&
+        cell.x >= Math.floor(from.x - 0.3) && cell.x <= Math.floor(from.x + 0.3) &&
+        cell.z >= Math.floor(from.z - 0.3) && cell.z <= Math.floor(from.z + 0.3))) {
+    return "; no standable support beneath start position " + formatCell(evidenceCells[0]!);
+  }
+  const cell = evidenceCells?.find(point => inDestination(point) && point.y === floorY) ?? { ...to, y: floorY };
   return `; missing support at ${formatCell(cell)}`;
 }
 
@@ -1523,7 +1536,8 @@ export function createMinecraftNavigation(
       arrival,
       goalMetric,
       allowed: intent.allowedModes,
-      calibrate: intent.allowedModes.includes("walk") && canCalibrateTravelSearch(state, feet),
+      calibrate: (intent.allowedModes.includes("walk") || intent.allowedModes.includes("drop")) &&
+        canCalibrateTravelSearch(state, feet),
       ...(minY === undefined ? {} : { minY }),
       ...(maxY === undefined ? {} : { maxY }),
       ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
@@ -1962,17 +1976,12 @@ export function createMinecraftNavigation(
             state.route.transitions
               .slice(state.route.nextIndex)
               .some((t) => t.kind === "step")));
-      const routeHasStepDown =
-        continuousElevation &&
-        (plan.hasStepDown === true ||
-          (intent.allowedModes.includes("drop") &&
-            state.route !== null &&
-            state.route.transitions
-              .slice(state.route.nextIndex)
-              .some(
-                (t) =>
-                  t.kind === "drop" && Math.abs(t.to.y - t.from.y) <= MAX_WALK_STEP_HEIGHT
-              )));
+      const routeHasStepDown = plan.hasStepDown === true ||
+        (continuousElevation && intent.allowedModes.includes("drop") &&
+          state.route !== null &&
+          state.route.transitions
+            .slice(state.route.nextIndex)
+            .some((t) => t.kind === "drop" && Math.abs(t.to.y - t.from.y) <= MAX_WALK_STEP_HEIGHT));
       const allowRollingElevation = routeHasStepUp || routeHasStepDown;
       let waypoints = plan.waypoints;
       // Take a fresh stance after verification. A moving body can land or
@@ -2023,7 +2032,7 @@ export function createMinecraftNavigation(
         }
         const transition = plan.transitions[0];
         if (
-          transition !== undefined && isSubCellCenteringWalk(transition) &&
+          transition !== undefined && (isSubCellCenteringWalk(transition) || isSubCellCenteringDrop(transition)) &&
           horizontalDistance(transition.from, liveFeet) > ROUTE_REANCHOR_HORIZONTAL
         ) {
           return invalidateWalkWindow(state, "body moved away from the planned cell centering stance");
@@ -2485,7 +2494,7 @@ export function createMinecraftNavigation(
     }
 
     const firstTransition = plan.transitions[0];
-    if (firstTransition !== undefined && isSubCellCenteringWalk(firstTransition)) {
+    if (firstTransition !== undefined && (isSubCellCenteringWalk(firstTransition) || isSubCellCenteringDrop(firstTransition))) {
       if (windowReached !== null && windowReached > 0 && measured?.measure.feet != null) {
         state.diagnostics.push(`centered in cell ${formatCell(firstTransition.to)} from offset ${round2(horizontalDistance(actual, firstTransition.to))}`);
       } else if (stopReason !== null) {
@@ -2565,6 +2574,10 @@ export function createMinecraftNavigation(
           Math.abs(feet.y - target.y) <= 0.05
         );
       case "near":
+        if (intent.target.kind === "cell" && intent.arrival.metric !== "horizontal" &&
+            needsCellSurfaceMatch(feet, target, intent.arrival.radius)) {
+          return false;
+        }
         if (intent.target.kind === "feet" && intent.arrival.metric !== "horizontal" &&
             Math.abs(feet.y - target.y) > Math.max(FEET_CELL_SURFACE_TOLERANCE, intent.arrival.radius) + 1e-6) {
           return false;
@@ -4481,7 +4494,7 @@ export function createMinecraftNavigation(
           throw new NavigationStop("timeout", "action_timeout");
         }
         if (
-          isSubCellCenteringWalk(firstTransition) &&
+          (isSubCellCenteringWalk(firstTransition) || isSubCellCenteringDrop(firstTransition)) &&
           state.used.replans < state.limits.maxReplans
         ) {
           const center = firstTransition.to;

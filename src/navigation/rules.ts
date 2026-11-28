@@ -28,6 +28,7 @@ import type {
   LandRules,
   NeighborRead,
   ShapeResolution,
+  SupportFace,
   Vec3Like,
 } from "curio-minecraft-3d-memory";
 
@@ -99,7 +100,12 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
   if (cached !== undefined) return cached;
   let block: BlockLike;
   try {
-    block = blocks().fromProperties(normalized, properties, 0);
+    const defaults: Record<string, string> | undefined = normalized.endsWith("_fence")
+      ? { east: "false", north: "false", south: "false", west: "false", waterlogged: "false" }
+      : normalized.endsWith("_wall")
+        ? { up: "true", east: "none", north: "none", south: "none", west: "none", waterlogged: "false" }
+        : undefined;
+    block = blocks().fromProperties(normalized, { ...defaults, ...properties }, 0);
   } catch {
     shapeCache.set(key, null);
     return null;
@@ -164,9 +170,16 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
 
 const shapeCache = new Map<string, CollisionShape | null>();
 
+/** Support faces expressed in the space of the cell directly above their block. */
+export function protrudingSupportFacesOf(shape: CollisionShape): readonly SupportFace[] {
+  return Object.freeze(shape.boxes.filter(box => box.maxY > 1).map(box => Object.freeze({
+    top: box.maxY - 1, minX: box.minX, minZ: box.minZ, maxX: box.maxX, maxZ: box.maxZ,
+  })));
+}
+
 /** Versioned 1.20.1 blockstate collision provider; unknown shapes are gaps. */
 export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.freeze({
-  version: "minecraft-1.20.1-blockstates/v1",
+  version: "minecraft-1.20.1-blockstates/v2",
   resolve(
     state: BlockState,
     _cell: Vec3Like,

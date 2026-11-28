@@ -9,7 +9,10 @@
 import {
   compassOfDelta,
   horizontalDistance,
+  isCellCenteredHorizontal,
   isIntegralDelta,
+  isSubCellCenteringMove,
+  isSubCellDropGeometry,
   vec,
   MAX_JUMP_DISTANCE,
   MAX_WALK_SURFACE_DELTA,
@@ -73,19 +76,13 @@ export function transitionDelta(
   return { dx: Math.round(dx), dy, dz: Math.round(dz) };
 }
 
-function isCellCenteredHorizontal(point: MinecraftNavigationVec3): boolean {
-  return Math.abs(point.x - (Math.floor(point.x) + 0.5)) <= 1e-6 &&
-    Math.abs(point.z - (Math.floor(point.z) + 0.5)) <= 1e-6;
+export function isSubCellCenteringWalk(transition: MinecraftRouteTransition): boolean {
+  return transition.kind === "walk" && Math.abs(transition.to.y - transition.from.y) <= 1e-6 &&
+    isSubCellCenteringMove(transition.from, transition.to);
 }
 
-export function isSubCellCenteringWalk(transition: MinecraftRouteTransition): boolean {
-  if (transition.kind !== "walk" ||
-    Math.abs(transition.to.y - transition.from.y) > 1e-6 ||
-    !isCellCenteredHorizontal(transition.to)) return false;
-  const dx = Math.abs(transition.to.x - transition.from.x);
-  const dz = Math.abs(transition.to.z - transition.from.z);
-  const length = horizontalDistance(transition.from, transition.to);
-  return length >= MIN_SUBCELL_CENTERING_STEP - 1e-9 && dx <= 0.85 && dz <= 0.85;
+export function isSubCellCenteringDrop(transition: Pick<MinecraftRouteTransition, "kind" | "from" | "to">): boolean {
+  return transition.kind === "drop" && isSubCellDropGeometry(transition.from, transition.to);
 }
 
 /**
@@ -96,7 +93,7 @@ export function isSubCellCenteringWalk(transition: MinecraftRouteTransition): bo
 export function segmentUnsupportedReason(
   transition: MinecraftRouteTransition
 ): string | null {
-  if (isSubCellCenteringWalk(transition)) return null;
+  if (isSubCellCenteringWalk(transition) || isSubCellCenteringDrop(transition)) return null;
   const delta = transitionDelta(transition);
   if (delta === null) return "non_integer_horizontal";
   const horizontal = Math.abs(delta.dx) + Math.abs(delta.dz);
@@ -153,13 +150,25 @@ export function planSegment(
 ): SegmentPlan | null {
   const first = route.transitions[0];
   if (first === undefined) return null;
-  if (isSubCellCenteringWalk(first)) {
+  const centeringDrop = isSubCellCenteringDrop(first);
+  if (isSubCellCenteringWalk(first) || centeringDrop) {
     const length = horizontalDistance(actualFeet, first.to);
+    const fall = actualFeet.y - first.to.y;
     if (
       length > maxSegmentDistance + 1e-9 || !isWalkWaypointDistance(length) ||
-      Math.abs(actualFeet.y - first.to.y) > DEPRESSED_SURFACE_TOLERANCE
+      (centeringDrop ? !isSubCellCenteringDrop({ ...first, from: actualFeet }) : Math.abs(fall) > DEPRESSED_SURFACE_TOLERANCE)
     ) return null;
     const waypoint = vec(first.to.x, first.to.y, first.to.z);
+    if (centeringDrop && fall > MAX_WALK_STEP_HEIGHT) {
+      return Object.freeze({
+        kind: "drop",
+        direction: null,
+        cells: 1,
+        delta: vec(waypoint.x - actualFeet.x, -fall, waypoint.z - actualFeet.z),
+        expectedTo: waypoint,
+        transitions: Object.freeze([first]),
+      });
+    }
     return Object.freeze({
       kind: "walk",
       direction: null,
@@ -168,6 +177,7 @@ export function planSegment(
       expectedTo: waypoint,
       transitions: Object.freeze([first]),
       waypoints: Object.freeze([waypoint]),
+      ...(centeringDrop ? { hasStepDown: true } : {}),
     });
   }
   const firstDelta = transitionDelta(first);
@@ -269,8 +279,11 @@ export function planWalkWindow(
     const delta = transitionDelta(transition);
     let waypoint: MinecraftNavigationVec3;
     if (delta === null) {
-      if (transitions.length !== 0 || !isSubCellCenteringWalk(transition) ||
-        Math.abs(transition.to.y - previousFeet.y) > DEPRESSED_SURFACE_TOLERANCE) break;
+      const canCenter = isSubCellCenteringWalk(transition)
+        ? Math.abs(transition.to.y - previousFeet.y) <= DEPRESSED_SURFACE_TOLERANCE
+        : isSingleElevation && previousFeet.y - transition.to.y <= MAX_WALK_STEP_HEIGHT &&
+          isSubCellCenteringDrop(transition) && isSubCellCenteringDrop({ ...transition, from: previousFeet });
+      if (transitions.length !== 0 || !canCenter) break;
       waypoint = vec(transition.to.x, transition.to.y, transition.to.z);
     } else {
       if (segmentUnsupportedReason(transition) !== null) break;

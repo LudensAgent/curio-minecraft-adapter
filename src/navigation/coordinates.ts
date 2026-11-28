@@ -81,6 +81,34 @@ export const TARGET_SURFACE_Y_RANGE = 0.5625;
 export const MAX_WALK_SURFACE_DELTA = 0.125;
 export const FEET_CELL_SURFACE_TOLERANCE = 0.15;
 export const MAX_WALK_STEP_HEIGHT = 1 + FEET_CELL_SURFACE_TOLERANCE;
+export const MAX_FENCE_DISMOUNT_DROP = 1.5 + FEET_CELL_SURFACE_TOLERANCE;
+
+/** A small 3D cell radius identifies one standing surface in the target column. */
+export function needsCellSurfaceMatch(
+  feet: MinecraftNavigationVec3, target: MinecraftNavigationVec3, radius: number
+): boolean {
+  if (feet.y - Math.floor(feet.y) <= FEET_CELL_SURFACE_TOLERANCE) return false;
+  const height = Math.abs(feet.y - target.y);
+  if (radius < 1) return height > FEET_CELL_SURFACE_TOLERANCE;
+  return Math.hypot(Math.floor(feet.x) - Math.floor(target.x), height,
+    Math.floor(feet.z) - Math.floor(target.z)) > radius + 1e-9;
+}
+
+export function isCellCenteredHorizontal(point: MinecraftNavigationVec3): boolean {
+  return Math.abs(point.x - (Math.floor(point.x) + 0.5)) <= 1e-6 &&
+    Math.abs(point.z - (Math.floor(point.z) + 0.5)) <= 1e-6;
+}
+
+export function isSubCellCenteringMove(from: MinecraftNavigationVec3, to: MinecraftNavigationVec3): boolean {
+  return isCellCenteredHorizontal(to) &&
+    Math.abs(to.x - from.x) <= 0.85 && Math.abs(to.z - from.z) <= 0.85 &&
+    horizontalDistance(from, to) >= MIN_SUBCELL_CENTERING_STEP - 1e-9;
+}
+
+export function isSubCellDropGeometry(from: MinecraftNavigationVec3, to: MinecraftNavigationVec3): boolean {
+  const fall = from.y - to.y;
+  return fall > 0 && fall <= MAX_FENCE_DISMOUNT_DROP && isSubCellCenteringMove(from, to);
+}
 
 export function feetCellY(y: number): number {
   return Math.floor(y + FEET_CELL_SURFACE_TOLERANCE);
