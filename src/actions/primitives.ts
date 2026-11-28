@@ -4742,6 +4742,85 @@ function describeBlockChange(
   return diffs.length > 0 ? ` (${diffs.join(", ")})` : "";
 }
 
+function bedNoChangeHint(
+  bot: MinecraftActionBotView,
+  blockName: string,
+  position: MinecraftBlockPosition,
+  afterReadback: Record<string, unknown> | null
+): string {
+  if (!blockName.endsWith("_bed")) return "";
+  const reasons: string[] = [];
+  const props =
+    afterReadback !== null && isRecord(afterReadback.properties)
+      ? afterReadback.properties
+      : null;
+  if (props?.occupied === true || props?.occupied === "true") {
+    reasons.push("bed is already occupied");
+  }
+  const feet = selfPosition(bot);
+  const bedCenterX = position.x + 0.5;
+  const bedCenterZ = position.z + 0.5;
+  if (
+    feet !== null &&
+    (Math.abs(feet.x - bedCenterX) > 3 ||
+      Math.abs(feet.y - position.y) > 2 ||
+      Math.abs(feet.z - bedCenterZ) > 3)
+  ) {
+    reasons.push(
+      `bed is ${distance(feet, { x: bedCenterX, y: position.y, z: bedCenterZ }).toFixed(1)}m away (Minecraft requires standing within 3 blocks horizontally and 2 vertically to sleep)`
+    );
+  }
+  if (isRecord(bot.entities)) {
+    let nearestHostile: { name: string; dist: number } | null = null;
+    for (const entity of Object.values(bot.entities)) {
+      if (!isRecord(entity) || entity === bot.entity || entity.isValid === false) continue;
+      const hostile =
+        entity.type === "hostile" ||
+        entity.kind === "Hostile mobs" ||
+        entity.category === "Hostile mobs";
+      if (!hostile) continue;
+      const entityPos = vec3Of(entity.position);
+      if (entityPos === null) continue;
+      if (
+        Math.abs(entityPos.x - bedCenterX) > 8 ||
+        Math.abs(entityPos.y - position.y) > 5 ||
+        Math.abs(entityPos.z - bedCenterZ) > 8
+      ) {
+        continue;
+      }
+      const dist = distance(entityPos, { x: bedCenterX, y: position.y, z: bedCenterZ });
+      if (nearestHostile === null || dist < nearestHostile.dist) {
+        nearestHostile = { name: entityNameOf(entity) ?? "hostile", dist };
+      }
+    }
+    if (nearestHostile !== null) {
+      reasons.push(
+        `hostile mob within 8m of bed (nearest: ${nearestHostile.name} at ${nearestHostile.dist.toFixed(1)}m; Minecraft prevents sleeping while monsters are nearby)`
+      );
+    }
+  }
+  const timeView = bot as unknown as {
+    time?: { timeOfDay?: unknown };
+    isRaining?: unknown;
+    thunderState?: unknown;
+  };
+  const rawTimeOfDay = isRecord(timeView.time) ? finiteNumber(timeView.time.timeOfDay) : null;
+  const thundering = (finiteNumber(timeView.thunderState) ?? 0) > 0;
+  if (rawTimeOfDay !== null && !thundering) {
+    const tick = ((rawTimeOfDay % 24000) + 24000) % 24000;
+    const raining = timeView.isRaining === true;
+    const canSleepTime = raining
+      ? tick >= 12010 && tick <= 23991
+      : tick >= 12542 && tick <= 23459;
+    if (!canSleepTime) {
+      reasons.push(
+        `daytime (timeOfDay=${Math.round(tick)}; Minecraft only allows sleeping at night or during thunderstorms; daytime bed use only sets/keeps respawn point)`
+      );
+    }
+  }
+  return reasons.length > 0 ? ` (${reasons.join("; ")})` : "";
+}
+
 function handExpectedEffect(itemName: string | null) {
   return Object.freeze({
     kind: "equipment.hand",
@@ -5701,7 +5780,7 @@ export async function executeInteract(
           ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened
             ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
-            : `interact returned without an observed change at (${cellKey(position)})`,
+            : `interact returned without an observed change at (${cellKey(position)})${bedNoChangeHint(bot, name, position, afterReadback)}`,
     });
   }
 

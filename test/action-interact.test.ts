@@ -821,3 +821,120 @@ test("interact empty_hand_unavailable hints passing held item only for hand-agno
     });
   }
 });
+
+test("interact on a bed with no observed change reports factual vanilla sleep blockers", async (t) => {
+  const BED = { x: 4, y: 64, z: 0 };
+  const cases = [
+    {
+      label: "hostile mob within 8m of bed at night",
+      targetBlock: "white_bed",
+      bedProps: { occupied: false },
+      playerPos: { x: 2.5, y: 64, z: 0.5 },
+      timeOfDay: 15000,
+      thunderState: 0,
+      entities: [
+        { id: 101, name: "zombie", type: "hostile", isValid: true, position: { x: 8.5, y: 64, z: 0.5 }, height: 1.95 },
+      ],
+      expectedSummary:
+        "interact returned without an observed change at (4,64,0) (hostile mob within 8m of bed (nearest: zombie at 4.0m; Minecraft prevents sleeping while monsters are nearby))",
+    },
+    {
+      label: "bed beyond 3m sleep reach but within 4.5m interact reach at night",
+      targetBlock: "white_bed",
+      bedProps: { occupied: false },
+      playerPos: { x: 1.0, y: 64, z: 0.5 },
+      timeOfDay: 15000,
+      thunderState: 0,
+      entities: [],
+      expectedSummary:
+        "interact returned without an observed change at (4,64,0) (bed is 3.5m away (Minecraft requires standing within 3 blocks horizontally and 2 vertically to sleep))",
+    },
+    {
+      label: "clear daytime prevents sleeping",
+      targetBlock: "white_bed",
+      bedProps: { occupied: false },
+      playerPos: { x: 2.5, y: 64, z: 0.5 },
+      timeOfDay: 6000,
+      thunderState: 0,
+      entities: [],
+      expectedSummary:
+        "interact returned without an observed change at (4,64,0) (daytime (timeOfDay=6000; Minecraft only allows sleeping at night or during thunderstorms; daytime bed use only sets/keeps respawn point))",
+    },
+    {
+      label: "bed already occupied at night",
+      targetBlock: "white_bed",
+      bedProps: { occupied: true },
+      playerPos: { x: 2.5, y: 64, z: 0.5 },
+      timeOfDay: 15000,
+      thunderState: 0,
+      entities: [],
+      expectedSummary:
+        "interact returned without an observed change at (4,64,0) (bed is already occupied)",
+    },
+    {
+      label: "thunderstorm during daytime omits daytime blocker",
+      targetBlock: "white_bed",
+      bedProps: { occupied: false },
+      playerPos: { x: 2.5, y: 64, z: 0.5 },
+      timeOfDay: 6000,
+      thunderState: 1,
+      entities: [],
+      expectedSummary: "interact returned without an observed change at (4,64,0)",
+    },
+    {
+      label: "passive mob nearby and hostile mob beyond 8m omit monster blocker",
+      targetBlock: "white_bed",
+      bedProps: { occupied: false },
+      playerPos: { x: 2.5, y: 64, z: 0.5 },
+      timeOfDay: 15000,
+      thunderState: 0,
+      entities: [
+        { id: 102, name: "cow", type: "passive", isValid: true, position: { x: 5.5, y: 64, z: 0.5 }, height: 1.4 },
+        { id: 103, name: "zombie", type: "hostile", isValid: true, position: { x: 13.5, y: 64, z: 0.5 }, height: 1.95 },
+      ],
+      expectedSummary: "interact returned without an observed change at (4,64,0)",
+    },
+    {
+      label: "non-bed block omits bed sleep hints even with hostile mob and daytime",
+      targetBlock: "stone",
+      bedProps: {},
+      playerPos: { x: 2.5, y: 64, z: 0.5 },
+      timeOfDay: 6000,
+      thunderState: 0,
+      entities: [
+        { id: 104, name: "zombie", type: "hostile", isValid: true, position: { x: 6.5, y: 64, z: 0.5 }, height: 1.95 },
+      ],
+      expectedSummary: "interact returned without an observed change at (4,64,0)",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        position: row.playerPos,
+        blocks: [block(row.targetBlock, BED, { props: row.bedProps })],
+        entities: row.entities.map((e) => ({ ...e })),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      Object.assign(bot, {
+        time: { timeOfDay: row.timeOfDay },
+        isRaining: false,
+        thunderState: row.thunderState,
+      });
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [BED] });
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: BED, expectedBlock: row.targetBlock },
+        item: null,
+      });
+
+      assert.equal(result.status, "unknown", result.summary);
+      assert.equal(result.stopReason, "effect_unconfirmed");
+      assert.equal(result.summary, row.expectedSummary);
+    });
+  }
+});
