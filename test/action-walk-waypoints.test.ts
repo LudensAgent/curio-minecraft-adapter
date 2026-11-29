@@ -2652,18 +2652,21 @@ test("INC-049: walk_waypoints preflight blocked reports exact obstructing block 
 test("INC-059: walk_waypoints preflight and mid-walk hazard stops report exact hazard block and coordinates", async (t) => {
   const preflightCases = [
     {
-      label: "standing in fire reports standing hazard block and coordinates",
+      label: "standing in fire stepping through adjacent fire reports ahead hazard block and coordinates",
       blocks: [
         block("netherrack", { x: 17, y: 61, z: -38 }),
         block("fire", { x: 17, y: 62, z: -38 }, { boundingBox: "empty" }),
         block("air", { x: 17, y: 63, z: -38 }, { boundingBox: "empty" }),
         block("netherrack", { x: 18, y: 61, z: -38 }),
-        block("air", { x: 18, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("fire", { x: 18, y: 62, z: -38 }, { boundingBox: "empty" }),
         block("air", { x: 18, y: 63, z: -38 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 19, y: 61, z: -38 }),
+        block("air", { x: 19, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("air", { x: 19, y: 63, z: -38 }, { boundingBox: "empty" }),
       ],
       start: { x: 17.5, y: 62, z: -37.5 },
-      waypoint: { x: 18.5, y: 62, z: -37.5 },
-      expectedMatch: /the first waypoint is not safely reachable: hazard \(pos=\(17\.50,62\.00,-37\.50\) standing in hazard fire at \(17,62,-38\)\)/,
+      waypoint: { x: 19.5, y: 62, z: -37.5 },
+      expectedMatch: /the first waypoint is not safely reachable: hazard \(pos=\(17\.50,62\.00,-37\.50\) hazard fire at \(18,62,-38\)\)/,
     },
     {
       label: "ahead lava obstruction reports hazard block and coordinates",
@@ -2820,6 +2823,100 @@ test("INC-059: walk_waypoints preflight and mid-walk hazard stops report exact h
       });
       assert.equal(result.stopReason, "hazard", result.summary);
       assert.match(result.summary, row.expectedMatch, result.summary);
+      await adapter.shutdown();
+    });
+  }
+});
+
+test("INC-065: walk_waypoints allows escaping already-occupied fire or magma_block to a safe waypoint while still blocking new hazards", async (t) => {
+  const cases = [
+    {
+      label: "standing in fire at (17.48,63,-35.40) walks W to safe (16.5,63,-35.5)",
+      blocks: [
+        block("netherrack", { x: 17, y: 62, z: -36 }),
+        block("fire", { x: 17, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 16, y: 62, z: -36 }),
+        block("air", { x: 16, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 16, y: 64, z: -36 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 17.48, y: 63, z: -35.4 },
+      waypoints: [{ x: 16.5, y: 63, z: -35.5 }],
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectMatch: /1\/1 reached/,
+    },
+    {
+      label: "standing on magma_block near west edge walks E to safe (18.5,63,-35.5)",
+      blocks: [
+        block("magma_block", { x: 17, y: 62, z: -36 }),
+        block("air", { x: 17, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 18, y: 62, z: -36 }),
+        block("air", { x: 18, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 17.2, y: 63, z: -35.5 },
+      waypoints: [{ x: 18.5, y: 63, z: -35.5 }],
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectMatch: /1\/1 reached/,
+    },
+    {
+      label: "standing on magma_block still rejects walking onto adjacent magma_block with exact hazard coords",
+      blocks: [
+        block("magma_block", { x: 17, y: 62, z: -36 }),
+        block("air", { x: 17, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty" }),
+        block("magma_block", { x: 18, y: 62, z: -36 }),
+        block("air", { x: 18, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 19, y: 62, z: -36 }),
+        block("air", { x: 19, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 19, y: 64, z: -36 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 17.2, y: 63, z: -35.5 },
+      waypoints: [{ x: 19.2, y: 63, z: -35.5 }],
+      expectStatus: "rejected",
+      expectStopReason: "hazard",
+      expectMatch: /the first waypoint is not safely reachable: hazard \(pos=\(17\.20,63\.00,-35\.50\) hazard magma_block at \(18,62,-36\)\)/,
+    },
+    {
+      label: "standing in fire still rejects walking into adjacent lava with exact lava coords",
+      blocks: [
+        block("netherrack", { x: 17, y: 62, z: -36 }),
+        block("fire", { x: 17, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 18, y: 62, z: -36 }),
+        block("lava", { x: 18, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 19, y: 62, z: -36 }),
+        block("air", { x: 19, y: 63, z: -36 }, { boundingBox: "empty" }),
+        block("air", { x: 19, y: 64, z: -36 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 17.48, y: 63, z: -35.4 },
+      waypoints: [{ x: 19.48, y: 63, z: -35.4 }],
+      expectStatus: "rejected",
+      expectStopReason: "hazard",
+      expectMatch: /the first waypoint is not safely reachable: hazard \(pos=\(17\.48,63\.00,-35\.40\) hazard lava at \(18,63,-36\)\)/,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [...row.waypoints],
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
       await adapter.shutdown();
     });
   }

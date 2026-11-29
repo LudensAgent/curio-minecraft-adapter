@@ -982,11 +982,12 @@ test("INC-064: move_step stop=hazard always reports exact hazard block and coord
       blocks: [
         block("netherrack", { x: 17, y: 62, z: -36 }),
         block("netherrack", { x: 18, y: 62, z: -36 }),
-        block("fire", { x: 18, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 18, y: 62, z: -37 }),
+        block("fire", { x: 18, y: 63, z: -37 }, { boundingBox: "empty", diggable: false }),
         block("netherrack", { x: 17, y: 59, z: -37 }),
       ],
       expectStopReason: "hazard",
-      expectMatch: /stop=hazard; .*hazard fire at \(18,63,-36\)/,
+      expectMatch: /stop=hazard; .*hazard fire at \(18,63,-37\)/,
       forbidMatch: /stop=edge/,
     },
     {
@@ -1100,6 +1101,139 @@ test("INC-064: move_step stop=hazard always reports exact hazard block and coord
       assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
       assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
       assert.doesNotMatch(result.summary, row.forbidMatch, `${row.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});
+
+test("INC-065: move_step allows escaping already-occupied fire/magma_block onto safe ground while still blocking new or deeper hazards", async (t) => {
+  const cases = [
+    {
+      label: "standing in fire at (17.48,63,-35.40) escapes W onto safe netherrack",
+      position: { x: 17.48, y: 63, z: -35.4 },
+      direction: "W" as const,
+      distance: 1,
+      blocks: [
+        block("netherrack", { x: 17, y: 62, z: -36 }),
+        block("fire", { x: 17, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 16, y: 62, z: -36 }),
+        block("air", { x: 16, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 16, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 15, y: 62, z: -36 }),
+        block("air", { x: 15, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 15, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectMatch: /move_step W requested 1\.00/,
+    },
+    {
+      label: "standing on magma_block near west edge escapes E onto safe netherrack",
+      position: { x: 17.2, y: 63, z: -35.5 },
+      direction: "E" as const,
+      distance: 1,
+      blocks: [
+        block("magma_block", { x: 17, y: 62, z: -36 }),
+        block("air", { x: 17, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 18, y: 62, z: -36 }),
+        block("air", { x: 18, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 19, y: 62, z: -36 }),
+        block("air", { x: 19, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 19, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectMatch: /move_step E requested 1\.00/,
+    },
+    {
+      label: "standing in fire still stops before stepping into adjacent lava",
+      position: { x: 17.48, y: 63, z: -35.4 },
+      direction: "E" as const,
+      distance: 1,
+      blocks: [
+        block("netherrack", { x: 17, y: 62, z: -36 }),
+        block("fire", { x: 17, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 18, y: 62, z: -36 }),
+        block("lava", { x: 18, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "failed",
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard lava at \(18,63,-36\)/,
+    },
+    {
+      label: "grazing east rim of fire still stops when stepping deeper W into fire",
+      position: { x: 17.93, y: 63, z: -35.45 },
+      direction: "W" as const,
+      distance: 1,
+      blocks: [
+        block("netherrack", { x: 17, y: 62, z: -36 }),
+        block("fire", { x: 17, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 18, y: 62, z: -36 }),
+        block("air", { x: 18, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "failed",
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard fire at \(17,63,-36\)/,
+    },
+    {
+      label: "standing on magma_block still stops before stepping onto another magma_block",
+      position: { x: 17.2, y: 63, z: -35.5 },
+      direction: "E" as const,
+      distance: 1,
+      blocks: [
+        block("magma_block", { x: 17, y: 62, z: -36 }),
+        block("air", { x: 17, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("magma_block", { x: 18, y: 62, z: -36 }),
+        block("air", { x: 18, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "failed",
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard magma_block at \(18,62,-36\)/,
+    },
+    {
+      label: "standing on magma_block still stops on short step staying inside magma_block",
+      position: { x: 17.2, y: 63, z: -35.5 },
+      direction: "E" as const,
+      distance: 0.4,
+      blocks: [
+        block("magma_block", { x: 17, y: 62, z: -36 }),
+        block("air", { x: 17, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 17, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 18, y: 62, z: -36 }),
+        block("air", { x: 18, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 18, y: 64, z: -36 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStatus: "failed",
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard magma_block at \(17,62,-36\)/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.position,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.moveStep({
+        direction: row.direction,
+        distance: row.distance,
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
       await adapter.shutdown();
     });
   }

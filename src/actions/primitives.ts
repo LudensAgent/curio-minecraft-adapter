@@ -969,10 +969,18 @@ export async function executeMoveStep(
       }
       let problem = terrain.problem;
       let overhangHazardDetail: string | null = null;
-      if (problem === "edge" && grounded && ahead.x === feet.x && ahead.z === feet.z) {
-        const overhang = groundedOverhangExit(bot, current, feet, vector.x, vector.z, remainingStep, true, allowStepUp);
-        problem = overhang.problem;
-        overhangHazardDetail = overhang.hazardDetail;
+      if (grounded && ahead.x === feet.x && ahead.z === feet.z) {
+        if (problem === "edge") {
+          const overhang = groundedOverhangExit(bot, current, feet, vector.x, vector.z, remainingStep, true, allowStepUp);
+          problem = overhang.problem;
+          overhangHazardDetail = overhang.hazardDetail;
+        } else if (isCurrentHazardSurface(terrain, feet)) {
+          const exit = hazardSurfaceExit(
+            bot, current, feet, vector.x, vector.z, remainingStep, true, allowStepUp, hazardDetailOf(terrain)
+          );
+          problem = exit.problem;
+          overhangHazardDetail = exit.hazardDetail;
+        }
       }
       if (progress - lastProgress >= 0.02) {
         lastProgressAt = execution.now();
@@ -1465,6 +1473,26 @@ function movementObstruction(
           const [zEnter, zExit] = overlapTimes(from.z, to.z, z + minZ, z + maxZ);
           const entry = Math.max(0, xEnter, zEnter);
           if (entry >= Math.min(1, xExit, zExit)) continue;
+          if (hazard && (from.x !== to.x || from.z !== to.z)) {
+            const fromArea =
+              Math.max(0, Math.min(from.x + PLAYER_HALF_WIDTH, x + maxX) - Math.max(from.x - PLAYER_HALF_WIDTH, x + minX)) *
+              Math.max(0, Math.min(from.z + PLAYER_HALF_WIDTH, z + maxZ) - Math.max(from.z - PLAYER_HALF_WIDTH, z + minZ));
+            if (fromArea > MOVEMENT_EPSILON) {
+              const toArea =
+                Math.max(0, Math.min(to.x + PLAYER_HALF_WIDTH, x + maxX) - Math.max(to.x - PLAYER_HALF_WIDTH, x + minX)) *
+                Math.max(0, Math.min(to.z + PLAYER_HALF_WIDTH, z + maxZ) - Math.max(to.z - PLAYER_HALF_WIDTH, z + minZ));
+              const centerX = x + (minX + maxX) / 2;
+              const centerZ = z + (minZ + maxZ) / 2;
+              const fromDistSq = (from.x - centerX) ** 2 + (from.z - centerZ) ** 2;
+              const toDistSq = (to.x - centerX) ** 2 + (to.z - centerZ) ** 2;
+              if (
+                toArea <= fromArea + MOVEMENT_EPSILON &&
+                (toArea < fromArea - MOVEMENT_EPSILON || toDistSq > fromDistSq + MOVEMENT_EPSILON)
+              ) {
+                continue;
+              }
+            }
+          }
           const distance = Math.hypot(
             Math.max(x + minX - from.x, 0, from.x - x - maxX),
             Math.max(z + minZ - from.z, 0, from.z - z - maxZ)
@@ -1871,6 +1899,55 @@ function cellExitDistance(
   return Math.min(tx, tz);
 }
 
+function isCurrentHazardSurface(
+  terrain: ReturnType<typeof stepTerrain>,
+  feet: MinecraftBlockPosition
+): boolean {
+  return (
+    terrain.problem === "hazard" &&
+    terrain.obstruction === null &&
+    terrain.hazardSurface !== null &&
+    terrain.hazardSurface.position.x === feet.x &&
+    terrain.hazardSurface.position.z === feet.z
+  );
+}
+
+/**
+ * When the grounded body is already standing on a hazard surface block
+ * (such as magma_block or campfire) and the short lookahead stays inside
+ * the current cell, probes the cell exit so stepping off the hazard onto
+ * safe ground succeeds while staying on or entering another hazard still stops.
+ */
+function hazardSurfaceExit(
+  bot: MinecraftActionBotView,
+  position: Point3D,
+  feet: MinecraftBlockPosition,
+  ux: number,
+  uz: number,
+  remainingDistance: number,
+  allowStepDown: boolean,
+  allowStepUp: boolean,
+  currentHazardDetail: string | null
+): { readonly problem: string | null; readonly hazardDetail: string | null } {
+  const tExit = cellExitDistance(position, feet.x, feet.z, ux, uz);
+  if (!(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance)) {
+    return { problem: "hazard", hazardDetail: currentHazardDetail };
+  }
+  const exit = {
+    x: position.x + ux * (tExit + 0.05),
+    y: position.y,
+    z: position.z + uz * (tExit + 0.05),
+  };
+  if (readBlock(bot, movementCell(exit)).status !== "observed") {
+    return { problem: "terrain_unknown", hazardDetail: null };
+  }
+  const exitTerrain = stepTerrain(bot, position, exit, allowStepDown, allowStepUp);
+  return {
+    problem: exitTerrain.problem,
+    hazardDetail: exitTerrain.problem === "hazard" ? hazardDetailOf(exitTerrain) : null,
+  };
+}
+
 /**
  * Evaluates whether a grounded body whose center sits inside an unsupported
  * `feet` cell (supported by an adjacent ledge via its 0.6-wide hitbox) can
@@ -1879,7 +1956,8 @@ function cellExitDistance(
  * Requires `tExit <= 1.0`, `tExit < remainingDistance`, solid hitbox support
  * at both trisection points (`tExit / 3` and `2 * tExit / 3`, spacing <= 0.333
  * < 0.6 hitbox width), and a verified safe `exitCell` across the boundary.
- * Returns `null` when safe, or the factual stop reason otherwise.
+ * Returns `{ problem: null, hazardDetail: null }` when safe, or the factual
+ * stop reason and optional hazard detail otherwise.
  */
 function groundedOverhangExit(
   bot: MinecraftActionBotView,
@@ -1983,8 +2061,6 @@ function walkSafetyProblem(
   const ahead = movementCell(probe);
   const feetRead = readBlock(bot, feet);
   if (feetRead.status !== "observed") return "terrain_unknown";
-  const feetName = blockNameOf(feetRead.block);
-  if (feetName !== null && HAZARD_BLOCKS.has(feetName)) return "hazard";
   if (readBlock(bot, ahead).status !== "observed") return "terrain_unknown";
 
   const canSettleFromJump = allowStepUp && isRecord(bot.entity) && bot.entity.onGround === false &&
@@ -1994,6 +2070,17 @@ function walkSafetyProblem(
   const ceilingGraze = jumpSettleY !== undefined && terrain.problem === "blocked" &&
     terrain.obstruction?.problem === "blocked" &&
     terrain.obstruction.bottom >= jumpSettleY + PLAYER_HEIGHT - MOVEMENT_EPSILON;
+  if (
+    isCurrentHazardSurface(terrain, feet) &&
+    ahead.x === feet.x &&
+    ahead.z === feet.z &&
+    isRecord(bot.entity) &&
+    bot.entity.onGround === true
+  ) {
+    return hazardSurfaceExit(
+      bot, position, feet, ux, uz, remainingDistance, allowStepDown || canSettleFromJump, allowStepUp, null
+    ).problem;
+  }
   if (!ceilingGraze && (terrain.problem !== "edge" || terrain.obstruction !== null)) return terrain.problem;
   if (jumpSettleY !== undefined) {
     // The settled body can clear a ceiling that overlaps only at the apex.
@@ -3093,10 +3180,6 @@ function hazardStopNote(
 ): string {
   const posStr = `pos=(${position.x.toFixed(2)},${position.y.toFixed(2)},${position.z.toFixed(2)})`;
   const feet = movementCell(position);
-  const feetName = blockNameAt(bot, feet);
-  if (feetName !== null && HAZARD_BLOCKS.has(feetName)) {
-    return ` (${posStr} standing in hazard ${feetName} at (${cellKey(feet)}))`;
-  }
   const clampedLookahead = Math.min(0.7, remainingDistance, lookahead);
   const probe = { x: position.x + ux * clampedLookahead, y: position.y, z: position.z + uz * clampedLookahead };
   const ahead = movementCell(probe);
@@ -3118,9 +3201,26 @@ function hazardStopNote(
     allowStepUp,
     departingFloor
   );
+  const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
+  if (isCurrentHazardSurface(probed, feet) && grounded && ahead.x === feet.x && ahead.z === feet.z) {
+    const exitDetail = hazardSurfaceExit(
+      bot, position, feet, ux, uz, remainingDistance, effectiveStepDown, allowStepUp, hazardDetailOf(probed)
+    ).hazardDetail;
+    if (exitDetail !== null) {
+      return ` (${posStr} ${exitDetail})`;
+    }
+  }
   const probedDetail = hazardDetailOf(probed);
   if (probedDetail !== null) {
     return ` (${posStr} ${probedDetail})`;
+  }
+  if (probed.problem === "edge" && grounded && ahead.x === feet.x && ahead.z === feet.z) {
+    const overhangDetail = groundedOverhangExit(
+      bot, position, feet, ux, uz, remainingDistance, effectiveStepDown, allowStepUp
+    ).hazardDetail;
+    if (overhangDetail !== null) {
+      return ` (${posStr} ${overhangDetail})`;
+    }
   }
   if (jumpSettleY !== undefined) {
     const settled = stepTerrain(
@@ -3136,6 +3236,10 @@ function hazardStopNote(
     if (settledDetail !== null) {
       return ` (${posStr} ${settledDetail})`;
     }
+  }
+  const feetName = blockNameAt(bot, feet);
+  if (feetName !== null && HAZARD_BLOCKS.has(feetName)) {
+    return ` (${posStr} standing in hazard ${feetName} at (${cellKey(feet)}))`;
   }
   // Defensive fallback if walkSafetyProblem reports hazard through an auxiliary probe without a matching cell.
   return ` (${posStr} target=(${fallbackTarget.x.toFixed(2)},${fallbackTarget.y.toFixed(2)},${fallbackTarget.z.toFixed(2)}))`;
