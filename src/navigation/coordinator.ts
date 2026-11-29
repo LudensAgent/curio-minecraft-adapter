@@ -183,6 +183,16 @@ function truncateDetail(detail: string): string {
     : `${detail.slice(0, MAX_STOP_DETAIL_CHARS - 3)}...`;
 }
 
+function appendStopDetail(state: RunState, detail: string): void {
+  const existing = state.lastStopDetail;
+  if (existing === null || existing.length === 0) {
+    state.lastStopDetail = truncateDetail(detail);
+    return;
+  }
+  if (existing.includes(detail)) return;
+  state.lastStopDetail = truncateDetail(`${existing}; ${detail}`);
+}
+
 function withMissingEditAuthorizationHint(detail: string): string {
   const message = MISSING_SUPPORT_DETAIL.test(detail) ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT;
   const hints = [DIG_AUTHORIZATION_HINT, BRIDGE_AUTHORIZATION_HINT];
@@ -2916,9 +2926,55 @@ export function createMinecraftNavigation(
     startFeet?: MinecraftNavigationVec3,
     reportUnobserved = false,
     targetKind: "feet" | "cell" = "cell",
-    requireComplete = false
+    requireComplete = false,
+    centered = false
   ): string | null {
-    return observeStandingTarget(targetPosition, targetKind, startFeet)?.diagnose(reportUnobserved, requireComplete) ?? null;
+    return observeStandingTarget(targetPosition, targetKind, startFeet)?.diagnose(
+      reportUnobserved,
+      requireComplete,
+      centered
+    ) ?? null;
+  }
+
+  function diagnoseTravelTargetFailure(
+    state: RunState,
+    intent: FrozenTravelIntent,
+    feet: MinecraftNavigationVec3,
+    reportUnobserved: boolean
+  ): string | null {
+    if (intent.target.kind === "reach-block") {
+      return diagnoseReachBlockTarget(intent, feet, false);
+    }
+    const near = intent.arrival.kind === "near" ? intent.arrival : null;
+    const suppressNearCenterBlocker =
+      near !== null &&
+      (state.anchoredNearTargetTried ||
+        (near.radius > 2.5 && distance3d(feet, intent.target.position) > near.radius + 4));
+    const cellAlignedFeet =
+      near !== null &&
+      intent.target.kind === "feet" &&
+      near.radius >= FEET_CELL_ALIGNMENT_RADIUS &&
+      Number.isInteger(intent.target.position.x) &&
+      Number.isInteger(intent.target.position.z);
+    const diag = diagnoseStandingTargetCell(
+      intent.target.position,
+      feet,
+      reportUnobserved,
+      intent.target.kind,
+      false,
+      cellAlignedFeet
+    );
+    if (diag === null) return null;
+    if (
+      suppressNearCenterBlocker &&
+      (diag.startsWith("TARGET_OCCUPIED:") ||
+        diag.startsWith("TARGET_NO_SUPPORT:") ||
+        diag.startsWith("TARGET_HEADROOM_BLOCKED:") ||
+        diag.startsWith("TARGET_FEET_WALL_OVERLAP:"))
+    ) {
+      return null;
+    }
+    return diag;
   }
 
   function resolveStandableNearTarget(
@@ -3596,9 +3652,11 @@ export function createMinecraftNavigation(
           if (part.length > 0) details.push(part);
         }
       }
-    } else if (
+    }
+    if (
       search?.status === "BUDGET_EXHAUSTED" &&
-      Math.abs(target.y - endpoint.y) <= 4
+      Math.abs(target.y - endpoint.y) <= 4 &&
+      (stopReason === "maxSearchEdges" || (stopReason === "search_budget" && targetDiag === null))
     ) {
       const blocked = selectBlockedBoundary(search, feet);
       if (
@@ -4003,15 +4061,7 @@ export function createMinecraftNavigation(
         const searchField = exhaustedSearchField(state.limits, state.used);
         if (searchField !== null) {
           if (intent.kind === "travel") {
-            const targetDiag =
-              intent.target.kind === "feet" || intent.target.kind === "cell"
-                ? diagnoseStandingTargetCell(
-                    intent.target.position,
-                    feet,
-                    true,
-                    intent.target.kind
-                  )
-                : diagnoseReachBlockTarget(intent, feet, false);
+            const targetDiag = diagnoseTravelTargetFailure(state, intent, feet, true);
             state.lastStopDetail = travelSearchBudgetDetail(
               searchField, state.lastSearch, feet, intent.target.position, targetDiag
             );
@@ -4433,10 +4483,7 @@ export function createMinecraftNavigation(
               intent.kind === "travel"
             ) {
               const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
-              const targetDiag =
-                intent.target.kind === "feet" || intent.target.kind === "cell"
-                  ? diagnoseStandingTargetCell(intent.target.position, feet, budgetExhausted, intent.target.kind)
-                  : diagnoseReachBlockTarget(intent, feet, false);
+              const targetDiag = diagnoseTravelTargetFailure(state, intent, feet, budgetExhausted);
               if (budgetExhausted) {
                 state.lastStopDetail = travelSearchBudgetDetail(
                   failure.reason, search, feet, intent.target.position, targetDiag
@@ -4720,14 +4767,22 @@ export function createMinecraftNavigation(
           intent.kind === "travel" &&
           (intent.target.kind === "feet" || intent.target.kind === "cell")
         ) {
+          const stopFeet = execution.measure?.feet ?? feet;
+          const exactPointRequired =
+            intent.arrival.kind === "exact" ||
+            (intent.arrival.kind === "near" && intent.arrival.radius < FEET_CELL_ALIGNMENT_RADIUS);
           const targetDiag = diagnoseStandingTargetCell(
             intent.target.position,
-            execution.measure?.feet ?? feet,
+            stopFeet,
             false,
             intent.target.kind
           );
-          if (targetDiag !== null) {
-            state.lastStopDetail = truncateDetail(targetDiag);
+          const diagApplies =
+            targetDiag !== null &&
+            (targetDiag.startsWith("START_HEADROOM_BLOCKED:") ||
+              (exactPointRequired && distance3d(stopFeet, intent.target.position) <= 2.5));
+          if (diagApplies) {
+            appendStopDetail(state, targetDiag);
           }
         }
         throw new NavigationStop("blocked", execution.stopReason);

@@ -2298,3 +2298,37 @@ test("walk_waypoints parallel ledge step-down allows bounded hitbox-supported de
     });
   }
 });
+
+test("INC-041: mid-walk stop=edge includes stopping position, ahead cell, and observed support evidence", async () => {
+  const blocks = [
+    block("stone", { x: 0, y: 63, z: 0 }),
+    block("stone", { x: 1, y: 63, z: 0 }),
+    block("air", { x: 2, y: 63, z: 0 }),
+    block("air", { x: 2, y: 62, z: 0 }),
+    block("air", { x: 2, y: 61, z: 0 }),
+    block("air", { x: 0, y: 64, z: 0 }),
+    block("air", { x: 1, y: 64, z: 0 }),
+    block("air", { x: 2, y: 64, z: 0 }),
+    block("air", { x: 0, y: 65, z: 0 }),
+    block("air", { x: 1, y: 65, z: 0 }),
+    block("air", { x: 2, y: 65, z: 0 }),
+  ];
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blocks,
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  bot.moveSpeed = 0.2;
+  const result = await walkContinuation(adapter.actions, {
+    waypoints: [
+      { x: 1.5, y: 64, z: 0.5 },
+      { x: 2.5, y: 64, z: 0.5 },
+    ],
+    allowStepDown: false,
+    maxDurationMs: 2_500,
+  });
+  assert.equal(result.stopReason, "edge", result.summary);
+  assert.match(result.summary, /stop=edge \(pos=\([^)]+\) ahead \(2,64,0\) support=air\)/, result.summary);
+  await adapter.shutdown();
+});

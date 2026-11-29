@@ -2169,6 +2169,33 @@ export async function executeWalkWaypoints(
     start, firstWaypoint, start, preflightLookahead, firstIsStepDown || nextIsStepDown,
     allowStepUp && firstWaypoint.y > start.y + MOVEMENT_EPSILON
   );
+  function edgeStopNote(
+    position: { readonly x: number; readonly y: number; readonly z: number },
+    dirX: number,
+    dirZ: number,
+    lookahead: number,
+    includePos = false
+  ): string {
+    const feet = movementCell(position);
+    const ahead = {
+      x: Math.floor(position.x + dirX * lookahead),
+      y: feet.y,
+      z: Math.floor(position.z + dirZ * lookahead),
+    };
+    const supportY = Math.floor(position.y - MOVEMENT_EPSILON);
+    const supportRead = readBlock(bot, { ...ahead, y: supportY });
+    const supportName = supportRead.status === "observed" ? blockNameOf(supportRead.block) : null;
+    const feetSupport = readBlock(bot, { ...feet, y: supportY });
+    const ledge = feetSupport.status === "observed" && !isSolid(feetSupport.block)
+      ? findHitboxSupport(bot, position.x, position.y, position.z)
+      : null;
+    const posPart = includePos
+      ? `pos=(${position.x.toFixed(2)},${position.y.toFixed(2)},${position.z.toFixed(2)}) `
+      : "";
+    const perchedPart = ledge ? `; perched on solid (${cellKey(ledge)})` : "";
+    return ` (${posPart}ahead (${cellKey(ahead)}) support=${supportName ?? supportRead.status}${perchedPart})`;
+  }
+
   const preflightProblem = preflight.problem;
   if (preflightProblem !== null) {
     const feet = movementCell(start);
@@ -2179,23 +2206,9 @@ export async function executeWalkWaypoints(
     const waterNote = inWater
       ? '; body is in water (land movement requires dry footing — use move.swim with mode "surface", "water_point", or "dry_shore")'
       : "";
-    let edgeNote = "";
-    if (preflightProblem === "edge") {
-      const ahead = {
-        x: Math.floor(start.x + ux * preflightLookahead),
-        y: feet.y,
-        z: Math.floor(start.z + uz * preflightLookahead),
-      };
-      const supportY = Math.floor(start.y - MOVEMENT_EPSILON);
-      const supportRead = readBlock(bot, { ...ahead, y: supportY });
-      const supportName = supportRead.status === "observed" ? blockNameOf(supportRead.block) : null;
-      const feetSupport = readBlock(bot, { ...feet, y: supportY });
-      const ledge = feetSupport.status === "observed" && !isSolid(feetSupport.block)
-        ? findHitboxSupport(bot, start.x, start.y, start.z)
-        : null;
-      const perchedPart = ledge ? `; perched on solid (${cellKey(ledge)})` : "";
-      edgeNote = ` (ahead (${cellKey(ahead)}) support=${supportName ?? supportRead.status}${perchedPart})`;
-    }
+    const edgeNote = preflightProblem === "edge"
+      ? edgeStopNote(start, ux, uz, preflightLookahead)
+      : "";
     reject(
       preflightProblem,
       `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}${edgeNote}`
@@ -2251,6 +2264,7 @@ export async function executeWalkWaypoints(
   let segmentStart: { x: number; y: number; z: number } = { ...start };
   const reachedAt: { x: number; y: number; z: number }[] = [];
   let stopReason: string | null = null;
+  let edgeStopDetail = "";
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
@@ -2628,6 +2642,9 @@ export async function executeWalkWaypoints(
       );
       if (safety !== null) {
         stopReason = safety;
+        if (safety === "edge") {
+          edgeStopDetail = edgeStopNote(current, ux, uz, stepLookahead, true);
+        }
         if (safety === "edge" || safety === "hazard") {
           holdForward(false);
           holdJump(false);
@@ -2910,7 +2927,7 @@ export async function executeWalkWaypoints(
       reached,
       total: waypoints.length,
     }),
-    summary: `walk_waypoints ${reached}/${waypoints.length} reached; travelled=${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}${blockedDetail}${waterStopHint(bot, end)}` : ""}`,
+    summary: `walk_waypoints ${reached}/${waypoints.length} reached; travelled=${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}${blockedDetail}${edgeStopDetail}${waterStopHint(bot, end)}` : ""}`,
   });
 }
 

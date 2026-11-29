@@ -5186,3 +5186,155 @@ test("INC-011: explore pendingFrontier uses 0.45 radius, recovers from 0-transit
     assert.match(res.summary, /search returned FOUND with 0 transitions.*along=0\/4/, res.summary);
   }
 });
+
+test("INC-041: mid-route execution stops preserve walk_waypoints detail and near search_budget surfaces local obstacle instead of unrelated center target", async (t) => {
+  const execCases = [
+    {
+      label: "near radius=3 integer feet bordering cobblestone preserves walk_waypoints stop=edge instead of false TARGET_FEET_WALL_OVERLAP",
+      start: { x: 83.68, y: 67, z: -238.7 },
+      target: { kind: "feet" as const, position: { x: 77, y: 67, z: -245 } },
+      arrival: { kind: "near" as const, radius: 3 },
+      solid: (x: number, y: number, z: number) =>
+        y === 66 || (x === 77 && y === 67 && z === -246),
+      expectMatch: /walk_waypoints 2\/14 reached; travelled=2\.44; stop=edge/,
+      expectNoMatch: /TARGET_FEET_WALL_OVERLAP/,
+    },
+    {
+      label: "near radius=2 mid-route stop 6m away preserves local walk_waypoints instead of distant TARGET_NO_SUPPORT",
+      start: { x: 86.02, y: 68, z: -250.78 },
+      target: { kind: "feet" as const, position: { x: 91, y: 69, z: -248 } },
+      arrival: { kind: "near" as const, radius: 2, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 67 && !(x === 91 && z === -248),
+      expectMatch: /walk_waypoints 2\/14 reached; travelled=2\.44; stop=edge/,
+      expectNoMatch: /TARGET_NO_SUPPORT/,
+    },
+    {
+      label: "exact target within 2.5m preserves walk_waypoints stop and appends TARGET_OCCUPIED",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { kind: "cell" as const, position: { x: 2, y: 64, z: 0 } },
+      arrival: { kind: "exact" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 63 || (x === 2 && y === 64 && z === 0),
+      expectMatch: /walk_waypoints 2\/14 reached; travelled=2\.44; stop=edge \(pos=.*\); TARGET_OCCUPIED: target cell \(2,64,0\)/,
+      expectNoMatch: null,
+      withEditAuth: true,
+    },
+    {
+      label: "exact target within 2.5m preserves full walk_waypoints stop when summary already contains TARGET_OCCUPIED",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { kind: "cell" as const, position: { x: 2, y: 64, z: 0 } },
+      arrival: { kind: "exact" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 63 || (x === 2 && y === 64 && z === 0),
+      summary:
+        "walk_waypoints 2/14 reached; travelled=2.44; stop=edge; TARGET_OCCUPIED: target cell (2,64,0) is occupied by stone; to stand on top of (2,64,0), target (2,65,0)",
+      expectMatch:
+        /detail=walk_waypoints 2\/14 reached; travelled=2\.44; stop=edge; TARGET_OCCUPIED: target cell \(2,64,0\) is occupied by stone; to stand on top of \(2,64,0\), target \(2,65,0\)$/,
+      expectNoMatch: null,
+      withEditAuth: true,
+    },
+    {
+      label: "climbing under low start ceiling preserves walk_waypoints stop and appends START_HEADROOM_BLOCKED",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { kind: "cell" as const, position: { x: 8, y: 66, z: 0 } },
+      arrival: { kind: "near" as const, radius: 3 },
+      solid: (x: number, y: number, z: number) =>
+        y === 63 || (x === 0 && y === 66 && z === 0) || (x === 8 && y === 65 && z === 0),
+      expectMatch: /walk_waypoints 2\/14 reached; travelled=2\.44; stop=edge \(pos=.*\); START_HEADROOM_BLOCKED: \(0,66,0\)/,
+      expectNoMatch: null,
+    },
+  ] as const;
+
+  for (const row of execCases) {
+    await t.test(row.label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body, target }) => walkRoute(body.feet, 2, target));
+      const baseBody = createFakeBody({ position: row.start, solid: row.solid });
+      const body: typeof baseBody = {
+        ...baseBody,
+        actions: {
+          ...baseBody.actions,
+          walkWaypoints: async () =>
+            Object.freeze({
+              ...receipt("failed", "edge", "walk_waypoints", { reached: 2, total: 14 }),
+              summary:
+                "summary" in row
+                  ? row.summary
+                  : "walk_waypoints 2/14 reached; travelled=2.44; stop=edge (pos=(83.72,67.00,-238.70) ahead (82,67,-238) support=air)",
+            }),
+        },
+      };
+      const res = await navigationFor(body, spatial).travelTo({
+        delegationId: `inc-041-exec-${row.label.slice(0, 12)}`,
+        target: row.target,
+        arrival: row.arrival,
+        budget: { maxReplans: 2 },
+        ...("withEditAuth" in row && row.withEditAuth
+          ? { editAuthorization: { dig: true, maxEdits: 1, tool: { item: "iron_pickaxe" } } }
+          : {}),
+      });
+      assert.equal(res.status, "BLOCKED", res.summary);
+      assert.match(res.summary, row.expectMatch, res.summary);
+      if (row.expectNoMatch !== null) {
+        assert.doesNotMatch(res.summary, row.expectNoMatch, res.summary);
+      }
+    });
+  }
+
+  const budgetCases = [
+    {
+      label: "near horizontal radius=2.5 with standable anchor suppresses center TARGET_OCCUPIED and surfaces local A* fence blocker",
+      start: { x: 85.48, y: 67, z: -236.26 },
+      target: { kind: "feet" as const, position: { x: 88, y: 67, z: -237 } },
+      arrival: { kind: "near" as const, radius: 2.5, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 66 || (x === 88 && y === 67 && z === -237),
+      boundaries: [
+        Object.freeze({
+          status: "BLOCKED" as const,
+          from: { x: 85.48, y: 67, z: -236.26 },
+          to: { x: 86.48, y: 67, z: -236.26 },
+          reason: "collision with acacia_fence at (86, 68, -237)",
+        }),
+      ],
+      expectMatch: /BLOCKED: collision with acacia_fence at \(86, 68, -237\)/,
+      expectNoMatch: /TARGET_OCCUPIED:/,
+    },
+    {
+      label: "distant near radius=8 suppresses center TARGET_HEADROOM_BLOCKED and surfaces SEARCH_HORIZON",
+      start: { x: 82.48, y: 67, z: -286.78 },
+      target: { kind: "feet" as const, position: { x: 79, y: 65, z: -243 } },
+      arrival: { kind: "near" as const, radius: 8, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 64 || (x === 79 && y === 66 && z === -243),
+      boundaries: [],
+      expectMatch: /SEARCH_HORIZON: search exhausted search_budget/,
+      expectNoMatch: /TARGET_HEADROOM_BLOCKED:/,
+    },
+  ] as const;
+
+  for (const row of budgetCases) {
+    await t.test(row.label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() =>
+        Object.freeze({
+          ...searchStatus("BUDGET_EXHAUSTED"),
+          reason: "search stopped within its original cancellation or work budget",
+          boundaries: Object.freeze([...row.boundaries]),
+        })
+      );
+      const body = createFakeBody({ position: row.start, solid: row.solid });
+      const res = await navigationFor(body, spatial).travelTo({
+        delegationId: `inc-041-budget-${row.label.slice(0, 12)}`,
+        target: row.target,
+        arrival: row.arrival,
+        budget: { maxSearchRuns: 6 },
+      });
+      assert.equal(res.status, "BUDGET_EXHAUSTED", res.summary);
+      assert.equal(res.stopReason, "search_budget", res.summary);
+      assert.match(res.summary, row.expectMatch, res.summary);
+      assert.doesNotMatch(res.summary, row.expectNoMatch, res.summary);
+    });
+  }
+});
