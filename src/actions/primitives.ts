@@ -891,6 +891,7 @@ export async function executeMoveStep(
   let stopReason: string | null = null;
   let stopFacts: MinecraftMoveStopFacts | null = null;
   let stopObstruction: MovementObstruction | null = null;
+  let stopHazardDetail: string | null = null;
   let stoppedAtGap = false;
   let cornerBlockerHint = "";
   let forwardHeld = false;
@@ -967,8 +968,11 @@ export async function executeMoveStep(
         jumpAirborne = !grounded;
       }
       let problem = terrain.problem;
+      let overhangHazardDetail: string | null = null;
       if (problem === "edge" && grounded && ahead.x === feet.x && ahead.z === feet.z) {
-        problem = groundedOverhangExitProblem(bot, current, feet, vector.x, vector.z, remainingStep, true, allowStepUp);
+        const overhang = groundedOverhangExit(bot, current, feet, vector.x, vector.z, remainingStep, true, allowStepUp);
+        problem = overhang.problem;
+        overhangHazardDetail = overhang.hazardDetail;
       }
       if (progress - lastProgress >= 0.02) {
         lastProgressAt = execution.now();
@@ -1035,6 +1039,9 @@ export async function executeMoveStep(
           const lateralObstruction = movementObstruction(bot, current, { ...current, [lateralAxis]: alignment.to });
           if (!stalled && grounded && lateralObstruction === null &&
             findHitboxSupport(bot, current.x, current.y, current.z)) continue;
+          if (lateralObstruction?.problem === "hazard") {
+            stopHazardDetail = `hazard ${lateralObstruction.name} at (${cellKey(lateralObstruction.cell)})`;
+          }
           problem = lateralObstruction?.problem ?? "blocked";
         }
       }
@@ -1069,6 +1076,9 @@ export async function executeMoveStep(
       if (problem !== null || stalled) {
         stopFacts = moveStopFacts(bot, current, feet, ahead);
         stopObstruction = terrain.obstruction;
+        if (problem === "hazard" && stopHazardDetail === null) {
+          stopHazardDetail = overhangHazardDetail ?? hazardDetailOf(terrain);
+        }
         stoppedAtGap = terrain.gapJump && !allowStepUp;
         stopReason = problem ?? "blocked";
         break;
@@ -1225,6 +1235,7 @@ export async function executeMoveStep(
             ...(aboveHead === null ? [] : [`ahead_head(${stopFacts.ahead.x},${stopFacts.ahead.y + 1},${stopFacts.ahead.z})=${aboveHead}`]),
             `support(${cellKey(stopFacts.support)})=${stopFacts.supportBlock ?? stopFacts.supportStatus}`,
             ...(stopFacts.drop === undefined ? [] : [`drop=${stopFacts.drop}`]),
+            ...(stopReason === "hazard" && stopHazardDetail !== null ? [stopHazardDetail] : []),
           ];
           const edgeHint =
             stopReason === "edge"
@@ -1870,7 +1881,7 @@ function cellExitDistance(
  * < 0.6 hitbox width), and a verified safe `exitCell` across the boundary.
  * Returns `null` when safe, or the factual stop reason otherwise.
  */
-function groundedOverhangExitProblem(
+function groundedOverhangExit(
   bot: MinecraftActionBotView,
   position: { readonly x: number; readonly y: number; readonly z: number },
   feet: { readonly x: number; readonly y: number; readonly z: number },
@@ -1879,7 +1890,7 @@ function groundedOverhangExitProblem(
   remainingDistance: number,
   allowStepDown: boolean,
   allowStepUp: boolean
-): string | null {
+): { readonly problem: string | null; readonly hazardDetail: string | null } {
   const tExit = cellExitDistance(position, feet.x, feet.z, ux, uz);
   // Short move staying inside the current `feet` cell while remaining solidly
   // supported by an adjacent ledge via the 0.6-wide player hitbox. Require
@@ -1912,12 +1923,12 @@ function groundedOverhangExitProblem(
         position.z + uz * (remainingDistance + 0.35)
       )
     ) {
-      return null;
+      return { problem: null, hazardDetail: null };
     }
-    return "edge";
+    return { problem: "edge", hazardDetail: null };
   }
   const dismounting = maxStepDown(bot, position, allowStepDown) === MAX_FENCE_DISMOUNT_HEIGHT;
-  if (!(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance)) return "edge";
+  if (!(tExit >= 0 && tExit <= 1.0 && tExit < remainingDistance)) return { problem: "edge", hazardDetail: null };
   const supportedToExit =
     findHitboxSupport(
       bot,
@@ -1931,16 +1942,21 @@ function groundedOverhangExitProblem(
       position.y,
       position.z + uz * ((2 * tExit) / 3)
     ) !== null;
-  if (!supportedToExit && !dismounting) return "edge";
+  if (!supportedToExit && !dismounting) return { problem: "edge", hazardDetail: null };
   const exit = {
     x: position.x + ux * (tExit + 0.05),
     y: position.y,
     z: position.z + uz * (tExit + 0.05),
   };
-  if (readBlock(bot, movementCell(exit)).status !== "observed") return "terrain_unknown";
+  if (readBlock(bot, movementCell(exit)).status !== "observed") return { problem: "terrain_unknown", hazardDetail: null };
   const terrain = stepTerrain(bot, position, exit, allowStepDown, allowStepUp);
-  if (!supportedToExit && terrain.problem === null && terrain.rise >= -FEET_CELL_SURFACE_TOLERANCE) return "edge";
-  return terrain.problem;
+  if (!supportedToExit && terrain.problem === null && terrain.rise >= -FEET_CELL_SURFACE_TOLERANCE) {
+    return { problem: "edge", hazardDetail: null };
+  }
+  return {
+    problem: terrain.problem,
+    hazardDetail: terrain.problem === "hazard" ? hazardDetailOf(terrain) : null,
+  };
 }
 
 /**
@@ -1999,9 +2015,9 @@ function walkSafetyProblem(
     isRecord(bot.entity) &&
     bot.entity.onGround === true
   ) {
-    const exitProblem = groundedOverhangExitProblem(
+    const exitProblem = groundedOverhangExit(
       bot, position, feet, ux, uz, remainingDistance, allowStepDown, allowStepUp
-    );
+    ).problem;
     if (exitProblem !== "edge") return exitProblem;
     const destination = {
       x: position.x + ux * remainingDistance,

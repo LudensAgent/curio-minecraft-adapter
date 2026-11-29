@@ -973,3 +973,135 @@ test("INC-056: move_step end-support readback handles recessed farmland, ledge-d
   }
 });
 
+test("INC-064: move_step stop=hazard always reports exact hazard block and coordinates even when ahead and support are air", async (t) => {
+  const cases = [
+    {
+      label: "lateral hitbox fire beside drop reports hazard fire with exact cell",
+      position: { x: 17.95, y: 63, z: -35.49 },
+      direction: "N" as const,
+      blocks: [
+        block("netherrack", { x: 17, y: 62, z: -36 }),
+        block("netherrack", { x: 18, y: 62, z: -36 }),
+        block("fire", { x: 18, y: 63, z: -36 }, { boundingBox: "empty", diggable: false }),
+        block("netherrack", { x: 17, y: 59, z: -37 }),
+      ],
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard fire at \(18,63,-36\)/,
+      forbidMatch: /stop=edge/,
+    },
+    {
+      label: "one-block step-down onto magma_block reports hazard magma_block at lower floor cell",
+      position: { x: 0.5, y: 65, z: 0.5 },
+      direction: "E" as const,
+      blocks: [
+        block("stone", { x: 0, y: 64, z: 0 }),
+        block("magma_block", { x: 1, y: 63, z: 0 }),
+      ],
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard magma_block at \(1,63,0\)/,
+      forbidMatch: /stop=edge/,
+    },
+    {
+      label: "direct ahead fire reports hazard fire at ahead cell",
+      position: { x: 0.5, y: 65, z: 0.5 },
+      direction: "E" as const,
+      blocks: [
+        block("stone", { x: 0, y: 64, z: 0 }),
+        block("stone", { x: 1, y: 64, z: 0 }),
+        block("fire", { x: 1, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard fire at \(1,65,0\)/,
+      forbidMatch: /stop=edge/,
+    },
+    {
+      label: "grounded overhang exit onto fire reports hazard fire from exit probe",
+      position: { x: 0.25, y: 65, z: 0.85 },
+      direction: "E" as const,
+      blocks: [
+        block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 0, y: 64, z: 1 }),
+        block("air", { x: 0, y: 65, z: 1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 0, y: 66, z: 1 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 1, y: 64, z: 0 }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 66, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 1, y: 64, z: 1 }),
+        block("fire", { x: 1, y: 65, z: 1 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 66, z: 1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard fire at \(1,65,1\)/,
+      forbidMatch: /stop=edge/,
+    },
+    {
+      label: "mid-alignment lateral hazard reports exact hazard block and coordinates",
+      position: { x: 1.78, y: 65, z: 0.85 },
+      direction: "N" as const,
+      blocks: [
+        ...floor({ x: 1, z: -1 }, { x: 2, z: 1 }, 64),
+        ...[1, 2].flatMap((x) => [-1, 0, 1].flatMap((z) => [65, 66].map((y) =>
+          block("air", { x, y, z }, { boundingBox: "empty", diggable: false })))),
+        block("stone", { x: 2, y: 65, z: -1 }),
+      ],
+      onLeftControl: (bot: { setBlock: (b: ReturnType<typeof block>) => void }) => {
+        bot.setBlock(block("fire", { x: 1, y: 65, z: 1 }, { boundingBox: "empty", diggable: false }));
+      },
+      expectStopReason: "hazard",
+      expectMatch: /stop=hazard; .*hazard fire at \(1,65,1\)/,
+      forbidMatch: /stop=blocked/,
+    },
+    {
+      label: "non-hazard air drop reports stop=edge without hazard detail",
+      position: { x: 0.5, y: 65, z: 0.5 },
+      direction: "E" as const,
+      blocks: [
+        block("stone", { x: 0, y: 64, z: 0 }),
+        block("air", { x: 1, y: 66, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 63, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 62, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 61, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 1, y: 60, z: 0 }),
+      ],
+      expectStopReason: "edge",
+      expectMatch: /stop=edge;/,
+      forbidMatch: /hazard [a-z0-9_]+ at \(/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.position,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      if (row.onLeftControl !== undefined) {
+        const origSetControlState = bot.setControlState.bind(bot);
+        let injected = false;
+        bot.setControlState = (control: string, state: boolean) => {
+          origSetControlState(control, state);
+          if (!injected && control === "left" && state) {
+            injected = true;
+            row.onLeftControl(bot);
+          }
+        };
+      }
+      const result = await adapter.actions.moveStep({
+        direction: row.direction,
+        distance: 1,
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
+      assert.doesNotMatch(result.summary, row.forbidMatch, `${row.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});
+
