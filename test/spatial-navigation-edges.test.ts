@@ -542,3 +542,122 @@ test("searchRouteCandidate retains verified prefix under BUDGET_EXHAUSTED and tr
     await sh.dispose();
   }
 });
+
+test("INC-057: starting inside an observed nether_portal exits cleanly while blocking entry and re-entry", async (t) => {
+  const h = await harness();
+  try {
+    await h.observe(
+      flatWorldObservations({
+        minX: -1,
+        maxX: 4,
+        minZ: -2,
+        maxZ: 2,
+        floorY: 63,
+        airTop: 66,
+      })
+    );
+    // Two-wide nether_portal at x=1..2, z=0, y=64..65
+    await h.observe([
+      blockStateObservation({ x: 1, y: 64, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 1, y: 65, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 2, y: 64, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+      blockStateObservation({ x: 2, y: 65, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+    ]);
+
+    const cases = [
+      {
+        label: "centered inside portal (1.5,64,0.5) routes out to non-portal target (1.5,64,2.5)",
+        start: { x: 1.5, y: 64, z: 0.5 },
+        target: { x: 1.5, y: 64, z: 2.5 },
+        expectStatus: "FOUND" as const,
+      },
+      {
+        label: "off-center inside portal (1.31,64,0.5) routes out to (1.5,64,-1.5) without stalling on calibration",
+        start: { x: 1.31, y: 64, z: 0.5 },
+        target: { x: 1.5, y: 64, z: -1.5 },
+        expectStatus: "FOUND" as const,
+      },
+      {
+        label: "negative: inside portal (1.5,64,0.5) cannot walk sideways into adjacent portal cell (2.5,64,0.5)",
+        start: { x: 1.5, y: 64, z: 0.5 },
+        target: { x: 2.5, y: 64, z: 0.5 },
+        expectFound: false,
+      },
+      {
+        label: "negative: outside portal (1.5,64,1.5) cannot walk into portal cell (1.5,64,0.5)",
+        start: { x: 1.5, y: 64, z: 1.5 },
+        target: { x: 1.5, y: 64, z: 0.5 },
+        expectFound: false,
+      },
+    ];
+
+    for (const row of cases) {
+      await t.test(row.label, async () => {
+        const res = await h.memory.searchRouteCandidate({
+          dim: NAVIGATION_DIM,
+          target: row.target,
+          body: { ...NAVIGATION_BODY, feet: row.start },
+          rules: h.rules,
+          allowed: ["walk", "step", "drop"],
+          arrival: { kind: "near", radius: 0.5 },
+          calibrate: true,
+          clock: () => NAVIGATION_NOW + 10,
+        });
+        if ("expectStatus" in row && row.expectStatus === "FOUND") {
+          assert.equal(res.status, "FOUND", `${row.label}: ${res.reason}`);
+          assert.ok(res.transitions.length >= 1, "expected at least one exit transition");
+          for (const tr of res.transitions) {
+            const tx = Math.floor(tr.to.x);
+            const tz = Math.floor(tr.to.z);
+            assert.ok(!(tz === 0 && (tx === 1 || tx === 2)), `route must never step into portal cell: (${tr.to.x},${tr.to.y},${tr.to.z})`);
+          }
+          // Verify first exit transition directly via verifyRouteTransition
+          const first = res.transitions[0]!;
+          const verdict = await h.memory.verifyRouteTransition({
+            dim: NAVIGATION_DIM,
+            kind: first.kind,
+            from: first.from,
+            to: first.to,
+            body: { ...NAVIGATION_BODY, feet: row.start },
+            rules: h.rules,
+            clock: () => NAVIGATION_NOW + 10,
+          });
+          assert.equal(verdict.status, "OPEN", `${row.label}: exit verification must be OPEN`);
+        } else {
+          assert.notEqual(res.status, "FOUND", `${row.label}: must never route into a portal cell`);
+          assert.ok(
+            res.status === "UNSUPPORTED" || res.boundaries.some((b) => b.status === "UNSUPPORTED"),
+            `${row.label}: expected UNSUPPORTED status or boundary, got ${res.status}`
+          );
+        }
+      });
+    }
+
+    await t.test("negative: verifyRouteTransition rejects stepping into or staying inside a portal cell", async () => {
+      const stayInPortal = await h.memory.verifyRouteTransition({
+        dim: NAVIGATION_DIM,
+        kind: "walk",
+        from: { x: 1.31, y: 64, z: 0.5 },
+        to: { x: 1.5, y: 64, z: 0.5 },
+        body: { ...NAVIGATION_BODY, feet: { x: 1.31, y: 64, z: 0.5 } },
+        rules: h.rules,
+        clock: () => NAVIGATION_NOW + 10,
+      });
+      assert.equal(stayInPortal.status, "UNSUPPORTED");
+
+      const intoAdjacentPortal = await h.memory.verifyRouteTransition({
+        dim: NAVIGATION_DIM,
+        kind: "walk",
+        from: { x: 1.5, y: 64, z: 0.5 },
+        to: { x: 2.5, y: 64, z: 0.5 },
+        body: { ...NAVIGATION_BODY, feet: { x: 1.5, y: 64, z: 0.5 } },
+        rules: h.rules,
+        clock: () => NAVIGATION_NOW + 10,
+      });
+      assert.equal(intoAdjacentPortal.status, "UNSUPPORTED");
+    });
+  } finally {
+    await h.dispose();
+  }
+});
+

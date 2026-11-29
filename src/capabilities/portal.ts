@@ -55,6 +55,7 @@ import {
 const PORTAL_ENTRY_ACTIONS = 12;
 const PORTAL_ENTRY_BLOCK_MS = 250;
 const PORTAL_POLL_MS = 200;
+const PORTAL_EXIT_MEASURE_SETTLE_MS = 2_500;
 const PORTAL_REACH = 4;
 
 export function observePortal(
@@ -613,78 +614,121 @@ export async function traversePortal(
         }
         continue;
       }
-      last = deps.body.captureSnapshot();
-      const transition: MinecraftPortalTransition = Object.freeze({
-        fromDimension,
-        toDimension: identity.dimension,
-        fromSourceEpoch: fromEpoch,
-        toSourceEpoch: identity.sourceEpoch,
-        observedAt: last.capturedAt,
-      });
-      const position = feetOf(last);
-      const feetCell =
-        position === null
-          ? null
-          : { x: Math.floor(position.x), y: Math.floor(position.y + 0.15), z: Math.floor(position.z) };
-      const support =
-        position === null
-          ? null
-          : {
-              x: Math.floor(position.x),
-              y: Math.floor(position.y - 0.05),
-              z: Math.floor(position.z),
-            };
-      const exitRead =
-        feetCell === null || support === null
-          ? []
-          : deps.body.readBlocks([feetCell, support]).facts;
-      const exitFeet = exitRead[0]?.block ?? null;
-      const exitSupport = exitRead[1] ?? null;
-      const exitInPortal =
-        exitFeet === null
-          ? null
-          : portalKindOf(exitFeet) !== null;
-      const measured =
-        position !== null &&
-        exitRead.length === 2 &&
-        exitRead[0]?.status === "observed" &&
-        exitSupport !== null &&
-        exitSupport.status === "observed" &&
-        isSupportBlock(exitSupport);
-      if (!measured) {
-        diagnostics.push("the exit position or support could not be measured after the transition");
-        await ingestExit(last);
-        return finish(
-          "partial",
-          "exit_not_measured",
-          "the dimension changed but the new feet/support could not be read back",
-          {
+      // Dimension transition observed (packet_respawn). Destination chunks and
+      // settled exit coordinates frequently arrive 150-1000ms after the game
+      // event, so poll within a bounded settle window capped by `deadline`.
+      const transitionObservedAt = context.now();
+      const exitDeadline = Math.min(deadline, transitionObservedAt + PORTAL_EXIT_MEASURE_SETTLE_MS);
+      let exitIdentity = identity;
+      for (;;) {
+        last = deps.body.captureSnapshot();
+        const transition: MinecraftPortalTransition = Object.freeze({
+          fromDimension,
+          toDimension: exitIdentity.dimension,
+          fromSourceEpoch: fromEpoch,
+          toSourceEpoch: exitIdentity.sourceEpoch,
+          observedAt: last.capturedAt,
+        });
+        const position = feetOf(last);
+        const feetCell =
+          position === null
+            ? null
+            : { x: Math.floor(position.x), y: Math.floor(position.y + 0.15), z: Math.floor(position.z) };
+        const support =
+          position === null
+            ? null
+            : {
+                x: Math.floor(position.x),
+                y: Math.floor(position.y - 0.05),
+                z: Math.floor(position.z),
+              };
+        const exitRead =
+          feetCell === null || support === null
+            ? []
+            : deps.body.readBlocks([feetCell, support]).facts;
+        const exitFeet = exitRead[0]?.block ?? null;
+        const exitSupport = exitRead[1] ?? null;
+        const exitInPortal =
+          exitFeet === null
+            ? null
+            : portalKindOf(exitFeet) !== null;
+        const measured =
+          position !== null &&
+          exitRead.length === 2 &&
+          exitRead[0]?.status === "observed" &&
+          exitSupport !== null &&
+          exitSupport.status === "observed" &&
+          isSupportBlock(exitSupport);
+        if (measured) {
+          await ingestExit(last);
+          return finish(
+            "completed",
+            null,
+            `portal transition confirmed ${transition.fromDimension} -> ${transition.toDimension}; exit measured`,
+            {
+              entered: true, transition, position, onGround: onGroundOf(last),
+              supportBlock: exitSupport?.block ?? null, exitFeetBlock: exitFeet,
+              bodyInPortal: exitInPortal,
+            },
+            last
+          );
+        }
+        if (request.signal?.aborted) {
+          return finish("cancelled", "aborted", "portal traversal was cancelled while measuring exit", {
             entered: true, transition, position, onGround: onGroundOf(last),
             supportBlock: exitSupport?.block ?? null, exitFeetBlock: exitFeet,
             bodyInPortal: exitInPortal,
-          },
-          last
-        );
+          }, last);
+        }
+        const remainingExitMs = exitDeadline - context.now();
+        if (remainingExitMs <= 0) {
+          diagnostics.push("the exit position or support could not be measured after the transition");
+          await ingestExit(last);
+          return finish(
+            "partial",
+            "exit_not_measured",
+            "the dimension changed but the new feet/support could not be read back",
+            {
+              entered: true, transition, position, onGround: onGroundOf(last),
+              supportBlock: exitSupport?.block ?? null, exitFeetBlock: exitFeet,
+              bodyInPortal: exitInPortal,
+            },
+            last
+          );
+        }
+        await sleep(Math.min(PORTAL_POLL_MS, remainingExitMs), request.signal);
+        if (request.signal?.aborted) {
+          return finish("cancelled", "aborted", "portal traversal was cancelled while measuring exit", {
+            entered: true, transition, position, onGround: onGroundOf(last),
+            supportBlock: exitSupport?.block ?? null, exitFeetBlock: exitFeet,
+            bodyInPortal: exitInPortal,
+          }, last);
+        }
+        exitIdentity = deps.body.readEnvironmentIdentity();
+        if (!sameCapabilityWorld(context, exitIdentity)) {
+          return finish("unknown", "scope_changed", "the world or owner changed while measuring exit; this is not a portal traversal", {
+            entered: true, transition: null,
+            position: feetOf(last),
+            onGround: onGroundOf(last),
+            supportBlock: supportBlockOf(last),
+            exitFeetBlock: null, bodyInPortal: null,
+          }, last);
+        }
       }
-      await ingestExit(last);
-      return finish(
-        "completed",
-        null,
-        `portal transition confirmed ${transition.fromDimension} -> ${transition.toDimension}; exit measured`,
-        {
-          entered: true, transition, position, onGround: onGroundOf(last),
-          supportBlock: exitSupport?.block ?? null, exitFeetBlock: exitFeet,
-          bodyInPortal: exitInPortal,
-        },
-        last
-      );
     }
 
     last = deps.body.captureSnapshot();
+    const alreadyInPortalHint =
+      actions.length === 0
+        ? "; body was already inside the portal before waiting (Minecraft requires stepping out of a portal block before re-entering to trigger another crossing)"
+        : "";
+    if (actions.length === 0) {
+      diagnostics.push("body was already inside the portal before waiting; stepping out and re-entering may be required");
+    }
     return finish(
       "partial",
       "transition_not_observed",
-      "the body entered the portal but no dimension/source-epoch change was observed",
+      `the body entered the portal but no dimension/source-epoch change was observed${alreadyInPortalHint}`,
       {
         entered: true, transition: null, position: feetOf(last), onGround: onGroundOf(last),
         supportBlock: supportBlockOf(last), exitFeetBlock: null,

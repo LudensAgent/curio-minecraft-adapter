@@ -1880,3 +1880,98 @@ test("excavate re-centers once on bounded same-Y momentum overshoot and rejects 
     });
   }
 });
+
+test("INC-057: traversePortal settles delayed exit chunks after dimension flip and reports factual already-inside hint", async (t) => {
+  const cases = [
+    {
+      label: "exit chunk loads 400ms after dimension change completes instead of premature exit_not_measured",
+      mode: "delayed_chunk_loads" as const,
+      maxWaitMs: 3_000,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectSupportBlock: "obsidian",
+      expectSummaryMatch: /portal transition confirmed overworld -> the_nether; exit measured/,
+    },
+    {
+      label: "exit chunk stays unloaded past settle window reports partial exit_not_measured",
+      mode: "chunk_never_loads" as const,
+      maxWaitMs: 1_000,
+      expectStatus: "partial" as const,
+      expectStopReason: "exit_not_measured",
+      expectSupportBlock: null,
+      expectSummaryMatch: /the dimension changed but the new feet\/support could not be read back/,
+    },
+    {
+      label: "abort during post-transition exit settle returns cancelled without claiming completion",
+      mode: "abort_during_settle" as const,
+      maxWaitMs: 3_000,
+      expectStatus: "cancelled" as const,
+      expectStopReason: "aborted",
+      expectSupportBlock: null,
+      expectSummaryMatch: /cancelled/i,
+    },
+    {
+      label: "world scope change during post-transition exit settle returns unknown scope_changed",
+      mode: "scope_change_during_settle" as const,
+      maxWaitMs: 3_000,
+      expectStatus: "unknown" as const,
+      expectStopReason: "scope_changed",
+      expectSupportBlock: null,
+      expectSummaryMatch: /world or owner changed/,
+    },
+    {
+      label: "body already inside portal with no transition appends factual re-entry hint without auto-stepping out",
+      mode: "already_inside_no_transition" as const,
+      maxWaitMs: 1_000,
+      expectStatus: "partial" as const,
+      expectStopReason: "transition_not_observed",
+      expectSupportBlock: "obsidian",
+      expectSummaryMatch: /already inside the portal/,
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      let exitChunksLoaded = false;
+      const controller = new AbortController();
+      const startInPortal = row.mode === "already_inside_no_transition";
+      const body = createCapabilityBody({
+        position: startInPortal ? { x: 1.5, y: 64, z: 0.5 } : { x: 0.5, y: 64, z: 0.5 },
+        blockAt: (x, y, z) => {
+          if (row.mode !== "already_inside_no_transition" && body.state.dimension === "the_nether") {
+            if (!exitChunksLoaded) return null;
+            return y <= 63 ? "obsidian" : y === 64 && x === 1 && z === 0 ? "nether_portal" : "air";
+          }
+          return y <= 63 ? "obsidian" : y === 64 && x === 1 && z === 0 ? "nether_portal" : "air";
+        },
+        press: (_keys, _duration, state) => {
+          state.position = { x: 1.5, y: 64, z: 0.5 };
+          setTimeout(() => {
+            state.dimension = "the_nether";
+            state.epoch = 8;
+            if (row.mode === "delayed_chunk_loads") {
+              setTimeout(() => { exitChunksLoaded = true; }, 400);
+            } else if (row.mode === "abort_during_settle") {
+              setTimeout(() => controller.abort(), 300);
+            } else if (row.mode === "scope_change_during_settle") {
+              setTimeout(() => { state.worldIdentity = "minecraft:other-world"; }, 300);
+            }
+          }, 50);
+        },
+      });
+      const res = await capabilities(body).traversePortal({
+        entrance: { x: 1, y: 64, z: 0 },
+        expectedBlock: "nether_portal",
+        maxWaitMs: row.maxWaitMs,
+        signal: controller.signal,
+      });
+      assert.equal(res.status, row.expectStatus, `${row.label}: ${res.summary}`);
+      assert.equal(res.stopReason, row.expectStopReason, `${row.label}: ${res.summary}`);
+      assert.equal(res.supportBlock, row.expectSupportBlock, `${row.label}: ${res.summary}`);
+      assert.match(res.summary, row.expectSummaryMatch);
+      if (startInPortal) {
+        assert.equal(res.actions.length, 0, "must not auto-step out of portal");
+      }
+    });
+  }
+});
+

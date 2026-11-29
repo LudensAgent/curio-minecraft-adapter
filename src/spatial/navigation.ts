@@ -1337,9 +1337,16 @@ export async function searchRouteCandidate(
     ? request.allowed
     : [...new Set([...request.allowed, "step", "drop"] as const)];
   let movementBoundary: RawRouteBoundary | undefined;
+  let occupiedPortalCells: ReadonlySet<string> = new Set();
   const edgePolicy = Object.freeze({
     version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid+walk-surface/v1`,
     evaluate(edge: RawTrackedEdge) {
+      if (
+        occupiedPortalCells.size > 0 &&
+        bodyOverlapsCells(edge.to, bodyHalfWidth, body.height, occupiedPortalCells)
+      ) {
+        return { allow: false as const, reason: "portal_reentry" };
+      }
       if (edge.kind !== undefined && request.allowed !== undefined &&
           !request.allowed.includes(edge.kind) && !(normalizeMicro && isMicroElevation(edge))) {
         movementBoundary ??= {
@@ -1684,8 +1691,25 @@ export async function searchRouteCandidate(
       }
       stanceRules = rulesWithStanceSupport(runtime, bodyFeet, halfWidth, request.rules, preflightCell, !currentEvidence);
     }
+    const hasStanceSupportOverride = stanceRules !== request.rules;
+    if (canStartPreflight() && body.width > 0 && body.width <= 1 && body.height > 0) {
+      if (maxPrepareSections > 0) {
+        await prepare(sectionsAround(dim, bodyFeet, bodyFeet, Math.min(2, maxPrepareSections)), true);
+      }
+      const portalExit = rulesWithStancePortalExit(
+        runtime,
+        bodyFeet,
+        halfWidth,
+        body.height,
+        stanceRules,
+        preflightCell,
+        !currentEvidence
+      );
+      stanceRules = portalExit.rules;
+      occupiedPortalCells = portalExit.occupiedPortalCells;
+    }
     const mayWalk = request.allowed === undefined || request.allowed.includes("walk");
-    const mayDismount = stanceRules !== request.rules &&
+    const mayDismount = hasStanceSupportOverride &&
       (request.allowed === undefined || request.allowed.includes("drop"));
     const localExact = arrival.kind === "exact" &&
       Math.hypot(target.x - bodyFeet.x, target.z - bodyFeet.z) <= 1.05 &&
@@ -1745,8 +1769,12 @@ export async function searchRouteCandidate(
         const to = { x, y, z };
         if (!canStartPreflight()) break;
         if (!insideCorridor(to)) continue;
+        if (
+          occupiedPortalCells.size > 0 &&
+          bodyOverlapsCells(to, halfWidth, body.height, occupiedPortalCells)
+        ) continue;
         // The temporary start support is not a standable centering destination.
-        if (stanceRules !== request.rules && ![...supportCells(to, halfWidth)].some(cell => {
+        if (hasStanceSupportOverride && ![...supportCells(to, halfWidth)].some(cell => {
           const view = readStance.cell(cell.x, cell.y, cell.z);
           if (view.kind !== "observed") return false;
           const shape = request.rules.shapeProvider.resolve(view.state, view.pos, readStance);
@@ -1807,7 +1835,13 @@ export async function searchRouteCandidate(
             if (!canStartPreflight()) break;
             const to = { x, y, z };
             const edge = { kind: "drop" as const, from: bodyFeet, to };
-            if (!isSubCellDropGeometry(bodyFeet, to) || !withinElevation(to) || !insideCorridor(to)) continue;
+            if (
+              !isSubCellDropGeometry(bodyFeet, to) ||
+              !withinElevation(to) ||
+              !insideCorridor(to) ||
+              (occupiedPortalCells.size > 0 &&
+                bodyOverlapsCells(to, halfWidth, body.height, occupiedPortalCells))
+            ) continue;
             const verdict = evaluateSubCellDrop(runtime, dim, bodyFeet, to, now, body.width, body.height,
               stanceRules.shapeProvider, readGateCell, null);
             if (verdict.status === "OPEN" && canContinue()) {
@@ -2843,6 +2877,86 @@ function overlapsFootprint(
     cell.z + face.minZ < feet.z + halfWidth - GATE_EPS;
 }
 
+const STANCE_PORTAL_BLOCKS = new Set(["nether_portal", "end_portal", "end_gateway"]);
+const EMPTY_PORTAL_SHAPE = Object.freeze({
+  boxes: Object.freeze([]),
+  supportFaces: Object.freeze([]),
+});
+
+function bodyOverlapsCells(
+  feet: MinecraftRouteVec3,
+  halfWidth: number,
+  height: number,
+  cells: ReadonlySet<string>
+): boolean {
+  if (cells.size === 0) return false;
+  for (const cell of cellsInGateAabb(gateBodyAabb(feet, halfWidth, height))) {
+    if (cells.has(`${cell.x},${cell.y},${cell.z}`)) return true;
+  }
+  return false;
+}
+
+/**
+ * Allows a body that is already standing inside a portal block (e.g. right
+ * after a Nether portal crossing) to step out of its currently occupied portal
+ * cells without making any other portal cell walkable or allowing re-entry.
+ */
+function rulesWithStancePortalExit(
+  runtime: SpatialReadRuntime,
+  feet: MinecraftRouteVec3,
+  halfWidth: number,
+  height: number,
+  rules: MinecraftRouteSearchRequest["rules"],
+  cellAt: (x: number, y: number, z: number) => SpatialCellView,
+  remembered = false
+): {
+  readonly rules: MinecraftRouteSearchRequest["rules"];
+  readonly occupiedPortalCells: ReadonlySet<string>;
+} {
+  const occupied = new Set<string>();
+  if (!(halfWidth > 0 && halfWidth <= 0.5 && height > 0)) {
+    return { rules, occupiedPortalCells: occupied };
+  }
+  const read = neighborRead(runtime, cellAt, remembered);
+  for (const cell of cellsInGateAabb(gateBodyAabb(feet, halfWidth, height))) {
+    const view = read.cell(cell.x, cell.y, cell.z);
+    if (view.kind !== "observed") continue;
+    const normalized = view.state.name.replace(/^minecraft:/, "");
+    if (STANCE_PORTAL_BLOCKS.has(normalized)) {
+      occupied.add(`${cell.x},${cell.y},${cell.z}`);
+    }
+  }
+  if (occupied.size === 0) {
+    return { rules, occupiedPortalCells: occupied };
+  }
+  const base = rules.shapeProvider;
+  return {
+    occupiedPortalCells: occupied,
+    rules: Object.freeze({
+      ...rules,
+      shapeProvider: Object.freeze({
+        version: `${base.version}+stance-portal-exit/${[...occupied].sort().join(";")}`,
+        resolve(
+          state: Parameters<typeof base.resolve>[0],
+          cell: MinecraftRouteVec3,
+          neighbor: NeighborRead
+        ) {
+          if (
+            state !== null &&
+            typeof state === "object" &&
+            typeof state.name === "string" &&
+            occupied.has(`${cell.x},${cell.y},${cell.z}`) &&
+            STANCE_PORTAL_BLOCKS.has(state.name.replace(/^minecraft:/, ""))
+          ) {
+            return Object.freeze({ kind: "shape" as const, shape: EMPTY_PORTAL_SHAPE });
+          }
+          return base.resolve(state, cell, neighbor);
+        },
+      }),
+    }),
+  };
+}
+
 /** Projects only the independently confirmed support under the starting stance. */
 function rulesWithStanceSupport(
   runtime: SpatialReadRuntime, feet: MinecraftRouteVec3, halfWidth: number,
@@ -3043,7 +3157,41 @@ export async function verifyRouteTransition(
   return withPreparedSections(runtime, keys, request.signal, async (preparation) => {
     request.signal?.throwIfAborted();
     const cellAt = cachedCellReader(runtime.map, dim, new Map());
-    const rules = rulesWithStanceSupport(runtime, bodyFeet, request.body.width / 2, request.rules, cellAt);
+    const supportRules = rulesWithStanceSupport(runtime, bodyFeet, request.body.width / 2, request.rules, cellAt);
+    const portalExit = rulesWithStancePortalExit(
+      runtime,
+      bodyFeet,
+      request.body.width / 2,
+      request.body.height,
+      supportRules,
+      cellAt
+    );
+    if (
+      portalExit.occupiedPortalCells.size > 0 &&
+      bodyOverlapsCells(to, request.body.width / 2, request.body.height, portalExit.occupiedPortalCells)
+    ) {
+      return Object.freeze({
+        status: "UNSUPPORTED" as const,
+        assurance: "geometry_only" as const,
+        executable: false as const,
+        kind: request.kind,
+        from: frozenPoint(from),
+        to: frozenPoint(to),
+        reasons: Object.freeze([
+          Object.freeze({
+            kind: "unsupported_shape",
+            detail: "land movement cannot enter or remain inside a portal block",
+            cells: Object.freeze([frozenPoint(to)]),
+          }),
+        ]),
+        hazards: Object.freeze([] as MinecraftRouteHazard[]),
+        dependencies: Object.freeze([] as MinecraftRouteDependency[]),
+        validUntil: now,
+        evaluatedAt: now,
+        preparation,
+      });
+    }
+    const rules = portalExit.rules;
     if (request.kind === "drop" && request.body.width > 0 && request.body.width <= 1 && request.body.height > 0 &&
         isSubCellDropGeometry(bodyFeet, to)) {
       return evaluateSubCellDrop(runtime, dim, bodyFeet, to, now, request.body.width, request.body.height,
