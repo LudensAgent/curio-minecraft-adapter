@@ -17,8 +17,8 @@ interface GuardFacts {
 
 /** Owns one sustained item use and its bounded release on this connection. */
 export function createShieldGuard(onReleaseError: (actionId: string, error: unknown) => void) {
-  let guard: { lower: () => GuardFacts; cancel: () => void } | undefined;
-  let blocking: boolean | undefined = false;
+  let guard: { lower: () => GuardFacts; cancel: () => void; sync: () => void } | undefined;
+  let blocking: boolean | null = false;
 
   async function execute(
     execution: MinecraftActionExecution, request: MinecraftShieldGuardActionRequest
@@ -38,6 +38,11 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
       execution.checkContext();
       if (execution.signal.aborted) throw new MinecraftActionInterruption(execution.abortCause() ?? "aborted", "Shield guard interrupted");
     };
+    const releaseItem = () => {
+      blocking = null;
+      execution.runCleanup(["block_dig"], deactivate);
+      blocking = false;
+    };
     checkActive();
     let facts: GuardFacts;
     let equipment: MinecraftActionOutcome | undefined;
@@ -45,9 +50,8 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
       execution.markStarted();
       facts = execution.runSdk(() => {
         if (guard) return guard.lower();
-        deactivate();
-        blocking = false;
-        return { blocking, wasRaised: false, heldDurationMs: 0 };
+        releaseItem();
+        return { blocking: false, wasRaised: false, heldDurationMs: 0 };
       });
     } else {
       const activate = bot.activateItem?.bind(bot);
@@ -69,11 +73,6 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
       }
       checkActive();
       const shieldWearBefore = shieldWear();
-      const releaseItem = () => {
-        blocking = undefined;
-        execution.runCleanup(["block_dig"], deactivate);
-        blocking = false;
-      };
       execution.markStarted();
       try {
         execution.runSdk(() => activate(hand === "off-hand"));
@@ -85,10 +84,13 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
       }
       blocking = true;
       const startedAt = execution.now();
-      const lower = (): GuardFacts => {
+      const clear = () => {
         clearTimeout(timer);
         request.signal?.removeEventListener("abort", cancel);
         guard = undefined;
+      };
+      const lower = (): GuardFacts => {
+        clear();
         releaseItem();
         const after = shieldWear();
         return { blocking: false, wasRaised: true, hand, heldDurationMs: Math.max(0, execution.now() - startedAt),
@@ -100,7 +102,18 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
       };
       const timer = setTimeout(cancel, maxDurationMs);
       timer.unref();
-      guard = { lower, cancel };
+      guard = {
+        lower,
+        cancel,
+        sync: () => {
+          const current = equipped();
+          if (bot.isAlive === false || !isRecord(current) || current.name !== "shield") {
+            // This readback invalidates the posture without dispatching an SDK write.
+            clear();
+            blocking = false;
+          }
+        },
+      };
       request.signal?.addEventListener("abort", cancel, { once: true });
       if (execution.signal.aborted) {
         cancel();
@@ -128,7 +141,10 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
 
   return {
     execute,
-    get blocking() { return blocking; },
+    get blocking() {
+      guard?.sync();
+      return blocking;
+    },
     release: () => guard?.lower(),
     cancel: () => guard?.cancel(),
   };

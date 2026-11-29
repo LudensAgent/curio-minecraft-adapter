@@ -167,7 +167,8 @@ test("swim stops when oxygen becomes unknown under a minimum budget", async () =
     },
   });
   const result = await capabilities(body).swim({
-    mode: "surface",
+    mode: "water_point",
+    target: { x: 5.5, y: 62, z: 0.5 },
     minOxygen: 5,
     maxActions: 4,
     maxDurationMs: 3000,

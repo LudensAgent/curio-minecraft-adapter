@@ -201,7 +201,7 @@ test("adapter snapshots follow sustained shield guard across release and shutdow
         bot.deactivateItem = () => { throw new Error("release write failed"); };
         assert.equal((await adapter.actions.shieldGuard({ state: "raise" })).status, "completed");
         await adapter.actions.shieldGuard({ state: "lower" });
-        assert.equal(adapter.actions.blocking, undefined);
+        assert.equal(adapter.actions.blocking, null);
       },
     },
   ] as const;
@@ -221,4 +221,61 @@ test("adapter snapshots follow sustained shield guard across release and shutdow
   assert.equal(offline.onlineState, "offline");
   assert.equal(observation(offline, "self.shield_blocking"), undefined);
   assert.equal(heldSummary(offline), undefined);
+});
+
+test("shield posture clears on observed death or loss of the guarded item", async (t) => {
+  for (const cause of ["death", "off-hand shield lost", "main-hand shield lost"] as const) {
+    await t.test(cause, async (t) => {
+      const main = cause === "main-hand shield lost";
+      const transport = createActionTransport({ items: [main ? { ...offHandShield, slot: 36 } : offHandShield] });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      const raised = await adapter.actions.shieldGuard({ state: "raise", hand: main ? "main" : "off-hand" });
+      assert.equal(raised.status, "completed", raised.summary);
+      if (cause === "death") bot.isAlive = false;
+      else if (main) bot.heldItem = null;
+      else bot.inventory.slots[45] = null;
+      const callsBeforeCapture = bot.calls.length;
+      assertPosture(adapter.captureSnapshot(), false);
+      assert.equal(bot.calls.slice(callsBeforeCapture).some(({ method }) => method === "deactivateItem"), false);
+      assert.equal(adapter.actions.blocking, false);
+    });
+  }
+});
+
+test("window opening, clicks and item toss lower a shield before their SDK calls", async (t) => {
+  const chest = { x: 1, y: 64, z: 0 };
+  const transport = createActionTransport({
+    items: [offHandShield, { name: "stone", count: 4, slot: 36 }],
+    blocks: [block("chest", chest), block("air", { ...chest, y: 65 })],
+    containers: { "1,64,0": Array(27).fill(null) },
+  });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  const click = bot.clickWindow.bind(bot);
+  bot.clickWindow = (slot, button, mode) => {
+    assert.equal(adapter.actions.blocking, false);
+    return click(slot, button, mode);
+  };
+  const open = bot.openBlock.bind(bot);
+  bot.openBlock = (block) => {
+    assert.equal(adapter.actions.blocking, false);
+    return open(block);
+  };
+  const slot = { namespace: "player", slot: 36 } as const;
+  for (const perform of [
+    () => adapter.actions.windowClick({ slot: { namespace: "player", slot: 37 }, button: 0, mode: 0 }),
+    () => adapter.actions.toss({ slot, count: 1 }),
+    () => adapter.actions.transfer({
+      source: slot, destination: { namespace: "window", slot: 0 }, count: 1,
+      container: { position: chest, expectedBlock: "chest" }, closeContainer: true,
+    }),
+  ]) {
+    assert.equal((await adapter.actions.shieldGuard({ state: "raise" })).status, "completed");
+    const result = await perform();
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(adapter.actions.blocking, false);
+  }
 });

@@ -633,6 +633,13 @@ test("reader-only rules stay reader-enforced and are documented gaps", async () 
       reader: false,
     },
     {
+      name: "dry-shore swim forbids sustained treading",
+      binding: "minecraft-mineflayer/base/swim",
+      inputs: { mode: "dry_shore", target: { x: 0, y: 64, z: 0 }, holdSurface: true },
+      contract: true,
+      reader: false,
+    },
+    {
       name: "stop maxDistance is positive",
       binding: "minecraft-mineflayer/base/explore_toward",
       inputs: {

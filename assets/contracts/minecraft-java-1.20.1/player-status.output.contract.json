@@ -311,6 +311,10 @@
       "blocking": {
         "type": "boolean",
         "description": "Current owner-tracked sustained shield guard posture"
+      },
+      "floating": {
+        "type": "boolean",
+        "description": "Current owner-tracked sustained treading posture when confirmed."
       }
     },
     "optional": [
@@ -329,7 +333,8 @@
       "armor",
       "stopReason",
       "summary",
-      "blocking"
+      "blocking",
+      "floating"
     ]
   }
 }

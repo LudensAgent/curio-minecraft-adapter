@@ -51,6 +51,10 @@
       "inWater": {
         "type": "boolean"
       },
+      "floating": {
+        "type": "boolean",
+        "description": "Current owner-tracked sustained treading posture when confirmed."
+      },
       "mode": {
         "type": "string"
       },
@@ -66,6 +70,7 @@
       "summary",
       "position",
       "inWater",
+      "floating",
       "mode"
     ]
   }

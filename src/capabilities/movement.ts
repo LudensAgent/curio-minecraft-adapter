@@ -1793,11 +1793,13 @@ export async function swim(
   request: MinecraftSwimRequest
 ): Promise<MinecraftSwimResult> {
   const context = createCapabilityContext(deps.body, deps);
+  const bodyActions = deps.body.actions;
   const target = finiteVec3(request.target);
   const actions: MinecraftCapabilityActionRef[] = [];
   const diagnostics: string[] = [];
   let before: MinecraftObservationSnapshot | null = null;
   let lastSubmerged: boolean | null = null;
+  let initialRelease: MinecraftCapabilityActionRef | undefined;
 
   function finish(
     status: MinecraftCapabilityStatus,
@@ -1815,14 +1817,17 @@ export async function swim(
     },
     after: MinecraftObservationSnapshot | null
   ): MinecraftSwimResult {
+    const floating = after?.onlineState === "online" && capabilityScopeCurrent(context)
+      ? bodyActions.floating
+      : undefined;
     return Object.freeze({
       ...capabilityResultBase(context, {
         status,
         stopReason,
-        summary,
+        summary: floating === true ? `${summary}. Sustained surface treading is active` : summary,
         beforeCaptureId: before?.captureId ?? null,
         afterCaptureId: after?.captureId ?? null,
-        actions,
+        actions: initialRelease === undefined ? actions : [initialRelease, ...actions],
         diagnostics,
       }),
       mode: request.mode,
@@ -1830,6 +1835,7 @@ export async function swim(
       position: fields.position,
       onGround: fields.onGround,
       inWater: fields.inWater,
+      ...(floating === undefined ? {} : { floating }),
       surfaced: fields.surfaced,
       submerged: lastSubmerged,
       dryFooting: fields.dryFooting,
@@ -1845,6 +1851,14 @@ export async function swim(
     if (request.mode !== "surface" && request.mode !== "water_point" && request.mode !== "dry_shore") {
       throw new TypeError("mode must be surface, water_point or dry_shore");
     }
+    if (request.holdSurface !== undefined && typeof request.holdSurface !== "boolean") {
+      throw new TypeError("holdSurface must be a boolean");
+    }
+    if (request.mode === "dry_shore" && request.holdSurface === true) {
+      throw new TypeError("dry_shore cannot be combined with holdSurface: true");
+    }
+    const effectiveHoldSurface = request.holdSurface ?? (request.mode === "surface");
+    const maxHoldMs = boundedInteger(request.maxHoldMs, "maxHoldMs", 1_000, 120_000, 60_000);
     if (request.mode === "surface" && request.target !== undefined) {
       throw new TypeError("surface mode does not accept a target");
     }
@@ -1878,7 +1892,7 @@ export async function swim(
     const maxActions = boundedInteger(request.maxActions, "maxActions", 1, 128, 60);
     const maxDistance = boundedNumber(request.maxDistance, "maxDistance", 1, 96, 24);
     const minOxygen =
-      request.minOxygen === undefined
+      request.mode === "surface" || request.minOxygen === undefined
         ? null
         : boundedInteger(request.minOxygen, "minOxygen", 0, 19, 0);
     before = deps.body.captureSnapshot();
@@ -1984,6 +1998,15 @@ export async function swim(
           }, before);
         }
         steerTarget = { ...steerTarget!, y: surfaceY };
+      }
+    }
+
+    if (request.holdSurface === false && bodyActions.floating === true &&
+        !request.signal?.aborted && capabilityScopeCurrent(context)) {
+      const released = await bodyActions.floatGuard?.({ state: "release" });
+      if (released !== undefined) {
+        initialRelease = actionRef(released);
+        if (released.status !== "completed") diagnostics.push(released.summary);
       }
     }
 
@@ -2135,7 +2158,7 @@ export async function swim(
         const elapsed = context.now() - stableSince;
         const confirmMs = request.mode === "surface" ? 300 : 600;
         if (elapsed >= confirmMs) {
-          const surfaceSummary =
+          let surfaceSummary =
             request.mode === "surface"
               ? dryFooting === true && !waterFeet
                 ? "swim surfaced onto dry footing with measured oxygen recovery"
@@ -2145,6 +2168,20 @@ export async function swim(
               : request.mode === "water_point"
                 ? "swim reached the requested water point"
                 : "swim reached the requested dry shore";
+          if (!request.signal?.aborted && capabilityScopeCurrent(context)) {
+            const posture = waterFeet && effectiveHoldSurface
+              ? await bodyActions.floatGuard?.({ state: "hold", maxDurationMs: maxHoldMs })
+              : ((!effectiveHoldSurface || dryFooting) && bodyActions.floating === true)
+                ? await bodyActions.floatGuard?.({ state: "release" })
+                : undefined;
+            if (posture !== undefined) {
+              actions.push(actionRef(posture));
+              if (posture.status !== "completed") {
+                diagnostics.push(posture.summary);
+                surfaceSummary += `. Float posture: ${posture.summary}`;
+              }
+            }
+          }
           return finish(
             "completed",
             null,
@@ -2162,7 +2199,8 @@ export async function swim(
           // a stable target state, not a single passing frame.
           // While surfacing in water, keep pulsing jump instead of sleeping
           // idle, otherwise the body sinks back underwater before confirmation.
-          if (request.mode === "surface" && waterFeet && actions.length < maxActions) {
+          const alreadyAtSurface = actions.length === 0 && effectiveHoldSurface && bodyActions.floatGuard !== undefined;
+          if (request.mode === "surface" && waterFeet && actions.length < maxActions && !alreadyAtSurface) {
             const blockedBeforeTread = dispatchBlocker(
               context,
               request.signal,
@@ -2300,9 +2338,7 @@ export async function swim(
         (request.mode === "surface" ||
           (steerTarget !== null &&
             (steerTarget.y > lastPosition.y + 0.2 ||
-              (request.mode === "dry_shore" &&
-                waterFeet &&
-                steerTarget.y >= lastPosition.y - 0.15) ||
+              (waterFeet && steerTarget.y >= lastPosition.y - 0.15) ||
               (waterFeet &&
                 hasClimbableStepAheadInWater(deps.body, lastPosition, feetCell, steerTarget)))));
       const riseFirst =
@@ -2363,7 +2399,7 @@ export async function swim(
       last
     );
   } catch (error) {
-    const dispatched = actions.length > 0;
+    const dispatched = actions.length > 0 || initialRelease !== undefined;
     return finish(
       dispatched ? "unknown" : "rejected",
       dispatched ? "internal_error" : "invalid_input",

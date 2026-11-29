@@ -72,7 +72,7 @@ export interface MinecraftActionExecution {
    * Runs a side-effecting SDK call in this action's write-permit context.
    * The write seam drops packets from a permit revoked by cancellation.
    */
-  runSdk<T>(task: () => T): T;
+  runSdk<T>(task: () => T, operation?: "open_window"): T;
   /**
    * Runs bounded cancellation cleanup that may still need to write. Only the
    * listed packet names are admitted, only for this action and connection.

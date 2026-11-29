@@ -1803,8 +1803,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/player-status.output.contract.json",
-        "sha256": "sha256:f842ebcebd19f37b287a145bffc42da6c4cbd7c6f4e87931a860dc006d4db31d",
-        "bytes": 7499
+        "sha256": "sha256:6370a09a59a4fc84cc724e975f0af8e6d8a6d15c031bd7c8d1e18fdc6f9608b0",
+        "bytes": 7663
       },
       {
         "path": "contracts/minecraft-java-1.20.1/press-keys.input.contract.json",
@@ -1868,13 +1868,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
-        "sha256": "sha256:14da4126f2dba93c341989808841314639e34e9fbd884524a7d9b0b881f061cc",
-        "bytes": 1426
+        "sha256": "sha256:91aaec4f9dc5d131c4a7eee47d2733c1bf738a66e83dedd44921a0ced6a17b0a",
+        "bytes": 2061
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.output.contract.json",
-        "sha256": "sha256:8dabb423e9bb144d77af38dfd7f31b1fa60a74781f91c3df4512f313ccab6cdf",
-        "bytes": 1258
+        "sha256": "sha256:1bee2be45750f96810b64b187b94df557183a9fb8c1ec1bfd4de2ba1b67ac572",
+        "bytes": 1422
       },
       {
         "path": "contracts/minecraft-java-1.20.1/toss.input.contract.json",
@@ -2338,8 +2338,8 @@
       },
       {
         "path": "skills/base/swim.skill.json",
-        "sha256": "sha256:e01aafa6406aa2ae8abbc354b983f0eee2e72ec26efdb3d1ad45a41f659e5c1f",
-        "bytes": 1047
+        "sha256": "sha256:c0c2130481b6b30c279cb751144990f4a8653d3b9a08272b49131054afe7c76a",
+        "bytes": 1234
       },
       {
         "path": "skills/base/toss.skill.json",

@@ -28,6 +28,7 @@ export type MinecraftActionType =
   | "use_item"
   | "use_item_hold"
   | "shield_guard"
+  | "float_guard"
   | "hit_entity"
   | "equip"
   | "dismount"
@@ -288,6 +289,12 @@ export interface MinecraftShieldGuardActionRequest extends MinecraftActionReques
   readonly hand?: MinecraftUseHand;
   readonly inventorySlot?: number;
   readonly maxDurationMs?: number;
+}
+
+export interface MinecraftFloatGuardActionRequest {
+  readonly state: "hold" | "release";
+  readonly maxDurationMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface MinecraftHitEntityActionRequest extends MinecraftActionRequestBase {
@@ -563,9 +570,12 @@ export interface MinecraftChatSendActionRequest {
 }
 
 export interface MinecraftActionPort {
-  /** Current owner-tracked sustained shield posture; unavailable after an unconfirmed release. */
-  readonly blocking?: boolean;
+  /** Current owner-tracked sustained shield posture, or null if release could not be confirmed. */
+  readonly blocking?: boolean | null;
   shieldGuard(request: MinecraftShieldGuardActionRequest): Promise<MinecraftActionResult>;
+  /** Current sustained jump posture, or null if release could not be confirmed. */
+  readonly floating?: boolean | null;
+  floatGuard?(request: MinecraftFloatGuardActionRequest): Promise<MinecraftActionResult>;
   look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
   moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;

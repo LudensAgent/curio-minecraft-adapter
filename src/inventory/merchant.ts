@@ -215,7 +215,7 @@ export async function openMerchantWindow(
 
   let completed = false;
   try {
-    const opening = Promise.resolve(execution.runSdk(() => openVillager.call(bot, target)));
+    const opening = Promise.resolve(execution.runSdk(() => openVillager.call(bot, target), "open_window"));
     // The race handles SDK rejections even if they arrive after the wait ends.
     const opened = await Promise.race([opening, interrupted]);
     if (signal.aborted) throw merchantInterruption(execution);

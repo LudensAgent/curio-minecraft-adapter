@@ -54,7 +54,20 @@
         "type": "number",
         "integer": true,
         "minimum": 0,
-        "maximum": 19
+        "maximum": 19,
+        "description": "Minimum oxygen floor that stops water_point and dry_shore early. Ignored in surface mode, which uses measured breath recovery."
+      },
+      "holdSurface": {
+        "type": "boolean",
+        "description": "Keep treading after a water finish. Defaults to true for surface and false for water_point. dry_shore rejects true."
+      },
+      "maxHoldMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 120000,
+        "unit": "ms",
+        "description": "Maximum duration of sustained treading. Defaults to 60000 ms."
       }
     },
     "optional": [
@@ -62,7 +75,9 @@
       "maxDurationMs",
       "maxActions",
       "maxDistance",
-      "minOxygen"
+      "minOxygen",
+      "holdSurface",
+      "maxHoldMs"
     ]
   },
   "output": {

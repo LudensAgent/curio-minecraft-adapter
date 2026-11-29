@@ -69,6 +69,8 @@ export interface MinecraftActionBotView {
   lookAt?(point: Vec3, force?: boolean): Promise<void> | void;
   waitForTicks?(ticks: number): Promise<void>;
   setControlState?(key: MinecraftControlKey, state: boolean): void;
+  on?(event: "physicsTick", listener: () => void): unknown;
+  removeListener?(event: "physicsTick", listener: () => void): unknown;
   getControlState?(key: MinecraftControlKey): boolean | undefined;
   setQuickBarSlot?(slot: number): void;
   updateHeldItem?(): void;

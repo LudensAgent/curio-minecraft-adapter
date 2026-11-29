@@ -689,6 +689,8 @@ test("capability readers accept every optional field", async () => {
         maxActions: 4,
         maxDistance: 8,
         minOxygen: 4,
+        holdSurface: true,
+        maxHoldMs: 120_000,
       },
     ],
     [

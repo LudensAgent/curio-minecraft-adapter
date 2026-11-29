@@ -465,7 +465,7 @@ test("entity.engage guards the authorized approach and cooldown and releases at 
       const controller = new AbortController();
       const order: string[] = [];
       let hitCount = 0;
-      let blockingWhenTargetRemoved: boolean | undefined;
+      let blockingWhenTargetRemoved: boolean | null | undefined;
       let now = 1_000;
       bot.activateItem = (offHand = false) => {
         assert.equal(offHand, true);

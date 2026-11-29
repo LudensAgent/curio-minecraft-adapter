@@ -107,8 +107,9 @@ export type MinecraftCapabilityActions = Pick<
   | "hitEntity"
   | "equip"
   | "dismount"
+  | "floating"
 > &
-  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep" | "shieldGuard">>;
+  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep" | "shieldGuard" | "floatGuard">>;
 
 export interface MinecraftCapabilityIdentity {
   readonly worldIdentity: string;
@@ -276,8 +277,12 @@ export interface MinecraftSwimRequest {
   readonly maxActions?: number;
   /** Horizontal distance from the start position (1-64, default 16). */
   readonly maxDistance?: number;
-  /** Stop before measured oxygen falls below this value (0-19). */
+  /** Minimum oxygen floor (0–19) for water_point and dry_shore. Ignored in surface mode. */
   readonly minOxygen?: number;
+  /** Keep treading after a water finish; defaults to true for surface and false for water_point. */
+  readonly holdSurface?: boolean;
+  /** Sustained posture ceiling in milliseconds (1,000–120,000; default 60,000). */
+  readonly maxHoldMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -287,6 +292,7 @@ export interface MinecraftSwimResult extends MinecraftCapabilityResultBase {
   readonly position: MinecraftCapabilityVec3 | null;
   readonly onGround: boolean | null;
   readonly inWater: boolean | null;
+  readonly floating?: boolean | null;
   readonly surfaced: boolean | null;
   /** The eye cell is a water/fluid block, not merely "not air". */
   readonly submerged: boolean | null;
@@ -998,7 +1004,8 @@ export interface MinecraftObserveEntitiesResult extends MinecraftCapabilityResul
 }
 
 export interface MinecraftPlayerStatusResult extends MinecraftCapabilityResultBase {
-  readonly blocking?: boolean;
+  readonly blocking?: boolean | null;
+  readonly floating?: boolean | null;
   readonly online: boolean | null;
   readonly position: MinecraftCapabilityVec3 | null;
   readonly dimension: string | null;

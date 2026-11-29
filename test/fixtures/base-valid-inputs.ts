@@ -257,6 +257,8 @@ export const BASE_VALID_INPUTS: Readonly<
     maxActions: 4,
     maxDistance: 2,
     minOxygen: 1,
+    holdSurface: true,
+    maxHoldMs: 1_000,
   },
   "minecraft-mineflayer/base/travel_to": {
     target: { kind: "cell", position: CELL },

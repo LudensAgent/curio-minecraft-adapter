@@ -673,6 +673,7 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
   const context = createCapabilityContext(deps.body, deps);
   const snapshot = deps.body.captureSnapshot({ includePlayerStatus: true, includeNotableBlocks: false });
   const online = snapshot.onlineState === "unknown" ? null : snapshot.onlineState === "online";
+  const floating = online ? deps.body.actions.floating : undefined;
   const emptyInventorySlots = numberValue(snapshot, "inventory.empty_usable_slots");
   const equipment = (key: string): MinecraftPlayerEquipment => {
     const obs = observationOf(snapshot, key);
@@ -726,6 +727,7 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
       beforeCaptureId: snapshot.captureId, afterCaptureId: snapshot.captureId, actions: [],
     }),
     ...(online && deps.body.actions.blocking !== undefined && { blocking: deps.body.actions.blocking }),
+    ...(floating === undefined ? {} : { floating }),
     online, position: feetOf(snapshot), dimension: online && snapshot.dimension !== "unknown" ? snapshot.dimension : null,
     health: healthOf(snapshot), maxHealth: numberValue(snapshot, "self.max_health"), food: numberValue(snapshot, "self.food"),
     saturation: numberValue(snapshot, "self.food_saturation"), oxygen: numberValue(snapshot, "self.oxygen"),

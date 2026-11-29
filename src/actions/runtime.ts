@@ -11,6 +11,7 @@ import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftRawEvent } from "../events/source.ts";
 import type { MinecraftActionBotView } from "./bot.ts";
 import { createShieldGuard } from "./shield-guard.ts";
+import { createFloatGuard } from "./float-guard.ts";
 import {
   executeChatSend,
   executeDismount,
@@ -150,6 +151,11 @@ const MAX_DIAGNOSTIC_TEXT = 512;
 
 const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
   "hit_entity", "use_item", "use_item_hold", "mine_cell", "place_cell", "pillar_step", "interact",
+  "inventory_toss", "respawn", "craft_recipe", "window_click",
+]);
+
+const LOCOMOTION_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
+  "move_step", "walk_waypoints", "pillar_step", "press_keys", "dismount", "respawn",
 ]);
 
 /**
@@ -292,6 +298,10 @@ export function createMinecraftActionRuntime(
   const shield = createShieldGuard((actionId, error) => recordDiagnostic({
     kind: "control_release_unconfirmed", actionType: "shield_guard", actionId,
     detail: truncateText(`Failed to release sustained shield use: ${describeError(error)}`),
+  }));
+  const float = createFloatGuard((actionId, error) => recordDiagnostic({
+    kind: "control_release_unconfirmed", actionType: "float_guard", actionId,
+    detail: truncateText(`Failed to release sustained jump: ${describeError(error)}`),
   }));
   const idleWindowCloseMs =
     options.idleWindowCloseMs ?? DEFAULT_IDLE_WINDOW_CLOSE_MS;
@@ -561,12 +571,16 @@ export function createMinecraftActionRuntime(
         sleep(ms: number): Promise<void> {
           return sleepWithSignal(ms, controller.signal);
         },
-        runSdk<T>(task: () => T): T {
+        runSdk<T>(task: () => T, operation?: "open_window"): T {
           sdkInvoked = true;
+          if (LOCOMOTION_ACTIONS.has(request.actionType) ||
+              (request.actionType === "float_guard" && request.inputs.state === "hold")) {
+            float.supersede();
+          }
           // Release on the first actual hand operation. Input refusals and movement retain the posture.
-          if (shield.blocking && (HAND_ACTIONS.has(request.actionType) ||
+          if (HAND_ACTIONS.has(request.actionType) || operation === "open_window" ||
             (request.actionType === "equip" && (request.inputs.destination === "hand" || request.inputs.destination === "off-hand")) ||
-            (request.actionType === "shield_guard" && request.inputs.state === "raise"))) {
+            (request.actionType === "shield_guard" && request.inputs.state === "raise")) {
             shield.release();
           }
           return action.permit.run(task);
@@ -590,6 +604,8 @@ export function createMinecraftActionRuntime(
               "the transport does not support control states"
             );
           }
+          // pressKeys enters the SDK through the control lease without a runSdk call.
+          if (request.actionType === "press_keys") float.supersede();
           // Assign the lease before pressing so a failure part-way through the
           // key list still releases the keys already pressed.
           action.lease = lease;
@@ -796,6 +812,7 @@ export function createMinecraftActionRuntime(
 
   function abortActive(cause: MinecraftActionAbortCause, detail: string): void {
     shield.cancel();
+    float.cancel();
     if (cause === "shutdown" || cause === "environment_changed") {
       clearIdleWindowTimer();
     }
@@ -854,6 +871,13 @@ export function createMinecraftActionRuntime(
   }
 
   const portShape: MinecraftActionPort = {
+    get floating() { return float.floating; },
+    floatGuard: (request) => run(
+      requestFor("float_guard", { kind: "self" }, {
+        state: request.state, maxDurationMs: request.maxDurationMs,
+      }, request),
+      (execution) => float.execute(execution, request)
+    ),
     get blocking() { return shield.blocking; },
     shieldGuard: (request) => run(
       requestFor("shield_guard", { kind: "self" }, {

@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Perform a bounded swim in the caller-selected mode (surface, water point or dry shore) with optional distance, action and oxygen bounds. It never changes the shore or direction.",
+    "description": "Perform a bounded swim in the caller-selected mode (surface, water point or dry shore). minOxygen is a floor that stops water_point and dry_shore early. Surface ignores it and confirms breath recovery. Surface keeps treading by default for up to 60000 ms. Use holdSurface to opt out or to keep treading after water_point, and maxHoldMs to set the duration ceiling.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.move.swim.input",
       "version": "1"

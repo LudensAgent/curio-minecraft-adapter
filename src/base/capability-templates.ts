@@ -15,6 +15,7 @@ import { OBSERVED_ENTITY_TYPES, type MinecraftObserveEntitiesRequest } from "../
 import type {
   MinecraftBuildBatchStep,
   MinecraftCapabilities,
+  MinecraftSwimRequest,
 } from "../capabilities/types.ts";
 import { DEFAULT_NAVIGATION_LIMITS } from "../navigation/budget.ts";
 import {
@@ -917,16 +918,7 @@ function readRetreatInput(
   };
 }
 
-interface SwimInput {
-  readonly mode: string;
-  readonly target?: { readonly x: number; readonly y: number; readonly z: number };
-  readonly maxDurationMs?: number;
-  readonly maxActions?: number;
-  readonly maxDistance?: number;
-  readonly minOxygen?: number;
-}
-
-function readSwimInput(inputs: Readonly<Record<string, unknown>>): SwimInput {
+function readSwimInput(inputs: Readonly<Record<string, unknown>>): Omit<MinecraftSwimRequest, "signal"> {
   const raw = readObject(
     inputs,
     "inputs",
@@ -937,6 +929,8 @@ function readSwimInput(inputs: Readonly<Record<string, unknown>>): SwimInput {
       "maxActions",
       "maxDistance",
       "minOxygen",
+      "holdSurface",
+      "maxHoldMs",
     ],
     ["mode"]
   );
@@ -947,6 +941,11 @@ function readSwimInput(inputs: Readonly<Record<string, unknown>>): SwimInput {
   ) {
     inputFail("inputs.mode", "must be water_point, dry_shore or surface");
   }
+  const holdSurface = readOptionalBoolean(raw.holdSurface, "inputs.holdSurface");
+  if (raw.mode === "dry_shore" && holdSurface === true) {
+    inputFail("inputs.holdSurface", "dry_shore cannot be combined with holdSurface: true");
+  }
+  const maxHoldMs = readOptionalInteger(raw.maxHoldMs, "inputs.maxHoldMs", 1_000, 120_000);
   const target =
     raw.target === undefined ? undefined : readVec3(raw.target, "inputs.target");
   if (raw.mode === "surface" && target !== undefined) {
@@ -960,6 +959,8 @@ function readSwimInput(inputs: Readonly<Record<string, unknown>>): SwimInput {
   }
   return {
     mode: raw.mode,
+    ...(holdSurface === undefined ? {} : { holdSurface }),
+    ...(maxHoldMs === undefined ? {} : { maxHoldMs }),
     ...(target === undefined ? {} : { target }),
     ...(raw.maxDurationMs === undefined
       ? {}
@@ -2495,7 +2496,9 @@ export function createCapabilityTemplates(
         mode: "water_point | dry_shore | surface",
         target: "vec3 (required for water_point/dry_shore)",
         maxDistance: "1–64 blocks",
-        minOxygen: "0–19",
+        minOxygen: "0–19 minimum oxygen floor for water_point and dry_shore; ignored for surface",
+        holdSurface: "boolean (default true for surface, false for water_point; dry_shore forbids true)",
+        maxHoldMs: "1,000–120,000 ms (default 60,000)",
       },
       evidence: [
         "the measured positions and oxygen facts",
@@ -2504,20 +2507,7 @@ export function createCapabilityTemplates(
       read: readSwimInput,
       run: async (surface, input, request) => {
         const result = await (surface as MinecraftCapabilities).swim({
-          mode: input.mode as never,
-          ...(input.target === undefined ? {} : { target: input.target }),
-          ...(input.maxDurationMs === undefined
-            ? {}
-            : { maxDurationMs: input.maxDurationMs }),
-          ...(input.maxActions === undefined
-            ? {}
-            : { maxActions: input.maxActions }),
-          ...(input.maxDistance === undefined
-            ? {}
-            : { maxDistance: input.maxDistance }),
-          ...(input.minOxygen === undefined
-            ? {}
-            : { minOxygen: input.minOxygen }),
+          ...input,
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         return {
@@ -2525,6 +2515,7 @@ export function createCapabilityTemplates(
           output: {
             ...selfPosition(result),
             ...(result.inWater === null ? {} : { inWater: result.inWater }),
+            ...(typeof result.floating === "boolean" ? { floating: result.floating } : {}),
             mode: result.mode,
           },
         };
@@ -3377,7 +3368,7 @@ export function createCapabilityTemplates(
           carriedEdibleItems, mainHand, offHand, armor } = result;
         return {
           result: result as CapabilityResultView,
-          output: Object.fromEntries(Object.entries({ online, ...optional(result.blocking, "blocking"), position, dimension, health, maxHealth, food, saturation,
+          output: Object.fromEntries(Object.entries({ online, blocking: result.blocking ?? null, floating: result.floating ?? null, position, dimension, health, maxHealth, food, saturation,
             oxygen, emptyInventorySlots, carriedEdibleItems, mainHand, offHand, armor }).filter(([, value]) => value !== null)),
           effectsKnown: true,
         };

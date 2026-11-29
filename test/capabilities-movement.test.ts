@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";
 import {
   createCapabilityBody,
   stubNavigation,
@@ -580,7 +581,7 @@ test("interrupted swims report the centered distance from the last observation",
       assert.equal(result.status, status, result.summary);
       assert.equal(result.stopReason, reason);
       assert.equal(result.distanceToTarget, 5);
-      assert.deepEqual(body.calls, ["press:forward"]);
+      assert.deepEqual(body.calls, ["press:forward,jump"]);
     });
   }
 });
@@ -658,15 +659,16 @@ test("swim refuses a dry surface request and reports submerged contact", async (
   assert.equal(submerged.surfaced, false);
 });
 
-test("swim enforces oxygen and distance budgets", async () => {
+test("water-point swim enforces oxygen and distance budgets", async () => {
   const oxygen = createCapabilityBody({
     position: { x: 0.5, y: 62, z: 0.5 },
     inWater: true,
     oxygen: 10,
-    blockAt: (_x, y) => (y <= 61 ? "stone" : "air"),
+    blockAt: (_x, y) => (y === 62 ? "water" : y <= 61 ? "stone" : "air"),
   });
   const oxygenResult = await capabilities(oxygen).swim({
-    mode: "surface",
+    mode: "water_point",
+    target: { x: 5.5, y: 62, z: 0.5 },
     minOxygen: 15,
     maxActions: 2,
   });
@@ -691,6 +693,111 @@ test("swim enforces oxygen and distance budgets", async () => {
   });
   assert.equal(farResult.status, "partial");
   assert.equal(farResult.stopReason, "distance_budget");
+});
+
+test("surface recovers breath despite a low or unknown oxygen floor and holds jump beyond the call", async (t) => {
+  for (const oxygen of [8, null, 20]) {
+    await t.test(`starting oxygen ${oxygen}`, async (t) => {
+      const transport = createActionTransport();
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.entity.isInWater = true;
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 62, z: 0.5 }, inWater: true, oxygen,
+        blockAt: (_x, y) => y === 62 ? "water" : y <= 61 ? "stone" : "air",
+        press: (_keys, _duration, state) => { state.oxygen = 12; },
+      });
+      let time = 0;
+      const swim = createMinecraftCapabilities({
+        body: { ...body, actions: {
+          ...body.actions,
+          get floating() { return adapter.actions.floating; },
+          floatGuard: adapter.actions.floatGuard,
+        } },
+        now: () => (time += 400),
+      }).swim;
+      const controller = new AbortController();
+      const result = await swim({
+        mode: "surface", minOxygen: 19, maxDurationMs: 5_000, maxHoldMs: 2_000, signal: controller.signal,
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.floating, true);
+      assert.match(result.summary, /sustained surface treading is active/i);
+      if (oxygen === 20) assert.deepEqual(body.calls, []);
+      assert.equal(result.actions.at(-1)?.actionType, "float_guard");
+      controller.abort();
+      assert.equal(bot.controls.jump, true);
+    });
+  }
+});
+
+test("water-point swimming holds jump at the same height and allows a deeper target", async (t) => {
+  for (const [targetY, stroke] of [[62, "press:forward,jump"], [59, "press:forward"]] as const) {
+    await t.test(`target Y=${targetY}`, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 62, z: 0.5 }, inWater: true, yaw: -Math.PI / 2,
+        blockAt: (_x, y) => y <= 62 ? "water" : "air",
+      });
+      await capabilities(body).swim({
+        mode: "water_point", target: { x: 5.5, y: targetY, z: 0.5 }, maxActions: 1,
+      });
+      assert.deepEqual(body.calls, [stroke]);
+    });
+  }
+});
+
+test("swim applies the requested posture on water and dry finishes", async (t) => {
+  for (const scenario of [
+    { label: "water point defaults to release", mode: "water_point", initial: true, floating: false },
+    { label: "water point opts in", mode: "water_point", holdSurface: true, initial: false, floating: true },
+    { label: "surface opts out", mode: "surface", holdSurface: false, initial: true, floating: false },
+    { label: "dry shore releases", mode: "dry_shore", initial: true, floating: false },
+    { label: "dry shore rejects hold", mode: "dry_shore", holdSurface: true, initial: false, floating: false },
+  ] as const) {
+    await t.test(scenario.label, async (t) => {
+      const transport = createActionTransport();
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.entity.isInWater = true;
+      if (scenario.initial) {
+        assert.equal((await adapter.actions.floatGuard!({ state: "hold" })).status, "completed");
+      }
+      const dry = scenario.mode === "dry_shore";
+      const position = { x: 0.5, y: 62, z: 0.5 };
+      const body = createCapabilityBody({
+        position, inWater: !dry, onGround: dry, oxygen: 20,
+        blockAt: (_x, y) => y === 62 && !dry ? "water" : y < 62 ? "stone" : "air",
+      });
+      let time = 0;
+      const swim = createMinecraftCapabilities({
+        body: { ...body, actions: {
+          ...body.actions,
+          get floating() { return adapter.actions.floating; },
+          floatGuard: adapter.actions.floatGuard,
+        } },
+        now: () => (time += 700),
+      }).swim;
+      const holdSurface = "holdSurface" in scenario ? scenario.holdSurface : undefined;
+      const result = await swim({
+        mode: scenario.mode,
+        target: scenario.mode === "surface" ? undefined : position,
+        holdSurface,
+        maxDurationMs: 5_000,
+      });
+      if (dry && holdSurface === true) {
+        assert.equal(result.stopReason, "invalid_input");
+        assert.match(result.summary, /dry_shore.*holdSurface/);
+        assert.deepEqual(result.actions, []);
+      } else {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.floating, scenario.floating);
+        assert.equal(result.actions.filter(({ actionType }) => actionType === "float_guard").length, 1);
+      }
+      assert.equal(bot.controls.jump, scenario.floating);
+    });
+  }
 });
 
 test("swim reports an unreadable head cell as unknown submersion", async () => {

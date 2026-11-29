@@ -748,7 +748,8 @@ export function requireWindowTransaction(
 
 async function wrapperWithSignal(
   execution: MinecraftActionExecution,
-  start: () => Promise<unknown> | unknown
+  start: () => Promise<unknown> | unknown,
+  operation?: "open_window"
 ): Promise<void> {
   const signal = execution.signal;
   if (signal.aborted) {
@@ -757,7 +758,7 @@ async function wrapperWithSignal(
       "the action was interrupted"
     );
   }
-  const promise = Promise.resolve(execution.runSdk(start));
+  const promise = Promise.resolve(execution.runSdk(start, operation));
   await new Promise<void>((resolve, reject) => {
     const onAbort = (): void => {
       reject(
@@ -896,7 +897,7 @@ export async function openContainer(
     }
   }
 
-  await wrapperWithSignal(execution, () => open(read.block));
+  await wrapperWithSignal(execution, () => open(read.block), "open_window");
   const opened = bot.currentWindow;
   if (!isRecord(opened)) {
     throw new MinecraftActionRejection(
