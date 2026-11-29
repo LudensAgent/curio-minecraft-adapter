@@ -2213,9 +2213,27 @@ export async function executeWalkWaypoints(
     const edgeNote = preflightProblem === "edge"
       ? edgeStopNote(start, ux, uz, preflightLookahead)
       : "";
+    let blockedNote = "";
+    if (preflightProblem === "blocked") {
+      const lookahead = Math.min(0.7, firstLength, preflightLookahead);
+      const probed = probeStep(
+        bot,
+        start,
+        preflight.ux,
+        preflight.uz,
+        lookahead,
+        firstLength,
+        firstIsStepDown || nextIsStepDown,
+        allowStepUp && firstWaypoint.y > start.y + MOVEMENT_EPSILON
+      );
+      const posStr = `pos=(${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)})`;
+      blockedNote = probed.obstruction !== null
+        ? ` (${posStr} obstructed by ${probed.obstruction.name} at (${cellKey(probed.obstruction.cell)}))`
+        : ` (${posStr} target=(${firstWaypoint.x.toFixed(2)},${firstWaypoint.y.toFixed(2)},${firstWaypoint.z.toFixed(2)}))`;
+    }
     reject(
       preflightProblem,
-      `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}${edgeNote}`
+      `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}${edgeNote}${blockedNote}`
     );
   }
 

@@ -2482,3 +2482,60 @@ test("INC-043: walk_waypoints holds jump continuously to climb out of shallow wa
     });
   }
 });
+
+test("INC-049: walk_waypoints preflight blocked reports exact obstructing block and coordinates", async (t) => {
+  const cases = [
+    {
+      label: "solid bedrock at ahead foot cell reports exact obstructing block and coordinates",
+      blocks: [
+        block("deepslate", { x: 0, y: -60, z: 0 }),
+        block("air", { x: 0, y: -59, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: -58, z: 0 }, { boundingBox: "empty" }),
+        block("deepslate", { x: 1, y: -60, z: 0 }),
+        block("bedrock", { x: 1, y: -59, z: 0 }),
+        block("air", { x: 1, y: -58, z: 0 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 0.5, y: -59, z: 0.5 },
+      waypoint: { x: 1.5, y: -59, z: 0.5 },
+      allowStepUp: false,
+      expectedMatch: /the first waypoint is not safely reachable: blocked \(pos=\(0\.50,-59\.00,0\.50\) obstructed by bedrock at \(1,-59,0\)\)/,
+    },
+    {
+      label: "low deepslate ceiling blocking step-up reports ceiling cell and block name",
+      blocks: [
+        block("deepslate", { x: 0, y: -60, z: 0 }),
+        block("air", { x: 0, y: -59, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: -58, z: 0 }, { boundingBox: "empty" }),
+        block("deepslate", { x: 0, y: -57, z: 0 }),
+        block("deepslate", { x: 1, y: -59, z: 0 }),
+        block("air", { x: 1, y: -58, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 1, y: -57, z: 0 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 0.5, y: -59, z: 0.5 },
+      waypoint: { x: 1.5, y: -58, z: 0.5 },
+      allowStepUp: true,
+      expectedMatch: /the first waypoint is not safely reachable: blocked \(pos=\(0\.50,-59\.00,0\.50\) obstructed by deepslate at \(0,-57,0\)\)/,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [row.waypoint],
+        allowStepUp: row.allowStepUp,
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "blocked", result.summary);
+      assert.match(result.summary, row.expectedMatch, result.summary);
+      assert.equal(bot.calls.filter((call) => call.method === "setControlState").length, 0);
+      await adapter.shutdown();
+    });
+  }
+});
