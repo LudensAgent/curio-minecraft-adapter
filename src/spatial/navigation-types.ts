@@ -328,6 +328,7 @@ export interface MinecraftNavigationSpatialPort {
     readonly from: MinecraftRouteVec3;
     readonly to: MinecraftRouteVec3;
     readonly maxVerticalStep?: number;
+    readonly collarDescentStep?: number;
   }) => readonly MinecraftRouteVec3[];
   readonly verifyRouteTransition: (
     request: MinecraftRouteTransitionRequest

@@ -558,12 +558,19 @@ export function resolveConnectedShaftWaypoints(
     readonly from: MinecraftRouteVec3;
     readonly to: MinecraftRouteVec3;
     readonly maxVerticalStep?: number;
+    readonly collarDescentStep?: number;
     readonly anchor?: MinecraftBlockPosition | null;
     readonly readBlocks?: BlockReadSeam;
   }
 ): readonly MinecraftRouteVec3[] {
   const { from, to } = options;
   const maxStep = options.maxVerticalStep ?? 16;
+  const throatStep =
+    options.collarDescentStep !== undefined &&
+    Number.isFinite(options.collarDescentStep) &&
+    options.collarDescentStep > 0
+      ? Math.min(maxStep, options.collarDescentStep)
+      : maxStep;
   if (Math.abs(to.y - from.y) < MIN_SHAFT_DEPTH || !Number.isFinite(maxStep) || maxStep <= 0) return [];
   const visited = entries.filter(({ dimension }) => dimension === options.dimension);
   if (visited.length === 0) return [];
@@ -624,11 +631,14 @@ export function resolveConnectedShaftWaypoints(
     }
   }
   lastY = waypoints[0]?.y ?? shallow.y;
+  let needThroatStep = descending && crossesCollar && throatStep < maxStep;
   for (let i = 0; i < stances.length && lastY - deep.y > maxStep; i += 1) {
-    while (i + 1 < stances.length && lastY - stances[i + 1]!.y <= maxStep) i += 1;
+    const stepLimit = needThroatStep ? throatStep : maxStep;
+    while (i + 1 < stances.length && lastY - stances[i + 1]!.y <= stepLimit) i += 1;
     const point = stances[i]!;
     waypoints.push(Object.freeze(point));
     lastY = point.y;
+    needThroatStep = false;
   }
   return Object.freeze(descending ? waypoints : waypoints.reverse());
 }

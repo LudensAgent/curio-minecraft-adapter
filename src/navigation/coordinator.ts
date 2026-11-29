@@ -3992,6 +3992,7 @@ export function createMinecraftNavigation(
               from: feet,
               to: planned.target,
               maxVerticalStep: 14,
+              ...(verticalDelta < 0 ? { collarDescentStep: 6 } : {}),
             });
           }
           shaftWaypoint = state.shaftWaypoints?.[state.shaftWaypointIndex];

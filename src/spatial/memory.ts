@@ -2746,12 +2746,13 @@ export function createMinecraftSpatialMemory(
     readDiagnostics,
     readSummary,
     searchRouteCandidate: (request) => searchRouteCandidate(runtime(), request),
-    resolveShaftWaypoints: ({ dim, from, to, maxVerticalStep }) =>
+    resolveShaftWaypoints: ({ dim, from, to, maxVerticalStep, collarDescentStep }) =>
       resolveConnectedShaftWaypoints(config.readFootprints?.() ?? [], {
         dimension: dim,
         from,
         to,
         maxVerticalStep,
+        ...(collarDescentStep === undefined ? {} : { collarDescentStep }),
         readBlocks: readFootprintBlocks(dim),
       }),
     verifyRouteTransition: (request) =>

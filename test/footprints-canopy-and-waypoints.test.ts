@@ -591,4 +591,23 @@ test("resolves surface collar and connected shaft fallback when oldest visit is 
     maxVerticalStep: 12,
   });
   assert.ok(relays.length > 0, "expected shaft relay waypoints even when oldest visit is underground");
+
+  // Descending from the surface collar with collarDescentStep=6 inserts a shallow throat waypoint
+  // (~4-6 blocks below the mouth) before stepping deeper at maxVerticalStep=14.
+  const descentRelays = resolveConnectedShaftWaypoints(entries, {
+    dimension: "overworld",
+    from: { x: 60.5, y: 65, z: -240.5 },
+    to: { x: 60.5, y: 41, z: -240.5 },
+    maxVerticalStep: 14,
+    collarDescentStep: 6,
+  });
+  assert.ok(descentRelays.length >= 2, `expected shallow throat + deep relay, got ${JSON.stringify(descentRelays)}`);
+  assert.ok(
+    65 - descentRelays[0]!.y <= 6 && 65 - descentRelays[0]!.y >= 4,
+    `first descent relay should be in the shallow shaft throat, got y=${descentRelays[0]!.y}`
+  );
+  assert.ok(
+    descentRelays[0]!.y - descentRelays[1]!.y > 6 && descentRelays[0]!.y - descentRelays[1]!.y <= 14,
+    `subsequent descent relay should resume maxVerticalStep, got ${JSON.stringify(descentRelays)}`
+  );
 });
