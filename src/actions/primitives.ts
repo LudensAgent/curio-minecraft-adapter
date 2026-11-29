@@ -16,10 +16,15 @@ import {
   type MinecraftObservedMerchantOffer,
 } from "../inventory/merchant.ts";
 import {
+  captureWindow,
   chestLidBlocker,
+  CONTAINER_WINDOW_TYPES,
   formatChestLidBlockedMessage,
   requireEmptyCursor,
+  windowTypeOf,
+  type MinecraftWindowContext,
 } from "../inventory/window.ts";
+import { summarizeContainerSlots, type MinecraftContainerFactSink } from "../inventory/operations.ts";
 import { formatBlockLabelWithState } from "../perception/blocks.ts";
 import {
   createSnapshotBlockCache,
@@ -5792,7 +5797,9 @@ function entityCenter(entity: unknown): { x: number; y: number; z: number } | nu
 
 export async function executeInteract(
   execution: MinecraftActionExecution,
-  request: MinecraftInteractActionRequest
+  request: MinecraftInteractActionRequest,
+  windowContext?: MinecraftWindowContext,
+  recordFact?: MinecraftContainerFactSink
 ): Promise<MinecraftActionOutcome> {
   const target = request.target;
   if (!isRecord(target) || (target.kind !== "block" && target.kind !== "entity")) {
@@ -6027,6 +6034,29 @@ export async function executeInteract(
     }
     const openedWindow = botWindowView.currentWindow ?? null;
     const windowOpened = openedWindow !== null && openedWindow !== beforeWindow;
+    let containerSlotSummary: string | null = null;
+    const windowType = windowTypeOf(openedWindow);
+    if (windowOpened && windowContext !== undefined && windowType !== null &&
+      (CONTAINER_WINDOW_TYPES.has(windowType) || ["minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker"].includes(windowType))) {
+      const syncBot = bot as typeof bot & { _syncWindow?: (window: unknown) => Promise<void> };
+      const sync = syncBot.syncWindow ?? syncBot._syncWindow;
+      let synced = true;
+      if (typeof sync === "function") {
+        try {
+          await raceWithSignal(() => execution.runSdk(() => sync.call(bot, openedWindow)), execution.signal);
+        } catch (error) {
+          if (error instanceof MinecraftActionInterruption) interrupted ??= interruptionCause(execution);
+          synced = false;
+        }
+      }
+      if (synced && botWindowView.currentWindow === openedWindow && !execution.signal.aborted) {
+        const snapshot = captureWindow(bot, windowContext, execution.now());
+        if (snapshot.inventoryStart > 0) {
+          recordFact?.({ snapshot, target: { position, expectedBlock: name }, blockName: name, context: windowContext });
+          containerSlotSummary = summarizeContainerSlots(snapshot);
+        }
+      }
+    }
     if (windowOpened && typeof botWindowView.closeWindow === "function") {
       try {
         execution.runCleanup(["close_window"], () =>
@@ -6119,7 +6149,7 @@ export async function executeInteract(
         : adjacentChange !== undefined
           ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened
-            ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
+            ? `interact opened ${name} window at (${cellKey(position)}) and closed it${containerSlotSummary === null ? "" : `; ${containerSlotSummary}`} (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
             : `interact returned without an observed change at (${cellKey(position)})${
                 bedNoChangeHint(bot, name, position, afterReadback) ||
                 (() => {

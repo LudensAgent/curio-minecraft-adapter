@@ -983,7 +983,7 @@ export function createMinecraftActionRuntime(
           { target: request.target, item: request.item, inventorySlot: request.inventorySlot },
           request
         ),
-        (execution) => executeInteract(execution, request)
+        (execution) => executeInteract(execution, request, windowContext(), recordFact)
       ),
     useItem: (request) =>
       run(

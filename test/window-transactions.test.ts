@@ -3688,3 +3688,88 @@ test("craft destination_capacity reports mergeable partial stacks without mutati
   assert.equal(bot.inventory.slots[40]?.count, 12);
   await adapter.shutdown();
 });
+
+test("interact observes persistent container windows without moving items", async (t) => {
+  for (const occupied of [true, false]) {
+    await t.test(occupied ? "occupied then emptied" : "empty", async (t) => {
+      const contents: (FakeItem | null)[] = Array(27).fill(null);
+      if (occupied) contents[24] = item("obsidian", 3, 24, 49);
+      const { adapter, bot } = await setup({ blocks: [block("chest", CHEST)], containers: { "2,64,0": contents } });
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async (target) => { await bot.openBlock(target); };
+      const interact = () => adapter.actions.interact({ target: { kind: "block", position: CHEST, expectedBlock: "chest" }, item: null });
+      const result = await interact();
+      assert.match(result.summary, occupied ? /container slots:.*w24:obsidian x3/ : /container slots: empty \(free: w0\.\.w26\)/);
+      assert.equal(adapter.readContainerFacts()[0]?.slots[24]?.item?.name ?? null, occupied ? "obsidian" : null);
+      assert.equal(bot.currentWindow, null);
+      assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+      if (occupied) {
+        contents[24] = null;
+        const emptied = await interact();
+        assert.match(emptied.summary, /container slots: empty \(free: w0\.\.w26\)/);
+        assert.equal(adapter.readContainerFacts()[0]?.slots[24]?.item ?? null, null);
+        contents[24] = item("obsidian", 3, 24, 49);
+        bot.syncWindow = async () => { throw new Error("sync failed"); };
+        const failed = await interact();
+        assert.doesNotMatch(failed.summary, /container slots:/);
+        assert.equal(adapter.readContainerFacts()[0]?.slots[24]?.item ?? null, null);
+        assert.equal(bot.currentWindow, null);
+        assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+      }
+    });
+  }
+  await t.test("crafting table keeps the existing summary and records no fact", async (t) => {
+    const { adapter, bot } = await setup({ blocks: [block("crafting_table", TABLE)] });
+    t.after(() => adapter.shutdown());
+    bot.activateBlock = async (target) => { await bot.openBlock(target); };
+    const result = await adapter.actions.interact({ target: { kind: "block", position: TABLE, expectedBlock: "crafting_table" }, item: null });
+    assert.equal(result.summary, "interact opened crafting_table window at (2,64,0) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)");
+    assert.deepEqual(adapter.readContainerFacts(), []);
+    assert.equal(bot.currentWindow, null);
+    assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+  });
+  for (const scenario of ["abort", "window closes"] as const) {
+    await t.test(`${scenario} during sync preserves the previous fact`, async (t) => {
+      const contents: (FakeItem | null)[] = Array(27).fill(null);
+      contents[24] = item("obsidian", 3, 24, 49);
+      const { adapter, bot } = await setup({ blocks: [block("chest", CHEST)], containers: { "2,64,0": contents } });
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async (target) => { await bot.openBlock(target); };
+      const target = { kind: "block", position: CHEST, expectedBlock: "chest" } as const;
+      await adapter.actions.interact({ target, item: null });
+      const previous = adapter.readContainerFacts();
+      assert.equal(previous[0]?.slots[24]?.item?.name, "obsidian");
+      contents[24] = null;
+      const controller = new AbortController();
+      bot.syncWindow = () => {
+        if (scenario === "abort") {
+          queueMicrotask(() => controller.abort());
+          return new Promise<void>(() => {});
+        }
+        bot.closeWindow();
+        return Promise.resolve();
+      };
+      const result = await adapter.actions.interact({ target, item: null, signal: controller.signal });
+      assert.deepEqual(adapter.readContainerFacts(), previous);
+      assert.doesNotMatch(result.summary, /container slots:/);
+      if (scenario === "abort") {
+        assert.ok(result.diagnostics?.some((line) => line.includes("interruption (aborted)")), JSON.stringify(result));
+      }
+      assert.equal(bot.currentWindow, null);
+      assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+    });
+  }
+  for (const name of ["furnace", "blast_furnace", "smoker"]) {
+    await t.test(`${name} captures slots after sync`, async (t) => {
+      const { adapter, bot } = await setup({ blocks: [block(name, CHEST)] });
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async (target) => { await bot.openBlock(target); };
+      bot.syncWindow = async () => { bot.currentWindow!.slots[0] = item("iron_ore", 2, 0, 15); };
+      const result = await adapter.actions.interact({ target: { kind: "block", position: CHEST, expectedBlock: name }, item: null });
+      assert.match(result.summary, /container slots:.*w0:iron_ore x2/);
+      assert.equal(adapter.readContainerFacts()[0]?.slots[0]?.item?.name, "iron_ore");
+      assert.equal(bot.currentWindow, null);
+      assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+    });
+  }
+});
