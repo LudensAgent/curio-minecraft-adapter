@@ -1340,6 +1340,84 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
   assert.deepEqual(comboOut.editedCells, [{ x: 1, y: 64, z: 0 }, { x: 1, y: 65, z: 0 }, { x: 1, y: 63, z: 0 }]);
   assert.equal(comboRes.mined.length, 2);
   assert.equal(comboRes.placed.length, 1);
+
+  // Ascending into a 2-block stair step beneath an intact open tread at (1,66,0):
+  // - with place authorized + pillarStep: pillars up 1 block at (0,64,0) with 0 digs;
+  // - with dig only (no place): refuses to peel off the intact tread and reports pillar guidance;
+  // - on flat travel (ascendingTarget=false): normal dig-through still works.
+  for (const row of [
+    {
+      label: "pillars onto open stair tread when place is authorized",
+      ascendingTarget: true,
+      auth: authBoth,
+      wantApplied: true,
+      wantPillars: 1,
+      wantMined: 0,
+      wantDiag: null,
+    },
+    {
+      label: "refuses to peel off intact stair tread when only dig is authorized",
+      ascendingTarget: true,
+      auth: authDig,
+      wantApplied: false,
+      wantPillars: 0,
+      wantMined: 0,
+      wantDiag: "2-block vertical step to open stair tread at (1,66,0)",
+    },
+    {
+      label: "still digs through a 2-block wall on flat travel",
+      ascendingTarget: false,
+      auth: authDig,
+      wantApplied: true,
+      wantPillars: 0,
+      wantMined: 2,
+      wantDiag: null,
+    },
+  ]) {
+    await t.test(row.label, async () => {
+      const env = makeBody(
+        new Map([
+          ["0,66,0", "air"],
+          ["1,63,0", "stone"],
+          ["1,64,0", "stone"],
+          ["1,65,0", "stone"],
+          ["1,66,0", "air"],
+          ["1,67,0", "air"],
+        ])
+      );
+      const pillared: string[] = [];
+      env.body.actions.pillarStep = async (req) => {
+        pillared.push(req.item);
+        return {
+          actionId: `pillar-${pillared.length}`,
+          actionType: "pillar_step",
+          status: "completed",
+          accepted: true,
+          started: true,
+          finished: true,
+          summary: `pillared with ${req.item}`,
+          evidence: [],
+        } as never;
+      };
+      const outcome = await attemptAuthorizedLocalEdit({
+        body: env.body,
+        snapshot: makeSnapshot(feet, [{ name: "cobblestone", count: 4 }]),
+        feet,
+        boundary,
+        ascendingTarget: row.ascendingTarget,
+        auth: row.auth,
+        remainingEdits: 4,
+      });
+      assert.equal(outcome.applied, row.wantApplied, row.label);
+      assert.equal(pillared.length, row.wantPillars, row.label);
+      assert.equal(env.mined.length, row.wantMined, row.label);
+      if (row.wantDiag === null) {
+        assert.equal(outcome.diagnostic, null, row.label);
+      } else {
+        assert.ok(outcome.diagnostic?.includes(row.wantDiag), `${row.label}: ${outcome.diagnostic}`);
+      }
+    });
+  }
 });
 
 test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized edits, and unblocks wall/gap when authorized", async (t) => {

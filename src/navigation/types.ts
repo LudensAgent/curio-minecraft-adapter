@@ -12,6 +12,7 @@ import type {
   MinecraftLookActionRequest,
   MinecraftMineCellActionRequest,
   MinecraftMoveStepActionRequest,
+  MinecraftPillarStepActionRequest,
   MinecraftPlaceCellActionRequest,
   MinecraftPressKeysActionRequest,
   MinecraftWalkContinuationRequest,
@@ -59,6 +60,8 @@ export interface MinecraftNavigationActionExecutor {
   mineCell?(request: MinecraftMineCellActionRequest): Promise<MinecraftActionResult>;
   /** Optional B05 placement primitive used only when caller authorizes `editAuthorization.place`. */
   placeCell?(request: MinecraftPlaceCellActionRequest): Promise<MinecraftActionResult>;
+  /** Optional B05 pillar-step primitive used only when caller authorizes `editAuthorization.place`. */
+  pillarStep?(request: MinecraftPillarStepActionRequest): Promise<MinecraftActionResult>;
 }
 
 /** The narrow adapter surface navigation reads. */

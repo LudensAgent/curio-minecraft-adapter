@@ -308,6 +308,8 @@ export async function attemptAuthorizedLocalEdit(input: {
   readonly feet: MinecraftNavigationVec3;
   readonly boundary: MinecraftRouteBoundary;
   readonly mode?: MinecraftNavigationMode;
+  readonly ascendingTarget?: boolean;
+  readonly allowPillarStep?: boolean;
   readonly auth: NormalizedNavigationEditAuthorization;
   readonly remainingEdits: number;
   readonly signal?: AbortSignal;
@@ -471,6 +473,71 @@ export async function attemptAuthorizedLocalEdit(input: {
   const actions: MinecraftActionResult[] = [];
   const editedCells: MinecraftBlockPosition[] = [];
   const isAborted = (): boolean => signal?.aborted === true;
+
+  // When ascending toward a higher target and the blocked cardinal step is directly
+  // beneath an already-open walkable stair tread at (tx, fy+2, tz), digging out the
+  // tread at (tx, fy+1, tz) causes a cascading peel-off of the entire staircase.
+  // Prefer 1 pillarStep under feet when place is authorized; otherwise report the
+  // 2-block stair step cleanly instead of destroying the tread.
+  if (
+    input.ascendingTarget === true &&
+    !jump &&
+    span === 1 &&
+    (stepDy === 0 || stepDy === 1) &&
+    digTargets.some(({ pos }) => pos.x === tx && pos.y === fy + 1 && pos.z === tz)
+  ) {
+    const stairProbe = body.readBlocks([
+      { x: fx, y: fy + 2, z: fz },
+      { x: tx, y: fy + 1, z: tz },
+      { x: tx, y: fy + 2, z: tz },
+      { x: tx, y: fy + 3, z: tz },
+    ]).facts;
+    const [headClear, treadSupport, treadFeet, treadHead] = stairProbe;
+    const treadAboveIsOpen =
+      headClear?.status === "observed" && headClear.block !== null && AIR_BLOCKS.has(headClear.block) &&
+      treadSupport?.status === "observed" && treadSupport.block !== null &&
+        !AIR_BLOCKS.has(treadSupport.block) && !FLUID_BLOCKS.has(treadSupport.block) &&
+        !REPLACEABLE_BLOCKS.has(treadSupport.block) &&
+      treadFeet?.status === "observed" && treadFeet.block !== null && AIR_BLOCKS.has(treadFeet.block) &&
+      treadHead?.status === "observed" && treadHead.block !== null && AIR_BLOCKS.has(treadHead.block);
+    if (treadAboveIsOpen) {
+      const noEdit = { applied: false, editsSpent: 0, actions: Object.freeze([]), budgetExhausted: false };
+      const canPillar = input.allowPillarStep ?? auth.place;
+      if (!canPillar || typeof body.actions.pillarStep !== "function") {
+        return Object.freeze({
+          ...noEdit,
+          diagnostic: `2-block vertical step to open stair tread at (${tx},${fy + 2},${tz}); place 1 block under feet with block.pillar or pass editAuthorization: { place: true, placeItem: "<block>" } instead of digging out (${tx},${fy + 1},${tz})`,
+        });
+      }
+      const inv = inventoryCounts(snapshot);
+      const item = auth.bridgeItems.find((name) => (inv?.get(name) ?? 0) > 0);
+      if (item === undefined) {
+        return Object.freeze({
+          ...noEdit,
+          diagnostic: `2-block vertical step to open stair tread at (${tx},${fy + 2},${tz}), but no authorized bridgeItems (${auth.bridgeItems.join(", ")}) available for pillarStep`,
+        });
+      }
+      const receipt = await body.actions.pillarStep({
+        item,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      actions.push(receipt);
+      const placed = receipt.status === "completed";
+      if (placed) {
+        editedCells.push({ x: fx, y: fy, z: fz });
+      }
+      return Object.freeze({
+        applied: placed,
+        editsSpent: placed ? 1 : 0,
+        actions: Object.freeze(actions),
+        ...(editedCells.length === 0 ? {} : { editedCells: Object.freeze(editedCells) }),
+        budgetExhausted: false,
+        diagnostic: placed
+          ? null
+          : `authorized pillarStep failed at (${fx},${fy},${fz}): ${receipt.summary || receipt.stopReason || receipt.status}`,
+      });
+    }
+  }
 
   // If digging is needed, verify authorization, budget, reach, and hazards.
   if (digTargets.length > 0) {

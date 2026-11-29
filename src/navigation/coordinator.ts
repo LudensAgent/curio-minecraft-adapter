@@ -5377,6 +5377,8 @@ export function createMinecraftNavigation(
 
       const remainingEditCap = auth.maxEdits - state.editsUsed;
       const effectiveEdits = Math.min(remainingEditCap, remainingActions);
+      const ascendingTarget =
+        intent.kind === "travel" && intent.target.position.y > Math.floor(feet.y) + 1;
       let editAuth = auth;
       if (auth.placeItem !== undefined && effectiveEdits > 0) {
         const verdict = await verifyLiveTransition(state, {
@@ -5398,7 +5400,7 @@ export function createMinecraftNavigation(
               cell.x === tx && cell.z === tz && (cell.y === ty - 1 || cell.y === ty)
             )
           );
-        if (!floorGap && !auth.dig) continue;
+        if (!floorGap && !ascendingTarget && !auth.dig) continue;
         editAuth = { ...auth, place: floorGap, dig: !floorGap && auth.dig };
       }
       const outcome = await attemptAuthorizedLocalEdit({
@@ -5407,6 +5409,8 @@ export function createMinecraftNavigation(
         feet,
         boundary,
         mode,
+        ascendingTarget,
+        allowPillarStep: ascendingTarget && auth.place,
         auth: editAuth,
         remainingEdits: effectiveEdits,
         signal,
