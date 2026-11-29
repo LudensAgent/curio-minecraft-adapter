@@ -1735,15 +1735,23 @@ export function createMinecraftNavigation(
       plan.waypoints !== undefined
         ? plan.waypoints.map((waypoint, index) => {
             const transition = plan.transitions[index];
+            const from = index === 0 ? actual : plan.waypoints![index - 1]!;
+            const perchedDrop =
+              index === 0 &&
+              transition?.kind === "walk" &&
+              from.y > waypoint.y + FEET_CELL_SURFACE_TOLERANCE &&
+              from.y - waypoint.y <= MAX_WALK_STEP_HEIGHT;
             const kind: MinecraftNavigationMode =
               transition?.kind === "step" || transition?.kind === "drop"
                 ? transition.kind
-                : "walk";
+                : perchedDrop
+                  ? "drop"
+                  : "walk";
             return Object.freeze({
               kind,
-              from: index === 0 ? actual : plan.waypoints![index - 1]!,
+              from,
               to: waypoint,
-              ...(kind === "step" || kind === "drop"
+              ...(!perchedDrop && (kind === "step" || kind === "drop")
                 ? { plannedFrom: transition?.from }
                 : {}),
             });
@@ -2089,8 +2097,13 @@ export function createMinecraftNavigation(
             `stale walk waypoint ${invalid + 1} from settled stance: horizontal=${round2(horizontalDistance(from, to))}, dy=${round2(to.y - from.y)}`);
         }
         if (distance3d(verifiedFrom, liveFeet) > 0) {
-          const elevation = transition?.kind === "step" || transition?.kind === "drop";
           const targetWaypoint = waypoints[0]!;
+          const perchedDrop =
+            transition?.kind === "walk" &&
+            liveFeet.y > targetWaypoint.y + FEET_CELL_SURFACE_TOLERANCE &&
+            liveFeet.y - targetWaypoint.y <= MAX_WALK_STEP_HEIGHT;
+          const elevation =
+            transition?.kind === "step" || transition?.kind === "drop" || perchedDrop;
           const surfaceDelta = Math.abs(targetWaypoint.y - liveFeet.y);
           const surfaceStep =
             !elevation &&
@@ -2102,13 +2115,13 @@ export function createMinecraftNavigation(
             Math.abs(targetWaypoint.x - transition.to.x) <= 1e-6 &&
             Math.abs(targetWaypoint.z - transition.to.z) <= 1e-6;
           const plannedFrom =
-            (elevation || surfaceStep) && transition !== undefined
+            !perchedDrop && (elevation || surfaceStep) && transition !== undefined
               ? centeredTarget
                 ? transition.from
                 : verifiedFrom
               : undefined;
           const verdict = await verifyLiveTransition(state, {
-            kind: elevation ? transition.kind : "walk",
+            kind: perchedDrop ? "drop" : elevation ? transition.kind : "walk",
             from: liveFeet,
             to: targetWaypoint,
             ...(plannedFrom === undefined ? {} : { plannedFrom }),
@@ -2205,7 +2218,14 @@ export function createMinecraftNavigation(
               chainEnd,
               Math.min(budget, MAX_SEGMENT_DISTANCE),
               MAX_WALK_WINDOW_CELLS,
-              ...(allowRollingElevation ? [{ allowElevationSteps: true }] : [])
+              ...(allowRollingElevation
+                ? [
+                    {
+                      allowElevationSteps: true,
+                      allowDropSteps: intent.allowedModes.includes("drop"),
+                    },
+                  ]
+                : [])
             );
             const waypoints = window?.waypoints;
             if (
@@ -4559,12 +4579,16 @@ export function createMinecraftNavigation(
             feet,
             maxSegmentDistance,
             MAX_WALK_WINDOW_CELLS,
-            ...(allowElevationWindow ? [{ allowElevationSteps: true }] : [])
+            {
+              allowElevationSteps: allowElevationWindow,
+              allowDropSteps: intent.allowedModes.includes("drop"),
+            }
           )
         : null;
       const plan =
         windowPlan !== null && (windowPlan.cells >= 2 ||
-          !Number.isInteger(firstTransition.to.y - firstTransition.from.y))
+          !Number.isInteger(firstTransition.to.y - firstTransition.from.y) ||
+          windowPlan.hasStepDown === true)
           ? windowPlan
           : planSegment(
               { transitions: executableTransitions },

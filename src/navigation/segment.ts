@@ -258,9 +258,13 @@ export function planWalkWindow(
   actualFeet: MinecraftNavigationVec3,
   maxSegmentDistance: number,
   maxCells: number,
-  options?: { readonly allowElevationSteps?: boolean }
+  options?: {
+    readonly allowElevationSteps?: boolean;
+    readonly allowDropSteps?: boolean;
+  }
 ): SegmentPlan | null {
   const allowElevation = options?.allowElevationSteps === true;
+  const allowDrops = options?.allowDropSteps ?? allowElevation;
   const transitions: MinecraftRouteTransition[] = [];
   const waypoints: MinecraftNavigationVec3[] = [];
   let previousFeet = actualFeet;
@@ -273,11 +277,13 @@ export function planWalkWindow(
     const isSingleElevation =
       allowElevation &&
       (transition.kind === "step" ||
-        (transition.kind === "drop" &&
+        (allowDrops &&
+          transition.kind === "drop" &&
           Math.abs(transition.to.y - transition.from.y) <= MAX_WALK_STEP_HEIGHT));
     if (transition.kind !== "walk" && !isSingleElevation) break;
     const delta = transitionDelta(transition);
     let waypoint: MinecraftNavigationVec3;
+    let perchedStepDown = false;
     if (delta === null) {
       const canCenter = isSubCellCenteringWalk(transition)
         ? Math.abs(transition.to.y - previousFeet.y) <= DEPRESSED_SURFACE_TOLERANCE
@@ -287,10 +293,21 @@ export function planWalkWindow(
       waypoint = vec(transition.to.x, transition.to.y, transition.to.z);
     } else {
       if (segmentUnsupportedReason(transition) !== null) break;
-      const y = previousFeet.y + delta.dy;
-      if (transition.kind === "walk" && stepUpCount === 0 && !hasStepDown &&
+      // When the body is perched on an adjacent slab/stair edge above the cell's
+      // own floor, the planner emits a flat walk transition at the lower floor Y.
+      // Anchor the first waypoint to that real floor height and enable step-down
+      // so walk_waypoints preflight checks the bounded drop instead of rejecting
+      // a phantom flat edge at the perched height.
+      perchedStepDown =
+        transitions.length === 0 &&
+        allowDrops &&
+        transition.kind === "walk" &&
+        previousFeet.y > transition.to.y + FEET_CELL_SURFACE_TOLERANCE &&
+        previousFeet.y - transition.to.y <= MAX_WALK_STEP_HEIGHT;
+      const y = perchedStepDown ? transition.to.y : previousFeet.y + delta.dy;
+      if (transition.kind === "walk" && stepUpCount === 0 && !hasStepDown && !perchedStepDown &&
           Math.abs(y - actualFeet.y) > FEET_CELL_SURFACE_TOLERANCE) break;
-      const centered = isSingleElevation && isCellCenteredHorizontal(transition.from) &&
+      const centered = (isSingleElevation || perchedStepDown) && isCellCenteredHorizontal(transition.from) &&
         isCellCenteredHorizontal(transition.to) &&
         isWalkWaypointDistance(horizontalDistance(previousFeet, transition.to));
       waypoint = centered
@@ -311,7 +328,7 @@ export function planWalkWindow(
     previousFeet = waypoint;
     total += length;
     if (transition.kind === "step") stepUpCount += 1;
-    if (transition.kind === "drop") hasStepDown = true;
+    if (transition.kind === "drop" || perchedStepDown) hasStepDown = true;
     transitions.push(transition);
     waypoints.push(waypoint);
   }

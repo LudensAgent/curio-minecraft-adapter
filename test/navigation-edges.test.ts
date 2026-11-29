@@ -5338,3 +5338,128 @@ test("INC-041: mid-route execution stops preserve walk_waypoints detail and near
     });
   }
 });
+
+test("INC-045: perched half-slab/stair start stepping onto a lower flat walk floor anchors waypoint Y to floor and enables bounded step-down without violating mode or cliff limits", async (t) => {
+  const cases = [
+    {
+      label: "multi-cell flat walk from perched stair (y=70.5 -> floor y=70.0) promotes first leg to drop and enables allowStepDown",
+      start: { x: 91.01, y: 70.5, z: -251.76 },
+      transitions: [
+        transition("walk", { x: 91.5, y: 70, z: -251.5 }, { x: 90.5, y: 70, z: -251.5 }),
+        transition("walk", { x: 90.5, y: 70, z: -251.5 }, { x: 89.5, y: 70, z: -251.5 }),
+      ],
+      target: { x: 89.5, y: 70, z: -251.5 },
+      allowedModes: ["walk", "step", "drop"] as const,
+      expectVerifyKind: "drop",
+      expectWalkStepDown: true,
+      expectFirstWaypointY: 70,
+      expectFirstWaypointX: 90.5,
+      expectFirstWaypointZ: -251.5,
+      expectStatus: "ARRIVED",
+    },
+    {
+      label: "single-cell flat walk from perched stair (y=70.5 -> floor y=70.0) still dispatches walkWaypoints with allowStepDown",
+      start: { x: 91.01, y: 70.5, z: -251.76 },
+      transitions: [
+        transition("walk", { x: 91.5, y: 70, z: -251.5 }, { x: 90.5, y: 70, z: -251.5 }),
+      ],
+      target: { x: 90.5, y: 70, z: -251.5 },
+      allowedModes: ["walk", "step", "drop"] as const,
+      expectVerifyKind: "drop",
+      expectWalkStepDown: true,
+      expectFirstWaypointY: 70,
+      expectFirstWaypointX: 90.5,
+      expectFirstWaypointZ: -251.5,
+      expectStatus: "ARRIVED",
+    },
+    {
+      label: "negative: allowedModes without drop never promotes perched walk to drop or sets allowStepDown",
+      start: { x: 91.01, y: 70.5, z: -251.76 },
+      transitions: [
+        transition("walk", { x: 91.5, y: 70, z: -251.5 }, { x: 90.5, y: 70, z: -251.5 }),
+        transition("walk", { x: 90.5, y: 70, z: -251.5 }, { x: 89.5, y: 70, z: -251.5 }),
+      ],
+      target: { x: 89.5, y: 70, z: -251.5 },
+      allowedModes: ["walk", "step"] as const,
+      expectVerifyKind: "walk",
+      expectWalkStepDown: undefined,
+      expectFirstWaypointY: 70.5,
+      expectFirstWaypointX: 90.01,
+      expectFirstWaypointZ: -251.76,
+      expectStatus: "ARRIVED",
+    },
+    {
+      label: "negative: cliff height above MAX_WALK_STEP_HEIGHT (2.0m drop) never silently promotes perched walk",
+      start: { x: 91.01, y: 72, z: -251.76 },
+      transitions: [
+        transition("walk", { x: 91.5, y: 70, z: -251.5 }, { x: 90.5, y: 70, z: -251.5 }),
+        transition("walk", { x: 90.5, y: 70, z: -251.5 }, { x: 89.5, y: 70, z: -251.5 }),
+      ],
+      target: { x: 89.5, y: 70, z: -251.5 },
+      allowedModes: ["walk", "step", "drop"] as const,
+      expectVerifyKind: "walk",
+      expectWalkStepDown: undefined,
+      expectFirstWaypointY: 72,
+      expectFirstWaypointX: 90.01,
+      expectFirstWaypointZ: -251.76,
+      expectStatus: "ARRIVED",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const verified: MinecraftRouteTransitionRequest[] = [];
+      const walkRequests: MinecraftWalkContinuationRequest[] = [];
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() => routeFrom(row.start, row.transitions, row.target));
+      spatial.setVerify((req) => {
+        verified.push(req);
+        return openVerdict("OPEN");
+      });
+      const baseBody = createFakeBody({
+        position: row.start,
+        solid: (_x, y) => y === 69,
+      });
+      const body: typeof baseBody = {
+        ...baseBody,
+        actions: {
+          ...baseBody.actions,
+          walkWaypoints: async (req) => {
+            walkRequests.push(req);
+            const last = req.waypoints[req.waypoints.length - 1]!;
+            baseBody.setPosition({ ...last, y: row.target.y });
+            return receipt("completed", null, "walk_waypoints", {
+              reached: req.waypoints.length,
+              total: req.waypoints.length,
+            });
+          },
+        },
+      };
+      const res = await navigationFor(body, spatial).travelTo({
+        delegationId: `inc-045-${row.label.slice(0, 14)}`,
+        target: { kind: "feet", position: row.target },
+        allowedModes: [...row.allowedModes],
+      });
+      assert.equal(res.status, row.expectStatus, res.summary);
+      assert.ok(verified.length >= 1, "expected transition verification");
+      assert.equal(verified[0]!.kind, row.expectVerifyKind, `${row.label}: verify kind`);
+      if (row.expectVerifyKind === "drop") {
+        assert.equal(verified[0]!.plannedFrom, undefined, `${row.label}: perched drop verifies from actual stance`);
+      }
+      assert.ok(walkRequests.length >= 1, `${row.label}: expected walkWaypoints dispatch`);
+      assert.equal(walkRequests[0]!.allowStepDown, row.expectWalkStepDown, `${row.label}: allowStepDown`);
+      assert.ok(
+        Math.abs(walkRequests[0]!.waypoints[0]!.y - row.expectFirstWaypointY) < 1e-6,
+        `${row.label}: first waypoint y=${walkRequests[0]!.waypoints[0]!.y}`
+      );
+      assert.ok(
+        Math.abs(walkRequests[0]!.waypoints[0]!.x - row.expectFirstWaypointX) < 1e-6,
+        `${row.label}: first waypoint x=${walkRequests[0]!.waypoints[0]!.x}`
+      );
+      assert.ok(
+        Math.abs(walkRequests[0]!.waypoints[0]!.z - row.expectFirstWaypointZ) < 1e-6,
+        `${row.label}: first waypoint z=${walkRequests[0]!.waypoints[0]!.z}`
+      );
+    });
+  }
+});
