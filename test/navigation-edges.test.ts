@@ -1046,7 +1046,7 @@ test("explore does not pursue a probed frontier outside the vertical corridor", 
 
 test("explore cap guidance survives long boundary diagnostics", async () => {
   const cases = [
-    ["descent_limit", "descent cap maxDescent=8 reached (pass descend=true or higher maxDescent in a new delegation)"],
+    ["descent_limit", "descent cap maxDescent=8 reached (pass descend=true without maxDescent for unrestricted descent, or pass a higher maxDescent alone in a new delegation)"],
     ["ascent_limit", "ascent cap maxAscent=2 reached (omit maxAscent or pass higher maxAscent in a new delegation)"],
   ] as const;
   for (const [reason, hint] of cases) {

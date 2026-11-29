@@ -850,11 +850,16 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
 
 test("excavate reports only the contiguous open column below missing support", async (t) => {
   const cases = [
-    { name: "five-block drop", endY: 58, block: "deepslate", expected: "drop=5 to deepslate at (1,58,0)" },
+    { name: "five-block drop", endY: 58, block: "deepslate", expected: "drop=5 to deepslate at (1,58,0)", openCavern: true },
+    { name: "three-block drop at the cavern threshold", endY: 60, block: "stone", expected: "drop=3 to stone at (1,60,0)", openCavern: true },
+    { name: "one-block gap", endY: 62, block: "stone", expected: "drop=1 to stone at (1,62,0)" },
     { name: "stone conceals deeper ore", endY: 61, block: "stone", expected: "drop=2 to stone at (1,61,0)" },
     { name: "cobweb ends the air column", endY: 61, block: "cobweb", expected: "drop=2 to cobweb at (1,61,0)" },
     { name: "unloaded space conceals deeper ore", endY: 60, block: null, expected: null },
-    { name: "deep cavity", endY: 46, block: "diamond_ore", expected: "drop>16 (deep cavity)" },
+    { name: "unloaded floor after three observed air cells", endY: 59, block: null, expected: "drop>=4 (floor unobserved)", openCavern: true },
+    { name: "deep cavity", endY: 46, block: "diamond_ore", expected: "drop>16 (deep cavity)", openCavern: true },
+    { name: "passable feet at a cavern mouth", endY: 58, block: "stone", target: "vine", expected: "drop=5 to stone at (1,58,0)", openCavern: true },
+    { name: "solid roof over a deep gap", endY: 58, block: "netherrack", roof: "netherrack", expected: "drop=5 to netherrack at (1,58,0)" },
     { name: "solid target conceals drop", endY: 58, block: "deepslate", target: "stone", expected: null },
   ];
   for (const row of cases) {
@@ -864,6 +869,7 @@ test("excavate reports only the contiguous open column below missing support", a
         blockAt: (x, y, z) => {
           if (x === 1 && z === 0) {
             if (y === 64 && row.target !== undefined) return row.target;
+            if (y === 66 && row.roof !== undefined) return row.roof;
             if (y > row.endY) return "cave_air";
             if (y === row.endY) return row.block;
             return "diamond_ore";
@@ -879,9 +885,103 @@ test("excavate reports only the contiguous open column below missing support", a
       });
       assert.equal(result.status, "blocked", result.summary);
       assert.equal(result.stopReason, "support_missing", result.summary);
-      assert.match(result.summary, /floorBlock/);
+      if (row.openCavern) {
+        assert.doesNotMatch(result.summary, /pass floorBlock|block\.place/);
+        assert.match(result.summary, /tunnel exited into open space/);
+      } else {
+        assert.match(result.summary, /pass floorBlock: \{ item \}/);
+      }
       assert.equal(result.summary.split("; open space below: ")[1] ?? null, row.expected, result.summary);
       assert.doesNotMatch(result.summary, /diamond_ore/);
+      assert.deepEqual(body.calls, []);
+    });
+  }
+});
+
+test("tunnel floor placement stops before a third consecutive open-cavern step", async (t) => {
+  const cavern = { floorY: 58, head: "air", roof: "air", support: "air" };
+  const rock = { ...cavern, floorY: 65 };
+  const roofed = { ...cavern, roof: "netherrack" };
+  const deep = { ...cavern, floorY: 46 };
+  for (const row of [
+    { name: "one-step crevasse into rock", columns: [cavern, rock], steps: 2, floors: [1], mines: ["mine:2,65,0", "mine:2,64,0"] },
+    { name: "two-step crevasse into rock", columns: [cavern, cavern, rock], steps: 3, floors: [1, 2], mines: ["mine:3,65,0", "mine:3,64,0"] },
+    { name: "continuous rock roof over a deep gap", columns: [roofed, roofed, roofed, roofed], steps: 4, floors: [1, 2, 3, 4] },
+    { name: "roof interrupts open steps", columns: [cavern, cavern, roofed, cavern, cavern], steps: 5, floors: [1, 2, 3, 4, 5] },
+    { name: "shallow drop interrupts open steps", columns: [cavern, cavern, { ...cavern, floorY: 61 }, cavern, cavern], steps: 5, floors: [1, 2, 3, 4, 5] },
+    { name: "solid footing interrupts open steps", columns: [cavern, cavern, { ...cavern, floorY: 63 }, cavern, cavern], steps: 5, floors: [1, 2, 4, 5] },
+    { name: "water support interrupts open steps", columns: [cavern, cavern, { ...cavern, support: "water" }, cavern, cavern], steps: 5, floors: [1, 2, 3, 4, 5] },
+    { name: "mining interrupts open steps", columns: [cavern, cavern, { ...cavern, head: "netherrack" }, cavern, cavern], steps: 5, floors: [1, 2, 3, 4, 5], mines: ["mine:3,65,0"] },
+    {
+      name: "third open step at the cavern mouth", columns: [cavern, cavern, cavern, cavern], steps: 2, floors: [1, 2],
+      stop: ["step 3/4", "0 block(s) mined, 2 floor block(s) placed", "drop=5 to netherrack at (3,58,0)", "position=(2.4,64.0,0.5)"],
+    },
+    {
+      name: "floor beyond the probe", columns: [deep, deep, deep, deep], steps: 2, floors: [1, 2],
+      stop: ["step 3/4", "0 block(s) mined, 2 floor block(s) placed", "drop>16 (deep cavity)", "position=(2.4,64.0,0.5)"],
+    },
+    {
+      name: "southeast repeats the second patch before the third distinct gap",
+      columns: Array.from({ length: 16 }, () => cavern), diagonal: true, steps: 4, floors: [1, 2],
+      waypoints: [{ x: 1.5, y: 64, z: 1.5 }, { x: 2.5, y: 64, z: 2.5 }],
+      stop: ["step 5/16", "0 block(s) mined, 2 floor block(s) placed", "drop=5 to netherrack at (3,58,3)", "position=(2.4,64.0,2.5)"],
+    },
+    {
+      name: "counts include the rock and roofed passage before the cavern", columns: [rock, roofed, cavern, cavern, cavern], steps: 4, floors: [2, 3, 4],
+      mines: ["mine:1,65,0", "mine:1,64,0"],
+      stop: ["step 5/5", "2 block(s) mined, 3 floor block(s) placed", "drop=5 to netherrack at (5,58,0)", "position=(4.4,64.0,0.5)"],
+    },
+  ]) {
+    await t.test(row.name, async () => {
+      const length = row.columns.length;
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        heldItem: { name: "iron_pickaxe", count: 1 },
+        slots: [{ name: "cobblestone", count: 16, slot: 37 }],
+        blockAt: (x, y, z) => {
+          const column = z === (row.diagonal ? x : 0) ? row.columns[x - 1] : undefined;
+          if (column === undefined) return y <= 63 ? "netherrack" : "air";
+          if (y <= column.floorY) return "netherrack";
+          if (y === 63) return column.support;
+          if (y === 65) return column.head;
+          return y === 66 ? column.roof : "air";
+        },
+      });
+      const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+      const walked: (typeof body.state.position)[] = [];
+      body.actions.walkWaypoints = async ({ waypoints }) => {
+        walked.push(...waypoints);
+        const target = waypoints.at(-1)!;
+        body.setPosition({ ...target, x: target.x - 0.1 });
+        return { ...movementReceipt, actionType: "walk_waypoints" };
+      };
+      let spatialIngests = 0;
+      const service = createMinecraftCapabilities({
+        body,
+        worldGeneration: "generation-1",
+        spatial: {
+          async ingestSnapshot() {
+            spatialIngests += 1;
+            return { ok: true };
+          },
+        },
+      });
+
+      const result = await service.excavate({
+        mode: "tunnel", direction: row.diagonal ? "SE" : "E", length, authorization: { edit: true },
+        tool: { item: "iron_pickaxe" }, floorBlock: { item: "cobblestone" },
+      });
+
+      assert.equal(result.status, row.stop ? "partial" : "completed", result.summary);
+      assert.equal(result.stopReason, row.stop ? "open_cavern_ahead" : null, result.summary);
+      assert.equal(result.stepsCompleted, row.steps, result.summary);
+      assert.equal(result.residual, length - row.steps);
+      const calls = body.calls.slice(1);
+      assert.deepEqual(calls.filter((call) => call.startsWith("place:")), row.floors.map((x) => `place:${x},63,${row.diagonal ? x : 0}`));
+      assert.deepEqual(calls.filter((call) => !call.startsWith("place:")), row.mines ?? []);
+      assert.deepEqual(walked, row.waypoints ?? [1.5, 2.5, 3.5, 4.5, 5.5].slice(0, row.steps).map((x) => ({ x, y: 64, z: 0.5 })));
+      for (const evidence of row.stop ?? []) assert.ok(result.summary.includes(evidence), result.summary);
+      assert.ok(spatialIngests > 0, "spatial memory received a snapshot before return");
     });
   }
 });

@@ -237,6 +237,7 @@ test("navigation templates delegate the exact target and project progress", asyn
 
   for (const [label, inputs, expected] of [
     ["unrestricted descent", { descend: true }, { descend: true }],
+    ["descent cap alone", { maxDescent: 6 }, { maxDescent: 6 }],
     ["explicit descent cap", { descend: false, maxDescent: 3 }, { descend: false, maxDescent: 3 }],
     ["explicit ascent cap", { maxAscent: 0 }, { maxAscent: 0 }],
   ] as const) {
@@ -257,7 +258,7 @@ test("navigation templates delegate the exact target and project progress", asyn
   }
 
   for (const [label, inputs, message] of [
-    ["conflicting descent controls", { descend: true, maxDescent: 0 }, "inputs.descend: cannot be true when inputs.maxDescent is specified"],
+    ["conflicting descent controls", { descend: true, maxDescent: 0 }, "inputs.descend: cannot be true when inputs.maxDescent is specified (pass descend=true alone for unrestricted descent, or omit descend when setting maxDescent)"],
     ["non-boolean descend", { descend: "true" }, "inputs.descend: must be a boolean"],
     ["ascent cap below zero", { maxAscent: -1 }, "inputs.maxAscent: must be a number between 0 and 128"],
     ["ascent cap above 128", { maxAscent: 129 }, "inputs.maxAscent: must be a number between 0 and 128"],

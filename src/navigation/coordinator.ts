@@ -174,6 +174,8 @@ const PLAYER_EYE_HEIGHT = 1.62;
 const LANDING_POLL_MS = 100;
 const MAX_LANDING_WAIT_MS = 1_500;
 const MAX_STOP_DETAIL_CHARS = 220;
+const EXPLORE_DESCENT_HINT =
+  "(pass descend=true without maxDescent for unrestricted descent, or pass a higher maxDescent alone in a new delegation)";
 const DIG_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
 const BRIDGE_AUTHORIZATION_HINT =
@@ -4392,7 +4394,7 @@ export function createMinecraftNavigation(
               throw new NavigationStop("blocked", "unsupported_route");
             }
             if (search.status === "NO_PATH_IN_MEMORY" && search.reason === "descent_limit") {
-              const descentNote = `descent cap maxDescent=${intent.maxDescent} reached (pass descend=true or higher maxDescent in a new delegation)`;
+              const descentNote = `descent cap maxDescent=${intent.maxDescent} reached ${EXPLORE_DESCENT_HINT}`;
               state.lastStopDetail =
                 state.lastStopDetail !== null && state.lastStopDetail.length > 0
                   ? truncateDetail(`${descentNote}; ${state.lastStopDetail}`)
@@ -4433,7 +4435,7 @@ export function createMinecraftNavigation(
               if (rejected !== undefined) {
                 const notes: string[] = [];
                 if (rejected.descent && intent.maxDescent !== null) {
-                  notes.push(`downward routes exceeded maxDescent=${intent.maxDescent} (pass descend=true or higher maxDescent in a new delegation)`);
+                  notes.push(`downward routes exceeded maxDescent=${intent.maxDescent} ${EXPLORE_DESCENT_HINT}`);
                 }
                 if (rejected.ascent && intent.maxAscent !== null) {
                   notes.push(`upward routes exceeded maxAscent=${intent.maxAscent} (omit maxAscent or pass higher maxAscent in a new delegation)`);

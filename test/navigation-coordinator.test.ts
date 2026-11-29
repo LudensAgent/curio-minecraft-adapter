@@ -305,7 +305,7 @@ test("exploreToward reports elevation rejections at an unknown side frontier", a
       rise: -1,
       limits: {},
       lastY: 56,
-      note: "downward routes exceeded maxDescent=8 (pass descend=true or higher maxDescent in a new delegation)",
+      note: "downward routes exceeded maxDescent=8 (pass descend=true without maxDescent for unrestricted descent, or pass a higher maxDescent alone in a new delegation)",
     },
     {
       name: "explicit ascent cap",

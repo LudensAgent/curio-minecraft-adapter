@@ -223,6 +223,8 @@ const FACES: ReadonlySet<string> = new Set([
 
 const EYE_HEIGHT = 1.62;
 const EDIT_REACH = 3.5;
+const MIN_TUNNEL_OPEN_CAVERN_DROP = 3;
+const MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS = 2;
 
 function stepDirectionFor(dx: number, dz: number): MinecraftMoveDirection {
   const ax = Math.abs(dx);
@@ -641,6 +643,7 @@ export async function excavate(
     let lastBlock: string | null = null;
     let stepSnapshot: MinecraftObservationSnapshot | null = before;
     let floorBlocksPlaced = 0;
+    let consecutiveOpenCavernBridgeSteps = 0;
     let stepsAdvanced = 0;
     let activeFloorBlock =
       request.floorBlock === undefined ? undefined : { ...request.floorBlock };
@@ -974,6 +977,7 @@ export async function excavate(
         }
       }
       let needsFloorPlacement = false;
+      let isOpenCavernStep = false;
       const evaluateStepSupport = async (
         supFact: MinecraftBlockReadFact,
         targetFact: MinecraftBlockReadFact,
@@ -987,35 +991,44 @@ export async function excavate(
           }, snap);
         }
         if (!isSupportBlock(supFact)) {
-          const canPlaceFloor =
-            activeFloorBlock !== undefined &&
+          const replaceableFloor =
             supFact.block !== null &&
             !LAVA_BLOCKS.has(supFact.block) &&
             BODY_PASSABLE.has(supFact.block);
-          if (!canPlaceFloor) {
-            let dropNote = "";
-            if (AIR_BLOCKS.has(supFact.block ?? "") && AIR_BLOCKS.has(targetFact.block ?? "")) {
-              const probe = Array.from({ length: 16 }, (_, index) => ({
-                ...support, y: support.y - index - 1,
-              }));
-              // The batch reads loaded cells. Only the contiguous air prefix
-              // and its first boundary can contribute to the summary.
-              const boundary = deps.body.readBlocks(probe).facts.find(
-                (fact) => fact.status !== "observed" || !AIR_BLOCKS.has(fact.block ?? "")
-              );
-              if (boundary === undefined) {
-                dropNote = "; open space below: drop>16 (deep cavity)";
-              } else if (boundary.status === "observed" && boundary.block !== null) {
-                const drop = support.y - boundary.position.y;
+          const canPlaceFloor = activeFloorBlock !== undefined && replaceableFloor;
+          const openTunnelColumn = request.mode === "tunnel" &&
+            isPassableBlock(ceilingFact) && columnFacts.every(isPassableBlock);
+          let dropNote = "";
+          if (
+            AIR_BLOCKS.has(supFact.block ?? "") &&
+            (openTunnelColumn || (!canPlaceFloor && AIR_BLOCKS.has(targetFact.block ?? "")))
+          ) {
+            const probe = Array.from({ length: 16 }, (_, index) => ({
+              ...support, y: support.y - index - 1,
+            }));
+            // Only the contiguous air prefix and its first boundary are evidence.
+            const boundary = deps.body.readBlocks(probe).facts.find(
+              (fact) => fact.status !== "observed" || !AIR_BLOCKS.has(fact.block ?? "")
+            );
+            if (boundary === undefined) {
+              dropNote = "; open space below: drop>16 (deep cavity)";
+              isOpenCavernStep = openTunnelColumn;
+            } else {
+              const drop = support.y - boundary.position.y;
+              if (boundary.status === "observed" && boundary.block !== null) {
                 dropNote = `; open space below: drop=${drop} to ${boundary.block} at (${support.x},${boundary.position.y},${support.z})`;
+                isOpenCavernStep = openTunnelColumn && drop >= MIN_TUNNEL_OPEN_CAVERN_DROP;
+              } else if (openTunnelColumn && drop - 1 >= MIN_TUNNEL_OPEN_CAVERN_DROP) {
+                dropNote = `; open space below: drop>=${drop} (floor unobserved)`;
+                isOpenCavernStep = true;
               }
             }
+          }
+          if (!canPlaceFloor) {
             await flushSpatial();
-            const hint =
-              request.floorBlock === undefined &&
-              supFact.block !== null &&
-              !LAVA_BLOCKS.has(supFact.block) &&
-              BODY_PASSABLE.has(supFact.block)
+            const hint = isOpenCavernStep
+              ? ` (tunnel exited into open space, where floorBlock patches up to ${MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS} consecutive open-air steps)`
+              : request.floorBlock === undefined && replaceableFloor
                 ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
                 : "";
             return finish(
@@ -1025,6 +1038,16 @@ export async function excavate(
               {
                 startCell, planned: length, lastBlock,
               },
+              snap
+            );
+          }
+          if (isOpenCavernStep && consecutiveOpenCavernBridgeSteps >= MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "open_cavern_ahead",
+              `excavate stopped at step ${step}/${length}: open cavern ahead at (${cell.x},${cell.y},${cell.z}) (${cells.length} block(s) mined, ${floorBlocksPlaced} floor block(s) placed; position=(${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}))${dropNote}`,
+              { startCell, planned: length, lastBlock },
               snap
             );
           }
@@ -1986,6 +2009,10 @@ export async function excavate(
             { startCell, planned: length, lastBlock }, stepSnapshot);
         }
         stepsAdvanced += 1;
+      }
+      // A rounded diagonal step can revisit its own floor patch without crossing a new cell.
+      if (!sameCell(cell, prevCell)) {
+        consecutiveOpenCavernBridgeSteps = isOpenCavernStep ? consecutiveOpenCavernBridgeSteps + 1 : 0;
       }
       stepsCleared += 1;
 

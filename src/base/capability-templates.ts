@@ -661,7 +661,10 @@ function readExploreInput(
   }
   const descend = readOptionalBoolean(raw.descend, "inputs.descend");
   if (descend === true && raw.maxDescent !== undefined) {
-    inputFail("inputs.descend", "cannot be true when inputs.maxDescent is specified");
+    inputFail(
+      "inputs.descend",
+      "cannot be true when inputs.maxDescent is specified (pass descend=true alone for unrestricted descent, or omit descend when setting maxDescent)"
+    );
   }
   const maxAscent = raw.maxAscent === undefined
     ? undefined
