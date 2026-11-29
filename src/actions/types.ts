@@ -31,6 +31,7 @@ export type MinecraftActionType =
   | "float_guard"
   | "hit_entity"
   | "equip"
+  | "steer_vehicle"
   | "dismount"
   | "respawn"
   | "chat_send"
@@ -306,6 +307,13 @@ export interface MinecraftEquipActionRequest extends MinecraftActionRequestBase 
   readonly item: string;
   readonly destination: MinecraftEquipmentDestination;
   readonly inventorySlot?: number;
+}
+
+export interface MinecraftSteerVehicleActionRequest extends MinecraftActionRequestBase {
+  /** Target heading in Mineflayer radians. */
+  readonly targetYaw: number;
+  readonly forward: boolean;
+  readonly durationMs: number;
 }
 
 export interface MinecraftDismountActionRequest extends MinecraftActionRequestBase {}
@@ -592,6 +600,7 @@ export interface MinecraftActionPort {
   hitEntity(request: MinecraftHitEntityActionRequest): Promise<MinecraftActionResult>;
   equip(request: MinecraftEquipActionRequest): Promise<MinecraftActionResult>;
   dismount(request: MinecraftDismountActionRequest): Promise<MinecraftActionResult>;
+  steerVehicle?(request: MinecraftSteerVehicleActionRequest): Promise<MinecraftActionResult>;
   respawn?(request: MinecraftRespawnActionRequest): Promise<MinecraftActionResult>;
   chatSend?(request: MinecraftChatSendActionRequest): Promise<MinecraftActionResult>;
   windowClick(request: MinecraftWindowClickActionRequest): Promise<MinecraftActionResult>;

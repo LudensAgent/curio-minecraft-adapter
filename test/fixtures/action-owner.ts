@@ -95,6 +95,10 @@ export class FakeActionClient {
     existing.push(listener);
     this.handlers.set(event, existing);
   }
+  removeListener(event: string, listener: (...args: unknown[]) => void): void {
+    const existing = this.handlers.get(event) ?? [];
+    this.handlers.set(event, existing.filter((handler) => handler !== listener));
+  }
   emit(event: string, ...args: unknown[]): void {
     for (const listener of this.handlers.get(event) ?? []) listener(...args);
   }

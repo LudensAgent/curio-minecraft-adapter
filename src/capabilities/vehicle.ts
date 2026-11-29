@@ -2,8 +2,8 @@
  * B10 vehicle capabilities: explicit mount and caller-supplied route driving.
  *
  * Mount and vehicle identity are measured from the B04 snapshot (`self.vehicle`
- * plus the entity sample). Driving steers only with bounded B05 look/pressKeys
- * calls. The adapter never places or crafts a boat, selects a route, or
+ * plus the entity sample). Driving uses bounded B05 steering calls. The
+ * capability never places or crafts a boat, selects a route, or
  * dismounts on its own; dismount remains an explicit B05 action.
  */
 
@@ -164,10 +164,11 @@ export async function mountVehicle(
     if (receipt.status === "cancelled") {
       return finish("cancelled", receipt.stopReason ?? "aborted", "mount was cancelled", null);
     }
-    if (actionIsUnknown(receipt)) {
+    const interactionUnknown = actionIsUnknown(receipt);
+    if (interactionUnknown && receipt.sdkOutcome !== "returned") {
       return finish("unknown", "mount_unknown", "the mount interaction outcome could not be read back", null);
     }
-    if (receipt.status !== "completed") {
+    if (receipt.status !== "completed" && !interactionUnknown) {
       return finish(
         "blocked",
         receipt.stopReason ?? `mount_${receipt.status}`,
@@ -209,7 +210,7 @@ export async function mountVehicle(
       }
     }
     return finish(
-      "partial",
+      interactionUnknown ? "unknown" : "partial",
       "mount_not_confirmed",
       "the mount interaction returned but the body is not observed riding",
       last
@@ -298,150 +299,139 @@ export async function driveVehicle(
         waypointIndex: 0, waypointsReached: 0, distanceTravelled: 0,
       }, before);
     }
-    if (initial.position === null) {
+    const steerVehicle = deps.body.actions.steerVehicle?.bind(deps.body.actions);
+    // While mounted, Mineflayer tracks the vehicle separately from the rider.
+    const start = steerVehicle === undefined ? initial.position : initial.view.vehicle.position;
+    if (start === null) {
       return finish("blocked", "position_unreadable", "the body position is not readable", {
         riding: true, vehicleEntityId: initial.view.vehicle.entityId, startPosition: null, position: null,
         waypointIndex: 0, waypointsReached: 0, distanceTravelled: null,
       }, before);
     }
     const vehicleEntityId = initial.view.vehicle.entityId;
-    const start = initial.position;
     const deadline = context.now() + maxDurationMs;
     let waypointIndex = 0;
     let travelled = 0;
-    let lastPosition: MinecraftCapabilityVec3 | null = start;
+    let lastPosition = start;
     let last = before;
     let stillChunks = 0;
+    let steeringStop: string | null = null;
 
-    while (context.now() < deadline && actions.length < maxActions) {
+    function finishDrive(status: MinecraftCapabilityStatus, reason: string | null, summary: string, riding: boolean | null) {
+      return finish(status, reason, summary, {
+        riding, vehicleEntityId, startPosition: start, position: lastPosition,
+        waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
+      }, last);
+    }
+
+    while (true) {
       if (request.signal?.aborted) {
-        return finish("cancelled", "aborted", "drive was cancelled", {
-          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+        return finishDrive("cancelled", "aborted", "drive was cancelled", null);
       }
       if (!capabilityScopeCurrent(context)) {
-        return finish("unknown", "scope_changed", "the environment changed during drive", {
-          riding: null, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+        return finishDrive("unknown", "scope_changed", "the environment changed during drive", null);
       }
       last = deps.body.captureSnapshot();
       const current = vehicleFields(last);
       if (!current.view.known) {
-        return finish("unknown", "vehicle_state_unknown", "the vehicle state became unreadable during drive", {
-          riding: null, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+        return finishDrive("unknown", "vehicle_state_unknown", "the vehicle state became unreadable during drive", null);
       }
-      if (!current.view.riding || current.view.vehicle === null) {
-        return finish("blocked", "vehicle_lost", "the body is no longer riding a vehicle", {
-          riding: current.view.riding, vehicleEntityId, startPosition: start, position: current.position,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+      if (!current.view.riding || current.view.vehicle === null || steeringStop === "vehicle_lost") {
+        return finishDrive("blocked", "vehicle_lost", "the original vehicle became unavailable during drive", current.view.riding);
       }
-      if (current.view.vehicle.entityId !== vehicleEntityId) {
-        return finish(
-          "blocked",
-          "vehicle_changed",
-          `the body is riding ${current.view.vehicle.entityId}, not the original ${vehicleEntityId}`,
-          {
-            riding: true, vehicleEntityId, startPosition: start, position: current.position,
-            waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-          },
-          last
-        );
+      if (current.view.vehicle.entityId !== vehicleEntityId || steeringStop === "vehicle_changed") {
+        return finishDrive("blocked", "vehicle_changed", "the body changed vehicles during drive", true);
       }
-      if (current.position === null) {
-        await sleep(DRIVE_BLOCK_MS, request.signal);
+
+      const position = steerVehicle === undefined ? current.position : current.view.vehicle.position;
+      if (position !== null) {
+        const moved = distance(lastPosition, position);
+        travelled += moved;
+        stillChunks = actions.length > 0 && moved < 0.02 ? stillChunks + 1 : 0;
+        lastPosition = position;
+        while (waypointIndex < request.route.length && horizontalDistance(position, request.route[waypointIndex]) <= arrivalRadius) {
+          waypointIndex += 1;
+        }
+      }
+      if (waypointIndex >= request.route.length &&
+        (steeringStop === null || steeringStop === "time_limit" || steeringStop === "vehicle_corrected")) {
+        return finishDrive("completed", null, "drive reached every caller-supplied waypoint; the body remains mounted", true);
+      }
+      if (steeringStop !== null) {
+        const status = steeringStop === "movement_unknown" || steeringStop === "scope_changed" ? "unknown"
+          : steeringStop === "time_limit" || waypointIndex > 0 || travelled > 0 ? "partial" : "blocked";
+        return finishDrive(status,
+          steeringStop, `drive stopped during steering (${steeringStop})`, true);
+      }
+      const remainingMs = deadline - context.now();
+      const budget = actions.length >= maxActions ? "action_budget" : remainingMs < 50 ? "time_limit" : null;
+      if (budget !== null) {
+        return finishDrive("partial", budget, `drive ended with ${request.route.length - waypointIndex} waypoints remaining`, true);
+      }
+      if (stillChunks >= 8) {
+        return finishDrive("blocked", "no_progress", "the vehicle did not move over the last action window", true);
+      }
+      if (position === null) {
+        await sleep(Math.min(DRIVE_BLOCK_MS, remainingMs), request.signal);
         continue;
       }
-      if (lastPosition !== null) {
-        travelled += distance(lastPosition, current.position);
-        if (distance(lastPosition, current.position) < 0.02) stillChunks += 1;
-        else stillChunks = 0;
-      }
-      lastPosition = current.position;
-
-      if (stillChunks >= 8) {
-        return finish("blocked", "no_progress", "the vehicle did not move over the last action window", {
-          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
-      }
-
-      while (waypointIndex < request.route.length) {
-        const waypoint = request.route[waypointIndex];
-        if (horizontalDistance(lastPosition, waypoint) <= arrivalRadius) {
-          waypointIndex += 1;
-        } else break;
-      }
-      if (waypointIndex >= request.route.length) {
-        return finish("completed", null, "drive reached every caller-supplied waypoint; the body remains mounted", {
-          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
-      }
       const waypoint = request.route[waypointIndex];
-      const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
-      if (blockedBeforeLook !== null) {
-        return finish(blockedBeforeLook.status, blockedBeforeLook.stopReason, "drive stopped before the look dispatch", {
-          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+      const blockedBeforeSteering = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+      if (blockedBeforeSteering !== null) {
+        return finishDrive(blockedBeforeSteering.status, blockedBeforeSteering.stopReason, "drive stopped before steering", null);
       }
-      const look = await deps.body.actions.look({
-        yaw: yawToward(lastPosition, waypoint),
-        pitch: 0,
-        ...(request.signal === undefined ? {} : { signal: request.signal }),
-      });
+      const targetYaw = yawToward(position, waypoint);
+      const signal = request.signal === undefined ? {} : { signal: request.signal };
+      if (steerVehicle !== undefined) {
+        // Shorten the window near a waypoint so a boat cannot skip a small arrival radius.
+        const approachMs = Math.max(50, Math.floor(horizontalDistance(position, waypoint) / 0.4) * 50);
+        const durationMs = Math.min(DRIVE_BLOCK_MS, approachMs, remainingMs);
+        const receipt = await steerVehicle({ targetYaw, forward: true, durationMs, timeoutMs: remainingMs, ...signal });
+        actions.push(actionRef(receipt));
+        if (receipt.status === "cancelled" || receipt.stopReason === "aborted") {
+          return finishDrive("cancelled", receipt.stopReason ?? "aborted", "drive was cancelled while steering", null);
+        }
+        // A bounded dispatch can return before the server reports a changed pose.
+        // Only the next B04 vehicle sample can advance the route.
+        if (receipt.stopReason === "not_mounted") steeringStop = "vehicle_lost";
+        else if (receipt.stopReason === "timeout") steeringStop = "time_limit";
+        else if (receipt.stopReason === "environment_changed") steeringStop = "scope_changed";
+        else if (receipt.status === "unknown") steeringStop = "movement_unknown";
+        else if (receipt.stopReason !== null) steeringStop = receipt.stopReason;
+        else if (receipt.sdkOutcome !== "returned") steeringStop = "movement_unknown";
+        continue;
+      }
+
+      const look = await deps.body.actions.look({ yaw: targetYaw, pitch: 0, timeoutMs: remainingMs, ...signal });
       actions.push(actionRef(look));
       if (look.status === "cancelled") {
-        return finish("cancelled", look.stopReason ?? "aborted", "drive was cancelled", {
-          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+        return finishDrive("cancelled", look.stopReason ?? "aborted", "drive was cancelled", null);
       }
       if (actionIsUnknown(look)) {
-        return finish("unknown", "look_unknown", "the steering look outcome is unknown", {
-          riding: null, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, null);
+        return finishDrive("unknown", "look_unknown", "the steering look outcome is unknown", null);
       }
-      if (actions.length >= maxActions) break;
-      const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
+      if (actions.length >= maxActions) continue;
+      const blockedBeforePress = dispatchBlocker(context, request.signal, deadline, true);
       if (blockedBeforePress !== null) {
-        return finish(blockedBeforePress.status, blockedBeforePress.stopReason, "drive stopped before the movement dispatch", {
-          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+        return finishDrive(blockedBeforePress.status, blockedBeforePress.stopReason, "drive stopped before movement", true);
       }
-      const wantRise = waypoint.y > lastPosition.y + 0.5;
+      const pressRemaining = deadline - context.now();
+      if (pressRemaining < 50) continue;
+      const wantRise = waypoint.y > position.y + 0.5;
       const press = await deps.body.actions.pressKeys({
         keys: { forward: true, ...(wantRise ? { jump: true } : {}) },
-        durationMs: DRIVE_BLOCK_MS,
-        ...(request.signal === undefined ? {} : { signal: request.signal }),
+        durationMs: Math.min(DRIVE_BLOCK_MS, pressRemaining),
+        timeoutMs: pressRemaining,
+        ...signal,
       });
       actions.push(actionRef(press));
       if (press.status === "cancelled") {
-        return finish("cancelled", press.stopReason ?? "aborted", "drive was cancelled while moving", {
-          riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, last);
+        return finishDrive("cancelled", press.stopReason ?? "aborted", "drive was cancelled while moving", null);
       }
       if (actionIsUnknown(press)) {
-        return finish("unknown", "movement_unknown", "the vehicle movement result is unknown", {
-          riding: null, vehicleEntityId, startPosition: start, position: lastPosition,
-          waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-        }, null);
+        return finishDrive("unknown", "movement_unknown", "the vehicle movement result is unknown", null);
       }
     }
-
-    const reason = actions.length >= maxActions ? "action_budget" : "time_limit";
-    return finish("partial", reason, `drive ended at ${reason} with ${request.route.length - waypointIndex} waypoints remaining`, {
-      riding: true, vehicleEntityId, startPosition: start, position: lastPosition,
-      waypointIndex, waypointsReached: waypointIndex, distanceTravelled: travelled,
-    }, last);
   } catch (error) {
     const dispatched = actions.length > 0;
     return finish(

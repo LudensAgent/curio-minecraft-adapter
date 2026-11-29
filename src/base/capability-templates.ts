@@ -2908,7 +2908,7 @@ export function createCapabilityTemplates(
     capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/mount_vehicle",
       implementationId: "minecraft.base.mount_vehicle",
-      operationName: "Mount one exact vehicle",
+      operationName: "Mount one exact vehicle, including a boat or raft",
       noun: "mount",
       seam: "capabilities",
       preconditions: [
@@ -2952,7 +2952,7 @@ export function createCapabilityTemplates(
     capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/drive_vehicle",
       implementationId: "minecraft.base.drive_vehicle",
-      operationName: "Drive along exact waypoints",
+      operationName: "Drive or row a mounted vehicle along exact waypoints",
       noun: "drive",
       seam: "capabilities",
       preconditions: [

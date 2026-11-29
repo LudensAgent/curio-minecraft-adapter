@@ -432,7 +432,10 @@ function vehicleObservation(
   observedAt: number
 ): MinecraftObservation {
   const key = "self.vehicle";
-  if (!("vehicle" in bot)) {
+  // Mineflayer only sets bot.vehicle after the first mount. The player entity
+  // starts with an explicit null vehicle in the locked SDK.
+  const vehicle = bot.vehicle === undefined ? recordOf(bot.entity)?.vehicle : bot.vehicle;
+  if (vehicle === undefined) {
     return observation(
       {
         key,
@@ -446,7 +449,6 @@ function vehicleObservation(
       observedAt
     );
   }
-  const vehicle = bot.vehicle;
   if (vehicle === null) {
     return observation(
       {

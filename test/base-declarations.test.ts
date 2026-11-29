@@ -116,11 +116,12 @@ test("committed Base declarations parse and match the manifest summary", async (
     "spatial.query",
     "shield.guard",
     "move.retreat",
-    "item.use",
     "item.use_hold",
     "player.status",
+    "vehicle.drive",
+    "vehicle.mount",
   ]);
-  const upgradedTo102 = new Set(["entity.engage", "move.explore_toward"]);
+  const upgradedTo102 = new Set(["entity.engage", "move.explore_toward", "item.use"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
@@ -176,7 +177,7 @@ test("interact exposes its targets in the capability preview", async () => {
   }
 });
 
-test("Base skill discovery returns interact for block activation queries", async (t) => {
+test("Base skill discovery returns block activation and boat skills", async (t) => {
   const { declarations } = await readBaseAssets();
   const registry = createSkillRegistry({ store: createMemoryRegistryStore() });
   await registry.open();
@@ -200,6 +201,19 @@ test("Base skill discovery returns interact for block activation queries", async
       assert.ok(ids.includes("interact"), `returned skills: ${ids.join(", ")}`);
       if (query === "player sleep bed use") {
         assert.ok(ids.indexOf("interact") < ids.indexOf("item.use"), `ranked skills: ${ids.join(", ")}`);
+      }
+    });
+  }
+  for (const [query, expected] of [
+    ["boat 船 place entity spawn 放置载具", ["item.use"]],
+    ["boat 船 乘坐 划船 mount", ["vehicle.mount", "vehicle.drive"]],
+    ["raft rowing steer across water", ["vehicle.drive"]],
+  ] as const) {
+    await t.test(query, async () => {
+      const { items } = await discovery.search({ query });
+      const ids = items.map(({ ref }) => ref.skillId);
+      for (const skill of expected) {
+        assert.ok(ids.includes(skill), `missing ${skill}; returned skills: ${ids.join(", ")}`);
       }
     });
   }

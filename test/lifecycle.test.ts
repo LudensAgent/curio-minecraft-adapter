@@ -35,6 +35,7 @@ const EXPECTED_MANIFEST = {
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.steer_vehicle",
     "action.respawn",
     "action.chat_send",
     "action.window_click",

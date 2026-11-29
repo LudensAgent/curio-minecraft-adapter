@@ -108,6 +108,7 @@ export type MinecraftCapabilityActions = Pick<
   | "equip"
   | "dismount"
   | "floating"
+  | "steerVehicle"
 > &
   Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep" | "shieldGuard" | "floatGuard">>;
 

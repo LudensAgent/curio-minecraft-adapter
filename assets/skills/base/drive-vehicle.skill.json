@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "vehicle.drive",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Drive the current vehicle along the caller-supplied ordered waypoints with an explicit arrival radius and bounds. It never chooses a route or leaves the vehicle to continue on foot.",
+    "description": "Drive or steer the current vehicle along the caller-supplied ordered waypoints, including rowing a boat or raft across water, with an explicit arrival radius and bounds. It never chooses a route or leaves the vehicle to continue on foot.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.vehicle.drive.input",
       "version": "1"

@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "item.use",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Perform one brief item use from the exact slot on the caller-supplied target (e.g. bucket, hoe, flint_and_steel, or throwing an item). For eating food, drinking potions, or drawing a bow over a bounded duration use item.use_hold; for a sustained shield posture that returns immediately use shield.guard. No target, item, or replacement is chosen.",
+    "description": "Perform one brief item use from the exact slot on the caller-supplied target (e.g. bucket, hoe, flint_and_steel, or throwing an item). To place a boat or raft entity on water or solid ground, use the exact item ID and target: { kind: 'block', position: { x, y, z } }. For eating food, drinking potions, or drawing a bow over a bounded duration use item.use_hold; for a sustained shield posture that returns immediately use shield.guard. No target, item, or replacement is chosen.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.item.use.input",
       "version": "1"

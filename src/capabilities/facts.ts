@@ -591,6 +591,11 @@ export async function findItem(
       `find_item "${query}": backpack=${backpackText}`,
       `known_containers=${knownContainerTotal}${containerProvenance}${containerSummary}`,
     ];
+    if (!isWildcard && /[*?]/.test(normalizedQuery) && backpack.total === 0 && knownContainerTotal === 0) {
+      summaryParts.push(
+        "Wildcard patterns like *boat* are not expanded. Use an exact item ID such as acacia_boat or oak_boat, or inspect your inventory with player.status."
+      );
+    }
     if (isWildcard && confirmedEmptyCount > 0) {
       summaryParts.push(`confirmed_empty=${confirmedEmptyCount}`);
     }

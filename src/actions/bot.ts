@@ -89,6 +89,12 @@ export interface MinecraftActionBotView {
   attack?(entity: unknown): void;
   equip?(item: unknown, destination: string): Promise<void> | void;
   unequip?(destination: string): Promise<void> | void;
+  moveVehicle?(left: number, forward: number): void;
+  readonly _client?: {
+    write?(name: string, params: Record<string, unknown>): void;
+    on?(event: string, listener: (packet: unknown) => void): unknown;
+    removeListener?(event: string, listener: (packet: unknown) => void): unknown;
+  };
   dismount?(): void;
   respawn?(): void;
   chat?(message: string): void;

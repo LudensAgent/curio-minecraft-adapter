@@ -162,6 +162,7 @@ test("manifest matches the frozen schema and the Core view", async () => {
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.steer_vehicle",
     "action.respawn",
     "action.chat_send",
     "action.window_click",

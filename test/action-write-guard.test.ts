@@ -17,6 +17,8 @@ const BLOCKED_IN_LOGIN = [
   "entity_action",
   "held_item_slot",
   "steer_vehicle",
+  "steer_boat",
+  "vehicle_move",
   "player_input",
   "window_click",
   "set_creative_slot",

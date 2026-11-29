@@ -12,6 +12,7 @@ import type { MinecraftRawEvent } from "../events/source.ts";
 import type { MinecraftActionBotView } from "./bot.ts";
 import { createShieldGuard } from "./shield-guard.ts";
 import { createFloatGuard } from "./float-guard.ts";
+import { executeSteerVehicle } from "./vehicle-drive.ts";
 import {
   executeChatSend,
   executeDismount,
@@ -155,7 +156,7 @@ const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
 ]);
 
 const LOCOMOTION_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
-  "move_step", "walk_waypoints", "pillar_step", "press_keys", "dismount", "respawn",
+  "move_step", "walk_waypoints", "pillar_step", "press_keys", "steer_vehicle", "dismount", "respawn",
 ]);
 
 /**
@@ -1033,6 +1034,15 @@ export function createMinecraftActionRuntime(
           request
         ),
         (execution) => executeEquip(execution, request)
+      ),
+    steerVehicle: (request) =>
+      run(
+        requestFor("steer_vehicle", null, {
+          targetYaw: request.targetYaw,
+          forward: request.forward,
+          durationMs: request.durationMs,
+        }, request),
+        (execution) => executeSteerVehicle(execution, request)
       ),
     dismount: (request) =>
       run(

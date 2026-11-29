@@ -178,6 +178,7 @@ export type {
   MinecraftUseItemHoldActionRequest,
   MinecraftShieldGuardActionRequest,
   MinecraftFloatGuardActionRequest,
+  MinecraftSteerVehicleActionRequest,
   MinecraftUseItemTarget,
   MinecraftWalkWaypoint,
   MinecraftWalkWaypointsActionRequest,
@@ -256,6 +257,8 @@ const GAMEPLAY_WRITE_PACKETS: ReadonlySet<string> = new Set([
   "entity_action",
   "held_item_slot",
   "steer_vehicle",
+  "steer_boat",
+  "vehicle_move",
   "player_input",
   "window_click",
   "close_window",
@@ -302,6 +305,7 @@ export const minecraftAdapterManifest: GameAdapterManifest = Object.freeze({
     "action.hit_entity",
     "action.equip",
     "action.dismount",
+    "action.steer_vehicle",
     "action.respawn",
     "action.chat_send",
     "action.window_click",
@@ -352,7 +356,7 @@ export type MinecraftBotFactory = (options: MinecraftCreateBotOptions) => Minecr
 
 type MinecraftOwnedBot = MinecraftBot &
   MinecraftSnapshotBotView &
-  MinecraftActionBotView & { readonly time?: unknown };
+  MinecraftActionBotView & { readonly time?: unknown; vehicle?: unknown };
 
 interface MinecraftClientWrite {
   write?: (name: string, params?: unknown) => unknown;
@@ -674,6 +678,7 @@ interface ConnectionHandlers {
   readonly entityUpdate: (entity?: unknown) => void;
   readonly entityGone: (entity?: unknown) => void;
   readonly attachEntityPacket: (packet?: unknown) => void;
+  readonly passengersPacket: (packet?: unknown) => void;
   readonly chat: (username?: unknown, message?: unknown) => void;
   readonly messagestr: (message?: unknown) => void;
   readonly move: () => void;
@@ -1203,6 +1208,9 @@ export function createMinecraftAdapter(
 
   function retireConnection(connection: Connection): void {
     stopTrackingLeashes(connection);
+    (connection.bot as MinecraftBotWithClient)._client?.removeListener?.(
+      "set_passengers", connection.handlers.passengersPacket
+    );
     notifyBotLifecycle("detached", connection.bot);
     clearProximityTracking();
     active = null;
@@ -1714,6 +1722,11 @@ export function createMinecraftAdapter(
         },
         entityGone: (entity?: unknown) => {
           if (!isActive(connection)) return;
+          if (entity !== undefined && bot.vehicle === entity) {
+            bot.vehicle = null;
+            const rider = recordOrNull(bot.entity);
+            if (rider !== null && rider.vehicle === entity) rider.vehicle = null;
+          }
           const rawId = recordOrNull(entity)?.id;
           leashTracker.handleEntityGone(rawId);
           if (state !== "ready") return;
@@ -1825,6 +1838,18 @@ export function createMinecraftAdapter(
           if (!isActive(connection)) return;
           leashTracker.handleAttachEntityPacket(packet);
         },
+        passengersPacket: (packet) => {
+          if (!isActive(connection)) return;
+          const update = recordOrNull(packet);
+          const rider = recordOrNull(bot.entity);
+          const vehicle = recordOrNull(bot.vehicle);
+          // Mineflayer's 1.20.1 handler updates listed passengers only.
+          if (vehicle !== null && rider !== null && update !== null && update.entityId === vehicle.id &&
+            Array.isArray(update.passengers) && !update.passengers.includes(rider.id)) {
+            bot.vehicle = null;
+            if (rider.vehicle === vehicle) rider.vehicle = null;
+          }
+        },
         worldEvent: (packet) => {
           if (!isActive(connection) || state !== "ready") return;
           const record = recordOrNull(packet);
@@ -1892,6 +1917,7 @@ export function createMinecraftAdapter(
     if (typeof client?.on === "function") {
       client.on("world_event", connection.handlers.worldEvent);
       client.on("attach_entity", connection.handlers.attachEntityPacket);
+      client.on("set_passengers", connection.handlers.passengersPacket);
     }
   }
 

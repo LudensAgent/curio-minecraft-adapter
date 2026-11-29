@@ -18,6 +18,22 @@ function capabilities(body: CapabilityBody, navigation?: ReturnType<typeof stubN
 
 const BOAT = { id: 5, name: "oak_boat", type: "object" };
 
+test("findItem explains unsupported wildcard patterns and preserves the query", async () => {
+  const body = createCapabilityBody({ slots: [{ slot: 36, name: "acacia_boat", count: 1 }] });
+  const surface = capabilities(body);
+  for (const item of ["*boat*", "acacia_b?at"]) {
+    const result = await surface.findItem({ item });
+    assert.equal(result.query, item);
+    assert.equal(result.backpackCount, 0);
+    assert.match(result.summary, /patterns.*not expanded.*acacia_boat.*player\.status/);
+  }
+  for (const item of ["acacia_boat", "*", "all"]) {
+    const result = await surface.findItem({ item });
+    assert.equal(result.backpackCount, 1);
+    assert.doesNotMatch(result.summary, /not expanded/);
+  }
+});
+
 test("mountVehicle confirms the exact caller-supplied vehicle identity", async () => {
   const body = createCapabilityBody({
     position: { x: 0.5, y: 64, z: 0.5 },

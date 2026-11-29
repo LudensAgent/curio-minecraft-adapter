@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "vehicle.mount",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Mount the exact vehicle entity supplied by the caller within an explicit distance bound. It never searches for a different vehicle, steers, or drives.",
+    "description": "Mount or board the exact vehicle entity supplied by the caller, including a boat or raft, within an explicit distance bound. It never searches for a different vehicle, steers, or drives.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.vehicle.mount.input",
       "version": "1"

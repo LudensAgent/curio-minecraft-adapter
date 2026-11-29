@@ -1257,7 +1257,7 @@
         {
           "path": "skills/base/use-item.skill.json",
           "skillId": "item.use",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/use_item",
           "implementationId": "minecraft.base.use_item",
           "implementationVersion": "1.0.0"
@@ -1409,7 +1409,7 @@
         {
           "path": "skills/base/drive-vehicle.skill.json",
           "skillId": "vehicle.drive",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/drive_vehicle",
           "implementationId": "minecraft.base.drive_vehicle",
           "implementationVersion": "1.0.0"
@@ -1417,7 +1417,7 @@
         {
           "path": "skills/base/mount-vehicle.skill.json",
           "skillId": "vehicle.mount",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/mount_vehicle",
           "implementationId": "minecraft.base.mount_vehicle",
           "implementationVersion": "1.0.0"
@@ -2188,8 +2188,8 @@
       },
       {
         "path": "skills/base/drive-vehicle.skill.json",
-        "sha256": "sha256:7aaa0a0e148d0eaf4de9a3e967c5cd3f731a08f81357203ba95b011fa0097470",
-        "bytes": 1090
+        "sha256": "sha256:b3149a39a36b215518c26577b08dba03072fcd074bdfd87240843fac6cbae530",
+        "bytes": 1146
       },
       {
         "path": "skills/base/enchant.skill.json",
@@ -2278,8 +2278,8 @@
       },
       {
         "path": "skills/base/mount-vehicle.skill.json",
-        "sha256": "sha256:b92124ba9bb8d7b5830e3044365600509b9bb0f880132cdf1fe45a1cdff1c5f0",
-        "bytes": 1059
+        "sha256": "sha256:f5787118ba77c066328d3a980e2152089ed5446fac16f7c0f9be168909665779",
+        "bytes": 1095
       },
       {
         "path": "skills/base/move-step.skill.json",
@@ -2373,8 +2373,8 @@
       },
       {
         "path": "skills/base/use-item.skill.json",
-        "sha256": "sha256:502e9a845efd4d37cd0f7b3bee32c9faa54c7f3252f77030b06d0b7a58689b93",
-        "bytes": 1225
+        "sha256": "sha256:67bb9eaf2a8b534e3d0ce5c738f555c27700e2062abb73511b99b8b0b0ee833c",
+        "bytes": 1358
       },
       {
         "path": "skills/base/walk-waypoints.skill.json",
