@@ -182,7 +182,7 @@ const BRIDGE_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
 const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
 const NON_EDITABLE_BLOCKER_DETAIL =
-  /route enters (?:lava hazard|water)|no standable support beneath start position/i;
+  /route enters (?:[a-z0-9_]+ hazard|water)|no standable support beneath start position|reachable: hazard\b|stop=(?:hazard|edge)\b/i;
 const BLOCKER_BLOCK_NAME = /(?:collision with|is occupied by|is blocked by)\s+([a-z0-9_:.]+)/i;
 
 function protectedBlockerName(detail: string): string | null {

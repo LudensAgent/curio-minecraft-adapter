@@ -4013,3 +4013,336 @@ test("INC-062: travel_to settles mid-route and post-ingest airborne transitions 
     }
   }
 });
+
+test("INC-063: land navigation detours around observed fire/magma_block hazards, allows stepping off a hazard start, and omits false dig hints on hazard/edge stops", async (t) => {
+  await t.test("travel_to detours around fire/magma_block, reports clean non-diggable hazard boundary in enclosed corridors, and allows stepping off a hazard start", async () => {
+    const cases = [
+      {
+        label: "detours around fire block in open corridor",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 4, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (y <= 63) return "stone";
+          if (x === 2 && y === 64 && z === 0) return "fire";
+          return "air";
+        },
+        expectedStatus: "ARRIVED" as const,
+        forbidFootCell: { x: 2, y: 64, z: 0 },
+        expectMatch: /ARRIVED/,
+        forbidMatch: /editAuthorization not supplied/,
+      },
+      {
+        label: "detours around magma_block floor in open corridor",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 4, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (x === 2 && y === 63 && z === 0) return "magma_block";
+          if (y <= 63) return "stone";
+          return "air";
+        },
+        expectedStatus: "ARRIVED" as const,
+        forbidFootCell: { x: 2, y: 64, z: 0 },
+        expectMatch: /ARRIVED/,
+        forbidMatch: /editAuthorization not supplied/,
+      },
+      {
+        label: "enclosed fire corridor stops with fire hazard detail and no dig hint or duplicate coord",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 4, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          if (x >= 2 && x <= 3 && y === 64 && z === 0) return "fire";
+          return "air";
+        },
+        expectedStatus: "NO_PATH" as const,
+        forbidFootCell: { x: 2, y: 64, z: 0 },
+        expectMatch: /route enters fire hazard at \(2,64,0\) \(\(1,64,0\)->\(2,64,0\)\)/,
+        forbidMatch: /at \(2,64,0\) at \(2,64,0\)|editAuthorization not supplied/,
+      },
+      {
+        label: "enclosed magma_block floor corridor stops with magma_block hazard detail and no dig hint",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 4, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (x >= 2 && x <= 3 && y === 63 && z === 0) return "magma_block";
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          return "air";
+        },
+        expectedStatus: "NO_PATH" as const,
+        forbidFootCell: { x: 2, y: 64, z: 0 },
+        expectMatch: /route enters magma_block hazard at \(2,63,0\) \(\(1,64,0\)->\(2,64,0\)\)/,
+        forbidMatch: /at \(2,63,0\) at \(2,63,0\)|editAuthorization not supplied/,
+      },
+      {
+        label: "starting on fire still routes off onto safe stone",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 2, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (x === 0 && y === 64 && z === 0) return "fire";
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          return "air";
+        },
+        expectedStatus: "ARRIVED" as const,
+        forbidFootCell: null,
+        expectMatch: /ARRIVED/,
+        forbidMatch: /editAuthorization not supplied/,
+      },
+      {
+        label: "step-up escape from fire start onto safe elevated stone succeeds",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 2, y: 65, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (x === 0 && y === 64 && z === 0) return "fire";
+          if (x >= 1 && y === 64 && z === 0) return "stone";
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          return "air";
+        },
+        expectedStatus: "ARRIVED" as const,
+        forbidFootCell: null,
+        expectMatch: /ARRIVED/,
+        forbidMatch: /editAuthorization not supplied/,
+      },
+      {
+        label: "dry bridge ledge beside lava at floorY remains traversable without false lava_contact",
+        start: { x: 0.5, y: 64, z: 0.25 },
+        target: { x: 2, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (y === 63 && z === -1) return "lava";
+          if (y <= 63) return "stone";
+          if (z > 0 || x <= -1) return "stone";
+          return "air";
+        },
+        expectedStatus: "ARRIVED" as const,
+        forbidFootCell: null,
+        expectMatch: /ARRIVED/,
+        forbidMatch: /lava_contact|route enters lava/,
+      },
+      {
+        label: "mixed water and fire in same destination column prioritizes fire hazard over water",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 4, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          if (x >= 2 && x <= 3 && y === 64 && z === 0) return "water";
+          if (x >= 2 && x <= 3 && y === 65 && z === 0) return "fire";
+          return "air";
+        },
+        expectedStatus: "NO_PATH" as const,
+        forbidFootCell: { x: 2, y: 64, z: 0 },
+        expectMatch: /route enters fire hazard at \(2,65,0\) \(\(1,64,0\)->\(2,64,0\)\)/,
+        forbidMatch: /route enters water|editAuthorization not supplied/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const harness = await createNavigationHarness();
+      try {
+        const obs: ReturnType<typeof blockStateObservation>[] = [];
+        for (let x = -1; x <= 5; x += 1) {
+          for (let z = -2; z <= 2; z += 1) {
+            for (let y = 62; y <= 67; y += 1) {
+              obs.push(blockStateObservation({ x, y, z }, tc.blockAt(x, y, z)));
+            }
+          }
+        }
+        await harness.observe(obs);
+        const plannedWaypoints: Array<{ x: number; y: number; z: number }> = [];
+        const base = createFakeBody({
+          position: tc.start,
+          solid: (x, y, z) => {
+            const name = tc.blockAt(x, y, z);
+            return name === "stone" || name === "magma_block";
+          },
+          ignoreSampleCells: true,
+        });
+        const body: typeof base = {
+          ...base,
+          actions: {
+            ...base.actions,
+            async walkWaypoints(req) {
+              plannedWaypoints.push(...req.waypoints);
+              return base.actions.walkWaypoints(req);
+            },
+          },
+        };
+        const nav = createMinecraftNavigation({
+          body,
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW + 20,
+        });
+        const res = await nav.travelTo({
+          delegationId: `inc-063-${tc.label}`,
+          target: { kind: "cell", position: tc.target },
+          arrival: { kind: "exact" },
+        });
+        assert.equal(res.status, tc.expectedStatus, `${tc.label}: ${res.summary}`);
+        assert.match(res.summary, tc.expectMatch, `${tc.label}: ${res.summary}`);
+        assert.doesNotMatch(res.summary, tc.forbidMatch, `${tc.label}: ${res.summary}`);
+        if (tc.forbidFootCell !== null) {
+          const entered = [...res.trace, ...plannedWaypoints].some(
+            (pt) =>
+              Math.floor(pt.x) === tc.forbidFootCell!.x &&
+              Math.floor(pt.y) === tc.forbidFootCell!.y &&
+              Math.floor(pt.z) === tc.forbidFootCell!.z
+          );
+          assert.equal(
+            entered,
+            false,
+            `${tc.label}: route/waypoints must not enter hazard cell (waypoints=${JSON.stringify(plannedWaypoints)})`
+          );
+        }
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+
+  await t.test("explore_toward suppresses false dig hint on preflight/walk hazard and edge stops while retaining it on solid obstructions", async () => {
+    const cases = [
+      {
+        label: "preflight hazard fire suppresses dig hint",
+        walkSummary: "the first waypoint is not safely reachable: hazard (pos=(0.50,64.00,0.50) hazard fire at (1,64,0))",
+        stopReason: "hazard",
+        expectDigHint: false,
+      },
+      {
+        label: "mid-walk hazard stop suppresses dig hint",
+        walkSummary: "walk_waypoints 0/1 reached; travelled=0.10; stop=hazard (pos=(0.50,64.00,0.50) hazard fire at (1,64,0))",
+        stopReason: "hazard",
+        expectDigHint: false,
+      },
+      {
+        label: "mid-walk edge stop suppresses dig hint",
+        walkSummary: "walk_waypoints 0/1 reached; travelled=0.10; stop=edge (pos=(0.50,64.00,0.50) ahead (1,64,0) support=fire)",
+        stopReason: "edge",
+        expectDigHint: false,
+      },
+      {
+        label: "preflight solid obstruction retains dig hint",
+        walkSummary: "the first waypoint is not safely reachable: blocked (pos=(0.50,64.00,0.50) obstructed by cobblestone at (1,64,0))",
+        stopReason: "blocked",
+        expectDigHint: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      const harness = await createNavigationHarness();
+      try {
+        await harness.observe(
+          flatWorldObservations({ minX: -1, maxX: 6, minZ: -2, maxZ: 2, floorY: 63, airTop: 67 })
+        );
+        const base = createFakeBody({
+          position: { x: 0.5, y: 64, z: 0.5 },
+          solid: (_x, y) => y <= 63,
+          ignoreSampleCells: true,
+        });
+        const wrappedBody: typeof base = {
+          ...base,
+          actions: {
+            ...base.actions,
+            async walkWaypoints(req) {
+              const ok = await base.actions.walkWaypoints({ ...req, waypoints: [req.waypoints[0]!] });
+              base.setPosition({ x: 0.5, y: 64, z: 0.5 });
+              return Object.freeze({
+                ...ok,
+                status: "rejected" as const,
+                stopReason: tc.stopReason,
+                summary: tc.walkSummary,
+                waypointProgress: Object.freeze({ reached: 0, total: req.waypoints.length }),
+              });
+            },
+          },
+        };
+        const nav = createMinecraftNavigation({
+          body: wrappedBody,
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW + 20,
+        });
+        const res = await nav.exploreToward({
+          delegationId: `inc-063-explore-${tc.label}`,
+          direction: "E",
+          distance: 4,
+          maxLateral: 1,
+          unknownFrontierPolicy: "stop",
+        });
+        assert.equal(res.status, "BLOCKED", `${tc.label}: ${res.summary}`);
+        assert.equal(
+          res.summary.includes("editAuthorization not supplied"),
+          tc.expectDigHint,
+          `${tc.label}: ${res.summary}`
+        );
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+
+  await t.test("sub-cell drop verification rejects contact hazards and preserves lava > hazard > water priority", async () => {
+    const cases = [
+      {
+        label: "drop through fire reports hazard_contact",
+        y64Block: "air",
+        y65Block: "fire",
+        expectedCode: "hazard_contact",
+        expectedDetail: /drop intersects fire/,
+      },
+      {
+        label: "drop through water (y=64) and fire (y=65) prioritizes hazard_contact over water",
+        y64Block: "water",
+        y65Block: "fire",
+        expectedCode: "hazard_contact",
+        expectedDetail: /drop intersects fire/,
+      },
+      {
+        label: "drop through water (y=64) and lava (y=65) prioritizes lava_contact over water",
+        y64Block: "water",
+        y65Block: "lava",
+        expectedCode: "lava_contact",
+        expectedDetail: /drop intersects lava/,
+      },
+    ];
+    for (const tc of cases) {
+      const harness = await createNavigationHarness();
+      try {
+        const obs: ReturnType<typeof blockStateObservation>[] = [];
+        for (let x = -1; x <= 3; x += 1) {
+          for (let z = -1; z <= 1; z += 1) {
+            for (let y = 63; y <= 67; y += 1) {
+              let name = y <= 63 ? "stone" : "air";
+              if (x === 0 && y === 63 && z === 0) name = "acacia_fence";
+              if (x === 1 && y === 64 && z === 0) name = tc.y64Block;
+              if (x === 1 && y === 65 && z === 0) name = tc.y65Block;
+              obs.push(
+                blockStateObservation(
+                  { x, y, z },
+                  name,
+                  name === "acacia_fence" ? { east: "true" } : {}
+                )
+              );
+            }
+          }
+        }
+        await harness.observe(obs);
+        const verdict = await harness.memory.verifyRouteTransition({
+          dim: "overworld",
+          kind: "drop",
+          from: { x: 1.06, y: 64.5, z: 0.5 },
+          to: { x: 1.5, y: 64, z: 0.5 },
+          body: { feet: { x: 1.06, y: 64.5, z: 0.5 }, width: 0.6, height: 1.8, pose: "standing" },
+          rules: createMinecraftNavigationRules(),
+          clock: () => NAVIGATION_NOW + 20,
+        });
+        assert.equal(verdict.status, "BLOCKED", `${tc.label}: ${JSON.stringify(verdict)}`);
+        assert.equal(verdict.reasons[0]?.kind, tc.expectedCode, `${tc.label}: ${JSON.stringify(verdict.reasons)}`);
+        assert.match(verdict.reasons[0]?.detail ?? "", tc.expectedDetail, `${tc.label}: ${JSON.stringify(verdict.reasons)}`);
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+});

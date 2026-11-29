@@ -1274,7 +1274,8 @@ export async function searchRouteCandidate(
   let ascentRejected = false;
   const fluidRejection: {
     first: {
-      readonly kind: "water" | "lava";
+      readonly kind: "water" | "lava" | "hazard";
+      readonly block: string;
       readonly from: MinecraftRouteVec3;
       readonly to: MinecraftRouteVec3;
       readonly cell: MinecraftRouteVec3;
@@ -1368,13 +1369,19 @@ export async function searchRouteCandidate(
         if (fluid !== null) {
           fluidRejection.first ??= {
             kind: fluid.kind,
+            block: fluid.block,
             from: edge.from ?? bodyFeet,
             to: edge.to,
             cell: fluid.cell,
           };
           return {
             allow: false as const,
-            reason: fluid.kind === "lava" ? "lava_contact" : "water_contact",
+            reason:
+              fluid.kind === "lava"
+                ? "lava_contact"
+                : fluid.kind === "hazard"
+                  ? "hazard_contact"
+                  : "water_contact",
           };
         }
         recordReachableDepth(edge.to);
@@ -2071,7 +2078,9 @@ export async function searchRouteCandidate(
     const detail =
       rejectedFluid.kind === "lava"
         ? `route enters lava hazard at (${cell.x},${cell.y},${cell.z})`
-        : `route enters water at (${cell.x},${cell.y},${cell.z}) (land movement requires dry footing — use move.swim or seal/bridge water)`;
+        : rejectedFluid.kind === "hazard"
+          ? `route enters ${rejectedFluid.block} hazard at (${cell.x},${cell.y},${cell.z})`
+          : `route enters water at (${cell.x},${cell.y},${cell.z}) (land movement requires dry footing — use move.swim or seal/bridge water)`;
     if (gatedStatus === "NO_PATH_IN_MEMORY") {
       gatedReason = detail;
     }
@@ -2418,20 +2427,42 @@ function hazardIntersectsBody(
   );
 }
 
-function cellFluid(view: SpatialCellView): "water" | "lava" | null {
+const LAND_HAZARD_BLOCKS: ReadonlySet<string> = new Set([
+  "fire",
+  "soul_fire",
+  "magma_block",
+  "campfire",
+  "soul_campfire",
+  "cactus",
+  "powder_snow",
+]);
+
+type LandHazardMatch = {
+  readonly kind: "lava" | "water" | "hazard";
+  readonly block: string;
+  readonly cell: MinecraftRouteVec3;
+};
+
+function cellLandHazard(
+  view: SpatialCellView
+): { readonly kind: "lava" | "water" | "hazard"; readonly block: string } | null {
   if (!view.observed) return null;
   const state = view.evidence.observation.state;
   const name = state.name.replace(/^minecraft:/, "");
-  if (name === "lava") return "lava";
-  return name === "water" || name === "bubble_column" || state.properties.waterlogged === "true" ? "water" : null;
+  if (name === "lava") return { kind: "lava", block: "lava" };
+  if (LAND_HAZARD_BLOCKS.has(name)) return { kind: "hazard", block: name };
+  return name === "water" || name === "bubble_column" || state.properties.waterlogged === "true"
+    ? { kind: "water", block: "water" }
+    : null;
 }
 
-function bodyFluidAt(
+function bodyHazardAt(
   feet: MinecraftRouteVec3,
   halfWidth: number,
   bodyHeight: number,
-  readCell: (x: number, y: number, z: number) => SpatialCellView
-): { readonly kind: "lava" | "water"; readonly cell: MinecraftRouteVec3 } | null {
+  readCell: (x: number, y: number, z: number) => SpatialCellView,
+  checkSupport: boolean
+): LandHazardMatch | null {
   const bounds = gateBodyAabb(feet, halfWidth, bodyHeight);
   const minX = Math.floor(bounds.minX + GATE_EPS);
   const maxX = Math.floor(bounds.maxX - GATE_EPS);
@@ -2439,24 +2470,41 @@ function bodyFluidAt(
   const maxY = Math.floor(bounds.maxY - GATE_EPS);
   const minZ = Math.floor(bounds.minZ + GATE_EPS);
   const maxZ = Math.floor(bounds.maxZ - GATE_EPS);
+  let blockHazard: LandHazardMatch | null = null;
   let waterCell: MinecraftRouteVec3 | null = null;
   for (let x = minX; x <= maxX; x += 1) {
     for (let z = minZ; z <= maxZ; z += 1) {
       for (let y = minY; y <= maxY; y += 1) {
-        const fluid = cellFluid(readCell(x, y, z));
-        if (fluid === "lava") return { kind: "lava", cell: { x, y, z } };
-        if (fluid === "water") waterCell ??= { x, y, z };
+        const hit = cellLandHazard(readCell(x, y, z));
+        if (hit === null) continue;
+        if (hit.kind === "lava") return { kind: "lava", block: "lava", cell: { x, y, z } };
+        if (hit.kind === "hazard") blockHazard ??= { kind: "hazard", block: hit.block, cell: { x, y, z } };
+        else waterCell ??= { x, y, z };
       }
     }
   }
-  return waterCell === null ? null : { kind: "water", cell: waterCell };
+  if (checkSupport) {
+    const floorY = Math.floor(feet.y - GATE_EPS);
+    if (floorY < minY) {
+      for (let x = minX; x <= maxX; x += 1) {
+        for (let z = minZ; z <= maxZ; z += 1) {
+          const hit = cellLandHazard(readCell(x, floorY, z));
+          if (hit?.kind === "hazard") {
+            blockHazard ??= { kind: "hazard", block: hit.block, cell: { x, y: floorY, z } };
+          }
+        }
+      }
+    }
+  }
+  if (blockHazard !== null) return blockHazard;
+  return waterCell === null ? null : { kind: "water", block: "water", cell: waterCell };
 }
 
 /**
- * Land navigation cannot safely traverse lava or enter standing water (where
- * walk_waypoints step-ups fail and land movement requires dry footing). Allows
- * dry bridges above water, jumps over 1-block water streams onto dry land, and
- * flat walks exiting shallow water onto dry land.
+ * Land navigation cannot safely traverse lava, fire/magma/contact hazards, or
+ * enter standing water (where walk_waypoints refuses or step-ups fail). Allows
+ * dry bridges above water, jumps over 1-block hazard/water strips onto safe
+ * dry land, and stepping off a hazard/shallow-water start onto safe dry land.
  */
 function disallowedFluidHazard(
   from: MinecraftRouteVec3 | undefined,
@@ -2465,13 +2513,14 @@ function disallowedFluidHazard(
   halfWidth: number,
   bodyHeight: number,
   readCell?: (x: number, y: number, z: number) => SpatialCellView
-): { readonly kind: "lava" | "water"; readonly cell: MinecraftRouteVec3 } | null {
+): LandHazardMatch | null {
+  let blockHazard: LandHazardMatch | null = null;
   let waterCell: MinecraftRouteVec3 | null = null;
   const steppingUp = from !== undefined && to.y > from.y + 0.15;
   if (hazards !== undefined) {
     for (const hazard of hazards) {
       if (hazard.kind === "lava_contact") {
-        return { kind: "lava", cell: hazard.pos };
+        return { kind: "lava", block: "lava", cell: hazard.pos };
       }
       if (hazard.kind === "submersion") {
         waterCell ??= {
@@ -2492,22 +2541,24 @@ function disallowedFluidHazard(
     }
   }
   if (readCell !== undefined) {
-    // `evaluateLandTransition` (step/drop/jump) omits liquid hazards; inspect
-    // the observed destination body cells (and source on step-up) directly.
-    const toFluid = bodyFluidAt(to, halfWidth, bodyHeight, readCell);
-    if (toFluid !== null) {
-      if (toFluid.kind === "lava") return toFluid;
-      waterCell ??= toFluid.cell;
+    // `evaluateLandTransition` omits liquid and contact-block hazards; inspect
+    // the observed destination body/support cells (and fluid at source on step-up).
+    const toHazard = bodyHazardAt(to, halfWidth, bodyHeight, readCell, true);
+    if (toHazard !== null) {
+      if (toHazard.kind === "lava") return toHazard;
+      if (toHazard.kind === "hazard") blockHazard ??= toHazard;
+      else waterCell ??= toHazard.cell;
     }
     if (steppingUp && from !== undefined) {
-      const fromFluid = bodyFluidAt(from, halfWidth, bodyHeight, readCell);
+      const fromFluid = bodyHazardAt(from, halfWidth, bodyHeight, readCell, false);
       if (fromFluid !== null) {
         if (fromFluid.kind === "lava") return fromFluid;
-        waterCell ??= fromFluid.cell;
+        if (fromFluid.kind === "water") waterCell ??= fromFluid.cell;
       }
     }
   }
-  return waterCell === null ? null : { kind: "water", cell: waterCell };
+  if (blockHazard !== null) return blockHazard;
+  return waterCell === null ? null : { kind: "water", block: "water", cell: waterCell };
 }
 
 function gateUnionAabb(a: GateAabb, b: GateAabb): GateAabb {
@@ -3074,10 +3125,29 @@ function evaluateSubCellDrop(
       }
       return exit - enter > GATE_EPS;
     };
+    let sweptBlockHazard: LandHazardMatch | null = null;
+    let sweptWater: LandHazardMatch | null = null;
     for (const cell of cellsInGateAabb(bounds)) {
       if (!hits(cell, fullCell)) continue;
-      const fluid = cellFluid(readCell(cell.x, cell.y, cell.z));
-      if (fluid !== null) return reject("BLOCKED", fluid + "_contact", "drop intersects " + fluid, cell);
+      const hazard = cellLandHazard(readCell(cell.x, cell.y, cell.z));
+      if (hazard === null) continue;
+      if (hazard.kind === "lava") {
+        return reject("BLOCKED", "lava_contact", "drop intersects lava", cell);
+      }
+      if (hazard.kind === "hazard") {
+        sweptBlockHazard ??= { kind: "hazard", block: hazard.block, cell };
+      } else {
+        sweptWater ??= { kind: "water", block: hazard.block, cell };
+      }
+    }
+    const sweptHazard = sweptBlockHazard ?? sweptWater;
+    if (sweptHazard !== null) {
+      return reject(
+        "BLOCKED",
+        sweptHazard.kind + "_contact",
+        "drop intersects " + sweptHazard.block,
+        sweptHazard.cell
+      );
     }
     // Shapes may protrude into the swept body from the layer below its feet.
     for (const cell of cellsInGateAabb({ ...bounds, minY: Math.floor(bounds.minY + GATE_EPS) - 1 })) {
