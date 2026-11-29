@@ -1705,3 +1705,178 @@ test("pillar only appends solid-footing swim note when ungrounded in water, not 
     });
   }
 });
+
+test("excavate re-centers once on bounded same-Y momentum overshoot and rejects far/wrong-Y/cancelled/unknown cases (INC-051)", async (t) => {
+  type Scenario = {
+    name: string;
+    mode: "stairs_down" | "tunnel";
+    direction: "W" | "E";
+    start: { x: number; y: number; z: number };
+    overshootPos: { x: number; y: number; z: number };
+    abortBeforeRecenter?: boolean;
+    recenterOutcome?: "completed" | "cancelled" | "unknown" | "failed";
+    expectedStatus: "completed" | "partial" | "cancelled" | "unknown";
+    expectedStopReason: string | null;
+    expectedWalkCalls: number;
+  };
+  const cases: readonly Scenario[] = [
+    {
+      name: "stairs_down W airborne coasting (5.957, 2, -244.5) re-centers once into (6, 2, -245)",
+      mode: "stairs_down",
+      direction: "W",
+      start: { x: 7.5, y: 3, z: -244.5 },
+      overshootPos: { x: 5.957265509726551, y: 2, z: -244.49976307881818 },
+      recenterOutcome: "completed",
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedWalkCalls: 2,
+    },
+    {
+      name: "flat tunnel tiny boundary coasting (57.0007, 17, -229.5) re-centers once into (56, 17, -230)",
+      mode: "tunnel",
+      direction: "E",
+      start: { x: 55.5, y: 17, z: -229.5 },
+      overshootPos: { x: 57.000747112864936, y: 17, z: -229.49938145018533 },
+      recenterOutcome: "completed",
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedWalkCalls: 2,
+    },
+    {
+      name: "wrong-Y drop does not re-center and reports advance_off_target",
+      mode: "stairs_down",
+      direction: "W",
+      start: { x: 7.5, y: 3, z: -244.5 },
+      overshootPos: { x: 5.95, y: 0, z: -244.5 },
+      expectedStatus: "partial",
+      expectedStopReason: "advance_off_target",
+      expectedWalkCalls: 1,
+    },
+    {
+      name: "far horizontal displacement (> 0.90m from center) does not re-center",
+      mode: "tunnel",
+      direction: "E",
+      start: { x: 55.5, y: 17, z: -229.5 },
+      overshootPos: { x: 57.6, y: 17, z: -229.5 },
+      expectedStatus: "partial",
+      expectedStopReason: "advance_off_target",
+      expectedWalkCalls: 1,
+    },
+    {
+      name: "abort before re-center stops without dispatching a second walk",
+      mode: "stairs_down",
+      direction: "W",
+      start: { x: 7.5, y: 3, z: -244.5 },
+      overshootPos: { x: 5.957, y: 2, z: -244.5 },
+      abortBeforeRecenter: true,
+      expectedStatus: "cancelled",
+      expectedStopReason: "aborted",
+      expectedWalkCalls: 1,
+    },
+    {
+      name: "cancellation during re-center returns cancelled",
+      mode: "stairs_down",
+      direction: "W",
+      start: { x: 7.5, y: 3, z: -244.5 },
+      overshootPos: { x: 5.957, y: 2, z: -244.5 },
+      recenterOutcome: "cancelled",
+      expectedStatus: "cancelled",
+      expectedStopReason: "aborted",
+      expectedWalkCalls: 2,
+    },
+    {
+      name: "unconfirmed unknown re-center receipt returns unknown without claiming completion",
+      mode: "stairs_down",
+      direction: "W",
+      start: { x: 7.5, y: 3, z: -244.5 },
+      overshootPos: { x: 5.957, y: 2, z: -244.5 },
+      recenterOutcome: "unknown",
+      expectedStatus: "unknown",
+      expectedStopReason: "unknown_boundary",
+      expectedWalkCalls: 2,
+    },
+    {
+      name: "failed re-center leaving body outside cell reports advance_off_target",
+      mode: "stairs_down",
+      direction: "W",
+      start: { x: 7.5, y: 3, z: -244.5 },
+      overshootPos: { x: 5.957, y: 2, z: -244.5 },
+      recenterOutcome: "failed",
+      expectedStatus: "partial",
+      expectedStopReason: "advance_off_target",
+      expectedWalkCalls: 2,
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.name, async () => {
+      const controller = new AbortController();
+      const targetCell =
+        tc.mode === "stairs_down"
+          ? { x: 6, y: 2, z: -245 }
+          : { x: 56, y: 17, z: -230 };
+      const body = createCapabilityBody({
+        position: tc.start,
+        heldItem: { name: "iron_pickaxe", count: 1 },
+        blockAt: (x, y, z) => {
+          if (x === targetCell.x && z === targetCell.z && y === targetCell.y - 1) return "stone";
+          if (x === Math.floor(tc.start.x) && z === Math.floor(tc.start.z) && y === tc.start.y - 1) return "stone";
+          return "air";
+        },
+      });
+      const walkRequests: Array<Parameters<NonNullable<typeof body.actions.walkWaypoints>>[0]> = [];
+      body.actions.walkWaypoints = async (req) => {
+        walkRequests.push(req);
+        const receipt = await body.actions.look({ yaw: 0, pitch: 0 });
+        if (walkRequests.length === 1) {
+          body.setPosition(tc.overshootPos);
+          if (tc.abortBeforeRecenter) controller.abort();
+          return { ...receipt, actionType: "walk_waypoints", status: "completed", stopReason: null };
+        }
+        assert.equal(req.allowStepDown, undefined);
+        assert.equal(req.allowStepUp, undefined);
+        assert.equal(req.maxDurationMs, 1_500);
+        assert.deepEqual(req.waypoints, [
+          { x: targetCell.x + 0.5, y: tc.overshootPos.y, z: targetCell.z + 0.5 },
+        ]);
+        if (tc.recenterOutcome === "cancelled") {
+          controller.abort();
+          return { ...receipt, actionType: "walk_waypoints", status: "cancelled", stopReason: "aborted" };
+        }
+        if (tc.recenterOutcome === "unknown") {
+          return {
+            ...receipt,
+            actionType: "walk_waypoints",
+            status: "unknown",
+            effectsKnown: false,
+            stopReason: "unknown_boundary",
+            summary: "walk_waypoints unconfirmed",
+          };
+        }
+        if (tc.recenterOutcome === "failed") {
+          return { ...receipt, actionType: "walk_waypoints", status: "failed", stopReason: "blocked" };
+        }
+        body.setPosition({ x: targetCell.x + 0.5, y: targetCell.y, z: targetCell.z + 0.5 });
+        return { ...receipt, actionType: "walk_waypoints", status: "completed", stopReason: null };
+      };
+
+      const res = await capabilities(body).excavate({
+        direction: tc.direction,
+        mode: tc.mode,
+        length: 1,
+        authorization: { edit: true, maxActions: 8 },
+        signal: controller.signal,
+      });
+      assert.equal(res.status, tc.expectedStatus, res.summary);
+      assert.equal(res.stopReason, tc.expectedStopReason, res.summary);
+      assert.equal(walkRequests.length, tc.expectedWalkCalls);
+      if (tc.expectedStatus === "completed") {
+        assert.deepEqual(body.state.position, {
+          x: targetCell.x + 0.5,
+          y: targetCell.y,
+          z: targetCell.z + 0.5,
+        });
+      }
+    });
+  }
+});

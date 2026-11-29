@@ -1892,7 +1892,71 @@ export async function excavate(
           }
         }
         stepSnapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
-        const landed = feetOf(stepSnapshot);
+        let landed = feetOf(stepSnapshot);
+        // Step-down or flat advance momentum can coast slightly past the far
+        // cell boundary while still grounded at cell.y. Re-center once into
+        // the cleared cell instead of aborting or compounding edge drift.
+        if (
+          landed !== null &&
+          (Math.floor(landed.x) !== cell.x || Math.floor(landed.z) !== cell.z) &&
+          Math.abs(landed.y - cell.y) <= 0.35 &&
+          booleanValue(stepSnapshot, "self.on_ground") !== false &&
+          typeof deps.body.actions.walkWaypoints === "function"
+        ) {
+          const recenterTargetX = cell.x + 0.5;
+          const recenterTargetZ = cell.z + 0.5;
+          const recenterDist = Math.hypot(
+            recenterTargetX - landed.x,
+            recenterTargetZ - landed.z,
+          );
+          if (recenterDist <= 0.9) {
+            const blockedBeforeRecenter = dispatchBlocker(
+              context,
+              request.signal,
+              undefined,
+              actions.length > 0,
+            );
+            if (blockedBeforeRecenter !== null) {
+              await flushSpatial();
+              return finish(
+                blockedBeforeRecenter.status,
+                blockedBeforeRecenter.stopReason,
+                "excavate stopped before re-centering into the cleared cell",
+                { startCell, planned: length, lastBlock },
+                stepSnapshot,
+              );
+            }
+            const recenterReceipt = await deps.body.actions.walkWaypoints({
+              waypoints: [{ x: recenterTargetX, y: landed.y, z: recenterTargetZ }],
+              maxDurationMs: 1_500,
+              ...(request.signal === undefined ? {} : { signal: request.signal }),
+            });
+            actions.push(actionRef(recenterReceipt));
+            const mappedRecenter = mapActionReceiptStatus(recenterReceipt);
+            if (mappedRecenter.status === "cancelled") {
+              await flushSpatial();
+              return finish(
+                "cancelled",
+                mappedRecenter.stopReason ?? "aborted",
+                "excavate was cancelled while re-centering",
+                { startCell, planned: length, lastBlock },
+                deps.body.captureSnapshot(),
+              );
+            }
+            if (mappedRecenter.status === "unknown") {
+              await flushSpatial();
+              return finish(
+                "unknown",
+                mappedRecenter.stopReason ?? "advance_unknown",
+                `excavated ${cells.length} block(s); entered ${stepsCleared}/${length} step(s); re-center into (${cell.x},${cell.y},${cell.z}) unconfirmed: ${recenterReceipt.summary}`,
+                { startCell, planned: length, lastBlock },
+                null,
+              );
+            }
+            stepSnapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+            landed = feetOf(stepSnapshot);
+          }
+        }
         if (landed === null || Math.floor(landed.x) !== cell.x || Math.floor(landed.z) !== cell.z ||
             Math.abs(landed.y - cell.y) > 0.35 || booleanValue(stepSnapshot, "self.on_ground") === false) {
           await flushSpatial();
