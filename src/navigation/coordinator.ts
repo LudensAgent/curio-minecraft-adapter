@@ -72,7 +72,7 @@ import {
   normalizeNavigationEditAuthorization,
   type NormalizedNavigationEditAuthorization,
 } from "./edit-assist.ts";
-import { findVisibleEntity, measureOf } from "./observation.ts";
+import { findVisibleEntity, isInFluid, measureOf } from "./observation.ts";
 import {
   createMinecraftNavigationRules,
   minecraftCollisionShapeProvider,
@@ -179,6 +179,8 @@ const DIG_AUTHORIZATION_HINT =
 const BRIDGE_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
 const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
+const NON_EDITABLE_BLOCKER_DETAIL =
+  /route enters (?:lava hazard|water)|no standable support beneath start position/i;
 const BLOCKER_BLOCK_NAME = /(?:collision with|is occupied by|is blocked by)\s+([a-z0-9_:.]+)/i;
 
 function protectedBlockerName(detail: string): string | null {
@@ -193,6 +195,7 @@ function protectedBlockHint(block: string): string {
 }
 
 function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean): string {
+  if (NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return detail;
   const protectedBlock = MISSING_SUPPORT_DETAIL.test(detail) ? null : protectedBlockerName(detail);
   if (protectedBlock !== null) {
     const hint = protectedBlockHint(protectedBlock);
@@ -385,6 +388,8 @@ function searchStopDetail(
   primary ??= search.boundaries[0];
   if (primary !== undefined) {
     const sampleCell = primary.evidenceCells?.[0];
+    const supportNote = missingSupportNote(primary);
+    const baseDetail = `${primary.reason}${supportNote}`;
     let cellNote = "";
     if (
       sampleCell !== undefined &&
@@ -402,11 +407,14 @@ function searchStopDetail(
           if (uniqueCells.length >= 2) break;
         }
       }
+      const unseenCells = uniqueCells.filter((label) => !baseDetail.includes(label));
       const stepNote = ` (${formatCell(primary.from)}->${formatCell(primary.to)})`;
       cellNote =
-        uniqueCells.length > 0
-          ? ` at ${uniqueCells.join(",")}${stepNote}`
-          : ` on step${stepNote}`;
+        unseenCells.length > 0
+          ? ` at ${unseenCells.join(",")}${stepNote}`
+          : uniqueCells.length > 0
+            ? stepNote
+            : ` on step${stepNote}`;
     }
     const modeNote =
       primary.status === "UNSUPPORTED" &&
@@ -433,7 +441,7 @@ function searchStopDetail(
           })()
         : "";
     return truncateDetail(
-      `${primary.status}: ${primary.reason}${missingSupportNote(primary)}${cellNote}${modeNote}${nearbyBlockerNote}`
+      `${primary.status}: ${baseDetail}${cellNote}${modeNote}${nearbyBlockerNote}`
     );
   }
   return search.reason.length > 0 ? truncateDetail(search.reason) : null;
@@ -1491,12 +1499,17 @@ export function createMinecraftNavigation(
     if (latest === null) return null;
     if (settled(latest)) return latest;
     const deadline =
-      now() + Math.min(MAX_LANDING_WAIT_MS, state.limits.perSegmentTimeoutMs);
+      now() +
+      Math.min(
+        MAX_LANDING_WAIT_MS,
+        state.limits.perSegmentTimeoutMs,
+        Math.max(0, scheduleRemaining(state))
+      );
     // A stuck or fixed test clock must not turn the bounded wait into a loop.
     let attempts = 0;
     while (now() < deadline && attempts < 16) {
       attempts += 1;
-      if (signal.aborted) break;
+      if (signal.aborted || (state.scope !== null && scopeChanged(state.scope))) break;
       await sleep(LANDING_POLL_MS, signal);
       try {
         latest = measureNow();
@@ -1504,7 +1517,7 @@ export function createMinecraftNavigation(
         break;
       }
       if (latest === null) return null;
-      if (settled(latest)) return latest;
+      if (settled(latest) || (expected === undefined && isInFluid(latest.snapshot))) return latest;
     }
     return latest;
   }
@@ -3802,6 +3815,19 @@ export function createMinecraftNavigation(
       let measured = measureNow();
       if (measured === null) {
         throw new NavigationStop("unavailable", "measure_unavailable");
+      }
+      if (
+        delegatedIntent.kind === "travel" &&
+        state.startPose === null &&
+        measured.measure.onGround === false &&
+        !isInFluid(measured.snapshot)
+      ) {
+        const settled = await measureAfterMovement(state, signal);
+        assertScopeAndSignal(state, signal);
+        if (settled === null) {
+          throw new NavigationStop("unavailable", "measure_unavailable");
+        }
+        measured = settled;
       }
       if (state.lastIngestedCaptureId !== measured.snapshot.captureId) {
         await ingest(state, measured.snapshot);

@@ -3583,3 +3583,262 @@ test("INC-013: land navigation detours around observed water/lava, rejects flood
     await jumpHarness.dispose();
   }
 });
+
+test("INC-061: travel_to settles briefly airborne initial stance, skips settle in fluid, respects abort, and omits false dig hints or duplicate coords on non-editable blockers", async (t) => {
+  await t.test("airborne initial stance settle, fluid skip, persistent airborne fallback, and abort", async () => {
+    const cases = [
+      {
+        label: "mid-fall start (y=64.54 -> lands at y=64 after settle poll 1) settles and arrives",
+        initialY: 64.54,
+        landAfterSleeps: 1 as number | null,
+        fluidKey: null as "self.in_water" | "self.in_lava" | null,
+        abortOnSleep: false,
+        expectedStatus: "ARRIVED" as const,
+        expectedReason: "arrived",
+        minSleeps: 1,
+        maxSleeps: 2,
+      },
+      {
+        label: "in-water ungrounded start skips landing settle polls immediately",
+        initialY: 64.54,
+        landAfterSleeps: null as number | null,
+        fluidKey: "self.in_water" as const,
+        abortOnSleep: false,
+        expectedStatus: "NO_PATH" as const,
+        expectedReason: "no_path_geometry",
+        minSleeps: 0,
+        maxSleeps: 0,
+      },
+      {
+        label: "in-lava ungrounded start skips landing settle polls immediately",
+        initialY: 64.54,
+        landAfterSleeps: null as number | null,
+        fluidKey: "self.in_lava" as const,
+        abortOnSleep: false,
+        expectedStatus: "NO_PATH" as const,
+        expectedReason: "no_path_geometry",
+        minSleeps: 0,
+        maxSleeps: 0,
+      },
+      {
+        label: "persistent airborne start exhausts bounded settle wait without fabricating ground",
+        initialY: 64.54,
+        landAfterSleeps: null as number | null,
+        fluidKey: null,
+        abortOnSleep: false,
+        expectedStatus: "NO_PATH" as const,
+        expectedReason: "no_path_geometry",
+        minSleeps: 1,
+        maxSleeps: 16,
+      },
+      {
+        label: "abort during airborne initial landing settle cancels without moving",
+        initialY: 64.54,
+        landAfterSleeps: null as number | null,
+        fluidKey: null,
+        abortOnSleep: true,
+        expectedStatus: "CANCELLED" as const,
+        expectedReason: "cancelled",
+        minSleeps: 1,
+        maxSleeps: 1,
+      },
+    ];
+
+    for (const tc of cases) {
+      const harness = await createNavigationHarness();
+      try {
+        await harness.observe(
+          flatWorldObservations({ minX: -1, maxX: 5, minZ: -2, maxZ: 2, floorY: 63, airTop: 67 })
+        );
+        let clock = NAVIGATION_NOW + 20;
+        let captures = 0;
+        let sleeps = 0;
+        const base = createFakeBody({
+          position: { x: 0.5, y: tc.initialY, z: 0.5 },
+          solid: (_x, y) => y <= 63,
+          ignoreSampleCells: true,
+        });
+        const wrappedBody: typeof base = {
+          ...base,
+          captureSnapshot(request) {
+            captures += 1;
+            const landed = tc.landAfterSleeps !== null && sleeps >= tc.landAfterSleeps;
+            if (landed && base.position.y !== 64) {
+              base.setPosition({ x: base.position.x, y: 64, z: base.position.z });
+            }
+            const snap = base.captureSnapshot(request);
+            const observations = snap.observations.map((obs) =>
+              obs.key === "self.on_ground"
+                ? Object.freeze({ ...obs, value: Object.freeze({ type: "boolean" as const, value: landed }) })
+                : obs
+            );
+            if (tc.fluidKey !== null) {
+              observations.push(
+                Object.freeze({
+                  key: tc.fluidKey,
+                  subject: { kind: "self" as const },
+                  property: { namespace: "minecraft" as const, name: tc.fluidKey },
+                  status: "observed" as const,
+                  value: Object.freeze({ type: "boolean" as const, value: true }),
+                  origin: "local_sensor" as const,
+                  observedAt: clock,
+                  method: "fixture",
+                  evidenceRef: tc.fluidKey,
+                })
+              );
+            }
+            return Object.freeze({
+              ...snap,
+              captureId: `inc061-${captures}`,
+              capturedAt: clock,
+              observations: Object.freeze(observations),
+            });
+          },
+        };
+        const controller = new AbortController();
+        const nav = createMinecraftNavigation({
+          body: wrappedBody,
+          spatial: harness.memory,
+          now: () => clock,
+          sleep: async (ms) => {
+            sleeps += 1;
+            clock += ms;
+            if (tc.abortOnSleep) controller.abort();
+          },
+        });
+        const target = { kind: "cell" as const, position: { x: 2, y: 64, z: 0 } };
+        const res = await nav.travelTo({
+          delegationId: `inc-061-${tc.label}`,
+          target,
+          arrival: { kind: "exact" },
+          signal: controller.signal,
+          budget: { perSegmentTimeoutMs: 500 },
+        });
+        assert.equal(res.status, tc.expectedStatus, `${tc.label}: ${res.summary}`);
+        assert.equal(res.stopReason, tc.expectedReason, `${tc.label}: ${res.summary}`);
+        assert.deepEqual(res.originalTarget, target, `${tc.label}: target must stay untouched`);
+        assert.ok(
+          sleeps >= tc.minSleeps && sleeps <= tc.maxSleeps,
+          `${tc.label}: expected sleeps in [${tc.minSleeps}, ${tc.maxSleeps}], got ${sleeps}`
+        );
+        if (tc.expectedStatus !== "ARRIVED") {
+          assert.equal(
+            base.calls.walkWaypoints + base.calls.moveStep + base.calls.pressKeys,
+            0,
+            `${tc.label}: must not move when not landed/cancelled`
+          );
+          assert.equal(
+            res.summary.includes("editAuthorization not supplied"),
+            false,
+            `${tc.label}: start-support/cancel must not emit dig hint (${res.summary})`
+          );
+        }
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+
+  await t.test("non-editable fluid/start-support blockers suppress false dig hint and duplicate coordinates while solid/gap hints stay intact", async () => {
+    const cases = [
+      {
+        label: "lava hazard omits dig hint and duplicate coord",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 4, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          if (x >= 2 && x <= 3 && y === 64 && z === 0) return "lava";
+          return "air";
+        },
+        expectMatch: /route enters lava hazard at \(2,64,0\) \(\(1,64,0\)->\(2,64,0\)\)/,
+        forbidMatch: /at \(2,64,0\) at \(2,64,0\)|editAuthorization not supplied/,
+      },
+      {
+        label: "water corridor omits dig hint and duplicate coord",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 4, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          if (x >= 2 && x <= 3 && y === 64 && z === 0) return "water";
+          return "air";
+        },
+        expectMatch: /route enters water at \(2,64,0\).*\(\(1,64,0\)->\(2,64,0\)\)/,
+        forbidMatch: /at \(2,64,0\) \(\(1,64,0\)|editAuthorization not supplied/,
+      },
+      {
+        label: "unsupported start position omits dig/bridge hint and duplicate coord",
+        start: { x: 0.5, y: 64.54, z: 0.5 },
+        target: { x: 2, y: 64, z: 0 },
+        blockAt: (_x: number, y: number) => (y === 63 ? "stone" : "air"),
+        expectMatch: /no standable support beneath start position \(0,64,0\) \(\(0,64,0\)->/,
+        forbidMatch: /at \(0,64,0\)|editAuthorization not supplied|bridgeItems/,
+      },
+      {
+        label: "solid stone wall retains dig authorization hint",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 3, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (y <= 63) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          if (x === 2 && (y === 64 || y === 65) && z === 0) return "stone";
+          return "air";
+        },
+        expectMatch: /editAuthorization not supplied.*dig: true/,
+        forbidMatch: /bridgeItems/,
+      },
+      {
+        label: "destination gap retains bridge authorization hint without duplicate coord",
+        start: { x: 0.5, y: 64, z: 0.5 },
+        target: { x: 3, y: 64, z: 0 },
+        blockAt: (x: number, y: number, z: number) => {
+          if (x === 2 && z === 0) return y <= 58 ? "stone" : "air";
+          if (y === 63) return "stone";
+          if (y >= 64 && Math.abs(x) + Math.abs(z) === 1 && x !== 1) return "stone";
+          if (z !== 0 || x <= -1) return "stone";
+          return "air";
+        },
+        expectMatch: /missing support at \(2,63,0\).*bridgeItems/,
+        forbidMatch: /at \(2,63,0\) at \(2,63,0\)|dig: true/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const harness = await createNavigationHarness();
+      try {
+        const obs: ReturnType<typeof blockStateObservation>[] = [];
+        for (let x = -1; x <= 5; x += 1) {
+          for (let z = -2; z <= 2; z += 1) {
+            for (let y = 58; y <= 67; y += 1) {
+              obs.push(blockStateObservation({ x, y, z }, tc.blockAt(x, y, z)));
+            }
+          }
+        }
+        await harness.observe(obs);
+        const body = createFakeBody({
+          position: tc.start,
+          solid: (x, y, z) => tc.blockAt(x, y, z) === "stone",
+          grounded: true,
+          ignoreSampleCells: true,
+        });
+        const nav = createMinecraftNavigation({
+          body,
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW + 20,
+        });
+        const res = await nav.travelTo({
+          delegationId: `inc-061-${tc.label}`,
+          target: { kind: "cell", position: tc.target },
+          allowedModes: ["walk", "step", "drop"],
+          arrival: { kind: "exact" },
+        });
+        assert.equal(res.status, "NO_PATH", `${tc.label}: ${res.summary}`);
+        assert.match(res.summary, tc.expectMatch, `${tc.label}: ${res.summary}`);
+        assert.doesNotMatch(res.summary, tc.forbidMatch, `${tc.label}: ${res.summary}`);
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+});

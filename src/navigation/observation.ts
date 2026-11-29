@@ -51,6 +51,13 @@ function booleanOf(observation: MinecraftObservation | null): boolean | null {
   return observation.value?.type === "boolean" ? observation.value.value : null;
 }
 
+export function isInFluid(snapshot: MinecraftObservationSnapshot): boolean {
+  return (
+    booleanOf(observationByKey(snapshot, "self.in_water")) === true ||
+    booleanOf(observationByKey(snapshot, "self.in_lava")) === true
+  );
+}
+
 export function measureOf(
   snapshot: MinecraftObservationSnapshot
 ): MinecraftNavigationMeasure {
