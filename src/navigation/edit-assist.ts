@@ -75,7 +75,7 @@ const PROTECTED_EDIT_BLOCKS: ReadonlySet<string> = new Set([
   "shulker_box",
 ]);
 
-function isProtectedEditBlock(name: string): boolean {
+export function isProtectedEditBlock(name: string): boolean {
   const bare = name.replace(/^minecraft:/, "").toLowerCase();
   return (
     PROTECTED_EDIT_BLOCKS.has(bare) ||

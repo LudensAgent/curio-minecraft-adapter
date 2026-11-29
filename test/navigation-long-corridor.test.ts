@@ -237,6 +237,73 @@ test("wide near arrival aligns wall-overlapping integer feet after an unsuccessf
   assert.doesNotMatch(result.summary, /TARGET_FEET_WALL_OVERLAP/);
 });
 
+test("protected-block collisions report explicit block.mine guidance instead of misleading editAuthorization dig hints", async (t) => {
+  const cases = [
+    {
+      label: "crafting_table without editAuthorization",
+      block: "crafting_table",
+      authorized: false,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
+      label: "crafting_table with editAuthorization",
+      block: "crafting_table",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
+      label: "furnace without editAuthorization",
+      block: "furnace",
+      authorized: false,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
+      label: "regular stone without editAuthorization keeps dig hint",
+      block: "stone",
+      authorized: false,
+      expectProtected: false,
+      expectDigHint: true,
+    },
+  ] as const;
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const start = point(73.5, 15, -201.5);
+      const target = point(70.5, 15, -201.5);
+      const body = createFakeBody({ position: start, solid: (_x, y) => y === 14 });
+      const navigation = await coordinator(t, body, (request) =>
+        resultFor(request, {
+          status: "NO_PATH_IN_MEMORY",
+          boundaries: [
+            {
+              from: start,
+              to: point(72.5, 15, -201.5),
+              status: "BLOCKED",
+              reason: `collision with ${row.block} at (72, 15, -202)`,
+            },
+          ],
+        })
+      );
+      const result = await navigation.travelTo({
+        delegationId: row.label,
+        target: { kind: "feet", position: target },
+        arrival: { kind: "near", radius: 1 },
+        ...(row.authorized ? { editAuthorization: { dig: true, maxEdits: 4 } } : {}),
+        budget: { maxSearchRuns: 1 },
+      });
+      assert.equal(result.status, "NO_PATH", result.summary);
+      if (row.expectProtected) {
+        assert.match(result.summary, new RegExp(`${row.block} is a protected block.*block\\.mine`), result.summary);
+      } else {
+        assert.doesNotMatch(result.summary, /is a protected block/, result.summary);
+      }
+      assert.equal(result.summary.includes("editAuthorization not supplied"), row.expectDigHint, result.summary);
+    });
+  }
+});
+
 test("reach-block targets diagnose geometrically unreachable arrival spheres without misleading horizon hints", async (t) => {
   const cases = [
     {

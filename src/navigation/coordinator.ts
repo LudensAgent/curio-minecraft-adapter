@@ -66,6 +66,7 @@ import {
 } from "./boundary-evidence.ts";
 import {
   attemptAuthorizedLocalEdit,
+  isProtectedEditBlock,
   normalizeNavigationEditAuthorization,
   type NormalizedNavigationEditAuthorization,
 } from "./edit-assist.ts";
@@ -176,6 +177,27 @@ const DIG_AUTHORIZATION_HINT =
 const BRIDGE_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
 const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
+const BLOCKER_BLOCK_NAME = /(?:collision with|is occupied by|is blocked by)\s+([a-z0-9_:.]+)/i;
+
+function protectedBlockerName(detail: string): string | null {
+  const match = BLOCKER_BLOCK_NAME.exec(detail);
+  if (match === null) return null;
+  const block = match[1]!;
+  return isProtectedEditBlock(block) ? block : null;
+}
+
+function protectedBlockHint(block: string): string {
+  return `${block} is a protected block that navigation editAuthorization will not auto-dig (remove it explicitly with block.mine if you want to clear the passage)`;
+}
+
+function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean): string {
+  const protectedBlock = MISSING_SUPPORT_DETAIL.test(detail) ? null : protectedBlockerName(detail);
+  if (protectedBlock !== null) {
+    const hint = protectedBlockHint(protectedBlock);
+    return detail.includes(hint) ? detail : `${detail}; ${hint}`;
+  }
+  return editAuthorized ? detail : withMissingEditAuthorizationHint(detail);
+}
 
 function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
@@ -3197,14 +3219,13 @@ export function createMinecraftNavigation(
       summary: (() => {
         let detail = formatStopDetail(status, stopReason, state, used, intent);
         if (
-          intent.editAuthorization === null &&
           (status === "NO_PATH" ||
             status === "BUDGET_EXHAUSTED" ||
             status === "BLOCKED" ||
             status === "INSUFFICIENT_EVIDENCE") &&
           (/BLOCKED:|TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail) || MISSING_SUPPORT_DETAIL.test(detail))
         ) {
-          detail = withMissingEditAuthorizationHint(detail);
+          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null);
         }
         const scopeNote = "; note: travel_to routes only within observed spatial memory and does not probe unobserved terrain (explore_toward probes unobserved terrain along a bearing)";
         const unknownTerrain =
@@ -3283,10 +3304,9 @@ export function createMinecraftNavigation(
     let detail = formatStopDetail(status, stopReason, state, used, intent);
     if (
       status === "BLOCKED" &&
-      (stopReason === "no_path_geometry" || stopReason === "blocked") &&
-      intent.editAuthorization === null
+      (stopReason === "no_path_geometry" || stopReason === "blocked")
     ) {
-      detail = withMissingEditAuthorizationHint(detail);
+      detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null);
     }
     return Object.freeze({
       status,
