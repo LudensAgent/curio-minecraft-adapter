@@ -3816,19 +3816,28 @@ export function createMinecraftNavigation(
       if (measured === null) {
         throw new NavigationStop("unavailable", "measure_unavailable");
       }
-      if (
-        delegatedIntent.kind === "travel" &&
-        state.startPose === null &&
-        measured.measure.onGround === false &&
-        !isInFluid(measured.snapshot)
-      ) {
+      let settledThisIteration = false;
+      const maybeSettleAirborne = async (
+        current: { snapshot: MinecraftObservationSnapshot; measure: MinecraftNavigationMeasure }
+      ): Promise<{ snapshot: MinecraftObservationSnapshot; measure: MinecraftNavigationMeasure }> => {
+        if (
+          settledThisIteration ||
+          delegatedIntent.kind !== "travel" ||
+          state.lastMeasure?.onGround === false ||
+          current.measure.onGround !== false ||
+          isInFluid(current.snapshot)
+        ) {
+          return current;
+        }
+        settledThisIteration = true;
         const settled = await measureAfterMovement(state, signal);
         assertScopeAndSignal(state, signal);
         if (settled === null) {
           throw new NavigationStop("unavailable", "measure_unavailable");
         }
-        measured = settled;
-      }
+        return settled;
+      };
+      measured = await maybeSettleAirborne(measured);
       if (state.lastIngestedCaptureId !== measured.snapshot.captureId) {
         await ingest(state, measured.snapshot);
         // Ingest is async: a cancellation, environment change or body movement
@@ -3839,7 +3848,7 @@ export function createMinecraftNavigation(
         if (refreshed === null) {
           throw new NavigationStop("unavailable", "measure_unavailable");
         }
-        measured = refreshed;
+        measured = await maybeSettleAirborne(refreshed);
       }
       state.lastMeasure = measured.measure;
       if (hostileWatch === undefined) {

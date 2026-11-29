@@ -3842,3 +3842,174 @@ test("INC-061: travel_to settles briefly airborne initial stance, skips settle i
     }
   });
 });
+
+test("INC-062: travel_to settles mid-route and post-ingest airborne transitions without double-waiting, and bails early on mid-settle fluid or scope change", async () => {
+  const cases = [
+    {
+      label: "mid-route airborne transition after grounded segment settles and arrives",
+      mode: "mid-route" as const,
+      expectedStatus: "ARRIVED" as const,
+      expectedReason: "arrived",
+      minSleeps: 1,
+      maxSleeps: 2,
+    },
+    {
+      label: "post-ingest airborne drift settles before search and arrives",
+      mode: "post-ingest" as const,
+      expectedStatus: "ARRIVED" as const,
+      expectedReason: "arrived",
+      minSleeps: 1,
+      maxSleeps: 2,
+    },
+    {
+      label: "mid-settle entry into water bails after first poll instead of exhausting wait",
+      mode: "mid-settle-water" as const,
+      expectedStatus: "NO_PATH" as const,
+      expectedReason: "no_path_geometry",
+      minSleeps: 1,
+      maxSleeps: 1,
+    },
+    {
+      label: "scope change during airborne settle aborts immediately with FAILED scope_changed",
+      mode: "mid-settle-scope" as const,
+      expectedStatus: "FAILED" as const,
+      expectedReason: "scope_changed",
+      minSleeps: 1,
+      maxSleeps: 1,
+    },
+    {
+      label: "ungrounded walk end does not trigger a second consecutive settle wait in runLoop",
+      mode: "no-double-wait" as const,
+      expectedStatus: "NO_PATH" as const,
+      expectedReason: "no_path_geometry",
+      minSleeps: 5,
+      maxSleeps: 5,
+    },
+  ];
+
+  for (const tc of cases) {
+    const harness = await createNavigationHarness();
+    try {
+      await harness.observe(
+        flatWorldObservations({ minX: -1, maxX: 6, minZ: -2, maxZ: 2, floorY: 63, airTop: 67 })
+      );
+      let clock = NAVIGATION_NOW + 20;
+      let captures = 0;
+      let sleeps = 0;
+      let walks = 0;
+      let walkEndCapture = Number.POSITIVE_INFINITY;
+      let currentDim = "overworld";
+      const base = createFakeBody({
+        position: { x: 0.5, y: tc.mode === "mid-settle-water" || tc.mode === "mid-settle-scope" ? 64.54 : 64, z: 0.5 },
+        solid: (_x, y) => y <= 63,
+        ignoreSampleCells: true,
+      });
+      const wrappedBody: typeof base = {
+        ...base,
+        actions: {
+          ...base.actions,
+          async walkWaypoints(req) {
+            walks += 1;
+            const shortened =
+              (tc.mode === "mid-route" || tc.mode === "no-double-wait") &&
+              walks === 1 &&
+              req.waypoints.length > 1
+                ? { ...req, waypoints: [req.waypoints[0]!], continueWindow: undefined }
+                : req;
+            const receipt = await base.actions.walkWaypoints(shortened);
+            if (walks === 1) walkEndCapture = captures;
+            return receipt;
+          },
+        },
+        captureSnapshot(request) {
+          captures += 1;
+          let onGround = true;
+          let inWater = false;
+          if (tc.mode === "mid-route") {
+            // Capture walkEndCapture + 1 is executePlan's post-move check (grounded); loop 2 starts at walkEndCapture + 2 (airborne until 1 sleep).
+            if (captures >= walkEndCapture + 2 && sleeps === 0) {
+              onGround = false;
+              base.setPosition({ x: 1.5, y: 64.54, z: 0.5 });
+            } else if (captures >= walkEndCapture + 2 && sleeps >= 1 && base.position.y !== 64) {
+              base.setPosition({ x: 1.5, y: 64, z: 0.5 });
+            }
+          } else if (tc.mode === "no-double-wait") {
+            // Walk 1 ends permanently airborne at walkEndCapture + 1; executePlan waits 5x100ms, loop 2 must not wait again.
+            if (captures >= walkEndCapture + 1) {
+              onGround = false;
+              base.setPosition({ x: 1.5, y: 64.54, z: 0.5 });
+            }
+          } else if (tc.mode === "post-ingest") {
+            // Capture 1 (pre-ingest) is grounded; capture 2 (post-ingest refresh) drifts airborne until 1 sleep passes.
+            if (captures >= 2 && sleeps === 0) {
+              onGround = false;
+              base.setPosition({ x: 0.5, y: 64.54, z: 0.5 });
+            } else if (sleeps >= 1 && base.position.y !== 64) {
+              base.setPosition({ x: 0.5, y: 64, z: 0.5 });
+            }
+          } else if (tc.mode === "mid-settle-water") {
+            onGround = false;
+            inWater = sleeps >= 1;
+          } else if (tc.mode === "mid-settle-scope") {
+            onGround = false;
+          }
+          const snap = base.captureSnapshot(request);
+          const observations = snap.observations.map((obs) =>
+            obs.key === "self.on_ground"
+              ? Object.freeze({ ...obs, value: Object.freeze({ type: "boolean" as const, value: onGround }) })
+              : obs
+          );
+          if (inWater) {
+            observations.push(
+              Object.freeze({
+                key: "self.in_water",
+                subject: { kind: "self" as const },
+                property: { namespace: "minecraft" as const, name: "self.in_water" },
+                status: "observed" as const,
+                value: Object.freeze({ type: "boolean" as const, value: true }),
+                origin: "local_sensor" as const,
+                observedAt: clock,
+                method: "fixture",
+                evidenceRef: "self.in_water",
+              })
+            );
+          }
+          return Object.freeze({
+            ...snap,
+            dimension: currentDim,
+            captureId: `inc062-${captures}`,
+            capturedAt: clock,
+            observations: Object.freeze(observations),
+          });
+        },
+        readEnvironmentIdentity() {
+          return Object.freeze({ ...base.readEnvironmentIdentity(), dimension: currentDim });
+        },
+      };
+      const nav = createMinecraftNavigation({
+        body: wrappedBody,
+        spatial: harness.memory,
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps += 1;
+          clock += ms;
+          if (tc.mode === "mid-settle-scope") currentDim = "the_nether";
+        },
+      });
+      const res = await nav.travelTo({
+        delegationId: `inc-062-${tc.label}`,
+        target: { kind: "cell", position: { x: 3, y: 64, z: 0 } },
+        arrival: { kind: "exact" },
+        budget: { perSegmentTimeoutMs: 500 },
+      });
+      assert.equal(res.status, tc.expectedStatus, `${tc.label}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectedReason, `${tc.label}: ${res.summary}`);
+      assert.ok(
+        sleeps >= tc.minSleeps && sleeps <= tc.maxSleeps,
+        `${tc.label}: expected sleeps in [${tc.minSleeps}, ${tc.maxSleeps}], got ${sleeps}`
+      );
+    } finally {
+      await harness.dispose();
+    }
+  }
+});
