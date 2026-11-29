@@ -505,7 +505,7 @@ function validateTransferDestination(
   }
 }
 
-const MAX_CONTAINER_SUMMARY_SLOTS = 16;
+const MAX_CONTAINER_SUMMARY_SLOTS = 54;
 const MAX_EMPTY_SUMMARY_SLOTS = 8;
 
 function formatEmptySlotList(emptySlots: readonly string[]): string {
@@ -780,17 +780,22 @@ export async function executeTransfer(
     if (error instanceof MinecraftActionRejection) {
       const containerSummary =
         openedSnapshot !== null ? summarizeContainerSlots(openedSnapshot) : null;
-      const message =
-        containerSummary !== null
-          ? `${error.message} (${containerSummary})`
-          : error.message;
+      const itemName = request.item?.name;
+      const matchingSlots = error.stopReason === "source_item_mismatch" && request.source.namespace === "window" && itemName && openedSnapshot !== null && openedSnapshot.inventoryStart > 0
+        ? openedSnapshot.slots.filter((slot) => slot.slot < openedSnapshot!.inventoryStart && slot.item?.name.replace(/^minecraft:/, "") === itemName.replace(/^minecraft:/, "")).map((slot) => `w${slot.slot}`)
+        : null;
+      const hint = matchingSlots !== null
+        ? matchingSlots.length > 0 ? `matching "${itemName}" at ${matchingSlots.join(", ")}` : `"${itemName}" not in container`
+        : null;
+      const details = [hint, containerSummary].filter((value) => value !== null).join("; ");
+      const message = details ? `${error.message} (${details})` : error.message;
       if (opened !== null) {
         // No slot click occurred; return a clean terminal failed outcome instead
         // of letting runtime.ts turn a post-open rejection into an unresolved
         // unknown execution.
         return postOpenZeroClickFailure(error.stopReason, message);
       }
-      if (containerSummary !== null) {
+      if (details.length > 0) {
         throw new MinecraftActionRejection(error.stopReason, message);
       }
     }

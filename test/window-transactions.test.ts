@@ -2656,6 +2656,16 @@ test("item.toss recovers post-sync cursor residue without wedging cursor_occupie
 });
 
 test("item.transfer includes bounded observed container slot summaries only when confirmed on a container window", async (t) => {
+  await t.test("player source mismatch does not suggest container slots", async () => {
+    const { adapter, bot } = await setup({ items: [item("stone", 4, 36, 1)], containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: [item("obsidian", 3, 0, 49), ...Array<null>(26).fill(null)] } });
+    await bot.openBlock(block("chest", CHEST));
+    const result = await adapter.actions.transfer({ source: { namespace: "player", slot: 36 }, destination: { namespace: "window", slot: 1 }, item: { name: "obsidian" }, count: 1 });
+    assert.equal(result.stopReason, "source_item_mismatch");
+    assert.doesNotMatch(result.summary, /not in container|matching ".*" at w/);
+    assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+    await adapter.shutdown();
+  });
+
   await t.test("post-open rejections include non-empty container slots or empty marker while closing container", async () => {
     const cases: readonly {
       readonly label: string;
@@ -2696,7 +2706,21 @@ test("item.transfer includes bounded observed container slot summaries only when
         },
         expectedStopReason: "source_item_mismatch",
         expectedPattern:
-          /\(container slots: empty: w1, w2, w3, w4, w5, w6, w7, w8 \(\+18 more\); w0:cobblestone x20\)$/,
+          /\("bread" not in container; container slots: empty: w1, w2, w3, w4, w5, w6, w7, w8 \(\+18 more\); w0:cobblestone x20\)$/,
+      },
+      {
+        label: "matching high slot",
+        containerSlots: Array.from({ length: 27 }, (_, slot) => slot === 24 ? item("obsidian", 3, slot, 49) : item("cobblestone", 1, slot, 4)),
+        request: { container: { position: CHEST, expectedBlock: "chest" }, source: { namespace: "window", slot: 0 }, destination: { namespace: "player", slot: 36 }, item: { name: "obsidian" }, count: 1 },
+        expectedStopReason: "source_item_mismatch",
+        expectedPattern: /matching "obsidian" at w24; .*w24:obsidian x3/,
+      },
+      {
+        label: "prefixed item name matches high slot",
+        containerSlots: Array.from({ length: 27 }, (_, slot) => slot === 24 ? item("obsidian", 3, slot, 49) : item("cobblestone", 1, slot, 4)),
+        request: { container: { position: CHEST, expectedBlock: "chest" }, source: { namespace: "window", slot: 0 }, destination: { namespace: "player", slot: 36 }, item: { name: "minecraft:obsidian" }, count: 1 },
+        expectedStopReason: "source_item_mismatch",
+        expectedPattern: /matching "minecraft:obsidian" at w24/,
       },
       {
         label: "completely empty chest reports empty with free range",
@@ -2711,7 +2735,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         expectedPattern: /\(container slots: empty \(free: w0\.\.w26\)\)$/,
       },
       {
-        label: "more than 16 non-empty slots are bounded with +N more and bounded empty list",
+        label: "18 non-empty slots and bounded empty list",
         containerSlots: Array.from({ length: 27 }, (_, slot) =>
           slot < 18 ? item("cobblestone", slot + 1, slot, 4) : null
         ),
@@ -2723,7 +2747,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         },
         expectedStopReason: "source_slot_empty",
         expectedPattern:
-          /\(container slots: empty: w18, w19, w20, w21, w22, w23, w24, w25 \(\+1 more\); w0:cobblestone x1, .*w15:cobblestone x16, \+2 more\)$/,
+          /\(container slots: empty: w18, w19, w20, w21, w22, w23, w24, w25 \(\+1 more\); w0:cobblestone x1, .*w17:cobblestone x18\)$/,
       },
     ];
 
@@ -2738,6 +2762,7 @@ test("item.transfer includes bounded observed container slot summaries only when
       assert.equal(result.stopReason, entry.expectedStopReason, entry.label);
       assert.match(result.summary, entry.expectedPattern, entry.label);
       assert.equal(bot.currentWindow, null, `${entry.label}: container should close on rejection`);
+      assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
       await adapter.shutdown();
     }
 
@@ -2840,7 +2865,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         }),
         destinationSlot: 0,
         expectedStopReason: "destination_capacity",
-        expectedOccupiedFragment: "w15:diorite x63, +2 more",
+        expectedOccupiedFragment: "w17:diorite x63",
         expectedEmptyFragment: "empty: w18, w19, w20, w21, w22, w23, w24, w25 (+1 more)",
         emptyClauseLimit: 240,
       },
@@ -2866,7 +2891,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         containerSlots: fiveFreeSlots(),
         destinationSlot: 0,
         expectedStopReason: "destination_capacity",
-        expectedOccupiedFragment: "w15:cobblestone x64, +6 more",
+        expectedOccupiedFragment: "w21:cobblestone x64",
         expectedEmptyFragment: "empty: w22, w23, w24, w25, w26",
       },
       {
@@ -2874,7 +2899,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         containerSlots: fullSlots(),
         destinationSlot: 0,
         expectedStopReason: "destination_capacity",
-        expectedOccupiedFragment: "w15:dirt x64, +11 more",
+        expectedOccupiedFragment: "w25:dirt x64",
         expectedEmptyFragment: "empty: none",
         emptyClauseLimit: 200,
       },
@@ -2884,7 +2909,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         destinationSlot: 1,
         expectedStopReason: "destination_mismatch",
         expectedMismatchReason: "the destination holds a different item identity and the container has no empty slots (full)",
-        expectedOccupiedFragment: "w15:dirt x64, +11 more",
+        expectedOccupiedFragment: "w25:dirt x64",
         expectedEmptyFragment: "empty: none",
         emptyClauseLimit: 200,
       },
@@ -3009,6 +3034,16 @@ test("item.transfer includes bounded observed container slot summaries only when
       cursorKnown: true,
       cursor: null,
     });
+
+    for (const { label, size } of [{ label: "single chest", size: 27 }, { label: "double chest", size: 54 }, { label: "larger container", size: 56 }]) {
+      const snapshot = makeEmptySnapshot(Array.from({ length: size }, (_, i) => i), size);
+      const occupied: MinecraftWindowSnapshot = { ...snapshot, slots: snapshot.slots.map((slot) => ({ ...slot, item: { name: slot.slot === 24 ? "obsidian" : "stone", count: slot.slot === 24 ? 3 : 1, type: null, metadata: null, nbtHash: null, durabilityUsed: null, maxDurability: null, customName: null, enchants: null, slot: slot.slot } })) };
+      const summary = summarizeContainerSlots(occupied)!;
+      assert.match(summary, /w24:obsidian x3/, label);
+      if (size >= 54) assert.match(summary, /w53:stone x1/);
+      if (size === 56) assert.match(summary, /\+2 more/);
+      else assert.doesNotMatch(summary, /\+\d+ more/);
+    }
 
     const emptyCases: ReadonlyArray<{
       readonly label: string;
