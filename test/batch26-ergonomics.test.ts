@@ -2030,6 +2030,7 @@ test("Batch 35: inventory.find_item and spatial.query return observed facts acro
         ],
       }) as MinecraftObservationSnapshot;
 
+    let chestSlots = [24, 2, 11].map((slot) => ({ slot, name: "iron_ingot", count: slot === 24 ? 8 : 1 }));
     const caps = createMinecraftCapabilities({
       spatial,
       worldGeneration: "g-1",
@@ -2075,13 +2076,13 @@ test("Batch 35: inventory.find_item and spatial.query return observed facts acro
             observedAt: 4_500,
             stale: false,
             confirmedEmpty: false,
-            slots: [
-              {
+            slots: chestSlots.map(({ slot, name, count }) =>
+              ({
                 namespace: "window",
-                slot: 0,
+                slot,
                 item: {
-                  name: "iron_ingot",
-                  count: 10,
+                  name,
+                  count,
                   type: 265,
                   metadata: 0,
                   nbtHash: null,
@@ -2089,10 +2090,10 @@ test("Batch 35: inventory.find_item and spatial.query return observed facts acro
                   maxDurability: null,
                   customName: null,
                   enchants: null,
-                  slot: 0,
+                  slot,
                 },
-              },
-            ],
+              })
+            ),
           },
           {
             worldIdentity: "127.0.0.1:25565",
@@ -2174,6 +2175,28 @@ test("Batch 35: inventory.find_item and spatial.query return observed facts acro
     assert.equal(found.knownContainerTotal, 10, "broken chest at 15,64,-4 must be excluded");
     assert.equal(found.otherDimensionContainerTotal, 5);
     assert.equal(found.containers.length, 2);
+    for (const item of ["iron_ingot", "*"]) {
+      const result = await caps.findItem({ item });
+      assert.deepEqual(result.containers[0]!.items[0]!.slots, [2, 11, 24]);
+      if (item !== "*") assert.match(result.summary, /\[w2,w11,w24\]/);
+    }
+    for (const [label, matchingSlots, hint] of [
+      ["full chest", [24], "[w24]"],
+      ["truncated hint", [24, 11, 6, 5, 4, 2, 0], "[w0,w2,w4,w5,w6,w11,+1]"],
+    ] as const) {
+      chestSlots = Array.from({ length: 27 }, (_, slot) => ({
+        slot, name: matchingSlots.some((match) => match === slot) ? "obsidian" : "stone",
+        count: slot === 24 ? 3 : 1,
+      })).reverse();
+      const result = await caps.findItem({ item: "obsidian" });
+      assert.deepEqual(result.containers[0]!.items[0]!.slots, [...matchingSlots].sort((a, b) => a - b), label);
+      assert.ok(result.summary.includes(hint), `${label}: ${result.summary}`);
+      const wildcard = await caps.findItem({ item: "*" });
+      assert.deepEqual(wildcard.containers[0]!.items.find(({ item }) => item === "obsidian")?.slots,
+        [...matchingSlots].sort((a, b) => a - b), label);
+      assert.deepEqual(wildcard.containers[0]!.items.find(({ item }) => item === "stone")?.slots,
+        Array.from({ length: 27 }, (_, slot) => slot).filter((slot) => !matchingSlots.some((match) => match === slot)), label);
+    }
     assert.equal(found.containers[0]!.dimension, "overworld");
     assert.equal(found.containers[0]!.sufficient, true);
     assert.equal(found.containers[1]!.dimension, "nether");

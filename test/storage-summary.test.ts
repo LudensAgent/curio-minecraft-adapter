@@ -453,6 +453,47 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
 
   const snapshot = fixture.body.captureSnapshot();
   const slotObservation = snapshot.observations[2]!;
+  await t.test("findItem excludes zero-count window slots", async () => {
+    const zeroDeps = {
+      ...fixture,
+      body: {
+        ...fixture.body,
+        readContainerFacts: () => [makeContainerFact({
+          position: { x: 1, y: 64, z: 1 },
+          slots: [windowSlot(24, "obsidian", 3), windowSlot(2, "obsidian", 0)],
+        })],
+        readBlocks: () => ({ facts: [] }),
+      },
+    } as never;
+    const result = await findItem(zeroDeps, { item: "obsidian" });
+    assert.deepEqual(result.containers[0]?.items, [{ item: "obsidian", count: 3, slots: [24] }]);
+    assert.match(result.summary, /\[w24\]/);
+  });
+  for (const [label, slots, hint] of [
+    ["single high slot", [24], "[w24]"],
+    ["bounded slot hint", [24, 11, 6, 5, 4, 2, 0], "[w0,w2,w4,w5,w6,w11,+1]"],
+  ] as const) {
+    await t.test(label, async () => {
+      const slotDeps = {
+        ...fixture,
+        body: {
+          ...fixture.body,
+          readContainerFacts: () => [makeContainerFact({
+            position: { x: 1, y: 64, z: 1 },
+            slots: Array.from({ length: 27 }, (_, index) => windowSlot(index,
+              slots.some((slot) => slot === index) ? "obsidian" : "stone", index === 24 ? 3 : 1)).reverse(),
+          })],
+          readBlocks: () => ({ facts: [] }),
+        },
+      } as never;
+      const result = await findItem(slotDeps, { item: "obsidian" });
+      assert.deepEqual(result.containers[0]?.items[0]?.slots, [...slots].sort((a, b) => a - b));
+      assert.ok(result.summary.includes(hint), result.summary);
+      const wildcard = await findItem(slotDeps, { item: "*" });
+      assert.deepEqual(wildcard.containers[0]?.items.find(({ item }) => item === "obsidian")?.slots,
+        [...slots].sort((a, b) => a - b));
+    });
+  }
   await t.test("shows all Round 14 stored item types before the inline summary cutoff", async () => {
     const chestItems = [
       ["cobblestone", 839], ["dirt", 67], ["diorite", 63], ["raw_copper", 14],
@@ -509,9 +550,9 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
     assert.equal(result.knownContainerTotal, 1033);
     assert.equal(result.containers.length, 3);
     assert.deepEqual(result.containers.find(({ blockName }) => blockName === "chest")?.items,
-      chestItems.map(([item, count]) => ({ item, count })));
+      chestItems.map(([item, count], index) => ({ item, count, slots: [index] })));
     assert.deepEqual(result.containers.filter(({ blockName }) => blockName === "furnace").map(({ items }) => items),
-      [[{ item: "coal", count: 31 }], [{ item: "coal", count: 7 }]]);
+      [[{ item: "coal", count: 31, slots: [1] }], [{ item: "coal", count: 7, slots: [1] }]]);
     assert.ok(result.summary.includes(`[${chestItems.map(([item, count]) => `${item} x${count}`).join(", ")}] (prior_session)`), result.summary);
     assert.match(result.summary, /furnace@\(-164,64,-41\) [\d.]+m \[coal x31\] \(prior_session\)/);
     assert.match(result.summary, /furnace@\(-178,66,-43\) [\d.]+m \[coal x7\] \(prior_session\)/);

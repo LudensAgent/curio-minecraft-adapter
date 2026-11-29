@@ -389,12 +389,13 @@ export async function findItem(
       if (removedPosKeys.has(key)) continue;
       observedContainerKeys.add(key);
 
-      const itemTotals = new Map<string, number>();
+      const itemTotals = new Map<string, { count: number; slots: number[] }>();
       let containerCount = 0;
       let anyWindowItem = false;
       for (const slot of fact.slots) {
         if (slot.namespace !== "window" || slot.item === null) continue;
-        if (slot.item.count > 0) anyWindowItem = true;
+        if (slot.item.count <= 0) continue;
+        anyWindowItem = true;
         if (!isPrimaryItemMatch(slot.item.name, normalizedQuery)) {
           if (
             fact.dimension === currentDim &&
@@ -405,10 +406,10 @@ export async function findItem(
           }
           continue;
         }
-        itemTotals.set(
-          slot.item.name,
-          (itemTotals.get(slot.item.name) ?? 0) + slot.item.count
-        );
+        const total = itemTotals.get(slot.item.name) ?? { count: 0, slots: [] };
+        total.count += slot.item.count;
+        total.slots.push(slot.slot);
+        itemTotals.set(slot.item.name, total);
         containerCount += slot.item.count;
       }
       if (!anyWindowItem && fact.dimension === currentDim) {
@@ -433,8 +434,8 @@ export async function findItem(
             )
           : null;
       const items = [...itemTotals.entries()]
-        .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
-        .map(([item, count]) => Object.freeze({ item, count }));
+        .sort((left, right) => right[1].count - left[1].count || left[0].localeCompare(right[0]))
+        .map(([item, { count, slots }]) => Object.freeze({ item, count, slots: Object.freeze([...new Set(slots)].sort((a, b) => a - b)) }));
       matchedContainers.push(
         Object.freeze({
           blockName: fact.blockName,
@@ -554,7 +555,11 @@ export async function findItem(
           const more = entry.items.length > 16 ? `, +${entry.items.length - 16}` : "";
           return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} [${itemPreview}${more}]${freshnessTag}`;
         }
-        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${freshnessTag}`;
+        const slots = [...new Set(entry.items.flatMap((item) => item.slots))].sort((a, b) => a - b);
+        const slotHint = slots.slice(0, 6).map((slot) => `w${slot}`).join(",");
+        const more = slots.length > 6 ? `,+${slots.length - 6}` : "";
+        const slotText = slots.length > 0 ? ` [${slotHint}${more}]` : "";
+        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${slotText}${freshnessTag}`;
       })
       .join(", ");
     const checkedRememberedCount = observedContainerKeys.size;
