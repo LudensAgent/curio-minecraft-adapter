@@ -21,7 +21,7 @@ import type {
 } from "@ludens/core/events";
 
 import type { MinecraftEntityPathBarrier } from "../perception/blocks.ts";
-import type { MinecraftVec3 } from "../perception/snapshot.ts";
+import type { MinecraftBlockPosition, MinecraftVec3 } from "../perception/snapshot.ts";
 
 export const MINECRAFT_EVENT_TYPES = Object.freeze([
   "connection.spawned",
@@ -32,6 +32,7 @@ export const MINECRAFT_EVENT_TYPES = Object.freeze([
   "entity.removed",
   "entity.approached",
   "entity.fuse",
+  "world.explosion",
   "player.health_changed",
   "player.hurt",
   "player.death",
@@ -43,6 +44,7 @@ export type MinecraftEventType = (typeof MINECRAFT_EVENT_TYPES)[number];
 
 export const MAX_CHAT_CHARS = 512;
 export const MAX_REASON_CHARS = 512;
+export const MAX_EXPLOSION_BLOCKS = 64;
 
 export interface MinecraftEntityFact {
   readonly entityId: string;
@@ -86,6 +88,15 @@ export type MinecraftEventFacts =
       readonly entityName: string | null;
       readonly position: MinecraftVec3 | null;
       readonly distance: number | null;
+    }
+  | {
+      readonly type: "world.explosion";
+      readonly position: MinecraftVec3;
+      readonly distance: number | null;
+      readonly radius: number | null;
+      readonly affectedBlockCount: number;
+      /** Up to 64 integer block coordinates reported by the packet. */
+      readonly affectedBlocks?: readonly MinecraftBlockPosition[];
     }
   | {
       readonly type: "player.health_changed";
@@ -194,7 +205,7 @@ function isNullableString(value: unknown): boolean {
   return value === null || typeof value === "string";
 }
 
-function isNullableFinite(value: unknown): boolean {
+function isNullableFinite(value: unknown): value is number | null {
   return value === null || (typeof value === "number" && Number.isFinite(value));
 }
 
@@ -273,6 +284,27 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         isNullableString(value.entityName) &&
         (value.position === null || isFiniteVec3(value.position)) &&
         isNullableFinite(value.distance)
+      );
+    case "world.explosion":
+      return (
+        isFiniteVec3(value.position) &&
+        isNullableFinite(value.distance) &&
+        (value.distance === null || value.distance >= 0) &&
+        isNullableFinite(value.radius) &&
+        (value.radius === null || value.radius >= 0) &&
+        typeof value.affectedBlockCount === "number" &&
+        Number.isSafeInteger(value.affectedBlockCount) &&
+        value.affectedBlockCount >= 0 &&
+        (value.affectedBlocks === undefined ||
+          (Array.isArray(value.affectedBlocks) &&
+            value.affectedBlocks.length <= MAX_EXPLOSION_BLOCKS &&
+            value.affectedBlocks.length <= value.affectedBlockCount &&
+            value.affectedBlocks.every((block: unknown) =>
+              isFiniteVec3(block) &&
+              Number.isSafeInteger(block.x) &&
+              Number.isSafeInteger(block.y) &&
+              Number.isSafeInteger(block.z)
+            )))
       );
     case "player.health_changed":
       return (
@@ -353,6 +385,7 @@ const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object
   "entity.removed": "low",
   "entity.approached": "high",
   "entity.fuse": "high",
+  "world.explosion": "normal",
   "player.health_changed": "normal",
   "player.hurt": "high",
   "player.death": "high",
@@ -437,6 +470,9 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
       return "high";
     }
     if (isLowOxygenDrop(facts)) return "high";
+  }
+  if (facts.type === "world.explosion" && facts.distance !== null && facts.distance <= 16) {
+    return "high";
   }
   return EVENT_URGENCY[facts.type];
 }
@@ -566,6 +602,12 @@ function summaryOf(facts: MinecraftEventFacts): string {
           ? "visible fuse ignition"
           : "audible entity.creeper.primed sound";
       return `${who} ignited (${origin}${distance})`;
+    }
+    case "world.explosion": {
+      const { x, y, z } = facts.position;
+      const distance =
+        facts.distance === null ? "" : ` (${facts.distance.toFixed(1)} blocks away)`;
+      return `explosion at (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)})${distance} affected ${facts.affectedBlockCount} block(s)`;
     }
     case "player.health_changed": {
       if (

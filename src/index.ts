@@ -80,10 +80,12 @@ import {
   isMinecraftRawEvent,
   minecraftEntityFact,
   MAX_CHAT_CHARS,
+  MAX_EXPLOSION_BLOCKS,
   MINECRAFT_EVENT_TYPES,
   type MinecraftEntityFact,
   type MinecraftEventSourceView,
 } from "./events/source.ts";
+import { cellKey } from "./actions/targets.ts";
 import {
   createMinecraftActionRuntime,
   type MinecraftActionContext,
@@ -691,6 +693,7 @@ interface ConnectionHandlers {
     pitch?: unknown
   ) => void;
   readonly soundEffectPacket: (packet?: unknown) => void;
+  readonly explosionPacket: (packet?: unknown) => void;
   readonly worldEvent: (packet?: unknown) => void;
 }
 
@@ -1224,8 +1227,15 @@ export function createMinecraftAdapter(
     leashTracker.clear();
   }
 
+  function detachExplosionListener(connection: Connection | null): void {
+    if (connection === null) return;
+    const client = (connection.bot as MinecraftBotWithClient)._client;
+    client?.removeListener?.("explosion", connection.handlers.explosionPacket);
+  }
+
   function retireConnection(connection: Connection): void {
     stopTrackingLeashes(connection);
+    detachExplosionListener(connection);
     (connection.bot as MinecraftBotWithClient)._client?.removeListener?.(
       "set_passengers", connection.handlers.passengersPacket
     );
@@ -1860,6 +1870,56 @@ export function createMinecraftAdapter(
               : null;
           dispatchNamedSound(correctedName, position, record.volume, record.pitch);
         },
+        explosionPacket: (packet) => {
+          if (!isActive(connection) || state !== "ready" || eventsClosing) return;
+          const record = recordOrNull(packet);
+          if (record === null) return;
+          const x = finiteOrNull(record.x);
+          const y = finiteOrNull(record.y);
+          const z = finiteOrNull(record.z);
+          if (x === null || y === null || z === null) return;
+
+          const self = entityPositionOf(bot);
+          const distance = self === null ? null : Math.hypot(x - self.x, y - self.y, z - self.z);
+          if (distance !== null && distance > 48) return;
+          const radius = finiteOrNull(record.radius);
+          const offsets: readonly unknown[] = Array.isArray(record.affectedBlockOffsets)
+            ? record.affectedBlockOffsets
+            : Array.isArray(record.records) ? record.records : [];
+          const affectedBlocks: MinecraftBlockPosition[] = [];
+          const seen = new Set<string>();
+          // Mineflayer adds signed offsets before the world store floors the coordinates.
+          const baseX = Math.floor(x);
+          const baseY = Math.floor(y);
+          const baseZ = Math.floor(z);
+          for (const entry of offsets) {
+            const offset = recordOrNull(entry);
+            if (offset === null) continue;
+            const { x: dx, y: dy, z: dz } = offset;
+            if (
+              typeof dx !== "number" || !Number.isSafeInteger(dx) ||
+              typeof dy !== "number" || !Number.isSafeInteger(dy) ||
+              typeof dz !== "number" || !Number.isSafeInteger(dz)
+            ) continue;
+            const cell = { x: baseX + dx, y: baseY + dy, z: baseZ + dz };
+            if (!Number.isSafeInteger(cell.x) || !Number.isSafeInteger(cell.y) || !Number.isSafeInteger(cell.z)) {
+              continue;
+            }
+            const key = cellKey(cell);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (affectedBlocks.length < MAX_EXPLOSION_BLOCKS) affectedBlocks.push(cell);
+          }
+
+          ownerEventSource.record({
+            type: "world.explosion",
+            position: { x, y, z },
+            distance,
+            radius: radius !== null && radius >= 0 ? radius : null,
+            affectedBlockCount: seen.size,
+            ...(affectedBlocks.length > 0 ? { affectedBlocks } : {}),
+          });
+        },
         soundEffect: (name, position, volume, pitch) => {
           const correction = pendingSoundCorrection;
           pendingSoundCorrection = null;
@@ -1952,6 +2012,7 @@ export function createMinecraftAdapter(
       client.prependListener("sound_effect", connection.handlers.soundEffectPacket);
     }
     if (typeof client?.on === "function") {
+      client.on("explosion", connection.handlers.explosionPacket);
       client.on("world_event", connection.handlers.worldEvent);
       client.on("attach_entity", connection.handlers.attachEntityPacket);
       client.on("set_passengers", connection.handlers.passengersPacket);
@@ -2544,6 +2605,7 @@ export function createMinecraftAdapter(
     footprintLedger.flush();
     if (shutdownAttempt) return shutdownAttempt;
     eventsClosing = true;
+    detachExplosionListener(active);
     stopTrackingLeashes(active);
     actionRuntime.stop("the adapter owner is shutting down");
     if (closedBy === null) closedBy = "owner";

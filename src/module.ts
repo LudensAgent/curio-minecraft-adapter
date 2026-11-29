@@ -58,6 +58,7 @@ import {
   type MinecraftBotFactory,
   type MinecraftObservation,
 } from "./index.ts";
+import { isMinecraftRawEvent } from "./events/source.ts";
 import {
   createMinecraftBaseTemplates,
   type MinecraftBaseTemplate,
@@ -1744,6 +1745,44 @@ class Host implements MinecraftAdapterHost {
           );
         }
       }
+      if (
+        type === "world.explosion" &&
+        !this.closed &&
+        this.connected &&
+        isMinecraftRawEvent(raw, owner.eventSource.id) &&
+        raw.facts.type === "world.explosion"
+      ) {
+        const { affectedBlocks, position, radius } = raw.facts;
+        let bounds: SpatialBlueprintBounds;
+        if (affectedBlocks !== undefined && affectedBlocks.length > 0) {
+          const xs = affectedBlocks.map((block) => block.x);
+          const ys = affectedBlocks.map((block) => block.y);
+          const zs = affectedBlocks.map((block) => block.z);
+          bounds = {
+            min: { x: Math.min(...xs) - 1, y: Math.min(...ys) - 1, z: Math.min(...zs) - 1 },
+            max: { x: Math.max(...xs) + 1, y: Math.max(...ys) + 1, z: Math.max(...zs) + 1 },
+          };
+        } else {
+          const { x, y, z } = position;
+          const r = Math.min(6, Math.max(2, Math.ceil(radius ?? 4)));
+          bounds = {
+            min: { x: Math.floor(x - r), y: Math.floor(y - r), z: Math.floor(z - r) },
+            max: { x: Math.ceil(x + r), y: Math.ceil(y + r), z: Math.ceil(z + r) },
+          };
+        }
+        // Read the updated chunks on the next tick. Packet coordinates only
+        // select the region; its spatial evidence comes from live sight lines.
+        setTimeout(() => {
+          if (
+            this.closed ||
+            !this.connected ||
+            this.owner !== owner ||
+            owner.eventSource.capabilities.sourceEpoch !== raw.sourceEpoch
+          ) return;
+          void this.observeSpatialRegion(bounds).catch(() => undefined);
+          this.scheduleSnapshot("full");
+        }, 0).unref?.();
+      }
       const forwarded = this.enrichDamageEvent(raw, type);
       for (const listener of this.listeners) {
         listener(forwarded);
@@ -1789,7 +1828,7 @@ class Host implements MinecraftAdapterHost {
         type === "player.respawned"
       ) {
         this.scheduleSnapshot("full", 0);
-      } else {
+      } else if (type !== "world.explosion") {
         // Coalesce frequent health-regen, entity spawn/despawn, and chat bursts.
         this.scheduleSnapshot("light", 200, true);
       }
