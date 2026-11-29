@@ -2754,8 +2754,22 @@ class Host implements MinecraftAdapterHost {
               : { status: "unobserved", block: null };
           }),
         });
-        // The earliest retained visit in this dimension keeps bearings independent of live feet.
-        const visitedExtent = summarizeVisitedExtent(footprints, { dimension: dim, readBlocks });
+        const pose = footprints.length === 0 ? null : readMinecraftVisibilitySeam(this.owner)?.readPose();
+        const livePosition =
+          pose == null
+            ? undefined
+            : {
+                x: Math.floor(pose.eye.x),
+                y: Math.floor(pose.eye.y - 1.62 + 0.15),
+                z: Math.floor(pose.eye.z),
+              };
+        // The earliest retained visit in this dimension keeps bearings independent of live feet;
+        // shaftProximity ranks connected shaft entrances and reports distance from live feet.
+        const visitedExtent = summarizeVisitedExtent(footprints, {
+          dimension: dim,
+          ...(livePosition === undefined ? {} : { shaftProximity: livePosition }),
+          readBlocks,
+        });
         const hasRecordedMemory =
           visitedExtent !== null ||
           spatialSummary.restoredVoxelBaseline ||
@@ -2788,15 +2802,10 @@ class Host implements MinecraftAdapterHost {
               source: MINECRAFT_ADAPTER_ID,
             })
           );
-          const pose = visitedExtent === null ? null : readMinecraftVisibilitySeam(this.owner)?.readPose();
-          if (pose != null) {
+          if (visitedExtent !== null && livePosition !== undefined) {
             const corridorExit = resolveConnectedSurfaceExit(footprints, {
               dimension: dim,
-              currentPosition: {
-                x: Math.floor(pose.eye.x),
-                y: Math.floor(pose.eye.y - 1.62 + 0.15),
-                z: Math.floor(pose.eye.z),
-              },
+              currentPosition: livePosition,
               readBlocks,
             });
             if (corridorExit !== null) {
