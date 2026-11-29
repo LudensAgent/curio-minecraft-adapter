@@ -29,6 +29,7 @@ import type {
   NeighborRead,
   ShapeResolution,
   SupportFace,
+  UnitBox,
   Vec3Like,
 } from "curio-minecraft-3d-memory";
 
@@ -169,6 +170,40 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
 }
 
 const shapeCache = new Map<string, CollisionShape | null>();
+const protrudingBoxCache = new WeakMap<CollisionShape, readonly UnitBox[]>();
+const projectedEmptyShapeCache = new WeakMap<CollisionShape, CollisionShape>();
+const EMPTY_PROTRUDING_BOXES: readonly UnitBox[] = Object.freeze([]);
+
+/** Collision boxes expressed in the space of the cell directly above their block. */
+export function protrudingBoxesOf(shape: CollisionShape): readonly UnitBox[] {
+  const cached = protrudingBoxCache.get(shape);
+  if (cached !== undefined) return cached;
+  const boxes = shape.boxes.filter(box => box.maxY > 1).map(box => Object.freeze({
+    minX: box.minX,
+    minY: 0,
+    minZ: box.minZ,
+    maxX: box.maxX,
+    maxY: Math.min(1, box.maxY - 1),
+    maxZ: box.maxZ,
+  }));
+  const frozen = boxes.length === 0 ? EMPTY_PROTRUDING_BOXES : Object.freeze(boxes);
+  protrudingBoxCache.set(shape, frozen);
+  return frozen;
+}
+
+/**
+ * Every protruding Minecraft 1.20.1 collider has maxY <= 1.5 (fences, walls,
+ * closed fence gates = 1.5; piston_head = 1.25), so any block covering the
+ * cell's full lower half [0,1] x [0,0.5] x [0,1] already swallows any
+ * projection from y - 1 without needing to read the block below.
+ */
+function coversLowerHalf(shape: CollisionShape): boolean {
+  return shape === FULL_CUBE || shape.boxes.some(box =>
+    box.minX <= 0 && box.maxX >= 1 &&
+    box.minZ <= 0 && box.maxZ >= 1 &&
+    box.minY <= 0 && box.maxY >= 0.5
+  );
+}
 
 /** Support faces expressed in the space of the cell directly above their block. */
 export function protrudingSupportFacesOf(shape: CollisionShape): readonly SupportFace[] {
@@ -179,11 +214,11 @@ export function protrudingSupportFacesOf(shape: CollisionShape): readonly Suppor
 
 /** Versioned 1.20.1 blockstate collision provider; unknown shapes are gaps. */
 export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.freeze({
-  version: "minecraft-1.20.1-blockstates/v2",
+  version: "minecraft-1.20.1-blockstates/v3",
   resolve(
     state: BlockState,
-    _cell: Vec3Like,
-    _read: NeighborRead
+    cell: Vec3Like,
+    read: NeighborRead
   ): ShapeResolution {
     if (
       state === null ||
@@ -205,6 +240,35 @@ export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.fr
         block: `${state.name}|${stateKey(state.name, state.properties)}`,
         detail: `cannot resolve a 1.20.1 collision shape for ${state.name}`,
       });
+    }
+    if (!coversLowerHalf(shape)) {
+      const below = read.cell(cell.x, cell.y - 1, cell.z);
+      if (below.kind === "observed") {
+        const belowShape = shapeOf(below.state.name, below.state.properties);
+        if (belowShape !== null) {
+          const protruding = protrudingBoxesOf(belowShape);
+          if (protruding.length > 0) {
+            if (shape === EMPTY) {
+              let projected = projectedEmptyShapeCache.get(belowShape);
+              if (projected === undefined) {
+                projected = Object.freeze({
+                  boxes: protruding,
+                  supportFaces: EMPTY.supportFaces,
+                });
+                projectedEmptyShapeCache.set(belowShape, projected);
+              }
+              return Object.freeze({ kind: "shape" as const, shape: projected });
+            }
+            return Object.freeze({
+              kind: "shape" as const,
+              shape: Object.freeze({
+                boxes: Object.freeze([...shape.boxes, ...protruding]),
+                supportFaces: shape.supportFaces,
+              }),
+            });
+          }
+        }
+      }
     }
     return Object.freeze({ kind: "shape" as const, shape });
   },

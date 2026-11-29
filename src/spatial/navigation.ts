@@ -37,7 +37,10 @@ import {
   needsCellSurfaceMatch,
   TARGET_SURFACE_Y_RANGE,
 } from "../navigation/coordinates.ts";
-import { protrudingSupportFacesOf } from "../navigation/rules.ts";
+import {
+  protrudingBoxesOf,
+  protrudingSupportFacesOf,
+} from "../navigation/rules.ts";
 import {
   prepareSections,
   releaseLeases,
@@ -589,17 +592,71 @@ function mapStepDependency(dependency: {
   });
 }
 
+const COLLISION_DETAIL_RE = /^collision with ([^\s]+) at \((-?\d+),\s*(-?\d+),\s*(-?\d+)\)$/;
+const UNOBSERVED_NEIGHBOR_READ: NeighborRead = Object.freeze({
+  cell: (x: number, y: number, z: number) => ({
+    pos: { x, y, z },
+    kind: "unobserved" as const,
+  }),
+});
+
+/**
+ * Re-attributes a collision reported in an intrinsically non-colliding cell
+ * (e.g. `air` above a 1.5-tall fence, wall, or closed fence gate) back to the
+ * protruding block at `y - 1`.
+ */
+function attributeProtrudingCollision(
+  detail: string,
+  cells: readonly MinecraftRouteVec3[] | undefined,
+  read: NeighborRead,
+  shapeProvider: MinecraftRouteSearchRequest["rules"]["shapeProvider"]
+): { readonly detail: string; readonly cells: readonly MinecraftRouteVec3[] | undefined } | null {
+  const match = COLLISION_DETAIL_RE.exec(detail);
+  if (match === null) return null;
+  const x = Number.parseInt(match[2]!, 10);
+  const y = Number.parseInt(match[3]!, 10);
+  const z = Number.parseInt(match[4]!, 10);
+  const hit = read.cell(x, y, z);
+  if (hit.kind !== "observed") return null;
+  const hitIntrinsic = shapeProvider.resolve(hit.state, hit.pos, UNOBSERVED_NEIGHBOR_READ);
+  if (hitIntrinsic.kind !== "shape" || hitIntrinsic.shape.boxes.length > 0) return null;
+  const below = read.cell(x, y - 1, z);
+  if (below.kind !== "observed") return null;
+  const belowShape = shapeProvider.resolve(below.state, below.pos, UNOBSERVED_NEIGHBOR_READ);
+  if (belowShape.kind !== "shape" || protrudingBoxesOf(belowShape.shape).length === 0) return null;
+  const belowCell = Object.freeze({ x, y: y - 1, z });
+  const mappedCells = cells === undefined
+    ? undefined
+    : Object.freeze(
+        cells.map((cell) =>
+          cell.x === x && cell.y === y && cell.z === z ? belowCell : frozenPoint(cell)
+        )
+      );
+  return {
+    detail: `collision with ${below.state.name} at (${x}, ${y - 1}, ${z})`,
+    cells: mappedCells,
+  };
+}
+
 function mapStepEvaluation(
   evaluation: StepEvaluation,
-  preparation: MinecraftRoutePreparation | null
+  preparation: MinecraftRoutePreparation | null,
+  read?: NeighborRead,
+  shapeProvider?: MinecraftRouteSearchRequest["rules"]["shapeProvider"]
 ): MinecraftRouteTransitionVerdict {
   const reasons: MinecraftRouteTransitionReason[] = [];
   if (evaluation.problem !== undefined) {
+    const rawDetail = evaluation.problem.detail ?? evaluation.reason ?? evaluation.problem.kind;
+    const rawCells = evaluation.problem.cells.map(frozenPoint);
+    const attributed =
+      evaluation.problem.kind === "collision" && read !== undefined && shapeProvider !== undefined
+        ? attributeProtrudingCollision(rawDetail, rawCells, read, shapeProvider)
+        : null;
     reasons.push(
       Object.freeze({
         kind: evaluation.problem.kind,
-        detail: evaluation.problem.detail ?? evaluation.reason ?? evaluation.problem.kind,
-        cells: Object.freeze(evaluation.problem.cells.map(frozenPoint)),
+        detail: attributed?.detail ?? rawDetail,
+        cells: Object.freeze(attributed?.cells ?? rawCells),
       })
     );
   } else if (evaluation.reason !== undefined) {
@@ -630,7 +687,9 @@ function mapStepEvaluation(
 function mapLandEvaluation(
   evaluation: LandTransitionEvaluation,
   preparation: MinecraftRoutePreparation | null,
-  kind: MinecraftRouteMovementKind
+  kind: MinecraftRouteMovementKind,
+  read?: NeighborRead,
+  shapeProvider?: MinecraftRouteSearchRequest["rules"]["shapeProvider"]
 ): MinecraftRouteTransitionVerdict {
   return Object.freeze({
     status: evaluation.status as MinecraftRouteTransitionStatus,
@@ -640,13 +699,18 @@ function mapLandEvaluation(
     from: frozenPoint(evaluation.from),
     to: frozenPoint(evaluation.to),
     reasons: Object.freeze(
-      evaluation.reasons.map((reason) =>
-        Object.freeze({
+      evaluation.reasons.map((reason) => {
+        const rawCells = reason.cells.map(frozenPoint);
+        const attributed =
+          reason.kind === "collision" && read !== undefined && shapeProvider !== undefined
+            ? attributeProtrudingCollision(reason.detail, rawCells, read, shapeProvider)
+            : null;
+        return Object.freeze({
           kind: reason.kind,
-          detail: reason.detail,
-          cells: Object.freeze(reason.cells.map(frozenPoint)),
-        })
-      )
+          detail: attributed?.detail ?? reason.detail,
+          cells: Object.freeze(attributed?.cells ?? rawCells),
+        });
+      })
     ),
     hazards: Object.freeze(evaluation.hazards.map(mapHazard)),
     dependencies: Object.freeze(evaluation.dependencies.map(mapDependency)),
@@ -2121,6 +2185,42 @@ export async function searchRouteCandidate(
     return absent;
   };
   const readsBeforeDiagnostics = uniqueCells.size;
+  for (let i = 0; i < gatedBoundaries.length; i += 1) {
+    const entry = gatedBoundaries[i]!;
+    if (entry.status !== "BLOCKED") continue;
+    const attributed = attributeProtrudingCollision(
+      entry.reason,
+      entry.evidenceCells,
+      supportRead,
+      request.rules.shapeProvider
+    );
+    if (attributed === null) continue;
+    gatedBoundaries[i] = {
+      ...entry,
+      reason: attributed.detail,
+      ...(attributed.cells === undefined ? {} : { evidenceCells: attributed.cells }),
+    };
+  }
+  if (gatedPrefix?.knownBlockerAhead?.status === "BLOCKED") {
+    const blocker = gatedPrefix.knownBlockerAhead;
+    const blockerCells = "evidenceCells" in blocker ? blocker.evidenceCells : undefined;
+    const attributed = attributeProtrudingCollision(
+      blocker.reason,
+      blockerCells,
+      supportRead,
+      request.rules.shapeProvider
+    );
+    if (attributed !== null) {
+      gatedPrefix = {
+        ...gatedPrefix,
+        knownBlockerAhead: {
+          ...blocker,
+          reason: attributed.detail,
+          ...(attributed.cells === undefined ? {} : { evidenceCells: attributed.cells }),
+        },
+      };
+    }
+  }
   for (
     let i = 0;
     currentEvidence && i < gatedBoundaries.length && enrichedBoundaries < MAX_ENRICHED_BOUNDARIES;
@@ -2977,6 +3077,7 @@ export async function verifyRouteTransition(
         preparation,
       });
     }
+    const read = neighborRead(runtime, cellAt);
     if (kind === "walk") {
       const dx = to.x - from.x;
       const dz = to.z - from.z;
@@ -3011,7 +3112,7 @@ export async function verifyRouteTransition(
         now,
         { feetTolerance: 0.05 }
       );
-      return mapStepEvaluation(evaluation, preparation);
+      return mapStepEvaluation(evaluation, preparation, read, rules.shapeProvider);
     }
     const query: LandTransitionQuery = {
       worldId: runtime.map.worldId,
@@ -3039,7 +3140,7 @@ export async function verifyRouteTransition(
       now,
       resolveLandLimits()
     );
-    return mapLandEvaluation(evaluation, preparation, request.kind);
+    return mapLandEvaluation(evaluation, preparation, request.kind, read, rules.shapeProvider);
   });
 }
 
