@@ -3005,6 +3005,28 @@ class Host implements MinecraftAdapterHost {
   }
 
   /**
+   * High-churn ephemeral per-entity and per-block observations that belong to
+   * in-memory perception and the spatial voxel store rather than the persistent
+   * L5 World Model projection table. Summary/durable facts (`self.*`,
+   * `inventory.*`, `nearby.summary`, `environment.*`, `container.contents`,
+   * `entity.leashed_to`) remain persisted.
+   */
+  private readonly ephemeralWorldModelProperties: ReadonlySet<string> = new Set([
+    "entity.distance",
+    "entity.position",
+    "entity.type",
+    "entity.name",
+    "entity.item",
+    "entity.category",
+    "view.target_entity",
+    "view.target_block",
+    "view.target_block_state",
+    "world.support_block",
+    "world.body_cell_block",
+    "block.name",
+  ]);
+
+  /**
    * Filters a snapshot down to observations whose value or provenance changed
    * since the last emission so WorldModel does not ingest dozens of identical
    * assertions on every periodic refresh. Emits a single `environment.online_state`
@@ -3018,6 +3040,9 @@ class Host implements MinecraftAdapterHost {
     const changed: MinecraftObservation[] = [];
     for (const obs of snapshot.observations) {
       if (obs.status !== "observed" || obs.value === undefined) continue;
+      if (this.ephemeralWorldModelProperties.has(obs.property.name)) {
+        continue;
+      }
       const subject = obs.subject;
       const subjectKey =
         subject.kind === "self"

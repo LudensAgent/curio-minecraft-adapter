@@ -797,6 +797,21 @@ test("publishSnapshot delta-filters unchanged observations, emits online_state h
     assert.equal(baselineProps.has("environment.game_version_source"), true);
     assert.equal(baselineProps.has("self.position"), true);
     assert.equal(baselineProps.has("inventory.slot.36"), true);
+    for (const ephemeral of [
+      "entity.distance",
+      "entity.position",
+      "world.support_block",
+      "world.body_cell_block",
+      "block.name",
+      "view.target_block",
+      "view.target_block_state",
+    ]) {
+      assert.equal(
+        baselineProps.has(ephemeral),
+        false,
+        `ephemeral property ${ephemeral} should not be persisted to WorldModel`
+      );
+    }
 
     // 1. Idle refresh (chat with no state change) emits only the 1-row online_state heartbeat.
     const beforeIdle = batches.length;
