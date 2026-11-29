@@ -2332,3 +2332,153 @@ test("INC-041: mid-walk stop=edge includes stopping position, ahead cell, and ob
   assert.match(result.summary, /stop=edge \(pos=\([^)]+\) ahead \(2,64,0\) support=air\)/, result.summary);
   await adapter.shutdown();
 });
+
+test("INC-043: walk_waypoints holds jump continuously to climb out of shallow water onto a 1-block dry shore without breaking stall or dry-land semantics", async (t) => {
+  const cases = [
+    {
+      label: "shallow water via entity.isInWater holds jump past y+0.6 auto-step threshold and climbs onto grass_block shore",
+      useEntityInWater: true,
+      waterFeetBlock: true,
+      stalledInWater: false,
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectBackPressed: false,
+    },
+    {
+      label: "shallow water via feet water block holds jump continuously even when entity.isInWater flag lags",
+      useEntityInWater: false,
+      waterFeetBlock: true,
+      stalledInWater: false,
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectBackPressed: false,
+    },
+    {
+      label: "negative: water climb blocked by wall without vertical progress still times out as blocked and releases controls",
+      useEntityInWater: true,
+      waterFeetBlock: true,
+      stalledInWater: true,
+      expectStatus: "failed",
+      expectStopReason: "blocked",
+      expectBackPressed: false,
+    },
+    {
+      label: "negative: dry-land step-up still releases jump when airborne (no continuous air-jump hold)",
+      useEntityInWater: false,
+      waterFeetBlock: false,
+      stalledInWater: false,
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectBackPressed: false,
+      assertDryJumpReleasesMidAir: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const blocks = [
+        block("dirt", { x: 113, y: 61, z: -243 }),
+        block(row.waterFeetBlock ? "water" : "air", { x: 113, y: 62, z: -243 }, { boundingBox: "empty" }),
+        block("air", { x: 113, y: 63, z: -243 }, { boundingBox: "empty" }),
+        block("air", { x: 113, y: 64, z: -243 }, { boundingBox: "empty" }),
+        block("dirt", { x: 113, y: 61, z: -244 }),
+        block("grass_block", { x: 113, y: 62, z: -244 }),
+        block("air", { x: 113, y: 63, z: -244 }, { boundingBox: "empty" }),
+        block("air", { x: 113, y: 64, z: -244 }, { boundingBox: "empty" }),
+      ];
+      const transport = createActionTransport({
+        position: { x: 113.5, y: 62, z: -242.7 },
+        blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.12;
+      if (row.useEntityInWater) {
+        (bot.entity as Record<string, unknown>).isInWater = true;
+      }
+      let jumpHeld = false;
+      let backPressed = false;
+      let jumpReleasedWhileAirborne = false;
+      const origSetControl = bot.setControlState.bind(bot);
+      bot.setControlState = (control, state) => {
+        if (control === "jump") {
+          if (!state && jumpHeld && bot.entity.onGround === false) {
+            jumpReleasedWhileAirborne = true;
+          }
+          jumpHeld = state;
+        }
+        if (control === "back" && state) backPressed = true;
+        origSetControl(control, state);
+      };
+      let curY = 62;
+      let curZ = -242.7;
+      const origSetPos = bot.setPosition.bind(bot);
+      bot.setPosition = (x, _y, z) => {
+        if (row.waterFeetBlock) {
+          if (row.stalledInWater) {
+            (bot.entity as Record<string, unknown>).isCollidedHorizontally = true;
+            curY = 62;
+            curZ = -242.7;
+            origSetPos(113.5, curY, curZ);
+            bot.entity.onGround = true;
+            return;
+          }
+          if (curY < 63) {
+            if (jumpHeld) {
+              const nextY = Math.min(63, curY + 0.16);
+              const cleared = nextY >= 63;
+              (bot.entity as Record<string, unknown>).isCollidedHorizontally = !cleared;
+              (bot.entity as Record<string, unknown>).isInWater = !cleared && row.useEntityInWater;
+              curY = nextY;
+              curZ = cleared ? Math.max(-243.5, curZ - 0.18) : -242.7;
+              origSetPos(113.5, curY, curZ);
+              bot.entity.onGround = cleared;
+            } else {
+              // Releasing jump in water sinks back to the riverbed (reproducing live stall).
+              (bot.entity as Record<string, unknown>).isCollidedHorizontally = true;
+              curY = 62;
+              curZ = -242.7;
+              origSetPos(113.5, curY, curZ);
+              bot.entity.onGround = true;
+            }
+            return;
+          }
+          (bot.entity as Record<string, unknown>).isInWater = false;
+          (bot.entity as Record<string, unknown>).isCollidedHorizontally = false;
+          curY = 63;
+          curZ = z;
+          origSetPos(x, curY, curZ);
+          bot.entity.onGround = true;
+          return;
+        }
+        // Dry-land 1-block jump arc
+        const nextZ = z;
+        if (nextZ > -243.0) {
+          const midAir = jumpHeld || curY > 62;
+          curY = midAir ? Math.min(63, curY + 0.45) : 62;
+          curZ = nextZ;
+          origSetPos(x, curY, curZ);
+          bot.entity.onGround = curY === 62;
+        } else {
+          curY = 63;
+          curZ = nextZ;
+          origSetPos(x, curY, curZ);
+          bot.entity.onGround = true;
+        }
+      };
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [{ x: 113.5, y: 63, z: -243.5 }],
+        allowStepUp: true,
+        maxDurationMs: 2_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.equal(backPressed, row.expectBackPressed, `${row.label}: unexpected back control`);
+      assert.equal(result.controlState?.releaseConfirmed, true, `${row.label}: controls not released`);
+      if ("assertDryJumpReleasesMidAir" in row && row.assertDryJumpReleasesMidAir) {
+        assert.equal(jumpReleasedWhileAirborne, true, `${row.label}: dry jump should release mid-air`);
+      }
+      await adapter.shutdown();
+    });
+  }
+});

@@ -2268,6 +2268,7 @@ export async function executeWalkWaypoints(
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
+  let lastWaterClimbY = start.y;
   let lastSpeed: number | null = null;
   const controlDeadline = execution.now() + maxDurationMs;
 
@@ -2515,6 +2516,7 @@ export async function executeWalkWaypoints(
         gapJumpApexY = undefined;
         lastProgressAt = execution.now();
         lastProgress = 0;
+        lastWaterClimbY = current.y;
       }
       if (stopReason !== null) break;
       if (rollingPending && targetIndex < waypoints.length) {
@@ -2588,10 +2590,18 @@ export async function executeWalkWaypoints(
         allowStepDown &&
         nextTarget !== undefined &&
         nextTarget.y < target.y - FEET_CELL_SURFACE_TOLERANCE;
+      const inWaterNow =
+        (isRecord(bot.entity) && bot.entity.isInWater === true) ||
+        blockNameAt(bot, movementCell(current)) === "water";
       const onStepUpSegment =
         allowStepUp &&
         (target.y > segmentStart.y + AUTO_STEP_HEIGHT || target.y > current.y + AUTO_STEP_HEIGHT);
-      const steppingUp = allowStepUp && target.y > current.y + AUTO_STEP_HEIGHT;
+      // In shallow water there is no 0.6-block dry auto-step: keep swimming upward
+      // until feet clear the shore ledge instead of releasing jump when leaving the riverbed.
+      const waterStepUp =
+        onStepUpSegment && inWaterNow && current.y < target.y - MOVEMENT_EPSILON;
+      const steppingUp =
+        (allowStepUp && target.y > current.y + AUTO_STEP_HEIGHT) || waterStepUp;
       const segAlong =
         (current.x - segmentStart.x) * segUx +
         (current.z - segmentStart.z) * segUz;
@@ -2684,6 +2694,7 @@ export async function executeWalkWaypoints(
         const dzBox = Math.max(tz - current.z, 0, current.z - (tz + 1));
         const aabbDist = Math.hypot(dxBox, dzBox);
         if (
+          !inWaterNow &&
           grounded &&
           !flushRecoveryAttempted &&
           aabbDist <= 0.36 &&
@@ -2726,12 +2737,16 @@ export async function executeWalkWaypoints(
           continue;
         }
         const jumpLead = Math.max(0.65, 0.35 + 4.5 * (lastSpeed ?? 0.215));
-        holdJump(grounded && (aabbDist <= jumpLead || collidedHorizontally));
+        holdJump((grounded || waterStepUp) && (aabbDist <= jumpLead || collidedHorizontally));
       } else if (gapJump) {
         gapJumpApexY = current.y + VANILLA_JUMP_RISE + MOVEMENT_EPSILON;
         holdJump(true);
       } else if (jumpHeld) {
         holdJump(false);
+      }
+      if (waterStepUp && current.y > lastWaterClimbY + 0.05) {
+        lastWaterClimbY = current.y;
+        lastProgressAt = execution.now();
       }
       if (execution.now() - lastProgressAt >= WAYPOINT_STALL_MS) {
         if (progress - lastProgress < 0.02) {
