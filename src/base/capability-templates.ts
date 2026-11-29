@@ -1360,6 +1360,12 @@ function readBuildApplyBatchInput(
     const position = readPosition(obj.position, `${field}.position`);
     const kind = obj.kind;
     if (kind === "place") {
+      if (obj.tool !== undefined) {
+        inputFail(
+          field,
+          'kind="place" does not accept tool; pass top-level item/inventorySlot instead'
+        );
+      }
       const item = readRequiredString(obj.item, `${field}.item`);
       const inventorySlot = readOptionalInteger(
         obj.inventorySlot,
@@ -1439,6 +1445,12 @@ function readBuildApplyBatchInput(
       };
     }
     if (kind === "mine") {
+      if (obj.item !== undefined || obj.inventorySlot !== undefined) {
+        inputFail(
+          field,
+          'kind="mine" does not accept top-level item/inventorySlot; pass tool: { item, inventorySlot? } instead'
+        );
+      }
       const expectedBlock = readOptionalString(
         obj.expectedBlock,
         `${field}.expectedBlock`
@@ -1472,6 +1484,12 @@ function readBuildApplyBatchInput(
       };
     }
     if (kind === "use_item") {
+      if (obj.tool !== undefined) {
+        inputFail(
+          field,
+          'kind="use_item" does not accept tool; pass top-level item/inventorySlot instead'
+        );
+      }
       const item = readRequiredString(obj.item, `${field}.item`);
       const inventorySlot = readOptionalInteger(
         obj.inventorySlot,
@@ -3537,7 +3555,7 @@ export function createCapabilityTemplates(
         "stops immediately on the first blocker, out-of-reach cell, missing item/tool, timeout, or cancellation",
       ],
       inputConstraints: {
-        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, sneak?, expectedBlock?, tool? } (omit support/face on place to auto-select any visible adjacent solid face; set sneak:true on place to ledge-bridge onto the side face of the block beneath your feet; omit expectedBlock on mine/use_item unless strict block-type guarding is required)",
+        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, sneak?, expectedBlock?, tool? } (pass tool:{item,inventorySlot?} on mine rather than top-level item/inventorySlot; omit support/face on place to auto-select any visible adjacent solid face; set sneak:true on place to ledge-bridge onto the side face of the block beneath your feet; omit expectedBlock on mine/use_item unless strict block-type guarding is required)",
         maxDurationMs: "optional integer 500–60000 ms (default 20000)",
       },
       effects: [

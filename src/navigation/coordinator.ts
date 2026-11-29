@@ -684,6 +684,8 @@ interface RunState {
   displacementUnknown: boolean;
   /** Most recent capture ingested into the owner, to avoid duplicates. */
   lastIngestedCaptureId: string | null;
+  bestGoalProgress: number | null;
+  segmentsSinceProgress: number;
   /** The exact-feet horizontal offset was validated at the delegation start. */
   feetTargetOffsetChecked: boolean;
   /** Observed standing point for a delegated partial surface or feet corner. */
@@ -3574,6 +3576,8 @@ export function createMinecraftNavigation(
       triedFrontierKeys: new Set<string>(),
       displacementUnknown: false,
       lastIngestedCaptureId: null,
+      bestGoalProgress: null,
+      segmentsSinceProgress: 0,
       feetTargetOffsetChecked: false,
       standingTarget: null,
       exactAlignmentAttempts: 0,
@@ -4873,6 +4877,33 @@ export function createMinecraftNavigation(
             advanceRetainedRoute(state, feet, plan, execution.measure.feet);
           }
           maybeEmitNearEnd(state, intent, execution.measure.feet, onProgress);
+          const endFeet = execution.measure.feet;
+          const currentRemaining =
+            intent.kind === "travel"
+              ? travelRemaining(intent, endFeet)
+              : Math.max(0, intent.distance - project(intent.origin, intent.bearing, endFeet).along);
+          if (
+            state.bestGoalProgress === null ||
+            currentRemaining <= state.bestGoalProgress - 1.0
+          ) {
+            state.bestGoalProgress = currentRemaining;
+            state.segmentsSinceProgress = 0;
+          } else {
+            state.segmentsSinceProgress += 1;
+          }
+          if (state.segmentsSinceProgress >= 6 && state.trace.length >= 7) {
+            const regionKey = (p: MinecraftNavigationVec3) =>
+              `${Math.floor(p.x / 2)},${Math.floor(p.y / 2)},${Math.floor(p.z / 2)}`;
+            const currentRegion = regionKey(endFeet);
+            const recent = state.trace.slice(-12);
+            const revisits = recent.filter((p) => regionKey(p) === currentRegion).length;
+            if (revisits >= 3) {
+              state.lastStopDetail = truncateDetail(
+                `route oscillated without net progress (revisited (${Math.floor(endFeet.x)},${Math.floor(endFeet.y)},${Math.floor(endFeet.z)}) ${revisits} times over ${state.segmentsSinceProgress} stalled segments; remaining=${round2(currentRemaining)})`
+              );
+              throw new NavigationStop("stopped", "route_oscillation");
+            }
+          }
         }
       }
     }

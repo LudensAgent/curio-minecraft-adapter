@@ -457,3 +457,86 @@ test("searchRouteCandidate avoids excessive cooperative yielding on multi-chunk 
     `expected bounded cooperative yields (<=60), got ${search.stats.yieldCount}`
   );
 });
+
+test("travel_to stops with route_oscillation when segments loop between two stances without net progress", async () => {
+  const body = createFakeBody({ position: point(0.5, 64), solid: (_x, y) => y === 63 });
+  let stepIndex = 0;
+  const nav = createMinecraftNavigation({
+    body,
+    now: () => NAVIGATION_NOW,
+    continuousElevation: true,
+    spatial: {
+      async searchRouteCandidate(request) {
+        const from = request.body.feet;
+        const goingEast = from.x < 2;
+        const mid = point(1.5, 64);
+        const to = goingEast ? point(2.5, 64) : point(0.5, 64);
+        stepIndex += 1;
+        const transitions: MinecraftRouteTransition[] = [
+          { kind: "walk", from, to: mid, cost: 1, hazards: [] },
+          { kind: "walk", from: mid, to, cost: 1, hazards: [] },
+        ];
+        return resultFor(request, {
+          status: "NO_PATH_IN_MEMORY",
+          prefix: {
+            points: [from, mid, to],
+            transitions,
+            endpoint: to,
+            distanceToTarget: Math.abs(40.5 - to.x),
+            atTarget: false,
+            atStart: false,
+          },
+          reason: `oscillation prefix #${stepIndex}`,
+        });
+      },
+      async verifyRouteTransition({ kind, from, to }) {
+        return {
+          status: "OPEN",
+          assurance: "geometry_only",
+          executable: false,
+          kind,
+          from,
+          to,
+          reasons: [],
+          hazards: [],
+          dependencies: [],
+          validUntil: NAVIGATION_NOW + 5_000,
+          evaluatedAt: NAVIGATION_NOW,
+          preparation: null,
+        };
+      },
+      async probeRouteFrontier() {
+        return { status: "NONE", frontier: null, evaluatedAt: NAVIGATION_NOW } as never;
+      },
+      recordMeasuredStance() {
+        return { recorded: true, reason: null };
+      },
+      readDiagnostics() {
+        return {
+          initialized: true,
+          lifecycle: "open",
+          ready: true,
+          adapterWorldIdentity: "trusted-world:alpha",
+          sourceEpoch: 3,
+          sectionsLoaded: 1,
+          staleSections: 0,
+        } as never;
+      },
+      async ingestSnapshot() {
+        return { accepted: 0, rejected: 0, changedCells: 0, changedSections: 0 } as never;
+      },
+    },
+  });
+
+  const result = await nav.travelTo({
+    delegationId: "oscillation-stop-test",
+    target: { kind: "feet", position: point(40.5, 64) },
+    arrival: { kind: "near", radius: 2 },
+    allowedModes: ["walk"],
+    budget: { maxSegments: 32, maxWallTimeMs: 30_000 },
+  });
+  assert.equal(result.status, "PARTIAL", result.summary);
+  assert.equal(result.stopReason, "route_oscillation", result.summary);
+  assert.ok(result.segments.length <= 10, `expected early stop on oscillation, got ${result.segments.length} segments`);
+  assert.match(result.summary, /route oscillated without net progress/, result.summary);
+});

@@ -7,6 +7,7 @@ import {
 } from "../src/blueprint-codec.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";
 import { applyBuildBatch, placeBlock } from "../src/capabilities/editing.ts";
+import { createCapabilityTemplates } from "../src/base/capability-templates.ts";
 import type {
   MinecraftCapabilityBody,
   MinecraftCapabilityDependencies,
@@ -905,6 +906,71 @@ test("build.apply_batch settles returned effect_unconfirmed use_item as terminal
       assert.equal(result.status, item.expectedStatus, item.label);
       assert.equal(result.stopReason, item.expectedStopReason, item.label);
       assert.match(result.summary, item.expectedSummaryMatch, item.label);
+    });
+  }
+});
+
+test("build_apply_batch template rejects mismatched item/tool fields instead of silently stripping them", async (t) => {
+  const template = createCapabilityTemplates({}).find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/build_apply_batch"
+  );
+  const validateInputs = template?.validateInputs;
+  assert.ok(validateInputs, "expected build_apply_batch capability template validateInputs");
+
+  const cases = [
+    {
+      label: "rejects top-level item on mine step",
+      step: { kind: "mine", position: { x: 1, y: 64, z: 0 }, item: "iron_pickaxe" },
+      expectValid: false,
+      expectedMessage: /kind="mine" does not accept top-level item\/inventorySlot; pass tool: \{ item, inventorySlot\? \} instead/,
+    },
+    {
+      label: "rejects top-level inventorySlot on mine step",
+      step: { kind: "mine", position: { x: 1, y: 64, z: 0 }, inventorySlot: 29 },
+      expectValid: false,
+      expectedMessage: /kind="mine" does not accept top-level item\/inventorySlot; pass tool: \{ item, inventorySlot\? \} instead/,
+    },
+    {
+      label: "rejects both top-level item and inventorySlot on mine step",
+      step: { kind: "mine", position: { x: 1, y: 64, z: 0 }, item: "iron_pickaxe", inventorySlot: 29 },
+      expectValid: false,
+      expectedMessage: /kind="mine" does not accept top-level item\/inventorySlot; pass tool: \{ item, inventorySlot\? \} instead/,
+    },
+    {
+      label: "rejects tool on place step",
+      step: { kind: "place", position: { x: 1, y: 64, z: 0 }, item: "cobblestone", tool: { item: "iron_pickaxe" } },
+      expectValid: false,
+      expectedMessage: /kind="place" does not accept tool; pass top-level item\/inventorySlot instead/,
+    },
+    {
+      label: "rejects tool on use_item step",
+      step: { kind: "use_item", position: { x: 1, y: 64, z: 0 }, item: "wooden_hoe", tool: { item: "wooden_hoe" } },
+      expectValid: false,
+      expectedMessage: /kind="use_item" does not accept tool; pass top-level item\/inventorySlot instead/,
+    },
+    {
+      label: "accepts nested tool on mine step",
+      step: { kind: "mine", position: { x: 1, y: 64, z: 0 }, tool: { item: "iron_pickaxe", inventorySlot: 29 } },
+      expectValid: true,
+      expectedMessage: null,
+    },
+    {
+      label: "accepts bare-hand mine step with neither item nor tool",
+      step: { kind: "mine", position: { x: 1, y: 64, z: 0 } },
+      expectValid: true,
+      expectedMessage: null,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, () => {
+      const validation = validateInputs({ steps: [item.step] });
+      assert.equal(validation.ok, item.expectValid, item.label);
+      if (!item.expectValid) {
+        assert.equal(validation.ok, false);
+        assert.equal(validation.field, "inputs.steps[0]", item.label);
+        assert.match(validation.message, item.expectedMessage!, item.label);
+      }
     });
   }
 });
