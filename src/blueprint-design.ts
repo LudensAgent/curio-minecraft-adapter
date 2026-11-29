@@ -45,6 +45,7 @@ export interface BlueprintDesignDomainSpec {
   readonly representation: string;
   readonly designPrompt: string;
   readonly nonSupportingLabels?: readonly string[];
+  readonly toleratedEmptyLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly validateDesign?: (input: {
     readonly title: string;
@@ -92,6 +93,51 @@ const NON_SUPPORTING_BLOCKS: ReadonlySet<string> = new Set([
   "oak_leaves", "spruce_leaves", "birch_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves",
   "mangrove_leaves", "cherry_leaves", "azalea_leaves", "flowering_azalea_leaves",
   "soul_torch", "soul_wall_torch", "redstone_torch", "redstone_wall_torch",
+]);
+
+const DYE_COLORS = [
+  "white", "light_gray", "gray", "black", "brown", "red", "orange", "yellow",
+  "lime", "green", "cyan", "light_blue", "blue", "purple", "magenta", "pink",
+];
+
+const WOOD_FAMILIES = [
+  "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "crimson", "warped",
+];
+
+const TOLERATED_EMPTY_FIXTURE_BLOCKS: ReadonlySet<string> = new Set([
+  ...DYE_COLORS.flatMap((color) => [
+    `${color}_shulker_box`, `${color}_bed`, `${color}_candle`, `${color}_carpet`, `${color}_banner`, `${color}_wall_banner`,
+  ]),
+  ...WOOD_FAMILIES.flatMap((wood) => [
+    `${wood}_sign`, `${wood}_wall_sign`, `${wood}_hanging_sign`, `${wood}_wall_hanging_sign`,
+    `${wood}_pressure_plate`, `${wood}_button`,
+  ]),
+
+  // Storage, cooking, and workstations.
+  "chest", "trapped_chest", "barrel", "ender_chest", "shulker_box", "decorated_pot", "bookshelf", "chiseled_bookshelf", "hopper",
+  "furnace", "blast_furnace", "smoker", "campfire", "soul_campfire",
+  "crafting_table", "stonecutter", "cartography_table", "fletching_table", "smithing_table", "grindstone", "loom",
+  "anvil", "chipped_anvil", "damaged_anvil", "enchanting_table", "brewing_stand", "lectern", "composter",
+  "cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron", "jukebox", "note_block", "bell",
+  "beacon", "conduit", "respawn_anchor", "lodestone",
+
+  // Lighting, furnishings, and room controls.
+  "torch", "wall_torch", "soul_torch", "soul_wall_torch", "redstone_torch", "redstone_wall_torch",
+  "lantern", "soul_lantern", "end_rod", "sea_pickle", "candle", "moss_carpet", "ladder", "flower_pot",
+  ...[
+    "oak_sapling", "spruce_sapling", "birch_sapling", "jungle_sapling", "acacia_sapling", "dark_oak_sapling",
+    "mangrove_propagule", "cherry_sapling", "bamboo", "fern", "dandelion", "poppy", "blue_orchid", "allium",
+    "azure_bluet", "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "oxeye_daisy", "cornflower",
+    "lily_of_the_valley", "wither_rose", "torchflower", "red_mushroom", "brown_mushroom", "crimson_fungus",
+    "warped_fungus", "crimson_roots", "warped_roots", "azalea_bush", "flowering_azalea_bush", "cactus", "dead_bush",
+  ].map((plant) => `potted_${plant}`),
+  "armor_stand", // Entity ID included as a fixture label.
+  "cake", "turtle_egg", "dragon_egg",
+  "skeleton_skull", "skeleton_wall_skull", "wither_skeleton_skull", "wither_skeleton_wall_skull",
+  "player_head", "player_wall_head", "zombie_head", "zombie_wall_head", "creeper_head", "creeper_wall_head",
+  "dragon_head", "dragon_wall_head", "piglin_head", "piglin_wall_head",
+  "stone_pressure_plate", "polished_blackstone_pressure_plate", "light_weighted_pressure_plate", "heavy_weighted_pressure_plate",
+  "stone_button", "polished_blackstone_button", "lever",
 ]);
 
 function keyOf(x: number, y: number, z: number): string {
@@ -153,6 +199,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Give layers >= 2 blocks above surrounding ground a dedicated upper phase. Choose an elevated, reachable `suggestedVantage` or describe temporary step-up/pillar access in `phase.note`.",
   "   - If upper walls or roofs >= 2 blocks above ground require temporary pillars (e.g. `dirt` or `cobblestone` scaffolding alongside exterior walls or inside the room), include a final cleanup phase whose `dependsOn` lists the applicable upper wall and roof phases.",
   "     Reserve `expect: \"empty\"` for the air cells in a 1-block exterior perimeter collar within `siteBounds` from ground + 1 through roof height, and for interior clearance. Keep planned overhangs and fixtures at their specified blocks. `blueprint__plan` flags observed leftover pillar blocks in the reserved cells as `misplaced` for dismantling before completion.",
+  "     During cleanup, `blueprint__plan` preserves placed interior fixtures and furnishings such as chests, beds, furnaces, workstations, lighting, carpets, and signs in `expect: \"empty\"` clearance cells.",
 ].join("\n");
 
 function validateMinecraftBlueprintDesign(input: {
@@ -671,6 +718,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   representation: "voxel-3d",
   designPrompt: MINECRAFT_BLUEPRINT_DESIGN_PROMPT,
   nonSupportingLabels: Object.freeze([...NON_SUPPORTING_BLOCKS]),
+  toleratedEmptyLabels: Object.freeze([...TOLERATED_EMPTY_FIXTURE_BLOCKS]),
   inPlaceTransformations: Object.freeze([
     { from: ["dirt", "grass_block", "dirt_path"], to: "farmland" },
     { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path" },

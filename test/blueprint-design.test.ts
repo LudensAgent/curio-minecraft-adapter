@@ -51,6 +51,7 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
       /expect: "empty".*1-block exterior perimeter collar.*siteBounds.*ground \+ 1.*roof height/i,
       /expect: "empty".*interior clearance/i,
       /blueprint__plan.*leftover pillar blocks.*misplaced.*dismantl.*before completion/i,
+      /blueprint__plan.*preserves placed interior fixtures.*expect: "empty".*clearance cells/i,
     ]],
   ] as const;
   for (const [topic, patterns] of rules) {
@@ -76,6 +77,40 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
   ]) assert.ok(nonSupportingLabels.includes(label), `missing ground-cover label ${label}`);
   for (const label of ["grass_block", "dirt", "stone", "snow_block", "oak_log"]) {
     assert.ok(!nonSupportingLabels.includes(label), `solid ground classified as cover: ${label}`);
+  }
+});
+
+test("minecraftAdapterModule exposes the clearance labels for placed fixtures", () => {
+  const { toleratedEmptyLabels } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
+  assert.ok(toleratedEmptyLabels, "missing clearance labels");
+  assert.ok(minecraftAdapterModule.blueprintDesign);
+  assert.ok("toleratedEmptyLabels" in minecraftAdapterModule.blueprintDesign);
+  assert.equal(minecraftAdapterModule.blueprintDesign.toleratedEmptyLabels, toleratedEmptyLabels);
+  assert.ok(Object.isFrozen(toleratedEmptyLabels));
+
+  const labels = new Set(toleratedEmptyLabels);
+  assert.equal(labels.size, toleratedEmptyLabels.length, "duplicate clearance labels");
+  for (const label of labels) {
+    assert.match(label, /^[a-z][a-z0-9_]*$/, "clearance labels must be lowercase block IDs");
+    assert.ok(!label.includes("empty"), `reserved clearance label: ${label}`);
+  }
+  const cases = [
+    [true, [
+      "chest", "trapped_chest", "barrel", "ender_chest", "white_shulker_box", "white_bed", "red_bed",
+      "furnace", "blast_furnace", "smoker", "campfire", "crafting_table", "stonecutter", "smithing_table",
+      "anvil", "enchanting_table", "brewing_stand", "lectern", "torch", "wall_torch", "lantern", "pink_candle",
+      "white_carpet", "oak_sign", "oak_hanging_sign", "warped_wall_hanging_sign", "white_banner", "white_wall_banner",
+      "ladder", "flower_pot", "potted_oak_sapling", "armor_stand", "cake", "turtle_egg", "dragon_egg",
+      "piglin_wall_head", "oak_pressure_plate", "polished_blackstone_button", "lever",
+    ]],
+    [false, [
+      "empty", "air", "cave_air", "void_air", "water", "lava", "wheat", "grass", "tall_grass", "oak_leaves",
+      "dandelion", "snow", "dirt", "grass_block", "cobblestone", "stone", "oak_planks", "oak_log", "oak_stairs",
+      "oak_slab", "oak_fence", "oak_door", "scaffolding", "white_wool",
+    ]],
+  ] as const;
+  for (const [expected, examples] of cases) {
+    for (const label of examples) assert.equal(labels.has(label), expected, label);
   }
 });
 
@@ -685,6 +720,8 @@ test("solid placement requires a face-connected support available in the constru
   const unreadWall = site.filter(({ x, y, z }) => !(x === 0 && y === 74 && z === 0));
   const cases = [
     ["isolated slab in observed air", [eave], undefined, site, 1, undefined],
+    ["floating chest in observed air", [{ ...eave, expect: "chest" }], undefined, site, 1, undefined],
+    ["floating furnace in observed air", [{ ...eave, expect: "furnace" }], undefined, site, 1, undefined],
     ["roof has no external anchor", roof, [], site, 3, undefined],
     ["separate floating pieces share one diagnostic", [eave, corner], [], site, 2, undefined],
     ["only the detached slab lacks support", [wall, eave], [], site, 1, undefined],
