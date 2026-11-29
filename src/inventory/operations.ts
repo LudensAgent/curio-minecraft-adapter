@@ -1823,6 +1823,33 @@ function itemMaxStackSize(bot: MinecraftActionBotView, id: number): number {
     : 64;
 }
 
+function mergeablePartialStacksHint(
+  bot: MinecraftActionBotView,
+  playerSlots: readonly MinecraftWindowSlotObservation[]
+): string {
+  const groups: { readonly sample: MinecraftObservedItem; readonly maxStack: number; readonly slots: number[]; total: number }[] = [];
+  for (const entry of playerSlots) {
+    if (entry.slot < 9 || entry.slot > 44 || entry.item === null) continue;
+    const itemEntry = itemIdsOf(bot, entry.item.name);
+    const maxStack = itemEntry === null ? 64 : itemMaxStackSize(bot, itemEntry.id);
+    if (maxStack <= 1 || entry.item.count >= maxStack) continue;
+    const existing = groups.find((group) => sameItemState(group.sample, entry.item!));
+    if (existing !== undefined) {
+      existing.slots.push(entry.slot);
+      existing.total += entry.item.count;
+    } else {
+      groups.push({ sample: entry.item, maxStack, slots: [entry.slot], total: entry.item.count });
+    }
+  }
+  const mergeable = groups
+    .filter((group) => group.slots.length >= 2 && Math.ceil(group.total / group.maxStack) < group.slots.length)
+    .slice(0, 3)
+    .map((group) => `${group.sample.name} (slots ${group.slots.join(", ")})`);
+  return mergeable.length > 0
+    ? `; mergeable partial stacks in inventory: ${mergeable.join(", ")}`
+    : "";
+}
+
 function filterRecipeShapes(
   bot: MinecraftActionBotView,
   request: MinecraftCraftActionRequest,
@@ -2231,7 +2258,7 @@ export async function executeCraft(
         if (slot === undefined) {
           reject(
             "destination_capacity",
-            `no empty or stackable player inventory slots (9..44) can accept ${resultCount}x ${request.result.name} (maxStackSize=${maxStackSize})`
+            `no empty or stackable player inventory slots (9..44) can accept ${resultCount}x ${request.result.name} (maxStackSize=${maxStackSize})${mergeablePartialStacksHint(bot, initialSnapshot.playerSlots)}`
           );
         }
         slot.remaining -= shape.result.count;

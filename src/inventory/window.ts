@@ -19,6 +19,7 @@ import {
 } from "../actions/execution.ts";
 import {
   blockNameOf,
+  blockPropertiesOf,
   distance,
   isRecord,
   readBlock,
@@ -94,6 +95,160 @@ export const CRAFTING_WINDOW_TYPES: ReadonlySet<string> = new Set([
 
 const MAX_CLICKS = 128;
 const MAX_CONTAINER_REACH = 4.5;
+
+const CHEST_LID_BLOCKS: ReadonlySet<string> = new Set([
+  "chest",
+  "trapped_chest",
+  "ender_chest",
+]);
+
+const NON_CONDUCTIVE_FULL_CUBE_BLOCKS: ReadonlySet<string> = new Set([
+  "glowstone",
+  "sea_lantern",
+  "tnt",
+  "piston",
+  "sticky_piston",
+  "observer",
+  "glass",
+  "tinted_glass",
+  "ice",
+  "slime_block",
+  "honey_block",
+  "beacon",
+  "spawner",
+  "barrier",
+]);
+
+const NON_BLOCKING_CHEST_LID_NAME_RE =
+  /(?:^|_)air$|^water$|^lava$|_(?:slab|stairs|fence|fence_gate|wall|door|trapdoor|carpet|bed|pane|glass|leaves|shulker_box|sign|banner|button|pressure_plate|rail|head|skull|pot|torch|lantern|campfire)$|^(?:chest|trapped_chest|ender_chest|shulker_box|farmland|dirt_path|soul_sand|snow|torch|lantern|hopper|anvil|chipped_anvil|damaged_anvil|cauldron|water_cauldron|lava_cauldron|powder_snow_cauldron|composter|lectern|enchanting_table|brewing_stand|scaffolding|iron_bars|chain|end_rod|lightning_rod|grindstone|stonecutter|bell|campfire|daylight_detector|cake|flower_pot|decorated_pot|cactus|chorus_plant|chorus_flower|azalea|flowering_azalea|pointed_dripstone|small_amethyst_bud|medium_amethyst_bud|large_amethyst_bud|amethyst_cluster|lever|tripwire_hook|redstone_wire|repeater|comparator)$/;
+
+export interface ChestLidBlocker {
+  readonly chestPosition: MinecraftBlockPosition;
+  readonly blockerPosition: MinecraftBlockPosition;
+  readonly blockerName: string;
+  readonly isPartnerHalf: boolean;
+}
+
+function isFullUnitCubeShape(shapes: unknown): boolean {
+  if (!Array.isArray(shapes) || shapes.length !== 1) return false;
+  const box = shapes[0];
+  return (
+    Array.isArray(box) &&
+    box.length === 6 &&
+    box[0] === 0 &&
+    box[1] === 0 &&
+    box[2] === 0 &&
+    box[3] === 1 &&
+    box[4] === 1 &&
+    box[5] === 1
+  );
+}
+
+function blocksChestLid(block: unknown): boolean {
+  if (!isRecord(block) || block.boundingBox !== "block" || block.transparent === true) {
+    return false;
+  }
+  const name = blockNameOf(block);
+  if (name === null || NON_CONDUCTIVE_FULL_CUBE_BLOCKS.has(name)) return false;
+  if (Array.isArray(block.shapes)) {
+    return isFullUnitCubeShape(block.shapes);
+  }
+  if (name.endsWith("_slab") && blockPropertiesOf(block)?.type === "double") {
+    return true;
+  }
+  return !NON_BLOCKING_CHEST_LID_NAME_RE.test(name);
+}
+
+const DOUBLE_CHEST_LEFT_OFFSETS: Readonly<Record<string, readonly [number, number]>> = {
+  north: [1, 0],
+  east: [0, 1],
+  south: [-1, 0],
+  west: [0, -1],
+};
+
+function doubleChestPartnerOffset(
+  facing: unknown,
+  type: unknown
+): { readonly dx: number; readonly dz: number } | null {
+  if ((type !== "left" && type !== "right") || typeof facing !== "string") return null;
+  const base = DOUBLE_CHEST_LEFT_OFFSETS[facing];
+  if (base === undefined) return null;
+  const sign = type === "left" ? 1 : -1;
+  return { dx: base[0] * sign, dz: base[1] * sign };
+}
+
+export function chestLidBlocker(
+  bot: MinecraftActionBotView,
+  position: MinecraftBlockPosition,
+  chestBlock: unknown
+): ChestLidBlocker | null {
+  const chestName = blockNameOf(chestBlock);
+  if (chestName === null || !CHEST_LID_BLOCKS.has(chestName)) return null;
+  const abovePos: MinecraftBlockPosition = {
+    x: position.x,
+    y: position.y + 1,
+    z: position.z,
+  };
+  const above = readBlock(bot, abovePos);
+  if (above.status === "observed" && blocksChestLid(above.block)) {
+    return {
+      chestPosition: position,
+      blockerPosition: abovePos,
+      blockerName: blockNameOf(above.block) ?? "solid block",
+      isPartnerHalf: false,
+    };
+  }
+  if (chestName === "chest" || chestName === "trapped_chest") {
+    const props = blockPropertiesOf(chestBlock);
+    const offset = doubleChestPartnerOffset(props?.facing, props?.type);
+    if (offset !== null) {
+      const partnerPos: MinecraftBlockPosition = {
+        x: position.x + offset.dx,
+        y: position.y,
+        z: position.z + offset.dz,
+      };
+      const partner = readBlock(bot, partnerPos);
+      const partnerProps = partner.status === "observed" ? blockPropertiesOf(partner.block) : null;
+      const oppositeType = props?.type === "left" ? "right" : "left";
+      if (
+        partner.status === "observed" &&
+        blockNameOf(partner.block) === chestName &&
+        partnerProps?.facing === props?.facing &&
+        partnerProps?.type === oppositeType
+      ) {
+        const partnerAbovePos: MinecraftBlockPosition = {
+          x: partnerPos.x,
+          y: partnerPos.y + 1,
+          z: partnerPos.z,
+        };
+        const partnerAbove = readBlock(bot, partnerAbovePos);
+        if (partnerAbove.status === "observed" && blocksChestLid(partnerAbove.block)) {
+          return {
+            chestPosition: partnerPos,
+            blockerPosition: partnerAbovePos,
+            blockerName: blockNameOf(partnerAbove.block) ?? "solid block",
+            isPartnerHalf: true,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function formatChestLidBlockedMessage(
+  chestName: string,
+  position: MinecraftBlockPosition,
+  blocker: ChestLidBlocker
+): string {
+  const targetStr = `(${position.x},${position.y},${position.z})`;
+  const blockerStr = `(${blocker.blockerPosition.x},${blocker.blockerPosition.y},${blocker.blockerPosition.z})`;
+  if (blocker.isPartnerHalf) {
+    const partnerStr = `(${blocker.chestPosition.x},${blocker.chestPosition.y},${blocker.chestPosition.z})`;
+    return `${chestName} at ${targetStr} cannot open because solid block ${blocker.blockerName} at ${blockerStr} blocks the lid above its connected half at ${partnerStr}`;
+  }
+  return `${chestName} at ${targetStr} cannot open because solid block ${blocker.blockerName} at ${blockerStr} blocks the lid above it`;
+}
 
 function rawWindowOf(value: unknown): RawWindow | null {
   return isRecord(value) ? (value as RawWindow) : null;
@@ -718,6 +873,13 @@ export async function openContainer(
     throw new MinecraftActionRejection(
       "out_of_reach",
       `the ${target.expectedBlock} at (${target.position.x},${target.position.y},${target.position.z}) is ${dist.toFixed(2)} blocks from eye, beyond the ${MAX_CONTAINER_REACH}-block interaction reach; ${player}${dist.toFixed(2)}m > ${MAX_CONTAINER_REACH}m`
+    );
+  }
+  const lidBlocker = chestLidBlocker(bot, target.position, read.block);
+  if (lidBlocker !== null) {
+    throw new MinecraftActionRejection(
+      "container_blocked",
+      formatChestLidBlockedMessage(name, target.position, lidBlocker)
     );
   }
 

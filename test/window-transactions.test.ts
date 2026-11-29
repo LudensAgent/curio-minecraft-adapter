@@ -3456,3 +3456,200 @@ test("craft reuses a destination slot completely vacated by its own ingredients 
     await adapter.shutdown();
   });
 });
+
+test("openContainer and interact diagnose solid chest lid obstructions before hanging on windowOpen (INC-046)", async (t) => {
+  const ABOVE = { x: CHEST.x, y: CHEST.y + 1, z: CHEST.z };
+  const PARTNER = { x: CHEST.x + 1, y: CHEST.y, z: CHEST.z };
+  const PARTNER_ABOVE = { x: PARTNER.x, y: PARTNER.y + 1, z: PARTNER.z };
+
+  const cases: readonly {
+    readonly label: string;
+    readonly containerBlock: string;
+    readonly blocks: readonly ReturnType<typeof block>[];
+    readonly expectBlocked: boolean;
+    readonly summaryMatch?: RegExp;
+  }[] = [
+    {
+      label: "single chest blocked by solid stone directly above",
+      containerBlock: "chest",
+      blocks: [block("chest", CHEST), block("stone", ABOVE)],
+      expectBlocked: true,
+      summaryMatch: /chest at \(2,64,0\) cannot open because solid block stone at \(2,65,0\) blocks the lid above it/,
+    },
+    {
+      label: "ender_chest blocked by double oak_slab above",
+      containerBlock: "ender_chest",
+      blocks: [
+        block("ender_chest", CHEST),
+        block("oak_slab", ABOVE, { props: { type: "double" }, shapes: [[0, 0, 0, 1, 1, 1]] }),
+      ],
+      expectBlocked: true,
+      summaryMatch: /ender_chest at \(2,64,0\) cannot open because solid block oak_slab at \(2,65,0\)/,
+    },
+    {
+      label: "trapped_chest blocked by stub double oak_slab (no shapes array)",
+      containerBlock: "trapped_chest",
+      blocks: [
+        block("trapped_chest", CHEST),
+        block("oak_slab", ABOVE, { props: { type: "double" } }),
+      ],
+      expectBlocked: true,
+      summaryMatch: /trapped_chest at \(2,64,0\) cannot open because solid block oak_slab at \(2,65,0\)/,
+    },
+    {
+      label: "double chest left half blocked by granite above connected right half",
+      containerBlock: "chest",
+      blocks: [
+        block("chest", CHEST, { props: { facing: "north", type: "left" } }),
+        block("air", ABOVE, { boundingBox: "empty" }),
+        block("chest", PARTNER, { props: { facing: "north", type: "right" } }),
+        block("granite", PARTNER_ABOVE),
+      ],
+      expectBlocked: true,
+      summaryMatch: /solid block granite at \(3,65,0\) blocks the lid above its connected half at \(3,64,0\)/,
+    },
+    {
+      label: "double chest right half facing south blocked by diorite above connected left half",
+      containerBlock: "chest",
+      blocks: [
+        block("chest", CHEST, { props: { facing: "south", type: "right" } }),
+        block("air", ABOVE, { boundingBox: "empty" }),
+        block("chest", PARTNER, { props: { facing: "south", type: "left" } }),
+        block("diorite", PARTNER_ABOVE),
+      ],
+      expectBlocked: true,
+      summaryMatch: /solid block diorite at \(3,65,0\) blocks the lid above its connected half at \(3,64,0\)/,
+    },
+    {
+      label: "chest under transparent glass is allowed",
+      containerBlock: "chest",
+      blocks: [
+        block("chest", CHEST),
+        Object.assign(block("glass", ABOVE, { shapes: [[0, 0, 0, 1, 1, 1]] }), { transparent: true }),
+      ],
+      expectBlocked: false,
+    },
+    {
+      label: "chest under bottom oak_slab (non-full shape) is allowed",
+      containerBlock: "chest",
+      blocks: [
+        block("chest", CHEST),
+        block("oak_slab", ABOVE, { props: { type: "bottom" }, shapes: [[0, 0, 0, 1, 0.5, 1]] }),
+      ],
+      expectBlocked: false,
+    },
+    {
+      label: "chest under acacia_stairs is allowed",
+      containerBlock: "chest",
+      blocks: [block("chest", CHEST), block("acacia_stairs", ABOVE)],
+      expectBlocked: false,
+    },
+    {
+      label: "chest under another chest is allowed",
+      containerBlock: "chest",
+      blocks: [block("chest", CHEST), block("chest", ABOVE)],
+      expectBlocked: false,
+    },
+    {
+      label: "chest under non-conductive glowstone is allowed",
+      containerBlock: "chest",
+      blocks: [block("chest", CHEST), block("glowstone", ABOVE, { shapes: [[0, 0, 0, 1, 1, 1]] })],
+      expectBlocked: false,
+    },
+    {
+      label: "barrel under solid stone is allowed (no upward lid)",
+      containerBlock: "barrel",
+      blocks: [block("barrel", CHEST), block("stone", ABOVE)],
+      expectBlocked: false,
+    },
+  ];
+
+  for (const scenario of cases) {
+    await t.test(scenario.label, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("stone", 4, 36, 103)],
+        blocks: scenario.blocks,
+        containers: { [`${CHEST.x},${CHEST.y},${CHEST.z}`]: Array(27).fill(null) },
+      });
+      t.after(() => adapter.shutdown());
+      const res = await adapter.actions.transfer({
+        source: { namespace: "player", slot: 36 },
+        destination: { namespace: "window", slot: 0 },
+        count: 2,
+        container: { position: CHEST, expectedBlock: scenario.containerBlock },
+      });
+      if (scenario.expectBlocked) {
+        assert.equal(res.status, "rejected", res.summary);
+        assert.equal(res.stopReason, "container_blocked", res.summary);
+        assert.match(res.summary, scenario.summaryMatch!);
+        assert.equal(bot.calls.filter((call) => call.method === "openBlock").length, 0);
+        assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+        assert.equal(bot.inventory.slots[36]?.count, 4);
+      } else {
+        assert.equal(res.status, "completed", res.summary);
+        assert.equal(
+          res.window?.after.playerSlots.find((slot) => slot.slot === 36)?.item?.count,
+          2
+        );
+        assert.equal(
+          res.window?.after.slots.find((slot) => slot.slot === 0)?.item?.count,
+          2
+        );
+      }
+    });
+  }
+
+  await t.test("interact on a lid-blocked chest explains the solid block above when no window opens", async (t) => {
+    const { adapter, bot } = await setup({
+      blocks: [block("chest", CHEST), block("stone", ABOVE)],
+    });
+    t.after(() => adapter.shutdown());
+    bot.activateBlock = async () => undefined;
+    const res = await adapter.actions.interact({
+      target: { kind: "block", position: CHEST, expectedBlock: "chest" },
+      item: null,
+    });
+    assert.equal(res.status, "unknown", res.summary);
+    assert.equal(res.stopReason, "effect_unconfirmed", res.summary);
+    assert.match(res.summary, /solid block stone at \(2,65,0\) blocks the lid above it/);
+  });
+});
+
+test("craft destination_capacity reports mergeable partial stacks without mutating inventory (INC-046)", async () => {
+  const filler = Array.from({ length: 30 }, (_, offset) =>
+    item("stone", 64, 9 + offset, 103)
+  );
+  const { adapter, bot } = await setup({
+    items: [
+      ...filler,
+      // Two partial stacks that merge to free 1 slot (4 + 12 = 16 <= 64)
+      item("oak_planks", 4, 39, 100),
+      item("oak_planks", 12, 40, 100),
+      // Two partial stacks whose total still needs 2 slots (40 + 40 = 80 > 64) — must NOT be listed
+      item("dirt", 40, 41, 3),
+      item("dirt", 40, 42, 3),
+      // Two non-stackable tools (stackSize=1) — must NOT be listed
+      item("stick", 1, 43, 101),
+      item("stick", 1, 44, 101),
+    ],
+    recipes: [{ inShape: [[{ id: 100 }]], result: { id: 101, count: 1 } }],
+  });
+  (bot.registry.items as Record<number, { name: string; stackSize?: number }>)[101] = {
+    name: "stick",
+    stackSize: 1,
+  };
+
+  const res = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 1,
+  });
+  assert.equal(res.status, "rejected", res.summary);
+  assert.equal(res.stopReason, "destination_capacity", res.summary);
+  assert.match(res.summary, /mergeable partial stacks in inventory: oak_planks \(slots 39, 40\)/);
+  assert.doesNotMatch(res.summary, /\bdirt\b/);
+  assert.doesNotMatch(res.summary, /\bstick \(slots/);
+  assert.equal(bot.calls.filter((call) => call.method === "clickWindow").length, 0);
+  assert.equal(bot.inventory.slots[39]?.count, 4);
+  assert.equal(bot.inventory.slots[40]?.count, 12);
+  await adapter.shutdown();
+});

@@ -15,7 +15,11 @@ import {
   summarizeMerchantOffers,
   type MinecraftObservedMerchantOffer,
 } from "../inventory/merchant.ts";
-import { requireEmptyCursor } from "../inventory/window.ts";
+import {
+  chestLidBlocker,
+  formatChestLidBlockedMessage,
+  requireEmptyCursor,
+} from "../inventory/window.ts";
 import { formatBlockLabelWithState } from "../perception/blocks.ts";
 import {
   createSnapshotBlockCache,
@@ -6098,7 +6102,13 @@ export async function executeInteract(
           ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened
             ? `interact opened ${name} window at (${cellKey(position)}) and closed it (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
-            : `interact returned without an observed change at (${cellKey(position)})${bedNoChangeHint(bot, name, position, afterReadback)}`,
+            : `interact returned without an observed change at (${cellKey(position)})${
+                bedNoChangeHint(bot, name, position, afterReadback) ||
+                (() => {
+                  const blocker = afterBlock === null ? null : chestLidBlocker(bot, position, afterBlock);
+                  return blocker === null ? "" : `; ${formatChestLidBlockedMessage(name, position, blocker)}`;
+                })()
+              }`,
     });
   }
 
