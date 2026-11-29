@@ -118,6 +118,20 @@ const LEAF_DROPS = `树叶自然凋落、被徒手破坏或被既非剪刀也无
 
 树苗方块被破坏时掉落自身。掉落的树苗是可拾取的物品实体。[树叶](https://minecraft.wiki/w/Leaves)、[树苗](https://minecraft.wiki/w/Sapling)。`;
 
+const FARMLAND_PLANTING = `这些作物需要耕地，小麦用小麦种子种植，甜菜用甜菜种子；胡萝卜与马铃薯直接以自身种植。收获的小麦不能当种子种回去，烤马铃薯与毒马铃薯也不能代替普通马铃薯种植。锄头对泥土、草方块、土径右键可把它们直接变成耕地；目标格上方必须是空气，上方有草、蕨、雪等时不生效。粗泥和缠根泥土被锄头右键后先变成泥土，再一次右键才成为耕地。种子只能点在耕地上，且种下的位置（耕地上方一格）必须是空气；对泥土、草方块或已有作物的耕地点种子不生效。
+
+耕地同层或高一层的水，只要在水平两个坐标轴上与耕地各相距至多四格，就能湿润耕地；耕地淋到雨也会湿润。如果范围内的水源被空桶取走或被实心方块替代，且范围内已没有任何水（包括流水），耕地也未淋到雨，湿度会在随机刻逐步降至 \`moisture=0\`。干燥会降低作物的自然生长速度；没有种作物的干燥耕地可在之后的随机刻变回泥土。湿润影响生长条件，不等于作物已经成熟。[耕地](https://minecraft.wiki/w/Farmland)、[作物材料](https://minecraft.wiki/w/Tutorial%3ACrop_farming)。`;
+
+const WATER_SOURCE_AND_FLOW = `独立水方块 water 的方块状态 level=0 表示水源；level 1–7 表示不同高度的水平流水，level 8–15 表示下落流水。下落流水也不是水源，空桶无法从流水方块装水。水在平坦的同一高度上最多向源外延伸 7 格，并受地形阻挡，不会无限填满所有相邻空间；移除水源后，残留流水需要一段时间才会退去。
+
+当 waterSourceConversion 为 true（Java 1.20.1 默认值），流水格在同一高度的四个相邻格中至少有两个水源，且正下方为实心方块或水源时，可以形成新的水源。关闭该规则不阻止已有水向空格流入。
+
+空桶取走孤立的单格水源后，原格立即变为空气，且不会自动再生为水源。原先仅由该水源供给的下游流水会陆续退去。一格宽的水渠中，取水格在同一高度邻接的剩余水源少于两个时，同样无法自动恢复为水源；若仍有邻近的水流入，原格可以变为流水。
+
+在 2×2 或更大的连片水体中（如河流、池塘、湖泊或 2×2 水池），若取水格仍水平邻接至少两个水源，且正下方为实心方块或水源，新水源会自动生成，水体的水源数量随之恢复。
+
+来源：[水](https://minecraft.wiki/w/Water)、[流体](https://minecraft.wiki/w/Fluid)、[22w44a 游戏规则](https://feedback.minecraft.net/hc/en-us/articles/10330191964941-Minecraft-Java-Edition-Snapshot-22w44a)。`;
+
 const GRASS_SEED_DROPS = `## seeds | 小麦种子的草丛掉落与剪刀规则
 
 在 Java 1.20.1 中，矮草（\`grass\`）是可长在泥土或草方块（\`grass_block\`）上的独立植物方块。徒手或用剪刀以外的物品破坏 \`grass\`、\`tall_grass\`、\`fern\` 或 \`large_fern\` 时，有 12.5%（1/8）的基础概率掉落 \`wheat_seeds\`（小麦种子），基础数量为 1 个。高草和大型蕨的掉落判定要求另一半仍存在。时运只提高 \`grass\` 和 \`fern\` 触发掉落时的种子数量上限。剪刀（\`shears\`）破坏这四种植物时，\`grass\` 和 \`fern\` 各掉落 1 个自身物品，\`tall_grass\` 掉落 2 个 \`grass\`，\`large_fern\` 掉落 2 个 \`fern\`，均不掉落小麦种子。`;
@@ -194,6 +208,7 @@ function renderAsset({ file, metadata, body }) {
   }
   if (metadata.id === "crop-farming") {
     aliases.push("草", "矮草", "高草", "草丛", "蕨", "剪刀", "grass", "tall_grass", "fern", "large_fern", "shears");
+    mechanism = overlaySection(mechanism, "## planting | 耕地种植、作物材料与水源位置", () => FARMLAND_PLANTING);
     mechanism = `${mechanism}\n\n${GRASS_SEED_DROPS}`;
     sourceLines.push("- Minecraft Wiki: Wheat Seeds — https://minecraft.wiki/w/Wheat_Seeds");
   }
@@ -219,6 +234,10 @@ function renderAsset({ file, metadata, body }) {
       "- Minecraft Wiki: Breaking — https://minecraft.wiki/w/Breaking",
       "- Minecraft Wiki: Item durability — https://minecraft.wiki/w/Item_durability"
     );
+  }
+  if (metadata.id === "water-and-fluids") {
+    aliases.push("无限水", "孤立水源", "水渠", "水槽", "池塘", "河流", "infinite water");
+    mechanism = overlaySection(mechanism, "## source-and-flow | 水源与流水", () => WATER_SOURCE_AND_FLOW);
   }
   const reviewedAt = metadata.reviewedAt ?? "not recorded";
   const versionNote = typeof metadata.versionNote === "string" ? metadata.versionNote : undefined;

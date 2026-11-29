@@ -2003,8 +2003,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/crop-farming.md",
-        "sha256": "sha256:b9a24c4ce8954700b1ab53b75d451ad0062b51ae0fcd897b0f3a75adca1ca5e8",
-        "bytes": 4895
+        "sha256": "sha256:0319f88ee62ae8900779725b73651f98d1eb19c11999920f0188a913e6c8bd07",
+        "bytes": 5180
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
@@ -2133,8 +2133,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/water-and-fluids.md",
-        "sha256": "sha256:4d12aed39bb1519406f9cd1b3378995af67944a8b88d7ef120416ddf8980074b",
-        "bytes": 4896
+        "sha256": "sha256:e9a0d55487cea4306b7a6a16f4e4b1887340c318a2712a3092d74437b63fa402",
+        "bytes": 5582
       },
       {
         "path": "skills/base/activate-portal.skill.json",

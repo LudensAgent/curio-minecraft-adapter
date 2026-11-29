@@ -10,13 +10,17 @@
 | Reviewed | 2026-11-04 |
 
 ## Search terms
-水源、流水、桶与摔落伤害 · 水 · 水源 · 流水 · 水桶 · 桶 · 摔落伤害 · 坠落 · 落地水 · water · water bucket · fall damage · source block · flowing water · lava · 桶与 · 与摔 · 摔落 · 落伤 · 伤害 · 落地 · 地水
+水源、流水、桶与摔落伤害 · 水 · 水源 · 流水 · 水桶 · 桶 · 摔落伤害 · 坠落 · 落地水 · water · water bucket · fall damage · source block · flowing water · lava · 无限水 · 孤立水源 · 水渠 · 水槽 · 池塘 · 河流 · infinite water · 桶与 · 与摔 · 摔落 · 落伤 · 伤害 · 落地 · 地水 · 无限 · 限水 · 孤立 · 立水
 
 ## source-and-flow | 水源与流水
 
 独立水方块 water 的方块状态 level=0 表示水源；level 1–7 表示不同高度的水平流水，level 8–15 表示下落流水。下落流水也不是水源，空桶无法从流水方块装水。水在平坦的同一高度上最多向源外延伸 7 格，并受地形阻挡，不会无限填满所有相邻空间；移除水源后，残留流水需要一段时间才会退去。
 
-当 waterSourceConversion 为 true（Java 1.20.1 默认值），流水格水平方向至少邻接两个水源，且下方为实心方块或水源时，可以形成新的水源。因此，取走的水源可能重新生成；关闭该规则不阻止已有水向空格流入。
+当 waterSourceConversion 为 true（Java 1.20.1 默认值），流水格在同一高度的四个相邻格中至少有两个水源，且正下方为实心方块或水源时，可以形成新的水源。关闭该规则不阻止已有水向空格流入。
+
+空桶取走孤立的单格水源后，原格立即变为空气，且不会自动再生为水源。原先仅由该水源供给的下游流水会陆续退去。一格宽的水渠中，取水格在同一高度邻接的剩余水源少于两个时，同样无法自动恢复为水源；若仍有邻近的水流入，原格可以变为流水。
+
+在 2×2 或更大的连片水体中（如河流、池塘、湖泊或 2×2 水池），若取水格仍水平邻接至少两个水源，且正下方为实心方块或水源，新水源会自动生成，水体的水源数量随之恢复。
 
 来源：[水](https://minecraft.wiki/w/Water)、[流体](https://minecraft.wiki/w/Fluid)、[22w44a 游戏规则](https://feedback.minecraft.net/hc/en-us/articles/10330191964941-Minecraft-Java-Edition-Snapshot-22w44a)。
 
