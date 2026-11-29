@@ -54,6 +54,10 @@ import {
 
 const PORTAL_ENTRY_ACTIONS = 12;
 const PORTAL_ENTRY_BLOCK_MS = 250;
+const PORTAL_ENTRY_STEP_UP_MS = 350;
+const PORTAL_STEP_UP_MIN_DY = 0.5;
+const PORTAL_STEP_UP_MAX_DY = 1.25;
+const PORTAL_STEP_UP_HORIZONTAL_REACH = 2.2;
 const PORTAL_POLL_MS = 200;
 const PORTAL_EXIT_MEASURE_SETTLE_MS = 2_500;
 const PORTAL_REACH = 4;
@@ -502,7 +506,8 @@ export async function traversePortal(
           supportBlock: null, exitFeetBlock: null, bodyInPortal: null,
         }, null);
       }
-      const current = feetOf(deps.body.captureSnapshot());
+      const stepCapture = deps.body.captureSnapshot();
+      const current = feetOf(stepCapture);
       if (current === null) {
         await sleep(PORTAL_ENTRY_BLOCK_MS, request.signal);
         continue;
@@ -539,9 +544,16 @@ export async function traversePortal(
           supportBlock: null, exitFeetBlock: null, bodyInPortal: bodyInPortal(),
         }, null);
       }
+      const entryDy = entrance.y - current.y;
+      const entryHoriz = Math.hypot(entranceCenter.x - current.x, entranceCenter.z - current.z);
+      const stepUpNeeded =
+        entryDy > PORTAL_STEP_UP_MIN_DY &&
+        entryDy <= PORTAL_STEP_UP_MAX_DY &&
+        entryHoriz <= PORTAL_STEP_UP_HORIZONTAL_REACH &&
+        onGroundOf(stepCapture) !== false;
       const press = await deps.body.actions.pressKeys({
-        keys: { forward: true },
-        durationMs: PORTAL_ENTRY_BLOCK_MS,
+        keys: stepUpNeeded ? { forward: true, jump: true } : { forward: true },
+        durationMs: stepUpNeeded ? PORTAL_ENTRY_STEP_UP_MS : PORTAL_ENTRY_BLOCK_MS,
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
       actions.push(actionRef(press));
@@ -562,12 +574,24 @@ export async function traversePortal(
 
     if (!entered) {
       const last = deps.body.captureSnapshot();
+      const finalPos = feetOf(last);
+      const geometryDetail =
+        finalPos === null
+          ? ""
+          : (() => {
+              const finalDy = entrance.y - finalPos.y;
+              const finalHoriz = Math.hypot(entranceCenter.x - finalPos.x, entranceCenter.z - finalPos.z);
+              const dyText = `${finalDy > 0 ? "+" : ""}${finalDy.toFixed(2)}`;
+              const heightNote =
+                finalDy > PORTAL_STEP_UP_MAX_DY ? "; exceeds single-block step-up" : "";
+              return ` (position=(${finalPos.x.toFixed(2)},${finalPos.y.toFixed(2)},${finalPos.z.toFixed(2)}), dy=${dyText}, horiz=${finalHoriz.toFixed(2)}${heightNote})`;
+            })();
       return finish(
         "blocked",
         "portal_entry_not_reached",
-        "the body did not enter the portal block within the bounded entry window",
+        `the body did not enter the portal block (${entrance.x},${entrance.y},${entrance.z}) within the bounded entry window${geometryDetail}`,
         {
-          entered: false, transition: null, position: feetOf(last), onGround: onGroundOf(last),
+          entered: false, transition: null, position: finalPos, onGround: onGroundOf(last),
           supportBlock: supportBlockOf(last), exitFeetBlock: null,
           bodyInPortal: bodyInPortal(),
         },

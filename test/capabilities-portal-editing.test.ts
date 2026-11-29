@@ -1975,3 +1975,117 @@ test("INC-057: traversePortal settles delayed exit chunks after dimension flip a
   }
 });
 
+test("INC-058: traversePortal steps up onto a 1-block portal sill when close and reports factual geometry on portal_entry_not_reached", async (t) => {
+  const cases = [
+    {
+      label: "1-block lower within 2.2m horizontally jumps onto portal sill and completes traversal",
+      startPos: { x: 0.5, y: 63, z: 0.5 },
+      entrance: { x: 1, y: 64, z: 0 },
+      expectJumpCalled: true,
+      expectFirstJump: true,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectSummaryMatch: /portal transition confirmed overworld -> the_nether; exit measured/,
+    },
+    {
+      label: "1-block lower at 2.8m horizontally walks closer first, then jumps onto sill once <= 2.2m",
+      startPos: { x: -1.3, y: 63, z: 0.5 },
+      entrance: { x: 1, y: 64, z: 0 },
+      expectJumpCalled: true,
+      expectFirstJump: false,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectSummaryMatch: /portal transition confirmed overworld -> the_nether; exit measured/,
+    },
+    {
+      label: "negative: same-level portal entry never presses jump",
+      startPos: { x: 0.5, y: 64, z: 0.5 },
+      entrance: { x: 1, y: 64, z: 0 },
+      expectJumpCalled: false,
+      expectFirstJump: false,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectSummaryMatch: /portal transition confirmed overworld -> the_nether; exit measured/,
+    },
+    {
+      label: "negative: portal 2 blocks higher never jumps blindly and reports factual position/dy/horiz",
+      startPos: { x: 0.5, y: 62, z: 0.5 },
+      entrance: { x: 1, y: 64, z: 0 },
+      expectJumpCalled: false,
+      expectFirstJump: false,
+      expectStatus: "blocked" as const,
+      expectStopReason: "portal_entry_not_reached",
+      expectSummaryMatch: /\(1,64,0\).*dy=\+2\.00.*exceeds single-block step-up/,
+    },
+    {
+      label: "negative: blocked same-level entry includes factual position, entrance, dy and horiz in summary",
+      startPos: { x: 0.5, y: 64, z: 0.5 },
+      entrance: { x: 1, y: 64, z: 0 },
+      blockEntry: true,
+      expectJumpCalled: false,
+      expectFirstJump: false,
+      expectStatus: "blocked" as const,
+      expectStopReason: "portal_entry_not_reached",
+      expectSummaryMatch: /\(1,64,0\).*position=\(0\.50,64\.00,0\.50\).*dy=0\.00.*horiz=1\.00/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const pressedKeys: Array<Record<string, boolean>> = [];
+      const body = createCapabilityBody({
+        position: { ...row.startPos },
+        blockAt: (x, y, z) =>
+          y <= 62
+            ? "stone"
+            : x === row.entrance.x && z === row.entrance.z && y === row.entrance.y - 1
+              ? "obsidian"
+              : x === row.entrance.x && z === row.entrance.z && y === row.entrance.y
+                ? "nether_portal"
+                : "air",
+        press: (keys, _duration, state) => {
+          pressedKeys.push({ ...keys });
+          if ("blockEntry" in row && row.blockEntry) return;
+          const dy = row.entrance.y - state.position.y;
+          if (dy > 0.5 && dy <= 1.25) {
+            if (keys.jump) {
+              state.position = { x: row.entrance.x + 0.5, y: row.entrance.y, z: row.entrance.z + 0.5 };
+              setTimeout(() => {
+                state.dimension = "the_nether";
+                state.epoch = 8;
+              }, 30);
+            } else if (state.position.x < row.entrance.x - 0.5) {
+              // Walk closer along +X until hitting the 1-block obsidian sill at x = entrance.x - 0.5.
+              state.position = {
+                x: Math.min(row.entrance.x - 0.5, state.position.x + 1.0),
+                y: state.position.y,
+                z: state.position.z,
+              };
+            }
+          } else if (Math.abs(dy) <= 0.5) {
+            state.position = { x: row.entrance.x + 0.5, y: row.entrance.y, z: row.entrance.z + 0.5 };
+            setTimeout(() => {
+              state.dimension = "the_nether";
+              state.epoch = 8;
+            }, 30);
+          }
+        },
+      });
+      const res = await capabilities(body).traversePortal({
+        entrance: row.entrance,
+        expectedBlock: "nether_portal",
+        maxWaitMs: 3_000,
+      });
+      assert.equal(res.status, row.expectStatus, `${row.label}: ${res.summary}`);
+      assert.equal(res.stopReason, row.expectStopReason, `${row.label}: ${res.summary}`);
+      assert.match(res.summary, row.expectSummaryMatch);
+      const anyJump = pressedKeys.some((k) => k.jump === true);
+      assert.equal(anyJump, row.expectJumpCalled, `${row.label}: pressedKeys=${JSON.stringify(pressedKeys)}`);
+      if (pressedKeys.length > 0) {
+        assert.equal(Boolean(pressedKeys[0]?.jump), row.expectFirstJump, `${row.label}: first press=${JSON.stringify(pressedKeys[0])}`);
+      }
+    });
+  }
+});
+
+
