@@ -78,10 +78,23 @@ test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block
   await t.test("rejects oversized volume and blocks out-of-range boxes", () => {
     const oversized = capabilities.inspectBox({
       min: { x: 0, y: 60, z: 0 },
-      max: { x: 5, y: 65, z: 5 },
+      max: { x: 18, y: 62, z: 8 },
     });
     assert.equal(oversized.status, "rejected");
     assert.equal(oversized.stopReason, "invalid_input");
+    assert.match(oversized.summary, /513 .*maximum 512 cells/);
+
+    const withinRange = capabilities.inspectBox({
+      min: { x: 23, y: 65, z: 0 },
+      max: { x: 23, y: 65, z: 0 },
+    });
+    assert.equal(withinRange.status, "completed");
+
+    const beyondRange = capabilities.inspectBox({
+      min: { x: 25, y: 65, z: 0 },
+      max: { x: 25, y: 65, z: 0 },
+    });
+    assert.equal(beyondRange.stopReason, "out_of_range");
 
     const farAway = capabilities.inspectBox({
       min: { x: 30, y: 64, z: 0 },

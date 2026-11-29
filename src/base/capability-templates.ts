@@ -10,6 +10,7 @@
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type { MinecraftBlockFace } from "../actions/types.ts";
+import { MAX_INSPECT_BOX_CELLS, MAX_INSPECT_BOX_DISTANCE } from "../capabilities/facts.ts";
 import { DEFAULT_DRIVE_MAX_DURATION_MS } from "../capabilities/vehicle.ts";
 import { OBSERVED_ENTITY_TYPES, type MinecraftObserveEntitiesRequest } from "../capabilities/types.ts";
 import type {
@@ -1743,10 +1744,10 @@ function readInspectBoxInput(
   const dy = max.y - min.y + 1;
   const dz = max.z - min.z + 1;
   const volume = dx * dy * dz;
-  if (volume > 125) {
+  if (volume > MAX_INSPECT_BOX_CELLS) {
     inputFail(
       "inputs",
-      `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum 125 cells (e.g. max - min <= 4 per axis gives 5x5x5 = 125 cells)`
+      `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells (e.g. max - min <= 7 per axis gives 8x8x8 = ${MAX_INSPECT_BOX_CELLS} cells)`
     );
   }
   const includeEmpty = readOptionalBoolean(raw.includeEmpty, "inputs.includeEmpty");
@@ -3382,13 +3383,13 @@ export function createCapabilityTemplates(
       seam: "capabilities",
       readOnly: true,
       preconditions: [
-        "min <= max on every axis and inclusive volume ((max.x-min.x+1)*(max.y-min.y+1)*(max.z-min.z+1)) is at most 125 cells (e.g. max-min <= 4 per axis gives 5x5x5 = 125)",
-        "box center is within 16 blocks of the player's eyes",
+        `min <= max on every axis and inclusive volume ((max.x-min.x+1)*(max.y-min.y+1)*(max.z-min.z+1)) is at most ${MAX_INSPECT_BOX_CELLS} cells (e.g. max-min <= 7 per axis gives 8x8x8 = ${MAX_INSPECT_BOX_CELLS})`,
+        `box center is within ${MAX_INSPECT_BOX_DISTANCE} blocks of the player's eyes`,
         "physical 3D line of sight is enforced; occluded cells never reveal block identity",
       ],
       inputConstraints: {
         min: "integer x/y/z lower corner (inclusive)",
-        max: "integer x/y/z upper corner (inclusive; (dx)*(dy)*(dz) <= 125, e.g. max-min <= 4 per axis = 5x5x5)",
+        max: `integer x/y/z upper corner (inclusive; (dx)*(dy)*(dz) <= ${MAX_INSPECT_BOX_CELLS}, e.g. max-min <= 7 per axis = 8x8x8)`,
         includeEmpty: "optional boolean (default true)",
         includeProperties: "optional boolean for age/moisture/lit/open/etc. (default true)",
       },

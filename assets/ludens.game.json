@@ -1703,7 +1703,7 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/inspect-box.input.contract.json",
-        "sha256": "sha256:855807e7cc1f0e39e9164ab9b63045cedd812f1091064e8fbdcec1caa2ac0d39",
+        "sha256": "sha256:e961313d21d8e3a798dbecb60eb07df3dcf84655e3200b81d7f70cb010f0e386",
         "bytes": 1679
       },
       {
@@ -2093,8 +2093,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/ore-distribution-and-search.md",
-        "sha256": "sha256:e5f2219e0a3c7ca4b572be3356309bf53731ff0a6383b7a243746be067ad57e1",
-        "bytes": 4350
+        "sha256": "sha256:e3accabed0f8c9d32f99f6e7a80af2ebb6386d98e3e8581f045538ca095c582c",
+        "bytes": 6033
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/portals-and-dimensions.md",
@@ -2258,8 +2258,8 @@
       },
       {
         "path": "skills/base/inspect-box.skill.json",
-        "sha256": "sha256:f8a71869ec624876edebdf28407534fe689dafcc44cb9a2b0637fd69026edee6",
-        "bytes": 1285
+        "sha256": "sha256:44874b8b3f4e94fd483dfa05d18ab6bb625cdcad744610433d6367baba44c9bd",
+        "bytes": 1297
       },
       {
         "path": "skills/base/interact.skill.json",

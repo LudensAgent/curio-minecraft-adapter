@@ -109,6 +109,40 @@ test("inspectBox remembers visible air omitted from its result and keeps wall-hi
   assert.equal(hiddenRead.elements[0]?.material ?? null, null);
 });
 
+test("inspectBox surveys 512 visible cells and remembers evidence beyond one snapshot", async (t) => {
+  const floor = ["stone", "stone", "deepslate", "andesite", "diorite", "granite", "tuff", "gravel"];
+  const notable = ["deepslate_diamond_ore", "rail", "oak_planks", "lava"];
+  const blocks = Array.from({ length: 512 }, (_, index) => {
+    const x = index % 8;
+    const y = 63 + Math.floor(index / 64);
+    const z = Math.floor(index / 8) % 8;
+    const name = y > 63 ? "air" : z === 7 ? notable[x] ?? "stone" : floor[x]!;
+    return block(name, { x, y, z });
+  });
+  const { adapter, memory } = await startSpatialAdapter(t, blocks);
+  const caps = createMinecraftCapabilities({ body: adapter, spatial: memory });
+  const min = { x: 0, y: 63, z: 0 };
+  const max = { x: 7, y: 70, z: 7 };
+  const result = caps.inspectBox({ min, max, includeEmpty: false });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual(result.counts, { total: 512, observed: 512, empty: 448, occluded: 0, notLoaded: 0 });
+  assert.equal(result.cells.length, 64);
+  assert.match(result.summary, /air_y=64\.\.70 floors=62@\(0,63,0\),\(0,63,1\),\(1,63,0\)/);
+  const bulkStart = result.summary.indexOf("stonex");
+  assert.ok(bulkStart >= 0, result.summary);
+  for (const name of notable) {
+    const index = result.summary.indexOf(`${name}x1@`);
+    assert.ok(index >= 0 && index < bulkStart, result.summary);
+  }
+
+  const upperAir = caps.inspectBox({ min: { ...min, y: 70 }, max });
+  assert.match(upperAir.summary, /air_y=70\.\.70 floors=0/);
+  await memory.ingestSnapshot(adapter.captureSnapshot({ includeNotableBlocks: false }));
+  const context = contextFor(memory);
+  assert.equal((await readCell(memory, context, { x: 7, y: 69, z: 7 })).coverage.observedEmpty, 1);
+  assert.equal((await readCell(memory, context, { x: 0, y: 63, z: 7 })).elements[0]?.material, "deepslate_diamond_ore");
+});
+
 test("region inspection and build flushing fail closed from an opaque or unloaded eye voxel", async (t) => {
   for (const [label, eyeBlock, expectedEyeStatus] of [
     ["opaque", "stone", "observed"],

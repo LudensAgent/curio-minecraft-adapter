@@ -9,7 +9,7 @@
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Read-only inspection of physically visible blocks inside a bounded 3D box (<=125 cells, center <=16m from eyes). Enforces strict 3D line-of-sight: occluded cells never reveal block names (zero x-ray). Returns block names, empty flags, and key properties (age, moisture, lit, open, facing, axis) suitable for construction blueprint reconciliation or crop/facility checks.",
+    "description": "Read-only inspection of physically visible blocks inside a bounded 3D box (<=512 cells, center <=24m from eyes). Enforces strict 3D line-of-sight: occluded cells never reveal block names (zero x-ray). Returns block names, empty flags, and key properties. The summary prioritizes visible ores, fluids, and structures and reports the observed air heights and floor cells for cavities.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.world.inspect_box.input",
       "version": "1"

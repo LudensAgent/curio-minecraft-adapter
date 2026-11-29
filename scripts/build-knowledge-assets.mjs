@@ -134,6 +134,14 @@ const ORE_ADDITIONS = `
 以下同样是 Java 1.20.1 的生成参数，不是当前世界实测：钻石（\`diamond_ore\` / \`deepslate_diamond_ore\`）生成范围为 Y=-64~16，呈三角形分布且越深越密，峰值在 Y=-59~-53 附近的深板岩层（Y=0 以下主要为深板岩），远高于 Y=5~16 的浅层石头带，Y=-54 及以下常出现岩浆湖，Y=-60 以下基岩占比快速上升；红石在 Y=-64~15，Y=-32 以下有一批随深度增加；青金石在 Y=-64~64，最多接近 Y=0；铜在 Y=-16~112，分布偏向 Y=48，溶洞中的矿团较大；绿宝石只在山地生物群系生成，Y=-16 以上。高度分布描述生成概率，不保证某个区块或坐标存在矿石。
 
 来源：[Java 1.18 矿层说明](https://feedback.minecraft.net/hc/en-us/articles/4415128577293-Minecraft-Java-Edition-1-18)；旧模块 \`src/knowledge/ore-layers.ts\`（MinecraftLLM@${SOURCE_REVISION}）。
+
+## natural-caves-and-mineshafts | 天然洞穴、含水层与废弃矿井
+
+主世界的噪声洞穴包括形成宽阔空腔的奶酪洞穴、形成曲折通道的意大利面洞穴，以及更窄的面条洞穴。大型洞腔的墙面、地面和顶面天然露出大片石头或深板岩；深层洞穴可延伸至 Y=-59 附近的基岩层上方。含水层有独立于海平面的局部液面，可形成地下水池或淹没洞段；深处也会形成熔岩池。[Java 洞穴与含水层说明](https://feedback.minecraft.net/hc/en-us/articles/4415128577293-Minecraft-Java-Edition-1-18)。
+
+废弃矿井是可与天然洞穴相交的隧道结构。普通矿井使用橡木木板和栅栏，恶地变种使用深色橡木；隧道中可生成铁轨、蜘蛛网、洞穴蜘蛛刷怪笼和运输矿车（带箱子的矿车）。[Mojang：废弃矿井](https://www.minecraft.net/en-us/article/mineshaft)。
+
+煤、铜、铁、金、红石、青金石和钻石都可在各自适用的生成范围内出现在主世界洞壁上。部分煤、金和钻石矿团会按各批次设定的概率跳过与空气相邻的候选矿石方块；埋藏型青金石批次会跳过所有此类方块，另一批次仍可暴露。水不触发这项空气暴露判定。大洞腔有更多可暴露矿石的岩面，实际露出量随高度和矿物生成批次而变。远古残骸在下界生成，其两个原版批次均跳过与空气相邻的候选方块。[Java 矿层说明](https://feedback.minecraft.net/hc/en-us/articles/4415128577293-Minecraft-Java-Edition-1-18)、[Java 1.20.1 原版配置](https://github.com/misode/mcmeta/tree/1.20.1-data/data/minecraft/worldgen/configured_feature)。
 `;
 
 /**

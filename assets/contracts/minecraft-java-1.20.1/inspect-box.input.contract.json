@@ -32,17 +32,17 @@
           "x": {
             "type": "number",
             "integer": true,
-            "description": "upper integer x bound (box volume <= 125 cells)"
+            "description": "upper integer x bound (box volume <= 512 cells)"
           },
           "y": {
             "type": "number",
             "integer": true,
-            "description": "upper integer y bound (box volume <= 125 cells)"
+            "description": "upper integer y bound (box volume <= 512 cells)"
           },
           "z": {
             "type": "number",
             "integer": true,
-            "description": "upper integer z bound (box volume <= 125 cells)"
+            "description": "upper integer z bound (box volume <= 512 cells)"
           }
         }
       },

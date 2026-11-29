@@ -52,9 +52,10 @@ import {
   queryFarthestFootprints,
   type MinecraftFootprintDirection,
 } from "../spatial/footprints.ts";
-import { createMinecraftNavigationRules } from "../navigation/rules.ts";
+import { createMinecraftNavigationRules, minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import {
   AIR_BLOCKS,
+  FLUID_BLOCKS,
   entityViews,
   feetOf,
   inventoryCounts,
@@ -1237,8 +1238,10 @@ export async function querySpatial(
   }
 }
 
-const MAX_INSPECT_BOX_CELLS = 125;
-const MAX_INSPECT_BOX_DISTANCE = 16;
+export const MAX_INSPECT_BOX_CELLS = 512;
+export const MAX_INSPECT_BOX_DISTANCE = 24;
+const MAX_VERIFIED_VIEW_CELLS = 128;
+const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence)$|^(?:ancient_debris|obsidian|lava|water|spawner|chest|barrel|rail|powered_rail|cobweb)$/;
 const INSPECT_PROPERTY_KEYS: ReadonlySet<string> = new Set([
   "age",
   "moisture",
@@ -1282,7 +1285,7 @@ function boxKey(x: number, y: number, z: number): string {
 
 /**
  * Bounded region inspection using 3D DDA (`isBlockVisuallyObserved`) over
- * at most 125 integer cells within 16 blocks of the player's eyes.
+ * at most 512 integer cells with a center within 24 blocks of the player's eyes.
  * Partial blocks can let sight through their voxel. Loaded cells blocked
  * behind opaque terrain return `occluded` without a block name or properties.
  */
@@ -1427,10 +1430,12 @@ export function inspectBox(
     const cells: MinecraftInspectBoxCell[] = [];
     const verifiedViewCells: MinecraftBlockPosition[] = [];
     let observedCount = 0;
-    let emptyCount = 0;
+    const visibleAir = new Set<string>();
+    let minEmptyY = Infinity;
+    let maxEmptyY = -Infinity;
     let occludedCount = 0;
     let notLoadedCount = 0;
-    const solidCoordsByBlock = new Map<string, string[]>();
+    const solidCoordsByBlock = new Map<string, { notable: boolean; coords: MinecraftBlockPosition[] }>();
 
     for (const pos of positions) {
       const key = boxKey(pos.x, pos.y, pos.z);
@@ -1457,16 +1462,17 @@ export function inspectBox(
       observedCount += 1;
       const empty = AIR_BLOCKS.has(fact.block);
       if (empty) {
-        emptyCount += 1;
+        visibleAir.add(key);
+        minEmptyY = Math.min(minEmptyY, pos.y);
+        maxEmptyY = Math.max(maxEmptyY, pos.y);
       } else {
         const blockLabel = formatBlockLabelWithState(fact.block, fact.properties);
-        const list = solidCoordsByBlock.get(blockLabel);
-        const coordLabel = `(${pos.x},${pos.y},${pos.z})`;
-        if (list === undefined) {
-          solidCoordsByBlock.set(blockLabel, [coordLabel]);
-        } else {
-          list.push(coordLabel);
+        let group = solidCoordsByBlock.get(blockLabel);
+        if (group === undefined) {
+          group = { notable: INSPECT_NOTABLE_BLOCKS.test(fact.block), coords: [] };
+          solidCoordsByBlock.set(blockLabel, group);
         }
+        group.coords.push(pos);
       }
       if (!includeEmpty && empty) {
         continue;
@@ -1487,27 +1493,31 @@ export function inspectBox(
 
     if (deps.spatial !== undefined && verifiedViewCells.length > 0) {
       try {
-        // The inspect box cap is 125 cells, within one verified snapshot.
-        const sampled = deps.body.captureSnapshot({ includeNotableBlocks: false, verifiedViewCells });
-        void deps.spatial.ingestSnapshot(sampled).catch(() => undefined);
+        for (let offset = 0; offset < verifiedViewCells.length; offset += MAX_VERIFIED_VIEW_CELLS) {
+          const sampled = deps.body.captureSnapshot({
+            includeNotableBlocks: false,
+            verifiedViewCells: verifiedViewCells.slice(offset, offset + MAX_VERIFIED_VIEW_CELLS),
+          });
+          void deps.spatial.ingestSnapshot(sampled).catch(() => undefined);
+        }
       } catch {
         // Spatial evidence is a best-effort side effect of inspection.
       }
     }
 
-    const totalSolidCoords = [...solidCoordsByBlock.values()].reduce(
-      (sum, coords) => sum + coords.length,
-      0
-    );
-    const maxCoordsPerBlock = totalSolidCoords <= 18 ? 18 : 4;
+    const emptyCount = visibleAir.size;
+    const maxCoordsPerBlock = observedCount - emptyCount <= 18 ? 18 : 4;
+    const coordinateLabel = ({ x, y, z }: MinecraftBlockPosition) => `(${x},${y},${z})`;
     const topSolids = [...solidCoordsByBlock.entries()]
       .sort(
         (left, right) =>
-          right[1].length - left[1].length || left[0].localeCompare(right[0])
+          Number(right[1].notable) - Number(left[1].notable) ||
+          right[1].coords.length - left[1].coords.length ||
+          left[0].localeCompare(right[0])
       )
-      .slice(0, 6)
-      .map(([name, coords]) => {
-        const shown = coords.slice(0, maxCoordsPerBlock).join(",");
+      .filter(([, group], index) => group.notable || index < 6)
+      .map(([name, { coords }]) => {
+        const shown = coords.slice(0, maxCoordsPerBlock).map(coordinateLabel).join(",");
         const more =
           coords.length > maxCoordsPerBlock
             ? `,+${coords.length - maxCoordsPerBlock}`
@@ -1515,10 +1525,32 @@ export function inspectBox(
         return `${name}x${coords.length}@${shown}${more}`;
       })
       .join("; ");
+    let cavity = "";
+    if (emptyCount >= 8) {
+      const floors = cells.filter(({ position, block }) => {
+        if (block === undefined || AIR_BLOCKS.has(block) || FLUID_BLOCKS.has(block) ||
+            !visibleAir.has(boxKey(position.x, position.y + 1, position.z))) return false;
+        const properties = Object.fromEntries(
+          Object.entries(cache.get(boxKey(position.x, position.y, position.z))?.properties ?? {})
+            .map(([key, value]) => [key, String(value)])
+        );
+        const shape = minecraftCollisionShapeProvider.resolve({ name: block, properties }, position, {
+          cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
+        });
+        return shape.kind === "shape" && shape.shape.supportFaces.length > 0;
+      }).map(({ position }) => ({
+        position,
+        distance: distance(eye, { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.5 }),
+      })).sort((left, right) => left.distance - right.distance || left.position.y - right.position.y);
+      cavity = ` air_y=${minEmptyY}..${maxEmptyY} floors=${floors.length}`;
+      if (floors.length > 0) {
+        cavity += `@${floors.slice(0, 3).map(({ position }) => coordinateLabel(position)).join(",")}`;
+      }
+    }
     const summary =
       `inspect_box (${request.min.x},${request.min.y},${request.min.z})..(${request.max.x},${request.max.y},${request.max.z}): ` +
       `${observedCount}/${total} visible (${emptyCount} empty, ${occludedCount} occluded, ${notLoadedCount} not_loaded)` +
-      (topSolids.length > 0 ? ` [${topSolids}]` : "");
+      (topSolids.length > 0 ? ` [${topSolids}]` : "") + cavity;
 
     return Object.freeze({
       ...capabilityResultBase(context, {
