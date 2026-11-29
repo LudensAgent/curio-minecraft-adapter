@@ -71,7 +71,7 @@ test("retains and reloads each same-bucket extremum with its own visit provenanc
   }
 });
 
-test("applies the ledger limit to buckets and restores both stances of the last bucket", () => {
+test("applies the 8192-bucket LRU ledger limit and restores both stances of the last bucket", () => {
   const dir = mkdtempSync(join(tmpdir(), "ludens-footprint-cap-"));
   const config = {
     filePath: join(dir, "visited-footprints.json"),
@@ -81,22 +81,24 @@ test("applies the ledger limit to buckets and restores both stances of the last 
   };
   try {
     const ledger = createMinecraftFootprintLedger(config);
-    for (let index = 0; index < 4_096; index += 1) {
+    for (let index = 0; index < 8_192; index += 1) {
       assert.equal(ledger.record("overworld", { x: index * 4, y: 68, z: 0 }, 1_000 + index), true);
     }
-    assert.equal(ledger.record("overworld", { x: 0, y: 71, z: 0 }, 5_100), true);
-    assert.equal(ledger.record("overworld", { x: 16_380, y: 71, z: 0 }, 5_200), true);
+    // Revisiting bucket x=0 refreshes its LRU recency; bucket x=4 is now least-recently-used.
+    assert.equal(ledger.record("overworld", { x: 0, y: 71, z: 0 }, 10_100), true);
+    assert.equal(ledger.record("overworld", { x: 32_764, y: 71, z: 0 }, 10_200), true);
     ledger.flush();
 
     const reloaded = createMinecraftFootprintLedger(config);
-    assert.equal(reloaded.readAll(5_200).length, 4_098);
-    assert.deepEqual(reloaded.readAll(5_200).slice(-2).map(({ position }) => position), [
-      { x: 16_380, y: 68, z: 0 }, { x: 16_380, y: 71, z: 0 },
+    assert.equal(reloaded.readAll(10_200).length, 8_194);
+    assert.deepEqual(reloaded.readAll(10_200).slice(-2).map(({ position }) => position), [
+      { x: 32_764, y: 68, z: 0 }, { x: 32_764, y: 71, z: 0 },
     ]);
-    assert.equal(reloaded.record("overworld", { x: 16_384, y: 68, z: 0 }, 5_300), true);
-    const retained = reloaded.readAll(5_300);
-    assert.equal(retained.length, 4_097);
-    assert.ok(retained.every(({ position }) => position.x !== 0));
+    assert.equal(reloaded.record("overworld", { x: 32_768, y: 68, z: 0 }, 10_300), true);
+    const retained = reloaded.readAll(10_300);
+    assert.equal(retained.length, 8_194);
+    assert.ok(retained.some(({ position }) => position.x === 0), "revisited bucket x=0 must be retained by LRU");
+    assert.ok(retained.every(({ position }) => position.x !== 4), "least-recently-used bucket x=4 must be evicted");
     reloaded.flush();
   } finally {
     rmSync(dir, { recursive: true, force: true });

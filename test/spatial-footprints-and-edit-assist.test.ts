@@ -310,11 +310,11 @@ test("footprint ledger buckets into 4x4x4 cells, persists atomically, reloads, a
     const restored = expected.map((entry) => ({ ...entry, fromPriorSession: true, stale: true }));
     assert.deepEqual(reloaded.readAll(20_000), restored);
 
-    // A shallower current-session stance in the same 4x4x4 bucket must NOT falsify
-    // provenance by marking the deeper prior-session cell as current-session!
+    // A shallower current-session stance in the same 4x4x4 bucket refreshes its LRU position
+    // while NOT falsifying provenance by marking the deeper prior-session cell as current-session!
     assert.equal(reloaded.record("overworld", { x: 2, y: 23, z: 3 }, 99_000), true);
     assert.deepEqual(reloaded.readAll(99_000), [
-      restored[0], footprint(2, 23, 3, 99_000, "overworld"), restored[2],
+      restored[2], restored[0], footprint(2, 23, 3, 99_000, "overworld"),
     ]);
     reloaded.flush();
 

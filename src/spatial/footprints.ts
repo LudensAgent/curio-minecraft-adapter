@@ -17,7 +17,7 @@ import { AIR_BLOCKS, BODY_PASSABLE, FLUID_BLOCKS } from "../capabilities/observe
 import type { MinecraftRouteVec3 } from "./navigation-types.ts";
 
 const BUCKET_SIZE = 4;
-const MAX_FOOTPRINT_BUCKETS = 4096;
+const MAX_FOOTPRINT_BUCKETS = 8192;
 const DEFAULT_PERSIST_THROTTLE_MS = 5_000;
 const CLUSTER_SPACING_HORIZONTAL = 8;
 
@@ -952,10 +952,12 @@ export function createMinecraftFootprintLedger(
         const max = y > existing.max.y || (y === existing.max.y && !throttled(existing.max))
           ? stance : existing.max;
         if (min === existing.min && max === existing.max) return false;
+        // Refresh insertion order so active bases and shafts are evicted last (LRU).
+        buckets.delete(key);
         buckets.set(key, { min, max });
       } else {
         if (buckets.size >= MAX_FOOTPRINT_BUCKETS) {
-          // Evict oldest entry (Map preserves insertion order).
+          // Evict least-recently-used entry (Map preserves insertion order).
           const oldestKey = buckets.keys().next().value;
           if (oldestKey !== undefined) {
             buckets.delete(oldestKey);
