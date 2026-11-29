@@ -21,7 +21,10 @@ import {
   readMinecraftModuleConnection,
   type MinecraftAdapterHost,
 } from "../src/module.ts";
+import { createMinecraftNavigation } from "../src/navigation/coordinator.ts";
+import { containerEnvelopeProblem } from "../src/spatial/ingest.ts";
 import type { MinecraftSpatialMemory } from "../src/spatial/index.ts";
+import type { CreateMinecraftSpatialMemoryOptions } from "../src/spatial/memory.ts";
 import { block, createActionTransport } from "./fixtures/action-owner.ts";
 import {
   MODULE_CONNECTION,
@@ -1283,6 +1286,465 @@ test("host deduplicates periodic checkpoint error logs and still logs close chec
     console.error = originalConsoleError;
     await lease?.gameAdapterPort.shutdown?.();
     await manager?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("navigation UNAVAILABLE world/epoch mismatch diagnostic reports both spatial and adapter values (INC-055)", async () => {
+  const cases: readonly {
+    readonly label: string;
+    readonly spatialWorld: string;
+    readonly adapterWorld: string;
+    readonly spatialEpoch: number;
+    readonly adapterEpoch: number;
+    readonly expectedFragments: readonly string[];
+  }[] = [
+    {
+      label: "sourceEpoch mismatch only",
+      spatialWorld: "world-1",
+      adapterWorld: "world-1",
+      spatialEpoch: 1,
+      adapterEpoch: 2,
+      expectedFragments: [
+        "the spatial owner does not belong to the adapter's current world/epoch",
+        "sourceEpoch spatial=1 adapter=2",
+      ],
+    },
+    {
+      label: "worldIdentity mismatch only",
+      spatialWorld: "world-a",
+      adapterWorld: "world-b",
+      spatialEpoch: 1,
+      adapterEpoch: 1,
+      expectedFragments: [
+        "the spatial owner does not belong to the adapter's current world/epoch",
+        "worldIdentity spatial=world-a adapter=world-b",
+      ],
+    },
+    {
+      label: "both worldIdentity and sourceEpoch mismatched",
+      spatialWorld: "world-a",
+      adapterWorld: "world-b",
+      spatialEpoch: 1,
+      adapterEpoch: 3,
+      expectedFragments: [
+        "worldIdentity spatial=world-a adapter=world-b",
+        "sourceEpoch spatial=1 adapter=3",
+      ],
+    },
+  ];
+
+  for (const tc of cases) {
+    const nav = createMinecraftNavigation({
+      body: {
+        readEnvironmentIdentity: () => ({
+          worldIdentity: tc.adapterWorld,
+          dimension: "overworld",
+          sourceEpoch: tc.adapterEpoch,
+          environmentRevision: `env:${tc.adapterEpoch}`,
+          ownerId: "owner-1",
+        }),
+      } as never,
+      spatial: {
+        readDiagnostics: () => ({
+          initialized: true,
+          closed: false,
+          adapterWorldIdentity: tc.spatialWorld,
+          worldGeneration: "gen-1",
+          backendWorldId: tc.spatialWorld,
+          sessionId: `ses-${tc.spatialEpoch}`,
+          sourceEpoch: tc.spatialEpoch,
+        }),
+      } as never,
+    });
+    const result = await nav.travelTo({
+      delegationId: `inc055-${tc.label}`,
+      target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
+    });
+    assert.equal(result.status, "UNAVAILABLE", tc.label);
+    const detail = `${result.summary} ${result.diagnostics.join(" ")}`;
+    for (const fragment of tc.expectedFragments) {
+      assert.ok(
+        detail.includes(fragment),
+        `${tc.label}: expected "${fragment}" in "${detail}"`
+      );
+    }
+  }
+});
+
+test("dimension change syncs spatial sourceEpoch immediately, throttles ingestSnapshot errors, and reconnect recreates spatial without visibilityOptions (INC-055)", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-spatial-epoch-sync-"));
+  const transport = createActionTransport({ dimension: "the_nether" });
+  const loggedErrors: string[] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args.map(String).join(" "));
+  };
+
+  let failNextIngest: Error | null = null;
+  let failNextBindEpoch: Error | null = null;
+  interface StubSpatialRecord {
+    readonly config: CreateMinecraftSpatialMemoryOptions;
+    epoch: number;
+    closed: boolean;
+    boundEpochs: number[];
+    ingestCalls: number;
+  }
+  const createdSpatials: StubSpatialRecord[] = [];
+
+  const spatialFactory = (
+    config: CreateMinecraftSpatialMemoryOptions
+  ): MinecraftSpatialMemory => {
+    const record: StubSpatialRecord = {
+      config,
+      epoch: config.sourceEpoch,
+      closed: false,
+      boundEpochs: [],
+      ingestCalls: 0,
+    };
+    createdSpatials.push(record);
+    return {
+      initialize: async () => undefined,
+      close: async () => {
+        record.closed = true;
+        return { checkpoint: null, closedAt: Date.now() } as never;
+      },
+      checkpoint: async () => ({ savedSections: 0 } as never),
+      bindSourceEpoch(sourceEpoch: number) {
+        if (failNextBindEpoch !== null) {
+          throw failNextBindEpoch;
+        }
+        if (sourceEpoch < record.epoch) {
+          throw new Error(`source epoch cannot move backwards (${sourceEpoch} < ${record.epoch})`);
+        }
+        record.epoch = sourceEpoch;
+        record.boundEpochs.push(sourceEpoch);
+      },
+      ingestSnapshot: async () => {
+        record.ingestCalls += 1;
+        if (failNextIngest !== null) {
+          throw failNextIngest;
+        }
+        return { outcome: "accepted", accepted: 0, rejected: 0 } as never;
+      },
+      ingestActionResult: async () => ({ outcome: "accepted", accepted: 0, rejected: 0 } as never),
+      ingestContainerFact: () => ({ outcome: "accepted" } as never),
+      readDiagnostics: () => ({
+        initialized: !record.closed,
+        closed: record.closed,
+        adapterWorldIdentity: config.world.adapterWorldIdentity,
+        worldGeneration: config.world.generation,
+        backendWorldId: config.world.worldId,
+        sessionId: `ses-${record.epoch}`,
+        sourceEpoch: record.epoch,
+        adapterOwnerId: config.adapterOwnerId ?? null,
+        pendingChanges: false,
+      }) as never,
+    } as unknown as MinecraftSpatialMemory;
+  };
+
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | null = null;
+  let manager: ReturnType<typeof createLeaseManager> | null = null;
+  let unsubscribeEvents: (() => void) | null = null;
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatialCheckpointIntervalMs: 0,
+      spatialFactory,
+    });
+    const host = (await module.createHost(
+      await moduleHostInput(directory, transport)
+    )) as MinecraftAdapterHost;
+    const observedEventTypes: string[] = [];
+    unsubscribeEvents = await host.eventSource!.source.subscribe((raw) => {
+      const facts =
+        typeof raw === "object" && raw !== null && "facts" in raw
+          ? (raw as { facts?: { type?: unknown } }).facts
+          : undefined;
+      if (typeof facts?.type === "string") {
+        observedEventTypes.push(facts.type);
+      }
+    });
+    manager = createLeaseManager(host);
+    lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const init = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "first bot");
+    transport.bots[0]!.emit("spawn");
+    await init;
+
+    assert.equal(createdSpatials.length, 1);
+    const firstSpatial = createdSpatials[0]!;
+    assert.equal(firstSpatial.epoch, 1);
+
+    // 1) Make ingestSnapshot fail AND emit a dimension change: spatial.bindSourceEpoch must
+    // still advance synchronously on connection.dimension_changed even when ingestSnapshot fails.
+    failNextIngest = new Error("sqlite busy");
+    transport.bots[0]!.game.dimension = "overworld";
+    transport.bots[0]!.emit("game");
+
+    assert.equal(
+      firstSpatial.epoch,
+      2,
+      "connection.dimension_changed must synchronously advance spatial sourceEpoch to 2"
+    );
+
+    // Wait for scheduled full snapshot to hit failing ingestSnapshot and verify throttled error log.
+    await waitFor(
+      () => loggedErrors.some((line) => line.includes("sqlite busy")),
+      "throttled ingestSnapshot error logged"
+    );
+    // Trigger another failing full snapshot after 500ms cooldown; identical error must stay deduplicated.
+    await new Promise((resolve) => setTimeout(resolve, 520));
+    transport.bots[0]!.emit("respawn");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const snapshotLogsBeforeRecovery = loggedErrors.filter((line) =>
+      line.startsWith("[minecraft-spatial] snapshot ingest failed:")
+    );
+    assert.equal(
+      snapshotLogsBeforeRecovery.length,
+      1,
+      `identical snapshot ingest errors must be deduplicated, got: ${JSON.stringify(loggedErrors)}`
+    );
+
+    // 2) Verify ingestSnapshot success clears the throttle latch so a subsequent error logs again.
+    failNextIngest = null;
+    await new Promise((resolve) => setTimeout(resolve, 520));
+    const callsBeforeSuccess = firstSpatial.ingestCalls;
+    transport.bots[0]!.emit("respawn");
+    await waitFor(
+      () => firstSpatial.ingestCalls > callsBeforeSuccess,
+      "successful snapshot ingest after error"
+    );
+    failNextIngest = new Error("sqlite busy");
+    await new Promise((resolve) => setTimeout(resolve, 520));
+    transport.bots[0]!.emit("respawn");
+    await waitFor(
+      () =>
+        loggedErrors.filter((line) =>
+          line.startsWith("[minecraft-spatial] snapshot ingest failed:")
+        ).length === 2,
+      "snapshot ingest error logs again after success cleared throttle latch"
+    );
+
+    // 3) Verify dimension_changed sync error is logged without breaking event dispatch,
+    // and clears its latch on subsequent success.
+    failNextBindEpoch = new Error("epoch bind failed");
+    const dimEventsBefore = observedEventTypes.filter(
+      (type) => type === "connection.dimension_changed"
+    ).length;
+    transport.bots[0]!.game.dimension = "the_nether";
+    transport.bots[0]!.emit("game");
+    assert.equal(
+      observedEventTypes.filter((type) => type === "connection.dimension_changed").length,
+      dimEventsBefore + 1,
+      "dimension_changed sync error must not block event delivery"
+    );
+    assert.equal(
+      loggedErrors.filter((line) =>
+        line.startsWith("[minecraft-spatial] dimension_changed ingest failed:")
+      ).length,
+      1,
+      "dimension_changed sync error must be logged"
+    );
+    failNextBindEpoch = null;
+    transport.bots[0]!.game.dimension = "overworld";
+    transport.bots[0]!.emit("game");
+    assert.equal(firstSpatial.epoch, 4, "subsequent dimension_changed must advance epoch");
+
+    // 4) Keep snapshot latch populated before reconnect(), verify reconnect() WITHOUT
+    // visibilityOptions closes old spatial, recreates fresh spatial, and resets the throttle latch.
+    failNextIngest = null;
+    const reconnecting = host.reconnect();
+    await waitFor(() => transport.bots.length === 2, "second bot after reconnect");
+    transport.bots[1]!.emit("spawn");
+    await reconnecting;
+
+    assert.equal(firstSpatial.closed, true, "old spatial instance must be closed on reconnect");
+    assert.equal(createdSpatials.length, 2, "reconnect without visibilityOptions must recreate spatial");
+    const secondSpatial = createdSpatials[1]!;
+    assert.equal(secondSpatial.epoch, 1, "recreated spatial must match replacement owner epoch 1");
+    assert.notEqual(
+      secondSpatial.config.adapterOwnerId,
+      firstSpatial.config.adapterOwnerId,
+      "recreated spatial must bind to replacement ownerId"
+    );
+
+    // Confirm closeSpatial() cleared the throttle latch: same snapshot error logs on the new spatial.
+    failNextIngest = new Error("sqlite busy");
+    await new Promise((resolve) => setTimeout(resolve, 520));
+    transport.bots[1]!.emit("respawn");
+    await waitFor(
+      () =>
+        loggedErrors.filter((line) =>
+          line.startsWith("[minecraft-spatial] snapshot ingest failed:")
+        ).length === 3,
+      "closeSpatial on reconnect must clear snapshot error throttle latch"
+    );
+
+    // 5) Verify visibilityOptions !== undefined also runs dimension_changed sync cleanly.
+    const visTransport = createActionTransport({ dimension: "overworld" });
+    const visModule = createMinecraftAdapterModule({
+      createBot: visTransport.createBot,
+      visibility: {},
+      spatialCheckpointIntervalMs: 0,
+      spatialFactory,
+    });
+    const visHost = (await visModule.createHost(
+      await moduleHostInput(directory, visTransport)
+    )) as MinecraftAdapterHost;
+    const visManager = createLeaseManager(visHost);
+    const visLease = visManager.acquire({ portId: "port-vis", scopeId: "scope-vis" });
+    try {
+      failNextIngest = null;
+      const visInit = visLease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+      await waitFor(() => visTransport.bots.length === 1, "visibility bot");
+      visTransport.bots[0]!.emit("spawn");
+      await visInit;
+      const visSpatial = createdSpatials[2]!;
+      assert.equal(visSpatial.epoch, 1);
+      visTransport.bots[0]!.game.dimension = "the_nether";
+      visTransport.bots[0]!.emit("game");
+      assert.equal(
+        visSpatial.epoch,
+        2,
+        "visibility-enabled host must synchronously bindSourceEpoch on dimension_changed"
+      );
+    } finally {
+      await visLease.gameAdapterPort.shutdown?.();
+      await visManager.close();
+    }
+  } finally {
+    unsubscribeEvents?.();
+    console.error = originalConsoleError;
+    await lease?.gameAdapterPort.shutdown?.();
+    await manager?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("persisted prior-session container-ledger facts with higher sourceEpoch cannot poison spatial sourceEpoch on cold start (INC-055)", async () => {
+  const baseFact = {
+    worldIdentity: MODULE_WORLD.worldId,
+    worldGeneration: MODULE_WORLD.generation,
+    dimension: "overworld",
+    sourceEpoch: 5,
+    position: { x: 77, y: 67, z: -244 },
+    blockName: "chest",
+    observedAt: Date.now() - 60_000,
+    stale: false,
+    confirmedEmpty: false,
+    slots: [],
+  } as const;
+
+  const envelopeCases = [
+    {
+      label: "stale persisted container fact is rejected before epoch advance",
+      fact: { ...baseFact, stale: true },
+      expectedCode: "stale_evidence",
+    },
+    {
+      label: "fromPriorSession container fact is rejected even if stale=false",
+      fact: { ...baseFact, stale: false, fromPriorSession: true },
+      expectedCode: "stale_evidence",
+    },
+    {
+      label: "fresh current-session container fact passes envelope gate",
+      fact: baseFact,
+      expectedCode: null,
+    },
+  ] as const;
+
+  for (const tc of envelopeCases) {
+    const problem = containerEnvelopeProblem(
+      tc.fact,
+      MODULE_WORLD.worldId,
+      MODULE_WORLD.generation
+    );
+    assert.equal(problem?.code ?? null, tc.expectedCode, tc.label);
+  }
+
+  // End-to-end cold-start regression: pre-populate container-ledger.json with a
+  // prior-session epoch=5 entry and verify Host.initialize() neither passes it
+  // to spatial.ingestContainerFact nor advances spatial sourceEpoch past 1.
+  const directory = await mkdtemp(join(tmpdir(), "module-cold-start-container-"));
+  const transport = createActionTransport({ dimension: "overworld" });
+  const ingestedContainers: unknown[] = [];
+  let spatialEpoch = 0;
+
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | null = null;
+  let leaseManager: ReturnType<typeof createLeaseManager> | null = null;
+  try {
+    await writeFile(
+      join(directory, "container-ledger.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        worldIdentity: MODULE_WORLD.worldId,
+        worldGeneration: MODULE_WORLD.generation,
+        entries: [{ ...baseFact, stale: true }],
+      }),
+      "utf8"
+    );
+
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatialCheckpointIntervalMs: 0,
+      spatialFactory: (config) => {
+        spatialEpoch = config.sourceEpoch;
+        return {
+          initialize: async () => undefined,
+          close: async () => ({ checkpoint: null, closedAt: Date.now() } as never),
+          checkpoint: async () => ({ savedSections: 0 } as never),
+          bindSourceEpoch(epoch: number) {
+            spatialEpoch = epoch;
+          },
+          ingestSnapshot: async () => ({ outcome: "accepted", accepted: 0, rejected: 0 } as never),
+          ingestActionResult: async () => ({ outcome: "accepted", accepted: 0, rejected: 0 } as never),
+          ingestContainerFact(fact: Parameters<MinecraftSpatialMemory["ingestContainerFact"]>[0]) {
+            ingestedContainers.push(fact);
+            if (containerEnvelopeProblem(fact, config.world.adapterWorldIdentity, config.world.generation) === null) {
+              if (fact.sourceEpoch > spatialEpoch) spatialEpoch = fact.sourceEpoch;
+              return { outcome: "inserted", id: "c1", detail: null } as never;
+            }
+            return { outcome: "rejected", id: null, detail: "stale" } as never;
+          },
+          readDiagnostics: () => ({
+            initialized: true,
+            closed: false,
+            adapterWorldIdentity: config.world.adapterWorldIdentity,
+            worldGeneration: config.world.generation,
+            backendWorldId: config.world.worldId,
+            sessionId: `ses-${spatialEpoch}`,
+            sourceEpoch: spatialEpoch,
+            adapterOwnerId: config.adapterOwnerId ?? null,
+            pendingChanges: false,
+          }) as never,
+        } as unknown as MinecraftSpatialMemory;
+      },
+    });
+
+    const host = (await module.createHost(
+      await moduleHostInput(directory, transport)
+    )) as MinecraftAdapterHost;
+    leaseManager = createLeaseManager(host);
+    lease = leaseManager.acquire({ portId: "port", scopeId: "scope" });
+    const init = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "cold-start bot");
+    transport.bots[0]!.emit("spawn");
+    await init;
+
+    assert.equal(
+      ingestedContainers.length,
+      0,
+      "Host.publishSnapshot must skip stale/prior-session container-ledger facts"
+    );
+    assert.equal(
+      spatialEpoch,
+      1,
+      "cold-start spatial sourceEpoch must stay at 1 (not poisoned to 5 by container-ledger.json)"
+    );
+  } finally {
+    await lease?.gameAdapterPort.shutdown?.();
+    await leaseManager?.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

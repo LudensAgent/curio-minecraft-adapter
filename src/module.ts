@@ -149,6 +149,7 @@ import {
   bindSpatialSourceContext,
   ingestVisionBatch,
   readSpatialVisionCell,
+  type CreateMinecraftSpatialMemoryOptions,
 } from "./spatial/memory.ts";
 import type { MinecraftSpatialVisionIngestReport } from "./spatial/types.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "./blueprint-design.ts";
@@ -431,6 +432,10 @@ export interface MinecraftAdapterModuleOptions {
   readonly spatialCheckpointIntervalMs?: number;
   /** Optional SQLite snapshot capacity overrides for the spatial backend. */
   readonly spatialSnapshotLimits?: SnapshotLimits;
+  /** Optional spatial memory factory seam for tests; production uses createMinecraftSpatialMemory. */
+  readonly spatialFactory?: (
+    config: CreateMinecraftSpatialMemoryOptions
+  ) => MinecraftSpatialMemory;
   /**
    * Static spatial read window for the L5 spatial resource provider. The
    * provider is configured per Session and the current L5.4 provider has no
@@ -934,6 +939,11 @@ class Host implements MinecraftAdapterHost {
   private lastVisibilityError: string | null = null;
   private lastVisibilityPersistenceError: string | null = null;
   private lastLoggedPersistenceError: string | null = null;
+  private readonly lastLoggedSpatialIngestError = new Map<
+    "snapshot" | "dimension_changed",
+    string
+  >();
+  private spatialSnapshotIngestSeq = 0;
   private lastVisibilityContext: MinecraftVisibilityHostDiagnostics["lastContext"] =
     null;
   private visibilitySkipped = 0;
@@ -1236,7 +1246,8 @@ class Host implements MinecraftAdapterHost {
   ): MinecraftSpatialMemory | undefined {
     if (this.options.spatial === false) return undefined;
     const identity = owner.readEnvironmentIdentity();
-    return createMinecraftSpatialMemory({
+    const createMemory = this.options.spatialFactory ?? createMinecraftSpatialMemory;
+    return createMemory({
       databasePath: join(this.input.dataDir, "spatial.sqlite"),
       world: {
         worldId: this.input.worldIdentity.worldId,
@@ -1683,6 +1694,34 @@ class Host implements MinecraftAdapterHost {
         this.pauseVisibility();
       }
       if (type === "connection.dimension_changed") {
+        const spatial = this.spatial;
+        if (
+          owner === this.owner &&
+          spatial !== undefined &&
+          this.spatialReady &&
+          !this.closed
+        ) {
+          const identity = owner.readEnvironmentIdentity();
+          try {
+            spatial.bindSourceEpoch(identity.sourceEpoch);
+            if (
+              this.visibilityOptions !== undefined &&
+              identity.dimension.length > 0 &&
+              identity.dimension !== "unknown" &&
+              identity.environmentRevision.length > 0
+            ) {
+              bindSpatialSourceContext(
+                spatial,
+                identity.sourceEpoch,
+                identity.environmentRevision,
+                identity.dimension
+              );
+            }
+            this.lastLoggedSpatialIngestError.delete("dimension_changed");
+          } catch (error) {
+            this.recordSpatialIngestError("dimension_changed", error);
+          }
+        }
         this.scheduleVisibilityRestart();
         const facts =
           typeof raw === "object" && raw !== null && "facts" in raw
@@ -1949,19 +1988,13 @@ class Host implements MinecraftAdapterHost {
     if (previous !== null) {
       await previous.shutdown();
     }
-    if (this.visibilityOptions !== undefined) {
-      // The opt-in sampler owns a spatial instance bound to the old owner
-      // token; close it before the replacement owner opens the same database.
-      await this.closeSpatial();
-      this.buildOwner();
-      this.attachPerceptionSignals();
-      if (this.options.spatial !== false) {
-        this.spatial = this.createSpatial(this.owner);
-      }
-    } else {
-      this.buildOwner();
-      this.attachPerceptionSignals();
-    }
+    // Close the spatial instance bound to the old owner token/epoch before the
+    // replacement owner opens the same database (the rebuilt owner resets
+    // sourceEpoch and generates a fresh ownerId regardless of visibilityOptions).
+    await this.closeSpatial();
+    this.buildOwner();
+    this.attachPerceptionSignals();
+    this.spatial = this.createSpatial(this.owner);
     await this.initialize();
   }
 
@@ -2246,6 +2279,17 @@ class Host implements MinecraftAdapterHost {
     }
   }
 
+  private recordSpatialIngestError(
+    stage: "snapshot" | "dimension_changed",
+    error: unknown
+  ): void {
+    const detail = describeVisibilityError(error);
+    if (this.lastLoggedSpatialIngestError.get(stage) !== detail) {
+      this.lastLoggedSpatialIngestError.set(stage, detail);
+      console.error(`[minecraft-spatial] ${stage} ingest failed: ${detail}`);
+    }
+  }
+
   private runPeriodicSpatialCheckpoint(): Promise<void> {
     const spatial = this.spatial;
     if (
@@ -2405,6 +2449,8 @@ class Host implements MinecraftAdapterHost {
     } finally {
       this.spatial = undefined;
       this.spatialReady = false;
+      this.spatialSnapshotIngestSeq += 1;
+      this.lastLoggedSpatialIngestError.clear();
       if (visibility) {
         this.lastVisibilityScan = null;
         this.lastVisibilityIngest = null;
@@ -3119,7 +3165,23 @@ class Host implements MinecraftAdapterHost {
       !this.closed &&
       snapshot.onlineState === "online"
     ) {
-      void this.spatial.ingestSnapshot(snapshot).catch(() => undefined);
+      const spatial = this.spatial;
+      const ingestSeq = ++this.spatialSnapshotIngestSeq;
+      void spatial
+        .ingestSnapshot(snapshot)
+        .then(() => {
+          if (
+            this.spatial === spatial &&
+            this.spatialSnapshotIngestSeq === ingestSeq
+          ) {
+            this.lastLoggedSpatialIngestError.delete("snapshot");
+          }
+        })
+        .catch((error) => {
+          if (this.spatial === spatial) {
+            this.recordSpatialIngestError("snapshot", error);
+          }
+        });
     }
     const worldIdentity = {
       worldId: this.input.worldIdentity.worldId,
@@ -3135,6 +3197,7 @@ class Host implements MinecraftAdapterHost {
     if (refreshContainers) this.lastContainerRefreshAt = now;
     if (this.spatial !== undefined && this.spatialReady && !this.closed) {
       for (const fact of containerFacts) {
+        if (fact.stale || fact.fromPriorSession === true) continue;
         const key = `${fact.dimension}:${fact.position.x},${fact.position.y},${fact.position.z}`;
         const prev = this.syncedSpatialContainerFacts.get(key);
         if (prev !== undefined && prev >= fact.observedAt) continue;

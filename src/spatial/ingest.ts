@@ -234,7 +234,7 @@ export function containerEnvelopeProblem(
   adapterWorldIdentity: string,
   generation: string
 ): EnvelopeProblem | null {
-  return trustedWorldProblem(
+  const world = trustedWorldProblem(
     fact.worldIdentity,
     fact.worldGeneration,
     fact.dimension,
@@ -242,6 +242,20 @@ export function containerEnvelopeProblem(
     generation,
     "container fact"
   );
+  if (world !== null) return world;
+  if (fact.fromPriorSession === true || fact.stale) {
+    // Persisted prior-session or stale container facts carry historical
+    // sourceEpochs from earlier connections/processes and must be rejected
+    // before any epoch advancement runs.
+    return {
+      code: "stale_evidence",
+      detail:
+        fact.fromPriorSession === true
+          ? "container shell observation was loaded from a prior session"
+          : "container shell observation is older than the caller's freshness bound",
+    };
+  }
+  return null;
 }
 
 interface Candidate {

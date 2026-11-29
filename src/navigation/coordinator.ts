@@ -1243,10 +1243,20 @@ export function createMinecraftNavigation(
       diagnostics.adapterWorldIdentity !== identity.worldIdentity ||
       diagnostics.sourceEpoch !== identity.sourceEpoch
     ) {
+      const parts: string[] = [];
+      if (diagnostics.adapterWorldIdentity !== identity.worldIdentity) {
+        parts.push(
+          `worldIdentity spatial=${diagnostics.adapterWorldIdentity} adapter=${identity.worldIdentity}`
+        );
+      }
+      if (diagnostics.sourceEpoch !== identity.sourceEpoch) {
+        parts.push(
+          `sourceEpoch spatial=${diagnostics.sourceEpoch} adapter=${identity.sourceEpoch}`
+        );
+      }
       return {
         scope: null,
-        problem:
-          "the spatial owner does not belong to the adapter's current world/epoch",
+        problem: `the spatial owner does not belong to the adapter's current world/epoch (${parts.join("; ")})`,
       };
     }
     return {
