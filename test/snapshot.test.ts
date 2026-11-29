@@ -914,20 +914,26 @@ test("anti-x-ray entity occlusion excludes underground and wall-sealed mobs whil
 
 test("self.status_summary includes down and open_floor drop facts in confined spaces and omits them in open terrain", async (t) => {
   const cases = [
-    {
-      label: "confined crack with 3 solid walls reports down and open_floor drop>=2",
+    ...[
+      { y: 47, blockName: "deepslate", drop: "drop=5->deepslate" },
+      { y: 49, blockName: "water", drop: "drop=3->water" },
+      { y: 36, blockName: "deepslate", drop: "drop=16->deepslate" },
+      { y: 35, blockName: "diamond_ore", drop: "drop>16(open)" },
+      { y: 49, blockName: null, drop: "drop>=3(unknown)" },
+    ].map(({ y: endY, blockName, drop }) => ({
+      label: `confined ledge reports ${drop}`,
       blockAt: (x: number, y: number, z: number) => {
-        if (x === 0 && y === 52 && z === 0) return { name: "cobblestone", type: 4, position: { x, y, z } };
-        if (x === 0 && y === 53 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
-        if (x === 0 && y === 52 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
-        if (x === 0 && y === 51 && z === 1) return { name: "air", type: 0, position: { x, y, z } };
-        if (x === 0 && y === 53 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
-        if (x === 0 && y === 54 && z === 0) return { name: "air", type: 0, position: { x, y, z } };
-        return { name: "diorite", type: 1, position: { x, y, z } };
+        if (x === 0 && z === 1 && y <= 54) {
+          if (y === endY && blockName === null) return null;
+          return { name: y > endY ? "cave_air" : y === endY ? blockName : "diamond_ore", position: { x, y, z } };
+        }
+        const name = x === 0 && z === 0 && y >= 53 ? "air"
+          : x === 0 && z === 0 && y === 52 ? "cobblestone" : "diorite";
+        return { name, position: { x, y, z } };
       },
       expectDown: "down(0,52,0):cobblestone",
-      expectOpenFloor: "open_floor=[S(0,52,1):air(drop>=2)]",
-    },
+      expectOpenFloor: `open_floor=[S(0,52,1):cave_air(${drop})]`,
+    })),
     {
       label: "confined crack with 1-block drop reports drop=1",
       blockAt: (x: number, y: number, z: number) => {
@@ -1233,6 +1239,34 @@ test("nearby_blocks and notable observations report the nearest visible bed half
   }
 });
 
+test("nearby_blocks reports visible mineshaft blocks below a ledge and hides ore behind stone", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 0.5, y: 53, z: 0.5 },
+      eyeHeight: 1.62,
+    },
+    blockAt: ({ x, y, z }: { x: number; y: number; z: number }) => {
+      const name = y === 48 && z === 0 && x === 7 ? "rail"
+        : y === 48 && z === 0 && x === 3 ? "cobweb"
+        : y === 48 && z === 5 && x === 0 ? "diamond_ore"
+        : z === 3 || (x === 0 && y === 52 && z === 0) ? "stone" : "air";
+      return { name, position: { x, y, z } };
+    },
+  });
+  const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(summary?.type, "string");
+  assert.match(summary.value, /nearby_blocks=\[[^\]]*rail@\(7,48,0\)/);
+  assert.match(summary.value, /nearby_blocks=\[[^\]]*cobweb@\(3,48,0\)/);
+  assert.doesNotMatch(summary.value, /diamond_ore/);
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
+
 test("light snapshot bounds bot.blockAt calls via shared flat block cache", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
@@ -1280,7 +1314,7 @@ test("light snapshot bounds bot.blockAt calls via shared flat block cache", asyn
   await closing;
 });
 
-test("self.status_summary reports compact adjacent step-up, low ceiling, drop>=2, and overhead stone without needing 2 walls", async (t) => {
+test("self.status_summary reports compact adjacent step-up, low ceiling, drop depth, and overhead stone without needing 2 walls", async (t) => {
   const cases = [
     {
       label: "1-block step-up, low ceiling, >=2 drop, and overhead stone are reported",
@@ -1294,7 +1328,7 @@ test("self.status_summary reports compact adjacent step-up, low ceiling, drop>=2
       expectIncludes: [
         "N(0,53,-1):step_up(cobblestone)",
         "E(1,54,0):low_ceiling(stone)",
-        "S(0,52,1):drop>=2",
+        "S(0,52,1):drop=2->grass_block",
         "up(0,55,0):stone",
       ],
       expectExcludes: ["feet_around=", "W("],

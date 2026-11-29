@@ -685,10 +685,10 @@ export function createSnapshotBlockCache(
   originZ: number
 ): SnapshotBlockCache {
   const minX = originX - 9;
-  const minY = originY - 4;
+  const minY = originY - 7;
   const minZ = originZ - 9;
   const spanXZ = 19;
-  const spanY = 11;
+  const spanY = 14;
   const strideY = spanXZ * spanXZ;
   const rawGrid = new Array<unknown>(spanXZ * spanXZ * spanY).fill(BLOCK_CACHE_UNSET);
   const nameGrid = new Array<string | null | undefined>(spanXZ * spanXZ * spanY);
@@ -1072,6 +1072,16 @@ function selfStatusSummaryObservation(
     const readProperties = (x: number, y: number, z: number) => readBlockPropsSafe(readRaw(x, y, z));
     const isAirLike = (name: string | null): boolean =>
       name === "air" || name === "cave_air" || name === "void_air";
+    // The first two cells are already known to be air. Stop at the first
+    // obstruction or gap in the loaded column.
+    const readDeepDrop = (x: number, z: number): string => {
+      for (let depth = 3; depth <= 17; depth += 1) {
+        const name = readName(x, by - depth, z);
+        if (name === null) return `drop>=${depth - 1}(unknown)`;
+        if (!isAirLike(name)) return `drop=${depth - 1}->${name}`;
+      }
+      return "drop>16(open)";
+    };
     const isSolidLike = (name: string | null): boolean =>
       name !== null && !isAirLike(name) && name !== "water" && name !== "lava";
     const horizDirs: ReadonlyArray<readonly [string, number, number]> = [
@@ -1140,19 +1150,13 @@ function selfStatusSummaryObservation(
         if (atFloorLevel) {
           const floorName = readName(x, by - 1, z);
           if (floorName !== null) {
-            if (
-              floorName === "air" ||
-              floorName === "cave_air" ||
-              floorName === "void_air"
-            ) {
+            if (isAirLike(floorName)) {
               const belowName = readName(x, by - 2, z);
               const dropTag =
                 belowName === null
                   ? "drop=unknown"
-                  : belowName === "air" ||
-                      belowName === "cave_air" ||
-                      belowName === "void_air"
-                    ? "drop>=2"
+                  : isAirLike(belowName)
+                    ? readDeepDrop(x, z)
                     : "drop=1";
               openFloor.push(`${label}(${x},${by - 1},${z}):${floorName}(${dropTag})`);
             } else {
@@ -1190,7 +1194,7 @@ function selfStatusSummaryObservation(
             if (belowName === null) {
               adjacent.push(`${label}(${x},${by - 1},${z}):drop=unknown`);
             } else if (isAirLike(belowName)) {
-              adjacent.push(`${label}(${x},${by - 1},${z}):drop>=2`);
+              adjacent.push(`${label}(${x},${by - 1},${z}):${readDeepDrop(x, z)}`);
             }
           } else if (floorName === "lava" || floorName === "water") {
             adjacent.push(`${label}(${x},${by - 1},${z}):${floorName}`);
@@ -1206,8 +1210,8 @@ function selfStatusSummaryObservation(
       }
     }
     // Bounded local scan of already-loaded notable blocks (resources, stations,
-    // hazards) within 8 blocks horizontally that have an exposed face and clear
-    // voxel line of sight from the eye.
+    // hazards, structures) within a local box and a 10-block radius. Report
+    // only blocks with an exposed face and clear voxel line of sight.
     if (includeNotableBlocks) {
       const eye = {
         x: position.x,
@@ -1252,14 +1256,22 @@ function selfStatusSummaryObservation(
         name === "ancient_debris" ||
         name === "obsidian" ||
         name === "nether_portal" ||
+        name === "rail" ||
+        name === "powered_rail" ||
+        name === "detector_rail" ||
+        name === "activator_rail" ||
+        name === "cobweb" ||
+        name === "chain" ||
+        name === "lantern" ||
+        name === "mossy_cobblestone" ||
         name === "spawner";
       const distinctSampledNames = new Set<string>();
-      for (let dy = -3; dy <= 5; dy += 1) {
+      for (let dy = -6; dy <= 5; dy += 1) {
         const y = by + dy;
         for (let dx = -8; dx <= 8; dx += 1) {
           for (let dz = -8; dz <= 8; dz += 1) {
             const distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq === 0 || distSq > 64) continue;
+            if (distSq === 0 || distSq > 100) continue;
             const tx = bx + dx;
             const tz = bz + dz;
             const bName = readName(tx, y, tz);

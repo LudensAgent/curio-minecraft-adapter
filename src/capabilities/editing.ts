@@ -922,6 +922,7 @@ export async function excavate(
       let needsFloorPlacement = false;
       const evaluateStepSupport = async (
         supFact: MinecraftBlockReadFact,
+        targetFact: MinecraftBlockReadFact,
         stopStatus: MinecraftCapabilityStatus,
         snap: MinecraftObservationSnapshot | null
       ): Promise<MinecraftExcavateResult | null> => {
@@ -938,6 +939,23 @@ export async function excavate(
             !LAVA_BLOCKS.has(supFact.block) &&
             BODY_PASSABLE.has(supFact.block);
           if (!canPlaceFloor) {
+            let dropNote = "";
+            if (AIR_BLOCKS.has(supFact.block ?? "") && AIR_BLOCKS.has(targetFact.block ?? "")) {
+              const probe = Array.from({ length: 16 }, (_, index) => ({
+                ...support, y: support.y - index - 1,
+              }));
+              // The batch reads loaded cells. Only the contiguous air prefix
+              // and its first boundary can contribute to the summary.
+              const boundary = deps.body.readBlocks(probe).facts.find(
+                (fact) => fact.status !== "observed" || !AIR_BLOCKS.has(fact.block ?? "")
+              );
+              if (boundary === undefined) {
+                dropNote = "; open space below: drop>16 (deep cavity)";
+              } else if (boundary.status === "observed" && boundary.block !== null) {
+                const drop = support.y - boundary.position.y;
+                dropNote = `; open space below: drop=${drop} to ${boundary.block} at (${support.x},${boundary.position.y},${support.z})`;
+              }
+            }
             await flushSpatial();
             const hint =
               request.floorBlock === undefined &&
@@ -949,7 +967,7 @@ export async function excavate(
             return finish(
               stopStatus,
               "support_missing",
-              `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has no observed solid support at (${support.x},${support.y},${support.z}) (observed: ${supFact.block ?? "unknown"})${hint}`,
+              `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has no observed solid support at (${support.x},${support.y},${support.z}) (observed: ${supFact.block ?? "unknown"})${hint}${dropNote}`,
               {
                 startCell, planned: length, lastBlock,
               },
@@ -1004,7 +1022,7 @@ export async function excavate(
       };
 
       if (!lowerCellConcealed) {
-        const supportStop = await evaluateStepSupport(supportFact, blockStopStatus, current);
+        const supportStop = await evaluateStepSupport(supportFact, footFact, blockStopStatus, current);
         if (supportStop !== null) return supportStop;
       }
 
@@ -1357,7 +1375,7 @@ export async function excavate(
             );
           }
           const postRevealSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
-          const supportStop = await evaluateStepSupport(supportFact, "partial", postRevealSnap);
+          const supportStop = await evaluateStepSupport(supportFact, lowerFact, "partial", postRevealSnap);
           if (supportStop !== null) return supportStop;
           if (lowerFact.block === null || !BODY_PASSABLE.has(lowerFact.block)) {
             const lowerEntry = { position: lowerPos, fact: lowerFact };

@@ -59,7 +59,7 @@ test("adjacent reports tall barriers, step-ups, and open passages with their haz
     },
     {
       feet: "acacia_fence_gate", props: { open: true }, floor: "air",
-      expected: "open_passage(acacia_fence_gate(open)), E(75,65,-228):drop>=2",
+      expected: "open_passage(acacia_fence_gate(open)), E(75,65,-228):drop>16(open)",
     },
     {
       feet: "oak_door", props: { open: true, half: "lower" }, upperDoor: true, upperOpen: undefined,

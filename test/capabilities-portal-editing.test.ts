@@ -848,6 +848,44 @@ test("excavate stairs with floorBlock never ghost-places beneath standing block 
   assert.match(result.summary, /2 floor block\(s\) placed/);
 });
 
+test("excavate reports only the contiguous open column below missing support", async (t) => {
+  const cases = [
+    { name: "five-block drop", endY: 58, block: "deepslate", expected: "drop=5 to deepslate at (1,58,0)" },
+    { name: "stone conceals deeper ore", endY: 61, block: "stone", expected: "drop=2 to stone at (1,61,0)" },
+    { name: "cobweb ends the air column", endY: 61, block: "cobweb", expected: "drop=2 to cobweb at (1,61,0)" },
+    { name: "unloaded space conceals deeper ore", endY: 60, block: null, expected: null },
+    { name: "deep cavity", endY: 46, block: "diamond_ore", expected: "drop>16 (deep cavity)" },
+    { name: "solid target conceals drop", endY: 58, block: "deepslate", target: "stone", expected: null },
+  ];
+  for (const row of cases) {
+    await t.test(row.name, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blockAt: (x, y, z) => {
+          if (x === 1 && z === 0) {
+            if (y === 64 && row.target !== undefined) return row.target;
+            if (y > row.endY) return "cave_air";
+            if (y === row.endY) return row.block;
+            return "diamond_ore";
+          }
+          return y < 64 ? "stone" : "air";
+        },
+      });
+      const result = await capabilities(body).excavate({
+        direction: "E",
+        mode: "tunnel",
+        length: 1,
+        authorization: { edit: true, maxActions: 8 },
+      });
+      assert.equal(result.status, "blocked", result.summary);
+      assert.equal(result.stopReason, "support_missing", result.summary);
+      assert.match(result.summary, /floorBlock/);
+      assert.equal(result.summary.split("; open space below: ")[1] ?? null, row.expected, result.summary);
+      assert.doesNotMatch(result.summary, /diamond_ore/);
+    });
+  }
+});
+
 test("excavate verifies deferred floor placement before advancing", async (t) => {
   const mined = ["mine:1,65,0", "mine:1,64,0"];
   const place = "place:1,63,0";
