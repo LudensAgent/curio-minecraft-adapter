@@ -82,6 +82,10 @@ interface VisitedExtent {
   readonly spanX: number;
   readonly spanZ: number;
   readonly deepest: MinecraftFootprintFact;
+  readonly connectedShaft?: {
+    readonly deepest: MinecraftFootprintFact;
+    readonly entry: VisitedUpperEntry;
+  };
   readonly deepestEntry?: VisitedUpperEntry;
   readonly reference: MinecraftBlockPosition;
   readonly maxRadius: number;
@@ -470,6 +474,30 @@ function oldestVisitedPosition(visited: readonly MinecraftFootprintFact[]): Mine
 }
 
 /**
+ * Estimates the surface collar elevation when no explicit anchor is supplied.
+ * Rolling bucket eviction can leave the oldest retained visit underground, so
+ * fall back to the upper-quartile per-column max elevation whenever it is higher.
+ */
+function resolveSurfaceReferenceY(
+  visited: readonly MinecraftFootprintFact[],
+  reference: MinecraftBlockPosition,
+  hasExplicitAnchor: boolean
+): number {
+  if (hasExplicitAnchor) return reference.y;
+  const colMax = new Map<string, number>();
+  for (const { position } of visited) {
+    const { bx, bz } = bucketCoordinates(position);
+    const key = `${bx},${bz}`;
+    const prev = colMax.get(key);
+    if (prev === undefined || position.y > prev) colMax.set(key, position.y);
+  }
+  const elevations = [...colMax.values()].sort((a, b) => a - b);
+  if (elevations.length === 0) return reference.y;
+  const p75 = elevations[Math.floor((elevations.length - 1) * 0.75)]!;
+  return Math.max(reference.y, p75);
+}
+
+/**
  * Finds the closest surface mouth in the current footprint component.
  * Connectivity is based on retained stances.
  */
@@ -485,10 +513,11 @@ export function resolveConnectedSurfaceExit(
   const visited = entries.filter((entry) => entry.dimension === options.dimension);
   if (visited.length === 0) return null;
   const reference = options.anchor ?? oldestVisitedPosition(visited);
+  const surfaceY = resolveSurfaceReferenceY(visited, reference, options.anchor != null);
   const current = options.currentPosition;
-  if (reference.y - current.y < MIN_CORRIDOR_EXIT_DEPTH) return null;
+  if (surfaceY - current.y < MIN_CORRIDOR_EXIT_DEPTH) return null;
 
-  const { byBucket, nearbyBuckets, isSurfaceMouth, connectsToStance, walkShaft } = indexShaftBuckets(visited, reference.y, options.readBlocks);
+  const { byBucket, nearbyBuckets, isSurfaceMouth, connectsToStance, walkShaft } = indexShaftBuckets(visited, surfaceY, options.readBlocks);
   const bucket = bucketCoordinates(current);
   const exact = byBucket.get(`${bucket.bx},${bucket.by},${bucket.bz}`);
   const seeds = exact === undefined
@@ -541,8 +570,9 @@ export function resolveConnectedShaftWaypoints(
   const descending = to.y < from.y;
   const [shallow, deep] = descending ? [from, to] : [to, from];
   const reference = options.anchor ?? oldestVisitedPosition(visited);
+  const surfaceY = resolveSurfaceReferenceY(visited, reference, options.anchor != null);
   const { collarMaxY, byBucket, connectsToStance, walkShaft } =
-    indexShaftBuckets(visited, reference.y, options.readBlocks);
+    indexShaftBuckets(visited, surfaceY, options.readBlocks);
   const center = ({ x, y, z }: MinecraftBlockPosition) => ({ x: x + 0.5, y, z: z + 0.5 });
   const cell = ({ x, y, z }: MinecraftRouteVec3) => ({
     x: Math.floor(x), y: Math.ceil(y - 1e-6), z: Math.floor(z),
@@ -612,6 +642,7 @@ export function summarizeVisitedExtent(
   options: {
     readonly dimension: string;
     readonly anchor?: MinecraftBlockPosition | null;
+    readonly shaftProximity?: MinecraftBlockPosition | null;
     readonly maxBearings?: number;
     readonly readBlocks?: BlockReadSeam;
   }
@@ -619,6 +650,8 @@ export function summarizeVisitedExtent(
   const visited = entries.filter((entry) => entry.dimension === options.dimension);
   if (visited.length === 0) return null;
   const reference = options.anchor ?? oldestVisitedPosition(visited);
+  const surfaceY = resolveSurfaceReferenceY(visited, reference, options.anchor != null);
+  const proximity = options.shaftProximity ?? reference;
 
   let deepest = visited[0]!;
   let { x: minX, y: minY, z: minZ } = deepest.position;
@@ -660,18 +693,46 @@ export function summarizeVisitedExtent(
     .map(([bearing, { distanceSquared, entry }]) => ({
       bearing, distance: Math.round(Math.sqrt(distanceSquared)), entry,
     }));
-  const deepestEntry =
-    reference.y - deepest.position.y >= MIN_SHAFT_DEPTH
-      ? createUpperEntryResolver(
-          visited,
-          { x: reference.x + 0.5, y: reference.y, z: reference.z + 0.5 },
-          Math.round,
-          options.readBlocks
-        )(deepest.position)
-      : undefined;
+  let deepestEntry: VisitedUpperEntry | undefined;
+  let connectedShaft: { readonly deepest: MinecraftFootprintFact; readonly entry: VisitedUpperEntry } | undefined;
+  if (surfaceY - deepest.position.y >= MIN_SHAFT_DEPTH) {
+    const resolveUpperEntry = createUpperEntryResolver(
+      visited,
+      { x: proximity.x + 0.5, y: surfaceY, z: proximity.z + 0.5 },
+      Math.round,
+      options.readBlocks
+    );
+    deepestEntry = resolveUpperEntry(deepest.position);
+    if (deepestEntry === undefined) {
+      // The global deepest stance may be disconnected (e.g. an evicted or distant
+      // old shaft); also locate the deepest footprint that still has a connected
+      // surface mouth, preferring shafts closer to the proximity anchor on ties.
+      const deepCandidates = visited
+        .filter((entry) => surfaceY - entry.position.y >= MIN_SHAFT_DEPTH)
+        .sort((a, b) =>
+          a.position.y - b.position.y ||
+          Math.hypot(a.position.x - proximity.x, a.position.z - proximity.z) -
+            Math.hypot(b.position.x - proximity.x, b.position.z - proximity.z) ||
+          compareRecentVisits(a, b)
+        );
+      const checkedBuckets = new Set<string>();
+      for (const candidate of deepCandidates) {
+        const { bx, by, bz } = bucketCoordinates(candidate.position);
+        const key = `${bx},${by},${bz}`;
+        if (checkedBuckets.has(key)) continue;
+        checkedBuckets.add(key);
+        const resolved = resolveUpperEntry(candidate.position);
+        if (resolved !== undefined) {
+          connectedShaft = Object.freeze({ deepest: candidate, entry: resolved });
+          break;
+        }
+      }
+    }
+  }
   return {
     bucketCount: buckets.size, minX, maxX, minY, maxY, minZ, maxZ,
     spanX: maxX - minX, spanZ: maxZ - minZ, deepest,
+    ...(connectedShaft === undefined ? {} : { connectedShaft }),
     ...(deepestEntry === undefined ? {} : { deepestEntry }),
     reference,
     maxRadius: Math.round(maxRadius), farthestByBearing,
@@ -698,22 +759,25 @@ export function formatSpatialMemoryFreshnessNote(options: {
 }
 
 export function formatVisitedExtentSummary(summary: VisitedExtent): string {
-  const { minX, maxX, minY, maxY, minZ, maxZ, reference, deepest, deepestEntry, maxRadius, farthestByBearing } = summary;
+  const { minX, maxX, minY, maxY, minZ, maxZ, reference, deepest, connectedShaft, deepestEntry, maxRadius, farthestByBearing } = summary;
   const coords = ({ x, y, z }: MinecraftBlockPosition) => `(${x},${y},${z})`;
   const bounds = `visited extent: x=${minX}..${maxX} z=${minZ}..${maxZ} y=${minY}..${maxY}`;
   const origin = `from ${coords(reference)}`;
-  const waypoints = deepestEntry?.waypoints ?? [];
+  const activeEntry = deepestEntry ?? connectedShaft?.entry;
+  const waypoints = activeEntry?.waypoints ?? [];
   const via = waypoints.length === 0 ? "" : ` via ${waypoints.map((point) => `@${coords(point)}`).join(", ")}`;
   const entryClause =
-    deepestEntry === undefined
-      ? ""
-      : `, entry @${coords(deepestEntry.position)} ${deepestEntry.horizontalDistance}m${via}`;
+    deepestEntry !== undefined
+      ? `, entry @${coords(deepestEntry.position)} ${deepestEntry.horizontalDistance}m${via}`
+      : connectedShaft !== undefined
+        ? `; connected shaft y=${connectedShaft.deepest.position.y} @${coords(connectedShaft.deepest.position)}, entry @${coords(connectedShaft.entry.position)} ${connectedShaft.entry.horizontalDistance}m${via}`
+        : "";
   const suffix = `; deepest y=${minY} @${coords(deepest.position)}${entryClause})`;
   if (farthestByBearing.length === 0) return `${bounds} (${maxRadius}m radius ${origin}${suffix}`;
 
   const prefix = `${bounds} (max ${maxRadius}m ${origin}; farthest `;
   const labels = farthestByBearing.map(({ bearing, distance }) => `${bearing} ${distance}m`);
-  const maxChars = waypoints.length > 0 ? 260 : deepestEntry === undefined ? 180 : 210;
+  const maxChars = waypoints.length > 0 ? 260 : activeEntry === undefined ? 180 : 210;
   let remaining = maxChars - prefix.length - labels.join(", ").length - suffix.length;
   for (const [index, { entry }] of farthestByBearing.entries()) {
     const position = ` @${coords(entry.position)}`;

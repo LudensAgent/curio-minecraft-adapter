@@ -1189,6 +1189,24 @@ test("block.excavate stops on caller-chosen stopOnBlocks when physically exposed
     "must also retain earlier exposed coal_ore along the shaft"
   );
   assert.equal(res.residual, 4, "must stop at step 2 of 6 without walking past iron_ore");
+
+  // 2) Wildcard pattern "*_ore" matches exposed ores without enumerating every ore block name;
+  // multi-wildcard / regex-metacharacter non-matching patterns stay linear-time and do not false-match.
+  pos = { x: 0.5, y: 64, z: 0.5 };
+  world.set("0,63,1", "stone");
+  world.set("0,64,1", "stone");
+  world.set("0,65,1", "stone");
+  const wildRes = await caps.excavate({
+    mode: "stairs",
+    direction: "S",
+    length: 6,
+    authorization: { edit: true },
+    stopOnBlocks: ["lava", "****[a-z]+_nomatch*", "*_ore"],
+  });
+  assert.equal(wildRes.status, "partial", wildRes.summary);
+  assert.equal(wildRes.stopReason, "observed_stop_block", wildRes.summary);
+  assert.ok(wildRes.summary.includes("coal_ore@(1,64,1)"), wildRes.summary);
+  assert.equal(wildRes.residual, 5, "must stop on step 1 when coal_ore matches *_ore");
 });
 
 test("explicit player.respawn recovers from death while implicit respawn stays blocked and dead actions fail fast", async () => {

@@ -2674,7 +2674,7 @@ export function createCapabilityTemplates(
         authorization: "edit=true with optional maxActions (1–256)",
         tool: "item plus optional slot",
         floorBlock: "optional caller-authorized block { item, inventorySlot? } placed under air/water gaps (never lava)",
-        stopOnBlocks: "optional array of up to 16 block names; stops cleanly when any is physically exposed along the shaft",
+        stopOnBlocks: "optional array of up to 16 block names or '*' wildcards (e.g. 'lava', 'water', '*_ore'); stops cleanly when any is physically exposed along the shaft",
       },
       effects: [
         {

@@ -2998,13 +2998,27 @@ export function createMinecraftSpatialMemory(
         token.split("_").some((word) => SHAFT_ANCHOR_WORDS.test(word)) || SHAFT_ANCHOR_CJK.test(token)
       );
       if (matchesShaft && config.readFootprints !== undefined) {
+        const shaftProximity =
+          center === undefined
+            ? undefined
+            : { x: Math.floor(center[0]!), y: Math.floor(center[1]!), z: Math.floor(center[2]!) };
         const extent = summarizeVisitedExtent(config.readFootprints(), {
           dimension: dim,
+          ...(shaftProximity === undefined ? {} : { shaftProximity }),
           readBlocks: readFootprintBlocks(dim),
         });
-        if (extent !== null && extent.deepestEntry !== undefined) {
-          const entry = extent.deepestEntry.position;
-          const waypoints = extent.deepestEntry.waypoints ?? [];
+        const activeShaft =
+          extent === null
+            ? null
+            : extent.deepestEntry !== undefined
+              ? { entry: extent.deepestEntry, deepest: extent.deepest }
+              : extent.connectedShaft !== undefined
+                ? { entry: extent.connectedShaft.entry, deepest: extent.connectedShaft.deepest }
+                : null;
+        if (activeShaft !== null) {
+          const entry = activeShaft.entry.position;
+          const waypoints = activeShaft.entry.waypoints ?? [];
+          const shaftDeepest = activeShaft.deepest;
           const addLandmark = (
             kind: "entry" | "waypoint" | "deepest",
             { x, y, z }: MinecraftBlockPosition,
@@ -3017,8 +3031,8 @@ export function createMinecraftSpatialMemory(
                 category: "place",
                 label: `visited_shaft_${kind}`,
                 coordinates: Object.freeze([x, y, z]),
-                observedAt: extent.deepest.visitedAt,
-                stale: extent.deepest.stale,
+                observedAt: shaftDeepest.visitedAt,
+                stale: shaftDeepest.stale,
                 note,
               }),
               distSq: distSqTo(x, y, z),
@@ -3028,11 +3042,11 @@ export function createMinecraftSpatialMemory(
           const via = waypoints.length === 0
             ? ""
             : ` via ${waypoints.map(({ x, y, z }) => `@(${x},${y},${z})`).join(", ")}`;
-          addLandmark("entry", entry, `connected shaft mouth to deepest y=${extent.minY}${via}`);
+          addLandmark("entry", entry, `connected shaft mouth to deepest y=${shaftDeepest.position.y}${via}`);
           for (const [index, waypoint] of waypoints.slice(0, 2).entries()) {
-            addLandmark("waypoint", waypoint, `connected shaft relay between entry y=${entry.y} and deepest y=${extent.minY}`, `:${index}`);
+            addLandmark("waypoint", waypoint, `connected shaft relay between entry y=${entry.y} and deepest y=${shaftDeepest.position.y}`, `:${index}`);
           }
-          addLandmark("deepest", extent.deepest.position, `deepest visited stance, entry @(${entry.x},${entry.y},${entry.z})`);
+          addLandmark("deepest", shaftDeepest.position, `deepest visited stance, entry @(${entry.x},${entry.y},${entry.z})`);
         }
       }
       candidates.sort((left, right) => {

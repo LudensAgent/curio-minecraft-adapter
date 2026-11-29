@@ -538,3 +538,55 @@ test("spatial memory resolves underground shaft relays through namespaced voxel 
     );
   }
 });
+
+test("resolves surface collar and connected shaft fallback when oldest visit is underground and global deepest is disconnected", () => {
+  const surface = [
+    visit(76, 67, -242, 50),
+    visit(72, 66, -242, 51),
+    visit(68, 66, -242, 52),
+    visit(64, 65, -242, 53),
+    visit(60, 65, -240, 54),
+    visit(64, 65, -236, 55),
+    visit(56, 65, -240, 56),
+    visit(60, 65, -244, 57),
+  ];
+  const connectedShaft = [
+    visit(60, 61, -240, 60),
+    visit(60, 57, -240, 61),
+    visit(60, 53, -240, 62),
+    visit(60, 49, -240, 63),
+    visit(60, 45, -240, 64),
+    visit(60, 41, -240, 65),
+  ];
+  // Oldest retained visit is underground after rolling eviction, and global deepest is disconnected.
+  const entries = [
+    visit(-71, -54, 27, 1),
+    visit(-125, -61, -180, 2),
+    ...surface,
+    ...connectedShaft,
+  ];
+  const extent = summarizeVisitedExtent(entries, {
+    dimension: "overworld",
+    shaftProximity: position(76, 67, -242),
+  });
+  assert.ok(extent !== null);
+  assert.deepEqual(extent.deepest.position, position(-125, -61, -180));
+  assert.equal(extent.deepestEntry, undefined);
+  assert.deepEqual(extent.connectedShaft?.deepest.position, position(60, 41, -240));
+  assert.deepEqual(extent.connectedShaft?.entry.position, position(64, 65, -242));
+  assert.equal(extent.connectedShaft?.entry.horizontalDistance, 12);
+
+  const exit = resolveConnectedSurfaceExit(entries, {
+    dimension: "overworld",
+    currentPosition: position(60, 41, -240),
+  });
+  assert.deepEqual(exit?.position, position(60, 65, -240));
+
+  const relays = resolveConnectedShaftWaypoints(entries, {
+    dimension: "overworld",
+    from: { x: 60.5, y: 41, z: -240.5 },
+    to: { x: 76.5, y: 67, z: -242.5 },
+    maxVerticalStep: 12,
+  });
+  assert.ok(relays.length > 0, "expected shaft relay waypoints even when oldest visit is underground");
+});

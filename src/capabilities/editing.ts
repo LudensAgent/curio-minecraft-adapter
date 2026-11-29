@@ -382,18 +382,53 @@ export async function excavate(
     string,
     { readonly block: string; readonly position: MinecraftBlockPosition }
   >();
-  const stopOnSet = new Set<string>();
+  const stopOnExact = new Set<string>();
+  const stopOnPatterns: string[] = [];
   if (request.stopOnBlocks !== undefined) {
     if (!Array.isArray(request.stopOnBlocks) || request.stopOnBlocks.length > 16) {
       throw new TypeError("stopOnBlocks must be an array of at most 16 block names");
     }
     for (const rawName of request.stopOnBlocks) {
-      if (typeof rawName !== "string" || rawName.trim().length === 0) {
+      if (typeof rawName !== "string") {
         throw new TypeError("stopOnBlocks entries must be non-empty strings");
       }
-      stopOnSet.add(rawName.trim());
+      const pattern = rawName.trim();
+      if (pattern.length === 0) {
+        throw new TypeError("stopOnBlocks entries must be non-empty strings");
+      }
+      if (pattern.includes("*")) {
+        stopOnPatterns.push(pattern);
+      } else {
+        stopOnExact.add(pattern);
+      }
     }
   }
+  const matchesWildcardPattern = (value: string, pattern: string): boolean => {
+    let vi = 0;
+    let pi = 0;
+    let starPi = -1;
+    let starVi = 0;
+    while (vi < value.length) {
+      if (pi < pattern.length && pattern[pi] === value[vi]) {
+        pi += 1;
+        vi += 1;
+      } else if (pi < pattern.length && pattern[pi] === "*") {
+        starPi = pi;
+        starVi = vi;
+        pi += 1;
+      } else if (starPi !== -1) {
+        pi = starPi + 1;
+        starVi += 1;
+        vi = starVi;
+      } else {
+        return false;
+      }
+    }
+    while (pi < pattern.length && pattern[pi] === "*") pi += 1;
+    return pi === pattern.length;
+  };
+  const matchesStopBlock = (block: string): boolean =>
+    stopOnExact.has(block) || stopOnPatterns.some((pattern) => matchesWildcardPattern(block, pattern));
 
   interface PendingStairUndercut {
     readonly step: number;
@@ -1026,11 +1061,11 @@ export async function excavate(
         if (supportStop !== null) return supportStop;
       }
 
-      if (stopOnSet.size > 0) {
+      if (stopOnExact.size > 0 || stopOnPatterns.length > 0) {
         for (let i = 0; i < preDigColumnCount; i += 1) {
           const fact = columnFacts[i]!;
           const pos = columnCells[i]!;
-          if (fact.block !== null && stopOnSet.has(fact.block)) {
+          if (fact.block !== null && matchesStopBlock(fact.block)) {
             const key = `${pos.x},${pos.y},${pos.z}`;
             if (!exposedByKey.has(key) && exposedByKey.size < 16) {
               exposedByKey.set(key, Object.freeze({ block: fact.block, position: pos }));
@@ -1357,7 +1392,7 @@ export async function excavate(
               deps.body.captureSnapshot()
             );
           }
-          if (lowerFact.block !== null && stopOnSet.has(lowerFact.block)) {
+          if (lowerFact.block !== null && matchesStopBlock(lowerFact.block)) {
             const key = `${lowerPos.x},${lowerPos.y},${lowerPos.z}`;
             if (!exposedByKey.has(key) && exposedByKey.size < 16) {
               exposedByKey.set(key, Object.freeze({ block: lowerFact.block, position: lowerPos }));
@@ -1687,7 +1722,7 @@ export async function excavate(
                 breachPosition: breachCell,
               };
             }
-            const isStopMatch = stopOnSet.has(fact.block);
+            const isStopMatch = matchesStopBlock(fact.block);
             if (isStopMatch || isNotableExposedBlock(fact.block)) {
               if (!exposedByKey.has(key) && exposedByKey.size < 16) {
                 exposedByKey.set(key, Object.freeze({ block: fact.block, position: pos }));
