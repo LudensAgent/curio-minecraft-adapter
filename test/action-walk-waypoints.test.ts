@@ -1830,40 +1830,133 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
   }
 });
 
-test("walk_waypoints end-support readback handles grounded recessed farmland and airborne observed vs unloaded floors", async (t) => {
+test("walk_waypoints end-support readback handles grounded recessed farmland, ledge-departure ticks, and airborne observed vs unloaded floors", async (t) => {
   const cases = [
     {
       label: "grounded at integer y=65 over recessed farmland (top 64.9375) completes instead of unknown",
       endY: 65,
       onGround: true,
       unloadedDestFloor: false,
-      destBlock: "farmland",
+      destBlock: "farmland" as const,
+      maxDurationMs: 1_500,
+      waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
       expectStatus: "completed" as const,
       expectStopReason: null as string | null,
+      expectEffectsKnown: true,
+      expectObservedOutcome: "confirmed" as const,
+      expectAttribution: "exact_target_effect" as const,
     },
     {
       label: "airborne slightly above observed stone floor reports partial landing_unconfirmed instead of unknown",
       endY: 65.15,
       onGround: false,
       unloadedDestFloor: false,
-      destBlock: "stone",
+      destBlock: "stone" as const,
+      maxDurationMs: 1_500,
+      waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
       expectStatus: "partial" as const,
       expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: true,
+      expectObservedOutcome: "not_observed" as const,
+      expectAttribution: "observed_but_unattributed" as const,
     },
     {
       label: "airborne over unloaded destination floor stays unknown",
       endY: 65.15,
       onGround: false,
       unloadedDestFloor: true,
-      destBlock: "stone",
+      destBlock: "stone" as const,
+      maxDurationMs: 1_500,
+      waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
       expectStatus: "unknown" as const,
       expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: false,
+      expectObservedOutcome: "unknown" as const,
+      expectAttribution: "unknown" as const,
+    },
+    {
+      label: "grounded ledge-departure tick over observed air at waypoint end reports partial landing_unconfirmed instead of unknown (INC-056)",
+      endY: 65,
+      onGround: true,
+      unloadedDestFloor: false,
+      destBlock: "air" as const,
+      maxDurationMs: 1_500,
+      waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
+      expectStatus: "partial" as const,
+      expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: true,
+      expectObservedOutcome: "not_observed" as const,
+      expectAttribution: "observed_but_unattributed" as const,
+    },
+    {
+      label: "grounded ledge-departure tick over observed air at edge preserves partial edge instead of unknown (INC-056)",
+      endY: 65,
+      onGround: true,
+      unloadedDestFloor: false,
+      destBlock: "air" as const,
+      maxDurationMs: 1_500,
+      waypoints: [
+        { x: 0.5, y: 65, z: 1.5 },
+        { x: 0.5, y: 65, z: 2.5 },
+        { x: 0.5, y: 65, z: 3.5 },
+      ],
+      expectStatus: "partial" as const,
+      expectStopReason: "edge",
+      expectEffectsKnown: true,
+      expectObservedOutcome: "not_observed" as const,
+      expectAttribution: "observed_but_unattributed" as const,
+    },
+    {
+      label: "grounded ledge-departure tick over observed 1-block step-down air at time_limit preserves partial time_limit instead of unknown (INC-056)",
+      endY: 65,
+      onGround: true,
+      unloadedDestFloor: false,
+      destBlock: "step_down_air" as const,
+      maxDurationMs: 260,
+      waypoints: [
+        { x: 0.5, y: 65, z: 1.5 },
+        { x: 0.5, y: 64, z: 2.5 },
+        { x: 0.5, y: 64, z: 3.5 },
+      ],
+      expectStatus: "partial" as const,
+      expectStopReason: "time_limit",
+      expectEffectsKnown: true,
+      expectObservedOutcome: "not_observed" as const,
+      expectAttribution: "observed_but_unattributed" as const,
+    },
+    {
+      label: "grounded over unloaded destination floor stays unknown (negative safety)",
+      endY: 65,
+      onGround: true,
+      unloadedDestFloor: true,
+      destBlock: "air" as const,
+      maxDurationMs: 1_500,
+      waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
+      expectStatus: "unknown" as const,
+      expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: false,
+      expectObservedOutcome: "unknown" as const,
+      expectAttribution: "unknown" as const,
+    },
+    {
+      label: "fractional endY=65.5 with unloaded feet cell stays unknown (negative safety)",
+      endY: 65.5,
+      onGround: true,
+      unloadedDestFloor: false,
+      destBlock: "unloaded_feet" as const,
+      maxDurationMs: 1_500,
+      waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
+      expectStatus: "unknown" as const,
+      expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: false,
+      expectObservedOutcome: "unknown" as const,
+      expectAttribution: "unknown" as const,
     },
   ];
   for (const row of cases) {
     await t.test(row.label, async () => {
       const blocks = [
-        ...floor({ x: 0, z: 0 }, { x: 0, z: 2 }, 64),
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 4 }, 64),
       ];
       if (row.destBlock === "farmland") {
         blocks.push(
@@ -1890,15 +1983,31 @@ test("walk_waypoints end-support readback handles grounded recessed farmland and
           if (row.unloadedDestFloor) {
             bot.blockAt = (pos) =>
               pos.x === 0 && pos.y === 64 && pos.z === 1 ? null : origBlockAt(pos);
+          } else if (row.destBlock === "unloaded_feet") {
+            bot.blockAt = (pos) =>
+              pos.x === 0 && pos.y === 65 && pos.z === 1 ? null : origBlockAt(pos);
+          } else if (row.destBlock === "air" || row.destBlock === "step_down_air") {
+            // Simulate vanilla Y-first ledge-departure tick: entity.onGround stays true
+            // for one tick after X/Z slides off the upper step onto observed air.
+            bot.blockAt = (pos) =>
+              pos.y === 64 && pos.z >= 1
+                ? block("air", pos, { boundingBox: "empty", diggable: false })
+                : row.destBlock === "step_down_air" && pos.y === 63 && pos.z >= 1
+                  ? block("stone", pos)
+                  : origBlockAt(pos);
           }
         }
       };
       const result = await walkContinuation(adapter.actions, {
-        waypoints: [{ x: 0.5, y: 65, z: 1.5 }],
-        maxDurationMs: 1_500,
+        waypoints: row.waypoints,
+        maxDurationMs: row.maxDurationMs,
+        ...(row.destBlock === "air" || row.destBlock === "step_down_air" ? { allowStepDown: true } : {}),
       });
       assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
       assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.equal(result.effectsKnown, row.expectEffectsKnown, `${row.label}: ${result.summary}`);
+      assert.equal(result.observedOutcome, row.expectObservedOutcome, `${row.label}: ${result.summary}`);
+      assert.equal(result.attribution, row.expectAttribution, `${row.label}: ${result.summary}`);
       await adapter.shutdown();
     });
   }

@@ -860,3 +860,116 @@ test("recessed full-surface blocks (farmland 0.9375, soul_sand 0.875) resolve fe
     await adapter.shutdown();
   });
 });
+
+test("INC-056: move_step end-support readback handles recessed farmland, ledge-departure ticks over observed air, and unloaded floors", async (t) => {
+  const cases = [
+    {
+      label: "grounded at integer y=65 over recessed farmland completes instead of unknown",
+      endY: 65,
+      onGround: true,
+      destMode: "farmland" as const,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectEffectsKnown: true,
+      expectObservedOutcome: "confirmed" as const,
+      expectAttribution: "exact_target_effect" as const,
+    },
+    {
+      label: "grounded ledge-departure tick over observed air reports partial landing_unconfirmed with effectsKnown=true",
+      endY: 65.5,
+      onGround: true,
+      destMode: "observed_air" as const,
+      expectStatus: "partial" as const,
+      expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: true,
+      expectObservedOutcome: "not_observed" as const,
+      expectAttribution: "observed_but_unattributed" as const,
+    },
+    {
+      label: "airborne over observed floor reports partial landing_unconfirmed with effectsKnown=true",
+      endY: 65.15,
+      onGround: false,
+      destMode: "stone" as const,
+      expectStatus: "partial" as const,
+      expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: true,
+      expectObservedOutcome: "not_observed" as const,
+      expectAttribution: "observed_but_unattributed" as const,
+    },
+    {
+      label: "grounded over unloaded destination floor stays unknown with effectsKnown=false (negative safety)",
+      endY: 65,
+      onGround: true,
+      destMode: "unloaded" as const,
+      expectStatus: "unknown" as const,
+      expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: false,
+      expectObservedOutcome: "unknown" as const,
+      expectAttribution: "unknown" as const,
+    },
+    {
+      label: "fractional endY=65.5 with unloaded feet cell stays unknown with effectsKnown=false (negative safety)",
+      endY: 65.5,
+      onGround: true,
+      destMode: "unloaded_feet" as const,
+      expectStatus: "unknown" as const,
+      expectStopReason: "landing_unconfirmed",
+      expectEffectsKnown: false,
+      expectObservedOutcome: "unknown" as const,
+      expectAttribution: "unknown" as const,
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const blocks = [...floor({ x: 0, z: 0 }, { x: 2, z: 0 }, 64)];
+      if (row.destMode === "farmland") {
+        blocks.push(
+          block("farmland", { x: 1, y: 64, z: 0 }, {
+            boundingBox: "block",
+            shapes: [[0, 0, 0, 1, 0.9375, 1]],
+          })
+        );
+      }
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 65, z: 0.5 },
+        blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.25;
+      const origBlockAt = bot.blockAt.bind(bot);
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, y, z) => {
+        const crossed = x >= 1.45;
+        setPosition(x, crossed ? row.endY : y, z);
+        if (crossed) {
+          bot.entity.onGround = row.onGround;
+          if (row.destMode === "unloaded") {
+            bot.blockAt = (pos) =>
+              pos.x === 1 && pos.y === 64 && pos.z === 0 ? null : origBlockAt(pos);
+          } else if (row.destMode === "unloaded_feet") {
+            bot.blockAt = (pos) =>
+              pos.x === 1 && pos.y === 65 && pos.z === 0 ? null : origBlockAt(pos);
+          } else if (row.destMode === "observed_air") {
+            bot.blockAt = (pos) =>
+              pos.y === 64 && pos.x >= 1
+                ? block("air", pos, { boundingBox: "empty", diggable: false })
+                : origBlockAt(pos);
+          }
+        }
+      };
+      const result = await adapter.actions.moveStep({
+        direction: "E",
+        distance: 1,
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.equal(result.effectsKnown, row.expectEffectsKnown, `${row.label}: ${result.summary}`);
+      assert.equal(result.observedOutcome, row.expectObservedOutcome, `${row.label}: ${result.summary}`);
+      assert.equal(result.attribution, row.expectAttribution, `${row.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});
+

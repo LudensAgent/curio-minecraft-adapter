@@ -1124,19 +1124,19 @@ export async function executeMoveStep(
   const progress = end === null ? null : signedProgress(start, end, vector);
   const lateral = end === null ? null : lateralOffset(start, end, vector);
   const travelled = end === null ? null : horizontalDistance(start, end);
-  const endSupportPosition = end === null ? null : findHitboxSupport(bot, end.x, end.y, end.z);
-  const endSupport =
-    endSupportPosition === null ? null : readBlock(bot, endSupportPosition);
   const endedOnGround = isRecord(bot.entity) && typeof bot.entity.onGround === "boolean"
     ? bot.entity.onGround
     : null;
-  const supportKnown = endSupport !== null && endSupport.status === "observed";
+  const endSupportRead = observeEndSupport(bot, end, endedOnGround);
+  const endSupportPosition = endSupportRead.position;
+  const endSupport = endSupportRead.block;
+  const supportKnown = endSupportRead.supportKnown;
   const effectsKnown =
     end !== null &&
     progress !== null &&
     lateral !== null &&
     endedOnGround !== null &&
-    supportKnown;
+    endSupportRead.supportObserved;
   const withinLateral =
     lateral !== null && lateral <= MOVE_LATERAL_TOLERANCE;
   const reached =
@@ -1155,6 +1155,13 @@ export async function executeMoveStep(
     progress > requestedDistance + MOVE_OVERSHOOT_TOLERANCE
   ) {
     stopReason = "overshoot";
+  }
+  if (
+    stopReason === null &&
+    reached &&
+    (endedOnGround !== true || !supportKnown)
+  ) {
+    stopReason = "landing_unconfirmed";
   }
   const status = interrupted
     ? progress !== null && progress > 0.05
@@ -1276,15 +1283,26 @@ export async function executeMoveStep(
           })();
           return `; ${pieces.join(", ")}${edgeHint}${blockedHint}${cornerBlockerHint}`;
         })();
+  const receiptKnown = effectsKnown && release.releaseConfirmed;
+  const targetAchieved =
+    receiptKnown &&
+    stopReason === null &&
+    reached &&
+    endedOnGround === true &&
+    supportKnown;
   return Object.freeze({
     status,
     sdkOutcome: "returned",
-    observedOutcome: effectsKnown ? (reached ? "confirmed" : "not_observed") : "unknown",
+    observedOutcome: receiptKnown ? (targetAchieved ? "confirmed" : "not_observed") : "unknown",
     stopReason: stopReason ?? (release.releaseConfirmed ? null : "control_release_unconfirmed"),
     expectedEffects,
     observedEffects,
-    effectsKnown: effectsKnown && release.releaseConfirmed,
-    attribution: reached ? "exact_target_effect" : "observed_but_unattributed",
+    effectsKnown: receiptKnown,
+    attribution: targetAchieved
+      ? "exact_target_effect"
+      : receiptKnown
+        ? "observed_but_unattributed"
+        : "unknown",
     evidenceRefs: Object.freeze(evidenceRefs),
     controlState: release,
     ...(landed ? {} : { diagnostics: Object.freeze(["landing was not observed within 500ms"]) }),
@@ -1768,6 +1786,52 @@ function findHitboxSupport(
   half = PLAYER_HALF_WIDTH + 0.005
 ): MinecraftBlockPosition | null {
   return findMovementSurface(bot, { x, y: feetY, z }, feetY, feetY, false, half)?.position ?? null;
+}
+
+const RECESSED_SURFACE_SUPPORT_TOLERANCE = 0.13;
+
+/**
+ * Samples end-of-movement footing support and terrain observability.
+ * Distinguishes "no solid surface under hitbox while the footing column is
+ * observed" (e.g. airborne or a vanilla Y-first ledge-departure tick where
+ * `onGround` stays true for one tick after X/Z slides off a step) from
+ * genuinely unloaded terrain so observed ledge ticks never report unknown.
+ */
+function observeEndSupport(
+  bot: MinecraftActionBotView,
+  end: Point3D | null,
+  endedOnGround: boolean | null
+) {
+  if (end === null) {
+    return {
+      position: null as MinecraftBlockPosition | null,
+      block: null as ReturnType<typeof readBlock> | null,
+      supportKnown: false,
+      supportObserved: false,
+    };
+  }
+  const position =
+    findHitboxSupport(bot, end.x, end.y, end.z) ??
+    (endedOnGround === true
+      ? (findMovementSurface(
+          bot,
+          end,
+          end.y - RECESSED_SURFACE_SUPPORT_TOLERANCE,
+          end.y,
+          false,
+          PLAYER_HALF_WIDTH + 0.005
+        )?.position ?? null)
+      : null);
+  const block = position === null ? null : readBlock(bot, position);
+  const supportKnown = block !== null && block.status === "observed";
+  const feetCell = movementCell(end);
+  const supportObserved =
+    supportKnown ||
+    (endedOnGround !== null &&
+      readBlock(bot, { ...feetCell, y: Math.floor(end.y) - 1 }).status === "observed" &&
+      (end.y <= Math.floor(end.y) + MOVEMENT_EPSILON ||
+        readBlock(bot, feetCell).status === "observed"));
+  return { position, block, supportKnown, supportObserved };
 }
 
 /**
@@ -2840,35 +2904,16 @@ export async function executeWalkWaypoints(
   const travelled = end === null ? null : horizontalDistance(start, end);
   const entity = isRecord(bot.entity) ? bot.entity : null;
   const endedOnGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
-  const endSupport =
-    end === null
-      ? null
-      : (findHitboxSupport(bot, end.x, end.y, end.z) ??
-          (endedOnGround === true
-            ? (findMovementSurface(
-                bot,
-                end,
-                end.y - 0.13,
-                end.y,
-                false,
-                PLAYER_HALF_WIDTH + 0.005
-              )?.position ?? null)
-            : null));
-  const supportKnown = endSupport !== null;
-  const supportObserved =
-    supportKnown ||
-    (end !== null &&
-      endedOnGround === false &&
-      readBlock(bot, { ...movementCell(end), y: Math.floor(end.y) - 1 }).status ===
-        "observed");
+  const endSupportRead = observeEndSupport(bot, end, endedOnGround);
+  const supportKnown = endSupportRead.supportKnown;
+  const supportObserved = endSupportRead.supportObserved;
   const effectsKnown =
     end !== null && endedOnGround !== null && supportObserved;
   const allReached = targetIndex >= waypoints.length;
   if (
     stopReason === null &&
     allReached &&
-    !landed &&
-    endedOnGround !== true
+    (!landed || endedOnGround !== true || !supportKnown)
   ) {
     stopReason = "landing_unconfirmed";
   }
@@ -2878,7 +2923,7 @@ export async function executeWalkWaypoints(
       : "cancelled"
     : !effectsKnown
       ? "unknown"
-      : stopReason === null && allReached && endedOnGround === true
+      : stopReason === null && allReached && endedOnGround === true && supportKnown
         ? "completed"
         : (travelled ?? 0) > 0.05 || reached > 0
           ? "partial"
@@ -2918,6 +2963,7 @@ export async function executeWalkWaypoints(
     receiptKnown &&
     allReached &&
     endedOnGround === true &&
+    supportKnown &&
     stopReason === null;
   const blockedDetail =
     stopReason === "blocked" && targetIndex < waypoints.length

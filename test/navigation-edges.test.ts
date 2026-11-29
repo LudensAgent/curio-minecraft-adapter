@@ -5463,3 +5463,197 @@ test("INC-045: perched half-slab/stair start stepping onto a lower flat walk flo
     });
   }
 });
+
+test("INC-056: coordinator never swallows fatal or unresolved stops across main loop and centering paths", async (t) => {
+  const mainLoopCases = [
+    {
+      label: "action_unknown on multi-cell walk starting with sub-cell centering reports action_unknown with detail",
+      actionResult: Object.freeze({
+        ...receipt("unknown", "time_limit", "walk_waypoints", { reached: 2, total: 3 }),
+        effectsKnown: false,
+        summary: "walk_waypoints 2/3 reached; travelled=2.10; stop=time_limit",
+      }) as MinecraftActionResult,
+      expectStopReason: "action_unknown",
+      expectDetailContains: "walk_waypoints 2/3 reached; travelled=2.10; stop=time_limit",
+      expectUnresolvedLock: true,
+    },
+    {
+      label: "partial timeout with effectsKnown=false does not loop via canContinueWalk into unknown_recovery_required",
+      actionResult: Object.freeze({
+        ...receipt("partial", "timeout", "walk_waypoints", { reached: 2, total: 3 }),
+        effectsKnown: false,
+        summary: "walk_waypoints 2/3 reached; travelled=2.10; stop=timeout",
+      }) as MinecraftActionResult,
+      expectStopReason: "action_timeout",
+      expectDetailContains: "walk_waypoints 2/3 reached; travelled=2.10; stop=timeout",
+      expectUnresolvedLock: true,
+    },
+    {
+      label: "connection_lost on multi-cell walk starting with sub-cell centering stops immediately without retrying",
+      actionResult: Object.freeze({
+        ...receipt("cancelled", "connection_lost", "walk_waypoints", { reached: 0, total: 3 }),
+        effectsKnown: true,
+        summary: "walk_waypoints interrupted (connection_lost)",
+      }) as MinecraftActionResult,
+      expectStopReason: "connection_lost",
+      expectDetailContains: "walk_waypoints interrupted (connection_lost)",
+      expectUnresolvedLock: false,
+    },
+  ];
+  for (const row of mainLoopCases) {
+    await t.test(row.label, async () => {
+      const start = { x: 0.25, y: 64, z: 0.5 };
+      const target = { x: 3.5, y: 64, z: 0.5 };
+      const transitions: readonly MinecraftRouteTransition[] = [
+        transition("walk", start, { x: 0.5, y: 64, z: 0.5 }),
+        transition("walk", { x: 0.5, y: 64, z: 0.5 }, { x: 1.5, y: 64, z: 0.5 }),
+        transition("walk", { x: 1.5, y: 64, z: 0.5 }, { x: 2.5, y: 64, z: 0.5 }),
+      ];
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() => routeFrom(start, transitions, target));
+      const baseBody = createFakeBody({ position: start });
+      let calls = 0;
+      const body = {
+        ...baseBody,
+        actions: {
+          ...baseBody.actions,
+          walkWaypoints: async () => {
+            calls += 1;
+            baseBody.setPosition({ x: 2.5, y: 64, z: 0.5 });
+            return row.actionResult;
+          },
+        },
+      };
+      const nav = navigationFor(body, spatial);
+      const first = await nav.travelTo({
+        delegationId: `inc-056-main-${row.expectStopReason}`,
+        target: { kind: "feet", position: target },
+      });
+      assert.equal(calls, 1, "must not re-enter loop after fatal/unresolved action");
+      assert.equal(first.stopReason, row.expectStopReason, first.summary);
+      assert.match(first.summary, new RegExp(row.expectDetailContains.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      assert.equal(nav.readDiagnostics().unresolvedActionId !== null, row.expectUnresolvedLock);
+
+      if (row.expectUnresolvedLock) {
+        // Negative safety: a follow-up travelTo without reconciliation must still refuse with unknown_recovery_required.
+        const second = await nav.travelTo({
+          delegationId: `inc-056-followup-${row.expectStopReason}`,
+          target: { kind: "feet", position: target },
+        });
+        assert.equal(second.status, "BLOCKED");
+        assert.equal(second.stopReason, "unknown_recovery_required");
+        assert.equal(calls, 1, "follow-up travelTo must not dispatch while unresolved lock is held");
+      }
+    });
+  }
+
+  const centeringCases = [
+    {
+      label: "centerExec (off-center edge replan) propagates action_unknown with detail instead of looping to unknown_recovery_required",
+      path: "centerExec" as const,
+      centerResult: Object.freeze({
+        ...receipt("unknown", "time_limit", "walk_waypoints", { reached: 0, total: 1 }),
+        effectsKnown: false,
+        summary: "walk_waypoints centerExec unknown detail",
+      }) as MinecraftActionResult,
+      expectStopReason: "action_unknown",
+      expectDetailContains: "walk_waypoints centerExec unknown detail",
+    },
+    {
+      label: "centerExec (off-center edge replan) propagates connection_lost instead of retrying",
+      path: "centerExec" as const,
+      centerResult: Object.freeze({
+        ...receipt("cancelled", "connection_lost", "walk_waypoints", { reached: 0, total: 1 }),
+        effectsKnown: true,
+        summary: "walk_waypoints centerExec connection_lost",
+      }) as MinecraftActionResult,
+      expectStopReason: "connection_lost",
+      expectDetailContains: "walk_waypoints centerExec connection_lost",
+    },
+    {
+      label: "tryCenterInCurrentCell propagates action_unknown with detail instead of returning false to unknown_recovery_required",
+      path: "tryCenterInCurrentCell" as const,
+      centerResult: Object.freeze({
+        ...receipt("unknown", "time_limit", "walk_waypoints", { reached: 0, total: 1 }),
+        effectsKnown: false,
+        summary: "walk_waypoints tryCenter unknown detail",
+      }) as MinecraftActionResult,
+      expectStopReason: "action_unknown",
+      expectDetailContains: "walk_waypoints tryCenter unknown detail",
+    },
+    {
+      label: "tryCenterInCurrentCell propagates connection_lost instead of falling through to NO_PATH",
+      path: "tryCenterInCurrentCell" as const,
+      centerResult: Object.freeze({
+        ...receipt("cancelled", "connection_lost", "walk_waypoints", { reached: 0, total: 1 }),
+        effectsKnown: true,
+        summary: "walk_waypoints tryCenter connection_lost",
+      }) as MinecraftActionResult,
+      expectStopReason: "connection_lost",
+      expectDetailContains: "walk_waypoints tryCenter connection_lost",
+    },
+  ];
+  for (const row of centeringCases) {
+    await t.test(row.label, async () => {
+      const target = { x: 3.5, y: 64, z: 0.5 };
+      const start = row.path === "centerExec"
+        ? { x: 0.5, y: 64, z: 0.5 }
+        : { x: 0.25, y: 64, z: 0.5 };
+      const spatial = createScriptedSpatial();
+      if (row.path === "centerExec") {
+        const transitions: readonly MinecraftRouteTransition[] = [
+          transition("walk", start, { x: 1.5, y: 64, z: 0.5 }),
+          transition("walk", { x: 1.5, y: 64, z: 0.5 }, { x: 2.5, y: 64, z: 0.5 }),
+        ];
+        spatial.setSearch(() => routeFrom(start, transitions, target));
+      } else {
+        spatial.setSearch((req) => {
+          if (Math.abs(req.body.feet.x - 0.5) < 0.05) {
+            return routeFrom(req.body.feet, [transition("walk", req.body.feet, { x: 1.5, y: 64, z: 0.5 })], target);
+          }
+          return {
+            ...routeFrom(req.body.feet, [], target),
+            status: "NO_PATH_IN_MEMORY",
+            transitions: [],
+            prefix: null,
+          };
+        });
+        spatial.setVerify((req) =>
+          Math.abs(req.from.x - 0.25) < 0.05 && Math.abs(req.to.x - 0.5) > 0.05
+            ? openVerdict("BLOCKED")
+            : openVerdict("OPEN")
+        );
+      }
+      const baseBody = createFakeBody({ position: start });
+      let calls = 0;
+      const body = {
+        ...baseBody,
+        actions: {
+          ...baseBody.actions,
+          walkWaypoints: async () => {
+            calls += 1;
+            if (row.path === "centerExec" && calls === 1) {
+              // Land off-center on edge stop to enter canReplanOffCenterStop -> centerExec.
+              baseBody.setPosition({ x: 0.72, y: 64, z: 0.5 });
+              return Object.freeze({
+                ...receipt("partial", "edge", "walk_waypoints", { reached: 0, total: 2 }),
+                effectsKnown: true,
+                summary: "walk_waypoints 0/2 reached; stop=edge",
+              }) as MinecraftActionResult;
+            }
+            return row.centerResult;
+          },
+        },
+      };
+      const nav = navigationFor(body, spatial);
+      const res = await nav.travelTo({
+        delegationId: `inc-056-${row.path}-${row.expectStopReason}`,
+        target: { kind: "feet", position: target },
+      });
+      assert.equal(calls, row.path === "centerExec" ? 2 : 1, `${row.label}: unexpected dispatch count`);
+      assert.equal(res.stopReason, row.expectStopReason, res.summary);
+      assert.match(res.summary, new RegExp(row.expectDetailContains.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    });
+  }
+});
+

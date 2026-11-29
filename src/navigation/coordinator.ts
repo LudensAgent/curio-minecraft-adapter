@@ -1184,6 +1184,31 @@ export function createMinecraftNavigation(
     return recoveryResult(true, reconciled.resolution, recovery.actionId);
   }
 
+  function isNonRetriableSegmentStop(stopReason: string | null): boolean {
+    return (
+      stopReason === "action_unknown" ||
+      stopReason === "connection_lost" ||
+      stopReason === "environment_changed" ||
+      stopReason === "shutdown" ||
+      stopReason === "measure_unavailable"
+    );
+  }
+
+  function throwIfFatalCenteringStop(stopReason: string | null): void {
+    if (stopReason === "cancelled") {
+      throw new NavigationStop("cancelled", "cancelled");
+    }
+    if (stopReason === "timeout") {
+      throw new NavigationStop("timeout", "action_timeout");
+    }
+    if (isNonRetriableSegmentStop(stopReason)) {
+      throw new NavigationStop("blocked", stopReason!);
+    }
+    if (unresolved !== null) {
+      throw new NavigationStop("blocked", "unknown_recovery_required");
+    }
+  }
+
   function lockUnresolved(action: MinecraftActionResult): void {
     if (action.startedAt === null) return;
     const releaseUnconfirmed =
@@ -4704,6 +4729,7 @@ export function createMinecraftNavigation(
       );
       if (execution === null) continue;
       const canContinueWalk =
+        unresolved === null &&
         execution.stopReason === "timeout" &&
         plan.kind === "walk" &&
         execution.measure?.feet != null &&
@@ -4719,6 +4745,8 @@ export function createMinecraftNavigation(
           throw new NavigationStop("timeout", "action_timeout");
         }
         if (
+          unresolved === null &&
+          !isNonRetriableSegmentStop(execution.stopReason) &&
           (isSubCellCenteringWalk(firstTransition) || isSubCellCenteringDrop(firstTransition)) &&
           state.used.replans < state.limits.maxReplans
         ) {
@@ -4821,6 +4849,7 @@ export function createMinecraftNavigation(
               );
               if (!centerCheck.ok) continue;
               state.centeredCells.add(cellKey);
+              state.lastStopDetail = null;
               const centerExec = await executePlan(
                 state,
                 centerPlan,
@@ -4832,12 +4861,7 @@ export function createMinecraftNavigation(
               if (centerExec.measure !== null) {
                 state.lastMeasure = centerExec.measure;
               }
-              if (centerExec.stopReason === "cancelled") {
-                throw new NavigationStop("cancelled", "cancelled");
-              }
-              if (centerExec.stopReason === "timeout") {
-                throw new NavigationStop("timeout", "action_timeout");
-              }
+              throwIfFatalCenteringStop(centerExec.stopReason);
               break;
             }
           }
@@ -5256,6 +5280,7 @@ export function createMinecraftNavigation(
       }
       state.centeredCells.add(cellKey);
       discardRoute(state);
+      state.lastStopDetail = null;
       const execution = await executePlan(
         state,
         centerPlan,
@@ -5267,12 +5292,7 @@ export function createMinecraftNavigation(
       if (execution.measure !== null) {
         state.lastMeasure = execution.measure;
       }
-      if (execution.stopReason === "cancelled") {
-        throw new NavigationStop("cancelled", "cancelled");
-      }
-      if (execution.stopReason === "timeout") {
-        throw new NavigationStop("timeout", "action_timeout");
-      }
+      throwIfFatalCenteringStop(execution.stopReason);
       if (execution.stopReason === null) {
         state.diagnostics.push(
           `centered in cell (${cellX},${cellY},${cellZ}) from offset ${round2(offset)}`
