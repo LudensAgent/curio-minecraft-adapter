@@ -38,6 +38,7 @@ import {
   type MinecraftVec3,
 } from "./perception/snapshot.ts";
 import {
+  findDirectPathBarrier,
   isBlockVisuallyObserved,
   isEntityOccludedByTerrain,
   readMinecraftBlocks,
@@ -1323,6 +1324,19 @@ export function createMinecraftAdapter(
     }
     approachOcclusionChecks.set(fact.entityId, { poses, checkedAt: ts });
     if (!isEntityVisuallyUnoccluded(bot, entity, fact.position, selfPos)) return;
+    const barrier = findDirectPathBarrier(
+      (x, y, z) => readBlockNameAt(bot, x, y, z),
+      selfPos,
+      fact.position,
+      (x, y, z) => {
+        try {
+          const block = recordOrNull(bot.blockAt?.(new Vec3(x, y, z)));
+          return typeof block?.getProperties === "function" ? recordOrNull(block.getProperties()) : null;
+        } catch {
+          return null;
+        }
+      }
+    );
     approachOcclusionChecks.delete(fact.entityId);
     if (prev === undefined) {
       pruneBoundedMap(approachedEntities, ENTITY_APPROACH_TRACKER_MAX);
@@ -1336,6 +1350,7 @@ export function createMinecraftAdapter(
       entityType: fact.type,
       distance: fact.distance,
       position: fact.position,
+      ...(barrier === null ? {} : { barrier }),
     });
   }
 

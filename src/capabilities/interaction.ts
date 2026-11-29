@@ -643,6 +643,7 @@ export function observeEntities(
       entityId: Number(entity.entityId), name: entity.name ?? "unknown", type,
       position: entity.position, distance: entity.distance,
       ...(entity.item && { itemName: entity.item.name }),
+      ...(entity.barrier === undefined ? {} : { barrier: entity.barrier }),
     }];
   });
   const entities = matches.slice(0, limit);
@@ -657,7 +658,11 @@ export function observeEntities(
     const { x, y, z } = entity.position;
     const leashedTo = stringValue(snapshot, `entity.${entity.entityId}.leashed_to`);
     const leashTag = leashedTo === null ? "" : `(leashed_to=${leashedTo})`;
-    return `${label}#${entity.entityId}${leashTag} ${entity.distance.toFixed(1)}m @(${Math.floor(x)},${Math.floor(y)},${Math.floor(z)})`;
+    const barrier = entity.barrier;
+    const barrierTag = barrier === undefined
+      ? ""
+      : ` [behind=${barrier.label}@(${barrier.position.x},${barrier.position.y},${barrier.position.z})]`;
+    return `${label}#${entity.entityId}${leashTag} ${entity.distance.toFixed(1)}m @(${Math.floor(x)},${Math.floor(y)},${Math.floor(z)})${barrierTag}`;
   });
   if (entities.length > preview.length) preview.push(`+${entities.length - preview.length} more`);
   const summary = `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` +

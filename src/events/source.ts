@@ -20,6 +20,7 @@ import type {
   GameSignal,
 } from "@ludens/core/events";
 
+import type { MinecraftEntityPathBarrier } from "../perception/blocks.ts";
 import type { MinecraftVec3 } from "../perception/snapshot.ts";
 
 export const MINECRAFT_EVENT_TYPES = Object.freeze([
@@ -76,6 +77,7 @@ export type MinecraftEventFacts =
       readonly entityType: string | null;
       readonly distance: number;
       readonly position: MinecraftVec3;
+      readonly barrier?: MinecraftEntityPathBarrier;
     }
   | {
       readonly type: "entity.fuse";
@@ -218,6 +220,18 @@ function isEntityFact(value: unknown): value is MinecraftEntityFact {
   return isFiniteVec3(value.position);
 }
 
+function isEntityPathBarrier(value: unknown): value is MinecraftEntityPathBarrier {
+  if (!isRecord(value) || typeof value.block !== "string" || typeof value.label !== "string") return false;
+  const { position, open } = value;
+  return (
+    isFiniteVec3(position) &&
+    Number.isInteger(position.x) &&
+    Number.isInteger(position.y) &&
+    Number.isInteger(position.z) &&
+    (open === undefined || typeof open === "boolean")
+  );
+}
+
 function recordOf(value: unknown): Record<string, unknown> | null {
   return isRecord(value) ? value : null;
 }
@@ -249,7 +263,8 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         typeof value.distance === "number" &&
         Number.isFinite(value.distance) &&
         value.distance >= 0 &&
-        isFiniteVec3(value.position)
+        isFiniteVec3(value.position) &&
+        (value.barrier === undefined || isEntityPathBarrier(value.barrier))
       );
     case "entity.fuse":
       return (
@@ -521,8 +536,13 @@ function summaryOf(facts: MinecraftEventFacts): string {
     }
     case "entity.removed":
       return `${entityLabel(facts.entity)} is no longer tracked by the client`;
-    case "entity.approached":
-      return `${entityLabel(facts.entity)} (id=${facts.entityId}) approached within ${facts.distance.toFixed(1)} blocks`;
+    case "entity.approached": {
+      const summary = `${entityLabel(facts.entity)} (id=${facts.entityId}) approached within ${facts.distance.toFixed(1)} blocks`;
+      const { barrier } = facts;
+      if (barrier === undefined) return summary;
+      const { x, y, z } = barrier.position;
+      return `${summary} (behind ${barrier.label} at ${x},${y},${z})`;
+    }
     case "entity.fuse": {
       const who =
         facts.entityName !== null && facts.entityId !== null

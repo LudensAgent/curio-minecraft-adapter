@@ -14,6 +14,7 @@
 import { Vec3 } from "vec3";
 
 import {
+  findDirectPathBarrier,
   formatBlockLabelWithState,
   hasStateLabelAnnotation,
   isBlockVisuallyObserved,
@@ -21,6 +22,7 @@ import {
   isOpaqueOcclusionBlock,
   isTallBarrierBlock,
   readOpenBlockState,
+  type MinecraftEntityPathBarrier,
 } from "./blocks.ts";
 import { formatLeashHolderTarget } from "./leash.ts";
 
@@ -1763,7 +1765,8 @@ function collectEntities(
 function entityObservations(
   sample: EntitySample,
   observedAt: number,
-  leashedTo: string | null
+  leashedTo: string | null,
+  barrier: MinecraftEntityPathBarrier | null
 ): readonly MinecraftObservation[] {
   const keyPrefix = `entity.${sample.id}`;
   const subject: MinecraftObservationSubject = { kind: "entity", entityId: String(sample.id) };
@@ -1827,6 +1830,16 @@ function entityObservations(
       origin: leashedTo === "self" ? "touch_or_interaction" : "current_view",
       method: "protocol.attach_entity",
       value: { type: "string", value: leashedTo },
+    }, observedAt));
+  }
+  if (barrier !== null) {
+    observations.push(observation({
+      key: `${keyPrefix}.barrier`,
+      subject,
+      propertyName: "entity.barrier",
+      origin: "local_sensor",
+      method: "bot.blockAt",
+      value: { type: "json", schemaId: "minecraft.entity_barrier.v1", value: barrier },
     }, observedAt));
   }
   const category = sample.entity.kind;
@@ -2802,18 +2815,29 @@ export function captureMinecraftSnapshot(
           });
         })()
       : entities.samples;
+  const MAX_NEARBY_SUMMARY = 6;
+  const sampledEntities = samples.slice(0, Math.max(maxEntities, MAX_NEARBY_SUMMARY));
+  const barriers = new Map<number, MinecraftEntityPathBarrier>();
+  if (position !== null && snapshotBlockCache !== undefined) {
+    const { readName, readRaw } = snapshotBlockCache;
+    const readProperties = (x: number, y: number, z: number) => readBlockPropsSafe(readRaw(x, y, z));
+    for (const sample of sampledEntities) {
+      if (sample.distance > 16 || sample.id === vehicleId) continue;
+      const barrier = findDirectPathBarrier(readName, position, sample.position, readProperties);
+      if (barrier !== null) barriers.set(sample.id, barrier);
+    }
+  }
   let observedEntities = 0;
   let remainingEntityBudget = entityBudget;
-  for (const sample of samples.slice(0, maxEntities)) {
-    const facts = entityObservations(sample, observedAt, leashedToOf(sample.id));
+  for (const sample of sampledEntities.slice(0, maxEntities)) {
+    const facts = entityObservations(sample, observedAt, leashedToOf(sample.id), barriers.get(sample.id) ?? null);
     if (facts.length > remainingEntityBudget) break;
     observations.push(...facts);
     remainingEntityBudget -= facts.length;
     observedEntities++;
   }
   if (isRecord(bot.entities)) {
-    const MAX_NEARBY_SUMMARY = 6;
-    const nearbyParts = samples.slice(0, MAX_NEARBY_SUMMARY).map((sample) => {
+    const nearbyParts = sampledEntities.slice(0, MAX_NEARBY_SUMMARY).map((sample) => {
       const dropped = droppedItemOf(sample.entity);
       const baseLabel =
         dropped !== null
@@ -2829,7 +2853,11 @@ export function captureMinecraftSnapshot(
         position === null ? "" : relativeBearingTag(position, sample.position);
       const leashedTo = leashedToOf(sample.id);
       const leashTag = leashedTo === null ? "" : `(leashed_to=${leashedTo})`;
-      return `${label} id=${sample.id}${leashTag} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+      const barrier = barriers.get(sample.id);
+      const barrierTag = barrier === undefined
+        ? ""
+        : ` [behind=${barrier.label}@(${barrier.position.x},${barrier.position.y},${barrier.position.z})]`;
+      return `${label} id=${sample.id}${leashTag} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m${rel.length > 0 ? ` ${rel}` : ""}${barrierTag}`;
     });
     const nearbyText =
       nearbyParts.length === 0

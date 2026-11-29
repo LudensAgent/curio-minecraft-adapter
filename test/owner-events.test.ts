@@ -838,6 +838,97 @@ test("entity.approached emits for visible close-range mobs, suppresses occluded 
   await closing;
 });
 
+test("entity.approached reports barrier evidence for visible cows", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  t.after(async () => {
+    const closing = adapter.shutdown();
+    bot.emit("end");
+    await closing;
+  });
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const fencePosition = { x: 97, y: 67, z: -251 };
+  const cases = [
+    {
+      id: 42, block: { name: "acacia_fence" },
+      barrier: { block: "acacia_fence", label: "acacia_fence", position: fencePosition },
+      suffix: " (behind acacia_fence at 97,67,-251)",
+    },
+    {
+      id: 43, block: { name: "acacia_fence_gate", getProperties: () => ({ open: false }) },
+      barrier: { block: "acacia_fence_gate", label: "acacia_fence_gate(closed)", position: fencePosition, open: false },
+      suffix: " (behind acacia_fence_gate(closed) at 97,67,-251)",
+    },
+    { id: 44, block: { name: "acacia_fence_gate", getProperties: () => ({ open: true }) }, suffix: "" },
+    { id: 45, block: { name: "air" }, suffix: "" },
+    {
+      id: 46, block: { name: "acacia_fence_gate", getProperties: () => { throw new Error("unreadable state"); } },
+      barrier: { block: "acacia_fence_gate", label: "acacia_fence_gate", position: fencePosition },
+      suffix: " (behind acacia_fence_gate at 97,67,-251)",
+    },
+  ];
+  for (const { id, block, barrier, suffix } of cases) {
+    Object.assign(bot, {
+      entity: { id: 1, position: { x: 98.5, y: 67, z: -250.3 } },
+      blockAt: ({ x, y, z }: { x: number; y: number; z: number }) =>
+        x === 97 && y === 67 && z === -251 ? block : { name: "air" },
+    });
+    bot.emit("entityMoved", {
+      id, name: "cow", type: "animal", height: 1.4, position: { x: 96.5, y: 67, z: -250.4 },
+    });
+    const raw = source.events.at(-1);
+    assert.ok(raw?.facts.type === "entity.approached", String(id));
+    assert.equal(raw.facts.entityId, String(id));
+    assert.equal(Object.hasOwn(raw.facts, "barrier"), barrier !== undefined, String(id));
+    assert.deepEqual(raw.facts.barrier, barrier, String(id));
+    const signal = normalizer.normalize(raw);
+    assert.ok(signal && !Array.isArray(signal), String(id));
+    assert.deepEqual(signal.payload, raw.facts, String(id));
+    assert.equal(signal.summary, `cow (id=${id}) approached within 2.0 blocks${suffix}`, String(id));
+  }
+});
+
+test("event source validation rejects a malformed entity.approached barrier", () => {
+  const adapter = createAdapter(createTransport());
+  const normalizer = adapter.createEventNormalizer("session-1");
+  const position = { x: 96.5, y: 67, z: -250.4 };
+  const raw = {
+    sourceId: adapter.eventSource.id,
+    sourceEpoch: "test-epoch",
+    sourceEventId: "test-approach",
+    sequence: 1,
+    receivedAt: NOW,
+    facts: {
+      type: "entity.approached",
+      entity: { entityId: "42", name: "cow", type: "animal", position, distance: 2 },
+      entityId: "42",
+      entityName: "cow",
+      entityType: "animal",
+      distance: 2,
+      position,
+    },
+  } satisfies MinecraftRawEvent;
+  assert.ok(normalizer.normalize(raw));
+  const fence = { block: "acacia_fence", label: "acacia_fence", position: { x: 97, y: 67, z: -251 } };
+  for (const [label, barrier] of [
+    ["non-string block", { ...fence, block: 42 }],
+    ["non-string label", { ...fence, label: null }],
+    ["null", null],
+    ["array", []],
+    ["missing position", { block: "acacia_fence", label: "acacia_fence" }],
+    ["fractional x", { ...fence, position: { ...fence.position, x: 97.5 } }],
+    ["fractional y", { ...fence, position: { ...fence.position, y: 67.5 } }],
+    ["fractional z", { ...fence, position: { ...fence.position, z: -251.5 } }],
+    ["non-boolean open", { ...fence, open: "false" }],
+  ] as const) {
+    assert.equal(normalizer.normalize({ ...raw, facts: { ...raw.facts, barrier } }), null, label);
+  }
+});
+
 test("entity.fuse emits on visible creeper swelling and audible entity.creeper.primed sound with deduplication", async () => {
   let clockMs = NOW;
   const transport = createTransport();

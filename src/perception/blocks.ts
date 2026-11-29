@@ -17,6 +17,13 @@ import type {
 
 export const MAX_BLOCK_READS = 32;
 
+export interface MinecraftEntityPathBarrier {
+  readonly block: string;
+  readonly label: string;
+  readonly position: MinecraftBlockPosition;
+  readonly open?: boolean;
+}
+
 const NON_OPAQUE_OCCLUSION_BLOCKS: ReadonlySet<string> = new Set([
   "air",
   "cave_air",
@@ -263,6 +270,95 @@ export function hasStateLabelAnnotation(name: string): boolean {
     name.endsWith("_slab") ||
     name.endsWith("_stairs")
   );
+}
+
+/** Samples walk barriers along a bounded feet-level segment through loaded cells. */
+export function findDirectPathBarrier(
+  readName: (x: number, y: number, z: number) => string | null,
+  fromFeet: { readonly x: number; readonly y: number; readonly z: number },
+  toFeet: { readonly x: number; readonly y: number; readonly z: number },
+  readProperties?: (x: number, y: number, z: number) => BlockProperties | null,
+  maxDistance = 16
+): MinecraftEntityPathBarrier | null {
+  const dx = toFeet.x - fromFeet.x;
+  const dy = toFeet.y - fromFeet.y;
+  const dz = toFeet.z - fromFeet.z;
+  const distance = Math.hypot(dx, dy, dz);
+  if (!Number.isFinite(distance) || distance > maxDistance) return null;
+
+  const barrierAt = (x: number, y: number, z: number, start: boolean): MinecraftEntityPathBarrier | null => {
+    const block = readName(x, y, z);
+    if (block === null) return null;
+    if (block.endsWith("_fence_gate") || block.endsWith("_door")) {
+      const props = readProperties?.(x, y, z);
+      const open = readOpenBlockState(props);
+      if (open === true || (start && open !== false)) return null;
+      return {
+        block,
+        label: formatBlockLabelWithState(block, props),
+        position: { x, y, z },
+        ...(open === null ? {} : { open }),
+      };
+    }
+    if (start) return null;
+    if (
+      isTallBarrierBlock(block) ||
+      block === "glass" ||
+      block === "tinted_glass" ||
+      block === "glass_pane" ||
+      block.endsWith("_glass") ||
+      block.endsWith("_glass_pane") ||
+      block === "iron_bars"
+    ) {
+      return { block, label: block, position: { x, y, z } };
+    }
+    if (isOpaqueOcclusionBlock(block, readProperties && (() => readProperties(x, y, z)))) {
+      const above = readName(x, y + 1, z);
+      if (above !== null && isOpaqueOcclusionBlock(above, readProperties && (() => readProperties(x, y + 1, z)))) {
+        return { block, label: block, position: { x, y, z } };
+      }
+    }
+    return null;
+  };
+
+  const fromY = fromFeet.y + 0.5;
+  let x = Math.floor(fromFeet.x);
+  let y = Math.floor(fromY);
+  let z = Math.floor(fromFeet.z);
+  const targetX = Math.floor(toFeet.x);
+  const targetY = Math.floor(toFeet.y + 0.5);
+  const targetZ = Math.floor(toFeet.z);
+  const stepX = Math.sign(dx);
+  const stepY = Math.sign(dy);
+  const stepZ = Math.sign(dz);
+  const tDeltaX = Math.abs(1 / dx);
+  const tDeltaY = Math.abs(1 / dy);
+  const tDeltaZ = Math.abs(1 / dz);
+  let tMaxX = x === targetX ? Infinity : (x + (stepX > 0 ? 1 : 0) - fromFeet.x) / dx;
+  let tMaxY = y === targetY ? Infinity : (y + (stepY > 0 ? 1 : 0) - fromY) / dy;
+  let tMaxZ = z === targetZ ? Infinity : (z + (stepZ > 0 ? 1 : 0) - fromFeet.z) / dz;
+
+  for (let steps = 0; steps < 32; steps += 1) {
+    const barrier = barrierAt(x, y, z, steps === 0);
+    if (barrier !== null) return barrier;
+    if (x === targetX && y === targetY && z === targetZ) break;
+
+    // Advance tied axes together so a corner touch does not sample a side cell.
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    if (tMaxX === nextT) {
+      x += stepX;
+      tMaxX = x === targetX ? Infinity : tMaxX + tDeltaX;
+    }
+    if (tMaxY === nextT) {
+      y += stepY;
+      tMaxY = y === targetY ? Infinity : tMaxY + tDeltaY;
+    }
+    if (tMaxZ === nextT) {
+      z += stepZ;
+      tMaxZ = z === targetZ ? Infinity : tMaxZ + tDeltaZ;
+    }
+  }
+  return null;
 }
 
 function rayClearToBlock(

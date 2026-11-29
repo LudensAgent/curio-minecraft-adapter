@@ -7,7 +7,7 @@
  */
 
 import type { MinecraftObservation, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
-import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
+import type { MinecraftBlockReadFact, MinecraftEntityPathBarrier } from "../perception/blocks.ts";
 import type { MinecraftCapabilityVec3, MinecraftPortalKind, MinecraftVehicleFact } from "./types.ts";
 import { finiteVec3 } from "./common.ts";
 
@@ -358,6 +358,7 @@ export interface MinecraftEntityView {
   readonly distance: number | null;
   readonly observedAt: number;
   readonly item: { readonly name: string; readonly count: number } | null;
+  readonly barrier?: MinecraftEntityPathBarrier;
 }
 
 export function entityViews(
@@ -373,6 +374,7 @@ export function entityViews(
       distance: number | null;
       observedAt: number;
       item: { name: string; count: number } | null;
+      barrier?: MinecraftEntityPathBarrier;
     }
   >();
   for (const observation of snapshot.observations) {
@@ -402,6 +404,19 @@ export function entityViews(
         const record = raw as Record<string, unknown>;
         if (typeof record.name === "string" && typeof record.count === "number") {
           entry.item = { name: record.name, count: record.count };
+        }
+      }
+    }
+    if (field === "barrier" && observation.value?.type === "json" &&
+        observation.value.schemaId === "minecraft.entity_barrier.v1") {
+      const raw = observation.value.value;
+      if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+        const { block, label, position: rawPosition, open } = raw as Record<string, unknown>;
+        const position = finiteVec3(rawPosition);
+        if (typeof block === "string" && typeof label === "string" && position !== null &&
+            Number.isInteger(position.x) && Number.isInteger(position.y) && Number.isInteger(position.z) &&
+            (open === undefined || typeof open === "boolean")) {
+          entry.barrier = { block, label, position, ...(open === undefined ? {} : { open }) };
         }
       }
     }

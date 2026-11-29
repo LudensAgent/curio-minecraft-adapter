@@ -31,7 +31,7 @@ import type {
   SpatialFactsContext,
   SpatialScope,
 } from "@ludens/cognitive-resources/spatial/contracts";
-import type { MinecraftBlockReadResult } from "../perception/blocks.ts";
+import type { MinecraftBlockReadResult, MinecraftEntityPathBarrier } from "../perception/blocks.ts";
 import type {
   MinecraftBlockPosition,
   MinecraftObservationSnapshot,
@@ -1001,6 +1001,7 @@ export interface MinecraftObserveEntitiesResult extends MinecraftCapabilityResul
     readonly position: MinecraftCapabilityVec3;
     readonly distance: number;
     readonly itemName?: string;
+    readonly barrier?: MinecraftEntityPathBarrier;
   }[];
 }
 
