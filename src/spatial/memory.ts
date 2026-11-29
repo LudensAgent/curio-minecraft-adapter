@@ -30,7 +30,7 @@ import {
 import { spatialScopeKey } from "@ludens/cognitive-resources/spatial/contracts";
 import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts";
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { assertSpatialBinding } from "@ludens/cognitive-resources/spatial/contracts";
+import { assertSpatialBinding, SPATIAL_ANCHOR_SEARCH_RESULT_KEYS } from "@ludens/cognitive-resources/spatial/contracts";
 import type {
   SpatialAnchorFact,
   SpatialAnchorOrigin,
@@ -52,12 +52,18 @@ import type {
   SpatialValidateRefsResult,
   SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial/contracts";
+import { countAnchorLabels, type MinecraftSpatialAnchorCount } from "./anchor-counts.ts";
 
 export type {
   SpatialAnchorFact,
   SpatialAnchorSearchQuery,
   SpatialAnchorSearchResult,
 } from "@ludens/cognitive-resources/spatial/contracts";
+
+export interface MinecraftSpatialAnchorSearchResult extends SpatialAnchorSearchResult {
+  readonly totalMatched?: number;
+  readonly labelCounts?: readonly MinecraftSpatialAnchorCount[];
+}
 
 export interface MinecraftSpatialMemorySummary {
   readonly initialized: boolean;
@@ -225,7 +231,7 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   searchAnchors(
     query: SpatialAnchorSearchQuery,
     context: SpatialFactsContext
-  ): Promise<SpatialAnchorSearchResult>;
+  ): Promise<MinecraftSpatialAnchorSearchResult>;
 }
 
 /** Package-internal readback for a cell's vision evidence (verification/diagnostics). */
@@ -416,6 +422,27 @@ function* factPages<T>(readPage: (after: string | undefined) => FactPage<T>) {
     yield* page.items;
     after = page.nextAfter;
   } while (after !== undefined);
+}
+
+function anchorSearchResult(
+  anchors: SpatialAnchorFact[],
+  totalMatched: number,
+  labelCounts: MinecraftSpatialAnchorCount[],
+): MinecraftSpatialAnchorSearchResult {
+  const result = {
+    anchors: Object.freeze(anchors),
+    truncated: totalMatched > anchors.length,
+    diagnostics: EMPTY_DIAGNOSTICS,
+    totalMatched,
+    labelCounts: Object.freeze(labelCounts.map((entry) => Object.freeze(entry))),
+  };
+  // Older L5 bridges reject enumerable keys outside their frozen contract.
+  for (const key of ["totalMatched", "labelCounts"] as const) {
+    if (!SPATIAL_ANCHOR_SEARCH_RESULT_KEYS.some((supported: string) => supported === key)) {
+      Object.defineProperty(result, key, { enumerable: false });
+    }
+  }
+  return Object.freeze(result);
 }
 
 function containerBlockName(container: ContainerAnchorFact): string | undefined {
@@ -1438,7 +1465,7 @@ export function createMinecraftSpatialMemory(
         trackedPlaceCells.set(`${place.dim}:${coordinateKey(place.location.pos)}`, place);
       }
     }
-    for (const resource of active.facts.resources({ includeGone: false, limit: 500 }).items) {
+    for (const resource of factPages((after) => active.facts.resources({ after, includeGone: false, limit: 500 }))) {
       const { x, y, z } = resource.sourceCell;
       trackedResourceCells.set(`${resource.dim}:${x},${y},${z}`, resource.id);
     }
@@ -2711,12 +2738,13 @@ export function createMinecraftSpatialMemory(
         staleRestoredEvidence: resolved.staleRestoredEvidence,
       });
     }
-    const persistence = session.getPersistenceState();
-    const residentSections = session.voxel.residentSize().sections;
+    const active = session;
+    const persistence = active.getPersistenceState();
+    const residentSections = active.voxel.residentSize().sections;
     const restoredVoxelBaseline = persistence.voxelBaselineCheckpointId !== null;
-    const places = readPlaceAnchors(session, dim);
-    const containers = session.facts.containers({ dim, includeGone: false, limit: 500 }).items;
-    const resources = session.facts.resources({ dim, includeGone: false, limit: 500 }).items;
+    const places = readPlaceAnchors(active, dim);
+    const containers = [...factPages((after) => active.facts.containers({ dim, after, includeGone: false, limit: 500 }))];
+    const resources = [...factPages((after) => active.facts.resources({ dim, after, includeGone: false, limit: 500 }))];
     const hasRestoredFacts =
       places.some((item) => item.stale) ||
       containers.some((item) => item.source.sessionId !== sessionId) ||
@@ -2880,15 +2908,11 @@ export function createMinecraftSpatialMemory(
     async searchAnchors(
       query: SpatialAnchorSearchQuery,
       context: SpatialFactsContext
-    ): Promise<SpatialAnchorSearchResult> {
+    ): Promise<MinecraftSpatialAnchorSearchResult> {
       assertContextMatches(query.scope, context);
       context.signal?.throwIfAborted();
       if (lifecycle !== "open" || session === null) {
-        return Object.freeze({
-          anchors: Object.freeze([]),
-          truncated: false,
-          diagnostics: EMPTY_DIAGNOSTICS,
-        });
+        return anchorSearchResult([], 0, []);
       }
       const activeSession = session;
       const dim = query.scope.spaceId;
@@ -2918,11 +2942,12 @@ export function createMinecraftSpatialMemory(
           readonly priority: number;
         }> = [];
         const containerPosKeys = new Set<string>();
-        for (const container of activeSession.facts.containers({
+        for (const container of factPages((after) => activeSession.facts.containers({
           dim,
+          after,
           includeGone: false,
           limit: 500,
-        }).items) {
+        }))) {
           const label = containerBlockName(container) ?? "container";
           const origin = container.hostData?.placedByAgent === true ? "self_placed" : "observed";
           containerPosKeys.add(`${container.pos.x},${container.pos.y},${container.pos.z}`);
@@ -2971,11 +2996,12 @@ export function createMinecraftSpatialMemory(
             priority: 0,
           });
         }
-        for (const resource of activeSession.facts.resources({
+        for (const resource of factPages((after) => activeSession.facts.resources({
           dim,
+          after,
           includeGone: false,
           limit: 500,
-        }).items) {
+        }))) {
           if (filterByTokens && !matchesTokens(resource.label, "resource", "observed")) continue;
           const { x, y, z } = resource.sourceCell;
           list.push({
@@ -3059,12 +3085,13 @@ export function createMinecraftSpatialMemory(
         }
         return right.fact.observedAt - left.fact.observedAt;
       });
-      const truncated = candidates.length > limit;
-      return Object.freeze({
-        anchors: Object.freeze(candidates.slice(0, limit).map((entry) => entry.fact)),
-        truncated,
-        diagnostics: EMPTY_DIAGNOSTICS,
-      });
+      const totalMatched = candidates.length;
+      const labelCounts = countAnchorLabels(candidates.map(({ fact }) => fact)).slice(0, 16);
+      return anchorSearchResult(
+        candidates.slice(0, limit).map(({ fact }) => fact),
+        totalMatched,
+        labelCounts,
+      );
     },
   };
   visionSeams.set(memory, {

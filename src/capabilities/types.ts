@@ -20,8 +20,8 @@ import type {
   MinecraftFootprintSurfaceState,
 } from "../spatial/footprints.ts";
 import type {
+  MinecraftSpatialAnchorSearchResult,
   SpatialAnchorSearchQuery,
-  SpatialAnchorSearchResult,
 } from "../spatial/memory.ts";
 import type {
   MinecraftRouteSearchRequest,
@@ -154,7 +154,7 @@ export interface MinecraftCapabilitySpatialPort {
   searchAnchors?(
     query: SpatialAnchorSearchQuery,
     context: SpatialFactsContext
-  ): Promise<SpatialAnchorSearchResult>;
+  ): Promise<MinecraftSpatialAnchorSearchResult>;
   searchRouteCandidate?(
     request: MinecraftRouteSearchRequest
   ): Promise<MinecraftRouteSearchResult>;

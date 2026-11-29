@@ -93,6 +93,71 @@ test("spatial.query reports bed origin in its anchors, summary and declared Base
   validateDataValue(contract.output, output, "spatial.query output");
   assert.ok(output !== null && typeof output === "object" && "anchors" in output);
   assert.deepEqual(output.anchors, result.anchors);
+  assert.ok("summary" in output && typeof output.summary === "string");
+  assert.match(output.summary, /2 matched.*counts: red_bed=1, white_bed=1/);
+});
+
+test("spatial.query counts distant anchors and qualifies distance-filtered counts", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64.5, z: 0.5 },
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+  });
+  const capability = createMinecraftCapabilities({ body, spatial: memory, worldGeneration: GENERATION });
+  const logs = Array.from({ length: 65 }, (_, i) =>
+    blockObservation({ x: i + 1, y: 64, z: 0 }, "oak_log")
+  );
+  const portal = Array.from({ length: 12 }, (_, i) =>
+    blockObservation({ x: 194, y: 64, z: i }, "obsidian")
+  );
+  const chest = blockObservation({ x: 195, y: 64, z: 0 }, "chest");
+  assert.equal((await memory.ingestSnapshot(snapshotOf([...logs, ...portal, chest]))).accepted, 78);
+
+  const inputs = { query: "observed", limit: 3 } as const;
+  const all = await capability.querySpatial(inputs);
+  assert.equal(all.anchors.length, 3);
+  assert.equal(all.truncated, true);
+  assert.match(all.summary, /78 matched.*counts: oak_log=65, obsidian=12, chest=1/);
+
+  const resources = await capability.querySpatial({ ...inputs, category: "resource" });
+  assert.match(resources.summary, /77 matched.*counts: oak_log=65, obsidian=12$/);
+
+  const containers = await capability.querySpatial({ ...inputs, category: "container" });
+  assert.equal(containers.anchors.length, 0);
+  assert.equal(containers.truncated, true);
+  assert.match(containers.summary, /1 matched.*counts: chest=1$/);
+
+  const bounded = await capability.querySpatial({ ...inputs, category: "resource", maxDistance: 4 });
+  assert.equal(bounded.anchors.length, 3);
+  assert.equal(bounded.truncated, true);
+  assert.match(bounded.summary, /at least 4 matched.*counts: oak_log>=4$/);
+
+  const legacy = createMinecraftCapabilities({
+    body,
+    worldGeneration: GENERATION,
+    spatial: {
+      ...memory,
+      async searchAnchors(query, context) {
+        const { anchors, truncated, diagnostics } = await memory.searchAnchors(query, context);
+        return { anchors, truncated, diagnostics };
+      },
+    },
+  });
+  const fallback = await legacy.querySpatial(inputs);
+  assert.equal(fallback.truncated, true);
+  assert.match(fallback.summary, /at least 64 matched.*counts: oak_log>=64$/);
+
+  const extraOres = Array.from({ length: 15 }, (_, i) =>
+    blockObservation({ x: 200 + i, y: 64, z: 0 }, `a${String(i).padStart(2, "0")}_ore`)
+  );
+  await memory.ingestSnapshot(snapshotOf([
+    ...extraOres,
+    blockObservation({ x: -1, y: 64, z: 0 }, "z_ore"),
+  ]));
+  const partial = await capability.querySpatial({ ...inputs, category: "resource" });
+  assert.match(partial.summary, /at least 92 matched.*counts: oak_log=65, obsidian=12, a00_ore=1/);
 });
 
 test("drop facts carry identity, position, time and current existence only", () => {

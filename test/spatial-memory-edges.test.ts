@@ -7,7 +7,8 @@ import type {
   SpatialScope,
 } from "@ludens/cognitive-resources/spatial/contracts";
 
-import { MinecraftSpatialError } from "../src/spatial/index.ts";
+import { countAnchorLabels } from "../src/spatial/anchor-counts.ts";
+import { createMinecraftSpatialMemory, MinecraftSpatialError } from "../src/spatial/index.ts";
 import { readSpatialVisionCell } from "../src/spatial/memory.ts";
 import {
   actionResult,
@@ -20,6 +21,78 @@ import {
 } from "./fixtures/spatial-fixtures.ts";
 
 const BASE_TIME = 1_700_000_000_000;
+
+test("anchor label counts break equal count and label ties by category", () => {
+  const counts = countAnchorLabels([
+    { category: "station", label: "furnace" },
+    { category: "container", label: "furnace" },
+  ]);
+  assert.deepEqual(counts, [
+    { category: "container", label: "furnace", count: 1 },
+    { category: "station", label: "furnace", count: 1 },
+  ]);
+});
+
+test("spatial memory searches and revokes anchors beyond the first fact page", async (t) => {
+  const { memory, config, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+
+  const logs = Array.from({ length: 501 }, (_, i) =>
+    blockObservation({ x: -1 - (i % 16), y: 64, z: -1 - Math.floor(i / 16) }, "oak_log")
+  );
+  const portal = Array.from({ length: 12 }, (_, i) =>
+    blockObservation({ x: 194, y: 63 + (i % 4), z: -542 + Math.floor(i / 4) }, "obsidian")
+  );
+  const chests = logs.map(({ subject }) => {
+    assert.equal(subject.kind, "block");
+    return blockObservation({ ...subject.position, y: 65 }, "chest");
+  });
+  const barrel = blockObservation({ x: 194, y: 64, z: -538 }, "barrel");
+  assert.equal((await memory.ingestSnapshot(snapshotOf([...logs, ...portal, ...chests, barrel]))).accepted, 1015);
+
+  const context = contextFor(memory);
+  const lookup = { scope: context.spatialScope, query: "obsidian", limit: 6 };
+  const result = await memory.searchAnchors(lookup, context);
+  const { anchors, truncated, totalMatched, labelCounts } = result;
+  assert.equal(anchors.length, 6);
+  assert.ok(anchors.every(({ category, label }) => category === "resource" && label === "obsidian"));
+  assert.equal(truncated, true);
+  assert.equal(totalMatched, 12);
+  assert.deepEqual(labelCounts, [{ category: "resource", label: "obsidian", count: 12 }]);
+  assert.ok(Object.isFrozen(result) && Object.isFrozen(labelCounts) && Object.isFrozen(labelCounts?.[0]));
+
+  const barrelSearch = await memory.searchAnchors({ scope: context.spatialScope, query: "barrel" }, context);
+  assert.deepEqual(barrelSearch.anchors.map(({ category, label }) => ({ category, label })), [
+    { category: "container", label: "barrel" },
+  ]);
+  const summary = memory.readSummary("overworld");
+  assert.equal(summary.resources, 513);
+  assert.equal(summary.containers, 502);
+  assert.equal((await memory.checkpoint()).factsCommitted, true);
+  assert.equal((await memory.close()).completed, true);
+
+  const reopened = createMinecraftSpatialMemory({ ...config, sessionId: "pagination-reopen" });
+  try {
+    await reopened.initialize();
+    assert.equal(reopened.readSummary("overworld").hasRestoredFacts, true);
+    const later = BASE_TIME + 20;
+    const report = await reopened.ingestSnapshot(snapshotOf([
+      blockObservation({ x: 194, y: 63, z: -542 }, "air", { observedAt: later }),
+    ], { capturedAt: later }));
+    assert.equal(report.accepted, 1);
+    const restoredContext = contextFor(reopened);
+    const restored = await reopened.searchAnchors(
+      { ...lookup, scope: restoredContext.spatialScope, limit: 12 },
+      restoredContext,
+    );
+    assert.equal(restored.anchors.length, 11);
+    assert.equal(restored.truncated, false);
+    assert.equal(reopened.readSummary("overworld").resources, 512);
+  } finally {
+    await reopened.close();
+  }
+});
 
 function query(scope: SpatialScope): SpatialReadWindowQuery {
   return {

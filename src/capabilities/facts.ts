@@ -48,6 +48,11 @@ import {
 import type { MinecraftCapabilityDependencies } from "./types.ts";
 import { isRememberedContainerStillPresent } from "../inventory/ledger.ts";
 import {
+  compareAnchorLabelCounts,
+  countAnchorLabels,
+  type MinecraftSpatialAnchorCount,
+} from "../spatial/anchor-counts.ts";
+import {
   queryDeepestFootprints,
   queryFarthestFootprints,
   type MinecraftFootprintDirection,
@@ -1180,6 +1185,37 @@ export async function querySpatial(
     }
 
     const truncated = raw.truncated || filtered.length > limit;
+    let totalMatched = filtered.length;
+    let totalIsExact = !raw.truncated;
+    let labelCounts: readonly MinecraftSpatialAnchorCount[] = countAnchorLabels(filtered);
+    const backendTotal = raw.totalMatched;
+    const globalCounts = raw.labelCounts;
+    const hasGlobalCounts = raw.truncated && maxDistance === null && backendTotal !== undefined && globalCounts !== undefined;
+    if (hasGlobalCounts) {
+      if (category === "all") {
+        totalMatched = backendTotal;
+        totalIsExact = true;
+        labelCounts = globalCounts;
+      } else {
+        const categoryCounts = globalCounts.filter((entry) => entry.category === category);
+        const countedLabels = new Set(categoryCounts.map(({ label }) => label));
+        // The global top 16 can omit labels from this category. Include any
+        // additional labels seen in the preview without counting them twice.
+        labelCounts = [
+          ...categoryCounts,
+          ...labelCounts.filter(({ label }) => !countedLabels.has(label)),
+        ].sort(compareAnchorLabelCounts);
+        totalMatched = labelCounts.reduce((total, entry) => total + entry.count, 0);
+        totalIsExact = globalCounts.reduce((total, entry) => total + entry.count, 0) === backendTotal;
+      }
+    }
+    const countsText = labelCounts.slice(0, 6).map(({ category: entryCategory, label, count }) => {
+      const exact = totalIsExact || (hasGlobalCounts && globalCounts.some((entry) =>
+        entry.category === entryCategory && entry.label === label
+      ));
+      return `${label}${exact ? "=" : ">="}${count}`;
+    }).join(", ");
+    const matchesText = `${totalIsExact ? "" : "at least "}${totalMatched} matched${truncated ? " (truncated)" : ""}`;
     const anchors = Object.freeze(filtered.slice(0, limit));
     const shown = anchors
       .slice(0, 6)
@@ -1197,10 +1233,13 @@ export async function querySpatial(
       /shaft|stair|tunnel|mine|cave|pit|deep|underground|corridor/i.test(query)
         ? ' (anchors index observed stations/beds/containers/ores only; use mode: "deepest" for lowest visited shaft/cave points or mode: "farthest" with direction for tunnel endpoints)'
         : "";
-    const summary =
+    const preview =
       anchors.length > 0
-        ? `spatial.query (${filterLabel}): ${anchors.length} observed anchor(s)${truncated ? " (truncated)" : ""} [${shown}]`
-        : `spatial.query (${filterLabel}): no observed anchors found in ${currentDim}${shaftHint}`;
+        ? `${anchors.length} observed anchor(s), ${matchesText} [${shown}]`
+        : totalMatched > 0
+          ? `${matchesText}, no anchors in preview`
+          : `no observed anchors found in ${currentDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
+    const summary = `spatial.query (${filterLabel}): ${preview}${countsText === "" ? "" : `, counts: ${countsText}`}`;
 
     return Object.freeze({
       ...capabilityResultBase(context, {
