@@ -1868,8 +1868,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
-        "sha256": "sha256:91aaec4f9dc5d131c4a7eee47d2733c1bf738a66e83dedd44921a0ced6a17b0a",
-        "bytes": 2061
+        "sha256": "sha256:112290f151a66920ad557d07f8617e5fe76b9491de2c172c6282e32674235515",
+        "bytes": 2133
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.output.contract.json",
@@ -2338,8 +2338,8 @@
       },
       {
         "path": "skills/base/swim.skill.json",
-        "sha256": "sha256:c0c2130481b6b30c279cb751144990f4a8653d3b9a08272b49131054afe7c76a",
-        "bytes": 1234
+        "sha256": "sha256:9fa11a65fcdfddec16ba271369718433cf00283b38b01f286d2fc511a353bb71",
+        "bytes": 1332
       },
       {
         "path": "skills/base/toss.skill.json",

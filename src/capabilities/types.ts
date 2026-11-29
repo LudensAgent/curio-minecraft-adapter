@@ -280,7 +280,7 @@ export interface MinecraftSwimRequest {
   readonly maxDistance?: number;
   /** Minimum oxygen floor (0–19) for water_point and dry_shore. Ignored in surface mode. */
   readonly minOxygen?: number;
-  /** Keep treading after a water finish; defaults to true for surface and false for water_point. */
+  /** Keep treading in water after completion or a time or action budget stop. Defaults to true for surface and water_point. */
   readonly holdSurface?: boolean;
   /** Sustained posture ceiling in milliseconds (1,000–120,000; default 60,000). */
   readonly maxHoldMs?: number;

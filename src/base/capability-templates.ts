@@ -2498,7 +2498,7 @@ export function createCapabilityTemplates(
         target: "vec3 (required for water_point/dry_shore)",
         maxDistance: "1–64 blocks",
         minOxygen: "0–19 minimum oxygen floor for water_point and dry_shore; ignored for surface",
-        holdSurface: "boolean (default true for surface, false for water_point; dry_shore forbids true)",
+        holdSurface: "boolean. Defaults to true for surface and water_point. Pass false to sink or dive without holding. dry_shore rejects true.",
         maxHoldMs: "1,000–120,000 ms (default 60,000)",
       },
       evidence: [

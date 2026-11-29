@@ -563,6 +563,116 @@ test("swim reports the observed end state when a budget expires", async (t) => {
   });
 });
 
+test("swim keeps treading after a budget stop only when alive, in water and authorized", async (t) => {
+  for (const scenario of [
+    { label: "surface action budget", mode: "surface", alive: true, wet: true, timedOut: false, floating: true },
+    { label: "water point time limit", mode: "water_point", alive: true, wet: true, timedOut: true, floating: true },
+    { label: "dry footing", mode: "surface", alive: true, wet: false, timedOut: false, floating: false },
+    { label: "dead body", mode: "surface", alive: false, wet: true, timedOut: false, floating: false },
+    { label: "explicit opt-out", mode: "water_point", alive: true, wet: true, timedOut: false, floating: false, holdSurface: false },
+  ] as const) {
+    await t.test(scenario.label, async (t) => {
+      const transport = createActionTransport();
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.entity.isInWater = true;
+      let now = 0;
+      const body = createCapabilityBody({
+        alive: scenario.alive, inWater: true, oxygen: 8, yaw: -Math.PI / 2,
+        blockAt: (_x, y) => y < 64 ? "stone" : y === 64 ? "water" : "air",
+        press: (_keys, _duration, state) => {
+          state.inWater = scenario.wet;
+          if (!scenario.wet) state.position = { ...state.position, y: 65 };
+          if (scenario.timedOut) now = 1000;
+        },
+      });
+      const result = await capabilities({ ...body, actions: {
+        ...body.actions,
+        get floating() { return adapter.actions.floating; },
+        floatGuard: adapter.actions.floatGuard,
+      } }, { now: () => now }).swim({
+        mode: scenario.mode,
+        ...(scenario.mode === "water_point" ? { target: { x: 5, y: 64, z: 0 } } : {}),
+        ...("holdSurface" in scenario ? { holdSurface: scenario.holdSurface } : {}),
+        maxActions: scenario.timedOut ? 2 : 1,
+        maxDurationMs: 1000,
+        maxHoldMs: 2000,
+      });
+      assert.equal(result.status, "partial", result.summary);
+      assert.equal(result.stopReason, scenario.mode === "surface" ? "not_surfaced:action_budget" :
+        scenario.timedOut ? "not_arrived:time_limit" : "not_arrived:action_budget");
+      assert.equal(result.floating, scenario.floating);
+      assert.equal(bot.controls.jump === true, scenario.floating);
+      assert.deepEqual(result.actions.map(({ actionType }) => actionType),
+        scenario.floating ? ["press_keys", "float_guard"] : ["press_keys"]);
+    });
+  }
+});
+
+test("swim reports bubble-column evidence when the movement budget expires", async (t) => {
+  for (const scenario of [
+    { label: "bubble column at feet", y: 64, block: "bubble_column", mode: "surface", evidence: /in bubble_column/ },
+    { label: "bubble column at head", y: 65, block: "bubble_column", mode: "water_point", evidence: /in bubble_column/ },
+    { label: "magma below water", y: 63, block: "magma_block", mode: "surface", evidence: /magma_block directly below.*bubble_column/ },
+  ] as const) {
+    await t.test(scenario.label, async () => {
+      let now = 0;
+      const body = createCapabilityBody({
+        inWater: true, oxygen: 8, yaw: -Math.PI / 2,
+        blockAt: (_x, y) => y === scenario.y ? scenario.block : y <= 65 ? "water" : "air",
+        press: () => { now = 1000; },
+      });
+      const result = await capabilities(body, { now: () => now }).swim({
+        mode: scenario.mode,
+        ...(scenario.mode === "water_point" ? { target: { x: 5, y: 64, z: 0 } } : {}),
+        maxDurationMs: 1000,
+      });
+      assert.equal(result.status, "partial", result.summary);
+      assert.equal(result.stopReason, scenario.mode === "surface" ? "not_surfaced:time_limit" : "not_arrived:time_limit");
+      assert.match(result.summary, scenario.evidence);
+      assert.match(result.summary, /downward drag/);
+      assert.deepEqual(body.calls, [scenario.mode === "surface" ? "press:jump" : "press:forward,jump"]);
+    });
+  }
+});
+
+test("swim stops on a rejected pressKeys receipt", async (t) => {
+  for (const rejectOn of ["first stroke", "surface confirmation"] as const) {
+    await t.test(rejectOn, async (t) => {
+      const transport = createActionTransport();
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.entity.isInWater = true;
+      bot.isAlive = rejectOn === "surface confirmation";
+      const body = createCapabilityBody({
+        inWater: true, oxygen: 8,
+        blockAt: (_x, y) => y === 64 ? "water" : "air",
+        press: (_keys, _duration, state) => {
+          state.oxygen = 12;
+          bot.isAlive = false;
+        },
+      });
+      const result = await capabilities({ ...body, actions: {
+        ...body.actions,
+        pressKeys: (request) => bot.isAlive
+          ? body.actions.pressKeys(request)
+          : adapter.actions.pressKeys(request),
+        get floating() { return adapter.actions.floating; },
+        floatGuard: adapter.actions.floatGuard,
+      } }, { now: () => 0 }).swim({ mode: "surface", maxActions: 3 });
+      const afterStroke = rejectOn === "surface confirmation";
+      assert.equal(result.actions.length, afterStroke ? 2 : 1);
+      assert.equal(result.status, afterStroke ? "partial" : "blocked");
+      assert.equal(result.stopReason, "player_dead");
+      assert.equal(result.actions.at(-1)?.status, "rejected");
+      assert.match(result.summary, /pressKeys rejected \(player_dead\)/);
+      assert.equal(result.floating, false);
+    });
+  }
+});
+
 test("interrupted swims report the centered distance from the last observation", async (t) => {
   for (const [reason, status] of [["aborted", "cancelled"], ["scope_changed", "unknown"]] as const) {
     await t.test(reason, async () => {
@@ -749,7 +859,8 @@ test("water-point swimming holds jump at the same height and allows a deeper tar
 
 test("swim applies the requested posture on water and dry finishes", async (t) => {
   for (const scenario of [
-    { label: "water point defaults to release", mode: "water_point", initial: true, floating: false },
+    { label: "water point defaults to hold", mode: "water_point", initial: false, floating: true },
+    { label: "water point opts out", mode: "water_point", holdSurface: false, initial: true, floating: false },
     { label: "water point opts in", mode: "water_point", holdSurface: true, initial: false, floating: true },
     { label: "surface opts out", mode: "surface", holdSurface: false, initial: true, floating: false },
     { label: "dry shore releases", mode: "dry_shore", initial: true, floating: false },
@@ -783,7 +894,7 @@ test("swim applies the requested posture on water and dry finishes", async (t) =
       const result = await swim({
         mode: scenario.mode,
         target: scenario.mode === "surface" ? undefined : position,
-        holdSurface,
+        ...(holdSurface === undefined ? {} : { holdSurface }),
         maxDurationMs: 5_000,
       });
       if (dry && holdSurface === true) {

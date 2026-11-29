@@ -59,7 +59,7 @@
       },
       "holdSurface": {
         "type": "boolean",
-        "description": "Keep treading after a water finish. Defaults to true for surface and false for water_point. dry_shore rejects true."
+        "description": "Defaults to true for surface and water_point. Keeps treading after completion or a time or action budget stop in water. Pass false to sink or dive without holding. dry_shore rejects true."
       },
       "maxHoldMs": {
         "type": "number",

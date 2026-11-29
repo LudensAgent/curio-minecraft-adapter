@@ -1857,7 +1857,7 @@ export async function swim(
     if (request.mode === "dry_shore" && request.holdSurface === true) {
       throw new TypeError("dry_shore cannot be combined with holdSurface: true");
     }
-    const effectiveHoldSurface = request.holdSurface ?? (request.mode === "surface");
+    const effectiveHoldSurface = request.holdSurface ?? (request.mode !== "dry_shore");
     const maxHoldMs = boundedInteger(request.maxHoldMs, "maxHoldMs", 1_000, 120_000, 60_000);
     if (request.mode === "surface" && request.target !== undefined) {
       throw new TypeError("surface mode does not accept a target");
@@ -2239,6 +2239,18 @@ export async function swim(
                 dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
               }, null);
             }
+            if (tread.status !== "completed" && tread.status !== "partial") {
+              return finish(
+                actions.length > 1 ? "partial" : "blocked",
+                tread.stopReason ?? `movement_${tread.status}`,
+                `swim stopped: pressKeys ${tread.status}${tread.stopReason ? ` (${tread.stopReason})` : ""}`,
+                {
+                  position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+                  dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+                },
+                last
+              );
+            }
             const treadElapsed = context.now() - treadStartedAt;
             if (treadElapsed < stepMs) {
               await sleep(stepMs - treadElapsed, request.signal);
@@ -2269,6 +2281,16 @@ export async function swim(
           if (block !== undefined) {
             const { x, y, z } = block.position;
             details.push(`solid ${direction}=${block.block} at (${x},${y},${z})`);
+          }
+        }
+        if (request.mode !== "dry_shore") {
+          const inBubbleColumn = feetFact.block === "bubble_column" || headFact?.block === "bubble_column";
+          if (supportFact.block === "magma_block") {
+            details.push(inBubbleColumn
+              ? "in bubble_column above magma_block (downward drag)"
+              : "magma_block directly below can cause downward drag in a bubble_column");
+          } else if (inBubbleColumn) {
+            details.push("in bubble_column (downward drag if over magma_block)");
           }
         }
         endEvidence = `. ${details.join(", ")}`;
@@ -2379,9 +2401,32 @@ export async function swim(
           distanceToTarget: targetDistance,
         }, null);
       }
+      if (press.status !== "completed" && press.status !== "partial") {
+        return finish(
+          actions.length > 1 ? "partial" : "blocked",
+          press.stopReason ?? `movement_${press.status}`,
+          `swim stopped: pressKeys ${press.status}${press.stopReason ? ` (${press.stopReason})` : ""}`,
+          {
+            position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+            dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+          },
+          last
+        );
+      }
     }
 
     const exhausted = actions.length >= maxActions ? "action_budget" : "time_limit";
+    if (lastPosition !== null && inWater === true && effectiveHoldSurface &&
+        booleanValue(last, "self.alive") === true && !request.signal?.aborted && capabilityScopeCurrent(context)) {
+      const posture = await bodyActions.floatGuard?.({ state: "hold", maxDurationMs: maxHoldMs });
+      if (posture !== undefined) {
+        actions.push(actionRef(posture));
+        if (posture.status !== "completed") {
+          diagnostics.push(posture.summary);
+          endEvidence += `. Float posture: ${posture.summary}`;
+        }
+      }
+    }
     return finish(
       "partial",
       request.mode === "surface" ? `not_surfaced:${exhausted}` : `not_arrived:${exhausted}`,
