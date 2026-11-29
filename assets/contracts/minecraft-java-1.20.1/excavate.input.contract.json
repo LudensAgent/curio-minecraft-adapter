@@ -96,13 +96,21 @@
         },
         "maxItems": 16,
         "description": "optional caller-chosen block names; stops cleanly when any is physically exposed along the shaft"
+      },
+      "stopOnHostileDistance": {
+        "type": "number",
+        "minimum": 2,
+        "maximum": 16,
+        "unit": "block",
+        "description": "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches"
       }
     },
     "optional": [
       "authorization",
       "tool",
       "floorBlock",
-      "stopOnBlocks"
+      "stopOnBlocks",
+      "stopOnHostileDistance"
     ]
   },
   "output": {

@@ -58,6 +58,7 @@ export const BASE_VALID_INPUTS: Readonly<
     tool: { item: "iron_pickaxe", inventorySlot: 0 },
     floorBlock: { item: "cobblestone", inventorySlot: 1 },
     stopOnBlocks: ["iron_ore"],
+    stopOnHostileDistance: 8,
   },
   "minecraft-mineflayer/base/dig_block": {
     position: CELL,
@@ -238,6 +239,7 @@ export const BASE_VALID_INPUTS: Readonly<
       tool: { item: "stone_pickaxe", inventorySlot: 0 },
       avoidHazards: true,
     },
+    stopOnHostileDistance: 8,
   },
   "minecraft-mineflayer/base/glide": {
     target: FEET,
@@ -274,6 +276,7 @@ export const BASE_VALID_INPUTS: Readonly<
       tool: { item: "stone_pickaxe", inventorySlot: 0 },
       avoidHazards: true,
     },
+    stopOnHostileDistance: 8,
   },
   "minecraft-mineflayer/base/activate_portal": {
     frame: CELL,
@@ -294,6 +297,7 @@ export const BASE_VALID_INPUTS: Readonly<
     maxRadius: 10,
     tool: { item: "stone_axe", inventorySlot: 36 },
     collectDrops: true,
+    stopOnHostileDistance: 8,
   },
   "minecraft-mineflayer/base/traverse_portal": {
     entrance: CELL,

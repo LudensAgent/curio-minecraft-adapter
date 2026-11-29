@@ -46,13 +46,21 @@
       "collectDrops": {
         "type": "boolean",
         "description": "collect nearby item drops after each mined block (default true)"
+      },
+      "stopOnHostileDistance": {
+        "type": "number",
+        "minimum": 2,
+        "maximum": 16,
+        "unit": "block",
+        "description": "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches"
       }
     },
     "optional": [
       "count",
       "maxRadius",
       "tool",
-      "collectDrops"
+      "collectDrops",
+      "stopOnHostileDistance"
     ]
   },
   "output": {
