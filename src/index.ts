@@ -787,6 +787,9 @@ function selfEntityIdOf(bot: MinecraftSnapshotBotView): number | null {
 const ENTITY_APPROACH_ENTER_RADIUS = 6;
 const ENTITY_APPROACH_EXIT_RADIUS = 8;
 const ENTITY_APPROACH_COOLDOWN_MS = 4_000;
+const HOSTILE_APPROACH_ENTER_RADIUS = 10;
+const HOSTILE_APPROACH_EXIT_RADIUS = 13;
+const HOSTILE_APPROACH_COOLDOWN_MS = 6_000;
 const ENTITY_APPROACH_OCCLUSION_RETRY_MS = 200;
 const ENTITY_APPROACH_TRACKER_MAX = 64;
 const ENTITY_APPROACH_MOVE_SCAN_MS = 250;
@@ -1299,16 +1302,20 @@ export function createMinecraftAdapter(
     const fact = eventEntityFact(bot, entity, selfPos);
     if (fact === null || fact.position === null || fact.distance === null) return;
     const prev = approachedEntities.get(fact.entityId);
-    if (fact.distance > ENTITY_APPROACH_EXIT_RADIUS) {
+    const isHostile = fact.type === "hostile";
+    const enterRadius = isHostile ? HOSTILE_APPROACH_ENTER_RADIUS : ENTITY_APPROACH_ENTER_RADIUS;
+    const exitRadius = isHostile ? HOSTILE_APPROACH_EXIT_RADIUS : ENTITY_APPROACH_EXIT_RADIUS;
+    const cooldownMs = isHostile ? HOSTILE_APPROACH_COOLDOWN_MS : ENTITY_APPROACH_COOLDOWN_MS;
+    if (fact.distance > exitRadius) {
       if (prev !== undefined) {
         approachedEntities.delete(fact.entityId);
       }
       approachOcclusionChecks.delete(fact.entityId);
       return;
     }
-    if (fact.distance > ENTITY_APPROACH_ENTER_RADIUS) return;
+    if (fact.distance > enterRadius) return;
     const ts = now();
-    if (prev !== undefined && prev.inside && ts - prev.lastEmittedAt < ENTITY_APPROACH_COOLDOWN_MS) {
+    if (prev !== undefined && prev.inside && ts - prev.lastEmittedAt < cooldownMs) {
       return;
     }
     const poses = `${quarterBlockKey(fact.position)}:${quarterBlockKey({

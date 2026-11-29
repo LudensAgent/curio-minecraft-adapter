@@ -1,0 +1,347 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createMinecraftEventNormalizer, createMinecraftEventSource } from "../src/events/source.ts";
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import {
+  createHostileApproachWatch,
+  validateStopOnHostileDistance,
+} from "../src/perception/hostile-watch.ts";
+import type { MinecraftObservation, MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
+
+function makeSnapshot(
+  selfPos: { x: number; y: number; z: number },
+  entities: readonly {
+    readonly id: string;
+    readonly type: string;
+    readonly name: string;
+    readonly distance: number;
+    readonly position: { x: number; y: number; z: number };
+    readonly barrier?: { label: string; position: { x: number; y: number; z: number } };
+  }[] = []
+): MinecraftObservationSnapshot {
+  const obs: MinecraftObservation[] = [
+    {
+      key: "self.position",
+      subject: { kind: "self" },
+      property: { namespace: "minecraft", name: "self.position" },
+      status: "observed",
+      origin: "local_sensor",
+      method: "bot.entity.position",
+      observedAt: 1_000,
+      value: { type: "json", schemaId: "minecraft.vec3.v1", value: selfPos },
+    },
+    {
+      key: "self.on_ground",
+      subject: { kind: "self" },
+      property: { namespace: "minecraft", name: "self.on_ground" },
+      status: "observed",
+      origin: "local_sensor",
+      method: "bot.entity.onGround",
+      observedAt: 1_000,
+      value: { type: "boolean", value: true },
+    },
+  ];
+  for (const e of entities) {
+    const subject = { kind: "entity" as const, entityId: e.id };
+    obs.push(
+      {
+        key: `entity.${e.id}.type`,
+        subject,
+        property: { namespace: "minecraft", name: "entity.type" },
+        status: "observed",
+        origin: "local_sensor",
+        method: "bot.entities",
+        observedAt: 1_000,
+        value: { type: "string", value: e.type },
+      },
+      {
+        key: `entity.${e.id}.name`,
+        subject,
+        property: { namespace: "minecraft", name: "entity.name" },
+        status: "observed",
+        origin: "local_sensor",
+        method: "bot.entities",
+        observedAt: 1_000,
+        value: { type: "string", value: e.name },
+      },
+      {
+        key: `entity.${e.id}.distance`,
+        subject,
+        property: { namespace: "minecraft", name: "entity.distance" },
+        status: "observed",
+        origin: "local_sensor",
+        method: "bot.entities",
+        observedAt: 1_000,
+        value: { type: "number", value: e.distance, unit: "block" },
+      },
+      {
+        key: `entity.${e.id}.position`,
+        subject,
+        property: { namespace: "minecraft", name: "entity.position" },
+        status: "observed",
+        origin: "local_sensor",
+        method: "bot.entities",
+        observedAt: 1_000,
+        value: { type: "json", schemaId: "minecraft.vec3.v1", value: e.position },
+      }
+    );
+    if (e.barrier !== undefined) {
+      obs.push({
+        key: `entity.${e.id}.barrier`,
+        subject,
+        property: { namespace: "minecraft", name: "entity.barrier" },
+        status: "observed",
+        origin: "local_sensor",
+        method: "bot.blockAt",
+        observedAt: 1_000,
+        value: { type: "json", schemaId: "minecraft.entity_barrier.v1", value: e.barrier },
+      });
+    }
+  }
+  return {
+    captureId: `cap-${Math.random().toString(36).slice(2, 8)}`,
+    capturedAt: 1_000,
+    environment: {
+      worldIdentity: "w",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+    },
+    observations: obs,
+    truncated: false,
+  } as unknown as MinecraftObservationSnapshot;
+}
+
+test("createHostileApproachWatch validates bounds, ignores barriers/passive mobs, and suppresses stationary jitter", () => {
+  assert.equal(createHostileApproachWatch(undefined, null), null);
+  for (const invalid of [1, 1.99, 16.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => validateStopOnHostileDistance(invalid), RangeError);
+  }
+
+  const origin = { x: 0.5, y: 64, z: 0.5 };
+  // Initial snapshot has skeleton#1 already stationary at 9.0m (within 10m).
+  const initial = makeSnapshot(origin, [
+    { id: "1", type: "hostile", name: "skeleton", distance: 9.0, position: { x: 9.5, y: 64, z: 0.5 } },
+  ]);
+  const watch = createHostileApproachWatch(10, initial)!;
+  assert.ok(watch !== null);
+
+  // Small drift (9.0 -> 8.5, delta 0.5 < 0.75) does NOT jitter-stop.
+  assert.equal(
+    watch.check(
+      makeSnapshot(origin, [
+        { id: "1", type: "hostile", name: "skeleton", distance: 8.5, position: { x: 9.0, y: 64, z: 0.5 } },
+        // Passive mob at 3m and barrier-blocked zombie at 3m must both be ignored.
+        { id: "2", type: "passive", name: "sheep", distance: 3.0, position: { x: 3.5, y: 64, z: 0.5 } },
+        {
+          id: "3",
+          type: "hostile",
+          name: "zombie",
+          distance: 3.0,
+          position: { x: -2.5, y: 64, z: 0.5 },
+          barrier: { label: "oak_fence", position: { x: -1, y: 64, z: 0 } },
+        },
+      ])
+    ),
+    null
+  );
+
+  // Actively closing in by >= 0.75m (9.0 -> 8.2) triggers cleanly.
+  const closing = watch.check(
+    makeSnapshot(origin, [
+      { id: "1", type: "hostile", name: "skeleton", distance: 8.2, position: { x: 8.7, y: 64, z: 0.5 } },
+    ])
+  );
+  assert.ok(closing !== null);
+  assert.equal(closing.entityId, "1");
+  assert.equal(closing.name, "skeleton");
+  assert.ok(closing.summary.includes("skeleton id=1"));
+  assert.ok(closing.summary.includes("8.2m E"));
+
+  // Newly entering hostile triggers immediately.
+  const newlyEntered = watch.check(
+    makeSnapshot(origin, [
+      { id: "9", type: "hostile", name: "creeper", distance: 7.5, position: { x: 0.5, y: 64, z: -7.0 } },
+    ])
+  );
+  assert.ok(newlyEntered !== null);
+  assert.equal(newlyEntered.entityId, "9");
+  assert.ok(newlyEntered.summary.includes("creeper id=9"));
+
+  // Exit hysteresis: once skeleton#1 exits beyond maxDistance + 2 (12.5m), re-entering at 9.5m triggers.
+  assert.equal(
+    watch.check(
+      makeSnapshot(origin, [
+        { id: "1", type: "hostile", name: "skeleton", distance: 12.5, position: { x: 13.0, y: 64, z: 0.5 } },
+      ])
+    ),
+    null
+  );
+  const reEntered = watch.check(
+    makeSnapshot(origin, [
+      { id: "1", type: "hostile", name: "skeleton", distance: 9.5, position: { x: 10.0, y: 64, z: 0.5 } },
+    ])
+  );
+  assert.ok(reEntered !== null);
+  assert.equal(reEntered.entityId, "1");
+
+  // Imminent melee (<= 4m) triggers even if already present at start.
+  const meleeWatch = createHostileApproachWatch(
+    10,
+    makeSnapshot(origin, [
+      { id: "7", type: "hostile", name: "zombie", distance: 3.5, position: { x: 4.0, y: 64, z: 0.5 } },
+    ])
+  )!;
+  const meleeHit = meleeWatch.check(
+    makeSnapshot(origin, [
+      { id: "7", type: "hostile", name: "zombie", distance: 3.5, position: { x: 4.0, y: 64, z: 0.5 } },
+    ])
+  );
+  assert.ok(meleeHit !== null);
+  assert.equal(meleeHit.entityId, "7");
+});
+
+test("entity.approached downgrades urgency to normal/passive when separated by a physical barrier", () => {
+  const source = createMinecraftEventSource({
+    sourceId: "minecraft-mineflayer",
+    sourceInstanceId: "inst-1",
+    now: () => 10_000,
+    readEpoch: () => 1,
+    readDimension: () => "overworld",
+  });
+  const normalizer = createMinecraftEventNormalizer({
+    sessionId: "ses-1",
+    gameId: "minecraft",
+    sourceId: "minecraft-mineflayer",
+  });
+  const received: Array<{ urgency: string; handlingHint?: string }> = [];
+  source.subscribe((raw) => {
+    const normalized = normalizer.normalize(raw);
+    if (normalized && !Array.isArray(normalized)) {
+      received.push({ urgency: normalized.urgency, handlingHint: normalized.handlingHint });
+    }
+  });
+  const baseFact = {
+    type: "entity.approached" as const,
+    entityId: "55",
+    entityName: "skeleton",
+    entityType: "hostile",
+    distance: 7.2,
+    position: { x: 7, y: 64, z: 0 },
+    entity: {
+      entityId: "55",
+      name: "skeleton",
+      type: "hostile",
+      distance: 7.2,
+      position: { x: 7, y: 64, z: 0 },
+    },
+  };
+  source.record(baseFact);
+  source.record({
+    ...baseFact,
+    entityId: "56",
+    barrier: { block: "oak_fence", label: "oak_fence", position: { x: 3, y: 64, z: 0 } },
+  });
+  assert.equal(received.length, 2);
+  assert.deepEqual(received[0], { urgency: "high", handlingHint: "fast_wakeup" });
+  assert.deepEqual(received[1], { urgency: "normal", handlingHint: "passive" });
+});
+
+test("block.excavate stops cleanly on approaching hostile only when caller passes stopOnHostileDistance", async () => {
+  const world = new Map<string, string>();
+  for (let x = -2; x <= 2; x += 1) {
+    for (let y = 62; y <= 67; y += 1) {
+      for (let z = -1; z <= 8; z += 1) {
+        world.set(`${x},${y},${z}`, "stone");
+      }
+    }
+  }
+  world.set("0,64,0", "air");
+  world.set("0,65,0", "air");
+
+  let pos = { x: 0.5, y: 64, z: 0.5 };
+  let captures = 0;
+  const caps = createMinecraftCapabilities({
+    body: {
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "w",
+        dimension: "overworld",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+      }),
+      captureSnapshot: () => {
+        captures += 1;
+        // On step 2 (after 1st step mined), a skeleton enters 7.5m in clear view.
+        const entities =
+          captures >= 3
+            ? [{ id: "42", type: "hostile", name: "skeleton", distance: 7.5, position: { x: 0.5, y: 64, z: 8.0 } }]
+            : [];
+        return makeSnapshot(pos, entities);
+      },
+      readBlocks: (positions) => ({
+        facts: positions.map((p) => ({
+          position: p,
+          status: "observed" as const,
+          block: world.get(`${p.x},${p.y},${p.z}`) ?? "air",
+        })),
+      }),
+      actions: {
+        mineCell: async (req) => {
+          world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+          return {
+            actionId: "m",
+            actionType: "mine_cell",
+            status: "completed",
+            accepted: true,
+            started: true,
+            finished: true,
+            summary: "mined",
+            evidence: [],
+          } as never;
+        },
+        moveStep: async () => {
+          pos = { x: pos.x, y: pos.y, z: pos.z + 1 };
+          return {
+            actionId: "mv",
+            actionType: "move_step",
+            status: "completed",
+            accepted: true,
+            started: true,
+            finished: true,
+            summary: "moved",
+            evidence: [],
+          } as never;
+        },
+      } as never,
+    } as never,
+  });
+
+  // 1) With stopOnHostileDistance: 10 -> stops cleanly with observed_hostile.
+  const stopped = await caps.excavate({
+    mode: "tunnel",
+    direction: "S",
+    length: 4,
+    authorization: { edit: true },
+    stopOnHostileDistance: 10,
+  });
+  assert.equal(stopped.status, "partial", stopped.summary);
+  assert.equal(stopped.stopReason, "observed_hostile", stopped.summary);
+  assert.ok(stopped.summary.includes("skeleton id=42"), stopped.summary);
+
+  // 2) Autonomy negative test: omitting stopOnHostileDistance never stops on hostiles.
+  pos = { x: 0.5, y: 64, z: 0.5 };
+  captures = 10;
+  for (let z = 1; z <= 4; z += 1) {
+    world.set(`0,64,${z}`, "stone");
+    world.set(`0,65,${z}`, "stone");
+  }
+  const uninterrupted = await caps.excavate({
+    mode: "tunnel",
+    direction: "S",
+    length: 4,
+    authorization: { edit: true },
+  });
+  assert.equal(uninterrupted.status, "completed", uninterrupted.summary);
+  assert.equal(uninterrupted.stepsCompleted, 4);
+});

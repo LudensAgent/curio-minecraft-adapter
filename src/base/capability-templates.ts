@@ -401,6 +401,15 @@ interface TravelInput {
   };
   readonly budget?: BudgetInput;
   readonly editAuthorization?: MinecraftNavigationEditAuthorization;
+  readonly stopOnHostileDistance?: number;
+}
+
+function readOptionalStopOnHostileDistance(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 2 || value > 16) {
+    inputFail("inputs.stopOnHostileDistance", "must be a finite number in [2, 16]");
+  }
+  return value;
 }
 
 function readTravelInput(
@@ -409,7 +418,7 @@ function readTravelInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["target", "arrival", "allowedModes", "targetSource", "budget", "editAuthorization"],
+    ["target", "arrival", "allowedModes", "targetSource", "budget", "editAuthorization", "stopOnHostileDistance"],
     ["target"]
   );
   const target = readObject(
@@ -561,6 +570,9 @@ function readTravelInput(
       ? {}
       : { budget: readBudget(raw.budget, "inputs.budget") }),
     ...(editAuthorization === undefined ? {} : { editAuthorization }),
+    ...(raw.stopOnHostileDistance === undefined
+      ? {}
+      : { stopOnHostileDistance: readOptionalStopOnHostileDistance(raw.stopOnHostileDistance) }),
   };
 }
 
@@ -581,6 +593,7 @@ interface ExploreInput {
   readonly unknownFrontierPolicy?: string;
   readonly budget?: BudgetInput;
   readonly editAuthorization?: MinecraftNavigationEditAuthorization;
+  readonly stopOnHostileDistance?: number;
 }
 
 const DIRECTION_ALIASES: Readonly<Record<string, string>> = Object.freeze({
@@ -633,6 +646,7 @@ function readExploreInput(
       "unknownFrontierPolicy",
       "budget",
       "editAuthorization",
+      "stopOnHostileDistance",
     ],
     ["direction", "distance"]
   );
@@ -754,6 +768,9 @@ function readExploreInput(
       ? {}
       : { budget: readBudget(raw.budget, "inputs.budget") }),
     ...(editAuthorization === undefined ? {} : { editAuthorization }),
+    ...(raw.stopOnHostileDistance === undefined
+      ? {}
+      : { stopOnHostileDistance: readOptionalStopOnHostileDistance(raw.stopOnHostileDistance) }),
   };
 }
 
@@ -1303,6 +1320,7 @@ interface ExcavateInput {
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   readonly floorBlock?: { readonly item: string; readonly inventorySlot?: number };
   readonly stopOnBlocks?: readonly string[];
+  readonly stopOnHostileDistance?: number;
 }
 
 interface BuildApplyBatchInput {
@@ -1504,7 +1522,7 @@ function readExcavateInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["direction", "mode", "length", "authorization", "tool", "floorBlock", "stopOnBlocks"],
+    ["direction", "mode", "length", "authorization", "tool", "floorBlock", "stopOnBlocks", "stopOnHostileDistance"],
     ["direction", "mode", "length"]
   );
   if (
@@ -1592,6 +1610,9 @@ function readExcavateInput(
     ...(tool === undefined ? {} : { tool }),
     ...(floorBlock === undefined ? {} : { floorBlock }),
     ...(stopOnBlocks === undefined ? {} : { stopOnBlocks }),
+    ...(raw.stopOnHostileDistance === undefined
+      ? {}
+      : { stopOnHostileDistance: readOptionalStopOnHostileDistance(raw.stopOnHostileDistance) }),
   };
 }
 
@@ -1634,6 +1655,7 @@ interface GatherInput {
   readonly maxRadius?: number;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   readonly collectDrops?: boolean;
+  readonly stopOnHostileDistance?: number;
 }
 
 function readGatherInput(
@@ -1642,7 +1664,7 @@ function readGatherInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["block", "count", "maxRadius", "tool", "collectDrops"],
+    ["block", "count", "maxRadius", "tool", "collectDrops", "stopOnHostileDistance"],
     ["block"]
   );
   const tool = readOptionalMiningTool(raw.tool);
@@ -1660,6 +1682,9 @@ function readGatherInput(
       : { maxRadius: readInteger(raw.maxRadius, "inputs.maxRadius", 1, 16) }),
     ...(tool === undefined ? {} : { tool }),
     ...(collectDrops === undefined ? {} : { collectDrops }),
+    ...(raw.stopOnHostileDistance === undefined
+      ? {}
+      : { stopOnHostileDistance: readOptionalStopOnHostileDistance(raw.stopOnHostileDistance) }),
   };
 }
 
@@ -2179,6 +2204,8 @@ export function createCapabilityTemplates(
         budget: "bounded counters",
         editAuthorization:
           "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
+        stopOnHostileDistance:
+          "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
       evidence: [
         "per-segment action receipts and route verification",
@@ -2222,6 +2249,9 @@ export function createCapabilityTemplates(
               ...(input.editAuthorization === undefined
                 ? {}
                 : { editAuthorization: input.editAuthorization }),
+              ...(input.stopOnHostileDistance === undefined
+                ? {}
+                : { stopOnHostileDistance: input.stopOnHostileDistance }),
               ...(request.signal === undefined ? {} : { signal: request.signal }),
               ...(onProgress === undefined ? {} : { onProgress }),
             })
@@ -2266,6 +2296,8 @@ export function createCapabilityTemplates(
         budget: "bounded counters",
         editAuthorization:
           "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
+        stopOnHostileDistance:
+          "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
       evidence: [
         "per-segment action receipts and measured cells",
@@ -2318,6 +2350,9 @@ export function createCapabilityTemplates(
               ...(input.editAuthorization === undefined
                 ? {}
                 : { editAuthorization: input.editAuthorization }),
+              ...(input.stopOnHostileDistance === undefined
+                ? {}
+                : { stopOnHostileDistance: input.stopOnHostileDistance }),
               ...(request.signal === undefined ? {} : { signal: request.signal }),
               ...(onProgress === undefined ? {} : { onProgress }),
             })
@@ -2675,6 +2710,7 @@ export function createCapabilityTemplates(
         tool: "item plus optional slot",
         floorBlock: "optional caller-authorized block { item, inventorySlot? } placed under air/water gaps (never lava)",
         stopOnBlocks: "optional array of up to 16 block names or '*' wildcards (e.g. 'lava', 'water', '*_ore'); stops cleanly when any is physically exposed along the shaft",
+        stopOnHostileDistance: "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
       effects: [
         {
@@ -2702,6 +2738,9 @@ export function createCapabilityTemplates(
           ...(input.stopOnBlocks === undefined
             ? {}
             : { stopOnBlocks: input.stopOnBlocks }),
+          ...(input.stopOnHostileDistance === undefined
+            ? {}
+            : { stopOnHostileDistance: input.stopOnHostileDistance }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         const minedCells = Array.isArray(result.cells) ? result.cells : [];
@@ -2805,6 +2844,7 @@ export function createCapabilityTemplates(
         maxRadius: "1–16 blocks (default 10)",
         tool: 'optional { item, inventorySlot? } for an exact inventory item (slot 0–45), or { item: "empty", inventorySlot? } to dig bare-handed (empty hotbar slot 36–44 if supplied for the first dig); omission keeps self.held_item',
         collectDrops: "boolean (default true)",
+        stopOnHostileDistance: "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
       effects: [
         {
@@ -2830,6 +2870,9 @@ export function createCapabilityTemplates(
           ...(input.collectDrops === undefined
             ? {}
             : { collectDrops: input.collectDrops }),
+          ...(input.stopOnHostileDistance === undefined
+            ? {}
+            : { stopOnHostileDistance: input.stopOnHostileDistance }),
           authorization: { edit: true, maxActions: Math.min(64, count * 4) },
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });

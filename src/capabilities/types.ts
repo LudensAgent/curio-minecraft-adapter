@@ -503,6 +503,12 @@ export interface MinecraftExcavateRequest {
    * excavated column, excavation stops cleanly and reports its coordinates.
    */
   readonly stopOnBlocks?: readonly string[];
+  /**
+   * Optional caller-specified horizontal/3D distance in [2, 16] blocks.
+   * When an unoccluded, unobstructed hostile entity enters this range (or closes
+   * in if already present at start), excavation stops cleanly with `observed_hostile`.
+   */
+  readonly stopOnHostileDistance?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -591,6 +597,12 @@ export interface MinecraftGatherRequest {
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   /** Whether to perform bounded pickup of drops near each mined block (default true). */
   readonly collectDrops?: boolean;
+  /**
+   * Optional caller-specified distance in [2, 16] blocks. When an unoccluded,
+   * unobstructed hostile entity enters this range (or closes in), gather stops
+   * cleanly with `observed_hostile`.
+   */
+  readonly stopOnHostileDistance?: number;
   readonly authorization: MinecraftEditAuthorization;
   readonly signal?: AbortSignal;
 }

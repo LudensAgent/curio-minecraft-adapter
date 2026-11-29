@@ -18,6 +18,7 @@ import type {
 } from "../actions/types.ts";
 import type { CollisionShape } from "curio-minecraft-3d-memory";
 import { standingTargetSnapshotOptions, type MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import { createHostileApproachWatch, validateStopOnHostileDistance, type HostileApproachWatch } from "../perception/hostile-watch.ts";
 import { blockStateOfSample } from "../spatial/ingest.ts";
 import type {
   MinecraftRouteBoundary,
@@ -3733,10 +3734,12 @@ export function createMinecraftNavigation(
     state: RunState,
     delegatedIntent: FrozenTravelIntent | FrozenExploreIntent,
     controller: AbortController,
-    onProgress?: (progress: MinecraftNavigationProgressUpdate) => void
+    onProgress?: (progress: MinecraftNavigationProgressUpdate) => void,
+    stopOnHostileDistance?: number
   ): Promise<void> {
     const signal = controller.signal;
     let unreachableShaftWaypoints = 0;
+    let hostileWatch: HostileApproachWatch | null | undefined;
     for (;;) {
       state.lastStopDetail = null;
       if (signal.aborted) {
@@ -3765,6 +3768,18 @@ export function createMinecraftNavigation(
         measured = refreshed;
       }
       state.lastMeasure = measured.measure;
+      if (hostileWatch === undefined) {
+        hostileWatch = createHostileApproachWatch(stopOnHostileDistance, measured.snapshot);
+      }
+      if (hostileWatch !== null) {
+        const hostileHit = hostileWatch.check(measured.snapshot);
+        if (hostileHit !== null) {
+          state.lastStopDetail = truncateDetail(
+            `observed approaching hostile ${hostileHit.summary} (within stopOnHostileDistance=${hostileWatch.maxDistance}m)`
+          );
+          throw new NavigationStop("stopped", "observed_hostile");
+        }
+      }
       const feet = measured.measure.feet!;
       let intent = delegatedIntent.kind === "travel"
         ? withStandingTarget(delegatedIntent, state.standingTarget)
@@ -5751,7 +5766,8 @@ export function createMinecraftNavigation(
           continuationScopeMismatch = true;
           throw new NavigationStop("scope_changed", "continuation_scope_changed");
         }
-        await runLoop(state, intent, controller, request.onProgress);
+        const stopOnHostileDistance = validateStopOnHostileDistance(request.stopOnHostileDistance);
+        await runLoop(state, intent, controller, request.onProgress, stopOnHostileDistance);
         status = "FAILED";
         stopReason = "loop_ended";
       } catch (error) {
@@ -5978,7 +5994,8 @@ export function createMinecraftNavigation(
           continuationScopeMismatch = true;
           throw new NavigationStop("scope_changed", "continuation_scope_changed");
         }
-        await runLoop(state, resolvedIntent, controller, request.onProgress);
+        const stopOnHostileDistance = validateStopOnHostileDistance(request.stopOnHostileDistance);
+        await runLoop(state, resolvedIntent, controller, request.onProgress, stopOnHostileDistance);
         status = "STOPPED";
         stopReason = "loop_ended";
       } catch (error) {

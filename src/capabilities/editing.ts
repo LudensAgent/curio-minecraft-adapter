@@ -8,6 +8,7 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
+import { createHostileApproachWatch, validateStopOnHostileDistance } from "../perception/hostile-watch.ts";
 import {
   checkPlaceFaceVisibility,
   defaultPlacedBlockForItem,
@@ -563,7 +564,9 @@ export async function excavate(
       256,
       fullClearBudget
     );
+    const stopOnHostileDistance = validateStopOnHostileDistance(request.stopOnHostileDistance);
     before = deps.body.captureSnapshot();
+    const hostileWatch = createHostileApproachWatch(stopOnHostileDistance, before);
     const start = feetOf(before);
     if (start === null) {
       return finish("blocked", "position_unreadable", "excavate needs a measured start position", {
@@ -751,6 +754,22 @@ export async function excavate(
       const current =
         stepSnapshot ?? deps.body.captureSnapshot({ includeNotableBlocks: false });
       stepSnapshot = null;
+      const hostileHit = hostileWatch?.check(current) ?? null;
+      if (hostileHit !== null) {
+        await flushSpatial();
+        const stopFeet = feetOf(current);
+        const posText =
+          stopFeet === null
+            ? ""
+            : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
+        return finish(
+          cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked",
+          "observed_hostile",
+          `excavate stopped at step ${step}/${length}: observed approaching hostile ${hostileHit.summary} (within stopOnHostileDistance=${hostileWatch!.maxDistance}m; ${cells.length} block(s) mined${posText})`,
+          { startCell, planned: length, lastBlock },
+          current
+        );
+      }
       const feet = feetOf(current);
       if (feet === null) {
         await flushSpatial();
@@ -3164,7 +3183,9 @@ export async function gather(
       Math.min(64, count * 4)
     );
 
+    const stopOnHostileDistance = validateStopOnHostileDistance(request.stopOnHostileDistance);
     before = deps.body.captureSnapshot();
+    const hostileWatch = createHostileApproachWatch(stopOnHostileDistance, before);
     beforeInv = inventoryCounts(before);
     const startFeet = feetOf(before);
     if (startFeet === null) {
@@ -3252,6 +3273,16 @@ export async function gather(
           "the environment changed during gather",
           { block, requestedCount: count },
           null
+        );
+      }
+      const hostileHit = hostileWatch?.check(lastSnap) ?? null;
+      if (hostileHit !== null) {
+        return finish(
+          minedCells.length > 0 ? "partial" : "blocked",
+          "observed_hostile",
+          `observed approaching hostile ${hostileHit.summary} (within stopOnHostileDistance=${hostileWatch!.maxDistance}m)`,
+          { block, requestedCount: count },
+          lastSnap
         );
       }
 
@@ -3387,9 +3418,19 @@ export async function gather(
             maxWallTimeMs: 12_000,
             maxReplans: 3,
           },
+          ...(stopOnHostileDistance === undefined ? {} : { stopOnHostileDistance }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         lastSnap = deps.body.captureSnapshot();
+        if (travel.stopReason === "observed_hostile") {
+          return finish(
+            minedCells.length > 0 ? "partial" : "blocked",
+            "observed_hostile",
+            travel.summary,
+            { block, requestedCount: count },
+            lastSnap
+          );
+        }
         if (travel.status === "CANCELLED") {
           return finish(
             minedCells.length > 0 ? "partial" : "cancelled",

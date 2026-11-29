@@ -226,6 +226,8 @@ export interface MinecraftTravelRequest {
   readonly signal?: AbortSignal;
   readonly continuation?: MinecraftNavigationContinuationRequest;
   readonly editAuthorization?: MinecraftNavigationEditAuthorization;
+  /** Optional distance in [2, 16] blocks to stop cleanly when an unobstructed hostile approaches. */
+  readonly stopOnHostileDistance?: number;
   /** Optional milestone progress callback (e.g. near_end) for thinking-while-moving. */
   readonly onProgress?: (progress: MinecraftNavigationProgressUpdate) => void;
 }
@@ -270,6 +272,8 @@ export interface MinecraftExploreRequest {
   readonly signal?: AbortSignal;
   readonly continuation?: MinecraftNavigationContinuationRequest;
   readonly editAuthorization?: MinecraftNavigationEditAuthorization;
+  /** Optional distance in [2, 16] blocks to stop cleanly when an unobstructed hostile approaches. */
+  readonly stopOnHostileDistance?: number;
   /** Optional milestone progress callback (e.g. near_end) for thinking-while-moving. */
   readonly onProgress?: (progress: MinecraftNavigationProgressUpdate) => void;
 }

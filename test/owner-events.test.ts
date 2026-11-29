@@ -823,9 +823,9 @@ test("entity.approached emits for visible close-range mobs, suppresses occluded 
   bot.emit("entityMoved", creeper);
   assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 1);
 
-  // Moves outside exit radius (> 8m) then re-enters -> re-armed even before cooldown expires.
-  bot.emit("entityMoved", { ...creeper, position: { x: 10.5, y: 64, z: 0.5 } });
-  bot.emit("entityMoved", { ...creeper, position: { x: 3.5, y: 64, z: 0.5 } });
+  // Moves outside hostile exit radius (> 13m) then re-enters within 10m -> re-armed even before cooldown expires.
+  bot.emit("entityMoved", { ...creeper, position: { x: 14.5, y: 64, z: 0.5 } });
+  bot.emit("entityMoved", { ...creeper, position: { x: 9.5, y: 64, z: 0.5 } });
   assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 2);
 
   // Cleanup on entityGone removes tracker entry.
