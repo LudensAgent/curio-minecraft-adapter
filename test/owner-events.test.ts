@@ -1217,3 +1217,118 @@ test("respawn resets retained entity.metadata[1] air_supply after drowning so po
   bot.emit("end");
   await closing;
 });
+
+test("cross-dimension player.respawn survives dimension transition while non-respawn actions and disconnects still abort (INC-054)", async () => {
+  const {
+    createActionAdapter,
+    createActionTransport,
+    startActionAdapter,
+  } = await import("./fixtures/action-owner.ts");
+
+  // Case 1: Death in the_nether -> respawn crosses into overworld (game fires before health=20)
+  {
+    const transport = createActionTransport({ dimension: "the_nether" });
+    const adapter = createActionAdapter(transport);
+    const source = rawEvents();
+    await source.subscribe(adapter);
+    const bot = await startActionAdapter(adapter, transport);
+    try {
+      const epochBefore = adapter.captureSnapshot().sourceEpoch;
+      bot.isAlive = false;
+      bot.health = 0;
+      bot.emit("death");
+      bot.failRespawn = true;
+      const origRespawn = bot.respawn.bind(bot);
+      bot.respawn = () => {
+        origRespawn();
+        // Mirror real MC 1.20.1 Nether->Overworld respawn packet ordering:
+        // 1) packet_respawn triggers `game` dimension change while health is still 0.
+        setTimeout(() => {
+          bot.game.dimension = "overworld";
+          bot.emit("game");
+        }, 15);
+        // 2) update_health + respawn arrive ~25ms later with recovered health=20 at Overworld bed.
+        setTimeout(() => {
+          bot.entity.position = { x: 78.5, y: 67, z: -237.5 };
+          bot.isAlive = true;
+          bot.health = 20;
+          bot.emit("respawn");
+          bot.emit("spawn");
+        }, 40);
+      };
+
+      const receipt = await adapter.actions.respawn!({ timeoutMs: 2_000 });
+      assert.equal(receipt.status, "completed", `expected completed respawn, got: ${receipt.status} (${receipt.stopReason}) ${receipt.summary}`);
+      assert.equal(receipt.observedOutcome, "confirmed");
+      assert.equal(receipt.stopReason, null);
+      assert.match(receipt.summary, /respawn confirmed \(health=20 at \(78\.5,67\.0,-237\.5\)\)/);
+      assert.equal(
+        adapter.readActionDiagnostics().filter((d) => d.kind === "environment_changed_during_action").length,
+        0,
+        "expected cross-dimension respawn must not record environment_changed_during_action"
+      );
+      const dimEvent = source.events.find((e) => e.facts.type === "connection.dimension_changed");
+      assert.ok(dimEvent && dimEvent.facts.type === "connection.dimension_changed", "connection.dimension_changed must still be recorded");
+      assert.equal(dimEvent.facts.from, "the_nether");
+      assert.equal(dimEvent.facts.to, "overworld");
+      assert.ok(
+        adapter.captureSnapshot().sourceEpoch > epochBefore,
+        "dimension transition must still rotate sourceEpoch"
+      );
+    } finally {
+      const closing = adapter.shutdown();
+      bot.emit("end");
+      await closing;
+    }
+  }
+
+  // Case 2: Negative safety — non-respawn action (pressKeys) still aborts on dimension change
+  {
+    const transport = createActionTransport({ dimension: "the_nether" });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    try {
+      const running = adapter.actions.pressKeys({
+        keys: { forward: true },
+        durationMs: 500,
+        timeoutMs: 2_000,
+      });
+      setTimeout(() => {
+        bot.game.dimension = "overworld";
+        bot.emit("game");
+      }, 25);
+      const receipt = await running;
+      assert.equal(receipt.stopReason, "environment_changed");
+      assert.ok(
+        adapter.readActionDiagnostics().some((d) => d.kind === "environment_changed_during_action"),
+        "non-respawn action must still record environment_changed_during_action on dimension change"
+      );
+    } finally {
+      const closing = adapter.shutdown();
+      bot.emit("end");
+      await closing;
+    }
+  }
+
+  // Case 3: Negative safety — connection loss during respawn still aborts with connection_lost
+  {
+    const transport = createActionTransport({ dimension: "the_nether" });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    try {
+      bot.isAlive = false;
+      bot.health = 0;
+      bot.emit("death");
+      bot.failRespawn = true;
+      const running = adapter.actions.respawn!({ timeoutMs: 2_000 });
+      setTimeout(() => {
+        bot.emit("end", "socketClosed");
+      }, 25);
+      const receipt = await running;
+      assert.equal(receipt.status, "cancelled");
+      assert.equal(receipt.stopReason, "connection_lost");
+    } finally {
+      await adapter.shutdown();
+    }
+  }
+});

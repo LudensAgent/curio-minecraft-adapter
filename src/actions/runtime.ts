@@ -108,7 +108,10 @@ export interface MinecraftActionRuntimeOptions {
   readonly ownerId: string;
   readonly now: () => number;
   readonly readContext: () => MinecraftActionContext;
-  readonly isCurrent: (context: MinecraftActionContext) => boolean;
+  readonly isCurrent: (
+    context: MinecraftActionContext,
+    actionType?: MinecraftActionType
+  ) => boolean;
   readonly captureSnapshot: () => MinecraftObservationSnapshot;
   readonly subscribeEvents: (
     listener: (event: MinecraftRawEvent) => void
@@ -130,7 +133,11 @@ export interface MinecraftActionRuntime {
     execute: MinecraftActionExecutor
   ): Promise<MinecraftActionResult>;
   /** Stops an in-flight action and releases its controls synchronously. */
-  abortActive(cause: MinecraftActionAbortCause, detail: string): void;
+  abortActive(
+    cause: MinecraftActionAbortCause,
+    detail: string,
+    options?: { readonly dimensionChanged?: boolean }
+  ): void;
   /** Rejects new actions and stops the current one. */
   stop(detail: string): void;
   diagnostics(): readonly MinecraftActionDiagnostic[];
@@ -550,7 +557,7 @@ export function createMinecraftActionRuntime(
         },
         abortCause: () => action.cause,
         checkContext(): void {
-          if (!options.isCurrent(context)) {
+          if (!options.isCurrent(context, request.actionType)) {
             if (!action.environmentDiagnosticRecorded) {
               action.environmentDiagnosticRecorded = true;
               recordDiagnostic({
@@ -811,13 +818,20 @@ export function createMinecraftActionRuntime(
     }
   }
 
-  function abortActive(cause: MinecraftActionAbortCause, detail: string): void {
+  function abortActive(
+    cause: MinecraftActionAbortCause,
+    detail: string,
+    abortOptions?: { readonly dimensionChanged?: boolean }
+  ): void {
     shield.cancel();
     float.cancel();
     if (cause === "shutdown" || cause === "environment_changed") {
       clearIdleWindowTimer();
     }
     if (active === null) return;
+    if (abortOptions?.dimensionChanged === true && active.actionType === "respawn") {
+      return;
+    }
     if (cause === "environment_changed" && !active.environmentDiagnosticRecorded) {
       active.environmentDiagnosticRecorded = true;
       recordDiagnostic({

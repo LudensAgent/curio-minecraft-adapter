@@ -95,6 +95,7 @@ import type {
   MinecraftActionDiagnostic,
   MinecraftActionDiagnosticKind,
   MinecraftActionPort,
+  MinecraftActionType,
 } from "./actions/types.ts";
 import {
   captureWindow as captureWindowState,
@@ -1063,7 +1064,7 @@ export function createMinecraftAdapter(
     ownerId: ownerToken,
     now,
     readContext: () => actionContext(),
-    isCurrent: (context) => actionContextIsCurrent(context),
+    isCurrent: (context, actionType) => actionContextIsCurrent(context, actionType),
     captureSnapshot: () => captureSnapshot({ includeNotableBlocks: false }),
     subscribeEvents: (listener) =>
       ownerEventSource.subscribe((raw) => {
@@ -1093,11 +1094,24 @@ export function createMinecraftAdapter(
     };
   }
 
-  function actionContextIsCurrent(context: MinecraftActionContext): boolean {
+  function actionContextIsCurrent(
+    context: MinecraftActionContext,
+    actionType?: MinecraftActionType
+  ): boolean {
+    if (
+      state !== "ready" ||
+      active === null ||
+      active.token !== context.connectionToken
+    ) {
+      return false;
+    }
+    // Cross-dimension respawn (e.g. Nether/End -> Overworld bed) legitimately
+    // rotates dimension, sourceEpoch, and environmentRevision on the same live
+    // connection before updated health arrives.
+    if (actionType === "respawn") {
+      return true;
+    }
     return (
-      state === "ready" &&
-      active !== null &&
-      active.token === context.connectionToken &&
       sourceEpoch === context.sourceEpoch &&
       environmentDimension() === context.dimension &&
       environmentRevision() === context.environmentRevision
@@ -1544,7 +1558,8 @@ export function createMinecraftAdapter(
             clearProximityTracking();
             actionRuntime.abortActive(
               "environment_changed",
-              "the dimension changed during an action"
+              "the dimension changed during an action",
+              { dimensionChanged: true }
             );
             ownerEventSource.record({
               type: "connection.dimension_changed",
