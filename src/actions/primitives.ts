@@ -5862,6 +5862,12 @@ export async function executeInteract(
         `right-clicking ${name} at (${cellKey(position)}) with an empty hand has no effect in Minecraft (break/mine crops with block.mine or block.gather to harvest them)`
       );
     }
+    if (request.item !== null && isBoatItem(request.item) && FLUID_BLOCKS.has(name)) {
+      reject(
+        "not_interactable",
+        `interact cannot place ${request.item} on ${name} at (${cellKey(position)}); use item.use with item="${request.item}" and target={ kind: "block", position: { x: ${position.x}, y: ${position.y}, z: ${position.z} } }`
+      );
+    }
     expectedEffects.push({
       kind: "block.identity",
       target: cellKey(position),
@@ -6584,6 +6590,32 @@ const NON_CONSUMABLE_HOLD_TOOLS: ReadonlySet<string> = new Set([
   "trident",
 ]);
 
+const BOAT_ITEM_PATTERN = /^(?:[a-z_]+_)?(?:boat|raft)$/;
+
+function isBoatItem(item: string): boolean {
+  return BOAT_ITEM_PATTERN.test(item);
+}
+
+interface BoatEntitySummary {
+  readonly id: number;
+  readonly name: string;
+  readonly position: MinecraftActionVec3;
+}
+
+function readBoatEntities(bot: MinecraftActionBotView): readonly BoatEntitySummary[] {
+  if (!isRecord(bot.entities)) return [];
+  const boats: BoatEntitySummary[] = [];
+  for (const entity of Object.values(bot.entities)) {
+    if (!isRecord(entity) || entity === bot.entity || entity.isValid === false) continue;
+    const id = finiteNumber(entity.id);
+    const name = entityNameOf(entity);
+    const position = vec3Of(entity.position);
+    if (id === null || name === null || position === null || !isBoatItem(name)) continue;
+    boats.push(Object.freeze({ id, name, position }));
+  }
+  return boats;
+}
+
 export async function executeUseItem(
   execution: MinecraftActionExecution,
   request: MinecraftUseItemActionRequest
@@ -6644,6 +6676,10 @@ export async function executeUseItem(
         readonly observeCell: MinecraftBlockPosition;
       }
     | null = null;
+  let boatPlacement: {
+    readonly aimPoint: MinecraftActionVec3;
+    readonly targetCell: MinecraftBlockPosition;
+  } | null = null;
   if (target.kind === "block") {
     const position = requirePosition(target.position, "target.position");
     blockPosition = position;
@@ -6736,6 +6772,53 @@ export async function executeUseItem(
         expectedItem: "bucket",
         observeCell: pourTarget.pourCell,
       };
+    } else if (isBoatItem(request.item)) {
+      if (name === "lava") {
+        reject(
+          "unsupported_fluid_target",
+          `cannot place ${request.item} on lava at (${cellKey(position)}); target water or solid ground`
+        );
+      }
+      if (AIR_BLOCKS.has(name)) {
+        reject(
+          "not_placeable",
+          `cannot place ${request.item} in air at (${cellKey(position)}); target a reachable water or solid block`
+        );
+      }
+      let aimPoint: MinecraftActionVec3 = {
+        x: position.x + 0.5,
+        y: position.y + (name === "water" ? 0.85 : 0.95),
+        z: position.z + 0.5,
+      };
+      if (eye !== null) {
+        const candidates: readonly MinecraftActionVec3[] = [
+          aimPoint,
+          blockCenter(position),
+        ];
+        const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
+        let clearAim: MinecraftActionVec3 | null = null;
+        let firstOccluder: RayOccluder | null = null;
+        for (const candidate of candidates) {
+          if (distance(eye, candidate) > INTERACT_REACH) continue;
+          const occluder = findRayOccluder(solidNameAt, eye, candidate, position);
+          if (occluder !== null) {
+            firstOccluder ??= occluder;
+            continue;
+          }
+          clearAim = candidate;
+          break;
+        }
+        if (clearAim === null && firstOccluder !== null) {
+          reject(
+            "target_occluded",
+            `cannot place ${request.item} at (${cellKey(position)}): line of sight is occluded by ${firstOccluder.name} at (${firstOccluder.x},${firstOccluder.y},${firstOccluder.z}); move to an unobstructed angle`
+          );
+        }
+        if (clearAim !== null) {
+          aimPoint = clearAim;
+        }
+      }
+      boatPlacement = { aimPoint, targetCell: position };
     } else {
       if (FLUID_BLOCKS.has(name)) {
         reject("unsupported_fluid_target", "fluid container use requires bucket, water_bucket, or lava_bucket");
@@ -6897,19 +6980,41 @@ export async function executeUseItem(
     }),
   ]);
 
+  const boatIdsBefore = isBoatItem(request.item)
+    ? new Set(readBoatEntities(bot).map((entry) => entry.id))
+    : null;
+  const boatReferencePos =
+    boatPlacement !== null ? blockCenter(boatPlacement.targetCell) : selfPosition(bot);
+  const findSpawnedBoat = (): BoatEntitySummary | null => {
+    if (boatIdsBefore === null) return null;
+    let nearest: BoatEntitySummary | null = null;
+    let nearestDist = Infinity;
+    for (const entry of readBoatEntities(bot)) {
+      if (boatIdsBefore.has(entry.id)) continue;
+      const dist = boatReferencePos === null ? 0 : distance(entry.position, boatReferencePos);
+      if (boatReferencePos !== null && dist > 6) continue;
+      if (nearest === null || dist < nearestDist) {
+        nearest = entry;
+        nearestDist = dist;
+      }
+    }
+    return nearest;
+  };
+  const rayAimPoint = fluidInteraction?.aimPoint ?? boatPlacement?.aimPoint ?? null;
+
   let interrupted: string | null = null;
   let sdkError: unknown = null;
   let activated = false;
   let useInvoked = false;
   try {
     execution.checkContext();
-    if (fluidInteraction !== null) {
+    if (rayAimPoint !== null) {
       ensureNotAborted(execution);
       const eyeNow = selfEyePosition(bot);
       if (eyeNow !== null && typeof bot.look === "function") {
-        const dx = fluidInteraction.aimPoint.x - eyeNow.x;
-        const dy = fluidInteraction.aimPoint.y - eyeNow.y;
-        const dz = fluidInteraction.aimPoint.z - eyeNow.z;
+        const dx = rayAimPoint.x - eyeNow.x;
+        const dy = rayAimPoint.y - eyeNow.y;
+        const dz = rayAimPoint.z - eyeNow.z;
         const yaw = normalizeYaw(Math.atan2(-dx, -dz));
         const pitch = Math.atan2(dy, Math.hypot(dx, dz));
         await raceWithSignal(
@@ -6965,7 +7070,26 @@ export async function executeUseItem(
 
   const useTargetPosition = block === null ? null : observePosition;
   let targetChanged = false;
-  if (useTargetPosition !== null) {
+  if (boatPlacement !== null) {
+    try {
+      targetChanged = await waitForCondition(
+        execution,
+        () => {
+          if (findSpawnedBoat() !== null) return true;
+          if (prepared.resourceBefore !== null) {
+            const delta = countDelta(prepared.resourceBefore, countSignature(bot));
+            const consumed = delta.find((c) => c.item === request.item && (c.delta ?? 0) < 0);
+            if (consumed !== undefined) return true;
+          }
+          return false;
+        },
+        700
+      );
+    } catch (error) {
+      if (!(error instanceof MinecraftActionInterruption)) throw error;
+      interrupted ??= interruptionCause(execution);
+    }
+  } else if (useTargetPosition !== null) {
     try {
       targetChanged = await waitForCondition(
         execution,
@@ -7032,12 +7156,18 @@ export async function executeUseItem(
     }
   }
   const afterItems = countSignature(bot);
+  const spawnedBoat = findSpawnedBoat();
   const finalBlockRead =
     useTargetPosition === null ? null : readBlock(bot, useTargetPosition);
   const blockReadbackKnown = finalBlockRead === null || finalBlockRead.status === "observed";
   const inventoryKnown =
     prepared.resourceBefore !== null && afterItems !== null && inventoryFresh;
-  const effectsKnown = block === null ? inventoryKnown : blockReadbackKnown && inventoryKnown;
+  const effectsKnown =
+    boatPlacement !== null
+      ? spawnedBoat !== null || inventoryKnown
+      : block === null
+        ? spawnedBoat !== null || inventoryKnown
+        : blockReadbackKnown && inventoryKnown;
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
   // Self-use is confirmed only when the requested item itself was consumed.
   // An unrelated inventory change (a pickup, another stack) is not evidence
@@ -7051,11 +7181,13 @@ export async function executeUseItem(
       (change) => change.item === fluidInteraction.expectedItem && (change.delta ?? 0) > 0
     );
   const changed =
-    block === null
-      ? itemConsumed
-      : fluidInteraction !== null
-        ? fluidContainerSwapped || targetChanged
-        : targetChanged;
+    boatPlacement !== null
+      ? spawnedBoat !== null || itemConsumed
+      : block === null
+        ? itemConsumed || spawnedBoat !== null
+        : fluidInteraction !== null
+          ? fluidContainerSwapped || targetChanged
+          : targetChanged;
   const observedEffects = Object.freeze([
     observedBefore,
     ...(finalBlockRead === null || finalBlockRead.status !== "observed"
@@ -7065,6 +7197,17 @@ export async function executeUseItem(
             kind: "block.identity",
             target: targetKey,
             observed: blockReadback(finalBlockRead.block),
+            source: "readback" as const,
+            observedAt: execution.now(),
+          }),
+        ]),
+    ...(spawnedBoat === null
+      ? []
+      : [
+          Object.freeze({
+            kind: "entity.spawned",
+            target: String(spawnedBoat.id),
+            observed: spawnedBoat,
             source: "readback" as const,
             observedAt: execution.now(),
           }),
@@ -7082,9 +7225,11 @@ export async function executeUseItem(
       : []),
   ]);
   const targetKnown =
-    block === null
-      ? prepared.resourceBefore !== null && afterItems !== null
-      : blockReadbackKnown;
+    boatPlacement !== null
+      ? spawnedBoat !== null || (prepared.resourceBefore !== null && afterItems !== null)
+      : block === null
+        ? spawnedBoat !== null || (prepared.resourceBefore !== null && afterItems !== null)
+        : blockReadbackKnown;
   const status = changed
     ? "completed"
     : !targetKnown
@@ -7128,10 +7273,21 @@ export async function executeUseItem(
             : `aim ray passed through ${blocker.name} at (${blocker.x},${blocker.y},${blocker.z}); blocks with outlines or closer fluid sources intercept bucket raycasts — move closer or to an unobstructed angle`;
         })()
       : null;
+  const boatPlacementHint =
+    !changed &&
+    isBoatItem(request.item) &&
+    targetKnown &&
+    interrupted === null &&
+    sdkError === null
+      ? boatPlacement !== null
+        ? `check that 2x2 space above (${cellKey(boatPlacement.targetCell)}) is clear of solid blocks and line of sight is unobstructed`
+        : `${request.item} places a boat entity onto water or solid ground along your look ray — pass target: { kind: "block", position: { x, y, z } } pointing at a reachable water or solid block`
+      : null;
   const blockActivationHint =
     !changed &&
     consumableHoldHint === null &&
     fluidInteraction === null &&
+    boatPlacement === null &&
     block !== null &&
     targetKnown &&
     interrupted === null &&
@@ -7142,9 +7298,13 @@ export async function executeUseItem(
     diagnostics.push(consumableHoldHint);
   } else if (fluidScoopHint !== null) {
     diagnostics.push(fluidScoopHint);
+  } else if (boatPlacementHint !== null) {
+    diagnostics.push(boatPlacementHint);
   } else if (blockActivationHint !== null) {
     diagnostics.push(blockActivationHint);
   }
+  const noEffectHint =
+    consumableHoldHint ?? fluidScoopHint ?? boatPlacementHint ?? blockActivationHint;
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -7156,8 +7316,8 @@ export async function executeUseItem(
       : "not_invoked",
     observedOutcome: changed
       ? "confirmed"
-      : block === null
-        ? prepared.resourceBefore !== null && afterItems !== null
+      : block === null || boatPlacement !== null
+        ? targetKnown
           ? "not_observed"
           : "unknown"
         : blockReadbackKnown
@@ -7180,14 +7340,12 @@ export async function executeUseItem(
     ]),
     resourceChanges,
     summary: changed
-      ? `use_item ${request.item} had an observed effect on ${targetKey}`
-      : consumableHoldHint !== null
-        ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${consumableHoldHint})`
-        : fluidScoopHint !== null
-          ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${fluidScoopHint})`
-          : blockActivationHint !== null
-            ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${blockActivationHint})`
-            : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
+      ? spawnedBoat !== null
+        ? `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`
+        : `use_item ${request.item} had an observed effect on ${targetKey}`
+      : noEffectHint !== null
+        ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${noEffectHint})`
+        : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
   });
 }
 

@@ -1506,3 +1506,173 @@ test("use_item_hold confirms container-transforming items while failing closed o
     });
   }
 });
+
+test("INC-042: boat and raft placement via item.use aims, invokes activateItem, reports spawned entity, and rejects invalid targets cleanly", async (t) => {
+  const cases = [
+    {
+      label: "acacia_boat on water aims, waits a tick, activates item, and confirms spawned boat entityId",
+      item: "acacia_boat",
+      target: { kind: "block" as const, position: { x: 2, y: 64, z: 0 }, expectedBlock: "water" },
+      blocks: [block("water", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" })],
+      spawnEntity: { id: 701, name: "boat", position: { x: 2.5, y: 64.9, z: 0.5 } },
+      consumes: true,
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectSummary: /placed boat \(entityId=701\) at \(2\.5,64\.9,0\.5\)/,
+      expectCalls: ["look", "waitForTicks", "activateItem"],
+    },
+    {
+      label: "oak_chest_boat on solid grass_block uses activateItem (not activateBlock) and confirms spawned chest_boat",
+      item: "oak_chest_boat",
+      target: { kind: "block" as const, position: { x: 2, y: 64, z: 0 } },
+      blocks: [block("grass_block", { x: 2, y: 64, z: 0 })],
+      spawnEntity: { id: 702, name: "chest_boat", position: { x: 2.5, y: 65.0, z: 0.5 } },
+      consumes: true,
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectSummary: /placed chest_boat \(entityId=702\) at \(2\.5,65\.0,0\.5\)/,
+      expectCalls: ["look", "waitForTicks", "activateItem"],
+    },
+    {
+      label: "bamboo_raft on water completes via inventory consumption even before entity packet arrives",
+      item: "bamboo_raft",
+      target: { kind: "block" as const, position: { x: 2, y: 64, z: 0 } },
+      blocks: [block("water", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" })],
+      spawnEntity: null,
+      consumes: true,
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectSummary: /use_item bamboo_raft had an observed effect on 2,64,0/,
+      expectCalls: ["look", "waitForTicks", "activateItem"],
+    },
+    {
+      label: "negative: acacia_boat on water with no spawn and no consumption reports space/occlusion hint",
+      item: "acacia_boat",
+      target: { kind: "block" as const, position: { x: 2, y: 64, z: 0 } },
+      blocks: [block("water", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" })],
+      spawnEntity: null,
+      consumes: false,
+      expectStatus: "unknown",
+      expectStopReason: "effect_unconfirmed",
+      expectSummary: /check that 2x2 space above \(2,64,0\) is clear/,
+      expectCalls: ["look", "waitForTicks", "activateItem"],
+    },
+    {
+      label: "negative: acacia_boat on self without effect points to target kind block",
+      item: "acacia_boat",
+      target: { kind: "self" as const },
+      blocks: [],
+      spawnEntity: null,
+      consumes: false,
+      expectStatus: "unknown",
+      expectStopReason: "effect_unconfirmed",
+      expectSummary: /pass target: \{ kind: "block", position: \{ x, y, z \} \}/,
+      expectCalls: ["activateItem"],
+    },
+    {
+      label: "negative: acacia_boat on lava rejects with unsupported_fluid_target before SDK",
+      item: "acacia_boat",
+      target: { kind: "block" as const, position: { x: 2, y: 64, z: 0 } },
+      blocks: [block("lava", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" })],
+      spawnEntity: null,
+      consumes: false,
+      expectStatus: "rejected",
+      expectStopReason: "unsupported_fluid_target",
+      expectSummary: /cannot place acacia_boat on lava/,
+      expectCalls: [],
+    },
+    {
+      label: "negative: acacia_boat in air rejects with not_placeable before SDK",
+      item: "acacia_boat",
+      target: { kind: "block" as const, position: { x: 2, y: 65, z: 0 } },
+      blocks: [block("air", { x: 2, y: 65, z: 0 }, { boundingBox: "empty" })],
+      spawnEntity: null,
+      consumes: false,
+      expectStatus: "rejected",
+      expectStopReason: "not_placeable",
+      expectSummary: /cannot place acacia_boat in air/,
+      expectCalls: [],
+    },
+    {
+      label: "negative: acacia_boat occluded by solid stone wall rejects with target_occluded before SDK",
+      item: "acacia_boat",
+      target: { kind: "block" as const, position: { x: 3, y: 65, z: 0 } },
+      blocks: [
+        block("stone", { x: 1, y: 65, z: 0 }),
+        block("stone", { x: 2, y: 65, z: 0 }),
+        block("water", { x: 3, y: 65, z: 0 }, { boundingBox: "empty" }),
+      ],
+      spawnEntity: null,
+      consumes: false,
+      expectStatus: "rejected",
+      expectStopReason: "target_occluded",
+      expectSummary: /line of sight is occluded by stone/,
+      expectCalls: [],
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: tc.blocks,
+        items: [{ name: tc.item, count: 1, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.useItemConsumes = tc.consumes;
+      const origActivateItem = bot.activateItem.bind(bot);
+      bot.activateItem = () => {
+        origActivateItem();
+        if (tc.spawnEntity !== null) {
+          bot.entities[tc.spawnEntity.id] = {
+            id: tc.spawnEntity.id,
+            name: tc.spawnEntity.name,
+            type: "object",
+            position: tc.spawnEntity.position,
+            isValid: true,
+          };
+        }
+      };
+      const result = await adapter.actions.useItem({
+        item: tc.item,
+        target: tc.target,
+      });
+      assert.equal(result.status, tc.expectStatus, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectStopReason, `${tc.label}: ${result.summary}`);
+      assert.match(result.summary, tc.expectSummary, `${tc.label}: ${result.summary}`);
+      const called = methods(bot);
+      assert.equal(called.includes("activateBlock"), false, `${tc.label}: unexpected activateBlock`);
+      for (const expectedCall of tc.expectCalls) {
+        assert.equal(called.includes(expectedCall), true, `${tc.label}: missing ${expectedCall} in ${called.join(",")}`);
+      }
+      if (tc.expectCalls.length === 0) {
+        assert.equal(called.includes("activateItem"), false, `${tc.label}: unexpected activateItem`);
+      }
+      if (tc.spawnEntity !== null) {
+        const spawned = result.observedEffects.find((e) => e.kind === "entity.spawned");
+        assert.ok(spawned !== undefined, `${tc.label}: missing entity.spawned readback`);
+      }
+      await adapter.shutdown();
+    });
+  }
+
+  await t.test("interact with acacia_boat targeting water rejects with not_interactable and directs to item.use", async () => {
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: [block("water", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" })],
+      items: [{ name: "acacia_boat", count: 1, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    const result = await adapter.actions.interact({
+      item: "acacia_boat",
+      target: { kind: "block", position: { x: 2, y: 64, z: 0 }, expectedBlock: "water" },
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "not_interactable", result.summary);
+    assert.match(result.summary, /use item\.use with item="acacia_boat"/, result.summary);
+    assert.equal(methods(bot).includes("activateBlock"), false);
+    await adapter.shutdown();
+  });
+});
