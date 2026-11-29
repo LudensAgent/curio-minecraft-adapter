@@ -2128,3 +2128,173 @@ test("walk_waypoints tolerates vanilla jump-apex height above planned floor with
     });
   }
 });
+
+test("walk_waypoints parallel ledge step-down allows bounded hitbox-supported descents while preserving cliff, fluid, and obstruction safety", async (t) => {
+  type BlockSetter = (x: number, y: number, z: number, name: string, props?: Record<string, string>) => void;
+  const stairWest = { facing: "west", half: "bottom", shape: "straight", waterlogged: "false" };
+  const stairNorth = { facing: "north", half: "bottom", shape: "straight", waterlogged: "false" };
+  const slabTop = { type: "top", waterlogged: "false" };
+  const baseRoofBlocks = () => {
+    const map = new Map<string, ReturnType<typeof block>>();
+    for (let x = 92; x <= 97; x++) {
+      for (let z = -252; z <= -248; z++) {
+        for (let y = 65; y <= 71; y++) {
+          map.set(
+            `${x},${y},${z}`,
+            block(y <= 66 ? "grass_block" : "air", { x, y, z }, y <= 66 ? {} : { boundingBox: "empty", diggable: false })
+          );
+        }
+      }
+    }
+    const set: BlockSetter = (x, y, z, name, props) => {
+      map.set(`${x},${y},${z}`, block(name, { x, y, z }, props === undefined ? {} : { props }));
+    };
+    set(95, 67, -250, "acacia_stairs", stairWest);
+    set(94, 67, -250, "acacia_slab", slabTop);
+    set(94, 68, -250, "acacia_stairs", stairWest);
+    set(93, 68, -250, "acacia_slab", slabTop);
+    set(93, 69, -251, "acacia_stairs", stairNorth);
+    return { map, set };
+  };
+
+  const cases = [
+    {
+      label: "perched stair edge steps down east along adjacent stair strip (z=-250.01) including mid-air frame",
+      start: { x: 94.83, y: 68.5, z: -250.01 },
+      waypoint: { x: 95.83, y: 67.5, z: -250.01 },
+      allowStepDown: true,
+      midYAtX: [95.46, 68.0] as const,
+      dropAtX: 95.70,
+      airborneRange: [95.31, 95.45] as const,
+      expectStatus: "completed" as const,
+      expectStopReason: null,
+    },
+    {
+      label: "perched south stair edge steps down east along adjacent stair strip (z=-248.97)",
+      start: { x: 94.91, y: 68.5, z: -248.97 },
+      waypoint: { x: 95.91, y: 67.5, z: -248.97 },
+      allowStepDown: true,
+      midYAtX: [95.25, 68.0] as const,
+      dropAtX: 95.80,
+      expectStatus: "completed" as const,
+      expectStopReason: null,
+    },
+    {
+      label: "upper stair tread steps down east past air column onto lower stair (y 69.5 -> 68.5)",
+      start: { x: 93.57, y: 69.5, z: -250.07 },
+      waypoint: { x: 94.57, y: 68.5, z: -250.07 },
+      allowStepDown: true,
+      dropAtX: 94.30,
+      expectStatus: "completed" as const,
+      expectStopReason: null,
+    },
+    {
+      label: "negative safety: same perched stair ledge rejects with edge when allowStepDown is false",
+      start: { x: 94.83, y: 68.5, z: -250.01 },
+      waypoint: { x: 95.83, y: 68.5, z: -250.01 },
+      allowStepDown: false,
+      expectStatus: "rejected" as const,
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: cliff > 1.15m drop past stair strip rejects with edge even with allowStepDown",
+      start: { x: 94.83, y: 68.5, z: -250.01 },
+      waypoint: { x: 95.83, y: 67.5, z: -250.01 },
+      allowStepDown: true,
+      customize: (set: BlockSetter) => {
+        set(95, 67, -250, "air");
+      },
+      expectStatus: "rejected" as const,
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: water in lower landing air column rejects with edge even with allowStepDown",
+      start: { x: 94.83, y: 68.5, z: -250.01 },
+      waypoint: { x: 95.83, y: 67.5, z: -250.01 },
+      allowStepDown: true,
+      customize: (set: BlockSetter) => {
+        set(95, 67, -251, "water", { level: "0" });
+        set(95, 68, -251, "water", { level: "0" });
+      },
+      expectStatus: "rejected" as const,
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: unloaded lower landing cell rejects with edge even with allowStepDown",
+      start: { x: 94.83, y: 68.5, z: -250.01 },
+      waypoint: { x: 95.83, y: 67.5, z: -250.01 },
+      allowStepDown: true,
+      customize: (set: BlockSetter) => {
+        set(95, 67, -250, "acacia_slab", { type: "bottom", waterlogged: "false" });
+      },
+      deleteCells: ["95,67,-251"] as const,
+      expectStatus: "rejected" as const,
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: hazardous lower support (magma_block) rejects with edge even with allowStepDown",
+      start: { x: 94.83, y: 68.5, z: -250.01 },
+      waypoint: { x: 95.83, y: 67.5, z: -250.01 },
+      allowStepDown: true,
+      customize: (set: BlockSetter) => {
+        set(95, 67, -250, "magma_block");
+      },
+      expectStatus: "rejected" as const,
+      expectStopReason: "edge",
+    },
+    {
+      label: "negative safety: solid obstruction at lower landing rejects with edge even with allowStepDown",
+      start: { x: 94.98, y: 68.5, z: -250.01 },
+      waypoint: { x: 95.98, y: 67.5, z: -250.01 },
+      allowStepDown: true,
+      customize: (set: BlockSetter) => {
+        set(96, 68, -250, "stone");
+      },
+      expectStatus: "rejected" as const,
+      expectStopReason: "edge",
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const { map, set } = baseRoofBlocks();
+      row.customize?.(set);
+      if ("deleteCells" in row && row.deleteCells !== undefined) {
+        for (const key of row.deleteCells) map.delete(key);
+      }
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: [...map.values()],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.15;
+      if (row.dropAtX !== undefined) {
+        const setPosition = bot.setPosition.bind(bot);
+        bot.setPosition = (x, _y, z) => {
+          if (row.airborneRange !== undefined && x >= row.airborneRange[0] && x <= row.airborneRange[1]) {
+            setPosition(x, row.start.y - 0.12, z);
+            bot.entity.onGround = false;
+          } else if (x >= row.dropAtX) {
+            setPosition(x, row.waypoint.y, z);
+            bot.entity.onGround = true;
+          } else if ("midYAtX" in row && row.midYAtX !== undefined && x >= row.midYAtX[0]) {
+            setPosition(x, row.midYAtX[1], z);
+            bot.entity.onGround = true;
+          } else {
+            setPosition(x, row.start.y, z);
+            bot.entity.onGround = true;
+          }
+        };
+      }
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [row.waypoint],
+        allowStepDown: row.allowStepDown,
+        maxDurationMs: 2_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      await adapter.shutdown();
+    });
+  }
+});

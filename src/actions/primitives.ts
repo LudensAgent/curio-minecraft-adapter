@@ -1935,60 +1935,68 @@ function walkSafetyProblem(
       z: position.z + uz * remainingDistance,
     };
     const destinationProblem = stepTerrain(bot, position, destination, allowStepDown, allowStepUp).problem;
-    if (destinationProblem !== null) return destinationProblem === "terrain_unknown" ? destinationProblem : "edge";
-    const destinationCell = movementCell(destination);
-    // A corridor turn or ledge step-down can cross an unsupported center
-    // column while one corner stays on a continuous strip of floor (or final
-    // 1-block step-down landing) all the way to the target.
-    for (const dx of [-0.299, 0.299]) {
-      for (const dz of [-0.299, 0.299]) {
-        const corner = { x: position.x + dx, z: position.z + dz };
-        let along = 0;
-        while (along < remainingDistance) {
-          const x = Math.floor(corner.x + ux * along);
-          const z = Math.floor(corner.z + uz * along);
-          const exit = cellExitDistance(corner, x, z, ux, uz);
-          const end = Math.min(exit, remainingDistance);
-          const supported = [along, Math.max(along, end - MOVEMENT_EPSILON)].every((distance) => {
-            const point = { x: corner.x + ux * distance, y: position.y, z: corner.z + uz * distance };
-            return findMovementSurface(bot, point, position.y, position.y, true, 0.001) !== null;
-          });
-          if (!supported && !(allowStepDown && x === destinationCell.x && z === destinationCell.z)) break;
-          if (exit >= remainingDistance) return null;
-          along = exit + MOVEMENT_EPSILON;
+    if (destinationProblem !== null && destinationProblem !== "edge") {
+      return destinationProblem === "terrain_unknown" ? destinationProblem : "edge";
+    }
+    if (destinationProblem === null) {
+      const destinationCell = movementCell(destination);
+      // A corridor turn or ledge step-down can cross an unsupported center
+      // column while one corner stays on a continuous strip of floor (or final
+      // 1-block step-down landing) all the way to the target.
+      for (const dx of [-0.299, 0.299]) {
+        for (const dz of [-0.299, 0.299]) {
+          const corner = { x: position.x + dx, z: position.z + dz };
+          let along = 0;
+          while (along < remainingDistance) {
+            const x = Math.floor(corner.x + ux * along);
+            const z = Math.floor(corner.z + uz * along);
+            const exit = cellExitDistance(corner, x, z, ux, uz);
+            const end = Math.min(exit, remainingDistance);
+            const supported = [along, Math.max(along, end - MOVEMENT_EPSILON)].every((distance) => {
+              const point = { x: corner.x + ux * distance, y: position.y, z: corner.z + uz * distance };
+              return findMovementSurface(bot, point, position.y, position.y, true, 0.001) !== null;
+            });
+            if (!supported && !(allowStepDown && x === destinationCell.x && z === destinationCell.z)) break;
+            if (exit >= remainingDistance) return null;
+            along = exit + MOVEMENT_EPSILON;
+          }
         }
       }
     }
-    return "edge";
   }
   // Walking parallel along a solid ledge edge: the body's center coordinate
   // can sit just across the cell seam in an air column while the 0.6-wide
   // player hitbox stays continuously supported on the adjacent solid strip
-  // (matching the planner's AABB support check). Clamp the far probe to the
-  // remaining waypoint distance + hitbox overhang so short 1-block steps do
+  // (matching the planner's AABB support check). When step-down is authorized,
+  // accept bounded adjacent drops (e.g. descending stairs/slabs) that are clear
+  // of fluids, hazards, and lower-landing obstructions. Clamp the far probe to
+  // the remaining waypoint distance + hitbox overhang so short 1-block steps do
   // not probe into air past the destination cell.
-  if (isRecord(bot.entity) && bot.entity.onGround === true) {
+  if (isRecord(bot.entity) && (bot.entity.onGround === true || departingFloor !== undefined)) {
+    const stance = departingFloor ?? position;
+    const minSupportY =
+      allowStepDown && maxStepDown(bot, stance, true) !== MAX_FENCE_DISMOUNT_HEIGHT
+        ? stance.y - MAX_STEP_HEIGHT
+        : position.y;
     const checkFar = Math.min(lookahead + 0.35, remainingDistance + 0.305);
-    if (
-      findHitboxSupport(
-        bot,
-        position.x + ux * (lookahead / 2),
-        position.y,
-        position.z + uz * (lookahead / 2)
-      ) &&
-      findHitboxSupport(
-        bot,
-        position.x + ux * lookahead,
-        position.y,
-        position.z + uz * lookahead
-      ) &&
-      findHitboxSupport(
-        bot,
-        position.x + ux * checkFar,
-        position.y,
-        position.z + uz * checkFar
-      )
-    ) {
+    const supportedAt = (dist: number): boolean => {
+      const point = { x: position.x + ux * dist, y: position.y, z: position.z + uz * dist };
+      const surface = findMovementSurface(
+        bot, point, minSupportY, position.y, false, PLAYER_HALF_WIDTH + 0.005
+      );
+      if (surface === null || HAZARD_BLOCKS.has(surface.name) || MOVEMENT_FLUIDS.has(surface.name)) {
+        return false;
+      }
+      const landing = { ...point, y: surface.y };
+      const cellRead = readBlock(bot, movementCell(landing));
+      if (cellRead.status !== "observed") return false;
+      const cellName = blockNameOf(cellRead.block);
+      if (cellName === null || MOVEMENT_FLUIDS.has(cellName) || HAZARD_BLOCKS.has(cellName)) {
+        return false;
+      }
+      return movementObstruction(bot, landing, landing, stance.y) === null;
+    };
+    if (supportedAt(lookahead / 2) && supportedAt(lookahead) && supportedAt(checkFar)) {
       return null;
     }
   }
