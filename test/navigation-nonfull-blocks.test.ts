@@ -549,3 +549,67 @@ test("integer feet near targets resolve recessed surfaces next to full blocks or
     });
   }
 });
+
+test("blocked travel to recessed full-surface targets does not falsely report TARGET_NO_SUPPORT (INC-048)", async (t) => {
+  // Enclose the start column at x=0, z=0 on all four sides with stone walls so
+  // A* proves NO_PATH deterministically without leaking onto unobserved boundaries.
+  const wall = [
+    ...[-1, 0, 1].flatMap((z) => [
+      blockStateObservation(point(1, 65, z), "stone"),
+      blockStateObservation(point(1, 66, z), "stone"),
+      blockStateObservation(point(-1, 65, z), "stone"),
+      blockStateObservation(point(-1, 66, z), "stone"),
+    ]),
+    blockStateObservation(point(0, 65, -1), "stone"),
+    blockStateObservation(point(0, 66, -1), "stone"),
+    blockStateObservation(point(0, 65, 1), "stone"),
+    blockStateObservation(point(0, 66, 1), "stone"),
+  ];
+  const cases = [
+    {
+      label: "dirt_path cell target behind wall reports wall collision without TARGET_NO_SUPPORT",
+      floor: blockStateObservation(point(3, 64, 0), "dirt_path"),
+      targetKind: "cell" as const,
+      expectNoSupport: false,
+    },
+    {
+      label: "farmland feet target behind wall reports wall collision without TARGET_NO_SUPPORT",
+      floor: blockStateObservation(point(3, 64, 0), "farmland"),
+      targetKind: "feet" as const,
+      expectNoSupport: false,
+    },
+    {
+      label: "soul_sand cell target behind wall reports wall collision without TARGET_NO_SUPPORT",
+      floor: blockStateObservation(point(3, 64, 0), "soul_sand"),
+      targetKind: "cell" as const,
+      expectNoSupport: false,
+    },
+    {
+      label: "negative: water floor behind wall still reports TARGET_NO_SUPPORT",
+      floor: blockStateObservation(point(3, 64, 0), "water", { level: "0" }),
+      targetKind: "cell" as const,
+      expectNoSupport: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const { navigation } = await terrain(t, point(0.5, 65, 0.5), [...wall, row.floor], {
+        minX: -1, maxX: 4, minZ: -2, maxZ: 2, floorY: 64,
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.label,
+        target: { kind: row.targetKind, position: point(3, 65, 0) },
+        arrival: { kind: "exact" },
+        allowedModes: ["walk", "jump"],
+      });
+      assert.equal(result.status, "NO_PATH", result.summary);
+      if (row.expectNoSupport) {
+        assert.match(result.summary, /TARGET_NO_SUPPORT: \(3,64,0\) is water/);
+      } else {
+        assert.doesNotMatch(result.summary, /TARGET_NO_SUPPORT/, result.summary);
+        assert.match(result.summary, /BLOCKED: collision with stone/);
+      }
+    });
+  }
+});

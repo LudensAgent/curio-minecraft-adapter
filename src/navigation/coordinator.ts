@@ -2881,6 +2881,15 @@ export function createMinecraftNavigation(
       return heights.map(height => vec(feet.x, height, feet.z)).find(standingClear);
     }
 
+    function recessedFloorSupported(feet: MinecraftNavigationVec3, cell: MinecraftNavigationVec3) {
+      const block = blocks.get(formatCell(cell));
+      return block !== undefined && !block.liquid && block.shape.supportFaces.some(face => {
+        const top = cell.y + face.top;
+        return top < feet.y && top >= feet.y - FEET_CELL_SURFACE_TOLERANCE - 1e-6 &&
+          intersectsFootprint(feet, cell, face) && standingClear(vec(feet.x, top, feet.z));
+      });
+    }
+
     function standableAt(feet: MinecraftNavigationVec3) {
       const x = Math.floor(feet.x);
       const y = Math.floor(feet.y);
@@ -2894,13 +2903,7 @@ export function createMinecraftNavigation(
       const raisedSurface = [floor, foot].some(cell => blocks.get(formatCell(cell))!.shape.supportFaces.some(face =>
         cell.y + face.top > feet.y && cell.y + face.top < feet.y + 1 && intersectsFootprint(feet, cell, face)
       ));
-      const floorBlock = blocks.get(formatCell(floor))!;
-      const recessedSurface = !floorBlock.liquid && floorBlock.shape.supportFaces.some(face => {
-        const top = floor.y + face.top;
-        return top < feet.y && top >= feet.y - FEET_CELL_SURFACE_TOLERANCE - 1e-6 &&
-          intersectsFootprint(feet, floor, face) && standingClear(vec(feet.x, top, feet.z));
-      });
-      return raisedSurface || recessedSurface ? null : false;
+      return raisedSurface || recessedFloorSupported(feet, floor) ? null : false;
     }
 
     const hasTargetObservations = [...blocks.keys(), ...unresolvedShapes.keys()].some(key => targetCells.has(key));
@@ -2929,7 +2932,10 @@ export function createMinecraftNavigation(
         return `TARGET_OCCUPIED: target cell (${tx},${ty},${tz}) is occupied by ${name}; standing feet require air at (${tx},${ty},${tz}) and (${tx},${ty + 1},${tz}) with solid support at (${tx},${ty - 1},${tz})`;
       }
       const supportCells = [...activeFloors, ...activeBodyCells.filter(cell => cell.y === ty)];
-      if (supportCells.every(cell => blocks.has(formatCell(cell)) && !supports(activeStance, cell, verticalTolerance))) {
+      const recessedSupport =
+        Number.isInteger(activeStance.y) &&
+        activeFloors.some(cell => recessedFloorSupported(activeStance, cell));
+      if (!recessedSupport && supportCells.every(cell => blocks.has(formatCell(cell)) && !supports(activeStance, cell, verticalTolerance))) {
         return `TARGET_NO_SUPPORT: (${tx},${ty - 1},${tz}) is ${blocks.get(formatCell(floor))!.name}; no solid floor beneath target feet (${tx},${ty},${tz})`;
       }
       if (reportUnobserved && missing !== undefined) {
