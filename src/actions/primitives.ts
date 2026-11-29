@@ -1514,12 +1514,13 @@ function stepTerrain(
     ? findMovementSurface(bot, ahead, current.y + 2 * MOVEMENT_EPSILON, current.y + MAX_STEP_HEIGHT)
     : null;
   const surface = leadingSurface ?? columnSurface;
+  const hazardSurface = surface !== null && HAZARD_BLOCKS.has(surface.name) ? surface : null;
   const rise = surface === null ? 0 : surface.y - current.y;
   let gapJump = false;
   const result = (problem: string | null, blocker = obstruction, stepRise = rise, jumpFace: MovementObstruction | null = null) =>
-    Object.freeze({ problem, obstruction: blocker, rise: stepRise, jumpFace, gapJump });
+    Object.freeze({ problem, obstruction: blocker, hazardSurface, rise: stepRise, jumpFace, gapJump });
   if (obstruction?.problem === "hazard") return result("hazard");
-  if (surface !== null && HAZARD_BLOCKS.has(surface.name)) return result("hazard");
+  if (hazardSurface !== null) return result("hazard");
   if (surface !== null && rise > MOVEMENT_EPSILON) {
     if (obstruction !== null && rise > AUTO_STEP_HEIGHT) {
       // A stair's lower tread can be reached before the higher surface at the end of the probe.
@@ -2300,9 +2301,22 @@ export async function executeWalkWaypoints(
         ? ` (${posStr} obstructed by ${probed.obstruction.name} at (${cellKey(probed.obstruction.cell)}))`
         : ` (${posStr} target=(${firstWaypoint.x.toFixed(2)},${firstWaypoint.y.toFixed(2)},${firstWaypoint.z.toFixed(2)}))`;
     }
+    const hazardNote = preflightProblem === "hazard"
+      ? hazardStopNote(
+          bot,
+          start,
+          preflight.ux,
+          preflight.uz,
+          preflightLookahead,
+          firstLength,
+          firstIsStepDown || nextIsStepDown,
+          allowStepUp && firstWaypoint.y > start.y + MOVEMENT_EPSILON,
+          firstWaypoint
+        )
+      : "";
     reject(
       preflightProblem,
-      `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}${edgeNote}${blockedNote}`
+      `the first waypoint is not safely reachable: ${preflightProblem}${waterNote}${edgeNote}${blockedNote}${hazardNote}`
     );
   }
 
@@ -2356,6 +2370,7 @@ export async function executeWalkWaypoints(
   const reachedAt: { x: number; y: number; z: number }[] = [];
   let stopReason: string | null = null;
   let edgeStopDetail = "";
+  let hazardStopDetail = "";
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
@@ -2731,13 +2746,15 @@ export async function executeWalkWaypoints(
           : undefined;
       // Keep checking the authorized descent from its departure height until landing.
       const departingFloor = onStepDownSegment && !grounded && current.y < segmentStart.y ? segmentStart : undefined;
+      const safetyAllowStepDown = steppingDown || approachingStepDown || departingFloor !== undefined;
+      const safetyAllowStepUp = onStepUpSegment || (allowStepUp && target.y > segmentStart.y + MOVEMENT_EPSILON);
       const { problem: safety, ux, uz } = walkHeading(
         current,
         target,
         segmentStart,
         stepLookahead,
-        steppingDown || approachingStepDown || departingFloor !== undefined,
-        onStepUpSegment || (allowStepUp && target.y > segmentStart.y + MOVEMENT_EPSILON),
+        safetyAllowStepDown,
+        safetyAllowStepUp,
         departingFloor,
         jumpSettleY
       );
@@ -2745,6 +2762,20 @@ export async function executeWalkWaypoints(
         stopReason = safety;
         if (safety === "edge") {
           edgeStopDetail = edgeStopNote(current, ux, uz, stepLookahead, true);
+        } else if (safety === "hazard") {
+          hazardStopDetail = hazardStopNote(
+            bot,
+            current,
+            ux,
+            uz,
+            stepLookahead,
+            remaining,
+            safetyAllowStepDown,
+            safetyAllowStepUp,
+            target,
+            departingFloor,
+            jumpSettleY
+          );
         }
         if (safety === "edge" || safety === "hazard") {
           holdForward(false);
@@ -3015,8 +3046,83 @@ export async function executeWalkWaypoints(
       reached,
       total: waypoints.length,
     }),
-    summary: `walk_waypoints ${reached}/${waypoints.length} reached; travelled=${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}${blockedDetail}${edgeStopDetail}${waterStopHint(bot, end)}` : ""}`,
+    summary: `walk_waypoints ${reached}/${waypoints.length} reached; travelled=${travelled === null ? "unknown" : travelled.toFixed(2)}${stopReason ? `; stop=${stopReason}${blockedDetail}${edgeStopDetail}${hazardStopDetail}${waterStopHint(bot, end)}` : ""}`,
   });
+}
+
+function hazardDetailOf(
+  terrain: ReturnType<typeof stepTerrain>
+): string | null {
+  if (terrain.obstruction?.problem === "hazard") {
+    return `hazard ${terrain.obstruction.name} at (${cellKey(terrain.obstruction.cell)})`;
+  }
+  if (terrain.hazardSurface !== null) {
+    return `hazard ${terrain.hazardSurface.name} at (${cellKey(terrain.hazardSurface.position)})`;
+  }
+  return null;
+}
+
+function hazardStopNote(
+  bot: MinecraftActionBotView,
+  position: Point3D,
+  ux: number,
+  uz: number,
+  lookahead: number,
+  remainingDistance: number,
+  allowStepDown: boolean,
+  allowStepUp: boolean,
+  fallbackTarget: Point3D,
+  departingFloor?: Point3D,
+  jumpSettleY?: number
+): string {
+  const posStr = `pos=(${position.x.toFixed(2)},${position.y.toFixed(2)},${position.z.toFixed(2)})`;
+  const feet = movementCell(position);
+  const feetName = blockNameAt(bot, feet);
+  if (feetName !== null && HAZARD_BLOCKS.has(feetName)) {
+    return ` (${posStr} standing in hazard ${feetName} at (${cellKey(feet)}))`;
+  }
+  const clampedLookahead = Math.min(0.7, remainingDistance, lookahead);
+  const probe = { x: position.x + ux * clampedLookahead, y: position.y, z: position.z + uz * clampedLookahead };
+  const ahead = movementCell(probe);
+  const canSettleFromJump =
+    allowStepUp &&
+    isRecord(bot.entity) &&
+    bot.entity.onGround === false &&
+    ahead.x === feet.x &&
+    ahead.z === feet.z;
+  const effectiveStepDown = allowStepDown || canSettleFromJump;
+  const probed = probeStep(
+    bot,
+    position,
+    ux,
+    uz,
+    clampedLookahead,
+    remainingDistance,
+    effectiveStepDown,
+    allowStepUp,
+    departingFloor
+  );
+  const probedDetail = hazardDetailOf(probed);
+  if (probedDetail !== null) {
+    return ` (${posStr} ${probedDetail})`;
+  }
+  if (jumpSettleY !== undefined) {
+    const settled = stepTerrain(
+      bot,
+      { ...position, y: jumpSettleY },
+      { ...probe, y: jumpSettleY },
+      effectiveStepDown,
+      allowStepUp,
+      departingFloor,
+      true
+    );
+    const settledDetail = hazardDetailOf(settled);
+    if (settledDetail !== null) {
+      return ` (${posStr} ${settledDetail})`;
+    }
+  }
+  // Defensive fallback if walkSafetyProblem reports hazard through an auxiliary probe without a matching cell.
+  return ` (${posStr} target=(${fallbackTarget.x.toFixed(2)},${fallbackTarget.y.toFixed(2)},${fallbackTarget.z.toFixed(2)}))`;
 }
 
 function waterStopHint(

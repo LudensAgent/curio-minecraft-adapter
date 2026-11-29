@@ -2648,3 +2648,179 @@ test("INC-049: walk_waypoints preflight blocked reports exact obstructing block 
     });
   }
 });
+
+test("INC-059: walk_waypoints preflight and mid-walk hazard stops report exact hazard block and coordinates", async (t) => {
+  const preflightCases = [
+    {
+      label: "standing in fire reports standing hazard block and coordinates",
+      blocks: [
+        block("netherrack", { x: 17, y: 61, z: -38 }),
+        block("fire", { x: 17, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("air", { x: 17, y: 63, z: -38 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 18, y: 61, z: -38 }),
+        block("air", { x: 18, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("air", { x: 18, y: 63, z: -38 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 17.5, y: 62, z: -37.5 },
+      waypoint: { x: 18.5, y: 62, z: -37.5 },
+      expectedMatch: /the first waypoint is not safely reachable: hazard \(pos=\(17\.50,62\.00,-37\.50\) standing in hazard fire at \(17,62,-38\)\)/,
+    },
+    {
+      label: "ahead lava obstruction reports hazard block and coordinates",
+      blocks: [
+        block("netherrack", { x: 17, y: 61, z: -38 }),
+        block("air", { x: 17, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("air", { x: 17, y: 63, z: -38 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 18, y: 61, z: -38 }),
+        block("lava", { x: 18, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("air", { x: 18, y: 63, z: -38 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 17.5, y: 62, z: -37.5 },
+      waypoint: { x: 18.5, y: 62, z: -37.5 },
+      expectedMatch: /the first waypoint is not safely reachable: hazard \(pos=\(17\.50,62\.00,-37\.50\) hazard lava at \(18,62,-38\)\)/,
+    },
+    {
+      label: "ahead magma_block floor surface reports hazard block and coordinates",
+      blocks: [
+        block("netherrack", { x: 17, y: 61, z: -38 }),
+        block("air", { x: 17, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("air", { x: 17, y: 63, z: -38 }, { boundingBox: "empty" }),
+        block("magma_block", { x: 18, y: 61, z: -38 }),
+        block("air", { x: 18, y: 62, z: -38 }, { boundingBox: "empty" }),
+        block("air", { x: 18, y: 63, z: -38 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 17.5, y: 62, z: -37.5 },
+      waypoint: { x: 18.5, y: 62, z: -37.5 },
+      expectedMatch: /the first waypoint is not safely reachable: hazard \(pos=\(17\.50,62\.00,-37\.50\) hazard magma_block at \(18,61,-38\)\)/,
+    },
+  ] as const;
+
+  for (const row of preflightCases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [row.waypoint],
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "hazard", result.summary);
+      assert.match(result.summary, row.expectedMatch, result.summary);
+      assert.equal(bot.calls.filter((call) => call.method === "setControlState").length, 0);
+      await adapter.shutdown();
+    });
+  }
+
+  const midWalkCases = [
+    {
+      label: "mid-walk fire ahead reports exact hazard block and coordinates",
+      blocks: [
+        block("netherrack", { x: 0, y: 63, z: 0 }),
+        block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 1, y: 63, z: 0 }),
+        block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 2, y: 63, z: 0 }),
+        block("fire", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 65, z: 0 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 0.5, y: 64, z: 0.5 },
+      waypoints: [
+        { x: 1.5, y: 64, z: 0.5 },
+        { x: 2.5, y: 64, z: 0.5 },
+      ],
+      allowStepDown: false,
+      allowStepUp: false,
+      airborneApexY: null as number | null,
+      expectedMatch: /stop=hazard \(pos=\(1\.\d{2},64\.00,0\.50\) hazard fire at \(2,64,0\)\)/,
+    },
+    {
+      label: "mid-walk approachingStepDown onto lower magma_block uses matching step-down probe",
+      blocks: [
+        block("netherrack", { x: 0, y: 63, z: 0 }),
+        block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 1, y: 63, z: 0 }),
+        block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("magma_block", { x: 2, y: 62, z: 0 }),
+        block("air", { x: 2, y: 63, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 65, z: 0 }, { boundingBox: "empty" }),
+      ],
+      start: { x: 0.5, y: 64, z: 0.5 },
+      waypoints: [
+        { x: 1.5, y: 64, z: 0.5 },
+        { x: 2.5, y: 63, z: 0.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      airborneApexY: null as number | null,
+      expectedMatch: /stop=hazard \(pos=\(1\.\d{2},64\.00,0\.50\) hazard magma_block at \(2,62,0\)\)/,
+    },
+    {
+      label: "mid-walk jumpSettleY ceiling graze probes settled floor hazard and reports magma_block",
+      blocks: [
+        block("netherrack", { x: 0, y: 63, z: 0 }),
+        block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: 66, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 0, y: 67, z: 0 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 1, y: 64, z: 0 }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 1, y: 66, z: 0 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 1, y: 67, z: 0 }),
+        block("magma_block", { x: 2, y: 64, z: 0 }),
+        block("air", { x: 2, y: 65, z: 0 }, { boundingBox: "empty" }),
+        block("air", { x: 2, y: 66, z: 0 }, { boundingBox: "empty" }),
+        block("netherrack", { x: 2, y: 67, z: 0 }),
+      ],
+      start: { x: 0.5, y: 64, z: 0.5 },
+      waypoints: [
+        { x: 1.5, y: 65, z: 0.5 },
+        { x: 2.5, y: 65, z: 0.5 },
+      ],
+      allowStepDown: false,
+      allowStepUp: true,
+      airborneApexY: 65.25,
+      expectedMatch: /stop=hazard \(pos=\(1\.\d{2},65\.25,0\.50\) hazard magma_block at \(2,64,0\)\)/,
+    },
+  ] as const;
+
+  for (const row of midWalkCases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      if (row.airborneApexY !== null) {
+        const apexY = row.airborneApexY;
+        const origSetPos = bot.setPosition.bind(bot);
+        bot.setPosition = (x, y, z) => {
+          if (x >= 1.1) {
+            origSetPos(1.55, apexY, z);
+            bot.entity.onGround = false;
+            return;
+          }
+          origSetPos(x, y, z);
+        };
+      }
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [...row.waypoints],
+        allowStepDown: row.allowStepDown,
+        allowStepUp: row.allowStepUp,
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.stopReason, "hazard", result.summary);
+      assert.match(result.summary, row.expectedMatch, result.summary);
+      await adapter.shutdown();
+    });
+  }
+});

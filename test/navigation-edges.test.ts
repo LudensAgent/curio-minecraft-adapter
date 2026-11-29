@@ -5657,3 +5657,110 @@ test("INC-056: coordinator never swallows fatal or unresolved stops across main 
   }
 });
 
+test("INC-059: near horizontal sub-cell radius (< 1) on solid column surfaces TARGET_OCCUPIED and cell-grid constraint", async (t) => {
+  const cases = [
+    {
+      label: "integer feet on full-height cobblestone column with horizontal radius=0.9 surfaces TARGET_OCCUPIED and column note",
+      start: { x: 81.4, y: 67, z: -244.4 },
+      target: { kind: "feet" as const, position: { x: 82, y: 67, z: -245 } },
+      arrival: { kind: "near" as const, radius: 0.9, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 66 || (x === 82 && z === -245 && y >= 65 && y <= 69),
+      boundaries: [
+        Object.freeze({
+          status: "BLOCKED" as const,
+          from: { x: 81.4, y: 67, z: -244.4 },
+          to: { x: 82.4, y: 67, z: -244.4 },
+          reason: "collision with cobblestone at (82, 67, -245)",
+        }),
+      ],
+      expectMatch: /TARGET_OCCUPIED: target cell \(82,67,-245\) is occupied by stone;.*cell-aligned radius 0\.9 < 1 requires column \(82,-245\)/,
+      expectNoMatch: null,
+    },
+    {
+      label: "fractional feet in full-height solid column with horizontal radius=0.6 surfaces TARGET_OCCUPIED and column note",
+      start: { x: 78.56, y: 67, z: -234.66 },
+      target: { kind: "feet" as const, position: { x: 78.5, y: 67, z: -235.2 } },
+      arrival: { kind: "near" as const, radius: 0.6, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 66 || (x === 78 && z === -236 && y >= 65 && y <= 69),
+      boundaries: [],
+      expectMatch: /TARGET_OCCUPIED: target cell \(78,67,-236\) is occupied by stone;.*cell-aligned radius 0\.6 < 1 requires column \(78,-236\)/,
+      expectNoMatch: null,
+    },
+    {
+      label: "horizontal radius=1 on solid wall block group surfaces TARGET_OCCUPIED without < 1 column suffix",
+      start: { x: 79.4, y: 67, z: -244.4 },
+      target: { kind: "feet" as const, position: { x: 82, y: 67, z: -245 } },
+      arrival: { kind: "near" as const, radius: 1, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 66 || (Math.abs(x - 82) <= 1 && Math.abs(z - -245) <= 1 && y >= 65 && y <= 69),
+      boundaries: [],
+      expectMatch: /TARGET_OCCUPIED: target cell \(82,67,-245\) is occupied by stone/,
+      expectNoMatch: /cell-aligned radius/,
+    },
+    {
+      label: "horizontal radius=0.8 with standable anchor above occupied target preserves INC-041 suppression over < 1 note",
+      start: { x: 81.4, y: 67, z: -244.4 },
+      target: { kind: "feet" as const, position: { x: 82, y: 67, z: -245 } },
+      arrival: { kind: "near" as const, radius: 0.8, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 66 || (x === 82 && y === 67 && z === -245),
+      boundaries: [
+        Object.freeze({
+          status: "BLOCKED" as const,
+          from: { x: 81.4, y: 67, z: -244.4 },
+          to: { x: 82.4, y: 67, z: -244.4 },
+          reason: "collision with cobblestone at (82, 67, -245)",
+        }),
+      ],
+      expectMatch: /BLOCKED: collision with cobblestone at \(82, 67, -245\)/,
+      expectNoMatch: /TARGET_OCCUPIED:|cell-aligned radius/,
+    },
+    {
+      label: "horizontal radius=2.5 with standable anchor above occupied target preserves INC-041 suppression",
+      start: { x: 85.48, y: 67, z: -236.26 },
+      target: { kind: "feet" as const, position: { x: 88, y: 67, z: -237 } },
+      arrival: { kind: "near" as const, radius: 2.5, metric: "horizontal" as const },
+      solid: (x: number, y: number, z: number) =>
+        y === 66 || (x === 88 && y === 67 && z === -237),
+      boundaries: [
+        Object.freeze({
+          status: "BLOCKED" as const,
+          from: { x: 85.48, y: 67, z: -236.26 },
+          to: { x: 86.48, y: 67, z: -236.26 },
+          reason: "collision with acacia_fence at (86, 68, -237)",
+        }),
+      ],
+      expectMatch: /BLOCKED: collision with acacia_fence at \(86, 68, -237\)/,
+      expectNoMatch: /TARGET_OCCUPIED:/,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() =>
+        Object.freeze({
+          ...searchStatus("BUDGET_EXHAUSTED"),
+          reason: "search stopped within its original cancellation or work budget",
+          boundaries: Object.freeze([...row.boundaries]),
+        })
+      );
+      const body = createFakeBody({ position: row.start, solid: row.solid });
+      const res = await navigationFor(body, spatial).travelTo({
+        delegationId: `inc-059-${row.arrival.radius}`,
+        target: row.target,
+        arrival: row.arrival,
+        budget: { maxSearchRuns: 4 },
+      });
+      assert.equal(res.status, "BUDGET_EXHAUSTED", res.summary);
+      assert.equal(res.stopReason, "search_budget", res.summary);
+      assert.match(res.summary, row.expectMatch, res.summary);
+      if (row.expectNoMatch !== null) {
+        assert.doesNotMatch(res.summary, row.expectNoMatch, res.summary);
+      }
+    });
+  }
+});
+

@@ -712,6 +712,8 @@ interface RunState {
   triedEditKeys: Set<string>;
   /** Whether a near-arrival standable target re-anchor was already attempted. */
   anchoredNearTargetTried: boolean;
+  /** Whether post-search near-arrival column resolution has already been checked. */
+  nearAnchorChecked: boolean;
   /** Lowest-Y reachable point observed in spatial route searches during this run. */
   deepestReachable: MinecraftNavigationVec3 | null;
 }
@@ -3060,6 +3062,11 @@ export function createMinecraftNavigation(
     ) {
       return null;
     }
+    if (near !== null && near.radius >= FEET_CELL_ALIGNMENT_RADIUS && near.radius < 1) {
+      const tx = Math.floor(intent.target.position.x);
+      const tz = Math.floor(intent.target.position.z);
+      return `${diag}; cell-aligned radius ${round2(near.radius)} < 1 requires column (${tx},${tz})`;
+    }
     return diag;
   }
 
@@ -3616,6 +3623,7 @@ export function createMinecraftNavigation(
       editsUsed,
       triedEditKeys: new Set<string>(),
       anchoredNearTargetTried: false,
+      nearAnchorChecked: false,
       deepestReachable: null,
     };
   }
@@ -4485,13 +4493,15 @@ export function createMinecraftNavigation(
             (search.status === "NO_PATH_IN_MEMORY" ||
               search.status === "BUDGET_EXHAUSTED") &&
             !state.anchoredNearTargetTried &&
+            !state.nearAnchorChecked &&
             intent.arrival.kind === "near" &&
             exhaustedSearchField(state.limits, state.used) === null
           ) {
-            state.anchoredNearTargetTried = true;
+            state.nearAnchorChecked = true;
             const radius = Math.min(0.75, intent.arrival.radius);
             const resolved = resolveStandableNearTarget(intent, feet, false);
             if (resolved !== null && !("blocker" in resolved)) {
+              state.anchoredNearTargetTried = true;
               const standable = "resolved" in resolved ? resolved.resolved : resolved.anchor;
               if ("resolved" in resolved) {
                 state.standingTarget = standable;
