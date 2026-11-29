@@ -243,9 +243,25 @@ test("entity.approached downgrades urgency to normal/passive when separated by a
     entityId: "56",
     barrier: { block: "oak_fence", label: "oak_fence", position: { x: 3, y: 64, z: 0 } },
   });
-  assert.equal(received.length, 2);
+  source.record({
+    ...baseFact,
+    entityId: "57",
+    entityName: "chicken",
+    entityType: "passive",
+    entity: { ...baseFact.entity, entityId: "57", name: "chicken", type: "passive" },
+  });
+  source.record({
+    ...baseFact,
+    entityId: "58",
+    entityName: "chatGPT",
+    entityType: "player",
+    entity: { ...baseFact.entity, entityId: "58", name: "chatGPT", type: "player" },
+  });
+  assert.equal(received.length, 4);
   assert.deepEqual(received[0], { urgency: "high", handlingHint: "fast_wakeup" });
   assert.deepEqual(received[1], { urgency: "normal", handlingHint: "passive" });
+  assert.deepEqual(received[2], { urgency: "low", handlingHint: "passive" });
+  assert.deepEqual(received[3], { urgency: "normal", handlingHint: "passive" });
 });
 
 test("block.excavate stops cleanly on approaching hostile only when caller passes stopOnHostileDistance", async () => {

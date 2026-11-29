@@ -438,10 +438,16 @@ function isLowOxygenDrop(
 }
 
 function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
-  if (facts.type === "entity.approached" && facts.barrier != null) {
-    // A direct physical barrier (wall, door, fence, glass pane) separates the
-    // player and entity; keep the observation without triggering fast_wakeup jitter.
-    return "normal";
+  if (facts.type === "entity.approached") {
+    if (facts.barrier != null) {
+      // A direct physical barrier (wall, door, fence, glass pane) separates the
+      // player and entity; keep the observation without triggering fast_wakeup jitter.
+      return "normal";
+    }
+    if (facts.entityType === "hostile") {
+      return "high";
+    }
+    return facts.entityType === "player" ? "normal" : "low";
   }
   if (facts.type === "player.hurt") {
     if (
