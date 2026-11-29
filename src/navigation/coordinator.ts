@@ -66,6 +66,7 @@ import {
   selectBoundaryForObservation,
 } from "./boundary-evidence.ts";
 import {
+  MAX_SAFE_DROP_EDIT_DEPTH,
   attemptAuthorizedLocalEdit,
   isProtectedEditBlock,
   normalizeNavigationEditAuthorization,
@@ -5353,7 +5354,13 @@ export function createMinecraftNavigation(
       const span = stepDx + stepDz;
       const axial = stepDx === 0 || stepDz === 0;
       const longJump = axial && span === 2;
-      if (span === 0 || Math.abs(stepDy) > 1) return;
+      const safeReportedDrop =
+        source === "search" &&
+        stepDy < -1 &&
+        stepDy >= -MAX_SAFE_DROP_EDIT_DEPTH &&
+        stepDx <= 1 &&
+        stepDz <= 1;
+      if (span === 0 || (Math.abs(stepDy) > 1 && !safeReportedDrop)) return;
       // The backend includes the collision cell in the reason when a blocked
       // boundary has no structured evidence cells.
       const collision = /collision with .*? at \(-?\d+,\s*(-?\d+),\s*-?\d+\)/.exec(boundary.reason);
@@ -5524,7 +5531,9 @@ export function createMinecraftNavigation(
           { x: tx, y: ty, z: tz },
           { x: tx, y: ty + 1, z: tz },
           ...(ty > fy ? [{ x: fx, y: fy + 2, z: fz }] : []),
-          ...(ty < fy ? [{ x: tx, y: fy + 1, z: tz }] : []),
+          ...(ty < fy
+            ? Array.from({ length: fy + 1 - ty + 1 }, (_, index) => ({ x: tx, y: fy + 1 - index, z: tz }))
+            : []),
         ];
         const sampleCells = [...new Map(refreshCells.map(cell => [`${cell.x},${cell.y},${cell.z}`, cell])).values()].slice(0, 16);
         try {

@@ -369,3 +369,282 @@ test("spatial search enforces the caller's feet-Y envelope", async (t) => {
     });
   }
 });
+
+test("INC-060: local edit clears safe multi-block drop chutes (stepDy in [-3, -2]) while rejecting unsafe drops and missing floors", async (t) => {
+  const dropFeet = { x: 21.5, y: 18, z: -244.5 };
+  const cases = [
+    {
+      label: "2-block drop clears overhanging stone headroom at y=fy+1",
+      to: { x: 20.5, y: 16, z: -244.5 },
+      blockerY: 19,
+      blocker: "stone",
+      floorBlock: "stone",
+      dig: true,
+      lavaNeighbor: false,
+      wantApplied: true,
+      wantEdits: 1,
+      wantMined: ["mine:20,19,-245"],
+      wantDiag: null as RegExp | null,
+    },
+    {
+      label: "3-block drop clears chute deepslate at y=fy-1",
+      to: { x: 20.5, y: 15, z: -244.5 },
+      blockerY: 17,
+      blocker: "deepslate",
+      floorBlock: "deepslate",
+      dig: true,
+      lavaNeighbor: false,
+      wantApplied: true,
+      wantEdits: 1,
+      wantMined: ["mine:20,17,-245"],
+      wantDiag: null as RegExp | null,
+    },
+    {
+      label: "negative: 4-block drop (fall damage) is rejected without mining",
+      to: { x: 20.5, y: 14, z: -244.5 },
+      blockerY: 19,
+      blocker: "stone",
+      floorBlock: "stone",
+      dig: true,
+      lavaNeighbor: false,
+      wantApplied: false,
+      wantEdits: 0,
+      wantMined: [] as string[],
+      wantDiag: /not a 1-block local step/i,
+    },
+    {
+      label: "negative: 2-block drop with missing floor is rejected without bridging or mining",
+      to: { x: 20.5, y: 16, z: -244.5 },
+      blockerY: 19,
+      blocker: "stone",
+      floorBlock: "air",
+      dig: true,
+      placeItem: undefined as string | undefined,
+      lavaNeighbor: false,
+      wantApplied: false,
+      wantEdits: 0,
+      wantMined: [] as string[],
+      wantDiag: /multi-block drop landing is missing floor support/i,
+    },
+    {
+      label: "negative: 2-block drop onto fluid floor with placeItem set is rejected without bridging or mining",
+      to: { x: 20.5, y: 16, z: -244.5 },
+      blockerY: 19,
+      blocker: "stone",
+      floorBlock: "water",
+      dig: true,
+      placeItem: "cobblestone" as string | undefined,
+      lavaNeighbor: false,
+      wantApplied: false,
+      wantEdits: 0,
+      wantMined: [] as string[],
+      wantDiag: /multi-block drop landing is missing floor support/i,
+    },
+    {
+      label: "negative: 2-block drop with hazard magma_block in chute is rejected",
+      to: { x: 20.5, y: 16, z: -244.5 },
+      blockerY: 18,
+      blocker: "magma_block",
+      floorBlock: "stone",
+      dig: true,
+      lavaNeighbor: false,
+      wantApplied: false,
+      wantEdits: 0,
+      wantMined: [] as string[],
+      wantDiag: /hazardous block magma_block/i,
+    },
+    {
+      label: "negative: 2-block drop with adjacent lava refuses mining when avoidHazards is true",
+      to: { x: 20.5, y: 16, z: -244.5 },
+      blockerY: 19,
+      blocker: "stone",
+      floorBlock: "stone",
+      dig: true,
+      lavaNeighbor: true,
+      wantApplied: false,
+      wantEdits: 0,
+      wantMined: [] as string[],
+      wantDiag: /adjacent lava/i,
+    },
+    {
+      label: "negative: 2-block drop refuses mining when dig is not authorized",
+      to: { x: 20.5, y: 16, z: -244.5 },
+      blockerY: 19,
+      blocker: "stone",
+      floorBlock: "stone",
+      dig: false,
+      lavaNeighbor: false,
+      wantApplied: false,
+      wantEdits: 0,
+      wantMined: [] as string[],
+      wantDiag: /dig is not authorized/i,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const targetFloorY = Math.floor(row.to.y) - 1;
+      const live = createCapabilityBody({
+        position: dropFeet,
+        slots: [{ slot: 36, name: "stone_pickaxe", count: 1 }],
+        blockAt: (x, y, z) => {
+          if (x === 20 && z === -245) {
+            if (y === targetFloorY) return row.floorBlock;
+            if (y === row.blockerY) return row.blocker;
+            if (y === row.blockerY + 1 && row.lavaNeighbor) return "lava";
+            return "air";
+          }
+          if (x === 21 && z === -245 && y === 17) return "stone";
+          return "air";
+        },
+      });
+      const walker = createFakeBody({ position: dropFeet });
+      const auth = normalizeNavigationEditAuthorization({
+        dig: row.dig,
+        place: true,
+        bridgeItems: ["cobblestone"],
+        ...("placeItem" in row && row.placeItem !== undefined ? { placeItem: row.placeItem } : {}),
+        maxEdits: 4,
+        tool: { inventorySlot: 36, item: "stone_pickaxe" },
+      });
+      assert.ok(typeof auth === "object" && auth !== null);
+      const outcome = await attemptAuthorizedLocalEdit({
+        body: {
+          ...walker,
+          readBlocks: live.readBlocks,
+          actions: { ...walker.actions, mineCell: live.actions.mineCell },
+        },
+        snapshot: live.captureSnapshot(),
+        feet: dropFeet,
+        boundary: {
+          status: "BLOCKED",
+          reason: `collision with ${row.blocker} at (20, ${row.blockerY}, -245)`,
+          from: dropFeet,
+          to: row.to,
+        },
+        mode: "drop",
+        auth,
+        remainingEdits: 4,
+      });
+      assert.equal(outcome.applied, row.wantApplied, outcome.diagnostic ?? undefined);
+      assert.equal(outcome.editsSpent, row.wantEdits, outcome.diagnostic ?? undefined);
+      assert.deepEqual(live.calls, [...row.wantMined]);
+      if (row.wantDiag !== null) {
+        assert.match(outcome.diagnostic ?? "", row.wantDiag);
+      }
+    });
+  }
+});
+
+test("INC-060: coordinator clears reported safe 2-block drop obstruction when drop mode and dig are authorized", async (t) => {
+  const dropFeet = { x: 21.5, y: 18, z: -244.5 };
+  const dropTarget = { x: 20, y: 16, z: -245 };
+  const cases = [
+    {
+      label: "drop mode authorized mines stone headroom (20,19,-245) and completes travel",
+      allowedModes: ["walk", "step", "drop"] as const,
+      wantStatus: "ARRIVED",
+      wantEdits: 1,
+      wantCalls: ["mine:20,19,-245"],
+    },
+    {
+      label: "negative: drop mode disallowed never mines reported 2-block drop boundary",
+      allowedModes: ["walk", "step"] as const,
+      wantStatus: "NO_PATH",
+      wantEdits: 0,
+      wantCalls: [] as string[],
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const harness = await createNavigationHarness();
+      t.after(() => harness.dispose());
+      const observations = [];
+      for (let x = 19; x <= 22; x += 1) {
+        for (let z = -246; z <= -244; z += 1) {
+          for (let y = 14; y <= 21; y += 1) {
+            let block = "stone";
+            if (z === -245 && x === 21 && y >= 18 && y <= 20) block = "air";
+            if (z === -245 && x === 20 && y >= 16 && y <= 18) block = "air";
+            observations.push(blockStateObservation({ x, y, z }, block));
+          }
+        }
+      }
+      await harness.observe(observations);
+      let cleared = false;
+      let clock = NAVIGATION_NOW + 1_000;
+      const worldBlockAt = (x: number, y: number, z: number): string => {
+        if (x === 20 && z === -245) {
+          if (y <= 15) return "stone";
+          if (y === 19) return cleared ? "air" : "stone";
+          return "air";
+        }
+        if (x === 21 && z === -245 && y <= 17) return "stone";
+        return "air";
+      };
+      const live = createCapabilityBody({
+        position: dropFeet,
+        slots: [{ slot: 36, name: "stone_pickaxe", count: 1 }],
+        blockAt: worldBlockAt,
+      });
+      const walker = createFakeBody({
+        position: dropFeet,
+        solid: (x, y, z) => (x === 21 && z === -245 && y <= 17) || (x === 20 && z === -245 && y <= 15),
+      });
+      const origMine = live.actions.mineCell;
+      const nav = createMinecraftNavigation({
+        body: {
+          ...walker,
+          captureSnapshot(options) {
+            clock += 100;
+            const snapshot = walker.captureSnapshot(options);
+            const liveSnap = live.captureSnapshot(options);
+            const inventory = liveSnap.observations.filter(
+              (fact) => fact.key.startsWith("inventory.") || fact.key === "self.held_item"
+            );
+            const sampled = (options?.sampleCells ?? []).map((cell) => ({
+              ...blockStateObservation(cell, worldBlockAt(cell.x, cell.y, cell.z)),
+              observedAt: clock,
+            }));
+            return {
+              ...snapshot,
+              capturedAt: clock,
+              observations: [...snapshot.observations, ...inventory, ...sampled],
+            };
+          },
+          readBlocks: live.readBlocks,
+          actions: {
+            ...walker.actions,
+            mineCell: async (req: MinecraftMineCellActionRequest) => {
+              const receipt = await origMine(req);
+              if (receipt.status === "completed") cleared = true;
+              return receipt;
+            },
+          },
+        },
+        spatial: harness.memory,
+        now: () => clock,
+      });
+      const res = await nav.travelTo({
+        delegationId: `inc-060-${row.wantStatus}`,
+        target: { kind: "cell", position: dropTarget },
+        arrival: { kind: "near", radius: 1 },
+        allowedModes: [...row.allowedModes],
+        editAuthorization: {
+          dig: true,
+          maxEdits: 4,
+          tool: { inventorySlot: 36, item: "stone_pickaxe" },
+        },
+        budget: { maxSearchRuns: 4 },
+      });
+      assert.equal(res.status, row.wantStatus, res.summary);
+      if (row.wantEdits > 0) {
+        assert.match(res.summary, new RegExp(`edits=${row.wantEdits}`), res.summary);
+      } else {
+        assert.doesNotMatch(res.summary, /edits=/, res.summary);
+      }
+      assert.deepEqual(live.calls, [...row.wantCalls]);
+    });
+  }
+});

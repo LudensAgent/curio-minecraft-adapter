@@ -22,6 +22,7 @@ import type {
 } from "./types.ts";
 
 export const MAX_NAVIGATION_EDIT_CAP = 24;
+export const MAX_SAFE_DROP_EDIT_DEPTH = 3;
 const MAX_EDIT_REACH_BLOCKS = 4.2;
 const DROP_ENTRY_HAZARD_BLOCKS: ReadonlySet<string> = new Set([
   "fire",
@@ -356,8 +357,9 @@ export async function attemptAuthorizedLocalEdit(input: {
   const span = stepDx + stepDz;
   const horizontalJump = stepDy === 0 && (stepDx === 0 || stepDz === 0) && span >= 1 && span <= 2;
   const jump = input.mode === "jump" || (input.mode === undefined && horizontalJump && span === 2);
+  const safeDrop = span > 0 && stepDx <= 1 && stepDz <= 1 && stepDy < -1 && stepDy >= -MAX_SAFE_DROP_EDIT_DEPTH;
   const adjacent = span > 0 && stepDx <= 1 && stepDz <= 1 && Math.abs(stepDy) <= 1;
-  if (jump ? !horizontalJump : !adjacent) {
+  if (jump ? !horizontalJump : !(adjacent || safeDrop)) {
     return Object.freeze({
       applied: false,
       editsSpent: 0,
@@ -368,14 +370,14 @@ export async function attemptAuthorizedLocalEdit(input: {
   }
 
   const toFloor: MinecraftBlockPosition = { x: tx, y: ty - 1, z: tz };
-  const dropEntryHead: MinecraftBlockPosition | null =
-    stepDy === -1 ? { x: tx, y: fy + 1, z: tz } : null;
-  const clearance = [
-    ...(stepDy === 1 ? [{ x: fx, y: fy + 2, z: fz }] : []),
-    ...(dropEntryHead !== null ? [dropEntryHead] : []),
-    { x: tx, y: ty, z: tz },
-    { x: tx, y: ty + 1, z: tz },
-  ];
+  const clearance: MinecraftBlockPosition[] =
+    stepDy < 0
+      ? Array.from({ length: fy + 1 - ty + 1 }, (_, index) => ({ x: tx, y: fy + 1 - index, z: tz }))
+      : [
+          ...(stepDy === 1 ? [{ x: fx, y: fy + 2, z: fz }] : []),
+          { x: tx, y: ty, z: tz },
+          { x: tx, y: ty + 1, z: tz },
+        ];
   if (jump) {
     clearance.push(
       { x: fx, y: fy + 2, z: fz }, { x: fx, y: fy + 3, z: fz },
@@ -429,7 +431,7 @@ export async function attemptAuthorizedLocalEdit(input: {
   // 2. Check if floor needs bridging.
   const needsBridge =
     (REPLACEABLE_BLOCKS.has(floorFact.block) && !FLUID_BLOCKS.has(floorFact.block)) ||
-    ((auth.placeItem === undefined || (jump && span === 2)) && FLUID_BLOCKS.has(floorFact.block));
+    ((auth.placeItem === undefined || (jump && span === 2) || safeDrop) && FLUID_BLOCKS.has(floorFact.block));
 
   // Check that the landing can be supported before clearing its headroom.
   let placeBridge: (() => Promise<MinecraftActionResult>) | undefined;
@@ -437,6 +439,9 @@ export async function attemptAuthorizedLocalEdit(input: {
     const noEdit = { applied: false, editsSpent: 0, actions: Object.freeze([]), budgetExhausted: false };
     if (jump && span === 2) {
       return Object.freeze({ ...noEdit, diagnostic: "two-block jump landing is missing floor support" });
+    }
+    if (safeDrop) {
+      return Object.freeze({ ...noEdit, diagnostic: "multi-block drop landing is missing floor support" });
     }
     if (!auth.place || typeof body.actions.placeCell !== "function") {
       const reason = auth.place ? "placeCell is unavailable" : "place is not authorized";
@@ -581,10 +586,7 @@ export async function attemptAuthorizedLocalEdit(input: {
         });
       }
       if (
-        dropEntryHead !== null &&
-        target.pos.x === dropEntryHead.x &&
-        target.pos.y === dropEntryHead.y &&
-        target.pos.z === dropEntryHead.z &&
+        stepDy < 0 &&
         DROP_ENTRY_HAZARD_BLOCKS.has(target.block.replace(/^minecraft:/, "").toLowerCase())
       ) {
         return Object.freeze({
