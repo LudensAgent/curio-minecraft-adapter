@@ -236,8 +236,54 @@ test("visited extent ranks all eight octants around a supplied anchor and keeps 
     assert.deepEqual(extent.farthestByBearing.map(({ bearing, distance }) => `${bearing} ${distance}m`), bearings, label);
     const clause = formatVisitedExtentSummary(extent);
     for (const bearing of bearings) assert.ok(clause.includes(bearing), `${label}: ${bearing}`);
-    if (label === "default four") assert.ok(clause.length <= 180, clause);
+    if (label === "default four") {
+      assert.ok(clause.includes("NW 99m @(930,59,930), W 92m @(908,60,1000)"), clause);
+      assert.ok(clause.length <= 260, clause);
+    }
   }
+});
+
+test("visited extent keeps primary corridor endpoints alongside shaft and entry coordinates", () => {
+  const shaft = footprint(24, -33, -60, 7);
+  const extent = summarizeVisitedExtent([
+    footprint(13, 70, -34, 1), footprint(13, 66, -285, 2), footprint(100, 62, -121, 3),
+    footprint(-49, 64, -95, 4), footprint(13, 70, -5, 5), footprint(14, -61, -34, 6), shaft,
+  ], { dimension: "the_nether" });
+  assert.ok(extent);
+  const entry = { position: { x: 20, y: 66, z: -55 }, horizontalDistance: 6 };
+  const waypoints = [{ x: 21, y: 40, z: -59 }, { x: 23, y: 8, z: -60 }];
+  for (const [label, details, limit, entryText] of [
+    ["connected shaft", { connectedShaft: { deepest: shaft, entry } }, 300,
+      "connected shaft y=-33 @(24,-33,-60), entry @(20,66,-55) 6m"],
+    ["connected shaft with waypoints", { connectedShaft: { deepest: shaft, entry: { ...entry, waypoints } } }, 340,
+      "entry @(20,66,-55) 6m via @(21,40,-59), @(23,8,-60)"],
+    ["entry to the deepest footprint", { deepestEntry: { ...entry, horizontalDistance: 22 } }, 300,
+      "deepest y=-61 @(14,-61,-34), entry @(20,66,-55) 22m"],
+  ] as const) {
+    const text = formatVisitedExtentSummary({ ...extent, ...details });
+    const diagnostic = `${label}: ${text}`;
+    assert.ok(text.includes("farthest N 251m @(13,66,-285), NE 123m @(100,62,-121)"), diagnostic);
+    assert.ok(text.includes(entryText), diagnostic);
+    assert.ok(text.length <= limit, diagnostic);
+  }
+});
+
+test("long world coordinates keep both primary endpoints and the shaft waypoints within a bounded summary", () => {
+  const visit = (x: number, y: number, z: number, time: number) => footprint(x - 29_000_000, y, z - 29_000_000, time);
+  const shaft = visit(24, -33, -60, 7);
+  const extent = summarizeVisitedExtent([
+    visit(13, 70, -34, 1), visit(13, 66, -285, 2), visit(100, 62, -121, 3),
+    visit(-49, 64, -95, 4), visit(13, 70, -5, 5), visit(14, -61, -34, 6), shaft,
+  ], { dimension: "the_nether" });
+  assert.ok(extent);
+  const entry = {
+    position: visit(20, 80, -55, 8).position, horizontalDistance: 6,
+    waypoints: [visit(20, 52, -56, 9).position, visit(20, 25, -57, 10).position, visit(20, -2, -58, 11).position],
+  };
+  const text = formatVisitedExtentSummary({ ...extent, connectedShaft: { deepest: shaft, entry } });
+  assert.ok(text.includes("farthest N 251m @(-28999987,66,-29000285), NE 123m @(-28999900,62,-29000121)"), text);
+  assert.ok(text.includes("via @(-28999980,52,-29000056), @(-28999980,25,-29000057), @(-28999980,-2,-29000058)"), text);
+  assert.ok(text.length <= 512, text);
 });
 
 test("visited extent resolves ties independently of ledger order and ranks before rounding", () => {

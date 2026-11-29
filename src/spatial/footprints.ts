@@ -787,13 +787,15 @@ export function formatVisitedExtentSummary(summary: VisitedExtent): string {
 
   const prefix = `${bounds} (max ${maxRadius}m ${origin}; farthest `;
   const labels = farthestByBearing.map(({ bearing, distance }) => `${bearing} ${distance}m`);
-  const maxChars = waypoints.length > 0 ? 260 : activeEntry === undefined ? 180 : 210;
-  let remaining = maxChars - prefix.length - labels.join(", ").length - suffix.length;
+  const maxChars = waypoints.length > 0 ? 340 : activeEntry === undefined ? 260 : 300;
+  let length = prefix.length + labels.join(", ").length + suffix.length;
   for (const [index, { entry }] of farthestByBearing.entries()) {
     const position = ` @${coords(entry.position)}`;
-    if (position.length <= remaining) {
+    // Long world coordinates can fill the usual budget before the two farthest destinations fit.
+    const limit = index < 2 ? 512 : maxChars;
+    if (length + position.length <= limit) {
       labels[index] += position;
-      remaining -= position.length;
+      length += position.length;
     }
   }
   return prefix + labels.join(", ") + suffix;

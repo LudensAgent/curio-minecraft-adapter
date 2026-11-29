@@ -328,7 +328,15 @@ test("Run observations report online peers and the public chat capability", asyn
 
 test("spatial memory reports grounded visits without landmarks and keeps the earliest retained reference", async () => {
   const directory = await mkdtemp(join(tmpdir(), "module-visited-extent-"));
-  const transport = createActionTransport({ dimension: "the_nether", onGround: false });
+  const transport = createActionTransport({
+    dimension: "the_nether",
+    onGround: false,
+    blocks: [
+      block("netherrack", { x: -3, y: 64, z: 23 }),
+      block("netherrack", { x: -8, y: 66, z: -143 }),
+      block("air", { x: 150, y: 99, z: -143 }),
+    ],
+  });
   const module = createMinecraftAdapterModule({ createBot: transport.createBot, spatial: true });
   let now = 1_700_000_000_000;
   const host = await module.createHost({

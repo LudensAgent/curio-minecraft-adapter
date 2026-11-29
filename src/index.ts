@@ -85,7 +85,7 @@ import {
   type MinecraftEntityFact,
   type MinecraftEventSourceView,
 } from "./events/source.ts";
-import { cellKey } from "./actions/targets.ts";
+import { cellKey, readBlock } from "./actions/targets.ts";
 import {
   createMinecraftActionRuntime,
   type MinecraftActionContext,
@@ -685,6 +685,7 @@ interface ConnectionHandlers {
   readonly passengersPacket: (packet?: unknown) => void;
   readonly chat: (username?: unknown, message?: unknown) => void;
   readonly messagestr: (message?: unknown) => void;
+  readonly forcedMove: () => void;
   readonly move: () => void;
   readonly soundEffect: (
     name?: unknown,
@@ -701,6 +702,7 @@ interface Connection {
   readonly token: object;
   readonly bot: MinecraftOwnedBot;
   readonly handlers: ConnectionHandlers;
+  dimensionPoseSettled: boolean;
 }
 
 function normalizedOxygenOf(bot: unknown): number | null {
@@ -1217,28 +1219,20 @@ export function createMinecraftAdapter(
     lastApproachMoveScanAt = 0;
   }
 
-  function stopTrackingLeashes(connection: Connection | null): void {
+  function detachObservationListeners(connection: Connection | null): void {
     if (connection !== null) {
       const client = (connection.bot as MinecraftBotWithClient)._client;
-      if (typeof client?.removeListener === "function") {
-        client.removeListener("attach_entity", connection.handlers.attachEntityPacket);
-      }
+      connection.bot.removeListener?.("move", connection.handlers.move);
+      connection.bot.removeListener?.("forcedMove", connection.handlers.forcedMove);
+      client?.removeListener?.("attach_entity", connection.handlers.attachEntityPacket);
+      client?.removeListener?.("set_passengers", connection.handlers.passengersPacket);
+      client?.removeListener?.("explosion", connection.handlers.explosionPacket);
     }
     leashTracker.clear();
   }
 
-  function detachExplosionListener(connection: Connection | null): void {
-    if (connection === null) return;
-    const client = (connection.bot as MinecraftBotWithClient)._client;
-    client?.removeListener?.("explosion", connection.handlers.explosionPacket);
-  }
-
   function retireConnection(connection: Connection): void {
-    stopTrackingLeashes(connection);
-    detachExplosionListener(connection);
-    (connection.bot as MinecraftBotWithClient)._client?.removeListener?.(
-      "set_passengers", connection.handlers.passengersPacket
-    );
+    detachObservationListeners(connection);
     notifyBotLifecycle("detached", connection.bot);
     clearProximityTracking();
     active = null;
@@ -1305,7 +1299,7 @@ export function createMinecraftAdapter(
       // termination fact or revives the owner.
     }
 
-    // Bot listeners stay attached and are guarded by connection identity. A late
+    // Lifecycle listeners stay attached and are guarded by connection identity. A late
     // error therefore cannot crash the host and a late spawn/kick/end cannot
     // mutate the owner; removal alone would be a weaker proof.
     if (ownedBot === connection.bot) ownedBot = null;
@@ -1534,15 +1528,23 @@ export function createMinecraftAdapter(
       }
       maybeRecordSoundCreeperFuse(bot, name, signal.position);
     };
+    const settleDimensionPose = () => {
+      if (!isActive(connection) || state !== "ready") return;
+      connection.dimensionPoseSettled =
+        observedDimension !== UNKNOWN_DIMENSION && (finiteOrNull(bot.health) ?? 20) > 0;
+    };
     const connection: Connection = {
       token,
       bot,
+      dimensionPoseSettled: false,
       handlers: {
         spawn: () => {
-          if (!isActive(connection) || state !== "starting" || eventsClosing) return;
+          if (!isActive(connection) || eventsClosing) return;
+          if (state !== "starting") return settleDimensionPose();
           refreshObservedDimension(connection, false);
           if (isNonEmptyString(bot.version)) observedVersion = bot.version;
           state = "ready";
+          settleDimensionPose();
           lastHealth = finiteOrNull(bot.health);
           lastFood = finiteOrNull(bot.food);
           lastOxygen = normalizedOxygenOf(bot);
@@ -1565,6 +1567,8 @@ export function createMinecraftAdapter(
             previous !== UNKNOWN_DIMENSION &&
             observedDimension !== previous
           ) {
+            // Mineflayer keeps the old grounded pose until the destination position arrives.
+            connection.dimensionPoseSettled = false;
             clearProximityTracking();
             actionRuntime.abortActive(
               "environment_changed",
@@ -1602,6 +1606,7 @@ export function createMinecraftAdapter(
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
           if (!isActive(connection) || eventsClosing) return;
+          connection.dimensionPoseSettled = false;
           leashTracker.handleEntityGone(selfEntityIdOf(bot));
           const buildDeathFacts = () => {
             const entity = recordOrNull(bot.entity);
@@ -1670,6 +1675,7 @@ export function createMinecraftAdapter(
         health: () => {
           if (!isActive(connection) || eventsClosing) return;
           const health = finiteOrNull(bot.health);
+          if (health !== null && health <= 0) connection.dimensionPoseSettled = false;
           if (state === "starting" && health !== null && health <= 0) {
             refreshObservedDimension(connection, false);
             if (isNonEmptyString(bot.version)) observedVersion = bot.version;
@@ -1815,8 +1821,10 @@ export function createMinecraftAdapter(
             });
           }
         },
+        forcedMove: settleDimensionPose,
         move: () => {
           if (!isActive(connection) || state !== "ready") return;
+          settleDimensionPose();
           const ts = now();
           if (ts - lastApproachMoveScanAt >= ENTITY_APPROACH_MOVE_SCAN_MS) {
             lastApproachMoveScanAt = ts;
@@ -2005,6 +2013,7 @@ export function createMinecraftAdapter(
     connection.bot.on("entityGone", connection.handlers.entityGone);
     connection.bot.on("chat", connection.handlers.chat);
     connection.bot.on("messagestr", connection.handlers.messagestr);
+    connection.bot.on("forcedMove", connection.handlers.forcedMove);
     connection.bot.on("move", connection.handlers.move);
     connection.bot.on("soundEffectHeard", connection.handlers.soundEffect);
     const client = (connection.bot as MinecraftBotWithClient)._client;
@@ -2124,41 +2133,30 @@ export function createMinecraftAdapter(
       ...(options === undefined ? {} : { options }),
     };
     const snapshot = captureMinecraftSnapshot(input);
-    if (
-      snapshot.onlineState === "online" &&
-      snapshot.dimension !== UNKNOWN_DIMENSION
-    ) {
-      const groundObs = snapshot.observations.find(
-        (o) => o.key === "self.on_ground" && o.status === "observed"
+    if (bot === null || !active?.dimensionPoseSettled || snapshot.dimension === UNKNOWN_DIMENSION) return snapshot;
+    const ground = snapshot.observations.find((o) => o.key === "self.on_ground" && o.status === "observed")?.value;
+    if (ground?.type !== "boolean" || !ground.value) return snapshot;
+    const pose = snapshot.observations.find((o) => o.key === "self.position" && o.status === "observed")?.value;
+    const pos = pose?.type === "json" ? recordOrNull(pose.value) : null;
+    if (typeof pos?.x !== "number" || typeof pos.y !== "number" || typeof pos.z !== "number") return snapshot;
+
+    if (typeof bot.blockAt === "function") {
+      const overlappingCells = (center: number) => {
+        const first = Math.floor(center - 0.3);
+        return first + 1 < center + 0.3 ? [first, first + 1] : [first];
+      };
+      const y = Math.floor(pos.y - 0.05);
+      const zs = overlappingCells(pos.z);
+      const loaded = overlappingCells(pos.x).some((x) =>
+        zs.some((z) => readBlock(bot, { x, y, z }).status === "observed")
       );
-      const posObs = snapshot.observations.find(
-        (o) => o.key === "self.position" && o.status === "observed"
-      );
-      if (
-        groundObs?.value?.type === "boolean" &&
-        groundObs.value.value === true &&
-        posObs?.value?.type === "json" &&
-        typeof posObs.value.value === "object" &&
-        posObs.value.value !== null
-      ) {
-        const pos = posObs.value.value as {
-          readonly x?: unknown;
-          readonly y?: unknown;
-          readonly z?: unknown;
-        };
-        if (
-          typeof pos.x === "number" &&
-          typeof pos.y === "number" &&
-          typeof pos.z === "number"
-        ) {
-          footprintLedger.record(
-            snapshot.dimension,
-            { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
-            snapshot.capturedAt
-          );
-        }
-      }
+      if (!loaded) return snapshot;
     }
+    footprintLedger.record(
+      snapshot.dimension,
+      { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+      snapshot.capturedAt
+    );
     return snapshot;
   }
 
@@ -2605,8 +2603,7 @@ export function createMinecraftAdapter(
     footprintLedger.flush();
     if (shutdownAttempt) return shutdownAttempt;
     eventsClosing = true;
-    detachExplosionListener(active);
-    stopTrackingLeashes(active);
+    detachObservationListeners(active);
     actionRuntime.stop("the adapter owner is shutting down");
     if (closedBy === null) closedBy = "owner";
     if (state === "idle") {
