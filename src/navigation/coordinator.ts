@@ -2148,7 +2148,7 @@ export function createMinecraftNavigation(
       let waypoints = plan.waypoints;
       // Take a fresh stance after verification. A moving body can land or
       // slide while the route is being checked.
-      if (waypoints !== undefined || state.lastMeasure?.onGround !== true) {
+      {
         const settleDeadline = now() + Math.min(350, scheduleRemaining(state));
         for (let poll = 0; !signal.aborted; poll += 1) {
           state.lastMeasure = measureOf(body.captureSnapshot({}));
@@ -2158,14 +2158,14 @@ export function createMinecraftNavigation(
         }
         assertDispatchAllowed(state, signal);
       }
+      const liveFeet = state.lastMeasure?.feet;
+      if (liveFeet == null || state.lastMeasure?.onlineState !== "online") {
+        throw new NavigationStop("unavailable", "measure_unavailable");
+      }
+      if (state.lastMeasure.onGround !== true) {
+        throw new NavigationStop("blocked", "not_grounded");
+      }
       if (waypoints !== undefined) {
-        const liveFeet = state.lastMeasure?.feet;
-        if (liveFeet == null || state.lastMeasure?.onlineState !== "online") {
-          throw new NavigationStop("unavailable", "measure_unavailable");
-        }
-        if (state.lastMeasure.onGround !== true) {
-          throw new NavigationStop("blocked", "not_grounded");
-        }
         // Preserve the settled-waypoint tolerance unless the plan deliberately
         // starts with a shorter, verified centering step.
         const plannedFirstMinimum =
@@ -2453,6 +2453,23 @@ export function createMinecraftNavigation(
       } else {
         // planSegment is the only producer of a direction-bearing walk plan
         // without waypoints; planWalkWindow always sets waypoints.
+        const lastTransition = plan.transitions[plan.transitions.length - 1];
+        const projectedX = liveFeet.x + plan.delta.x * plan.cells;
+        const projectedZ = liveFeet.z + plan.delta.z * plan.cells;
+        const leavesTargetCell =
+          lastTransition !== undefined &&
+          (Math.floor(projectedX) !== Math.floor(lastTransition.to.x) ||
+            Math.floor(projectedZ) !== Math.floor(lastTransition.to.z));
+        if (distance3d(actual, liveFeet) > 0.05 || leavesTargetCell) {
+          return invalidateWalkWindow(
+            state,
+            leavesTargetCell
+              ? "body moved before move_step so the relative step would leave the planned target cell"
+              : "body moved while verifying the settled walk"
+          );
+        }
+        actual = liveFeet;
+        segmentExpectedTo = vec(projectedX, liveFeet.y, projectedZ);
         const direction = plan.direction!;
         const diagonal = plan.delta.x !== 0 && plan.delta.z !== 0;
         const remainingMs = Math.min(timeoutMs, scheduleRemaining(state));

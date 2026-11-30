@@ -769,9 +769,8 @@ test("INC-069: authorized local edit clears auto-step ceiling block at (tx,ty+2,
 });
 
 test("INC-072: coordinator uses re-anchored walkWaypoints instead of fixed-distance moveStep when off-cell stance would overshoot a bridge end into void", async (t) => {
-  const harness = await createNavigationHarness(t, {
-    now: NAVIGATION_NOW,
-  });
+  const harness = await createNavigationHarness();
+  t.after(() => harness.dispose());
   const solidFloor = new Set(["14,54,-169", "14,54,-170", "14,54,-171"]);
   const blockAt = (x: number, y: number, z: number) =>
     solidFloor.has(`${x},${y},${z}`) ? "cobbled_deepslate" : "air";
@@ -865,4 +864,206 @@ test("INC-072: coordinator uses re-anchored walkWaypoints instead of fixed-dista
   assert.equal(res.status, "ARRIVED", res.summary);
   assert.equal(moveStepCalls, 0, `expected 0 moveStep overshoot calls, got ${moveStepCalls}`);
   assert.ok(walkCalls >= 2, `expected re-anchored walkWaypoints on segment 2, got ${walkCalls}`);
+});
+
+test("INC-074: coordinator validates settled stance before single-cell moveStep to prevent bridge-end void overshoot", async (t) => {
+  const cases = [
+    {
+      name: "coasted into target bridge cell during verifyPlan",
+      startZ: -59.95,
+      driftZ: -60.19,
+      repeatDrift: false,
+      loseGround: false,
+      goOffline: false,
+      expectedStatus: "ARRIVED",
+      expectedStopReason: "arrived",
+      expectedMoveStepCalls: 0,
+      expectedMinReplans: 0,
+    },
+    {
+      name: "tiny 0.04m drift crosses cell boundary before void",
+      startZ: -59.98,
+      driftZ: -60.02,
+      repeatDrift: false,
+      loseGround: false,
+      goOffline: false,
+      expectedStatus: "ARRIVED",
+      expectedStopReason: "arrived",
+      expectedMoveStepCalls: 0,
+      expectedMinReplans: 0,
+    },
+    {
+      name: "drifted backward > 0.05m before moveStep replans from settled feet",
+      startZ: -59.5,
+      driftZ: -59.3,
+      repeatDrift: false,
+      loseGround: false,
+      goOffline: false,
+      expectedStatus: "ARRIVED",
+      expectedStopReason: "arrived",
+      expectedMoveStepCalls: 1,
+      expectedMinReplans: 1,
+    },
+    {
+      name: "repeated drift fails closed with stale_walk_window",
+      startZ: -59.5,
+      driftZ: -59.3,
+      repeatDrift: true,
+      loseGround: false,
+      goOffline: false,
+      expectedStatus: "BLOCKED",
+      expectedStopReason: "stale_walk_window",
+      expectedMoveStepCalls: 0,
+      expectedMinReplans: 1,
+    },
+    {
+      name: "lost ground during verifyPlan fails closed with not_grounded",
+      startZ: -59.5,
+      driftZ: null as number | null,
+      repeatDrift: false,
+      loseGround: true,
+      goOffline: false,
+      expectedStatus: "BLOCKED",
+      expectedStopReason: "not_grounded",
+      expectedMoveStepCalls: 0,
+      expectedMinReplans: 0,
+    },
+    {
+      name: "offline during verifyPlan fails closed with measure_unavailable",
+      startZ: -59.5,
+      driftZ: null as number | null,
+      repeatDrift: false,
+      loseGround: false,
+      goOffline: true,
+      expectedStatus: "UNAVAILABLE",
+      expectedStopReason: "measure_unavailable",
+      expectedMoveStepCalls: 0,
+      expectedMinReplans: 0,
+    },
+    {
+      name: "static stance dispatches moveStep normally",
+      startZ: -59.5,
+      driftZ: null as number | null,
+      repeatDrift: false,
+      loseGround: false,
+      goOffline: false,
+      expectedStatus: "ARRIVED",
+      expectedStopReason: "arrived",
+      expectedMoveStepCalls: 1,
+      expectedMinReplans: 0,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.name, async (sub) => {
+      const harness = await createNavigationHarness();
+      sub.after(() => harness.dispose());
+
+      // Exact R84 Nether bridge geometry: cobblestone at (29,58,-60) and (29,58,-61),
+      // void at (29,58,-62) and beyond.
+      const blockAt = (x: number, y: number, z: number): string =>
+        x === 29 && y === 58 && (z === -60 || z === -61) ? "cobblestone" : "air";
+      const observations = [];
+      for (let x = 28; x <= 30; x += 1) {
+        for (let z = -63; z <= -59; z += 1) {
+          for (let y = 56; y <= 61; y += 1) {
+            observations.push(blockStateObservation({ x, y, z }, blockAt(x, y, z)));
+          }
+        }
+      }
+      await harness.observe(observations);
+
+      let clock = NAVIGATION_NOW + 1_000;
+      let verifiedCount = 0;
+      let appliedDriftCount = 0;
+      let moveStepCalls = 0;
+      let grounded = true;
+      let offline = false;
+      const walker = createFakeBody({
+        position: { x: 29.5, y: 59, z: row.startZ },
+        solid: (x, y, z) => blockAt(x, y, z) !== "air",
+        get grounded() {
+          return grounded;
+        },
+      });
+
+      const nav = createMinecraftNavigation({
+        body: {
+          ...walker,
+          captureSnapshot(options) {
+            clock += 100;
+            const snap = walker.captureSnapshot(options);
+            const sampled = (options?.sampleCells ?? []).map((cell) => ({
+              ...blockStateObservation(cell, blockAt(cell.x, cell.y, cell.z)),
+              observedAt: clock,
+            }));
+            return {
+              ...snap,
+              onlineState: offline ? "offline" : snap.onlineState,
+              capturedAt: clock,
+              observations: [...snap.observations, ...sampled],
+            };
+          },
+          actions: {
+            ...walker.actions,
+            moveStep: async (req) => {
+              moveStepCalls += 1;
+              const startZ = walker.position.z;
+              if (req.direction === "N" && Math.floor(startZ - req.distance) <= -62) {
+                walker.setPosition({ x: 29.5, y: 59, z: startZ - 0.25 });
+                const base = await walker.actions.moveStep({ ...req, distance: 0.01 });
+                return {
+                  ...base,
+                  status: "partial",
+                  stopReason: "edge",
+                  summary: "move_step N requested 1.00; observed 0.25; lateral=0.00; stop=edge; ahead(29,59,-62)=air, support(29,58,-62)=air",
+                };
+              }
+              return walker.actions.moveStep(req);
+            },
+          },
+        },
+        spatial: {
+          ...harness.memory,
+          async verifyRouteTransition(request) {
+            const verdict = await harness.memory.verifyRouteTransition(request);
+            verifiedCount += 1;
+            if (verifiedCount > appliedDriftCount) {
+              if (row.loseGround) {
+                grounded = false;
+              } else if (row.goOffline) {
+                offline = true;
+              } else if (row.driftZ !== null && (row.repeatDrift || appliedDriftCount === 0)) {
+                const nextZ = row.repeatDrift
+                  ? row.driftZ + appliedDriftCount * 0.12
+                  : row.driftZ;
+                walker.setPosition({ x: 29.5, y: 59, z: nextZ });
+              }
+              appliedDriftCount = verifiedCount;
+            }
+            return verdict;
+          },
+        },
+        now: () => clock,
+      });
+
+      const res = await nav.travelTo({
+        delegationId: `inc-074-${row.name}`,
+        target: { kind: "cell", position: { x: 29, y: 59, z: -61 } },
+        arrival: { kind: "near", radius: 0.45 },
+        allowedModes: ["walk"],
+      });
+      assert.equal(res.status, row.expectedStatus, `[${row.name}] ${res.summary}`);
+      assert.equal(res.stopReason, row.expectedStopReason, `[${row.name}] ${res.summary}`);
+      assert.equal(
+        moveStepCalls,
+        row.expectedMoveStepCalls,
+        `[${row.name}] expected ${row.expectedMoveStepCalls} moveStep calls, got ${moveStepCalls}`
+      );
+      assert.ok(
+        res.budget.used.replans >= row.expectedMinReplans,
+        `[${row.name}] expected replans >= ${row.expectedMinReplans}, got ${res.budget.used.replans}`
+      );
+    });
+  }
 });
