@@ -443,3 +443,117 @@ test("retreat prefers dry 1-block step-up over water, looks ahead to a 2-block s
   );
   assert.equal(jumps[1], true, "retry burst after a stall must enable jump");
 });
+
+test("retreat avoids 2-block-ahead lava/cliffs, uses cautious bursts when boxed by far hazards, and finishes multi-burst 16-block retreats without premature burst_budget", async () => {
+  // 1. Lava 2 blocks ahead (+X at x=4, z=0) while +1 block (x=3) is dry: must angle away.
+  let lavaClock = 10_000;
+  const farLavaBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (x === 4 && z === 0 && y === 63) return "lava";
+      if (y === 63) return "grass_block";
+      return "air";
+    },
+    press: (_keys, durationMs, state) => {
+      assert.ok(durationMs <= 450, `sprint burst ${durationMs}ms must be <= 450ms`);
+      lavaClock += durationMs;
+      const fx = -Math.sin(state.yaw);
+      const fz = -Math.cos(state.yaw);
+      state.position = {
+        x: state.position.x + fx * 2.2,
+        y: state.position.y,
+        z: state.position.z + fz * 2.2,
+      };
+    },
+  });
+  const farLava = await createCaps(farLavaBody, () => lavaClock).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(farLava.status, "completed", farLava.summary);
+  assert.ok(
+    farLava.position !== null && Math.abs(farLava.position.z - 0.5) > 0.8,
+    "retreat must angle away from lava 2 blocks ahead"
+  );
+
+  // 2. Deep cliff (2+ block drop) 2 blocks ahead (+X at x=4, z=0): must angle away.
+  let cliffClock = 10_000;
+  const farCliffBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (x === 4 && z === 0) return "air";
+      if (y === 63) return "grass_block";
+      return "air";
+    },
+    press: (_keys, durationMs, state) => {
+      cliffClock += durationMs;
+      const fx = -Math.sin(state.yaw);
+      const fz = -Math.cos(state.yaw);
+      state.position = {
+        x: state.position.x + fx * 2.2,
+        y: state.position.y,
+        z: state.position.z + fz * 2.2,
+      };
+    },
+  });
+  const farCliff = await createCaps(farCliffBody, () => cliffClock).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(farCliff.status, "completed", farCliff.summary);
+  assert.ok(
+    farCliff.position !== null && Math.abs(farCliff.position.z - 0.5) > 0.8,
+    "retreat must angle away from a 2+ block cliff 2 blocks ahead"
+  );
+
+  // 3. Ring of lava 2 blocks away on every heading: falls back to cautious 200ms burst.
+  const cautiousDurations: number[] = [];
+  let cautiousClock = 10_000;
+  const ringLavaBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      const dist = Math.hypot(x - 2, z - 0);
+      if (y === 63 && dist >= 1.8 && dist <= 2.6) return "lava";
+      if (y === 63) return "grass_block";
+      return "air";
+    },
+    press: (_keys, durationMs, state) => {
+      cautiousDurations.push(durationMs);
+      cautiousClock += durationMs;
+      state.position = { x: state.position.x + 4.5, y: 64, z: 0.5 };
+    },
+  });
+  const cautiousRes = await createCaps(ringLavaBody, () => cautiousClock).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(cautiousRes.status, "completed", cautiousRes.summary);
+  assert.equal(cautiousDurations[0], 200, "boxed-by-far-lava heading must cap burst to 200ms");
+
+  // 4. 16-block retreat over rough terrain requiring 8 bursts completes without hitting burst_budget.
+  let multiClock = 10_000;
+  let multiBursts = 0;
+  const multiBurstBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (_x, y, _z) => (y === 63 ? "grass_block" : "air"),
+    press: (_keys, durationMs, state) => {
+      multiBursts += 1;
+      multiClock += durationMs;
+      const fx = -Math.sin(state.yaw);
+      const fz = -Math.cos(state.yaw);
+      state.position = {
+        x: state.position.x + fx * 1.8,
+        y: state.position.y,
+        z: state.position.z + fz * 1.8,
+      };
+    },
+  });
+  const multiRes = await createCaps(multiBurstBody, () => multiClock).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 16,
+    maxDurationMs: 12_000,
+    sprint: true,
+  });
+  assert.equal(multiRes.status, "completed", multiRes.summary);
+  assert.ok(multiBursts >= 8, `expected >= 8 bursts for 16-block retreat, got ${multiBursts}`);
+});

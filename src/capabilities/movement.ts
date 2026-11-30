@@ -926,7 +926,10 @@ const MAX_RETREAT_DISTANCE = 16;
 const DEFAULT_RETREAT_MAX_DURATION_MS = 4_000;
 const MIN_RETREAT_MAX_DURATION_MS = 400;
 const MAX_RETREAT_MAX_DURATION_MS = 15_000;
-const MAX_RETREAT_BURSTS = 5;
+const MIN_RETREAT_BURST_MS = 250;
+const MAX_RETREAT_BURST_MS = 450;
+const CAUTIOUS_RETREAT_BURST_MS = 200;
+const MAX_RETREAT_BURSTS = 16;
 const RETREAT_FAN_RADIANS = [
   0,
   (35 * Math.PI) / 180,
@@ -942,6 +945,7 @@ const MAX_DRY_FLAT_PREFER_OFFSET_RAD = (75 * Math.PI) / 180;
 interface RetreatHeadingChoice {
   readonly yaw: number;
   readonly needsJump: boolean;
+  readonly cautious?: boolean;
 }
 
 function chooseRetreatHeading(
@@ -985,37 +989,46 @@ function chooseRetreatHeading(
   }
   const facts = deps.body.readBlocks(probeCells).facts;
 
-  const picks: {
+  type RetreatTier = "nearDryFlat" | "wideDryFlat" | "dryStepUp" | "water";
+  type TierPicks = {
     nearDryFlat: RetreatHeadingChoice | null;
     wideDryFlat: RetreatHeadingChoice | null;
     dryStepUp: RetreatHeadingChoice | null;
     water: RetreatHeadingChoice | null;
     avoided: RetreatHeadingChoice | null;
-  } = {
+  };
+  const emptyPicks = (): TierPicks => ({
     nearDryFlat: null,
     wideDryFlat: null,
     dryStepUp: null,
     water: null,
     avoided: null,
-  };
+  });
 
   const isAvoided = (yaw: number): boolean =>
     options.avoidYaw !== undefined &&
     Math.abs(angleDelta(yaw, options.avoidYaw)) < 0.25;
 
+  const pass1: Array<{
+    readonly tier: RetreatTier;
+    readonly choice: RetreatHeadingChoice;
+    readonly farX: number;
+    readonly farZ: number;
+  }> = [];
+
   const recordCandidate = (
-    tier: "nearDryFlat" | "wideDryFlat" | "dryStepUp" | "water",
-    choice: RetreatHeadingChoice
+    tier: RetreatTier,
+    choice: RetreatHeadingChoice,
+    yaw: number
   ): void => {
-    if (isAvoided(choice.yaw)) {
-      if (picks.avoided === null) {
-        picks.avoided = { yaw: choice.yaw, needsJump: true };
-      }
-      return;
-    }
-    if (picks[tier] === null) {
-      picks[tier] = choice;
-    }
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    pass1.push({
+      tier,
+      choice,
+      farX: Math.floor(feet.x + fx * 2.15),
+      farZ: Math.floor(feet.z + fz * 2.15),
+    });
   };
 
   for (let i = 0; i < candidates.length; i += 1) {
@@ -1038,17 +1051,18 @@ function chooseRetreatHeading(
       const feetWater = isWaterBlock(atFeet);
       if (isSupportBlock(below)) {
         if (feetWater) {
-          recordCandidate("water", { yaw: candidate.yaw, needsJump: true });
+          recordCandidate("water", { yaw: candidate.yaw, needsJump: true }, candidate.yaw);
         } else {
-          recordCandidate(isNear ? "nearDryFlat" : "wideDryFlat", {
-            yaw: candidate.yaw,
-            needsJump: options.inWater,
-          });
+          recordCandidate(
+            isNear ? "nearDryFlat" : "wideDryFlat",
+            { yaw: candidate.yaw, needsJump: options.inWater },
+            candidate.yaw
+          );
         }
         continue;
       }
       if (isWaterBlock(below)) {
-        recordCandidate("water", { yaw: candidate.yaw, needsJump: true });
+        recordCandidate("water", { yaw: candidate.yaw, needsJump: true }, candidate.yaw);
         continue;
       }
       // Allow a bounded 1-block drop only when the block two below is solid or water.
@@ -1057,12 +1071,13 @@ function chooseRetreatHeading(
       ]).facts[0];
       if (!isLavaBlock(dropCheck)) {
         if (isSupportBlock(dropCheck) && !feetWater) {
-          recordCandidate(isNear ? "nearDryFlat" : "wideDryFlat", {
-            yaw: candidate.yaw,
-            needsJump: options.inWater,
-          });
+          recordCandidate(
+            isNear ? "nearDryFlat" : "wideDryFlat",
+            { yaw: candidate.yaw, needsJump: options.inWater },
+            candidate.yaw
+          );
         } else if (isWaterBlock(dropCheck) || (feetWater && isSupportBlock(dropCheck))) {
-          recordCandidate("water", { yaw: candidate.yaw, needsJump: true });
+          recordCandidate("water", { yaw: candidate.yaw, needsJump: true }, candidate.yaw);
         }
       }
       continue;
@@ -1074,16 +1089,74 @@ function chooseRetreatHeading(
       isPassableBlock(atHead) &&
       isPassableBlock(aboveHead)
     ) {
-      recordCandidate("dryStepUp", { yaw: candidate.yaw, needsJump: true });
+      recordCandidate("dryStepUp", { yaw: candidate.yaw, needsJump: true }, candidate.yaw);
     }
   }
 
-  const chosen =
-    picks.nearDryFlat ??
-    picks.dryStepUp ??
-    picks.wideDryFlat ??
-    picks.water ??
-    picks.avoided;
+  if (pass1.length === 0) {
+    return null;
+  }
+
+  // Probe the second block along every 1-block-safe heading (<= 32 cells total)
+  // so a sprint burst never lunges into lava or a 2+ block cliff 2 blocks ahead.
+  const farProbeCells: MinecraftBlockPosition[] = [];
+  for (const entry of pass1) {
+    farProbeCells.push(
+      { x: entry.farX, y: feetY - 2, z: entry.farZ },
+      { x: entry.farX, y: feetY - 1, z: entry.farZ },
+      { x: entry.farX, y: feetY, z: entry.farZ },
+      { x: entry.farX, y: feetY + 1, z: entry.farZ }
+    );
+  }
+  const farProbeFacts = deps.body.readBlocks(farProbeCells).facts;
+
+  const safePicks = emptyPicks();
+  const cautiousPicks = emptyPicks();
+  const placePick = (target: TierPicks, tier: RetreatTier, choice: RetreatHeadingChoice): void => {
+    if (isAvoided(choice.yaw)) {
+      if (target.avoided === null) {
+        target.avoided = { ...choice, needsJump: true };
+      }
+      return;
+    }
+    if (target[tier] === null) {
+      target[tier] = choice;
+    }
+  };
+
+  for (let i = 0; i < pass1.length; i += 1) {
+    const entry = pass1[i]!;
+    const base = i * 4;
+    const farDrop = farProbeFacts[base];
+    const farBelow = farProbeFacts[base + 1];
+    const farFeet = farProbeFacts[base + 2];
+    const farHead = farProbeFacts[base + 3];
+    const hasFarLava =
+      isLavaBlock(farDrop) ||
+      isLavaBlock(farBelow) ||
+      isLavaBlock(farFeet) ||
+      isLavaBlock(farHead);
+    const hasFarCliff =
+      isPassableBlock(farFeet) &&
+      !isSupportBlock(farBelow) &&
+      !isWaterBlock(farBelow) &&
+      !isSupportBlock(farDrop) &&
+      !isWaterBlock(farDrop);
+    if (hasFarLava || hasFarCliff) {
+      placePick(cautiousPicks, entry.tier, { ...entry.choice, cautious: true });
+    } else {
+      placePick(safePicks, entry.tier, entry.choice);
+    }
+  }
+
+  const pickBest = (target: TierPicks): RetreatHeadingChoice | null =>
+    target.nearDryFlat ??
+    target.dryStepUp ??
+    target.wideDryFlat ??
+    target.water ??
+    target.avoided;
+
+  const chosen = pickBest(safePicks) ?? pickBest(cautiousPicks);
   if (chosen === null || chosen.needsJump) {
     return chosen;
   }
@@ -1111,7 +1184,11 @@ function chooseRetreatHeading(
     isPassableBlock(farHead) &&
     isPassableBlock(farAbove)
   ) {
-    return { yaw: chosen.yaw, needsJump: true };
+    return {
+      yaw: chosen.yaw,
+      needsJump: true,
+      ...(chosen.cautious ? { cautious: true } : {}),
+    };
   }
   return chosen;
 }
@@ -1433,7 +1510,12 @@ export async function retreat(
       }
       const remainingDist = Math.max(0.5, targetDistance - separationNow);
       const estSpeed = sprint ? 5.2 : 4.0;
-      const desiredBurstMs = Math.max(300, Math.min(1_000, (remainingDist / estSpeed) * 1_000));
+      const desiredBurstMs = heading.cautious
+        ? CAUTIOUS_RETREAT_BURST_MS
+        : Math.max(
+            MIN_RETREAT_BURST_MS,
+            Math.min(MAX_RETREAT_BURST_MS, (remainingDist / estSpeed) * 1_000)
+          );
       const burstMs = Math.max(1, Math.round(Math.min(remainingMs, desiredBurstMs)));
       const press = await deps.body.actions.pressKeys({
         keys: {
