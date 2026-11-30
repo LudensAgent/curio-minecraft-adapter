@@ -152,9 +152,12 @@ export interface MinecraftCapabilitySpatialPort {
   }>;
   createScope?(spaceId: string): SpatialScope;
   searchAnchors?(
-    query: SpatialAnchorSearchQuery,
+    query: SpatialAnchorSearchQuery & {
+      readonly category?: MinecraftSpatialQueryCategory;
+      readonly maxDistance?: number;
+    },
     context: SpatialFactsContext
-  ): Promise<MinecraftSpatialAnchorSearchResult>;
+  ): Promise<MinecraftSpatialAnchorSearchResult & { readonly preFiltered?: boolean }>;
   searchRouteCandidate?(
     request: MinecraftRouteSearchRequest
   ): Promise<MinecraftRouteSearchResult>;
@@ -804,9 +807,10 @@ export interface MinecraftSpatialQueryRequest {
   readonly mode?: MinecraftSpatialQueryMode;
   readonly category?: MinecraftSpatialQueryCategory;
   readonly query?: string;
+  /** Optional maximum 3D distance from `center`, or from current feet when no center is provided. */
   readonly maxDistance?: number;
   readonly limit?: number;
-  /** Optional reference center for `deepest` (defaults to current feet). */
+  /** Optional reference center for `anchors` and `deepest` (defaults to current feet). */
   readonly center?: MinecraftBlockPosition;
   /** Optional horizontal radius for `deepest` (1-512, default 64). */
   readonly maxHorizontalDistance?: number;

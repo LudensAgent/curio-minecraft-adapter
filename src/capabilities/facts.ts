@@ -723,6 +723,15 @@ export async function querySpatial(
     if (!SPATIAL_QUERY_CATEGORIES.has(category)) {
       throw new TypeError("category must be all, station, container, resource or place");
     }
+    const explicitCenter = request.center === undefined ? undefined : finiteVec3(request.center);
+    if (explicitCenter === null) {
+      throw new TypeError("center must be a finite {x, y, z} position");
+    }
+    const explicitOrigin =
+      mode === "farthest" && request.origin !== undefined ? finiteVec3(request.origin) : undefined;
+    if (explicitOrigin === null) {
+      throw new TypeError("origin must be a finite {x, y, z} position");
+    }
     const query =
       request.query === undefined ? null : nonEmptyString(request.query, "query").trim();
     const maxDistance =
@@ -752,8 +761,8 @@ export async function querySpatial(
           : [];
       const refPoint =
         mode === "deepest"
-          ? (request.center ?? feet)
-          : (request.origin ?? feet);
+          ? (explicitCenter ?? feet)
+          : (explicitOrigin ?? feet);
       if (refPoint === null) {
         return Object.freeze({
           ...capabilityResultBase(context, {
@@ -1142,12 +1151,15 @@ export async function querySpatial(
     }
 
     const scope = deps.spatial.createScope(currentDim);
+    const anchorCenter = explicitCenter ?? feet;
     const searchQuery = query ?? (category !== "all" ? category : undefined);
     const raw = await deps.spatial.searchAnchors(
       {
         scope,
         ...(searchQuery === undefined ? {} : { query: searchQuery }),
-        ...(feet === null ? {} : { center: [feet.x, feet.y, feet.z] }),
+        ...(anchorCenter === null ? {} : { center: [anchorCenter.x, anchorCenter.y, anchorCenter.z] }),
+        ...(category === "all" ? {} : { category }),
+        ...(maxDistance === null ? {} : { maxDistance }),
         limit: 64,
       },
       {
@@ -1170,10 +1182,10 @@ export async function querySpatial(
         z: Math.floor(anchor.coordinates[2]!),
       });
       const dist =
-        feet === null
+        anchorCenter === null
           ? null
           : roundDistance(
-              distance(feet, { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 })
+              distance(anchorCenter, { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 })
             );
       if (maxDistance !== null && dist !== null && dist > maxDistance) continue;
       filtered.push(
@@ -1195,9 +1207,14 @@ export async function querySpatial(
     let labelCounts: readonly MinecraftSpatialAnchorCount[] = countAnchorLabels(filtered);
     const backendTotal = raw.totalMatched;
     const globalCounts = raw.labelCounts;
-    const hasGlobalCounts = raw.truncated && maxDistance === null && backendTotal !== undefined && globalCounts !== undefined;
+    const preFiltered = raw.preFiltered === true;
+    const hasGlobalCounts =
+      raw.truncated &&
+      (maxDistance === null || preFiltered) &&
+      backendTotal !== undefined &&
+      globalCounts !== undefined;
     if (hasGlobalCounts) {
-      if (category === "all") {
+      if (category === "all" || preFiltered) {
         totalMatched = backendTotal;
         totalIsExact = true;
         labelCounts = globalCounts;
