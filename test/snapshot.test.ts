@@ -747,7 +747,7 @@ test("self.status_summary reports measured health, food and saturation at every 
   }
 });
 
-test("self.status_summary lists only occupied armor slots in equipment order after food", async (t) => {
+test("self.status_summary reports armor points, toughness and occupied slots after food", async (t) => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
   await start(adapter, transport);
@@ -757,23 +757,108 @@ test("self.status_summary lists only occupied armor slots in equipment order aft
     bot.emit("end", "client");
     return closing;
   });
-  for (const [label, equipment, expected] of [
-    ["fully equipped", ["iron_helmet", "chainmail_chestplate", "diamond_leggings", "golden_boots"].map((name) => slotItem(name, 1)),
-      "armor=[head:iron_helmet,torso:chainmail_chestplate,legs:diamond_leggings,feet:golden_boots]"],
+  const diamondBoots = [null, null, null, "diamond_boots"];
+  for (const [label, equipment, expected, attributes] of [
+    ["mixed armor", ["iron_helmet", "chainmail_chestplate", "diamond_leggings", "golden_boots"],
+      "armor=14/20 (toughness=2) [head:iron_helmet,torso:chainmail_chestplate,legs:diamond_leggings,feet:golden_boots]"],
+    ["full leather", ["leather_helmet", "leather_chestplate", "leather_leggings", "leather_boots"],
+      "armor=7/20 (toughness=0) [head:leather_helmet,torso:leather_chestplate,legs:leather_leggings,feet:leather_boots]"],
+    ["full gold", ["golden_helmet", "golden_chestplate", "golden_leggings", "golden_boots"],
+      "armor=11/20 (toughness=0) [head:golden_helmet,torso:golden_chestplate,legs:golden_leggings,feet:golden_boots]"],
+    ["full chainmail", ["chainmail_helmet", "chainmail_chestplate", "chainmail_leggings", "chainmail_boots"],
+      "armor=12/20 (toughness=0) [head:chainmail_helmet,torso:chainmail_chestplate,legs:chainmail_leggings,feet:chainmail_boots]"],
+    ["full iron", ["iron_helmet", "iron_chestplate", "iron_leggings", "iron_boots"],
+      "armor=15/20 (toughness=0) [head:iron_helmet,torso:iron_chestplate,legs:iron_leggings,feet:iron_boots]"],
+    ["full diamond", ["diamond_helmet", "diamond_chestplate", "diamond_leggings", "diamond_boots"],
+      "armor=20/20 (toughness=8) [head:diamond_helmet,torso:diamond_chestplate,legs:diamond_leggings,feet:diamond_boots]"],
+    ["full netherite", ["netherite_helmet", "netherite_chestplate", "netherite_leggings", "netherite_boots"],
+      "armor=20/20 (toughness=12) [head:netherite_helmet,torso:netherite_chestplate,legs:netherite_leggings,feet:netherite_boots]"],
+    ["turtle shell", ["turtle_helmet"], "armor=2/20 (toughness=0) [head:turtle_helmet]"],
     ["partial equipment", [null, { name: "elytra" }, { name: " " }, slotItem("leather_boots", 1)],
-      "armor=[torso:elytra,feet:leather_boots]"],
+      "armor=1/20 (toughness=0) [torso:elytra,feet:leather_boots]"],
+    ["elytra only", [null, "elytra"], "armor=0/20 (toughness=0) [torso:elytra]"],
+    ["chestplate in head slot", ["diamond_chestplate"], "armor=0/20 (toughness=0) [head:diamond_chestplate]"],
+    ["decorative and unknown items", ["carved_pumpkin", "custom_chestplate"],
+      "armor=0/20 (toughness=0) [head:carved_pumpkin,torso:custom_chestplate]"],
     ["empty slots", [null, null, null, null], null],
     ["malformed slots", [7, { name: "" }, { name: 5 }, {}], null],
+    ["live modifiers in mixed order", diamondBoots, "armor=14.5/20 (toughness=6.56) [feet:diamond_boots]", {
+      "minecraft:generic.armor": { value: 8, modifiers: [
+        { operation: 2, amount: 0.16 }, { operation: 1, amount: 0.25 }, { operation: 0, amount: 2 },
+      ] },
+      "generic.armor": { value: 1, modifiers: [] },
+      "generic.armor_toughness": { value: 2, modifiers: [
+        { operation: 2, amount: 0.5 }, { operation: 1, amount: 0.5 },
+        { operation: 2, amount: 0.25 }, { operation: 1, amount: 0.25 },
+      ] },
+    }],
+    ["upper defense and lower toughness limits", diamondBoots, "armor=30/20 (toughness=0) [feet:diamond_boots]", {
+      "generic.armor": { value: 25, modifiers: [{ operation: 0, amount: 10 }] },
+      "minecraft:generic.armor_toughness": { value: 1, modifiers: [{ operation: 0, amount: -2 }] },
+    }],
+    ["lower defense and upper toughness limits with empty slots", [], "armor=0/20 (toughness=20)", {
+      "generic.armor": { value: 3, modifiers: [{ operation: 0, amount: -4 }] },
+      "generic.armor_toughness": { value: 12, modifiers: [{ operation: 2, amount: 1 }] },
+    }],
+    ["live defense without inventory or toughness", null, "armor=4.5/20 (toughness=0)", {
+      "generic.armor": { value: 4.5, modifiers: [] },
+    }],
+    ["zero live attributes and empty slots", [], null, {
+      "generic.armor": { value: 0, modifiers: [] }, "generic.armor_toughness": { value: 0, modifiers: [] },
+    }],
+    ["invalid defense falls back independently", diamondBoots, "armor=3/20 (toughness=4) [feet:diamond_boots]", {
+      "generic.armor": { value: "12", modifiers: [] }, "generic.armor_toughness": { value: 4, modifiers: [] },
+    }],
+    ["invalid operation discards earlier modifiers", diamondBoots, "armor=0/20 (toughness=2) [feet:diamond_boots]", {
+      "generic.armor": { value: 0, modifiers: [] },
+      "generic.armor_toughness": { value: 1, modifiers: [{ operation: 0, amount: 3 }, { operation: 3, amount: 1 }] },
+    }],
+    ["non-finite amount and missing modifiers", diamondBoots, "armor=3/20 (toughness=2) [feet:diamond_boots]", {
+      "generic.armor": { value: 12, modifiers: [{ operation: 0, amount: NaN }] },
+      "generic.armor_toughness": { value: 5 },
+    }],
+    ["malformed modifiers and empty slots", [], null, {
+      "generic.armor": { value: 12, modifiers: [null] }, "generic.armor_toughness": { value: 5, modifiers: {} },
+    }],
   ] as const) {
-    const slots = inventorySlots();
-    slots[4] = slots[9] = slotItem("iron_helmet", 1);
-    slots[45] = slotItem("shield", 1);
-    slots.splice(5, 4, ...equipment);
-    Object.assign(bot, { health: 10, food: 17, foodSaturation: 1.5, inventory: { slots } });
-    const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
-    assert.ok(summary?.type === "string", label);
-    if (expected === null) assert.doesNotMatch(summary.value, /armor=/, label);
-    else assert.ok(summary.value.includes(`food=17/20, sat=1.5, ${expected}`), `${label}: ${summary.value}`);
+    await t.test(label, () => {
+      const slots = inventorySlots();
+      slots[4] = slots[9] = slotItem("iron_helmet", 1);
+      slots[45] = slotItem("shield", 1);
+      equipment?.forEach((item, index) => {
+        slots[5 + index] = typeof item === "string" ? slotItem(item, 1) : item;
+      });
+      Object.assign(bot, {
+        health: 10, food: 17, foodSaturation: 1.5,
+        entity: { attributes }, inventory: equipment === null ? undefined : { slots },
+      });
+      const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+      assert.ok(summary?.type === "string");
+      const vitals = "health=10/20, food=17/20, sat=1.5";
+      assert.equal(summary.value, expected === null ? vitals : `${vitals}, ${expected}`);
+    });
+  }
+});
+
+test("self.max_health keeps the health-specific range and unknown status for malformed attributes", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  t.after(() => {
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    return closing;
+  });
+  for (const [label, attribute, expected] of [
+    ["health minimum", { value: 20, modifiers: [{ operation: 0, amount: -22 }] }, 1],
+    ["health maximum", { value: 800, modifiers: [{ operation: 2, amount: 1 }] }, 1024],
+    ["malformed health modifier", { value: 20, modifiers: [{ amount: 4 }] }, null],
+  ] as const) {
+    bot.entity = { attributes: { "generic.max_health": attribute } };
+    const health = byKey(adapter.captureSnapshot({ includePlayerStatus: true })).get("self.max_health");
+    assert.equal(health?.status, expected === null ? "unknown" : "observed", label);
+    assert.deepEqual(health?.value, expected === null ? undefined : { type: "number", value: expected }, label);
   }
 });
 

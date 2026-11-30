@@ -365,6 +365,31 @@ function recordOf(value: unknown): Record<string, unknown> | null {
   return isRecord(value) ? value : null;
 }
 
+function effectiveEntityAttribute(
+  entity: Record<string, unknown> | null,
+  name: string,
+  min: number,
+  max: number
+): number | null {
+  const attributes = recordOf(entity?.attributes);
+  const key = `generic.${name}`;
+  const attribute = recordOf(attributes?.[`minecraft:${key}`] ?? attributes?.[key]);
+  if (!attribute || !isFiniteNumber(attribute.value) || !Array.isArray(attribute.modifiers)) return null;
+
+  // Java applies multiply_base to the base after all additions, regardless of packet order.
+  let base = attribute.value;
+  let baseMultiplier = 1;
+  let totalMultiplier = 1;
+  for (const modifier of attribute.modifiers) {
+    if (!isRecord(modifier) || !isFiniteNumber(modifier.amount)) return null;
+    if (modifier.operation === 0) base += modifier.amount;
+    else if (modifier.operation === 1) baseMultiplier += modifier.amount;
+    else if (modifier.operation === 2) totalMultiplier *= 1 + modifier.amount;
+    else return null;
+  }
+  return Math.max(min, Math.min(max, base * baseMultiplier * totalMultiplier));
+}
+
 function observation(input: ObservationInput, observedAt: number): MinecraftObservation {
   const status = input.status ?? "observed";
   return Object.freeze({
@@ -935,6 +960,26 @@ function leashHolderLabel(holderEntityId: number, selfEntityId: number | null, b
   });
 }
 
+// Java 1.20.1 player inventory slots 5–8, with [defense, toughness] per item.
+const ARMOR_SLOTS = [
+  ["head", new Map([
+    ["leather_helmet", [1, 0]], ["golden_helmet", [2, 0]], ["chainmail_helmet", [2, 0]],
+    ["iron_helmet", [2, 0]], ["turtle_helmet", [2, 0]], ["diamond_helmet", [3, 2]], ["netherite_helmet", [3, 3]],
+  ])],
+  ["torso", new Map([
+    ["leather_chestplate", [3, 0]], ["golden_chestplate", [5, 0]], ["chainmail_chestplate", [5, 0]],
+    ["iron_chestplate", [6, 0]], ["diamond_chestplate", [8, 2]], ["netherite_chestplate", [8, 3]],
+  ])],
+  ["legs", new Map([
+    ["leather_leggings", [2, 0]], ["golden_leggings", [3, 0]], ["chainmail_leggings", [4, 0]],
+    ["iron_leggings", [5, 0]], ["diamond_leggings", [6, 2]], ["netherite_leggings", [6, 3]],
+  ])],
+  ["feet", new Map([
+    ["leather_boots", [1, 0]], ["golden_boots", [1, 0]], ["chainmail_boots", [1, 0]],
+    ["iron_boots", [2, 0]], ["diamond_boots", [3, 2]], ["netherite_boots", [3, 3]],
+  ])],
+] as const;
+
 function selfStatusSummaryObservation(
   bot: MinecraftSnapshotBotView,
   entity: Record<string, unknown> | null,
@@ -967,12 +1012,24 @@ function selfStatusSummaryObservation(
     parts.push(`food=${foodVal}/20${satPart}`);
   }
   const slots = recordOf(bot.inventory)?.slots;
+  const armor: string[] = [];
+  let slotDefense = 0;
+  let slotToughness = 0;
   if (Array.isArray(slots)) {
-    const armor = ["head", "torso", "legs", "feet"].flatMap((slot, index) => {
+    ARMOR_SLOTS.forEach(([slot, items], index) => {
       const name = nonEmptyStringOrNull(recordOf(slots[5 + index])?.name);
-      return name === null ? [] : [`${slot}:${name}`];
+      if (name === null) return;
+      armor.push(`${slot}:${name}`);
+      const [defense, toughness] = items.get(name) ?? [0, 0];
+      slotDefense += defense;
+      slotToughness += toughness;
     });
-    if (armor.length > 0) parts.push(`armor=[${armor.join(",")}]`);
+  }
+  const points = effectiveEntityAttribute(entity, "armor", 0, 30) ?? slotDefense;
+  const toughness = effectiveEntityAttribute(entity, "armor_toughness", 0, 20) ?? slotToughness;
+  if (armor.length > 0 || points > 0 || toughness > 0) {
+    const equipped = armor.length > 0 ? ` [${armor.join(",")}]` : "";
+    parts.push(`armor=${Number(points.toFixed(2))}/20 (toughness=${Number(toughness.toFixed(2))})${equipped}`);
   }
   parts.push(...formatWorldDaylightSummary(readObservedWorldDaylight(bot), dimension));
   if (selfEntityId !== null && leashHolders !== undefined) {
@@ -2777,26 +2834,7 @@ export function captureMinecraftSnapshot(
   const inventory = inventoryObservations(bot.inventory, observedAt, playerStatusRequested
     ? { foods: recordOf(recordOf(bot.registry)?.foodsByName) } : undefined);
   if (playerStatusRequested) {
-    const attributes = recordOf(entity?.attributes);
-    const attribute = recordOf(attributes?.["minecraft:generic.max_health"] ?? attributes?.["generic.max_health"]);
-    const base = finiteNumberOrNull(attribute?.value);
-    const modifiers = attribute?.modifiers;
-    let maxHealth: number | null = null;
-    if (base !== null && Array.isArray(modifiers)) {
-      let additive = base;
-      let baseMultiplier = 1;
-      let totalMultiplier = 1;
-      const valid = modifiers.every((modifier: unknown) => {
-        if (!isRecord(modifier) || !isFiniteNumber(modifier.amount)) return false;
-        if (modifier.operation === 0) additive += modifier.amount;
-        else if (modifier.operation === 1) baseMultiplier += modifier.amount;
-        else if (modifier.operation === 2) totalMultiplier *= 1 + modifier.amount;
-        else return false;
-        return true;
-      });
-      // Java 1.20.1 clamps generic.max_health after applying its three modifier groups.
-      if (valid) maxHealth = Math.max(1, Math.min(1024, additive * baseMultiplier * totalMultiplier));
-    }
+    const maxHealth = effectiveEntityAttribute(entity, "max_health", 1, 1024);
     observations.push(numberObservation("self.max_health", { kind: "self" }, "self.max_health",
       "reported", "bot.entity.attributes.generic.max_health", maxHealth, undefined, observedAt));
   }
