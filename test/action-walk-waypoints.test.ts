@@ -2921,3 +2921,245 @@ test("INC-065: walk_waypoints allows escaping already-occupied fire or magma_blo
     });
   }
 });
+
+test("walk_waypoints allows post-step-down airborne settling onto flat follow-up waypoints while keeping drop, hazard, wall, and ceiling bounds (INC-070)", async (t) => {
+  const eastBaseBlocks = [
+    block("grass_block", { x: 108, y: 67, z: -267 }),
+    ...[68, 69, 70].map((y) => block("air", { x: 108, y, z: -267 }, { boundingBox: "empty" })),
+    block("grass_block", { x: 109, y: 66, z: -267 }),
+    ...[67, 68, 69, 70].map((y) => block("air", { x: 109, y, z: -267 }, { boundingBox: "empty" })),
+  ];
+  const eastFlatTarget = [
+    block("grass_block", { x: 110, y: 66, z: -267 }),
+    ...[67, 68, 69].map((y) => block("air", { x: 110, y, z: -267 }, { boundingBox: "empty" })),
+  ];
+  const westBlocks = [
+    block("grass_block", { x: 96, y: 67, z: -270 }),
+    ...[68, 69, 70].map((y) => block("air", { x: 96, y, z: -270 }, { boundingBox: "empty" })),
+    block("grass_block", { x: 95, y: 66, z: -270 }),
+    ...[67, 68, 69, 70].map((y) => block("air", { x: 95, y, z: -270 }, { boundingBox: "empty" })),
+    block("grass_block", { x: 94, y: 66, z: -270 }),
+    ...[67, 68, 69].map((y) => block("air", { x: 94, y, z: -270 }, { boundingBox: "empty" })),
+  ];
+
+  const cases = [
+    {
+      label: "R79 East step-down settling at y=67.23 onto flat follow-up completes on early turn (INC-070)",
+      blocks: [...eastBaseBlocks, ...eastFlatTarget],
+      start: { x: 108.5, y: 68, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 67, z: -266.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.15,
+      airborneY: (x: number) => (x < 109.3 ? { y: 68, onGround: true } : x < 109.75 ? { y: 67.23, onGround: false } : { y: 67, onGround: true }),
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectReached: 2,
+    },
+    {
+      label: "R78 West step-down settling at y=67.23 onto flat follow-up completes (INC-070)",
+      blocks: westBlocks,
+      start: { x: 96.5, y: 68, z: -269.5 },
+      waypoints: [
+        { x: 95.5, y: 67, z: -269.5 },
+        { x: 94.5, y: 67, z: -269.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.25,
+      airborneY: (x: number) => (x > 95.7 ? { y: 68, onGround: true } : x > 95.2 ? { y: 67.23, onGround: false } : { y: 67, onGround: true }),
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectReached: 2,
+    },
+    {
+      label: "consecutive 1-block step-downs (68 -> 67 -> 66) settling through y=67.23 on early turn complete (INC-070)",
+      blocks: [
+        ...eastBaseBlocks,
+        block("grass_block", { x: 110, y: 65, z: -267 }),
+        ...[66, 67, 68, 69].map((y) => block("air", { x: 110, y, z: -267 }, { boundingBox: "empty" })),
+      ],
+      start: { x: 108.5, y: 68, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 66, z: -266.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.15,
+      airborneY: (x: number) => (x < 109.3 ? { y: 68, onGround: true } : x < 109.75 ? { y: 67.23, onGround: false } : x < 110.3 ? { y: 67, onGround: true } : { y: 66, onGround: true }),
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectReached: 2,
+    },
+    {
+      label: "negative safety: early turn at y=67.23 does not grant step-down onto unrequested 1-block drop on flat follow-up",
+      blocks: [
+        ...eastBaseBlocks,
+        block("grass_block", { x: 110, y: 65, z: -267 }),
+        ...[66, 67, 68, 69].map((y) => block("air", { x: 110, y, z: -267 }, { boundingBox: "empty" })),
+      ],
+      start: { x: 108.5, y: 68, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 67, z: -266.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.15,
+      settleOnStop: true,
+      airborneY: (x: number) => (x < 109.3 ? { y: 68, onGround: true } : x < 109.75 ? { y: 67.23, onGround: false } : { y: 67, onGround: true }),
+      expectStatus: "partial" as const,
+      expectStopReason: "edge" as string | null,
+      expectReached: 1,
+      expectEndY: 67,
+    },
+    {
+      label: "negative safety: post-step-down settling at y=67.23 still stops with edge before unrequested drop",
+      blocks: [
+        ...eastBaseBlocks,
+        block("grass_block", { x: 110, y: 65, z: -267 }),
+        ...[66, 67, 68, 69].map((y) => block("air", { x: 110, y, z: -267 }, { boundingBox: "empty" })),
+      ],
+      start: { x: 108.5, y: 68, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 67, z: -266.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.25,
+      airborneY: (x: number) => (x < 109.3 ? { y: 68, onGround: true } : x < 109.75 ? { y: 67.23, onGround: false } : { y: 67, onGround: true }),
+      expectStatus: "partial" as const,
+      expectStopReason: "edge" as string | null,
+      expectReached: 1,
+    },
+    {
+      label: "negative safety: post-step-down settling at y=67.23 still stops with hazard before fire",
+      blocks: [
+        ...eastBaseBlocks,
+        block("netherrack", { x: 110, y: 66, z: -267 }),
+        block("fire", { x: 110, y: 67, z: -267 }, { boundingBox: "empty" }),
+        ...[68, 69].map((y) => block("air", { x: 110, y, z: -267 }, { boundingBox: "empty" })),
+      ],
+      start: { x: 108.5, y: 68, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 67, z: -266.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.25,
+      airborneY: (x: number) => (x < 109.3 ? { y: 68, onGround: true } : x < 109.75 ? { y: 67.23, onGround: false } : { y: 67, onGround: true }),
+      expectStatus: "partial" as const,
+      expectStopReason: "hazard" as string | null,
+      expectReached: 1,
+    },
+    {
+      label: "negative safety: post-step-down settling at y=67.23 still stops with blocked before solid wall",
+      blocks: [
+        ...eastBaseBlocks,
+        block("grass_block", { x: 110, y: 66, z: -267 }),
+        block("stone", { x: 110, y: 67, z: -267 }),
+        block("stone", { x: 110, y: 68, z: -267 }),
+      ],
+      start: { x: 108.5, y: 68, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 67, z: -266.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.25,
+      airborneY: (x: number) => (x < 109.3 ? { y: 68, onGround: true } : x < 109.75 ? { y: 67.23, onGround: false } : { y: 67, onGround: true }),
+      expectStatus: "partial" as const,
+      expectStopReason: "blocked" as string | null,
+      expectReached: 1,
+    },
+    {
+      label: "negative safety: airborne above settle margin (y=67.55 > 67.40) on flat follow-up still stops with edge",
+      blocks: [...eastBaseBlocks, ...eastFlatTarget],
+      start: { x: 108.5, y: 68, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 67, z: -266.5 },
+      ],
+      allowStepDown: true,
+      allowStepUp: false,
+      moveSpeed: 0.15,
+      airborneY: (x: number) => (x < 109.3 ? { y: 68, onGround: true } : x < 109.6 ? { y: 67.23, onGround: false } : { y: 67.55, onGround: false }),
+      expectStatus: "partial" as const,
+      expectStopReason: "edge" as string | null,
+      expectReached: 1,
+    },
+    {
+      label: "negative safety: flat-only walk (allowStepDown=false, allowStepUp=false) airborne at y=67.23 still stops with edge",
+      blocks: [
+        block("grass_block", { x: 108, y: 66, z: -267 }),
+        ...[67, 68, 69].map((y) => block("air", { x: 108, y, z: -267 }, { boundingBox: "empty" })),
+        block("grass_block", { x: 109, y: 66, z: -267 }),
+        ...[67, 68, 69].map((y) => block("air", { x: 109, y, z: -267 }, { boundingBox: "empty" })),
+        ...eastFlatTarget,
+      ],
+      start: { x: 108.5, y: 67, z: -266.5 },
+      waypoints: [
+        { x: 109.5, y: 67, z: -266.5 },
+        { x: 110.5, y: 67, z: -266.5 },
+      ],
+      allowStepDown: false,
+      allowStepUp: false,
+      moveSpeed: 0.15,
+      airborneY: (x: number) => (x < 109.3 ? { y: 67, onGround: true } : { y: 67.23, onGround: false }),
+      expectStatus: "partial" as const,
+      expectStopReason: "edge" as string | null,
+      expectReached: 0,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = row.moveSpeed;
+      const setPosition = bot.setPosition.bind(bot);
+      let settledByGravity = false;
+      bot.setPosition = (x, _y, z) => {
+        const state = settledByGravity ? { y: 67, onGround: true } : row.airborneY(x);
+        setPosition(x, state.y, z);
+        bot.entity.onGround = state.onGround;
+      };
+      if ("settleOnStop" in row && row.settleOnStop) {
+        const setControl = bot.setControlState.bind(bot);
+        bot.setControlState = (control: string, held: boolean) => {
+          setControl(control, held);
+          if (control === "forward" && !held && !bot.entity.onGround && bot.getPosition().x >= 109.3) {
+            settledByGravity = true;
+            const pos = bot.getPosition();
+            setPosition(pos.x, 67, pos.z);
+            bot.entity.onGround = true;
+          }
+        };
+      }
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [...row.waypoints],
+        allowStepDown: row.allowStepDown,
+        allowStepUp: row.allowStepUp,
+        maxDurationMs: 2_500,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.equal(result.waypointProgress?.reached, row.expectReached, `${row.label}: ${result.summary}`);
+      if ("expectEndY" in row) {
+        assert.equal(bot.getPosition().y, row.expectEndY, `${row.label}: expected grounded landing before stop`);
+      }
+      await adapter.shutdown();
+    });
+  }
+});

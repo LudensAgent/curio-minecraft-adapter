@@ -2764,7 +2764,7 @@ export async function executeWalkWaypoints(
           if (nextDistance > MOVEMENT_EPSILON) {
             const nextFloorY = next.y < target.y ? target.y : next.y;
             const nextJumpSettleY =
-              allowStepUp &&
+              (allowStepUp || allowStepDown) &&
               !grounded &&
               current.y > nextFloorY + MOVEMENT_EPSILON &&
               current.y <= nextFloorY + JUMP_APEX_SETTLE_MARGIN
@@ -2772,7 +2772,7 @@ export async function executeWalkWaypoints(
                 : undefined;
             reachedSection = walkSafetyProblem(
               bot, current, (next.x - current.x) / nextDistance, (next.z - current.z) / nextDistance, 0.7,
-              allowStepDown && next.y < current.y - FEET_CELL_SURFACE_TOLERANCE,
+              allowStepDown && next.y < (nextJumpSettleY ?? current.y) - FEET_CELL_SURFACE_TOLERANCE,
               allowStepUp && next.y > current.y + AUTO_STEP_HEIGHT,
               nextDistance,
               undefined,
@@ -2910,8 +2910,11 @@ export async function executeWalkWaypoints(
           ? Math.min(0.45, Math.max(0.15, remaining))
           : clampWalkLookahead(remaining);
       const plannedFloorY = onStepDownSegment ? segmentStart.y : target.y;
+      // Intermediate step-down waypoints can advance while still settling
+      // through current.y <= target.y + 0.35; allow settling onto the planned
+      // floor within JUMP_APEX_SETTLE_MARGIN for both step-up and step-down.
       const jumpSettleY =
-        allowStepUp &&
+        (allowStepUp || allowStepDown) &&
         !grounded &&
         current.y > plannedFloorY + MOVEMENT_EPSILON &&
         current.y <= (gapJumpApexY ?? plannedFloorY + JUMP_APEX_SETTLE_MARGIN)
