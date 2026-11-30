@@ -270,7 +270,11 @@ function readBudget(value: unknown, field: string): BudgetInput {
         1,
         10_000_000
       );
-      return entry === undefined ? [] : [[key, entry]];
+      if (entry === undefined) return [];
+      // Accept maxSearchRuns for schema compatibility, but always use the
+      // planner default (128) so callers cannot starve route search.
+      if (key === "maxSearchRuns") return [];
+      return [[key, entry]];
     })
   ) as BudgetInput;
 }
@@ -2222,7 +2226,7 @@ export function createCapabilityTemplates(
         arrival:
           "exact (no radius) | near (required radius) | reach-block (target must be reach-block)",
         allowedModes: "walk/step/drop/jump subset",
-        budget: "bounded counters",
+        budget: "optional bounded counters (omit for defaults; maxSearchRuns always uses default 128)",
         editAuthorization:
           "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
         stopOnHostileDistance:

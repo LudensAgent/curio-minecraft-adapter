@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
 import { createMinecraftNavigation } from "../src/navigation/index.ts";
+import { createCapabilityTemplates } from "../src/base/capability-templates.ts";
 import type { MinecraftRouteSearchRequest, MinecraftRouteSearchResult, MinecraftRouteTransition } from "../src/spatial/navigation-types.ts";
 import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import { createFakeBody } from "./fixtures/navigation-body.ts";
@@ -539,4 +540,119 @@ test("travel_to stops with route_oscillation when segments loop between two stan
   assert.equal(result.stopReason, "route_oscillation", result.summary);
   assert.ok(result.segments.length <= 10, `expected early stop on oscillation, got ${result.segments.length} segments`);
   assert.match(result.summary, /route oscillated without net progress/, result.summary);
+});
+
+test("travel_to notes when a caller-supplied budget cap is below the default limit and template always uses default maxSearchRuns", async () => {
+  const body = createFakeBody({ position: point(0.5, 64), solid: (_x, y) => y === 63 });
+  const nav = createMinecraftNavigation({
+    body,
+    now: () => NAVIGATION_NOW,
+    continuousElevation: true,
+    spatial: {
+      async searchRouteCandidate(request) {
+        const from = request.body.feet;
+        const mid = point(from.x + 1, 64);
+        const to = point(from.x + 2, 64);
+        const transitions: MinecraftRouteTransition[] = [
+          { kind: "walk", from, to: mid, cost: 1, hazards: [] },
+          { kind: "walk", from: mid, to, cost: 1, hazards: [] },
+        ];
+        return resultFor(request, {
+          status: "NO_PATH_IN_MEMORY",
+          prefix: {
+            points: [from, mid, to],
+            transitions,
+            endpoint: to,
+            distanceToTarget: Math.abs(40.5 - to.x),
+            atTarget: false,
+            atStart: false,
+          },
+          reason: "short search horizon",
+        });
+      },
+      async verifyRouteTransition({ kind, from, to }) {
+        return {
+          status: "OPEN",
+          assurance: "geometry_only",
+          executable: false,
+          kind,
+          from,
+          to,
+          reasons: [],
+          hazards: [],
+          dependencies: [],
+          validUntil: NAVIGATION_NOW + 5_000,
+          evaluatedAt: NAVIGATION_NOW,
+          preparation: null,
+        };
+      },
+      async probeRouteFrontier() {
+        return { status: "NONE", frontier: null, evaluatedAt: NAVIGATION_NOW } as never;
+      },
+      recordMeasuredStance() {
+        return { recorded: true, reason: null };
+      },
+      readDiagnostics() {
+        return {
+          initialized: true,
+          lifecycle: "open",
+          ready: true,
+          adapterWorldIdentity: "trusted-world:alpha",
+          sourceEpoch: 3,
+          sectionsLoaded: 1,
+          staleSections: 0,
+        } as never;
+      },
+      async ingestSnapshot() {
+        return { accepted: 0, rejected: 0, changedCells: 0, changedSections: 0 } as never;
+      },
+    },
+  });
+
+  const result = await nav.travelTo({
+    delegationId: "low-search-cap-test",
+    target: { kind: "feet", position: point(40.5, 64) },
+    arrival: { kind: "near", radius: 2 },
+    allowedModes: ["walk"],
+    budget: { maxSearchRuns: 2, maxWallTimeMs: 30_000 },
+  });
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxSearchRuns", result.summary);
+  assert.match(
+    result.summary,
+    /searchRuns=2\/2 \(custom cap below default 128; omit budget\.maxSearchRuns to use default\)/,
+    result.summary
+  );
+
+  let forwardedBudget: Record<string, unknown> | undefined;
+  const template = createCapabilityTemplates({
+    navigation: () =>
+      ({
+        travelTo: async (request: { budget?: Record<string, unknown> }) => {
+          forwardedBudget = request.budget;
+          return result;
+        },
+      }) as never,
+    environment: () => ({
+      worldIdentity: "trusted-world:alpha",
+      worldGeneration: "gen-1",
+      dimension: "overworld",
+      sourceEpoch: 3,
+      environmentRevision: "rev-1",
+      ownerId: "owner-1",
+    }),
+    now: () => NAVIGATION_NOW,
+  }).find((entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to");
+  assert.ok(template, "expected travel_to capability template");
+
+  await template.invoke({
+    operationId: "op-low-search-cap",
+    inputs: {
+      target: { kind: "feet", position: { x: 40, y: 64, z: 0 } },
+      arrival: { kind: "near", radius: 2 },
+      budget: { maxSearchRuns: 6, maxWallTimeMs: 90_000 },
+    },
+    reservedEffects: [],
+  });
+  assert.deepEqual(forwardedBudget, { maxWallTimeMs: 90_000 });
 });

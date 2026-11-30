@@ -496,29 +496,42 @@ function budgetStopDetail(
   limits: MinecraftNavigationLimits,
   used: MinecraftNavigationUsage
 ): string | null {
+  const format = (
+    label: string,
+    spent: number,
+    field: keyof MinecraftNavigationLimits
+  ): string => {
+    const limit = limits[field];
+    const defaultLimit = DEFAULT_NAVIGATION_LIMITS[field];
+    const note =
+      limit < defaultLimit
+        ? ` (custom cap below default ${defaultLimit}; omit budget.${field} to use default)`
+        : "";
+    return `${label}=${spent}/${limit}${note}`;
+  };
   switch (stopReason) {
     case "maxWallTimeMs":
-      return `wallTimeMs=${used.wallTimeMs}/${limits.maxWallTimeMs}`;
+      return format("wallTimeMs", used.wallTimeMs, "maxWallTimeMs");
     case "maxDistance":
-      return `distance=${round2(used.distance)}/${limits.maxDistance}`;
+      return format("distance", round2(used.distance), "maxDistance");
     case "maxSegments":
-      return `segments=${used.segments}/${limits.maxSegments}`;
+      return format("segments", used.segments, "maxSegments");
     case "maxActions":
-      return `actions=${used.actions}/${limits.maxActions}`;
+      return format("actions", used.actions, "maxActions");
     case "maxSearchRuns":
-      return `searchRuns=${used.searchRuns}/${limits.maxSearchRuns}`;
+      return format("searchRuns", used.searchRuns, "maxSearchRuns");
     case "maxSearchNodes":
-      return `searchNodes=${used.searchNodes}/${limits.maxSearchNodes}`;
+      return format("searchNodes", used.searchNodes, "maxSearchNodes");
     case "maxSearchEdges":
-      return `searchEdges=${used.searchEdges}/${limits.maxSearchEdges}`;
+      return format("searchEdges", used.searchEdges, "maxSearchEdges");
     case "maxSurfaceReads":
-      return `surfaceReads=${used.surfaceReads}/${limits.maxSurfaceReads}`;
+      return format("surfaceReads", used.surfaceReads, "maxSurfaceReads");
     case "maxVerifications":
-      return `verifications=${used.verifications}/${limits.maxVerifications}`;
+      return format("verifications", used.verifications, "maxVerifications");
     case "maxFrontierProbes":
-      return `frontierProbes=${used.frontierProbes}/${limits.maxFrontierProbes}`;
+      return format("frontierProbes", used.frontierProbes, "maxFrontierProbes");
     case "maxReplans":
-      return `replans=${used.replans}/${limits.maxReplans}`;
+      return format("replans", used.replans, "maxReplans");
     default:
       return null;
   }
