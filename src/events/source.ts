@@ -80,6 +80,7 @@ export type MinecraftEventFacts =
       readonly distance: number;
       readonly position: MinecraftVec3;
       readonly barrier?: MinecraftEntityPathBarrier;
+      readonly aggressive?: boolean;
     }
   | {
       readonly type: "entity.fuse";
@@ -275,7 +276,8 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         Number.isFinite(value.distance) &&
         value.distance >= 0 &&
         isFiniteVec3(value.position) &&
-        (value.barrier === undefined || isEntityPathBarrier(value.barrier))
+        (value.barrier === undefined || isEntityPathBarrier(value.barrier)) &&
+        (value.aggressive === undefined || typeof value.aggressive === "boolean")
       );
     case "entity.fuse":
       return (
@@ -437,6 +439,25 @@ function isLowOxygenDrop(
   );
 }
 
+const MOB_FLAGS_METADATA_INDEX = 15;
+const MOB_FLAG_AGGRESSIVE = 0x04;
+
+/**
+ * Reads Minecraft's Mob flags byte (`metadata[15]`, bit `0x04` = aggressive).
+ * Returns `undefined` when metadata is absent or non-numeric so callers do not
+ * confuse unobserved metadata with an explicit non-aggressive observation.
+ */
+export function isAggressiveMobMetadata(entity: unknown): boolean | undefined {
+  if (!isRecord(entity) || !Array.isArray(entity.metadata)) {
+    return undefined;
+  }
+  const raw = entity.metadata[MOB_FLAGS_METADATA_INDEX];
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return undefined;
+  }
+  return (raw & MOB_FLAG_AGGRESSIVE) !== 0;
+}
+
 function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
   if (facts.type === "entity.approached") {
     if (facts.barrier != null) {
@@ -445,6 +466,14 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
       return "normal";
     }
     if (facts.entityType === "hostile") {
+      if (
+        facts.entityName?.replace(/^minecraft:/, "") === "zombified_piglin" &&
+        facts.aggressive !== true
+      ) {
+        // Zombified piglins are neutral until provoked; keep the observation
+        // at normal/passive urgency unless aggressive metadata is observed.
+        return "normal";
+      }
       return "high";
     }
     return facts.entityType === "player" ? "normal" : "low";

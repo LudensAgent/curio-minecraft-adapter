@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMinecraftEventNormalizer, createMinecraftEventSource } from "../src/events/source.ts";
+import {
+  createMinecraftEventNormalizer,
+  createMinecraftEventSource,
+  isAggressiveMobMetadata,
+} from "../src/events/source.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import {
   createHostileApproachWatch,
@@ -257,11 +261,67 @@ test("entity.approached downgrades urgency to normal/passive when separated by a
     entityType: "player",
     entity: { ...baseFact.entity, entityId: "58", name: "chatGPT", type: "player" },
   });
-  assert.equal(received.length, 4);
+  source.record({
+    ...baseFact,
+    entityId: "59",
+    entityName: "zombified_piglin",
+    entityType: "hostile",
+    entity: { ...baseFact.entity, entityId: "59", name: "zombified_piglin", type: "hostile" },
+  });
+  source.record({
+    ...baseFact,
+    entityId: "59b",
+    entityName: "minecraft:zombified_piglin",
+    entityType: "hostile",
+    aggressive: false,
+    entity: { ...baseFact.entity, entityId: "59b", name: "minecraft:zombified_piglin", type: "hostile" },
+  });
+  source.record({
+    ...baseFact,
+    entityId: "60",
+    entityName: "zombified_piglin",
+    entityType: "hostile",
+    aggressive: true,
+    entity: { ...baseFact.entity, entityId: "60", name: "zombified_piglin", type: "hostile" },
+  });
+  source.record({
+    ...baseFact,
+    entityId: "61",
+    entityName: "zombified_piglin",
+    entityType: "hostile",
+    aggressive: true,
+    barrier: { block: "oak_fence", label: "oak_fence", position: { x: 3, y: 64, z: 0 } },
+    entity: { ...baseFact.entity, entityId: "61", name: "zombified_piglin", type: "hostile" },
+  });
+  assert.equal(received.length, 8);
   assert.deepEqual(received[0], { urgency: "high", handlingHint: "fast_wakeup" });
   assert.deepEqual(received[1], { urgency: "normal", handlingHint: "passive" });
   assert.deepEqual(received[2], { urgency: "low", handlingHint: "passive" });
   assert.deepEqual(received[3], { urgency: "normal", handlingHint: "passive" });
+  assert.deepEqual(received[4], { urgency: "normal", handlingHint: "passive" });
+  assert.deepEqual(received[5], { urgency: "normal", handlingHint: "passive" });
+  assert.deepEqual(received[6], { urgency: "high", handlingHint: "fast_wakeup" });
+  assert.deepEqual(received[7], { urgency: "normal", handlingHint: "passive" });
+});
+
+test("isAggressiveMobMetadata reads Mob flags bit 0x04 and returns undefined when unobserved", () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly entity: unknown;
+    readonly expected: boolean | undefined;
+  }> = [
+    { label: "null entity", entity: null, expected: undefined },
+    { label: "missing metadata array", entity: { name: "zombified_piglin" }, expected: undefined },
+    { label: "missing index 15", entity: { metadata: [] }, expected: undefined },
+    { label: "non-numeric index 15", entity: { metadata: Object.assign([], { 15: "4" }) }, expected: undefined },
+    { label: "flags 0 (neutral)", entity: { metadata: Object.assign([], { 15: 0 }) }, expected: false },
+    { label: "flags 0x02 (left-handed, not aggressive)", entity: { metadata: Object.assign([], { 15: 0x02 }) }, expected: false },
+    { label: "flags 0x04 (aggressive)", entity: { metadata: Object.assign([], { 15: 0x04 }) }, expected: true },
+    { label: "flags 0x06 (left-handed + aggressive)", entity: { metadata: Object.assign([], { 15: 0x06 }) }, expected: true },
+  ];
+  for (const c of cases) {
+    assert.equal(isAggressiveMobMetadata(c.entity), c.expected, c.label);
+  }
 });
 
 test("block.excavate stops cleanly on approaching hostile only when caller passes stopOnHostileDistance", async () => {

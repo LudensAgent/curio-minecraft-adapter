@@ -77,6 +77,7 @@ import {
   createMinecraftEventNormalizer,
   createMinecraftEventSource,
   createMinecraftEventSourceView,
+  isAggressiveMobMetadata,
   isMinecraftRawEvent,
   minecraftEntityFact,
   MAX_CHAT_CHARS,
@@ -1367,6 +1368,10 @@ export function createMinecraftAdapter(
       pruneBoundedMap(approachedEntities, ENTITY_APPROACH_TRACKER_MAX);
     }
     approachedEntities.set(fact.entityId, { inside: true, lastEmittedAt: ts });
+    const aggressive =
+      fact.name?.replace(/^minecraft:/, "") === "zombified_piglin"
+        ? isAggressiveMobMetadata(entity)
+        : undefined;
     ownerEventSource.record({
       type: "entity.approached",
       entity: fact,
@@ -1376,6 +1381,7 @@ export function createMinecraftAdapter(
       distance: fact.distance,
       position: fact.position,
       ...(barrier === null ? {} : { barrier }),
+      ...(aggressive === undefined ? {} : { aggressive }),
     });
   }
 
