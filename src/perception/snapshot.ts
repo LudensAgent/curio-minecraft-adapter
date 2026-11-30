@@ -1707,6 +1707,9 @@ function spectatorNamesOf(rawPlayers: unknown): ReadonlySet<string> {
   return names;
 }
 
+const LONG_RANGE_AERIAL_HOSTILE_NAMES = new Set(["ghast"]);
+const LONG_RANGE_AERIAL_HOSTILE_RADIUS = 64;
+
 function collectEntities(
   raw: unknown,
   selfPosition: MinecraftVec3 | null,
@@ -1754,7 +1757,12 @@ function collectEntities(
       (position.y - selfPosition.y) ** 2 +
       (position.z - selfPosition.z) ** 2
     );
-    if (distance > radius) continue;
+    const rawEntityName = nonEmptyStringOrNull(value.name)?.replace(/^minecraft:/, "");
+    const effectiveRadius =
+      radius > 0 && rawEntityName !== undefined && LONG_RANGE_AERIAL_HOSTILE_NAMES.has(rawEntityName)
+        ? Math.max(radius, LONG_RANGE_AERIAL_HOSTILE_RADIUS)
+        : radius;
+    if (distance > effectiveRadius) continue;
     seen.add(id);
     samples.push({ id, entity: value, position, distance });
   }

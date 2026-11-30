@@ -797,6 +797,9 @@ const ENTITY_APPROACH_COOLDOWN_MS = 4_000;
 const HOSTILE_APPROACH_ENTER_RADIUS = 10;
 const HOSTILE_APPROACH_EXIT_RADIUS = 13;
 const HOSTILE_APPROACH_COOLDOWN_MS = 6_000;
+const GHAST_APPROACH_ENTER_RADIUS = 64;
+const GHAST_APPROACH_EXIT_RADIUS = 72;
+const GHAST_APPROACH_COOLDOWN_MS = 10_000;
 const ENTITY_APPROACH_OCCLUSION_RETRY_MS = 200;
 const ENTITY_APPROACH_TRACKER_MAX = 64;
 const ENTITY_APPROACH_MOVE_SCAN_MS = 250;
@@ -884,7 +887,8 @@ function isSpectatorEntity(
 function eventEntityFact(
   bot: MinecraftSnapshotBotView,
   entity: unknown,
-  selfPos = entityPositionOf(bot)
+  selfPos = entityPositionOf(bot),
+  maxDistance = ENTITY_EVENT_RADIUS
 ): MinecraftEntityFact | null {
   const fact = minecraftEntityFact(entity, selfPos);
   if (fact === null) return null;
@@ -899,7 +903,7 @@ function eventEntityFact(
   ) {
     return null;
   }
-  if (fact.distance === null || fact.distance > ENTITY_EVENT_RADIUS) return null;
+  if (fact.distance === null || fact.distance > maxDistance) return null;
   return fact;
 }
 
@@ -1318,13 +1322,30 @@ export function createMinecraftAdapter(
   function maybeRecordEntityApproached(bot: MinecraftSnapshotBotView, entity: unknown): void {
     const selfPos = entityPositionOf(bot);
     if (selfPos === null) return;
-    const fact = eventEntityFact(bot, entity, selfPos);
+    // Let exit-radius cleanup run even when a tracked entity moves beyond
+    // ENTITY_EVENT_RADIUS or GHAST_APPROACH_EXIT_RADIUS.
+    const fact = eventEntityFact(bot, entity, selfPos, Number.POSITIVE_INFINITY);
     if (fact === null || fact.position === null || fact.distance === null) return;
     const prev = approachedEntities.get(fact.entityId);
+    const isGhast = fact.name?.replace(/^minecraft:/, "") === "ghast";
     const isHostile = fact.type === "hostile";
-    const enterRadius = isHostile ? HOSTILE_APPROACH_ENTER_RADIUS : ENTITY_APPROACH_ENTER_RADIUS;
-    const exitRadius = isHostile ? HOSTILE_APPROACH_EXIT_RADIUS : ENTITY_APPROACH_EXIT_RADIUS;
-    const cooldownMs = isHostile ? HOSTILE_APPROACH_COOLDOWN_MS : ENTITY_APPROACH_COOLDOWN_MS;
+    const { enterRadius, exitRadius, cooldownMs } = isGhast
+      ? {
+          enterRadius: GHAST_APPROACH_ENTER_RADIUS,
+          exitRadius: GHAST_APPROACH_EXIT_RADIUS,
+          cooldownMs: GHAST_APPROACH_COOLDOWN_MS,
+        }
+      : isHostile
+        ? {
+            enterRadius: HOSTILE_APPROACH_ENTER_RADIUS,
+            exitRadius: HOSTILE_APPROACH_EXIT_RADIUS,
+            cooldownMs: HOSTILE_APPROACH_COOLDOWN_MS,
+          }
+        : {
+            enterRadius: ENTITY_APPROACH_ENTER_RADIUS,
+            exitRadius: ENTITY_APPROACH_EXIT_RADIUS,
+            cooldownMs: ENTITY_APPROACH_COOLDOWN_MS,
+          };
     if (fact.distance > exitRadius) {
       if (prev !== undefined) {
         approachedEntities.delete(fact.entityId);

@@ -1714,3 +1714,63 @@ test("self.status_summary resolves feet cell above farmland (0.9375) and soul_sa
     });
   }
 });
+
+test("default snapshot includes unoccluded aerial ghasts up to 64 blocks while respecting occlusion and non-ghast bounds", async (t) => {
+  for (const tc of [
+    {
+      label: "unoccluded ghast at 52 blocks overhead is included",
+      entity: { id: 81, name: "ghast", type: "hostile", position: { x: 40.5, y: 96, z: 0.5 }, height: 4 },
+      occluded: false,
+      expectPresent: true,
+    },
+    {
+      label: "occluded ghast at 52 blocks behind solid ceiling is excluded",
+      entity: { id: 82, name: "ghast", type: "hostile", position: { x: 40.5, y: 96, z: 0.5 }, height: 4 },
+      occluded: true,
+      expectPresent: false,
+    },
+    {
+      label: "ghast beyond 64 blocks (68 blocks) is excluded",
+      entity: { id: 83, name: "ghast", type: "hostile", position: { x: 68.5, y: 64, z: 0.5 }, height: 4 },
+      occluded: false,
+      expectPresent: false,
+    },
+    {
+      label: "non-ghast hostile at 52 blocks stays bounded to default 16-block radius",
+      entity: { id: 84, name: "zombie", type: "hostile", position: { x: 52.5, y: 64, z: 0.5 }, height: 1.95 },
+      occluded: false,
+      expectPresent: false,
+    },
+  ]) {
+    await t.test(tc.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 64, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          height: 1.8,
+          eyeHeight: 1.62,
+        },
+        entities: { [tc.entity.id]: tc.entity },
+        blockAt: (pos: { x: number; y: number; z: number }) => {
+          const x = Math.floor(pos.x);
+          const y = Math.floor(pos.y);
+          const z = Math.floor(pos.z);
+          if (tc.occluded && y === 67) return { name: "cobblestone", type: 1, position: { x, y, z } };
+          return { name: "air", type: 0, position: { x, y, z } };
+        },
+      });
+      const map = byKey(adapter.captureSnapshot());
+      assert.equal(map.has(`entity.${tc.entity.id}.name`), tc.expectPresent, tc.label);
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});

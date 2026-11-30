@@ -1332,3 +1332,85 @@ test("cross-dimension player.respawn survives dimension transition while non-res
     }
   }
 });
+
+test("entity.approached detects unoccluded aerial ghasts up to 64 blocks while respecting occlusion and non-ghast bounds", async (t) => {
+  for (const tc of [
+    {
+      label: "unoccluded ghast at 55 blocks emits entity.approached",
+      entity: { id: 91, name: "ghast", type: "hostile", position: { x: 44.5, y: 97, z: 0.5 }, height: 4 },
+      occluded: false,
+      expectEmitted: true,
+    },
+    {
+      label: "occluded ghast behind solid cover does not emit",
+      entity: { id: 92, name: "ghast", type: "hostile", position: { x: 44.5, y: 97, z: 0.5 }, height: 4 },
+      occluded: true,
+      expectEmitted: false,
+    },
+    {
+      label: "ghast beyond 64 blocks (70 blocks) does not emit",
+      entity: { id: 93, name: "ghast", type: "hostile", position: { x: 70.5, y: 64, z: 0.5 }, height: 4 },
+      occluded: false,
+      expectEmitted: false,
+    },
+    {
+      label: "non-ghast hostile at 40 blocks does not emit",
+      entity: { id: 94, name: "zombie", type: "hostile", position: { x: 40.5, y: 64, z: 0.5 }, height: 1.95 },
+      occluded: false,
+      expectEmitted: false,
+    },
+  ]) {
+    await t.test(tc.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      const source = rawEvents();
+      await source.subscribe(adapter);
+      await start(adapter, transport);
+      const bot = transport.bots[0];
+      Object.assign(bot, {
+        entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+        entities: { [tc.entity.id]: tc.entity },
+        blockAt: (pos: { x: number; y: number; z: number }) => {
+          const y = Math.floor(pos.y);
+          return tc.occluded && y === 67 ? { name: "cobblestone" } : { name: "air" };
+        },
+      });
+      bot.emit("entityMoved", tc.entity);
+      const approached = source.events.filter((e) => e.facts.type === "entity.approached");
+      assert.equal(approached.length === 1, tc.expectEmitted, tc.label);
+      if (tc.expectEmitted) {
+        assert.equal(approached[0]?.facts.entityName, "ghast");
+      }
+      const closing = adapter.shutdown();
+      bot.emit("end", "client");
+      await closing;
+    });
+  }
+
+  await t.test("ghast moving beyond 72 blocks clears hysteresis and re-emits on re-approach", async () => {
+    const transport = createTransport();
+    const adapter = createAdapter(transport, { now: () => NOW });
+    const source = rawEvents();
+    await source.subscribe(adapter);
+    await start(adapter, transport);
+    const bot = transport.bots[0];
+    const ghast = { id: 95, name: "ghast", type: "hostile", position: { x: 44.5, y: 97, z: 0.5 }, height: 4 };
+    Object.assign(bot, {
+      entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+      entities: { [ghast.id]: ghast },
+      blockAt: () => ({ name: "air" }),
+    });
+    bot.emit("entityMoved", ghast);
+    assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 1);
+    // Moving past exit radius (>72 blocks) must clear tracked state even within cooldown.
+    ghast.position = { x: 80.5, y: 64, z: 0.5 };
+    bot.emit("entityMoved", ghast);
+    // Re-entering <=64 blocks immediately emits again because exit cleanup cleared hysteresis.
+    ghast.position = { x: 44.5, y: 97, z: 0.5 };
+    bot.emit("entityMoved", ghast);
+    assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 2);
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    await closing;
+  });
+});
