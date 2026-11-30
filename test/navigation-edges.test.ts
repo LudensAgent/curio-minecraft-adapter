@@ -5764,3 +5764,368 @@ test("INC-059: near horizontal sub-cell radius (< 1) on solid column surfaces TA
   }
 });
 
+test("INC-067: re-anchored step/drop verification omits mismatched plannedFrom and completed sub-cell centering marks centeredCells", async (t) => {
+  const unitAxisRangeValid = (req: MinecraftRouteTransitionRequest): boolean => {
+    const origin = req.plannedFrom ?? req.from;
+    const dx = Math.abs(req.to.x - origin.x);
+    const dz = Math.abs(req.to.z - origin.z);
+    return (
+      (Math.abs(dx - 1) <= 1e-4 && dz <= 1e-4) ||
+      (Math.abs(dz - 1) <= 1e-4 && dx <= 1e-4)
+    );
+  };
+
+  const cases = [
+    {
+      label: "multi-block drop after sub-cell centering settling 0.05m off center omits mismatched plannedFrom and arrives",
+      continuousElevation: true,
+      start: { x: 18.58, y: 14, z: -244.5 },
+      target: { x: 17.5, y: 11, z: -244.5 },
+      centeringLandsAt: { x: 18.55, y: 14, z: -244.5 },
+      centeringDropLandsAt: null as { x: number; y: number; z: number } | null,
+      cancelCenteringWalk: false,
+      routeFor: (feet: { x: number; y: number; z: number }, calibrate: boolean) =>
+        calibrate
+          ? routeFrom(
+              feet,
+              [
+                transition("walk", feet, { x: 18.5, y: 14, z: -244.5 }),
+                transition("drop", { x: 18.5, y: 14, z: -244.5 }, { x: 17.5, y: 11, z: -244.5 }),
+              ],
+              { x: 17.5, y: 11, z: -244.5 }
+            )
+          : routeFrom(
+              feet,
+              [transition("drop", feet, { x: feet.x - 1, y: 11, z: -244.5 })],
+              { x: feet.x - 1, y: 11, z: -244.5 }
+            ),
+      invalidateFirstDrop: false,
+      blockReanchoredDrop: false,
+      expectStatus: "ARRIVED" as const,
+      expectStepOrDropPlannedFrom: undefined as { x: number; y: number; z: number } | undefined,
+      expectHasElevCheck: true,
+      expectSecondSearchCalibrate: null as boolean | null,
+      expectCenteredDiagnostic: true,
+      expectStoppedCenteringDiagnostic: false,
+      expectPressCount: 1,
+    },
+    {
+      label: "non-centered walk-window 1-block drop omits mismatched plannedFrom and arrives",
+      continuousElevation: true,
+      start: { x: 18.58, y: 14, z: -244.5 },
+      target: { x: 16.58, y: 13, z: -244.5 },
+      centeringLandsAt: null,
+      centeringDropLandsAt: null as { x: number; y: number; z: number } | null,
+      cancelCenteringWalk: false,
+      routeFor: (feet: { x: number; y: number; z: number }) =>
+        routeFrom(
+          feet,
+          [
+            transition("drop", { x: 18.52, y: 14, z: -244.5 }, { x: 17.52, y: 13, z: -244.5 }),
+            transition("walk", { x: 17.52, y: 13, z: -244.5 }, { x: 16.52, y: 13, z: -244.5 }),
+          ],
+          { x: 16.52, y: 13, z: -244.5 }
+        ),
+      invalidateFirstDrop: false,
+      blockReanchoredDrop: false,
+      expectStatus: "ARRIVED" as const,
+      expectStepOrDropPlannedFrom: undefined as { x: number; y: number; z: number } | undefined,
+      expectHasElevCheck: true,
+      expectSecondSearchCalibrate: null as boolean | null,
+      expectCenteredDiagnostic: false,
+      expectStoppedCenteringDiagnostic: false,
+      expectPressCount: 0,
+    },
+    {
+      label: "centered walk-window step preserves plannedFrom when waypoint equals transition.to",
+      continuousElevation: true,
+      start: { x: 0.58, y: 64, z: 0.5 },
+      target: { x: 2.5, y: 65, z: 0.5 },
+      centeringLandsAt: null,
+      centeringDropLandsAt: null as { x: number; y: number; z: number } | null,
+      cancelCenteringWalk: false,
+      routeFor: (feet: { x: number; y: number; z: number }) =>
+        routeFrom(
+          feet,
+          [
+            transition("step", { x: 0.5, y: 64, z: 0.5 }, { x: 1.5, y: 65, z: 0.5 }),
+            transition("walk", { x: 1.5, y: 65, z: 0.5 }, { x: 2.5, y: 65, z: 0.5 }),
+          ],
+          { x: 2.5, y: 65, z: 0.5 }
+        ),
+      invalidateFirstDrop: false,
+      blockReanchoredDrop: false,
+      expectStatus: "ARRIVED" as const,
+      expectStepOrDropPlannedFrom: { x: 0.5, y: 64, z: 0.5 },
+      expectHasElevCheck: true,
+      expectSecondSearchCalibrate: null as boolean | null,
+      expectCenteredDiagnostic: false,
+      expectStoppedCenteringDiagnostic: false,
+      expectPressCount: 0,
+    },
+    {
+      label: "completed sub-cell centering walk marks centeredCells so subsequent replan disables calibrate",
+      continuousElevation: true,
+      start: { x: 18.58, y: 14, z: -244.5 },
+      target: { x: 17.5, y: 11, z: -244.5 },
+      centeringLandsAt: { x: 18.55, y: 14, z: -244.5 },
+      centeringDropLandsAt: null as { x: number; y: number; z: number } | null,
+      cancelCenteringWalk: false,
+      routeFor: (feet: { x: number; y: number; z: number }, calibrate: boolean) =>
+        calibrate
+          ? routeFrom(
+              feet,
+              [
+                transition("walk", feet, { x: 18.5, y: 14, z: -244.5 }),
+                transition("drop", { x: 18.5, y: 14, z: -244.5 }, { x: 17.5, y: 11, z: -244.5 }),
+              ],
+              { x: 17.5, y: 11, z: -244.5 }
+            )
+          : routeFrom(
+              feet,
+              [transition("drop", feet, { x: feet.x - 1, y: 11, z: -244.5 })],
+              { x: feet.x - 1, y: 11, z: -244.5 }
+            ),
+      invalidateFirstDrop: true,
+      blockReanchoredDrop: false,
+      expectStatus: "ARRIVED" as const,
+      expectStepOrDropPlannedFrom: undefined as { x: number; y: number; z: number } | undefined,
+      expectHasElevCheck: true,
+      expectSecondSearchCalibrate: false,
+      expectCenteredDiagnostic: true,
+      expectStoppedCenteringDiagnostic: false,
+      expectPressCount: 1,
+    },
+    {
+      label: "completed sub-cell centering drop (windowReached=null) marks centeredCells so subsequent replan disables calibrate",
+      continuousElevation: true,
+      start: { x: 18.58, y: 15.5, z: -244.5 },
+      target: { x: 17.5, y: 11, z: -244.5 },
+      centeringLandsAt: null,
+      centeringDropLandsAt: { x: 18.55, y: 14, z: -244.5 },
+      cancelCenteringWalk: false,
+      routeFor: (feet: { x: number; y: number; z: number }, calibrate: boolean) =>
+        calibrate
+          ? routeFrom(
+              feet,
+              [
+                transition("drop", feet, { x: 18.5, y: 14, z: -244.5 }),
+                transition("drop", { x: 18.5, y: 14, z: -244.5 }, { x: 17.5, y: 11, z: -244.5 }),
+              ],
+              { x: 17.5, y: 11, z: -244.5 }
+            )
+          : routeFrom(
+              feet,
+              [transition("drop", feet, { x: feet.x - 1, y: 11, z: -244.5 })],
+              { x: feet.x - 1, y: 11, z: -244.5 }
+            ),
+      invalidateFirstDrop: true,
+      blockReanchoredDrop: false,
+      expectStatus: "ARRIVED" as const,
+      expectStepOrDropPlannedFrom: undefined as { x: number; y: number; z: number } | undefined,
+      expectHasElevCheck: true,
+      expectSecondSearchCalibrate: false,
+      expectCenteredDiagnostic: true,
+      expectStoppedCenteringDiagnostic: false,
+      expectPressCount: 2,
+    },
+    {
+      label: "negative: cancelled sub-cell centering walk (windowReached=0) does not mark centering completed",
+      continuousElevation: true,
+      start: { x: 18.58, y: 14, z: -244.5 },
+      target: { x: 17.5, y: 11, z: -244.5 },
+      centeringLandsAt: null,
+      centeringDropLandsAt: null as { x: number; y: number; z: number } | null,
+      cancelCenteringWalk: true,
+      routeFor: (feet: { x: number; y: number; z: number }) =>
+        routeFrom(
+          feet,
+          [
+            transition("walk", feet, { x: 18.5, y: 14, z: -244.5 }),
+            transition("drop", { x: 18.5, y: 14, z: -244.5 }, { x: 17.5, y: 11, z: -244.5 }),
+          ],
+          { x: 17.5, y: 11, z: -244.5 }
+        ),
+      invalidateFirstDrop: false,
+      blockReanchoredDrop: false,
+      expectStatus: "CANCELLED" as const,
+      expectStepOrDropPlannedFrom: undefined as { x: number; y: number; z: number } | undefined,
+      expectHasElevCheck: false,
+      expectSecondSearchCalibrate: null as boolean | null,
+      expectCenteredDiagnostic: false,
+      expectStoppedCenteringDiagnostic: true,
+      expectPressCount: 0,
+    },
+    {
+      label: "negative: genuinely blocked re-anchored drop refuses dispatch without oscillating",
+      continuousElevation: true,
+      start: { x: 18.58, y: 14, z: -244.5 },
+      target: { x: 17.5, y: 11, z: -244.5 },
+      centeringLandsAt: { x: 18.55, y: 14, z: -244.5 },
+      centeringDropLandsAt: null as { x: number; y: number; z: number } | null,
+      cancelCenteringWalk: false,
+      routeFor: (feet: { x: number; y: number; z: number }, calibrate: boolean) =>
+        calibrate
+          ? routeFrom(
+              feet,
+              [
+                transition("walk", feet, { x: 18.5, y: 14, z: -244.5 }),
+                transition("drop", { x: 18.5, y: 14, z: -244.5 }, { x: 17.5, y: 11, z: -244.5 }),
+              ],
+              { x: 17.5, y: 11, z: -244.5 }
+            )
+          : searchStatus("NO_PATH_IN_MEMORY"),
+      invalidateFirstDrop: false,
+      blockReanchoredDrop: true,
+      expectStatus: "NO_PATH" as const,
+      expectStepOrDropPlannedFrom: undefined as { x: number; y: number; z: number } | undefined,
+      expectHasElevCheck: true,
+      expectSecondSearchCalibrate: false,
+      expectCenteredDiagnostic: true,
+      expectStoppedCenteringDiagnostic: false,
+      expectPressCount: 0,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const spatial = createScriptedSpatial();
+      const searchCalibrates: boolean[] = [];
+      const verifyChecks: MinecraftRouteTransitionRequest[] = [];
+      let dropVerifyCalls = 0;
+      let pressCount = 0;
+
+      spatial.setSearch((req) => {
+        searchCalibrates.push(req.calibrate === true);
+        return row.routeFor(req.body.feet, req.calibrate === true);
+      });
+      spatial.setVerify((req) => {
+        verifyChecks.push(req);
+        const isSubCellDrop =
+          req.kind === "drop" &&
+          Math.hypot(req.to.x - req.from.x, req.to.z - req.from.z) < 0.85;
+        if ((req.kind === "step" || req.kind === "drop") && !isSubCellDrop) {
+          dropVerifyCalls += 1;
+          if (!unitAxisRangeValid(req)) {
+            return Object.freeze({
+              ...openVerdict(),
+              status: "UNSUPPORTED" as const,
+              reasons: Object.freeze([
+                Object.freeze({
+                  kind: "unsupported_range" as const,
+                  detail: `${req.kind} must move exactly one block along one horizontal axis`,
+                  cells: Object.freeze([]),
+                }),
+              ]),
+            });
+          }
+          if (row.blockReanchoredDrop || (row.invalidateFirstDrop && dropVerifyCalls === 1)) {
+            return Object.freeze({
+              ...openVerdict(),
+              status: "BLOCKED" as const,
+              reasons: Object.freeze([
+                Object.freeze({
+                  kind: "collision" as const,
+                  detail: "collision with stone at (17, 13, -245)",
+                  cells: Object.freeze([]),
+                }),
+              ]),
+            });
+          }
+        }
+        return openVerdict();
+      });
+
+      const baseBody = createFakeBody({
+        position: row.start,
+        solid: (_x, y) =>
+          y === Math.floor(row.target.y) - 1 ||
+          (y === Math.floor(row.start.y) - 1 && _x === Math.floor(row.start.x)) ||
+          (row.centeringDropLandsAt !== null && y === Math.floor(row.centeringDropLandsAt.y) - 1),
+        look: async () => receipt("completed", null, "look"),
+        press: async () => {
+          pressCount += 1;
+          const nextPos =
+            pressCount === 1 && row.centeringDropLandsAt !== null
+              ? row.centeringDropLandsAt
+              : row.target;
+          baseBody.setPosition(nextPos);
+          return receipt("completed", null, "press_keys");
+        },
+      });
+      const body: typeof baseBody = {
+        ...baseBody,
+        actions: {
+          ...baseBody.actions,
+          walkWaypoints: async (req) => {
+            if (row.cancelCenteringWalk) {
+              return receipt("cancelled", "aborted", "walk_waypoints", {
+                reached: 0,
+                total: req.waypoints.length,
+              });
+            }
+            const last = req.waypoints[req.waypoints.length - 1]!;
+            const nextPos =
+              req.waypoints.length === 1 && row.centeringLandsAt !== null
+                ? row.centeringLandsAt
+                : last;
+            baseBody.setPosition(nextPos);
+            return receipt("completed", null, "walk_waypoints", {
+              reached: req.waypoints.length,
+              total: req.waypoints.length,
+            });
+          },
+        },
+      };
+
+      const res = await createMinecraftNavigation({
+        body,
+        spatial,
+        now: () => NAVIGATION_NOW,
+        continuousElevation: row.continuousElevation,
+      }).travelTo({
+        delegationId: `inc-067-${row.label.slice(0, 16)}`,
+        target: { kind: "feet", position: row.target },
+        arrival: { kind: "near", radius: 0.75 },
+        budget: { maxSearchRuns: 10, maxReplans: 10, maxSegments: 12 },
+      });
+
+      assert.equal(res.status, row.expectStatus, res.summary);
+      assert.notEqual(res.stopReason, "route_oscillation", res.summary);
+      assert.equal(pressCount, row.expectPressCount, `${row.label}: pressCount`);
+      const elevCheck = verifyChecks.find(
+        (c) =>
+          (c.kind === "step" || c.kind === "drop") &&
+          Math.hypot(c.to.x - c.from.x, c.to.z - c.from.z) >= 0.85
+      );
+      if (row.expectHasElevCheck) {
+        assert.ok(elevCheck, `${row.label}: expected step/drop verification`);
+        assert.deepEqual(
+          elevCheck.plannedFrom,
+          row.expectStepOrDropPlannedFrom,
+          `${row.label}: plannedFrom`
+        );
+      }
+      if (row.expectSecondSearchCalibrate !== null) {
+        assert.ok(searchCalibrates.length >= 2, `${row.label}: expected replan search`);
+        assert.equal(
+          searchCalibrates[1],
+          row.expectSecondSearchCalibrate,
+          `${row.label}: second search calibrate`
+        );
+      }
+      assert.equal(
+        res.diagnostics.some((d) => d.startsWith("centered in cell ")),
+        row.expectCenteredDiagnostic,
+        `${row.label}: centered diagnostic (${res.diagnostics.join(" | ")})`
+      );
+      assert.equal(
+        res.diagnostics.some((d) => d.startsWith("cell centering stopped (")),
+        row.expectStoppedCenteringDiagnostic,
+        `${row.label}: stopped centering diagnostic (${res.diagnostics.join(" | ")})`
+      );
+    });
+  }
+});
+
+

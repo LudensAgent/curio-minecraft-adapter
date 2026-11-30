@@ -1832,6 +1832,19 @@ export function createMinecraftNavigation(
     signal: AbortSignal,
     preVerified: TransitionCheck | null = null
   ): Promise<{ readonly ok: boolean; readonly reason: string; readonly detail: string }> {
+    const plannedFromIfMatching = (
+      kind: MinecraftNavigationMode,
+      target: MinecraftNavigationVec3,
+      transition: MinecraftRouteTransition | undefined,
+      perchedDrop = false
+    ): { readonly plannedFrom: MinecraftNavigationVec3 } | Record<string, never> =>
+      !perchedDrop &&
+      (kind === "step" || kind === "drop") &&
+      transition !== undefined &&
+      Math.abs(target.x - transition.to.x) <= 1e-6 &&
+      Math.abs(target.z - transition.to.z) <= 1e-6
+        ? { plannedFrom: transition.from }
+        : {};
     const checks: readonly TransitionCheck[] =
       plan.waypoints !== undefined
         ? plan.waypoints.map((waypoint, index) => {
@@ -1852,9 +1865,7 @@ export function createMinecraftNavigation(
               kind,
               from,
               to: waypoint,
-              ...(!perchedDrop && (kind === "step" || kind === "drop")
-                ? { plannedFrom: transition?.from }
-                : {}),
+              ...plannedFromIfMatching(kind, waypoint, transition, perchedDrop),
             });
           })
         : plan.kind === "walk"
@@ -1862,16 +1873,13 @@ export function createMinecraftNavigation(
               Object.freeze({ kind: "walk" as const, ...pair })
             )
           : [
+              // Only pass plannedFrom when the verified target still matches the
+              // planned landing column; re-anchored step/drop targets verify from `actual`.
               Object.freeze({
                 kind: plan.kind,
                 from: actual,
                 to: plan.expectedTo,
-                // Only step/drop use the planned column start; a jump must be
-                // verified against the actual pre-jump stance.
-                plannedFrom:
-                  plan.kind === "step" || plan.kind === "drop"
-                    ? plan.transitions[0]?.from
-                    : undefined,
+                ...plannedFromIfMatching(plan.kind, plan.expectedTo, plan.transitions[0]),
               }),
             ];
     let skip = preVerified;
@@ -2644,7 +2652,11 @@ export function createMinecraftNavigation(
 
     const firstTransition = plan.transitions[0];
     if (firstTransition !== undefined && (isSubCellCenteringWalk(firstTransition) || isSubCellCenteringDrop(firstTransition))) {
-      if (windowReached !== null && windowReached > 0 && measured?.measure.feet != null) {
+      const centeringCompleted = windowReached !== null ? windowReached > 0 : stopReason === null;
+      if (centeringCompleted && measured?.measure.feet != null) {
+        for (const pose of [firstTransition.to, actual, measured.measure.feet]) {
+          state.centeredCells.add(`${Math.floor(pose.x)},${feetCellY(pose.y)},${Math.floor(pose.z)}`);
+        }
         state.diagnostics.push(`centered in cell ${formatCell(firstTransition.to)} from offset ${round2(horizontalDistance(actual, firstTransition.to))}`);
       } else if (stopReason !== null) {
         state.diagnostics.push(`cell centering stopped (${stopReason})`);
