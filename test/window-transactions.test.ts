@@ -845,6 +845,72 @@ test("furnace wait_output without an item requires new output after put_input", 
   }
 });
 
+test("INC-066: furnace_output_timeout reports factual slot blockers and never blames empty window:2", async (t) => {
+  const cases = [
+    {
+      label: "empty input, empty fuel, and empty output omits fuel-empty and false window:2 blame",
+      putInput: false,
+      putFuel: false,
+      preexistingOutput: null as ReturnType<typeof item> | null,
+      expectMatch: /input: empty, fuel: empty, output: empty/,
+      forbidMatch: /window:2.*blocks smelting|fuel slot \(window:1\) is empty/,
+    },
+    {
+      label: "empty fuel and empty output reports fuel-empty note without false window:2 blame",
+      putInput: true,
+      putFuel: false,
+      preexistingOutput: null as ReturnType<typeof item> | null,
+      expectMatch: /input: raw_iron x4, fuel: empty, output: empty.*fuel slot \(window:1\) is empty/,
+      forbidMatch: /window:2.*blocks smelting/,
+    },
+    {
+      label: "loaded fuel and empty output omits both fuel-empty and false window:2 blame",
+      putInput: true,
+      putFuel: true,
+      preexistingOutput: null as ReturnType<typeof item> | null,
+      expectMatch: /input: raw_iron x4, fuel: coal x2, output: empty/,
+      forbidMatch: /window:2.*blocks smelting|fuel slot \(window:1\) is empty/,
+    },
+    {
+      label: "occupied output reports actual window:2 item blocker",
+      putInput: true,
+      putFuel: true,
+      preexistingOutput: item("copper_ingot", 3, 2, 113),
+      expectMatch: /Output slot window:2 holds copper_ingot x3 \(a different item in window:2 blocks smelting.*take_output/,
+      forbidMatch: /fuel slot \(window:1\) is empty/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("raw_iron", 4, 36, 110), item("coal", 2, 37, 111)],
+        blocks: [block("furnace", FURNACE)],
+      });
+      t.after(() => adapter.shutdown());
+      if (row.preexistingOutput !== null) {
+        const open = bot.openBlock.bind(bot);
+        bot.openBlock = async (target) => {
+          const window = await open(target);
+          window.slots[2] = row.preexistingOutput;
+          return window;
+        };
+      }
+      const result = await adapter.actions.furnace({
+        position: FURNACE,
+        steps: [
+          ...(row.putInput ? [{ kind: "put_input" as const, item: { name: "raw_iron" }, count: 4 }] : []),
+          ...(row.putFuel ? [{ kind: "put_fuel" as const, item: { name: "coal" }, count: 2 }] : []),
+          { kind: "wait_output", count: 1, timeoutMs: 25 },
+        ],
+      });
+      assert.equal(result.stopReason, "furnace_output_timeout", `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
+      assert.doesNotMatch(result.summary, row.forbidMatch, `${row.label}: ${result.summary}`);
+    });
+  }
+});
+
 test("furnace puts exact input and fuel, then takes the observed output", async () => {
   const { adapter, bot } = await setup({
     items: [item("iron_ore", 2, 36, 110), item("coal", 2, 37, 111)],

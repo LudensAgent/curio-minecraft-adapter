@@ -4346,3 +4346,125 @@ test("INC-063: land navigation detours around observed fire/magma_block hazards,
     }
   });
 });
+
+test("INC-066: travel_to surfaces edit-assist refusal diagnostics in summary detail when authorized digging is refused", async (t) => {
+  const cases = [
+    {
+      label: "adjacent water hazard behind stone barrier surfaces refused-to-mine water diagnostic",
+      items: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (z !== 0 || y >= 66 || x < 0 || x > 3) return "stone";
+        if (x === 1 && (y === 64 || y === 65)) return "stone";
+        if (x === 2 && y === 65) return "water";
+        return "air";
+      },
+      editAuthorization: { dig: true, maxEdits: 4, tool: { item: "iron_pickaxe" } },
+      expectStatus: "NO_PATH" as const,
+      expectMatch: /edit_assist: refused to mine \(1,6[45],0\): adjacent water hazard/,
+      forbidMatch: /editAuthorization not supplied/,
+    },
+    {
+      label: "bare-handed dig against stone barrier surfaces pickaxe-required refusal diagnostic",
+      items: [] as { name: string; count: number; slot: number }[],
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (z !== 0 || y >= 66 || x < 0 || x > 3) return "stone";
+        if (x === 1 && (y === 64 || y === 65)) return "stone";
+        return "air";
+      },
+      editAuthorization: { dig: true, maxEdits: 4 },
+      expectStatus: "NO_PATH" as const,
+      expectMatch: /edit_assist: refused to mine stone at \(1,6[45],0\) bare-handed/,
+      forbidMatch: /editAuthorization not supplied/,
+    },
+    {
+      label: "unauthorized dig does not emit edit_assist diagnostic",
+      items: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (z !== 0 || y >= 66 || x < 0 || x > 3) return "stone";
+        if (x === 1 && (y === 64 || y === 65)) return "stone";
+        return "air";
+      },
+      editAuthorization: undefined,
+      expectStatus: "NO_PATH" as const,
+      expectMatch: /editAuthorization not supplied/,
+      forbidMatch: /edit_assist:/,
+    },
+    {
+      label: "authorized dig bypasses water-backed candidate 0, clears lastEditDiagnostic on applied edit, and omits edit_assist on ARRIVED",
+      items: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+      target: { x: 1, y: 64, z: 2 },
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (y >= 66 || x < 0 || x > 2 || z < 0 || z > 2) return "stone";
+        if (x === 1 && z === 1 && (y === 64 || y === 65)) return "stone";
+        if (x === 2 && z === 1 && y === 65) return "water";
+        if (x === 0 && z === 1 && (y === 64 || y === 65)) return "stone";
+        if (x === 1 && z === 0 && (y === 64 || y === 65)) return "stone";
+        return "air";
+      },
+      editAuthorization: { dig: true, maxEdits: 4, tool: { item: "iron_pickaxe" } },
+      expectStatus: "ARRIVED" as const,
+      expectMatch: /ARRIVED.*edits=2/,
+      forbidMatch: /edit_assist:|adjacent water hazard/,
+    },
+    {
+      label: "cleared lastEditDiagnostic after applied edit does not leak stale water refusal into later bedrock stop",
+      items: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+      target: { x: 1, y: 64, z: 2 },
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (y >= 66 || x < 0 || x > 2 || z < 0 || z > 2) return "stone";
+        if (x === 1 && z === 1 && (y === 64 || y === 65)) return "stone";
+        if (x === 2 && z === 1 && y === 65) return "water";
+        if (x === 0 && z === 1 && (y === 64 || y === 65)) return "stone";
+        if (x === 1 && z === 0 && (y === 64 || y === 65)) return "stone";
+        if (x === 1 && z === 2 && (y === 64 || y === 65)) return "bedrock";
+        return "air";
+      },
+      editAuthorization: { dig: true, maxEdits: 4, tool: { item: "iron_pickaxe" } },
+      expectStatus: "NO_PATH" as const,
+      expectMatch: /bedrock/,
+      forbidMatch: /adjacent water hazard/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const blocks = [];
+      for (let x = -1; x <= 4; x += 1) {
+        for (let z = -1; z <= 3; z += 1) {
+          for (let y = 62; y <= 67; y += 1) {
+            blocks.push(block(row.blockAt(x, y, z), { x, y, z }));
+          }
+        }
+      }
+      const transport = createActionTransport({ blocks, items: row.items });
+      const adapter = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY, worldGeneration: GENERATION });
+      await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const snapshot = adapter.captureSnapshot();
+      const harness = await createSpatialHarness({ sourceEpoch: snapshot.sourceEpoch });
+      t.after(() => harness.dispose());
+      await harness.memory.initialize();
+      const seeded = await harness.memory.ingestSnapshot({
+        ...snapshot,
+        observations: blocks.map((cell) => blockStateObservation(cell.position, cell.name, {}, { observedAt: snapshot.capturedAt })),
+      });
+      assert.ok(seeded.ok);
+      const navigation = createMinecraftNavigation({ body: adapter, spatial: harness.memory });
+      const result = await navigation.travelTo({
+        delegationId: `inc-066-${row.label}`,
+        target: { kind: "cell", position: row.target ?? { x: 3, y: 64, z: 0 } },
+        arrival: { kind: "exact" },
+        allowedModes: ["walk"],
+        ...(row.editAuthorization === undefined ? {} : { editAuthorization: row.editAuthorization }),
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
+      assert.doesNotMatch(result.summary, row.forbidMatch, `${row.label}: ${result.summary}`);
+    });
+  }
+});

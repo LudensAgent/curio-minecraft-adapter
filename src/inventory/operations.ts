@@ -2914,11 +2914,27 @@ export async function executeFurnace(
         );
         if (failedStep !== null) break;
         if (!ready) {
-          const slots = ["input", "fuel", "output"].map((slot, index) => {
-            const item = transaction.itemAt(index);
+          const inputItem = transaction.itemAt(0);
+          const fuelItem = transaction.itemAt(1);
+          const outputItem = transaction.itemAt(2);
+          const slots = (
+            [
+              ["input", inputItem],
+              ["fuel", fuelItem],
+              ["output", outputItem],
+            ] as const
+          ).map(([slot, item]) => {
             const contents = item === undefined ? "unreadable" : item === null ? "empty" : `${item.name} x${item.count}`;
             return `${slot}: ${contents}`;
           });
+          const outputBlockerNote =
+            outputItem !== undefined && outputItem !== null
+              ? `. Output slot window:2 holds ${outputItem.name} x${outputItem.count} (a different item in window:2 blocks smelting and can be collected with { kind: "take_output" })`
+              : "";
+          const fuelEmptyNote =
+            fuelItem === null && inputItem !== null && inputItem !== undefined
+              ? "; fuel slot (window:1) is empty (add fuel with put_fuel if the furnace is not already burning)"
+              : "";
           const rateGuidance = waitTimeout < defaultWaitTimeoutMs
             ? `pass timeoutMs >= ${defaultWaitTimeoutMs} for count=${waitCount}`
             : `max single wait_output timeoutMs is ${MAX_FURNACE_WAIT_MS}; wait in smaller batches`;
@@ -2927,7 +2943,7 @@ export async function executeFurnace(
             : "";
           stopAtStep(
             "furnace_output_timeout",
-            `timed out waiting for furnace output (${slots.join(", ")}). A different item in window:2 blocks smelting and can be collected with { kind: "take_output" }${rateNote}.`
+            `timed out waiting for furnace output (${slots.join(", ")})${outputBlockerNote}${fuelEmptyNote}${rateNote}.`
           );
           break;
         }

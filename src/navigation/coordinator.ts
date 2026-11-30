@@ -206,6 +206,18 @@ function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean)
   return editAuthorized ? detail : withMissingEditAuthorizationHint(detail);
 }
 
+function isHighSignalEditDiagnostic(diagnostic: string): boolean {
+  return (
+    diagnostic.startsWith("refused to mine ") ||
+    diagnostic.startsWith("authorized ") ||
+    diagnostic.startsWith("2-block vertical step ") ||
+    diagnostic.startsWith("clearing ") ||
+    diagnostic.startsWith("bridging ") ||
+    diagnostic.startsWith("no authorized bridgeItems ") ||
+    diagnostic.includes("is outside edit reach")
+  );
+}
+
 function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
     ? detail
@@ -560,7 +572,16 @@ function formatStopDetail(
         ? `${budgetDetail}; ${lastDetail}`
         : budgetDetail
       : lastDetail;
+  const editNote =
+    status !== "ARRIVED" &&
+    status !== "STOPPED" &&
+    status !== "CANCELLED" &&
+    state.lastEditDiagnostic !== null &&
+    (detail === null || !detail.includes(state.lastEditDiagnostic))
+      ? `edit_assist: ${state.lastEditDiagnostic}`
+      : null;
   if (detail === null) {
+    if (editNote !== null) return `; detail=${editNote}`;
     return stopReason === "unsupported_continuous_feet_target"
       ? '; detail=exact continuous feet target beyond 1 block (use arrival: { kind: "near", radius: 1 } or target.kind: "cell")'
       : "";
@@ -568,7 +589,7 @@ function formatStopDetail(
   const latticeTip = detail.includes("start-relative horizontal lattice")
     ? " (use arrival: { kind: \"near\", radius: 1 } for non-grid targets)"
     : "";
-  return `; detail=${detail}${latticeTip}${edgeExhaustionNote}`;
+  return `; detail=${detail}${latticeTip}${edgeExhaustionNote}${editNote === null ? "" : `; ${editNote}`}`;
 }
 
 class NavigationStop extends Error {
@@ -705,6 +726,8 @@ interface RunState {
   exactAlignmentAttempts: number;
   /** Most recent boundary or verification failure detail for non-success summaries. */
   lastStopDetail: string | null;
+  /** Most recent refusal/failure diagnostic from authorized local edit-assist in the current replan. */
+  lastEditDiagnostic: string | null;
   /** Most recent route search result in this run, used for stop diagnostics. */
   lastSearch: MinecraftRouteSearchResult | null;
   /** Integer cells where bounded local centering was already attempted in this run. */
@@ -3630,6 +3653,7 @@ export function createMinecraftNavigation(
       standingTarget: null,
       exactAlignmentAttempts: 0,
       lastStopDetail: null,
+      lastEditDiagnostic: null,
       lastSearch: null,
       centeredCells: new Set<string>(),
       executionReplans: 0,
@@ -4655,6 +4679,7 @@ export function createMinecraftNavigation(
           }
         }
         if (shaftWaypoint !== undefined) unreachableShaftWaypoints = 0;
+        state.lastEditDiagnostic = null;
         state.route = { transitions: executableTransitions, nextIndex: 0 };
       }
 
@@ -5368,6 +5393,7 @@ export function createMinecraftNavigation(
     signal: AbortSignal
   ): Promise<boolean> {
     const auth = intent.editAuthorization;
+    state.lastEditDiagnostic = null;
     if (auth === null) return false;
     if (state.lastMeasure?.onGround !== true) return false;
 
@@ -5488,6 +5514,7 @@ export function createMinecraftNavigation(
     candidates.sort((left, right) => Number(left.longJump) - Number(right.longJump) || left.score - right.score);
 
     let actionAttempts = 0;
+    let hasActionFailure = false;
     let budgetStop: "maxActions" | "edit_budget_exhausted" | undefined;
     // A rejected precheck only inspects a landing. A failed action still spends an attempt.
     // Keep the existing six adjacent prechecks. A reported long jump can
@@ -5556,8 +5583,21 @@ export function createMinecraftNavigation(
           await spatial.ingestActionResult(action);
         }
       }
-      if (outcome.diagnostic !== null) {
+      if (outcome.applied) {
+        state.lastEditDiagnostic = null;
+      } else if (outcome.diagnostic !== null) {
         state.diagnostics.push(outcome.diagnostic);
+        const isActionFailure = outcome.actions.length > 0;
+        if (
+          state.lastEditDiagnostic === null ||
+          (isActionFailure && !hasActionFailure) ||
+          (!hasActionFailure &&
+            !isHighSignalEditDiagnostic(state.lastEditDiagnostic) &&
+            isHighSignalEditDiagnostic(outcome.diagnostic))
+        ) {
+          state.lastEditDiagnostic = outcome.diagnostic;
+          if (isActionFailure) hasActionFailure = true;
+        }
       }
       assertScopeAndSignal(state, signal);
       if (outcome.applied) {
