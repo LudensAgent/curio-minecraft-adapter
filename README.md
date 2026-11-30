@@ -771,6 +771,20 @@ pillar-up sequence is not an automatic helper: the caller composes exact
 `placeBlock`/`placeTorch` cells with B05 movement, and building design,
 blueprints, construction order and material budgets stay in L5.5/L4.
 
+`entity.shoot` aims from the current pose at one caller-selected, currently
+observed entity within 64 blocks. It can equip the requested bow, crossbow,
+snowball or egg, then use it within the caller's shot, time and health limits.
+It keeps the selected weapon and target throughout and leaves movement to the
+caller. Both arrow weapons require carried arrows. A crossbow fires only when
+its held charge can be read as an arrow charge. Turning off the terrain check
+still requires a current entity observation through the normal perception rules.
+
+The result reports observed discharge and inventory depletion, including arrows
+used to load a crossbow. A target leaving the tracking table is separate
+evidence from a hit. Cancellation requests stop later dispatches. The item
+hold primitive releases an active bow draw during cleanup, which can fire an
+arrow, and a crossbow can remain loaded if execution stops before firing.
+
 Consumption and material checks use the exact B05 receipt readback
 (`resourceChanges`) plus the observed inventory; B10 does not open a second
 server-sync window transaction and does not bind a durable B06 `operationId`

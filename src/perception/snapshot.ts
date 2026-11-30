@@ -141,12 +141,23 @@ export interface MinecraftObservationSnapshot {
    * absent or invalid in the live table, and null means tracking is unavailable.
    */
   readonly checkedEntityTracked?: boolean | null;
+  /** Ranged preflight for one requested entity. Hidden entities expose no position or velocity. */
+  readonly shotTarget?: {
+    readonly outOfRange: boolean;
+    readonly occluded: boolean;
+    readonly height?: number;
+    /** Mineflayer reports velocity in blocks per server tick. */
+    readonly velocity?: MinecraftVec3;
+  };
+  readonly heldCrossbow?: "uncharged" | "arrow" | "other" | "unknown";
   readonly scope: MinecraftSnapshotScope;
   readonly completeness: MinecraftSnapshotCompleteness;
   readonly observations: readonly MinecraftObservation[];
 }
 
 export interface MinecraftSnapshotOptions {
+  /** Preserve the normal terrain filter while checking one explicitly selected ranged target. */
+  readonly shootTargetId?: number;
   /** Check one non-negative integer entity ID in the transport table, independently of visibility. */
   readonly checkEntityTrackedId?: number;
   /** Include effective max health and classify carried food from the live game registry. */
@@ -2358,6 +2369,23 @@ function selfEntityIdOf(bot: MinecraftSnapshotBotView | null): number | null {
   return id !== null && Number.isInteger(id) ? id : null;
 }
 
+function heldCrossbowOf(heldItem: unknown): MinecraftObservationSnapshot["heldCrossbow"] {
+  const item = recordOf(heldItem);
+  if (item?.name !== "crossbow") return;
+  if (item.nbt === undefined || item.nbt === null) return "uncharged";
+  const tags = recordOf(recordOf(item.nbt)?.value);
+  if (tags === null) return "unknown";
+  const charged = recordOf(tags.Charged)?.value;
+  if (tags.Charged === undefined || charged === 0) return "uncharged";
+  if (charged !== 1) return "unknown";
+  const list = recordOf(recordOf(tags.ChargedProjectiles)?.value)?.value;
+  if (!Array.isArray(list) || list.length === 0) return "unknown";
+  return list.every((entry) => {
+    const id = recordOf(recordOf(entry)?.id)?.value;
+    return id === "minecraft:arrow" || id === "minecraft:spectral_arrow" || id === "minecraft:tipped_arrow";
+  }) ? "arrow" : "other";
+}
+
 function entityTrackingCheck(input: CaptureMinecraftSnapshotInput) {
   const id = input.options?.checkEntityTrackedId;
   if (id === undefined || !Number.isInteger(id) || id < 0) return;
@@ -2792,6 +2820,13 @@ export function captureMinecraftSnapshot(
     isRecord(bot.vehicle) && isFiniteNumber(bot.vehicle.id)
       ? Math.trunc(bot.vehicle.id)
       : null;
+  const shootTargetId = input.options?.shootTargetId;
+  const shotSample = entities.samples.find((sample) => sample.id === shootTargetId);
+  const shotHeight = shotSample === undefined
+    ? null
+    : finiteNumberOrNull(shotSample.entity.height) ??
+      (shotSample.entity.name === "ghast" || shotSample.entity.name === "minecraft:ghast" ? 4 : null);
+  let shotOccluded = false;
   const samples =
     position !== null && typeof bot.blockAt === "function" && snapshotBlockCache !== undefined
       ? (() => {
@@ -2801,6 +2836,9 @@ export function captureMinecraftSnapshot(
             z: position.z,
           };
           const readBlockName = snapshotBlockCache.readName;
+          if (shotSample !== undefined) {
+            shotOccluded = isEntityOccludedByTerrain(readBlockName, eye, shotSample.position, shotHeight);
+          }
           const eyeBlockName = readBlockName(
             Math.floor(eye.x),
             Math.floor(eye.y),
@@ -2813,6 +2851,7 @@ export function captureMinecraftSnapshot(
             if (vehicleId !== null && sample.id === vehicleId) return true;
             // A lead held by the player establishes direct contact through occlusion.
             if (selfEntityId !== null && leashHolders?.get(sample.id) === selfEntityId) return true;
+            if (sample === shotSample) return !shotOccluded;
             const height = finiteNumberOrNull(sample.entity.height);
             return !isEntityOccludedByTerrain(
               readBlockName,
@@ -2823,8 +2862,21 @@ export function captureMinecraftSnapshot(
           });
         })()
       : entities.samples;
+  const visibleShot = shotSample !== undefined && samples.includes(shotSample);
+  const shotVelocity = visibleShot ? vec3OrNull(shotSample.entity.velocity) : null;
+  const rawShot = shootTargetId === undefined ? null : recordOf(recordOf(bot.entities)?.[shootTargetId]);
+  const rawShotPosition = rawShot?.isValid === false ? null : vec3OrNull(rawShot?.position);
+  const shotTarget = shootTargetId === undefined ? undefined : {
+    outOfRange: position !== null && rawShotPosition !== null &&
+      Math.hypot(rawShotPosition.x - position.x, rawShotPosition.y - position.y, rawShotPosition.z - position.z) > 64,
+    occluded: shotOccluded,
+    ...(visibleShot && shotHeight !== null ? { height: shotHeight } : {}),
+    ...(shotVelocity === null ? {} : { velocity: shotVelocity }),
+  };
   const MAX_NEARBY_SUMMARY = 6;
-  const sampledEntities = samples.slice(0, Math.max(maxEntities, MAX_NEARBY_SUMMARY));
+  const sampledEntities = (visibleShot
+    ? [shotSample, ...samples.filter((sample) => sample !== shotSample)]
+    : samples).slice(0, Math.max(maxEntities, MAX_NEARBY_SUMMARY));
   const barriers = new Map<number, MinecraftEntityPathBarrier>();
   if (position !== null && snapshotBlockCache !== undefined) {
     const { readName, readRaw } = snapshotBlockCache;
@@ -3174,6 +3226,7 @@ export function captureMinecraftSnapshot(
     dimension,
     onlineState: "online",
     ...entityTrackingCheck(input),
+    ...(shotTarget === undefined ? {} : { shotTarget: Object.freeze(shotTarget), heldCrossbow: heldCrossbowOf(bot.heldItem) }),
     scope: Object.freeze({
       radius,
       maxEntities,

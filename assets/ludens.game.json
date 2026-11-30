@@ -684,6 +684,16 @@
         "path": "contracts/minecraft-java-1.20.1/entity-observe.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.entity.shoot.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/shoot-entity.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.entity.shoot.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/shoot-entity.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.fish.once.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/fish-once.input.contract.json"
@@ -1159,6 +1169,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/shoot-entity.skill.json",
+          "skillId": "entity.shoot",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/shoot_entity",
+          "implementationId": "minecraft.base.shoot_entity",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/fish-once.skill.json",
           "skillId": "fish.once",
           "version": "1.0.0",
@@ -1321,7 +1339,7 @@
         {
           "path": "skills/base/swim.skill.json",
           "skillId": "move.swim",
-          "version": "1.0.0",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/swim",
           "implementationId": "minecraft.base.swim",
           "implementationVersion": "1.0.0"
@@ -1385,7 +1403,7 @@
         {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/spatial_query",
           "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
@@ -1441,7 +1459,7 @@
         {
           "path": "skills/base/inspect-box.skill.json",
           "skillId": "world.inspect_box",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/inspect_box",
           "implementationId": "minecraft.base.inspect_box",
           "implementationVersion": "1.0.0"
@@ -1857,6 +1875,16 @@
         "bytes": 1590
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/shoot-entity.input.contract.json",
+        "sha256": "sha256:d8b4b11a63f7580f236c3250ecf4069915f824556f3b06d2c0061744e84c2d2d",
+        "bytes": 2293
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/shoot-entity.output.contract.json",
+        "sha256": "sha256:585d4bb4686b6ea83d29bcdf885a6562eae35c4375b2aaeaa99e2fac11678e8d",
+        "bytes": 1823
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
         "sha256": "sha256:feee93587ce66fec547d40cd845219e778989078130814ffabebf12510805057",
         "bytes": 3921
@@ -2258,7 +2286,7 @@
       },
       {
         "path": "skills/base/inspect-box.skill.json",
-        "sha256": "sha256:44874b8b3f4e94fd483dfa05d18ab6bb625cdcad744610433d6367baba44c9bd",
+        "sha256": "sha256:629c53296a72a7abe65d40e64cf5e236991c9ecc4b21a088867509122e021572",
         "bytes": 1297
       },
       {
@@ -2332,13 +2360,18 @@
         "bytes": 1404
       },
       {
+        "path": "skills/base/shoot-entity.skill.json",
+        "sha256": "sha256:565ccd1390801554e2b2f0e2ae9cf2d47b9cffb4ec86417043b97d916368130a",
+        "bytes": 1461
+      },
+      {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:23619c50c896e8791cce80f53fdf54c47973441711de262db619909c5144ae70",
+        "sha256": "sha256:7a7dd60c071c4175da662a2e96bc63b6000de2402af03933ded199d07d01ca6e",
         "bytes": 1436
       },
       {
         "path": "skills/base/swim.skill.json",
-        "sha256": "sha256:9fa11a65fcdfddec16ba271369718433cf00283b38b01f286d2fc511a353bb71",
+        "sha256": "sha256:75d6736a57fd9c237024b80d958eeaff57dc7d487a047fc52dd9ba70b60ad552",
         "bytes": 1332
       },
       {

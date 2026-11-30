@@ -919,6 +919,29 @@ export interface MinecraftEngageEntityRequest {
   readonly signal?: AbortSignal;
 }
 
+export interface MinecraftShootEntityRequest {
+  readonly delegationId: string;
+  readonly entityId: number;
+  readonly expectedName?: string;
+  readonly weapon: { readonly item: string; readonly inventorySlot?: number };
+  readonly maxShots?: number;
+  readonly maxDurationMs?: number;
+  readonly chargeMs?: number;
+  readonly minHealth?: number;
+  readonly requireLineOfSight?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftShootEntityResult extends MinecraftCapabilityResultBase {
+  readonly entityId: number;
+  readonly shotsFired: number;
+  /** Observed net ammo depletion, including arrows transferred into a crossbow. */
+  readonly ammoConsumed: number | null;
+  readonly targetRemoved: boolean;
+  readonly finalDistance: number | null;
+  readonly finalHealth: number | null;
+}
+
 export interface MinecraftEngageEntityResult extends MinecraftCapabilityResultBase {
   readonly entityId: number;
   readonly expectedName: string | null;
@@ -1086,6 +1109,7 @@ export interface MinecraftCapabilities {
   readonly engageEntity: (
     request: MinecraftEngageEntityRequest
   ) => Promise<MinecraftEngageEntityResult>;
+  readonly shootEntity: (request: MinecraftShootEntityRequest) => Promise<MinecraftShootEntityResult>;
   readonly applyBuildBatch: (
     request: MinecraftBuildBatchRequest
   ) => Promise<MinecraftBuildBatchResult>;

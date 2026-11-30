@@ -23,6 +23,7 @@ import {
   toolRequirement,
 } from "./editing.ts";
 import { engageEntity, fishOnce, holdItem, observeEntities, pickup, playerStatus } from "./interaction.ts";
+import { shootEntity } from "./ranged.ts";
 import {
   findItem,
   inspectBox,
@@ -67,6 +68,8 @@ export type {
   MinecraftEditAuthorization,
   MinecraftEngageEntityRequest,
   MinecraftEngageEntityResult,
+  MinecraftShootEntityRequest,
+  MinecraftShootEntityResult,
   MinecraftExcavateRequest,
   MinecraftExcavateResult,
   MinecraftExcavationDirection,
@@ -201,6 +204,7 @@ export function createMinecraftCapabilities(
     querySpatial: (request) => querySpatial(deps, asRequest(request)),
     inspectBox: (request) => inspectBox(deps, asRequest(request)),
     engageEntity: (request) => engageEntity(deps, asRequest(request)),
+    shootEntity: (request) => shootEntity(deps, asRequest(request)),
     applyBuildBatch: (request) => applyBuildBatch(deps, asRequest(request)),
   };
   return Object.freeze(capabilities);

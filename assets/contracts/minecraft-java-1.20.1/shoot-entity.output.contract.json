@@ -1,0 +1,86 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.entity.shoot.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "entityId": {
+        "type": "number"
+      },
+      "targetRemoved": {
+        "type": "boolean",
+        "description": "The selected entity stopped being tracked after a discharge."
+      },
+      "finalDistance": {
+        "type": "number"
+      },
+      "finalHealth": {
+        "type": "number"
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      },
+      "diagnostics": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "string"
+        }
+      },
+      "shotsFired": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 8,
+        "description": "Confirmed discharges. A crossbow volley counts as one discharge."
+      },
+      "ammoConsumed": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "description": "Net observed depletion, including arrows loaded into a crossbow. Omitted if unreadable."
+      }
+    },
+    "optional": [
+      "ammoConsumed",
+      "finalDistance",
+      "finalHealth",
+      "stopReason",
+      "summary",
+      "diagnostics"
+    ]
+  }
+}

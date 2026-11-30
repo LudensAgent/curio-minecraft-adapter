@@ -379,6 +379,16 @@ export const BASE_VALID_INPUTS: Readonly<
     includeEmpty: true,
     includeProperties: true,
   },
+  "minecraft-mineflayer/base/shoot_entity": {
+    entityId: "minecraft:entity:42",
+    expectedName: "ghast",
+    weapon: { item: "bow", inventorySlot: 36 },
+    maxShots: 2,
+    maxDurationMs: 4_000,
+    chargeMs: 1_050,
+    minHealth: 5,
+    requireLineOfSight: true,
+  },
   "minecraft-mineflayer/base/engage_entity": {
     entityId: "minecraft:entity:7",
     expectedName: "skeleton",

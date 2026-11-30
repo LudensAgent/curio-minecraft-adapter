@@ -16,6 +16,7 @@ import { OBSERVED_ENTITY_TYPES, type MinecraftObserveEntitiesRequest } from "../
 import type {
   MinecraftBuildBatchStep,
   MinecraftCapabilities,
+  MinecraftShootEntityRequest,
   MinecraftSwimRequest,
 } from "../capabilities/types.ts";
 import { DEFAULT_NAVIGATION_LIMITS } from "../navigation/budget.ts";
@@ -1883,6 +1884,32 @@ function readEngageEntityInput(
   };
 }
 
+function readShootEntityInput(
+  inputs: Readonly<Record<string, unknown>>
+): Omit<MinecraftShootEntityRequest, "delegationId" | "signal"> {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["entityId", "expectedName", "weapon", "maxShots", "maxDurationMs", "chargeMs", "minHealth", "requireLineOfSight"],
+    ["entityId", "weapon"]
+  );
+  const weapon = readObject(raw.weapon, "inputs.weapon", ["item", "inventorySlot"], ["item"]);
+  const item = readRequiredString(weapon.item, "inputs.weapon.item").replace(/^minecraft:/, "");
+  if (item !== "bow" && item !== "crossbow" && item !== "snowball" && item !== "egg") {
+    inputFail("inputs.weapon.item", "must be bow, crossbow, snowball or egg");
+  }
+  return {
+    entityId: readEntityId(raw.entityId, "inputs.entityId"),
+    weapon: { item, ...optional(readOptionalInteger(weapon.inventorySlot, "inputs.weapon.inventorySlot", 0, 45), "inventorySlot") },
+    ...optional(readOptionalString(raw.expectedName, "inputs.expectedName"), "expectedName"),
+    ...optional(readOptionalInteger(raw.maxShots, "inputs.maxShots", 1, 8), "maxShots"),
+    ...optional(readOptionalInteger(raw.maxDurationMs, "inputs.maxDurationMs", 1_000, 15_000), "maxDurationMs"),
+    ...optional(readOptionalInteger(raw.chargeMs, "inputs.chargeMs", 200, 1_500), "chargeMs"),
+    ...optional(raw.minHealth === undefined ? undefined : readFiniteNumber(raw.minHealth, "inputs.minHealth", 0, 19), "minHealth"),
+    ...optional(readOptionalBoolean(raw.requireLineOfSight, "inputs.requireLineOfSight"), "requireLineOfSight"),
+  };
+}
+
 interface MountInput {
   readonly entityId: number;
   readonly expectedName?: string;
@@ -3545,6 +3572,54 @@ export function createCapabilityTemplates(
             ...(result.finalHealth === null ? {} : { finalHealth: result.finalHealth }),
             ...(result.shieldRaises === undefined ? {} : { shieldRaises: result.shieldRaises }),
             ...(result.shieldWearDelta === undefined ? {} : { shieldWearDelta: result.shieldWearDelta }),
+          },
+          effectsKnown: result.status !== "unknown",
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/shoot_entity",
+      implementationId: "minecraft.base.shoot_entity",
+      operationName: "Aim and fire at one caller-selected entity",
+      noun: "ranged shot",
+      seam: "capabilities",
+      preconditions: [
+        "The selected entity must be currently observed within 64 blocks",
+        "Requires the selected weapon, and carried arrows for bow or crossbow",
+        "The adapter remains in place and stops when the selected target or weapon becomes unavailable",
+      ],
+      inputConstraints: {
+        entityId: "non-negative integer or minecraft:entity:<id>",
+        expectedName: "optional entity name guard",
+        weapon: "{ item: bow, crossbow, snowball or egg, inventorySlot?: integer 0–45 }",
+        maxShots: "optional integer 1–8 (default 3)",
+        maxDurationMs: "optional integer 1000–15000 (default 10000)",
+        chargeMs: "optional integer 200–1500 (bow default 1050, crossbow default 1300)",
+        minHealth: "optional number 0–19 early-stop health floor",
+        requireLineOfSight: "optional boolean (default true); the target must still be observed when false",
+      },
+      evidence: [
+        "Observed discharge count, net ammo depletion, tracking removal, final distance and player health",
+        "Target removal is based on tracking and does not establish a projectile hit",
+        "The durable operation record carries the underlying action receipt references",
+      ],
+      read: readShootEntityInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).shootEntity({
+          ...input,
+          delegationId: request.operationId,
+          signal: request.signal,
+        });
+        return {
+          result,
+          output: {
+            entityId: result.entityId,
+            shotsFired: result.shotsFired,
+            ...optional(result.ammoConsumed ?? undefined, "ammoConsumed"),
+            targetRemoved: result.targetRemoved,
+            ...optional(result.finalDistance ?? undefined, "finalDistance"),
+            ...optional(result.finalHealth ?? undefined, "finalHealth"),
+            ...(result.diagnostics.length > 0 && { diagnostics: result.diagnostics }),
           },
           effectsKnown: result.status !== "unknown",
         };

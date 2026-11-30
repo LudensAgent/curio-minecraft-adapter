@@ -1,0 +1,88 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.entity.shoot.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "entityId": {
+        "type": "string",
+        "description": "Caller-selected minecraft:entity:<id>. The adapter Base binding also accepts a non-negative integer."
+      },
+      "expectedName": {
+        "type": "string",
+        "description": "Optional entity name guard. The minecraft: prefix is ignored."
+      },
+      "weapon": {
+        "type": "object",
+        "fields": {
+          "item": {
+            "type": "string",
+            "enum": [
+              "bow",
+              "crossbow",
+              "snowball",
+              "egg",
+              "minecraft:bow",
+              "minecraft:crossbow",
+              "minecraft:snowball",
+              "minecraft:egg"
+            ]
+          },
+          "inventorySlot": {
+            "type": "number",
+            "integer": true,
+            "minimum": 0,
+            "maximum": 45
+          }
+        },
+        "optional": [
+          "inventorySlot"
+        ]
+      },
+      "maxShots": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 8,
+        "description": "Default 3."
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 15000,
+        "description": "Total operation budget in milliseconds. Default 10000."
+      },
+      "chargeMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 200,
+        "maximum": 1500,
+        "description": "Draw or load time in milliseconds. Defaults to 1050 for bows and 1300 for crossbows. Throwables ignore it."
+      },
+      "minHealth": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 19,
+        "description": "Stop when observed player health reaches this floor."
+      },
+      "requireLineOfSight": {
+        "type": "boolean",
+        "description": "Default true. Disabling the terrain check still requires a current target observation."
+      }
+    },
+    "optional": [
+      "expectedName",
+      "maxShots",
+      "maxDurationMs",
+      "chargeMs",
+      "minHealth",
+      "requireLineOfSight"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

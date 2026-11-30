@@ -1594,7 +1594,7 @@ test("only strictly read-only zero-effect observation templates expose readOnly:
       assert.deepEqual(entry.effects, [], `${entry.bindingKey} must declare zero effects`);
     }
   }
-  assert.equal(templates.length, 50);
+  assert.equal(templates.length, 51);
   const writableSpotChecks = [
     "minecraft-mineflayer/base/shield_guard",
     "minecraft-mineflayer/base/toss",
