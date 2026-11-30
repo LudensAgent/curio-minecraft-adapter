@@ -1049,6 +1049,8 @@ export async function executeMoveStep(
             findHitboxSupport(bot, current.x, current.y, current.z)) continue;
           if (lateralObstruction?.problem === "hazard") {
             stopHazardDetail = `hazard ${lateralObstruction.name} at (${cellKey(lateralObstruction.cell)})`;
+          } else if (lateralObstruction?.problem === "blocked") {
+            cornerBlockerHint = `; corner_blocker=(${cellKey(lateralObstruction.cell)}):${lateralObstruction.name} (body hitbox +-0.30 clips the lane)`;
           }
           problem = lateralObstruction?.problem ?? "blocked";
         }
@@ -1304,6 +1306,33 @@ export async function executeMoveStep(
             }
             if (aheadRead.status === "observed" && !aheadSolid && headSolid) {
               return " (low ceiling at ahead_head — mine ahead_head to pass)";
+            }
+            if (
+              cornerBlockerHint === "" &&
+              stopObstruction !== null &&
+              stopObstruction.problem === "blocked"
+            ) {
+              const obCell = stopObstruction.cell;
+              if (obCell.y === stopFacts.ahead.y) {
+                const obHeadCell = { x: obCell.x, y: obCell.y + 1, z: obCell.z };
+                const obHeadRead = readBlock(bot, obHeadCell);
+                const obHeadName = obHeadRead.status === "observed" ? blockNameOf(obHeadRead.block) : null;
+                const obHeadSolid = obHeadRead.status === "observed" && isSolid(obHeadRead.block);
+                if (obHeadSolid) {
+                  return ` (obstructed by solid wall at (${cellKey(obCell)})=${stopObstruction.name} and (${cellKey(obHeadCell)})=${obHeadName ?? "unknown"} — mine both cells or use move.travel_to around it)`;
+                }
+                if (obHeadName !== null && AIR_BLOCKS.has(obHeadName)) {
+                  const obStepUpCell = { x: obCell.x, y: obCell.y + 2, z: obCell.z };
+                  const obStepUpClear = blockNameAt(bot, obStepUpCell);
+                  if (obStepUpClear !== null && AIR_BLOCKS.has(obStepUpClear)) {
+                    return request.allowStepUp === true
+                      ? ` (obstructed by ${stopObstruction.name} at (${cellKey(obCell)}); one-block ascent did not clear the obstacle)`
+                      : ` (obstructed by ${stopObstruction.name} at (${cellKey(obCell)}); 1-block step-up; allowStepUp defaults to false)`;
+                  }
+                  return ` (obstructed by ${stopObstruction.name} at (${cellKey(obCell)}) with ceiling blocked at (${cellKey(obStepUpCell)})=${obStepUpClear ?? "unknown"} — mine clearance or choose another direction)`;
+                }
+              }
+              return ` (obstructed by ${stopObstruction.name} at (${cellKey(obCell)}))`;
             }
             return "";
           })();

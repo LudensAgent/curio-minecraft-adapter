@@ -1382,3 +1382,106 @@ test("INC-069: recessed auto-step ceiling clearance matches prismarine-physics (
   }
 });
 
+test("INC-073: move_step stop=blocked always reports exact obstructing block and coordinates when hitbox hits a block one cell past ahead", async (t) => {
+  const airOpts = { boundingBox: "empty" as const, diggable: false };
+  const cases = [
+    {
+      label: "R83 10:55:17Z 2-high solid wall at (20,17..18,-229) past air ahead(19,17,-229)",
+      position: { x: 19.17, y: 17, z: -228.5 },
+      direction: "E" as const,
+      blocks: [
+        block("stone", { x: 19, y: 16, z: -229 }),
+        ...[17, 18, 19].map((y) => block("air", { x: 19, y, z: -229 }, airOpts)),
+        block("stone", { x: 20, y: 16, z: -229 }),
+        block("stone", { x: 20, y: 17, z: -229 }),
+        block("stone", { x: 20, y: 18, z: -229 }),
+      ],
+      expectMatch: /obstructed by solid wall at \(20,17,-229\)=stone and \(20,18,-229\)=stone/,
+    },
+    {
+      label: "R83 10:56:18Z 1-block step-up at (19,17,-231) past air ahead(19,17,-230) with allowStepUp=false",
+      position: { x: 19.5, y: 17, z: -229.17 },
+      direction: "N" as const,
+      blocks: [
+        block("stone", { x: 19, y: 16, z: -230 }),
+        ...[17, 18, 19].map((y) => block("air", { x: 19, y, z: -230 }, airOpts)),
+        block("stone", { x: 19, y: 16, z: -231 }),
+        block("stone", { x: 19, y: 17, z: -231 }),
+        ...[18, 19].map((y) => block("air", { x: 19, y, z: -231 }, airOpts)),
+      ],
+      expectMatch: /obstructed by stone at \(19,17,-231\); 1-block step-up; allowStepUp defaults to false/,
+    },
+    {
+      label: "1-block step-up at (19,17,-231) past air ahead with ceiling blocked at (19,19,-231)",
+      position: { x: 19.5, y: 17, z: -229.17 },
+      direction: "N" as const,
+      blocks: [
+        block("stone", { x: 19, y: 16, z: -230 }),
+        ...[17, 18, 19].map((y) => block("air", { x: 19, y, z: -230 }, airOpts)),
+        block("stone", { x: 19, y: 16, z: -231 }),
+        block("stone", { x: 19, y: 17, z: -231 }),
+        block("air", { x: 19, y: 18, z: -231 }, airOpts),
+        block("netherrack", { x: 19, y: 19, z: -231 }),
+      ],
+      expectMatch: /obstructed by stone at \(19,17,-231\) with ceiling blocked at \(19,19,-231\)=netherrack/,
+    },
+    {
+      label: "head-level overhang at (20,18,-229) past air ahead(19,17,-229)",
+      position: { x: 19.17, y: 17, z: -228.5 },
+      direction: "E" as const,
+      blocks: [
+        block("stone", { x: 19, y: 16, z: -229 }),
+        ...[17, 18, 19].map((y) => block("air", { x: 19, y, z: -229 }, airOpts)),
+        block("stone", { x: 20, y: 16, z: -229 }),
+        block("air", { x: 20, y: 17, z: -229 }, airOpts),
+        block("cobblestone", { x: 20, y: 18, z: -229 }),
+      ],
+      expectMatch: /obstructed by cobblestone at \(20,18,-229\)/,
+    },
+    {
+      label: "negative: lateral corner_blocker reports corner_blocker without duplicating obstructed by",
+      position: { x: 19.17, y: 17, z: -228.15 },
+      direction: "E" as const,
+      blocks: [
+        block("stone", { x: 19, y: 16, z: -229 }),
+        ...[17, 18, 19].map((y) => block("air", { x: 19, y, z: -229 }, airOpts)),
+        block("stone", { x: 20, y: 16, z: -229 }),
+        ...[17, 18, 19].map((y) => block("air", { x: 20, y, z: -229 }, airOpts)),
+        block("stone", { x: 19, y: 16, z: -228 }),
+        block("stone", { x: 19, y: 17, z: -228 }),
+        block("stone", { x: 19, y: 18, z: -228 }),
+        block("stone", { x: 20, y: 16, z: -228 }),
+        block("cobblestone", { x: 20, y: 17, z: -228 }),
+        block("cobblestone", { x: 20, y: 18, z: -228 }),
+        block("stone", { x: 19, y: 17, z: -230 }),
+        block("stone", { x: 19, y: 18, z: -230 }),
+      ],
+      expectMatch: /corner_blocker=\(19,17,-228\):stone/,
+      forbidMatch: /obstructed by/,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.position,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.moveStep({
+        direction: row.direction,
+        distance: 2,
+        maxDurationMs: 1_500,
+      });
+      assert.equal(result.status, "failed", `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, "blocked", `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
+      if ("forbidMatch" in row) {
+        assert.doesNotMatch(result.summary, row.forbidMatch, `${row.label}: ${result.summary}`);
+      }
+      await adapter.shutdown();
+    });
+  }
+});
+
