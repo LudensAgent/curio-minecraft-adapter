@@ -142,6 +142,33 @@ const TOOL_CLASS_SPEED_AND_DURABILITY = `原木（\`*_log\`）、菌柄（\`*_st
 
 **耐久损耗**（durability）取决于方块硬度和所用物品。Java 1.20.1 生存模式中，镐（\`*_pickaxe\`）、斧（\`*_axe\`）、锹（\`*_shovel\`）或锄（\`*_hoe\`）在无耐久附魔（\`unbreaking\`）时，成功破坏硬度大于 \`0\` 的方块均消耗 \`1\` 点耐久，工具是否匹配或提供加速不影响损耗。相同条件下，剑（\`*_sword\`）或三叉戟（\`trident\`）破坏此类方块消耗 \`2\` 点耐久。徒手或手持无耐久属性的物品（如普通方块、木棍）破坏方块时没有耐久损耗。破坏硬度为 \`0\` 的方块（如 \`grass\`、\`tall_grass\`、\`torch\`、\`*_sapling\`）时，镐、斧、锹、锄、剑和三叉戟均不消耗耐久。剪刀（\`shears\`）破坏草丛等零硬度植物时仍消耗耐久。[物品耐久](https://minecraft.wiki/w/Item_durability)。`;
 
+const ARMOR_VALUES_AND_MITIGATION = `## armor-values-and-mitigation | 护甲数值、韧性与耐久
+
+原版 Java 1.20.1 按穿在对应栏位的部件累加护甲值（armor points）和护甲韧性（armor toughness）。表中的护甲值和基础耐久度按头盔 / 胸甲 / 护腿 / 靴子排列，括号内为四件合计。装备耐久（durability）按部件独立消耗。
+
+| 材料（物品 ID 前缀） | 护甲值（头 / 胸 / 腿 / 脚及合计） | 护甲韧性（每件 / 整套） | 击退抗性（每件 / 整套） | 基础耐久度（头 / 胸 / 腿 / 脚及合计） |
+| --- | --- | --- | --- | --- |
+| 皮革（\`leather_*\`） | 1 / 3 / 2 / 1（7） | 0 / 0 | 0 / 0 | 55 / 80 / 75 / 65（275） |
+| 金质（\`golden_*\`） | 2 / 5 / 3 / 1（11） | 0 / 0 | 0 / 0 | 77 / 112 / 105 / 91（385） |
+| 锁链（\`chainmail_*\`） | 2 / 5 / 4 / 1（12） | 0 / 0 | 0 / 0 | 165 / 240 / 225 / 195（825） |
+| 铁质（铁甲，\`iron_*\`） | 2 / 6 / 5 / 2（15） | 0 / 0 | 0 / 0 | 165 / 240 / 225 / 195（825） |
+| 钻石（钻石套，\`diamond_*\`） | 3 / 8 / 6 / 3（20） | 2 / 8 | 0 / 0 | 363 / 528 / 495 / 429（1815） |
+| 下界合金（下界合金套，\`netherite_*\`） | 3 / 8 / 6 / 3（20） | 3 / 12 | 1 / 4 | 407 / 592 / 555 / 481（2035） |
+
+击退抗性使用物品提示中的点数。下界合金每件的 1 点对应 0.1 属性值，四件合计 0.4，可使受该属性影响的击退强度降低 40%。
+
+钻石甲（钻石护甲，diamond armor）的四个部件依次为 \`diamond_helmet\`、\`diamond_chestplate\`、\`diamond_leggings\` 和 \`diamond_boots\`。下界合金护甲（netherite armor）各部件的锻造台升级配方使用同部位的钻石护甲、一个下界合金升级锻造模板和一个下界合金锭。工作台没有直接合成下界合金护甲的配方。
+
+海龟壳（\`turtle_helmet\`）占用头部栏，护甲值为 2，基础耐久度为 275。鞘翅（\`elytra\`）占用胸部栏，护甲值为 0，基础耐久度为 432。两者的护甲韧性和击退抗性均为 0。
+
+未附魔护甲可以减免普通近战攻击、箭矢和爆炸等伤害。以下公式中的单次伤害是护甲减免前的伤害点数，2 点等于一颗心。
+
+\`减伤比例 = min(20, max(护甲值 / 5, 护甲值 - 4 × 单次伤害 / (护甲韧性 + 8))) × 4%\`
+
+护甲值相同时，单次伤害越高，减伤比例越低，直到达到公式下限。护甲韧性为 0 时下降最快，较高的韧性会减缓下降。以 10 点伤害为例，整套铁甲减免 40%，整套钻石甲减免 70%。护甲的剩余耐久度大于 0 时，护甲值和韧性保持不变。某件护甲的耐久降至 0 时，该件损坏，其属性加成消失。
+
+摔落、溺水、饥饿和虚空伤害均绕过基础护甲。火焰接触与持续燃烧的伤害类型见[火焰、着火与灭火](knowledge:fire-and-burning)。摔落与附魔的减伤规则分别见[摔落伤害](knowledge:fall-damage)和[附魔、修理与附魔移除](knowledge:enchanting-and-repair)。金靴（golden boots）属于猪灵可识别的金质护甲，相关条件见[下界敌对生物](knowledge:nether-mobs)。`;
+
 const ORE_ADDITIONS = `
 ## additional-ore-distributions | 其他矿物分布与深层参数
 
@@ -238,6 +265,23 @@ function renderAsset({ file, metadata, body }) {
   if (metadata.id === "water-and-fluids") {
     aliases.push("无限水", "孤立水源", "水渠", "水槽", "池塘", "河流", "infinite water");
     mechanism = overlaySection(mechanism, "## source-and-flow | 水源与流水", () => WATER_SOURCE_AND_FLOW);
+  }
+  if (metadata.id === "equipment-and-supplies") {
+    aliases.push(
+      "钻石套", "钻石甲", "钻石护甲", "下界合金套", "铁甲", "金靴", "护甲值", "护甲韧性", "装备耐久",
+      "diamond armor", "netherite armor", "golden boots", "armor points", "armor toughness",
+      "diamond_helmet", "diamond_chestplate", "diamond_leggings", "diamond_boots"
+    );
+    mechanism = overlaySection(
+      mechanism,
+      "## tools-and-armor | 工具等级与防护的材料成本",
+      (section) => `${section}\n\n${ARMOR_VALUES_AND_MITIGATION}`
+    );
+    sourceLines.push(
+      "- Minecraft Wiki: Item durability — https://minecraft.wiki/w/Item_durability",
+      "- Minecraft Wiki: Smithing — https://minecraft.wiki/w/Smithing",
+      "- Vanilla Java 1.20.1: bypasses_armor — https://github.com/misode/mcmeta/blob/1.20.1-data/data/minecraft/tags/damage_type/bypasses_armor.json"
+    );
   }
   const reviewedAt = metadata.reviewedAt ?? "not recorded";
   const versionNote = typeof metadata.versionNote === "string" ? metadata.versionNote : undefined;

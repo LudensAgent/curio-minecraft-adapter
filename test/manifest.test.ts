@@ -265,6 +265,26 @@ test("knowledge assets are declared, present, hashed and reviewable", async () =
     "utf8"
   );
   assert.match(ore, /^## additional-ore-distributions \|/m);
+
+  const equipment = await readFile(
+    new URL("../assets/knowledge/minecraft-java-1.20.1/equipment-and-supplies.md", import.meta.url),
+    "utf8"
+  );
+  const searchTerms = equipment.match(/^## Search terms\n(.+)$/m)?.[1].split(" · ") ?? [];
+  for (const alias of ["钻石套", "护甲韧性", "diamond armor", "diamond_chestplate"]) {
+    assert.ok(searchTerms.includes(alias), `missing equipment search term: ${alias}`);
+  }
+  const rows = equipment.split("\n").filter((line) => line.startsWith("|"));
+  for (const { material, stats } of [
+    { material: "iron_*", stats: ["2 / 6 / 5 / 2（15）", "0 / 0", "0 / 0", "165 / 240 / 225 / 195（825）"] },
+    { material: "diamond_*", stats: ["3 / 8 / 6 / 3（20）", "2 / 8", "0 / 0", "363 / 528 / 495 / 429（1815）"] },
+    { material: "netherite_*", stats: ["3 / 8 / 6 / 3（20）", "3 / 12", "1 / 4", "407 / 592 / 555 / 481（2035）"] },
+  ]) {
+    const row = rows.find((line) => line.includes(`\`${material}\``));
+    assert.ok(row, `missing armor stats for ${material}`);
+    assert.deepEqual(row.split("|").slice(2, -1).map((cell) => cell.trim()), stats, material);
+  }
+  assert.doesNotMatch(equipment, /应该优先|建议先做/, "equipment facts must omit tactical advice");
 });
 
 test("schema failures and identity mismatches fail at their own layer", async () => {
