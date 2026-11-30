@@ -1339,6 +1339,7 @@ export async function searchRouteCandidate(
     : [...new Set([...request.allowed, "step", "drop"] as const)];
   let movementBoundary: RawRouteBoundary | undefined;
   let occupiedPortalCells: ReadonlySet<string> = new Set();
+  let trackRecessedArrival = false;
   const edgePolicy = Object.freeze({
     version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid+walk-surface/v1`,
     evaluate(edge: RawTrackedEdge) {
@@ -1389,7 +1390,7 @@ export async function searchRouteCandidate(
           edge.from !== undefined && edge.to.y - edge.from.y < -MAX_WALK_STEP_HEIGHT
             ? (edge.from.y - edge.to.y - 1) * 12
             : 0;
-        if (allowTrackedPrefix) {
+        if (allowTrackedPrefix || trackRecessedArrival) {
           prefixTracker.recordEdge(edge, extraCost);
         }
         if (extraCost > 0) {
@@ -1491,19 +1492,51 @@ export async function searchRouteCandidate(
     const start = calibration?.to ?? bodyFeet;
     const surfaceMismatch = needsSurfaceArrival(start);
     const exactSurface = surfaceMismatch && (arrival.radius ?? 0) < 1;
-    const goal = snapped ?? (exactCell || exactSurface
+    // The 3D-memory backend floors Y for cell-coordinate near checks, while
+    // arrivalDistance uses feetCellY. On 0.85..0.999 elevated surfaces (chests,
+    // farmland, dirt_path, soul_sand), tighten goalArrival so the backend does
+    // not falsely short-circuit on start, while tracking the full landArrival
+    // radius in prefixTracker so reachable cells at exact flooredCellDist still succeed.
+    const flooredCellDist =
+      snapped === undefined &&
+      !surfaceMismatch &&
+      landArrival.kind === "near" &&
+      landArrival.coordinates === "cell" &&
+      searchRequest.goalMetric === "3d" &&
+      feetCellY(start.y) !== Math.floor(start.y)
+        ? Math.hypot(
+            Math.floor(start.x) - Math.floor(target.x),
+            Math.floor(start.y) - Math.floor(target.y),
+            Math.floor(start.z) - Math.floor(target.z)
+          )
+        : null;
+    const recessedFalseReached =
+      flooredCellDist !== null &&
+      landArrival.kind === "near" &&
+      flooredCellDist <= landArrival.radius + GATE_EPS &&
+      routeTargetDistance(start, target, landArrival, "3d") > landArrival.radius + GATE_EPS;
+    const exactRecessedStart = recessedFalseReached && flooredCellDist <= GATE_EPS;
+    trackRecessedArrival = recessedFalseReached;
+    const goal = snapped ?? (exactCell || exactSurface || exactRecessedStart
       ? onLattice(start) : surfaceMismatch
         ? { x: Math.floor(target.x) + 0.5, y: target.y, z: Math.floor(target.z) + 0.5 }
         : target);
-    const goalArrival = snapped !== undefined || exactSurface
+    const goalArrival = snapped !== undefined || exactSurface || exactRecessedStart
       ? { kind: "exact" as const }
       : surfaceMismatch && landArrival.kind === "near"
         ? { ...landArrival, coordinates: "continuous" as const }
-        : landArrival;
+        : recessedFalseReached && landArrival.kind === "near"
+          ? { ...landArrival, radius: Math.max(0, flooredCellDist - 0.01) }
+          : landArrival;
     const goalMetric = snapped === undefined ? searchRequest.goalMetric : "3d";
     const maxRoutePoints = (budget.maxRoutePoints ?? 2048) - (calibration === undefined ? 0 : 1);
     prefixTracker = createTimeBudgetPrefixTracker({
-      ...prefixOptions, start, target: goal, arrival: goalArrival, goalMetric, maxRoutePoints,
+      ...prefixOptions,
+      start,
+      target: recessedFalseReached ? target : goal,
+      arrival: recessedFalseReached ? landArrival : goalArrival,
+      goalMetric,
+      maxRoutePoints,
     });
     const view = createSearchMapView(
       runtime.map,
@@ -1555,8 +1588,26 @@ export async function searchRouteCandidate(
           uniqueBudgetExhausted = true;
         }
       }
+      const trackedRecessed =
+        recessedFalseReached &&
+        outcome.status !== "FOUND" &&
+        outcome.status !== "CANCELLED" &&
+        outcome.status !== "INVALIDATED" &&
+        !request.signal?.aborted &&
+        !view.mutatedDuringSearch &&
+        !uniqueBudgetExhausted
+          ? prefixTracker.build()
+          : undefined;
+      const promotedFound =
+        trackedRecessed !== undefined &&
+        trackedRecessed.atTarget &&
+        !trackedRecessed.atStart &&
+        trackedRecessed.transitions.length > 0
+          ? trackedRecessed
+          : undefined;
       if (
         allowTrackedPrefix &&
+        promotedFound === undefined &&
         !request.signal?.aborted &&
         !view.mutatedDuringSearch &&
         (uniqueBudgetExhausted ||
@@ -1589,18 +1640,48 @@ export async function searchRouteCandidate(
         };
       };
       if (lastValidPrefix !== undefined) lastValidPrefix = withCalibration(lastValidPrefix);
+      const effectiveStatus = promotedFound !== undefined ? ("FOUND" as const) : outcome.status;
+      const effectivePoints =
+        promotedFound !== undefined
+          ? promotedFound.points.map((point) => ({ ...point }))
+          : outcome.points;
+      const effectiveTransitions =
+        promotedFound !== undefined
+          ? promotedFound.transitions.map((edge) => ({
+              ...edge,
+              hazards: edge.hazards.map((hazard) => ({ ...hazard })),
+            }))
+          : outcome.transitions;
+      const effectiveCost =
+        promotedFound !== undefined
+          ? promotedFound.transitions.reduce((sum, edge) => sum + edge.cost, 0)
+          : outcome.cost;
+      const calibratedFound = calibration !== undefined && effectiveStatus === "FOUND";
       return {
         ...outcome,
+        status: effectiveStatus,
+        reason:
+          promotedFound !== undefined
+            ? "voxel geometry candidate found; current action checks and measured arrival remain required"
+            : outcome.reason,
+        points: calibratedFound
+          ? [bodyFeet, ...effectivePoints]
+          : calibration !== undefined
+            ? [bodyFeet]
+            : effectivePoints,
+        transitions: calibratedFound
+          ? [calibration, ...effectiveTransitions]
+          : effectiveTransitions,
+        cost: calibratedFound ? effectiveCost + calibration.cost : effectiveCost,
         from: bodyFeet,
         target,
         arrival: landArrival,
         goalMetric: searchRequest.goalMetric,
-        ...(outcome.prefix === undefined ? {} : { prefix: withCalibration(outcome.prefix) }),
-        ...(calibration !== undefined && outcome.status === "FOUND" ? {
-          points: [bodyFeet, ...outcome.points],
-          transitions: [calibration, ...outcome.transitions],
-          cost: outcome.cost + calibration.cost,
-        } : calibration !== undefined ? { points: [bodyFeet] } : {}),
+        ...(promotedFound !== undefined
+          ? { prefix: undefined }
+          : outcome.prefix === undefined
+            ? {}
+            : { prefix: withCalibration(outcome.prefix) }),
       };
     } finally {
       view.dispose();

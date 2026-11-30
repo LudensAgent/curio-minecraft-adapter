@@ -831,8 +831,9 @@ export async function descend(
       const inTargetColumn = Math.floor(lastPosition.x) === target.x && Math.floor(lastPosition.z) === target.z;
       const passedTarget = (targetCenter.x - lastPosition.x) * (targetCenter.x - start.x) +
         (targetCenter.z - lastPosition.z) * (targetCenter.z - start.z) <= 0;
-      approaching &&= !inTargetColumn && !passedTarget && lastPosition.y >= surfaceY - LANDING_HEIGHT_TOLERANCE;
       const measuredDrop = start.y - lastPosition.y;
+      const stillAboveLedge = lastOnGround === true && measuredDrop <= LANDING_HEIGHT_TOLERANCE;
+      approaching &&= (!inTargetColumn || stillAboveLedge) && !passedTarget && lastPosition.y >= surfaceY - LANDING_HEIGHT_TOLERANCE;
       if (measuredDrop > maxDrop + 1e-6) {
         return finish(
           "partial",

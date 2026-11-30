@@ -613,3 +613,102 @@ test("blocked travel to recessed full-surface targets does not falsely report TA
     });
   }
 });
+
+test("INC-068: recessed-surface start with cell near arrival does not false-hit unexpected_found", async (t) => {
+  const cases = [
+    {
+      label: "chest start (0.94,67.875,-0.03) with near radius=1.5 steps off chest and arrives",
+      start: point(0.94, 67.875, -0.03),
+      target: point(1, 67, 0),
+      radius: 1.5,
+      blocks: [blockStateObservation(point(0, 67, -1), "chest")],
+      expectStatus: "ARRIVED" as const,
+      expectMinSegments: 1,
+      expectMaxSegments: 3,
+    },
+    {
+      label: "same-column chest start (1.5,67.875,0.5) with near radius=0.75 searches instead of returning unexpected_found",
+      start: point(1.5, 67.875, 0.5),
+      target: point(1, 67, 0),
+      radius: 0.75,
+      blocks: [blockStateObservation(point(1, 67, 0), "chest")],
+      expectStatus: "INSUFFICIENT_EVIDENCE" as const,
+      expectMinSegments: 0,
+      expectMaxSegments: 0,
+    },
+    {
+      label: "cardinal farmland start (0.5,67.9375,0.5) with near radius=1.0 steps down and arrives",
+      start: point(0.5, 67.9375, 0.5),
+      target: point(1, 67, 0),
+      radius: 1.0,
+      blocks: [blockStateObservation(point(0, 67, 0), "farmland")],
+      expectStatus: "ARRIVED" as const,
+      expectMinSegments: 1,
+      expectMaxSegments: 3,
+    },
+    {
+      label: "walled-off standable target reaches diagonal full-block neighbor at exact flooredCellDist (sqrt(2) <= 1.5)",
+      start: point(0.5, 67.875, -0.5),
+      target: point(1, 67, 0),
+      radius: 1.5,
+      blocks: [
+        blockStateObservation(point(0, 67, -1), "chest"),
+        // Wall off all 4 cardinal distance-1 neighbors of (1,67,0) (3 blocks tall) so only diagonal (0,67,1) at sqrt(2) <= 1.5 is reachable.
+        ...[67, 68, 69].flatMap((y) => [
+          blockStateObservation(point(1, y, -1), "stone"),
+          blockStateObservation(point(0, y, 0), "stone"),
+          blockStateObservation(point(1, y, 1), "stone"),
+          blockStateObservation(point(2, y, 0), "stone"),
+        ]),
+      ],
+      expectStatus: "ARRIVED" as const,
+      expectMinSegments: 1,
+      expectMaxSegments: 6,
+    },
+    {
+      label: "occupied target (stone wall) with near radius=1.2 reaches cardinal full-block neighbor at dist=1.0",
+      start: point(0.5, 67.875, 0.5),
+      target: point(1, 67, 0),
+      radius: 1.2,
+      blocks: [
+        blockStateObservation(point(0, 67, 0), "chest"),
+        blockStateObservation(point(1, 67, 0), "stone"),
+        blockStateObservation(point(1, 68, 0), "stone"),
+      ],
+      expectStatus: "ARRIVED" as const,
+      expectMinSegments: 1,
+      expectMaxSegments: 4,
+    },
+    {
+      label: "regression guard: chest start truly within feetCellY radius=1.5 arrives in 0 segments",
+      start: point(0.5, 67.875, 0.5),
+      target: point(1, 67, 0),
+      radius: 1.5,
+      blocks: [blockStateObservation(point(0, 67, 0), "chest")],
+      expectStatus: "ARRIVED" as const,
+      expectMinSegments: 0,
+      expectMaxSegments: 0,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const { navigation } = await terrain(t, row.start, [...row.blocks], {
+        minX: -1, maxX: 3, minZ: -2, maxZ: 2, floorY: 66,
+      });
+      const result = await navigation.travelTo({
+        delegationId: `inc-068-${row.label.slice(0, 16)}`,
+        target: { kind: "feet", position: row.target },
+        arrival: { kind: "near", radius: row.radius },
+        allowedModes: ["walk", "step", "drop"],
+      });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.notEqual(result.stopReason, "unexpected_found", result.summary);
+      assert.ok(
+        result.segments.length >= row.expectMinSegments &&
+          result.segments.length <= row.expectMaxSegments,
+        `${row.label}: expected ${row.expectMinSegments}..${row.expectMaxSegments} segments, got ${result.segments.length} (${result.summary})`
+      );
+    });
+  }
+});

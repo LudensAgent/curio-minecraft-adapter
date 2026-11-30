@@ -1455,3 +1455,112 @@ test("descend rejects a solid target whose top is level with the starting feet",
   assert.equal(result.diagnostics.some((note) => /normalized landing/.test(note)), false);
   assert.equal(result.actions.length, 0);
 });
+
+test("INC-068: descend keeps approaching past the 0.3m ledge hitbox lip while still grounded at start height", async (t) => {
+  const cases = [
+    {
+      label: "+z ledge lip perched at z=1.25 (onGround=true) pushes off on second pulse and lands",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 0, y: 62, z: 1 },
+      blockAt: (x: number, y: number, z: number) =>
+        (x === 0 && z === 1 ? y <= 61 : y <= 63) ? "stone" : "air",
+      pulses: [
+        { pos: { x: 0.5, y: 64, z: 1.25 }, onGround: true },
+        { pos: { x: 0.5, y: 63.2, z: 1.45 }, onGround: false },
+      ],
+      postAirPos: { x: 0.5, y: 62, z: 1.5 },
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectPressCount: 2,
+    },
+    {
+      label: "-x ledge lip perched at x=-0.20 (onGround=true) pushes off on second pulse and lands",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: -1, y: 62, z: 0 },
+      blockAt: (x: number, y: number, z: number) =>
+        (x === -1 && z === 0 ? y <= 61 : y <= 63) ? "stone" : "air",
+      pulses: [
+        { pos: { x: -0.2, y: 64, z: 0.5 }, onGround: true },
+        { pos: { x: -0.45, y: 63.1, z: 0.5 }, onGround: false },
+      ],
+      postAirPos: { x: -0.5, y: 62, z: 0.5 },
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectPressCount: 2,
+    },
+    {
+      label: "negative: airborne in target column stops pressing forward immediately without overshoot",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 0, y: 62, z: 1 },
+      blockAt: (x: number, y: number, z: number) =>
+        (x === 0 && z === 1 ? y <= 61 : y <= 63) ? "stone" : "air",
+      pulses: [
+        { pos: { x: 0.5, y: 63.4, z: 1.35 }, onGround: false },
+      ],
+      postAirPos: { x: 0.5, y: 62, z: 1.45 },
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectPressCount: 1,
+    },
+    {
+      label: "negative: blocked while perched in target column exits early via stationaryGroundPolls",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 0, y: 62, z: 1 },
+      blockAt: (x: number, y: number, z: number) =>
+        (x === 0 && z === 1 ? y <= 61 : y <= 63) ? "stone" : "air",
+      pulses: [
+        { pos: { x: 0.5, y: 64, z: 1.25 }, onGround: true },
+      ],
+      postAirPos: null,
+      expectStatus: "partial" as const,
+      expectStopReason: "landing_not_confirmed",
+      expectPressCount: 2,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      let pressCount = 0;
+      let airborneState: { position: { x: number; y: number; z: number }; onGround: boolean } | null = null;
+      let airPollsRemaining = 0;
+      const body = createCapabilityBody({
+        position: row.start,
+        onGround: true,
+        blockAt: row.blockAt,
+        press: (_keys, _duration, state) => {
+          const step = row.pulses[pressCount];
+          pressCount += 1;
+          if (step !== undefined) {
+            state.position = { ...step.pos };
+            state.onGround = step.onGround;
+            if (!step.onGround && row.postAirPos !== null) {
+              airborneState = state;
+              airPollsRemaining = 1;
+            }
+          }
+        },
+      });
+      const origCapture = body.captureSnapshot.bind(body);
+      body.captureSnapshot = () => {
+        if (airborneState !== null && row.postAirPos !== null) {
+          if (airPollsRemaining > 0) {
+            airPollsRemaining -= 1;
+          } else {
+            airborneState.position = { ...row.postAirPos };
+            airborneState.onGround = true;
+            airborneState = null;
+          }
+        }
+        return origCapture();
+      };
+      const result = await capabilities(body).descend({
+        target: row.target,
+        maxDrop: 3,
+        maxDurationMs: 4_000,
+      });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+      assert.equal(pressCount, row.expectPressCount, `${row.label}: pressCount`);
+    });
+  }
+});
