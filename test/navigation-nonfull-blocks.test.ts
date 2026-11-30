@@ -793,3 +793,159 @@ test("INC-069: A* land planner enforces recessed auto-step ceiling clearance wit
     });
   }
 });
+
+test("INC-071: A* land planner avoids diagonal corner hazards (fire, lava, magma_block, feet-level water) while allowing dry stones above water and hazard escape", async (t) => {
+  const walledRoom = (floorY: number) => [
+    ...[-1, 0, 1, 2].flatMap((x) => [floorY + 1, floorY + 2].map((y) => blockStateObservation(point(x, y, -1), "netherrack"))),
+    ...[-1, 0, 1, 2].flatMap((x) => [floorY + 1, floorY + 2].map((y) => blockStateObservation(point(x, y, 2), "netherrack"))),
+    ...[0, 1].flatMap((z) => [floorY + 1, floorY + 2].map((y) => blockStateObservation(point(-1, y, z), "netherrack"))),
+    ...[0, 1].flatMap((z) => [floorY + 1, floorY + 2].map((y) => blockStateObservation(point(2, y, z), "netherrack"))),
+  ];
+
+  const cases = [
+    {
+      label: "R80 flat diagonal past corner fire at (0,56,1) detours orthogonally via (1,56,0)",
+      floorY: 55,
+      start: point(0.5, 56, 0.5),
+      target: point(1.5, 56, 1.5),
+      blocks: [
+        ...walledRoom(55),
+        blockStateObservation(point(0, 56, 1), "fire"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: false,
+    },
+    {
+      label: "R80 diagonal corner fire at both (1,58,0) and (0,58,1) reports NO_PATH_IN_MEMORY with exact fire cell",
+      floorY: 57,
+      start: point(0.5, 58, 0.5),
+      target: point(1.5, 58, 1.5),
+      blocks: [
+        ...walledRoom(57),
+        blockStateObservation(point(1, 58, 0), "fire"),
+        blockStateObservation(point(0, 58, 1), "fire"),
+      ],
+      expectRouteStatus: "NO_PATH_IN_MEMORY" as const,
+      expectReasonMatch: /route enters fire hazard at \((?:1,58,0|0,58,1)\)/,
+    },
+    {
+      label: "flat diagonal past head-height corner fire at (1,57,0) detours orthogonally via (0,56,1)",
+      floorY: 55,
+      start: point(0.5, 56, 0.5),
+      target: point(1.5, 56, 1.5),
+      blocks: [
+        ...walledRoom(55),
+        blockStateObservation(point(1, 57, 0), "fire"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: false,
+    },
+    {
+      label: "flat diagonal past corner lava at (1,56,0) detours orthogonally via (0,56,1)",
+      floorY: 55,
+      start: point(0.5, 56, 0.5),
+      target: point(1.5, 56, 1.5),
+      blocks: [
+        ...walledRoom(55),
+        blockStateObservation(point(1, 56, 0), "lava"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: false,
+    },
+    {
+      label: "flat diagonal past corner magma_block floor at (1,55,0) detours orthogonally via (0,56,1)",
+      floorY: 55,
+      start: point(0.5, 56, 0.5),
+      target: point(1.5, 56, 1.5),
+      blocks: [
+        ...walledRoom(55),
+        blockStateObservation(point(1, 55, 0), "magma_block"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: false,
+    },
+    {
+      label: "flat diagonal past corner feet-level water at (1,56,0) detours orthogonally via (0,56,1)",
+      floorY: 55,
+      start: point(0.5, 56, 0.5),
+      target: point(1.5, 56, 1.5),
+      blocks: [
+        ...walledRoom(55),
+        blockStateObservation(point(1, 56, 0), "water"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: false,
+    },
+    {
+      label: "diagonal step-down (58 -> 57) past departure-height corner fire at (1,58,0) detours orthogonally via (0,57,1)",
+      floorY: 56,
+      start: point(0.5, 58, 0.5),
+      target: point(1.5, 57, 1.5),
+      blocks: [
+        ...walledRoom(56),
+        ...walledRoom(57),
+        blockStateObservation(point(0, 57, 0), "netherrack"),
+        blockStateObservation(point(1, 57, 0), "netherrack"),
+        blockStateObservation(point(1, 58, 0), "fire"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: false,
+    },
+    {
+      label: "negative: dry diagonal stepping stones above water at y=55 still allow direct diagonal",
+      floorY: 55,
+      start: point(0.5, 56, 0.5),
+      target: point(1.5, 56, 1.5),
+      blocks: [
+        ...walledRoom(55),
+        blockStateObservation(point(1, 55, 0), "water"),
+        blockStateObservation(point(0, 55, 1), "water"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: true,
+    },
+    {
+      label: "negative: escaping fire at start cell (0,56,0) diagonally across safe air corners still allows direct diagonal",
+      floorY: 55,
+      start: point(0.5, 56, 0.5),
+      target: point(1.5, 56, 1.5),
+      blocks: [
+        ...walledRoom(55),
+        blockStateObservation(point(0, 56, 0), "fire"),
+      ],
+      expectRouteStatus: "FOUND" as const,
+      expectDirectDiagonal: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const { harness } = await terrain(t, row.start, [...row.blocks], {
+        minX: -1, maxX: 2, minZ: -1, maxZ: 2, floorY: row.floorY,
+      });
+      const route = await harness.memory.searchRouteCandidate({
+        dim: NAVIGATION_DIM,
+        body: { ...NAVIGATION_BODY, feet: row.start },
+        target: row.target,
+        arrival: { kind: "exact" },
+        allowed: ["walk", "step", "drop"],
+        rules: harness.rules,
+      });
+      assert.equal(route.status, row.expectRouteStatus, `${row.label}: status=${route.status} reason=${route.reason}`);
+      if ("expectDirectDiagonal" in row) {
+        const hasDiagonalStep = route.transitions.some((tr) =>
+          Math.abs(Math.floor(tr.to.x) - Math.floor(tr.from.x)) === 1 &&
+          Math.abs(Math.floor(tr.to.z) - Math.floor(tr.from.z)) === 1
+        );
+        assert.equal(
+          hasDiagonalStep,
+          row.expectDirectDiagonal,
+          `${row.label}: expected hasDiagonalStep=${String(row.expectDirectDiagonal)}, got points=${JSON.stringify(route.points)}`
+        );
+      }
+      if ("expectReasonMatch" in row) {
+        assert.match(route.reason, row.expectReasonMatch, `${row.label}: reason=${route.reason}`);
+      }
+    });
+  }
+});

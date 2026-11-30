@@ -1374,7 +1374,8 @@ export async function searchRouteCandidate(
           edge.hazards,
           bodyHalfWidth,
           body.height,
-          policyCellReader
+          policyCellReader,
+          edge.kind
         );
         if (fluid !== null) {
           fluidRejection.first ??= {
@@ -1918,7 +1919,8 @@ export async function searchRouteCandidate(
             evaluation.hazards,
             halfWidth,
             body.height,
-            readGateCell
+            readGateCell,
+            "walk"
           ) === null
         ) {
           calibration = {
@@ -2656,7 +2658,8 @@ function disallowedFluidHazard(
   hazards: readonly { readonly kind: string; readonly pos: MinecraftRouteVec3 }[] | undefined,
   halfWidth: number,
   bodyHeight: number,
-  readCell?: (x: number, y: number, z: number) => SpatialCellView
+  readCell?: (x: number, y: number, z: number) => SpatialCellView,
+  edgeKind?: MinecraftRouteMovementKind
 ): LandHazardMatch | null {
   let blockHazard: LandHazardMatch | null = null;
   let waterCell: MinecraftRouteVec3 | null = null;
@@ -2686,12 +2689,42 @@ function disallowedFluidHazard(
   }
   if (readCell !== undefined) {
     // `evaluateLandTransition` omits liquid and contact-block hazards; inspect
-    // the observed destination body/support cells (and fluid at source on step-up).
+    // the observed destination body/support cells, swept diagonal corners, and
+    // fluid at source on step-up.
     const toHazard = bodyHazardAt(to, halfWidth, bodyHeight, readCell, true);
     if (toHazard !== null) {
       if (toHazard.kind === "lava") return toHazard;
       if (toHazard.kind === "hazard") blockHazard ??= toHazard;
       else waterCell ??= toHazard.cell;
+    }
+    if (from !== undefined && edgeKind !== "jump") {
+      const fromCellX = Math.floor(from.x);
+      const fromCellZ = Math.floor(from.z);
+      const toCellX = Math.floor(to.x);
+      const toCellZ = Math.floor(to.z);
+      if (Math.abs(toCellX - fromCellX) === 1 && Math.abs(toCellZ - fromCellZ) === 1) {
+        const minCornerY = Math.floor(Math.min(from.y, to.y) + GATE_EPS);
+        const maxCornerY = Math.floor(Math.max(from.y, to.y) + bodyHeight - GATE_EPS);
+        const cornerFloorY = Math.floor(Math.min(from.y, to.y) - GATE_EPS);
+        for (const [cx, cz] of [
+          [toCellX, fromCellZ],
+          [fromCellX, toCellZ],
+        ] as const) {
+          for (let y = minCornerY; y <= maxCornerY; y += 1) {
+            const hit = cellLandHazard(readCell(cx, y, cz));
+            if (hit === null) continue;
+            if (hit.kind === "lava") return { kind: "lava", block: "lava", cell: { x: cx, y, z: cz } };
+            if (hit.kind === "hazard") blockHazard ??= { kind: "hazard", block: hit.block, cell: { x: cx, y, z: cz } };
+            else waterCell ??= { x: cx, y, z: cz };
+          }
+          if (cornerFloorY < minCornerY) {
+            const supportHit = cellLandHazard(readCell(cx, cornerFloorY, cz));
+            if (supportHit?.kind === "hazard") {
+              blockHazard ??= { kind: "hazard", block: supportHit.block, cell: { x: cx, y: cornerFloorY, z: cz } };
+            }
+          }
+        }
+      }
     }
     if (steppingUp && from !== undefined) {
       const fromFluid = bodyHazardAt(from, halfWidth, bodyHeight, readCell, false);
