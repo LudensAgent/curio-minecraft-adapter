@@ -224,7 +224,9 @@ export function planSegment(
     const plannedZ = transition.to.z - actualFeet.z;
     if (
       Math.abs(expectedX - plannedX) > 0.75 ||
-      Math.abs(expectedZ - plannedZ) > 0.75
+      Math.abs(expectedZ - plannedZ) > 0.75 ||
+      Math.floor(actualFeet.x + expectedX) !== Math.floor(transition.to.x) ||
+      Math.floor(actualFeet.z + expectedZ) !== Math.floor(transition.to.z)
     ) {
       break;
     }
@@ -307,12 +309,19 @@ export function planWalkWindow(
       const y = perchedStepDown ? transition.to.y : previousFeet.y + delta.dy;
       if (transition.kind === "walk" && stepUpCount === 0 && !hasStepDown && !perchedStepDown &&
           Math.abs(y - actualFeet.y) > FEET_CELL_SURFACE_TOLERANCE) break;
-      const centered = (isSingleElevation || perchedStepDown) && isCellCenteredHorizontal(transition.from) &&
+      const rawWaypoint = vec(previousFeet.x + delta.dx, y, previousFeet.z + delta.dz);
+      const leavesTargetCell =
+        Math.floor(rawWaypoint.x) !== Math.floor(transition.to.x) ||
+        Math.floor(rawWaypoint.z) !== Math.floor(transition.to.z);
+      const centered =
+        (isSingleElevation || perchedStepDown || leavesTargetCell) &&
+        isCellCenteredHorizontal(transition.from) &&
         isCellCenteredHorizontal(transition.to) &&
         isWalkWaypointDistance(horizontalDistance(previousFeet, transition.to));
+      if (leavesTargetCell && !centered) break;
       waypoint = centered
         ? vec(transition.to.x, y, transition.to.z)
-        : vec(previousFeet.x + delta.dx, y, previousFeet.z + delta.dz);
+        : rawWaypoint;
     }
     const length = horizontalDistance(previousFeet, waypoint);
     if (!isWalkWaypointDistance(length) || total + length > maxSegmentDistance + 1e-9) break;

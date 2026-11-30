@@ -4755,16 +4755,19 @@ export function createMinecraftNavigation(
             }
           )
         : null;
+      const singleSegmentPlan = planSegment(
+        { transitions: executableTransitions },
+        feet,
+        maxSegmentDistance
+      );
       const plan =
-        windowPlan !== null && (windowPlan.cells >= 2 ||
+        windowPlan !== null &&
+        (windowPlan.cells >= 2 ||
           !Number.isInteger(firstTransition.to.y - firstTransition.from.y) ||
-          windowPlan.hasStepDown === true)
+          windowPlan.hasStepDown === true ||
+          singleSegmentPlan === null)
           ? windowPlan
-          : planSegment(
-              { transitions: executableTransitions },
-              feet,
-              maxSegmentDistance
-            );
+          : singleSegmentPlan;
       if (plan === null) {
         const unsupported = segmentUnsupportedReason(firstTransition);
         if (unsupported !== null) {

@@ -955,3 +955,106 @@ test("searchRouteCandidate retains gated prefix on time-slice BUDGET_EXHAUSTED a
   assert.equal(retriedTimeExhaustedAtZero.status, "BUDGET_EXHAUSTED");
   assert.equal(retriedTimeExhaustedAtZero.prefix, null, "run #1 prefix must be reset before run #2");
 });
+
+test("INC-072: planSegment and planWalkWindow never overshoot outside the planned target cell from an off-cell bridge stance", async (t) => {
+  const northOne = {
+    transitions: [
+      {
+        kind: "walk" as const,
+        from: { x: 14.5, y: 55, z: -169.5 },
+        to: { x: 14.5, y: 55, z: -170.5 },
+        cost: 1,
+        hazards: [],
+      },
+    ],
+  };
+  const northTwo = {
+    transitions: [
+      ...northOne.transitions,
+      {
+        kind: "walk" as const,
+        from: { x: 14.5, y: 55, z: -170.5 },
+        to: { x: 14.5, y: 55, z: -171.5 },
+        cost: 1,
+        hazards: [],
+      },
+    ],
+  };
+  const fractionalOne = {
+    transitions: [
+      {
+        kind: "walk" as const,
+        from: { x: 1.7, y: 64, z: 0.5 },
+        to: { x: 2.7, y: 64, z: 0.5 },
+        cost: 1,
+        hazards: [],
+      },
+    ],
+  };
+
+  const cases = [
+    {
+      label: "R81 bridge-edge stance (14.51,55,-170.24) on 1-cell North step: planSegment returns null and planWalkWindow centers on (14.5,55,-170.5)",
+      route: northOne,
+      feet: { x: 14.51, y: 55, z: -170.24 },
+      expectSegmentNull: true,
+      expectWaypoints: [{ x: 14.5, y: 55, z: -170.5 }],
+    },
+    {
+      label: "bridge-edge stance (14.51,55,-170.24) on 2-cell North walk: planSegment returns null and planWalkWindow centers both legs",
+      route: northTwo,
+      feet: { x: 14.51, y: 55, z: -170.24 },
+      expectSegmentNull: true,
+      expectWaypoints: [
+        { x: 14.5, y: 55, z: -170.5 },
+        { x: 14.5, y: 55, z: -171.5 },
+      ],
+    },
+    {
+      label: "already within 0.005m (< MIN_SUBCELL_CENTERING_STEP) of target center (14.50,55,-170.495): both planSegment and planWalkWindow return null without overshooting into -172",
+      route: northOne,
+      feet: { x: 14.5, y: 55, z: -170.495 },
+      expectSegmentNull: true,
+      expectWaypoints: null,
+    },
+    {
+      label: "lateral off-cell stance (15.10,55,-169.5): planSegment returns null and planWalkWindow re-anchors into target column x=14",
+      route: northOne,
+      feet: { x: 15.1, y: 55, z: -169.5 },
+      expectSegmentNull: true,
+      expectWaypoints: [{ x: 14.5, y: 55, z: -170.5 }],
+    },
+    {
+      label: "negative: normal in-cell offset (14.51,55,-169.70) keeps relative offset inside target cell -171",
+      route: northOne,
+      feet: { x: 14.51, y: 55, z: -169.7 },
+      expectSegmentNull: false,
+      expectWaypoints: [{ x: 14.51, y: 55, z: -170.7 }],
+    },
+    {
+      label: "negative: non-centered fractional walk (1.7 -> 2.7) remains inside target cell 2",
+      route: fractionalOne,
+      feet: { x: 1.7, y: 64, z: 0.5 },
+      expectSegmentNull: false,
+      expectWaypoints: [{ x: 2.7, y: 64, z: 0.5 }],
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, () => {
+      const seg = planSegment(row.route, row.feet, 8);
+      if (row.expectSegmentNull) {
+        assert.equal(seg, null, `${row.label}: expected planSegment=null, got ${JSON.stringify(seg?.expectedTo)}`);
+      } else {
+        assert.notEqual(seg, null, `${row.label}: expected non-null planSegment`);
+      }
+      const win = planWalkWindow(row.route, row.feet, 8, 6);
+      if (row.expectWaypoints === null) {
+        assert.equal(win, null, `${row.label}: expected planWalkWindow=null, got ${JSON.stringify(win?.waypoints)}`);
+      } else {
+        assert.notEqual(win, null, `${row.label}: expected non-null planWalkWindow`);
+        assert.deepEqual(win!.waypoints, row.expectWaypoints);
+      }
+    });
+  }
+});

@@ -767,3 +767,102 @@ test("INC-069: authorized local edit clears auto-step ceiling block at (tx,ty+2,
     });
   }
 });
+
+test("INC-072: coordinator uses re-anchored walkWaypoints instead of fixed-distance moveStep when off-cell stance would overshoot a bridge end into void", async (t) => {
+  const harness = await createNavigationHarness(t, {
+    now: NAVIGATION_NOW,
+  });
+  const solidFloor = new Set(["14,54,-169", "14,54,-170", "14,54,-171"]);
+  const blockAt = (x: number, y: number, z: number) =>
+    solidFloor.has(`${x},${y},${z}`) ? "cobbled_deepslate" : "air";
+  const observations = [];
+  for (let x = 13; x <= 15; x += 1) {
+    for (let z = -173; z <= -168; z += 1) {
+      for (let y = 52; y <= 57; y += 1) {
+        observations.push(blockStateObservation({ x, y, z }, blockAt(x, y, z)));
+      }
+    }
+  }
+  await harness.observe(observations);
+
+  // Start at (14.5, 55, -168.5) targeting (14.5, 55, -170.5); segment 1 stops
+  // partial at the exact R81 bridge-edge stance (14.51, 55, -170.24), leaving
+  // 1 retained transition (-170 -> -171) above void at -172.
+  let clock = NAVIGATION_NOW + 1_000;
+  let walkCalls = 0;
+  let moveStepCalls = 0;
+  const walker = createFakeBody({
+    position: { x: 14.5, y: 55, z: -168.5 },
+    solid: (x, y, z) => blockAt(x, y, z) !== "air",
+  });
+  const nav = createMinecraftNavigation({
+    body: {
+      ...walker,
+      captureSnapshot(options) {
+        clock += 100;
+        const snap = walker.captureSnapshot(options);
+        const sampled = (options?.sampleCells ?? []).map((cell) => ({
+          ...blockStateObservation(cell, blockAt(cell.x, cell.y, cell.z)),
+          observedAt: clock,
+        }));
+        return {
+          ...snap,
+          capturedAt: clock,
+          observations: [...snap.observations, ...sampled],
+        };
+      },
+      actions: {
+        ...walker.actions,
+        walkWaypoints: async (req) => {
+          walkCalls += 1;
+          const base = await walker.actions.walkWaypoints(req);
+          if (walkCalls === 1) {
+            walker.setPosition({ x: 14.51, y: 55, z: -170.24 });
+            return {
+              ...base,
+              status: "partial",
+              stopReason: "time_limit",
+              summary: "walk_waypoints 1/2 reached; stop=time_limit",
+              waypointProgress: { reached: 1, total: req.waypoints.length },
+            };
+          }
+          const last = req.waypoints[req.waypoints.length - 1]!;
+          assert.equal(Math.floor(last.z), -171, `waypoint overshot bridge end into void: ${JSON.stringify(last)}`);
+          walker.setPosition({ ...last });
+          return {
+            ...base,
+            status: "completed",
+            stopReason: null,
+            summary: `walk_waypoints ${req.waypoints.length}/${req.waypoints.length} reached`,
+            waypointProgress: { reached: req.waypoints.length, total: req.waypoints.length },
+          };
+        },
+        moveStep: async (req) => {
+          moveStepCalls += 1;
+          const base = await walker.actions.moveStep(req);
+          if (req.direction === "N" && Math.floor(walker.position.z - req.distance) <= -172) {
+            return {
+              ...base,
+              status: "failed",
+              stopReason: "edge",
+              summary: "move_step N requested 1.00; observed 0.10; stop=edge; support(14,54,-172)=air",
+            };
+          }
+          return base;
+        },
+      },
+    },
+    spatial: harness.memory,
+    now: () => clock,
+  });
+
+  const res = await nav.travelTo({
+    delegationId: "inc-072-bridge-end",
+    target: { kind: "feet", position: { x: 14.5, y: 55, z: -170.5 } },
+    arrival: { kind: "near", radius: 0.1 },
+    allowedModes: ["walk"],
+  });
+  assert.equal(res.status, "ARRIVED", res.summary);
+  assert.equal(moveStepCalls, 0, `expected 0 moveStep overshoot calls, got ${moveStepCalls}`);
+  assert.ok(walkCalls >= 2, `expected re-anchored walkWaypoints on segment 2, got ${walkCalls}`);
+});
