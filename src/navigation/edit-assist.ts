@@ -386,6 +386,13 @@ export async function attemptAuthorizedLocalEdit(input: {
     if (span === 2) {
       clearance.push(...[1, 2, 3].map(dy => ({ x: (fx + tx) / 2, y: fy + dy, z: (fz + tz) / 2 })));
     }
+  } else if (
+    boundary.to.y > boundary.from.y + 1e-4 &&
+    boundary.to.y - boundary.from.y <= 0.6 + 1e-4 &&
+    boundary.evidenceCells?.some((cell) => cell.x === tx && cell.y === ty + 2 && cell.z === tz) &&
+    !clearance.some((cell) => cell.x === tx && cell.y === ty + 2 && cell.z === tz)
+  ) {
+    clearance.push({ x: tx, y: ty + 2, z: tz });
   }
   const inspected = body.readBlocks([toFloor, ...clearance]).facts;
   const observed = inspected.flatMap(fact =>

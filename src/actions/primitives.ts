@@ -1269,6 +1269,13 @@ export async function executeMoveStep(
                 ? ` (closed ${barrier.name} is 1.5 blocks tall and cannot be jumped over; interact to open or route around)`
                 : ` (${barrier.name} is ${(barrier.top - stanceY).toFixed(1)} blocks tall and cannot be jumped over from current height — route around, step from higher ground, or mine)`;
             }
+            if (
+              stopObstruction !== null &&
+              stopObstruction.problem === "blocked" &&
+              stopObstruction.bottom >= stanceY + PLAYER_HEIGHT - MOVEMENT_EPSILON
+            ) {
+              return ` (ceiling blocked at (${cellKey(stopObstruction.cell)})=${stopObstruction.name} during step-up — mine clearance or choose another direction)`;
+            }
             const aheadRead = readBlock(bot, stopFacts.ahead);
             const aheadSolid =
               aheadRead.status === "observed" && isSolid(aheadRead.block);
@@ -1531,6 +1538,65 @@ function maxStepDown(bot: MinecraftActionBotView, stance: Point3D, allowStepDown
   return MAX_STEP_HEIGHT;
 }
 
+/**
+ * Mirrors prismarine-physics's auto-step lift: before moving horizontally onto
+ * a small rise (<= 0.6m), the body lifts vertically by up to 0.6m (clamped by
+ * any solid ceiling directly above the departure footprint). A target-column
+ * ceiling intersecting that lifted box blocks auto-stepping even when the final
+ * landed stance would clear it (e.g. soul_sand 32.875 -> netherrack 33.00 with
+ * open departure headroom and a solid block at y=35).
+ */
+function autoStepCeilingObstruction(
+  bot: MinecraftActionBotView,
+  current: Point3D,
+  ahead: Point3D,
+  surfaceY: number
+): MovementObstruction | null {
+  const stepLift = 0.6;
+  const headTop = current.y + PLAYER_HEIGHT;
+  let departureCeilingY = Infinity;
+  for (
+    let x = Math.floor(current.x - PLAYER_HALF_WIDTH + MOVEMENT_EPSILON);
+    x <= Math.floor(current.x + PLAYER_HALF_WIDTH - MOVEMENT_EPSILON);
+    x += 1
+  ) {
+    for (
+      let z = Math.floor(current.z - PLAYER_HALF_WIDTH + MOVEMENT_EPSILON);
+      z <= Math.floor(current.z + PLAYER_HALF_WIDTH - MOVEMENT_EPSILON);
+      z += 1
+    ) {
+      for (let y = Math.floor(headTop); y <= Math.floor(headTop + stepLift); y += 1) {
+        const read = readBlock(bot, { x, y, z });
+        if (read.status !== "observed") continue;
+        const name = blockNameOf(read.block);
+        if (name === null) continue;
+        for (const [minX, minY, minZ, maxX, , maxZ] of movementShapes(read.block, name)) {
+          if (
+            current.x + PLAYER_HALF_WIDTH <= x + minX + MOVEMENT_EPSILON ||
+            current.x - PLAYER_HALF_WIDTH >= x + maxX - MOVEMENT_EPSILON ||
+            current.z + PLAYER_HALF_WIDTH <= z + minZ + MOVEMENT_EPSILON ||
+            current.z - PLAYER_HALF_WIDTH >= z + maxZ - MOVEMENT_EPSILON
+          ) {
+            continue;
+          }
+          const bottom = y + minY;
+          if (bottom >= headTop - MOVEMENT_EPSILON && bottom < departureCeilingY) {
+            departureCeilingY = bottom;
+          }
+        }
+      }
+    }
+  }
+  const liftedY = Math.min(current.y + stepLift, departureCeilingY - PLAYER_HEIGHT);
+  if (liftedY <= surfaceY + MOVEMENT_EPSILON) return null;
+  const ceilingHit = movementObstruction(bot, { ...current, y: liftedY }, { ...ahead, y: liftedY });
+  return ceilingHit !== null &&
+    ceilingHit.problem === "blocked" &&
+    ceilingHit.bottom >= surfaceY + PLAYER_HEIGHT - MOVEMENT_EPSILON
+    ? ceilingHit
+    : null;
+}
+
 function stepTerrain(
   bot: MinecraftActionBotView,
   current: Point3D,
@@ -1606,8 +1672,12 @@ function stepTerrain(
       }
     }
     const raisedObstruction = movementObstruction(bot, { ...current, y: surface.y }, { ...ahead, y: surface.y });
+    const autoStepCeiling =
+      raisedObstruction === null && grounded && !gapJump && rise <= AUTO_STEP_HEIGHT
+        ? autoStepCeilingObstruction(bot, current, ahead, surface.y)
+        : null;
     const apexY = current.y + VANILLA_JUMP_RISE;
-    const jumpObstruction = raisedObstruction ?? (gapJump
+    const jumpObstruction = raisedObstruction ?? autoStepCeiling ?? (gapJump
       ? movementObstruction(bot, { ...current, y: apexY }, { ...ahead, y: apexY })
       : null);
     return result(jumpObstruction?.problem ?? null, jumpObstruction, rise, gapJump || rise > AUTO_STEP_HEIGHT ? obstruction : null);

@@ -1239,3 +1239,146 @@ test("INC-065: move_step allows escaping already-occupied fire/magma_block onto 
   }
 });
 
+test("INC-069: recessed auto-step ceiling clearance matches prismarine-physics (+0.6m step lift)", async (t) => {
+  const soulSandShape = { boundingBox: "block" as const, shapes: [[0, 0, 0, 1, 0.875, 1]] as const };
+  const farmlandShape = { boundingBox: "block" as const, shapes: [[0, 0, 0, 1, 0.9375, 1]] as const };
+  const bottomSlabShape = { boundingBox: "block" as const, shapes: [[0, 0, 0, 1, 0.5, 1]] as const };
+  const airOpts = { boundingBox: "empty" as const, diggable: false };
+
+  const cases = [
+    {
+      label: "move_step soul_sand -> netherrack with (-7,35,-56)=netherrack reports ceiling blocker instead of 1-block step-up",
+      mode: "step" as const,
+      position: { x: -7.5, y: 32.875, z: -55.5 },
+      landingY: 33,
+      blocks: [
+        block("soul_sand", { x: -8, y: 32, z: -56 }, soulSandShape),
+        block("netherrack", { x: -7, y: 32, z: -56 }),
+        ...[33, 34, 35].map((y) => block("air", { x: -8, y, z: -56 }, airOpts)),
+        ...[33, 34].map((y) => block("air", { x: -7, y, z: -56 }, airOpts)),
+        block("netherrack", { x: -7, y: 35, z: -56 }),
+      ],
+      expectStatus: "failed" as const,
+      expectStopReason: "blocked" as string | null,
+      expectMatch: /ceiling blocked at \(-7,35,-56\)=netherrack/,
+      forbidMatch: /1-block step-up|one-block ascent/,
+    },
+    {
+      label: "walk_waypoints preflight rejects soul_sand -> netherrack with (-7,35,-56)=netherrack and names (-7,35,-56)",
+      mode: "waypoints" as const,
+      position: { x: -7.5, y: 32.875, z: -55.5 },
+      landingY: 33,
+      waypoint: { x: -6.5, y: 33, z: -55.5 },
+      blocks: [
+        block("soul_sand", { x: -8, y: 32, z: -56 }, soulSandShape),
+        block("netherrack", { x: -7, y: 32, z: -56 }),
+        ...[33, 34, 35].map((y) => block("air", { x: -8, y, z: -56 }, airOpts)),
+        ...[33, 34].map((y) => block("air", { x: -7, y, z: -56 }, airOpts)),
+        block("netherrack", { x: -7, y: 35, z: -56 }),
+      ],
+      expectStatus: "rejected" as const,
+      expectStopReason: "blocked" as string | null,
+      expectMatch: /obstructed by netherrack at \(-7,35,-56\)/,
+    },
+    {
+      label: "move_step farmland -> dirt with (1,67,0)=stone reports ceiling blocker at (1,67,0)",
+      mode: "step" as const,
+      position: { x: 0.5, y: 64.9375, z: 0.5 },
+      landingY: 65,
+      blocks: [
+        block("farmland", { x: 0, y: 64, z: 0 }, farmlandShape),
+        block("dirt", { x: 1, y: 64, z: 0 }),
+        ...[65, 66, 67].map((y) => block("air", { x: 0, y, z: 0 }, airOpts)),
+        ...[65, 66].map((y) => block("air", { x: 1, y, z: 0 }, airOpts)),
+        block("stone", { x: 1, y: 67, z: 0 }),
+      ],
+      expectStatus: "failed" as const,
+      expectStopReason: "blocked" as string | null,
+      expectMatch: /ceiling blocked at \(1,67,0\)=stone/,
+      forbidMatch: /1-block step-up|one-block ascent/,
+    },
+    {
+      label: "negative: 2-high corridor with both (-8,35,-56) and (-7,35,-56) solid clamps lift and completes",
+      mode: "step" as const,
+      position: { x: -7.5, y: 32.875, z: -55.5 },
+      landingY: 33,
+      blocks: [
+        block("soul_sand", { x: -8, y: 32, z: -56 }, soulSandShape),
+        block("netherrack", { x: -7, y: 32, z: -56 }),
+        ...[33, 34].map((y) => block("air", { x: -8, y, z: -56 }, airOpts)),
+        ...[33, 34].map((y) => block("air", { x: -7, y, z: -56 }, airOpts)),
+        block("netherrack", { x: -8, y: 35, z: -56 }),
+        block("netherrack", { x: -7, y: 35, z: -56 }),
+      ],
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "negative: open sky above (-7,35,-56)=air completes",
+      mode: "step" as const,
+      position: { x: -7.5, y: 32.875, z: -55.5 },
+      landingY: 33,
+      blocks: [
+        block("soul_sand", { x: -8, y: 32, z: -56 }, soulSandShape),
+        block("netherrack", { x: -7, y: 32, z: -56 }),
+        ...[33, 34, 35].map((y) => block("air", { x: -8, y, z: -56 }, airOpts)),
+        ...[33, 34, 35].map((y) => block("air", { x: -7, y, z: -56 }, airOpts)),
+      ],
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "negative: bottom stone_slab (64.5) -> stone (65.0) with (1,67,0)=stone completes (64.5+2.4=66.9 < 67)",
+      mode: "step" as const,
+      position: { x: 0.5, y: 64.5, z: 0.5 },
+      landingY: 65,
+      blocks: [
+        block("stone_slab", { x: 0, y: 64, z: 0 }, bottomSlabShape),
+        block("stone", { x: 1, y: 64, z: 0 }),
+        ...[65, 66, 67].map((y) => block("air", { x: 0, y, z: 0 }, airOpts)),
+        ...[65, 66].map((y) => block("air", { x: 1, y, z: 0 }, airOpts)),
+        block("stone", { x: 1, y: 67, z: 0 }),
+      ],
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.position,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const setPosition = bot.setPosition.bind(bot);
+      const crossX = Math.floor(row.position.x) + 1;
+      bot.setPosition = (x, y, z) => setPosition(x, x >= crossX ? row.landingY : y, z);
+      const result =
+        row.mode === "waypoints"
+          ? await adapter.actions.walkWaypoints({
+              waypoints: [row.waypoint!],
+              allowStepUp: true,
+              allowStepDown: true,
+              maxDurationMs: 1_500,
+            })
+          : await adapter.actions.moveStep({
+              direction: "E",
+              distance: 1,
+              allowStepUp: true,
+              maxDurationMs: 1_500,
+            });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      if ("expectMatch" in row && row.expectMatch !== undefined) {
+        assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
+      }
+      if ("forbidMatch" in row && row.forbidMatch !== undefined) {
+        assert.doesNotMatch(result.summary, row.forbidMatch, `${row.label}: ${result.summary}`);
+      }
+      await adapter.shutdown();
+    });
+  }
+});
+

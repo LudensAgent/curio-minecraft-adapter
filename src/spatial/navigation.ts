@@ -1281,6 +1281,14 @@ export async function searchRouteCandidate(
       readonly cell: MinecraftRouteVec3;
     } | null;
   } = { first: null };
+  const autoStepCeilingRejection: {
+    first: {
+      readonly block: string;
+      readonly from: MinecraftRouteVec3;
+      readonly to: MinecraftRouteVec3;
+      readonly cell: MinecraftRouteVec3;
+    } | null;
+  } = { first: null };
   let deepestReachable: MinecraftRouteVec3 | null = null;
   const recordReachableDepth = (pt: MinecraftRouteVec3): void => {
     if (pt.y >= bodyFeet.y - 0.5) return;
@@ -1333,6 +1341,7 @@ export async function searchRouteCandidate(
   let prefixTracker = createTimeBudgetPrefixTracker(prefixOptions);
   const bodyHalfWidth = Math.max(0, body.width) / 2;
   let policyCellReader = cachedCellReader(runtime.map, dim, new Map());
+  let policyNeighborRead = neighborRead(runtime, policyCellReader, (request.evidenceMode ?? "current") !== "current");
   const normalizeMicro = request.allowed === undefined || request.allowed.includes("walk");
   const allowed = request.allowed === undefined || !normalizeMicro
     ? request.allowed
@@ -1384,6 +1393,24 @@ export async function searchRouteCandidate(
                   ? "hazard_contact"
                   : "water_contact",
           };
+        }
+        const ceilingBlocker = autoStepCeilingBlocker(
+          edge.from,
+          edge.to,
+          bodyHalfWidth,
+          body.height,
+          policyCellReader,
+          policyNeighborRead,
+          request.rules.shapeProvider
+        );
+        if (ceilingBlocker !== null) {
+          autoStepCeilingRejection.first ??= {
+            block: ceilingBlocker.block,
+            from: edge.from ?? bodyFeet,
+            to: edge.to,
+            cell: ceilingBlocker.cell,
+          };
+          return { allow: false as const, reason: "auto_step_ceiling" };
         }
         recordReachableDepth(edge.to);
         const extraCost =
@@ -1486,9 +1513,11 @@ export async function searchRouteCandidate(
     descentRejected = false;
     ascentRejected = false;
     fluidRejection.first = null;
+    autoStepCeilingRejection.first = null;
     deepestReachable = null;
     lastValidPrefix = undefined;
     policyCellReader = cachedCellReader(runtime.map, dim, new Map());
+    policyNeighborRead = neighborRead(runtime, policyCellReader, (request.evidenceMode ?? "current") !== "current");
     const start = calibration?.to ?? bodyFeet;
     const surfaceMismatch = needsSurfaceArrival(start);
     const exactSurface = surfaceMismatch && (arrival.radius ?? 0) < 1;
@@ -2184,6 +2213,40 @@ export async function searchRouteCandidate(
       gatedPrefix = { ...gatedPrefix, knownBlockerAhead: fluidBoundary };
     }
   }
+  const rejectedAutoStepCeiling = autoStepCeilingRejection.first;
+  if (
+    gatedStatus !== "FOUND" &&
+    gatedStatus !== "CANCELLED" &&
+    gatedStatus !== "INVALIDATED" &&
+    !descentRejected &&
+    !ascentRejected &&
+    rejectedFluid === null &&
+    rejectedAutoStepCeiling !== null
+  ) {
+    const cell = rejectedAutoStepCeiling.cell;
+    const detail = `collision with ${rejectedAutoStepCeiling.block} at (${cell.x}, ${cell.y}, ${cell.z}) during auto-step ceiling clearance`;
+    if (gatedStatus === "NO_PATH_IN_MEMORY") {
+      gatedReason = detail;
+    }
+    const ceilingBoundary: RawRouteBoundary = {
+      from: rejectedAutoStepCeiling.from,
+      to: rejectedAutoStepCeiling.to,
+      status: "BLOCKED",
+      reason: detail,
+      evidenceCells: [cell],
+    };
+    gatedBoundaries.unshift(ceilingBoundary);
+    if (
+      gatedPrefix !== undefined &&
+      Math.hypot(
+        gatedPrefix.endpoint.x - rejectedAutoStepCeiling.from.x,
+        gatedPrefix.endpoint.y - rejectedAutoStepCeiling.from.y,
+        gatedPrefix.endpoint.z - rejectedAutoStepCeiling.from.z
+      ) < 0.05
+    ) {
+      gatedPrefix = { ...gatedPrefix, knownBlockerAhead: ceilingBoundary };
+    }
+  }
   const wasBudgetExhausted = gatedStatus === "BUDGET_EXHAUSTED";
   const candidateSequence =
     gatedStatus === "FOUND"
@@ -2640,6 +2703,88 @@ function disallowedFluidHazard(
   }
   if (blockHazard !== null) return blockHazard;
   return waterCell === null ? null : { kind: "water", block: "water", cell: waterCell };
+}
+
+/**
+ * Mirrors prismarine-physics's +0.6m auto-step lift when stepping up from a
+ * recessed/lower surface onto a higher surface (0 < dy <= 0.6). If the
+ * departure column lacks a low ceiling to clamp the lift, a target-column
+ * ceiling overlapping `[to.y + bodyHeight, liftedY + bodyHeight]` blocks the
+ * step even though the landed stance would clear it.
+ */
+function autoStepCeilingBlocker(
+  from: MinecraftRouteVec3 | undefined,
+  to: MinecraftRouteVec3,
+  halfWidth: number,
+  bodyHeight: number,
+  readCell: (x: number, y: number, z: number) => SpatialCellView,
+  readNeighbor: NeighborRead,
+  shapeProvider: MinecraftRouteSearchRequest["rules"]["shapeProvider"]
+): { readonly block: string; readonly cell: MinecraftRouteVec3 } | null {
+  const stepLift = 0.6;
+  if (from === undefined || to.y <= from.y + GATE_EPS || to.y - from.y > stepLift + GATE_EPS) {
+    return null;
+  }
+  const fromBounds = gateBodyAabb(from, halfWidth, bodyHeight);
+  const headTop = from.y + bodyHeight;
+  let departureCeilingY = Infinity;
+  for (let x = Math.floor(fromBounds.minX + GATE_EPS); x <= Math.floor(fromBounds.maxX - GATE_EPS); x += 1) {
+    for (let z = Math.floor(fromBounds.minZ + GATE_EPS); z <= Math.floor(fromBounds.maxZ - GATE_EPS); z += 1) {
+      for (let y = Math.floor(headTop); y <= Math.floor(headTop + stepLift); y += 1) {
+        const view = readCell(x, y, z);
+        if (!view.observed) continue;
+        const resolved = shapeProvider.resolve(view.evidence.observation.state, { x, y, z }, readNeighbor);
+        if (resolved.kind !== "shape") continue;
+        for (const box of resolved.shape.boxes) {
+          if (
+            fromBounds.maxX <= x + box.minX + GATE_EPS ||
+            fromBounds.minX >= x + box.maxX - GATE_EPS ||
+            fromBounds.maxZ <= z + box.minZ + GATE_EPS ||
+            fromBounds.minZ >= z + box.maxZ - GATE_EPS
+          ) {
+            continue;
+          }
+          const bottom = y + box.minY;
+          if (bottom >= headTop - GATE_EPS && bottom < departureCeilingY) {
+            departureCeilingY = bottom;
+          }
+        }
+      }
+    }
+  }
+  const liftedY = Math.min(from.y + stepLift, departureCeilingY - bodyHeight);
+  if (liftedY <= to.y + GATE_EPS) return null;
+  const landedTop = to.y + bodyHeight;
+  const liftedTop = liftedY + bodyHeight;
+  const toBounds = gateBodyAabb(to, halfWidth, bodyHeight);
+  for (let x = Math.floor(toBounds.minX + GATE_EPS); x <= Math.floor(toBounds.maxX - GATE_EPS); x += 1) {
+    for (let z = Math.floor(toBounds.minZ + GATE_EPS); z <= Math.floor(toBounds.maxZ - GATE_EPS); z += 1) {
+      for (let y = Math.floor(landedTop); y <= Math.floor(liftedTop - GATE_EPS); y += 1) {
+        const view = readCell(x, y, z);
+        if (!view.observed) continue;
+        const resolved = shapeProvider.resolve(view.evidence.observation.state, { x, y, z }, readNeighbor);
+        if (resolved.kind !== "shape") continue;
+        for (const box of resolved.shape.boxes) {
+          if (
+            toBounds.maxX <= x + box.minX + GATE_EPS ||
+            toBounds.minX >= x + box.maxX - GATE_EPS ||
+            toBounds.maxZ <= z + box.minZ + GATE_EPS ||
+            toBounds.minZ >= z + box.maxZ - GATE_EPS
+          ) {
+            continue;
+          }
+          const bottom = y + box.minY;
+          if (bottom >= landedTop - GATE_EPS && bottom < liftedTop - GATE_EPS) {
+            return {
+              block: view.evidence.observation.state.name.replace(/^minecraft:/, ""),
+              cell: Object.freeze({ x, y, z }),
+            };
+          }
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function gateUnionAabb(a: GateAabb, b: GateAabb): GateAabb {

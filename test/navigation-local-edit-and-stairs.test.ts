@@ -648,3 +648,122 @@ test("INC-060: coordinator clears reported safe 2-block drop obstruction when dr
     });
   }
 });
+
+test("INC-069: authorized local edit clears auto-step ceiling block at (tx,ty+2,tz) and refuses when unauthorized", async (t) => {
+  const startFeet = { x: -7.5, y: 32.875, z: -55.5 };
+  const targetCell = { x: -6, y: 33, z: -56 };
+  const ceilingCell = { x: -7, y: 35, z: -56 };
+  const cases = [
+    {
+      label: "authorized dig clears (-7,35,-56) netherrack and arrives across soul_sand -> netherrack",
+      editAuthorization: {
+        dig: true,
+        maxEdits: 4,
+        tool: { inventorySlot: 36, item: "diamond_pickaxe" },
+      },
+      wantStatus: "ARRIVED" as const,
+      wantEdits: 1,
+      wantCalls: ["mine:-7,35,-56"],
+    },
+    {
+      label: "negative autonomy: without editAuthorization reports NO_PATH with (-7, 35, -56) blocker and 0 edits",
+      editAuthorization: undefined,
+      wantStatus: "NO_PATH" as const,
+      wantEdits: 0,
+      wantCalls: [],
+      wantMatch: /collision with netherrack at \(-7, 35, -56\) during auto-step ceiling clearance/,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const harness = await createNavigationHarness();
+      t.after(() => harness.dispose());
+      let cleared = false;
+      const worldBlockAt = (x: number, y: number, z: number): string => {
+        if (y <= 31) return "netherrack";
+        if (y === 32) {
+          if (x === -8 && z === -56) return "soul_sand";
+          return "netherrack";
+        }
+        // Seal z=-57, z=-55 and x=-9 so the only route east is (-8,32.875,-56) -> (-7,33,-56)
+        if (z === -57 || z === -55 || x === -9) return "netherrack";
+        if (x === ceilingCell.x && y === ceilingCell.y && z === ceilingCell.z) {
+          return cleared ? "air" : "netherrack";
+        }
+        return "air";
+      };
+      const observations = [];
+      for (let x = -9; x <= -5; x += 1) {
+        for (let z = -57; z <= -55; z += 1) {
+          for (let y = 31; y <= 36; y += 1) {
+            observations.push(blockStateObservation({ x, y, z }, worldBlockAt(x, y, z)));
+          }
+        }
+      }
+      await harness.observe(observations);
+      let clock = NAVIGATION_NOW + 1_000;
+      const live = createCapabilityBody({
+        position: startFeet,
+        slots: [{ slot: 36, name: "diamond_pickaxe", count: 1 }],
+        blockAt: worldBlockAt,
+      });
+      const walker = createFakeBody({
+        position: startFeet,
+        solid: (x, y, z) => worldBlockAt(x, y, z) !== "air",
+      });
+      const origMine = live.actions.mineCell;
+      const nav = createMinecraftNavigation({
+        body: {
+          ...walker,
+          captureSnapshot(options) {
+            clock += 100;
+            const snapshot = walker.captureSnapshot(options);
+            const liveSnap = live.captureSnapshot(options);
+            const inventory = liveSnap.observations.filter(
+              (fact) => fact.key.startsWith("inventory.") || fact.key === "self.held_item"
+            );
+            const sampled = (options?.sampleCells ?? []).map((cell) => ({
+              ...blockStateObservation(cell, worldBlockAt(cell.x, cell.y, cell.z)),
+              observedAt: clock,
+            }));
+            return {
+              ...snapshot,
+              capturedAt: clock,
+              observations: [...snapshot.observations, ...inventory, ...sampled],
+            };
+          },
+          readBlocks: live.readBlocks,
+          actions: {
+            ...walker.actions,
+            mineCell: async (req: MinecraftMineCellActionRequest) => {
+              const receipt = await origMine(req);
+              if (receipt.status === "completed") cleared = true;
+              return receipt;
+            },
+          },
+        },
+        spatial: harness.memory,
+        now: () => clock,
+      });
+      const res = await nav.travelTo({
+        delegationId: `inc-069-${row.wantStatus}`,
+        target: { kind: "cell", position: targetCell },
+        arrival: { kind: "exact" },
+        allowedModes: ["walk", "step", "drop"],
+        ...(row.editAuthorization === undefined ? {} : { editAuthorization: row.editAuthorization }),
+        budget: { maxSearchRuns: 4 },
+      });
+      assert.equal(res.status, row.wantStatus, res.summary);
+      if (row.wantEdits > 0) {
+        assert.match(res.summary, new RegExp(`edits=${row.wantEdits}`), res.summary);
+      } else {
+        assert.doesNotMatch(res.summary, /edits=/, res.summary);
+      }
+      if ("wantMatch" in row && row.wantMatch !== undefined) {
+        assert.match(res.summary, row.wantMatch, res.summary);
+      }
+      assert.deepEqual(live.calls, [...row.wantCalls]);
+    });
+  }
+});

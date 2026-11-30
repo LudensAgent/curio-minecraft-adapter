@@ -712,3 +712,84 @@ test("INC-068: recessed-surface start with cell near arrival does not false-hit 
     });
   }
 });
+
+test("INC-069: A* land planner enforces recessed auto-step ceiling clearance without false positives", async (t) => {
+  // Build a narrow 1-wide corridor at z=0 with optional detour lane at z=1.
+  const corridorWalls = (withDetour: boolean) => [
+    ...[-1, 0, 1, 2].flatMap((x) => [33, 34, 35].map((y) => blockStateObservation(point(x, y, -1), "netherrack"))),
+    ...(withDetour
+      ? [-1, 0, 1, 2].flatMap((x) => [33, 34, 35].map((y) => blockStateObservation(point(x, y, 2), "netherrack")))
+      : [-1, 0, 1, 2].flatMap((x) => [33, 34, 35].map((y) => blockStateObservation(point(x, y, 1), "netherrack")))),
+    ...[33, 34, 35].map((y) => blockStateObservation(point(-1, y, 0), "netherrack")),
+    ...(withDetour ? [33, 34, 35].map((y) => blockStateObservation(point(-1, y, 1), "netherrack")) : []),
+  ];
+
+  const cases = [
+    {
+      label: "soul_sand -> netherrack with (1,35,0)=netherrack and open z=1 detour routes around the ceiling trap",
+      blocks: [
+        ...corridorWalls(true),
+        blockStateObservation(point(0, 32, 0), "soul_sand"),
+        blockStateObservation(point(1, 35, 0), "netherrack"),
+      ],
+      expectStatus: "ARRIVED" as const,
+      expectDetourZ1: true,
+    },
+    {
+      label: "soul_sand -> netherrack walled corridor with (1,35,0)=netherrack reports exact ceiling blocker without editAuthorization",
+      blocks: [
+        ...corridorWalls(false),
+        blockStateObservation(point(0, 32, 0), "soul_sand"),
+        blockStateObservation(point(1, 35, 0), "netherrack"),
+      ],
+      expectStatus: "NO_PATH" as const,
+      expectMatch: /collision with netherrack at \(1, 35, 0\) during auto-step ceiling clearance/,
+    },
+    {
+      label: "negative: 2-high corridor with both (0,35,0) and (1,35,0) solid clamps step lift and arrives directly",
+      blocks: [
+        ...corridorWalls(false),
+        blockStateObservation(point(0, 32, 0), "soul_sand"),
+        blockStateObservation(point(0, 35, 0), "netherrack"),
+        blockStateObservation(point(1, 35, 0), "netherrack"),
+      ],
+      expectStatus: "ARRIVED" as const,
+      expectDetourZ1: false,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const { navigation, harness } = await terrain(t, point(0.5, 32.875, 0.5), [...row.blocks], {
+        minX: -1, maxX: 3, minZ: -1, maxZ: 2, floorY: 32,
+      });
+      if ("expectDetourZ1" in row) {
+        const route = await harness.memory.searchRouteCandidate({
+          dim: NAVIGATION_DIM,
+          body: { ...NAVIGATION_BODY, feet: point(0.5, 32.875, 0.5) },
+          target: point(2.5, 33, 0.5),
+          arrival: { kind: "exact" },
+          allowed: ["walk", "step", "drop"],
+          rules: harness.rules,
+        });
+        assert.equal(route.status, "FOUND", route.reason);
+        const crossedZ1 = route.points.some((pt) => Math.floor(pt.z) === 1);
+        assert.equal(
+          crossedZ1,
+          row.expectDetourZ1,
+          `expected crossedZ1=${String(row.expectDetourZ1)}, got points=${JSON.stringify(route.points)}`
+        );
+      }
+      const result = await navigation.travelTo({
+        delegationId: `inc-069-${row.label.slice(0, 16)}`,
+        target: { kind: "cell", position: point(2, 33, 0) },
+        arrival: { kind: "exact" },
+        allowedModes: ["walk", "step", "drop"],
+      });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      if ("expectMatch" in row && row.expectMatch !== undefined) {
+        assert.match(result.summary, row.expectMatch, result.summary);
+      }
+    });
+  }
+});
