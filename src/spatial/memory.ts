@@ -53,6 +53,14 @@ import type {
   SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial/contracts";
 import { countAnchorLabels, type MinecraftSpatialAnchorCount } from "./anchor-counts.ts";
+import {
+  expandSpatialAnchorTokens,
+  isContainerAnchorBlock,
+  isPlaceFixtureBlock,
+  isResourceAnchorBlock,
+  matchesSpatialShaftQuery,
+  STATION_BLOCKS,
+} from "./semantics.ts";
 
 export type {
   SpatialAnchorFact,
@@ -60,9 +68,15 @@ export type {
   SpatialAnchorSearchResult,
 } from "@ludens/cognitive-resources/spatial/contracts";
 
+export interface MinecraftSpatialAnchorSearchQuery extends SpatialAnchorSearchQuery {
+  readonly category?: "all" | "station" | "container" | "resource" | "place";
+  readonly maxDistance?: number;
+}
+
 export interface MinecraftSpatialAnchorSearchResult extends SpatialAnchorSearchResult {
   readonly totalMatched?: number;
   readonly labelCounts?: readonly MinecraftSpatialAnchorCount[];
+  readonly preFiltered?: boolean;
 }
 
 export interface MinecraftSpatialMemorySummary {
@@ -89,6 +103,7 @@ import {
 } from "./footprints.ts";
 import {
   actionEnvelopeProblem,
+  blockStateOfSample,
   containerEnvelopeProblem,
   mapActionResult,
   mapContainerFact,
@@ -156,9 +171,6 @@ const MAX_PENDING_INGESTIONS = 16;
 const MAX_CHANGE_QUEUE = 256;
 const MAX_CHANGE_BATCH_ITEMS = SPATIAL_FACTS_LIMITS.maxChangeBatchItems;
 const CONTRACT_VERSION = "0.2.0";
-
-const SHAFT_ANCHOR_WORDS = /^(?:shaft|entry|mouth|collar|deepest|mine|mining|tunnel|corridor|stairs|staircase|waypoint|underground|place)$/;
-const SHAFT_ANCHOR_CJK = /矿道|竖井|井口|入口|矿井|下矿|最深|深层|走廊|阶梯|通道/u;
 
 const EMPTY_DIAGNOSTICS: ResourceDiagnostics = Object.freeze({
   completeness: "complete",
@@ -229,7 +241,7 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   ): { readonly recorded: boolean; readonly reason: string | null };
   /** Cross-distance lookup of remembered stations, places, containers, and resources. */
   searchAnchors(
-    query: SpatialAnchorSearchQuery,
+    query: MinecraftSpatialAnchorSearchQuery,
     context: SpatialFactsContext
   ): Promise<MinecraftSpatialAnchorSearchResult>;
 }
@@ -361,56 +373,6 @@ function clampi(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-const STATION_BLOCKS: ReadonlySet<string> = new Set([
-  "crafting_table",
-  "furnace",
-  "blast_furnace",
-  "smoker",
-  "anvil",
-  "chipped_anvil",
-  "damaged_anvil",
-  "enchanting_table",
-  "brewing_stand",
-  "smithing_table",
-  "stonecutter",
-  "grindstone",
-  "loom",
-  "cartography_table",
-  "nether_portal",
-  "end_portal",
-]);
-
-const CONTAINER_BLOCKS: ReadonlySet<string> = new Set([
-  "chest",
-  "trapped_chest",
-  "barrel",
-  "furnace",
-  "blast_furnace",
-  "smoker",
-  "hopper",
-  "dropper",
-  "dispenser",
-  "ender_chest",
-]);
-
-function isResourceAnchorBlock(name: string): boolean {
-  return (
-    name.endsWith("_ore") ||
-    name.endsWith("_log") ||
-    name.endsWith("_stem") ||
-    name === "ancient_debris" ||
-    name === "obsidian"
-  );
-}
-
-function isContainerAnchorBlock(name: string): boolean {
-  return CONTAINER_BLOCKS.has(name) || name.endsWith("shulker_box");
-}
-
-function isPlaceFixtureBlock(name: string): boolean {
-  return name.endsWith("_bed") || name === "respawn_anchor";
-}
-
 function coordinateKey({ x, y, z }: MinecraftBlockPosition): string {
   return `${x},${y},${z}`;
 }
@@ -435,9 +397,10 @@ function anchorSearchResult(
     diagnostics: EMPTY_DIAGNOSTICS,
     totalMatched,
     labelCounts: Object.freeze(labelCounts.map((entry) => Object.freeze(entry))),
+    preFiltered: true,
   };
   // Older L5 bridges reject enumerable keys outside their frozen contract.
-  for (const key of ["totalMatched", "labelCounts"] as const) {
+  for (const key of ["totalMatched", "labelCounts", "preFiltered"] as const) {
     if (!SPATIAL_ANCHOR_SEARCH_RESULT_KEYS.some((supported: string) => supported === key)) {
       Object.defineProperty(result, key, { enumerable: false });
     }
@@ -535,18 +498,6 @@ function collapseBedPlaces(places: Iterable<PlaceFact>, sessionId: string) {
     if (partner !== undefined) merge(bed, partner);
   }
   return projected.filter(({ place }) => !hidden.has(place.id));
-}
-
-function anchorTokens(rawQuery: string | undefined): readonly string[] {
-  if (rawQuery === undefined) return [];
-  return [
-    ...new Set(
-      rawQuery
-        .toLowerCase()
-        .split(/[^\p{L}\p{N}_]+/u)
-        .filter((token) => token.length >= 2)
-    ),
-  ];
 }
 
 function readLimits(limits: SpatialReadLimits): SpatialReadLimits {
@@ -735,7 +686,7 @@ export function createMinecraftSpatialMemory(
   function assertContextMatches(
     scope: SpatialScope,
     context: SpatialFactsContext
-  ): void {
+  ): SpatialSession {
     if (lifecycle !== "open" || session === null) {
       throw new DomainProviderError(
         "provider_unavailable",
@@ -758,6 +709,7 @@ export function createMinecraftSpatialMemory(
         "spatial call context does not match the query scope"
       );
     }
+    return session;
   }
 
   function clearSubscriptions(): void {
@@ -1516,19 +1468,21 @@ export function createMinecraftSpatialMemory(
 
   function syncSemanticAnchors(
     active: SpatialSession,
-    observations: readonly Observation[]
+    observations: readonly Observation[],
+    sensorContacts?: ReadonlySet<Observation>
   ): void {
     for (const obs of observations) {
       const rawName = obs.state.name.replace(/^minecraft:/, "");
       const cellKey = `${obs.dim}:${coordinateKey(obs.pos)}`;
-      const provenance = { source: obs.source, sessionId: obs.sessionId };
+      const source = sensorContacts?.has(obs) ? "local_rescan" : obs.source;
+      const provenance = { source, sessionId: obs.sessionId };
       // Strict zero-x-ray boundary: only DDA-verified vision observations and
       // direct agent actions may create or refresh semantic anchors. Navigation
       // cube samples (`local_rescan`) read behind solid walls for collision
       // planning and must NEVER index unseen ores, places, or containers;
       // they may only revoke already-tracked anchors when a cell changes.
       const mayIndexAnchor =
-        obs.source === "vision" || obs.source === "agent_action";
+        source === "vision" || source === "agent_action";
       const isStation = STATION_BLOCKS.has(rawName);
       const isPlaceFixture = isPlaceFixtureBlock(rawName);
       const isResource = isResourceAnchorBlock(rawName);
@@ -1704,7 +1658,8 @@ export function createMinecraftSpatialMemory(
   async function applyObservations(
     observations: readonly Observation[],
     gaps: readonly ObservationGap[],
-    rejections: RejectionCollector
+    rejections: RejectionCollector,
+    sensorContacts?: ReadonlySet<Observation>
   ): Promise<{ change: ChangeReport | null; accepted: number }> {
     const active = session;
     if (active === null) return { change: null, accepted: 0 };
@@ -1721,7 +1676,7 @@ export function createMinecraftSpatialMemory(
         if (accepted.length === 0) return { change: null, accepted: 0 };
         try {
           const result = await observeBatchWithEviction(active, preserveVisibleSource(active, accepted), gaps);
-          syncSemanticAnchors(active, accepted);
+          syncSemanticAnchors(active, accepted, sensorContacts);
           return { change: result, accepted: accepted.length };
         } catch (error) {
           rejections.add("backend_rejected", String(error));
@@ -1731,7 +1686,7 @@ export function createMinecraftSpatialMemory(
       const preserved = preserveVisibleSource(active, observations);
       try {
         const result = await observeBatchWithEviction(active, preserved, gaps);
-        syncSemanticAnchors(active, observations);
+        syncSemanticAnchors(active, observations, sensorContacts);
         return { change: result, accepted: preserved.length };
       } catch (error) {
         rejections.add("backend_rejected", String(error));
@@ -1773,10 +1728,32 @@ export function createMinecraftSpatialMemory(
         );
       }
       const superseded = countSuperseded(mapped.observations);
+      // The voxel mapper treats body contact as visible material evidence.
+      // Only an independent view of the same block may index that contact.
+      const contactSamples = snapshot.observations.flatMap((sample) =>
+        sample.origin === "local_sensor" && sample.subject.kind === "block" &&
+        sample.status === "observed" &&
+        (sample.key === "world.support_block" || sample.key === "world.body_cell_block")
+          ? [{ cell: coordinateKey(sample.subject.position), observedAt: sample.observedAt }]
+          : []
+      );
+      const sensorContacts = new Set(mapped.observations.filter((obs) =>
+        obs.source === "vision" &&
+        contactSamples.some(({ cell, observedAt }) =>
+          cell === coordinateKey(obs.pos) && observedAt === obs.observedAt
+        ) &&
+        !snapshot.observations.some((sample) =>
+          sample.origin === "current_view" && sample.subject.kind === "block" &&
+          sample.status === "observed" && sample.observedAt === obs.observedAt &&
+          coordinateKey(sample.subject.position) === coordinateKey(obs.pos) &&
+          blockStateOfSample(sample, obs.pos)?.state.name === obs.state.name
+        )
+      ));
       const applied = await applyObservations(
         mapped.observations,
         mapped.gaps,
-        rejections
+        rejections,
+        sensorContacts
       );
       return ingestReport(
         mapped.observations.length + mapped.gaps.length,
@@ -2906,125 +2883,114 @@ export function createMinecraftSpatialMemory(
     },
 
     async searchAnchors(
-      query: SpatialAnchorSearchQuery,
+      query: MinecraftSpatialAnchorSearchQuery,
       context: SpatialFactsContext
     ): Promise<MinecraftSpatialAnchorSearchResult> {
-      assertContextMatches(query.scope, context);
+      const activeSession = assertContextMatches(query.scope, context);
       context.signal?.throwIfAborted();
-      if (lifecycle !== "open" || session === null) {
+      const trimmedQuery = query.query?.trim();
+      const hasQueryFilter = trimmedQuery !== undefined && trimmedQuery.length > 0;
+      const tokens = expandSpatialAnchorTokens(trimmedQuery);
+      if (hasQueryFilter && tokens.length === 0) {
         return anchorSearchResult([], 0, []);
       }
-      const activeSession = session;
       const dim = query.scope.spaceId;
       const limit = clampi(query.limit ?? 24, 1, 64);
-      const tokens = anchorTokens(query.query);
       const center =
         query.center !== undefined && query.center.length >= 3
           ? query.center
           : undefined;
-      const distSqTo = (x: number, y: number, z: number): number => {
-        if (center === undefined) return 0;
-        const dx = x - center[0]!;
-        const dy = y - center[1]!;
-        const dz = z - center[2]!;
-        return dx * dx + dy * dy + dz * dz;
-      };
+      const { category: categoryFilter, maxDistance: requestedMaxDistance } = query;
+      const maxDistance =
+        center !== undefined && requestedMaxDistance !== undefined &&
+        Number.isFinite(requestedMaxDistance) && requestedMaxDistance > 0
+          ? requestedMaxDistance
+          : undefined;
+      const matchesCategory = (category: SpatialAnchorFact["category"]) =>
+        categoryFilter === undefined || categoryFilter === "all" || categoryFilter === category;
       const matchesTokens = (label: string, category: string, origin: SpatialAnchorOrigin): boolean => {
-        if (tokens.length === 0) return true;
+        if (!hasQueryFilter) return true;
         const originWords = origin === "self_placed" ? "self_placed self placed" : "observed";
         const haystack = `${label} ${category} ${originWords}`.toLowerCase();
         return tokens.some((token) => haystack.includes(token));
       };
-      const collectCandidates = (filterByTokens: boolean) => {
-        const list: Array<{
-          readonly fact: SpatialAnchorFact;
-          readonly distSq: number;
-          readonly priority: number;
-        }> = [];
-        const containerPosKeys = new Set<string>();
-        for (const container of factPages((after) => activeSession.facts.containers({
-          dim,
-          after,
-          includeGone: false,
-          limit: 500,
-        }))) {
-          const label = containerBlockName(container) ?? "container";
-          const origin = container.hostData?.placedByAgent === true ? "self_placed" : "observed";
-          containerPosKeys.add(`${container.pos.x},${container.pos.y},${container.pos.z}`);
-          if (filterByTokens && !matchesTokens(`${label} ${container.externalRef}`, "container", origin)) {
-            continue;
-          }
-          list.push({
-            fact: Object.freeze({
-              id: container.id,
-              category: "container" as const,
-              label,
-              coordinates: Object.freeze([
-                container.pos.x,
-                container.pos.y,
-                container.pos.z,
-              ]),
-              observedAt: container.observedAt,
-              stale: container.source.sessionId !== sessionId,
-              origin,
-            }),
-            distSq: distSqTo(container.pos.x, container.pos.y, container.pos.z),
-            priority: 0,
-          });
+      const candidates: Array<{ readonly fact: SpatialAnchorFact; readonly distSq: number }> = [];
+      const addCandidate = (fact: SpatialAnchorFact & { readonly coordinates: readonly [number, number, number] }): void => {
+        const [x, y, z] = fact.coordinates;
+        const distSq = center === undefined
+          ? 0
+          : (x + 0.5 - center[0]!) ** 2 + (y + 0.5 - center[1]!) ** 2 + (z + 0.5 - center[2]!) ** 2;
+        if (maxDistance === undefined || Math.round(Math.sqrt(distSq) * 10) / 10 <= maxDistance) {
+          candidates.push({ fact: Object.freeze(fact), distSq });
         }
-        for (const { place, observedAt, stale, placedByAgent } of readPlaceAnchors(activeSession, dim)) {
-          if (place.location.kind !== "exact") continue;
-          const { x, y, z } = place.location.pos;
-          const category = place.kind === "station" ? "station" : "place";
-          if (containerPosKeys.has(`${x},${y},${z}`) && STATION_BLOCKS.has(place.label) && isContainerAnchorBlock(place.label)) {
-            // Already surfaced as a container anchor (e.g. furnace); avoid duplicate row.
-            continue;
-          }
-          const origin = placedByAgent ? "self_placed" : "observed";
-          if (filterByTokens && !matchesTokens(place.label, `${category} ${place.kind}`, origin)) continue;
-          list.push({
-            fact: Object.freeze({
-              id: place.id,
-              category,
-              label: place.label,
-              coordinates: Object.freeze([x, y, z]),
-              observedAt,
-              stale,
-              origin,
-            }),
-            distSq: distSqTo(x, y, z),
-            priority: 0,
-          });
+      };
+      const containerPosKeys = new Set<string>();
+      for (const container of factPages((after) => activeSession.facts.containers({
+        dim,
+        after,
+        includeGone: false,
+        limit: 500,
+      }))) {
+        const { x, y, z } = container.pos;
+        containerPosKeys.add(coordinateKey(container.pos));
+        if (!matchesCategory("container")) continue;
+        const label = containerBlockName(container) ?? "container";
+        const origin = container.hostData?.placedByAgent === true ? "self_placed" : "observed";
+        if (!matchesTokens(`${label} ${container.externalRef}`, "container", origin)) continue;
+        addCandidate({
+          id: container.id,
+          category: "container",
+          label,
+          coordinates: Object.freeze([x, y, z]),
+          observedAt: container.observedAt,
+          stale: container.source.sessionId !== sessionId,
+          origin,
+        });
+      }
+      for (const { place, observedAt, stale, placedByAgent } of readPlaceAnchors(activeSession, dim)) {
+        if (place.location.kind !== "exact") continue;
+        const category = place.kind === "station" ? "station" : "place";
+        if (!matchesCategory(category)) continue;
+        const { x, y, z } = place.location.pos;
+        if (containerPosKeys.has(coordinateKey(place.location.pos)) &&
+            STATION_BLOCKS.has(place.label) && isContainerAnchorBlock(place.label)) {
+          // Already surfaced as a container anchor (e.g. furnace).
+          continue;
         }
+        const origin = placedByAgent ? "self_placed" : "observed";
+        if (!matchesTokens(place.label, `${category} ${place.kind}`, origin)) continue;
+        addCandidate({
+          id: place.id,
+          category,
+          label: place.label,
+          coordinates: Object.freeze([x, y, z]),
+          observedAt,
+          stale,
+          origin,
+        });
+      }
+      if (matchesCategory("resource")) {
         for (const resource of factPages((after) => activeSession.facts.resources({
           dim,
           after,
           includeGone: false,
           limit: 500,
         }))) {
-          if (filterByTokens && !matchesTokens(resource.label, "resource", "observed")) continue;
+          if (!matchesTokens(resource.label, "resource", "observed")) continue;
           const { x, y, z } = resource.sourceCell;
-          list.push({
-            fact: Object.freeze({
-              id: resource.id,
-              category: "resource" as const,
-              label: resource.label,
-              coordinates: Object.freeze([x, y, z]),
-              observedAt: resource.observedAt,
-              stale: resource.source.sessionId !== sessionId,
-              origin: "observed",
-            }),
-            distSq: distSqTo(x, y, z),
-            priority: 1,
+          addCandidate({
+            id: resource.id,
+            category: "resource",
+            label: resource.label,
+            coordinates: Object.freeze([x, y, z]),
+            observedAt: resource.observedAt,
+            stale: resource.source.sessionId !== sessionId,
+            origin: "observed",
           });
         }
-        return list;
-      };
-      const candidates = collectCandidates(true);
-      const matchesShaft = tokens.length === 0 || tokens.some((token) =>
-        token.split("_").some((word) => SHAFT_ANCHOR_WORDS.test(word)) || SHAFT_ANCHOR_CJK.test(token)
-      );
-      if (matchesShaft && config.readFootprints !== undefined) {
+      }
+      if (config.readFootprints !== undefined && matchesCategory("place") &&
+          (!hasQueryFilter || matchesSpatialShaftQuery(trimmedQuery))) {
         const shaftProximity =
           center === undefined
             ? undefined
@@ -3052,18 +3018,14 @@ export function createMinecraftSpatialMemory(
             note: string,
             suffix = ""
           ) => {
-            candidates.push({
-              fact: Object.freeze({
-                id: `footprint:shaft_${kind}:${dim}${suffix}`,
-                category: "place",
-                label: `visited_shaft_${kind}`,
-                coordinates: Object.freeze([x, y, z]),
-                observedAt: shaftDeepest.visitedAt,
-                stale: shaftDeepest.stale,
-                note,
-              }),
-              distSq: distSqTo(x, y, z),
-              priority: 0,
+            addCandidate({
+              id: `footprint:shaft_${kind}:${dim}${suffix}`,
+              category: "place",
+              label: `visited_shaft_${kind}`,
+              coordinates: Object.freeze([x, y, z]),
+              observedAt: shaftDeepest.visitedAt,
+              stale: shaftDeepest.stale,
+              note,
             });
           };
           const via = waypoints.length === 0
@@ -3077,11 +3039,11 @@ export function createMinecraftSpatialMemory(
         }
       }
       candidates.sort((left, right) => {
-        if (left.fact.stale !== right.fact.stale) {
-          return left.fact.stale ? 1 : -1;
-        }
         if (left.distSq !== right.distSq) {
           return left.distSq - right.distSq;
+        }
+        if (left.fact.stale !== right.fact.stale) {
+          return left.fact.stale ? 1 : -1;
         }
         return right.fact.observedAt - left.fact.observedAt;
       });

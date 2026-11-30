@@ -1,0 +1,248 @@
+export const STATION_BLOCKS: ReadonlySet<string> = new Set([
+  "crafting_table",
+  "furnace",
+  "blast_furnace",
+  "smoker",
+  "anvil",
+  "chipped_anvil",
+  "damaged_anvil",
+  "enchanting_table",
+  "brewing_stand",
+  "smithing_table",
+  "stonecutter",
+  "grindstone",
+  "loom",
+  "cartography_table",
+  "nether_portal",
+  "end_portal",
+  "bell",
+  "lectern",
+  "composter",
+  "fletching_table",
+  "cauldron",
+  "water_cauldron",
+  "lava_cauldron",
+  "powder_snow_cauldron",
+  "beacon",
+  "lodestone",
+]);
+
+export const CONTAINER_BLOCKS: ReadonlySet<string> = new Set([
+  "chest",
+  "trapped_chest",
+  "barrel",
+  "furnace",
+  "blast_furnace",
+  "smoker",
+  "hopper",
+  "dropper",
+  "dispenser",
+  "ender_chest",
+]);
+
+const RESOURCE_ANCHOR_BLOCKS: ReadonlySet<string> = new Set([
+  "ancient_debris",
+  "obsidian",
+  // Plants and crops.
+  "sugar_cane",
+  "cactus",
+  "bamboo",
+  "bamboo_block",
+  "kelp",
+  "kelp_plant",
+  "sweet_berry_bush",
+  "nether_wart",
+  "cocoa",
+  "pumpkin",
+  "carved_pumpkin",
+  "melon",
+  "hay_block",
+  "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
+  "chorus_plant",
+  "chorus_flower",
+  // Natural deposits and structure blocks.
+  "clay",
+  "glowstone",
+  "shroomlight",
+  "soul_sand",
+  "soul_soil",
+  "magma_block",
+  "crying_obsidian",
+  "gilded_blackstone",
+  "nether_bricks",
+  "red_nether_bricks",
+  "cracked_nether_bricks",
+  "chiseled_nether_bricks",
+  "nether_brick_fence",
+  "nether_brick_stairs",
+  "spawner",
+  "amethyst_cluster",
+  "budding_amethyst",
+  "pointed_dripstone",
+  "dripstone_block",
+  "sponge",
+  "wet_sponge",
+  "moss_block",
+  "prismarine",
+  "prismarine_bricks",
+  "dark_prismarine",
+  "sea_lantern",
+  "end_stone_bricks",
+  "purpur_block",
+  // Mineral and storage blocks.
+  "gold_block",
+  "iron_block",
+  "diamond_block",
+  "emerald_block",
+  "lapis_block",
+  "redstone_block",
+  "coal_block",
+  "raw_iron_block",
+  "raw_gold_block",
+  "raw_copper_block",
+  "bone_block",
+]);
+
+export function isResourceAnchorBlock(name: string): boolean {
+  return name.endsWith("_ore") || name.endsWith("_log") || name.endsWith("_stem") ||
+    RESOURCE_ANCHOR_BLOCKS.has(name);
+}
+
+export function isContainerAnchorBlock(name: string): boolean {
+  return CONTAINER_BLOCKS.has(name) || name.endsWith("shulker_box");
+}
+
+export function isPlaceFixtureBlock(name: string): boolean {
+  return name.endsWith("_bed") || name === "respawn_anchor";
+}
+
+const CROPS = ["wheat", "carrots", "potatoes", "beetroots", "melon", "pumpkin", "hay_block", "sugar_cane"];
+const FORTRESS = [
+  "nether_bricks", "red_nether_bricks", "cracked_nether_bricks", "chiseled_nether_bricks",
+  "nether_brick_fence", "nether_brick_stairs", "spawner", "nether_wart",
+];
+const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["reeds", ["sugar_cane"]],
+  ["crops", CROPS],
+  ["fortress", FORTRESS],
+]);
+
+const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
+  [/铁矿/u, ["iron_ore"]],
+  [/煤矿/u, ["coal_ore"]],
+  [/铜矿/u, ["copper_ore"]],
+  [/金矿/u, ["gold_ore"]],
+  [/钻石/u, ["diamond_ore", "diamond_block"]],
+  [/青金石/u, ["lapis_ore", "lapis_block"]],
+  [/红石/u, ["redstone_ore", "redstone_block"]],
+  [/绿宝石/u, ["emerald_ore", "emerald_block"]],
+  [/石英/u, ["nether_quartz_ore"]],
+  [/远古残骸/u, ["ancient_debris"]],
+  [/哭泣的黑曜石/u, ["crying_obsidian"]],
+  [/黑曜石/u, ["obsidian"]],
+  [/金块/u, ["gold_block"]],
+  [/铁块/u, ["iron_block"]],
+  [/煤炭块/u, ["coal_block"]],
+  [/粗铁块/u, ["raw_iron_block"]],
+  [/粗金块/u, ["raw_gold_block"]],
+  [/粗铜块/u, ["raw_copper_block"]],
+  [/骨块/u, ["bone_block"]],
+  [/矿石|矿脉|矿点/u, ["ore"]],
+  [/原木|木头|树木/u, ["log"]],
+  [/橡木/u, ["oak_log"]],
+  [/桦木|白桦/u, ["birch_log"]],
+  [/云杉/u, ["spruce_log"]],
+  [/丛林木/u, ["jungle_log"]],
+  [/金合欢/u, ["acacia_log"]],
+  [/深色橡木/u, ["dark_oak_log"]],
+  [/樱花木/u, ["cherry_log"]],
+  [/红树/u, ["mangrove_log"]],
+  [/绯红菌柄/u, ["crimson_stem"]],
+  [/诡异菌柄/u, ["warped_stem"]],
+  [/甘蔗/u, ["sugar_cane"]],
+  [/竹子/u, ["bamboo"]],
+  [/仙人掌/u, ["cactus"]],
+  [/海带/u, ["kelp"]],
+  [/甜浆果/u, ["sweet_berry_bush"]],
+  [/小麦/u, ["wheat"]],
+  [/胡萝卜/u, ["carrots"]],
+  [/马铃薯|土豆/u, ["potatoes"]],
+  [/甜菜/u, ["beetroots"]],
+  [/西瓜/u, ["melon"]],
+  [/南瓜/u, ["pumpkin"]],
+  [/干草/u, ["hay_block"]],
+  [/可可/u, ["cocoa"]],
+  [/紫颂/u, ["chorus_plant", "chorus_flower"]],
+  [/下界疣|地狱疣/u, ["nether_wart"]],
+  [/农作物|庄稼|农田/u, CROPS],
+  [/黏土|粘土/u, ["clay"]],
+  [/灵魂沙/u, ["soul_sand"]],
+  [/灵魂土/u, ["soul_soil"]],
+  [/萤石/u, ["glowstone"]],
+  [/菌光体/u, ["shroomlight"]],
+  [/岩浆块/u, ["magma_block"]],
+  [/镶金黑石/u, ["gilded_blackstone"]],
+  [/下界砖|地狱砖|要塞|堡垒/u, FORTRESS],
+  [/刷怪笼/u, ["spawner"]],
+  [/紫水晶/u, ["amethyst_cluster", "budding_amethyst"]],
+  [/滴水石|钟乳石/u, ["pointed_dripstone", "dripstone_block"]],
+  [/海绵/u, ["sponge", "wet_sponge"]],
+  [/苔藓/u, ["moss_block"]],
+  [/海晶/u, ["prismarine", "prismarine_bricks", "dark_prismarine", "sea_lantern"]],
+  [/传送门|下界门|地狱门/u, ["nether_portal", "end_portal", "portal"]],
+  [/工作台/u, ["crafting_table"]],
+  [/高炉/u, ["blast_furnace"]],
+  [/烟熏炉/u, ["smoker"]],
+  [/熔炉/u, ["furnace"]],
+  [/铁砧/u, ["anvil"]],
+  [/附魔台/u, ["enchanting_table"]],
+  [/酿造台/u, ["brewing_stand"]],
+  [/锻造台/u, ["smithing_table"]],
+  [/切石机/u, ["stonecutter"]],
+  [/砂轮/u, ["grindstone"]],
+  [/织布机/u, ["loom"]],
+  [/制图台/u, ["cartography_table"]],
+  [/讲台/u, ["lectern"]],
+  [/堆肥桶/u, ["composter"]],
+  [/制箭台/u, ["fletching_table"]],
+  [/钟(?!乳石)/u, ["bell"]],
+  [/信标/u, ["beacon"]],
+  [/磁石/u, ["lodestone"]],
+  [/末影箱/u, ["ender_chest"]],
+  [/潜影盒/u, ["shulker_box"]],
+  [/木桶/u, ["barrel"]],
+  [/漏斗/u, ["hopper"]],
+  [/箱子|储物箱/u, ["chest", "trapped_chest", "barrel", "shulker_box", "ender_chest"]],
+  [/重生锚/u, ["respawn_anchor"]],
+  [/容器|仓储|仓库/u, ["container"]],
+  [/站点|设施|工坊/u, ["station"]],
+];
+
+const SHAFT_ANCHOR_WORDS = /^(?:shaft|entry|mouth|collar|deepest|mine|mining|tunnel|corridor|stairs|staircase|waypoint|underground|place)$/;
+const SHAFT_ANCHOR_CJK = /矿道|竖井|井口|入口|矿井|下矿|最深|深层|走廊|阶梯|通道/u;
+
+function tokenize(text: string): string[] {
+  return text.split(/[^\p{L}\p{N}_]+/u).filter((token) => token.length >= 2);
+}
+
+export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonly string[] {
+  if (rawQuery === undefined) return [];
+  const text = rawQuery.toLowerCase();
+  const tokens = tokenize(text);
+  return [...new Set([
+    ...tokens,
+    ...tokens.flatMap((token) => ENGLISH_ALIASES.get(token) ?? []),
+    ...CJK_ALIASES.flatMap(([pattern, aliases]) => pattern.test(text) ? aliases : []),
+    ...(text.replace(/矿床|河床|岩床|海床|机床|苗床/gu, "").includes("床") ? ["bed"] : []),
+  ])];
+}
+
+export function matchesSpatialShaftQuery(rawQuery: string): boolean {
+  // Block aliases such as nether_brick_stairs should only match blocks.
+  return tokenize(rawQuery.toLowerCase()).some((token) =>
+    token.split("_").some((word) => SHAFT_ANCHOR_WORDS.test(word)) || SHAFT_ANCHOR_CJK.test(token)
+  );
+}
