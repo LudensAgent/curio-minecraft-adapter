@@ -32,7 +32,7 @@ const FLAT = {
 } as const;
 
 const DIG_AUTHORIZATION_HINT =
-  '; editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
+  'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
 
 test("travel_to builds an authorized crossing between isolated platforms using place_cell", async (t) => {
   const blocks = [];
@@ -1692,8 +1692,8 @@ test("exploreToward distinguishes a known wall from an unknown boundary and pres
     assert.equal(wallResult.status, "BLOCKED", wallResult.summary);
     assert.equal(wallResult.stopReason, "no_path_geometry", wallResult.summary);
     assert.equal(mineCell.mock.callCount(), 0);
-    assert.match(wallResult.summary, /detail=BLOCKED:/, wallResult.summary);
-    assert.ok(wallResult.summary.endsWith(DIG_AUTHORIZATION_HINT), wallResult.summary);
+    assert.match(wallResult.summary, /; detail=editAuthorization not supplied.*; BLOCKED:/, wallResult.summary);
+    assert.ok(wallResult.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), wallResult.summary);
     assert.equal(wallResult.segments.length, 1, wallResult.summary);
     assert.ok(
       wallResult.progress.along >= 0.9 && wallResult.progress.along <= 1.1,
@@ -2083,7 +2083,7 @@ test("explore_toward replans up to twice after grounded progress blocks then sto
     });
     assert.equal(capped.status, "BLOCKED", capped.summary);
     assert.equal(capped.stopReason, "blocked", capped.summary);
-    assert.ok(capped.summary.endsWith(DIG_AUTHORIZATION_HINT), capped.summary);
+    assert.ok(capped.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), capped.summary);
     assert.equal(alwaysBlockCalls, 3);
   } finally {
     await harness.dispose();
@@ -2316,7 +2316,7 @@ test("travelTo preserves target occupancy and reports edge exhaustion for the au
         assert.equal(result.stopReason, "maxSearchEdges", result.summary);
         assert.match(result.summary, /searchEdges=\d+\/24/);
         assert.match(result.summary, /TARGET_OCCUPIED: target cell \(36,64,0\) is occupied by stone; to stand on top of \(36,64,0\), target \(36,65,0\)/);
-        if (editAuthorization === undefined) assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), result.summary);
+        if (editAuthorization === undefined) assert.ok(result.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), result.summary);
         if (editAuthorization?.dig) {
           assert.match(result.summary, /dig: true.*3D.*branch.*rock/);
           assert.match(result.summary, /observed corridors without dig authorization/);
@@ -2572,7 +2572,7 @@ test("travelTo reports the bounded dig authorization for a blocked target withou
       res.summary
     );
     assert.match(res.summary, /TARGET_OCCUPIED/, res.summary);
-    assert.ok(res.summary.endsWith(DIG_AUTHORIZATION_HINT), res.summary);
+    assert.ok(res.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), res.summary);
     assert.equal(mineCell.mock.callCount(), 0);
   } finally {
     await harness.dispose();
@@ -2824,7 +2824,7 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         assert.equal(result.stopReason, "maxSearchEdges", `${tc.label}: ${result.summary}`);
         assert.match(result.summary, /searchEdges=\d+\/24/, `${tc.label}: ${result.summary}`);
         assert.match(result.summary, /BLOCKED:/, `${tc.label}: ${result.summary}`);
-        assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), `${tc.label}: ${result.summary}`);
+        assert.ok(result.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), `${tc.label}: ${result.summary}`);
         assert.doesNotMatch(result.summary, /no route found within/, `${tc.label}: ${result.summary}`);
         assert.equal(mineCell.mock.callCount(), 0, tc.label);
       } finally {
@@ -2902,7 +2902,7 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         assert.match(result.summary, tc.expectedDiag, `${tc.label}: ${result.summary}`);
         assert.doesNotMatch(result.summary, /no route found within/, `${tc.label}: ${result.summary}`);
         if (tc.expectEditHint) {
-          assert.ok(result.summary.endsWith(DIG_AUTHORIZATION_HINT), `${tc.label}: ${result.summary}`);
+          assert.ok(result.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), `${tc.label}: ${result.summary}`);
         } else {
           assert.match(result.summary, /routes only within observed spatial memory/, result.summary);
           assert.doesNotMatch(result.summary, /editAuthorization/, `${tc.label}: ${result.summary}`);
@@ -3799,7 +3799,7 @@ test("INC-061: travel_to settles briefly airborne initial stance, skips settle i
           if (z !== 0 || x <= -1) return "stone";
           return "air";
         },
-        expectMatch: /missing support at \(2,63,0\).*bridgeItems/,
+        expectMatch: /bridgeItems.*missing support at \(2,63,0\)/,
         forbidMatch: /at \(2,63,0\) at \(2,63,0\)|dig: true/,
       },
     ];

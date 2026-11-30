@@ -722,7 +722,7 @@ test("travel reports a blocked step once and keeps nearby blockers for distant e
     from: { x: 0.5, y: 64, z: 0.5 }, to: { x: 1.5, y: 64, z: 0.5 },
   } as const;
   const cases = [
-    ["BLOCKED", `BLOCKED: collision with andesite on step ((0,64,0)->(1,64,0)); ${DIG_AUTHORIZATION_HINT}`],
+    ["BLOCKED", `${DIG_AUTHORIZATION_HINT}; BLOCKED: collision with andesite on step ((0,64,0)->(1,64,0))`],
     ["UNKNOWN", "UNKNOWN: unobserved cell; nearby blocker: collision with andesite ((0,64,0)->(1,64,0))"],
   ] as const;
   for (const [primary, detail] of cases) {
@@ -770,7 +770,8 @@ test("travel keeps a search authorization hint complete and reports it once", as
         target: { kind: "cell", position: { x: 2, y: 64, z: 0 } },
       });
       assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
-      assert.ok(result.summary.endsWith(`; detail=${reason}`), result.summary);
+      assert.ok(result.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), result.summary);
+      assert.equal(result.summary.split("editAuthorization not supplied").length - 1, 1, result.summary);
     });
   }
 });
@@ -1229,15 +1230,15 @@ test("explore reports an exhausted frontier probe budget", async () => {
   assert.equal(exhausted.calls.probe, 1);
 });
 
-test("explore reports the full missing authorization hint once after the blocked detail", async (t) => {
+test("explore reports the full missing authorization hint once at the front of the blocked detail", async (t) => {
   const cases = [
-    ["long detail", "collision with stone ".repeat(20), false, `...; ${DIG_AUTHORIZATION_HINT}`],
-    ["gap with no support", "no support within the requested step/drop range", false, `; ${BRIDGE_AUTHORIZATION_HINT}`],
-    ["hint already present", `stone wall; ${DIG_AUTHORIZATION_HINT}`, false, `stone wall; ${DIG_AUTHORIZATION_HINT}`],
-    ["hint cut off in the detail", `${"stone wall ".repeat(15)}blocked; ${DIG_AUTHORIZATION_HINT}`, false, `blocked; ${DIG_AUTHORIZATION_HINT}`],
+    ["long detail", "collision with stone ".repeat(20), false, `; detail=${DIG_AUTHORIZATION_HINT}; collision with stone `],
+    ["gap with no support", "no support within the requested step/drop range", false, `; detail=${BRIDGE_AUTHORIZATION_HINT}; no support within the requested step/drop range`],
+    ["hint already present", `stone wall; ${DIG_AUTHORIZATION_HINT}`, false, `; detail=${DIG_AUTHORIZATION_HINT}; stone wall`],
+    ["hint cut off in the detail", `${"stone wall ".repeat(15)}blocked; ${DIG_AUTHORIZATION_HINT}`, false, `; detail=${DIG_AUTHORIZATION_HINT}; stone wall `],
     ["authorization supplied", "stone wall", true, "; detail=stone wall"],
   ] as const;
-  for (const [label, reason, authorized, suffix] of cases) {
+  for (const [label, reason, authorized, expectedFragment] of cases) {
     await t.test(label, async () => {
       const spatial = createScriptedSpatial();
       spatial.setSearch(() => ({ ...searchStatus("NO_PATH_IN_MEMORY"), reason }));
@@ -1251,7 +1252,11 @@ test("explore reports the full missing authorization hint once after the blocked
       });
       assert.equal(result.status, "BLOCKED", result.summary);
       assert.equal(result.stopReason, "no_path_geometry", result.summary);
-      assert.ok(result.summary.endsWith(suffix), result.summary);
+      assert.ok(result.summary.includes(expectedFragment), result.summary);
+      if (!authorized) {
+        const expectedHint = label === "gap with no support" ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT;
+        assert.ok(result.summary.slice(0, 255).includes(expectedHint), `hint must fit inside bounded 255-char preview: ${result.summary}`);
+      }
       assert.equal(result.summary.split("editAuthorization not supplied").length - 1, authorized ? 0 : 1);
     });
   }
@@ -1656,7 +1661,7 @@ test("NO_PATH names the exact missing footing even when the destination also has
     assert.equal(result.status, "NO_PATH", result.summary);
     assert.match(result.summary, /\(-1,63,0\)/);
     assert.match(result.summary, /TARGET_OCCUPIED/);
-    assert.ok(result.summary.endsWith(BRIDGE_AUTHORIZATION_HINT), result.summary);
+    assert.ok(result.summary.includes(`; detail=${BRIDGE_AUTHORIZATION_HINT}; `), result.summary);
     assert.doesNotMatch(result.summary, /dig: true/);
   }
 });

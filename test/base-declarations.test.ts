@@ -143,6 +143,20 @@ test("committed Base declarations parse and match the manifest summary", async (
   assert.doesNotThrow(() =>
     assertMinecraftBaseManifestConsistency(manifest, assets)
   );
+  for (const [contractFile, prefixFields] of [
+    ["assets/contracts/minecraft-java-1.20.1/explore-toward.input.contract.json", ["direction", "distance", "editAuthorization"]],
+    ["assets/contracts/minecraft-java-1.20.1/travel-to.input.contract.json", ["target", "arrival", "editAuthorization"]],
+  ] as const) {
+    const contractJson = (await readJson(contractFile)) as {
+      input: { fields: Record<string, { fields?: Record<string, unknown> }> };
+    };
+    assert.deepEqual(Object.keys(contractJson.input.fields).slice(0, 3), prefixFields, contractFile);
+    assert.deepEqual(
+      Object.keys(contractJson.input.fields.editAuthorization?.fields ?? {}).slice(0, 4),
+      ["place", "bridgeItems", "maxEdits", "dig"],
+      contractFile
+    );
+  }
 
   const templates = createMinecraftBaseTemplates({
     actions: {

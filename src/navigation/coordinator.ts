@@ -237,20 +237,24 @@ function appendStopDetail(state: RunState, detail: string): void {
 function withMissingEditAuthorizationHint(detail: string): string {
   const message = MISSING_SUPPORT_DETAIL.test(detail) ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT;
   const hints = [DIG_AUTHORIZATION_HINT, BRIDGE_AUTHORIZATION_HINT];
+  let cleaned = detail;
   for (const existing of hints) {
-    if (detail.includes(existing)) return detail.replace(existing, message);
+    cleaned = cleaned.replace(`; ${existing}`, "").replace(`${existing}; `, "").replace(existing, "");
   }
-  const hint = `; ${message}`;
-  // The bounded search detail can end partway through the hint.
-  const suffixStart = detail.lastIndexOf(";");
+  // Strip any partially truncated trailing authorization hint before prepending the full hint.
+  const suffixStart = cleaned.lastIndexOf(";");
   if (
-    detail.endsWith("...") &&
+    cleaned.endsWith("...") &&
     suffixStart >= 0 &&
-    hints.some(existing => `; ${existing}`.startsWith(detail.slice(suffixStart, -3)))
+    hints.some(existing => `; ${existing}`.startsWith(cleaned.slice(suffixStart, -3)))
   ) {
-    return detail.slice(0, suffixStart) + hint;
+    cleaned = cleaned.slice(0, suffixStart);
   }
-  return detail + hint;
+  if (cleaned.startsWith("; detail=")) {
+    const body = cleaned.slice("; detail=".length).trim();
+    return body.length > 0 ? `; detail=${message}; ${body}` : `; detail=${message}`;
+  }
+  return cleaned.length > 0 ? `${message}; ${cleaned}` : `; ${message}`;
 }
 
 function formatCell(cell: MinecraftNavigationVec3): string {

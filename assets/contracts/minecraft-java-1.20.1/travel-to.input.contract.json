@@ -69,6 +69,65 @@
           "metric"
         ]
       },
+      "editAuthorization": {
+        "type": "object",
+        "description": "optional bounded local obstacle digging or gap bridging when pure-voxel A* stops at a BLOCKED cell; default disabled",
+        "fields": {
+          "place": {
+            "type": "boolean"
+          },
+          "bridgeItems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "description": "One to eight authorized bridge materials, or supply placeItem for a single material."
+          },
+          "maxEdits": {
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 24
+          },
+          "dig": {
+            "type": "boolean"
+          },
+          "placeItem": {
+            "type": "string",
+            "description": "Single item name authorized for bridging when place=true."
+          },
+          "tool": {
+            "type": "object",
+            "fields": {
+              "item": {
+                "type": "string"
+              },
+              "inventorySlot": {
+                "type": "number",
+                "integer": true,
+                "minimum": 0,
+                "maximum": 45
+              }
+            },
+            "optional": [
+              "inventorySlot"
+            ]
+          },
+          "avoidHazards": {
+            "type": "boolean"
+          }
+        },
+        "optional": [
+          "place",
+          "bridgeItems",
+          "maxEdits",
+          "dig",
+          "placeItem",
+          "tool",
+          "avoidHazards"
+        ]
+      },
       "allowedModes": {
         "type": "array",
         "items": {
@@ -200,65 +259,6 @@
           "perSegmentTimeoutMs"
         ]
       },
-      "editAuthorization": {
-        "type": "object",
-        "description": "optional bounded local obstacle digging or gap bridging when pure-voxel A* stops at a BLOCKED cell; default disabled",
-        "fields": {
-          "dig": {
-            "type": "boolean"
-          },
-          "place": {
-            "type": "boolean"
-          },
-          "maxEdits": {
-            "type": "number",
-            "integer": true,
-            "minimum": 1,
-            "maximum": 24
-          },
-          "bridgeItems": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 8,
-            "description": "One to eight authorized bridge materials, or supply placeItem for a single material."
-          },
-          "tool": {
-            "type": "object",
-            "fields": {
-              "item": {
-                "type": "string"
-              },
-              "inventorySlot": {
-                "type": "number",
-                "integer": true,
-                "minimum": 0,
-                "maximum": 45
-              }
-            },
-            "optional": [
-              "inventorySlot"
-            ]
-          },
-          "avoidHazards": {
-            "type": "boolean"
-          },
-          "placeItem": {
-            "type": "string",
-            "description": "Single item name authorized for bridging when place=true."
-          }
-        },
-        "optional": [
-          "dig",
-          "place",
-          "maxEdits",
-          "bridgeItems",
-          "tool",
-          "avoidHazards",
-          "placeItem"
-        ]
-      },
       "stopOnHostileDistance": {
         "type": "number",
         "minimum": 2,
@@ -269,10 +269,10 @@
     },
     "optional": [
       "arrival",
+      "editAuthorization",
       "allowedModes",
       "targetSource",
       "budget",
-      "editAuthorization",
       "stopOnHostileDistance"
     ]
   },

@@ -1623,7 +1623,7 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:0caea47c35a6570b436d05b686db265587d56f2b9e96b4e479e6364b3ddfe91f",
+        "sha256": "sha256:914f30aec8cf3a3b3592e5d6021a4a2506da99567bd90e59f0dccea44e632827",
         "bytes": 7479
       },
       {
@@ -1908,7 +1908,7 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:92f4bb7aa97b3f972e577673f1b54e719463eb2de7b5ca1fbe75013f48f071d6",
+        "sha256": "sha256:5497dd9e6a35dedc673d29542d337b411d52646d7070c9c8ef3064fa37656e9c",
         "bytes": 6982
       },
       {
