@@ -343,31 +343,39 @@ function indexShaftBuckets(
   const walkShaft = (seeds: readonly IndexedBucket[], followCollar = false) => {
     const queue = [...seeds];
     const parents = new Map<string, IndexedBucket | null>(seeds.map((seed) => [seed.key, null]));
-    const mouths = new Map<IndexedBucket, { fact: MinecraftFootprintFact; from: IndexedBucket | null }>();
+    const depths = new Map<string, number>(seeds.map((seed) => [seed.key, 0]));
+    const mouths = new Map<IndexedBucket, { fact: MinecraftFootprintFact; from: IndexedBucket | null; hops: number }>();
     for (let head = 0; head < queue.length; head += 1) {
       const current = queue[head]!;
+      const currentDepth = depths.get(current.key) ?? 0;
       const seedMouth = readMouth(current);
       if (seedMouth !== null) {
-        if (!mouths.has(current)) mouths.set(current, { fact: seedMouth.fact, from: null });
+        if (!mouths.has(current)) mouths.set(current, { fact: seedMouth.fact, from: null, hops: currentDepth });
         if (!followCollar) continue;
       }
       for (const neighbor of nearbyBuckets(current)) {
         if (parents.has(neighbor.key) || !connectsBuckets(current, neighbor)) continue;
+        const nextDepth = currentDepth + 1;
         const mouth = readMouth(neighbor);
         if (mouth === null) {
           if (seedMouth !== null) continue;
           parents.set(neighbor.key, current);
+          depths.set(neighbor.key, nextDepth);
           queue.push(neighbor);
           continue;
         }
         const fact = mouth.alternate !== undefined && !connectsToStance(current, mouth.fact.position)
           ? mouth.alternate : mouth.fact;
         const previous = mouths.get(neighbor);
-        if (previous === undefined || (previous.fact !== mouth.fact && fact === mouth.fact)) {
-          mouths.set(neighbor, { fact, from: current });
+        if (
+          previous === undefined ||
+          (previous.fact !== mouth.fact && fact === mouth.fact)
+        ) {
+          mouths.set(neighbor, { fact, from: current, hops: previous === undefined ? nextDepth : Math.min(previous.hops, nextDepth) });
         }
         if (followCollar) {
           parents.set(neighbor.key, current);
+          depths.set(neighbor.key, nextDepth);
           queue.push(neighbor);
         }
       }
@@ -390,7 +398,7 @@ function indexShaftBuckets(
       const alternate = followCollar ? readMouth(bucket)?.alternate : undefined;
       return alternate !== undefined && alternate !== mouth.fact && !aboveGroundMouth(alternate) &&
         (mouth.from === null || connectsToStance(mouth.from, alternate.position))
-        ? [mouth, { fact: alternate, from: mouth.from }]
+        ? [mouth, { fact: alternate, from: mouth.from, hops: mouth.hops }]
         : [mouth];
     });
     return { candidates, parents };
@@ -428,14 +436,17 @@ function createUpperEntryResolver(
     const { candidates, parents } = walkShaft([start]);
     let bestMouth: (typeof candidates)[number] & { readonly dist: number } | undefined;
     for (const mouth of candidates) {
-      const { fact } = mouth;
+      const { fact, hops } = mouth;
       const dist = Math.hypot(fact.position.x + 0.5 - ref.x, fact.position.z + 0.5 - ref.z);
       if (
         bestMouth === undefined ||
-        dist < bestMouth.dist - 1e-6 ||
-        (Math.abs(dist - bestMouth.dist) <= 1e-6 &&
-          (fact.position.y > bestMouth.fact.position.y ||
-            (fact.position.y === bestMouth.fact.position.y && compareRecentVisits(fact, bestMouth.fact) < 0)))
+        hops < bestMouth.hops ||
+        (hops === bestMouth.hops && (
+          dist < bestMouth.dist - 1e-6 ||
+          (Math.abs(dist - bestMouth.dist) <= 1e-6 &&
+            (fact.position.y > bestMouth.fact.position.y ||
+              (fact.position.y === bestMouth.fact.position.y && compareRecentVisits(fact, bestMouth.fact) < 0)))
+        ))
       ) {
         bestMouth = { ...mouth, dist };
       }
@@ -525,17 +536,21 @@ export function resolveConnectedSurfaceExit(
     : [exact];
   if (seeds.some((seed) => isSurfaceMouth(seed, seed.minFact))) return null;
 
-  let best: { fact: MinecraftFootprintFact; distance: number } | null = null;
-  for (const { fact } of walkShaft(seeds).candidates) {
+  let best: { fact: MinecraftFootprintFact; hops: number; distance: number } | null = null;
+  for (const { fact, hops } of walkShaft(seeds).candidates) {
     const distance = Math.hypot(fact.position.x - current.x, fact.position.z - current.z);
     if (
-      best === null || distance < best.distance ||
-      (distance === best.distance && (
-        fact.position.y > best.fact.position.y ||
-        (fact.position.y === best.fact.position.y && compareRecentVisits(fact, best.fact) < 0)
+      best === null ||
+      hops < best.hops ||
+      (hops === best.hops && (
+        distance < best.distance ||
+        (distance === best.distance && (
+          fact.position.y > best.fact.position.y ||
+          (fact.position.y === best.fact.position.y && compareRecentVisits(fact, best.fact) < 0)
+        ))
       ))
     ) {
-      best = { fact, distance };
+      best = { fact, hops, distance };
     }
   }
   if (best === null) return null;

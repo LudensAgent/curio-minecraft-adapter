@@ -611,3 +611,44 @@ test("resolves surface collar and connected shaft fallback when oldest visit is 
     `subsequent descent relay should resume maxVerticalStep, got ${JSON.stringify(descentRelays)}`
   );
 });
+
+test("prefers fewest-hop real staircase mouth over horizontally closer surface-leaked point overhead", () => {
+  // Diagonal staircase ascending east from (45,40,-244) to its real mouth at (63,63,-243).
+  const stair = [
+    visit(46, 40, -244, 10),
+    visit(50, 44, -244, 11),
+    visit(54, 48, -244, 12),
+    visit(58, 52, -244, 13),
+    visit(60, 56, -244, 14),
+    visit(62, 60, -244, 15),
+    visit(63, 63, -243, 16),
+  ];
+  // Adjacent taller hill/canopy columns push localTop to 70 around (58,64,-244),
+  // so BFS could otherwise leak west across the surface back over (45,40,-244)
+  // to reach (45,65,-244) at horizontalDistance=0 but strictly more hops.
+  const surfaceLeak = [
+    visit(58, 64, -244, 20),
+    visit(58, 70, -248, 21),
+    visit(54, 70, -248, 22),
+    visit(54, 64, -244, 23),
+    visit(50, 64, -244, 24),
+    visit(50, 70, -248, 25),
+    visit(46, 65, -244, 26),
+  ];
+  const entries = [visit(80, 65, -244, 1), ...stair, ...surfaceLeak];
+
+  const exit = resolveConnectedSurfaceExit(entries, {
+    dimension: "overworld",
+    currentPosition: position(46, 40, -244),
+  });
+  assert.deepEqual(exit?.position, position(63, 63, -243));
+  assert.equal(exit?.bearing, "E");
+  assert.equal(exit?.horizontalDistance, 17);
+
+  const extent = summarizeVisitedExtent(entries, {
+    dimension: "overworld",
+    shaftProximity: position(46, 40, -244),
+  });
+  assert.ok(extent !== null);
+  assert.deepEqual(extent.deepestEntry?.position, position(63, 63, -243));
+});
