@@ -13,6 +13,7 @@
  */
 
 import type {
+  MinecraftActionPort,
   MinecraftActionResult,
   MinecraftWaypointProgress,
 } from "../actions/types.ts";
@@ -2185,6 +2186,7 @@ export function createMinecraftNavigation(
       | null => rollingTask;
     const suppliedWaypoints: MinecraftNavigationVec3[] = [];
     let staleRollingWindow = false;
+    const actions: typeof body.actions & Pick<MinecraftActionPort, "jumpTo"> = body.actions;
     assertDispatchAllowed(state, signal);
     if (plan.kind === "walk") {
       const routeHasStepUp =
@@ -2590,6 +2592,38 @@ export function createMinecraftNavigation(
         if (detail !== null && detail.length > 0) {
           state.lastStopDetail = detail;
         }
+      }
+    } else if ((plan.kind === "jump" || plan.kind === "step") && typeof actions.jumpTo === "function") {
+      if (state.used.actions + 1 > state.limits.maxActions) {
+        throw new NavigationStop("budget", "maxActions");
+      }
+      const jump = await actions.jumpTo({
+        target: plan.expectedTo,
+        kind: plan.kind,
+        timeoutMs: Math.max(100, Math.min(timeoutMs, 15_000)),
+        signal,
+      });
+      actionDispatched = true;
+      lockUnresolved(jump);
+      charge(state, { actions: 1 });
+      state.actions.push(jump);
+      actionIds.push(jump.actionId);
+      actionStatuses.push(jump.status);
+      observedStopReason = jump.stopReason;
+      if (jump.stopReason === "connection_lost" || jump.stopReason === "environment_changed") {
+        stopReason = jump.stopReason;
+      } else if (jump.status === "unknown") {
+        stopReason = "action_unknown";
+      } else if (
+        jump.stopReason === "blocked" || jump.stopReason === "deviation" ||
+        jump.stopReason === "not_grounded" || jump.stopReason === "landing_unconfirmed" ||
+        jump.stopReason === "timeout"
+      ) {
+        stopReason = jump.stopReason;
+      } else if (jump.status === "cancelled" || jump.stopReason === "aborted") {
+        stopReason = "cancelled";
+      } else if (jump.status === "rejected" || jump.status === "failed") {
+        stopReason = "action_failed";
       }
     } else {
       if (state.used.actions + 2 > state.limits.maxActions) {

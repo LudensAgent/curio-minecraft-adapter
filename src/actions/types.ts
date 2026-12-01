@@ -9,6 +9,7 @@
  */
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import type { MinecraftActionVec3 } from "./bot.ts";
 import type {
   MinecraftContainerTarget,
   MinecraftItemConstraint,
@@ -20,6 +21,7 @@ export type MinecraftActionType =
   | "look"
   | "press_keys"
   | "move_step"
+  | "jump_to"
   | "walk_waypoints"
   | "mine_cell"
   | "place_cell"
@@ -118,6 +120,12 @@ export interface MinecraftPressKeysActionRequest extends MinecraftActionRequestB
   readonly keys: MinecraftControlKeys;
   /** Hold duration in milliseconds, 50-10000. */
   readonly durationMs: number;
+}
+
+export interface MinecraftJumpToActionRequest extends MinecraftActionRequestBase {
+  /** Feet position for the single, already selected landing. */
+  readonly target: MinecraftActionVec3;
+  readonly kind: "jump" | "step";
 }
 
 export interface MinecraftMoveStepActionRequest extends MinecraftActionRequestBase {
@@ -587,6 +595,7 @@ export interface MinecraftActionPort {
   look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
   moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;
+  jumpTo?(request: MinecraftJumpToActionRequest): Promise<MinecraftActionResult>;
   walkWaypoints(
     request: MinecraftWalkWaypointsActionRequest
   ): Promise<MinecraftActionResult>;

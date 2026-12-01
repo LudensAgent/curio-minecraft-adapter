@@ -19,6 +19,7 @@ import {
   executeEquip,
   executeHitEntity,
   executeInteract,
+  executeJumpTo,
   executeLook,
   executeMineCell,
   executeMoveStep,
@@ -73,6 +74,7 @@ import type {
   MinecraftCraftActionRequest,
   MinecraftEnchantActionRequest,
   MinecraftFurnaceActionRequest,
+  MinecraftJumpToActionRequest,
   MinecraftMergeActionRequest,
   MinecraftRepairItemsActionRequest,
   MinecraftRespawnActionRequest,
@@ -128,6 +130,7 @@ export interface MinecraftActionRuntimeOptions {
 
 export interface MinecraftActionRuntime {
   readonly port: MinecraftActionPort;
+  jumpTo?(request: MinecraftJumpToActionRequest): Promise<MinecraftActionResult>;
   run(
     request: MinecraftActionRunRequest,
     execute: MinecraftActionExecutor
@@ -163,7 +166,7 @@ const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
 ]);
 
 const LOCOMOTION_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
-  "move_step", "walk_waypoints", "pillar_step", "press_keys", "steer_vehicle", "dismount", "respawn",
+  "move_step", "jump_to", "walk_waypoints", "pillar_step", "press_keys", "steer_vehicle", "dismount", "respawn",
 ]);
 
 /**
@@ -175,6 +178,7 @@ const AUTO_CLOSE_BEFORE_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
   "look",
   "press_keys",
   "move_step",
+  "jump_to",
   "walk_waypoints",
   "pillar_step",
   "hit_entity",
@@ -885,7 +889,19 @@ export function createMinecraftActionRuntime(
     };
   }
 
+  const jumpTo = (request: MinecraftJumpToActionRequest) =>
+    run(
+      requestFor(
+        "jump_to",
+        { position: request.target },
+        { kind: request.kind },
+        { ...request, timeoutMs: request.timeoutMs ?? 2_500 }
+      ),
+      (execution) => executeJumpTo(execution, request)
+    );
+
   const portShape: MinecraftActionPort = {
+    jumpTo,
     get floating() { return float.floating; },
     floatGuard: (request) => run(
       requestFor("float_guard", { kind: "self" }, {
@@ -1231,6 +1247,7 @@ export function createMinecraftActionRuntime(
 
   return Object.freeze({
     port,
+    jumpTo,
     run,
     abortActive,
     stop,

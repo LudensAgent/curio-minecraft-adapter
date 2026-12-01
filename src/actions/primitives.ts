@@ -99,6 +99,7 @@ import type {
   MinecraftEquipActionRequest,
   MinecraftHitEntityActionRequest,
   MinecraftInteractActionRequest,
+  MinecraftJumpToActionRequest,
   MinecraftLookActionRequest,
   MinecraftMoveDirection,
   MinecraftMoveStepActionRequest,
@@ -832,6 +833,222 @@ async function settleGroundedStart(
   const onGround = await waitForGround(execution, 350);
   const landed = selfPosition(bot) ?? initialStart;
   return { onGround, start: landed };
+}
+
+/** Execute one delegated jump from a grounded stance to an absolute feet position. */
+export async function executeJumpTo(
+  execution: MinecraftActionExecution,
+  request: MinecraftJumpToActionRequest
+): Promise<MinecraftActionOutcome> {
+  const target = vec3Of(request.target);
+  const { kind } = request;
+  if (target === null) reject("invalid_input", "target must contain finite x, y and z coordinates");
+  if (kind !== "jump" && kind !== "step") reject("invalid_input", 'kind must be "jump" or "step"');
+  assertTimeoutBound(request.timeoutMs, 15_000, "timeoutMs");
+
+  const { bot } = execution;
+  if (typeof bot.look !== "function") reject("unsupported", "the transport does not support bounded movement");
+  if (bot.vehicle != null) reject("riding", "jump_to does not control a vehicle");
+  const initialStart = selfPosition(bot);
+  if (initialStart === null) reject("position_unreadable", "the body position is not readable");
+  const { onGround } = await settleGroundedStart(execution, initialStart);
+  if (!onGround) reject("not_grounded", "jump_to requires a grounded body");
+  const start = selfPosition(bot);
+  if (start === null) reject("position_unreadable", "the grounded body position is not readable");
+
+  const totalHoriz = horizontalDistance(start, target);
+  if (totalHoriz === 0 || !Number.isFinite(totalHoriz)) {
+    reject("invalid_input", "target must have a finite horizontal offset from the body");
+  }
+  const ux = (target.x - start.x) / totalHoriz;
+  const uz = (target.z - start.z) / totalHoriz;
+  const sx = Math.floor(start.x);
+  const sz = Math.floor(start.z);
+  const tx = Math.floor(target.x);
+  const tz = Math.floor(target.z);
+  const inTargetCell = (position: Point3D) => Math.floor(position.x) === tx && Math.floor(position.z) === tz;
+  const look = (yaw: number) => raceWithSignal(
+    () => execution.runSdk(() => Promise.resolve(bot.look?.(yaw, 0, true))),
+    execution.signal
+  );
+
+  execution.checkContext();
+  ensureNotAborted(execution);
+  let lease = execution.acquireControls([]);
+  let stopReason: string | null = null;
+  let interrupted = false;
+  let jumped = false;
+  let hasLeftGround = false;
+  let forwardHeld = false;
+  let brakeUntil: number | null = null;
+  let lastProgress = 0;
+  let lastProgressAt = execution.now();
+  let yaw = Math.atan2(-ux, -uz);
+
+  const releaseForward = () => {
+    if (!forwardHeld) return;
+    execution.runSdk(() => bot.setControlState?.("forward", false));
+    forwardHeld = false;
+  };
+
+  try {
+    execution.markStarted();
+    await look(yaw);
+    execution.checkContext();
+    ensureNotAborted(execution);
+    execution.runSdk(() => {
+      bot.setControlState?.("jump", false);
+      bot.setControlState?.("sneak", false);
+    });
+    lease = execution.acquireControls(["forward"], lease);
+    forwardHeld = true;
+    lastProgressAt = execution.now();
+
+    while (execution.now() < execution.deadline) {
+      execution.checkContext();
+      ensureNotAborted(execution);
+      const current = selfPosition(bot);
+      if (current === null) {
+        stopReason = "position_unreadable";
+        break;
+      }
+      if (current.y < Math.min(start.y, target.y) - 1.5) {
+        // The lease releases every held key immediately on leaving the loop.
+        stopReason = "deviation";
+        break;
+      }
+      const entity = isRecord(bot.entity) ? bot.entity : null;
+      const grounded = entity?.onGround === true;
+      const distanceToTarget = horizontalDistance(current, target);
+      const speed = selfHorizontalSpeed(bot);
+
+      if (brakeUntil !== null) {
+        if (!grounded) {
+          stopReason = "deviation";
+          break;
+        }
+        if ((speed !== null && speed < 0.03) || execution.now() >= brakeUntil) break;
+      } else if (hasLeftGround && grounded) {
+        releaseForward();
+        if (!inTargetCell(current) && !(current.y >= target.y - 0.15 && distanceToTarget <= 0.75)) {
+          stopReason = "deviation";
+          break;
+        }
+        lease = execution.acquireControls(["sneak"], lease);
+        brakeUntil = execution.now() + 200;
+      } else {
+        // Before takeoff, a zero-Y physics tick can clear onGround without a fall.
+        if (
+          !hasLeftGround &&
+          (jumped || current.y < start.y - 0.12) &&
+          (!grounded || current.y > start.y + 0.12)
+        ) {
+          hasLeftGround = true;
+          execution.runSdk(() => bot.setControlState?.("jump", false));
+        }
+        if (hasLeftGround) {
+          const remaining = (target.x - current.x) * ux + (target.z - current.z) * uz;
+          // Release sooner at higher speeds so coasting stays in the landing cell.
+          const brakeLead = Math.max(0.25, Math.min(0.5, BRAKING_TICKS * (speed ?? 0)));
+          if (inTargetCell(current) && remaining <= brakeLead) releaseForward();
+        } else if (!jumped && grounded) {
+          const atTakeoff = kind === "jump"
+            ? Math.floor(current.x) !== sx || Math.floor(current.z) !== sz ||
+              cellExitDistance(current, sx, sz, ux, uz) <= (totalHoriz <= 1.25 ? 0.45 : 0.30)
+            : Math.hypot(
+                Math.max(tx - current.x, 0, current.x - (tx + 1)),
+                Math.max(tz - current.z, 0, current.z - (tz + 1))
+              ) <= Math.max(0.55, 0.30 + 4.5 * (speed ?? 0));
+          if (atTakeoff || entity?.isCollidedHorizontally === true) {
+            lease = execution.acquireControls(["jump"], lease);
+            jumped = true;
+          }
+        }
+        if (forwardHeld && distanceToTarget > 0.20) {
+          const desiredYaw = Math.atan2(current.x - target.x, current.z - target.z);
+          if (Math.abs(normalizeYaw(desiredYaw - yaw)) > 0.02) {
+            await look(desiredYaw);
+            yaw = desiredYaw;
+          }
+        }
+        const progress = (current.x - start.x) * ux + (current.z - start.z) * uz;
+        if (progress > lastProgress + 0.02) {
+          lastProgress = progress;
+          lastProgressAt = execution.now();
+        } else if (grounded && execution.now() - lastProgressAt >= WAYPOINT_STALL_MS) {
+          stopReason = "blocked";
+          break;
+        }
+      }
+      const remainingMs = execution.deadline - execution.now();
+      if (remainingMs > 0) await execution.sleep(Math.min(WAYPOINT_POLL_MS, remainingMs));
+    }
+    if (execution.now() >= execution.deadline && stopReason === null) stopReason = "timeout";
+  } catch (error) {
+    if (!(error instanceof MinecraftActionInterruption)) throw error;
+    interrupted = true;
+    stopReason = interruptionCause(execution);
+  } finally {
+    lease.release();
+  }
+
+  if (!interrupted && stopReason !== "deviation" && hasLeftGround && brakeUntil === null) {
+    const settleMs = Math.min(150, execution.deadline - execution.now());
+    if (settleMs > 0) {
+      try {
+        await waitForGround(execution, settleMs);
+        execution.checkContext();
+        ensureNotAborted(execution);
+      } catch (error) {
+        if (!(error instanceof MinecraftActionInterruption)) throw error;
+        interrupted = true;
+        stopReason = interruptionCause(execution);
+      }
+    }
+  }
+
+  const release = lease.release();
+  const end = selfPosition(bot);
+  const entity = isRecord(bot.entity) ? bot.entity : null;
+  const endedOnGround = typeof entity?.onGround === "boolean" ? entity.onGround : null;
+  const support = observeEndSupport(bot, end, endedOnGround);
+  const travelled = end === null ? null : horizontalDistance(start, end);
+  const effectsKnown = end !== null && endedOnGround !== null && support.supportObserved && release.releaseConfirmed;
+  if (stopReason === null) {
+    if (!effectsKnown) stopReason = end === null ? "position_unreadable" : "landing_unconfirmed";
+    else if (!hasLeftGround || endedOnGround !== true || !support.supportKnown) stopReason = "landing_unconfirmed";
+    else if (!inTargetCell(end) || Math.abs(end.y - target.y) > 0.15) stopReason = "deviation";
+  }
+  const status = !effectsKnown
+    ? "unknown"
+    : interrupted
+      ? "cancelled"
+      : stopReason === null
+        ? "completed"
+        : (travelled ?? 0) > 0.05 || Math.abs(end.y - start.y) > 0.05
+          ? "partial"
+          : "failed";
+  return Object.freeze({
+    status,
+    sdkOutcome: "returned",
+    observedOutcome: status === "completed" ? "confirmed" : effectsKnown ? "not_observed" : "unknown",
+    stopReason,
+    effectsKnown,
+    attribution: status === "completed" ? "exact_target_effect" : effectsKnown ? "observed_but_unattributed" : "unknown",
+    expectedEffects: Object.freeze([
+      { kind: "self.position", target: "self", expected: target },
+      { kind: "self.on_ground", target: "self", expected: true },
+    ]),
+    observedEffects: Object.freeze([
+      ...(end === null ? [] : [readbackEffect(execution, "self.position", "self", {
+        start, end, travelled, onGround: endedOnGround, supportStatus: support.block?.status ?? null,
+      })]),
+      { kind: "self.controls", target: "self", observed: release, source: "control_state" as const, observedAt: execution.now() },
+    ]),
+    evidenceRefs: Object.freeze([`readback:${execution.actionId}:pose`, `readback:${execution.actionId}:controls`]),
+    controlState: release,
+    summary: `jump_to ${status}${stopReason === null ? "" : ` (${stopReason})`}`,
+  });
 }
 
 export async function executeMoveStep(
