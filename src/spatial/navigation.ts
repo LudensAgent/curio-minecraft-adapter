@@ -1289,6 +1289,13 @@ export async function searchRouteCandidate(
       readonly cell: MinecraftRouteVec3;
     } | null;
   } = { first: null };
+  const destinationSupportRejection: {
+    first: {
+      readonly from: MinecraftRouteVec3;
+      readonly to: MinecraftRouteVec3;
+      readonly cell: MinecraftRouteVec3;
+    } | null;
+  } = { first: null };
   let deepestReachable: MinecraftRouteVec3 | null = null;
   const recordReachableDepth = (pt: MinecraftRouteVec3): void => {
     if (pt.y >= bodyFeet.y - 0.5) return;
@@ -1413,6 +1420,16 @@ export async function searchRouteCandidate(
           };
           return { allow: false as const, reason: "auto_step_ceiling" };
         }
+        if (edge.from !== undefined &&
+            (edge.kind === "walk" || (normalizeMicro && edge.kind !== undefined && isMicroElevation(edge)))) {
+          const cell = missingDestinationHalfSpaceSupport(
+            edge.from, edge.to, bodyHalfWidth, policyNeighborRead, request.rules.shapeProvider
+          );
+          if (cell !== null) {
+            destinationSupportRejection.first ??= { from: edge.from, to: edge.to, cell };
+            return { allow: false as const, reason: "destination_cell_unsupported" };
+          }
+        }
         recordReachableDepth(edge.to);
         const extraCost =
           edge.from !== undefined && edge.to.y - edge.from.y < -MAX_WALK_STEP_HEIGHT
@@ -1515,6 +1532,7 @@ export async function searchRouteCandidate(
     ascentRejected = false;
     fluidRejection.first = null;
     autoStepCeilingRejection.first = null;
+    destinationSupportRejection.first = null;
     deepestReachable = null;
     lastValidPrefix = undefined;
     policyCellReader = cachedCellReader(runtime.map, dim, new Map());
@@ -2249,6 +2267,39 @@ export async function searchRouteCandidate(
       gatedPrefix = { ...gatedPrefix, knownBlockerAhead: ceilingBoundary };
     }
   }
+  const rejectedDestinationSupport = destinationSupportRejection.first;
+  if (
+    gatedStatus !== "FOUND" &&
+    gatedStatus !== "CANCELLED" &&
+    gatedStatus !== "INVALIDATED" &&
+    !descentRejected &&
+    !ascentRejected &&
+    rejectedFluid === null &&
+    rejectedAutoStepCeiling === null &&
+    rejectedDestinationSupport !== null
+  ) {
+    const { from, to, cell } = rejectedDestinationSupport;
+    const detail = missingDestinationSupportDetail(cell);
+    if (gatedStatus === "NO_PATH_IN_MEMORY") {
+      gatedReason = detail;
+    }
+    if (!gatedBoundaries.some(entry => entry.status === "BLOCKED" && sameFlooredEdge(entry, rejectedDestinationSupport))) {
+      const boundary: RawRouteBoundary = {
+        from,
+        to,
+        status: "BLOCKED",
+        reason: detail,
+        evidenceCells: [cell],
+      };
+      gatedBoundaries.unshift(boundary);
+      if (
+        gatedPrefix !== undefined &&
+        Math.hypot(gatedPrefix.endpoint.x - from.x, gatedPrefix.endpoint.y - from.y, gatedPrefix.endpoint.z - from.z) < 0.05
+      ) {
+        gatedPrefix = { ...gatedPrefix, knownBlockerAhead: boundary };
+      }
+    }
+  }
   const wasBudgetExhausted = gatedStatus === "BUDGET_EXHAUSTED";
   const candidateSequence =
     gatedStatus === "FOUND"
@@ -2299,15 +2350,8 @@ export async function searchRouteCandidate(
       break;
     }
     const evidenceCells = gate.reasons.flatMap((entry) => entry.cells);
-    const sameEdge = (entry: RawRouteBoundary): boolean =>
-      Math.floor(entry.from.x) === Math.floor(step.from.x) &&
-      Math.floor(entry.from.y) === Math.floor(step.from.y) &&
-      Math.floor(entry.from.z) === Math.floor(step.from.z) &&
-      Math.floor(entry.to.x) === Math.floor(step.to.x) &&
-      Math.floor(entry.to.y) === Math.floor(step.to.y) &&
-      Math.floor(entry.to.z) === Math.floor(step.to.z);
     const existingIndex = gatedBoundaries.findIndex(
-      (entry) => sameEdge(entry) && entry.status === gate.status
+      (entry) => sameFlooredEdge(entry, step) && entry.status === gate.status
     );
     const existing =
       existingIndex === -1 ? undefined : gatedBoundaries.splice(existingIndex, 1)[0];
@@ -3170,10 +3214,10 @@ function stanceSupportCells(feet: MinecraftRouteVec3, halfWidth: number) {
   return cellsInGateAabb(gateBodyAabb({ ...feet, y: Math.floor(feet.y) - 1 }, halfWidth, 1));
 }
 
-function supportCells(feet: MinecraftRouteVec3, halfWidth: number) {
+function supportCells(feet: MinecraftRouteVec3, halfWidth: number, minY = Math.floor(feet.y - GATE_EPS)) {
   return cellsInGateAabb({
     ...gateBodyAabb(feet, halfWidth, 0),
-    minY: Math.floor(feet.y - GATE_EPS), maxY: Math.floor(feet.y + GATE_EPS) + 1,
+    minY, maxY: Math.floor(feet.y + GATE_EPS) + 1,
   });
 }
 
@@ -3185,6 +3229,57 @@ function overlapsFootprint(
     cell.x + face.minX < feet.x + halfWidth - GATE_EPS &&
     cell.z + face.maxZ > feet.z - halfWidth + GATE_EPS &&
     cell.z + face.minZ < feet.z + halfWidth - GATE_EPS;
+}
+
+/** Requires observed footing ahead of every cell boundary crossed by a walk. */
+function missingDestinationHalfSpaceSupport(
+  from: MinecraftRouteVec3,
+  to: MinecraftRouteVec3,
+  halfWidth: number,
+  read: NeighborRead,
+  shapeProvider: MinecraftRouteSearchRequest["rules"]["shapeProvider"]
+): MinecraftRouteVec3 | null {
+  if (!(halfWidth > 0 && halfWidth <= 0.5)) return null;
+  const tx = Math.floor(to.x);
+  const tz = Math.floor(to.z);
+  const signX = Math.sign(tx - Math.floor(from.x));
+  const signZ = Math.sign(tz - Math.floor(from.z));
+  if (signX === 0 && signZ === 0) return null;
+
+  const floorY = Math.floor(to.y) - 1;
+  for (const cell of supportCells(to, halfWidth, floorY)) {
+    // Leave the unchanged axis unrestricted so lateral overhang can still support a walk.
+    if ((cell.x - tx) * signX < 0 || (cell.z - tz) * signZ < 0) continue;
+    const view = read.cell(cell.x, cell.y, cell.z);
+    if (view.kind !== "observed") return null;
+    const resolved = shapeProvider.resolve(view.state, view.pos, read);
+    if (resolved.kind !== "shape") return null;
+    if (FLUID_BLOCKS.has(view.state.name.replace(/^minecraft:/, "")) ||
+        view.state.properties.waterlogged === "true") continue;
+    if (resolved.shape.supportFaces.some(face =>
+      Math.abs(cell.y + face.top - to.y) <= GATE_EPS && overlapsFootprint(to, halfWidth, cell, face)
+    )) return null;
+    // The base provider exposes fence and wall tops as protruding collision boxes.
+    if (cell.y === floorY && to.y > floorY + 1 &&
+        protrudingSupportFacesOf(resolved.shape).some(face =>
+          Math.abs(cell.y + 1 + face.top - to.y) <= GATE_EPS && overlapsFootprint(to, halfWidth, cell, face)
+        )) return null;
+  }
+  return Object.freeze({ x: tx, y: floorY, z: tz });
+}
+
+function sameFlooredEdge(
+  left: Pick<RawRouteBoundary, "from" | "to">,
+  right: Pick<RawRouteBoundary, "from" | "to">
+): boolean {
+  return (["x", "y", "z"] as const).every(axis =>
+    Math.floor(left.from[axis]) === Math.floor(right.from[axis]) &&
+    Math.floor(left.to[axis]) === Math.floor(right.to[axis])
+  );
+}
+
+function missingDestinationSupportDetail(cell: MinecraftRouteVec3): string {
+  return `missing support at (${cell.x}, ${cell.y}, ${cell.z}) in destination cell`;
 }
 
 const STANCE_PORTAL_BLOCKS = new Set(["nether_portal", "end_portal", "end_gateway"]);
@@ -3589,7 +3684,23 @@ export async function verifyRouteTransition(
         now,
         { feetTolerance: 0.05 }
       );
-      return mapStepEvaluation(evaluation, preparation, read, rules.shapeProvider);
+      const mapped = mapStepEvaluation(evaluation, preparation, read, rules.shapeProvider);
+      if (mapped.status === "OPEN") {
+        const cell = missingDestinationHalfSpaceSupport(from, to, request.body.width / 2, read, rules.shapeProvider);
+        if (cell !== null) {
+          return Object.freeze({
+            ...mapped,
+            status: "BLOCKED" as const,
+            executable: false as const,
+            reasons: Object.freeze([Object.freeze({
+              kind: "missing_support",
+              detail: missingDestinationSupportDetail(cell),
+              cells: Object.freeze([frozenPoint(cell)]),
+            })]),
+          });
+        }
+      }
+      return mapped;
     }
     const query: LandTransitionQuery = {
       worldId: runtime.map.worldId,
