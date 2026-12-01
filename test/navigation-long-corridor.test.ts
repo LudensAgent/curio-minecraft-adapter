@@ -657,3 +657,195 @@ test("travel_to notes when a caller-supplied budget cap is below the default lim
   });
   assert.deepEqual(forwardedBudget, { maxWallTimeMs: 90_000 });
 });
+
+test("INC-075: route_oscillation ignores consecutive distinct cells inside one 2x2x2 bucket while catching true region revisits and same-cell stalls", async (t) => {
+  const cases = [
+    {
+      name: "detour stepping horizontally through adjacent cells in one 2x2x2 bucket arrives",
+      // Target at x=40.5; detour steps south across 5 stalled segments, with seg 4->5
+      // stepping from (0.5,64,8.5) to (0.5,64,9.5) inside the same 2x2x2 bucket (0,32,4)
+      // while remaining distance increases, then turns east and reaches x=40.5.
+      legs: [
+        { x: 0.5, y: 64, z: 2.5 },
+        { x: 0.5, y: 64, z: 4.5 },
+        { x: 0.5, y: 64, z: 6.5 },
+        { x: 0.5, y: 64, z: 8.5 },
+        { x: 0.5, y: 64, z: 9.5 }, // same 2x2x2 bucket as (0.5,64,8.5) (floor(8/2)===floor(9/2)===4)!
+        { x: 40.5, y: 64, z: 9.5 },
+        { x: 40.5, y: 64, z: 0.5 },
+      ],
+      expectedStatus: "ARRIVED",
+      expectedStopReason: "arrived",
+    },
+    {
+      name: "detour stepping up 1 block inside one 2x2x2 bucket arrives",
+      legs: [
+        { x: 0.5, y: 64, z: 2.5 },
+        { x: 0.5, y: 64, z: 4.5 },
+        { x: 0.5, y: 64, z: 6.5 },
+        { x: 0.5, y: 64, z: 8.5 },
+        { x: 1.5, y: 65, z: 8.5 }, // same 2x2x2 bucket (floor(64/2)===floor(65/2)===32)!
+        { x: 40.5, y: 65, z: 8.5 },
+        { x: 40.5, y: 64, z: 0.5 },
+      ],
+      expectedStatus: "ARRIVED",
+      expectedStopReason: "arrived",
+    },
+    {
+      name: "true A<->B revisit across distinct 2x2x2 buckets stops with route_oscillation",
+      legs: [
+        { x: 4.5, y: 64, z: 0.5 },
+        { x: 0.5, y: 64, z: 0.5 },
+        { x: 2.5, y: 64, z: 0.5 },
+        { x: 0.5, y: 64, z: 0.5 },
+        { x: 2.5, y: 64, z: 0.5 },
+      ],
+      expectedStatus: "PARTIAL",
+      expectedStopReason: "route_oscillation",
+    },
+    {
+      name: "true same-cell stall across 3 stalled segments stops with route_oscillation",
+      // Moves to cell (0,64,6) across 3 stalled segments then jitters inside the exact same
+      // 1x1x1 cell (0,64,6) twice more (3 trace entries in cell (0,64,6) -> cellRevisits >= 3).
+      legs: [
+        { x: 0.5, y: 64, z: 2.5 },
+        { x: 0.5, y: 64, z: 4.5 },
+        { x: 0.25, y: 64, z: 6.5 },
+        { x: 0.75, y: 64, z: 6.5 },
+        { x: 0.25, y: 64, z: 6.5 },
+      ],
+      expectedStatus: "PARTIAL",
+      expectedStopReason: "route_oscillation",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.name, async () => {
+      const body = createFakeBody({
+        position: point(0.5, 64),
+        solid: (x, y, z) => y === 63 || (y === 64 && x >= 1 && z >= 8),
+      });
+      let stepIndex = 0;
+      const nav = createMinecraftNavigation({
+        body: {
+          ...body,
+          actions: {
+            ...body.actions,
+            moveStep: async (req) => {
+              const res = await body.actions.moveStep(req);
+              const leg = row.legs[stepIndex - 1];
+              if (leg !== undefined) body.setPosition({ ...leg });
+              return res;
+            },
+            walkWaypoints: async (req) => {
+              const res = await body.actions.walkWaypoints(req);
+              const leg = row.legs[stepIndex - 1];
+              if (leg !== undefined) body.setPosition({ ...leg });
+              return res;
+            },
+            pressKeys: async (req) => {
+              const res = await body.actions.pressKeys(req);
+              const leg = row.legs[stepIndex - 1];
+              if (leg !== undefined) body.setPosition({ ...leg });
+              return res;
+            },
+          },
+        },
+        now: () => NAVIGATION_NOW,
+        continuousElevation: true,
+        spatial: {
+          async searchRouteCandidate(request) {
+            const from = request.body.feet;
+            const targetLeg = row.legs[Math.min(stepIndex, row.legs.length - 1)]!;
+            stepIndex += 1;
+            const sameCellStall =
+              Math.floor(from.x) === Math.floor(targetLeg.x) &&
+              Math.floor(from.y) === Math.floor(targetLeg.y) &&
+              Math.floor(from.z) === Math.floor(targetLeg.z);
+            const dx = sameCellStall ? 1 : Math.sign(targetLeg.x - from.x);
+            const dz = sameCellStall ? 0 : Math.sign(targetLeg.z - from.z);
+            const dy = targetLeg.y - from.y;
+            const steps = sameCellStall
+              ? 1
+              : Math.max(Math.abs(targetLeg.x - from.x), Math.abs(targetLeg.z - from.z), 1);
+            const points = Array.from({ length: steps + 1 }, (_, i) => ({
+              x: from.x + (dx !== 0 ? i * dx : 0),
+              y: i === 0 ? from.y : targetLeg.y,
+              z: from.z + (dz !== 0 ? i * dz : 0),
+            }));
+            const transitions: MinecraftRouteTransition[] = points.slice(1).map((to, i) => ({
+              kind: dy > 0 && i === 0 ? "step" : dy < 0 && i === 0 ? "drop" : "walk",
+              from: points[i]!,
+              to,
+              cost: 1,
+              hazards: [],
+            }));
+            const isFinal = stepIndex >= row.legs.length && row.expectedStatus === "ARRIVED";
+            return resultFor(request, {
+              status: isFinal ? "FOUND" : "NO_PATH_IN_MEMORY",
+              ...(isFinal
+                ? { points, transitions }
+                : {
+                    prefix: {
+                      points,
+                      transitions,
+                      endpoint: points[points.length - 1]!,
+                      distanceToTarget: Math.hypot(40.5 - targetLeg.x, 0.5 - targetLeg.z),
+                      atTarget: false,
+                      atStart: false,
+                    },
+                  }),
+              reason: `inc-075 leg #${stepIndex}`,
+            });
+          },
+          async verifyRouteTransition({ kind, from, to }) {
+            return {
+              status: "OPEN",
+              assurance: "geometry_only",
+              executable: false,
+              kind,
+              from,
+              to,
+              reasons: [],
+              hazards: [],
+              dependencies: [],
+              validUntil: NAVIGATION_NOW + 5_000,
+              evaluatedAt: NAVIGATION_NOW,
+              preparation: null,
+            };
+          },
+          async probeRouteFrontier() {
+            return { status: "NONE", frontier: null, evaluatedAt: NAVIGATION_NOW } as never;
+          },
+          recordMeasuredStance() {
+            return { recorded: true, reason: null };
+          },
+          readDiagnostics() {
+            return {
+              initialized: true,
+              lifecycle: "open",
+              ready: true,
+              adapterWorldIdentity: "trusted-world:alpha",
+              sourceEpoch: 3,
+              sectionsLoaded: 1,
+              staleSections: 0,
+            } as never;
+          },
+          async ingestSnapshot() {
+            return { accepted: 0, rejected: 0, changedCells: 0, changedSections: 0 } as never;
+          },
+        },
+      });
+
+      const result = await nav.travelTo({
+        delegationId: `inc-075-${row.name}`,
+        target: { kind: "feet", position: point(40.5, 64) },
+        arrival: { kind: "near", radius: 2 },
+        allowedModes: ["walk", "step", "drop"],
+        budget: { maxSegments: 32, maxWallTimeMs: 30_000 },
+      });
+      assert.equal(result.status, row.expectedStatus, `[${row.name}] ${result.summary}`);
+      assert.equal(result.stopReason, row.expectedStopReason, `[${row.name}] ${result.summary}`);
+    });
+  }
+});

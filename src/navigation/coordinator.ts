@@ -5240,9 +5240,16 @@ export function createMinecraftNavigation(
             const regionKey = (p: MinecraftNavigationVec3) =>
               `${Math.floor(p.x / 2)},${Math.floor(p.y / 2)},${Math.floor(p.z / 2)}`;
             const currentRegion = regionKey(measuredFeet);
+            const currentCell = stanceCellKey(measuredFeet);
             const recent = state.trace.slice(-12);
-            const revisits = recent.filter((p) => regionKey(p) === currentRegion).length;
-            if (revisits >= 2) {
+            const regionEntries = recent.filter(
+              (p, index) =>
+                regionKey(p) === currentRegion &&
+                (index === 0 || regionKey(recent[index - 1]!) !== currentRegion)
+            ).length;
+            const cellRevisits = recent.filter((p) => stanceCellKey(p) === currentCell).length;
+            if (regionEntries >= 2 || cellRevisits >= 3) {
+              const revisits = regionEntries >= 2 ? regionEntries : cellRevisits;
               state.lastStopDetail = truncateDetail(
                 `route oscillated without net progress (revisited ${formatCell(measuredFeet)} ${revisits} times over ${state.segmentsSinceProgress} stalled segments; remaining=${round2(currentRemaining)})`
               );
