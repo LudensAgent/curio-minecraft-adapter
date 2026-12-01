@@ -83,7 +83,7 @@ const FRONTIER_FOOT_RANGE = 16;
 const MAX_PRECHECK_NODES = 80;
 const MAX_PRECHECK_READS = 8192;
 const LONG_RANGE_HEURISTIC_DISTANCE = 48;
-const LONG_RANGE_HEURISTIC_WEIGHT = 1.75;
+const LONG_RANGE_HEURISTIC_WEIGHT = 2.0;
 /** The adapter uses the land search backend's default drop range. */
 const LAND_SEARCH_MAX_DROP = 4;
 const LAND_CARDINAL_OFFSETS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;

@@ -249,3 +249,90 @@ test("explore_toward keeps its delegated corridor and elevation limits", async (
     { corridor: { origin: start, bearing: { x: 1, z: 0 }, maxLateral: 1, minAlong: -1, maxAlong: 4.5 }, minY: 61, maxY: 66 },
   ]);
 });
+
+test("long-range travel_to allocates 5000ms per search and relays progressing deep-valley BUDGET_EXHAUSTED prefixes", async (t) => {
+  const cases = [
+    {
+      label: "deep-valley progressing prefix relays and re-searches to ARRIVED",
+      prefixEndpoint: { x: 45.5, y: 48, z: 0.5 },
+      prefixStepTo: { x: 1.5, y: 64, z: 0.5 },
+      expectedStatus: "ARRIVED" as const,
+      expectedMinSearches: 2,
+    },
+    {
+      label: "negative: deep downward prefix without horizontal progress is still skipped",
+      prefixEndpoint: { x: 1.5, y: 48, z: 0.5 },
+      prefixStepTo: { x: 1.5, y: 64, z: 0.5 },
+      expectedStatus: "BUDGET_EXHAUSTED" as const,
+      expectedMinSearches: 1,
+    },
+  ];
+  for (const tc of cases) {
+    await t.test(tc.label, async (t) => {
+      const harness = await createNavigationHarness();
+      t.after(() => harness.dispose());
+      await harness.observe(flatWorldObservations({
+        minX: -2, maxX: 64, minZ: -2, maxZ: 2, floorY: 63, airTop: 67,
+      }));
+      const target = { x: 60.5, y: 64, z: 0.5 };
+      const requests: MinecraftRouteSearchRequest[] = [];
+      let callCount = 0;
+      const body = createFakeBody({ position: start });
+      const navigation = createMinecraftNavigation({
+        body,
+        now: () => NAVIGATION_NOW,
+        spatial: {
+          ...harness.memory,
+          async searchRouteCandidate(request) {
+            requests.push(request);
+            callCount += 1;
+            const real = await harness.memory.searchRouteCandidate(request);
+            if (callCount === 1) {
+              const firstStep = real.transitions[0] ?? {
+                kind: "walk" as const,
+                from: start,
+                to: tc.prefixStepTo,
+                cost: 1,
+                hazards: [],
+              };
+              const remaining = Math.hypot(
+                target.x - tc.prefixEndpoint.x,
+                target.y - tc.prefixEndpoint.y,
+                target.z - tc.prefixEndpoint.z
+              );
+              return Object.freeze({
+                ...real,
+                status: "BUDGET_EXHAUSTED" as const,
+                reason: "search stopped within its original cancellation or work budget",
+                budget: "time" as const,
+                transitions: Object.freeze([]),
+                points: Object.freeze([start]),
+                prefix: Object.freeze({
+                  endpoint: tc.prefixEndpoint,
+                  points: Object.freeze([start, firstStep.to]),
+                  transitions: Object.freeze([firstStep]),
+                  distanceToTarget: remaining,
+                  atTarget: false,
+                  atStart: false,
+                }),
+              });
+            }
+            return real;
+          },
+        },
+      });
+      const result = await navigation.travelTo({
+        delegationId: `long-relay-${tc.expectedStatus}`,
+        target: { kind: "feet", position: target },
+        arrival: { kind: "exact" },
+        allowedModes: ["walk"],
+      });
+      assert.equal(requests[0]?.budget?.maxSearchMs, 5_000);
+      assert.equal(result.status, tc.expectedStatus, result.summary);
+      assert.ok(callCount >= tc.expectedMinSearches, `expected >= ${tc.expectedMinSearches} searches, got ${callCount}`);
+      if (tc.expectedStatus === "BUDGET_EXHAUSTED") {
+        assert.equal(result.segments.length, 0);
+      }
+    });
+  }
+});

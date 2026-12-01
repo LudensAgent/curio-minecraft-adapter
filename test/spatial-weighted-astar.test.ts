@@ -71,9 +71,9 @@ test("route search chooses the heuristic weight for a detour around a U-shaped w
     return result;
   };
 
-  await t.test("unrestricted long-range search matches explicit weight 1.75 and expands fewer nodes", async (t) => {
+  await t.test("unrestricted long-range search matches explicit weight 2.0 and expands fewer nodes", async (t) => {
     const automatic = await search();
-    const weighted = await search({ heuristicWeight: 1.75 });
+    const weighted = await search({ heuristicWeight: 2.0 });
     const unweighted = await search({ heuristicWeight: 1 });
 
     assert.deepEqual(automatic.points, weighted.points);
@@ -83,7 +83,7 @@ test("route search chooses the heuristic weight for a detour around a U-shaped w
       `expected at least 25% fewer expanded nodes, got ${automatic.stats.nodesExpanded} vs ${unweighted.stats.nodesExpanded}`,
     );
     t.diagnostic(
-      `Weight 1.75 expanded ${automatic.stats.nodesExpanded} nodes. Weight 1 expanded ${unweighted.stats.nodesExpanded}.`,
+      `Weight 2.0 expanded ${automatic.stats.nodesExpanded} nodes. Weight 1 expanded ${unweighted.stats.nodesExpanded}.`,
     );
   });
 

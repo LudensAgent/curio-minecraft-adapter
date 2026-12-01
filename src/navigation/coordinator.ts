@@ -354,10 +354,14 @@ function travelPrefixRelief(
   feet: MinecraftNavigationVec3,
   target: MinecraftNavigationVec3,
   endpoint: MinecraftNavigationVec3,
-  remaining: number
+  remaining: number,
+  allowDeepRelay = false
 ): number {
   const progress = distance3d(feet, target) - remaining;
   const horizontalProgress = horizontalDistance(feet, target) - horizontalDistance(endpoint, target);
+  if (allowDeepRelay && progress >= 12 && horizontalProgress >= 12) {
+    return Math.min(24, Math.max(12, progress * 0.5));
+  }
   return progress > 1 && horizontalProgress > 2
     ? Math.min(10, Math.max(4.5, progress * 0.25))
     : 0;
@@ -373,7 +377,13 @@ function travelSearchTransitions(
   const prefix = search.prefix;
   if (prefix === null || search.status === "CANCELLED" || search.status === "INVALIDATED") return [];
   const relief = !prefix.atStart && prefix.transitions.length > 0
-    ? travelPrefixRelief(feet, target, prefix.endpoint, prefixRemainingDistance(prefix, target))
+    ? travelPrefixRelief(
+        feet,
+        target,
+        prefix.endpoint,
+        prefixRemainingDistance(prefix, target),
+        search.status === "BUDGET_EXHAUSTED"
+      )
     : 0;
   const maxY = Math.max(feet.y, target.y);
   if (prefix.endpoint.y > maxY + Math.max(relief, 1.5)) {
@@ -1698,7 +1708,7 @@ export function createMinecraftNavigation(
     const longTravel = intent.kind === "travel" && options?.ignoreTravelDescentLimit !== true &&
       distance3d(feet, target) > 48;
     const perSearchMs = Math.min(
-      options?.ignoreTravelDescentLimit === true ? 600 : longTravel ? 3_000 : 1_500,
+      options?.ignoreTravelDescentLimit === true ? 600 : longTravel ? 5_000 : 1_500,
       remaining
     );
     const searchStartedAt = now();
