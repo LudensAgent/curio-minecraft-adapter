@@ -12,6 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftActionBotView } from "../actions/bot.ts";
+import type { MinecraftBlockFace } from "../actions/types.ts";
 import {
   MinecraftActionInterruption,
   MinecraftActionRejection,
@@ -20,11 +21,14 @@ import {
 import {
   blockNameOf,
   blockPropertiesOf,
+  describeError,
   distance,
+  FACE_VECTORS,
   isRecord,
   readBlock,
   selfEyePosition,
   selfPosition,
+  vec3Of,
 } from "../actions/targets.ts";
 import type {
   MinecraftContainerFact,
@@ -117,10 +121,13 @@ const NON_CONDUCTIVE_FULL_CUBE_BLOCKS: ReadonlySet<string> = new Set([
   "beacon",
   "spawner",
   "barrier",
+  "redstone_block",
 ]);
 
+const CONDUCTIVE_NON_FULL_CUBE_BLOCKS = new Set(["soul_sand"]);
+
 const NON_BLOCKING_CHEST_LID_NAME_RE =
-  /(?:^|_)air$|^water$|^lava$|_(?:slab|stairs|fence|fence_gate|wall|door|trapdoor|carpet|bed|pane|glass|leaves|shulker_box|sign|banner|button|pressure_plate|rail|head|skull|pot|torch|lantern|campfire)$|^(?:chest|trapped_chest|ender_chest|shulker_box|farmland|dirt_path|soul_sand|snow|torch|lantern|hopper|anvil|chipped_anvil|damaged_anvil|cauldron|water_cauldron|lava_cauldron|powder_snow_cauldron|composter|lectern|enchanting_table|brewing_stand|scaffolding|iron_bars|chain|end_rod|lightning_rod|grindstone|stonecutter|bell|campfire|daylight_detector|cake|flower_pot|decorated_pot|cactus|chorus_plant|chorus_flower|azalea|flowering_azalea|pointed_dripstone|small_amethyst_bud|medium_amethyst_bud|large_amethyst_bud|amethyst_cluster|lever|tripwire_hook|redstone_wire|repeater|comparator)$/;
+  /(?:^|_)air$|^water$|^lava$|_(?:slab|stairs|fence|fence_gate|wall|door|trapdoor|carpet|bed|pane|glass|leaves|shulker_box|sign|banner|button|pressure_plate|rail|head|skull|pot|torch|lantern|campfire)$|^(?:chest|trapped_chest|ender_chest|shulker_box|farmland|dirt_path|snow|torch|lantern|hopper|anvil|chipped_anvil|damaged_anvil|cauldron|water_cauldron|lava_cauldron|powder_snow_cauldron|composter|lectern|enchanting_table|brewing_stand|scaffolding|iron_bars|chain|end_rod|lightning_rod|grindstone|stonecutter|bell|campfire|daylight_detector|cake|flower_pot|decorated_pot|cactus|chorus_plant|chorus_flower|azalea|flowering_azalea|pointed_dripstone|small_amethyst_bud|medium_amethyst_bud|large_amethyst_bud|amethyst_cluster|lever|tripwire_hook|redstone_wire|repeater|comparator)$/;
 
 export interface ChestLidBlocker {
   readonly chestPosition: MinecraftBlockPosition;
@@ -150,6 +157,7 @@ function blocksChestLid(block: unknown): boolean {
   }
   const name = blockNameOf(block);
   if (name === null || NON_CONDUCTIVE_FULL_CUBE_BLOCKS.has(name)) return false;
+  if (CONDUCTIVE_NON_FULL_CUBE_BLOCKS.has(name)) return true;
   if (Array.isArray(block.shapes)) {
     return isFullUnitCubeShape(block.shapes);
   }
@@ -182,22 +190,45 @@ export function chestLidBlocker(
   position: MinecraftBlockPosition,
   chestBlock: unknown
 ): ChestLidBlocker | null {
-  const chestName = blockNameOf(chestBlock);
+  const result = findChestLidBlocker(bot, position, chestBlock, blockNameOf(chestBlock), false);
+  return result?.blocker ?? null;
+}
+
+function findChestLidBlocker(
+  bot: MinecraftActionBotView,
+  position: MinecraftBlockPosition,
+  chestBlock: unknown,
+  chestName: string | null,
+  includeSittingCats: boolean
+): { kind: "solid_lid" | "sitting_cat"; blocker: ChestLidBlocker } | null {
   if (chestName === null || !CHEST_LID_BLOCKS.has(chestName)) return null;
-  const abovePos: MinecraftBlockPosition = {
-    x: position.x,
-    y: position.y + 1,
-    z: position.z,
+  const entities = includeSittingCats && isRecord(bot.entities) ? Object.values(bot.entities) : [];
+  const blockerAbove = (chestPosition: MinecraftBlockPosition, isPartnerHalf: boolean) => {
+    const blockerPosition = { ...chestPosition, y: chestPosition.y + 1 };
+    const above = readBlock(bot, blockerPosition);
+    if (above.status === "observed" && blocksChestLid(above.block)) {
+      const blockerName = blockNameOf(above.block) ?? "solid block";
+      return { kind: "solid_lid" as const, blocker: { chestPosition, blockerPosition, blockerName, isPartnerHalf } };
+    }
+    const sittingCat = entities.some((entity) => {
+      if (!isRecord(entity) || entity.name !== "cat" || entity.isValid === false) return false;
+      const pos = vec3Of(entity.position);
+      const { x, y, z } = blockerPosition;
+      if (pos === null || pos.x < x || pos.x >= x + 1 || pos.y < y || pos.y >= y + 1 || pos.z < z || pos.z >= z + 1) {
+        return false;
+      }
+      // Minecraft 1.20.1 uses bit 0 of the tameable entity flags for sitting.
+      const flags: unknown = Array.isArray(entity.metadata) ? entity.metadata[17] : undefined;
+      return (typeof flags === "number" && (flags & 0x01) !== 0) ||
+        entity.sitting === true || entity.isSitting === true || entity.pose === "sitting";
+    });
+    return sittingCat
+      ? { kind: "sitting_cat" as const, blocker: { chestPosition, blockerPosition, blockerName: "cat", isPartnerHalf } }
+      : null;
   };
-  const above = readBlock(bot, abovePos);
-  if (above.status === "observed" && blocksChestLid(above.block)) {
-    return {
-      chestPosition: position,
-      blockerPosition: abovePos,
-      blockerName: blockNameOf(above.block) ?? "solid block",
-      isPartnerHalf: false,
-    };
-  }
+
+  const blocker = blockerAbove(position, false);
+  if (blocker !== null) return blocker;
   if (chestName === "chest" || chestName === "trapped_chest") {
     const props = blockPropertiesOf(chestBlock);
     const offset = doubleChestPartnerOffset(props?.facing, props?.type);
@@ -216,24 +247,80 @@ export function chestLidBlocker(
         partnerProps?.facing === props?.facing &&
         partnerProps?.type === oppositeType
       ) {
-        const partnerAbovePos: MinecraftBlockPosition = {
-          x: partnerPos.x,
-          y: partnerPos.y + 1,
-          z: partnerPos.z,
-        };
-        const partnerAbove = readBlock(bot, partnerAbovePos);
-        if (partnerAbove.status === "observed" && blocksChestLid(partnerAbove.block)) {
-          return {
-            chestPosition: partnerPos,
-            blockerPosition: partnerAbovePos,
-            blockerName: blockNameOf(partnerAbove.block) ?? "solid block",
-            isPartnerHalf: true,
-          };
-        }
+        return blockerAbove(partnerPos, true);
       }
     }
   }
   return null;
+}
+
+export type ContainerOpenBlocker =
+  | (ChestLidBlocker & { readonly kind: "solid_lid" | "sitting_cat" })
+  | {
+      readonly kind: "shulker_opening";
+      readonly blockerPosition: MinecraftBlockPosition;
+      readonly blockerName: string;
+      readonly facing: MinecraftBlockFace;
+    };
+
+export function containerOpenBlocker(
+  bot: MinecraftActionBotView,
+  position: MinecraftBlockPosition,
+  block: unknown
+): ContainerOpenBlocker | null {
+  const name = blockNameOf(block);
+  if (name === null) return null;
+  if (name !== "shulker_box" && !name.endsWith("_shulker_box")) {
+    const result = findChestLidBlocker(bot, position, block, name, true);
+    return result === null ? null : { ...result.blocker, kind: result.kind };
+  }
+
+  const direction = blockPropertiesOf(block)?.facing;
+  const facing = typeof direction === "string" && Object.hasOwn(FACE_VECTORS, direction)
+    ? direction as MinecraftBlockFace
+    : "up";
+  const offset = FACE_VECTORS[facing];
+  const blockerPosition = { x: position.x + offset.x, y: position.y + offset.y, z: position.z + offset.z };
+  const adjacent = readBlock(bot, blockerPosition);
+  if (adjacent.status !== "observed" || !isRecord(adjacent.block)) return null;
+  const { shapes, boundingBox } = adjacent.block;
+  const blocked = Array.isArray(shapes)
+    ? shapes.some((box: unknown) => {
+        if (!Array.isArray(box) || box.length !== 6) return false;
+        const bounds: readonly unknown[] = box;
+        if (!bounds.every((value) => typeof value === "number")) return false;
+        const [x0, y0, z0, x1, y1, z1] = bounds;
+        if (!(x1 > x0 && y1 > y0 && z1 > z0)) return false;
+        // The lid protrudes halfway into the cell, from the shared face.
+        switch (facing) {
+          case "up": return y0 < 0.5;
+          case "down": return y1 > 0.5;
+          case "north": return z1 > 0.5;
+          case "south": return z0 < 0.5;
+          case "east": return x0 < 0.5;
+          case "west": return x1 > 0.5;
+        }
+      })
+    : boundingBox === "block";
+  return blocked
+    ? { kind: "shulker_opening", blockerPosition, blockerName: blockNameOf(adjacent.block) ?? "solid block", facing }
+    : null;
+}
+
+export function formatContainerBlockedMessage(
+  blockName: string,
+  position: MinecraftBlockPosition,
+  blocker: ContainerOpenBlocker
+): string {
+  if (blocker.kind === "solid_lid") return formatChestLidBlockedMessage(blockName, position, blocker);
+  const target = `${blockName} at (${position.x},${position.y},${position.z})`;
+  if (blocker.kind === "shulker_opening") {
+    const { x, y, z } = blocker.blockerPosition;
+    return `${target} cannot open because ${blocker.blockerName} at (${x},${y},${z}) blocks its ${blocker.facing} opening`;
+  }
+  const { x, y, z } = blocker.chestPosition;
+  const half = blocker.isPartnerHalf ? ` on its connected half at (${x},${y},${z})` : "";
+  return `${target} cannot open because a sitting cat blocks the lid${half}`;
 }
 
 export function formatChestLidBlockedMessage(
@@ -876,11 +963,11 @@ export async function openContainer(
       `the ${target.expectedBlock} at (${target.position.x},${target.position.y},${target.position.z}) is ${dist.toFixed(2)} blocks from eye, beyond the ${MAX_CONTAINER_REACH}-block interaction reach; ${player}${dist.toFixed(2)}m > ${MAX_CONTAINER_REACH}m`
     );
   }
-  const lidBlocker = chestLidBlocker(bot, target.position, read.block);
-  if (lidBlocker !== null) {
+  const blocker = containerOpenBlocker(bot, target.position, read.block);
+  if (blocker !== null) {
     throw new MinecraftActionRejection(
       "container_blocked",
-      formatChestLidBlockedMessage(name, target.position, lidBlocker)
+      formatContainerBlockedMessage(name, target.position, blocker)
     );
   }
 
@@ -897,7 +984,36 @@ export async function openContainer(
     }
   }
 
-  await wrapperWithSignal(execution, () => open(read.block), "open_window");
+  try {
+    await wrapperWithSignal(execution, () => open(read.block), "open_window");
+  } catch (error) {
+    if (error instanceof MinecraftActionInterruption || error instanceof MinecraftActionRejection) throw error;
+
+    const { x, y, z } = target.position;
+    const afterRead = readBlock(bot, target.position);
+    const actual = afterRead.status === "observed" ? blockNameOf(afterRead.block) ?? "unknown" : afterRead.status;
+    if (afterRead.status !== "observed" || actual !== name) {
+      throw new MinecraftActionRejection(
+        "target_mismatch",
+        `block is ${actual} after the window open failed, expected ${name} at (${x},${y},${z})`
+      );
+    }
+    const afterBlocker = containerOpenBlocker(bot, target.position, afterRead.block);
+    if (afterBlocker !== null) {
+      throw new MinecraftActionRejection(
+        "container_blocked",
+        formatContainerBlockedMessage(name, target.position, afterBlocker)
+      );
+    }
+    const detail = describeError(error);
+    if (/windowOpen.*timeout|did not fire within timeout/i.test(detail)) {
+      throw new MinecraftActionRejection(
+        "window_unavailable",
+        `the server did not open the ${name} window at (${x},${y},${z}) before timeout (possible lid or entity obstruction, blocked line of sight, server protection, or server lag). ${detail}`
+      );
+    }
+    throw error;
+  }
   const opened = bot.currentWindow;
   if (!isRecord(opened)) {
     throw new MinecraftActionRejection(

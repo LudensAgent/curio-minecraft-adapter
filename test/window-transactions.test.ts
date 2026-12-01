@@ -3558,6 +3558,149 @@ test("craft reuses a destination slot completely vacated by its own ingredients 
   });
 });
 
+test("container transfers diagnose shulker opening and chest lid blockers before opening", async (t) => {
+  const above = { x: 2, y: 65, z: 0 };
+  const partner = { x: 3, y: 64, z: 0 };
+  const cat = {
+    ...VILLAGER,
+    name: "cat",
+    position: { x: 2.5, y: 65.5, z: 0.5 },
+    metadata: Array<number | undefined>(18).fill(undefined).fill(0x01, 17),
+  };
+  const cases: readonly {
+    label: string;
+    name: string;
+    blocks?: readonly ReturnType<typeof block>[];
+    props?: Record<string, string>;
+    entities?: readonly (Omit<typeof cat, "metadata"> & {
+      metadata?: readonly (number | undefined)[];
+      sitting?: boolean;
+      isSitting?: boolean;
+      pose?: string;
+    })[];
+    message?: RegExp;
+  }[] = [
+    { label: "default up into stone", name: "shulker_box", blocks: [block("stone", above)], message: /shulker_box at \(2,64,0\).*stone at \(2,65,0\).*up opening/ },
+    {
+      label: "north into stone",
+      name: "blue_shulker_box",
+      props: { facing: "north" },
+      blocks: [{ ...block("stone", { x: 2, y: 64, z: -1 }), shapes: [[0, 0, 0, 1, 1, 1]] }],
+      message: /blue_shulker_box at \(2,64,0\).*stone at \(2,64,-1\).*north opening/,
+    },
+    { label: "down into top slab", name: "shulker_box", props: { facing: "down" }, blocks: [{ ...block("oak_slab", { x: 2, y: 63, z: 0 }), shapes: [[0, 0.5, 0, 1, 1, 1]] }], message: /oak_slab at \(2,63,0\).*down opening/ },
+    { label: "up into bottom slab", name: "shulker_box", props: { facing: "up" }, blocks: [{ ...block("oak_slab", above), shapes: [[0, 0, 0, 1, 0.5, 1]] }], message: /oak_slab at \(2,65,0\).*up opening/ },
+    { label: "up under top slab", name: "blue_shulker_box", props: { facing: "up" }, blocks: [{ ...block("oak_slab", above), shapes: [[0, 0.5, 0, 1, 1, 1]] }] },
+    { label: "up into air", name: "shulker_box", props: { facing: "unrecognized" }, blocks: [block("air", above)] },
+    {
+      label: "east past a zero-volume shape",
+      name: "shulker_box",
+      props: { facing: "east" },
+      blocks: [{ ...block("stone", partner), shapes: [[0, 0, 0, 0, 1, 1], [0.5, 0, 0, 1, 1, 1]] }],
+    },
+    {
+      label: "west into partial collision",
+      name: "shulker_box",
+      props: { facing: "west" },
+      blocks: [{ ...block("stone", { x: 1, y: 64, z: 0 }), shapes: [[0.5, 0, 0, 1, 1, 1]] }],
+      message: /stone at \(1,64,0\).*west opening/,
+    },
+    {
+      label: "south into partial collision",
+      name: "shulker_box",
+      props: { facing: "south" },
+      blocks: [{ ...block("stone", { x: 2, y: 64, z: 1 }), shapes: [[0, 0, 0, 1, 1, 0.5]] }],
+      message: /stone at \(2,64,1\).*south opening/,
+    },
+    { label: "sitting cat on a chest", name: "chest", entities: [cat], message: /chest at \(2,64,0\).*sitting cat.*blocks the lid/ },
+    {
+      label: "sitting cat on the connected half",
+      name: "trapped_chest",
+      props: { facing: "north", type: "left" },
+      blocks: [block("trapped_chest", partner, { props: { facing: "north", type: "right" } })],
+      entities: [{ ...cat, position: { ...cat.position, x: 3.5 } }],
+      message: /sitting cat.*blocks the lid.*connected half at \(3,64,0\)/,
+    },
+    { label: "standing tamed cat", name: "chest", entities: [{ ...cat, metadata: [...cat.metadata.slice(0, 17), 0x04] }] },
+    { label: "cat with unknown sitting state", name: "chest", entities: [{ ...cat, metadata: [] }] },
+    { label: "invalid sitting cat", name: "chest", entities: [{ ...cat, isValid: false }] },
+    { label: "cat at the edge of the adjacent cell", name: "chest", entities: [{ ...cat, position: { ...cat.position, x: 3 } }] },
+    ...([{ sitting: true }, { isSitting: true }, { pose: "sitting" }].map((state) => ({
+      label: `ender chest with cat reporting ${Object.keys(state)[0]}`,
+      name: "ender_chest",
+      entities: [{ ...cat, metadata: undefined, ...state }],
+      message: /ender_chest at \(2,64,0\).*sitting cat.*blocks the lid/,
+    }))),
+    { label: "redstone block above chest", name: "chest", blocks: [{ ...block("redstone_block", above), shapes: [[0, 0, 0, 1, 1, 1]] }] },
+    { label: "soul sand above chest", name: "chest", blocks: [{ ...block("soul_sand", above), shapes: [[0, 0, 0, 1, 0.875, 1]] }], message: /solid block soul_sand at \(2,65,0\) blocks the lid/ },
+  ];
+
+  for (const { label, name, props, blocks, entities, message } of cases) {
+    await t.test(label, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("stone", 4, 36, 103)],
+        blocks: [block(name, CHEST, { props }), ...(blocks ?? [])],
+        entities,
+      });
+      t.after(() => adapter.shutdown());
+      if (name.endsWith("shulker_box")) {
+        // Shulkers use the same slot layout as the fake's single-chest window.
+        const open = bot.openBlock.bind(bot);
+        bot.openBlock = (target) => open({ ...target, name: "chest" });
+      }
+      const result = await adapter.actions.transfer({
+        source: { namespace: "player", slot: 36 },
+        destination: { namespace: "window", slot: 0 },
+        count: 2,
+        container: { position: CHEST, expectedBlock: name },
+      });
+      if (message === undefined) {
+        assert.equal(result.status, "completed", result.summary);
+      } else {
+        assert.equal(result.status, "rejected", result.summary);
+        assert.equal(result.stopReason, "container_blocked", result.summary);
+        assert.match(result.summary, message);
+        assert.equal(bot.calls.some(({ method }) => method === "openBlock" || method === "clickWindow"), false);
+      }
+    });
+  }
+});
+
+test("container transfers diagnose SDK open failures using fresh target observations", async (t) => {
+  const timeout = "Event windowOpen did not fire within timeout of 20000ms";
+  for (const { label, change, detail, reason, message } of [
+    { label: "windowOpen timeout", detail: timeout, reason: "window_unavailable", message: /server did not open the chest window at \(2,64,0\) before timeout.*server lag.*20000ms/ },
+    { label: "blocker appeared", change: block("stone", { x: 2, y: 65, z: 0 }), detail: timeout, reason: "container_blocked", message: /stone at \(2,65,0\) blocks the lid/ },
+    { label: "target changed", change: block("air", CHEST), detail: timeout, reason: "target_mismatch", message: /air.*expected chest at \(2,64,0\)/ },
+    { label: "other SDK error", detail: "open packet write failed", reason: "sdk_error", message: /open packet write failed/ },
+  ]) {
+    await t.test(label, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("stone", 4, 36, 103)],
+        blocks: [block("chest", CHEST)],
+      });
+      t.after(() => adapter.shutdown());
+      bot.openBlock = async () => {
+        if (change !== undefined) bot.setBlock(change);
+        throw new Error(detail);
+      };
+      const result = await adapter.actions.transfer({
+        source: { namespace: "player", slot: 36 },
+        destination: { namespace: "window", slot: 0 },
+        count: 2,
+        container: { position: CHEST, expectedBlock: "chest" },
+      });
+      assert.equal(result.stopReason, reason, result.summary);
+      assert.match(result.summary, message);
+      if (change !== undefined) {
+        assert.equal(result.status, "unknown", result.summary);
+        assert.equal(result.effectsKnown, false);
+      }
+      assert.equal(bot.calls.some(({ method }) => method === "clickWindow"), false);
+    });
+  }
+});
+
 test("openContainer and interact diagnose solid chest lid obstructions before hanging on windowOpen (INC-046)", async (t) => {
   const ABOVE = { x: CHEST.x, y: CHEST.y + 1, z: CHEST.z };
   const PARTNER = { x: CHEST.x + 1, y: CHEST.y, z: CHEST.z };
