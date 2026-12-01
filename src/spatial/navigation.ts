@@ -1343,13 +1343,16 @@ export async function searchRouteCandidate(
       readonly cell: MinecraftRouteVec3;
     } | null;
   } = { first: null };
-  const destinationSupportRejection: {
-    first: {
-      readonly from: MinecraftRouteVec3;
-      readonly to: MinecraftRouteVec3;
-      readonly cell: MinecraftRouteVec3;
-    } | null;
-  } = { first: null };
+  type DestinationSupportRejection = {
+    readonly from: MinecraftRouteVec3;
+    readonly to: MinecraftRouteVec3;
+    readonly cell: MinecraftRouteVec3;
+    readonly adjacent: boolean;
+    readonly distanceToTarget: number;
+  };
+  const destinationSupportRejections = new Map<string, DestinationSupportRejection>();
+  let firstDestinationSupportRejection: DestinationSupportRejection | undefined;
+  const supportRejectionKey = ({ x, y, z }: MinecraftRouteVec3) => `${x},${y},${z}`;
   let deepestReachable: MinecraftRouteVec3 | null = null;
   const recordReachableDepth = (pt: MinecraftRouteVec3): void => {
     if (pt.y >= bodyFeet.y - 0.5) return;
@@ -1484,13 +1487,23 @@ export async function searchRouteCandidate(
           };
           return { allow: false as const, reason: "auto_step_ceiling" };
         }
-        if (edge.from !== undefined &&
-            (edge.kind === "walk" || (normalizeMicro && edge.kind !== undefined && isMicroElevation(edge)))) {
+        if (edge.from !== undefined && edge.kind !== undefined && edge.kind !== "ladder") {
           const cell = missingDestinationHalfSpaceSupport(
             edge.from, edge.to, bodyHalfWidth, policyNeighborRead, request.rules.shapeProvider
           );
           if (cell !== null) {
-            destinationSupportRejection.first ??= { from: edge.from, to: edge.to, cell };
+            const { from, to } = edge;
+            const adjacent =
+              Math.abs(Math.floor(to.x) - Math.floor(from.x)) + Math.abs(Math.floor(to.z) - Math.floor(from.z)) === 1;
+            const distanceToTarget = routeTargetDistance(to, target, arrival, searchRequest.goalMetric);
+            const rejection = { from, to, cell, adjacent, distanceToTarget };
+            const key = supportRejectionKey(from);
+            const previous = destinationSupportRejections.get(key);
+            firstDestinationSupportRejection ??= rejection;
+            if (previous === undefined || (adjacent && !previous.adjacent) ||
+                (adjacent === previous.adjacent && distanceToTarget < previous.distanceToTarget)) {
+              destinationSupportRejections.set(key, rejection);
+            }
             return { allow: false as const, reason: "destination_cell_unsupported" };
           }
         }
@@ -1599,7 +1612,8 @@ export async function searchRouteCandidate(
     ascentRejected = false;
     fluidRejection.first = null;
     autoStepCeilingRejection.first = null;
-    destinationSupportRejection.first = null;
+    destinationSupportRejections.clear();
+    firstDestinationSupportRejection = undefined;
     deepestReachable = null;
     lastValidPrefix = undefined;
     policyCellReader = cachedCellReader(runtime.map, dim, new Map());
@@ -2698,7 +2712,11 @@ export async function searchRouteCandidate(
       gatedPrefix = { ...gatedPrefix, knownBlockerAhead: ceilingBoundary };
     }
   }
-  const rejectedDestinationSupport = destinationSupportRejection.first;
+  const prefixEndpoint = gatedPrefix?.endpoint;
+  const prefixSupportRejection = prefixEndpoint === undefined
+    ? undefined
+    : destinationSupportRejections.get(supportRejectionKey(prefixEndpoint));
+  const rejectedDestinationSupport = prefixSupportRejection ?? firstDestinationSupportRejection;
   if (
     gatedStatus !== "FOUND" &&
     gatedStatus !== "CANCELLED" &&
@@ -2707,7 +2725,7 @@ export async function searchRouteCandidate(
     !ascentRejected &&
     rejectedFluid === null &&
     rejectedAutoStepCeiling === null &&
-    rejectedDestinationSupport !== null
+    rejectedDestinationSupport !== undefined
   ) {
     const { from, to, cell } = rejectedDestinationSupport;
     const detail = missingDestinationSupportDetail(cell);
@@ -3662,7 +3680,7 @@ function overlapsFootprint(
     cell.z + face.minZ < feet.z + halfWidth - GATE_EPS;
 }
 
-/** Requires observed footing ahead of every cell boundary crossed by a walk. */
+/** Rejects a landing supported only by cells behind its destination. */
 function missingDestinationHalfSpaceSupport(
   from: MinecraftRouteVec3,
   to: MinecraftRouteVec3,
@@ -4081,6 +4099,7 @@ export async function verifyRouteTransition(
       });
     }
     const read = neighborRead(runtime, cellAt);
+    let mapped: MinecraftRouteTransitionVerdict;
     if (kind === "walk") {
       const dx = to.x - from.x;
       const dz = to.z - from.z;
@@ -4115,51 +4134,53 @@ export async function verifyRouteTransition(
         now,
         { feetTolerance: 0.05 }
       );
-      const mapped = mapStepEvaluation(evaluation, preparation, read, rules.shapeProvider);
-      if (mapped.status === "OPEN") {
-        const cell = missingDestinationHalfSpaceSupport(from, to, request.body.width / 2, read, rules.shapeProvider);
-        if (cell !== null) {
-          return Object.freeze({
-            ...mapped,
-            status: "BLOCKED" as const,
-            executable: false as const,
-            reasons: Object.freeze([Object.freeze({
-              kind: "missing_support",
-              detail: missingDestinationSupportDetail(cell),
-              cells: Object.freeze([frozenPoint(cell)]),
-            })]),
-          });
-        }
-      }
-      return mapped;
+      mapped = mapStepEvaluation(evaluation, preparation, read, rules.shapeProvider);
+    } else {
+      const query: LandTransitionQuery = {
+        worldId: runtime.map.worldId,
+        dim,
+        sessionId: runtime.sessionId,
+        body: Object.freeze({
+          feet: bodyFeet,
+          width: request.body.width,
+          height: request.body.height,
+          pose: "standing" as const,
+        }),
+        transition: Object.freeze({
+          kind,
+          from,
+          to,
+        }),
+        ...(request.plannedFrom === undefined
+          ? {}
+          : { plannedFrom: request.plannedFrom }),
+      };
+      const evaluation = evaluateLandTransition(
+        runtime.map,
+        query,
+        rules,
+        now,
+        resolveLandLimits()
+      );
+      mapped = mapLandEvaluation(evaluation, preparation, request.kind, read, rules.shapeProvider);
     }
-    const query: LandTransitionQuery = {
-      worldId: runtime.map.worldId,
-      dim,
-      sessionId: runtime.sessionId,
-      body: Object.freeze({
-        feet: bodyFeet,
-        width: request.body.width,
-        height: request.body.height,
-        pose: "standing" as const,
-      }),
-      transition: Object.freeze({
-        kind,
-        from,
-        to,
-      }),
-      ...(request.plannedFrom === undefined
-        ? {}
-        : { plannedFrom: request.plannedFrom }),
-    };
-    const evaluation = evaluateLandTransition(
-      runtime.map,
-      query,
-      rules,
-      now,
-      resolveLandLimits()
-    );
-    return mapLandEvaluation(evaluation, preparation, request.kind, read, rules.shapeProvider);
+    if (mapped.status === "OPEN" && kind !== "ladder") {
+      const start = kind === "walk" ? from : request.plannedFrom ?? from;
+      const cell = missingDestinationHalfSpaceSupport(start, to, request.body.width / 2, read, rules.shapeProvider);
+      if (cell !== null) {
+        return Object.freeze({
+          ...mapped,
+          status: "BLOCKED" as const,
+          executable: false as const,
+          reasons: Object.freeze([Object.freeze({
+            kind: "missing_support",
+            detail: missingDestinationSupportDetail(cell),
+            cells: Object.freeze([frozenPoint(cell)]),
+          })]),
+        });
+      }
+    }
+    return mapped;
   });
 }
 

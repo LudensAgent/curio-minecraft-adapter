@@ -185,7 +185,6 @@ test("exploration bridges within its bearing and edit authorization", async (t) 
         direction: row.direction,
         distance: row.distance,
         maxLateral: row.maxLateral,
-        allowedModes: ["walk"],
         editAuthorization: row.authorization,
       });
       assert.equal(result.status, row.status, result.summary);
@@ -197,6 +196,11 @@ test("exploration bridges within its bearing and edit authorization", async (t) 
       }
       assert.deepEqual(bridge.rejectedPlacements, []);
       assert.equal(bridge.edgeStops, 0);
+      assert.ok(result.segments.every(segment => segment.kind !== "jump"), JSON.stringify(result.segments));
+      const bearing = COMPASS_BEARINGS[row.direction];
+      assert.ok(result.segments.every(({ kind, from, expectedTo }) => kind !== "walk" ||
+        (expectedTo.x - from.x) * bearing.x + (expectedTo.z - from.z) * bearing.z >= -1e-6),
+      JSON.stringify(result.segments));
       let previous = pillar;
       for (const { position, item } of bridge.placements) {
         assert.equal(item, row.item);
@@ -224,6 +228,7 @@ test("travel bridges to a platform within the caller's edit authorization", asyn
       target: { x: -153, y: 54, z: -151 },
       floorAt: (x: number) => x >= -153 ? "basalt" : x > -160 ? "lava" : "air",
       authorization: { place: true, placeItem: "cobblestone", maxEdits: 8 },
+      allowedModes: ["walk"],
     },
   ] as const) {
     await t.test(row.name, async (t) => {
@@ -232,7 +237,7 @@ test("travel bridges to a platform within the caller's edit authorization", asyn
         delegationId: row.name,
         target: { kind: "cell", position: row.target },
         arrival: { kind: "exact" },
-        allowedModes: ["walk"],
+        ...("allowedModes" in row ? { allowedModes: row.allowedModes } : {}),
         editAuthorization: row.authorization,
       });
       assert.equal(result.status, "ARRIVED", result.summary);
@@ -240,6 +245,12 @@ test("travel bridges to a platform within the caller's edit authorization", asyn
       if ("placeItem" in row.authorization) assert.equal(bridge.placements.length, 6);
       assert.ok(bridge.placements.every(({ item }) => item === "cobblestone"));
       assert.deepEqual(bridge.rejectedPlacements, []);
+      assert.ok(result.segments.every(segment => segment.kind !== "jump"), JSON.stringify(result.segments));
+      const dx = row.target.x + 0.5 - centeredFeet.x;
+      const dz = row.target.z + 0.5 - centeredFeet.z;
+      assert.ok(result.segments.every(({ kind, from, expectedTo }) => kind !== "walk" ||
+        (expectedTo.x - from.x) * dx + (expectedTo.z - from.z) * dz >= -1e-6),
+      JSON.stringify(result.segments));
       if ("placeItem" in row.authorization) assert.equal(bridge.edgeStops, 0);
     });
   }

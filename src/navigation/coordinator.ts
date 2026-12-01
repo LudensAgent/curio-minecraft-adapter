@@ -4503,7 +4503,7 @@ export function createMinecraftNavigation(
           : search.status === "FOUND"
             ? search.transitions
             : search.prefix?.transitions ?? [];
-        ({ search, transitions: executableTransitions } = supportedWalkPrefix(search, executableTransitions));
+        ({ search, transitions: executableTransitions } = supportedLandPrefix(search, executableTransitions));
         state.lastSearch = search;
         searchReturnedPrefix = search.status !== "FOUND";
         if (executableTransitions.length === 0) {
@@ -4692,7 +4692,7 @@ export function createMinecraftNavigation(
             if (fullVolume.status === "CANCELLED") {
               throw new NavigationStop("cancelled", "cancelled");
             }
-            const { search: supportedFullVolume, transitions: fullTransitions } = supportedWalkPrefix(
+            const { search: supportedFullVolume, transitions: fullTransitions } = supportedLandPrefix(
               fullVolume, travelSearchTransitions(fullVolume, feet, intent.target.position, state.diagnostics)
             );
             if (fullTransitions.length > 0) {
@@ -4741,7 +4741,7 @@ export function createMinecraftNavigation(
                 signal
               );
               assertDispatchAllowed(state, signal);
-              const { transitions: anchoredTransitions } = supportedWalkPrefix(
+              const { transitions: anchoredTransitions } = supportedLandPrefix(
                 anchoredSearch, travelSearchTransitions(anchoredSearch, feet, intent.target.position, state.diagnostics)
               );
               if (anchoredTransitions.length > 0) {
@@ -4789,7 +4789,7 @@ export function createMinecraftNavigation(
             if (fallback.status === "CANCELLED") {
               throw new NavigationStop("cancelled", "cancelled");
             }
-            const { search: supportedFallback, transitions: fallbackTransitions } = supportedWalkPrefix(
+            const { search: supportedFallback, transitions: fallbackTransitions } = supportedLandPrefix(
               fallback, travelSearchTransitions(fallback, feet, intent.target.position, state.diagnostics)
             );
             if (fallbackTransitions.length > 0) {
@@ -5562,13 +5562,13 @@ export function createMinecraftNavigation(
   }
 
   /** Restricts a candidate route when live evidence rules out forward support. */
-  function supportedWalkPrefix(
+  function supportedLandPrefix(
     search: MinecraftRouteSearchResult,
     transitions: readonly MinecraftRouteTransition[]
   ) {
     if (typeof body.readBlocks !== "function") return { search, transitions };
     for (const [index, { kind, from, to }] of transitions.entries()) {
-      if (kind !== "walk") continue;
+      if (kind === "ladder") continue;
       const tx = Math.floor(to.x);
       const ty = Math.floor(to.y);
       const tz = Math.floor(to.z);
