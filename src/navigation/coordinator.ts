@@ -1611,7 +1611,7 @@ export function createMinecraftNavigation(
     return !state.centeredCells.has(`${Math.floor(feet.x)},${feetCellY(feet.y)},${Math.floor(feet.z)}`);
   }
 
-  async function searchOnce(
+  async function searchRoute(
     state: RunState,
     intent: FrozenTravelIntent | FrozenExploreIntent,
     target: MinecraftNavigationVec3,
@@ -1624,6 +1624,7 @@ export function createMinecraftNavigation(
       readonly feetOverride?: MinecraftNavigationVec3;
       readonly maxNodesCap?: number;
       readonly maxYCap?: number;
+      readonly useLocalBox?: boolean;
     }
   ): Promise<MinecraftRouteSearchResult> {
     const remaining = Math.max(1, scheduleRemaining(state));
@@ -1665,6 +1666,23 @@ export function createMinecraftNavigation(
     const maxY = exploreMaxY === undefined || options?.maxYCap === undefined
       ? exploreMaxY ?? options?.maxYCap
       : Math.min(exploreMaxY, options.maxYCap);
+    const distXZ = horizontalDistance(feet, target);
+    const padXZ = 16;
+    const padY = 6;
+    const localBox = options?.useLocalBox === true && intent.kind !== "explore" && searchCorridor === undefined &&
+      distXZ <= 48 && Math.abs(target.y - feet.y) <= 12
+      ? {
+          corridor: {
+            origin: feet,
+            bearing: distXZ > 1e-6 ? { x: target.x - feet.x, z: target.z - feet.z } : { x: 1, z: 0 },
+            maxLateral: padXZ,
+            minAlong: -padXZ,
+            maxAlong: distXZ > 1e-6 ? distXZ + padXZ : padXZ,
+          },
+          minY: Math.max(minY ?? -Infinity, Math.min(feet.y, target.y) - padY),
+          maxY: Math.min(maxY ?? Infinity, Math.max(feet.y, target.y) + padY),
+        }
+      : undefined;
     const longTravel = intent.kind === "travel" && options?.ignoreTravelDescentLimit !== true &&
       distance3d(feet, target) > 48;
     const perSearchMs = Math.min(
@@ -1690,6 +1708,7 @@ export function createMinecraftNavigation(
       ...(minY === undefined ? {} : { minY }),
       ...(maxY === undefined ? {} : { maxY }),
       ...(searchCorridor === undefined ? {} : { corridor: searchCorridor }),
+      ...localBox,
       geometryLimits: { maxJumpDistance: MAX_JUMP_DISTANCE },
       budget: {
         maxNodes: Math.max(
@@ -1746,6 +1765,25 @@ export function createMinecraftNavigation(
       (state.deepestReachable === null || candidateDeepest.y < state.deepestReachable.y - 0.05)
     ) {
       state.deepestReachable = copyVec(candidateDeepest);
+    }
+    // An elevation rejection matters here only when the box tightened that cap.
+    if (
+      localBox !== undefined &&
+      (result.status === "NO_PATH_IN_MEMORY" || result.status === "BUDGET_EXHAUSTED") &&
+      (result.corridorLimited || result.stats.corridorSkipped > 0 ||
+        (localBox.minY !== minY && (result.elevationRejected?.descent || result.reason === "descent_limit")) ||
+        (localBox.maxY !== maxY && (result.elevationRejected?.ascent || result.reason === "ascent_limit")) ||
+        result.boundaries.some(({ reason }) =>
+          reason.includes("behind_corridor_window") || reason.includes("past_corridor_distance")
+        )) &&
+      exhaustedSearchField(state.limits, state.used) === null &&
+      scheduleRemaining(state) > 0
+    ) {
+      assertDispatchAllowed(state, signal);
+      return searchRoute(state, intent, target, arrival, goalMetric, corridor, signal, {
+        ...options,
+        useLocalBox: false,
+      });
     }
     return result;
   }
@@ -4297,7 +4335,7 @@ export function createMinecraftNavigation(
           Math.abs(searchTarget.y - feet.y) <= 3
             ? Math.ceil(Math.max(feet.y, searchTarget.y)) + 4
             : undefined;
-        let search = await searchOnce(
+        let search = await searchRoute(
           state,
           intent,
           searchTarget,
@@ -4305,7 +4343,7 @@ export function createMinecraftNavigation(
           goalMetric,
           exploreCorridor,
           signal,
-          maxYCap === undefined ? undefined : { maxYCap }
+          { maxYCap, useLocalBox: true }
         );
         state.lastSearch = search;
         assertDispatchAllowed(state, signal);
@@ -4320,7 +4358,7 @@ export function createMinecraftNavigation(
             search.elevationRejected?.descent === true) &&
           exhaustedSearchField(state.limits, state.used) === null
         ) {
-          const unconstrained = await searchOnce(
+          const unconstrained = await searchRoute(
             state,
             intent,
             searchTarget,
@@ -4577,7 +4615,7 @@ export function createMinecraftNavigation(
           ) {
             // The single heuristic anchor may be unreachable while another stance
             // inside the caller's delegated near volume is reachable; search the full volume.
-            const fullVolume = await searchOnce(
+            const fullVolume = await searchRoute(
               state,
               intent,
               delegatedFallback.target,
@@ -4626,7 +4664,7 @@ export function createMinecraftNavigation(
                 intent = withStandingTarget(intent, standable);
                 if (arrivalSatisfied(intent, measured.measure)) continue;
               }
-              const anchoredSearch = await searchOnce(
+              const anchoredSearch = await searchRoute(
                 state,
                 intent,
                 standable,
@@ -4683,7 +4721,7 @@ export function createMinecraftNavigation(
             scheduleRemaining(state) > 0
           ) {
             // A nearby goal can still require an uphill detour when live edits are inapplicable.
-            const fallback = await searchOnce(
+            const fallback = await searchRoute(
               state, intent, searchTarget, searchArrival, goalMetric, exploreCorridor, signal
             );
             assertDispatchAllowed(state, signal);
@@ -5376,7 +5414,7 @@ export function createMinecraftNavigation(
             scheduleRemaining(state) > 0
           ) {
             const planned = travelSearchTarget(state, intent, center);
-            const centeredSearch = await searchOnce(
+            const centeredSearch = await searchRoute(
               state,
               intent,
               planned.target,
