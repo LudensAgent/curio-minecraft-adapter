@@ -4618,6 +4618,9 @@ export async function executeMineCell(
     ...(dropEffect === null ? [] : [dropEffect]),
   ]);
   const shearsNote = removed && digInvoked && heldUsedName === "shears" ? shearsHarvestNote(beforeName) : null;
+  const attemptedWithNote = !removed && !changed && digInvoked && heldUsedName !== null
+    ? ` (attempted with ${heldUsedName === "empty" ? "empty hand" : heldUsedName})`
+    : "";
   return Object.freeze({
     status,
     sdkOutcome,
@@ -4640,7 +4643,7 @@ export async function executeMineCell(
       ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}${exposedFluidNote}${dropNote}${toolMismatchNote}${shearsNote === null ? "" : ` (mined with shears: ${shearsNote})`}`
       : changed
         ? `mine_cell changed ${cellKey(position)} from ${beforeName} to ${afterName ?? "unknown"}, which is not the requested removal`
-        : `mine_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}`,
+        : `mine_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}${attemptedWithNote}`,
   });
 }
 
@@ -5034,6 +5037,8 @@ export async function executePlaceCell(
   let sdkError: unknown = null;
   let placeInvokedAt: number | null = null;
 
+  const initialHand = handReadback(bot);
+  const beforeHeldName = initialHand.known ? (initialHand.item?.name ?? null) : undefined;
   const prepared = await prepareHeldItem(
     execution,
     request.item,
@@ -5199,7 +5204,8 @@ export async function executePlaceCell(
         attribution: readbackKnown ? "not_observed" : "unknown",
         diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
         evidenceRefs: Object.freeze([`readback:${execution.actionId}:target_before_place`]),
-        summary: "place_cell did not place: the target changed after the precheck",
+        summary: "place_cell did not place: the target changed after the precheck" +
+          mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
       });
     }
     const supportNow = readBlock(bot, support);
@@ -5215,7 +5221,8 @@ export async function executePlaceCell(
         attribution: "unknown",
         diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
         evidenceRefs: Object.freeze([`readback:${execution.actionId}:support_before_place`]),
-        summary: "place_cell did not place: the support changed after the precheck",
+        summary: "place_cell did not place: the support changed after the precheck" +
+          mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
       });
     }
 
@@ -5388,7 +5395,8 @@ export async function executePlaceCell(
         `readback:${execution.actionId}:target_after`,
       ]),
       resourceChanges,
-      summary: `place_cell could not read back ${cellKey(position)} after placing${interrupted ? `; ${interrupted}` : ""}`,
+      summary: `place_cell could not read back ${cellKey(position)} after placing${interrupted ? `; ${interrupted}` : ""}` +
+        mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
     });
   }
 
@@ -5447,9 +5455,10 @@ export async function executePlaceCell(
       `readback:${execution.actionId}:inventory`,
     ]),
     resourceChanges,
-    summary: changed
+    summary: (changed
       ? `place_cell changed ${cellKey(position)} from ${targetBeforeName} to ${afterName ?? "unknown"}${inventoryKnown ? "" : "; consumption is unknown"}`
-      : `place_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}${sneakNote}`,
+      : `place_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}${sneakNote}`) +
+      mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
   });
 }
 
@@ -5549,6 +5558,8 @@ export async function executePillarStep(
 
   execution.markStarted();
   execution.checkContext();
+  const initialHand = handReadback(bot);
+  const beforeHeldName = initialHand.known ? (initialHand.item?.name ?? null) : undefined;
   const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
   if (prepared.kind === "outcome") {
     return Object.freeze({
@@ -5600,7 +5611,8 @@ export async function executePillarStep(
           effectsKnown: true,
           attribution: "not_observed",
           evidenceRefs: Object.freeze([`readback:${execution.actionId}:pillar_support`]),
-          summary: `pillar_step support at ${cellKey(support)} became invalid before placement`,
+          summary: `pillar_step support at ${cellKey(support)} became invalid before placement` +
+            mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
         });
       }
       await raceWithSignal(async () => {
@@ -5734,7 +5746,8 @@ export async function executePillarStep(
       attribution: "not_observed",
       controlState: release,
       evidenceRefs: Object.freeze([`readback:${execution.actionId}:pillar_jump`]),
-      summary: `pillar_step could not reach jump apex above ${cellKey(feet)} (maxY=${maxObservedY.toFixed(2)}, need >= ${(feet.y + 1.03).toFixed(2)}${nearbyCeilingNote})`,
+      summary: `pillar_step could not reach jump apex above ${cellKey(feet)} (maxY=${maxObservedY.toFixed(2)}, need >= ${(feet.y + 1.03).toFixed(2)}${nearbyCeilingNote})` +
+        mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
     });
   }
   after = readBlock(bot, feet);
@@ -5813,9 +5826,10 @@ export async function executePillarStep(
       `readback:${execution.actionId}:pillar_after`,
     ]),
     resourceChanges,
-    summary: completed
+    summary: (completed
       ? `pillar_step placed ${afterName ?? request.item} at (${cellKey(feet)}) and ascended to y=${end!.y.toFixed(2)}`
-      : `pillar_step failed at (${cellKey(feet)}) (block=${afterName ?? "unknown"}, y=${end === null ? "unknown" : end.y.toFixed(2)})${stopReason ? `; stop=${stopReason}` : ""}${sdkError !== null ? `; err=${describeError(sdkError)}` : ""}`,
+      : `pillar_step failed at (${cellKey(feet)}) (block=${afterName ?? "unknown"}, y=${end === null ? "unknown" : end.y.toFixed(2)})${stopReason ? `; stop=${stopReason}` : ""}${sdkError !== null ? `; err=${describeError(sdkError)}` : ""}`) +
+      mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
   });
 }
 

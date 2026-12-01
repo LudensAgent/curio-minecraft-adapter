@@ -573,6 +573,157 @@ test("place_cell uses only the exact support face and verifies the target and in
   await adapter.shutdown();
 });
 
+function modelBackpackEquip(bot: Awaited<ReturnType<typeof startActionAdapter>>) {
+  const equip = bot.equip.bind(bot);
+  bot.equip = async (item, destination) => {
+    const source = item.slot;
+    await equip(item, destination);
+    if (source !== 12 || destination !== "hand" || bot.heldItem?.slot !== source) return;
+    // Mirror Mineflayer moving the selected stack into the main hand.
+    const previous = bot.items.find((entry) => entry.slot === 36);
+    if (previous) previous.slot = source;
+    bot.inventory.slots[source] = previous ?? null;
+    bot.heldItem.slot = 36;
+    bot.inventory.slots[36] = bot.heldItem;
+  };
+}
+
+const REPLACED_PICKAXE = "; main hand now holds cobblestone (replaced diamond_pickaxe)";
+type PlacementHandCase = {
+  label: string;
+  count: number;
+  slot?: number;
+  withoutPickaxe?: boolean;
+  stop?: string;
+  note: string;
+};
+
+const placementHandCases: PlacementHandCase[] = [
+  { label: "backpack stack", count: 4, note: REPLACED_PICKAXE },
+  { label: "last backpack block", count: 1, note: "; main hand is now empty (replaced diamond_pickaxe)" },
+  { label: "hotbar switch", count: 4, slot: 37, note: REPLACED_PICKAXE },
+  { label: "already held", count: 4, slot: 36, withoutPickaxe: true, note: "" },
+  { label: "initially empty", count: 4, withoutPickaxe: true, note: "" },
+];
+
+test("place_cell reports the main hand after placement preparation", async (t) => {
+  const cases: PlacementHandCase[] = [
+    ...placementHandCases,
+    { label: "unconfirmed placement", count: 4, stop: "place_unconfirmed", note: REPLACED_PICKAXE },
+    { label: "failed placement", count: 4, stop: "sdk_error", note: REPLACED_PICKAXE },
+    { label: "stale target", count: 4, stop: "stale_target", note: REPLACED_PICKAXE },
+    { label: "stale support", count: 4, stop: "stale_support", note: REPLACED_PICKAXE },
+    { label: "unknown readback", count: 4, stop: "target_not_loaded", note: REPLACED_PICKAXE },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const slot = row.slot ?? 12;
+      const stopReason = row.stop ?? null;
+      const transport = placeTransport({
+        items: [
+          ...(row.withoutPickaxe ? [] : [{ name: "diamond_pickaxe", count: 1, slot: 36 }]),
+          { name: "cobblestone", count: row.count, slot },
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.items.find(({ slot }) => slot === 36) ?? null;
+      modelBackpackEquip(bot);
+      bot.placeChangesBlock = stopReason !== "place_unconfirmed";
+      bot.placeThrows = stopReason === "sdk_error";
+      bot.afterEquip = () => {
+        if (stopReason === "stale_target") bot.setBlock(block("stone", TARGET));
+        if (stopReason === "stale_support") bot.setBlock(block("air", SUPPORT, { boundingBox: "empty" }));
+      };
+      const place = bot.placeBlock.bind(bot);
+      bot.placeBlock = async (reference, face) => {
+        await place(reference, face);
+        if (stopReason === "target_not_loaded") bot.removeBlock(TARGET);
+        if (bot.heldItem?.count === 0) bot.heldItem = null;
+      };
+
+      const result = await adapter.actions.placeCell({
+        position: TARGET, item: "cobblestone", support: SUPPORT, face: "east", inventorySlot: slot,
+      });
+
+      assert.equal(result.stopReason, stopReason, result.summary);
+      if (stopReason === null) assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.summary.match(/; main hand.*$/)?.[0] ?? "", row.note);
+      assert.equal(bot.heldItem?.name ?? null, row.count === 1 ? null : "cobblestone");
+      assert.equal(bot.calls.some(({ method, args }) =>
+        method === "equip" && (args[0] as { name: string }).name === "diamond_pickaxe"
+      ), false);
+    });
+  }
+});
+
+test("pillar_step reports the main hand after placement preparation", async (t) => {
+  const cases: PlacementHandCase[] = [
+    ...placementHandCases,
+    { label: "short jump", count: 4, stop: "jump_clearance_not_reached", note: REPLACED_PICKAXE },
+    { label: "unconfirmed placement", count: 4, stop: "place_unconfirmed", note: REPLACED_PICKAXE },
+    { label: "failed placement", count: 4, stop: "sdk_error", note: REPLACED_PICKAXE },
+    { label: "stale support", count: 4, stop: "stale_support", note: REPLACED_PICKAXE },
+  ];
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const slot = row.slot ?? 12;
+      const stopReason = row.stop ?? null;
+      const feet = { x: 0, y: 64, z: 0 };
+      const support = { ...feet, y: 63 };
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: [
+          block("stone", support),
+          block("air", feet, { boundingBox: "empty" }),
+          block("air", { ...feet, y: 66 }, { boundingBox: "empty" }),
+        ],
+        items: [
+          ...(row.withoutPickaxe ? [] : [{ name: "diamond_pickaxe", count: 1, slot: 36 }]),
+          { name: "cobblestone", count: row.count, slot },
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.items.find(({ slot }) => slot === 36) ?? null;
+      modelBackpackEquip(bot);
+      bot.placeChangesBlock = stopReason !== "place_unconfirmed";
+      bot.placeThrows = stopReason === "sdk_error";
+      bot.afterEquip = () => {
+        if (stopReason === "stale_support") bot.removeBlock(support);
+      };
+      const setControlState = bot.setControlState.bind(bot);
+      bot.setControlState = (control, pressed) => {
+        setControlState(control, pressed);
+        if (control === "jump") {
+          bot.entity.onGround = !pressed;
+          const landedY = bot.getBlock(feet)?.name === "cobblestone" ? 65 : 64;
+          const jumpY = stopReason === "jump_clearance_not_reached" ? 64.8 : 65.15;
+          bot.setPosition(0.5, pressed ? jumpY : landedY, 0.5);
+        }
+      };
+      const place = bot.placeBlock.bind(bot);
+      bot.placeBlock = async (reference, face) => {
+        await place(reference, face);
+        if (bot.heldItem?.count === 0) bot.heldItem = null;
+      };
+
+      assert.ok(adapter.actions.pillarStep);
+      const result = await adapter.actions.pillarStep({ item: "cobblestone", inventorySlot: slot });
+
+      assert.equal(result.stopReason, stopReason, result.summary);
+      assert.equal(result.status, stopReason === null ? "completed" : "failed", result.summary);
+      assert.equal(result.summary.match(/; main hand.*$/)?.[0] ?? "", row.note);
+      assert.equal(bot.heldItem?.name ?? null, row.count === 1 ? null : "cobblestone");
+      assert.equal(bot.calls.some(({ method, args }) =>
+        method === "equip" && (args[0] as { name: string }).name === "diamond_pickaxe"
+      ), false);
+    });
+  }
+});
+
 test("place_cell does not complete on a returned call without an observed placement", async () => {
   const transport = placeTransport();
   const adapter = createActionAdapter(transport);

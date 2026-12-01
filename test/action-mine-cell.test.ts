@@ -261,38 +261,47 @@ test("a returned dig that leaves the target unchanged is not completed", async (
   await adapter.shutdown();
 });
 
-test("cancelling a dig stops the SDK dig and reports the observed state", async () => {
-  const transport = mineTransport();
-  const adapter = createActionAdapter(transport);
-  const bot = await startActionAdapter(adapter, transport);
-  bot.hangDig = true;
-  const controller = new AbortController();
+test("an interrupted mine_cell stops digging and reports the hand used", async (t) => {
+  for (const row of [
+    { stop: "timeout", held: "melon_slice", note: "(attempted with melon_slice)" },
+    { stop: "aborted", held: null, note: "(attempted with empty hand)" },
+  ] as const) {
+    await t.test(`${row.stop} with ${row.held ?? "empty hand"}`, async (t) => {
+      const transport = mineTransport({
+        items: [
+          { name: "diamond_pickaxe", count: 1, slot: 37 },
+          ...(row.held === null ? [] : [{ name: row.held, count: 4, slot: 36 }]),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.items.find(({ slot }) => slot === 36) ?? null;
+      bot.hangDig = true;
+      const controller = new AbortController();
+      if (row.stop === "aborted") {
+        const dig = bot.dig.bind(bot);
+        bot.dig = (target) => {
+          const pending = dig(target);
+          queueMicrotask(() => controller.abort());
+          return pending;
+        };
+      }
 
-  const pending = adapter.actions.mineCell({ position: TARGET, signal: controller.signal });
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  controller.abort();
-  const result = await pending;
-
-  assert.equal(result.status, "cancelled");
-  assert.equal(result.stopReason, "aborted");
-  assert.equal(methods(bot).includes("stopDigging"), true);
-  assert.equal(result.effectsKnown, true);
-  assert.equal(bot.getBlock(TARGET)?.name, "stone");
-  await adapter.shutdown();
-});
-
-test("a dig timeout stops digging and never repeats the action", async () => {
-  const transport = mineTransport();
-  const adapter = createActionAdapter(transport);
-  const bot = await startActionAdapter(adapter, transport);
-  bot.hangDig = true;
-
-  const result = await adapter.actions.mineCell({ position: TARGET, timeoutMs: 120 });
-  assert.equal(result.status, "cancelled");
-  assert.equal(result.stopReason, "timeout");
-  assert.equal(methods(bot).includes("stopDigging"), true);
-  assert.equal(bot.calls.filter((call) => call.method === "dig").length, 1);
-  await adapter.shutdown();
+      const result = await adapter.actions.mineCell({
+        position: TARGET,
+        ...(row.stop === "aborted" ? { signal: controller.signal } : { timeoutMs: 120 }),
+      });
+      assert.equal(result.status, "cancelled");
+      assert.equal(result.stopReason, row.stop);
+      assert.equal(methods(bot).includes("stopDigging"), true);
+      assert.equal(methods(bot).filter((method) => method === "dig").length, 1);
+      assert.equal(result.effectsKnown, true);
+      assert.equal(bot.getBlock(TARGET)?.name, "stone");
+      assert.deepEqual(methods(bot).filter((method) => ["equip", "unequip", "setQuickBarSlot"].includes(method)), []);
+      assert.ok(result.summary.endsWith(row.note), result.summary);
+    });
+  }
 });
 
 test("a connection end during a dig is reported as unknown when the target cannot be re-read", async () => {
