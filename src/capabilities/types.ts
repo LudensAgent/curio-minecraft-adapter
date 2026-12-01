@@ -994,6 +994,7 @@ export interface MinecraftEngageEntityResult extends MinecraftCapabilityResultBa
   readonly targetRemoved: boolean;
   readonly finalDistance: number | null;
   readonly finalHealth: number | null;
+  readonly heldItem?: string | null;
   readonly shieldRaises?: number;
   readonly shieldWearDelta?: number;
 }

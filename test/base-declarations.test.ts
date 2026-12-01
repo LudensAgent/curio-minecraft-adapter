@@ -128,7 +128,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
-      asset.declaration.definition.skillId === "entity.engage" ? "1.0.3"
+      asset.declaration.definition.skillId === "entity.engage" ? "1.0.4"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"
     );
@@ -191,6 +191,15 @@ test("interact exposes its targets in the capability preview", async () => {
   for (const token of ["activate", "held item", "empty hand"]) {
     assert.ok(description.includes(token), `description is missing ${token}`);
   }
+});
+
+test("entity.engage explains tool omission in the capability preview", async () => {
+  const { definition: { description } } = await readJson<{ definition: { description: string } }>(
+    "assets/skills/base/engage-entity.skill.json"
+  );
+  const preview = description.slice(0, 95);
+  assert.match(preview, /\btool\b/);
+  assert.ok(preview.includes("current main-hand item if tool is omitted"), preview);
 });
 
 test("Base skill discovery returns block activation and boat skills", async (t) => {

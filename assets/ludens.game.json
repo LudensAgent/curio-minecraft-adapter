@@ -1157,7 +1157,7 @@
         {
           "path": "skills/base/engage-entity.skill.json",
           "skillId": "entity.engage",
-          "version": "1.0.3",
+          "version": "1.0.4",
           "bindingKey": "minecraft-mineflayer/base/engage_entity",
           "implementationId": "minecraft.base.engage_entity",
           "implementationVersion": "1.0.0"
@@ -1619,13 +1619,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/engage-entity.input.contract.json",
-        "sha256": "sha256:2bd225f83cfb74330d75b0e84d0615f2f794240c6a79d59abdc42f5734ac9da9",
-        "bytes": 1957
+        "sha256": "sha256:a744f568856c73bb2310c7bc96062667254b3259c7838352454e31846a17c871",
+        "bytes": 2128
       },
       {
         "path": "contracts/minecraft-java-1.20.1/engage-entity.output.contract.json",
-        "sha256": "sha256:f6c1434d9e3f910f237d2df7562b587d8448f2468169dbec7c96963b481d5ef8",
-        "bytes": 1637
+        "sha256": "sha256:77e923bd96a522a3ad3f6fca21b6bbf7e4e39e4c8ee66857ca2cdec337d8f1d2",
+        "bytes": 1868
       },
       {
         "path": "contracts/minecraft-java-1.20.1/entity-observe.input.contract.json",
@@ -2254,8 +2254,8 @@
       },
       {
         "path": "skills/base/engage-entity.skill.json",
-        "sha256": "sha256:fb5b73a8b72eb5f35c3f1bd881339b745efcc6f0dc221bc7f5b26397c74eda9c",
-        "bytes": 1711
+        "sha256": "sha256:38e874953f2ca85c63da536790c7441c0274e3f6051cc362694c3969bfe0e968",
+        "bytes": 1741
       },
       {
         "path": "skills/base/entity-observe.skill.json",

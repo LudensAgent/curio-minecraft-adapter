@@ -16,6 +16,7 @@
       },
       "tool": {
         "type": "object",
+        "description": "Optional main-hand weapon to equip before engaging. If omitted, attacks with the current main-hand item or empty hand without switching weapons.",
         "fields": {
           "item": {
             "type": "string",

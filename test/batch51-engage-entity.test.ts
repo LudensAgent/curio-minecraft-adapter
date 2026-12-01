@@ -32,6 +32,97 @@ function createEngagementTransport() {
   });
 }
 
+test("entity.engage reports the observed main hand without equipping an unrequested weapon", async (t) => {
+  for (const [label, initial, tool, cancel, expectedItem] of [
+    ["food through completion", "melon_slice", undefined, false, "melon_slice"],
+    ["food through cancellation", "melon_slice", undefined, true, "melon_slice"],
+    ["requested backpack sword", "melon_slice", { item: "diamond_sword" }, false, "diamond_sword"],
+    ["empty hand with a backpack sword", null, undefined, false, null],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        blocks: openAirCorridor(),
+        items: [
+          { name: "diamond_sword", slot: 12, count: 1 },
+          ...(initial === null ? [] : [{ name: initial, slot: 36, count: 1 }]),
+        ],
+        entities: [{ id: 42, type: "mob", name: "skeleton", position: { x: 2, y: 64, z: 0.5 }, isValid: true }],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.heldItem = bot.inventory.slots[36];
+      bot.attackHasNoEffect = cancel;
+      const controller = new AbortController();
+      const attackedWith: (string | null)[] = [];
+      const attack = bot.attack.bind(bot);
+      bot.attack = (entity) => {
+        attackedWith.push(bot.heldItem?.name ?? null);
+        bot.emit("entityHurt", entity, bot.entity);
+        attack(entity);
+        if (cancel) {
+          bot.heldItem = null;
+          Object.assign(bot.entity, { metadata: [1] });
+          const abort = setTimeout(() => controller.abort(), 30);
+          t.after(() => clearTimeout(abort));
+        }
+      };
+
+      const result = await createMinecraftCapabilities({ body: adapter }).engageEntity({
+        delegationId: "main-hand-evidence", entityId: 42, maxSwings: 2, signal: controller.signal,
+        ...(tool === undefined ? {} : { tool }),
+      });
+
+      assert.equal(result.status, cancel ? "cancelled" : "completed", result.summary);
+      assert.equal(result.swings, 1);
+      assert.equal(result.hitsConfirmed, 1);
+      assert.deepEqual(attackedWith, [expectedItem]);
+      assert.equal(methods(bot).filter((method) => method === "equip").length, tool === undefined ? 0 : 1);
+      assert.equal(result.heldItem, expectedItem);
+      const expectedEvidence = expectedItem === null ? "(bare-handed)" : "(with main-hand " + expectedItem + ")";
+      if (cancel) {
+        assert.ok(result.summary.includes("cancelled during swing cooldown"), result.summary);
+        assert.ok(result.summary.endsWith(expectedEvidence + ". Observed hazard: player is burning"), result.summary);
+      } else {
+        assert.ok(result.summary.endsWith(expectedEvidence), result.summary);
+      }
+    });
+  }
+});
+
+test("entity.engage reports available hand observations without inventing strike evidence", async (t) => {
+  for (const { label, targetObserved, handReadable, expectedItem, expectedEvidence } of [
+    { label: "post-strike readback", targetObserved: true, handReadable: true, expectedItem: "melon_slice", expectedEvidence: true },
+    { label: "unread hand", targetObserved: true, handReadable: false, expectedItem: null, expectedEvidence: false },
+    { label: "current hand without a strike", targetObserved: false, handReadable: true, expectedItem: "melon_slice", expectedEvidence: false },
+  ]) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({
+        entities: targetObserved
+          ? [{ id: 42, type: "mob", name: "skeleton", position: { x: 2, y: 64, z: 0.5 } }]
+          : [],
+        heldItem: { name: "melon_slice", count: 1 },
+      });
+      const result = await createMinecraftCapabilities({
+        body: {
+          ...body,
+          captureSnapshot() {
+            const snapshot = body.captureSnapshot();
+            return handReadable && (!targetObserved || body.calls.includes("hit:42"))
+              ? snapshot
+              : { ...snapshot, observations: snapshot.observations.filter(({ key }) => key !== "self.held_item") };
+          },
+        },
+      }).engageEntity({ delegationId: "hand-readback", entityId: 42, maxSwings: 1 });
+
+      assert.equal(result.swings, targetObserved ? 1 : 0, result.summary);
+      assert.equal(result.heldItem, expectedItem);
+      if (expectedEvidence) assert.match(result.summary, /\(with main-hand melon_slice\)$/);
+      else assert.doesNotMatch(result.summary, /\((?:bare-handed|with main-hand )/);
+    });
+  }
+});
+
 test("melee swing recovery respects weapon speed and the 600ms minimum", () => {
   for (const [name, expectedMs] of [
     ["wooden_axe", 1_250], ["stone_axe", 1_250], ["iron_axe", 1_115],
@@ -389,7 +480,8 @@ test("entity.engage checks live tracking after a confirmed hit and during reacqu
       const looks = result.actions.filter(({ actionType }) => actionType === "look");
       assert.equal(looks.length, expectedPolls === 0 ? 0 : 1);
       assert.equal(polls, expectedPolls);
-      if (status === "completed") assert.equal(result.summary, "entity 42 was no longer tracked after 1 confirmed hit(s)");
+      assert.equal(result.heldItem, null);
+      if (status === "completed") assert.equal(result.summary, "entity 42 was no longer tracked after 1 confirmed hit(s) (bare-handed)");
     })
   ));
 });
@@ -445,8 +537,9 @@ test("entity.engage uses the strike receipt when live tracking is unavailable", 
       assert.equal(result.hitsConfirmed, prior === "confirmed" ? 1 : 0);
       if (status === "completed") {
         assert.equal(result.finalDistance, null);
+        assert.equal(result.heldItem, null);
         assert.equal(result.actions.some(({ actionType }) => actionType === "look"), false);
-        assert.equal(result.summary, "entity 42 was no longer tracked after 1 confirmed hit(s)");
+        assert.equal(result.summary, "entity 42 was no longer tracked after 1 confirmed hit(s) (bare-handed)");
       }
     })
   ));
@@ -650,43 +743,52 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
   await t.test(
     "entity.engage base template reports effectsKnown=true when maxSwings ends with target still observed",
     async (t) => {
-      const transport = createActionTransport({
-        blocks: openAirCorridor(),
-        entities: [
-          {
-            id: 42,
-            type: "mob",
-            name: "spider",
-            position: { x: 2.0, y: 64, z: 0.5 },
-            isValid: true,
-          },
-        ],
-      });
-      const adapter = createActionAdapter(transport);
-      const bot = await startActionAdapter(adapter, transport);
-      t.after(() => adapter.shutdown());
-      bot.attackHasNoEffect = true;
-      const capabilities = createMinecraftCapabilities({ body: adapter });
-      const engageTemplate = createMinecraftBaseTemplates({
-        actions: adapter.actions,
-        capabilities: () => capabilities,
-        environment: () => ({
-          ...adapter.readEnvironmentIdentity(),
-          worldGeneration: "gen-1",
-        }),
-      }).find((entry) => entry.bindingKey === "minecraft-mineflayer/base/engage_entity");
-      assert.ok(engageTemplate);
+      for (const heldItem of ["melon_slice", null]) {
+        await t.test(heldItem ?? "empty hand", async (t) => {
+          const transport = createActionTransport({
+            blocks: openAirCorridor(),
+            items: heldItem === null ? [] : [{ name: heldItem, count: 1, slot: 36 }],
+            entities: [
+              {
+                id: 42,
+                type: "mob",
+                name: "spider",
+                position: { x: 2.0, y: 64, z: 0.5 },
+                isValid: true,
+              },
+            ],
+          });
+          const adapter = createActionAdapter(transport);
+          const bot = await startActionAdapter(adapter, transport);
+          t.after(() => adapter.shutdown());
+          bot.heldItem = bot.inventory.slots[36];
+          bot.attackHasNoEffect = true;
+          const capabilities = createMinecraftCapabilities({ body: adapter });
+          const engageTemplate = createMinecraftBaseTemplates({
+            actions: adapter.actions,
+            capabilities: () => capabilities,
+            environment: () => ({
+              ...adapter.readEnvironmentIdentity(),
+              worldGeneration: "gen-1",
+            }),
+          }).find((entry) => entry.bindingKey === "minecraft-mineflayer/base/engage_entity");
+          assert.ok(engageTemplate);
 
-      const outcome = await engageTemplate.invoke({
-        operationId: "op-template-engage-partial",
-        inputs: { entityId: 42, maxSwings: 1 },
-        reservedEffects: [],
-      });
-      assert.equal(outcome.receipt.status, "partial");
-      assert.equal(outcome.receipt.effectsKnown, true);
-      assert.equal((outcome.output as Record<string, unknown>)?.swings, 1);
-      assert.equal((outcome.output as Record<string, unknown>)?.hitsConfirmed, 0);
-      assert.equal((outcome.output as Record<string, unknown>)?.targetRemoved, false);
+          const outcome = await engageTemplate.invoke({
+            operationId: "op-template-engage-partial",
+            inputs: { entityId: 42, maxSwings: 1 },
+            reservedEffects: [],
+          });
+          assert.equal(outcome.receipt.status, "partial");
+          assert.equal(outcome.receipt.effectsKnown, true);
+          const output = outcome.output as Record<string, unknown>;
+          assert.equal(output.swings, 1);
+          assert.equal(output.hitsConfirmed, 0);
+          assert.equal(output.targetRemoved, false);
+          if (heldItem === null) assert.equal(Object.hasOwn(output, "heldItem"), false);
+          else assert.equal(output.heldItem, "melon_slice");
+        });
+      }
     }
   );
 
@@ -838,6 +940,8 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
     });
     assert.equal(result.stopReason, "target_not_observed");
     assert.match(result.summary, /no nearby entities currently observed/);
+    assert.equal(result.heldItem, null);
+    assert.doesNotMatch(result.summary, /bare-handed/);
     assert.equal(result.swings, 0);
     assert.deepEqual(body.calls, []);
   });
@@ -851,6 +955,9 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
     });
     assert.equal(result.stopReason, "min_health_reached");
     assert.match(result.summary, /player health is 0 \(dead\)/);
+    assert.equal(result.swings, 0);
+    assert.equal(result.heldItem, null);
+    assert.doesNotMatch(result.summary, /bare-handed/);
     assert.deepEqual(body.calls, []);
   });
 

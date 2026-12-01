@@ -55,6 +55,10 @@
       "finalHealth": {
         "type": "number"
       },
+      "heldItem": {
+        "type": "string",
+        "description": "observed main-hand item name used during strikes, or current main-hand item when no strike ran (omitted when empty-handed or unread)"
+      },
       "shieldRaises": {
         "type": "number"
       },
@@ -79,6 +83,7 @@
       "expectedName",
       "finalDistance",
       "finalHealth",
+      "heldItem",
       "shieldRaises",
       "shieldWearDelta",
       "stopReason",

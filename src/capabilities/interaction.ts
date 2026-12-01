@@ -794,6 +794,7 @@ export async function engageEntity(
   const diagnostics: string[] = [];
   let swings = 0;
   let hitsConfirmed = 0;
+  let lastStrikeHeld: { known: boolean; name: string | null } | null = null;
   let useOffHandShield = false;
   let shieldRaises = 0;
   let guardRaisedByEngagement = false;
@@ -847,6 +848,14 @@ export async function engageEntity(
       : finiteNumber(offHandShieldOf(after)?.durabilityUsed);
     const shieldWearDelta = beforeWear === null || afterWear === null ? null : finiteNumber(afterWear - beforeWear);
     const snap = after ?? before;
+    let observedHeld = swings > 0 ? lastStrikeHeld : null;
+    if (observedHeld === null && snap !== null) {
+      const snapHeld = heldItemOf(snap);
+      if (snapHeld.known) observedHeld = { known: true, name: snapHeld.item?.name ?? null };
+    }
+    if (swings > 0 && observedHeld !== null) {
+      summary += observedHeld.name === null ? " (bare-handed)" : ` (with main-hand ${observedHeld.name})`;
+    }
     const finalHealth = snap === null ? null : healthOf(snap);
     const feet = snap === null ? null : feetOf(snap);
     const entity = snap === null || targetRemoved ? null : entityById(snap, request.entityId);
@@ -888,6 +897,7 @@ export async function engageEntity(
       targetRemoved,
       finalDistance,
       finalHealth,
+      heldItem: observedHeld?.name ?? null,
       ...(useOffHandShield && { shieldRaises }),
       ...(shieldWearDelta === null ? {} : { shieldWearDelta }),
     });
@@ -1381,6 +1391,7 @@ export async function engageEntity(
       }
 
       const swingStartedAt = clock();
+      const currentHeld = heldItemOf(current);
       const hitReceipt = await deps.body.actions.hitEntity({
         entityId: request.entityId,
         ...(expectedName === undefined ? {} : { expectedName }),
@@ -1393,13 +1404,23 @@ export async function engageEntity(
         ? attackEffect.observedAt
         : swingStartedAt;
       actions.push(actionRef(hitReceipt));
-      if (hitReceipt.sdkOutcome !== "not_invoked") {
+      const invoked = hitReceipt.sdkOutcome !== "not_invoked";
+      if (invoked) {
         swings += 1;
         occlusionPolls = 0;
+        if (currentHeld.known) lastStrikeHeld = { known: true, name: currentHeld.item?.name ?? null };
       }
+      const captureAfterStrike = () => {
+        const snapshot = captureTargetSnapshot();
+        if (invoked && !currentHeld.known) {
+          const postHeld = heldItemOf(snapshot);
+          if (postHeld.known) lastStrikeHeld = { known: true, name: postHeld.item?.name ?? null };
+        }
+        return snapshot;
+      };
 
       if (hitReceipt.status === "cancelled") {
-        const afterCancel = captureTargetSnapshot();
+        const afterCancel = captureAfterStrike();
         return finish(
           "cancelled",
           hitReceipt.stopReason ?? "aborted",
@@ -1415,7 +1436,7 @@ export async function engageEntity(
         hitReceipt.stopReason === "target_not_observed" ||
         hitReceipt.stopReason === "occluded"
       ) {
-        const afterGone = captureTargetSnapshot();
+        const afterGone = captureAfterStrike();
         if (hitsConfirmed > 0 && hitReceipt.stopReason === "entity_gone") {
           return finishTargetNotObserved(afterGone, "entity_gone", true);
         }
@@ -1432,7 +1453,6 @@ export async function engageEntity(
           `swing ${swings}: ${hitReceipt.stopReason ?? "damage_not_observable"}`
         );
       } else {
-        const afterErr = captureTargetSnapshot();
         return finish(
           hitsConfirmed > 0
             ? "partial"
@@ -1442,11 +1462,11 @@ export async function engageEntity(
           hitReceipt.stopReason ?? "hit_failed",
           `strike stopped (${hitReceipt.stopReason ?? hitReceipt.status}): ${hitReceipt.summary}`,
           false,
-          afterErr
+          captureAfterStrike()
         );
       }
 
-      const postHit = captureTargetSnapshot();
+      const postHit = captureAfterStrike();
       const removalObserved = hitsConfirmed > 0 && hitReceipt.observedEffects.some(
         (effect) =>
           effect.kind === "entity.present" &&
