@@ -62,6 +62,37 @@
       },
       "summary": {
         "type": "string"
+      },
+      "arrivedAt": {
+        "type": "string"
+      },
+      "nearestFrontier": {
+        "type": "object",
+        "fields": {
+          "position": {
+            "type": "object",
+            "fields": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            }
+          },
+          "remainingDistance": {
+            "type": "number"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "optional": [
+          "reason"
+        ]
       }
     },
     "optional": [
@@ -70,7 +101,9 @@
       "position",
       "travelledDistance",
       "remainingDistance",
-      "segmentCount"
+      "segmentCount",
+      "arrivedAt",
+      "nearestFrontier"
     ]
   }
 }

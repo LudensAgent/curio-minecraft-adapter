@@ -165,15 +165,17 @@ export interface MinecraftTravelTarget {
 }
 
 export type MinecraftTravelArrival =
-  | { readonly kind: "exact" }
+  | { readonly kind: "exact"; readonly allowFrontier?: boolean }
   | {
       readonly kind: "near";
+      readonly allowFrontier?: boolean;
       readonly radius: number;
       readonly metric?: "horizontal" | "3d";
       /** Arrival distance uses floored cell coordinates (source semantics). */
     }
   | {
       readonly kind: "reach-block";
+      readonly allowFrontier?: boolean;
       readonly radius?: number;
     };
 
@@ -385,7 +387,15 @@ export interface MinecraftTravelProgressReport {
   readonly lastConfirmedSegment: number;
 }
 
+export interface MinecraftTravelFrontier {
+  readonly position: MinecraftNavigationVec3;
+  readonly remainingDistance: number;
+  readonly reason?: string;
+}
+
 export interface MinecraftTravelResult {
+  readonly arrivedAt?: "target" | "frontier";
+  readonly nearestFrontier?: MinecraftTravelFrontier | null;
   readonly status: MinecraftTravelStatus;
   readonly stopReason: string;
   readonly delegationId: string;

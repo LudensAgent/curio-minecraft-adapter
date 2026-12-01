@@ -1964,13 +1964,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:5497dd9e6a35dedc673d29542d337b411d52646d7070c9c8ef3064fa37656e9c",
-        "bytes": 6982
+        "sha256": "sha256:1d6d5b869cc6f37ad6383fdeead25579078c531cdf61372383809ec466018358",
+        "bytes": 7081
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",
-        "sha256": "sha256:411d03791a5dfc028b7b2013e7d8106a027f04608d4f7c86d8099944f6217ac5",
-        "bytes": 1388
+        "sha256": "sha256:29af5cd7e8f1c18b939698d4865d06e52cc0a853380311e83b7cba165b1b9dd2",
+        "bytes": 2086
       },
       {
         "path": "contracts/minecraft-java-1.20.1/traverse-portal.input.contract.json",

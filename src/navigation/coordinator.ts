@@ -392,7 +392,9 @@ function travelSearchTransitions(
     );
     return [];
   }
-  if (prefix.endpoint.y < Math.min(feet.y, target.y) - Math.max(relief, 0.5)) {
+  const descendingDip = target.y < feet.y - 2 &&
+    prefixRemainingDistance(prefix, target) < distance3d(feet, target) - 2;
+  if (prefix.endpoint.y < Math.min(feet.y, target.y) - Math.max(relief, descendingDip ? 4.5 : 0.5)) {
     const reasonDetail =
       target.y >= feet.y - 0.05
         ? `while target y=${round2(target.y)} >= current y=${round2(feet.y)}`
@@ -886,6 +888,10 @@ function normalizeTravel(
   ) {
     return "target.expectedBlock must be a non-empty string";
   }
+  const allowFrontier = request.arrival?.allowFrontier;
+  if (allowFrontier !== undefined && typeof allowFrontier !== "boolean") {
+    return "arrival.allowFrontier must be boolean";
+  }
   let arrival: MinecraftTravelArrival;
   if (request.arrival === undefined) {
     arrival =
@@ -943,7 +949,7 @@ function normalizeTravel(
         ? {}
         : { expectedBlock: target.expectedBlock }),
     }),
-    arrival,
+    arrival: allowFrontier === undefined ? arrival : Object.freeze({ ...arrival, allowFrontier }),
     allowedModes,
     targetSource: request.targetSource ?? null,
     editAuthorization,
@@ -3417,8 +3423,8 @@ export function createMinecraftNavigation(
     const blocker = evidence?.diagnose(false, true);
     if (blocker !== null && blocker !== undefined) {
       state.lastStopDetail = blocker;
-      throw new NavigationStop("NO_PATH", "no_path_geometry");
     }
+    return blocker;
   }
 
   function buildTravel(
@@ -3442,6 +3448,20 @@ export function createMinecraftNavigation(
         ? 0
         : round2(horizontalDistance(state.startPose, feet));
     const completed = status === "ARRIVED";
+    const arrivedAt = completed ? (stopReason === "frontier_arrived" ? "frontier" : "target") : undefined;
+    const prefix = state.lastSearch?.prefix;
+    let best = state.segments.length > 0 || arrivedAt === "frontier" ? measured?.feet ?? null : null;
+    if (prefix != null && !prefix.atStart &&
+        (best === null || travelRemaining(resolvedIntent, prefix.endpoint) < travelRemaining(resolvedIntent, best))) {
+      best = prefix.endpoint;
+    }
+    const nearestFrontier = best !== null && arrivedAt !== "target" ? Object.freeze({
+      position: Object.freeze({ x: Math.floor(best.x), y: Math.floor(best.y), z: Math.floor(best.z) }),
+      remainingDistance: round2(travelRemaining(resolvedIntent, best)),
+      reason: arrivedAt === "frontier"
+        ? (state.lastSearch === null ? "frontier" : stopFromSearch(state.lastSearch, state).reason)
+        : stopReason,
+    }) : null;
     const continuation = buildContinuation(
       state,
       resolvedIntent,
@@ -3453,6 +3473,8 @@ export function createMinecraftNavigation(
       stopReason,
       delegationId: intent.delegationId,
       taskKind: "travel",
+      ...(arrivedAt === undefined ? {} : { arrivedAt }),
+      nearestFrontier,
       originalTarget: intent.target,
       arrival: intent.arrival,
       targetSource: intent.targetSource ?? null,
@@ -3507,12 +3529,15 @@ export function createMinecraftNavigation(
           state.deepestReachable.y < feet.y - 0.5
             ? `; deepestReachable=(${Math.floor(state.deepestReachable.x)},${Math.floor(state.deepestReachable.y)},${Math.floor(state.deepestReachable.z)}) (y=${Math.floor(state.deepestReachable.y)}, ${round2(feet.y - state.deepestReachable.y)}m below current pos)`
             : "";
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${deepestNote}`;
+        const frontierNote = nearestFrontier === null || status === "CANCELLED" ? "" :
+          `;${arrivedAt === "frontier" ? " arrivedAt=frontier;" : ""} nearestFrontier=(${nearestFrontier.position.x},${nearestFrontier.position.y},${nearestFrontier.position.z}) rem=${nearestFrontier.remainingDistance}m`;
+        if (arrivedAt === "frontier" && state.lastStopDetail) detail = `; detail=${state.lastStopDetail}`;
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${deepestNote}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
         }
         if (
-          status === "ARRIVED" &&
+          arrivedAt === "target" &&
           feet !== null &&
           intent.arrival.kind === "near"
         ) {
@@ -4142,17 +4167,18 @@ export function createMinecraftNavigation(
       // A local fractional exact target gets one verified continuous
       // alignment step instead of a route search. The step is aimed at the
       // exact target and still covered by the live walk evidence gate.
-      const alignmentPoint =
-        intent.kind === "travel"
-          ? exactAlignmentPoint(intent, feet)
-          : null;
-      if (alignmentPoint !== null) {
-        if (intent.kind === "travel" && intent.editAuthorization === null &&
-            state.shaftWaypoints?.[state.shaftWaypointIndex] === undefined) {
-          const priorTarget = state.standingTarget;
-          checkExactTarget(state, intent, feet);
-          if (priorTarget !== state.standingTarget) continue;
+      let alignmentPoint = intent.kind === "travel" ? exactAlignmentPoint(intent, feet) : null;
+      if (alignmentPoint !== null && intent.kind === "travel" && intent.editAuthorization === null &&
+          state.shaftWaypoints?.[state.shaftWaypointIndex] === undefined) {
+        const priorTarget = state.standingTarget;
+        const blocker = checkExactTarget(state, intent, feet);
+        if (priorTarget !== state.standingTarget) continue;
+        if (blocker != null) {
+          if (intent.arrival.allowFrontier !== true) throw new NavigationStop("NO_PATH", "no_path_geometry");
+          alignmentPoint = null;
         }
+      }
+      if (alignmentPoint !== null) {
         if (state.exactAlignmentAttempts >= MAX_EXACT_ALIGNMENT_ATTEMPTS) {
           throw new NavigationStop(
             "blocked",
@@ -4366,24 +4392,26 @@ export function createMinecraftNavigation(
         }
 
         assertDispatchAllowed(state, signal);
+        let targetBlocker: string | null | undefined;
         if (intent.kind === "travel" && shaftWaypoint === undefined &&
             intent.editAuthorization === null &&
             distance3d(feet, intent.target.position) <= 32) {
           if (intent.target.kind === "reach-block") {
             const reachBlocker = diagnoseReachBlockTarget(intent, feet, true);
             if (reachBlocker !== null) {
-              state.lastStopDetail = reachBlocker;
-              throw new NavigationStop("NO_PATH", "no_path_geometry");
+              targetBlocker = reachBlocker;
+              if (intent.arrival.allowFrontier !== true) {
+                state.lastStopDetail = reachBlocker;
+                throw new NavigationStop("NO_PATH", "no_path_geometry");
+              }
             }
           } else if (intent.arrival.kind === "exact") {
-            checkExactTarget(state, intent, feet);
+            targetBlocker = checkExactTarget(state, intent, feet);
           } else if (intent.arrival.kind === "near" && state.standingTarget === null) {
             const observed = resolveStandableNearTarget(intent, feet, true);
             if (observed !== null && "blocker" in observed) {
-              state.lastStopDetail = observed.blocker;
-              throw new NavigationStop("NO_PATH", "no_path_geometry");
-            }
-            if (observed !== null && "resolved" in observed) {
+              targetBlocker = observed.blocker;
+            } else if (observed !== null && "resolved" in observed) {
               state.standingTarget = observed.resolved;
             } else if (observed !== null) {
               if (!observed.unique) {
@@ -4396,6 +4424,11 @@ export function createMinecraftNavigation(
               state.diagnostics.push(`anchored near target to standable ${formatCell(observed.anchor)}`);
             }
           }
+        }
+        if (targetBlocker != null && intent.kind === "travel" && intent.arrival.allowFrontier !== true &&
+            state.limits.maxSearchEdges - state.used.searchEdges < 32) {
+          state.lastStopDetail = targetBlocker;
+          throw new NavigationStop("NO_PATH", "no_path_geometry");
         }
         if (intent.kind === "travel" && state.standingTarget !== null &&
             intent.target.position !== state.standingTarget) {
@@ -4833,7 +4866,7 @@ export function createMinecraftNavigation(
               intent.kind === "travel"
             ) {
               const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
-              const targetDiag = diagnoseTravelTargetFailure(state, intent, feet, budgetExhausted);
+              const targetDiag = targetBlocker ?? diagnoseTravelTargetFailure(state, intent, feet, budgetExhausted);
               if (budgetExhausted) {
                 state.lastStopDetail = travelSearchBudgetDetail(
                   failure.reason, search, feet, intent.target.position, targetDiag
@@ -4851,6 +4884,20 @@ export function createMinecraftNavigation(
                 }
                 state.lastStopDetail = truncateDetail(diagParts.join("; "));
               }
+            }
+            if (intent.kind === "travel" && intent.arrival.allowFrontier === true &&
+                !state.displacementUnknown && search.status !== "INVALIDATED" &&
+                (failure.status === "NO_PATH" || failure.status === "BUDGET_EXHAUSTED" ||
+                  failure.status === "BLOCKED" || failure.status === "INSUFFICIENT_EVIDENCE")) {
+              assertDispatchAllowed(state, signal);
+              state.lastStopDetail ??= targetBlocker ?? null;
+              throw new NavigationStop("arrived", "frontier_arrived");
+            }
+            if (targetBlocker != null && intent.kind === "travel" && intent.arrival.allowFrontier !== true &&
+                search.status !== "CANCELLED" && search.status !== "INVALIDATED" &&
+                failure.status !== "BUDGET_EXHAUSTED") {
+              state.lastStopDetail = targetBlocker;
+              throw new NavigationStop("NO_PATH", "no_path_geometry");
             }
             throw new NavigationStop(failure.status, failure.reason);
           }

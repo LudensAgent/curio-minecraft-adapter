@@ -281,6 +281,7 @@ function readBudget(value: unknown, field: string): BudgetInput {
 }
 
 interface ArrivalInput {
+  readonly allowFrontier?: boolean;
   readonly kind: "exact" | "near" | "reach-block";
   readonly radius?: number;
   readonly metric?: "horizontal" | "3d";
@@ -290,7 +291,7 @@ function readArrival(value: unknown, field: string): ArrivalInput {
   const raw = readObject(
     value,
     field,
-    ["kind", "radius", "metric"],
+    ["kind", "radius", "metric", "allowFrontier"],
     ["kind"]
   );
   if (raw.kind !== "exact" && raw.kind !== "near" && raw.kind !== "reach-block") {
@@ -302,8 +303,10 @@ function readArrival(value: unknown, field: string): ArrivalInput {
       : raw.metric === "horizontal" || raw.metric === "3d"
         ? raw.metric
         : inputFail(`${field}.metric`, "must be horizontal or 3d");
+  const allowFrontier = readOptionalBoolean(raw.allowFrontier, `${field}.allowFrontier`);
   return {
     kind: raw.kind,
+    ...(allowFrontier === undefined ? {} : { allowFrontier }),
     ...(raw.radius === undefined
       ? {}
       : { radius: readFiniteNumber(raw.radius, `${field}.radius`, 0, 64) }),
@@ -492,6 +495,7 @@ function readTravelInput(
     target.kind === "cell" && rawArrival?.kind === "reach-block"
       ? "reach-block"
       : target.kind;
+  const frontierOption = rawArrival?.allowFrontier === undefined ? {} : { allowFrontier: rawArrival.allowFrontier };
   let arrival: ArrivalInput | undefined =
     normalizedTargetKind === "reach-block" &&
     (rawArrival === undefined ||
@@ -499,6 +503,7 @@ function readTravelInput(
       rawArrival.kind === "exact")
       ? {
           kind: "reach-block",
+          ...frontierOption,
           ...(rawArrival?.radius !== undefined && rawArrival.radius > 0
             ? { radius: rawArrival.radius }
             : {}),
@@ -517,13 +522,15 @@ function readTravelInput(
             kind: "near",
             radius: arrival.radius,
             metric: arrival.metric ?? "3d",
+            ...frontierOption,
           }
-        : { kind: "exact" };
+        : { kind: "exact", ...frontierOption };
   }
   if (arrival?.kind === "near" && arrival.radius === undefined) {
     arrival = {
       kind: "near",
       radius: 1,
+      ...frontierOption,
       ...(arrival.metric === undefined ? {} : { metric: arrival.metric }),
     };
   }
@@ -2383,6 +2390,14 @@ export function createCapabilityTemplates(
               ? {}
               : { remainingDistance: result.progress.remainingDistance }),
             segmentCount: result.segments.length,
+            ...(result.arrivedAt === undefined ? {} : { arrivedAt: result.arrivedAt }),
+            ...(result.nearestFrontier == null ? {} : {
+              nearestFrontier: {
+                position: result.nearestFrontier.position,
+                remainingDistance: result.nearestFrontier.remainingDistance,
+                ...(result.nearestFrontier.reason === undefined ? {} : { reason: result.nearestFrontier.reason }),
+              },
+            }),
           },
         };
       },

@@ -1626,7 +1626,7 @@ export async function searchRouteCandidate(
   const run = async (
     calibration?: MinecraftRouteTransition,
     snapped?: MinecraftRouteVec3,
-    remaining?: { readonly maxNodes: number; readonly maxEdges: number; readonly maxSearchMs: number }
+    remaining?: { readonly maxNodes: number; readonly maxEdges: number; readonly maxSearchMs: number; readonly maxSurfaceReads?: number }
   ) => {
     searches += 1;
     movementBoundary = undefined;
@@ -1691,6 +1691,9 @@ export async function searchRouteCandidate(
       goalMetric,
       maxRoutePoints,
     });
+    const readLimit = remaining?.maxSurfaceReads === undefined
+      ? maxSurfaceReads
+      : Math.min(maxSurfaceReads ?? Infinity, uniqueCells.size + remaining.maxSurfaceReads);
     const view = createSearchMapView(
       runtime.map,
       dim,
@@ -1698,22 +1701,23 @@ export async function searchRouteCandidate(
       baseSection.cz,
       baseSection.sy,
       uniqueCells,
-      maxSurfaceReads
+      readLimit
     );
     const signal =
       request.signal === undefined
         ? view.abortSignal
         : AbortSignal.any([request.signal, view.abortSignal]);
     const remainingUnique =
-      maxSurfaceReads === undefined
+      readLimit === undefined
         ? undefined
-        : Math.max(1, maxSurfaceReads - uniqueCells.size);
+        : Math.max(1, readLimit - uniqueCells.size);
     const rawLimit =
       remainingUnique === undefined
         ? undefined
         : Math.max(
             remainingUnique,
             Math.min(
+              remaining?.maxSurfaceReads ?? BACKEND_RAW_SURFACE_READ_CAP,
               BACKEND_RAW_SURFACE_READ_CAP,
               remainingUnique * RAW_SURFACE_READ_MULTIPLIER
             )
@@ -1758,6 +1762,7 @@ export async function searchRouteCandidate(
         trackedRecessed.transitions.length > 0
           ? trackedRecessed
           : undefined;
+      let resolvedPrefix: RawTrackedPrefix | undefined = outcome.prefix;
       if (
         allowTrackedPrefix &&
         promotedFound === undefined &&
@@ -1767,16 +1772,14 @@ export async function searchRouteCandidate(
           (outcome.status !== "CANCELLED" && outcome.status !== "INVALIDATED"))
       ) {
         const candidatePrefix =
-          outcome.prefix ??
-          (uniqueBudgetExhausted || outcome.status === "BUDGET_EXHAUSTED"
-            ? prefixTracker.build()
-            : undefined);
+          outcome.prefix ?? prefixTracker.build();
         if (
           candidatePrefix !== undefined &&
           !candidatePrefix.atStart &&
           candidatePrefix.transitions.length > 0
         ) {
           lastValidPrefix = candidatePrefix;
+          resolvedPrefix = candidatePrefix;
         }
       }
       const withCalibration = (prefix: RawTrackedPrefix): RawTrackedPrefix | undefined => {
@@ -1832,9 +1835,9 @@ export async function searchRouteCandidate(
         goalMetric: searchRequest.goalMetric,
         ...(promotedFound !== undefined
           ? { prefix: undefined }
-          : outcome.prefix === undefined
+          : resolvedPrefix === undefined
             ? {}
-            : { prefix: withCalibration(outcome.prefix) }),
+            : { prefix: withCalibration(resolvedPrefix) }),
       };
     } finally {
       view.dispose();
@@ -2488,6 +2491,23 @@ export async function searchRouteCandidate(
       const proof = reversePrecheck(snapped);
       preflightSurfaceReads += uniqueCells.size - readsBefore;
       if (proof !== undefined) {
+        const remNodes = (budget.maxNodes ?? Infinity) - proof.nodes;
+        const remEdges = (budget.maxEdges ?? Infinity) - proof.edges;
+        const remReads = (budget.maxSurfaceReads ?? Infinity) - preflightSurfaceReads;
+        const remMs = budget.deadlineMs === undefined ? (budget.maxSearchMs ?? 120) : budget.deadlineMs - clock();
+        const forward = allowTrackedPrefix && proof.elevationRejected === undefined && canStartPreflight() &&
+          remNodes >= 8 && remEdges >= 32 && remReads >= 32 && remMs >= 10
+          ? await run(primary, snapped, {
+              maxNodes: Math.min(2048, remNodes),
+              maxEdges: Math.min(16384, remEdges),
+              maxSurfaceReads: Math.min(32768, remReads),
+              maxSearchMs: Math.min(120, remMs),
+            })
+          : undefined;
+        const usableForward = forward !== undefined && !request.signal?.aborted && !concurrentInvalidated &&
+          forward.status !== "CANCELLED" && forward.status !== "INVALIDATED";
+        const forwardPrefix = usableForward ? forward.prefix : undefined;
+        const forwardStats = forward?.stats;
         const reason = proof.elevationRejected?.descent
           ? "descent_limit"
           : proof.elevationRejected?.ascent
@@ -2507,7 +2527,9 @@ export async function searchRouteCandidate(
           transitions: Object.freeze([]),
           cost: 0,
           boundaries: Object.freeze(proof.boundary === undefined ? [] : [mapBoundary(proof.boundary)]),
-          prefix: null,
+          prefix: forwardPrefix !== undefined && !forwardPrefix.atStart && forwardPrefix.transitions.length > 0
+            ? mapPrefix(forwardPrefix, normalizeMicro)
+            : null,
           corridorLimited: proof.corridorSkipped > 0,
           unavailableSections: Object.freeze([]),
           ...(proof.elevationRejected === undefined ? {} : { elevationRejected: proof.elevationRejected }),
@@ -2515,21 +2537,23 @@ export async function searchRouteCandidate(
           budget: null,
           evaluatedAt: now,
           stats: mapStats({
-            nodesReached: proof.nodes,
-            nodesExpanded: proof.nodes,
-            edgesEvaluated: proof.edges,
-            surfaceReads: preflightSurfaceReads,
-            sectionsRead: proof.sections,
+            nodesReached: proof.nodes + (forwardStats?.nodesReached ?? 0),
+            nodesExpanded: proof.nodes + (forwardStats?.nodesExpanded ?? 0),
+            edgesEvaluated: proof.edges + (forwardStats?.edgesEvaluated ?? 0),
+            surfaceReads: preflightSurfaceReads + (forwardStats?.surfaceReads ?? 0),
+            sectionsRead: proof.sections + (forwardStats?.sectionsRead ?? 0),
             staleReads: 0,
             corridorSkipped: proof.corridorSkipped,
             boundariesTruncated: false,
-            durationMs: proof.durationMs,
-            yieldCount: 0,
-            maxSyncSliceMs: proof.durationMs,
+            durationMs: proof.durationMs + (forwardStats?.durationMs ?? 0),
+            yieldCount: forwardStats?.yieldCount ?? 0,
+            maxSyncSliceMs: Math.max(proof.durationMs, forwardStats?.maxSyncSliceMs ?? 0),
           }),
           preparation,
           searches,
-          deepestReachable: null,
+          deepestReachable: !usableForward || deepestReachable === null
+            ? null
+            : frozenPoint(deepestReachable),
         });
       }
     }

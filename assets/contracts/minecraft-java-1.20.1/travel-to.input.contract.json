@@ -62,11 +62,15 @@
               "horizontal"
             ],
             "description": "Near arrival defaults to 3d distance (must also reach target.y elevation, e.g. underground shafts). Set horizontal explicitly only when ignoring height."
+          },
+          "allowFrontier": {
+            "type": "boolean"
           }
         },
         "optional": [
           "radius",
-          "metric"
+          "metric",
+          "allowFrontier"
         ]
       },
       "editAuthorization": {
