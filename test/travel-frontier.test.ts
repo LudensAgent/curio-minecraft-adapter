@@ -148,3 +148,78 @@ test("descending shaft frontier preserves a dip below target elevation and valid
   assert.deepEqual(result.nearestFrontier?.position, { x: 6, y: 15, z: 0 });
   assert.match(result.summary, /nearestFrontier=\(6,15,0\) rem=\d+(?:\.\d+)?m/);
 });
+
+test("physical route_oscillation reports closest physically reached stance rather than unreached search prefix", async (t) => {
+  const harness = await createNavigationHarness();
+  t.after(() => harness.dispose());
+  const legs = [
+    { x: 4.5, y: 64, z: 0.5 },
+    { x: 0.5, y: 64, z: 0.5 },
+    { x: 2.5, y: 64, z: 0.5 },
+    { x: 0.5, y: 64, z: 0.5 },
+    { x: 2.5, y: 64, z: 0.5 },
+  ];
+  let stepIndex = 0;
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 }, solid: (_x, y) => y <= 63 });
+  const navigation = createMinecraftNavigation({
+    body: {
+      ...body,
+      actions: {
+        ...body.actions,
+        moveStep: async (req) => {
+          const res = await body.actions.moveStep(req);
+          const leg = legs[stepIndex - 1];
+          if (leg !== undefined) body.setPosition({ ...leg });
+          return res;
+        },
+        walkWaypoints: async (req) => {
+          const res = await body.actions.walkWaypoints(req);
+          const leg = legs[stepIndex - 1];
+          if (leg !== undefined) body.setPosition({ ...leg });
+          return res;
+        },
+      },
+    },
+    spatial: {
+      ...harness.memory,
+      async searchRouteCandidate(request) {
+        const from = request.body.feet;
+        const targetLeg = legs[Math.min(stepIndex, legs.length - 1)]!;
+        stepIndex += 1;
+        const dx = Math.sign(targetLeg.x - from.x) || 1;
+        const stepTo = { x: from.x + dx, y: 64, z: 0.5 };
+        const base = await harness.memory.searchRouteCandidate(request);
+        return {
+          ...base,
+          status: "BUDGET_EXHAUSTED",
+          reason: "search node limit reached",
+          points: [from],
+          transitions: [],
+          boundaries: [],
+          prefix: {
+            points: [from, stepTo],
+            transitions: [{ kind: "walk", from, to: stepTo, cost: 1, hazards: [] }],
+            endpoint: { x: 9.5, y: 64, z: 0.5 },
+            distanceToTarget: 0.5,
+            atTarget: false,
+            atStart: false,
+          },
+        };
+      },
+      async verifyRouteTransition() {
+        return { status: "OPEN", reasons: [], dependencies: [] };
+      },
+    },
+    now: () => NAVIGATION_NOW + 1,
+  });
+
+  const result = await navigation.travelTo({
+    delegationId: "oscillation-frontier-truth",
+    target: { kind: "feet", position: { x: 10.5, y: 64, z: 0.5 } },
+    arrival: { kind: "near", radius: 1 },
+  });
+  assert.equal(result.status, "PARTIAL", result.summary);
+  assert.equal(result.stopReason, "route_oscillation", result.summary);
+  assert.deepEqual(result.nearestFrontier?.position, { x: 4, y: 64, z: 0 });
+  assert.doesNotMatch(result.summary, /nearestFrontier=\(9,64,0\)/);
+});

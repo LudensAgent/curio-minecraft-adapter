@@ -105,7 +105,9 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
       ? { east: "false", north: "false", south: "false", west: "false", waterlogged: "false" }
       : normalized.endsWith("_wall")
         ? { up: "true", east: "none", north: "none", south: "none", west: "none", waterlogged: "false" }
-        : undefined;
+        : normalized.endsWith("_fence_gate") || normalized.endsWith("_trapdoor")
+          ? { open: "false" }
+          : undefined;
     block = blocks().fromProperties(normalized, { ...defaults, ...properties }, 0);
   } catch {
     shapeCache.set(key, null);

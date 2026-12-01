@@ -1286,10 +1286,16 @@ export async function executeMoveStep(
       if (alignment !== null && problem !== "terrain_unknown" && problem !== "hazard") {
         const lateral = current[lateralAxis];
         const remaining = alignment.to - lateral;
-        const reachedLane = Math.abs(remaining) <= 0.02 && terrain.problem === null;
-        if (Math.floor(lateral) !== Math.floor(alignment.from) ||
-          Math.abs(lateral - alignment.from) > 0.45 + MOVEMENT_EPSILON ||
-          Math.sign(alignment.to - alignment.from) * remaining < -0.02) {
+        const signedRemaining = Math.sign(alignment.to - alignment.from) * remaining;
+        const reachedLane =
+          terrain.problem === null &&
+          (Math.abs(remaining) <= 0.06 || (signedRemaining < 0 && Math.abs(remaining) <= 0.14));
+        const sameAllowedCell =
+          Math.floor(lateral) === Math.floor(alignment.from) ||
+          Math.floor(lateral) === Math.floor(alignment.to);
+        if (!sameAllowedCell ||
+          Math.abs(lateral - alignment.from) > MAX_ALIGNMENT_SHIFT + MOVEMENT_EPSILON ||
+          signedRemaining < -0.14) {
           problem = "blocked";
         } else if (reachedLane) {
           hold(alignment.key, false);
@@ -1311,14 +1317,18 @@ export async function executeMoveStep(
 
       if (problem === "blocked" && terrain.obstruction !== null) {
         const blocker = terrain.obstruction;
-        const lateralBlocker = blocker.cell[lateralAxis] !== ahead[lateralAxis] || blocker.name.endsWith("_door");
-        if (lateralBlocker) {
+        const origin = current[lateralAxis];
+        const straddledOpenOpening = cardinal &&
+          [Math.floor(origin - PLAYER_HALF_WIDTH), Math.floor(origin + PLAYER_HALF_WIDTH)]
+            .some((c) => isOpenGateOrDoorAt(bot, { ...ahead, [lateralAxis]: c }));
+        const hasCornerBlocker = blocker.cell[lateralAxis] !== ahead[lateralAxis] || blocker.name.endsWith("_door");
+        const lateralBlocker = hasCornerBlocker || straddledOpenOpening;
+        if (hasCornerBlocker) {
           cornerBlockerHint = `; corner_blocker=(${cellKey(blocker.cell)}):${blocker.name} (body hitbox +-0.30 clips the lane)`;
         }
         const feetKey = cellKey(feet);
         if (alignment === null && !alignedCells.has(feetKey) && !stalled && grounded && cardinal && lateralBlocker) {
-          const origin = current[lateralAxis];
-          const lane = centeringLane(bot, current, aheadPoint, lateralAxis, true, allowStepUp);
+          const lane = centeringLane(bot, current, aheadPoint, lateralAxis, true, allowStepUp, straddledOpenOpening);
           if (lane !== null) {
             const right = lateralAxis === "x" ? -vector.z : vector.x;
             const key = (lane - origin) * right > 0 ? "right" : "left";
@@ -2051,19 +2061,35 @@ function probeStep(
   return terrain;
 }
 
+const MAX_ALIGNMENT_SHIFT = 0.54;
+
+function isOpenGateOrDoorAt(bot: MinecraftActionBotView, cell: MinecraftBlockPosition): boolean {
+  const read = readBlock(bot, cell);
+  if (read.status !== "observed") return false;
+  const name = blockNameOf(read.block);
+  if (name === null || !(name.endsWith("_fence_gate") || name.endsWith("_door"))) return false;
+  const openProp = blockPropertiesOf(read.block)?.open;
+  if (openProp === true || openProp === "true") return true;
+  if (openProp === false || openProp === "false") return false;
+  return name.endsWith("_fence_gate") && isRecord(read.block) && Array.isArray(read.block.shapes) && read.block.shapes.length === 0;
+}
+
 function centeringLane(
   bot: MinecraftActionBotView,
   current: Point3D,
   ahead: Point3D,
   axis: "x" | "z",
   allowStepDown: boolean,
-  allowStepUp: boolean
+  allowStepUp: boolean,
+  includeStraddledCells = false
 ): number | null {
   const origin = current[axis];
-  const cell = Math.floor(origin);
+  const minCell = includeStraddledCells ? Math.floor(origin - PLAYER_HALF_WIDTH) : Math.floor(origin);
+  const maxCell = includeStraddledCells ? Math.floor(origin + PLAYER_HALF_WIDTH) : Math.floor(origin);
+  const maxShift = includeStraddledCells ? MAX_ALIGNMENT_SHIFT : 0.48;
   const isSafeLane = (lateral: number) => {
     const aligned = { ...current, [axis]: lateral };
-    return Math.abs(lateral - origin) <= 0.45 &&
+    return Math.abs(lateral - origin) <= maxShift &&
       !movementObstruction(bot, current, aligned) &&
       [0, 0.25, 0.5, 0.75, 1].every((fraction) => {
         const probe = { ...current, [axis]: origin + fraction * (lateral - origin) };
@@ -2073,21 +2099,24 @@ function centeringLane(
       stepTerrain(bot, aligned, { ...ahead, [axis]: lateral }, allowStepDown, allowStepUp).problem === null;
   };
 
-  // A thin panel can shift the clear lane away from the geometric center.
-  // Sample only within the current column and take the midpoint of the widest clear interval.
+  // A thin panel or adjacent fence post can shift the clear lane away from origin.
+  // Sample within the permitted body column(s) and take the midpoint of the widest clear interval.
   let lane: number | null = null;
   let first: number | null = null;
   let bestWidth = -1;
-  for (let sample = 0; sample <= 26; sample += 1) {
-    const lateral = cell + 0.305 + sample * 0.015;
-    if (!isSafeLane(lateral)) {
-      first = null;
-      continue;
-    }
-    first ??= lateral;
-    if (lateral - first > bestWidth) {
-      bestWidth = lateral - first;
-      lane = (first + lateral) / 2;
+  for (let cell = minCell; cell <= maxCell; cell += 1) {
+    first = null;
+    for (let sample = 0; sample <= 26; sample += 1) {
+      const lateral = cell + 0.305 + sample * 0.015;
+      if (!isSafeLane(lateral)) {
+        first = null;
+        continue;
+      }
+      first ??= lateral;
+      if (lateral - first > bestWidth) {
+        bestWidth = lateral - first;
+        lane = (first + lateral) / 2;
+      }
     }
   }
   return lane !== null && isSafeLane(lane) ? lane : null;

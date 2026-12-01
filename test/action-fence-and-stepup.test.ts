@@ -487,3 +487,55 @@ test("airborne step-up ascent under a 3-block ceiling does not trigger a phantom
     }
   }
 });
+
+test("move_step centers through a 1-wide open fence gate across straddled cell boundaries and blocks on closed gates", async (t) => {
+  const cases = [
+    { label: "off-center inside gate cell", startZ: -222.06, gateOpen: true, expectCompleted: true },
+    { label: "body straddling adjacent fence cell", startZ: -221.96, gateOpen: true, expectCompleted: true },
+    { label: "negative: closed gate still blocks", startZ: -222.5, gateOpen: false, expectCompleted: false },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const blocks = [];
+      for (let x = 87; x <= 91; x += 1) {
+        for (let z = -225; z <= -221; z += 1) {
+          blocks.push(block("grass_block", { x, y: 64, z }));
+          blocks.push(block("air", { x, y: 65, z }, { boundingBox: "empty", diggable: false }));
+          blocks.push(block("air", { x, y: 66, z }, { boundingBox: "empty", diggable: false }));
+        }
+      }
+      blocks.push(block("oak_fence", { x: 89, y: 65, z: -224 }, { props: { south: "false", north: "false" } }));
+      blocks.push(block("oak_fence", { x: 89, y: 65, z: -222 }, { props: { south: "false", north: "false" } }));
+      blocks.push(
+        block("oak_fence_gate", { x: 89, y: 65, z: -223 }, {
+          props: { facing: "west", open: row.gateOpen },
+          boundingBox: row.gateOpen ? "empty" : "block",
+        })
+      );
+
+      const transport = createActionTransport({
+        position: { x: 90.4, y: 65, z: row.startZ },
+        blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.moveStep({
+        direction: "W",
+        distance: 2,
+        maxDurationMs: 2_500,
+      });
+      if (row.expectCompleted) {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.stopReason, null, result.summary);
+        assert.ok(bot.getPosition().x < 89, `expected to pass x=89 gate, ended at ${JSON.stringify(bot.getPosition())}`);
+      } else {
+        assert.equal(result.stopReason, "blocked", result.summary);
+        assert.match(result.summary, /closed oak_fence_gate/);
+      }
+      assert.ok(Object.values(bot.controls).every((held) => !held));
+    });
+  }
+});

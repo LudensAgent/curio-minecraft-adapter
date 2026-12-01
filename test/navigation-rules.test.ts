@@ -85,6 +85,16 @@ test("the collision provider resolves air, liquids, cubes and partial shapes", (
   const torch = shape("torch");
   assert.equal(torch.kind, "shape");
   if (torch.kind === "shape") assert.equal(torch.shape.boxes.length, 0);
+
+  const namelessGate = shape("oak_fence_gate");
+  assert.equal(namelessGate.kind, "shape");
+  if (namelessGate.kind === "shape") {
+    assert.equal(namelessGate.shape.boxes.length, 1);
+    assert.equal(namelessGate.shape.boxes[0]?.maxY, 1.5);
+  }
+  const openGate = shape("oak_fence_gate", { facing: "east", open: "true" });
+  assert.equal(openGate.kind, "shape");
+  if (openGate.kind === "shape") assert.equal(openGate.shape.boxes.length, 0);
 });
 
 test("unknown, portal and malformed states stay capability gaps", () => {

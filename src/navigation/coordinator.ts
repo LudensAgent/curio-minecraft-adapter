@@ -3450,9 +3450,30 @@ export function createMinecraftNavigation(
     const completed = status === "ARRIVED";
     const arrivedAt = completed ? (stopReason === "frontier_arrived" ? "frontier" : "target") : undefined;
     const prefix = state.lastSearch?.prefix;
-    let best = state.segments.length > 0 || arrivedAt === "frontier" ? measured?.feet ?? null : null;
-    if (prefix != null && !prefix.atStart &&
-        (best === null || travelRemaining(resolvedIntent, prefix.endpoint) < travelRemaining(resolvedIntent, best))) {
+    let best: MinecraftNavigationVec3 | null = null;
+    if (state.segments.length > 0 || arrivedAt === "frontier") {
+      const reachedStances = [
+        ...(state.startPose === null ? [] : [state.startPose]),
+        ...state.trace,
+        ...(measured?.feet == null ? [] : [measured.feet]),
+      ];
+      for (const candidate of reachedStances) {
+        if (best === null || travelRemaining(resolvedIntent, candidate) < travelRemaining(resolvedIntent, best)) {
+          best = candidate;
+        }
+      }
+    }
+    const allowSearchFrontier =
+      arrivedAt === "frontier" ||
+      status === "NO_PATH" ||
+      status === "BLOCKED" ||
+      status === "BUDGET_EXHAUSTED";
+    if (
+      allowSearchFrontier &&
+      prefix != null &&
+      !prefix.atStart &&
+      (best === null || travelRemaining(resolvedIntent, prefix.endpoint) < travelRemaining(resolvedIntent, best))
+    ) {
       best = prefix.endpoint;
     }
     const nearestFrontier = best !== null && arrivedAt !== "target" ? Object.freeze({
