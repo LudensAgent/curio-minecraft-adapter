@@ -17,9 +17,9 @@ import {
 } from "../inventory/merchant.ts";
 import {
   captureWindow,
-  chestLidBlocker,
   CONTAINER_WINDOW_TYPES,
-  formatChestLidBlockedMessage,
+  containerOpenBlocker,
+  formatContainerBlockedMessage,
   requireEmptyCursor,
   windowTypeOf,
   type MinecraftWindowContext,
@@ -6220,6 +6220,10 @@ export async function executeInteract(
     if (eye !== null && distance(eye, blockCenter(position)) > INTERACT_REACH) {
       reject("out_of_reach", `block (${cellKey(position)}) is beyond ${INTERACT_REACH} blocks`);
     }
+    const blocker = containerOpenBlocker(bot, position, read.block);
+    if (blocker !== null) {
+      reject("container_blocked", formatContainerBlockedMessage(name, position, blocker));
+    }
     // Delegate fluid bucket interactions (water_bucket/lava_bucket pour or bucket scoop)
     // to executeUseItem so interact never hangs in activateBlock on fluid containers.
     if (
@@ -6531,8 +6535,8 @@ export async function executeInteract(
             : `interact returned without an observed change at (${cellKey(position)})${
                 bedNoChangeHint(bot, name, position, afterReadback) ||
                 (() => {
-                  const blocker = afterBlock === null ? null : chestLidBlocker(bot, position, afterBlock);
-                  return blocker === null ? "" : `; ${formatChestLidBlockedMessage(name, position, blocker)}`;
+                  const blocker = afterBlock === null ? null : containerOpenBlocker(bot, position, afterBlock);
+                  return blocker === null ? "" : `; ${formatContainerBlockedMessage(name, position, blocker)}`;
                 })()
               }`,
     });

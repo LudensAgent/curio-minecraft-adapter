@@ -3701,7 +3701,7 @@ test("container transfers diagnose SDK open failures using fresh target observat
   }
 });
 
-test("openContainer and interact diagnose solid chest lid obstructions before hanging on windowOpen (INC-046)", async (t) => {
+test("container transfers diagnose solid chest lid obstructions before opening (INC-046)", async (t) => {
   const ABOVE = { x: CHEST.x, y: CHEST.y + 1, z: CHEST.z };
   const PARTNER = { x: CHEST.x + 1, y: CHEST.y, z: CHEST.z };
   const PARTNER_ABOVE = { x: PARTNER.x, y: PARTNER.y + 1, z: PARTNER.z };
@@ -3842,21 +3842,81 @@ test("openContainer and interact diagnose solid chest lid obstructions before ha
       }
     });
   }
+});
 
-  await t.test("interact on a lid-blocked chest explains the solid block above when no window opens", async (t) => {
-    const { adapter, bot } = await setup({
-      blocks: [block("chest", CHEST), block("stone", ABOVE)],
+test("interact rejects blocked containers before changing the held item or activating", async (t) => {
+  const chest = block("chest", CHEST);
+  const cases = [
+    {
+      label: "solid block above a chest",
+      target: chest,
+      obstruction: block("stone", { x: 2, y: 65, z: 0 }),
+      summary: /solid block stone at \(2,65,0\) blocks the lid above it/,
+    },
+    {
+      label: "solid block in the shulker box's facing direction",
+      target: block("blue_shulker_box", CHEST, { props: { facing: "east" } }),
+      obstruction: block("stone", { x: 3, y: 64, z: 0 }),
+      summary: /stone at \(3,64,0\) blocks its east opening/,
+    },
+    {
+      label: "sitting cat above a chest",
+      target: chest,
+      entities: [{
+        ...VILLAGER,
+        name: "cat",
+        position: { x: 2.5, y: 65.5, z: 0.5 },
+        metadata: Array<number | undefined>(18).fill(undefined).fill(0x01, 17),
+      }],
+      summary: /a sitting cat blocks the lid/,
+    },
+  ];
+  for (const { label, target, obstruction, entities, summary } of cases) {
+    await t.test(label, async (t) => {
+      const { adapter, bot } = await setup({
+        items: [item("stone", 1, 37, 103)],
+        blocks: obstruction === undefined ? [target] : [target, obstruction],
+        entities,
+      });
+      t.after(() => adapter.shutdown());
+      const activateBlock = t.mock.method(bot, "activateBlock", async () => {});
+      const equip = t.mock.method(bot, "equip");
+      const selectHotbarSlot = t.mock.method(bot, "setQuickBarSlot");
+
+      const res = await adapter.actions.interact({
+        target: { kind: "block", position: CHEST, expectedBlock: target.name },
+        item: "stone",
+        inventorySlot: 37,
+      });
+
+      assert.equal(res.status, "rejected", res.summary);
+      assert.equal(res.stopReason, "container_blocked", res.summary);
+      assert.match(res.summary, summary);
+      assert.equal(activateBlock.mock.callCount(), 0);
+      assert.equal(equip.mock.callCount(), 0);
+      assert.equal(selectHotbarSlot.mock.callCount(), 0);
     });
-    t.after(() => adapter.shutdown());
-    bot.activateBlock = async () => undefined;
-    const res = await adapter.actions.interact({
-      target: { kind: "block", position: CHEST, expectedBlock: "chest" },
-      item: null,
-    });
-    assert.equal(res.status, "unknown", res.summary);
-    assert.equal(res.stopReason, "effect_unconfirmed", res.summary);
-    assert.match(res.summary, /solid block stone at \(2,65,0\) blocks the lid above it/);
+  }
+});
+
+test("interact reports a blocker that appears during activation without opening a window", async (t) => {
+  const { adapter, bot } = await setup({
+    blocks: [block("blue_shulker_box", CHEST, { props: { facing: "east" } })],
   });
+  t.after(() => adapter.shutdown());
+  const activateBlock = t.mock.method(bot, "activateBlock", async () => {
+    bot.setBlock(block("stone", { x: 3, y: 64, z: 0 }));
+  });
+
+  const res = await adapter.actions.interact({
+    target: { kind: "block", position: CHEST, expectedBlock: "blue_shulker_box" },
+    item: null,
+  });
+
+  assert.equal(res.status, "unknown", res.summary);
+  assert.equal(res.stopReason, "effect_unconfirmed", res.summary);
+  assert.match(res.summary, /stone at \(3,64,0\) blocks its east opening/);
+  assert.equal(activateBlock.mock.callCount(), 1);
 });
 
 test("craft destination_capacity reports mergeable partial stacks without mutating inventory (INC-046)", async () => {
