@@ -438,7 +438,8 @@ export async function attemptAuthorizedLocalEdit(input: {
   // 2. Check if floor needs bridging.
   const needsBridge =
     (REPLACEABLE_BLOCKS.has(floorFact.block) && !FLUID_BLOCKS.has(floorFact.block)) ||
-    ((auth.placeItem === undefined || (jump && span === 2) || safeDrop) && FLUID_BLOCKS.has(floorFact.block));
+    (FLUID_BLOCKS.has(floorFact.block) &&
+      (auth.placeItem === undefined || (stepDy === 0 && !jump) || (jump && span === 2) || safeDrop));
 
   // Check that the landing can be supported before clearing its headroom.
   let placeBridge: (() => Promise<MinecraftActionResult>) | undefined;
@@ -473,6 +474,19 @@ export async function attemptAuthorizedLocalEdit(input: {
       return Object.freeze({
         ...noEdit, diagnostic: `no authorized bridgeItems (${auth.bridgeItems.join(", ")}) available in inventory`,
       });
+    }
+    if (stepDx !== 0 && stepDz !== 0) {
+      const hasSupport = body.readBlocks(sixNeighbors(toFloor)).facts.some(neighbor =>
+        neighbor.status === "observed" && neighbor.block !== null &&
+        !AIR_BLOCKS.has(neighbor.block) && !FLUID_BLOCKS.has(neighbor.block) &&
+        !REPLACEABLE_BLOCKS.has(neighbor.block)
+      );
+      if (!hasSupport) {
+        return Object.freeze({
+          ...noEdit,
+          diagnostic: `bridge cell (${toFloor.x},${toFloor.y},${toFloor.z}) has no adjacent solid support face`,
+        });
+      }
     }
     placeBridge = body.actions.placeCell.bind(body.actions, {
       position: toFloor,
