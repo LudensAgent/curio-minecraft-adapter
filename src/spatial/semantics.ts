@@ -98,6 +98,12 @@ const FORTRESS = [
   "nether_brick_fence", "nether_brick_stairs", "spawner", "nether_wart",
 ];
 const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["ores", ["ore"]],
+  ["logs", ["log"]],
+  ["wood", ["log"]],
+  ["woods", ["log"]],
+  ["netherite", ["ancient_debris", "netherite_block"]],
+  ["debris", ["ancient_debris"]],
   ["reeds", ["sugar_cane"]],
   ["crops", CROPS],
   ["fortress", FORTRESS],
@@ -113,6 +119,7 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/红石/u, ["redstone_ore", "redstone_block"]],
   [/绿宝石/u, ["emerald_ore", "emerald_block"]],
   [/石英/u, ["nether_quartz_ore"]],
+  [/下界合金/u, ["ancient_debris", "netherite_block"]],
   [/远古残骸/u, ["ancient_debris"]],
   [/哭泣的黑曜石/u, ["crying_obsidian"]],
   [/黑曜石/u, ["obsidian"]],
@@ -194,6 +201,20 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/站点|设施|工坊/u, ["station"]],
 ];
 
+const QUERY_NOISE_TOKENS = new Set([
+  "nearest", "nearby", "closest", "location", "position", "anchor", "anchors", "vein", "veins",
+  "patch", "patches", "cluster", "clusters", "ores", "logs", "wood", "woods", "tree", "trees",
+]);
+const BROAD_MODIFIER_TOKENS = new Set([
+  "ore", "log", "block", "blocks", "deepslate", "nether", "raw", "stripped", "resource", "resources",
+  "container", "containers", "station", "stations", "place", "places", "observed", "self_placed", "self", "placed",
+]);
+const ORE_STEMS = new Set(["iron", "coal", "copper", "gold", "diamond", "emerald", "lapis", "redstone"]);
+const LOG_SPECIES = new Set(["oak", "birch", "spruce", "jungle", "acacia", "cherry", "mangrove"]);
+const BLOCK_STEMS = new Set([
+  "iron", "coal", "gold", "diamond", "emerald", "lapis", "redstone", "bone", "hay", "moss", "magma", "netherite",
+]);
+
 const SHAFT_ANCHOR_WORDS = /^(?:shaft|entry|mouth|collar|deepest|mine|mining|tunnel|corridor|stairs|staircase|waypoint|underground|place)$/;
 const SHAFT_ANCHOR_CJK = /矿道|竖井|井口|入口|矿井|下矿|最深|深层|走廊|阶梯|通道/u;
 
@@ -204,13 +225,37 @@ function tokenize(text: string): string[] {
 export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonly string[] {
   if (rawQuery === undefined) return [];
   const text = rawQuery.toLowerCase();
-  const tokens = tokenize(text);
-  return [...new Set([
-    ...tokens,
-    ...tokens.flatMap((token) => ENGLISH_ALIASES.get(token) ?? []),
+  const rawTokens = tokenize(text);
+  const ore = rawTokens.some((token) => /^(ore|ores|vein|veins)$/.test(token)) || /矿/u.test(text);
+  const wood = rawTokens.some((token) => /^(log|logs|wood|woods|tree|trees)$/.test(token)) || /原木|木头|树木/u.test(text);
+  const darkOak = wood && rawTokens.includes("dark") && rawTokens.includes("oak");
+  const block = !ore && (rawTokens.includes("block") || rawTokens.includes("blocks"));
+  const expanded = [...new Set([
+    ...rawTokens.flatMap((token) => {
+      if (ore && ORE_STEMS.has(token)) return [`${token}_ore`];
+      if (ore && token === "quartz") return ["nether_quartz_ore"];
+      if (darkOak && (token === "dark" || token === "oak")) return ["dark_oak_log"];
+      if (wood && LOG_SPECIES.has(token)) return [`${token}_log`];
+      if (block && BLOCK_STEMS.has(token)) return [`${token}_block`];
+      return [token, ...(ENGLISH_ALIASES.get(token) ?? [])];
+    }),
     ...CJK_ALIASES.flatMap(([pattern, aliases]) => pattern.test(text) ? aliases : []),
     ...(text.replace(/矿床|河床|岩床|海床|机床|苗床/gu, "").includes("床") ? ["bed"] : []),
   ])];
+  const meaningful = expanded.filter((token) => !QUERY_NOISE_TOKENS.has(token));
+  if (meaningful.length === 0) return expanded;
+  const hasSpecificTarget = meaningful.some((token) => /[a-z0-9]/i.test(token) && !BROAD_MODIFIER_TOKENS.has(token));
+  return hasSpecificTarget ? meaningful.filter((token) => !BROAD_MODIFIER_TOKENS.has(token)) : meaningful;
+}
+
+const COMPASS_DIRECTIONS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
+
+export function formatRelativeBlockOffset(dx: number, dz: number, dy: number): string {
+  const bearing = Math.hypot(dx, dz) < 0.5
+    ? ""
+    : COMPASS_DIRECTIONS[Math.round((Math.atan2(dx, -dz) * 4) / Math.PI + 8) % 8]!;
+  const elevation = dy === 0 ? "" : `${dy > 0 ? "+" : ""}${dy}y`;
+  return [bearing, elevation].filter(Boolean).join(" ");
 }
 
 export function matchesSpatialShaftQuery(rawQuery: string): boolean {

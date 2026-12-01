@@ -91,8 +91,8 @@ test("spatial.query reports bed origin in its anchors, summary and declared Base
     { label: "white_bed", origin: "observed" },
   ];
   assert.deepEqual(result.anchors.map(({ label, origin }) => ({ label, origin })), expected);
-  assert.match(result.summary, /red_bed@\(1,64,0\) 1m \[self-placed\]/);
-  assert.match(result.summary, /white_bed@\(4,64,0\) 4m\]/);
+  assert.match(result.summary, /red_bed@\(1,64,0\) 1m E \[self-placed\]/);
+  assert.match(result.summary, /white_bed@\(4,64,0\) 4m E\]/);
 
   const template = spatialQueryTemplate(body, capability);
   const { output } = await template.invoke({ operationId: "query-bed", inputs, reservedEffects: [] });
@@ -120,6 +120,16 @@ test("spatial.query counts distant anchors and qualifies distance-filtered count
   const portal = [0, 1].map((z) => blockObservation({ x: 194, y: 64, z }, "obsidian"));
   const chest = blockObservation({ x: 195, y: 64, z: 0 }, "chest");
   assert.equal((await memory.ingestSnapshot(snapshotOf([...diamonds, ...logs, ...portal, chest]))).accepted, 71);
+
+  for (const [label, center, summaryOffset, noteOffset] of [
+    ["diamond_ore", { x: 1.5, y: 76.5, z: -1.5 }, /12.3m SW -12y/, undefined],
+    ["oak_log", { x: 1.5, y: 60.5, z: 0.5 }, /4m \+4y/, /span 3x1x1m, \+4y\); area reference only/],
+    ["oak_log", { x: 0.5, y: 65.5, z: -0.5 }, /1.7m SE -1y/, /span 3x1x1m, SE -1y\); area reference only/],
+  ] as const) {
+    const relative = await capability.querySpatial({ query: label, center, limit: 1 });
+    assert.match(relative.summary, summaryOffset, label);
+    if (noteOffset !== undefined) assert.match(relative.anchors[0]?.note ?? "", noteOffset, label);
+  }
 
   const inputs = { query: "observed", limit: 3 } as const;
   const all = await capability.querySpatial(inputs);

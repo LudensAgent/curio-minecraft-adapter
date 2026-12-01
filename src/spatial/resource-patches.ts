@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 
 import type { FactGoneEvidence, FactStore, ResourceAnchorFact, Vec3Like } from "curio-minecraft-3d-memory";
 
-import { isResourceAnchorBlock, resourceMergeRadius, type ResourceMergeRadius } from "./semantics.ts";
+import { formatRelativeBlockOffset, isResourceAnchorBlock, resourceMergeRadius, type ResourceMergeRadius } from "./semantics.ts";
 
 const BUCKET_SIZE = 16;
 const MAX_OFFSET = 16;
@@ -285,9 +285,17 @@ export class ResourcePatchIndex {
       }
       const count = members.size;
       const kind = radius === 16 ? "resource patch" : "vein/cluster";
+      const offset = center !== undefined && center.length >= 3
+        ? formatRelativeBlockOffset(
+            closest.x + 0.5 - center[0]!,
+            closest.z + 0.5 - center[2]!,
+            closest.y - Math.floor(center[1]!),
+          )
+        : "";
+      const relTag = offset === "" ? "" : `, ${offset}`;
       const description = count === 1
-        ? `R=${radius}m area: only 1 observed cell (span 1x1x1m — isolated single block observed so far, NOT a multi-block ${kind})`
-        : `R=${radius}m approximate ${kind} (~${count} observed cells, span ${span[0]}x${span[1]}x${span[2]}m)`;
+        ? `R=${radius}m area: only 1 observed cell (span 1x1x1m${relTag} — isolated single block observed so far, NOT a multi-block ${kind})`
+        : `R=${radius}m approximate ${kind} (~${count} observed cells, span ${span[0]}x${span[1]}x${span[2]}m${relTag})`;
       return {
         ...base,
         coordinates: Object.freeze([closest.x, closest.y, closest.z] as const),

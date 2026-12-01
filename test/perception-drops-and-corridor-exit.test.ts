@@ -10,6 +10,8 @@ import { DEFAULT_ENTITY_VISIBILITY_CONFIG, scanMinecraftEntities } from "../src/
 import { castVisibilityRay, type MinecraftVisibilityBlockSample } from "../src/perception/visibility.ts";
 import { readMinecraftVisibilityEntities } from "../src/perception/visibility-seam.ts";
 import { resolveConnectedSurfaceExit, type MinecraftFootprintFact } from "../src/spatial/footprints.ts";
+import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
+import { blockObservation, snapshotOf } from "./fixtures/spatial-fixtures.ts";
 import { createActionTransport, block } from "./fixtures/action-owner.ts";
 import { moduleHostInput } from "./fixtures/module-catalog.ts";
 
@@ -196,6 +198,57 @@ test("Spatial memory stays stable as the current corridor exit changes with the 
       if (exit !== undefined) assert.equal(corridor?.source, MINECRAFT_ADAPTER_ID, label);
     }
     assert.equal(bot.calls.filter(({ method }) => method === "blockAt").length, readsBefore);
+  } finally {
+    await host.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Spatial memory reports the eight most common resource labels regardless of bot position", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "spatial-resource-summary-"));
+  const transport = createActionTransport({ dimension: "overworld", onGround: false });
+  let spatial: ReturnType<typeof createMinecraftSpatialMemory> | undefined;
+  const module = createMinecraftAdapterModule({
+    createBot: transport.createBot,
+    spatial: true,
+    spatialFactory: (config) => {
+      spatial = createMinecraftSpatialMemory(config);
+      return spatial;
+    },
+  });
+  const host = await module.createHost(await moduleHostInput(directory, transport));
+  try {
+    const lease = host.openLease({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.();
+    await waitFor(() => transport.bots.length === 1, "the bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+    assert.ok(spatial);
+    const { sourceEpoch, adapterWorldIdentity } = spatial.readDiagnostics();
+    const { environmentRevision } = await host.readEnvironmentIdentity();
+    const labels = [
+      "diamond_ore", "diamond_ore", "ancient_debris", "coal_ore", "copper_ore",
+      "emerald_ore", "gold_ore", "iron_ore", "lapis_ore", "redstone_ore", "oak_log", "oak_log",
+    ];
+    const evidence = snapshotOf(
+      labels.map((label, x) => blockObservation({ x, y: 64, z: 0 }, label)),
+      { sourceEpoch, worldIdentity: adapterWorldIdentity },
+    );
+    const seeded = await spatial.ingestSnapshot({ ...evidence, environmentRevision });
+    assert.equal(seeded.accepted, 12, JSON.stringify(seeded));
+
+    let originalSummary: string | undefined;
+    for (const [x, y, z] of [[0.5, 64, 0.5], [100.5, 30, -20.5]] as const) {
+      bot.setPosition(x, y, z);
+      const memory = host.readRunObservations?.().find(({ id }) => id === "minecraft:spatial_memory:overworld");
+      assert.ok(memory);
+      assert.ok(memory.summary.includes(
+        "11 resources [diamond_ore=2, ancient_debris=1, coal_ore=1, copper_ore=1, emerald_ore=1, gold_ore=1, iron_ore=1, lapis_ore=1, +2 kinds]"
+      ), memory.summary);
+      originalSummary ??= memory.summary;
+      assert.equal(memory.summary, originalSummary);
+    }
   } finally {
     await host.shutdown();
     await rm(directory, { recursive: true, force: true });

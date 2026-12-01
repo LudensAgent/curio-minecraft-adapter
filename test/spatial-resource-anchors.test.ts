@@ -75,6 +75,9 @@ test("only visible and action-confirmed blocks create resource and station ancho
   ].sort());
   assert.equal((await search()).anchors.find(({ label }) => label === "beacon")?.origin, "self_placed");
 
+  const placed = await memory.searchAnchors({ scope: contextFor(memory).spatialScope, query: "self_placed" }, contextFor(memory));
+  assert.deepEqual(placed.anchors.map(({ label }) => label).sort(), ["beacon"]);
+
   const observedAt = BASE_TIME + 10;
   const rescanned = await memory.ingestSnapshot(snapshotOf([
     blockObservation({ x: 0, y: 64, z: 0 }, "sugar_cane", { origin: "local_sensor", observedAt }),
@@ -175,6 +178,49 @@ test("bilingual search matches unspaced phrases and preserves the original lexic
   }
   const portals = await memory.searchAnchors({ scope: context.spatialScope, query: "portal" }, context);
   assert.deepEqual(portals.anchors.map(({ category }) => category), ["place", "place"]);
+});
+
+test("specific resource phrases narrow broad anchor matches", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const labels = [
+    "iron_ore", "deepslate_iron_ore", "deepslate_lapis_ore", "copper_ore", "nether_quartz_ore",
+    "oak_log", "birch_log", "dark_oak_log", "gold_ore", "gold_block", "chest", "barrel",
+    "ancient_debris", "netherite_block",
+  ];
+  await memory.ingestSnapshot(snapshotOf(labels.map((label, x) =>
+    blockObservation({ x, y: 64, z: 0 }, label)
+  )));
+  const context = contextFor(memory);
+  const iron = ["iron_ore", "deepslate_iron_ore"];
+  const ores = [...iron, "deepslate_lapis_ore", "copper_ore", "nether_quartz_ore", "gold_ore"];
+  const oak = ["oak_log", "dark_oak_log"];
+  for (const [query, expected] of [
+    ["iron_ore deepslate_iron_ore 铁矿点 最近", iron],
+    ["iron ore deepslate iron ore 铁矿石 位置", iron],
+    ["oak log", oak],
+    ["橡木原木", oak],
+    ["dark oak wood", ["dark_oak_log"]],
+    ["nether quartz ore", ["nether_quartz_ore"]],
+    ["iron_ore resource", iron],
+    ["observed iron_ore", iron],
+    ["chest container", ["chest"]],
+    ["gold block", ["gold_block"]],
+    ["netherite", ["ancient_debris", "netherite_block"]],
+    ["下界合金", ["ancient_debris", "netherite_block"]],
+    ["debris", ["ancient_debris"]],
+    ["矿石", ores],
+    ["附近有什么矿点", ores],
+    ["ores", ores],
+    ["logs", [...oak, "birch_log"]],
+    ["resource", labels.filter((label) => label !== "chest" && label !== "barrel")],
+    ["container", ["chest", "barrel"]],
+  ] as const) {
+    const { anchors, totalMatched } = await memory.searchAnchors({ scope: context.spatialScope, query, limit: 64 }, context);
+    assert.deepEqual(anchors.map(({ label }) => label).sort(), [...expected].sort(), query);
+    assert.equal(totalMatched, expected.length, query);
+  }
 });
 
 test("nearby restored anchors survive the result limit and filters apply before counting", async (t) => {

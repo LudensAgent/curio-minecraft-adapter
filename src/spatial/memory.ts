@@ -97,6 +97,8 @@ export interface MinecraftSpatialMemorySummary {
   readonly stationsAndPlaces: number;
   readonly containers: number;
   readonly resources: number;
+  readonly topResources?: readonly { readonly label: string; readonly count: number }[];
+  readonly distinctResourceLabels?: number;
   readonly hasRestoredFacts: boolean;
   readonly staleRestoredEvidence?: boolean;
 }
@@ -2754,6 +2756,14 @@ export function createMinecraftSpatialMemory(
     const places = readPlaceAnchors(active, dim);
     const containers = [...factPages((after) => active.facts.containers({ dim, after, includeGone: false, limit: 500 }))];
     const resources = resourcePatches.projectDimension(dim);
+    const countsByLabel = new Map<string, number>();
+    for (const { label } of resources) {
+      countsByLabel.set(label, (countsByLabel.get(label) ?? 0) + 1);
+    }
+    const topResources = [...countsByLabel]
+      .sort(([labelA, countA], [labelB, countB]) => countB - countA || labelA.localeCompare(labelB))
+      .slice(0, 8)
+      .map(([label, count]) => Object.freeze({ label, count }));
     const hasRestoredFacts =
       places.some((item) => item.stale) ||
       containers.some((item) => item.source.sessionId !== sessionId) ||
@@ -2766,6 +2776,8 @@ export function createMinecraftSpatialMemory(
       stationsAndPlaces: places.length,
       containers: containers.length,
       resources: resources.length,
+      topResources: Object.freeze(topResources),
+      distinctResourceLabels: countsByLabel.size,
       hasRestoredFacts,
       staleRestoredEvidence: resolved.staleRestoredEvidence,
     });

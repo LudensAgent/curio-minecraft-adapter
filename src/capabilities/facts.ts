@@ -46,6 +46,7 @@ import {
   type MinecraftBlockReadFact,
 } from "../perception/blocks.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
+import { formatRelativeBlockOffset } from "../spatial/semantics.ts";
 import { isRememberedContainerStillPresent } from "../inventory/ledger.ts";
 import {
   compareAnchorLabelCounts,
@@ -1269,14 +1270,18 @@ export async function querySpatial(
     const shown = anchors
       .slice(0, 6)
       .map((anchor) => {
-        const distText = anchor.distance === null ? "" : ` ${anchor.distance}m`;
+        const { x, y, z } = anchor.position ?? anchor.approximateCenter!;
+        const offset = anchorCenter === null || anchor.distance === null ? "" : formatRelativeBlockOffset(
+          x + 0.5 - anchorCenter.x,
+          z + 0.5 - anchorCenter.z,
+          y - Math.floor(anchorCenter.y),
+        );
+        const distText = anchor.distance === null ? "" : ` ${anchor.distance}m${offset ? ` ${offset}` : ""}`;
         const originText = anchor.origin === "self_placed" ? " [self-placed]" : "";
         const staleText = anchor.stale ? " (stale)" : "";
         if (anchor.position !== undefined) {
-          const { x, y, z } = anchor.position;
           return `${anchor.label}@(${x},${y},${z})${distText}${originText}${staleText}`;
         }
-        const { x, y, z } = anchor.approximateCenter!;
         const radius = anchor.approximateRadius!;
         const count = anchor.observedCount ?? anchor.patchCount ?? 1;
         const { span } = anchor;

@@ -2873,7 +2873,11 @@ class Host implements MinecraftAdapterHost {
             parts.push(`${spatialSummary.containers} containers`);
           }
           if (spatialSummary.resources > 0) {
-            parts.push(`${spatialSummary.resources} resources`);
+            const { resources, topResources = [], distinctResourceLabels = topResources.length } = spatialSummary;
+            const extraKinds = distinctResourceLabels - topResources.length;
+            const entries = topResources.map(({ label, count }) => `${label}=${count}`);
+            if (entries.length > 0 && extraKinds > 0) entries.push(`+${extraKinds} kinds`);
+            parts.push(`${resources} resources${entries.length > 0 ? ` [${entries.join(", ")}]` : ""}`);
           }
           if (visitedExtent !== null) {
             parts.push(formatVisitedExtentSummary(visitedExtent));
