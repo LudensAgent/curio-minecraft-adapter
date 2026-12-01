@@ -169,6 +169,12 @@ export interface MinecraftRouteGeometryLimits {
   readonly maxJumpDistance?: number;
 }
 
+export interface MinecraftRouteTransitionAvoidance {
+  readonly fromCell: MinecraftRouteVec3;
+  readonly toCell: MinecraftRouteVec3;
+  readonly kind?: MinecraftRouteMovementKind;
+}
+
 export interface MinecraftRouteSearchRequest {
   readonly dim: string;
   /** Continuous feet target understood by the backend search. */
@@ -181,6 +187,8 @@ export interface MinecraftRouteSearchRequest {
   readonly goalMetric?: "3d" | "horizontal";
   readonly evidenceMode?: "current" | "remembered";
   readonly allowed?: readonly MinecraftRouteMovementKind[];
+  /** Exclude up to 128 directed cell transitions, optionally for a single movement kind. */
+  readonly avoidTransitions?: readonly MinecraftRouteTransitionAvoidance[];
   /** Minimum permitted destination feet Y for each route edge. */
   readonly minY?: number;
   /** Maximum permitted destination feet Y for each route edge. */

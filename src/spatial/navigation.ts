@@ -1120,6 +1120,28 @@ export async function searchRouteCandidate(
 ): Promise<MinecraftRouteSearchResult> {
   const dim = requireDim(request.dim);
   const target = requirePoint(request.target, "target");
+  const avoidTransitions = request.avoidTransitions;
+  if (avoidTransitions !== undefined &&
+      (!Array.isArray(avoidTransitions) || avoidTransitions.length > 128)) {
+    throw new MinecraftSpatialError("invalid_request", "avoidTransitions must be an array of at most 128 entries");
+  }
+  const avoidanceCellKey = ({ x, y, z }: MinecraftRouteVec3) =>
+    `${Math.floor(x)},${feetCellY(y)},${Math.floor(z)}`;
+  const avoidedEdges = new Set<string>();
+  const movementKinds: readonly MinecraftRouteMovementKind[] = ["walk", "step", "drop", "jump", "ladder"];
+  for (const [index, entry] of (request.avoidTransitions ?? []).entries()) {
+    const field = `avoidTransitions[${index}]`;
+    if (entry === null || typeof entry !== "object") {
+      throw new MinecraftSpatialError("invalid_request", `${field} must be a transition`);
+    }
+    const from = requirePoint(entry.fromCell, `${field}.fromCell`);
+    const to = requirePoint(entry.toCell, `${field}.toCell`);
+    if (entry.kind !== undefined && !movementKinds.includes(entry.kind)) {
+      throw new MinecraftSpatialError("invalid_request", `${field}.kind must be a valid movement kind`);
+    }
+    const key = `${avoidanceCellKey(from)}->${avoidanceCellKey(to)}`;
+    avoidedEdges.add(entry.kind === undefined ? key : `${key}|${entry.kind}`);
+  }
   const minY =
     request.minY === undefined ? undefined : requireFinite(request.minY, "minY");
   const maxY =
@@ -1388,9 +1410,19 @@ export async function searchRouteCandidate(
   let movementBoundary: RawRouteBoundary | undefined;
   let occupiedPortalCells: ReadonlySet<string> = new Set();
   let trackRecessedArrival = false;
+  const isAvoidedEdge = (edge: RawTrackedEdge): boolean => {
+    if (avoidedEdges.size === 0 || edge.from === undefined) return false;
+    const key = `${avoidanceCellKey(edge.from)}->${avoidanceCellKey(edge.to)}`;
+    return avoidedEdges.has(key) ||
+      (edge.kind !== undefined && avoidedEdges.has(`${key}|${edge.kind}`)) ||
+      (normalizeMicro && isMicroElevation(edge) && avoidedEdges.has(`${key}|walk`));
+  };
   const edgePolicy = Object.freeze({
     version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid+walk-surface/v1`,
     evaluate(edge: RawTrackedEdge) {
+      if (isAvoidedEdge(edge)) {
+        return { allow: false as const, reason: "avoided_failed_transition" };
+      }
       if (
         occupiedPortalCells.size > 0 &&
         bodyOverlapsCells(edge.to, bodyHalfWidth, body.height, occupiedPortalCells)
@@ -2197,6 +2229,7 @@ export async function searchRouteCandidate(
         const to = { x, y, z };
         if (!canStartPreflight()) break;
         if (!insideCorridor(to)) continue;
+        if (isAvoidedEdge({ from: bodyFeet, to, kind: "walk" })) continue;
         if (
           occupiedPortalCells.size > 0 &&
           bodyOverlapsCells(to, halfWidth, body.height, occupiedPortalCells)
@@ -2266,6 +2299,7 @@ export async function searchRouteCandidate(
             const edge = { kind: "drop" as const, from: bodyFeet, to };
             if (
               !isSubCellDropGeometry(bodyFeet, to) ||
+              isAvoidedEdge(edge) ||
               !withinElevation(to) ||
               !insideCorridor(to) ||
               (occupiedPortalCells.size > 0 &&
@@ -2405,7 +2439,7 @@ export async function searchRouteCandidate(
     const primaryStart = primary?.to ?? bodyFeet;
     let snapped: MinecraftRouteVec3 | undefined;
     let snapScannedForPrecheck = false;
-    if (targetSection !== undefined && runtime.map.sectionResidency(
+    if (avoidedEdges.size === 0 && targetSection !== undefined && runtime.map.sectionResidency(
       toBackendKey(runtime.map.worldId, targetSection).key
     ).residency === "resident" && canStartPreflight()) {
       snapped = snapTarget(primaryStart);

@@ -28,6 +28,7 @@ import type {
   MinecraftRouteSearchResult,
   MinecraftRouteSectionKey,
   MinecraftRouteTransition,
+  MinecraftRouteTransitionAvoidance,
   MinecraftRouteTransitionVerdict,
 } from "../spatial/navigation-types.ts";
 import {
@@ -147,6 +148,8 @@ const EXACT_ALIGNMENT_RADIUS = 1.0;
 const EXACT_ALIGNMENT_VERTICAL = 0.05;
 const MAX_EXACT_ALIGNMENT_ATTEMPTS = 2;
 const MAX_RETAINED_DELEGATIONS = 16;
+const MAX_FAILED_TRANSITIONS = 64;
+const MAX_EXECUTION_REPLANS = 2;
 /** A retained waypoint may be re-anchored from a measured stance this close. */
 const ROUTE_REANCHOR_HORIZONTAL = 0.75;
 const ROUTE_REANCHOR_VERTICAL = 0.55;
@@ -261,6 +264,10 @@ function withMissingEditAuthorizationHint(detail: string): string {
 
 function formatCell(cell: MinecraftNavigationVec3): string {
   return `(${Math.floor(cell.x)},${Math.floor(cell.y)},${Math.floor(cell.z)})`;
+}
+
+function stanceCellKey({ x, y, z }: MinecraftNavigationVec3): string {
+  return `${Math.floor(x)},${feetCellY(y)},${Math.floor(z)}`;
 }
 
 function missingSupportNote(boundary: MinecraftRouteBoundary): string {
@@ -751,9 +758,11 @@ interface RunState {
   lastSearch: MinecraftRouteSearchResult | null;
   /** Integer cells where bounded local centering was already attempted in this run. */
   centeredCells: Set<string>;
-  /** Consecutive execution replans near the first failed stance. */
+  /** Execution failures observed while running this delegation. */
+  readonly failedTransitions: Map<string, MinecraftRouteTransitionAvoidance>;
+  readonly failedStanceCounts: Map<string, number>;
+  /** Execution replans since the last measured improvement toward the goal. */
   executionReplans: number;
-  executionReplanAnchor: MinecraftNavigationVec3 | null;
   /** At most one retry of a stale walk window before the next movement. */
   staleWalkRetry: "pending" | "used" | null;
   /** Initial measured remaining distance for progress-based near_end reporting. */
@@ -789,6 +798,7 @@ interface ActiveRun {
 }
 
 interface SegmentExecution {
+  readonly failedTransitionKey: string | null;
   readonly stopReason: string | null;
   readonly measure: MinecraftNavigationMeasure | null;
   readonly snapshot: MinecraftObservationSnapshot | null;
@@ -1703,6 +1713,9 @@ export function createMinecraftNavigation(
       arrival,
       goalMetric,
       allowed: intent.allowedModes,
+      ...(state.failedTransitions.size === 0
+        ? {}
+        : { avoidTransitions: [...state.failedTransitions.values()] }),
       calibrate: (intent.allowedModes.includes("walk") || intent.allowedModes.includes("drop")) &&
         canCalibrateTravelSearch(state, feet),
       ...(minY === undefined ? {} : { minY }),
@@ -2062,6 +2075,9 @@ export function createMinecraftNavigation(
     const dx = a.dx + b.dx;
     const dz = a.dz + b.dz;
     if (Math.abs(dx) !== 1 || Math.abs(dz) !== 1) return null;
+    if (state.failedTransitions.has(`${stanceCellKey(first.from)}->${stanceCellKey(second.to)}|walk`)) {
+      return null;
+    }
     // The stored transition keeps the route's integer-grid endpoints so its
     // delta stays integral. The live check and corridor use the re-anchored
     // sweep from the measured feet, exactly like `planSegment` will.
@@ -2770,8 +2786,24 @@ export function createMinecraftNavigation(
     state.segments.push(receipt);
     state.staleWalkRetry = null;
     if (staleRollingWindow) invalidateWalkWindow(state, "rolling walk window no longer fits its endpoint");
+    let failedTransitionKey: string | null = null;
+    const measuredFeet = measured?.measure.feet;
+    if ((stopReason === "blocked" || stopReason === "deviation") && measuredFeet != null) {
+      const transition = plan.transitions[windowReached ?? 0];
+      if (transition !== undefined && stanceCellKey(measuredFeet) !== stanceCellKey(transition.to)) {
+        const { from, to, kind } = transition;
+        failedTransitionKey = `${stanceCellKey(from)}->${stanceCellKey(to)}|${kind}`;
+        state.failedTransitions.set(failedTransitionKey, {
+          fromCell: from, toCell: to, kind,
+        });
+        if (state.failedTransitions.size > MAX_FAILED_TRANSITIONS) {
+          state.failedTransitions.delete(state.failedTransitions.keys().next().value!);
+        }
+      }
+    }
     return Object.freeze({
       stopReason,
+      failedTransitionKey,
       measure: measured?.measure ?? null,
       snapshot: measured?.snapshot ?? null,
       receipt,
@@ -3743,8 +3775,9 @@ export function createMinecraftNavigation(
       lastEditDiagnostic: null,
       lastSearch: null,
       centeredCells: new Set<string>(),
+      failedTransitions: new Map<string, MinecraftRouteTransitionAvoidance>(),
+      failedStanceCounts: new Map<string, number>(),
       executionReplans: 0,
-      executionReplanAnchor: null,
       staleWalkRetry: null,
       initialRemainingDistance: null,
       nearEndEmitted: false,
@@ -4455,8 +4488,6 @@ export function createMinecraftNavigation(
                   signal
                 ))
               ) {
-                state.executionReplans = 0;
-                state.executionReplanAnchor = null;
                 state.lastStopDetail = null;
                 continue;
               }
@@ -4498,8 +4529,6 @@ export function createMinecraftNavigation(
                 signal
               ))
             ) {
-              state.executionReplans = 0;
-              state.executionReplanAnchor = null;
               state.lastStopDetail = null;
               continue;
             }
@@ -4709,8 +4738,6 @@ export function createMinecraftNavigation(
               signal
             ))
           ) {
-            state.executionReplans = 0;
-            state.executionReplanAnchor = null;
             state.lastStopDetail = null;
             continue;
           }
@@ -4892,6 +4919,11 @@ export function createMinecraftNavigation(
       if (searchReturnedPrefix && !chargedStaleRetry) {
         charge(state, { replans: 1 });
       }
+      const remainingToGoal = (pose: MinecraftNavigationVec3) =>
+        intent.kind === "travel"
+          ? travelRemaining(intent, pose)
+          : Math.max(0, intent.distance - project(intent.origin, intent.bearing, pose).along);
+      state.bestGoalProgress ??= remainingToGoal(feet);
       const execution = await executePlan(
         state,
         plan,
@@ -4900,6 +4932,15 @@ export function createMinecraftNavigation(
         intent
       );
       if (execution === null) continue;
+      const measuredFeet = execution.measure?.feet ?? null;
+      const currentRemaining = measuredFeet === null ? null : remainingToGoal(measuredFeet);
+      const madeGoalProgress =
+        currentRemaining !== null && currentRemaining <= state.bestGoalProgress - 1;
+      if (madeGoalProgress) {
+        state.bestGoalProgress = currentRemaining;
+        state.segmentsSinceProgress = 0;
+        state.executionReplans = 0;
+      }
       const canContinueWalk =
         unresolved === null &&
         execution.stopReason === "timeout" &&
@@ -4916,21 +4957,12 @@ export function createMinecraftNavigation(
         if (execution.stopReason === "timeout") {
           throw new NavigationStop("timeout", "action_timeout");
         }
-        if (
+        const canReplanCentering =
           unresolved === null &&
           !isNonRetriableSegmentStop(execution.stopReason) &&
-          (isSubCellCenteringWalk(firstTransition) || isSubCellCenteringDrop(firstTransition)) &&
-          state.used.replans < state.limits.maxReplans
-        ) {
-          const center = firstTransition.to;
-          state.centeredCells.add(`${Math.floor(center.x)},${feetCellY(center.y)},${Math.floor(center.z)}`);
-          state.centeredCells.add(`${Math.floor(feet.x)},${feetCellY(feet.y)},${Math.floor(feet.z)}`);
-          discardRoute(state);
-          charge(state, { replans: 1 });
-          state.lastMeasure = execution.measure;
-          continue;
-        }
-        const measuredFeet = execution.measure?.feet ?? null;
+          (isSubCellCenteringWalk(firstTransition) || isSubCellCenteringDrop(firstTransition));
+        const failedStanceKey = stanceCellKey(measuredFeet ?? feet);
+        const failedStanceCount = state.failedStanceCounts.get(failedStanceKey) ?? 0;
         const canReplanBlocked =
           (execution.stopReason === "deviation" ||
             execution.stopReason === "blocked") &&
@@ -4943,8 +4975,16 @@ export function createMinecraftNavigation(
           measuredFeet !== null &&
           horizontalDistance(feet, measuredFeet) < 1.25 &&
           Math.abs(measuredFeet.y - feet.y) <= 0.5;
-        const lastActionStopReason =
-          state.actions[state.actions.length - 1]?.stopReason ?? null;
+        const lastAction = state.actions.at(-1);
+        const lastActionStopReason = lastAction?.stopReason ?? null;
+        // A stationary walk window needs a measured first-checkpoint miss.
+        const canReplanStationaryMiss =
+          execution.failedTransitionKey !== null &&
+          execution.measure?.onGround === true &&
+          (execution.stopReason === "deviation" ||
+            lastActionStopReason === "blocked" ||
+            lastActionStopReason === "edge") &&
+          (execution.progress === null || lastAction?.waypointProgress?.reached === 0);
         const canReplanOffCenterStop =
           plan.kind === "walk" &&
           execution.stopReason === "blocked" &&
@@ -4958,35 +4998,35 @@ export function createMinecraftNavigation(
             Math.abs(measuredFeet.z - (Math.floor(measuredFeet.z) + 0.5)) >
               MIN_SUBCELL_CENTERING_STEP) &&
           !state.centeredCells.has(
-            `${Math.floor(measuredFeet.x)},${feetCellY(measuredFeet.y)},${Math.floor(measuredFeet.z)}`
+            failedStanceKey
           );
         const canReplanGrounded =
           execution.stopReason === "not_grounded" &&
           execution.measure?.onGround === true;
         if (
-          state.executionReplanAnchor !== null &&
-          measuredFeet !== null &&
-          horizontalDistance(state.executionReplanAnchor, measuredFeet) >= 0.75
-        ) {
-          state.executionReplans = 0;
-          state.executionReplanAnchor = null;
-        }
-        if (
-          (canReplanBlocked ||
+          (canReplanCentering ||
+            canReplanStationaryMiss ||
+            canReplanBlocked ||
             canReplanStepMiss ||
             canReplanOffCenterStop ||
             canReplanGrounded) &&
-          state.executionReplans < 2 &&
+          state.executionReplans < MAX_EXECUTION_REPLANS &&
+          failedStanceCount < MAX_EXECUTION_REPLANS &&
           state.used.replans < state.limits.maxReplans
         ) {
           state.executionReplans += 1;
-          if (measuredFeet !== null) state.executionReplanAnchor ??= copyVec(measuredFeet);
+          state.failedStanceCounts.set(failedStanceKey, failedStanceCount + 1);
           state.diagnostics.push(
             `${intent.kind} replanning after ${execution.stopReason} (moved=${execution.receipt.movedHorizontal})`
           );
           discardRoute(state);
           charge(state, { replans: 1 });
           state.lastMeasure = execution.measure;
+          if (canReplanCentering) {
+            state.centeredCells.add(stanceCellKey(firstTransition.to));
+            state.centeredCells.add(stanceCellKey(feet));
+            continue;
+          }
           if (
             (canReplanStepMiss || canReplanOffCenterStop) &&
             measuredFeet !== null &&
@@ -5043,6 +5083,19 @@ export function createMinecraftNavigation(
                 state.lastMeasure = centerExec.measure;
               }
               throwIfFatalCenteringStop(centerExec.stopReason);
+              const centeredFeet = centerExec.measure?.feet;
+              if (
+                lastActionStopReason === "edge" &&
+                execution.failedTransitionKey !== null &&
+                centerExec.stopReason === null &&
+                centeredFeet != null && centerExec.measure?.onGround === true &&
+                stanceCellKey(centeredFeet) === stanceCellKey(feet) &&
+                standingFootprintCells(feet).length > 1 &&
+                standingFootprintCells(centeredFeet).length === 1
+              ) {
+                // The edge stop was measured with a different support footprint.
+                state.failedTransitions.delete(execution.failedTransitionKey);
+              }
               break;
             }
           }
@@ -5072,40 +5125,25 @@ export function createMinecraftNavigation(
         }
         throw new NavigationStop("blocked", execution.stopReason);
       }
-      state.executionReplans = 0;
-      state.executionReplanAnchor = null;
       if (execution.measure !== null) {
         state.lastMeasure = execution.measure;
-        if (execution.measure.feet !== null) {
+        if (measuredFeet !== null && currentRemaining !== null) {
           if (execution.progress !== null) {
             advanceRetainedBy(state, execution.progress.reached);
           } else {
-            advanceRetainedRoute(state, feet, plan, execution.measure.feet);
+            advanceRetainedRoute(state, feet, plan, measuredFeet);
           }
-          maybeEmitNearEnd(state, intent, execution.measure.feet, onProgress);
-          const endFeet = execution.measure.feet;
-          const currentRemaining =
-            intent.kind === "travel"
-              ? travelRemaining(intent, endFeet)
-              : Math.max(0, intent.distance - project(intent.origin, intent.bearing, endFeet).along);
-          if (
-            state.bestGoalProgress === null ||
-            currentRemaining <= state.bestGoalProgress - 1.0
-          ) {
-            state.bestGoalProgress = currentRemaining;
-            state.segmentsSinceProgress = 0;
-          } else {
-            state.segmentsSinceProgress += 1;
-          }
-          if (state.segmentsSinceProgress >= 6 && state.trace.length >= 7) {
+          maybeEmitNearEnd(state, intent, measuredFeet, onProgress);
+          if (!madeGoalProgress) state.segmentsSinceProgress += 1;
+          if (state.segmentsSinceProgress >= 4 && state.trace.length >= 5) {
             const regionKey = (p: MinecraftNavigationVec3) =>
               `${Math.floor(p.x / 2)},${Math.floor(p.y / 2)},${Math.floor(p.z / 2)}`;
-            const currentRegion = regionKey(endFeet);
+            const currentRegion = regionKey(measuredFeet);
             const recent = state.trace.slice(-12);
             const revisits = recent.filter((p) => regionKey(p) === currentRegion).length;
-            if (revisits >= 3) {
+            if (revisits >= 2) {
               state.lastStopDetail = truncateDetail(
-                `route oscillated without net progress (revisited (${Math.floor(endFeet.x)},${Math.floor(endFeet.y)},${Math.floor(endFeet.z)}) ${revisits} times over ${state.segmentsSinceProgress} stalled segments; remaining=${round2(currentRemaining)})`
+                `route oscillated without net progress (revisited ${formatCell(measuredFeet)} ${revisits} times over ${state.segmentsSinceProgress} stalled segments; remaining=${round2(currentRemaining)})`
               );
               throw new NavigationStop("stopped", "route_oscillation");
             }

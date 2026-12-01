@@ -469,18 +469,19 @@ test("travel_to stops with route_oscillation when segments loop between two stan
     spatial: {
       async searchRouteCandidate(request) {
         const from = request.body.feet;
-        const goingEast = from.x < 2;
-        const mid = point(1.5, 64);
-        const to = goingEast ? point(2.5, 64) : point(0.5, 64);
+        const to = point(stepIndex === 0 ? 4.5 : stepIndex % 2 === 1 ? 0.5 : 2.5, 64);
+        const dx = Math.sign(to.x - from.x);
+        const points = Array.from({ length: Math.abs(to.x - from.x) + 1 }, (_, i) =>
+          point(from.x + i * dx, 64)
+        );
         stepIndex += 1;
-        const transitions: MinecraftRouteTransition[] = [
-          { kind: "walk", from, to: mid, cost: 1, hazards: [] },
-          { kind: "walk", from: mid, to, cost: 1, hazards: [] },
-        ];
+        const transitions: MinecraftRouteTransition[] = points.slice(1).map((to, i) =>
+          ({ kind: "walk", from: points[i]!, to, cost: 1, hazards: [] })
+        );
         return resultFor(request, {
           status: "NO_PATH_IN_MEMORY",
           prefix: {
-            points: [from, mid, to],
+            points,
             transitions,
             endpoint: to,
             distanceToTarget: Math.abs(40.5 - to.x),
@@ -538,8 +539,8 @@ test("travel_to stops with route_oscillation when segments loop between two stan
   });
   assert.equal(result.status, "PARTIAL", result.summary);
   assert.equal(result.stopReason, "route_oscillation", result.summary);
-  assert.ok(result.segments.length <= 10, `expected early stop on oscillation, got ${result.segments.length} segments`);
-  assert.match(result.summary, /route oscillated without net progress/, result.summary);
+  assert.equal(result.segments.length, 5, "expected one progressing segment and four stalled segments");
+  assert.match(result.summary, /route oscillated without net progress .* 2 times over 4 stalled segments/, result.summary);
 });
 
 test("travel_to notes when a caller-supplied budget cap is below the default limit and template always uses default maxSearchRuns", async () => {
