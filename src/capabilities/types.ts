@@ -846,6 +846,14 @@ export interface MinecraftSpatialQueryAnchor {
   readonly precision?: "exact" | "approximate";
   /** Area reference for R=6 and R=16 resources. Verify an exact block before mining or opening it. */
   readonly approximateCenter?: MinecraftBlockPosition;
+  /** Closest remembered member of an approximate resource patch. */
+  readonly samplePosition?: MinecraftBlockPosition;
+  /** Endpoint of a bounded route probe over remembered geometry. */
+  readonly nearestFrontier?: {
+    readonly position: MinecraftBlockPosition;
+    readonly remainingDistance: number;
+    readonly status: "reachable" | "frontier";
+  };
   readonly approximateRadius?: number;
   readonly observedCount?: number;
   readonly patchCount?: number;

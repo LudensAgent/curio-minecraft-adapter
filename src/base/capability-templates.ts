@@ -3422,7 +3422,8 @@ export function createCapabilityTemplates(
       },
       evidence: [
         "observed spatial anchor facts or visited footprint coordinates with distances, surface states, and timestamps",
-        'R=6 and R=16 resource areas omit position and report precision: "approximate", approximateCenter, approximateRadius, observedCount, patchCount, span, and note',
+        'R=6 and R=16 resource areas omit position and report precision: "approximate", approximateCenter, samplePosition (closest observed member), approximateRadius, observedCount, patchCount, span, and note',
+        "Filtered anchor queries may report nearestFrontier as a reachable endpoint or a bounded remembered route frontier",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readSpatialQueryInput,
@@ -3467,6 +3468,8 @@ export function createCapabilityTemplates(
               label: anchor.label,
               ...(anchor.position === undefined ? {} : { position: anchor.position }),
               ...(anchor.precision === undefined ? {} : { precision: anchor.precision }),
+              ...(anchor.samplePosition === undefined ? {} : { samplePosition: anchor.samplePosition }),
+              ...(anchor.nearestFrontier === undefined ? {} : { nearestFrontier: anchor.nearestFrontier }),
               ...(anchor.approximateCenter === undefined ? {} : { approximateCenter: anchor.approximateCenter }),
               ...(anchor.approximateRadius === undefined ? {} : { approximateRadius: anchor.approximateRadius }),
               ...(anchor.observedCount === undefined ? {} : { observedCount: anchor.observedCount }),

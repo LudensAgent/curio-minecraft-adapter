@@ -180,6 +180,7 @@ function indexShaftBuckets(
 ) {
   const collarMaxY = Math.floor(referenceY) - SHAFT_COLLAR_DROP;
   const byBucket = new Map<string, IndexedBucket>();
+  const byColumn = new Map<string, number[]>();
   const colElevations = new Map<string, Set<number>>();
   const disqualified = new Set<MinecraftFootprintFact>();
   const read = readBlocks === undefined ? undefined : cachedBlockReads(readBlocks);
@@ -195,6 +196,11 @@ function indexShaftBuckets(
     }
   }
   for (const fact of visited) {
+    const { x, y, z } = fact.position;
+    const column = `${x},${z}`;
+    const heights = byColumn.get(column);
+    if (heights === undefined) byColumn.set(column, [y]);
+    else heights.push(y);
     const { bx, by, bz } = bucketCoordinates(fact.position);
     if (!disqualified.has(fact)) {
       const key = `${bx},${bz}`;
@@ -295,6 +301,16 @@ function indexShaftBuckets(
   }
   const blocksBody = ({ status, block }: ReturnType<BlockReadSeam>["facts"][number]) =>
     status === "observed" && block !== null && (FLUID_BLOCKS.has(block) || !BODY_PASSABLE.has(block));
+  const isSameColumnShaftChute = ({ x, y, z }: MinecraftBlockPosition): boolean =>
+    byColumn.get(`${x},${z}`)?.some((otherY) => otherY !== y && Math.abs(otherY - y) <= 8) ?? false;
+  const isUnsupportedRelayStance = (pos: MinecraftBlockPosition): boolean => {
+    if (read === undefined) return false;
+    const { facts } = read([{ ...pos, y: pos.y - 1 }, pos, { ...pos, y: pos.y + 1 }]);
+    if (blocksBody(facts[1]!) || blocksBody(facts[2]!)) return true;
+    const floor = facts[0]!;
+    return floor.status === "observed" && floor.block !== null &&
+      (FLUID_BLOCKS.has(floor.block) || (AIR_BLOCKS.has(floor.block) && !isSameColumnShaftChute(pos)));
+  };
   const connectsStances = (a: MinecraftBlockPosition, b: MinecraftBlockPosition): boolean => {
     const distance = stanceDistance(a, b);
     if (distance > MAX_SHAFT_STEP_DISTANCE) return false;
@@ -403,7 +419,7 @@ function indexShaftBuckets(
     });
     return { candidates, parents };
   };
-  return { collarMaxY, byBucket, nearbyBuckets, isSurfaceMouth, connectsToStance, walkShaft };
+  return { collarMaxY, byBucket, nearbyBuckets, isSurfaceMouth, connectsToStance, walkShaft, isUnsupportedRelayStance };
 }
 
 /**
@@ -418,11 +434,11 @@ function createUpperEntryResolver(
   ref: MinecraftBlockPosition,
   roundDistance: (dist: number) => number,
   readBlocks?: BlockReadSeam
-): (point: MinecraftBlockPosition, includeWaypoints?: boolean) => VisitedUpperEntry | undefined {
-  const { byBucket, walkShaft } = indexShaftBuckets(visited, ref.y, readBlocks);
+) {
+  const { byBucket, walkShaft, isUnsupportedRelayStance } = indexShaftBuckets(visited, ref.y, readBlocks);
   // Radius filtering shares the mouth across a component. Waypoints use the queried point's own chain.
   const cache = new Map<string, VisitedUpperEntry | null>();
-  return (point, includeWaypoints = true) => {
+  const resolveUpperEntry = (point: MinecraftBlockPosition, includeWaypoints = true): VisitedUpperEntry | undefined => {
     if (ref.y - point.y < MIN_SHAFT_DEPTH) return undefined;
     const { bx, by, bz } = bucketCoordinates(point);
     const startKey = `${bx},${by},${bz}`;
@@ -465,8 +481,9 @@ function createUpperEntryResolver(
     let lastSelectedY = resolved.position.y;
     for (let bucket = bestMouth.from; bucket !== null && bucket !== start; bucket = parents.get(bucket.key)!) {
       const { minFact, maxFact } = bucket;
-      const waypoint = [maxFact.position, minFact.position].find(({ y }) =>
-        y > point.y + 12 && y < resolved.position.y - 12 && lastSelectedY - y >= 24
+      const waypoint = [maxFact.position, minFact.position].find((pos) =>
+        pos.y > point.y + 12 && pos.y < resolved.position.y - 12 && lastSelectedY - pos.y >= 24 &&
+        !isUnsupportedRelayStance(pos)
       );
       if (waypoint === undefined) continue;
       waypoints.push(waypoint);
@@ -475,6 +492,7 @@ function createUpperEntryResolver(
     }
     return waypoints.length === 0 ? resolved : Object.freeze({ ...resolved, waypoints: Object.freeze(waypoints) });
   };
+  return { resolveUpperEntry, isUnsupportedRelayStance };
 }
 
 function oldestVisitedPosition(visited: readonly MinecraftFootprintFact[]): MinecraftBlockPosition {
@@ -593,7 +611,7 @@ export function resolveConnectedShaftWaypoints(
   const [shallow, deep] = descending ? [from, to] : [to, from];
   const reference = options.anchor ?? oldestVisitedPosition(visited);
   const surfaceY = resolveSurfaceReferenceY(visited, reference, options.anchor != null);
-  const { collarMaxY, byBucket, connectsToStance, walkShaft } =
+  const { collarMaxY, byBucket, connectsToStance, walkShaft, isUnsupportedRelayStance } =
     indexShaftBuckets(visited, surfaceY, options.readBlocks);
   const center = ({ x, y, z }: MinecraftBlockPosition) => ({ x: x + 0.5, y, z: z + 0.5 });
   const cell = ({ x, y, z }: MinecraftRouteVec3) => ({
@@ -632,7 +650,8 @@ export function resolveConnectedShaftWaypoints(
   const mouth = center(exit.fact.position);
   if (crossesCollar && awayFromEndpoints(mouth)) waypoints.push(Object.freeze(mouth));
   const stances: MinecraftRouteVec3[] = [];
-  if (!crossesCollar && mouth.y < shallow.y && mouth.y > deep.y && awayFromEndpoints(mouth)) {
+  if (!crossesCollar && mouth.y < shallow.y && mouth.y > deep.y && awayFromEndpoints(mouth) &&
+    !isUnsupportedRelayStance(exit.fact.position)) {
     stances.push(mouth);
   }
   let lastY = Math.min(shallow.y, mouth.y);
@@ -641,6 +660,7 @@ export function resolveConnectedShaftWaypoints(
     for (const fact of [maxFact, minFact]) {
       const point = center(fact.position);
       if (point.y >= lastY || point.y <= deep.y || !awayFromEndpoints(point)) continue;
+      if (isUnsupportedRelayStance(fact.position)) continue;
       stances.push(point);
       lastY = point.y;
     }
@@ -721,17 +741,16 @@ export function summarizeVisitedExtent(
   let deepestEntry: VisitedUpperEntry | undefined;
   let connectedShaft: { readonly deepest: MinecraftFootprintFact; readonly entry: VisitedUpperEntry } | undefined;
   if (surfaceY - deepest.position.y >= MIN_SHAFT_DEPTH) {
-    const resolveUpperEntry = createUpperEntryResolver(
+    const { resolveUpperEntry, isUnsupportedRelayStance } = createUpperEntryResolver(
       visited,
       { x: proximity.x + 0.5, y: surfaceY, z: proximity.z + 0.5 },
       Math.round,
       options.readBlocks
     );
     deepestEntry = resolveUpperEntry(deepest.position);
-    if (deepestEntry === undefined) {
-      // The global deepest stance may be disconnected (e.g. an evicted or distant
-      // old shaft); also locate the deepest footprint that still has a connected
-      // surface mouth, preferring shafts closer to the proximity anchor on ties.
+    if (deepestEntry === undefined || isUnsupportedRelayStance(deepest.position)) {
+      // Keep the historical deepest visit and report the deepest supported stance
+      // with a connected surface mouth, preferring closer shafts on ties.
       const deepCandidates = visited
         .filter((entry) => surfaceY - entry.position.y >= MIN_SHAFT_DEPTH)
         .sort((a, b) =>
@@ -744,7 +763,7 @@ export function summarizeVisitedExtent(
       for (const candidate of deepCandidates) {
         const { bx, by, bz } = bucketCoordinates(candidate.position);
         const key = `${bx},${by},${bz}`;
-        if (checkedBuckets.has(key)) continue;
+        if (checkedBuckets.has(key) || isUnsupportedRelayStance(candidate.position)) continue;
         checkedBuckets.add(key);
         const resolved = resolveUpperEntry(candidate.position);
         if (resolved !== undefined) {
@@ -1141,7 +1160,7 @@ export function queryDeepestFootprints(
   const limit = options.limit ?? 5;
   const dimEntries = entries.filter((entry) => entry.dimension === options.dimension);
   const readBlocks = options.readBlocks === undefined ? undefined : cachedBlockReads(options.readBlocks);
-  const resolveUpperEntry = createUpperEntryResolver(dimEntries, options.center, round1, readBlocks);
+  const { resolveUpperEntry } = createUpperEntryResolver(dimEntries, options.center, round1, readBlocks);
 
   const candidates = dimEntries
     .map((entry) => {

@@ -91,7 +91,7 @@ test("spatial.query reports bed origin in its anchors, summary and declared Base
     { label: "white_bed", origin: "observed" },
   ];
   assert.deepEqual(result.anchors.map(({ label, origin }) => ({ label, origin })), expected);
-  assert.match(result.summary, /red_bed@\(1,64,0\) 1m E \[self-placed\]/);
+  assert.match(result.summary, /red_bed@\(1,64,0\) 1m E \[reachable @\(0,64,0\)\] \[self-placed\]/);
   assert.match(result.summary, /white_bed@\(4,64,0\) 4m E\]/);
 
   const template = spatialQueryTemplate(body, capability);
@@ -142,6 +142,7 @@ test("spatial.query counts distant anchors and qualifies distance-filtered count
   const diamond = resources.anchors.find(({ label }) => label === "diamond_ore");
   assert.ok(diamond);
   assert.deepEqual(diamond.position, { x: -1, y: 64, z: 0 });
+  assert.equal(diamond.samplePosition, undefined);
   assert.equal(diamond.precision, undefined);
   assert.equal(diamond.observedCount, 1);
   assert.match(resources.summary, /diamond_ore@\(-1,64,0\)/);
@@ -151,6 +152,11 @@ test("spatial.query counts distant anchors and qualifies distance-filtered count
   assert.ok(!("position" in oak));
   assert.equal(oak.precision, "approximate");
   assert.deepEqual(oak.approximateCenter, { x: 1, y: 64, z: 0 });
+  assert.deepEqual(oak.samplePosition, { x: 1, y: 64, z: 0 });
+  const obsidian = (await capability.querySpatial({ query: "obsidian" })).anchors[0];
+  assert.equal(obsidian?.approximateRadius, 6);
+  assert.equal(obsidian?.position, undefined);
+  assert.deepEqual(obsidian?.samplePosition, { x: 194, y: 64, z: 0 });
   assert.equal(oak.approximateRadius, 16);
   assert.equal(oak.observedCount, 3);
   assert.equal(oak.patchCount, 3);
@@ -280,6 +286,80 @@ test("spatial.query distinguishes isolated blocks from fortress patches and filt
       String(invalid)
     );
   }
+});
+
+test("filtered queries report reachable and bounded frontier endpoints through the Base contract", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const feet = { x: 0.5, y: 64, z: 0.5 };
+  const body = createCapabilityBody({ position: feet, worldIdentity: ADAPTER_WORLD_IDENTITY });
+  const corridor = Array.from({ length: 8 }, (_, x) =>
+    Array.from({ length: 10 }, (_, dy) => {
+      const y = 59 + dy;
+      const name = y <= 63 || x === 7 ? "stone" : "air";
+      return {
+        ...blockObservation({ x, y, z: 0 }, name),
+        value: { type: "json" as const, schemaId: "minecraft.block_state.v1", value: { name } },
+      };
+    })
+  ).flat();
+  await memory.ingestSnapshot(snapshotOf([
+    ...corridor,
+    blockObservation({ x: 4, y: 64, z: 1 }, "diamond_ore"),
+    blockObservation({ x: 12, y: 64, z: 0 }, "furnace"),
+  ]));
+  const now = () => 1_700_000_000_000;
+  const capability = createMinecraftCapabilities({ body, spatial: memory, worldGeneration: GENERATION, now });
+  const template = spatialQueryTemplate(body, capability);
+  const contract = await readSpatialQueryContract("output");
+  for (const [query, expectedStatus, summaryPattern] of [
+    ["diamond_ore", "reachable", /\[reachable @\(\d+,64,0\)\]/],
+    ["furnace", "frontier", /\[frontier=@\(6,64,0\) rem=6m\]/],
+  ] as const) {
+    const result = await capability.querySpatial({ query });
+    assert.equal(result.anchors[0]?.nearestFrontier?.status, expectedStatus, result.summary);
+    assert.match(result.summary, summaryPattern);
+    const { output } = await template.invoke({ operationId: query, inputs: { query }, reservedEffects: [] });
+    validateDataValue(contract.output, output, "spatial.query output");
+    assert.ok(output !== null && typeof output === "object" && "anchors" in output);
+    assert.deepEqual(output.anchors, result.anchors);
+  }
+
+  for (const retrySucceeds of [true, false]) {
+    const prepareCaps: (number | undefined)[] = [];
+    const capabilityWithPrepareError = createMinecraftCapabilities({
+      body, worldGeneration: GENERATION, now, spatial: {
+        ...memory,
+        async searchRouteCandidate(request) {
+          const cap = request.budget?.maxPrepareSections;
+          prepareCaps.push(cap);
+          if (cap !== 0 || !retrySucceeds) throw new Error("prepare failed");
+          return memory.searchRouteCandidate(request);
+        },
+      },
+    });
+    const result = await capabilityWithPrepareError.querySpatial({ query: "furnace" });
+    assert.deepEqual(prepareCaps, [48, 0]);
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.anchors[0]?.nearestFrontier?.status, retrySucceeds ? "frontier" : undefined);
+  }
+
+  const controller = new AbortController();
+  const cancelled = createMinecraftCapabilities({
+    body, worldGeneration: GENERATION, now, spatial: {
+      ...memory,
+      async searchRouteCandidate(request) {
+        assert.equal(request.signal, controller.signal);
+        controller.abort();
+        return memory.searchRouteCandidate(request);
+      },
+    },
+  });
+  const result = await cancelled.querySpatial({ query: "furnace", signal: controller.signal });
+  assert.equal(result.status, "cancelled", result.summary);
+  assert.equal(result.stopReason, "cancelled");
+  assert.deepEqual(result.anchors, []);
 });
 
 test("gather's missing-target diagnostic distinguishes remembered patches from exact coordinates", async (t) => {
@@ -818,9 +898,10 @@ test("visited staircase footprints expose upper shaft entry in extent summary an
     "isolated far point without nearby upper entry must stay excluded"
   );
 
+  const treadFloors = new Set(stairSteps.map(({ position: { x, y, z } }) => `${x},${y - 1},${z}`));
   const baseBody = createCapabilityBody({
     position: { x: -100.5, y: 70, z: -53.5 },
-    blockAt: (x, y, z) => (y <= -62 || y === 69 || (x === -93 && z === -54 && y === 62) ? "stone" : "air"),
+    blockAt: (x, y, z) => (y <= -62 || y === 69 || treadFloors.has(`${x},${y},${z}`) || (x === -93 && z === -54 && y === 62) ? "stone" : "air"),
   });
   const caps = createMinecraftCapabilities({
     body: {

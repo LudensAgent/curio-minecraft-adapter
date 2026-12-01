@@ -1217,6 +1217,7 @@ export async function querySpatial(
           ...base,
           precision: "approximate",
           approximateCenter: pos,
+          samplePosition: pos,
           approximateRadius,
           observedCount: count,
           patchCount: count,
@@ -1316,7 +1317,80 @@ export async function querySpatial(
       return `${label}${exact ? "=" : ">="}${count}`;
     }).join(", ");
     const matchesText = `${totalIsExact ? "" : "at least "}${totalMatched} matched${truncated ? " (truncated)" : ""}`;
-    const anchors = Object.freeze(anchorPreview.slice(0, limit));
+    const anchors = anchorPreview.slice(0, limit);
+    const spatial = deps.spatial;
+    let cancelled = request.signal?.aborted === true;
+    if (!cancelled && (query !== null || category !== "all") && feet !== null &&
+      typeof spatial?.searchRouteCandidate === "function" &&
+      (request.center === undefined || distance(feet, request.center) <= 2) && anchors.length > 0) {
+      const searchRouteCandidate = spatial.searchRouteCandidate.bind(spatial);
+      const probeClock = deps.now ?? Date.now;
+      const probeDeadlineMs = probeClock() + 350;
+      const body = { feet: { x: feet.x, y: feet.y, z: feet.z }, width: 0.6, height: 1.8, pose: "standing" as const };
+      const rules = createMinecraftNavigationRules();
+      for (const [index, anchor] of anchors.slice(0, 4).entries()) {
+        if (probeDeadlineMs - probeClock() < 15) break;
+        const block = anchor.position ?? anchor.samplePosition ?? anchor.approximateCenter!;
+        const target = { x: block.x + 0.5, y: block.y, z: block.z + 0.5 };
+        const runProbe = async (maxPrepareSections: number) => searchRouteCandidate({
+          dim: currentDim,
+          body,
+          target,
+          rules,
+          arrival: { kind: "near", radius: 2.5, coordinates: "cell" },
+          evidenceMode: "remembered",
+          allowed: ["walk", "step", "drop", "jump", "ladder"],
+          budget: {
+            maxNodes: 2_048,
+            maxEdges: 20_480,
+            maxSurfaceReads: 32_768,
+            maxSections: 96,
+            maxPrepareSections,
+            maxSearchMs: Math.min(90, Math.max(1, probeDeadlineMs - probeClock())),
+            deadlineMs: probeDeadlineMs,
+          },
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+          ...(deps.now === undefined ? {} : { clock: deps.now }),
+        });
+        const probe = await runProbe(index === 0 ? 48 : 16).catch(async () => {
+          if (request.signal?.aborted || probeDeadlineMs - probeClock() < 15) return undefined;
+          return runProbe(0).catch(() => undefined);
+        });
+        cancelled = request.signal?.aborted === true || probe?.status === "CANCELLED";
+        if (cancelled) break;
+        if (probe === undefined) continue;
+        const reachable = probe.status === "FOUND";
+        const prefix = probe.prefix;
+        const end = reachable ? probe.points?.at(-1) ?? feet : prefix != null && !prefix.atStart ? prefix.endpoint : undefined;
+        if (end === undefined) continue;
+        anchors[index] = Object.freeze({
+          ...anchor,
+          nearestFrontier: Object.freeze({
+            position: Object.freeze({ x: Math.floor(end.x), y: Math.floor(end.y), z: Math.floor(end.z) }),
+            remainingDistance: roundDistance(reachable ? distance(end, target) : prefix!.distanceToTarget),
+            status: reachable ? "reachable" : "frontier",
+          }),
+        });
+      }
+    }
+    if (cancelled) {
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "cancelled",
+          stopReason: "cancelled",
+          summary: "spatial.query (anchors): cancelled during reachability probe",
+          beforeCaptureId: snapshot.captureId,
+          afterCaptureId: snapshot.captureId,
+          actions: [],
+        }),
+        mode,
+        category,
+        query,
+        dimension: currentDim,
+        truncated,
+        anchors: Object.freeze([]),
+      });
+    }
     const shown = anchors
       .slice(0, 6)
       .map((anchor) => {
@@ -1327,10 +1401,14 @@ export async function querySpatial(
           y - Math.floor(anchorCenter.y),
         );
         const distText = anchor.distance === null ? "" : ` ${anchor.distance}m${offset ? ` ${offset}` : ""}`;
+        const nf = anchor.nearestFrontier;
+        const frontierText = nf === undefined ? "" : nf.status === "reachable"
+          ? ` [reachable @(${nf.position.x},${nf.position.y},${nf.position.z})]`
+          : ` [frontier=@(${nf.position.x},${nf.position.y},${nf.position.z}) rem=${nf.remainingDistance}m]`;
         const originText = anchor.origin === "self_placed" ? " [self-placed]" : "";
         const staleText = anchor.stale ? " (stale)" : "";
         if (anchor.position !== undefined) {
-          return `${anchor.label}@(${x},${y},${z})${distText}${originText}${staleText}`;
+          return `${anchor.label}@(${x},${y},${z})${distText}${frontierText}${originText}${staleText}`;
         }
         const radius = anchor.approximateRadius!;
         const count = anchor.observedCount ?? anchor.patchCount ?? 1;
@@ -1338,7 +1416,7 @@ export async function querySpatial(
         const kind = radius >= 16 ? "patch" : "vein";
         const spanText = span === undefined ? "" : `, span ${span.x}x${span.y}x${span.z}m`;
         const scaleTag = count === 1 ? "[single=1, 1x1x1m]" : `[${kind}=${count}${spanText}]`;
-        return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${distText}${originText}${staleText}`;
+        return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${distText}${frontierText}${originText}${staleText}`;
       })
       .join(", ");
     const filterLabel = `${category}${query === null ? "" : `, "${query}"`}`;
@@ -1355,7 +1433,7 @@ export async function querySpatial(
           ? `${matchesText}, no anchors in preview`
           : `no observed anchors found in ${currentDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
     const approximateHint = anchors.some((anchor) => anchor.precision === "approximate")
-      ? "; note: ~near(x,y,z)±Rm entries only indicate resources near that area (NOT exact coordinates — do NOT pass approximateCenter to block.mine/container.open; travel near approximateCenter and use live view, block.gather, or world.inspect_box; [single=1] = isolated single block, [patch=N]/[vein=N] = multi-block cluster)"
+      ? "; note: ~near(x,y,z)±Rm entries only indicate resources near that area (NOT exact coordinates — do NOT pass approximateCenter to block.mine/container.open; samplePosition is the closest remembered member block. Target it with move.travel_to using reach-block or arrival.allowFrontier: true, then verify live; [single=1] = isolated single block, [patch=N]/[vein=N] = multi-block cluster)"
       : "";
     const summary = `spatial.query (${filterLabel}): ${preview}${countsText === "" ? "" : `, counts: ${countsText}`}${approximateHint}`;
 
@@ -1373,7 +1451,7 @@ export async function querySpatial(
       query,
       dimension: currentDim,
       truncated,
-      anchors,
+      anchors: Object.freeze(anchors),
     });
   } catch (error) {
     return Object.freeze({

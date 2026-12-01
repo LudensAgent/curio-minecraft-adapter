@@ -91,6 +91,46 @@
                 }
               }
             },
+            "samplePosition": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "nearestFrontier": {
+              "type": "object",
+              "fields": {
+                "position": {
+                  "type": "object",
+                  "fields": {
+                    "x": {
+                      "type": "number"
+                    },
+                    "y": {
+                      "type": "number"
+                    },
+                    "z": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "remainingDistance": {
+                  "type": "number"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": ["reachable", "frontier"]
+                }
+              }
+            },
             "approximateRadius": {
               "type": "number"
             },
@@ -134,6 +174,8 @@
             "position",
             "precision",
             "approximateCenter",
+            "samplePosition",
+            "nearestFrontier",
             "approximateRadius",
             "observedCount",
             "patchCount",

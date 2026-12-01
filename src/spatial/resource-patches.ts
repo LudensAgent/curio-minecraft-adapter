@@ -303,7 +303,7 @@ export class ResourcePatchIndex {
         observedCount: count,
         patchCount: count,
         span,
-        note: `${description}; area reference only, NOT an exact block coordinate — move near and use live view, block.gather, or world.inspect_box`,
+        note: `${description}; area reference only — samplePosition=(${closest.x},${closest.y},${closest.z}) is the closest remembered member block (usable with move.travel_to reach-block or arrival.allowFrontier: true; verify live before block.mine)`,
       };
     });
   }

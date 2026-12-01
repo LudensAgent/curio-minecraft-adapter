@@ -1919,8 +1919,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json",
-        "sha256": "sha256:39ce02820e93087561f04402276fa298bf1f714071fc7f0d0866507ce2d6fdc3",
-        "bytes": 4605
+        "sha256": "sha256:ef80ca58ef4dc479b0a983d5a9f74f890cf900897c57550740205058f59f2828",
+        "bytes": 5767
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",

@@ -399,6 +399,36 @@ test("connected shaft waypoints follow a turning stair in both directions", asyn
       }
     });
   }
+  for (const block of ["air", "water"]) {
+    await t.test(`skips a relay above ${block}`, () => {
+      const readEdited: BlockReadSeam = (positions) => {
+        const { facts } = readBlocks(positions);
+        return { facts: facts.map((fact, i) => {
+          const { x, y, z } = positions[i]!;
+          const edited = (x === 24 && y === 46 && z === 0) ||
+            (x === 24 && y === 42 && z === 4) || (x === 24 && y === 23 && z === 23);
+          return edited
+            ? { status: "observed", block }
+            : fact;
+        }) };
+      };
+      const waypoints = resolveConnectedShaftWaypoints(entries, {
+        dimension: "overworld", from: surface, to: bottom, maxVerticalStep: 12, readBlocks: readEdited,
+      });
+      assert.deepEqual(waypoints[0], mouth);
+      assert.ok(waypoints.some(({ y }) => y === 59), JSON.stringify(waypoints));
+      assert.ok(waypoints.every(({ y }) => y !== 60 && y !== 47), JSON.stringify(waypoints));
+      const extent = summarizeVisitedExtent(entries, {
+        dimension: "overworld", anchor: entries[0]!.position, readBlocks: readEdited,
+      });
+      assert.deepEqual(extent?.deepest.position, { x: 24, y: 24, z: 23 });
+      assert.deepEqual(extent?.connectedShaft?.deepest.position, { x: 24, y: 25, z: 22 });
+      const entry = extent?.deepestEntry;
+      assert.deepEqual(entry?.position, { x: 4, y: 67, z: 0 });
+      assert.ok(entry?.waypoints?.some(({ y }) => y === 40), JSON.stringify(entry));
+      assert.ok(entry?.waypoints?.every(({ y }) => y !== 43), JSON.stringify(entry));
+    });
+  }
 });
 
 test("spatial.query deepest includes waypoints for a mouth verified by live reads", async () => {
