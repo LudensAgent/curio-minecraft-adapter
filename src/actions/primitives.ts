@@ -4717,7 +4717,7 @@ export async function executePlaceCell(
       ensureNotAborted(execution);
       const feet = selfPosition(bot);
       const eye = selfEyePosition(bot);
-      if (feet === null || eye === null) return { safe: false, ready: false, detail: "unreadable feet or eye" };
+      if (feet === null || eye === null) return { safe: false as const, ready: false, detail: "unreadable feet or eye" };
       const x = feet.x - (support.x + 0.5);
       const z = feet.z - (support.z + 0.5);
       const overhang = x * dx + z * dz - 0.5;
@@ -4728,6 +4728,7 @@ export async function executePlaceCell(
       return {
         safe: grounded && feet.y >= minY && lateral <= 0.35 && overhang <= 0.28 && occluder === null,
         ready: overhang >= ledgeClearance && visibility.visible,
+        overhang,
         detail: `feet=(${feet.x.toFixed(2)},${feet.y.toFixed(2)},${feet.z.toFixed(2)}), grounded=${grounded}, overhang=${overhang.toFixed(2)}, lateral=${lateral.toFixed(2)}` +
           (occluder === null ? "" : `, blocked by ${occluder.name} at (${cellKey(occluder)})`),
       };
@@ -4744,8 +4745,11 @@ export async function executePlaceCell(
       );
       stance = readStance(floorTop - 0.1);
       if (stance.safe && !stance.ready) {
+        const extraApproachMs = stance.overhang < -0.52
+          ? Math.min(750, Math.ceil((-0.5 - stance.overhang) * 1500))
+          : 0;
         sneakLease = execution.acquireControls(["forward"], sneakLease);
-        const until = performance.now() + 900;
+        const until = performance.now() + 900 + extraApproachMs;
         do {
           await execution.sleep(20);
           stance = readStance(floorTop - 0.1);

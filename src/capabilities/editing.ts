@@ -100,6 +100,7 @@ import {
   isPassableBlock,
   isSupportBlock,
   observationOf,
+  onGroundOf,
   usableInventoryCapacityFor,
 } from "./observe.ts";
 
@@ -225,6 +226,8 @@ const EYE_HEIGHT = 1.62;
 const EDIT_REACH = 3.5;
 const MIN_TUNNEL_OPEN_CAVERN_DROP = 3;
 const MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS = 2;
+const BRIDGING_NAVIGATION_HINT =
+  'use move.explore_toward or move.travel_to with editAuthorization: { place: true, bridgeItems: ["<block>"], maxEdits }';
 
 function stepDirectionFor(dx: number, dz: number): MinecraftMoveDirection {
   const ax = Math.abs(dx);
@@ -1046,7 +1049,8 @@ export async function excavate(
             return finish(
               "partial",
               "open_cavern_ahead",
-              `excavate stopped at step ${step}/${length}: open cavern ahead at (${cell.x},${cell.y},${cell.z}) (${cells.length} block(s) mined, ${floorBlocksPlaced} floor block(s) placed; position=(${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}))${dropNote}`,
+              `excavate stopped at step ${step}/${length}: open cavern ahead at (${cell.x},${cell.y},${cell.z}) (${cells.length} block(s) mined, ${floorBlocksPlaced} floor block(s) placed; position=(${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}))${dropNote}` +
+                ` (tunnel mode patches at most ${MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS} consecutive open-air floor steps; ${BRIDGING_NAVIGATION_HINT} to bridge across open space)`,
               { startCell, planned: length, lastBlock },
               snap
             );
@@ -4236,7 +4240,6 @@ export async function applyBuildBatch(
         const supportFacts = deps.body.readBlocks(
           support === undefined ? adjacentPlacementSupports(actionPosition) : [support]
         ).facts.filter(isPlacementSupport);
-        const sneak = step.sneak ?? (supportFacts.some((fact) => isInteractivePlaceSupport(fact.block)) || undefined);
         const canAlign = !isNonCollidingPlaceItem(bareItem) &&
           preFact.status === "observed" && preFact.block !== null && REPLACEABLE_BLOCKS.has(preFact.block) &&
           supportFacts.length > 0;
@@ -4276,6 +4279,33 @@ export async function applyBuildBatch(
               lastSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
             }
           }
+        }
+        let sneak = step.sneak;
+        if (sneak === undefined) {
+          const feet = feetOf(lastSnap);
+          const needsStandingLedgeSneak = feet !== null &&
+            onGroundOf(lastSnap) === true &&
+            actionPosition.y === Math.floor(feet.y) - 1 &&
+            supportFacts.some(({ position }) => {
+              const dx = actionPosition.x - position.x;
+              const dz = actionPosition.z - position.z;
+              if (position.y !== actionPosition.y || Math.abs(dx) + Math.abs(dz) !== 1) return false;
+              const x = feet.x - (position.x + 0.5);
+              const z = feet.z - (position.z + 0.5);
+              return Math.abs(x) <= 0.8 + 1e-6 &&
+                Math.abs(z) <= 0.8 + 1e-6 &&
+                Math.abs(x * dz - z * dx) <= 0.35 + 1e-6;
+            }) &&
+            !supportFacts.some(({ position }) => {
+              if (position.y === actionPosition.y - 1) return true;
+              const dx = actionPosition.x - position.x;
+              const dy = actionPosition.y - position.y;
+              const dz = actionPosition.z - position.z;
+              return (feet.x - (position.x + 0.5 + 0.5 * dx)) * dx +
+                (feet.y + EYE_HEIGHT - (position.y + 0.5 + 0.5 * dy)) * dy +
+                (feet.z - (position.z + 0.5 + 0.5 * dz)) * dz > 0;
+            });
+          sneak = needsStandingLedgeSneak || supportFacts.some((fact) => isInteractivePlaceSupport(fact.block)) || undefined;
         }
         receipt = interruptedAlignment ?? await deps.body.actions.placeCell({
           position: actionPosition,
@@ -4440,9 +4470,15 @@ export async function applyBuildBatch(
           }
         }
       }
-      const stepDetail = selfOcclusionNote
-        ? `${selfOcclusionNote}; ${receipt.summary || stopReason}${noEffectObservation}`
-        : `${receipt.summary || stopReason}${noEffectObservation}`;
+      const feet = step.kind === "place" &&
+        (receipt.stopReason === "out_of_reach" || receipt.stopReason === "support_face_not_visible")
+        ? feetOf(lastSnap)
+        : null;
+      const bridgingNote = feet !== null && actionPosition.y <= Math.floor(feet.y) - 1
+        ? ` (note: build.apply_batch places only within current reach without walking forward along new floor blocks; ${BRIDGING_NAVIGATION_HINT} to walk and bridge continuously)`
+        : "";
+      const receiptDetail = `${receipt.summary || stopReason}${noEffectObservation}${bridgingNote}`;
+      const stepDetail = selfOcclusionNote ? `${selfOcclusionNote}; ${receiptDetail}` : receiptDetail;
       const failureDetail = `${stepLabel}: ${stepDetail}`;
       diagnostics.push(`${stepLabel} stopped: ${stepDetail}`);
       const overallStatus: MinecraftCapabilityStatus = unknownOutcome
