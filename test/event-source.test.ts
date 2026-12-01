@@ -858,3 +858,133 @@ test("INC-047: player.hurt and player.health_changed attribute environmental and
     assert.equal(normalizeFacts(tc.facts), tc.expected, tc.label);
   }
 });
+
+test("player.hurt and player.health_changed format incoming direction facts and validate direction fields", () => {
+  const normalizer = createMinecraftEventNormalizer({
+    sourceId: SOURCE_ID,
+    gameId: GAME_ID,
+    sessionId: SESSION_ID,
+  });
+  let seq = 0;
+  const normalize = (facts: Record<string, unknown>) => {
+    seq += 1;
+    return normalizer.normalize({
+      sourceId: SOURCE_ID,
+      sourceEpoch: `${SOURCE_ID}:inst-dir:1`,
+      sourceEventId: `${SOURCE_ID}:inst-dir:1:${seq}`,
+      sequence: seq,
+      receivedAt: 20_000 + seq,
+      facts,
+    });
+  };
+
+  for (const tc of [
+    {
+      label: "attacker entity with compass, elevation, and distance",
+      facts: {
+        type: "player.hurt",
+        health: 14,
+        sourceEntityId: "77",
+        sourceName: "skeleton",
+        directSourceName: "arrow",
+        damageType: "arrow",
+        incomingDirection: "NE",
+        incomingVerticalDelta: 4,
+        sourceDistance: 18.2,
+        directionSource: "attacker_entity",
+      },
+      expected: "player was hurt by skeleton (id=77) via arrow from NE (+4y, ~18.2m) [cause=arrow]; health is 14",
+    },
+    {
+      label: "projectile trajectory with compass only",
+      facts: {
+        type: "player.hurt",
+        health: 10,
+        sourceEntityId: "99",
+        sourceName: "ghast",
+        directSourceName: "fireball",
+        damageType: "fireball",
+        incomingDirection: "W",
+        directionSource: "projectile_trajectory",
+      },
+      expected: "player was hurt by ghast (id=99) via fireball from W [cause=fireball]; health is 10",
+    },
+    {
+      label: "unattributed non-environmental hurt with hurt_animation direction",
+      facts: {
+        type: "player.hurt",
+        health: 15,
+        sourceEntityId: null,
+        sourceName: null,
+        damageType: "arrow",
+        incomingDirection: "SW",
+        directionSource: "hurt_animation_yaw",
+      },
+      expected: "player was hurt from SW [cause=arrow, no attributed attacker entity]; health is 15",
+    },
+    {
+      label: "hurt with only direction and no cause or attacker",
+      facts: {
+        type: "player.hurt",
+        health: 17,
+        sourceEntityId: null,
+        sourceName: null,
+        incomingDirection: "E",
+        directionSource: "hurt_animation_yaw",
+      },
+      expected: "player was hurt from E; health is 17",
+    },
+    {
+      label: "environmental fall suppresses horizontal direction in summary",
+      facts: {
+        type: "player.hurt",
+        health: 16,
+        sourceEntityId: null,
+        sourceName: null,
+        damageType: "fall",
+        incomingDirection: "N",
+      },
+      expected: "player was hurt by fall (environmental, no attacker); health is 16",
+    },
+    {
+      label: "health drop includes incoming direction in qualifier",
+      facts: {
+        type: "player.health_changed",
+        health: 12,
+        food: 20,
+        previousHealth: 16,
+        previousFood: 20,
+        damageType: "arrow",
+        damageSourceName: "skeleton",
+        damageSourceEntityId: "77",
+        directSourceName: "arrow",
+        incomingDirection: "SE",
+        incomingVerticalDelta: -2,
+        sourceDistance: 12.5,
+        directionSource: "attacker_entity",
+      },
+      expected: "player health changed from 16 to 12 (by skeleton (id=77) via arrow from SE (-2y, ~12.5m) [cause=arrow])",
+    },
+  ]) {
+    const signal = normalize(tc.facts);
+    assert.ok(signal !== null && !Array.isArray(signal), tc.label);
+    assert.equal(signal.summary, tc.expected, tc.label);
+  }
+
+  // Invalid direction fields must be rejected by the normalizer.
+  for (const [label, badFields] of [
+    ["invalid compass", { incomingDirection: "UP" }],
+    ["negative distance", { sourceDistance: -1 }],
+    ["non-finite vertical delta", { incomingVerticalDelta: Number.NaN }],
+    ["unknown directionSource", { directionSource: "guess" }],
+  ] as const) {
+    const res = normalize({
+      type: "player.hurt",
+      health: 14,
+      sourceEntityId: null,
+      sourceName: null,
+      ...badFields,
+    });
+    assert.equal(res, null, `expected null for ${label}`);
+  }
+});

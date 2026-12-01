@@ -1239,6 +1239,172 @@ test("INC-047: host enriches player.hurt, player.health_changed, and player.deat
   }
 });
 
+test("host resolves incoming damage direction across all 4 priority tiers and hurt_animation_yaw", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-damage-dir-"));
+  const transport = createActionTransport();
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | null = null;
+  let manager: ReturnType<typeof createLeaseManager> | null = null;
+  let nowMs = 2_000_000;
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+      now: () => nowMs,
+    });
+    const host = (await module.createHost({
+      ...(await moduleHostInput(directory, transport)),
+      clock: () => nowMs,
+    })) as MinecraftAdapterHost;
+    manager = createLeaseManager(host);
+    lease = manager.acquire({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "the bot");
+    const bot = transport.bots[0]! as unknown as {
+      emit: (event: string, ...args: unknown[]) => void;
+      entity: { id: number; position: { x: number; y: number; z: number }; yaw: number };
+      entities: Record<
+        string,
+        {
+          id: number;
+          name: string;
+          type: string;
+          position?: { x: number; y: number; z: number };
+          velocity?: { x: number; y: number; z: number };
+        }
+      >;
+      health: number;
+      _client: { emit: (event: string, ...args: unknown[]) => void };
+    };
+    bot.entity.position = { x: 10, y: 64, z: 10 };
+    bot.entity.yaw = 0; // Facing North (-Z)
+    const normalizer = host.eventSource!.createNormalizer("ses-dir-test");
+    const signals: Array<{ type: string; summary: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = await host.eventSource!.source.subscribe((raw) => {
+      const normalized = normalizer.normalize(raw);
+      if (normalized !== null && !Array.isArray(normalized)) {
+        signals.push({
+          type: normalized.type,
+          summary: normalized.summary,
+          payload: normalized.payload as Record<string, unknown>,
+        });
+      }
+    });
+    bot.health = 20;
+    bot.emit("spawn");
+    await initialized;
+
+    const latestHurt = () => signals.filter((s) => s.type === "player.hurt").at(-1)!;
+
+    // Tier 1: Attacker entity position (NE, +4y, ~14.7m)
+    bot.entities["77"] = {
+      id: 77,
+      name: "skeleton",
+      type: "hostile",
+      position: { x: 20, y: 68, z: 0 },
+    };
+    bot.entities["88"] = {
+      id: 88,
+      name: "arrow",
+      type: "projectile",
+      position: { x: 10.1, y: 65, z: 9.9 },
+      velocity: { x: -1, y: -0.2, z: 1 },
+    };
+    bot._client.emit("damage_event", {
+      entityId: bot.entity.id,
+      sourceTypeId: 0, // arrow
+      sourceCauseId: 78,
+      sourceDirectId: 89,
+    });
+    bot.health = 16;
+    bot.emit("entityHurt", bot.entity, bot.entities["77"]);
+    assert.equal(latestHurt().payload.incomingDirection, "NE");
+    assert.equal(latestHurt().payload.incomingVerticalDelta, 4);
+    assert.equal(latestHurt().payload.directionSource, "attacker_entity");
+    assert.match(latestHurt().summary, /by skeleton \(id=77\) via arrow from NE \(\+4y, ~14\.7m\)/);
+
+    // Tier 2: Cause entity unloaded -> reverse projectile velocity (fireball flying East -> came from West)
+    nowMs += 2_000;
+    delete bot.entities["77"];
+    bot.entities["99"] = {
+      id: 99,
+      name: "fireball",
+      type: "projectile",
+      position: { x: 10, y: 65, z: 10 },
+      velocity: { x: 1.5, y: 0, z: 0 },
+    };
+    bot._client.emit("damage_event", {
+      entityId: bot.entity.id,
+      sourceTypeId: 12, // fireball
+      sourceCauseId: 78,
+      sourceDirectId: 100,
+    });
+    bot.health = 12;
+    bot.emit("entityHurt", bot.entity, undefined);
+    assert.equal(latestHurt().payload.incomingDirection, "W");
+    assert.equal(latestHurt().payload.directionSource, "projectile_trajectory");
+    assert.equal(latestHurt().payload.sourceDistance, undefined);
+    assert.match(latestHurt().summary, /via fireball from W \[cause=fireball\]/);
+
+    // Tier 3: Server-supplied damage_event.sourcePosition (South, -3y)
+    nowMs += 2_000;
+    bot._client.emit("damage_event", {
+      entityId: bot.entity.id,
+      sourceTypeId: 7, // explosion
+      sourceCauseId: 0,
+      sourceDirectId: 0,
+      sourcePosition: { x: 10, y: 61, z: 14 },
+    });
+    bot.health = 8;
+    bot.emit("entityHurt", bot.entity, undefined);
+    assert.equal(latestHurt().payload.incomingDirection, "S");
+    assert.equal(latestHurt().payload.incomingVerticalDelta, -3);
+    assert.equal(latestHurt().payload.sourceDistance, 5);
+    assert.equal(latestHurt().payload.directionSource, "damage_position");
+
+    // Tier 4: hurt_animation.yaw fallback (tested across facings & packet arrival orders)
+    for (const tc of [
+      // Facing North (botYaw=0 -> vanillaYRot=180): attacker East (atan2=0) -> hurtDir = -180
+      { label: "North facing, East hit", botYaw: 0, hurtYaw: -180, expected: "E", animFirst: true },
+      // Facing West (botYaw=PI/2 -> vanillaYRot=90): attacker North (atan2=-90) -> hurtDir = -180
+      { label: "West facing, North hit", botYaw: Math.PI / 2, hurtYaw: -180, expected: "N", animFirst: false },
+      // Facing South (botYaw=PI -> vanillaYRot=0): attacker South (atan2=90) -> hurtDir = 90
+      { label: "South facing, South hit", botYaw: Math.PI, hurtYaw: 90, expected: "S", animFirst: true },
+      // Facing East (botYaw=-PI/2 -> vanillaYRot=270): attacker West (atan2=180) -> hurtDir = -90
+      { label: "East facing, West hit", botYaw: -Math.PI / 2, hurtYaw: -90, expected: "W", animFirst: false },
+    ]) {
+      nowMs += 2_000;
+      bot.entity.yaw = tc.botYaw;
+      if (tc.animFirst) {
+        bot._client.emit("hurt_animation", { entityId: bot.entity.id, yaw: tc.hurtYaw });
+        bot._client.emit("damage_event", { entityId: bot.entity.id, sourceTypeId: 0, sourceCauseId: 0, sourceDirectId: 0 });
+      } else {
+        bot._client.emit("damage_event", { entityId: bot.entity.id, sourceTypeId: 0, sourceCauseId: 0, sourceDirectId: 0 });
+        bot._client.emit("hurt_animation", { entityId: bot.entity.id, yaw: tc.hurtYaw });
+      }
+      bot.health = Math.max(2, bot.health - 1);
+      bot.emit("entityHurt", bot.entity, undefined);
+      assert.equal(latestHurt().payload.incomingDirection, tc.expected, tc.label);
+      assert.equal(latestHurt().payload.directionSource, "hurt_animation_yaw", tc.label);
+    }
+
+    // Non-directional environmental damage (fall) must NOT attach hurt_animation direction
+    nowMs += 2_000;
+    bot.entity.yaw = 0;
+    bot._client.emit("hurt_animation", { entityId: bot.entity.id, yaw: -180 });
+    bot._client.emit("damage_event", { entityId: bot.entity.id, sourceTypeId: 8, sourceCauseId: 0, sourceDirectId: 0 });
+    bot.health = 1;
+    bot.emit("entityHurt", bot.entity, undefined);
+    assert.equal(latestHurt().payload.incomingDirection, undefined);
+    assert.equal(latestHurt().payload.directionSource, undefined);
+
+    unsubscribe();
+  } finally {
+    await lease?.gameAdapterPort.shutdown?.();
+    await manager?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("host deduplicates periodic checkpoint error logs and still logs close checkpoint failures", async () => {
   const directory = await mkdtemp(join(tmpdir(), "module-checkpoint-errors-"));
   const transport = createActionTransport({

@@ -58,7 +58,11 @@ import {
   type MinecraftBotFactory,
   type MinecraftObservation,
 } from "./index.ts";
-import { isMinecraftRawEvent } from "./events/source.ts";
+import {
+  isMinecraftRawEvent,
+  type DamageDirection,
+  type DamageDirectionSource,
+} from "./events/source.ts";
 import {
   createMinecraftBaseTemplates,
   type MinecraftBaseTemplate,
@@ -883,6 +887,183 @@ const DEFAULT_MC_1_20_1_DAMAGE_TYPES: readonly string[] = Object.freeze([
   "trident", "unattributed_fireball", "wither", "wither_skull",
 ]);
 
+const HURT_ANIMATION_WINDOW_MS = 400;
+
+const NON_DIRECTIONAL_DAMAGE_TYPES: ReadonlySet<string> = new Set([
+  "cactus",
+  "cramming",
+  "drown",
+  "dry_out",
+  "fall",
+  "fly_into_wall",
+  "freeze",
+  "hot_floor",
+  "in_fire",
+  "in_wall",
+  "indirect_magic",
+  "lava",
+  "magic",
+  "on_fire",
+  "out_of_world",
+  "outside_border",
+  "poison",
+  "stalagmite",
+  "starve",
+  "suffocate",
+  "sweet_berry_bush",
+  "wither",
+]);
+
+type FiniteVec3 = { readonly x: number; readonly y: number; readonly z: number };
+
+function isNonDirectionalDamageType(damageType: string | null | undefined): boolean {
+  if (typeof damageType !== "string" || damageType.length === 0) return false;
+  return NON_DIRECTIONAL_DAMAGE_TYPES.has(damageType.replace(/^minecraft:/, ""));
+}
+
+function readFiniteVec3(value: unknown): FiniteVec3 | null {
+  if (typeof value !== "object" || value === null) return null;
+  const rec = value as { x?: unknown; y?: unknown; z?: unknown };
+  if (
+    typeof rec.x === "number" &&
+    Number.isFinite(rec.x) &&
+    typeof rec.y === "number" &&
+    Number.isFinite(rec.y) &&
+    typeof rec.z === "number" &&
+    Number.isFinite(rec.z)
+  ) {
+    return { x: rec.x, y: rec.y, z: rec.z };
+  }
+  return null;
+}
+
+function compassFromDelta(dx: number, dz: number): DamageDirection | null {
+  if (!Number.isFinite(dx) || !Number.isFinite(dz) || Math.hypot(dx, dz) < 0.05) {
+    return null;
+  }
+  return compassLabelFromBearing(Math.atan2(-dx, -dz)) as DamageDirection | null;
+}
+
+/**
+ * Converts MC 1.19.4+ `hurt_animation.yaw` (degrees relative to vanilla yRot,
+ * `atan2(dz, dx) * 180/PI - yRot`) and Mineflayer `bot.entity.yaw` (radians,
+ * 0 = North/-Z, +PI/2 = West/-X) into an 8-way world compass direction pointing
+ * toward the incoming attack source.
+ */
+function compassFromHurtAnimationYaw(
+  hurtDirDeg: number,
+  botYawRad: number
+): DamageDirection | null {
+  if (!Number.isFinite(hurtDirDeg) || !Number.isFinite(botYawRad)) return null;
+  const vanillaYRotDeg = 180 - (botYawRad * 180) / Math.PI;
+  const worldAtan2Rad = ((hurtDirDeg + vanillaYRotDeg) * Math.PI) / 180;
+  return compassFromDelta(Math.cos(worldAtan2Rad), Math.sin(worldAtan2Rad));
+}
+
+function resolveIncomingDamageDirection(input: {
+  readonly damageType: string | null;
+  readonly selfPosition: FiniteVec3 | null;
+  readonly causePosition: FiniteVec3 | null;
+  readonly directPosition: FiniteVec3 | null;
+  readonly directVelocity: FiniteVec3 | null;
+  readonly packetSourcePosition: FiniteVec3 | null;
+  readonly hurtAnimationDirection: DamageDirection | null;
+}): {
+  readonly incomingDirection: DamageDirection | null;
+  readonly incomingVerticalDelta: number | null;
+  readonly sourceDistance: number | null;
+  readonly directionSource: DamageDirectionSource | null;
+  readonly sourcePosition: FiniteVec3 | null;
+} {
+  const empty = {
+    incomingDirection: null,
+    incomingVerticalDelta: null,
+    sourceDistance: null,
+    directionSource: null,
+    sourcePosition: null,
+  };
+  if (isNonDirectionalDamageType(input.damageType)) {
+    return empty;
+  }
+  const selfPos = input.selfPosition;
+  // 1. Attacker entity position (highest precision: compass + distance + vertical delta).
+  if (selfPos !== null && input.causePosition !== null) {
+    const dx = input.causePosition.x - selfPos.x;
+    const dy = input.causePosition.y - selfPos.y;
+    const dz = input.causePosition.z - selfPos.z;
+    if (Math.hypot(dx, dz) >= 0.25) {
+      const dir = compassFromDelta(dx, dz);
+      if (dir !== null) {
+        return {
+          incomingDirection: dir,
+          incomingVerticalDelta: Math.round(dy),
+          sourceDistance: Math.round(Math.hypot(dx, dy, dz) * 10) / 10,
+          directionSource: "attacker_entity",
+          sourcePosition: input.causePosition,
+        };
+      }
+    }
+  }
+  // 2. Projectile velocity reversed (or projectile position offset if stationary).
+  if (input.directVelocity !== null && Math.hypot(input.directVelocity.x, input.directVelocity.z) > 0.05) {
+    const dir = compassFromDelta(-input.directVelocity.x, -input.directVelocity.z);
+    if (dir !== null) {
+      return {
+        incomingDirection: dir,
+        incomingVerticalDelta: null,
+        sourceDistance: null,
+        directionSource: "projectile_trajectory",
+        sourcePosition: null,
+      };
+    }
+  }
+  if (selfPos !== null && input.directPosition !== null) {
+    const dx = input.directPosition.x - selfPos.x;
+    const dz = input.directPosition.z - selfPos.z;
+    if (Math.hypot(dx, dz) >= 0.25) {
+      const dir = compassFromDelta(dx, dz);
+      if (dir !== null) {
+        return {
+          incomingDirection: dir,
+          incomingVerticalDelta: null,
+          sourceDistance: null,
+          directionSource: "projectile_trajectory",
+          sourcePosition: null,
+        };
+      }
+    }
+  }
+  // 3. Server-supplied damage_event.sourcePosition.
+  if (selfPos !== null && input.packetSourcePosition !== null) {
+    const dx = input.packetSourcePosition.x - selfPos.x;
+    const dy = input.packetSourcePosition.y - selfPos.y;
+    const dz = input.packetSourcePosition.z - selfPos.z;
+    if (Math.hypot(dx, dz) >= 0.25) {
+      const dir = compassFromDelta(dx, dz);
+      if (dir !== null) {
+        return {
+          incomingDirection: dir,
+          incomingVerticalDelta: Math.round(dy),
+          sourceDistance: Math.round(Math.hypot(dx, dy, dz) * 10) / 10,
+          directionSource: "damage_position",
+          sourcePosition: input.packetSourcePosition,
+        };
+      }
+    }
+  }
+  // 4. Fallback: hurt_animation packet yaw (horizontal compass only).
+  if (input.hurtAnimationDirection !== null) {
+    return {
+      incomingDirection: input.hurtAnimationDirection,
+      incomingVerticalDelta: null,
+      sourceDistance: null,
+      directionSource: "hurt_animation_yaw",
+      sourcePosition: null,
+    };
+  }
+  return empty;
+}
+
 class Host implements MinecraftAdapterHost {
   readonly eventSource: {
     readonly source: GameEventSource;
@@ -972,6 +1153,14 @@ class Host implements MinecraftAdapterHost {
     readonly sourceName: string | null;
     readonly directSourceName: string | null;
     readonly sourcePosition: { readonly x: number; readonly y: number; readonly z: number } | null;
+    readonly incomingDirection: DamageDirection | null;
+    readonly incomingVerticalDelta: number | null;
+    readonly sourceDistance: number | null;
+    readonly directionSource: DamageDirectionSource | null;
+  } | null = null;
+  private lastHurtAnimation: {
+    readonly at: number;
+    readonly direction: DamageDirection;
   } | null = null;
   private detachDamageListeners: (() => void) | null = null;
 
@@ -1504,12 +1693,22 @@ class Host implements MinecraftAdapterHost {
       this.detachDamageListeners?.();
       this.detachDamageListeners = null;
       this.lastDamageContext = null;
+      this.lastHurtAnimation = null;
       this.damageTypeById.clear();
       return;
     }
     const botRecord = event.bot as unknown as {
-      readonly entity?: { readonly id?: unknown };
-      readonly entities?: Record<string, { readonly id?: unknown; readonly name?: unknown; readonly type?: unknown }>;
+      readonly entity?: { readonly id?: unknown; readonly position?: unknown; readonly yaw?: unknown };
+      readonly entities?: Record<
+        string,
+        {
+          readonly id?: unknown;
+          readonly name?: unknown;
+          readonly type?: unknown;
+          readonly position?: unknown;
+          readonly velocity?: unknown;
+        }
+      >;
       readonly registry?: { readonly loginPacket?: { readonly dimensionCodec?: unknown } };
       readonly _client?: {
         on?: (ev: string, fn: (packet: unknown) => void) => void;
@@ -1528,6 +1727,31 @@ class Host implements MinecraftAdapterHost {
     const onLogin = (packet: unknown): void => {
       if (typeof packet === "object" && packet !== null && "dimensionCodec" in packet) {
         this.populateDamageTypes((packet as { dimensionCodec?: unknown }).dimensionCodec);
+      }
+    };
+    const onHurtAnimation = (packet: unknown): void => {
+      if (typeof packet !== "object" || packet === null) return;
+      const rec = packet as { entityId?: unknown; yaw?: unknown };
+      const selfId = botRecord.entity?.id;
+      if (typeof selfId !== "number" || rec.entityId !== selfId) return;
+      const botYaw = botRecord.entity?.yaw;
+      if (typeof rec.yaw !== "number" || typeof botYaw !== "number") return;
+      const direction = compassFromHurtAnimationYaw(rec.yaw, botYaw);
+      if (direction === null) return;
+      const now = this.clock();
+      this.lastHurtAnimation = { at: now, direction };
+      if (
+        this.lastDamageContext !== null &&
+        now - this.lastDamageContext.at >= 0 &&
+        now - this.lastDamageContext.at <= HURT_ANIMATION_WINDOW_MS &&
+        this.lastDamageContext.incomingDirection === null &&
+        !isNonDirectionalDamageType(this.lastDamageContext.damageType)
+      ) {
+        this.lastDamageContext = {
+          ...this.lastDamageContext,
+          incomingDirection: direction,
+          directionSource: "hurt_animation_yaw",
+        };
       }
     };
     const onDamageEvent = (packet: unknown): void => {
@@ -1578,65 +1802,105 @@ class Host implements MinecraftAdapterHost {
           : typeof directEntity?.type === "string" && directEntity.type.length > 0
             ? directEntity.type
             : null;
-      const rawPos = rec.sourcePosition as { x?: unknown; y?: unknown; z?: unknown } | null | undefined;
-      const sourcePosition =
-        rawPos !== null &&
-        rawPos !== undefined &&
-        typeof rawPos.x === "number" &&
-        Number.isFinite(rawPos.x) &&
-        typeof rawPos.y === "number" &&
-        Number.isFinite(rawPos.y) &&
-        typeof rawPos.z === "number" &&
-        Number.isFinite(rawPos.z)
-          ? { x: rawPos.x, y: rawPos.y, z: rawPos.z }
+      const packetSourcePos = readFiniteVec3(rec.sourcePosition);
+      const selfPos = readFiniteVec3(botRecord.entity?.position);
+      const now = this.clock();
+      const recentHurtDir =
+        this.lastHurtAnimation !== null &&
+        now - this.lastHurtAnimation.at >= 0 &&
+        now - this.lastHurtAnimation.at <= HURT_ANIMATION_WINDOW_MS
+          ? this.lastHurtAnimation.direction
           : null;
+      const resolved = resolveIncomingDamageDirection({
+        damageType,
+        selfPosition: selfPos,
+        causePosition: readFiniteVec3(causeEntity?.position),
+        directPosition: readFiniteVec3(directEntity?.position),
+        directVelocity: readFiniteVec3(directEntity?.velocity),
+        packetSourcePosition: packetSourcePos,
+        hurtAnimationDirection: recentHurtDir,
+      });
       this.lastDamageContext = {
-        at: this.clock(),
+        at: now,
         damageType,
         sourceEntityId: causeEntityIdNum === null ? null : String(causeEntityIdNum),
         sourceName,
         directSourceName,
-        sourcePosition,
+        sourcePosition: resolved.sourcePosition ?? packetSourcePos,
+        incomingDirection: resolved.incomingDirection,
+        incomingVerticalDelta: resolved.incomingVerticalDelta,
+        sourceDistance: resolved.sourceDistance,
+        directionSource: resolved.directionSource,
       };
     };
     client.on?.("login", onLogin);
     if (typeof client.prependListener === "function") {
       client.prependListener("damage_event", onDamageEvent);
+      client.prependListener("hurt_animation", onHurtAnimation);
     } else {
       client.on?.("damage_event", onDamageEvent);
+      client.on?.("hurt_animation", onHurtAnimation);
     }
     this.detachDamageListeners = () => {
       client.removeListener?.("login", onLogin);
       client.removeListener?.("damage_event", onDamageEvent);
+      client.removeListener?.("hurt_animation", onHurtAnimation);
     };
   }
 
   private enrichDamageEvent(raw: unknown, type: string | null): unknown {
     if (type === "player.respawned") {
       this.lastDamageContext = null;
+      this.lastHurtAnimation = null;
       return raw;
     }
-    const ctx = this.lastDamageContext;
-    if (ctx === null || typeof raw !== "object" || raw === null || !("facts" in raw)) {
+    if (typeof raw !== "object" || raw === null || !("facts" in raw)) {
       return raw;
     }
-    const ageMs = this.clock() - ctx.at;
     const envelope = raw as { readonly facts?: Record<string, unknown> };
     const facts = envelope.facts;
     if (facts === undefined) return raw;
-    if (type === "player.hurt" && ageMs >= 0 && ageMs <= 1_500) {
-      return {
-        ...envelope,
-        facts: {
-          ...facts,
-          sourceEntityId: facts.sourceEntityId ?? ctx.sourceEntityId,
-          sourceName: facts.sourceName ?? ctx.sourceName,
-          ...(ctx.damageType === null ? {} : { damageType: ctx.damageType }),
-          ...(ctx.directSourceName === null ? {} : { directSourceName: ctx.directSourceName }),
-          ...(ctx.sourcePosition === null ? {} : { sourcePosition: ctx.sourcePosition }),
-        },
-      };
+    const now = this.clock();
+    const ctx = this.lastDamageContext;
+    const ageMs = ctx === null ? Infinity : now - ctx.at;
+    if (type === "player.hurt") {
+      if (ctx !== null && ageMs >= 0 && ageMs <= 1_500) {
+        return {
+          ...envelope,
+          facts: {
+            ...facts,
+            sourceEntityId: facts.sourceEntityId ?? ctx.sourceEntityId,
+            sourceName: facts.sourceName ?? ctx.sourceName,
+            ...(ctx.damageType === null ? {} : { damageType: ctx.damageType }),
+            ...(ctx.directSourceName === null ? {} : { directSourceName: ctx.directSourceName }),
+            ...(ctx.sourcePosition === null ? {} : { sourcePosition: ctx.sourcePosition }),
+            ...(ctx.incomingDirection === null ? {} : { incomingDirection: ctx.incomingDirection }),
+            ...(ctx.incomingVerticalDelta === null
+              ? {}
+              : { incomingVerticalDelta: ctx.incomingVerticalDelta }),
+            ...(ctx.sourceDistance === null ? {} : { sourceDistance: ctx.sourceDistance }),
+            ...(ctx.directionSource === null ? {} : { directionSource: ctx.directionSource }),
+          },
+        };
+      }
+      const hurtAnim = this.lastHurtAnimation;
+      if (
+        hurtAnim !== null &&
+        now - hurtAnim.at >= 0 &&
+        now - hurtAnim.at <= HURT_ANIMATION_WINDOW_MS
+      ) {
+        return {
+          ...envelope,
+          facts: {
+            ...facts,
+            incomingDirection: hurtAnim.direction,
+            directionSource: "hurt_animation_yaw",
+          },
+        };
+      }
+      return raw;
     }
+    if (ctx === null) return raw;
     if (type === "player.health_changed" && ageMs >= 0 && ageMs <= 1_500) {
       const health = facts.health;
       const previousHealth = facts.previousHealth;
@@ -1653,6 +1917,12 @@ class Host implements MinecraftAdapterHost {
             ...(ctx.sourceName === null ? {} : { damageSourceName: ctx.sourceName }),
             ...(ctx.sourceEntityId === null ? {} : { damageSourceEntityId: ctx.sourceEntityId }),
             ...(ctx.directSourceName === null ? {} : { directSourceName: ctx.directSourceName }),
+            ...(ctx.incomingDirection === null ? {} : { incomingDirection: ctx.incomingDirection }),
+            ...(ctx.incomingVerticalDelta === null
+              ? {}
+              : { incomingVerticalDelta: ctx.incomingVerticalDelta }),
+            ...(ctx.sourceDistance === null ? {} : { sourceDistance: ctx.sourceDistance }),
+            ...(ctx.directionSource === null ? {} : { directionSource: ctx.directionSource }),
           },
         };
       }

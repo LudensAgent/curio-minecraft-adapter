@@ -55,6 +55,44 @@ export interface MinecraftEntityFact {
   readonly distance: number | null;
 }
 
+export type DamageDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
+
+export type DamageDirectionSource =
+  | "attacker_entity"
+  | "projectile_trajectory"
+  | "damage_position"
+  | "hurt_animation_yaw";
+
+const DAMAGE_DIRECTIONS: ReadonlySet<string> = new Set([
+  "N",
+  "NE",
+  "E",
+  "SE",
+  "S",
+  "SW",
+  "W",
+  "NW",
+]);
+
+const DAMAGE_DIRECTION_SOURCES: ReadonlySet<string> = new Set([
+  "attacker_entity",
+  "projectile_trajectory",
+  "damage_position",
+  "hurt_animation_yaw",
+]);
+
+function isNullableDamageDirection(value: unknown): boolean {
+  return value === null || (typeof value === "string" && DAMAGE_DIRECTIONS.has(value));
+}
+
+function isNullableDamageDirectionSource(value: unknown): boolean {
+  return value === null || (typeof value === "string" && DAMAGE_DIRECTION_SOURCES.has(value));
+}
+
+function isNullableNonNegativeFinite(value: unknown): boolean {
+  return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
 export type MinecraftEventFacts =
   | {
       readonly type: "connection.spawned";
@@ -111,6 +149,10 @@ export type MinecraftEventFacts =
       readonly damageSourceName?: string | null;
       readonly damageSourceEntityId?: string | null;
       readonly directSourceName?: string | null;
+      readonly incomingDirection?: DamageDirection | null;
+      readonly incomingVerticalDelta?: number | null;
+      readonly sourceDistance?: number | null;
+      readonly directionSource?: DamageDirectionSource | null;
     }
   | {
       readonly type: "player.hurt";
@@ -120,6 +162,10 @@ export type MinecraftEventFacts =
       readonly damageType?: string | null;
       readonly directSourceName?: string | null;
       readonly sourcePosition?: MinecraftVec3 | null;
+      readonly incomingDirection?: DamageDirection | null;
+      readonly incomingVerticalDelta?: number | null;
+      readonly sourceDistance?: number | null;
+      readonly directionSource?: DamageDirectionSource | null;
     }
   | {
       readonly type: "player.death";
@@ -319,7 +365,11 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         (value.damageType === undefined || isNullableString(value.damageType)) &&
         (value.damageSourceName === undefined || isNullableString(value.damageSourceName)) &&
         (value.damageSourceEntityId === undefined || isNullableString(value.damageSourceEntityId)) &&
-        (value.directSourceName === undefined || isNullableString(value.directSourceName))
+        (value.directSourceName === undefined || isNullableString(value.directSourceName)) &&
+        (value.incomingDirection === undefined || isNullableDamageDirection(value.incomingDirection)) &&
+        (value.incomingVerticalDelta === undefined || isNullableFinite(value.incomingVerticalDelta)) &&
+        (value.sourceDistance === undefined || isNullableNonNegativeFinite(value.sourceDistance)) &&
+        (value.directionSource === undefined || isNullableDamageDirectionSource(value.directionSource))
       );
     case "player.hurt":
       return (
@@ -330,7 +380,11 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         (value.directSourceName === undefined || isNullableString(value.directSourceName)) &&
         (value.sourcePosition === undefined ||
           value.sourcePosition === null ||
-          isFiniteVec3(value.sourcePosition))
+          isFiniteVec3(value.sourcePosition)) &&
+        (value.incomingDirection === undefined || isNullableDamageDirection(value.incomingDirection)) &&
+        (value.incomingVerticalDelta === undefined || isNullableFinite(value.incomingVerticalDelta)) &&
+        (value.sourceDistance === undefined || isNullableNonNegativeFinite(value.sourceDistance)) &&
+        (value.directionSource === undefined || isNullableDamageDirectionSource(value.directionSource))
       );
     case "player.death":
       return (
@@ -549,11 +603,36 @@ const ENVIRONMENTAL_DAMAGE_TYPES = new Set([
   "sweet_berry_bush",
 ]);
 
+function formatIncomingDirection(direction?: {
+  readonly incomingDirection?: DamageDirection | null;
+  readonly incomingVerticalDelta?: number | null;
+  readonly sourceDistance?: number | null;
+}): string | null {
+  const compass = direction?.incomingDirection;
+  if (typeof compass !== "string" || compass.length === 0) return null;
+  const details: string[] = [];
+  const dy = direction?.incomingVerticalDelta;
+  if (typeof dy === "number" && Number.isFinite(dy) && Math.round(dy) !== 0) {
+    const rounded = Math.round(dy);
+    details.push(`${rounded > 0 ? "+" : ""}${rounded}y`);
+  }
+  const dist = direction?.sourceDistance;
+  if (typeof dist === "number" && Number.isFinite(dist) && dist >= 0) {
+    details.push(`~${dist.toFixed(1)}m`);
+  }
+  return details.length > 0 ? `from ${compass} (${details.join(", ")})` : `from ${compass}`;
+}
+
 function formatDamageAttribution(
   damageType: string | null | undefined,
   sourceName: string | null | undefined,
   sourceEntityId: string | null | undefined,
-  directSourceName: string | null | undefined
+  directSourceName: string | null | undefined,
+  direction?: {
+    readonly incomingDirection?: DamageDirection | null;
+    readonly incomingVerticalDelta?: number | null;
+    readonly sourceDistance?: number | null;
+  }
 ): string | null {
   const normalizedType =
     typeof damageType === "string" && damageType.length > 0
@@ -573,20 +652,24 @@ function formatDamageAttribution(
     directSourceName !== sourceName
       ? ` via ${directSourceName}`
       : "";
+  const dirText = formatIncomingDirection(direction);
+  const dirSuffix = dirText === null ? "" : ` ${dirText}`;
   if (attackerLabel !== null) {
     const typeTag = normalizedType === null ? "" : ` [cause=${normalizedType}]`;
-    return `by ${attackerLabel}${directSuffix}${typeTag}`;
+    return `by ${attackerLabel}${directSuffix}${dirSuffix}${typeTag}`;
   }
   if (directSuffix.length > 0) {
     const typeTag = normalizedType === null ? "" : ` [cause=${normalizedType}]`;
-    return `${directSuffix.trim()}${typeTag}`;
+    return `${directSuffix.trim()}${dirSuffix}${typeTag}`;
   }
   if (normalizedType !== null) {
-    return ENVIRONMENTAL_DAMAGE_TYPES.has(normalizedType)
-      ? `by ${normalizedType} (environmental, no attacker)`
-      : `[cause=${normalizedType}, no attributed attacker entity]`;
+    if (ENVIRONMENTAL_DAMAGE_TYPES.has(normalizedType)) {
+      return `by ${normalizedType} (environmental, no attacker)`;
+    }
+    const dirPrefix = dirText === null ? "" : `${dirText} `;
+    return `${dirPrefix}[cause=${normalizedType}, no attributed attacker entity]`;
   }
-  return null;
+  return dirText;
 }
 
 function summaryOf(facts: MinecraftEventFacts): string {
@@ -656,7 +739,8 @@ function summaryOf(facts: MinecraftEventFacts): string {
             facts.damageType,
             facts.damageSourceName,
             facts.damageSourceEntityId,
-            facts.directSourceName
+            facts.directSourceName,
+            facts
           );
           if (attribution !== null) qualifiers.push(attribution);
         }
@@ -691,7 +775,8 @@ function summaryOf(facts: MinecraftEventFacts): string {
         facts.damageType,
         facts.sourceName,
         facts.sourceEntityId,
-        facts.directSourceName
+        facts.directSourceName,
+        facts
       );
       const cause = attribution === null ? "" : ` ${attribution}`;
       const health =
