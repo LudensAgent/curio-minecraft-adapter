@@ -30,7 +30,7 @@ import {
 import { spatialScopeKey } from "@ludens/cognitive-resources/spatial/contracts";
 import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts";
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { assertSpatialBinding, SPATIAL_ANCHOR_SEARCH_RESULT_KEYS } from "@ludens/cognitive-resources/spatial/contracts";
+import { assertSpatialBinding, SPATIAL_ANCHOR_FACT_KEYS, SPATIAL_ANCHOR_SEARCH_RESULT_KEYS } from "@ludens/cognitive-resources/spatial/contracts";
 import type {
   SpatialAnchorFact,
   SpatialAnchorOrigin,
@@ -53,6 +53,7 @@ import type {
   SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial/contracts";
 import { countAnchorLabels, type MinecraftSpatialAnchorCount } from "./anchor-counts.ts";
+import { ResourcePatchIndex, type ResourceCellSyncInput } from "./resource-patches.ts";
 import {
   expandSpatialAnchorTokens,
   isContainerAnchorBlock,
@@ -71,9 +72,18 @@ export type {
 export interface MinecraftSpatialAnchorSearchQuery extends SpatialAnchorSearchQuery {
   readonly category?: "all" | "station" | "container" | "resource" | "place";
   readonly maxDistance?: number;
+  readonly minCount?: number;
+}
+
+export interface MinecraftSpatialAnchorFact extends SpatialAnchorFact {
+  readonly approximateRadius?: number;
+  readonly observedCount?: number;
+  readonly patchCount?: number;
+  readonly span?: readonly [number, number, number];
 }
 
 export interface MinecraftSpatialAnchorSearchResult extends SpatialAnchorSearchResult {
+  readonly anchors: readonly MinecraftSpatialAnchorFact[];
   readonly totalMatched?: number;
   readonly labelCounts?: readonly MinecraftSpatialAnchorCount[];
   readonly preFiltered?: boolean;
@@ -387,7 +397,7 @@ function* factPages<T>(readPage: (after: string | undefined) => FactPage<T>) {
 }
 
 function anchorSearchResult(
-  anchors: SpatialAnchorFact[],
+  anchors: MinecraftSpatialAnchorFact[],
   totalMatched: number,
   labelCounts: MinecraftSpatialAnchorCount[],
 ): MinecraftSpatialAnchorSearchResult {
@@ -1447,22 +1457,18 @@ export function createMinecraftSpatialMemory(
   }
 
   const trackedPlaceCells = new Map<string, PlaceFact>();
-  const trackedResourceCells = new Map<string, string>();
+  const resourcePatches = new ResourcePatchIndex(resolved.backendWorldId);
   const trackedContainerCells = new Map<string, ContainerAnchorFact>();
 
   function seedTrackedAnchors(active: SpatialSession): void {
     trackedPlaceCells.clear();
-    trackedResourceCells.clear();
     trackedContainerCells.clear();
     for (const place of factPages((after) => active.facts.places({ after }))) {
       if (place.location.kind === "exact") {
         trackedPlaceCells.set(`${place.dim}:${coordinateKey(place.location.pos)}`, place);
       }
     }
-    for (const resource of factPages((after) => active.facts.resources({ after, includeGone: false, limit: 500 }))) {
-      const { x, y, z } = resource.sourceCell;
-      trackedResourceCells.set(`${resource.dim}:${x},${y},${z}`, resource.id);
-    }
+    resourcePatches.seed(active.facts);
     // A gone legacy container still reserves its externalRef in the store.
     for (const container of factPages((after) => active.facts.containers({ after, includeGone: true }))) {
       trackedContainerCells.set(`${container.dim}:${coordinateKey(container.pos)}`, container);
@@ -1513,6 +1519,7 @@ export function createMinecraftSpatialMemory(
     observations: readonly Observation[],
     sensorContacts?: ReadonlySet<Observation>
   ): void {
+    const resourceBatch: ResourceCellSyncInput[] = [];
     for (const obs of observations) {
       const rawName = obs.state.name.replace(/^minecraft:/, "");
       const cellKey = `${obs.dim}:${coordinateKey(obs.pos)}`;
@@ -1531,9 +1538,9 @@ export function createMinecraftSpatialMemory(
       const isContainer = isContainerAnchorBlock(rawName);
       const indexesPlace = isStation || isPlaceFixture;
       const existingPlace = trackedPlaceCells.get(cellKey);
-      const existingResourceId = trackedResourceCells.get(cellKey);
+      const tracksResource = resourcePatches.hasTrackedCell(cellKey);
       const existingContainer = trackedContainerCells.get(cellKey);
-      if (existingPlace === undefined && existingResourceId === undefined &&
+      if (existingPlace === undefined && !tracksResource &&
           (existingContainer === undefined || existingContainer.gone) &&
           !(mayIndexAnchor && (indexesPlace || isResource || isContainer))) continue;
 
@@ -1542,6 +1549,13 @@ export function createMinecraftSpatialMemory(
       if (!cell.observed ||
           cell.evidence.observation.observedAt !== obs.observedAt ||
           cell.evidence.observation.state.name !== obs.state.name) continue;
+
+      if (tracksResource || (isResource && mayIndexAnchor)) {
+        resourceBatch.push({
+          dim: obs.dim, pos: obs.pos, rawName, isResource, mayIndexAnchor,
+          observedAt: obs.observedAt, source: provenance,
+        });
+      }
 
       const placeId = isPlaceFixture ? `place:${cellKey}` : `station:${cellKey}`;
       try {
@@ -1594,35 +1608,6 @@ export function createMinecraftSpatialMemory(
         // Semantic indexing must never break voxel ingestion.
       }
 
-      if (isResource && mayIndexAnchor) {
-        const resourceId = existingResourceId ?? `resource:${cellKey}`;
-        try {
-          active.facts.upsertResource({
-            id: resourceId,
-            worldId: resolved.backendWorldId,
-            dim: obs.dim,
-            label: rawName,
-            sourceCell: { ...obs.pos },
-            observedAt: obs.observedAt,
-            source: provenance,
-            revoked: false,
-          });
-          trackedResourceCells.set(cellKey, resourceId);
-        } catch {
-          // Semantic indexing must never break voxel ingestion.
-        }
-      } else if (!isResource && existingResourceId !== undefined) {
-        try {
-          active.facts.revokeResource(existingResourceId, {
-            observedAt: obs.observedAt,
-            source: provenance,
-          });
-        } catch {
-          // Ignore already-revoked records.
-        }
-        trackedResourceCells.delete(cellKey);
-      }
-
       if (isContainer && mayIndexAnchor) {
         try {
           writeContainerAnchor(active, {
@@ -1650,6 +1635,11 @@ export function createMinecraftSpatialMemory(
           // Ignore already-gone or mismatched records.
         }
       }
+    }
+    try {
+      resourcePatches.syncBatch(active.facts, resourceBatch);
+    } catch {
+      // Semantic indexing must never break voxel ingestion.
     }
   }
 
@@ -2763,11 +2753,11 @@ export function createMinecraftSpatialMemory(
     const restoredVoxelBaseline = persistence.voxelBaselineCheckpointId !== null;
     const places = readPlaceAnchors(active, dim);
     const containers = [...factPages((after) => active.facts.containers({ dim, after, includeGone: false, limit: 500 }))];
-    const resources = [...factPages((after) => active.facts.resources({ dim, after, includeGone: false, limit: 500 }))];
+    const resources = resourcePatches.projectDimension(dim);
     const hasRestoredFacts =
       places.some((item) => item.stale) ||
       containers.some((item) => item.source.sessionId !== sessionId) ||
-      resources.some((item) => item.source.sessionId !== sessionId);
+      resources.some((item) => item.sessionId !== sessionId);
     return Object.freeze({
       initialized: true,
       dim,
@@ -2942,7 +2932,10 @@ export function createMinecraftSpatialMemory(
         query.center !== undefined && query.center.length >= 3
           ? query.center
           : undefined;
-      const { category: categoryFilter, maxDistance: requestedMaxDistance } = query;
+      const { category: categoryFilter, maxDistance: requestedMaxDistance, minCount: requestedMinCount } = query;
+      const minCount = requestedMinCount !== undefined && Number.isFinite(requestedMinCount) && requestedMinCount > 1
+        ? requestedMinCount
+        : 1;
       const maxDistance =
         center !== undefined && requestedMaxDistance !== undefined &&
         Number.isFinite(requestedMaxDistance) && requestedMaxDistance > 0
@@ -2956,8 +2949,9 @@ export function createMinecraftSpatialMemory(
         const haystack = `${label} ${category} ${originWords}`.toLowerCase();
         return tokens.some((token) => haystack.includes(token));
       };
-      const candidates: Array<{ readonly fact: SpatialAnchorFact; readonly distSq: number }> = [];
-      const addCandidate = (fact: SpatialAnchorFact & { readonly coordinates: readonly [number, number, number] }): void => {
+      const candidates: Array<{ readonly fact: MinecraftSpatialAnchorFact; readonly distSq: number }> = [];
+      const addCandidate = (fact: MinecraftSpatialAnchorFact & { readonly coordinates: readonly [number, number, number] }): void => {
+        if ((fact.observedCount ?? 1) < minCount) return;
         const [x, y, z] = fact.coordinates;
         const distSq = center === undefined
           ? 0
@@ -3012,23 +3006,28 @@ export function createMinecraftSpatialMemory(
         });
       }
       if (matchesCategory("resource")) {
-        for (const resource of factPages((after) => activeSession.facts.resources({
-          dim,
-          after,
-          includeGone: false,
-          limit: 500,
-        }))) {
+        for (const resource of resourcePatches.projectDimension(dim, center)) {
           if (!matchesTokens(resource.label, "resource", "observed")) continue;
-          const { x, y, z } = resource.sourceCell;
-          addCandidate({
+          const fact = {
             id: resource.id,
-            category: "resource",
+            category: "resource" as const,
             label: resource.label,
-            coordinates: Object.freeze([x, y, z]),
+            coordinates: resource.coordinates,
             observedAt: resource.observedAt,
-            stale: resource.source.sessionId !== sessionId,
-            origin: "observed",
-          });
+            stale: resource.sessionId !== sessionId,
+            origin: "observed" as const,
+            ...(resource.note === undefined ? {} : { note: resource.note }),
+          };
+          // L5 0.1.0 rejects enumerable keys outside the frozen anchor contract.
+          for (const key of ["approximateRadius", "observedCount", "patchCount", "span"] as const) {
+            const value = resource[key];
+            if (value === undefined) continue;
+            Object.defineProperty(fact, key, {
+              value,
+              enumerable: SPATIAL_ANCHOR_FACT_KEYS.some((supported: string) => supported === key),
+            });
+          }
+          addCandidate(fact);
         }
       }
       if (config.readFootprints !== undefined && matchesCategory("place") &&
@@ -3090,12 +3089,41 @@ export function createMinecraftSpatialMemory(
         return right.fact.observedAt - left.fact.observedAt;
       });
       const totalMatched = candidates.length;
-      const labelCounts = countAnchorLabels(candidates.map(({ fact }) => fact)).slice(0, 16);
-      return anchorSearchResult(
-        candidates.slice(0, limit).map(({ fact }) => fact),
-        totalMatched,
-        labelCounts,
-      );
+      const anchors = candidates.map(({ fact }) => fact);
+      const allLabelCounts = countAnchorLabels(anchors);
+      const labelCounts = allLabelCounts.slice(0, 32);
+      const groups = new Map<string, {
+        nearest: MinecraftSpatialAnchorFact;
+        second?: MinecraftSpatialAnchorFact;
+        largest: MinecraftSpatialAnchorFact;
+      }>();
+      for (const fact of anchors) {
+        const key = `${fact.category}:${fact.label}`;
+        const group = groups.get(key);
+        if (group === undefined) {
+          groups.set(key, { nearest: fact, largest: fact });
+          continue;
+        }
+        group.second ??= fact;
+        if ((fact.observedCount ?? 1) > (group.largest.observedCount ?? 1)) group.largest = fact;
+      }
+      const first: MinecraftSpatialAnchorFact[] = [];
+      const largest: MinecraftSpatialAnchorFact[] = [];
+      const second: MinecraftSpatialAnchorFact[] = [];
+      const rest: MinecraftSpatialAnchorFact[] = [];
+      const tiers = new Map<MinecraftSpatialAnchorFact, MinecraftSpatialAnchorFact[]>();
+      for (const group of groups.values()) {
+        tiers.set(group.nearest, first);
+        if (group.largest !== group.nearest) tiers.set(group.largest, largest);
+        if (allLabelCounts.length > 1 && group.second !== undefined && !tiers.has(group.second)) {
+          tiers.set(group.second, second);
+        }
+      }
+      for (const fact of anchors) {
+        const tier = tiers.get(fact) ?? rest;
+        tier.push(fact);
+      }
+      return anchorSearchResult([...first, ...largest, ...second, ...rest].slice(0, limit), totalMatched, labelCounts);
     },
   };
   visionSeams.set(memory, {

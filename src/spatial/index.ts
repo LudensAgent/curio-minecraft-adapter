@@ -10,6 +10,7 @@ export {
   createMinecraftSpatialMemory,
   type CreateMinecraftSpatialMemoryOptions,
   type MinecraftSpatialActionIngestOptions,
+  type MinecraftSpatialAnchorFact,
   type MinecraftSpatialMemory,
 } from "./memory.ts";
 export type {

@@ -38,28 +38,28 @@ test("spatial memory searches and revokes anchors beyond the first fact page", a
   t.after(dispose);
   await memory.initialize();
 
-  const logs = Array.from({ length: 501 }, (_, i) =>
-    blockObservation({ x: -1 - (i % 16), y: 64, z: -1 - Math.floor(i / 16) }, "oak_log")
+  const diamonds = Array.from({ length: 501 }, (_, i) =>
+    blockObservation({ x: -1 - (i % 16), y: 64, z: -1 - Math.floor(i / 16) }, "diamond_block")
   );
-  const portal = Array.from({ length: 12 }, (_, i) =>
-    blockObservation({ x: 194, y: 63 + (i % 4), z: -542 + Math.floor(i / 4) }, "obsidian")
+  const debris = Array.from({ length: 12 }, (_, i) =>
+    blockObservation({ x: 194, y: 63 + (i % 4), z: -542 + Math.floor(i / 4) }, "ancient_debris")
   );
-  const chests = logs.map(({ subject }) => {
+  const chests = diamonds.map(({ subject }) => {
     assert.equal(subject.kind, "block");
     return blockObservation({ ...subject.position, y: 65 }, "chest");
   });
   const barrel = blockObservation({ x: 194, y: 64, z: -538 }, "barrel");
-  assert.equal((await memory.ingestSnapshot(snapshotOf([...logs, ...portal, ...chests, barrel]))).accepted, 1015);
+  assert.equal((await memory.ingestSnapshot(snapshotOf([...diamonds, ...debris, ...chests, barrel]))).accepted, 1015);
 
   const context = contextFor(memory);
-  const lookup = { scope: context.spatialScope, query: "obsidian", limit: 6 };
+  const lookup = { scope: context.spatialScope, query: "ancient_debris", limit: 6 };
   const result = await memory.searchAnchors(lookup, context);
   const { anchors, truncated, totalMatched, labelCounts } = result;
   assert.equal(anchors.length, 6);
-  assert.ok(anchors.every(({ category, label }) => category === "resource" && label === "obsidian"));
+  assert.ok(anchors.every(({ category, label }) => category === "resource" && label === "ancient_debris"));
   assert.equal(truncated, true);
   assert.equal(totalMatched, 12);
-  assert.deepEqual(labelCounts, [{ category: "resource", label: "obsidian", count: 12 }]);
+  assert.deepEqual(labelCounts, [{ category: "resource", label: "ancient_debris", count: 12 }]);
   assert.ok(Object.isFrozen(result) && Object.isFrozen(labelCounts) && Object.isFrozen(labelCounts?.[0]));
 
   const barrelSearch = await memory.searchAnchors({ scope: context.spatialScope, query: "barrel" }, context);

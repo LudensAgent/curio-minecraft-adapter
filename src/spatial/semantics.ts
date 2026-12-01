@@ -40,75 +40,48 @@ export const CONTAINER_BLOCKS: ReadonlySet<string> = new Set([
   "ender_chest",
 ]);
 
-const RESOURCE_ANCHOR_BLOCKS: ReadonlySet<string> = new Set([
-  "ancient_debris",
-  "obsidian",
-  // Plants and crops.
-  "sugar_cane",
-  "cactus",
-  "bamboo",
-  "bamboo_block",
-  "kelp",
-  "kelp_plant",
-  "sweet_berry_bush",
-  "nether_wart",
-  "cocoa",
-  "pumpkin",
-  "carved_pumpkin",
-  "melon",
-  "hay_block",
-  "wheat",
-  "carrots",
-  "potatoes",
-  "beetroots",
-  "chorus_plant",
-  "chorus_flower",
-  // Natural deposits and structure blocks.
-  "clay",
-  "glowstone",
-  "shroomlight",
-  "soul_sand",
-  "soul_soil",
-  "magma_block",
-  "crying_obsidian",
-  "gilded_blackstone",
-  "nether_bricks",
-  "red_nether_bricks",
-  "cracked_nether_bricks",
-  "chiseled_nether_bricks",
-  "nether_brick_fence",
-  "nether_brick_stairs",
-  "spawner",
-  "amethyst_cluster",
-  "budding_amethyst",
-  "pointed_dripstone",
-  "dripstone_block",
-  "sponge",
-  "wet_sponge",
-  "moss_block",
-  "prismarine",
-  "prismarine_bricks",
-  "dark_prismarine",
-  "sea_lantern",
-  "end_stone_bricks",
-  "purpur_block",
-  // Mineral and storage blocks.
-  "gold_block",
-  "iron_block",
-  "diamond_block",
-  "emerald_block",
-  "lapis_block",
-  "redstone_block",
-  "coal_block",
-  "raw_iron_block",
-  "raw_gold_block",
-  "raw_copper_block",
-  "bone_block",
+export type ResourceMergeRadius = 0 | 6 | 16;
+
+const EXACT_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
+  "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
+  "ancient_debris", "spawner",
+  "coal_block", "iron_block", "copper_block", "gold_block", "redstone_block",
+  "lapis_block", "diamond_block", "emerald_block", "netherite_block",
+  "raw_iron_block", "raw_copper_block", "raw_gold_block",
 ]);
 
+const BULK_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
+  "crimson_stem", "warped_stem", "stripped_crimson_stem", "stripped_warped_stem",
+  "bamboo", "sugar_cane", "cactus", "kelp", "kelp_plant", "sweet_berry_bush",
+  "wheat", "carrots", "potatoes", "beetroots", "melon", "pumpkin", "nether_wart",
+  "soul_sand", "soul_soil", "nether_bricks", "red_nether_bricks", "cracked_nether_bricks",
+  "chiseled_nether_bricks", "nether_brick_fence", "nether_brick_stairs",
+  "nether_brick_slab", "nether_brick_wall",
+]);
+
+const RESOURCE_DEPOSIT_BLOCKS: ReadonlySet<string> = new Set([
+  "obsidian", "crying_obsidian", "glowstone", "magma_block", "clay", "gravel",
+  "amethyst_cluster", "budding_amethyst", "amethyst_block", "quartz_block", "pointed_dripstone",
+  "bamboo_block", "cocoa", "carved_pumpkin", "hay_block", "chorus_plant", "chorus_flower",
+  "shroomlight", "gilded_blackstone", "dripstone_block", "sponge", "wet_sponge", "moss_block",
+  "prismarine", "prismarine_bricks", "dark_prismarine", "sea_lantern", "end_stone_bricks",
+  "purpur_block", "bone_block",
+]);
+
+function isBulkResourceBlock(name: string): boolean {
+  return name.endsWith("_log") || name.endsWith("_wood") || name.endsWith("_hyphae") ||
+    BULK_RESOURCE_BLOCKS.has(name);
+}
+
 export function isResourceAnchorBlock(name: string): boolean {
-  return name.endsWith("_ore") || name.endsWith("_log") || name.endsWith("_stem") ||
-    RESOURCE_ANCHOR_BLOCKS.has(name);
+  return EXACT_RESOURCE_BLOCKS.has(name) || name.endsWith("_ore") ||
+    isBulkResourceBlock(name) || RESOURCE_DEPOSIT_BLOCKS.has(name);
+}
+
+export function resourceMergeRadius(rawName: string): ResourceMergeRadius {
+  const name = rawName.toLowerCase().replace(/^minecraft:/, "");
+  if (EXACT_RESOURCE_BLOCKS.has(name)) return 0;
+  return isBulkResourceBlock(name) ? 16 : 6;
 }
 
 export function isContainerAnchorBlock(name: string): boolean {
