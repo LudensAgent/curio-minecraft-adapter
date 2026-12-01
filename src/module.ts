@@ -616,7 +616,7 @@ function formatSoundObservation(
   return `${sound.label} (${qualifiers.join(", ")}), ${direction}, ${distanceLabel}${verticalLabel}, ${formatEvidenceAge(sound.ageMs)} ago, x${sound.count}`;
 }
 
-const DEFAULT_SPATIAL_MAX_RESIDENT_BYTES = 128 * 1024 * 1024;
+const DEFAULT_SPATIAL_MAX_RESIDENT_BYTES = 512 * 1024 * 1024;
 
 function resolveVisibilityModuleOptions(
   input: MinecraftVisibilityModuleOptions | undefined

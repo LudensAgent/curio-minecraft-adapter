@@ -643,20 +643,62 @@ export function createMinecraftSpatialMemory(
       ...(activeManager === null
         ? {}
         : {
-            prepareBatch: (batch, signal) =>
-              serializePersistence(async () => {
-                if (
-                  lifecycle !== "open" ||
-                  session !== activeSession ||
-                  manager !== activeManager
-                ) {
-                  throw new DomainProviderError(
-                    "provider_unavailable",
-                    "spatial memory is not initialized"
-                  );
-                }
-                return activeManager.prepare(batch);
-              }, signal),
+            prepareBatch: async (batch, signal) => {
+              const runPrepare = () =>
+                serializePersistence(async () => {
+                  if (
+                    lifecycle !== "open" ||
+                    session !== activeSession ||
+                    manager !== activeManager
+                  ) {
+                    throw new DomainProviderError(
+                      "provider_unavailable",
+                      "spatial memory is not initialized"
+                    );
+                  }
+                  return activeManager.prepare(batch);
+                }, signal);
+
+              const prepared = await runPrepare();
+              const retryableCapacity =
+                prepared.status === "failed" &&
+                prepared.capacity !== null &&
+                (prepared.capacity.kind === "no_eligible_candidates" ||
+                  prepared.capacity.kind === "byte_capacity" ||
+                  prepared.capacity.kind === "count_capacity" ||
+                  prepared.capacity.kind === "unload_budget_exhausted");
+              if (!retryableCapacity) {
+                return prepared;
+              }
+              if (prepared.lease.token.length > 0) {
+                releasePinTokensSafely(activeSession, [prepared.lease.token]);
+              }
+              signal?.throwIfAborted();
+              if (activeSession.voxel.hasPendingChanges()) {
+                await safeCheckpointForEviction();
+              }
+              signal?.throwIfAborted();
+              if (
+                lifecycle !== "open" ||
+                session !== activeSession ||
+                manager !== activeManager
+              ) {
+                throw new DomainProviderError(
+                  "provider_unavailable",
+                  "spatial memory is not initialized"
+                );
+              }
+              const limits = activeSession.residencyLimits;
+              await freeWithResidentPins(
+                activeSession,
+                activeManager,
+                batch,
+                Math.floor(limits.maxResidentBytes * PRESSURE_TARGET_RATIO),
+                Math.floor(limits.maxResidentSections * PRESSURE_TARGET_RATIO)
+              );
+              signal?.throwIfAborted();
+              return runPrepare();
+            },
           }),
       releasePins: (tokens) => {
         session?.releasePins(tokens);

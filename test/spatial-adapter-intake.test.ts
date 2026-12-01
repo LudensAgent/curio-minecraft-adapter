@@ -453,3 +453,79 @@ test("ingestSnapshot automatically checkpoints and evicts cold LRU sections unde
     await harness.dispose();
   }
 });
+
+test("prepareRouteSections checkpoints and evicts dirty resident sections instead of failing under tight residency caps", async () => {
+  const transport = createTransport();
+  let clock = NOW;
+  const adapter = createAdapter(transport, {
+    now: () => clock,
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    closeTimeoutMs: 50,
+  });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  let currentX = 8.5;
+  Object.assign(bot, {
+    entity: {
+      get position() {
+        return { x: currentX, y: 70, z: 8.5 };
+      },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+      height: 1.8,
+    },
+    health: 20,
+    food: 20,
+    foodSaturation: 5,
+    oxygenLevel: 20,
+    isAlive: true,
+    inventory: { slots: Array.from({ length: 46 }, () => null) },
+    entities: {},
+    blockAt: (position: { x: number; y: number; z: number }) =>
+      position.y <= 69
+        ? block("stone", position.x, position.y, position.z)
+        : block("air", position.x, position.y, position.z),
+    blockAtCursor: () => null,
+    entityAtCursor: () => null,
+  });
+
+  const initial = adapter.captureSnapshot();
+  const harness = await createSpatialHarness({
+    sourceEpoch: initial.sourceEpoch,
+    sessionId: "prepare-eviction-session",
+    residency: {
+      maxResidentBytes: 512 * 1024,
+      maxResidentSections: 4,
+    },
+  });
+  try {
+    await harness.memory.initialize();
+    for (let step = 0; step < 6; step += 1) {
+      currentX = step * 32 + 8.5;
+      clock += 1_000;
+      const snap = adapter.captureSnapshot({ navigationSampleRadius: 2 });
+      const report = await harness.memory.ingestSnapshot(snap);
+      assert.equal(report.ok, true, `step ${step} rejected`);
+    }
+
+    const prepared = await harness.memory.prepareRouteSections([
+      { dim: "overworld", cx: 0, cz: 0, sy: 4 },
+    ]);
+    assert.equal(
+      prepared.failed,
+      false,
+      `expected prepareRouteSections to recover via eviction, got ${JSON.stringify(prepared)}`
+    );
+    assert.equal(prepared.prepared + prepared.alreadyResident, 1, JSON.stringify(prepared));
+  } finally {
+    try {
+      await adapter.shutdown();
+    } catch {
+      // ignore
+    }
+    await harness.dispose();
+  }
+});
