@@ -2657,7 +2657,7 @@ export async function searchRouteCandidate(
         ? `route enters lava hazard at (${cell.x},${cell.y},${cell.z})`
         : rejectedFluid.kind === "hazard"
           ? `route enters ${rejectedFluid.block} hazard at (${cell.x},${cell.y},${cell.z})`
-          : `route enters water at (${cell.x},${cell.y},${cell.z}) (land movement requires dry footing — use move.swim or seal/bridge water)`;
+          : `route enters water at (${cell.x},${cell.y},${cell.z}) (land movement requires dry footing — water can be crossed with move.swim, by boat via item.use + vehicle.mount/vehicle.drive, or by sealing/bridging)`;
     if (gatedStatus === "NO_PATH_IN_MEMORY") {
       gatedReason = detail;
     }

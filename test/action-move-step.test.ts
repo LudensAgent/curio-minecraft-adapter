@@ -116,6 +116,10 @@ test("move_step airborne settling handles knockback landing and rejects liquid o
 
       assert.equal(result.status, entry.expectStatus);
       assert.equal(result.stopReason, entry.expectStopReason);
+      if (entry.inWater) {
+        assert.match(result.summary, /move\.swim/);
+        assert.match(result.summary, /item\.use \+ vehicle\.mount\/vehicle\.drive/);
+      }
       await adapter.shutdown();
     });
   }

@@ -174,3 +174,21 @@ test("verifyRouteTransition blocks jumps sweeping through body-height hazards an
     }
   }
 });
+
+test("water-blocked corridor reports swimming and boat crossing options", async (t) => {
+  const route = await search(
+    t,
+    (x, y, z) =>
+      z !== 0 || x < 0 || x > 4
+        ? "stone"
+        : x === 2 && y === 64
+          ? "water"
+          : flat(y),
+    { x: 4.5, y: 64, z: 0.5 },
+    ["walk"]
+  );
+  assert.equal(route.status, "NO_PATH_IN_MEMORY", route.reason);
+  assert.match(route.reason ?? "", /route enters water at \(2,64,0\)/);
+  assert.match(route.reason ?? "", /move\.swim/);
+  assert.match(route.reason ?? "", /item\.use \+ vehicle\.mount\/vehicle\.drive/);
+});
