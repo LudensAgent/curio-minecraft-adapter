@@ -9,6 +9,7 @@
 import { createRequire } from "node:module";
 import { Vec3 } from "vec3";
 
+import { FLUID_BLOCKS as OBSERVE_FLUID_BLOCKS, WATER_BLOCKS } from "../capabilities/observe.ts";
 import {
   isSupportedMerchantEntityName,
   observeEntityInteractionOffers,
@@ -43,6 +44,7 @@ import {
   type MinecraftActionAbortCause,
   type MinecraftActionExecution,
   type MinecraftActionOutcome,
+  type MinecraftControlLease,
 } from "./execution.ts";
 import { observeEntityInteractionLeash } from "./leash.ts";
 import {
@@ -824,9 +826,7 @@ async function settleGroundedStart(
     y: Math.floor(initialStart.y),
     z: Math.floor(initialStart.z),
   });
-  const inLiquid =
-    feetCell.status === "observed" &&
-    (blockNameOf(feetCell.block) === "water" || blockNameOf(feetCell.block) === "lava");
+  const inLiquid = feetCell.status === "observed" && isFluidBlock(feetCell.block);
   if (inLiquid || Math.abs(vy) <= 0.01) {
     return { onGround: false, start: initialStart };
   }
@@ -1595,7 +1595,7 @@ const MAX_FENCE_DISMOUNT_HEIGHT = 1.5 + FEET_CELL_SURFACE_TOLERANCE;
  */
 const JUMP_APEX_SETTLE_MARGIN = 0.4;
 const VANILLA_JUMP_RISE = 1.252;
-const MOVEMENT_FLUIDS = new Set(["water", "lava", "bubble_column"]);
+const MOVEMENT_FLUIDS = OBSERVE_FLUID_BLOCKS;
 const MOVEMENT_PORTALS = new Set(["nether_portal", "end_portal", "end_gateway"]);
 const PARTIAL_MOVEMENT_BLOCK = /^(farmland|dirt_path|chest|trapped_chest|soul_sand|.+_(carpet|slab|stairs|door|trapdoor|fence_gate|bed|fence|wall))$/;
 
@@ -1606,6 +1606,26 @@ type MovementBlockFactory = {
 const CUBE_SHAPE: readonly MovementShape[] = [[0, 0, 0, 1, 1, 1]];
 const require = createRequire(import.meta.url);
 let movementBlockFactory: MovementBlockFactory | undefined;
+
+function isWaterlogged(block: unknown): boolean {
+  const waterlogged = blockPropertiesOf(block)?.waterlogged;
+  return waterlogged === true || waterlogged === "true";
+}
+
+function isFluidBlock(block: unknown): boolean {
+  const name = blockNameOf(block);
+  return (name !== null && MOVEMENT_FLUIDS.has(name)) || isWaterlogged(block);
+}
+
+function isWaterBlock(block: unknown): boolean {
+  const name = blockNameOf(block);
+  return (name !== null && (WATER_BLOCKS.has(name) || name === "flowing_water")) || isWaterlogged(block);
+}
+
+function isWaterAt(bot: MinecraftActionBotView, cell: MinecraftBlockPosition): boolean {
+  const read = readBlock(bot, cell);
+  return read.status === "observed" && isWaterBlock(read.block);
+}
 
 function movementShapes(block: unknown, name: string): readonly MovementShape[] {
   if (!isRecord(block) || AIR_BLOCKS.has(name) || MOVEMENT_FLUIDS.has(name) || MOVEMENT_PORTALS.has(name)) return [];
@@ -1953,7 +1973,7 @@ function stepTerrain(
     const read = readBlock(bot, { ...landingCell, y });
     if (read.status !== "observed") return result("terrain_unknown");
     const name = blockNameOf(read.block);
-    if (name === null || MOVEMENT_FLUIDS.has(name)) return result("edge");
+    if (name === null || isFluidBlock(read.block)) return result("edge");
   }
   const landingObstruction = movementObstruction(bot, landing, landing, extendedDismount ? undefined : stance.y);
   return result(landingObstruction === null ? null : "edge");
@@ -2484,7 +2504,7 @@ function walkSafetyProblem(
       const cellRead = readBlock(bot, movementCell(landing));
       if (cellRead.status !== "observed") return false;
       const cellName = blockNameOf(cellRead.block);
-      if (cellName === null || MOVEMENT_FLUIDS.has(cellName) || HAZARD_BLOCKS.has(cellName)) {
+      if (cellName === null || isFluidBlock(cellRead.block) || HAZARD_BLOCKS.has(cellName)) {
         return false;
       }
       return movementObstruction(bot, landing, landing, stance.y) === null;
@@ -2691,11 +2711,9 @@ export async function executeWalkWaypoints(
 
   const preflightProblem = preflight.problem;
   if (preflightProblem !== null) {
-    const feet = movementCell(start);
-    const feetBlock = blockNameAt(bot, feet);
     const inWater =
       (isRecord(bot.entity) && bot.entity.isInWater === true) ||
-      feetBlock === "water";
+      isWaterAt(bot, movementCell(start));
     const waterNote = inWater
       ? '; body is in water (land movement requires dry footing — use move.swim with mode "surface", "water_point", or "dry_shore", or cross by boat via item.use + vehicle.mount/vehicle.drive)'
       : "";
@@ -3117,7 +3135,7 @@ export async function executeWalkWaypoints(
         nextTarget.y < target.y - FEET_CELL_SURFACE_TOLERANCE;
       const inWaterNow =
         (isRecord(bot.entity) && bot.entity.isInWater === true) ||
-        blockNameAt(bot, movementCell(current)) === "water";
+        isWaterAt(bot, movementCell(current));
       const onStepUpSegment =
         allowStepUp &&
         (target.y > segmentStart.y + AUTO_STEP_HEIGHT || target.y > current.y + AUTO_STEP_HEIGHT);
@@ -3569,12 +3587,7 @@ function waterStopHint(
   position: { readonly x: number; readonly y: number; readonly z: number } | null
 ): string {
   const inWaterEntity = isRecord(bot.entity) && bot.entity.isInWater === true;
-  let inWaterFeet = false;
-  if (!inWaterEntity && position !== null) {
-    const feetRead = readBlock(bot, feetPositionOf(position));
-    inWaterFeet = feetRead.status === "observed" && blockNameOf(feetRead.block) === "water";
-  }
-  return inWaterEntity || inWaterFeet
+  return inWaterEntity || (position !== null && isWaterAt(bot, feetPositionOf(position)))
     ? "; body is in water (land movement requires dry footing — use move.swim, cross by boat via item.use + vehicle.mount/vehicle.drive, or place a solid block to block/bridge water)"
     : "";
 }
@@ -4926,157 +4939,218 @@ export async function executePlaceCell(
   }
   const beforeItems = prepared.resourceBefore;
 
-  let sneakLease;
-  if (edgeToFace) {
-    const { x: dx, z: dz } = faceVector;
-    const readStance = (minY: number) => {
-      execution.checkContext();
-      ensureNotAborted(execution);
-      const feet = selfPosition(bot);
-      const eye = selfEyePosition(bot);
-      if (feet === null || eye === null) return { safe: false as const, ready: false, detail: "unreadable feet or eye" };
-      const x = feet.x - (support.x + 0.5);
-      const z = feet.z - (support.z + 0.5);
-      const overhang = x * dx + z * dz - 0.5;
-      const lateral = Math.abs(x * dz - z * dx);
-      const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
-      const visibility = ledgeVisibility(eye, support, face);
-      const occluder = !visibility.visible && visibility.reason === "occluded" ? visibility.occluder : null;
-      return {
-        safe: grounded && feet.y >= minY && lateral <= 0.35 && overhang <= 0.28 && occluder === null,
-        ready: overhang >= ledgeClearance && visibility.visible,
-        overhang,
-        detail: `feet=(${feet.x.toFixed(2)},${feet.y.toFixed(2)},${feet.z.toFixed(2)}), grounded=${grounded}, overhang=${overhang.toFixed(2)}, lateral=${lateral.toFixed(2)}` +
-          (occluder === null ? "" : `, blocked by ${occluder.name} at (${cellKey(occluder)})`),
-      };
-    };
-    const floorTop = support.y + 1;
-    execution.checkContext();
-    ensureNotAborted(execution);
-    sneakLease = execution.acquireControls(["sneak"]);
-    let stance;
+  let sneakLease: MinecraftControlLease | null = null;
+  const { x: dx, z: dz } = faceVector;
+  const approachYaw = Math.atan2(-dx, -dz);
+  const overhangFromSupport = (feet: Point3D) =>
+    (feet.x - (support.x + 0.5)) * dx + (feet.z - (support.z + 0.5)) * dz - 0.5;
+
+  async function releaseSneakSafely(retreatFromUnplacedRim: boolean): Promise<void> {
+    if (sneakLease === null) return;
     try {
-      await raceWithSignal(
-        () => execution.runSdk(() => Promise.resolve(bot.look?.(Math.atan2(-dx, -dz), 0, true))),
-        execution.signal
-      );
-      stance = readStance(floorTop - 0.1);
-      if (stance.safe && !stance.ready) {
-        const extraApproachMs = stance.overhang < -0.52
-          ? Math.min(750, Math.ceil((-0.5 - stance.overhang) * 1500))
-          : 0;
-        sneakLease = execution.acquireControls(["forward"], sneakLease);
-        const until = performance.now() + 900 + extraApproachMs;
-        do {
-          await execution.sleep(20);
-          stance = readStance(floorTop - 0.1);
-        } while (stance.safe && !stance.ready && performance.now() < until);
+      if (sneakLease.keys.includes("forward")) {
         execution.runSdk(() => bot.setControlState?.("forward", false));
       }
-      if (stance.safe && stance.ready) {
-        await execution.sleep(40);
-        stance = readStance(floorTop - 0.05);
+      if (interrupted !== null || execution.signal.aborted) return;
+      execution.checkContext();
+
+      if (edgeToFace && retreatFromUnplacedRim) {
+        const canRetreat = (minOverhang: number) => {
+          const feet = selfPosition(bot);
+          return feet !== null && isRecord(bot.entity) && bot.entity.onGround === true &&
+            overhangFromSupport(feet) > minOverhang &&
+            walkSafetyProblem(bot, feet, -dx, -dz, 0.35, false) === null;
+        };
+        if (canRetreat(-0.08)) {
+          // The placement SDK can turn toward the support face. Restore the
+          // approach heading so pressing back moves onto the checked floor.
+          await raceWithSignal(
+            () => execution.runSdk(() => Promise.resolve(bot.look?.(approachYaw, 0, true))),
+            execution.signal
+          );
+          execution.checkContext();
+          ensureNotAborted(execution);
+          if (canRetreat(-0.08)) {
+            sneakLease = execution.acquireControls(["back"], sneakLease);
+            const retreatUntil = performance.now() + 240;
+            while (performance.now() < retreatUntil && canRetreat(-0.12)) {
+              await execution.sleep(Math.min(20, retreatUntil - performance.now()));
+              execution.checkContext();
+            }
+            execution.runSdk(() => bot.setControlState?.("back", false));
+          }
+        }
       }
-    } catch (error) {
-      ensureNotAborted(execution);
-      throw error;
-    }
-    if (!stance.safe || !stance.ready) {
-      return {
-        status: "failed", stopReason: "support_face_not_visible", sdkOutcome: "returned",
-        observedOutcome: "not_observed", effectsKnown: true, attribution: "not_observed",
-        expectedEffects, observedEffects: [observedBefore],
-        evidenceRefs: [`readback:${execution.actionId}:ledge_stance`],
-        summary: `place_cell stopped before placing at (${cellKey(position)}): no safe view of the ${face} face of (${cellKey(support)}) within the ledge bound (${stance.detail})`,
-      };
-    }
-  }
 
-  const preparationOutcome = prepared.preparedWrite || edgeToFace ? "returned" : "not_invoked";
-  const targetNow = readBlock(bot, position);
-  const targetNowName = targetNow.status === "observed" ? blockNameOf(targetNow.block) : null;
-  if (targetNowName !== targetBeforeName) {
-    const readbackKnown = targetNow.status === "observed";
-    return Object.freeze({
-      status: "failed",
-      sdkOutcome: preparationOutcome,
-      observedOutcome: readbackKnown ? "not_observed" : "unknown",
-      stopReason: readbackKnown ? "stale_target" : "target_unreadable",
-      expectedEffects,
-      observedEffects: Object.freeze([observedBefore]),
-      effectsKnown: readbackKnown,
-      attribution: readbackKnown ? "not_observed" : "unknown",
-      diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
-      evidenceRefs: Object.freeze([`readback:${execution.actionId}:target_before_place`]),
-      summary: "place_cell did not place: the target changed after the precheck",
-    });
-  }
-  const supportNow = readBlock(bot, support);
-  if (supportNow.status !== "observed" || !isSolid(supportNow.block)) {
-    return Object.freeze({
-      status: "failed",
-      sdkOutcome: preparationOutcome,
-      observedOutcome: "unknown",
-      stopReason: supportNow.status === "observed" ? "stale_support" : "support_unreadable",
-      expectedEffects,
-      observedEffects: Object.freeze([observedBefore]),
-      effectsKnown: supportNow.status === "observed",
-      attribution: "unknown",
-      diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
-      evidenceRefs: Object.freeze([`readback:${execution.actionId}:support_before_place`]),
-      summary: "place_cell did not place: the support changed after the precheck",
-    });
-  }
-
-  sneakLease ??= request.sneak === true ? execution.acquireControls(["sneak"]) : null;
-  try {
-    execution.checkContext();
-    await raceWithSignal(
-      () =>
-        execution.runSdk(() => {
-          placeInvokedAt = execution.now();
-          return Promise.resolve(
-            bot.placeBlock?.(
-              supportNow.block,
-              new Vec3(faceVector.x, faceVector.y, faceVector.z)
-            )
-          );
-        }),
-      execution.signal
-    );
-  } catch (error) {
-    if (error instanceof MinecraftActionInterruption) {
-      interrupted = interruptionCause(execution);
-    } else {
-      sdkError = error;
-    }
-  } finally {
-    sneakLease?.release();
-  }
-
-  let afterRead = readBlock(bot, position);
-  if (interrupted === null && sdkError === null) {
-    try {
-      await waitForCondition(
-        execution,
-        () => {
-          afterRead = readBlock(bot, position);
-          return (
-            afterRead.status === "observed" &&
-            blockNameOf(afterRead.block) !== targetBeforeName
-          );
-        },
-        700
-      );
+      const settleUntil = performance.now() + 120;
+      while (performance.now() < settleUntil && (selfHorizontalSpeed(bot) ?? 0) > 0.03) {
+        await execution.sleep(Math.min(20, settleUntil - performance.now()));
+        execution.checkContext();
+      }
     } catch (error) {
       if (!(error instanceof MinecraftActionInterruption)) throw error;
       interrupted ??= interruptionCause(execution);
+    } finally {
+      sneakLease.release();
+      sneakLease = null;
     }
   }
 
+  let afterRead;
+  let afterName: string | null = null;
+  let changed = false;
+  let supportName;
+  try {
+    if (edgeToFace) {
+      const readStance = (minY: number) => {
+        execution.checkContext();
+        ensureNotAborted(execution);
+        const feet = selfPosition(bot);
+        const eye = selfEyePosition(bot);
+        if (feet === null || eye === null) return { safe: false as const, ready: false, detail: "unreadable feet or eye" };
+        const x = feet.x - (support.x + 0.5);
+        const z = feet.z - (support.z + 0.5);
+        const overhang = overhangFromSupport(feet);
+        const lateral = Math.abs(x * dz - z * dx);
+        const grounded = isRecord(bot.entity) && bot.entity.onGround === true;
+        const visibility = ledgeVisibility(eye, support, face);
+        const occluder = !visibility.visible && visibility.reason === "occluded" ? visibility.occluder : null;
+        return {
+          safe: grounded && feet.y >= minY && lateral <= 0.35 && overhang <= 0.28 && occluder === null,
+          ready: overhang >= ledgeClearance && visibility.visible,
+          overhang,
+          detail: `feet=(${feet.x.toFixed(2)},${feet.y.toFixed(2)},${feet.z.toFixed(2)}), grounded=${grounded}, overhang=${overhang.toFixed(2)}, lateral=${lateral.toFixed(2)}` +
+            (occluder === null ? "" : `, blocked by ${occluder.name} at (${cellKey(occluder)})`),
+        };
+      };
+      const floorTop = support.y + 1;
+      execution.checkContext();
+      ensureNotAborted(execution);
+      sneakLease = execution.acquireControls(["sneak"]);
+      let stance;
+      try {
+        await raceWithSignal(
+          () => execution.runSdk(() => Promise.resolve(bot.look?.(approachYaw, 0, true))),
+          execution.signal
+        );
+        stance = readStance(floorTop - 0.1);
+        if (stance.safe && !stance.ready) {
+          const extraApproachMs = stance.overhang < -0.52
+            ? Math.min(750, Math.ceil((-0.5 - stance.overhang) * 1500))
+            : 0;
+          sneakLease = execution.acquireControls(["forward"], sneakLease);
+          const until = performance.now() + 900 + extraApproachMs;
+          do {
+            await execution.sleep(20);
+            stance = readStance(floorTop - 0.1);
+          } while (stance.safe && !stance.ready && performance.now() < until);
+          execution.runSdk(() => bot.setControlState?.("forward", false));
+        }
+        if (stance.safe && stance.ready) {
+          await execution.sleep(40);
+          stance = readStance(floorTop - 0.05);
+        }
+      } catch (error) {
+        ensureNotAborted(execution);
+        throw error;
+      }
+      if (!stance.safe || !stance.ready) {
+        return {
+          status: "failed", stopReason: "support_face_not_visible", sdkOutcome: "returned",
+          observedOutcome: "not_observed", effectsKnown: true, attribution: "not_observed",
+          expectedEffects, observedEffects: [observedBefore],
+          evidenceRefs: [`readback:${execution.actionId}:ledge_stance`],
+          summary: `place_cell stopped before placing at (${cellKey(position)}): no safe view of the ${face} face of (${cellKey(support)}) within the ledge bound (${stance.detail})`,
+        };
+      }
+    }
+
+    const preparationOutcome = prepared.preparedWrite || edgeToFace ? "returned" : "not_invoked";
+    const targetNow = readBlock(bot, position);
+    const targetNowName = targetNow.status === "observed" ? blockNameOf(targetNow.block) : null;
+    if (targetNowName !== targetBeforeName) {
+      const readbackKnown = targetNow.status === "observed";
+      return Object.freeze({
+        status: "failed",
+        sdkOutcome: preparationOutcome,
+        observedOutcome: readbackKnown ? "not_observed" : "unknown",
+        stopReason: readbackKnown ? "stale_target" : "target_unreadable",
+        expectedEffects,
+        observedEffects: Object.freeze([observedBefore]),
+        effectsKnown: readbackKnown,
+        attribution: readbackKnown ? "not_observed" : "unknown",
+        diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
+        evidenceRefs: Object.freeze([`readback:${execution.actionId}:target_before_place`]),
+        summary: "place_cell did not place: the target changed after the precheck",
+      });
+    }
+    const supportNow = readBlock(bot, support);
+    if (supportNow.status !== "observed" || !isSolid(supportNow.block)) {
+      return Object.freeze({
+        status: "failed",
+        sdkOutcome: preparationOutcome,
+        observedOutcome: "unknown",
+        stopReason: supportNow.status === "observed" ? "stale_support" : "support_unreadable",
+        expectedEffects,
+        observedEffects: Object.freeze([observedBefore]),
+        effectsKnown: supportNow.status === "observed",
+        attribution: "unknown",
+        diagnostics: alternateSupportNote === null ? undefined : [alternateSupportNote],
+        evidenceRefs: Object.freeze([`readback:${execution.actionId}:support_before_place`]),
+        summary: "place_cell did not place: the support changed after the precheck",
+      });
+    }
+
+    supportName = blockNameOf(supportNow.block);
+    sneakLease ??= request.sneak === true ? execution.acquireControls(["sneak"]) : null;
+    try {
+      execution.checkContext();
+      await raceWithSignal(
+        () =>
+          execution.runSdk(() => {
+            placeInvokedAt = execution.now();
+            return Promise.resolve(
+              bot.placeBlock?.(
+                supportNow.block,
+                new Vec3(faceVector.x, faceVector.y, faceVector.z)
+              )
+            );
+          }),
+        execution.signal
+      );
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) {
+        interrupted = interruptionCause(execution);
+      } else {
+        sdkError = error;
+      }
+    }
+
+    afterRead = readBlock(bot, position);
+    if (interrupted === null && sdkError === null) {
+      try {
+        await waitForCondition(
+          execution,
+          () => {
+            afterRead = readBlock(bot, position);
+            const name = afterRead.status === "observed" ? blockNameOf(afterRead.block) : null;
+            return name !== null && name !== targetBeforeName;
+          },
+          700
+        );
+      } catch (error) {
+        if (!(error instanceof MinecraftActionInterruption)) throw error;
+        interrupted ??= interruptionCause(execution);
+      }
+    }
+
+    afterName = afterRead.status === "observed" ? blockNameOf(afterRead.block) : null;
+    changed = afterName !== null && afterName !== targetBeforeName;
+  } finally {
+    await releaseSneakSafely(!changed);
+  }
+
   const after = afterRead;
-  const afterName = after.status === "observed" ? blockNameOf(after.block) : null;
-  const changed = after.status === "observed" && afterName !== null && afterName !== targetBeforeName;
   const expectedMatch =
     !changed || request.expectedPlacedBlock === undefined || afterName === request.expectedPlacedBlock;
   let afterItems = countSignature(bot);
@@ -5114,7 +5188,7 @@ export async function executePlaceCell(
         })
       : null;
   let observedPartner: typeof observedAfter = null;
-  if (changed && afterName.endsWith("_bed")) {
+  if (changed && after.status === "observed" && afterName?.endsWith("_bed")) {
     const { part, facing } = blockPropertiesOf(after.block) ?? {};
     if (
       (part === "foot" || part === "head") &&
@@ -5216,7 +5290,6 @@ export async function executePlaceCell(
     : !expectedMatch
       ? "unexpected_block"
       : null;
-  const supportName = blockNameOf(supportNow.block);
   const sneakNote = !changed && request.sneak !== true && isInteractivePlaceSupport(supportName)
     ? `; support (${cellKey(support)}) is interactive (${supportName}) — pass sneak: true to place against it without activating it`
     : "";
