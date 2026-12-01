@@ -10,7 +10,7 @@
 | Reviewed | 2026-11-11 |
 
 ## Search terms
-下界要塞、烈焰人和烈焰棒 · 下界要塞 · 找下界要塞 · 下界要塞位置 · 下界要塞分布 · 下界要塞生成 · 结构区域 · nether_complexes · 下界堡垒 · 要塞 · 猪灵堡垒 · 堡垒遗迹 · 烈焰人 · 烈焰棒 · 烈焰粉 · 烈焰人刷怪笼 · 抗火 · nether fortress · bastion remnant · blaze · blaze_rod · blaze_powder · spawner · 下界 · 界要 · 烈焰 · 焰人 · 人和 · 和烈 · 焰棒 · 找下 · 塞位 · 位置 · 塞分 · 分布 · 塞生 · 生成 · 结构 · 构区 · 区域 · 界堡 · 堡垒 · 猪灵 · 灵堡 · 垒遗 · 遗迹 · 焰粉 · 人刷 · 刷怪 · 怪笼
+下界要塞、烈焰人和烈焰棒 · 下界要塞 · 找下界要塞 · 下界要塞位置 · 下界要塞分布 · 下界要塞生成 · 结构区域 · nether_complexes · 下界堡垒 · 要塞 · 猪灵堡垒 · 堡垒遗迹 · 烈焰人 · 烈焰棒 · 烈焰粉 · 烈焰人刷怪笼 · 抗火 · nether fortress · bastion remnant · blaze · blaze_rod · blaze_powder · spawner · 桥墩 · 支柱 · 砖栏 · 下界砖栅栏 · 走廊 · 刷怪笼平台 · 楼梯 · nether_bricks · nether_brick_fence · 下界 · 界要 · 烈焰 · 焰人 · 人和 · 和烈 · 焰棒 · 找下 · 塞位 · 位置 · 塞分 · 分布 · 塞生 · 生成 · 结构 · 构区 · 区域 · 界堡 · 堡垒 · 猪灵 · 灵堡 · 垒遗 · 遗迹 · 焰粉 · 人刷 · 刷怪 · 怪笼 · 界砖 · 砖栅 · 栅栏 · 笼平 · 平台
 
 ## structures | 下界要塞与堡垒遗迹不同
 
@@ -30,6 +30,14 @@ Java 版把下界划分成 432×432 格（27×27 区块）的区域，每个区�
 
 烈焰人会发射小火球，也能近身攻击。举起且朝向来袭方向的盾牌能挡住小火球，不能抵消脚下的火或熔岩。烈焰人免疫火焰伤害，但弓箭的直接命中仍可造成伤害。抗火效果抵御火焰和熔岩伤害，不消除近战或摔落伤害。烈焰棒只在玩家或驯服的狼击杀时有机会掉落；一次击杀可能没有掉落，抢夺会影响掉落数量。掉落的烈焰棒以物品实体存在，被拾取后才进入背包。烈焰棒可加工成烈焰粉，后者用于[末影之眼](knowledge:ender-pearls-and-eyes)和酿造。[盾牌](https://minecraft.wiki/w/Shield)、[抗火](https://minecraft.wiki/w/Fire_Resistance)、[棒的掉落](https://minecraft.wiki/w/Blaze_rod)、[官方用途说明](https://www.minecraft.net/en-us/article/meet-blaze)。
 
+## layout | 下界要塞各组件的几何结构与高度关系
+
+- **桥墩与支柱**：桥段和路口底部的支柱由实心下界砖（`nether_bricks`）构成，从桥体底部向下延伸，遇到不可替换的地形或达到生成下限时停止，可伸入熔岩海。支柱内没有通道，可通行的桥面位于桥体上方。
+- **室外桥段与路口**：标准直桥全宽 5 格，中央通行面宽 3 格，两侧各有一排高出桥面 1 格的下界砖矮护墙，部分位置嵌有下界砖栅栏。普通十字路口和带拱形门洞的四向路口均与相接桥段等高。后者以四角砖柱和门洞上方的砖梁、栅栏围出四个开口，中央上方敞开。室外通道可部分埋入下界岩，也可能被下界岩或玄武岩阻隔。
+- **室内走廊与窗户**：标准直廊由下界砖围合，内部宽 3 格、净高 4 格。外宽 5 格，含两层地板和一层顶板共高 7 格。两侧墙上间隔排列宽 1 格、高 2 格的下界砖栅栏（`nether_brick_fence`）窗格，窗格底边与地板表面之间相隔 1 格。带栅栏装饰的入口房连接室外桥段与室内走廊，楼梯组件连接不同高度的通道。
+- **烈焰人刷怪笼平台**：这一室外组件接在桥段或路口出口，入口的三层砖台阶通向高出相接桥面 3 格的露天下界砖平台。两侧和后缘有下界砖栅栏护栏，台阶一端开口。平台中央固定生成一个烈焰人刷怪笼（`spawner`）。
+- **下界疣楼梯房与熔岩井房**：下界疣楼梯房的下界砖楼梯连接高差 8 格的上下层走廊，楼梯底部两侧各有一块 2×5 格的灵魂沙种植床和其上的下界疣。熔岩井位于连接桥段与走廊的入口房中央，井口为 1×1 格，井口有一格熔岩源，下方为竖井。室内走廊的左转和右转组件各有 1/3 的概率在角落生成战利品箱。
+
 ## Version Notes
 限定 Java 1.20.1 的常规要塞、烈焰人、刷怪笼与掉落规则；不引入试炼刷怪笼或后续新增生物。要塞可出现在所有下界群系，不能混同于堡垒遗迹的群系限制。未取得来源修订号。
 
@@ -43,5 +51,6 @@ Java 版把下界划分成 432×432 格（27×27 区块）的区域，每个区�
 - Minecraft Wiki: Blaze Rod — https://minecraft.wiki/w/Blaze_rod
 - Minecraft.net: Meet the Blaze — https://www.minecraft.net/en-us/article/meet-blaze
 - Minecraft Wiki: Structure set — https://minecraft.wiki/w/Structure_set
+- Mojang Java 1.20.1 server: `NetherFortressPieces` and `StructurePiece` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.

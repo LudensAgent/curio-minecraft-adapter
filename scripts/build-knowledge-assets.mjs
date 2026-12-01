@@ -185,6 +185,16 @@ const ORE_ADDITIONS = `
 煤、铜、铁、金、红石、青金石和钻石都可在各自适用的生成范围内出现在主世界洞壁上。部分煤、金和钻石矿团会按各批次设定的概率跳过与空气相邻的候选矿石方块；埋藏型青金石批次会跳过所有此类方块，另一批次仍可暴露。水不触发这项空气暴露判定。大洞腔有更多可暴露矿石的岩面，实际露出量随高度和矿物生成批次而变。远古残骸在下界生成，其两个原版批次均跳过与空气相邻的候选方块。[Java 矿层说明](https://feedback.minecraft.net/hc/en-us/articles/4415128577293-Minecraft-Java-Edition-1-18)、[Java 1.20.1 原版配置](https://github.com/misode/mcmeta/tree/1.20.1-data/data/minecraft/worldgen/configured_feature)。
 `;
 
+const FORTRESS_ADDITIONS = `
+## layout | 下界要塞各组件的几何结构与高度关系
+
+- **桥墩与支柱**：桥段和路口底部的支柱由实心下界砖（\`nether_bricks\`）构成，从桥体底部向下延伸，遇到不可替换的地形或达到生成下限时停止，可伸入熔岩海。支柱内没有通道，可通行的桥面位于桥体上方。
+- **室外桥段与路口**：标准直桥全宽 5 格，中央通行面宽 3 格，两侧各有一排高出桥面 1 格的下界砖矮护墙，部分位置嵌有下界砖栅栏。普通十字路口和带拱形门洞的四向路口均与相接桥段等高。后者以四角砖柱和门洞上方的砖梁、栅栏围出四个开口，中央上方敞开。室外通道可部分埋入下界岩，也可能被下界岩或玄武岩阻隔。
+- **室内走廊与窗户**：标准直廊由下界砖围合，内部宽 3 格、净高 4 格。外宽 5 格，含两层地板和一层顶板共高 7 格。两侧墙上间隔排列宽 1 格、高 2 格的下界砖栅栏（\`nether_brick_fence\`）窗格，窗格底边与地板表面之间相隔 1 格。带栅栏装饰的入口房连接室外桥段与室内走廊，楼梯组件连接不同高度的通道。
+- **烈焰人刷怪笼平台**：这一室外组件接在桥段或路口出口，入口的三层砖台阶通向高出相接桥面 3 格的露天下界砖平台。两侧和后缘有下界砖栅栏护栏，台阶一端开口。平台中央固定生成一个烈焰人刷怪笼（\`spawner\`）。
+- **下界疣楼梯房与熔岩井房**：下界疣楼梯房的下界砖楼梯连接高差 8 格的上下层走廊，楼梯底部两侧各有一块 2×5 格的灵魂沙种植床和其上的下界疣。熔岩井位于连接桥段与走廊的入口房中央，井口为 1×1 格，井口有一格熔岩源，下方为竖井。室内走廊的左转和右转组件各有 1/3 的概率在角落生成战利品箱。
+`;
+
 /**
  * FTS5's unicode61 tokenizer keeps a contiguous Han run as one token. Adding
  * the title/alias bigrams to the searchable text lets a two-character Chinese
@@ -229,6 +239,11 @@ function renderAsset({ file, metadata, body }) {
     return `- ${source.title} — ${source.url}`;
   });
 
+  if (metadata.id === "blazes-and-fortresses") {
+    aliases.push("桥墩", "支柱", "砖栏", "下界砖栅栏", "走廊", "刷怪笼平台", "楼梯", "nether_bricks", "nether_brick_fence");
+    mechanism = `${mechanism}\n${FORTRESS_ADDITIONS.trimEnd()}`;
+    sourceLines.push("- Mojang Java 1.20.1 server: `NetherFortressPieces` and `StructurePiece` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar");
+  }
   if (metadata.id === "tree-planting") {
     aliases.push("苹果", "木棍", "剪刀", "apple", "stick", "shears", "oak_leaves", "dark_oak_leaves");
     mechanism = overlaySection(mechanism, "## obtain | 树叶掉落树苗与拾取", () => LEAF_DROPS);
