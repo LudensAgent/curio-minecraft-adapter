@@ -54,7 +54,7 @@
       },
       "useOffHandShield": {
         "type": "boolean",
-        "description": "Agent-authorized guard after weapon equip, during approach, target reacquisition and swing cooldowns (>=300ms). Lowers on exit. Requires a shield already in off-hand slot 45. Default false."
+        "description": "Agent-authorized slot 45 off-hand shield guard after weapon equip: approach, reacquisition, >=350ms post-strike recovery (clears ~250ms warmup). Lowers on exit unless raised on entry. Default false."
       }
     },
     "optional": [

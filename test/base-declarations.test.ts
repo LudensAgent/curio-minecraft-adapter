@@ -17,6 +17,7 @@ import { createSkillDiscovery } from "@ludens/capabilities/discovery";
 import { createSkillRegistry, type RegistryContext } from "@ludens/capabilities/registry";
 import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+import { readContractDefinition } from "@ludens/capabilities/validation/contracts";
 
 import {
   applyMinecraftBaseRegistrations,
@@ -121,13 +122,14 @@ test("committed Base declarations parse and match the manifest summary", async (
     "vehicle.drive",
     "vehicle.mount",
   ]);
-  const upgradedTo102 = new Set(["entity.engage", "move.explore_toward", "item.use"]);
+  const upgradedTo102 = new Set(["move.explore_toward", "item.use"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
-      upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
+      asset.declaration.definition.skillId === "entity.engage" ? "1.0.3"
+        : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"
     );
     assert.equal(asset.declaration.definition.lineage, null);
@@ -231,6 +233,28 @@ test("Base skill discovery returns block activation and boat skills", async (t) 
       }
     });
   }
+});
+
+test("committed contracts satisfy L6 readContractDefinition schema and description bounds", async () => {
+  const manifest = await readJson<BaseAssetManifest>("assets/ludens.game.json");
+  for (const { id, version, path } of manifest.assets.contracts) {
+    const value = await readJson(`assets/${path}`);
+    assert.doesNotThrow(() => readContractDefinition(value, { id, version }), path);
+  }
+
+  const contract = manifest.assets.contracts.find(
+    ({ id }) => id === "ludens.minecraft.java.contract.entity.engage.input"
+  );
+  assert.ok(contract, "missing entity.engage input contract");
+  const { id, version, path } = contract;
+  const value = await readJson<{
+    input: { fields: { useOffHandShield: { description: string } } };
+  }>(`assets/${path}`);
+  value.input.fields.useOffHandShield.description = "x".repeat(201);
+  assert.throws(
+    () => readContractDefinition(value, { id, version }),
+    /must be a bounded non-empty string/
+  );
 });
 
 test("integrity covers every Base declaration and contract exactly", async () => {

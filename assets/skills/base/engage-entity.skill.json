@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "entity.engage",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Approach and melee attack the selected entity within 3.2 blocks in combat, subject to the requested weapon tool, optional useOffHandShield guard during approach and swing cooldowns, swing limit, duration, and minHealth floor. Brief loss of observation allows up to 1.2s to reacquire the same entity; each strike requires a current observation. Reports vertical melee reach limits, authorized shield guard counts/wear, and fire or lava hazards at the player's position.",
+    "description": "Approach and melee attack the selected entity within 3.2 blocks, subject to the requested weapon, swing limit, duration, and minHealth floor. Each strike requires a current observation. Brief loss of observation allows up to 1.2s to reacquire the same entity. Optional useOffHandShield guards during approach, target reacquisition, and post-strike weapon recovery of at least 350ms, allowing for the ~250ms shield activation warmup per raise. Preserves a pre-existing off-hand shield.guard on exit when possible and otherwise lowers the engagement's guard on exit. For uninterrupted blocking against projectiles, fireballs, or explosions without swinging, use shield.guard or item.use_hold. Reports vertical melee reach limits, shield raises and wear, and fire or lava hazards at the player's position.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.entity.engage.input",
       "version": "1"

@@ -431,6 +431,139 @@ test("entity.engage preserves a caller-raised guard when health stops it at entr
   assert.equal(methods(bot).includes("deactivateItem"), false);
 });
 
+test("entity.engage measures guarded weapon recovery from attack dispatch", async (t) => {
+  for (const [label, targetZ, firstAimMs, readbackMs, attackAt, recoveryEndsAt, raises, extraLooks] of [
+    ["aligned after the swing", 0.9, 100, 0, 1_100, 1_725, 1, 0],
+    ["target moves outside the facing tolerance", 1.5, 100, 0, 1_100, 1_725, 1, 1],
+    ["slow hit readback leaves less than 350ms", 0.5, 0, 300, 1_000, 1_625, 0, 0],
+    ["exactly 350ms still allows a guard", 0.5, 0, 275, 1_000, 1_625, 1, 0],
+  ] as const) {
+    await t.test(label, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+      const transport = createActionTransport({
+        items: [{ name: "iron_sword", count: 1, slot: 36 }, { name: "shield", count: 1, slot: 45 }],
+        blocks: [0, 1, 2].flatMap((x) => [64, 65].flatMap((y) =>
+          [0, 1].map((z) => block("air", { x, y, z })))),
+        entities: [{ id: 42, type: "hostile", name: "skeleton", isValid: true, position: { x: 2.5, y: 64, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const attackTimes: number[] = [];
+      bot.setQuickBarSlot(0);
+      assert.equal(bot.heldItem?.name, "iron_sword");
+      const look = bot.look.bind(bot);
+      const activate = bot.activateItem.bind(bot);
+      bot.look = async (yaw, pitch, force) => {
+        if (attackTimes.length === 0) t.mock.timers.tick(firstAimMs);
+        if (force) t.mock.timers.tick(75);
+        await look(yaw, pitch, force);
+      };
+      bot.activateItem = () => {
+        t.mock.timers.tick(50);
+        activate();
+      };
+      bot.attack = (target) => {
+        attackTimes.push(Date.now());
+        if (attackTimes.length === 1) {
+          target.position = { ...target.position, z: targetZ };
+          t.mock.timers.tick(readbackMs);
+        }
+        bot.emit("entityHurt", target, bot.entity);
+      };
+
+      const engagement = createMinecraftCapabilities({ body: adapter }).engageEntity({
+        delegationId: "recovery", entityId: 42, useOffHandShield: true, maxSwings: 2,
+      });
+      // Let hit readback and the guard's optional aim tick settle before moving the clock.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(attackTimes, [attackAt]);
+      assert.equal(adapter.actions.blocking, raises === 1);
+      t.mock.timers.tick(recoveryEndsAt - Date.now() - 1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(attackTimes, [attackAt], "the second attack must wait for the weapon to recover");
+      t.mock.timers.tick(1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(attackTimes, [attackAt, recoveryEndsAt], "aim and raise time must count toward recovery");
+
+      const result = await engagement;
+      assert.equal(result.hitsConfirmed, 2);
+      assert.equal(result.shieldRaises, raises);
+      assert.equal(result.actions.filter(({ actionType }) => actionType === "look").length, extraLooks);
+    });
+  }
+});
+
+test("entity.engage preserves the caller's guard when it can exit with that guard active", async (t) => {
+  for (const [label, stopReason, blocking, raises, releases] of [
+    ["approach blocked", "navigation_blocked", true, 0, 0],
+    ["target removed during cooldown", null, true, 1, 1],
+    ["lethal strike", null, true, 1, 1],
+    ["swing limit", "max_swings_reached", true, 1, 1],
+    ["cancelled during strike", "aborted", false, 0, 1],
+    ["player dies during strike", "max_swings_reached", false, 0, 1],
+    ["off-hand shield lost during strike", "max_swings_reached", false, 0, 1],
+  ] as const) {
+    await t.test(label, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+      const transport = createActionTransport({
+        items: [{ name: "iron_sword", count: 1, slot: 36 }, { name: "shield", count: 1, slot: 45 }],
+        blocks: [0, 1, 2, 3, 4, 5].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+        entities: [{
+          id: 42, type: "hostile", name: "skeleton", isValid: true,
+          position: { x: label === "approach blocked" ? 5.5 : 2.5, y: 64, z: 0.5 },
+        }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      const guard = await invoke(baseSkills(adapter)("shield_guard"), { state: "raise", hand: "off-hand" });
+      assert.equal(guard.status, "completed", String(guard.summary));
+      assert.equal(adapter.actions.blocking, true);
+      const callsBeforeEngagement = bot.calls.length;
+      const controller = new AbortController();
+      bot.attack = (target) => {
+        assert.equal(adapter.actions.blocking, false, "the guard must release for the strike");
+        bot.emit("entityHurt", target, bot.entity);
+        if (label === "lethal strike") delete bot.entities[target.id];
+        if (label === "cancelled during strike") controller.abort();
+        if (label === "player dies during strike") bot.health = 0;
+        if (label === "off-hand shield lost during strike") {
+          bot.inventory.slots[45] = null;
+          bot.items.splice(bot.items.findIndex((item) => item.slot === 45), 1);
+        }
+      };
+      const navigation = stubNavigation(createCapabilityBody(), { status: "BLOCKED", stopReason: "navigation_blocked" });
+      const engagement = createMinecraftCapabilities({ body: adapter, navigation }).engageEntity({
+        delegationId: "caller-guard", entityId: 42, useOffHandShield: true,
+        maxSwings: label === "target removed during cooldown" ? 2 : 1,
+        signal: controller.signal,
+      });
+      if (label === "target removed during cooldown") {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(adapter.actions.blocking, true, "recovery guard was raised before the target disappeared");
+        delete bot.entities[42];
+        t.mock.timers.tick(625);
+      }
+      const result = await engagement;
+      assert.equal(result.stopReason, stopReason, result.summary);
+      assert.equal(result.targetRemoved, stopReason === null);
+      assert.equal(result.shieldRaises, raises);
+      const guardActions = result.actions.filter(({ actionType }) => actionType === "shield_guard");
+      assert.deepEqual(guardActions.map(({ status }) => status), raises === 1 ? ["completed"] : []);
+      if (label === "lethal strike" || label === "swing limit") {
+        assert.equal(result.actions.at(-1)?.actionType, "shield_guard");
+      }
+      assert.equal(adapter.actions.blocking, blocking);
+      const engagementCalls = methods(bot).slice(callsBeforeEngagement);
+      assert.equal(engagementCalls.filter((method) => method === "activateItem").length, raises);
+      assert.equal(engagementCalls.filter((method) => method === "deactivateItem").length, releases);
+    });
+  }
+});
+
 test("entity.engage guards the authorized approach and cooldown and releases at the engagement boundary", async (t) => {
   for (const [label, stopReason, swings, expectedRaises, expectedWearDelta, expectedOrder] of [
     ["two swings", "max_swings_reached", 2, 2, 4, ["raise", "approach", "lower", "hit", "raise", "lower", "hit"]],

@@ -7,7 +7,7 @@
  * Seeing a drop is not a pickup, and an unreadable inventory is not zero.
  */
 
-import { finiteNumber, isRecord } from "../actions/targets.ts";
+import { finiteNumber, isRecord, normalizeYaw } from "../actions/targets.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftTravelRequest } from "../navigation/types.ts";
 import type {
@@ -746,6 +746,9 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
 const MELEE_ENGAGE_REACH = 3.2;
 const ENGAGE_APPROACH_RADIUS = 2.2;
 const MELEE_SWING_COOLDOWN_MS = 600;
+// Allow the five-tick activation warmup and at least two ticks of active blocking.
+const MIN_SHIELD_RECOVERY_GUARD_MS = 350;
+const SHIELD_GUARD_AIM_TOLERANCE_RAD = 0.35;
 const MAX_ENGAGE_APPROACH_ATTEMPTS = 6;
 
 /** Java 1.20.1 full-charge recovery with the engagement's minimum interval. */
@@ -794,6 +797,7 @@ export async function engageEntity(
   let useOffHandShield = false;
   let shieldRaises = 0;
   let guardRaisedByEngagement = false;
+  let callerHadOffHandGuard = false;
 
   const captureTargetSnapshot = () => deps.body.captureSnapshot({
     includeNotableBlocks: false,
@@ -812,9 +816,27 @@ export async function engageEntity(
     targetRemoved: boolean,
     after: MinecraftObservationSnapshot | null
   ): Promise<MinecraftEngageEntityResult> => {
-    if (guardRaisedByEngagement && deps.body.actions.blocking === true && deps.body.actions.shieldGuard !== undefined) {
+    const { actions: bodyActions } = deps.body;
+    if (callerHadOffHandGuard && useOffHandShield) {
+      if (bodyActions.blocking !== true && bodyActions.shieldGuard !== undefined &&
+        status !== "cancelled" && request.signal?.aborted !== true && capabilityScopeCurrent(context)) {
+        const exitSnap = after ?? captureTargetSnapshot();
+        if (exitSnap.onlineState === "online" && (healthOf(exitSnap) ?? 0) > 0 && offHandShieldOf(exitSnap) !== null) {
+          const restored = await bodyActions.shieldGuard({
+            state: "raise",
+            hand: "off-hand",
+            inventorySlot: 45,
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          });
+          actions.push(actionRef(restored));
+          if (restored.status === "completed") shieldRaises += 1;
+          else diagnostics.push(`shield restore: ${restored.summary}`);
+          after = captureTargetSnapshot();
+        }
+      }
+    } else if (guardRaisedByEngagement && bodyActions.blocking === true && bodyActions.shieldGuard !== undefined) {
       // Release even if the caller's signal has already aborted.
-      const lowered = await deps.body.actions.shieldGuard({ state: "lower", hand: "off-hand" });
+      const lowered = await bodyActions.shieldGuard({ state: "lower", hand: "off-hand" });
       actions.push(actionRef(lowered));
       if (lowered.status !== "completed") diagnostics.push(`shield release: ${lowered.summary}`);
       after = captureTargetSnapshot();
@@ -904,6 +926,7 @@ export async function engageEntity(
     }
 
     before = captureTargetSnapshot();
+    callerHadOffHandGuard = deps.body.actions.blocking === true && offHandShieldOf(before) !== null;
     if (useOffHandShield) {
       initialShield = offHandShieldOf(before);
       if (initialShield === null) {
@@ -1090,7 +1113,7 @@ export async function engageEntity(
     }
 
     async function raiseOffHandGuard(
-      feet: MinecraftCapabilityVec3 | null,
+      snapshot: MinecraftObservationSnapshot,
       targetPos: MinecraftCapabilityVec3,
       skipLook = false
     ) {
@@ -1098,15 +1121,20 @@ export async function engageEntity(
       if (bodyActions.shieldGuard === undefined || bodyActions.blocking === true ||
         dispatchBlocker(context, request.signal, deadline, actions.length > 0) !== null) return;
       const signal = request.signal === undefined ? {} : { signal: request.signal };
+      const feet = feetOf(snapshot);
       if (!skipLook && feet !== null) {
-        const look = await bodyActions.look({
-          yaw: yawToward(feet, targetPos),
-          pitch: Math.atan2(targetPos.y - feet.y, Math.hypot(targetPos.x - feet.x, targetPos.z - feet.z)),
-          timeoutMs: Math.max(1, Math.min(1_000, Math.floor(deadline - clock()))),
-          ...signal,
-        });
-        actions.push(actionRef(look));
-        if (look.status !== "completed" || dispatchBlocker(context, request.signal, deadline, true) !== null) return;
+        const yaw = yawToward(feet, targetPos);
+        const currentYaw = numberValue(snapshot, "self.yaw");
+        if (currentYaw === null || Math.abs(normalizeYaw(yaw - currentYaw)) > SHIELD_GUARD_AIM_TOLERANCE_RAD) {
+          const look = await bodyActions.look({
+            yaw,
+            pitch: Math.atan2(targetPos.y - feet.y, Math.hypot(targetPos.x - feet.x, targetPos.z - feet.z)),
+            timeoutMs: Math.max(1, Math.min(1_000, Math.floor(deadline - clock()))),
+            ...signal,
+          });
+          actions.push(actionRef(look));
+          if (look.status !== "completed" || dispatchBlocker(context, request.signal, deadline, true) !== null) return;
+        }
       }
       const guard = await bodyActions.shieldGuard({
         state: "raise",
@@ -1190,7 +1218,7 @@ export async function engageEntity(
           }
         }
         occlusionPolls += 1;
-        if (useOffHandShield) await raiseOffHandGuard(feet, lastPosition, occlusionPolls === 1);
+        if (useOffHandShield) await raiseOffHandGuard(snapshot, lastPosition, occlusionPolls === 1);
         if (!await sleep(Math.min(400, Math.max(0, graceEnds - clock())), request.signal)) {
           return finish("cancelled", "aborted", "engagement cancelled during target reacquisition", false, snapshot);
         }
@@ -1302,7 +1330,7 @@ export async function engageEntity(
           );
         }
         if (useOffHandShield) {
-          await raiseOffHandGuard(feet, target.position);
+          await raiseOffHandGuard(current, target.position);
           if (dispatchBlocker(context, request.signal, deadline, actions.length > 0) !== null) continue;
         }
         const navResult = await deps.navigation.travelTo(nextTravelStep("approach", target.position));
@@ -1358,6 +1386,12 @@ export async function engageEntity(
         ...(expectedName === undefined ? {} : { expectedName }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
+      const attackEffect = Array.isArray(hitReceipt.observedEffects)
+        ? hitReceipt.observedEffects.find((effect) => effect.kind === "entity.attack")
+        : undefined;
+      const attackAt = typeof attackEffect?.observedAt === "number" && Number.isFinite(attackEffect.observedAt)
+        ? attackEffect.observedAt
+        : swingStartedAt;
       actions.push(actionRef(hitReceipt));
       if (hitReceipt.sdkOutcome !== "not_invoked") {
         swings += 1;
@@ -1420,7 +1454,8 @@ export async function engageEntity(
           effect.observed === null
       );
       if (removalObserved) return finishTargetNotObserved(postHit, "absent after strike", true);
-      if (entityById(postHit, request.entityId)?.position == null) {
+      const postHitTarget = entityById(postHit, request.entityId);
+      if (postHitTarget?.position == null) {
         const stopped = await reacquire(postHit, "absent after strike");
         if (stopped !== null) return stopped;
       }
@@ -1430,17 +1465,23 @@ export async function engageEntity(
           heldItemOf(postHit).item?.name ?? request.tool?.item ?? heldItemOf(before).item?.name ?? null;
         const remainingCooldownMs = Math.max(
           0,
-          meleeSwingCooldownMsFor(activeItemName) - (clock() - swingStartedAt)
+          meleeSwingCooldownMsFor(activeItemName) - Math.max(0, clock() - attackAt)
         );
         const waitMs = Math.min(
           remainingCooldownMs,
           Math.max(0, deadline - clock())
         );
         if (waitMs > 0) {
-          if (useOffHandShield && waitMs >= 300) {
-            await raiseOffHandGuard(feetOf(postHit), entityById(postHit, request.entityId)?.position ?? lastPosition);
+          const guardStartedAt = clock();
+          if (useOffHandShield && waitMs >= MIN_SHIELD_RECOVERY_GUARD_MS) {
+            const guardSnapshot = postHitTarget?.position == null ? captureTargetSnapshot() : postHit;
+            await raiseOffHandGuard(guardSnapshot, entityById(guardSnapshot, request.entityId)?.position ?? lastPosition);
           }
-          const slept = await sleep(Math.min(waitMs, Math.max(0, deadline - clock())), request.signal);
+          const postGuardWaitMs = Math.min(
+            Math.max(0, waitMs - Math.max(0, clock() - guardStartedAt)),
+            Math.max(0, deadline - clock())
+          );
+          const slept = postGuardWaitMs === 0 || await sleep(postGuardWaitMs, request.signal);
           if (!slept || request.signal?.aborted === true) {
             const afterAbort = captureTargetSnapshot();
             return finish(
