@@ -290,6 +290,7 @@ const MAX_WAYPOINT_STEP = 2;
 const WAYPOINT_REACH_TOLERANCE = 0.15;
 const INTERMEDIATE_WAYPOINT_REACH_TOLERANCE = 0.2;
 const TIGHT_WAYPOINT_REACH_TOLERANCE = 0.05;
+const WAYPOINT_TURN_DOT_LIMIT = 0.85;
 const WAYPOINT_POLL_MS = 25;
 /** A re-aiming follower gets slightly longer than move_step before "blocked". */
 const WAYPOINT_STALL_MS = 1_200;
@@ -1619,6 +1620,7 @@ export async function executeMoveStep(
 
 const MOVEMENT_EPSILON = 1e-6;
 const PLAYER_HALF_WIDTH = 0.3;
+const MIN_ADJACENT_LEDGE_OVERLAP = 0.195;
 const PLAYER_HEIGHT = 1.8;
 const AUTO_STEP_HEIGHT = 0.6 + MOVEMENT_EPSILON;
 const MAX_STEP_HEIGHT = 1.15;
@@ -2468,6 +2470,7 @@ function walkSafetyProblem(
     if (ceilingGraze || settledTerrain.problem !== "edge") return settledTerrain.problem;
   }
   if (
+    maxLookahead > 0 &&
     ahead.x === feet.x &&
     ahead.z === feet.z &&
     isRecord(bot.entity) &&
@@ -2527,12 +2530,28 @@ function walkSafetyProblem(
         ? stance.y - MAX_STEP_HEIGHT
         : position.y;
     const checkFar = Math.min(lookahead + 0.35, remainingDistance + 0.305);
+    const axisAligned = Math.abs(ux) <= MOVEMENT_EPSILON || Math.abs(uz) <= MOVEMENT_EPSILON;
+    const stanceOwnColumnSupported =
+      findMovementSurface(bot, stance, minSupportY, stance.y, true, PLAYER_HALF_WIDTH + 0.005) !== null;
     const supportedAt = (dist: number): boolean => {
       const point = { x: position.x + ux * dist, y: position.y, z: position.z + uz * dist };
       const surface = findMovementSurface(
         bot, point, minSupportY, position.y, false, PLAYER_HALF_WIDTH + 0.005
       );
       if (surface === null || HAZARD_BLOCKS.has(surface.name) || MOVEMENT_FLUIDS.has(surface.name)) {
+        return false;
+      }
+      const clampedDist = Math.min(dist, remainingDistance);
+      const clampedPoint = {
+        x: position.x + ux * clampedDist,
+        y: position.y,
+        z: position.z + uz * clampedDist,
+      };
+      if (
+        (stanceOwnColumnSupported || !axisAligned || maxLookahead === 0) &&
+        findMovementSurface(bot, clampedPoint, minSupportY, position.y, true, PLAYER_HALF_WIDTH + 0.005) === null &&
+        findMovementSurface(bot, clampedPoint, minSupportY, position.y, false, PLAYER_HALF_WIDTH - MIN_ADJACENT_LEDGE_OVERLAP) === null
+      ) {
         return false;
       }
       const landing = { ...point, y: surface.y };
@@ -2922,17 +2941,50 @@ export async function executeWalkWaypoints(
     sneakHeld = held;
   }
 
-  function hasExposedRim(target: MinecraftWalkWaypoint, ux: number, uz: number, nextIsStepDown: boolean): boolean {
+  function hasExposedRim(
+    target: MinecraftWalkWaypoint,
+    ux: number,
+    uz: number,
+    nextIsStepDown: boolean,
+    nextTarget?: MinecraftWalkWaypoint
+  ): boolean {
+    const exposedAt = (x: number, z: number, dirX: number, dirZ: number) => {
+      const problem = walkSafetyProblem(bot, { x, y: target.y, z }, dirX, dirZ, 0, nextIsStepDown);
+      return problem === "edge" || problem === "hazard";
+    };
     const overshoot = 0.75;
     const firstExit = cellExitDistance(target, Math.floor(target.x), Math.floor(target.z), ux, uz);
     // The braking path can cross one X and one Z boundary. Sample each entered
     // column at the waypoint's feet height, including the first one on a diagonal.
-    const probes = firstExit < overshoot ? [Math.min(firstExit + 0.000001, overshoot), overshoot] : [overshoot];
-    return probes.some((distance) => {
-      const point = { x: target.x + ux * distance, y: target.y, z: target.z + uz * distance };
-      const problem = walkSafetyProblem(bot, point, ux, uz, 0, nextIsStepDown);
-      return problem === "edge" || problem === "hazard";
-    });
+    const probes = firstExit < overshoot ? [Math.min(firstExit + MOVEMENT_EPSILON, overshoot), overshoot] : [overshoot];
+    if (probes.some((distance) => exposedAt(target.x + ux * distance, target.z + uz * distance, ux, uz))) {
+      return true;
+    }
+    if (nextTarget === undefined) return false;
+    const outLength = horizontalDistance(target, nextTarget);
+    if (outLength <= MOVEMENT_EPSILON) return false;
+    const outUx = (nextTarget.x - target.x) / outLength;
+    const outUz = (nextTarget.z - target.z) / outLength;
+    if (ux * outUx + uz * outUz >= WAYPOINT_TURN_DOT_LIMIT) return false;
+
+    // Incoming momentum carries the body outside the new heading through a turn.
+    const driftX = ux - outUx;
+    const driftZ = uz - outUz;
+    const driftLength = Math.hypot(driftX, driftZ);
+    if (driftLength > MOVEMENT_EPSILON) {
+      const driftUx = driftX / driftLength;
+      const driftUz = driftZ / driftLength;
+      if (exposedAt(target.x + driftUx * 0.55, target.z + driftUz * 0.55, driftUx, driftUz)) return true;
+    }
+
+    return [0, 0.5, overshoot].some((along) => [-0.35, 0.35].some((lateral) =>
+      exposedAt(
+        target.x + outUx * along - outUz * lateral,
+        target.z + outUz * along + outUx * lateral,
+        outUx,
+        outUz
+      )
+    ));
   }
 
   /**
@@ -3060,7 +3112,9 @@ export async function executeWalkWaypoints(
           (along >= length || withinEarlyTurnDistance) && distanceToTarget <= lateralLimit) {
           const next = waypoints[targetIndex + 1]!;
           const nextDistance = horizontalDistance(current, next);
-          if (nextDistance > MOVEMENT_EPSILON) {
+          const nextIsStepDown = allowStepDown && next.y < target.y - FEET_CELL_SURFACE_TOLERANCE;
+          if (nextDistance > MOVEMENT_EPSILON &&
+            (along >= length || !hasExposedRim(target, ux, uz, nextIsStepDown, next))) {
             const nextFloorY = next.y < target.y ? target.y : next.y;
             const nextJumpSettleY =
               (allowStepUp || allowStepDown) &&
@@ -3171,15 +3225,16 @@ export async function executeWalkWaypoints(
       const inWaterNow =
         (isRecord(bot.entity) && bot.entity.isInWater === true) ||
         isWaterAt(bot, movementCell(current));
+      const safetyAllowStepUp = allowStepUp && target.y > segmentStart.y + MOVEMENT_EPSILON;
       const onStepUpSegment =
-        allowStepUp &&
+        safetyAllowStepUp &&
         (target.y > segmentStart.y + AUTO_STEP_HEIGHT || target.y > current.y + AUTO_STEP_HEIGHT);
       // In shallow water there is no 0.6-block dry auto-step: keep swimming upward
       // until feet clear the shore ledge instead of releasing jump when leaving the riverbed.
       const waterStepUp =
         onStepUpSegment && inWaterNow && current.y < target.y - MOVEMENT_EPSILON;
       const steppingUp =
-        (allowStepUp && target.y > current.y + AUTO_STEP_HEIGHT) || waterStepUp;
+        onStepUpSegment && (target.y > current.y + AUTO_STEP_HEIGHT || waterStepUp);
       const segAlong =
         (current.x - segmentStart.x) * segUx +
         (current.z - segmentStart.z) * segUz;
@@ -3222,7 +3277,6 @@ export async function executeWalkWaypoints(
       // Keep checking the authorized descent from its departure height until landing.
       const departingFloor = onStepDownSegment && !grounded && current.y < segmentStart.y ? segmentStart : undefined;
       const safetyAllowStepDown = steppingDown || approachingStepDown || departingFloor !== undefined;
-      const safetyAllowStepUp = onStepUpSegment || (allowStepUp && target.y > segmentStart.y + MOVEMENT_EPSILON);
       const { problem: safety, ux, uz } = walkHeading(
         current,
         target,
@@ -3262,12 +3316,12 @@ export async function executeWalkWaypoints(
       const stopsOrTurns = nextTarget === undefined
         ? rollingExhausted
         : ux * (nextTarget.x - target.x) + uz * (nextTarget.z - target.z) <
-          0.5 * horizontalDistance(target, nextTarget);
+          WAYPOINT_TURN_DOT_LIMIT * horizontalDistance(target, nextTarget);
       if (grounded) gapJumpApexY = undefined;
-      const gapJump = grounded && allowStepUp && target.y > current.y + MOVEMENT_EPSILON && !steppingUp &&
+      const gapJump = grounded && safetyAllowStepUp && target.y > current.y + MOVEMENT_EPSILON && !steppingUp &&
         probeStep(bot, current, ux, uz, Math.min(0.7, stepLookahead, remaining), remaining, false, true).gapJump;
       holdSneak(grounded && !jumpHeld && !steppingUp && !gapJump && !steppingDown &&
-        remaining <= 0.85 && stopsOrTurns && hasExposedRim(target, ux, uz, approachingStepDown));
+        remaining <= 0.85 && stopsOrTurns && hasExposedRim(target, ux, uz, approachingStepDown, nextTarget));
       const progress = signedProgress(segmentStart, current, { x: segUx, z: segUz });
       const desiredYaw = Math.atan2(-ux, -uz);
       if (Math.abs(normalizeYaw(desiredYaw - lastLookYaw)) > 0.08) {
