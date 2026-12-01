@@ -74,6 +74,83 @@ test("travel_to builds an authorized crossing between isolated platforms using p
   assert.equal(bot.getPosition().y, 64);
 });
 
+test("navigation re-equips the entry-held pickaxe after bridge placement", async (t) => {
+  for (const row of [
+    { kind: "travel", obstacle: "stone", status: "ARRIVED" },
+    { kind: "explore", obstacle: "nether_bricks", status: "STOPPED" },
+  ] as const) {
+    await t.test(row.kind, async (t) => {
+      const blocks = [];
+      for (let x = -2; x <= 6; x++) {
+        for (let z = -2; z <= 2; z++) {
+          for (let y = 59; y <= 67; y++) {
+            const name = y < 63 ? "air"
+              : z !== 0 || y >= 66 || x < 0 || x > 4 ? "bedrock"
+              : y === 63 ? x === 1 ? "air" : "stone"
+              : x === 2 ? row.obstacle : "air";
+            blocks.push(block(name, { x, y, z }));
+          }
+        }
+      }
+      const transport = createActionTransport({ blocks, items: [
+        { name: "diamond_pickaxe", count: 1, slot: 36 },
+        { name: "cobblestone", count: 4, slot: 12 },
+      ] });
+      const adapter = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY, worldGeneration: GENERATION });
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const [pickaxe, cobblestone] = bot.items;
+      bot.heldItem = pickaxe;
+      bot.inventory.slots[36] = pickaxe;
+      bot.inventory.slots[12] = cobblestone;
+      bot.afterEquip = () => {
+        // Mineflayer moves backpack equipment to the selected hotbar slot.
+        const held = bot.heldItem;
+        const previous = bot.inventory.slots[36];
+        if (held?.slot !== 12 || previous == null) return;
+        previous.slot = 12;
+        held.slot = 36;
+        bot.inventory.slots[12] = previous;
+        bot.inventory.slots[36] = held;
+      };
+      const snapshot = adapter.captureSnapshot();
+      const harness = await createSpatialHarness({ sourceEpoch: snapshot.sourceEpoch });
+      t.after(() => harness.dispose());
+      await harness.memory.initialize();
+      const seeded = await harness.memory.ingestSnapshot({
+        ...snapshot,
+        observations: blocks.map(cell => blockStateObservation(cell.position, cell.name, {}, { observedAt: snapshot.capturedAt })),
+      });
+      assert.ok(seeded.ok);
+      const navigation = createMinecraftNavigation({ body: adapter, spatial: harness.memory });
+      const request = {
+        delegationId: `bridge-then-dig-${row.kind}`,
+        allowedModes: ["walk"] as const,
+        editAuthorization: { dig: true, place: true, bridgeItems: ["cobblestone"], maxEdits: 6 },
+      };
+      const result = row.kind === "travel"
+        ? await navigation.travelTo({
+          ...request, target: { kind: "cell", position: { x: 4, y: 64, z: 0 } }, arrival: { kind: "exact" },
+        })
+        : await navigation.exploreToward({
+          ...request, direction: "E", distance: 3, maxLateral: 0.5,
+        });
+      assert.equal(bot.getBlock({ x: 1, y: 63, z: 0 })?.name, "cobblestone", result.summary);
+      assert.equal(cobblestone.count, 3);
+      assert.equal(result.status, row.status, result.summary);
+      if (row.kind === "explore") assert.equal(result.stopReason, "distance_met", result.summary);
+      const edits = result.actions.filter(a => a.actionType === "place_cell" || a.actionType === "mine_cell");
+      assert.deepEqual(edits.map(a => [a.actionType, a.status]), [
+        ["place_cell", "completed"], ["mine_cell", "completed"], ["mine_cell", "completed"],
+      ]);
+      assert.equal(bot.heldItem, pickaxe);
+      assert.equal(bot.inventory.slots[12], cobblestone);
+      assert.equal(bot.getBlock({ x: 2, y: 64, z: 0 })?.name, "air");
+      assert.equal(bot.getBlock({ x: 2, y: 65, z: 0 })?.name, "air");
+    });
+  }
+});
+
 async function setup(
   options: {
     readonly world?: Parameters<typeof flatWorldObservations>[0];
@@ -4375,8 +4452,25 @@ test("INC-066: travel_to surfaces edit-assist refusal diagnostics in summary det
       },
       editAuthorization: { dig: true, maxEdits: 4 },
       expectStatus: "NO_PATH" as const,
-      expectMatch: /edit_assist: refused to mine stone at \(1,6[45],0\) bare-handed/,
+      expectMatch: /edit_assist: refused to mine stone at \(1,6[45],0\) bare-handed — pass editAuthorization\.tool: \{ item: "<pickaxe>" \} or \{ item: "empty" \} \(no drop\); BLOCKED:/,
       forbidMatch: /editAuthorization not supplied/,
+    },
+    {
+      label: "holding cobblestone does not authorize the pickaxe in the backpack",
+      items: [
+        { name: "cobblestone", count: 4, slot: 36 },
+        { name: "diamond_pickaxe", count: 1, slot: 12 },
+      ],
+      blockAt: (x: number, y: number, z: number) => {
+        if (y <= 63) return "stone";
+        if (z !== 0 || y >= 66 || x < 0 || x > 3) return "stone";
+        if (x === 1 && (y === 64 || y === 65)) return "nether_bricks";
+        return "air";
+      },
+      editAuthorization: { dig: true, maxEdits: 4 },
+      expectStatus: "NO_PATH" as const,
+      expectMatch: /edit_assist: refused to mine nether_bricks at \(1,6[45],0\) with cobblestone — pass editAuthorization\.tool: \{ item: "<pickaxe>" \} or \{ item: "empty" \} \(no drop\); BLOCKED:/,
+      forbidMatch: /bare-handed|editAuthorization not supplied/,
     },
     {
       label: "unauthorized dig does not emit edit_assist diagnostic",
@@ -4443,7 +4537,8 @@ test("INC-066: travel_to surfaces edit-assist refusal diagnostics in summary det
       }
       const transport = createActionTransport({ blocks, items: row.items });
       const adapter = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY, worldGeneration: GENERATION });
-      await startActionAdapter(adapter, transport);
+      const bot = await startActionAdapter(adapter, transport);
+      if (row.items[0]?.name === "cobblestone") bot.heldItem = bot.items[0];
       t.after(() => adapter.shutdown());
       const snapshot = adapter.captureSnapshot();
       const harness = await createSpatialHarness({ sourceEpoch: snapshot.sourceEpoch });
@@ -4463,7 +4558,11 @@ test("INC-066: travel_to surfaces edit-assist refusal diagnostics in summary det
         ...(row.editAuthorization === undefined ? {} : { editAuthorization: row.editAuthorization }),
       });
       assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
-      assert.match(result.summary, row.expectMatch, `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectMatch, result.summary);
+      if (row.editAuthorization?.dig && row.editAuthorization.tool === undefined) {
+        assert.equal(bot.calls.some(call => call.method === "equip" || call.method === "dig"), false);
+        assert.ok(result.summary.slice(0, 240).includes('pass editAuthorization.tool: { item: "<pickaxe>" }'), result.summary);
+      }
       assert.doesNotMatch(result.summary, row.forbidMatch, `${row.label}: ${result.summary}`);
     });
   }

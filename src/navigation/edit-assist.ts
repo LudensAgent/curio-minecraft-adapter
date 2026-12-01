@@ -312,6 +312,7 @@ export async function attemptAuthorizedLocalEdit(input: {
   readonly ascendingTarget?: boolean;
   readonly allowPillarStep?: boolean;
   readonly auth: NormalizedNavigationEditAuthorization;
+  readonly restoresEntryTool?: boolean;
   readonly remainingEdits: number;
   readonly signal?: AbortSignal;
 }): Promise<LocalEditAssistOutcome> {
@@ -652,7 +653,7 @@ export async function attemptAuthorizedLocalEdit(input: {
           editsSpent: 0,
           actions: Object.freeze([]),
           budgetExhausted: false,
-          diagnostic: `refused to mine ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z}) bare-handed (held: ${heldName ?? "empty"}; requires a pickaxe — pass editAuthorization.tool: { item: "<pickaxe>" } to authorize using a tool)`,
+          diagnostic: `refused to mine ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z}) ${heldName === undefined ? "bare-handed" : `with ${heldName}`} — pass editAuthorization.tool: { item: "<pickaxe>" } or { item: "empty" } (no drop)`,
         });
       }
     }
@@ -667,10 +668,16 @@ export async function attemptAuthorizedLocalEdit(input: {
           diagnostic: "cancelled during authorized dig",
         });
       }
+      let tool = auth.tool;
+      if (input.restoresEntryTool && editedCells.length > 0) {
+        // The first mine can move the restored tool out of its source slot.
+        if (heldItemOf(body.captureSnapshot()).item?.name !== tool?.item) break;
+        tool = undefined;
+      }
       const receipt = await body.actions.mineCell({
         position: target.pos,
         expectedBlock: target.block,
-        ...(auth.tool === undefined ? {} : { tool: auth.tool }),
+        ...(tool === undefined ? {} : { tool }),
         ...(signal === undefined ? {} : { signal }),
       });
       actions.push(receipt);

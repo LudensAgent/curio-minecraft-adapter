@@ -18,7 +18,7 @@ import type {
   MinecraftWaypointProgress,
 } from "../actions/types.ts";
 import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
-import { AIR_BLOCKS, FLUID_BLOCKS } from "../capabilities/observe.ts";
+import { AIR_BLOCKS, FLUID_BLOCKS, heldItemOf, inventorySlotOf } from "../capabilities/observe.ts";
 import type { CollisionShape } from "curio-minecraft-3d-memory";
 import { standingTargetSnapshotOptions, type MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import { createHostileApproachWatch, validateStopOnHostileDistance, type HostileApproachWatch } from "../perception/hostile-watch.ts";
@@ -629,7 +629,13 @@ function formatStopDetail(
   const latticeTip = detail.includes("start-relative horizontal lattice")
     ? " (use arrival: { kind: \"near\", radius: 1 } for non-grid targets)"
     : "";
-  return `; detail=${detail}${latticeTip}${edgeExhaustionNote}${editNote === null ? "" : `; ${editNote}`}`;
+  const frontLoadEdit =
+    editNote !== null &&
+    state.lastEditDiagnostic !== null &&
+    isHighSignalEditDiagnostic(state.lastEditDiagnostic);
+  return frontLoadEdit
+    ? `; detail=${editNote}; ${detail}${latticeTip}${edgeExhaustionNote}`
+    : `; detail=${detail}${latticeTip}${edgeExhaustionNote}${editNote === null ? "" : `; ${editNote}`}`;
 }
 
 class NavigationStop extends Error {
@@ -742,6 +748,7 @@ interface RunState {
   readonly diagnostics: string[];
   lastMeasure: MinecraftNavigationMeasure | null;
   startPose: MinecraftNavigationVec3 | null;
+  entryHeldDigTool: string | null;
   changedCells: number;
   changedSections: number;
   lastSighting: MinecraftNavigationSighting | null;
@@ -3856,6 +3863,7 @@ export function createMinecraftNavigation(
       diagnostics: [],
       lastMeasure: null,
       startPose: null,
+      entryHeldDigTool: null,
       changedCells: 0,
       changedSections: 0,
       lastSighting: null,
@@ -4062,6 +4070,14 @@ export function createMinecraftNavigation(
       let measured = measureNow();
       if (measured === null) {
         throw new NavigationStop("unavailable", "measure_unavailable");
+      }
+      const editAuth = delegatedIntent.editAuthorization;
+      if (state.startPose === null && editAuth?.dig && editAuth.tool === undefined) {
+        const held = heldItemOf(measured.snapshot);
+        if (held.known && held.item !== null &&
+            /_(pickaxe|axe|shovel|hoe)$|^shears$/.test(held.item.name.replace(/^minecraft:/, ""))) {
+          state.entryHeldDigTool = held.item.name;
+        }
       }
       let settledThisIteration = false;
       const maybeSettleAirborne = async (
@@ -5981,6 +5997,25 @@ export function createMinecraftNavigation(
         }
       }
       const effectiveEdits = Math.min(remainingEditCap, remainingActions);
+      const entryTool = state.entryHeldDigTool;
+      let restoresEntryTool = false;
+      if (
+        editAuth.dig &&
+        editAuth.tool === undefined &&
+        entryTool !== null &&
+        state.actions.some(a => a.actionType === "place_cell" || a.actionType === "pillar_step") &&
+        heldItemOf(activeSnapshot).item?.name !== entryTool
+      ) {
+        // Search the hotbar first and name the slot so duplicate stacks are unambiguous.
+        const slot = Array.from({ length: 45 }, (_, i) => (i + 36) % 45).find(index => {
+          const { item } = inventorySlotOf(activeSnapshot, index);
+          return item !== null && item.name === entryTool && item.count > 0;
+        });
+        if (slot !== undefined) {
+          editAuth = { ...editAuth, tool: { item: entryTool, inventorySlot: slot } };
+          restoresEntryTool = true;
+        }
+      }
       const outcome = await attemptAuthorizedLocalEdit({
         body,
         snapshot: activeSnapshot,
@@ -5990,6 +6025,7 @@ export function createMinecraftNavigation(
         ascendingTarget,
         allowPillarStep: ascendingTarget && auth.place,
         auth: editAuth,
+        restoresEntryTool,
         remainingEdits: effectiveEdits,
         signal,
       });

@@ -95,7 +95,8 @@
             "maximum": 24
           },
           "dig": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Permit local obstacle digging at BLOCKED steps. Pair with editAuthorization.tool ({ item: \"<pickaxe>\" } or { item: \"empty\" } for bare-handed); omitting tool uses only the entry main-hand item."
           },
           "placeItem": {
             "type": "string",
@@ -103,9 +104,11 @@
           },
           "tool": {
             "type": "object",
+            "description": "Equipped before each authorized dig (keeps digging with this tool after bridging). Pass { item: \"<pickaxe>\" } for stone/ores, or { item: \"empty\" } to dig bare-handed without drops.",
             "fields": {
               "item": {
-                "type": "string"
+                "type": "string",
+                "description": "exact inventory tool/item name, or \"empty\" to dig bare-handed"
               },
               "inventorySlot": {
                 "type": "number",

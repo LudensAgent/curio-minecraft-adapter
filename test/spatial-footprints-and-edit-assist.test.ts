@@ -903,10 +903,13 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
   };
 
   const bareDig = normalizeNavigationEditAuthorization({ dig: true, maxEdits: 4 });
+  const explicitEmptyDig = normalizeNavigationEditAuthorization({ dig: true, maxEdits: 4, tool: { item: "empty" } });
   assert.ok(bareDig !== null && typeof bareDig === "object");
+  assert.ok(explicitEmptyDig !== null && typeof explicitEmptyDig === "object");
   for (const { block, held, auth, allowed } of [
     { block: "stone", held: null, auth: bareDig, allowed: false },
     { block: "minecraft:deepslate_iron_ore", held: "oak_log", auth: bareDig, allowed: false },
+    { block: "stone", held: null, auth: explicitEmptyDig, allowed: true },
     { block: "stone", held: null, auth: authDig, allowed: true },
     { block: "stone", held: "minecraft:iron_pickaxe", auth: bareDig, allowed: true },
     { block: "dirt", held: null, auth: bareDig, allowed: true },
@@ -927,7 +930,8 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     if (!allowed) {
       assert.deepEqual(outcome.actions, [], label);
       assert.equal(outcome.budgetExhausted, false, label);
-      assert.match(outcome.diagnostic ?? "", /bare-handed.*pass editAuthorization\.tool/, label);
+      const expectedHeld = held === null ? "bare-handed" : `with ${held}`;
+      assert.match(outcome.diagnostic ?? "", new RegExp(`${expectedHeld}.*pass editAuthorization\\.tool.*empty`), label);
     }
   }
 

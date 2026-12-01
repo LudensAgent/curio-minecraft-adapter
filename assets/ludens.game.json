@@ -1659,8 +1659,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:914f30aec8cf3a3b3592e5d6021a4a2506da99567bd90e59f0dccea44e632827",
-        "bytes": 7479
+        "sha256": "sha256:0ca00103e8c20a3b2e6aaffdef0b566ea9c239f23b0bf335c074c3c8de0e5537",
+        "bytes": 8019
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
@@ -1964,8 +1964,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:1d6d5b869cc6f37ad6383fdeead25579078c531cdf61372383809ec466018358",
-        "bytes": 7081
+        "sha256": "sha256:e7f190f71a5bbae14fcc32745a5f574b42bdcf7282c450f2f7a6e9487966fb5e",
+        "bytes": 7621
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",
