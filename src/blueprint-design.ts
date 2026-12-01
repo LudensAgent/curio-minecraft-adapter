@@ -38,6 +38,7 @@ export interface BlueprintDesignValidationIssue {
 export interface BlueprintInPlaceTransformation {
   readonly from: readonly string[];
   readonly to: string;
+  readonly placeWhenEmpty?: string;
 }
 
 export interface BlueprintDesignDomainSpec {
@@ -52,6 +53,7 @@ export interface BlueprintDesignDomainSpec {
     readonly cells: readonly SpatialBlueprintCell[];
     readonly phases?: readonly SpatialConstructionPhase[];
     readonly observedCells?: readonly SpatialBlueprintObservedCell[];
+    readonly siteBounds?: { readonly min: SpatialCellCoord; readonly max: SpatialCellCoord };
   }) => readonly BlueprintDesignValidationIssue[];
   readonly codec?: BlueprintFormatCodec;
 }
@@ -138,6 +140,10 @@ const TOLERATED_EMPTY_FIXTURE_BLOCKS: ReadonlySet<string> = new Set([
   "dragon_head", "dragon_wall_head", "piglin_head", "piglin_wall_head",
   "stone_pressure_plate", "polished_blackstone_pressure_plate", "light_weighted_pressure_plate", "heavy_weighted_pressure_plate",
   "stone_button", "polished_blackstone_button", "lever",
+
+  // Planted farmland crops (allowed in y+1 "empty" farm clearance cells across planting/harvesting/rotation).
+  ...CROP_BLOCKS,
+  "attached_melon_stem", "attached_pumpkin_stem", "torchflower_crop", "pitcher_crop",
 ]);
 
 function keyOf(x: number, y: number, z: number): string {
@@ -177,6 +183,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - A single central `water` source cell at (cx, y, cz) irrigates up to a 9x9 farmland area around it; larger farms or buildings (up to 16x16x16 / 16,384 cells) are fully supported via compact box `regions[]` + point `cells[]` overrides and optional block `properties` (e.g. `facing`, `half`, `axis`, `waterlogged`).",
   "   - Include solid containment around any placed `water` (and a solid block below `water` and `farmland` so water never spills out or floats over a pit).",
   "   - On flat ground, excavate recessed `water` basin cells at ground y. Preserve or build a solid floor at y-1 and solid containment on all four horizontal sides before pouring. Existing solid `dirt` and `grass_block` can contain the water.",
+  "   - An actor at `feet.y` of 65.0 on full-block ground stands on the surface block at `y = Math.floor(feet.y) - 1` (64). When a request gives a standing y, use the observed solid surface layer for recessed `water` and tilled `farmland` (y = 64, below the air layer at y = 65).",
   "   - Use a hoe to convert `dirt` or `grass_block` to `farmland` in place. For these conversions, never clear farmland targets to \"empty\" first.",
   "   - Every `farmland` cell MUST have \"empty\" or a crop (`wheat`, `carrots`, `potatoes`, `beetroots`, `melon_stem`, `pumpkin_stem`) directly above it at y+1; a solid block directly above farmland turns it back to dirt.",
   "   - Water/lava placement uses `item.use` with `water_bucket` / `lava_bucket` (after scooping a source block with an empty `bucket`). If `water_bucket` is not in availableMaterials and no natural water is observed at the chosen y level, list `water_bucket` (or `bucket` + water source) in `route.prerequisites` OR place the plot at observed natural water shoreline y.",
@@ -207,6 +214,7 @@ function validateMinecraftBlueprintDesign(input: {
   readonly cells: readonly SpatialBlueprintCell[];
   readonly phases?: readonly SpatialConstructionPhase[];
   readonly observedCells?: readonly SpatialBlueprintObservedCell[];
+  readonly siteBounds?: { readonly min: SpatialCellCoord; readonly max: SpatialCellCoord };
 }): readonly BlueprintDesignValidationIssue[] {
   const issues: BlueprintDesignValidationIssue[] = [];
   const plannedByKey = new Map<string, SpatialBlueprintCell>();
@@ -404,16 +412,36 @@ function validateMinecraftBlueprintDesign(input: {
       const wPhase = phaseByKey.get(keyOf(x, y, z));
       if (wPhase === undefined) continue;
       const wRank = rankOf(wPhase);
+      const bottomKey = keyOf(x, y - 1, z);
       const containment = [
-        keyOf(x, y - 1, z),
+        bottomKey,
         keyOf(x - 1, y, z), keyOf(x + 1, y, z),
         keyOf(x, y, z - 1), keyOf(x, y, z + 1),
       ];
-      const lateContainment = containment.find((key) => {
+      let lateContainment: string | undefined;
+      let firstRimGap: string | undefined;
+      for (const key of containment) {
         const phase = phaseByKey.get(key);
-        return plannedSolidAt(key) && phase !== undefined && rankOf(phase) > wRank &&
-          ((clearedRankByKey.get(key) ?? Infinity) <= wRank || observedGap(observedByKey.get(key)));
-      });
+        if (!plannedSolidAt(key) || phase === undefined || rankOf(phase) <= wRank) continue;
+        if ((clearedRankByKey.get(key) ?? Infinity) <= wRank) {
+          lateContainment ??= key;
+        } else if (observedGap(observedByKey.get(key))) {
+          if (key !== bottomKey && plannedByKey.get(key)?.expect === "farmland") {
+            // The dirt backfill can contain the water before the rim is tilled.
+            firstRimGap ??= key;
+          } else {
+            lateContainment ??= key;
+          }
+        }
+      }
+      if (firstRimGap !== undefined) {
+        issues.push({
+          code: "water_rim_backfill_before_pour",
+          severity: "warning",
+          cell: { x, y, z },
+          message: `Water at (${x},${y},${z}) borders gaps or clearable cover along the farmland rim, starting at (${firstRimGap}). Backfill the rim with dirt before pouring water so the soil contains the channel before tilling.`,
+        });
+      }
       if (lateContainment === undefined) continue;
       issues.push({
         code: "farm_phase_order",
@@ -495,7 +523,16 @@ function validateMinecraftBlueprintDesign(input: {
     });
   }
 
+  const siteMinY = input.siteBounds?.min.y ?? -Infinity;
   const reportedPitKeys = new Set<string>();
+  const reportSubBoundsCavity = (cell: SpatialCellCoord) => {
+    issues.push({
+      code: "sub_bounds_cavity",
+      severity: "warning",
+      cell,
+      message: `The surveyed cavity at (${cell.x},${cell.y},${cell.z}) is below siteBounds.min.y (${siteMinY}) and cannot be backfilled within siteBounds. Record it in route.warnings or expand siteBounds.min.y to include it.`,
+    });
+  };
   const reportFootingPits = (use: string, pits: readonly SpatialCellCoord[]) => {
     const unreported = pits.filter(({ x, y, z }) => {
       const key = keyOf(x, y, z);
@@ -503,14 +540,18 @@ function validateMinecraftBlueprintDesign(input: {
       reportedPitKeys.add(key);
       return true;
     });
-    const [first] = unreported;
-    if (!first) return;
-    issues.push({
-      code: "unfilled_terrain_pit",
-      severity: "error",
-      cell: first,
-      message: `${unreported.length} ${use} cell(s) need solid footing. Backfill each gap, including (${first.x},${first.y},${first.z}), down to observed solid ground in p1_clear_level.`,
-    });
+    const inBounds = unreported.filter(({ y }) => y >= siteMinY);
+    const [first] = inBounds;
+    if (first) {
+      issues.push({
+        code: "unfilled_terrain_pit",
+        severity: "error",
+        cell: first,
+        message: `${inBounds.length} ${use} cell(s) need solid footing. Backfill each gap, including (${first.x},${first.y},${first.z}), down to observed solid ground in p1_clear_level.`,
+      });
+    }
+    const firstSubBounds = unreported.find(({ y }) => y < siteMinY);
+    if (firstSubBounds) reportSubBoundsCavity(firstSubBounds);
   };
 
   const sillAndFarmPits: SpatialCellCoord[] = [];
@@ -674,15 +715,20 @@ function validateMinecraftBlueprintDesign(input: {
     for (const key of phaseSolids.keys()) placedSolids.add(key);
     if (suggestedVantage) {
       const { x, y, z } = suggestedVantage;
-      const belowKey = keyOf(x, y - 1, z);
+      const foot = { x, y: y - 1, z };
+      const belowKey = keyOf(foot.x, foot.y, foot.z);
       if (cleared.has(belowKey) || (!placedSolids.has(belowKey) && observedGap(observedByKey.get(belowKey)))) {
         reportedPitKeys.add(belowKey);
-        issues.push({
-          code: "unfilled_terrain_pit",
-          severity: "error",
-          cell: { x, y: y - 1, z },
-          message: `The suggestedVantage at (${x},${y},${z}) in phase "${phaseId}" lacks footing at (${belowKey}). Provide solid footing by that phase or choose a supported vantage.`,
-        });
+        if (foot.y < siteMinY) {
+          reportSubBoundsCavity(foot);
+        } else {
+          issues.push({
+            code: "unfilled_terrain_pit",
+            severity: "error",
+            cell: foot,
+            message: `The suggestedVantage at (${x},${y},${z}) in phase "${phaseId}" lacks footing at (${belowKey}). Provide solid footing by that phase or choose a supported vantage.`,
+          });
+        }
       }
     }
   }
@@ -720,8 +766,8 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   nonSupportingLabels: Object.freeze([...NON_SUPPORTING_BLOCKS]),
   toleratedEmptyLabels: Object.freeze([...TOLERATED_EMPTY_FIXTURE_BLOCKS]),
   inPlaceTransformations: Object.freeze([
-    { from: ["dirt", "grass_block", "dirt_path"], to: "farmland" },
-    { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path" },
+    { from: ["dirt", "grass_block", "dirt_path"], to: "farmland", placeWhenEmpty: "dirt" },
+    { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path", placeWhenEmpty: "dirt" },
   ]),
   validateDesign: validateMinecraftBlueprintDesign,
   codec: MINECRAFT_BLUEPRINT_CODEC,

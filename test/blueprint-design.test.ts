@@ -27,6 +27,7 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
   assert.equal(minecraftAdapterModule.blueprintDesign.designPrompt, designPrompt);
   const rules = [
     ["irrigation", [/Chebyshev horizontal distance <= 4/, /9x9/, /water_bucket/, /lava_bucket/]],
+    ["farm surface layer", [/Math\.floor\(feet\.y\) - 1.*64/, /observed solid surface layer.*water.*farmland.*air layer at y = 65/]],
     ["recessed irrigation and crop phases", [
       /moisture=0.*without crops.*random ticks.*dirt/,
       /flat ground.*excavate.*y-1.*all four horizontal sides/,
@@ -58,8 +59,8 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
     for (const pattern of patterns) assert.match(designPrompt, pattern, `${topic} requires ${pattern}`);
   }
   const transformations = [
-    { from: ["dirt", "grass_block", "dirt_path"], to: "farmland" },
-    { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path" },
+    { from: ["dirt", "grass_block", "dirt_path"], to: "farmland", placeWhenEmpty: "dirt" },
+    { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path", placeWhenEmpty: "dirt" },
   ];
   assert.deepEqual(MINECRAFT_BLUEPRINT_DESIGN_SPEC.inPlaceTransformations, transformations);
   assert.ok("inPlaceTransformations" in minecraftAdapterModule.blueprintDesign);
@@ -102,9 +103,10 @@ test("minecraftAdapterModule exposes the clearance labels for placed fixtures", 
       "white_carpet", "oak_sign", "oak_hanging_sign", "warped_wall_hanging_sign", "white_banner", "white_wall_banner",
       "ladder", "flower_pot", "potted_oak_sapling", "armor_stand", "cake", "turtle_egg", "dragon_egg",
       "piglin_wall_head", "oak_pressure_plate", "polished_blackstone_button", "lever",
+      "wheat", "carrots", "potatoes", "beetroots", "melon_stem", "pumpkin_stem", "attached_melon_stem",
     ]],
     [false, [
-      "empty", "air", "cave_air", "void_air", "water", "lava", "wheat", "grass", "tall_grass", "oak_leaves",
+      "empty", "air", "cave_air", "void_air", "water", "lava", "grass", "tall_grass", "oak_leaves",
       "dandelion", "snow", "dirt", "grass_block", "cobblestone", "stone", "oak_planks", "oak_log", "oak_stairs",
       "oak_slab", "oak_fence", "oak_door", "scaffolding", "white_wool",
     ]],
@@ -208,6 +210,59 @@ test("a recessed 9 by 9 farm uses existing ground to contain water before tillin
   assert.deepEqual(validateDesign({
     title: "Recessed farm", cells: [water, ...farmland, ...crops], phases, observedCells,
   }), []);
+});
+
+test("a recessed four-quadrant farm can backfill its soil rim before irrigation and till it afterward", () => {
+  const water = { x: 0, y: 64, z: 0 };
+  const suggestedVantage = { x: 0, y: 65, z: -2 };
+  const west = { x: -1, y: 64, z: 0 };
+  const east = { x: 1, y: 64, z: 0 };
+  const bottom = { x: 0, y: 63, z: 0 };
+  const axis = [-4, -3, -2, -1, 0, 1, 2, 3, 4];
+  const surface = axis.flatMap((x) => axis.map((z) => ({ x, y: 64, z })));
+  const field = surface.filter(({ x, z }) => (x !== 0 && z !== 0) || Math.abs(x) + Math.abs(z) === 1);
+  const clearing = { x: -2, y: 65, z: -2, expect: "empty" };
+  const fence = axis.map((x) => ({ x, y: 65, z: 5, expect: "oak_fence" }));
+  const cases = [
+    ["two gaps in the soil rim", "farmland", "air", "tall_grass", false, false, "water_rim_backfill_before_pour", "warning", "(-1,64,0)"],
+    ["tall grass in the soil rim", "farmland", "tall_grass", "dirt", false, false, "water_rim_backfill_before_pour", "warning", "(-1,64,0)"],
+    ["late cobblestone over air", "cobblestone", "air", "dirt", false, false, "farm_phase_order", "error", "(-1,64,0)"],
+    ["soil explicitly cleared before water", "farmland", "dirt", "dirt", true, false, "farm_phase_order", "error", "(-1,64,0)"],
+    ["late farmland beneath water", "farmland", "dirt", "dirt", false, true, "farm_phase_order", "error", "(0,63,0)"],
+  ] as const;
+  for (const [title, westBlock, westCover, eastCover, clearWest, tillBottom, code, severity, rim] of cases) {
+    const till = field.filter(({ x, z }) => westBlock === "farmland" || x !== west.x || z !== west.z)
+      .map((cell) => ({ ...cell, expect: "farmland" }));
+    if (tillBottom) till.push({ ...bottom, expect: "farmland" });
+    const cleared = clearWest ? [clearing, { ...west, expect: "empty" }] : [clearing];
+    const lateSolids = westBlock === "cobblestone" ? [...fence, { ...west, expect: westBlock }] : fence;
+    const issues = validateDesign({
+      title,
+      cells: [...cleared, { ...water, expect: "water" }, ...till, ...lateSolids],
+      phases: [
+        farmPhase("p1_clear_level", cleared),
+        { ...farmPhase("p2_water", [water]), suggestedVantage },
+        farmPhase("p3_till", till, ["p2_water"]),
+        farmPhase("p4_fence", lateSolids, ["p3_till"]),
+      ],
+      observedCells: [
+        ...surface.map((cell) => survey(cell,
+          cell.z === 0 && cell.x === west.x ? westCover : cell.z === 0 && cell.x === east.x ? eastCover : "dirt")),
+        ...surface.map(({ x, z }) => survey({ x, y: 63, z }, tillBottom && x === 0 && z === 0 ? "air" : "dirt")),
+        survey({ ...bottom, y: 62 }, "dirt"),
+        ...fence.map(({ x, z }) => survey({ x, y: 64, z }, "dirt")),
+      ],
+    });
+    const relevant = issues.filter((issue) => issue.severity === "error" || issue.code === "water_rim_backfill_before_pour");
+    const expected = [
+      ...(tillBottom ? [["farmland_blocked_above", "error", water]] : []),
+      [code, severity, water],
+    ];
+    assert.deepEqual(relevant.map((issue) => [issue.code, issue.severity, issue.cell]), expected, title);
+    const diagnostic = relevant.at(-1)!;
+    assert.ok(diagnostic.message.includes(rim), title);
+    assert.match(diagnostic.message, severity === "warning" ? /dirt.*before pouring/ : /containment.*in or before.*water phase/, title);
+  }
 });
 
 test("farm phases enforce both execution rank and transitive dependencies", () => {
@@ -577,6 +632,34 @@ test("a phase's suggestedVantage uses the footing available when that phase runs
     if (pit) {
       assert.match(issues[0].message, /suggestedVantage/, title);
       assert.match(issues[0].message, /phase "work"/, title);
+    }
+  }
+});
+
+test("surveyed footing cavities below siteBounds are warnings for both placements and vantages", () => {
+  const low = { x: 0, y: 63, z: 0 };
+  const high = { x: 3, y: 64, z: 0 };
+  const source = { x: 0, y: 64, z: 0, expect: "water" };
+  const higherSource = { x: 3, y: 65, z: 0, expect: "water" };
+  const fence = { x: -3, y: 65, z: 0, expect: "oak_fence" };
+  const error = ["unfilled_terrain_pit", "error"] as const;
+  const warning = ["sub_bounds_cavity", "warning"] as const;
+  const cases = [
+    ["water footing below the site", 64, [source], undefined, [[...warning, low]]],
+    ["water footing at the lower bound", 63, [source], undefined, [[...error, low]]],
+    ["footing pits straddle the lower bound", 64, [source, higherSource], undefined, [[...error, high], [...warning, low]]],
+    ["vantage footing below the site", 64, [fence], source, [[...warning, low]]],
+    ["vantage footing at the lower bound", 63, [fence], source, [[...error, low]]],
+  ] as const;
+  for (const [title, minY, cells, suggestedVantage, expected] of cases) {
+    const issues = validateDesign({
+      title, cells, observedCells: [survey(low, "air"), survey(high, "air")],
+      siteBounds: { min: { x: -4, y: minY, z: -4 }, max: { x: 4, y: 67, z: 4 } },
+      phases: suggestedVantage ? [{ ...farmPhase("work", cells), suggestedVantage }] : undefined,
+    });
+    assert.deepEqual(issues.map(({ code, severity, cell }) => [code, severity, cell]), expected, title);
+    for (const { severity, message } of issues) {
+      if (severity === "warning") assert.match(message, /below siteBounds\.min\.y.*cannot be backfilled.*route\.warnings/, title);
     }
   }
 });
