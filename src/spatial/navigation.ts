@@ -1508,10 +1508,12 @@ export async function searchRouteCandidate(
           }
         }
         recordReachableDepth(edge.to);
-        const extraCost =
+        const dropExtraCost =
           edge.from !== undefined && edge.to.y - edge.from.y < -MAX_WALK_STEP_HEIGHT
             ? (edge.from.y - edge.to.y - 1) * 12
             : 0;
+        const extraCost = dropExtraCost +
+          adjacentBurnHazardExtraCost(edge.to, bodyHalfWidth, body.height, policyCellReader);
         if (allowTrackedPrefix || trackRecessedArrival) {
           prefixTracker.recordEdge(edge, extraCost);
         }
@@ -3139,11 +3141,44 @@ function bodyHazardAt(
   return waterCell === null ? null : { kind: "water", block: "water", cell: waterCell };
 }
 
+/** Adds a soft buffer around observed burn and contact hazards. */
+function adjacentBurnHazardExtraCost(
+  to: MinecraftRouteVec3,
+  halfWidth: number,
+  bodyHeight: number,
+  readCell: (x: number, y: number, z: number) => SpatialCellView
+): number {
+  const bounds = gateBodyAabb(to, halfWidth, bodyHeight);
+  const floorY = Math.floor(to.y - GATE_EPS);
+  const minY = Math.floor(to.y + GATE_EPS);
+  const maxY = Math.floor(to.y + bodyHeight - GATE_EPS);
+  const minX = Math.floor(bounds.minX + GATE_EPS) - 1;
+  const maxX = Math.floor(bounds.maxX - GATE_EPS) + 1;
+  const minZ = Math.floor(bounds.minZ + GATE_EPS) - 1;
+  const maxZ = Math.floor(bounds.maxZ - GATE_EPS) + 1;
+  let extraCost = 0;
+  for (let x = minX; x <= maxX; x += 1) {
+    for (let z = minZ; z <= maxZ; z += 1) {
+      const overlapsBodyFootprint = hazardIntersectsBody({ x, y: minY, z }, to, halfWidth, bodyHeight);
+      for (let y = floorY; y <= maxY; y += 1) {
+        if (overlapsBodyFootprint && y >= minY) continue;
+        const hit = cellLandHazard(readCell(x, y, z));
+        if (hit?.kind === "lava") return 6;
+        if (y >= minY && (hit?.block === "fire" || hit?.block === "soul_fire" || hit?.block === "cactus")) {
+          extraCost = 4;
+        }
+      }
+    }
+  }
+  return extraCost;
+}
+
 /**
  * Land navigation cannot safely traverse lava, fire/magma/contact hazards, or
  * enter standing water (where walk_waypoints refuses or step-ups fail). Allows
- * dry bridges above water, jumps over 1-block hazard/water strips onto safe
- * dry land, and stepping off a hazard/shallow-water start onto safe dry land.
+ * dry bridges above water, jumps over recessed below-feet hazard trenches,
+ * and departures from a hazard onto dry land. Jumps through body-height
+ * lava, fire, or contact hazards are blocked.
  */
 function disallowedFluidHazard(
   from: MinecraftRouteVec3 | undefined,
@@ -3190,7 +3225,43 @@ function disallowedFluidHazard(
       if (toHazard.kind === "hazard") blockHazard ??= toHazard;
       else waterCell ??= toHazard.cell;
     }
-    if (from !== undefined && edgeKind !== "jump") {
+    if (from !== undefined && edgeKind === "jump") {
+      const minSweepY = Math.floor(Math.min(from.y, to.y) + GATE_EPS);
+      const maxSweepY = Math.floor(Math.max(from.y + GATE_JUMP_APEX, to.y) + bodyHeight - GATE_EPS);
+      const startBounds = gateBodyAabb(from, halfWidth, bodyHeight);
+      const startMinX = Math.floor(startBounds.minX + GATE_EPS);
+      const startMaxX = Math.floor(startBounds.maxX - GATE_EPS);
+      const startMinY = Math.floor(startBounds.minY + GATE_EPS);
+      const startMaxY = Math.floor(startBounds.maxY - GATE_EPS);
+      const startMinZ = Math.floor(startBounds.minZ + GATE_EPS);
+      const startMaxZ = Math.floor(startBounds.maxZ - GATE_EPS);
+      const dx = to.x - from.x;
+      const dz = to.z - from.z;
+      const padding = Math.max(0, halfWidth - GATE_EPS);
+      const minX = Math.floor(Math.min(from.x, to.x) - padding);
+      const maxX = Math.floor(Math.max(from.x, to.x) + padding);
+      const minZ = Math.floor(Math.min(from.z, to.z) - padding);
+      const maxZ = Math.floor(Math.max(from.z, to.z) + padding);
+      for (let x = minX; x <= maxX; x += 1) {
+        for (let z = minZ; z <= maxZ; z += 1) {
+          const inStartColumn = x >= startMinX && x <= startMaxX && z >= startMinZ && z <= startMaxZ;
+
+          // Clip the center segment against the cell expanded by the body's half-width.
+          const xEnter = dx === 0 ? 0 : ((dx > 0 ? x - padding : x + 1 + padding) - from.x) / dx;
+          const xExit = dx === 0 ? 1 : ((dx > 0 ? x + 1 + padding : x - padding) - from.x) / dx;
+          const zEnter = dz === 0 ? 0 : ((dz > 0 ? z - padding : z + 1 + padding) - from.z) / dz;
+          const zExit = dz === 0 ? 1 : ((dz > 0 ? z + 1 + padding : z - padding) - from.z) / dz;
+          if (Math.max(0, xEnter, zEnter) >= Math.min(1, xExit, zExit)) continue;
+
+          for (let y = minSweepY; y <= maxSweepY; y += 1) {
+            if (inStartColumn && y >= startMinY && y <= startMaxY) continue;
+            const hit = cellLandHazard(readCell(x, y, z));
+            if (hit?.kind === "lava") return { kind: "lava", block: "lava", cell: { x, y, z } };
+            if (hit?.kind === "hazard") blockHazard ??= { kind: "hazard", block: hit.block, cell: { x, y, z } };
+          }
+        }
+      }
+    } else if (from !== undefined) {
       const fromCellX = Math.floor(from.x);
       const fromCellZ = Math.floor(from.z);
       const toCellX = Math.floor(to.x);
@@ -4163,6 +4234,29 @@ export async function verifyRouteTransition(
         resolveLandLimits()
       );
       mapped = mapLandEvaluation(evaluation, preparation, request.kind, read, rules.shapeProvider);
+      if (kind === "jump" && mapped.status === "OPEN") {
+        const hazard = disallowedFluidHazard(
+          bodyFeet,
+          to,
+          evaluation.hazards,
+          request.body.width / 2,
+          request.body.height,
+          cellAt,
+          kind
+        );
+        if (hazard !== null) {
+          mapped = Object.freeze({
+            ...mapped,
+            status: "BLOCKED" as const,
+            executable: false as const,
+            reasons: Object.freeze([Object.freeze({
+              kind: `${hazard.kind}_contact`,
+              detail: `jump intersects ${hazard.block}`,
+              cells: Object.freeze([frozenPoint(hazard.cell)]),
+            })]),
+          });
+        }
+      }
     }
     if (mapped.status === "OPEN" && kind !== "ladder") {
       const start = kind === "walk" ? from : request.plannedFrom ?? from;
