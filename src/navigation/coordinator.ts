@@ -1729,13 +1729,13 @@ export function createMinecraftNavigation(
         // retry.
         maxSections: Math.max(
           1,
-          Math.min(256, state.limits.maxSections - state.used.sectionsPrepared)
+          Math.min(longTravel ? 384 : 256, state.limits.maxSections - state.used.sectionsPrepared)
         ),
         maxSearchMs: perSearchMs,
         deadlineMs: searchStartedAt + perSearchMs,
         maxPrepareSections: Math.max(
           0,
-          Math.min(longTravel ? 160 : 96, state.limits.maxSections - state.used.sectionsPrepared)
+          Math.min(longTravel ? 320 : 96, state.limits.maxSections - state.used.sectionsPrepared)
         ),
       },
       signal,

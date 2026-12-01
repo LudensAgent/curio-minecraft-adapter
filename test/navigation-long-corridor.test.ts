@@ -146,7 +146,7 @@ test("mixed policy rejections allow a bounded retry across a valley", async (t) 
     allowedModes: ["walk", "step", "drop"],
     budget: { maxWallTimeMs: 15_000 },
   });
-  assert.deepEqual(seen.slice(0, 2), [[66, 3000, 160], [undefined, 600, 96]]);
+  assert.deepEqual(seen.slice(0, 2), [[66, 3000, 320], [undefined, 600, 96]]);
   assert.equal(result.status, "ARRIVED", result.summary);
   assert.deepEqual(result.lastPosition, target);
 });
