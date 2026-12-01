@@ -38,6 +38,11 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
     ]],
     ["site preparation", [/heightmap/i, /\*_leaves/, /fern/, /p1_clear_level/, /expect: "empty"/, /foundation gaps/]],
     ["terrain pits", [/depressions/i, /backfill.*observed solid ground/i, /walking space/i, /sill/i, /threshold/i]],
+    ["soil equivalence for grading and backfill", [
+      /grading and backfill.*dirt.*grass_block.*satisfy each other/,
+      /dirt.*placed in empty cells.*grass_block.*Silk Touch/,
+      /farmland.*dirt_path.*distinct functional blocks/,
+    ]],
     ["perimeter drops", [/perimeter apron/i, /siteBounds/, /adjacent pit coordinates/i, /route\.warnings/]],
     ["structural materials", [/stone_bricks/, /\*_log.*properties.*axis/, /\*_wood.*axis/, /glass_pane/, /\*_fence/]],
     ["door states", [/1x2/, /\*_door.*facing/, /\*_door.*half.*"lower".*"upper"/, /\*_door.*hinge.*\bopen\b/]],
@@ -79,6 +84,19 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
   for (const label of ["grass_block", "dirt", "stone", "snow_block", "oak_log"]) {
     assert.ok(!nonSupportingLabels.includes(label), `solid ground classified as cover: ${label}`);
   }
+});
+
+test("minecraft blueprint material equivalence covers only dirt and grass blocks", () => {
+  const { equivalentMaterialGroups } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
+  assert.ok(equivalentMaterialGroups, "missing material equivalence groups");
+  const members = new Set(equivalentMaterialGroups.flatMap((group) => group.members));
+  const distinctBlocks = ["farmland", "dirt_path", "coarse_dirt", "podzol", "mycelium", "rooted_dirt", "mud"];
+  for (const block of distinctBlocks) {
+    assert.equal(members.has(block), false, `${block} must remain distinct`);
+  }
+  assert.deepEqual(equivalentMaterialGroups, [
+    { members: ["dirt", "grass_block"], placeWith: "dirt" },
+  ]);
 });
 
 test("minecraftAdapterModule exposes the clearance labels for placed fixtures", () => {

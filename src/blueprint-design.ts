@@ -41,6 +41,11 @@ export interface BlueprintInPlaceTransformation {
   readonly placeWhenEmpty?: string;
 }
 
+export interface BlueprintEquivalentMaterialGroup {
+  readonly members: readonly string[];
+  readonly placeWith?: string;
+}
+
 export interface BlueprintDesignDomainSpec {
   readonly domainId: string;
   readonly representation: string;
@@ -48,6 +53,7 @@ export interface BlueprintDesignDomainSpec {
   readonly nonSupportingLabels?: readonly string[];
   readonly toleratedEmptyLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
+  readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
   readonly validateDesign?: (input: {
     readonly title: string;
     readonly cells: readonly SpatialBlueprintCell[];
@@ -189,6 +195,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Water/lava placement uses `item.use` with `water_bucket` / `lava_bucket` (after scooping a source block with an empty `bucket`). If `water_bucket` is not in availableMaterials and no natural water is observed at the chosen y level, list `water_bucket` (or `bucket` + water source) in `route.prerequisites` OR place the plot at observed natural water shoreline y.",
   "3. Terrain leveling and architectural components",
   "   - Inspect the footprint heightmap for depressions and check any reported perimeter apron drops. Canopy (`*_leaves`, logs), `grass`/`tall_grass` and `fern`/`large_fern` can obstruct placement sightlines. In `p1_clear_level`, clear obstructions (`expect: \"empty\"`) and backfill pits, holes and foundation gaps down to observed solid ground with blocks such as `dirt` or `cobblestone`. Never bridge a hollow wall ring, floor, `farmland` or `water` cell over an observed cavity or non-supporting vegetation.",
+  "   - For grading and backfill, `dirt` and `grass_block` satisfy each other, with `dirt` placed in empty cells (`grass_block` requires Silk Touch to harvest and grass cover can spread or decay naturally) and `farmland` and `dirt_path` remaining distinct functional blocks.",
   "   - Keep continuous solid footing beneath interior ground-floor walking space (`expect: \"empty\"`), each `*_door` sill and both entry and exit thresholds (along `facing` and its opposite), and each phase's `suggestedVantage` when used.",
   "   - Grade bumps and fill pits within `siteBounds` around doorways and walkways. Where the observed perimeter apron drops just outside `siteBounds`, avoid an unguarded doorway or vantage leading into the pit and record the adjacent pit coordinates in `route.warnings`.",
   "   - Declare 1-2 blocks of \"empty\" clearance over ground, floors or crops where headroom or sunlight is needed so reconciliation identifies obstructions.",
@@ -769,6 +776,9 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
     { from: ["dirt", "grass_block", "dirt_path"], to: "farmland", placeWhenEmpty: "dirt" },
     { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path", placeWhenEmpty: "dirt" },
   ]),
+  equivalentMaterialGroups: [
+    { members: ["dirt", "grass_block"], placeWith: "dirt" },
+  ],
   validateDesign: validateMinecraftBlueprintDesign,
   codec: MINECRAFT_BLUEPRINT_CODEC,
 });
