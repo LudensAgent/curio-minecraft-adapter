@@ -80,6 +80,7 @@ import { findVisibleEntity, isInFluid, measureOf } from "./observation.ts";
 import {
   createMinecraftNavigationRules,
   minecraftCollisionShapeProvider,
+  protrudingSupportFacesOf,
 } from "./rules.ts";
 import {
   isSubCellCenteringDrop,
@@ -5576,21 +5577,23 @@ export function createMinecraftNavigation(
     transitions: readonly MinecraftRouteTransition[]
   ) {
     if (typeof body.readBlocks !== "function") return { search, transitions };
+    const halfWidth = 0.3;
+    const epsilon = 1e-6;
+    const minLateralOverlap = Math.min(0.2, halfWidth) - epsilon;
     for (const [index, { kind, from, to }] of transitions.entries()) {
       if (kind === "ladder") continue;
       const tx = Math.floor(to.x);
       const ty = Math.floor(to.y);
       const tz = Math.floor(to.z);
-      const signX = Math.sign(tx - Math.floor(from.x));
-      const signZ = Math.sign(tz - Math.floor(from.z));
-      if (signX === 0 && signZ === 0) continue;
+      const movedX = tx !== Math.floor(from.x);
+      const movedZ = tz !== Math.floor(from.z);
+      if (!movedX && !movedZ) continue;
 
-      // Support only behind the destination cell can pass a footprint check
-      // even though moving farther would carry the body off the ledge.
+      // As in the spatial support check, only unchanged axes can use neighboring columns.
       const cells = [];
-      for (let x = Math.floor(to.x - 0.3); x < Math.ceil(to.x + 0.3); x += 1) {
-        for (let z = Math.floor(to.z - 0.3); z < Math.ceil(to.z + 0.3); z += 1) {
-          if ((x - tx) * signX < 0 || (z - tz) * signZ < 0) continue;
+      for (let x = Math.floor(to.x - halfWidth + epsilon); x <= Math.floor(to.x + halfWidth - epsilon); x += 1) {
+        for (let z = Math.floor(to.z - halfWidth + epsilon); z <= Math.floor(to.z + halfWidth - epsilon); z += 1) {
+          if ((movedX && x !== tx) || (movedZ && z !== tz)) continue;
           cells.push({ x, y: ty - 1, z }, { x, y: ty, z });
         }
       }
@@ -5604,8 +5607,19 @@ export function createMinecraftNavigation(
         const shape = minecraftCollisionShapeProvider.resolve({ name: fact.block, properties }, fact.position, {
           cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
         });
-        return shape.kind === "shape" &&
-          shape.shape.boxes.length === 0 && shape.shape.supportFaces.length === 0;
+        if (shape.kind !== "shape") return false;
+        if (properties.waterlogged === "true") return true;
+        const { x, y, z } = fact.position;
+        const supportsLanding = (face: (typeof shape.shape.supportFaces)[number], baseY: number) => {
+          const overlapX = Math.min(to.x + halfWidth, x + face.maxX) - Math.max(to.x - halfWidth, x + face.minX);
+          const overlapZ = Math.min(to.z + halfWidth, z + face.maxZ) - Math.max(to.z - halfWidth, z + face.minZ);
+          return Math.abs(baseY + face.top - to.y) <= epsilon &&
+            overlapX > epsilon && overlapZ > epsilon &&
+            (x === tx || overlapX >= minLateralOverlap) && (z === tz || overlapZ >= minLateralOverlap);
+        };
+        return !shape.shape.supportFaces.some(face => supportsLanding(face, y)) &&
+          !(y === ty - 1 && to.y > ty &&
+            protrudingSupportFacesOf(shape.shape).some(face => supportsLanding(face, y + 1)));
       });
       if (!missingSupport) continue;
       if (index > 0) return { search, transitions: transitions.slice(0, index) };

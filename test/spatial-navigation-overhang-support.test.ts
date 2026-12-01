@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
+import { createMinecraftNavigation } from "../src/navigation/index.ts";
 import { isSubCellCenteringWalk } from "../src/navigation/segment.ts";
 import type { MinecraftRouteVec3 } from "../src/spatial/navigation-types.ts";
+import { createCapabilityBody } from "./fixtures/capability-body.ts";
+import { createFakeBody } from "./fixtures/navigation-body.ts";
 import {
   NAVIGATION_BODY,
   NAVIGATION_DIM,
@@ -19,7 +22,7 @@ async function observeTerrain(
 ) {
   const harness = await createNavigationHarness();
   t.after(() => harness.dispose());
-  const observations = [];
+  const observations = [...blocks];
   const startX = Math.floor(from.x);
   const startY = Math.floor(from.y);
   const startZ = Math.floor(from.z);
@@ -30,10 +33,11 @@ async function observeTerrain(
     for (let z = startZ - 3; z <= startZ + 3; z += 1) {
       for (let y = startY - 6; y <= startY + 3; y += 1) {
         if (x === unobserved?.x && y === unobserved.y && z === unobserved.z) continue;
-        observations.push(blocks.find(block =>
+        if (blocks.some(block =>
           block.subject.kind === "block" &&
           block.subject.position.x === x && block.subject.position.y === y && block.subject.position.z === z
-        ) ?? blockStateObservation({ x, y, z }, "air"));
+        )) continue;
+        observations.push(blockStateObservation({ x, y, z }, "air"));
       }
     }
   }
@@ -62,6 +66,186 @@ const bridgeFloor = [
   blockStateObservation(rearFloor, "stone"),
 ];
 const landModes = ["walk", "step", "drop", "jump"] as const;
+
+const fortressStart = { x: -176.15, y: 56, z: -236.74 };
+const fortressDiagonal = { x: -175.15, y: 56, z: -235.74 };
+const fortressHairpin = { x: -176.15, y: 56, z: -235.74 };
+
+test("live verification and route search reject tightrope landings over air", async (t) => {
+  const blocks = [
+    blockStateObservation({ x: -177, y: 55, z: -237 }, "cobblestone"),
+    blockStateObservation({ x: -176, y: 55, z: -237 }, "cobblestone"),
+    blockStateObservation({ x: -175, y: 55, z: -236 }, "cobblestone"),
+  ];
+  for (const { name, from, to, floor } of [
+    {
+      name: "diagonal landing with support beyond the moved X column",
+      from: fortressStart, to: fortressDiagonal, floor: { x: -176, y: 55, z: -236 },
+    },
+    {
+      name: "westward landing with 0.04 blocks of lateral support",
+      from: fortressDiagonal, to: fortressHairpin, floor: { x: -177, y: 55, z: -236 },
+    },
+    {
+      name: "westward landing with 0.15 blocks of lateral support",
+      from: { ...fortressDiagonal, z: -235.85 }, to: { ...fortressHairpin, z: -235.85 },
+      floor: { x: -177, y: 55, z: -236 },
+    },
+  ]) {
+    await t.test(name, async (t) => {
+      const { memory, request } = await observeTerrain(t, from, blocks);
+      const detail = `missing support at (${floor.x}, ${floor.y}, ${floor.z}) in destination cell`;
+      const verdict = await memory.verifyRouteTransition({ ...request, kind: "walk", from, to });
+      const result = await memory.searchRouteCandidate({
+        ...request,
+        target: to,
+        allowed: ["walk"],
+        arrival: { kind: "exact", coordinates: "continuous" },
+      });
+      assert.equal(verdict.status, "BLOCKED", JSON.stringify(verdict.reasons));
+      assert.equal(verdict.executable, false);
+      assert.deepEqual(verdict.reasons, [{ kind: "missing_support", detail, cells: [floor] }]);
+      assert.equal(result.status, "NO_PATH_IN_MEMORY", result.reason);
+      assert.ok(result.boundaries.some(boundary => boundary.status === "BLOCKED" && boundary.reason === detail),
+        JSON.stringify(result.boundaries));
+    });
+  }
+});
+
+test("Fortress exploration centers on the bridge and places west of the recorded footing", async (t) => {
+  const bridge = [[-174, -235], [-175, -236], [-174, -236], [-175, -237],
+    [-176, -237], [-177, -237], [-176, -238]] as const;
+  const upperPlatform = [[-178, -236], [-178, -235], [-177, -235]] as const;
+  const terrain = [
+    ...bridge.map(([x, z]) => ({ x, y: 55, z, name: "cobblestone" })),
+    ...upperPlatform.map(([x, z]) => ({ x, y: 56, z, name: "cobblestone" })),
+    ...Array.from({ length: 7 }, (_, offset) => 55 + offset).flatMap(y =>
+      [-238, -237, -236].map(z => ({ x: -179, y, z, name: "nether_bricks" }))
+    ),
+  ];
+  const blockAt = (x: number, y: number, z: number) =>
+    terrain.find(cell => cell.x === x && cell.y === y && cell.z === z)?.name ?? (y === 25 ? "lava" : "air");
+  const { memory, request } = await observeTerrain(t, fortressStart, [
+    ...terrain.map(({ x, y, z, name }) => blockStateObservation({ x, y, z }, name)),
+    blockStateObservation({ x: -176, y: 25, z: -236 }, "lava"),
+    blockStateObservation({ x: -177, y: 25, z: -236 }, "lava"),
+  ]);
+  const entersAirCell = ({ x, y, z }: MinecraftRouteVec3) =>
+    y === 56 && Math.floor(z) === -236 && [-176, -177].includes(Math.floor(x));
+  const search = await memory.searchRouteCandidate({
+    ...request,
+    target: { x: -177.15, y: 57, z: -235.74 },
+    allowed: ["walk", "step", "drop"],
+    arrival: { kind: "exact", coordinates: "continuous" },
+  });
+  assert.ok([...(search.prefix?.transitions ?? []), ...search.transitions]
+    .every(({ to }) => !entersAirCell(to)), JSON.stringify(search));
+  assert.equal(search.status, "NO_PATH_IN_MEMORY", search.reason);
+
+  const live = createCapabilityBody({
+    position: fortressStart, blockAt, slots: [{ slot: 36, name: "cobblestone", count: 1 }],
+  });
+  const walker = createFakeBody({
+    position: fortressStart,
+    solid: (x, y, z) => {
+      const block = live.readBlocks([{ x, y, z }]).facts[0]?.block;
+      return block === "cobblestone" || block === "nether_bricks";
+    },
+  });
+  const placements: { position: MinecraftRouteVec3; item: string; feet: MinecraftRouteVec3; sneak?: boolean }[] = [];
+  const waypoints: MinecraftRouteVec3[] = [];
+  let observedAt = NAVIGATION_NOW;
+  const navigation = createMinecraftNavigation({
+    spatial: memory,
+    now: () => observedAt,
+    body: {
+      ...walker,
+      readBlocks: live.readBlocks,
+      captureSnapshot(snapshotRequest) {
+        const snapshot = walker.captureSnapshot(snapshotRequest);
+        observedAt += 1;
+        const inventory = live.captureSnapshot().observations.filter(fact => fact.key.startsWith("inventory."));
+        const observations = snapshot.observations.map(fact => {
+          if (fact.subject.kind !== "block") return fact;
+          const position = fact.subject.position;
+          const block = live.readBlocks([position]).facts[0]?.block ?? null;
+          return blockStateObservation(position, block, {}, { key: fact.key, observedAt });
+        });
+        return { ...snapshot, capturedAt: observedAt, observations: [...observations, ...inventory] };
+      },
+      actions: {
+        ...walker.actions,
+        walkWaypoints(action) {
+          waypoints.push(...action.waypoints);
+          return walker.actions.walkWaypoints(action);
+        },
+        async placeCell(action) {
+          placements.push({ position: action.position, item: action.item, feet: walker.position, sneak: action.sneak });
+          return live.actions.placeCell(action);
+        },
+      },
+    },
+  });
+  const result = await navigation.exploreToward({
+    delegationId: "fortress bridge",
+    direction: "W",
+    distance: 1.25,
+    maxLateral: 2,
+    maxAscent: 4,
+    maxDescent: 0,
+    editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 1 },
+  });
+  assert.equal(result.stopReason, "distance_met", result.summary);
+  assert.deepEqual(placements, [{
+    position: { x: -178, y: 55, z: -237 }, item: "cobblestone",
+    feet: { x: -176.5, y: 56, z: -236.5 }, sneak: true,
+  }]);
+  assert.equal(live.readBlocks([{ x: -178, y: 55, z: -237 }]).facts[0]?.block, "cobblestone");
+  assert.ok(waypoints.every(point => !entersAirCell(point)), JSON.stringify(waypoints));
+  assert.ok(result.trace.every(point => !entersAirCell(point)), JSON.stringify(result.trace));
+  assert.ok(result.segments.every(({ expectedTo }) => !entersAirCell(expectedTo)), JSON.stringify(result.segments));
+});
+
+test("the coordinator trims a candidate when live block shapes cannot support its landing", async (t) => {
+  const from = { x: 0.85, y: 54, z: 0.26 };
+  const to = { x: 1.85, y: 54, z: 0.26 };
+  for (const row of [
+    { name: "floor beyond the moved axis", cell: { x: 2, y: 53, z: 0 }, block: "stone" },
+    { name: "floor with only 0.04 blocks of lateral overlap", cell: { x: 1, y: 53, z: -1 }, block: "stone" },
+    { name: "floor below the required support height", cell: { x: 1, y: 53, z: 0 }, block: "soul_sand" },
+  ]) {
+    await t.test(row.name, async (t) => {
+      const { memory } = await observeTerrain(t, from, [
+        blockStateObservation({ x: 0, y: 53, z: 0 }, "stone"),
+        blockStateObservation({ x: 1, y: 53, z: 0 }, "stone"),
+      ]);
+      // Snapshot evidence still shows the earlier solid floor. Exact reads see the changed footing.
+      const walker = createFakeBody({
+        position: from,
+        solid: (x, y, z) => y === 53 && z === 0 && (x === 0 || x === 1),
+      });
+      const live = createCapabilityBody({
+        blockAt: (x, y, z) =>
+          x === row.cell.x && y === row.cell.y && z === row.cell.z ? row.block :
+            x === 0 && y === 53 && z === 0 ? "stone" : "air",
+      });
+      const navigation = createMinecraftNavigation({
+        body: { ...walker, readBlocks: live.readBlocks },
+        spatial: memory,
+        now: () => NAVIGATION_NOW,
+      });
+      const result = await navigation.travelTo({
+        delegationId: row.name,
+        target: { kind: "feet", position: to },
+        arrival: { kind: "exact" },
+        allowedModes: ["walk"],
+      });
+      assert.equal(result.status, "NO_PATH", result.summary);
+      assert.ok(result.trace.every(point => Math.floor(point.x) === 0), JSON.stringify(result.trace));
+      assert.match(result.summary, /missing support at \(1,53,0\)/);
+    });
+  }
+});
 
 test("live verification blocks an eastward landing supported only by the rear cell", async (t) => {
   for (const row of [

@@ -3048,6 +3048,7 @@ interface EvidenceGateFailure {
 
 /** Positive-overlap boundary tolerance matching `curio-minecraft-3d-memory`. */
 const GATE_EPS = 1e-9;
+const MIN_LATERAL_OVERHANG_SUPPORT = 0.2;
 /** Standing jump apex matching `curio-minecraft-3d-memory`'s land transition envelope. */
 const GATE_JUMP_APEX = 1.25;
 
@@ -3834,7 +3835,7 @@ function overlapsFootprint(
     cell.z + face.minZ < feet.z + halfWidth - GATE_EPS;
 }
 
-/** Rejects a landing supported only by cells behind its destination. */
+/** A landing must have support in the destination column on each moved axis. */
 function missingDestinationHalfSpaceSupport(
   from: MinecraftRouteVec3,
   to: MinecraftRouteVec3,
@@ -3845,28 +3846,33 @@ function missingDestinationHalfSpaceSupport(
   if (!(halfWidth > 0 && halfWidth <= 0.5)) return null;
   const tx = Math.floor(to.x);
   const tz = Math.floor(to.z);
-  const signX = Math.sign(tx - Math.floor(from.x));
-  const signZ = Math.sign(tz - Math.floor(from.z));
-  if (signX === 0 && signZ === 0) return null;
+  const movedX = tx !== Math.floor(from.x);
+  const movedZ = tz !== Math.floor(from.z);
+  if (!movedX && !movedZ) return null;
 
   const floorY = Math.floor(to.y) - 1;
+  const minLateralOverlap = Math.min(MIN_LATERAL_OVERHANG_SUPPORT, halfWidth) - GATE_EPS;
   for (const cell of supportCells(to, halfWidth, floorY)) {
-    // Leave the unchanged axis unrestricted so lateral overhang can still support a walk.
-    if ((cell.x - tx) * signX < 0 || (cell.z - tz) * signZ < 0) continue;
+    const lateralX = cell.x !== tx;
+    const lateralZ = cell.z !== tz;
+    if ((movedX && lateralX) || (movedZ && lateralZ)) continue;
     const view = read.cell(cell.x, cell.y, cell.z);
     if (view.kind !== "observed") return null;
     const resolved = shapeProvider.resolve(view.state, view.pos, read);
     if (resolved.kind !== "shape") return null;
     if (FLUID_BLOCKS.has(view.state.name.replace(/^minecraft:/, "")) ||
         view.state.properties.waterlogged === "true") continue;
-    if (resolved.shape.supportFaces.some(face =>
-      Math.abs(cell.y + face.top - to.y) <= GATE_EPS && overlapsFootprint(to, halfWidth, cell, face)
-    )) return null;
+    const supportsLanding = (face: (typeof resolved.shape.supportFaces)[number], baseY: number) =>
+      Math.abs(baseY + face.top - to.y) <= GATE_EPS &&
+      overlapsFootprint(to, halfWidth, cell, face) &&
+      (!lateralX || Math.min(to.x + halfWidth, cell.x + face.maxX) -
+        Math.max(to.x - halfWidth, cell.x + face.minX) >= minLateralOverlap) &&
+      (!lateralZ || Math.min(to.z + halfWidth, cell.z + face.maxZ) -
+        Math.max(to.z - halfWidth, cell.z + face.minZ) >= minLateralOverlap);
+    if (resolved.shape.supportFaces.some(face => supportsLanding(face, cell.y))) return null;
     // The base provider exposes fence and wall tops as protruding collision boxes.
     if (cell.y === floorY && to.y > floorY + 1 &&
-        protrudingSupportFacesOf(resolved.shape).some(face =>
-          Math.abs(cell.y + 1 + face.top - to.y) <= GATE_EPS && overlapsFootprint(to, halfWidth, cell, face)
-        )) return null;
+        protrudingSupportFacesOf(resolved.shape).some(face => supportsLanding(face, cell.y + 1))) return null;
   }
   return Object.freeze({ x: tx, y: floorY, z: tz });
 }
