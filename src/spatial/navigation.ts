@@ -9,10 +9,13 @@
 
 import {
   blockToSection,
+  cellIndex,
   DEFAULT_LAND_SEARCH_MAX_EDGES,
   DEFAULT_LAND_SEARCH_MAX_NODES,
   evaluateLandTransition,
+  evaluateWalkStep,
   evaluateWalkTo,
+  MAX_STEP_RISE,
   resolveLandLimits,
   searchLandRouteAsync,
   type LandSectionDependency,
@@ -77,6 +80,13 @@ const DEFAULT_MAX_PREPARE_SECTIONS = 128;
 const DEFAULT_FRONTIER_COLUMNS = 128;
 const DEFAULT_FRONTIER_CELLS = 4096;
 const FRONTIER_FOOT_RANGE = 16;
+const MAX_PRECHECK_NODES = 80;
+const MAX_PRECHECK_READS = 8192;
+const LONG_RANGE_HEURISTIC_DISTANCE = 48;
+const LONG_RANGE_HEURISTIC_WEIGHT = 1.75;
+/** The adapter uses the land search backend's default drop range. */
+const LAND_SEARCH_MAX_DROP = 4;
+const LAND_CARDINAL_OFFSETS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
 /** Limits repeated backend reads while the caller's budget counts unique cells. */
 const BACKEND_RAW_SURFACE_READ_CAP = 2_097_152;
 /**
@@ -1130,6 +1140,18 @@ export async function searchRouteCandidate(
       "body.pose must be standing"
     );
   }
+  const requestedHeuristicWeight = request.heuristicWeight;
+  if (
+    requestedHeuristicWeight !== undefined &&
+    (!Number.isFinite(requestedHeuristicWeight) ||
+      requestedHeuristicWeight < 1 ||
+      requestedHeuristicWeight > 4)
+  ) {
+    throw new MinecraftSpatialError(
+      "invalid_request",
+      "heuristicWeight must be a finite number between 1 and 4"
+    );
+  }
   const arrival = mapArrival(request);
   const exactCell = arrival.kind === "exact" && arrival.coordinates === "cell";
   const landArrival =
@@ -1243,6 +1265,13 @@ export async function searchRouteCandidate(
           });
         })();
 
+  const heuristicWeight =
+    requestedHeuristicWeight ??
+    (corridor === undefined &&
+    Math.hypot(target.x - bodyFeet.x, target.z - bodyFeet.z) > LONG_RANGE_HEURISTIC_DISTANCE
+      ? LONG_RANGE_HEURISTIC_WEIGHT
+      : undefined);
+
   const alongEdgePolicy =
     corridor === undefined ||
     (corridor.minAlong === undefined && corridor.maxAlong === undefined)
@@ -1260,9 +1289,11 @@ export async function searchRouteCandidate(
             evaluate(edge: { readonly to: MinecraftRouteVec3 }) {
               const along = (edge.to.x - ox) * ux + (edge.to.z - oz) * uz;
               if (minAlong !== undefined && along < minAlong - GATE_EPS) {
+                alongRejected = true;
                 return { allow: false as const, reason: "behind_corridor_window" };
               }
               if (maxAlong !== undefined && along > maxAlong + GATE_EPS) {
+                alongRejected = true;
                 return { allow: false as const, reason: "past_corridor_distance" };
               }
               return { allow: true as const };
@@ -1270,6 +1301,7 @@ export async function searchRouteCandidate(
           });
         })();
 
+  let alongRejected = false;
   let descentRejected = false;
   let ascentRejected = false;
   const fluidRejection: {
@@ -1461,6 +1493,8 @@ export async function searchRouteCandidate(
     goalMetric: request.goalMetric ?? "3d",
     rules: request.rules,
     evidenceMode: request.evidenceMode ?? "current",
+    maxDrop: LAND_SEARCH_MAX_DROP,
+    ...(heuristicWeight === undefined ? {} : { heuristicWeight }),
     ...(allowed === undefined ? {} : { allowed }),
     ...(corridor === undefined
       ? {}
@@ -1528,6 +1562,7 @@ export async function searchRouteCandidate(
   ) => {
     searches += 1;
     movementBoundary = undefined;
+    alongRejected = false;
     descentRejected = false;
     ascentRejected = false;
     fluidRejection.first = null;
@@ -1816,6 +1851,263 @@ export async function searchRouteCandidate(
   let preflightSurfaceReads = 0;
   const preflightCell = (x: number, y: number, z: number): SpatialCellView =>
     canReadPreflight(x, y, z) ? runtime.map.cellAt(dim, x, y, z) : { observed: false };
+  const modes = new Set(request.allowed ?? ["walk", "step", "drop"]);
+  const walk = modes.has("walk");
+  const remembered = !currentEvidence;
+  const rise = modes.has("step") ? MAX_STEP_RISE : walk ? MAX_WALK_SURFACE_DELTA : 0;
+  const fall = modes.has("drop") ? LAND_SEARCH_MAX_DROP : walk ? MAX_WALK_SURFACE_DELTA : 0;
+  const geometry = resolveLandLimits(searchRequest.geometryLimits);
+  const jumpRange = modes.has("jump") && request.rules.jumpModel !== undefined
+    ? Math.floor(geometry.maxJumpDistance + GATE_EPS) : 1;
+  const reversePrecheck = (snapped: MinecraftRouteVec3 | undefined) => {
+    const started = clock();
+    const maxEdges = Math.min(budget.maxEdges ?? Infinity, MAX_PRECHECK_NODES * 24);
+    const maxSections = budget.maxSections ?? 1024;
+    const radius = arrival.radius ?? 0;
+    const horizontal = searchRequest.goalMetric === "horizontal" && !(arrival.kind === "exact" && snapped !== undefined);
+    const cellNear = landArrival.kind === "near" && landArrival.coordinates === "cell";
+    const goal = (arrival.kind === "exact" ? snapped : undefined) ?? (exactCell ? onLattice(bodyFeet) : target);
+    const alternateGoal = arrival.kind === "near" ? snapped : undefined;
+    if (horizontal && (minY === undefined || maxY === undefined || maxY - minY > 10)) return;
+    if (arrival.kind === "exact" &&
+        [goal.x - bodyFeet.x, goal.z - bodyFeet.z]
+          .some(delta => Math.abs(delta - Math.round(delta)) > GATE_EPS)) return;
+    const distance = (point: MinecraftRouteVec3, flat = horizontal) => {
+      const coordinate = cellNear ? Math.floor : (value: number) => value;
+      return Math.hypot(
+        coordinate(point.x) - coordinate(goal.x), flat ? 0 : coordinate(point.y) - coordinate(goal.y),
+        coordinate(point.z) - coordinate(goal.z)
+      );
+    };
+    const onGoal = (point: MinecraftRouteVec3, exact: MinecraftRouteVec3, flat = false) =>
+      Math.abs(point.x - exact.x) <= GATE_EPS && Math.abs(point.z - exact.z) <= GATE_EPS &&
+      (flat || Math.abs(point.y - exact.y) <= GATE_EPS);
+    if (distance(bodyFeet) <= radius + GATE_EPS ||
+        (arrival.kind === "exact" && onGoal(bodyFeet, goal, horizontal)) ||
+        routeTargetDistance(bodyFeet, target, arrival, searchRequest.goalMetric) <= radius + GATE_EPS ||
+        (alternateGoal !== undefined && onGoal(bodyFeet, alternateGoal))) return;
+
+    const view = createSearchMapView(runtime.map, dim, baseSection.cx, baseSection.cz,
+      baseSection.sy, uniqueCells, Math.min(maxSurfaceReads ?? Infinity, uniqueCells.size + MAX_PRECHECK_READS));
+    const sections = new Set<string>();
+    const map = Object.assign(Object.create(view.map) as SpatialMap, {
+      sectionRef(readDim: string, x: number, y: number, z: number) {
+        sections.add(sectionId(sectionKeyOf(readDim, x, y, z)));
+        return sections.size <= maxSections ? view.map.sectionRef(readDim, x, y, z) : null;
+      },
+    });
+    let ambiguous = false;
+    const readObserved = neighborRead(runtime, (x, y, z) => {
+      const { lx, ly, lz } = blockToSection(x, y, z);
+      const evidence = map.sectionRef(dim, x, y, z)?.evidence.get(cellIndex(lx, ly, lz));
+      return evidence === undefined ? undefined : { observed: true, evidence };
+    });
+    const read: NeighborRead = {
+      cell(x, y, z) {
+        const cell = readObserved.cell(x, y, z);
+        if (cell.kind !== "observed") ambiguous = true;
+        return cell;
+      },
+    };
+    const shapes = new Map<string, Extract<ReturnType<typeof stanceRules.shapeProvider.resolve>,
+      { kind: "shape" }>["shape"]>();
+    const shapeAt = ({ x, y, z }: MinecraftRouteVec3) => {
+      if (ambiguous) return;
+      const key = `${x},${y},${z}`;
+      const cached = shapes.get(key);
+      if (cached !== undefined) return cached;
+      const cell = read.cell(x, y, z);
+      const result = cell.kind === "observed" ? stanceRules.shapeProvider.resolve(cell.state, cell.pos, read) : null;
+      if (ambiguous || result?.kind !== "shape") {
+        ambiguous = true;
+        return;
+      }
+      shapes.set(key, result.shape);
+      return result.shape;
+    };
+    function* surfaces(column: MinecraftRouteVec3, low: number, high: number) {
+      const bounds = gateBodyAabb(column, halfWidth, 0);
+      for (const cell of cellsInGateAabb({
+        ...bounds, minY: Math.floor(low - GATE_EPS), maxY: Math.floor(high + GATE_EPS) + 1,
+      })) {
+        const shape = shapeAt(cell);
+        if (shape === undefined) return;
+        for (const face of shape.supportFaces) {
+          const y = cell.y + face.top;
+          if (y >= low - GATE_EPS && y <= high + GATE_EPS &&
+              overlapsFootprint(column, halfWidth, cell, face)) yield y;
+        }
+      }
+    }
+    const occupiedAt = (feet: MinecraftRouteVec3) => {
+      const bounds = gateBodyAabb(feet, halfWidth, body.height);
+      let blocker: MinecraftRouteVec3 | undefined;
+      for (const cell of cellsInGateAabb(bounds)) {
+        const shape = shapeAt(cell);
+        if (shape === undefined) return;
+        if (shape.boxes.some(box => cell.y + box.maxY > bounds.minY + GATE_EPS &&
+            cell.y + box.minY < bounds.maxY - GATE_EPS && overlapsFootprint(feet, halfWidth, cell, box))) {
+          blocker ??= cell;
+        }
+      }
+      return blocker;
+    };
+    const queue: MinecraftRouteVec3[] = [];
+    const seen = new Set<string>();
+    // Match the backend's normalized lateral calculation at the corridor boundary.
+    const bearing = searchRequest.corridor?.bearing;
+    const length = bearing === undefined ? 1 : Math.hypot(bearing.x, bearing.z);
+    const ux = (bearing?.x ?? 0) / length;
+    const uz = (bearing?.z ?? 0) / length;
+    const withinCorridor = (point: MinecraftRouteVec3) => corridor === undefined ||
+      (Math.abs((point.x - corridor.origin.x) * uz - (point.z - corridor.origin.z) * ux) <=
+        corridor.maxLateral + GATE_EPS && alongEdgePolicy?.evaluate({ to: point }).allow !== false);
+    const keyOf = ({ x, y, z }: MinecraftRouteVec3) =>
+      `${Math.round(x - bodyFeet.x)},${y},${Math.round(z - bodyFeet.z)}`;
+    const enqueue = (point: MinecraftRouteVec3) => {
+      if (onGoal(point, bodyFeet)) ambiguous = true;
+      const key = keyOf(point);
+      if (seen.has(key)) return;
+      seen.add(key);
+      queue.push(point);
+    };
+    const stopped = () => ambiguous || view.budgetExhausted || view.mutatedDuringSearch ||
+      sections.size > maxSections || queue.length > MAX_PRECHECK_NODES || !canContinue() ||
+      clock() - started >= (budget.maxSearchMs ?? 1500);
+    const lattice = onLattice(bodyFeet);
+    let boundary: RawRouteBoundary | undefined;
+    let edges = 0;
+    let corridorSkipped = 0;
+    let precheckDescentRejected = false;
+    let precheckAscentRejected = false;
+    try {
+      // An XZ-only arrival needs an explicit, small elevation interval to
+      // prove that every possible standable goal has been considered.
+      // A near request can retry without snapping, so include both goal sets.
+      const span = Math.ceil(radius) + 1;
+      for (let dx = -span; dx <= span; dx += 1) {
+        for (let dz = -span; dz <= span; dz += 1) {
+          const column = { x: lattice.x + dx, y: goal.y, z: lattice.z + dz };
+          const lateral = distance(column, true);
+          const inGoalColumn = arrival.kind === "exact"
+            ? onGoal(column, goal, true) : lateral <= radius + GATE_EPS;
+          const inSnappedColumn = alternateGoal !== undefined && onGoal(column, alternateGoal, true);
+          if (!inGoalColumn && !inSnappedColumn) continue;
+          const vertical = Math.sqrt(Math.max(0, (radius + GATE_EPS) ** 2 - lateral ** 2));
+          const dy = Math.floor(vertical + GATE_EPS);
+          const low = horizontal ? (minY ?? goal.y) - GATE_EPS : cellNear ? Math.floor(goal.y) - dy : goal.y - vertical;
+          const high = horizontal ? (maxY ?? goal.y) + GATE_EPS : cellNear
+            ? Math.floor(goal.y) + dy + 1 - 2 * GATE_EPS : goal.y + vertical;
+          const heights = [...new Set(surfaces(column, low, high))];
+          if (alternateGoal !== undefined && inSnappedColumn) {
+            heights.push(...surfaces(column, alternateGoal.y, alternateGoal.y));
+          }
+          if (stopped()) return;
+          for (const y of heights) {
+            const feet = { ...column, y };
+            const reached = arrival.kind === "exact" ? onGoal(feet, goal, horizontal) : distance(feet) <= radius + GATE_EPS;
+            if ((reached || (alternateGoal !== undefined && onGoal(feet, alternateGoal))) &&
+                occupiedAt(feet) === undefined && withinElevation(feet)) {
+              if (withinCorridor(feet)) enqueue(feet);
+              else corridorSkipped += 1;
+            }
+            if (stopped()) return;
+          }
+        }
+      }
+      if (queue.length === 0) return;
+
+      const offsets = [
+        ...LAND_CARDINAL_OFFSETS,
+        ...(walk && !remembered ? [[1, 1], [1, -1], [-1, 1], [-1, -1]] as const : []),
+        ...Array.from({ length: Math.max(0, jumpRange - 1) }, (_, i) => i + 2)
+          .flatMap(distance => LAND_CARDINAL_OFFSETS.map(([dx, dz]) => [dx * distance, dz * distance] as const)),
+      ];
+      for (let i = 0; i < queue.length; i += 1) {
+        const to = queue[i]!;
+        for (const [dx, dz] of offsets) {
+          const fromColumn = { x: to.x - dx, y: to.y, z: to.z - dz };
+          const jump = Math.abs(dx) > 1 || Math.abs(dz) > 1;
+          const flat = jump || (dx !== 0 && dz !== 0);
+          const low = to.y - (flat ? 0 : rise);
+          const high = to.y + (flat ? 0 : fall);
+          // The initial stance can lie outside the destination Y/along limits.
+          if (Math.abs(bodyFeet.x - fromColumn.x) <= GATE_EPS &&
+              Math.abs(bodyFeet.z - fromColumn.z) <= GATE_EPS &&
+              bodyFeet.y >= low - GATE_EPS && bodyFeet.y <= high + GATE_EPS) return;
+          if (!withinCorridor(fromColumn)) {
+            corridorSkipped += 1;
+            continue;
+          }
+          for (const y of new Set(surfaces(fromColumn, low, high))) {
+            const from = { ...fromColumn, y };
+            if (minY !== undefined && from.y < minY - GATE_EPS) {
+              precheckDescentRejected = true;
+              continue;
+            }
+            if (maxY !== undefined && from.y > maxY + GATE_EPS) {
+              precheckAscentRejected = true;
+              continue;
+            }
+            if (seen.has(keyOf(from))) continue;
+            const dy = to.y - y;
+            const kind = jump ? "jump" : Math.abs(dy) <= GATE_EPS ? "walk" : dy > 0 ? "step" : "drop";
+            if (!modes.has(kind) && !(walk && isMicroElevation({ kind, from, to }))) continue;
+            const blocker = occupiedAt(from);
+            if (stopped()) return;
+            if (blocker !== undefined) {
+              boundary ??= { from, to, status: "BLOCKED", reason: "collision at predecessor stance", evidenceCells: [blocker] };
+              continue;
+            }
+            if (edges >= maxEdges) return;
+            edges += 1;
+            // Forward policy also checks fluids, portal reentry, and headroom.
+            // Leaving those restrictions to A* gives the proof a superset of its edges.
+            const scope = { worldId: runtime.map.worldId, dim, sessionId: runtime.sessionId,
+              body: { ...searchRequest.body, feet: from } };
+            if (kind === "walk") {
+              const query: StepQuery = { ...scope, mode: "walk",
+                direction: dx === 0 ? { axis: "z", sign: dz < 0 ? -1 : 1 } : { axis: "x", sign: dx < 0 ? -1 : 1 } };
+              const evaluation = remembered || flat
+                ? evaluateWalkTo(map, query, to, stanceRules.shapeProvider, now, { remembered })
+                : evaluateWalkStep(map, query, stanceRules.shapeProvider, now);
+              if (evaluation.status === "OPEN") enqueue(from);
+              else if (evaluation.status === "BLOCKED") {
+                boundary ??= { from, to, status: "BLOCKED", reason: evaluation.reason ?? "walk geometry blocked",
+                  evidenceCells: evaluation.problem?.cells };
+              } else return;
+            } else {
+              const evaluation = evaluateLandTransition(map, { ...scope, transition: { kind, from, to } },
+                stanceRules, now, geometry);
+              if (evaluation.status === "OPEN") enqueue(from);
+              else if (evaluation.status === "BLOCKED" &&
+                  evaluation.reasons.every(reason => reason.kind === "collision" || reason.kind === "missing_support")) {
+                boundary ??= { from, to, status: "BLOCKED", reason: evaluation.reason?.detail ?? "land transition blocked",
+                  evidenceCells: evaluation.reason?.cells };
+              } else return;
+            }
+            if (stopped()) return;
+          }
+          if (stopped()) return;
+        }
+      }
+      if (stopped()) return;
+      return {
+        nodes: queue.length,
+        edges,
+        sections: sections.size,
+        corridorSkipped,
+        elevationRejected:
+          precheckDescentRejected || precheckAscentRejected
+            ? Object.freeze({ descent: precheckDescentRejected, ascent: precheckAscentRejected })
+            : undefined,
+        durationMs: Math.max(0, clock() - started),
+        boundary,
+      };
+    } finally {
+      view.dispose();
+    }
+  };
   let result: Awaited<ReturnType<typeof run>>;
   try {
     if (canStartPreflight() && body.width > 0 && body.width <= 1 &&
@@ -2020,35 +2312,52 @@ export async function searchRouteCandidate(
       await prepare(sections.slice(0, Math.min(16, maxPrepareSections)), true);
     }
 
-    const dx = target.x - bodyFeet.x;
-    const dz = target.z - bodyFeet.z;
-    const horizontalRangeToTarget = Math.hypot(dx, dz);
-    const preparationRemaining = maxPrepareSections - totalPreparedRequested;
-    if (maxPrepareSections > 16 && preparationRemaining > 0 && horizontalRangeToTarget > 16 && canStartPreflight()) {
-      // Reserve part of the budget for detours discovered during search.
-      const prefetchCap = Math.max(1, Math.floor(preparationRemaining * 0.8));
-      const minSy = Math.max(baseSection.sy - prefetchCap, Math.floor((Math.min(bodyFeet.y, target.y) - 8) / 16));
-      const maxSy = Math.min(baseSection.sy + prefetchCap, Math.floor((Math.max(bodyFeet.y, target.y) + 8) / 16));
-      const steps = Math.ceil(horizontalRangeToTarget / 16);
-      const sections = new Map<string, MinecraftRouteSectionKey>();
-      for (let i = 0; i <= Math.min(steps, prefetchCap) && canStartPreflight(); i += 1) {
-        const fraction = i / steps;
-        const cx = Math.floor((bodyFeet.x + fraction * dx) / 16);
-        const cz = Math.floor((bodyFeet.z + fraction * dz) / 16);
-        for (let ox = -1; ox <= 1; ox += 1) {
-          for (let oz = -1; oz <= 1; oz += 1) {
-            for (let oy = 0; oy <= maxSy - minSy; oy += 1) {
-              const sy = minSy + oy;
-              sections.set(`${cx + ox},${sy},${cz + oz}`, { dim, cx: cx + ox, sy, cz: cz + oz });
-            }
-          }
+    // Calibrated starts can use two lattices. Active ladders can reach goals
+    // without a standable face. Leave both cases to the forward planner.
+    const mayPrecheck = calibration === undefined && boundedBody &&
+      radius <= 5 && (budget.maxNodes === undefined || budget.maxNodes >= 128) &&
+      jumpRange <= MAX_PRECHECK_NODES && !(modes.has("ladder") && stanceRules.climbProvider !== undefined) &&
+      !needsSurfaceArrival(bodyFeet) &&
+      (searchRequest.goalMetric === "3d" || (searchRequest.goalMetric === "horizontal" &&
+        minY !== undefined && maxY !== undefined && maxY - minY <= 10 &&
+        Math.max(Math.abs(minY), Math.abs(maxY)) < Number.MAX_SAFE_INTEGER / 2)) &&
+      routeTargetDistance(bodyFeet, target, arrival, searchRequest.goalMetric) > radius + GATE_EPS &&
+      [bodyFeet, target].every(point => [point.x, point.y, point.z]
+        .every(value => Math.abs(value) < Number.MAX_SAFE_INTEGER / 2)) &&
+      // The backend still owns validation of its request options.
+      (searchRequest.evidenceMode === "current" || searchRequest.evidenceMode === "remembered") &&
+      (landArrival.kind === "exact" || landArrival.coordinates === "continuous" || landArrival.coordinates === "cell") &&
+      stanceRules.shapeProvider.version.length > 0 &&
+      [...modes].every(mode => mode === "walk" || mode === "step" || mode === "drop" || mode === "jump" || mode === "ladder") &&
+      [budget.maxNodes, budget.maxEdges, budget.maxSections, budget.maxBoundaries, budget.maxRoutePoints]
+        .every(value => value === undefined || (Number.isSafeInteger(value) && value > 0)) &&
+      [budget.maxSearchMs, budget.deadlineMs, now]
+        .every(value => value === undefined || Number.isFinite(value)) &&
+      (budget.maxSearchMs === undefined || budget.maxSearchMs > 0);
+    const targetSection = mayPrecheck
+      ? sectionKeyOf(dim, Math.floor(target.x), Math.floor(target.y), Math.floor(target.z))
+      : undefined;
+    // Speculative loading uses the owner's capacity-aware batch preparation.
+    if (targetSection !== undefined && runtime.prepareBatch !== undefined &&
+        maxPrepareSections > 16 && canStartPreflight()) {
+      const extent = radius + Math.max(1, jumpRange) + halfWidth;
+      const lower = blockToSection(Math.floor(target.x - extent),
+        Math.floor((searchRequest.goalMetric === "horizontal" ? minY ?? target.y : target.y - radius) - rise - 2),
+        Math.floor(target.z - extent));
+      const upper = blockToSection(Math.floor(target.x + extent),
+        Math.floor((searchRequest.goalMetric === "horizontal" ? maxY ?? target.y : target.y + radius) + fall + body.height + 1),
+        Math.floor(target.z + extent));
+      const sections = [];
+      for (let cx = lower.cx; cx <= upper.cx; cx += 1) {
+        for (let cz = lower.cz; cz <= upper.cz; cz += 1) {
+          for (let sy = lower.sy; sy <= upper.sy; sy += 1) sections.push({ dim, cx, cz, sy });
         }
       }
-      const distance = ({ cx, sy, cz }: MinecraftRouteSectionKey) =>
-        (cx - baseSection.cx) ** 2 + (sy - baseSection.sy) ** 2 + (cz - baseSection.cz) ** 2;
-      if (canStartPreflight()) {
-        await prepare([...sections.values()].sort((a, b) => distance(a) - distance(b)), true, prefetchCap);
-      }
+      const distance = ({ cx, cz, sy }: MinecraftRouteSectionKey) =>
+        Math.abs(cx - targetSection.cx) + Math.abs(cz - targetSection.cz) + Math.abs(sy - targetSection.sy);
+      // Preserve most of the preparation budget for the forward corridor and retries.
+      await prepare(sections.sort((a, b) => distance(a) - distance(b)), true,
+        Math.min(16, Math.floor((maxPrepareSections - totalPreparedRequested) / 5)));
     }
 
     const snapVerticalLimit = !exactCell && arrival.kind === "near" && searchRequest.goalMetric === "3d"
@@ -2094,7 +2403,95 @@ export async function searchRouteCandidate(
     const primary = rawFirst ? undefined : calibration;
     const alternative = rawFirst ? calibration : undefined;
     const primaryStart = primary?.to ?? bodyFeet;
-    let snapped = snapTarget(primaryStart);
+    let snapped: MinecraftRouteVec3 | undefined;
+    let snapScannedForPrecheck = false;
+    if (targetSection !== undefined && runtime.map.sectionResidency(
+      toBackendKey(runtime.map.worldId, targetSection).key
+    ).residency === "resident" && canStartPreflight()) {
+      snapped = snapTarget(primaryStart);
+      snapScannedForPrecheck = true;
+      const readsBefore = uniqueCells.size;
+      const proof = reversePrecheck(snapped);
+      preflightSurfaceReads += uniqueCells.size - readsBefore;
+      if (proof !== undefined) {
+        const reason = proof.elevationRejected?.descent
+          ? "descent_limit"
+          : proof.elevationRejected?.ascent
+            ? "ascent_limit"
+            : `target enclosure exhausted after ${proof.nodes} reverse nodes with no incoming legal route from the start`;
+        return Object.freeze({
+          status: "NO_PATH_IN_MEMORY",
+          assurance: remembered ? "historical_geometry" : "geometry_only",
+          evidenceMode: searchRequest.evidenceMode,
+          executable: false,
+          needsRevalidation: true,
+          from: frozenPoint(bodyFeet),
+          target: frozenPoint(target),
+          arrival: Object.freeze({ ...landArrival }),
+          goalMetric: searchRequest.goalMetric,
+          points: Object.freeze([frozenPoint(bodyFeet)]),
+          transitions: Object.freeze([]),
+          cost: 0,
+          boundaries: Object.freeze(proof.boundary === undefined ? [] : [mapBoundary(proof.boundary)]),
+          prefix: null,
+          corridorLimited: proof.corridorSkipped > 0,
+          unavailableSections: Object.freeze([]),
+          ...(proof.elevationRejected === undefined ? {} : { elevationRejected: proof.elevationRejected }),
+          reason,
+          budget: null,
+          evaluatedAt: now,
+          stats: mapStats({
+            nodesReached: proof.nodes,
+            nodesExpanded: proof.nodes,
+            edgesEvaluated: proof.edges,
+            surfaceReads: preflightSurfaceReads,
+            sectionsRead: proof.sections,
+            staleReads: 0,
+            corridorSkipped: proof.corridorSkipped,
+            boundariesTruncated: false,
+            durationMs: proof.durationMs,
+            yieldCount: 0,
+            maxSyncSliceMs: proof.durationMs,
+          }),
+          preparation,
+          searches,
+          deepestReachable: null,
+        });
+      }
+    }
+    let corridorPrepared = false;
+    const dx = target.x - bodyFeet.x;
+    const dz = target.z - bodyFeet.z;
+    const horizontalRangeToTarget = Math.hypot(dx, dz);
+    const preparationRemaining = maxPrepareSections - totalPreparedRequested;
+    if (maxPrepareSections > 16 && preparationRemaining > 0 && horizontalRangeToTarget > 16 && canStartPreflight()) {
+      // Reserve part of the budget for detours discovered during search.
+      const prefetchCap = Math.max(1, Math.floor(preparationRemaining * 0.8));
+      const minSy = Math.max(baseSection.sy - prefetchCap, Math.floor((Math.min(bodyFeet.y, target.y) - 8) / 16));
+      const maxSy = Math.min(baseSection.sy + prefetchCap, Math.floor((Math.max(bodyFeet.y, target.y) + 8) / 16));
+      const steps = Math.ceil(horizontalRangeToTarget / 16);
+      const sections = new Map<string, MinecraftRouteSectionKey>();
+      for (let i = 0; i <= Math.min(steps, prefetchCap) && canStartPreflight(); i += 1) {
+        const fraction = i / steps;
+        const cx = Math.floor((bodyFeet.x + fraction * dx) / 16);
+        const cz = Math.floor((bodyFeet.z + fraction * dz) / 16);
+        for (let ox = -1; ox <= 1; ox += 1) {
+          for (let oz = -1; oz <= 1; oz += 1) {
+            for (let oy = 0; oy <= maxSy - minSy; oy += 1) {
+              const sy = minSy + oy;
+              sections.set(`${cx + ox},${sy},${cz + oz}`, { dim, cx: cx + ox, sy, cz: cz + oz });
+            }
+          }
+        }
+      }
+      const distance = ({ cx, sy, cz }: MinecraftRouteSectionKey) =>
+        (cx - baseSection.cx) ** 2 + (sy - baseSection.sy) ** 2 + (cz - baseSection.cz) ** 2;
+      if (canStartPreflight()) {
+        corridorPrepared = await prepare([...sections.values()].sort((a, b) => distance(a) - distance(b)), true, prefetchCap);
+      }
+    }
+
+    if (!snapScannedForPrecheck || corridorPrepared) snapped = snapTarget(primaryStart);
     result = await run(primary, snapped);
     while (!uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
       result.status !== "FOUND" && result.unavailableSections.length > 0 &&
@@ -2545,7 +2942,7 @@ export async function searchRouteCandidate(
     boundaries: Object.freeze(gatedBoundaries.map(mapBoundary)),
     prefix:
       gatedPrefix === undefined ? null : mapPrefix(gatedPrefix, normalizeMicro),
-    corridorLimited: result.corridorLimited === true,
+    corridorLimited: result.corridorLimited === true || alongRejected,
     unavailableSections: Object.freeze(unavailable),
     reason: gatedReason,
     budget: gatedBudget,

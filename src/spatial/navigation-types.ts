@@ -186,6 +186,11 @@ export interface MinecraftRouteSearchRequest {
   /** Maximum permitted destination feet Y for each route edge. */
   readonly maxY?: number;
   readonly corridor?: MinecraftRouteCorridor;
+  /**
+   * A* heuristic weight in [1, 4]. Defaults to 1.75 beyond 48 horizontal blocks
+   * without a corridor, or 1 otherwise.
+   */
+  readonly heuristicWeight?: number;
   readonly geometryLimits?: MinecraftRouteGeometryLimits;
   readonly budget?: MinecraftRouteSearchBudget;
   readonly signal?: AbortSignal;
