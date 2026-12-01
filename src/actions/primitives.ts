@@ -7784,6 +7784,8 @@ export async function executeUseItem(
       : null;
   execution.markStarted();
   execution.checkContext();
+  const initialHand = handReadback(bot);
+  const beforeHeldName = initialHand.known ? (initialHand.item?.name ?? null) : undefined;
   const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot, undefined, undefined, missingItemHint);
   if (prepared.kind === "outcome") return prepared.outcome;
   const heldDurabilityBefore = readHeldDurability(bot);
@@ -7813,7 +7815,8 @@ export async function executeUseItem(
         effectsKnown: readbackKnown,
         attribution: readbackKnown ? "not_observed" : "unknown",
         evidenceRefs: Object.freeze([`readback:${execution.actionId}:target_before_use`]),
-        summary: `use_item did not activate: the target changed after the precheck`,
+        summary: `use_item did not activate: the target changed after the precheck` +
+          mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
       });
     }
     block = current.block;
@@ -8168,6 +8171,13 @@ export async function executeUseItem(
   }
   const noEffectHint =
     consumableHoldHint ?? fluidScoopHint ?? boatPlacementHint ?? blockActivationHint;
+  const summary = changed
+    ? spawnedBoat !== null
+      ? `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`
+      : `use_item ${request.item} had an observed effect on ${targetKey}`
+    : noEffectHint !== null
+      ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${noEffectHint})`
+      : `use_item ${request.item} returned without an observed effect on ${targetKey}`;
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -8202,13 +8212,7 @@ export async function executeUseItem(
       `readback:${execution.actionId}:use_after`,
     ]),
     resourceChanges,
-    summary: changed
-      ? spawnedBoat !== null
-        ? `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`
-        : `use_item ${request.item} had an observed effect on ${targetKey}`
-      : noEffectHint !== null
-        ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${noEffectHint})`
-        : `use_item ${request.item} returned without an observed effect on ${targetKey}`,
+    summary: summary + mainHandReplacementNote(bot, prepared.preparedWrite, beforeHeldName),
   });
 }
 
@@ -8217,6 +8221,21 @@ function offHandItemName(bot: MinecraftActionBotView): string | null {
   return isRecord(offHand) && typeof offHand.name === "string"
     ? offHand.name
     : null;
+}
+
+function mainHandReplacementNote(
+  bot: MinecraftActionBotView,
+  preparedWrite: boolean,
+  beforeHeldName: string | null | undefined
+): string {
+  if (!preparedWrite || beforeHeldName === undefined || beforeHeldName === null) return "";
+  const afterHand = handReadback(bot);
+  if (!afterHand.known) return "";
+  const afterHeldName = afterHand.item?.name ?? null;
+  if (afterHeldName === beforeHeldName) return "";
+  return afterHeldName === null
+    ? `; main hand is now empty (replaced ${beforeHeldName})`
+    : `; main hand now holds ${afterHeldName} (replaced ${beforeHeldName})`;
 }
 
 /**
@@ -8273,6 +8292,8 @@ export async function executeUseItemHold(
           heldItemName(bot) !== request.item)));
 
   let resourceBefore: ReturnType<typeof countSignature>;
+  let beforeHeldName: string | null | undefined;
+  let preparedWrite = false;
   if (useOffHand) {
     resourceBefore = countSignature(bot);
     const alreadyInOffHand =
@@ -8362,9 +8383,12 @@ export async function executeUseItemHold(
   } else {
     execution.markStarted();
     execution.checkContext();
+    const initialHand = handReadback(bot);
+    beforeHeldName = initialHand.known ? (initialHand.item?.name ?? null) : undefined;
     const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot);
     if (prepared.kind === "outcome") return prepared.outcome;
     resourceBefore = prepared.resourceBefore;
+    preparedWrite = prepared.preparedWrite;
   }
 
   const activeHandLabel = useOffHand ? "off-hand" : "main";
@@ -8543,6 +8567,10 @@ export async function executeUseItemHold(
     }
   }
   const shieldNote = shieldNotes.length === 0 ? "" : `; ${shieldNotes.join("; ")}`;
+  const summary =
+    status === "completed"
+      ? `use_item_hold held ${request.item}${useOffHand ? " (off-hand)" : ""} for ${heldForMs}ms and released it${consumptionNote}${shieldNote}`
+      : `use_item_hold ${request.item}${useOffHand ? " (off-hand)" : ""} ended as ${status}`;
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -8585,10 +8613,7 @@ export async function executeUseItemHold(
           : nonEdibleNotice !== null
             ? Object.freeze([nonEdibleNotice])
             : undefined,
-    summary:
-      status === "completed"
-        ? `use_item_hold held ${request.item}${useOffHand ? " (off-hand)" : ""} for ${heldForMs}ms and released it${consumptionNote}${shieldNote}`
-        : `use_item_hold ${request.item}${useOffHand ? " (off-hand)" : ""} ended as ${status}`,
+    summary: summary + mainHandReplacementNote(bot, preparedWrite, beforeHeldName),
   });
 }
 

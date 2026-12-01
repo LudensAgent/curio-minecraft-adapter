@@ -22,6 +22,21 @@ function useTransport(options: Parameters<typeof createActionTransport>[0] = {})
   });
 }
 
+function modelBackpackEquip(bot: Awaited<ReturnType<typeof startActionAdapter>>) {
+  const equip = bot.equip.bind(bot);
+  bot.equip = async (item, destination) => {
+    const source = item.slot;
+    await equip(item, destination);
+    if (source !== 12 || destination !== "hand" || bot.heldItem?.slot !== source) return;
+    // Mirror Mineflayer moving the selected stack into the main hand.
+    const previous = bot.items.find((entry) => entry.slot === 36);
+    if (previous) previous.slot = source;
+    bot.inventory.slots[source] = previous ?? null;
+    bot.heldItem.slot = 36;
+    bot.inventory.slots[36] = bot.heldItem;
+  };
+}
+
 test("use_item rejects malformed inputs and unsupported fluid targets before the SDK", async (t) => {
   const cases = [
     { label: "empty item", request: { item: "", target: { kind: "self" } }, reason: "invalid_input" },
@@ -147,6 +162,66 @@ test("use_item explains placed block interaction only for a relevant missing ite
       assert.deepEqual(methods(bot).filter((name) =>
         ["activateBlock", "activateItem", "equip", "clickWindow"].includes(name)
       ), []);
+    });
+  }
+});
+
+test("use_item reports main-hand changes after selecting another slot", async (t) => {
+  const cases = [
+    {
+      label: "torch on the hotbar",
+      item: "torch",
+      slot: 37,
+      status: "completed",
+      suffix: "; main hand now holds torch (replaced diamond_sword)",
+    },
+    {
+      label: "water bucket in the backpack with no observed use effect",
+      item: "water_bucket",
+      slot: 12,
+      status: "unknown",
+      suffix: "; main hand now holds water_bucket (replaced diamond_sword)",
+    },
+    {
+      label: "target changes during preparation",
+      item: "torch",
+      slot: 37,
+      status: "failed",
+      suffix: "; main hand now holds torch (replaced diamond_sword)",
+    },
+  ] as const;
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const pourCell = { x: 2, y: 64, z: 0 };
+      const transport = useTransport({
+        items: [
+          { name: "diamond_sword", count: 1, slot: 36 },
+          { name: row.item, count: 2, slot: row.slot },
+        ],
+        blocks: [
+          block("oak_door", DOOR, { props: { open: false } }),
+          block("stone", { x: 2, y: 63, z: 0 }),
+          block("air", pourCell, { boundingBox: "empty" }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.heldItem = bot.inventory.slots[36] ?? null;
+      modelBackpackEquip(bot);
+      bot.useItemConsumes = false;
+      if (row.status === "failed") {
+        bot.afterEquip = () => bot.setBlock(block("stone", DOOR));
+      }
+
+      const result = await adapter.actions.useItem({
+        item: row.item,
+        inventorySlot: row.slot,
+        target: { kind: "block", position: row.item === "water_bucket" ? pourCell : DOOR },
+      });
+      assert.equal(result.status, row.status, result.summary);
+      assert.ok(result.summary.endsWith(row.suffix), result.summary);
+      assert.equal(bot.heldItem?.name, row.item);
     });
   }
 });
@@ -295,6 +370,128 @@ test("use_item_hold validates the duration and releases the item when cancelled"
   assert.equal(result.effectsKnown, true);
   assert.equal(methods(bot).includes("deactivateItem"), true);
   await adapter.shutdown();
+});
+
+test("use_item_hold reports observed main-hand replacements", async (t) => {
+  const cases = [
+    {
+      label: "backpack food remains",
+      item: "melon_slice",
+      count: 2,
+      slot: 12,
+      sword: true,
+      finalHeld: "melon_slice",
+      status: "completed",
+      suffix: "; main hand now holds melon_slice (replaced diamond_sword)",
+    },
+    {
+      label: "backpack food is exhausted",
+      item: "bread",
+      count: 1,
+      slot: 12,
+      sword: true,
+      finalHeld: null,
+      status: "completed",
+      suffix: "; main hand is now empty (replaced diamond_sword)",
+    },
+    {
+      label: "cancelled during hold",
+      item: "melon_slice",
+      count: 2,
+      slot: 12,
+      sword: true,
+      finalHeld: "melon_slice",
+      status: "cancelled",
+      suffix: "; main hand now holds melon_slice (replaced diamond_sword)",
+    },
+    {
+      label: "already held",
+      item: "apple",
+      count: 2,
+      slot: 36,
+      sword: false,
+      finalHeld: "apple",
+      status: "completed",
+    },
+    {
+      label: "initially empty",
+      item: "apple",
+      count: 2,
+      slot: 12,
+      sword: false,
+      finalHeld: "apple",
+      status: "completed",
+    },
+    {
+      label: "off-hand hold",
+      item: "apple",
+      count: 2,
+      slot: 45,
+      sword: true,
+      finalHeld: "diamond_sword",
+      status: "completed",
+    },
+    {
+      label: "main-hand readback unavailable",
+      item: "melon_slice",
+      count: 2,
+      slot: 12,
+      sword: true,
+      finalHeld: undefined,
+      status: "unknown",
+    },
+  ] as const;
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = useTransport({
+        items: [
+          { name: row.item, count: row.count, slot: row.slot },
+          ...(row.sword ? [{ name: "diamond_sword", count: 1, slot: 36 }] : []),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.heldItem = bot.inventory.slots[36] ?? null;
+      modelBackpackEquip(bot);
+      bot.food = 16;
+      bot.useItemConsumes = row.status === "completed" && row.slot !== 45;
+      const controller = new AbortController();
+      const activate = bot.activateItem.bind(bot);
+      bot.activateItem = () => {
+        activate();
+        if (row.status === "cancelled") controller.abort();
+        if (row.status === "unknown") {
+          Reflect.deleteProperty(bot, "heldItem");
+        }
+        if (bot.useItemConsumes) {
+          bot.food = 18;
+          if (bot.heldItem?.count === 0) {
+            bot.inventory.slots[36] = null;
+            bot.heldItem = null;
+          }
+        }
+      };
+
+      const result = await adapter.actions.useItemHold({
+        item: row.item,
+        inventorySlot: row.slot,
+        hand: row.slot === 45 ? "off-hand" : "main",
+        durationMs: 50,
+        signal: controller.signal,
+      });
+      assert.equal(result.status, row.status, result.summary);
+      if ("suffix" in row) {
+        assert.ok(result.summary.endsWith(row.suffix), result.summary);
+      } else {
+        assert.doesNotMatch(result.summary, /\(replaced /);
+      }
+      assert.equal(bot.heldItem?.name ?? bot.heldItem, row.finalHeld);
+      if (row.sword && row.slot === 12) {
+        assert.equal(bot.inventory.slots[12]?.name, "diamond_sword");
+      }
+    });
+  }
 });
 
 test("use_item_hold reports completed when consuming the last item in a stack and records food delta", async () => {
