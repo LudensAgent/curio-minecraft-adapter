@@ -2192,7 +2192,9 @@ export async function searchRouteCandidate(
     const hasStanceSupportOverride = stanceRules !== request.rules;
     if (canStartPreflight() && body.width > 0 && body.width <= 1 && body.height > 0) {
       if (maxPrepareSections > 0) {
-        await prepare(sectionsAround(dim, bodyFeet, bodyFeet, Math.min(2, maxPrepareSections)), true);
+        const portalSections = [...cellsInGateAabb(gateBodyAabb(bodyFeet, halfWidth, body.height))]
+          .map((cell) => sectionKeyOf(dim, cell.x, cell.y, cell.z));
+        await prepare(portalSections, true);
       }
       const portalExit = rulesWithStancePortalExit(
         runtime,

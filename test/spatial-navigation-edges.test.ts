@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { MinecraftSpatialError } from "../src/spatial/index.ts";
+import {
+  MinecraftSpatialError,
+  createMinecraftSpatialMemory,
+} from "../src/spatial/index.ts";
 import { createMinecraftNavigationRules } from "../src/navigation/rules.ts";
-import { createSpatialHarness, snapshotOf } from "./fixtures/spatial-fixtures.ts";
+import {
+  ADAPTER_WORLD_IDENTITY,
+  GENERATION,
+  WORLD_ID,
+  createSpatialHarness,
+  snapshotOf,
+} from "./fixtures/spatial-fixtures.ts";
 import {
   NAVIGATION_BODY,
   NAVIGATION_DIM,
@@ -658,6 +667,66 @@ test("INC-057: starting inside an observed nether_portal exits cleanly while blo
     });
   } finally {
     await h.dispose();
+  }
+});
+
+test("cold-section nether_portal on a chunk and section boundary prepares body sections and exits cleanly", async (t) => {
+  const h = await createNavigationHarness();
+  t.after(() => h.dispose());
+  await h.observe(flatWorldObservations({
+    minX: 13,
+    maxX: 18,
+    minZ: -35,
+    maxZ: -29,
+    floorY: 63,
+    airTop: 66,
+  }));
+  // Portal at (15..16, 64..65, -32): z=-32 is a chunk boundary (cz=-2 vs -3) and y=64 is a section boundary (sy=4 vs 3).
+  await h.observe([
+    blockStateObservation({ x: 14, y: 64, z: -32 }, "obsidian", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x: 14, y: 65, z: -32 }, "obsidian", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x: 15, y: 64, z: -32 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x: 15, y: 65, z: -32 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x: 16, y: 64, z: -32 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x: 16, y: 65, z: -32 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x: 17, y: 64, z: -32 }, "obsidian", {}, { observedAt: NAVIGATION_NOW + 1 }),
+    blockStateObservation({ x: 17, y: 65, z: -32 }, "obsidian", {}, { observedAt: NAVIGATION_NOW + 1 }),
+  ]);
+  await h.memory.checkpoint();
+  await h.memory.close();
+
+  const cold = createMinecraftSpatialMemory({
+    databasePath: h.databasePath,
+    world: {
+      worldId: WORLD_ID,
+      adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+      generation: GENERATION,
+    },
+    sourceEpoch: NAVIGATION_EPOCH,
+    gameVersion: "1.20.1",
+  });
+  await cold.initialize();
+  try {
+    const res = await cold.searchRouteCandidate({
+      dim: NAVIGATION_DIM,
+      target: { x: 15.5, y: 64, z: -33.5 },
+      body: { ...NAVIGATION_BODY, feet: { x: 15.5, y: 64, z: -31.5 } },
+      rules: h.rules,
+      allowed: ["walk", "step", "drop", "jump"],
+      arrival: { kind: "near", radius: 0.5, coordinates: "continuous" },
+      calibrate: false,
+      clock: () => NAVIGATION_NOW + 10,
+    });
+    assert.equal(res.status, "FOUND", res.reason);
+    assert.ok(res.transitions.length >= 1, "expected exit transition from cold portal section");
+    for (const tr of res.transitions) {
+      assert.ok(
+        !(Math.floor(tr.to.z) === -32 && (Math.floor(tr.to.x) === 15 || Math.floor(tr.to.x) === 16)),
+        `must not step into portal cell: (${tr.to.x},${tr.to.y},${tr.to.z})`
+      );
+    }
+  } finally {
+    await cold.close();
   }
 });
 
