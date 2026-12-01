@@ -843,7 +843,9 @@ export async function executeJumpTo(
   const target = vec3Of(request.target);
   const { kind } = request;
   if (target === null) reject("invalid_input", "target must contain finite x, y and z coordinates");
-  if (kind !== "jump" && kind !== "step") reject("invalid_input", 'kind must be "jump" or "step"');
+  if (kind !== "jump" && kind !== "step" && kind !== "drop") {
+    reject("invalid_input", 'kind must be "jump", "step", or "drop"');
+  }
   assertTimeoutBound(request.timeoutMs, 15_000, "timeoutMs");
 
   const { bot } = execution;
@@ -880,6 +882,7 @@ export async function executeJumpTo(
   let jumped = false;
   let hasLeftGround = false;
   let forwardHeld = false;
+  let backHeld = false;
   let brakeUntil: number | null = null;
   let lastProgress = 0;
   let lastProgressAt = execution.now();
@@ -899,6 +902,7 @@ export async function executeJumpTo(
     execution.runSdk(() => {
       bot.setControlState?.("jump", false);
       bot.setControlState?.("sneak", false);
+      bot.setControlState?.("back", false);
     });
     lease = execution.acquireControls(["forward"], lease);
     forwardHeld = true;
@@ -930,6 +934,14 @@ export async function executeJumpTo(
         if ((speed !== null && speed < 0.03) || execution.now() >= brakeUntil) break;
       } else if (hasLeftGround && grounded) {
         releaseForward();
+        if (backHeld) {
+          execution.runSdk(() => bot.setControlState?.("back", false));
+          backHeld = false;
+        }
+        if (kind === "drop" && (!inTargetCell(current) || Math.abs(current.y - target.y) > 0.15)) {
+          stopReason = "deviation";
+          break;
+        }
         if (!inTargetCell(current) && !(current.y >= target.y - 0.15 && distanceToTarget <= 0.75)) {
           stopReason = "deviation";
           break;
@@ -940,8 +952,10 @@ export async function executeJumpTo(
         // Before takeoff, a zero-Y physics tick can clear onGround without a fall.
         if (
           !hasLeftGround &&
-          (jumped || current.y < start.y - 0.12) &&
-          (!grounded || current.y > start.y + 0.12)
+          (kind === "drop"
+            ? (!grounded && (current.y < start.y - 0.05 || inTargetCell(current))) ||
+              (inTargetCell(current) && current.y < start.y - 0.15)
+            : (jumped || current.y < start.y - 0.12) && (!grounded || current.y > start.y + 0.12))
         ) {
           hasLeftGround = true;
           execution.runSdk(() => bot.setControlState?.("jump", false));
@@ -949,8 +963,29 @@ export async function executeJumpTo(
         if (hasLeftGround) {
           const remaining = (target.x - current.x) * ux + (target.z - current.z) * uz;
           // Release sooner at higher speeds so coasting stays in the landing cell.
-          const brakeLead = Math.max(0.25, Math.min(0.5, BRAKING_TICKS * (speed ?? 0)));
-          if (inTargetCell(current) && remaining <= brakeLead) releaseForward();
+          if (kind === "drop") {
+            if (inTargetCell(current) || remaining <= Math.max(0.35, BRAKING_TICKS * (speed ?? 0))) {
+              releaseForward();
+            }
+            const shouldBrake = remaining < -0.05 || (remaining < 0.05 && (speed === null || speed > 0.02));
+            if (shouldBrake && !backHeld) {
+              lease = execution.acquireControls(["back"], lease);
+              backHeld = true;
+            } else if (!shouldBrake && backHeld) {
+              execution.runSdk(() => bot.setControlState?.("back", false));
+              backHeld = false;
+            }
+          } else {
+            const brakeLead = Math.max(0.25, Math.min(0.5, BRAKING_TICKS * (speed ?? 0)));
+            if (inTargetCell(current) && remaining <= brakeLead) releaseForward();
+          }
+        } else if (kind === "drop") {
+          if (speed !== null && speed > 0.10) {
+            releaseForward();
+          } else if (!forwardHeld && (speed === null || speed <= 0.08)) {
+            lease = execution.acquireControls(["forward"], lease);
+            forwardHeld = true;
+          }
         } else if (!jumped && grounded) {
           const atTakeoff = kind === "jump"
             ? Math.floor(current.x) !== sx || Math.floor(current.z) !== sz ||

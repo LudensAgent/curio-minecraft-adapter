@@ -2593,7 +2593,7 @@ export function createMinecraftNavigation(
           state.lastStopDetail = detail;
         }
       }
-    } else if ((plan.kind === "jump" || plan.kind === "step") && typeof actions.jumpTo === "function") {
+    } else if ((plan.kind === "jump" || plan.kind === "step" || plan.kind === "drop") && typeof actions.jumpTo === "function") {
       if (state.used.actions + 1 > state.limits.maxActions) {
         throw new NavigationStop("budget", "maxActions");
       }
@@ -2624,6 +2624,15 @@ export function createMinecraftNavigation(
         stopReason = "cancelled";
       } else if (jump.status === "rejected" || jump.status === "failed") {
         stopReason = "action_failed";
+      }
+      if (stopReason !== null && state.lastStopDetail === null) {
+        const detail =
+          typeof jump.summary === "string" && jump.summary.length > 0
+            ? jump.summary
+            : jump.stopReason;
+        if (detail !== null && detail.length > 0) {
+          state.lastStopDetail = detail;
+        }
       }
     } else {
       if (state.used.actions + 2 > state.limits.maxActions) {

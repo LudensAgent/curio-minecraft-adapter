@@ -1439,7 +1439,7 @@ export async function searchRouteCandidate(
     return true;
   };
   const edgePolicy = Object.freeze({
-    version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid+walk-surface/v1`,
+    version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid+walk-surface+drop-runout/v1`,
     evaluate(edge: RawTrackedEdge) {
       if (isAvoidedEdge(edge)) {
         return { allow: false as const, reason: "avoided_failed_transition" };
@@ -1529,7 +1529,11 @@ export async function searchRouteCandidate(
           edge.from !== undefined && edge.to.y - edge.from.y < -MAX_WALK_STEP_HEIGHT
             ? (edge.from.y - edge.to.y - 1) * 12
             : 0;
-        const extraCost = dropExtraCost +
+        const overshootExtraCost =
+          edge.from !== undefined && edge.kind === "drop" && edge.from.y - edge.to.y >= 2
+            ? dropOvershootHazardExtraCost(edge.from, edge.to, policyCellReader)
+            : 0;
+        const extraCost = dropExtraCost + overshootExtraCost +
           adjacentBurnHazardExtraCost(edge.to, bodyHalfWidth, body.height, policyCellReader);
         if (allowTrackedPrefix || trackRecessedArrival) {
           prefixTracker.recordEdge(edge, extraCost);
@@ -3115,6 +3119,36 @@ function cellLandHazard(
   return WATER_BLOCKS.has(name) || name === "flowing_water" || state.properties.waterlogged === "true"
     ? { kind: "water", block: "water" }
     : null;
+}
+
+function dropOvershootHazardExtraCost(
+  from: MinecraftRouteVec3,
+  to: MinecraftRouteVec3,
+  readCell: (x: number, y: number, z: number) => SpatialCellView
+): number {
+  const stepX = Math.sign(Math.floor(to.x) - Math.floor(from.x));
+  const stepZ = Math.sign(Math.floor(to.z) - Math.floor(from.z));
+  if (stepX === 0 && stepZ === 0) return 0;
+
+  const x = Math.floor(to.x) + stepX;
+  const z = Math.floor(to.z) + stepZ;
+  const startY = Math.floor(to.y - GATE_EPS);
+  let unobstructedLayers = 0;
+  let confirmedRunout = true;
+  for (let y = startY; y >= startY - 8; y -= 1) {
+    const cell = readCell(x, y, z);
+    if (!cell.observed) {
+      // An unknown layer breaks cliff evidence, but observed lava below it still matters.
+      confirmedRunout = false;
+      continue;
+    }
+    const hazard = cellLandHazard(cell);
+    if (hazard?.kind === "lava") return 24;
+    const name = cell.evidence.observation.state.name.replace(/^minecraft:/, "");
+    if (hazard === null && name !== "air" && name !== "cave_air" && name !== "void_air") break;
+    if (confirmedRunout) unobstructedLayers += 1;
+  }
+  return unobstructedLayers >= 3 ? 8 : 0;
 }
 
 function bodyHazardAt(

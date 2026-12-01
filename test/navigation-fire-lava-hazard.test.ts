@@ -19,7 +19,7 @@ async function search(
   const observations = [];
   for (let x = -3; x <= 10; x += 1) {
     for (let z = -4; z <= 5; z += 1) {
-      for (let y = 62; y <= 68; y += 1) {
+      for (let y = 55; y <= 71; y += 1) {
         observations.push(blockStateObservation({ x, y, z }, blockAt(x, y, z)));
       }
     }
@@ -191,4 +191,49 @@ test("water-blocked corridor reports swimming and boat crossing options", async 
   assert.match(route.reason ?? "", /route enters water at \(2,64,0\)/);
   assert.match(route.reason ?? "", /move\.swim/);
   assert.match(route.reason ?? "", /item\.use \+ vehicle\.mount\/vehicle\.drive/);
+});
+
+test("drop search prefers a supported runout and retains a ledge route", async (t) => {
+  for (const { hazard, safeDescent, unobservedGap } of [
+    { hazard: "lava", safeDescent: true, unobservedGap: false },
+    { hazard: "air", safeDescent: true, unobservedGap: false },
+    { hazard: "lava", safeDescent: false, unobservedGap: false },
+    { hazard: "lava", safeDescent: true, unobservedGap: true },
+  ]) {
+    await t.test(`${hazard}, safe descent ${safeDescent ? "available" : "absent"}${unobservedGap ? ", unobserved gap" : ""}`, async (t) => {
+      const harness = await createNavigationHarness();
+      t.after(() => harness.dispose());
+      const observations = [];
+      for (let x = -3; x <= 10; x += 1) {
+        for (let z = -4; z <= 5; z += 1) {
+          for (let y = 55; y <= 71; y += 1) {
+            if (unobservedGap && x === 2 && y === 60 && z === 0) continue;
+            const block = x === 2 && y === 57 && z === 0
+              ? hazard
+              : x === 0 && y === 67 && (z === 0 || (safeDescent && z === 1))
+                ? "stone"
+                : y === 63 && ((x === 1 && z === 0) || (safeDescent && z === 1 && (x === 1 || x === 2)))
+                  ? "stone"
+                  : "air";
+            observations.push(blockStateObservation({ x, y, z }, block));
+          }
+        }
+      }
+      await harness.observe(observations);
+      const route = await harness.memory.searchRouteCandidate({
+        dim: NAVIGATION_DIM,
+        body: { ...NAVIGATION_BODY, feet: { x: 0.5, y: 68, z: 0.5 } },
+        target: { x: 1.5, y: 64, z: 0.5 },
+        rules: harness.rules,
+        geometryLimits: { maxJumpDistance: 2 },
+        allowed: ["walk", "drop"],
+        arrival: { kind: "exact" },
+        clock: () => NAVIGATION_NOW,
+      });
+      assert.equal(route.status, "FOUND", route.reason);
+      const drops = route.transitions.filter(({ kind }) => kind === "drop");
+      assert.equal(drops.length, 1, JSON.stringify(route.transitions));
+      assert.equal(drops[0]?.to.z, safeDescent ? 1.5 : 0.5, JSON.stringify(route.transitions));
+    });
+  }
 });

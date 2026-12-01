@@ -45,15 +45,16 @@ async function jumpFixture(
     position: typeof position;
     grounded: boolean;
     forward: boolean;
+    back: boolean;
     jump: boolean;
     sneak: boolean;
     tookOff: boolean;
   }[] = [];
 
   function physicsTick() {
-    const { forward, jump, sneak } = bot.controls;
+    const { forward, back, jump, sneak } = bot.controls;
     const tookOff = grounded && jump && !stuck;
-    samples.push({ position, grounded, forward, jump, sneak, tookOff });
+    samples.push({ position, grounded, forward, back, jump, sneak, tookOff });
     if (stuck) {
       bot.entity.isCollidedHorizontally = true;
       return;
@@ -61,7 +62,7 @@ async function jumpFixture(
     if (crosswind && tookOff && !jumped) velocity = { ...velocity, z: 0.04 };
     jumped ||= tookOff;
     const yaw = Number(bot.entity.yaw);
-    const acceleration = forward ? (grounded ? (sneak ? 0.03 : 0.1) : 0.02) : 0;
+    const acceleration = (Number(forward) - Number(back)) * (grounded ? (sneak ? 0.03 : 0.1) : 0.02);
     let vx = velocity.x - Math.sin(yaw) * acceleration;
     const vz = velocity.z - Math.cos(yaw) * acceleration;
     const vy = tookOff ? 0.42 : velocity.y;
@@ -188,7 +189,7 @@ test("jump_to rejects malformed inputs and an ungrounded or unreadable start", a
   const valid = { kind: "jump", target: gapTarget } as const;
   for (const [label, request, expected] of [
     ["non-finite target", { ...valid, target: { ...gapTarget, z: Infinity } }, "invalid_input"],
-    ["invalid kind", { ...valid, kind: "drop" } as unknown as MinecraftJumpToActionRequest, "invalid_input"],
+    ["invalid kind", { ...valid, kind: "fall" } as unknown as MinecraftJumpToActionRequest, "invalid_input"],
     ["invalid timeout", { ...valid, timeoutMs: 15_001 }, "invalid_input"],
     ["ungrounded start", valid, "not_grounded"],
   ] as const) {
@@ -216,56 +217,152 @@ test("jump_to releases forward and jump on a grounded stall or timeout", async (
   }
 });
 
-test("travel_to dispatches one jump action and verifies the measured landing", async (t) => {
+for (const { kind, target } of [
+  { kind: "jump", target: gapTarget },
+  { kind: "drop", target: { x: 1.5, y: 60, z: 0.5 } },
+] as const) {
+  test(`travel_to dispatches one ${kind} action and verifies the measured landing`, async (t) => {
+    const harness = await createNavigationHarness();
+    t.after(() => harness.dispose());
+    const solid = (x: number, y: number, z: number) => z === 0 && ((x === 0 && y === 63) || (x === Math.floor(target.x) && y === target.y - 1));
+    await harness.observe(flatWorldObservations({
+      minX: -2, maxX: 4, minZ: -2, maxZ: 2, floorY: target.y - 1, airTop: 67,
+    }).map((observation) => {
+      assert.equal(observation.subject.kind, "block");
+      const { x, y, z } = observation.subject.position;
+      return blockStateObservation({ x, y, z }, solid(x, y, z) ? "stone" : "air");
+    }));
+
+    const body = createFakeBody({ position: start, solid });
+    const fixtureReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+    let jumpCalls = 0;
+    const navigationBody = {
+      ...body,
+      actions: {
+        ...body.actions,
+        async jumpTo(request: MinecraftJumpToActionRequest) {
+          jumpCalls += 1;
+          assert.deepEqual(request.target, target);
+          assert.equal(request.kind, kind);
+          assert.equal(request.signal?.aborted, false);
+          assert.ok(request.timeoutMs !== undefined && request.timeoutMs >= 100 && request.timeoutMs <= 15_000);
+          // Reuse the fixture receipt, but let the coordinator observe the landing via a snapshot.
+          body.setPosition(target);
+          return { ...fixtureReceipt, actionId: "closed-loop-jump", actionType: "jump_to" as const };
+        },
+      },
+    };
+    const navigation = createMinecraftNavigation({
+      body: navigationBody,
+      spatial: harness.memory,
+      now: () => NAVIGATION_NOW,
+    });
+    const result = await navigation.travelTo({
+      delegationId: `closed-loop-${kind}`,
+      target: { kind: "feet", position: target },
+      arrival: { kind: "exact" },
+      allowedModes: [kind],
+      budget: { maxActions: 1 },
+    });
+
+    assert.equal(jumpCalls, 1, result.summary);
+    assert.equal(result.status, "ARRIVED", result.summary);
+    assert.equal(result.budget.used.actions, 1);
+    assert.deepEqual(result.segments[0]?.actionIds, ["closed-loop-jump"]);
+    assert.deepEqual(result.segments[0]?.measuredTo, target);
+    assert.equal(body.calls.pressKeys, 0);
+    assert.equal(body.calls.look, 1, "only the fixture looks to create its receipt");
+  });
+
+}
+
+test("drop lands on the selected ledge and releases controls", async (t) => {
+  for (const { height, phase } of [
+    { height: 1, phase: "completion" },
+    { height: 3, phase: "completion" },
+    { height: 4, phase: "completion" },
+    { height: 4, phase: "back" },
+    { height: 4, phase: "sneak" },
+  ] as const) {
+    await t.test(`${height}-block drop, ${phase}`, async (t) => {
+      const target = { x: 1.5, y: start.y - height, z: 0.5 };
+      const fixture = await jumpFixture(t, target);
+      const controller = new AbortController();
+      const result = await fixture.run({ kind: "drop", target, signal: controller.signal }, () => {
+        if (phase !== "completion" && fixture.bot.controls[phase]) controller.abort();
+      });
+      assert.equal(result.status, phase === "completion" ? "completed" : "cancelled",
+        `${result.summary}; final position ${JSON.stringify(fixture.position)}`);
+      if (phase === "completion") {
+        assert.equal(Math.floor(fixture.position.x), 1);
+        assert.equal(fixture.position.y, target.y);
+        assert.equal(Math.floor(fixture.position.z), 0);
+        if (height === 4) assert.ok(fixture.samples.some(({ back, grounded }) => back && !grounded));
+      }
+      assert.ok(!fixture.bot.calls.some(({ method, args }) =>
+        method === "setControlState" && args[0] === "jump" && args[1] === true));
+      assert.ok(Object.values(fixture.bot.controls).every((held) => !held));
+      assert.equal(result.controlState?.releaseConfirmed, true);
+    });
+  }
+});
+
+test("drop reports deviation when landing on an unexpected intermediate ledge", async (t) => {
+  const target = { x: 1.5, y: start.y - 4, z: 0.5 };
+  const fixture = await jumpFixture(t, { x: 1.5, y: start.y - 2, z: 0.5 });
+  const result = await fixture.run({ kind: "drop", target });
+  assert.equal(result.stopReason, "deviation", result.summary);
+  assert.ok(Object.values(fixture.bot.controls).every((held) => !held));
+  assert.equal(result.controlState?.releaseConfirmed, true);
+});
+
+test("travel_to propagates jumpTo stop detail into summary when jumpTo fails", async (t) => {
   const harness = await createNavigationHarness();
   t.after(() => harness.dispose());
-  const solid = (x: number, y: number, z: number) => y === 63 && z === 0 && (x === 0 || x === 2);
+  const target = { x: 1.5, y: start.y - 2, z: 0.5 };
+  const solid = (x: number, y: number, z: number) =>
+    (x === 0 && y === 63 && z === 0) || (x === 1 && y === 61 && z === 0);
   await harness.observe(flatWorldObservations({
-    minX: -2, maxX: 4, minZ: -2, maxZ: 2, floorY: 63, airTop: 67,
+    minX: -1,
+    maxX: 3,
+    minZ: -1,
+    maxZ: 1,
+    floorY: 59,
+    airTop: 67,
   }).map((observation) => {
     assert.equal(observation.subject.kind, "block");
     const { x, y, z } = observation.subject.position;
     return blockStateObservation({ x, y, z }, solid(x, y, z) ? "stone" : "air");
   }));
-
   const body = createFakeBody({ position: start, solid });
   const fixtureReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
-  let jumpCalls = 0;
-  const navigationBody = {
-    ...body,
-    actions: {
-      ...body.actions,
-      async jumpTo(request: MinecraftJumpToActionRequest) {
-        jumpCalls += 1;
-        assert.deepEqual(request.target, gapTarget);
-        assert.equal(request.kind, "jump");
-        assert.equal(request.signal?.aborted, false);
-        assert.ok(request.timeoutMs !== undefined && request.timeoutMs >= 100 && request.timeoutMs <= 15_000);
-        // Reuse the fixture receipt, but let the coordinator observe the landing via a snapshot.
-        body.setPosition(gapTarget);
-        return { ...fixtureReceipt, actionId: "closed-loop-jump", actionType: "jump_to" as const };
+  const navigation = createMinecraftNavigation({
+    body: {
+      ...body,
+      actions: {
+        ...body.actions,
+        async jumpTo() {
+          return {
+            ...fixtureReceipt,
+            actionId: "closed-loop-drop-fail",
+            actionType: "jump_to" as const,
+            status: "failed" as const,
+            stopReason: "landing_unconfirmed",
+            summary: "jump_to failed (landing_unconfirmed)",
+          };
+        },
       },
     },
-  };
-  const navigation = createMinecraftNavigation({
-    body: navigationBody,
     spatial: harness.memory,
     now: () => NAVIGATION_NOW,
   });
   const result = await navigation.travelTo({
-    delegationId: "gap-jump",
-    target: { kind: "feet", position: gapTarget },
+    delegationId: "closed-loop-drop-stop-detail",
+    target: { kind: "feet", position: target },
     arrival: { kind: "exact" },
-    allowedModes: ["jump"],
+    allowedModes: ["drop"],
     budget: { maxActions: 1 },
   });
-
-  assert.equal(jumpCalls, 1, result.summary);
-  assert.equal(result.status, "ARRIVED", result.summary);
-  assert.equal(result.budget.used.actions, 1);
-  assert.deepEqual(result.segments[0]?.actionIds, ["closed-loop-jump"]);
-  assert.deepEqual(result.segments[0]?.measuredTo, gapTarget);
-  assert.equal(body.calls.pressKeys, 0);
-  assert.equal(body.calls.look, 1, "only the fixture looks to create its receipt");
+  assert.notEqual(result.status, "ARRIVED");
+  assert.match(result.summary, /jump_to failed \(landing_unconfirmed\)/);
 });
-

@@ -125,7 +125,7 @@ export interface MinecraftPressKeysActionRequest extends MinecraftActionRequestB
 export interface MinecraftJumpToActionRequest extends MinecraftActionRequestBase {
   /** Feet position for the single, already selected landing. */
   readonly target: MinecraftActionVec3;
-  readonly kind: "jump" | "step";
+  readonly kind: "jump" | "step" | "drop";
 }
 
 export interface MinecraftMoveStepActionRequest extends MinecraftActionRequestBase {
