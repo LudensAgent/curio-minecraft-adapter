@@ -696,6 +696,8 @@ export async function findItem(
 }
 
 const SPATIAL_QUERY_MODES = new Set(["anchors", "deepest", "farthest"]);
+const ANCHOR_CLUSTER_RADIUS = 8;
+const MIN_DENSE_ANCHORS = 5;
 const FOOTPRINT_DIRECTIONS = new Set<MinecraftFootprintDirection>([
   "N",
   "NE",
@@ -1227,7 +1229,51 @@ export async function querySpatial(
       }
     }
 
-    const truncated = raw.truncated || filtered.length > limit;
+    const clusters: Array<{
+      anchor: MinecraftSpatialQueryAnchor;
+      positions: MinecraftBlockPosition[];
+      indices: number[];
+    }> = [];
+    for (const [index, anchor] of filtered.entries()) {
+      const { position } = anchor;
+      if (position === undefined) continue;
+      const cluster = clusters.find((candidate) =>
+        candidate.anchor.category === anchor.category &&
+        candidate.anchor.label === anchor.label &&
+        candidate.anchor.stale === anchor.stale &&
+        candidate.anchor.origin === anchor.origin &&
+        distance(candidate.positions[0]!, position) <= ANCHOR_CLUSTER_RADIUS
+      );
+      if (cluster === undefined) {
+        clusters.push({ anchor, positions: [position], indices: [index] });
+      } else {
+        cluster.positions.push(position);
+        cluster.indices.push(index);
+      }
+    }
+    const representatives: Array<MinecraftSpatialQueryAnchor | undefined> = [...filtered];
+    for (const { anchor, positions, indices } of clusters) {
+      if (positions.length < MIN_DENSE_ANCHORS) continue;
+      const [first, ...rest] = indices;
+      representatives[first!] = Object.freeze({
+        ...anchor,
+        note: `Cluster of ${positions.length} matching anchors (observed span ${summarizeBlockSpan(positions).text}).`,
+      });
+      for (const index of rest) representatives[index] = undefined;
+    }
+    let anchorPreview = representatives.filter((anchor) => anchor !== undefined);
+    if (anchorPreview.length < filtered.length && anchorPreview.length > limit) {
+      const firstByLabel = new Map<string, MinecraftSpatialQueryAnchor>();
+      const rest: MinecraftSpatialQueryAnchor[] = [];
+      for (const anchor of anchorPreview) {
+        const key = `${anchor.category}:${anchor.label}`;
+        if (firstByLabel.has(key)) rest.push(anchor);
+        else firstByLabel.set(key, anchor);
+      }
+      anchorPreview = [...firstByLabel.values(), ...rest];
+    }
+
+    const truncated = raw.truncated || anchorPreview.length > limit;
     let totalMatched = filtered.length;
     let totalIsExact = !raw.truncated;
     let labelCounts: readonly MinecraftSpatialAnchorCount[] = countAnchorLabels(filtered);
@@ -1266,7 +1312,7 @@ export async function querySpatial(
       return `${label}${exact ? "=" : ">="}${count}`;
     }).join(", ");
     const matchesText = `${totalIsExact ? "" : "at least "}${totalMatched} matched${truncated ? " (truncated)" : ""}`;
-    const anchors = Object.freeze(filtered.slice(0, limit));
+    const anchors = Object.freeze(anchorPreview.slice(0, limit));
     const shown = anchors
       .slice(0, 6)
       .map((anchor) => {
@@ -1388,6 +1434,23 @@ function filterInspectProperties(
 
 function boxKey(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
+}
+
+function summarizeBlockSpan(coords: readonly MinecraftBlockPosition[]) {
+  const xs = coords.map(({ x }) => x);
+  const ys = coords.map(({ y }) => y);
+  const zs = coords.map(({ z }) => z);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const minZ = Math.min(...zs);
+  const maxZ = Math.max(...zs);
+  return {
+    maxY,
+    text: `x=${minX}..${maxX},y=${minY}..${maxY},z=${minZ}..${maxZ} ` +
+      `${maxX - minX + 1}x${maxY - minY + 1}x${maxZ - minZ + 1}`,
+  };
 }
 
 /**
@@ -1629,7 +1692,11 @@ export function inspectBox(
           coords.length > maxCoordsPerBlock
             ? `,+${coords.length - maxCoordsPerBlock}`
             : "";
-        return `${name}x${coords.length}@${shown}${more}`;
+        if (coords.length < 4) return `${name}x${coords.length}@${shown}${more}`;
+        const { maxY, text } = summarizeBlockSpan(coords);
+        // A cell on the ceiling has no in-box observation immediately above it.
+        const clipped = maxY === request.max.y ? ",top_clipped" : "";
+        return `${name}x${coords.length}[${text}${clipped}]@${shown}${more}`;
       })
       .join("; ");
     let cavity = "";

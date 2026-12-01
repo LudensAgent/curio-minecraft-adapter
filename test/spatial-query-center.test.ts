@@ -78,6 +78,63 @@ const furnaceAnchor = {
   stale: true,
 };
 
+test("spatial.query gives dense pillars one preview slot each and keeps a rarer marker visible", async () => {
+  const pillars = [81, 101, 121].flatMap((baseX) => Array.from({ length: 12 }, (_, index) => ({
+    id: `brick-${baseX}-${index}`,
+    category: "place" as const,
+    label: "nether_bricks",
+    coordinates: [baseX + index % 2, 29 + Math.floor(index / 4), -210 + Math.floor(index / 2) % 2],
+    observedAt: CAPABILITY_NOW,
+  })));
+  const fence = {
+    id: "fence",
+    category: "place" as const,
+    label: "nether_brick_fence",
+    coordinates: [82, 32, -210],
+    observedAt: CAPABILITY_NOW,
+  };
+  const { capabilities } = spatialQueryHarness(async () => ({
+    ...legacyResult,
+    anchors: [...pillars, fence],
+  }));
+
+  const out = await capabilities.querySpatial({ center, limit: 3 });
+  assert.equal(out.status, "completed");
+  assert.equal(out.truncated, true);
+  assert.deepEqual(out.anchors.map(({ label, position }) => ({ label, position })), [
+    { label: "nether_bricks", position: { x: 81, y: 29, z: -210 } },
+    { label: "nether_brick_fence", position: { x: 82, y: 32, z: -210 } },
+    { label: "nether_bricks", position: { x: 101, y: 29, z: -210 } },
+  ]);
+  assert.match(out.anchors[0]?.note ?? "", /12.*x=81\.\.82,y=29\.\.31,z=-210\.\.-209 2x3x2/);
+  assert.match(out.anchors[2]?.note ?? "", /12.*x=101\.\.102,y=29\.\.31,z=-210\.\.-209 2x3x2/);
+  assert.match(out.summary, /37 matched.*counts: nether_bricks=36, nether_brick_fence=1/);
+
+  const complete = await capabilities.querySpatial({ center, mode: "anchors", limit: 4 });
+  assert.equal(complete.truncated, false);
+  assert.deepEqual(complete.anchors.map(({ position }) => position?.x), [81, 101, 121, 82]);
+});
+
+test("spatial.query preserves nearby pairs and sparse same-label anchors", async () => {
+  const { capabilities } = spatialQueryHarness(async () => ({
+    ...legacyResult,
+    anchors: [81, 82, 101, 121, 141, 161].map((x) => ({
+      id: `brick-${x}`,
+      category: "place" as const,
+      label: "nether_bricks",
+      coordinates: [x, 29, -210],
+      observedAt: CAPABILITY_NOW,
+    })),
+  }));
+
+  const out = await capabilities.querySpatial({ center });
+  assert.equal(out.truncated, false);
+  assert.deepEqual(out.anchors.map(({ position, note }) => [position?.x, note]), [
+    [81, undefined], [82, undefined], [101, undefined],
+    [121, undefined], [141, undefined], [161, undefined],
+  ]);
+});
+
 const centerCases = [
   {
     label: "explicit center far from readable feet",

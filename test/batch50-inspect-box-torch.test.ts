@@ -10,6 +10,52 @@ import {
   startActionAdapter,
 } from "./fixtures/action-owner.ts";
 
+test("world.inspect_box summarizes the visible span of a wall cut off by the scan ceiling", async () => {
+  const blocks = Array.from({ length: 5 }, (_, row) => [0, 1, 2, 3].flatMap((x) =>
+    [0, 1].map((z) => {
+      const y = 63 + row;
+      return x >= 2
+        ? block("nether_bricks", { x, y, z })
+        : block("air", { x, y, z }, { boundingBox: "empty", diggable: false });
+    })
+  )).flat();
+  const transport = createActionTransport({ blocks });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+
+  const result = capabilities.inspectBox({
+    min: { x: 0, y: 63, z: 0 },
+    max: { x: 3, y: 67, z: 1 },
+    includeEmpty: false,
+  });
+
+  assert.equal(result.status, "completed");
+  assert.equal(result.cells.find(({ position }) => position.x === 3 && position.y === 65 && position.z === 0)?.status, "occluded");
+  assert.match(result.summary, /nether_bricksx10\[x=2\.\.2,y=63\.\.67,z=0\.\.1 1x5x2,top_clipped\]@/);
+  assert.match(result.summary, /floors=0/);
+});
+
+test("world.inspect_box shows the span of a flat platform with visible headroom and keeps small groups concise", async () => {
+  const blocks = [0, 1].flatMap((x) => [0, 1].flatMap((z) => [
+    block("nether_bricks", { x, y: 63, z }),
+    block("air", { x, y: 64, z }, { boundingBox: "empty", diggable: false }),
+    block("air", { x, y: 65, z }, { boundingBox: "empty", diggable: false }),
+  ]));
+  const transport = createActionTransport({ blocks });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+  const min = { x: 0, y: 63, z: 0 };
+
+  const platform = capabilities.inspectBox({ min, max: { x: 1, y: 65, z: 1 } });
+  assert.match(platform.summary, /nether_bricksx4\[x=0\.\.1,y=63\.\.63,z=0\.\.1 2x1x2\]@/);
+  assert.match(platform.summary, /floors=4/);
+
+  const smallGroup = capabilities.inspectBox({ min, max: { x: 1, y: 65, z: 0 } });
+  assert.match(smallGroup.summary, /nether_bricksx2@\(0,63,0\),\(1,63,0\)/);
+});
+
 test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block properties, and validates bounds", async (t) => {
   const blocks = [
     // Visible floor + wheat crop with age=7 + farmland with moisture=7.
