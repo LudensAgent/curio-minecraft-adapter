@@ -268,6 +268,8 @@ export type MinecraftUseItemTarget =
       readonly kind: "block";
       readonly position: MinecraftBlockPosition;
       readonly expectedBlock?: string;
+      /** Optional block face to click when activating the block (defaults to transport default). */
+      readonly face?: MinecraftBlockFace;
     };
 
 export interface MinecraftUseItemActionRequest extends MinecraftActionRequestBase {

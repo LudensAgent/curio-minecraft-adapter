@@ -7559,6 +7559,9 @@ export async function executeUseItem(
   } | null = null;
   if (target.kind === "block") {
     const position = requirePosition(target.position, "target.position");
+    if (target.face !== undefined && !Object.prototype.hasOwnProperty.call(FACE_VECTORS, target.face)) {
+      reject("invalid_input", `target.face must be one of: ${Object.keys(FACE_VECTORS).join(", ")}`);
+    }
     blockPosition = position;
     const read = readBlock(bot, position);
     if (read.status === "not_loaded") reject("target_not_loaded", `block (${cellKey(position)}) is not loaded`);
@@ -7925,8 +7928,16 @@ export async function executeUseItem(
       execution.runSdk(deactivateItem);
       activated = false;
     } else {
+      const fv = target.kind === "block" && target.face !== undefined ? FACE_VECTORS[target.face] : undefined;
       await raceWithSignal(
-        () => execution.runSdk(() => Promise.resolve(activateBlock?.(block))),
+        () =>
+          execution.runSdk(() =>
+            Promise.resolve(
+              fv === undefined
+                ? activateBlock?.(block)
+                : activateBlock?.(block, new Vec3(fv.x, fv.y, fv.z))
+            )
+          ),
         execution.signal,
         () => {
           useInvoked = true;

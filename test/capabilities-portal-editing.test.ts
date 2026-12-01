@@ -2188,4 +2188,183 @@ test("INC-058: traversePortal steps up onto a 1-block portal sill when close and
   }
 });
 
+test("INC-076: activatePortal derives interior click face, blocks non-adjacent nether frame, and reports post-ignition facts", async (t) => {
+  const cases = [
+    {
+      label: "bottom sill obsidian passes face=up",
+      frame: { x: 1, y: 63, z: 0 },
+      portalCell: { x: 1, y: 64, z: 0 },
+      extraObsidian: null as { x: number; y: number; z: number } | null,
+      useOutcome: "completed" as const,
+      afterBlock: "nether_portal",
+      expectStatus: "completed",
+      expectStopReason: null as string | null,
+      expectFace: "up" as string | undefined,
+      expectUsed: true,
+      expectSummaryMatch: /active portal block/,
+    },
+    {
+      label: "side pillar obsidian passes face=south",
+      frame: { x: 1, y: 64, z: -1 },
+      portalCell: { x: 1, y: 64, z: 0 },
+      extraObsidian: null,
+      useOutcome: "completed" as const,
+      afterBlock: "nether_portal",
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectFace: "south",
+      expectUsed: true,
+      expectSummaryMatch: /active portal block/,
+    },
+    {
+      label: "top lintel obsidian passes face=down",
+      frame: { x: 1, y: 65, z: 0 },
+      portalCell: { x: 1, y: 64, z: 0 },
+      extraObsidian: null,
+      useOutcome: "completed" as const,
+      afterBlock: "nether_portal",
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectFace: "down",
+      expectUsed: true,
+      expectSummaryMatch: /active portal block/,
+    },
+    {
+      label: "non-adjacent obsidian frame blocks before spending flint_and_steel",
+      frame: { x: 2, y: 63, z: 0 },
+      portalCell: { x: 1, y: 64, z: 0 },
+      extraObsidian: { x: 1, y: 63, z: 0 },
+      useOutcome: "completed" as const,
+      afterBlock: "air",
+      expectStatus: "blocked",
+      expectStopReason: "frame_not_adjacent",
+      expectFace: undefined,
+      expectUsed: false,
+      expectSummaryMatch: /not face-adjacent/,
+    },
+    {
+      label: "fire readback reports incomplete obsidian frame guidance",
+      frame: { x: 1, y: 63, z: 0 },
+      portalCell: { x: 1, y: 64, z: 0 },
+      extraObsidian: null,
+      useOutcome: "unknown" as const,
+      afterBlock: "fire",
+      expectStatus: "unknown",
+      expectStopReason: "activation_unknown",
+      expectFace: "up",
+      expectUsed: true,
+      expectSummaryMatch: /portalAfter=fire.*closed rectangle.*2x3/i,
+    },
+    {
+      label: "air readback reports face and coordinates instead of bare unknown",
+      frame: { x: 1, y: 63, z: 0 },
+      portalCell: { x: 1, y: 64, z: 0 },
+      extraObsidian: null,
+      useOutcome: "unknown" as const,
+      afterBlock: "air",
+      expectStatus: "unknown",
+      expectStopReason: "activation_unknown",
+      expectFace: "up",
+      expectUsed: true,
+      expectSummaryMatch: /face=up.*portalAfter=air/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const capturedTargets: unknown[] = [];
+      const baseBody = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        slots: [{ slot: 36, name: "flint_and_steel", count: 1 }],
+        blockAt: (x, y, z) => {
+          if (x === row.frame.x && y === row.frame.y && z === row.frame.z) return "obsidian";
+          if (
+            row.extraObsidian !== null &&
+            x === row.extraObsidian.x &&
+            y === row.extraObsidian.y &&
+            z === row.extraObsidian.z
+          ) {
+            return "obsidian";
+          }
+          return y <= 63 ? "stone" : "air";
+        },
+        use: () => {
+          baseBody.setBlock(row.portalCell, row.afterBlock);
+          return row.useOutcome;
+        },
+      });
+      const wrappedBody: CapabilityBody = {
+        ...baseBody,
+        actions: {
+          ...baseBody.actions,
+          useItem: async (req) => {
+            capturedTargets.push(req.target);
+            return baseBody.actions.useItem(req);
+          },
+        },
+      };
+      const result = await capabilities(wrappedBody).activatePortal({
+        frame: row.frame,
+        expectedFrameBlock: "obsidian",
+        portalCell: row.portalCell,
+        expectedPortal: "nether_portal",
+        item: "flint_and_steel",
+        inventorySlot: 36,
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectSummaryMatch, `${row.label}: ${result.summary}`);
+      assert.equal(capturedTargets.length > 0, row.expectUsed, `${row.label}: useItem called`);
+      if (row.expectUsed) {
+        const target = capturedTargets[0] as { kind: string; face?: string };
+        assert.equal(target.face, row.expectFace, `${row.label}: target=${JSON.stringify(target)}`);
+      }
+    });
+  }
+});
+
+test("INC-076: executeUseItem forwards explicit target.face to bot.activateBlock and rejects invalid face", async (t) => {
+  const observedDirections: Array<{ x: number; y: number; z: number } | undefined> = [];
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    items: [{ slot: 36, name: "flint_and_steel", count: 1 }],
+    blocks: [block("obsidian", { x: 1, y: 64, z: -1 })],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  (bot as { activateBlock?: (b: unknown, dir?: { x: number; y: number; z: number }) => Promise<void> }).activateBlock = async (
+    _b,
+    dir
+  ) => {
+    observedDirections.push(dir ? { x: dir.x, y: dir.y, z: dir.z } : undefined);
+  };
+
+  await adapter.actions.useItem({
+    item: "flint_and_steel",
+    inventorySlot: 36,
+    target: {
+      kind: "block",
+      position: { x: 1, y: 64, z: -1 },
+      expectedBlock: "obsidian",
+      face: "south",
+    },
+  });
+  assert.deepEqual(observedDirections[0], { x: 0, y: 0, z: 1 });
+
+  const bad = await adapter.actions.useItem({
+    item: "flint_and_steel",
+    inventorySlot: 36,
+    target: {
+      kind: "block",
+      position: { x: 1, y: 64, z: -1 },
+      expectedBlock: "obsidian",
+      face: "diagonal" as never,
+    },
+  });
+  assert.equal(bad.status, "rejected");
+  assert.equal(bad.stopReason, "invalid_input");
+});
+
+
 

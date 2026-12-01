@@ -82,7 +82,7 @@ export interface MinecraftActionBotView {
     faceVector: Vec3,
     options: Record<string, unknown>
   ): Promise<void> | void;
-  activateBlock?(block: unknown): Promise<void> | void;
+  activateBlock?(block: unknown, direction?: Vec3, cursorPos?: Vec3): Promise<void> | void;
   activateEntity?(entity: unknown): Promise<void> | void;
   activateItem?(offHand?: boolean): void;
   deactivateItem?(): void;

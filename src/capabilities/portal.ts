@@ -227,6 +227,37 @@ export async function activatePortal(
         activated: false,
       }, before);
     }
+    const faceOffset = {
+      x: request.portalCell.x - request.frame.x,
+      y: request.portalCell.y - request.frame.y,
+      z: request.portalCell.z - request.frame.z,
+    };
+    const clickFace =
+      faceOffset.x === 0 && faceOffset.y === 1 && faceOffset.z === 0
+        ? ("up" as const)
+        : faceOffset.x === 0 && faceOffset.y === -1 && faceOffset.z === 0
+          ? ("down" as const)
+          : faceOffset.x === 0 && faceOffset.y === 0 && faceOffset.z === -1
+            ? ("north" as const)
+            : faceOffset.x === 0 && faceOffset.y === 0 && faceOffset.z === 1
+              ? ("south" as const)
+              : faceOffset.x === 1 && faceOffset.y === 0 && faceOffset.z === 0
+                ? ("east" as const)
+                : faceOffset.x === -1 && faceOffset.y === 0 && faceOffset.z === 0
+                  ? ("west" as const)
+                  : undefined;
+    if (request.expectedPortal === "nether_portal" && clickFace === undefined) {
+      return finish(
+        "blocked",
+        "frame_not_adjacent",
+        `frame (${request.frame.x},${request.frame.y},${request.frame.z}) is not face-adjacent to portalCell (${request.portalCell.x},${request.portalCell.y},${request.portalCell.z}); pass an obsidian frame block directly adjacent to portalCell`,
+        {
+          frameBefore: frameFact.block, portalBefore: portalFact.block, portalAfter: null,
+          activated: false,
+        },
+        before
+      );
+    }
     const blockedBeforeIgnition = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
     if (blockedBeforeIgnition !== null) {
       return finish(blockedBeforeIgnition.status, blockedBeforeIgnition.stopReason, "activation stopped before the ignition dispatch", {
@@ -234,13 +265,18 @@ export async function activatePortal(
         activated: false,
       }, before);
     }
+    const useTarget: Parameters<typeof deps.body.actions.useItem>[0]["target"] =
+      clickFace === undefined
+        ? { kind: "block", position: request.frame, expectedBlock: expectedFrameBlock }
+        : {
+            kind: "block",
+            position: request.frame,
+            expectedBlock: expectedFrameBlock,
+            face: clickFace,
+          };
     const receipt = await deps.body.actions.useItem({
       item,
-      target: {
-        kind: "block",
-        position: request.frame,
-        expectedBlock: expectedFrameBlock,
-      },
+      target: useTarget,
       ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
@@ -296,16 +332,35 @@ export async function activatePortal(
       }, last);
     }
     const final = deps.body.readBlocks([request.portalCell]).facts[0];
+    const portalAfterLabel = final.status === "observed" ? (final.block ?? "unknown") : "unobserved";
+    const postEvidence =
+      `frame=(${request.frame.x},${request.frame.y},${request.frame.z}) face=${clickFace ?? "default"} ` +
+      `portalCell=(${request.portalCell.x},${request.portalCell.y},${request.portalCell.z}) portalAfter=${portalAfterLabel}` +
+      (request.expectedPortal === "nether_portal" && portalAfterLabel === "fire"
+        ? " (fire ignited in portalCell without forming nether_portal; verify the obsidian frame is a closed rectangle with at least 2x3 interior air)"
+        : "");
     if (actionIsUnknown(receipt)) {
-      return finish("unknown", receipt.stopReason ?? "activation_unknown", "the ignition effect is unknown and no portal block was read back", {
+      return finish(
+        "unknown",
+        receipt.stopReason ?? "activation_unknown",
+        `the ignition effect is unknown and no portal block was read back (${postEvidence})`,
+        {
+          frameBefore: frameFact.block, portalBefore: portalFact.block,
+          portalAfter: final.block, activated: false,
+        },
+        last
+      );
+    }
+    return finish(
+      "partial",
+      "activation_not_observed",
+      `the ignition returned but the portal block was not read back (${postEvidence})`,
+      {
         frameBefore: frameFact.block, portalBefore: portalFact.block,
         portalAfter: final.block, activated: false,
-      }, last);
-    }
-    return finish("partial", "activation_not_observed", "the ignition returned but the portal block was not read back", {
-      frameBefore: frameFact.block, portalBefore: portalFact.block,
-      portalAfter: final.block, activated: false,
-    }, last);
+      },
+      last
+    );
   } catch (error) {
     const dispatched = actions.length > 0;
     return finish(
