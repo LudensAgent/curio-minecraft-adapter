@@ -8664,6 +8664,7 @@ export async function executeHitEntity(
   let sdkError: unknown = null;
   let interrupted: string | null = null;
   let attackInvoked = false;
+  let attackObservedAt: number | undefined;
   let disappeared = false;
   let hurtObserved = false;
   let hurtObservedAt: number | null = null;
@@ -8678,8 +8679,9 @@ export async function executeHitEntity(
     try {
       await raceWithSignal(
         () =>
-          execution.runSdk(() =>
-            Promise.resolve(bot.look?.(aimYaw, aimPitch, false))
+          execution.runSdk(
+            () => Promise.resolve(bot.look?.(aimYaw, aimPitch, false)),
+            "look"
           ),
         execution.signal
       );
@@ -8722,8 +8724,11 @@ export async function executeHitEntity(
     try {
       try {
         ensureNotAborted(execution);
-        attackInvoked = true;
-        execution.runSdk(() => bot.attack?.(entity));
+        execution.runSdk(() => {
+          attackInvoked = true;
+          attackObservedAt = execution.now();
+          bot.attack?.(entity);
+        });
       } catch (error) {
         if (error instanceof MinecraftActionInterruption) {
           interrupted = error.cause;
@@ -8769,7 +8774,7 @@ export async function executeHitEntity(
       target: `entity:${request.entityId}`,
       observed: { attacks: 1 },
       source: "sdk" as const,
-      observedAt: execution.now(),
+      observedAt: attackObservedAt ?? execution.now(),
     }),
     ...(hurtObserved
       ? [
@@ -8983,12 +8988,13 @@ export async function executeEquip(
     } else {
       await raceWithSignal(
         () =>
-          execution.runSdk(() =>
-            clearing
+          execution.runSdk(
+            () => clearing
               ? Promise.resolve(bot.unequip?.(destination))
               : useAtomicSwap
                 ? swapMainSlotToHandAtomically(bot, sourceSlot)
-                : Promise.resolve(bot.equip?.(itemToEquip, destination))
+                : Promise.resolve(bot.equip?.(itemToEquip, destination)),
+            !clearing && isPureHotbarHandSwitch && !useAtomicSwap ? "hotbar_select" : undefined
           ),
         execution.signal,
         onInvoked

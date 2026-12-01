@@ -244,6 +244,143 @@ test("shield posture clears on observed death or loss of the guarded item", asyn
   }
 });
 
+test("only a pure hotbar equip preserves off-hand shield use", async (t) => {
+  for (const scenario of [
+    { label: "off-hand guard during hotbar selection", hand: "off-hand", destination: "hand",
+      item: "iron_pickaxe", slot: 37, operations: ["equip"], blocking: true },
+    { label: "main-hand guard during hotbar selection", hand: "main", destination: "hand",
+      item: "iron_pickaxe", slot: 44, operations: ["deactivateItem", "equip"], blocking: false },
+    { label: "off-hand guard during backpack swap", hand: "off-hand", destination: "hand",
+      item: "iron_pickaxe", slot: 27, operations: ["deactivateItem", "clickWindow", "setQuickBarSlot"], blocking: false },
+    { label: "off-hand guard during off-hand equip", hand: "off-hand", destination: "off-hand",
+      item: "iron_pickaxe", slot: 37, operations: ["deactivateItem", "equip"], blocking: false },
+    { label: "off-hand guard when clearing the main hand", hand: "off-hand", destination: "hand",
+      item: "empty", slot: 37, operations: ["deactivateItem", "setQuickBarSlot"], blocking: false },
+    { label: "off-hand guard when a container closes before hotbar selection", hand: "off-hand", destination: "hand",
+      item: "iron_pickaxe", slot: 37, withWindow: true, operations: ["deactivateItem", "equip"], blocking: false },
+  ] as const) {
+    const { label, hand, destination, item, slot, operations, blocking } = scenario;
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        items: [
+          ...(hand === "main" ? [{ ...offHandShield, slot: 36 }] : [offHandShield, { name: "stone", count: 1, slot: 36 }]),
+          ...(item === "empty" ? [] : [{ ...pickaxe, slot }]),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.heldItem = bot.inventory.slots[36] ?? null;
+      if (slot === 27) {
+        Object.assign(bot, { updateHeldItem: () => {
+          bot.heldItem = bot.inventory.slots[36 + bot.quickBarSlot] ?? null;
+        } });
+        bot.clickWindow = async (source, button, mode) => {
+          bot.calls.push({ method: "clickWindow", args: [source, button, mode] });
+          assert.equal(mode, 2);
+          const selected = 36 + button;
+          const [from, to] = [bot.inventory.slots[source], bot.inventory.slots[selected]];
+          bot.inventory.slots[source] = to ? { ...to, slot: source } : null;
+          bot.inventory.slots[selected] = from ? { ...from, slot: selected } : null;
+        };
+      }
+      assert.equal((await adapter.actions.shieldGuard({ state: "raise", hand })).status, "completed");
+      assert.equal(adapter.actions.blocking, true);
+      const withWindow = "withWindow" in scenario;
+      if (withWindow) bot.currentWindow = { ...bot.inventory, id: 1 };
+      const callStart = bot.calls.length;
+      const result = await adapter.actions.equip({ item, destination, inventorySlot: slot });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(bot.calls.slice(callStart).map(({ method }) => method)
+        .filter((method) => ["deactivateItem", "equip", "clickWindow", "setQuickBarSlot"].includes(method)), operations);
+      assert.equal(bot._client.writes.some(({ name }) => name === "close_window"), withWindow);
+      assertPosture(adapter.captureSnapshot(), blocking);
+    });
+  }
+});
+
+test("server shield-disable packets clear posture and its listeners without writing a release", async (t) => {
+  for (const scenario of [
+    { label: "cooldown matches equipped item ID", event: "set_cooldown", itemType: 1116, registryId: 1117,
+      ignored: [{ itemID: 1117, cooldownTicks: 20 }, { itemID: 1116, cooldownTicks: 0 },
+        { itemID: 1116, cooldownTicks: -1 }, { itemID: 1116, cooldownTicks: NaN }, { itemID: 1116, cooldownTicks: "20" }],
+      matching: { itemID: 1116, cooldownTicks: 20 } },
+    { label: "cooldown falls back to registry when the stack type is missing", event: "set_cooldown", itemType: undefined, registryId: 1116,
+      ignored: [{ itemID: 1117, cooldownTicks: 20 }], matching: { itemID: 1116, cooldownTicks: 20 } },
+    { label: "cooldown falls back to registry when the stack type is fractional", event: "set_cooldown", itemType: 1116.5, registryId: 1116,
+      ignored: [{ itemID: 1116.5, cooldownTicks: 20 }], matching: { itemID: 1116, cooldownTicks: 20 } },
+    { label: "cooldown requires a finite integer shield ID", event: "set_cooldown", itemType: Infinity, registryId: Infinity,
+      ignored: [{ itemID: Infinity, cooldownTicks: 20 }, { itemID: 1116, cooldownTicks: 20 }], matching: null },
+    { label: "shield-disabled status matches only the local player", event: "entity_status", itemType: undefined, registryId: 1116,
+      ignored: [{ entityId: 2, entityStatus: 30 }, { entityId: 1, entityStatus: 29 }, { entityId: 1, entityStatus: "30" }],
+      matching: { entityId: 1, entityStatus: 30 } },
+    { label: "explicit lower detaches both server listeners", event: "entity_status", itemType: undefined, registryId: 1116,
+      ignored: [], matching: null },
+  ] as const) {
+    await t.test(scenario.label, async (t) => {
+      const transport = createActionTransport({ items: [{ ...offHandShield, type: scenario.itemType }] });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.registry.itemsByName.shield = { id: scenario.registryId };
+      const client = bot._client;
+      const on = t.mock.method(client, "on");
+      const removeListener = t.mock.method(client, "removeListener");
+      const controller = new AbortController();
+      const raised = await adapter.actions.shieldGuard({ state: "raise", signal: controller.signal });
+      assert.equal(raised.status, "completed", raised.summary);
+      const events = ["set_cooldown", "entity_status"];
+      const registrations = on.mock.calls.map(({ arguments: args }) => args).filter(([event]) => events.includes(event));
+      assert.deepEqual(registrations.map(([event]) => event).sort(), [...events].sort());
+      assertPosture(adapter.captureSnapshot(), true);
+      for (const packet of [null, ...scenario.ignored]) {
+        client.emit(scenario.event, packet);
+        assert.equal(adapter.actions.blocking, true, JSON.stringify(packet));
+      }
+      const releases = () => bot.calls.filter(({ method }) => method === "deactivateItem").length;
+      if (scenario.matching !== null) {
+        client.emit(scenario.event, scenario.matching);
+        assertPosture(adapter.captureSnapshot(), false);
+        controller.abort();
+        assert.equal(releases(), 0);
+      } else {
+        const lower = await adapter.actions.shieldGuard({ state: "lower" });
+        assert.equal(lower.status, "completed", lower.summary);
+        assertPosture(adapter.captureSnapshot(), false);
+        assert.equal(releases(), 1);
+      }
+      const removals = removeListener.mock.calls.map(({ arguments: args }) => args).filter(([event]) => events.includes(event));
+      assert.deepEqual(removals, registrations);
+    });
+  }
+});
+
+test("shield activation interrupted by cancellation leaves no packet listeners", async (t) => {
+  const transport = createActionTransport({ items: [offHandShield] });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  const on = t.mock.method(bot._client, "on");
+  const removeListener = t.mock.method(bot._client, "removeListener");
+  const controller = new AbortController();
+  const activate = bot.activateItem.bind(bot);
+  bot.activateItem = () => {
+    activate();
+    controller.abort();
+  };
+
+  const result = await adapter.actions.shieldGuard({ state: "raise", signal: controller.signal });
+  assert.equal(result.status, "unknown", result.summary);
+  assert.equal(result.stopReason, "aborted");
+  assertPosture(adapter.captureSnapshot(), false);
+  for (const event of ["set_cooldown", "entity_status"]) {
+    const registered = on.mock.calls.filter(({ arguments: [name] }) => name === event);
+    const removed = removeListener.mock.calls.filter(({ arguments: [name] }) => name === event);
+    assert.deepEqual(removed.map(({ arguments: args }) => args), registered.map(({ arguments: args }) => args), event);
+  }
+  assert.equal(bot.calls.filter(({ method }) => method === "deactivateItem").length, 1);
+});
+
 test("window opening, clicks and item toss lower a shield before their SDK calls", async (t) => {
   const chest = { x: 1, y: 64, z: 0 };
   const transport = createActionTransport({

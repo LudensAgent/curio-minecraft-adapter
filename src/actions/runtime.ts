@@ -583,16 +583,21 @@ export function createMinecraftActionRuntime(
         sleep(ms: number): Promise<void> {
           return sleepWithSignal(ms, controller.signal);
         },
-        runSdk<T>(task: () => T, operation?: "open_window"): T {
+        runSdk<T>(task: () => T, operation?: Parameters<MinecraftActionExecution["runSdk"]>[1]): T {
           sdkInvoked = true;
           if (LOCOMOTION_ACTIONS.has(request.actionType) ||
               (request.actionType === "float_guard" && request.inputs.state === "hold")) {
             float.supersede();
           }
+          const releasesForEquip = request.actionType === "equip" &&
+            (request.inputs.destination === "off-hand" ||
+              (request.inputs.destination === "hand" &&
+                !(operation === "hotbar_select" && shield.hand === "off-hand")));
           // Release on the first actual hand operation. Input refusals and movement retain the posture.
-          if (HAND_ACTIONS.has(request.actionType) || operation === "open_window" ||
-            (request.actionType === "equip" && (request.inputs.destination === "hand" || request.inputs.destination === "off-hand")) ||
-            (request.actionType === "shield_guard" && request.inputs.state === "raise")) {
+          if (operation !== "look" && (
+            HAND_ACTIONS.has(request.actionType) || operation === "open_window" || releasesForEquip ||
+            (request.actionType === "shield_guard" && request.inputs.state === "raise")
+          )) {
             shield.release();
           }
           return action.permit.run(task);

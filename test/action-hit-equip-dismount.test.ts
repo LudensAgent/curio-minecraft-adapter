@@ -115,6 +115,66 @@ test("hit_entity aims along the first clear in-range ray on the selected hitbox"
   }
 });
 
+test("hit_entity holds the shield through aim and releases it at the strike", async (t) => {
+  for (const aim of ["success", "throws", "aborts"] as const) {
+    await t.test(aim, async (t) => {
+      let now = 10_000;
+      const transport = createActionTransport({
+        entities: [{ ...COW }],
+        items: [{ name: "shield", count: 1, slot: 45 }],
+        blocks: [block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty", diggable: false })],
+      });
+      const adapter = createActionAdapter(transport, { now: () => now });
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      const controller = new AbortController();
+      const look = bot.look.bind(bot);
+      const deactivate = bot.deactivateItem.bind(bot);
+      const attack = bot.attack.bind(bot);
+      const shieldDuringLook: (typeof adapter.actions.blocking)[] = [];
+      const shieldDuringAttack: (typeof adapter.actions.blocking)[] = [];
+      bot.look = async (yaw, pitch, force) => {
+        shieldDuringLook.push(adapter.actions.blocking);
+        await look(yaw, pitch, force);
+        if (aim === "throws") throw new Error("aim failed");
+        if (aim === "aborts") controller.abort();
+      };
+      bot.deactivateItem = () => {
+        deactivate();
+        now = 10_100;
+      };
+      bot.attackHasNoEffect = true;
+      bot.attack = (entity) => {
+        shieldDuringAttack.push(adapter.actions.blocking);
+        attack(entity);
+        setImmediate(() => {
+          now = 10_200;
+          bot.emit("entityHurt", entity, bot.entity);
+        });
+      };
+
+      const raised = await adapter.actions.shieldGuard({ state: "raise" });
+      assert.equal(raised.status, "completed", raised.summary);
+
+      const result = await adapter.actions.hitEntity({ entityId: COW.id, signal: controller.signal });
+      assert.deepEqual(shieldDuringLook, [true], result.summary);
+      assert.equal(bot.calls.find(({ method }) => method === "look")?.args[2], false);
+      const handOperations = methods(bot).filter((method) => ["look", "deactivateItem", "attack"].includes(method));
+      if (aim !== "success") {
+        assert.equal(result.stopReason, aim === "throws" ? "sdk_error" : "aborted", result.summary);
+        assert.deepEqual(handOperations, ["look"]);
+        assert.equal(adapter.actions.blocking, true);
+        return;
+      }
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(handOperations, ["look", "deactivateItem", "attack"]);
+      assert.deepEqual(shieldDuringAttack, [false]);
+      assert.equal(result.observedEffects.find(({ kind }) => kind === "entity.attack")?.observedAt, 10_100);
+      assert.equal(result.observedEffects.find(({ kind }) => kind === "entity.hurt")?.observedAt, 10_200);
+    });
+  }
+});
+
 test("hit_entity can strike through vegetation, thin fixtures, signs and banners", async (t) => {
   const transport = createActionTransport({ entities: [{ ...COW }] });
   const adapter = createActionAdapter(transport);

@@ -17,7 +17,7 @@ interface GuardFacts {
 
 /** Owns one sustained item use and its bounded release on this connection. */
 export function createShieldGuard(onReleaseError: (actionId: string, error: unknown) => void) {
-  let guard: { lower: () => GuardFacts; cancel: () => void; sync: () => void } | undefined;
+  let guard: { hand: MinecraftUseHand; lower: () => GuardFacts; cancel: () => void; sync: () => void } | undefined;
   let blocking: boolean | null = false;
 
   async function execute(
@@ -84,10 +84,41 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
       }
       blocking = true;
       const startedAt = execution.now();
+      const client = bot._client;
+      const on = client?.on;
+      const removeListener = client?.removeListener;
+      const canListen = typeof on === "function" && typeof removeListener === "function";
       const clear = () => {
+        if (canListen) {
+          removeListener.call(client, "set_cooldown", onCooldown);
+          removeListener.call(client, "entity_status", onEntityStatus);
+        }
         clearTimeout(timer);
         request.signal?.removeEventListener("abort", cancel);
         guard = undefined;
+      };
+      // Server evidence and readback can invalidate posture without an SDK write.
+      const invalidate = () => {
+        clear();
+        blocking = false;
+      };
+      const onCooldown = (packet: unknown) => {
+        if (!isRecord(packet) || typeof packet.cooldownTicks !== "number" || !(packet.cooldownTicks > 0)) return;
+        const item = equipped();
+        let shieldId = isRecord(item) && item.name === "shield" ? item.type : undefined;
+        if (!Number.isInteger(shieldId)) {
+          const registry = bot.registry;
+          const itemsByName = isRecord(registry) ? registry.itemsByName : undefined;
+          const shield = isRecord(itemsByName) ? itemsByName.shield : undefined;
+          shieldId = isRecord(shield) ? shield.id : undefined;
+        }
+        if (Number.isInteger(shieldId) && packet.itemID === shieldId) invalidate();
+      };
+      const onEntityStatus = (packet: unknown) => {
+        const entity = bot.entity;
+        // Status 30 means the entity's shield was disabled in Java 1.20.1.
+        if (isRecord(packet) && isRecord(entity) && typeof entity.id === "number" &&
+            packet.entityId === entity.id && packet.entityStatus === 30) invalidate();
       };
       const lower = (): GuardFacts => {
         clear();
@@ -103,17 +134,20 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
       const timer = setTimeout(cancel, maxDurationMs);
       timer.unref();
       guard = {
+        hand,
         lower,
         cancel,
         sync: () => {
           const current = equipped();
           if (bot.isAlive === false || !isRecord(current) || current.name !== "shield") {
-            // This readback invalidates the posture without dispatching an SDK write.
-            clear();
-            blocking = false;
+            invalidate();
           }
         },
       };
+      if (canListen) {
+        on.call(client, "set_cooldown", onCooldown);
+        on.call(client, "entity_status", onEntityStatus);
+      }
       request.signal?.addEventListener("abort", cancel, { once: true });
       if (execution.signal.aborted) {
         cancel();
@@ -144,6 +178,10 @@ export function createShieldGuard(onReleaseError: (actionId: string, error: unkn
     get blocking() {
       guard?.sync();
       return blocking;
+    },
+    get hand() {
+      guard?.sync();
+      return guard?.hand;
     },
     release: () => guard?.lower(),
     cancel: () => guard?.cancel(),
