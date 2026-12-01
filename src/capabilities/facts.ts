@@ -738,6 +738,9 @@ export async function querySpatial(
       request.maxDistance === undefined
         ? null
         : boundedNumber(request.maxDistance, "maxDistance", 1, 512, 512);
+    const minCount = request.minCount === undefined
+      ? null
+      : boundedInteger(request.minCount, "minCount", 1, 4096, 1);
     const limit = boundedInteger(
       request.limit,
       "limit",
@@ -1160,6 +1163,7 @@ export async function querySpatial(
         ...(anchorCenter === null ? {} : { center: [anchorCenter.x, anchorCenter.y, anchorCenter.z] }),
         ...(category === "all" ? {} : { category }),
         ...(maxDistance === null ? {} : { maxDistance }),
+        ...(minCount === null || minCount <= 1 ? {} : { minCount }),
         limit: 64,
       },
       {
@@ -1188,17 +1192,38 @@ export async function querySpatial(
               distance(anchorCenter, { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 })
             );
       if (maxDistance !== null && dist !== null && dist > maxDistance) continue;
-      filtered.push(
-        Object.freeze({
-          category: anchor.category,
-          label: anchor.label,
+      const { approximateRadius, observedCount, patchCount, span, note } = anchor;
+      if (minCount !== null && minCount > 1 && (observedCount ?? 1) < minCount) continue;
+      const base = {
+        category: anchor.category,
+        label: anchor.label,
+        distance: dist,
+        observedAt: anchor.observedAt,
+        stale: anchor.stale === true,
+        ...(anchor.origin === undefined ? {} : { origin: anchor.origin }),
+      };
+      if (approximateRadius !== undefined && approximateRadius > 0) {
+        const count = observedCount ?? patchCount ?? 1;
+        const spanObject = span !== undefined && span.length >= 3
+          ? Object.freeze({ x: span[0], y: span[1], z: span[2] })
+          : Object.freeze({ x: 1, y: 1, z: 1 });
+        filtered.push(Object.freeze({
+          ...base,
+          precision: "approximate",
+          approximateCenter: pos,
+          approximateRadius,
+          observedCount: count,
+          patchCount: count,
+          span: spanObject,
+          note: note ?? "Area reference only. Move nearby and verify exact blocks with live view or world.inspect_box.",
+        }));
+      } else {
+        filtered.push(Object.freeze({
+          ...base,
           position: pos,
-          distance: dist,
-          observedAt: anchor.observedAt,
-          stale: anchor.stale === true,
-          ...(anchor.origin === undefined ? {} : { origin: anchor.origin }),
-        })
-      );
+          ...(observedCount === undefined ? {} : { observedCount }),
+        }));
+      }
     }
 
     const truncated = raw.truncated || filtered.length > limit;
@@ -1208,9 +1233,11 @@ export async function querySpatial(
     const backendTotal = raw.totalMatched;
     const globalCounts = raw.labelCounts;
     const preFiltered = raw.preFiltered === true;
+    // Legacy ports can return totals that include anchors excluded by local filters.
     const hasGlobalCounts =
       raw.truncated &&
       (maxDistance === null || preFiltered) &&
+      (minCount === null || minCount <= 1 || preFiltered) &&
       backendTotal !== undefined &&
       globalCounts !== undefined;
     if (hasGlobalCounts) {
@@ -1245,7 +1272,18 @@ export async function querySpatial(
         const distText = anchor.distance === null ? "" : ` ${anchor.distance}m`;
         const originText = anchor.origin === "self_placed" ? " [self-placed]" : "";
         const staleText = anchor.stale ? " (stale)" : "";
-        return `${anchor.label}@(${anchor.position.x},${anchor.position.y},${anchor.position.z})${distText}${originText}${staleText}`;
+        if (anchor.position !== undefined) {
+          const { x, y, z } = anchor.position;
+          return `${anchor.label}@(${x},${y},${z})${distText}${originText}${staleText}`;
+        }
+        const { x, y, z } = anchor.approximateCenter!;
+        const radius = anchor.approximateRadius!;
+        const count = anchor.observedCount ?? anchor.patchCount ?? 1;
+        const { span } = anchor;
+        const kind = radius >= 16 ? "patch" : "vein";
+        const spanText = span === undefined ? "" : `, span ${span.x}x${span.y}x${span.z}m`;
+        const scaleTag = count === 1 ? "[single=1, 1x1x1m]" : `[${kind}=${count}${spanText}]`;
+        return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${distText}${originText}${staleText}`;
       })
       .join(", ");
     const filterLabel = `${category}${query === null ? "" : `, "${query}"`}`;
@@ -1261,7 +1299,10 @@ export async function querySpatial(
         : totalMatched > 0
           ? `${matchesText}, no anchors in preview`
           : `no observed anchors found in ${currentDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
-    const summary = `spatial.query (${filterLabel}): ${preview}${countsText === "" ? "" : `, counts: ${countsText}`}`;
+    const approximateHint = anchors.some((anchor) => anchor.precision === "approximate")
+      ? "; note: ~near(x,y,z)±Rm entries only indicate resources near that area (NOT exact coordinates — do NOT pass approximateCenter to block.mine/container.open; travel near approximateCenter and use live view, block.gather, or world.inspect_box; [single=1] = isolated single block, [patch=N]/[vein=N] = multi-block cluster)"
+      : "";
+    const summary = `spatial.query (${filterLabel}): ${preview}${countsText === "" ? "" : `, counts: ${countsText}`}${approximateHint}`;
 
     return Object.freeze({
       ...capabilityResultBase(context, {

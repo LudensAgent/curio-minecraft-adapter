@@ -35,6 +35,30 @@ function capabilities(body: CapabilityBody, navigation?: ReturnType<typeof stubN
   });
 }
 
+function spatialQueryTemplate(body: CapabilityBody, capability: ReturnType<typeof createMinecraftCapabilities>) {
+  const { ownerId, ...environment } = body.readEnvironmentIdentity();
+  assert.ok(ownerId !== undefined);
+  const template = createMinecraftBaseTemplates({
+    actions: {
+      ...body.actions,
+      async moveStep() { assert.fail("read-only spatial.query attempted movement"); },
+    },
+    capabilities: () => capability,
+    environment: () => ({ ...environment, ownerId, worldGeneration: GENERATION }),
+  }).find((entry) => entry.implementationId === "minecraft.base.spatial_query");
+  assert.ok(template);
+  return template;
+}
+
+async function readSpatialQueryContract(kind: "input" | "output") {
+  const asset: unknown = JSON.parse(await readFile(new URL(
+    `../assets/contracts/minecraft-java-1.20.1/spatial-query.${kind}.contract.json`, import.meta.url
+  ), "utf8"));
+  return readContractDefinition(asset, {
+    id: `ludens.minecraft.java.contract.spatial.query.${kind}`, version: "1",
+  });
+}
+
 test("spatial.query reports bed origin in its anchors, summary and declared Base output", async (t) => {
   const { memory, dispose } = await createSpatialHarness();
   t.after(dispose);
@@ -70,26 +94,9 @@ test("spatial.query reports bed origin in its anchors, summary and declared Base
   assert.match(result.summary, /red_bed@\(1,64,0\) 1m \[self-placed\]/);
   assert.match(result.summary, /white_bed@\(4,64,0\) 4m\]/);
 
-  const { mineCell, placeCell } = body.actions;
-  const { ownerId, ...environment } = body.readEnvironmentIdentity();
-  assert.ok(ownerId !== undefined);
-  const template = createMinecraftBaseTemplates({
-    actions: {
-      async moveStep() { assert.fail("read-only spatial.query attempted movement"); },
-      mineCell,
-      placeCell,
-    },
-    capabilities: () => capability,
-    environment: () => ({ ...environment, ownerId, worldGeneration: GENERATION }),
-  }).find((entry) => entry.implementationId === "minecraft.base.spatial_query");
-  assert.ok(template);
+  const template = spatialQueryTemplate(body, capability);
   const { output } = await template.invoke({ operationId: "query-bed", inputs, reservedEffects: [] });
-  const asset = JSON.parse(await readFile(new URL(
-    "../assets/contracts/minecraft-java-1.20.1/spatial-query.output.contract.json", import.meta.url
-  ), "utf8"));
-  const contract = readContractDefinition(asset, {
-    id: "ludens.minecraft.java.contract.spatial.query.output", version: "1",
-  });
+  const contract = await readSpatialQueryContract("output");
   validateDataValue(contract.output, output, "spatial.query output");
   assert.ok(output !== null && typeof output === "object" && "anchors" in output);
   assert.deepEqual(output.anchors, result.anchors);
@@ -106,33 +113,54 @@ test("spatial.query counts distant anchors and qualifies distance-filtered count
     worldIdentity: ADAPTER_WORLD_IDENTITY,
   });
   const capability = createMinecraftCapabilities({ body, spatial: memory, worldGeneration: GENERATION });
-  const logs = Array.from({ length: 65 }, (_, i) =>
-    blockObservation({ x: i + 1, y: 64, z: 0 }, "oak_log")
+  const diamonds = Array.from({ length: 65 }, (_, i) =>
+    blockObservation({ x: -i - 1, y: 64, z: 0 }, "diamond_ore")
   );
-  const portal = Array.from({ length: 12 }, (_, i) =>
-    blockObservation({ x: 194, y: 64, z: i }, "obsidian")
-  );
+  const logs = [1, 2, 3].map((x) => blockObservation({ x, y: 64, z: 0 }, "oak_log"));
+  const portal = [0, 1].map((z) => blockObservation({ x: 194, y: 64, z }, "obsidian"));
   const chest = blockObservation({ x: 195, y: 64, z: 0 }, "chest");
-  assert.equal((await memory.ingestSnapshot(snapshotOf([...logs, ...portal, chest]))).accepted, 78);
+  assert.equal((await memory.ingestSnapshot(snapshotOf([...diamonds, ...logs, ...portal, chest]))).accepted, 71);
 
   const inputs = { query: "observed", limit: 3 } as const;
   const all = await capability.querySpatial(inputs);
   assert.equal(all.anchors.length, 3);
   assert.equal(all.truncated, true);
-  assert.match(all.summary, /78 matched.*counts: oak_log=65, obsidian=12, chest=1/);
+  assert.match(all.summary, /68 matched.*counts: diamond_ore=65, chest=1, oak_log=1, obsidian=1/);
 
   const resources = await capability.querySpatial({ ...inputs, category: "resource" });
-  assert.match(resources.summary, /77 matched.*counts: oak_log=65, obsidian=12$/);
+  assert.match(resources.summary, /67 matched.*counts: diamond_ore=65, oak_log=1, obsidian=1;/);
+  const diamond = resources.anchors.find(({ label }) => label === "diamond_ore");
+  assert.ok(diamond);
+  assert.deepEqual(diamond.position, { x: -1, y: 64, z: 0 });
+  assert.equal(diamond.precision, undefined);
+  assert.equal(diamond.observedCount, 1);
+  assert.match(resources.summary, /diamond_ore@\(-1,64,0\)/);
+
+  const oak = resources.anchors.find(({ label }) => label === "oak_log");
+  assert.ok(oak);
+  assert.ok(!("position" in oak));
+  assert.equal(oak.precision, "approximate");
+  assert.deepEqual(oak.approximateCenter, { x: 1, y: 64, z: 0 });
+  assert.equal(oak.approximateRadius, 16);
+  assert.equal(oak.observedCount, 3);
+  assert.equal(oak.patchCount, 3);
+  assert.deepEqual(oak.span, { x: 3, y: 1, z: 1 });
+  assert.match(oak.note ?? "", /~3 observed cells.*area reference only/);
+  assert.match(resources.summary, /oak_log~near\(1,64,0\)±16m\[patch=3, span 3x1x1m\]/);
+  assert.match(resources.summary, /obsidian~near\(194,64,0\)±6m\[vein=2, span 1x1x2m\]/);
+  assert.match(resources.summary, /do NOT pass approximateCenter to block\.mine\/container\.open/);
 
   const containers = await capability.querySpatial({ ...inputs, category: "container" });
-  assert.equal(containers.anchors.length, 0);
-  assert.equal(containers.truncated, true);
+  assert.equal(containers.anchors.length, 1);
+  assert.equal(containers.truncated, false);
+  assert.deepEqual(containers.anchors[0]?.position, { x: 195, y: 64, z: 0 });
+  assert.equal(containers.anchors[0]?.precision, undefined);
   assert.match(containers.summary, /1 matched.*counts: chest=1$/);
 
   const bounded = await capability.querySpatial({ ...inputs, category: "resource", maxDistance: 4 });
   assert.equal(bounded.anchors.length, 3);
   assert.equal(bounded.truncated, true);
-  assert.match(bounded.summary, /at least 4 matched.*counts: oak_log>=4$/);
+  assert.match(bounded.summary, /5 matched.*counts: diamond_ore=4, oak_log=1;/);
 
   const legacy = createMinecraftCapabilities({
     body,
@@ -147,17 +175,132 @@ test("spatial.query counts distant anchors and qualifies distance-filtered count
   });
   const fallback = await legacy.querySpatial(inputs);
   assert.equal(fallback.truncated, true);
-  assert.match(fallback.summary, /at least 64 matched.*counts: oak_log>=64$/);
+  assert.match(fallback.summary, /at least 64 matched.*counts: diamond_ore>=61, chest>=1, oak_log>=1, obsidian>=1;/);
 
-  const extraOres = Array.from({ length: 15 }, (_, i) =>
+  const extraOres = Array.from({ length: 33 }, (_, i) =>
     blockObservation({ x: 200 + i, y: 64, z: 0 }, `a${String(i).padStart(2, "0")}_ore`)
   );
-  await memory.ingestSnapshot(snapshotOf([
-    ...extraOres,
-    blockObservation({ x: -1, y: 64, z: 0 }, "z_ore"),
-  ]));
+  await memory.ingestSnapshot(snapshotOf(extraOres));
   const partial = await capability.querySpatial({ ...inputs, category: "resource" });
-  assert.match(partial.summary, /at least 92 matched.*counts: oak_log=65, obsidian=12, a00_ore=1/);
+  assert.match(partial.summary, /100 matched.*counts: diamond_ore=65, a00_ore=1, a01_ore=1/);
+});
+
+test("spatial.query distinguishes isolated blocks from fortress patches and filters by observed count", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64.5, z: 0.5 },
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+  });
+  const isolated = Array.from({ length: 65 }, (_, i) =>
+    blockObservation({ x: 20 * i, y: 64, z: 0 }, "nether_bricks")
+  );
+  const fortress = Array.from({ length: 24 }, (_, i) => blockObservation({
+    x: 1_400 + Math.floor(i / 4), y: 64 + Math.floor(i / 2) % 2, z: i % 2,
+  }, "nether_bricks"));
+  assert.equal((await memory.ingestSnapshot(snapshotOf([...isolated, ...fortress]))).accepted, 89);
+
+  const capability = createMinecraftCapabilities({ body, spatial: memory, worldGeneration: GENERATION });
+  const inputs = { category: "resource", query: "nether_bricks", limit: 2 } as const;
+  const all = await capability.querySpatial({ ...inputs, minCount: 1 });
+  assert.equal(all.status, "completed", all.summary);
+  assert.equal(all.truncated, true);
+  assert.match(all.summary, /66 matched/);
+  assert.match(all.summary, /nether_bricks~near\(0,64,0\)±16m\[single=1, 1x1x1m\]/);
+  assert.match(all.summary, /nether_bricks~near\(1400,64,0\)±16m\[patch=24, span 6x2x2m\]/);
+
+  const minCount = 6;
+  const filtered = await capability.querySpatial({ ...inputs, minCount });
+  assert.equal(filtered.status, "completed", filtered.summary);
+  assert.equal(filtered.truncated, false);
+  assert.deepEqual(filtered.anchors.map(({ approximateCenter, observedCount, span }) =>
+    ({ approximateCenter, observedCount, span })), [
+    { approximateCenter: { x: 1_400, y: 64, z: 0 }, observedCount: 24, span: { x: 6, y: 2, z: 2 } },
+  ]);
+  assert.match(filtered.summary, /1 matched.*counts: nether_bricks=1;/);
+  assert.equal((await capability.querySpatial({ ...inputs, minCount: 4096 })).anchors.length, 0);
+
+  const legacy = createMinecraftCapabilities({
+    body,
+    worldGeneration: GENERATION,
+    spatial: {
+      ...memory,
+      async searchAnchors({ minCount, ...query }, context) {
+        assert.equal(minCount, 6);
+        const { anchors, truncated, totalMatched, labelCounts, diagnostics } =
+          await memory.searchAnchors(query, context);
+        return { anchors, truncated, totalMatched, labelCounts, diagnostics };
+      },
+    },
+  });
+  const fallback = await legacy.querySpatial({ ...inputs, minCount });
+  assert.deepEqual(fallback.anchors, filtered.anchors);
+  assert.match(fallback.summary, /at least 1 matched \(truncated\).*counts: nether_bricks>=1;/);
+
+  const template = spatialQueryTemplate(body, capability);
+  const [inputContract, outputContract] = await Promise.all([
+    readSpatialQueryContract("input"), readSpatialQueryContract("output"),
+  ]);
+  for (const [minimum, expected] of [[1, all], [6, filtered]] as const) {
+    const templateInputs = { ...inputs, minCount: minimum };
+    assert.equal(template.validateInputs?.(templateInputs).ok, true);
+    validateDataValue(inputContract.input, templateInputs, "spatial.query input");
+    const { output } = await template.invoke({
+      operationId: `query-fortress-${minimum}`, inputs: templateInputs, reservedEffects: [],
+    });
+    validateDataValue(outputContract.output, output, "spatial.query output");
+    assert.ok(output !== null && typeof output === "object" &&
+      "anchors" in output && "status" in output && "truncated" in output);
+    assert.equal(output.status, "completed");
+    assert.equal(output.truncated, expected.truncated);
+    assert.deepEqual(output.anchors, expected.anchors);
+  }
+
+  for (const invalid of [0, 1.5, 4097, Number.NaN]) {
+    const invalidInputs = { ...inputs, minCount: invalid };
+    const rejected = await capability.querySpatial(invalidInputs);
+    assert.equal(rejected.status, "rejected", String(invalid));
+    assert.equal(rejected.stopReason, "invalid_input", String(invalid));
+    assert.match(rejected.summary, /minCount must be an integer between 1 and 4096/, String(invalid));
+    assert.equal(template.validateInputs?.(invalidInputs).ok, false, String(invalid));
+    assert.throws(
+      () => validateDataValue(inputContract.input, invalidInputs, "spatial.query input"),
+      { name: "SkillValidationFailure" },
+      String(invalid)
+    );
+  }
+});
+
+test("gather's missing-target diagnostic distinguishes remembered patches from exact coordinates", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  assert.equal((await memory.ingestSnapshot(snapshotOf([
+    blockObservation({ x: 4, y: 63, z: 0 }, "diamond_ore"),
+    blockObservation({ x: 5, y: 63, z: 0 }, "oak_log"),
+    blockObservation({ x: 5, y: 64, z: 0 }, "oak_log"),
+  ]))).accepted, 3);
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 63, z: 0.5 },
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+  });
+  const capability = createMinecraftCapabilities({ body, spatial: memory, worldGeneration: GENERATION });
+  for (const { block, hint } of [
+    { block: "diamond_ore", hint: /previously observed in spatial memory.*: \(4,63,0\)/ },
+    { block: "oak_log", hint: /previously observed in spatial memory.*: ~near\(5,63,0\)±16m/ },
+  ]) {
+    const result = await capability.gather({
+      block,
+      count: 1,
+      maxRadius: 16,
+      authorization: { edit: true, maxActions: 8 },
+    });
+    assert.equal(result.status, "blocked", block);
+    assert.equal(result.stopReason, "no_observed_target", block);
+    assert.match(result.summary, /direct line of sight/, block);
+    assert.match(result.summary, hint, block);
+  }
 });
 
 test("drop facts carry identity, position, time and current existence only", () => {

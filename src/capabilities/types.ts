@@ -155,6 +155,7 @@ export interface MinecraftCapabilitySpatialPort {
     query: SpatialAnchorSearchQuery & {
       readonly category?: MinecraftSpatialQueryCategory;
       readonly maxDistance?: number;
+      readonly minCount?: number;
     },
     context: SpatialFactsContext
   ): Promise<MinecraftSpatialAnchorSearchResult & { readonly preFiltered?: boolean }>;
@@ -807,6 +808,8 @@ export interface MinecraftSpatialQueryRequest {
   readonly mode?: MinecraftSpatialQueryMode;
   readonly category?: MinecraftSpatialQueryCategory;
   readonly query?: string;
+  /** Optional minimum observed block count per anchor (integer, 1–4096). */
+  readonly minCount?: number;
   /** Optional maximum 3D distance from `center`, or from current feet when no center is provided. */
   readonly maxDistance?: number;
   readonly limit?: number;
@@ -832,7 +835,16 @@ export interface MinecraftSpatialQueryRequest {
 export interface MinecraftSpatialQueryAnchor {
   readonly category: "station" | "container" | "resource" | "place";
   readonly label: string;
-  readonly position: MinecraftBlockPosition;
+  /** Exact block coordinate for stations, containers, places, and R=0 resources. */
+  readonly position?: MinecraftBlockPosition;
+  readonly precision?: "exact" | "approximate";
+  /** Area reference for R=6 and R=16 resources. Verify an exact block before mining or opening it. */
+  readonly approximateCenter?: MinecraftBlockPosition;
+  readonly approximateRadius?: number;
+  readonly observedCount?: number;
+  readonly patchCount?: number;
+  readonly span?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly note?: string;
   readonly distance: number | null;
   readonly observedAt: number;
   readonly stale: boolean;

@@ -74,6 +74,49 @@
                 }
               }
             },
+            "precision": {
+              "type": "string"
+            },
+            "approximateCenter": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "approximateRadius": {
+              "type": "number"
+            },
+            "observedCount": {
+              "type": "number"
+            },
+            "patchCount": {
+              "type": "number"
+            },
+            "span": {
+              "type": "object",
+              "fields": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "note": {
+              "type": "string"
+            },
             "distance": {
               "type": "number"
             },
@@ -88,6 +131,14 @@
             }
           },
           "optional": [
+            "position",
+            "precision",
+            "approximateCenter",
+            "approximateRadius",
+            "observedCount",
+            "patchCount",
+            "span",
+            "note",
             "distance",
             "origin"
           ]

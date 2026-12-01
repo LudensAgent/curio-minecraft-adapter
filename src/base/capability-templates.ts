@@ -1065,6 +1065,7 @@ interface SpatialQueryInput {
   readonly mode?: (typeof SPATIAL_QUERY_MODES)[number];
   readonly category?: (typeof SPATIAL_CATEGORIES)[number];
   readonly query?: string;
+  readonly minCount?: number;
   readonly maxDistance?: number;
   readonly limit?: number;
   readonly center?: { readonly x: number; readonly y: number; readonly z: number };
@@ -1087,6 +1088,7 @@ function readSpatialQueryInput(
       "mode",
       "category",
       "query",
+      "minCount",
       "maxDistance",
       "limit",
       "center",
@@ -1117,6 +1119,7 @@ function readSpatialQueryInput(
           SPATIAL_CATEGORIES
         ) as SpatialQueryInput["category"]);
   const query = readOptionalString(raw.query, "inputs.query");
+  const minCount = readOptionalInteger(raw.minCount, "inputs.minCount", 1, 4096);
   const maxDistance =
     raw.maxDistance === undefined
       ? undefined
@@ -1186,6 +1189,7 @@ function readSpatialQueryInput(
     ...(mode === undefined ? {} : { mode }),
     ...(category === undefined ? {} : { category }),
     ...(query === undefined ? {} : { query }),
+    ...(minCount === undefined ? {} : { minCount }),
     ...(maxDistance === undefined ? {} : { maxDistance }),
     ...(limit === undefined ? {} : { limit }),
     ...(center === undefined ? {} : { center }),
@@ -3331,6 +3335,7 @@ export function createCapabilityTemplates(
         mode: "anchors (default) | deepest (nearby lowest visited grounded points) | farthest (farthest visited points along caller-chosen direction)",
         category: "all | station | container | resource | place (default all, anchors mode)",
         query: "optional non-empty substring filter on block/place label (anchors mode)",
+        minCount: "optional minimum observed block count per anchor, integer 1–4096 (anchors mode)",
         maxDistance: "optional maximum 3D distance 1–512 blocks from center (or current feet)",
         limit: "optional maximum anchors or points 1–32 (default 16 for anchors, 5 for deepest/farthest)",
         center: "optional {x,y,z} reference center for anchors and deepest modes (defaults to current feet)",
@@ -3344,6 +3349,7 @@ export function createCapabilityTemplates(
       },
       evidence: [
         "observed spatial anchor facts or visited footprint coordinates with distances, surface states, and timestamps",
+        'R=6 and R=16 resource areas omit position and report precision: "approximate", approximateCenter, approximateRadius, observedCount, patchCount, span, and note',
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readSpatialQueryInput,
@@ -3352,6 +3358,7 @@ export function createCapabilityTemplates(
           ...(input.mode === undefined ? {} : { mode: input.mode }),
           ...(input.category === undefined ? {} : { category: input.category }),
           ...(input.query === undefined ? {} : { query: input.query }),
+          ...(input.minCount === undefined ? {} : { minCount: input.minCount }),
           ...(input.maxDistance === undefined
             ? {}
             : { maxDistance: input.maxDistance }),
@@ -3385,7 +3392,14 @@ export function createCapabilityTemplates(
             anchors: result.anchors.map((anchor) => ({
               category: anchor.category,
               label: anchor.label,
-              position: anchor.position,
+              ...(anchor.position === undefined ? {} : { position: anchor.position }),
+              ...(anchor.precision === undefined ? {} : { precision: anchor.precision }),
+              ...(anchor.approximateCenter === undefined ? {} : { approximateCenter: anchor.approximateCenter }),
+              ...(anchor.approximateRadius === undefined ? {} : { approximateRadius: anchor.approximateRadius }),
+              ...(anchor.observedCount === undefined ? {} : { observedCount: anchor.observedCount }),
+              ...(anchor.patchCount === undefined ? {} : { patchCount: anchor.patchCount }),
+              ...(anchor.span === undefined ? {} : { span: anchor.span }),
+              ...(anchor.note === undefined ? {} : { note: anchor.note }),
               ...(anchor.distance === null ? {} : { distance: anchor.distance }),
               observedAt: anchor.observedAt,
               stale: anchor.stale,

@@ -3393,10 +3393,13 @@ export async function gather(
                   }) <= maxRadius
               )
               .slice(0, 2)
-              .map(
-                (anchor) =>
-                  `(${Math.floor(anchor.coordinates[0]!)},${Math.floor(anchor.coordinates[1]!)},${Math.floor(anchor.coordinates[2]!)})`
-              );
+              .map(({ coordinates, approximateRadius }) => {
+                const [x, y, z] = coordinates;
+                const coordinate = `(${Math.floor(x!)},${Math.floor(y!)},${Math.floor(z!)})`;
+                return approximateRadius !== undefined && approximateRadius > 0
+                  ? `~near${coordinate}±${approximateRadius}m`
+                  : coordinate;
+              });
             if (nearby.length > 0) {
               spatialHint = `; previously observed in spatial memory (not currently in direct line of sight): ${nearby.join(", ")}`;
             }
@@ -3416,7 +3419,7 @@ export async function gather(
           minedCells.length > 0
             ? `no more reachable ${block} in direct line of sight within ${maxRadius} blocks`
             : lastBlockerMessage ??
-                `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${spatialHint}${versionNameHint})`,
+                `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${versionNameHint})${spatialHint}`,
           { block, requestedCount: count },
           lastSnap
         );
