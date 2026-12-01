@@ -3043,7 +3043,7 @@ export function createMinecraftNavigation(
       if (!targetCells.has(key) && key !== startHeadKey) continue;
       const sample = blockStateOfSample(observation, cell);
       if (sample === null) continue;
-      const liquid = /^(?:minecraft:)?(?:water|lava|bubble_column)$/.test(sample.state.name) ||
+      const liquid = FLUID_BLOCKS.has(sample.state.name.replace(/^minecraft:/, "")) ||
         sample.state.properties.waterlogged === "true";
       if (!sample.stateComplete && !liquid) {
         unresolvedShapes.set(key, sample.state.name);

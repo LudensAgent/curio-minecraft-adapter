@@ -28,7 +28,7 @@ import {
   type UnitBox,
 } from "curio-minecraft-3d-memory";
 
-import { FLUID_BLOCKS } from "../capabilities/observe.ts";
+import { FLUID_BLOCKS, WATER_BLOCKS } from "../capabilities/observe.ts";
 import {
   FEET_CELL_SURFACE_TOLERANCE,
   feetCellY,
@@ -1326,15 +1326,15 @@ export async function searchRouteCandidate(
   let alongRejected = false;
   let descentRejected = false;
   let ascentRejected = false;
-  const fluidRejection: {
-    first: {
-      readonly kind: "water" | "lava" | "hazard";
-      readonly block: string;
-      readonly from: MinecraftRouteVec3;
-      readonly to: MinecraftRouteVec3;
-      readonly cell: MinecraftRouteVec3;
-    } | null;
-  } = { first: null };
+  type FluidRejection = LandHazardMatch & {
+    readonly from: MinecraftRouteVec3;
+    readonly to: MinecraftRouteVec3;
+    readonly adjacent: boolean;
+    readonly distanceToTarget: number;
+  };
+  const fluidSeverity = { lava: 3, hazard: 2, water: 1 };
+  const fluidRejections = new Map<string, FluidRejection>();
+  let firstFluidRejection: FluidRejection | undefined;
   const autoStepCeilingRejection: {
     first: {
       readonly block: string;
@@ -1420,6 +1420,24 @@ export async function searchRouteCandidate(
       (edge.kind !== undefined && avoidedEdges.has(`${key}|${edge.kind}`)) ||
       (normalizeMicro && isMicroElevation(edge) && avoidedEdges.has(`${key}|walk`));
   };
+  const recordMissingDestinationSupport = (from: MinecraftRouteVec3, to: MinecraftRouteVec3) => {
+    const cell = missingDestinationHalfSpaceSupport(
+      from, to, bodyHalfWidth, policyNeighborRead, request.rules.shapeProvider
+    );
+    if (cell === null) return false;
+    const adjacent =
+      Math.abs(Math.floor(to.x) - Math.floor(from.x)) + Math.abs(Math.floor(to.z) - Math.floor(from.z)) === 1;
+    const distanceToTarget = routeTargetDistance(to, target, arrival, searchRequest.goalMetric);
+    const rejection = { from, to, cell, adjacent, distanceToTarget };
+    const key = supportRejectionKey(from);
+    const previous = destinationSupportRejections.get(key);
+    firstDestinationSupportRejection ??= rejection;
+    if (previous === undefined || (adjacent && !previous.adjacent) ||
+        (adjacent === previous.adjacent && distanceToTarget < previous.distanceToTarget)) {
+      destinationSupportRejections.set(key, rejection);
+    }
+    return true;
+  };
   const edgePolicy = Object.freeze({
     version: `${baseEdgePolicy?.version ?? "minecraft-depth-tracker/v1"}+fluid+walk-surface/v1`,
     evaluate(edge: RawTrackedEdge) {
@@ -1452,13 +1470,28 @@ export async function searchRouteCandidate(
           edge.kind
         );
         if (fluid !== null) {
-          fluidRejection.first ??= {
-            kind: fluid.kind,
-            block: fluid.block,
-            from: edge.from ?? bodyFeet,
-            to: edge.to,
-            cell: fluid.cell,
-          };
+          const from = edge.from ?? bodyFeet;
+          const { to } = edge;
+          const adjacent =
+            Math.abs(Math.floor(to.x) - Math.floor(from.x)) + Math.abs(Math.floor(to.z) - Math.floor(from.z)) === 1;
+          const distanceToTarget = Math.hypot(to.x - target.x, to.y - target.y, to.z - target.z);
+          const rejection = { ...fluid, from, to, adjacent, distanceToTarget };
+          const key = supportRejectionKey(from);
+          const previous = fluidRejections.get(key);
+          firstFluidRejection ??= rejection;
+          if (
+            previous === undefined ||
+            fluidSeverity[fluid.kind] > fluidSeverity[previous.kind] ||
+            (fluid.kind === previous.kind &&
+              ((adjacent && !previous.adjacent) ||
+                (adjacent === previous.adjacent && distanceToTarget < previous.distanceToTarget)))
+          ) {
+            fluidRejections.set(key, rejection);
+          }
+          if (edge.kind === "drop" && (request.allowed === undefined || request.allowed.includes("walk"))) {
+            // The backend can propose the lower landing without a separate walk edge.
+            recordMissingDestinationSupport(from, { ...to, y: from.y });
+          }
           return {
             allow: false as const,
             reason:
@@ -1487,25 +1520,9 @@ export async function searchRouteCandidate(
           };
           return { allow: false as const, reason: "auto_step_ceiling" };
         }
-        if (edge.from !== undefined && edge.kind !== undefined && edge.kind !== "ladder") {
-          const cell = missingDestinationHalfSpaceSupport(
-            edge.from, edge.to, bodyHalfWidth, policyNeighborRead, request.rules.shapeProvider
-          );
-          if (cell !== null) {
-            const { from, to } = edge;
-            const adjacent =
-              Math.abs(Math.floor(to.x) - Math.floor(from.x)) + Math.abs(Math.floor(to.z) - Math.floor(from.z)) === 1;
-            const distanceToTarget = routeTargetDistance(to, target, arrival, searchRequest.goalMetric);
-            const rejection = { from, to, cell, adjacent, distanceToTarget };
-            const key = supportRejectionKey(from);
-            const previous = destinationSupportRejections.get(key);
-            firstDestinationSupportRejection ??= rejection;
-            if (previous === undefined || (adjacent && !previous.adjacent) ||
-                (adjacent === previous.adjacent && distanceToTarget < previous.distanceToTarget)) {
-              destinationSupportRejections.set(key, rejection);
-            }
-            return { allow: false as const, reason: "destination_cell_unsupported" };
-          }
+        if (edge.from !== undefined && edge.kind !== undefined && edge.kind !== "ladder" &&
+            recordMissingDestinationSupport(edge.from, edge.to)) {
+          return { allow: false as const, reason: "destination_cell_unsupported" };
         }
         recordReachableDepth(edge.to);
         const dropExtraCost =
@@ -1612,7 +1629,8 @@ export async function searchRouteCandidate(
     alongRejected = false;
     descentRejected = false;
     ascentRejected = false;
-    fluidRejection.first = null;
+    fluidRejections.clear();
+    firstFluidRejection = undefined;
     autoStepCeilingRejection.first = null;
     destinationSupportRejections.clear();
     firstDestinationSupportRejection = undefined;
@@ -2642,7 +2660,10 @@ export async function searchRouteCandidate(
     if (descentRejected) gatedReason = "descent_limit";
     else if (ascentRejected) gatedReason = "ascent_limit";
   }
-  const rejectedFluid = fluidRejection.first;
+  const prefixEndpoint = gatedPrefix?.endpoint;
+  const rejectedFluid = (prefixEndpoint === undefined
+    ? undefined
+    : fluidRejections.get(supportRejectionKey(prefixEndpoint))) ?? firstFluidRejection ?? null;
   if (
     gatedStatus !== "FOUND" &&
     gatedStatus !== "CANCELLED" &&
@@ -2714,7 +2735,6 @@ export async function searchRouteCandidate(
       gatedPrefix = { ...gatedPrefix, knownBlockerAhead: ceilingBoundary };
     }
   }
-  const prefixEndpoint = gatedPrefix?.endpoint;
   const prefixSupportRejection = prefixEndpoint === undefined
     ? undefined
     : destinationSupportRejections.get(supportRejectionKey(prefixEndpoint));
@@ -2725,13 +2745,12 @@ export async function searchRouteCandidate(
     gatedStatus !== "INVALIDATED" &&
     !descentRejected &&
     !ascentRejected &&
-    rejectedFluid === null &&
     rejectedAutoStepCeiling === null &&
     rejectedDestinationSupport !== undefined
   ) {
     const { from, to, cell } = rejectedDestinationSupport;
     const detail = missingDestinationSupportDetail(cell);
-    if (gatedStatus === "NO_PATH_IN_MEMORY") {
+    if (gatedStatus === "NO_PATH_IN_MEMORY" && rejectedFluid === null) {
       gatedReason = detail;
     }
     if (!gatedBoundaries.some(entry => entry.status === "BLOCKED" && sameFlooredEdge(entry, rejectedDestinationSupport))) {
@@ -2745,6 +2764,7 @@ export async function searchRouteCandidate(
       gatedBoundaries.unshift(boundary);
       if (
         gatedPrefix !== undefined &&
+        gatedPrefix.knownBlockerAhead === undefined &&
         Math.hypot(gatedPrefix.endpoint.x - from.x, gatedPrefix.endpoint.y - from.y, gatedPrefix.endpoint.z - from.z) < 0.05
       ) {
         gatedPrefix = { ...gatedPrefix, knownBlockerAhead: boundary };
@@ -3090,9 +3110,9 @@ function cellLandHazard(
   if (!view.observed) return null;
   const state = view.evidence.observation.state;
   const name = state.name.replace(/^minecraft:/, "");
-  if (name === "lava") return { kind: "lava", block: "lava" };
+  if (name === "lava" || name === "flowing_lava") return { kind: "lava", block: "lava" };
   if (LAND_HAZARD_BLOCKS.has(name)) return { kind: "hazard", block: name };
-  return name === "water" || name === "bubble_column" || state.properties.waterlogged === "true"
+  return WATER_BLOCKS.has(name) || name === "flowing_water" || state.properties.waterlogged === "true"
     ? { kind: "water", block: "water" }
     : null;
 }
@@ -3217,8 +3237,37 @@ function disallowedFluidHazard(
   }
   if (readCell !== undefined) {
     // `evaluateLandTransition` omits liquid and contact-block hazards; inspect
-    // the observed destination body/support cells, swept diagonal corners, and
-    // fluid at source on step-up.
+    // the observed destination, movement sweep, and step-up source.
+    if (from !== undefined && edgeKind !== "jump" && edgeKind !== "ladder") {
+      const dropping = to.y < from.y - GATE_EPS;
+      if (dropping || to.y > from.y + GATE_EPS) {
+        const startBounds = gateBodyAabb(from, halfWidth, bodyHeight);
+        const bend = dropping ? { ...to, y: from.y } : { ...from, y: to.y };
+        const bendBounds = gateBodyAabb(bend, halfWidth, bodyHeight);
+        const legs = [
+          gateUnionAabb(startBounds, bendBounds),
+          gateUnionAabb(bendBounds, gateBodyAabb(to, halfWidth, bodyHeight)),
+        ];
+        let sweptWaterCell: MinecraftRouteVec3 | null = null;
+        for (const bounds of legs) {
+          // Descending through the shaft should report the surface contact
+          // before submerged plants at the landing.
+          for (let y = Math.floor(bounds.maxY - GATE_EPS); y >= Math.floor(bounds.minY + GATE_EPS); y -= 1) {
+            for (let x = Math.floor(bounds.minX + GATE_EPS); x <= Math.floor(bounds.maxX - GATE_EPS); x += 1) {
+              for (let z = Math.floor(bounds.minZ + GATE_EPS); z <= Math.floor(bounds.maxZ - GATE_EPS); z += 1) {
+                const cell = { x, y, z };
+                if (hazardIntersectsBody(cell, from, halfWidth, bodyHeight)) continue;
+                const hit = cellLandHazard(readCell(x, y, z));
+                if (hit?.kind === "lava") return { ...hit, cell };
+                if (hit?.kind === "hazard") blockHazard ??= { ...hit, cell };
+                if (hit?.kind === "water") sweptWaterCell ??= cell;
+              }
+            }
+          }
+        }
+        waterCell = sweptWaterCell ?? waterCell;
+      }
+    }
     const toHazard = bodyHazardAt(to, halfWidth, bodyHeight, readCell, true);
     if (toHazard !== null) {
       if (toHazard.kind === "lava") return toHazard;
@@ -4171,6 +4220,7 @@ export async function verifyRouteTransition(
     }
     const read = neighborRead(runtime, cellAt);
     let mapped: MinecraftRouteTransitionVerdict;
+    let hazards: StepEvaluation["hazards"];
     if (kind === "walk") {
       const dx = to.x - from.x;
       const dz = to.z - from.z;
@@ -4206,6 +4256,7 @@ export async function verifyRouteTransition(
         { feetTolerance: 0.05 }
       );
       mapped = mapStepEvaluation(evaluation, preparation, read, rules.shapeProvider);
+      hazards = evaluation.hazards;
     } else {
       const query: LandTransitionQuery = {
         worldId: runtime.map.worldId,
@@ -4234,31 +4285,30 @@ export async function verifyRouteTransition(
         resolveLandLimits()
       );
       mapped = mapLandEvaluation(evaluation, preparation, request.kind, read, rules.shapeProvider);
-      if (kind === "jump" && mapped.status === "OPEN") {
-        const hazard = disallowedFluidHazard(
-          bodyFeet,
-          to,
-          evaluation.hazards,
-          request.body.width / 2,
-          request.body.height,
-          cellAt,
-          kind
-        );
-        if (hazard !== null) {
-          mapped = Object.freeze({
-            ...mapped,
-            status: "BLOCKED" as const,
-            executable: false as const,
-            reasons: Object.freeze([Object.freeze({
-              kind: `${hazard.kind}_contact`,
-              detail: `jump intersects ${hazard.block}`,
-              cells: Object.freeze([frozenPoint(hazard.cell)]),
-            })]),
-          });
-        }
-      }
+      hazards = evaluation.hazards;
     }
     if (mapped.status === "OPEN" && kind !== "ladder") {
+      const hazard = disallowedFluidHazard(
+        bodyFeet,
+        to,
+        hazards,
+        request.body.width / 2,
+        request.body.height,
+        cellAt,
+        kind
+      );
+      if (hazard !== null) {
+        return Object.freeze({
+          ...mapped,
+          status: "BLOCKED" as const,
+          executable: false as const,
+          reasons: Object.freeze([Object.freeze({
+            kind: `${hazard.kind}_contact`,
+            detail: `${kind} intersects ${hazard.block}`,
+            cells: Object.freeze([frozenPoint(hazard.cell)]),
+          })]),
+        });
+      }
       const start = kind === "walk" ? from : request.plannedFrom ?? from;
       const cell = missingDestinationHalfSpaceSupport(start, to, request.body.width / 2, read, rules.shapeProvider);
       if (cell !== null) {
@@ -4541,6 +4591,12 @@ export async function probeRouteFrontier(
           !headView.evidence.observation.stateComplete
         ) {
           scan.unsupported += 1;
+          continue;
+        }
+        const supportHazard = cellLandHazard(supportView);
+        if (cellLandHazard(feetView) !== null || cellLandHazard(headView) !== null ||
+            supportHazard?.kind === "hazard" || supportHazard?.kind === "lava") {
+          scan.knownBlocked += 1;
           continue;
         }
         const support = request.shapeProvider.resolve(
