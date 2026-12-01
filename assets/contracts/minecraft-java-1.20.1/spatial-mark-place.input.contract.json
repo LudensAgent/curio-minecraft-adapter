@@ -1,0 +1,50 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.spatial.mark_place.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "name": {
+        "type": "string",
+        "description": "non-empty waypoint label chosen by the Agent (1-64 characters, e.g. basalt_road_mid or nether_fortress_gate)"
+      },
+      "action": {
+        "type": "string",
+        "enum": [
+          "set",
+          "remove"
+        ],
+        "description": "waypoint operation: set (default, save or update waypoint in current dimension) or remove (mark waypoint gone)"
+      },
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        },
+        "description": "optional {x, y, z} coordinate to record for set (defaults to current player feet)"
+      },
+      "note": {
+        "type": "string",
+        "description": "optional short note (up to 200 characters) persisted with the waypoint and returned by spatial.query(category=\"place\")"
+      }
+    },
+    "optional": [
+      "action",
+      "position",
+      "note"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

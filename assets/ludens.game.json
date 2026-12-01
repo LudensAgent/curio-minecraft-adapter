@@ -974,6 +974,16 @@
         "path": "contracts/minecraft-java-1.20.1/shield-guard.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.spatial.mark_place.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/spatial-mark-place.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.spatial.mark_place.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/spatial-mark-place.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.spatial.query.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json"
@@ -1339,7 +1349,7 @@
         {
           "path": "skills/base/swim.skill.json",
           "skillId": "move.swim",
-          "version": "1.0.2",
+          "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/swim",
           "implementationId": "minecraft.base.swim",
           "implementationVersion": "1.0.0"
@@ -1401,9 +1411,17 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/spatial-mark-place.skill.json",
+          "skillId": "spatial.mark_place",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/spatial_mark_place",
+          "implementationId": "minecraft.base.spatial_mark_place",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
-          "version": "1.0.2",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/spatial_query",
           "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
@@ -1459,7 +1477,7 @@
         {
           "path": "skills/base/inspect-box.skill.json",
           "skillId": "world.inspect_box",
-          "version": "1.0.1",
+          "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/inspect_box",
           "implementationId": "minecraft.base.inspect_box",
           "implementationVersion": "1.0.0"
@@ -1885,6 +1903,16 @@
         "bytes": 1823
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/spatial-mark-place.input.contract.json",
+        "sha256": "sha256:30188277208ac6ace0f14116a549ccce9449fd0a280e18e41b4267b5b0a7fcf2",
+        "bytes": 1283
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/spatial-mark-place.output.contract.json",
+        "sha256": "sha256:2d2399468929136e6749dc1a8d1bb80056458c0a1675ec5bebd31657b4c67c00",
+        "bytes": 1538
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
         "sha256": "sha256:965db155b8945e356e89724f3ab23b5af323c84a3dadce542c82996d5639f6f6",
         "bytes": 4247
@@ -2286,7 +2314,7 @@
       },
       {
         "path": "skills/base/inspect-box.skill.json",
-        "sha256": "sha256:629c53296a72a7abe65d40e64cf5e236991c9ecc4b21a088867509122e021572",
+        "sha256": "sha256:44874b8b3f4e94fd483dfa05d18ab6bb625cdcad744610433d6367baba44c9bd",
         "bytes": 1297
       },
       {
@@ -2365,13 +2393,18 @@
         "bytes": 1461
       },
       {
+        "path": "skills/base/spatial-mark-place.skill.json",
+        "sha256": "sha256:088663cda15e9c7933cbf763396d811123ac84f52f20846fc626033352800f25",
+        "bytes": 1070
+      },
+      {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:7a7dd60c071c4175da662a2e96bc63b6000de2402af03933ded199d07d01ca6e",
+        "sha256": "sha256:23619c50c896e8791cce80f53fdf54c47973441711de262db619909c5144ae70",
         "bytes": 1436
       },
       {
         "path": "skills/base/swim.skill.json",
-        "sha256": "sha256:75d6736a57fd9c237024b80d958eeaff57dc7d487a047fc52dd9ba70b60ad552",
+        "sha256": "sha256:9fa11a65fcdfddec16ba271369718433cf00283b38b01f286d2fc511a353bb71",
         "bytes": 1332
       },
       {

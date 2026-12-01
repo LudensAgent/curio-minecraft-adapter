@@ -131,8 +131,8 @@ test("manifest matches the frozen schema and the Core view", async () => {
       authority: "community",
     },
   ]);
-  assert.equal(manifest.assets.contracts.length, 102);
-  assert.equal(manifest.assets.skills.base.length, 51);
+  assert.equal(manifest.assets.contracts.length, 104);
+  assert.equal(manifest.assets.skills.base.length, 52);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.deepEqual(manifest.assets.observationContracts, []);
   assert.deepEqual(manifest.assets.eventContracts, [

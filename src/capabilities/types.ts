@@ -21,6 +21,9 @@ import type {
 } from "../spatial/footprints.ts";
 import type {
   MinecraftSpatialAnchorSearchResult,
+  MinecraftSpatialMarkPlaceAction,
+  MinecraftSpatialMarkPlaceWriteRequest,
+  MinecraftSpatialMarkPlaceWriteResult,
   SpatialAnchorSearchQuery,
 } from "../spatial/memory.ts";
 import type {
@@ -162,6 +165,9 @@ export interface MinecraftCapabilitySpatialPort {
   searchRouteCandidate?(
     request: MinecraftRouteSearchRequest
   ): Promise<MinecraftRouteSearchResult>;
+  markPlace?(
+    request: MinecraftSpatialMarkPlaceWriteRequest
+  ): Promise<MinecraftSpatialMarkPlaceWriteResult>;
 }
 
 /** The narrow B09 surface approach may delegate to. */
@@ -883,6 +889,24 @@ export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBa
   readonly deepestReachable?: MinecraftSpatialDeepestReachable | null;
 }
 
+export interface MinecraftSpatialMarkPlaceRequest {
+  readonly name: string;
+  readonly action?: MinecraftSpatialMarkPlaceAction;
+  readonly position?: MinecraftBlockPosition;
+  readonly note?: string;
+}
+
+export interface MinecraftSpatialMarkPlaceResult extends MinecraftCapabilityResultBase {
+  readonly action: MinecraftSpatialMarkPlaceAction;
+  readonly outcome: "created" | "updated" | "removed" | "not_found" | "blocked" | "rejected" | "failed";
+  readonly name: string;
+  readonly dimension: string;
+  readonly position: MinecraftBlockPosition | null;
+  readonly note: string | null;
+  readonly observedAt: number | null;
+  readonly persisted: boolean;
+}
+
 export interface MinecraftInspectBoxRequest {
   readonly min: MinecraftBlockPosition;
   readonly max: MinecraftBlockPosition;
@@ -1115,6 +1139,9 @@ export interface MinecraftCapabilities {
   readonly querySpatial: (
     request: MinecraftSpatialQueryRequest
   ) => Promise<MinecraftSpatialQueryResult>;
+  readonly markPlace: (
+    request: MinecraftSpatialMarkPlaceRequest
+  ) => Promise<MinecraftSpatialMarkPlaceResult>;
   readonly inspectBox: (
     request: MinecraftInspectBoxRequest
   ) => MinecraftInspectBoxResult;

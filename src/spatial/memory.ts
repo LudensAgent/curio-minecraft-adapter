@@ -89,6 +89,28 @@ export interface MinecraftSpatialAnchorSearchResult extends SpatialAnchorSearchR
   readonly preFiltered?: boolean;
 }
 
+export type MinecraftSpatialMarkPlaceAction = "set" | "remove";
+
+export interface MinecraftSpatialMarkPlaceWriteRequest {
+  readonly dim: string;
+  readonly name: string;
+  readonly action: MinecraftSpatialMarkPlaceAction;
+  readonly position?: MinecraftBlockPosition;
+  readonly note?: string;
+  readonly observedAt?: number;
+}
+
+export interface MinecraftSpatialMarkPlaceWriteResult {
+  readonly outcome: "created" | "updated" | "removed" | "not_found";
+  readonly id: string;
+  readonly name: string;
+  readonly dimension: string;
+  readonly position: MinecraftBlockPosition | null;
+  readonly note: string | null;
+  readonly observedAt: number;
+  readonly persisted: boolean;
+}
+
 export interface MinecraftSpatialMemorySummary {
   readonly initialized: boolean;
   readonly dim: string;
@@ -256,6 +278,10 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
     query: MinecraftSpatialAnchorSearchQuery,
     context: SpatialFactsContext
   ): Promise<MinecraftSpatialAnchorSearchResult>;
+  /** Agent-authored named waypoint persistence in the spatial facts store. */
+  markPlace(
+    request: MinecraftSpatialMarkPlaceWriteRequest
+  ): Promise<MinecraftSpatialMarkPlaceWriteResult>;
 }
 
 /** Package-internal readback for a cell's vision evidence (verification/diagnostics). */
@@ -1462,11 +1488,20 @@ export function createMinecraftSpatialMemory(
   const resourcePatches = new ResourcePatchIndex(resolved.backendWorldId);
   const trackedContainerCells = new Map<string, ContainerAnchorFact>();
 
+  function isWaypointPlace(place: PlaceFact): boolean {
+    return place.id.startsWith("waypoint:") || place.hostData?.kind === "waypoint";
+  }
+
+  function waypointPlaceId(dim: string, name: string): string {
+    const normalized = name.trim().toLowerCase().replace(/\s+/g, "_");
+    return `waypoint:${dim}:${normalized}`;
+  }
+
   function seedTrackedAnchors(active: SpatialSession): void {
     trackedPlaceCells.clear();
     trackedContainerCells.clear();
     for (const place of factPages((after) => active.facts.places({ after }))) {
-      if (place.location.kind === "exact") {
+      if (place.location.kind === "exact" && !isWaypointPlace(place)) {
         trackedPlaceCells.set(`${place.dim}:${coordinateKey(place.location.pos)}`, place);
       }
     }
@@ -3006,7 +3041,11 @@ export function createMinecraftSpatialMemory(
           continue;
         }
         const origin = placedByAgent ? "self_placed" : "observed";
-        if (!matchesTokens(place.label, `${category} ${place.kind}`, origin)) continue;
+        const note =
+          typeof place.hostData?.note === "string" && place.hostData.note.length > 0
+            ? place.hostData.note
+            : undefined;
+        if (!matchesTokens(note === undefined ? place.label : `${place.label} ${note}`, `${category} ${place.kind}`, origin)) continue;
         addCandidate({
           id: place.id,
           category,
@@ -3015,6 +3054,7 @@ export function createMinecraftSpatialMemory(
           observedAt,
           stale,
           origin,
+          ...(note === undefined ? {} : { note }),
         });
       }
       if (matchesCategory("resource")) {
@@ -3136,6 +3176,143 @@ export function createMinecraftSpatialMemory(
         tier.push(fact);
       }
       return anchorSearchResult([...first, ...largest, ...second, ...rest].slice(0, limit), totalMatched, labelCounts);
+    },
+
+    async markPlace(
+      request: MinecraftSpatialMarkPlaceWriteRequest
+    ): Promise<MinecraftSpatialMarkPlaceWriteResult> {
+      if (lifecycle !== "open" || session === null) {
+        throw new MinecraftSpatialError(
+          "not_initialized",
+          "spatial memory is not open"
+        );
+      }
+      const active = session;
+      const trimmedName = request.name.trim();
+      if (trimmedName.length === 0) {
+        throw new TypeError("waypoint name must be a non-empty string");
+      }
+      const id = waypointPlaceId(request.dim, trimmedName);
+      let existing: PlaceFact | undefined;
+      for (const place of factPages((after) =>
+        active.facts.places({ dim: request.dim, after, includeGone: true })
+      )) {
+        if (place.id === id) {
+          existing = place;
+          break;
+        }
+      }
+      const baseNow =
+        request.observedAt !== undefined && Number.isFinite(request.observedAt)
+          ? Math.floor(request.observedAt)
+          : Date.now();
+      const existingMax =
+        existing === undefined
+          ? 0
+          : Math.max(existing.observedAt, existing.goneAt ?? 0);
+      const observedAt = Math.max(baseNow, existingMax + 1);
+      const provenance = { source: "agent_action", sessionId };
+
+      const persistFacts = async (): Promise<boolean> => {
+        try {
+          await checkpoint();
+          if (
+            lifecycle === "open" &&
+            session === active &&
+            active.facts.hasPendingChanges()
+          ) {
+            await checkpoint();
+          }
+          return !active.facts.hasPendingChanges();
+        } catch {
+          return false;
+        }
+      };
+
+      if (request.action === "remove") {
+        if (existing === undefined || existing.gone) {
+          return Object.freeze({
+            outcome: "not_found" as const,
+            id,
+            name: existing?.label ?? trimmedName,
+            dimension: request.dim,
+            position: null,
+            note: null,
+            observedAt: baseNow,
+            persisted: true,
+          });
+        }
+        active.facts.markPlaceGone(id, {
+          observedAt,
+          source: provenance,
+        });
+        const persisted = await persistFacts();
+        return Object.freeze({
+          outcome: "removed" as const,
+          id,
+          name: existing.label,
+          dimension: request.dim,
+          position:
+            existing.location.kind === "exact"
+              ? { ...existing.location.pos }
+              : null,
+          note:
+            typeof existing.hostData?.note === "string" &&
+            existing.hostData.note.length > 0
+              ? existing.hostData.note
+              : null,
+          observedAt,
+          persisted,
+        });
+      }
+
+      if (
+        request.position === undefined ||
+        !Number.isFinite(request.position.x) ||
+        !Number.isFinite(request.position.y) ||
+        !Number.isFinite(request.position.z)
+      ) {
+        throw new TypeError("waypoint position must be a finite {x, y, z} coordinate");
+      }
+      const pos: MinecraftBlockPosition = {
+        x: Math.floor(request.position.x),
+        y: Math.floor(request.position.y),
+        z: Math.floor(request.position.z),
+      };
+      const trimmedNote = request.note?.trim();
+      const note =
+        trimmedNote !== undefined && trimmedNote.length > 0
+          ? trimmedNote
+          : undefined;
+      const hostData = {
+        kind: "waypoint",
+        placedByAgent: true,
+        ...(note === undefined ? {} : { note }),
+      };
+      const wasActive = existing !== undefined && !existing.gone;
+      active.facts.upsertPlace({
+        id,
+        kind: "place",
+        label: trimmedName,
+        worldId: resolved.backendWorldId,
+        dim: request.dim,
+        location: { kind: "exact", pos },
+        observedAt,
+        source: provenance,
+        gone: false,
+        hostData,
+      });
+      const persisted = await persistFacts();
+      return Object.freeze({
+        outcome: wasActive ? ("updated" as const) : ("created" as const),
+        id,
+        name: trimmedName,
+        dimension: request.dim,
+        position: pos,
+        note: note ?? null,
+        observedAt,
+        persisted,
+      });
     },
   };
   visionSeams.set(memory, {

@@ -1203,6 +1203,64 @@ function readSpatialQueryInput(
   };
 }
 
+const SPATIAL_MARK_PLACE_ACTIONS = ["set", "remove"] as const;
+
+interface SpatialMarkPlaceInput {
+  readonly name: string;
+  readonly action?: "set" | "remove";
+  readonly position?: { readonly x: number; readonly y: number; readonly z: number };
+  readonly note?: string;
+}
+
+function readSpatialMarkPlaceInput(
+  inputs: Readonly<Record<string, unknown>>
+): SpatialMarkPlaceInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["name", "action", "position", "note"],
+    ["name"]
+  );
+  if (typeof raw.name !== "string") {
+    inputFail("inputs.name", "must be a non-empty string");
+  }
+  const name = raw.name.trim();
+  if (name.length === 0 || name.length > 64) {
+    inputFail("inputs.name", "must be 1..64 characters");
+  }
+  const action =
+    raw.action === undefined
+      ? undefined
+      : (readEnumString(
+          raw.action,
+          "inputs.action",
+          SPATIAL_MARK_PLACE_ACTIONS
+        ) as SpatialMarkPlaceInput["action"]);
+  const position =
+    raw.position === undefined
+      ? undefined
+      : readVec3(raw.position, "inputs.position");
+  let note: string | undefined;
+  if (raw.note !== undefined) {
+    if (typeof raw.note !== "string") {
+      inputFail("inputs.note", "must be a string");
+    }
+    const trimmed = raw.note.trim();
+    if (trimmed.length > 200) {
+      inputFail("inputs.note", "must be at most 200 characters");
+    }
+    if (trimmed.length > 0) {
+      note = trimmed;
+    }
+  }
+  return {
+    name,
+    ...(action === undefined ? {} : { action }),
+    ...(position === undefined ? {} : { position }),
+    ...(note === undefined ? {} : { note }),
+  };
+}
+
 interface PickupInput {
   readonly entityId: number;
   readonly budget?: BudgetInput;
@@ -3423,6 +3481,51 @@ export function createCapabilityTemplates(
                     visitedAt: point.visitedAt,
                   })),
                 }),
+          },
+          effectsKnown: true,
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/spatial_mark_place",
+      implementationId: "minecraft.base.spatial_mark_place",
+      operationName: "Save or remove a named waypoint in 3D spatial memory",
+      noun: "spatial waypoint bookmark",
+      seam: "capabilities",
+      readOnly: false,
+      preconditions: [
+        "spatial memory is initialized and open",
+        "only persists the Agent-chosen label, coordinates, and optional note; never moves the player or chooses destinations",
+      ],
+      inputConstraints: {
+        name: "required non-empty waypoint label (1–64 characters)",
+        action: "optional set (default, save or update waypoint) | remove (mark waypoint gone)",
+        position: "optional {x,y,z} coordinate for set (defaults to current player feet)",
+        note: "optional short note (up to 200 characters) returned by spatial.query(category=\"place\")",
+      },
+      evidence: [
+        "the persisted waypoint outcome (created, updated, removed, not_found), dimension, coordinates, note, and checkpoint persistence flag",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readSpatialMarkPlaceInput,
+      run: async (surface, input) => {
+        const result = await (surface as MinecraftCapabilities).markPlace({
+          name: input.name,
+          ...(input.action === undefined ? {} : { action: input.action }),
+          ...(input.position === undefined ? {} : { position: input.position }),
+          ...(input.note === undefined ? {} : { note: input.note }),
+        });
+        return {
+          result,
+          output: {
+            action: result.action,
+            outcome: result.outcome,
+            name: result.name,
+            dimension: result.dimension,
+            ...(result.position === null ? {} : { position: result.position }),
+            ...(result.note === null ? {} : { note: result.note }),
+            ...(result.observedAt === null ? {} : { observedAt: result.observedAt }),
+            persisted: result.persisted,
           },
           effectsKnown: true,
         };

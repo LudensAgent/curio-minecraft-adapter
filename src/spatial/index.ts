@@ -11,6 +11,9 @@ export {
   type CreateMinecraftSpatialMemoryOptions,
   type MinecraftSpatialActionIngestOptions,
   type MinecraftSpatialAnchorFact,
+  type MinecraftSpatialMarkPlaceAction,
+  type MinecraftSpatialMarkPlaceWriteRequest,
+  type MinecraftSpatialMarkPlaceWriteResult,
   type MinecraftSpatialMemory,
 } from "./memory.ts";
 export type {

@@ -1,0 +1,87 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.spatial.mark_place.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "action": {
+        "type": "string"
+      },
+      "outcome": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "dimension": {
+        "type": "string"
+      },
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "note": {
+        "type": "string"
+      },
+      "observedAt": {
+        "type": "number"
+      },
+      "persisted": {
+        "type": "boolean"
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "position",
+      "note",
+      "observedAt",
+      "stopReason",
+      "summary"
+    ]
+  }
+}

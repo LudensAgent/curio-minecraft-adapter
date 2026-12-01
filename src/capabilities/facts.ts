@@ -20,6 +20,8 @@ import type {
   MinecraftInspectBoxResult,
   MinecraftReadDropsRequest,
   MinecraftSpatialDeepestReachable,
+  MinecraftSpatialMarkPlaceRequest,
+  MinecraftSpatialMarkPlaceResult,
   MinecraftSpatialQueryAnchor,
   MinecraftSpatialQueryCategory,
   MinecraftSpatialQueryRequest,
@@ -47,6 +49,7 @@ import {
 } from "../perception/blocks.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
 import { formatRelativeBlockOffset } from "../spatial/semantics.ts";
+import type { MinecraftSpatialMarkPlaceWriteResult } from "../spatial/memory.ts";
 import { isRememberedContainerStillPresent } from "../inventory/ledger.ts";
 import {
   compareAnchorLabelCounts,
@@ -1225,6 +1228,7 @@ export async function querySpatial(
           ...base,
           position: pos,
           ...(observedCount === undefined ? {} : { observedCount }),
+          ...(note === undefined ? {} : { note }),
         }));
       }
     }
@@ -1770,4 +1774,217 @@ export function inspectBox(
       cells: Object.freeze([]),
     });
   }
+}
+
+const MAX_WAYPOINT_NAME_LENGTH = 64;
+const MAX_WAYPOINT_NOTE_LENGTH = 200;
+
+export async function markPlace(
+  deps: MinecraftCapabilityDependencies,
+  request: MinecraftSpatialMarkPlaceRequest = {} as MinecraftSpatialMarkPlaceRequest
+): Promise<MinecraftSpatialMarkPlaceResult> {
+  const context = createCapabilityContext(deps.body, deps);
+  const now = deps.now ?? Date.now;
+  let snapshot: ReturnType<MinecraftCapabilityDependencies["body"]["captureSnapshot"]> | null = null;
+  let action: "set" | "remove" = "set";
+  let name = "";
+  let note: string | undefined;
+  let explicitPosition: MinecraftCapabilityVec3 | undefined;
+
+  try {
+    const rawName = nonEmptyString(request.name, "name").trim();
+    if (rawName.length === 0 || rawName.length > MAX_WAYPOINT_NAME_LENGTH) {
+      throw new TypeError(`name must be 1..${MAX_WAYPOINT_NAME_LENGTH} characters`);
+    }
+    name = rawName;
+
+    const rawAction = request.action ?? "set";
+    if (rawAction !== "set" && rawAction !== "remove") {
+      throw new TypeError('action must be "set" or "remove"');
+    }
+    action = rawAction;
+
+    if (request.note !== undefined) {
+      if (typeof request.note !== "string") {
+        throw new TypeError("note must be a string");
+      }
+      const trimmedNote = request.note.trim();
+      if (trimmedNote.length > MAX_WAYPOINT_NOTE_LENGTH) {
+        throw new TypeError(`note must be at most ${MAX_WAYPOINT_NOTE_LENGTH} characters`);
+      }
+      if (trimmedNote.length > 0) {
+        note = trimmedNote;
+      }
+    }
+
+    const parsedPosition =
+      request.position === undefined ? undefined : finiteVec3(request.position);
+    if (parsedPosition === null) {
+      throw new TypeError("position must be a finite {x, y, z} coordinate");
+    }
+    explicitPosition = parsedPosition;
+  } catch (error) {
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status: "rejected",
+        stopReason: "invalid_input",
+        summary: error instanceof Error ? error.message : String(error),
+        beforeCaptureId: null,
+        afterCaptureId: null,
+        actions: [],
+      }),
+      action,
+      outcome: "rejected" as const,
+      name,
+      dimension: context.scope.dimension,
+      position: null,
+      note: null,
+      observedAt: null,
+      persisted: false,
+    });
+  }
+
+  snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
+  const currentDim = snapshot.dimension;
+
+  if (typeof deps.spatial?.markPlace !== "function") {
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status: "blocked",
+        stopReason: "spatial_memory_unavailable",
+        summary: `spatial.mark_place (${action}): spatial memory is not available`,
+        beforeCaptureId: snapshot.captureId,
+        afterCaptureId: snapshot.captureId,
+        actions: [],
+      }),
+      action,
+      outcome: "blocked" as const,
+      name,
+      dimension: currentDim,
+      position: null,
+      note: note ?? null,
+      observedAt: null,
+      persisted: false,
+    });
+  }
+
+  let resolvedPosition: MinecraftBlockPosition | undefined;
+  if (action === "set") {
+    const targetPos = explicitPosition ?? feetOf(snapshot);
+    if (targetPos === null) {
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "blocked",
+          stopReason: "position_unreadable",
+          summary:
+            "spatial.mark_place (set): player position is unreadable and no position was provided",
+          beforeCaptureId: snapshot.captureId,
+          afterCaptureId: snapshot.captureId,
+          actions: [],
+        }),
+        action,
+        outcome: "blocked" as const,
+        name,
+        dimension: currentDim,
+        position: null,
+        note: note ?? null,
+        observedAt: null,
+        persisted: false,
+      });
+    }
+    resolvedPosition = {
+      x: Math.floor(targetPos.x),
+      y: Math.floor(targetPos.y),
+      z: Math.floor(targetPos.z),
+    };
+  }
+
+  let write: MinecraftSpatialMarkPlaceWriteResult;
+  try {
+    write = await deps.spatial.markPlace({
+      dim: currentDim,
+      name,
+      action,
+      ...(resolvedPosition === undefined ? {} : { position: resolvedPosition }),
+      ...(note === undefined ? {} : { note }),
+      observedAt: now(),
+    });
+  } catch (error) {
+    const isNotOpen =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { readonly code?: unknown }).code === "not_initialized";
+    const message = error instanceof Error ? error.message : String(error);
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status: "blocked",
+        stopReason: isNotOpen ? "spatial_memory_unavailable" : "spatial_write_failed",
+        summary: `spatial.mark_place (${action}): ${message}`,
+        beforeCaptureId: snapshot.captureId,
+        afterCaptureId: snapshot.captureId,
+        actions: [],
+      }),
+      action,
+      outcome: isNotOpen ? ("blocked" as const) : ("failed" as const),
+      name,
+      dimension: currentDim,
+      position: null,
+      note: note ?? null,
+      observedAt: null,
+      persisted: false,
+    });
+  }
+
+  const posLabel =
+    write.position === null
+      ? ""
+      : ` @(${write.position.x},${write.position.y},${write.position.z})`;
+  const noteLabel = write.note === null ? "" : ` [${write.note}]`;
+  const persistLabel = write.persisted ? "" : " (checkpoint pending)";
+
+  if (write.outcome === "not_found") {
+    return Object.freeze({
+      ...capabilityResultBase(context, {
+        status: "blocked",
+        stopReason: "waypoint_not_found",
+        summary: `spatial.mark_place (remove): no active waypoint named "${name}" in ${currentDim}`,
+        beforeCaptureId: snapshot.captureId,
+        afterCaptureId: snapshot.captureId,
+        actions: [],
+      }),
+      action,
+      outcome: "not_found" as const,
+      name: write.name,
+      dimension: write.dimension,
+      position: null,
+      note: null,
+      observedAt: write.observedAt,
+      persisted: write.persisted,
+    });
+  }
+
+  const summary =
+    write.outcome === "removed"
+      ? `spatial.mark_place (removed): "${write.name}" in ${write.dimension}${posLabel}${persistLabel}`
+      : `spatial.mark_place (${write.outcome}): "${write.name}" in ${write.dimension}${posLabel}${noteLabel}${persistLabel}`;
+
+  return Object.freeze({
+    ...capabilityResultBase(context, {
+      status: "completed",
+      stopReason: null,
+      summary,
+      beforeCaptureId: snapshot.captureId,
+      afterCaptureId: snapshot.captureId,
+      actions: [],
+    }),
+    action,
+    outcome: write.outcome,
+    name: write.name,
+    dimension: write.dimension,
+    position: write.position,
+    note: write.note,
+    observedAt: write.observedAt,
+    persisted: write.persisted,
+  });
 }

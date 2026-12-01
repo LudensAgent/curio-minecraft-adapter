@@ -373,6 +373,12 @@ export const BASE_VALID_INPUTS: Readonly<
     yBand: { min: -32, max: 64 },
     excludeFluids: true,
   },
+  "minecraft-mineflayer/base/spatial_mark_place": {
+    name: "basalt_road_mid",
+    action: "set",
+    position: FEET,
+    note: "midpoint along basalt road",
+  },
   "minecraft-mineflayer/base/inspect_box": {
     min: { x: 0, y: 63, z: 0 },
     max: { x: 2, y: 65, z: 2 },
