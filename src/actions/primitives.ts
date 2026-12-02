@@ -5880,6 +5880,22 @@ function describeBlockChange(
   return diffs.length > 0 ? ` (${diffs.join(", ")})` : "";
 }
 
+function isBedOccupied(readback: Record<string, unknown> | null): boolean {
+  const props =
+    readback !== null && isRecord(readback.properties) ? readback.properties : null;
+  return props?.occupied === true || props?.occupied === "true";
+}
+
+function bedSleepEnteredNote(
+  blockName: string,
+  beforeReadback: Record<string, unknown> | null,
+  afterReadback: Record<string, unknown> | null
+): string {
+  if (!blockName.endsWith("_bed")) return "";
+  if (isBedOccupied(beforeReadback) || !isBedOccupied(afterReadback)) return "";
+  return "; sleeping skips night after ~5 real sec in bed once all overworld players are sleeping, not immediately upon interact";
+}
+
 function bedNoChangeHint(
   bot: MinecraftActionBotView,
   blockName: string,
@@ -5888,11 +5904,7 @@ function bedNoChangeHint(
 ): string {
   if (!blockName.endsWith("_bed")) return "";
   const reasons: string[] = [];
-  const props =
-    afterReadback !== null && isRecord(afterReadback.properties)
-      ? afterReadback.properties
-      : null;
-  if (props?.occupied === true || props?.occupied === "true") {
+  if (isBedOccupied(afterReadback)) {
     reasons.push("bed is already occupied");
   }
   const feet = selfPosition(bot);
@@ -6949,7 +6961,7 @@ export async function executeInteract(
       ]),
       resourceChanges,
       summary: targetBlockChanged
-        ? `interact changed ${name} at (${cellKey(position)})${describeBlockChange(beforeReadback, afterReadback)}`
+        ? `interact changed ${name} at (${cellKey(position)})${describeBlockChange(beforeReadback, afterReadback)}${bedSleepEnteredNote(name, beforeReadback, afterReadback)}`
         : adjacentChange !== undefined
           ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened

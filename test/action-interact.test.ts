@@ -938,3 +938,70 @@ test("interact on a bed with no observed change reports factual vanilla sleep bl
     });
   }
 });
+
+test("interact on a bed transitioning to occupied reports factual night-skip timing", async (t) => {
+  const TARGET = { x: 4, y: 64, z: 0 };
+  const cases = [
+    {
+      label: "white_bed occupied false->true (boolean) appends night-skip timing fact",
+      targetBlock: "white_bed",
+      beforeProps: { part: "foot", occupied: false, facing: "north" },
+      afterProps: { part: "foot", occupied: true, facing: "north" },
+      expectedSummary:
+        "interact changed white_bed at (4,64,0) (occupied=false->true); sleeping skips night after ~5 real sec in bed once all overworld players are sleeping, not immediately upon interact",
+    },
+    {
+      label: "orange_bed occupied 'false'->'true' (string) appends night-skip timing fact",
+      targetBlock: "orange_bed",
+      beforeProps: { part: "head", occupied: "false", facing: "east" },
+      afterProps: { part: "head", occupied: "true", facing: "east" },
+      expectedSummary:
+        "interact changed orange_bed at (4,64,0) (occupied=false->true); sleeping skips night after ~5 real sec in bed once all overworld players are sleeping, not immediately upon interact",
+    },
+    {
+      label: "white_bed occupied true->false (leaving bed) omits night-skip note",
+      targetBlock: "white_bed",
+      beforeProps: { part: "foot", occupied: true, facing: "north" },
+      afterProps: { part: "foot", occupied: false, facing: "north" },
+      expectedSummary: "interact changed white_bed at (4,64,0) (occupied=true->false)",
+    },
+    {
+      label: "white_bed already occupied true->true omits night-skip note",
+      targetBlock: "white_bed",
+      beforeProps: { part: "foot", occupied: true, facing: "north" },
+      afterProps: { part: "head", occupied: true, facing: "north" },
+      expectedSummary: "interact changed white_bed at (4,64,0) (part=foot->head)",
+    },
+    {
+      label: "non-bed block state change omits night-skip note",
+      targetBlock: "oak_door",
+      beforeProps: { open: false, facing: "north" },
+      afterProps: { open: true, facing: "north" },
+      expectedSummary: "interact changed oak_door at (4,64,0) (open=false->true)",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        position: { x: 2.5, y: 64, z: 0.5 },
+        blocks: [block(row.targetBlock, TARGET, { stateId: 1, props: row.beforeProps })],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [TARGET] });
+        bot.setBlock(block(row.targetBlock, TARGET, { stateId: 2, props: row.afterProps }));
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: TARGET, expectedBlock: row.targetBlock },
+        item: null,
+      });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.summary, row.expectedSummary);
+    });
+  }
+});
