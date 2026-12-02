@@ -17,7 +17,7 @@ import { createSkillDiscovery } from "@ludens/capabilities/discovery";
 import { createSkillRegistry, type RegistryContext } from "@ludens/capabilities/registry";
 import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import { dataSchemaAtPath, readContractDefinition } from "@ludens/capabilities/validation/contracts";
+import { assertSchemaAssignable, dataSchemaAtPath, readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
 
 import {
   applyMinecraftBaseRegistrations,
@@ -121,14 +121,16 @@ test("committed Base declarations parse and match the manifest summary", async (
     "trade.offer",
     "vehicle.drive",
     "vehicle.mount",
+    "build.apply_batch",
   ]);
-  const upgradedTo102 = new Set(["block.gather", "block.mine", "move.explore_toward", "item.use", "interact"]);
+  const upgradedTo102 = new Set(["block.mine", "move.explore_toward", "item.use", "interact"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
       asset.declaration.definition.skillId === "entity.engage" ? "1.0.4"
+        : asset.declaration.definition.skillId === "block.gather" ? "1.0.3"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"
     );
@@ -322,6 +324,27 @@ test("committed contracts satisfy L6 readContractDefinition schema and descripti
     () => readContractDefinition(value, { id, version }),
     /must be a bounded non-empty string/
   );
+});
+
+test("gather support evidence is assignable to build batch positions", async () => {
+  const directory = "assets/contracts/minecraft-java-1.20.1";
+  const gather = readContractDefinition(await readJson(`${directory}/gather.output.contract.json`), {
+    id: "ludens.minecraft.java.contract.block.gather.output", version: "1",
+  });
+  const batch = readContractDefinition(await readJson(`${directory}/build-apply-batch.input.contract.json`), {
+    id: "ludens.minecraft.java.contract.build.apply_batch.input", version: "1",
+  });
+  const vacated = dataSchemaAtPath(gather.output, ["vacatedSupportCells"]);
+  const steps = dataSchemaAtPath(batch.input, ["steps"]);
+  assert.ok(vacated);
+  assert.equal(vacated.type, "array");
+  assert.equal(steps?.type, "array");
+  const positions = dataSchemaAtPath(steps.items, ["positions"]);
+  assert.ok(positions);
+  assertSchemaAssignable(vacated, positions, "inputs.steps[0].positions");
+  validateDataValue(batch.input, {
+    steps: [{ kind: "use_item", item: "wheat_seeds", positions: [{ x: 64, y: 64, z: -229 }] }],
+  }, "inputs");
 });
 
 test("mining tool descriptions explain sword wear within the L6 schema limits", async (t) => {
@@ -1041,15 +1064,15 @@ test("empty-hand Base inputs retain their contract and declare only operation ef
   const { declarations } = await readBaseAssets();
   const templates = createMinecraftBaseTemplates({ actions: {} as never });
   const cases = [
-    { skillId: "block.mine", inputs: { position: { x: 1, y: 64, z: 0 }, tool: { item: "empty", inventorySlot: 36 } },
+    { skillId: "block.mine", version: "1.0.2", inputs: { position: { x: 1, y: 64, z: 0 }, tool: { item: "empty", inventorySlot: 36 } },
       invalid: { position: { x: 1, y: 64, z: 0 }, tool: { item: "empty", inventorySlot: 35 } },
       effects: [{ effectKey: "block:edit", amount: 1 }] },
-    { skillId: "block.gather", inputs: { block: "grass", count: 2, tool: { item: "empty" } },
+    { skillId: "block.gather", version: "1.0.3", inputs: { block: "grass", count: 2, tool: { item: "empty" } },
       invalid: { block: "grass", tool: { item: "empty", inventorySlot: 45 } },
       effects: [{ effectKey: "block:edit", amount: 2 }] },
-    { skillId: "item.equip", inputs: { item: "empty", destination: "hand", inventorySlot: 44 },
+    { skillId: "item.equip", version: "1.0.1", inputs: { item: "empty", destination: "hand", inventorySlot: 44 },
       invalid: { item: "empty", destination: "off-hand", inventorySlot: 36 }, effects: [] },
-    { skillId: "item.equip", inputs: { item: "empty", destination: "head" },
+    { skillId: "item.equip", version: "1.0.1", inputs: { item: "empty", destination: "head" },
       invalid: { item: "empty", destination: "hand", inventorySlot: 10 }, effects: [] },
   ];
   for (const scenario of cases) {
@@ -1061,7 +1084,7 @@ test("empty-hand Base inputs retain their contract and declare only operation ef
       assert.deepEqual(template.validateInputs?.(scenario.inputs), { ok: true });
       assert.equal(template.validateInputs?.(scenario.invalid).ok, false);
       assert.deepEqual(template.declareEffects?.(scenario.inputs), scenario.effects);
-      assert.equal(declaration.definition.version, scenario.skillId === "item.equip" ? "1.0.1" : "1.0.2");
+      assert.equal(declaration.definition.version, scenario.version);
       assert.equal(declaration.definition.inputContract.version, "1");
       assert.equal(declaration.implementation.implementationVersion, "1.0.0");
     });

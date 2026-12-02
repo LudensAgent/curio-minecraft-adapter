@@ -43,6 +43,19 @@
       "minedCount": {
         "type": "number"
       },
+      "vacatedSupportCells": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "x": { "type": "number", "integer": true },
+            "y": { "type": "number", "integer": true },
+            "z": { "type": "number", "integer": true }
+          }
+        },
+        "maxItems": 16,
+        "description": "Observed farmland or soul sand positions with an empty cell above after mining."
+      },
       "collected": {
         "type": "array",
         "items": {

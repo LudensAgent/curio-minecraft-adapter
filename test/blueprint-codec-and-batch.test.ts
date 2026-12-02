@@ -7,8 +7,10 @@ import {
 } from "../src/blueprint-codec.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";
 import { applyBuildBatch, placeBlock } from "../src/capabilities/editing.ts";
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { createCapabilityTemplates } from "../src/base/capability-templates.ts";
 import type {
+  MinecraftBuildBatchRequest,
   MinecraftCapabilityBody,
   MinecraftCapabilityDependencies,
 } from "../src/capabilities/types.ts";
@@ -395,6 +397,277 @@ test("placeBlock verifies the placed block and measures consumption of the suppl
       assert.equal(result.placedBlock, placed);
       assert.equal(result.item, item);
       assert.equal(result.consumed, 1);
+    });
+  }
+});
+
+test("block.gather can target only mature crops", async (t) => {
+  const first = { x: 1, y: 64, z: 0 };
+  const second = { x: 2, y: 64, z: 0 };
+  const cases = [
+    { name: "wheat", ages: [6, 7], mined: [second] },
+    { name: "wheat", ages: [0, 3], mined: [], immature: 2 },
+    { name: "wheat", ages: [undefined, 7], mined: [second] },
+    { name: "carrots", ages: [6, "7"], mined: [second] },
+    { name: "potatoes", ages: [7, 1], mined: [first] },
+    { name: "beetroots", ages: [2, 3], mined: [second] },
+    { name: "nether_wart", ages: [2, 3], mined: [second] },
+    { name: "sweet_berry_bush", ages: [2, 3], mined: [second] },
+    { name: "cocoa", ages: [1, 2], mined: [second] },
+    { name: "pitcher_crop", ages: [3, 4], mined: [second], agentModified: true },
+    { name: "torchflower_crop", ages: [0, 1], mined: [] },
+    { name: "torchflower", ages: [], mined: [first], agentModified: true },
+    { name: "oak_log", ages: [], mined: [first] },
+    { name: "wheat", ages: [0, 6], mined: [first], matureOnly: false },
+  ];
+  for (const scenario of cases) {
+    await t.test(`${scenario.name} (${scenario.ages.join(", ")})`, async (t) => {
+      const transport = createActionTransport({
+        blocks: [
+          ...[0, 1, 2].flatMap((x) => [65, 66].map((y) => block("air", { x, y, z: 0 }))),
+          ...[first, second].map((position, index) => {
+            const age = scenario.ages[index];
+            return block(scenario.name, position, {
+              boundingBox: "empty",
+              props: age === undefined ? {} : { age },
+            });
+          }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const result = await createMinecraftCapabilities({
+        body: adapter,
+        spatial: scenario.agentModified
+          ? { isCellAgentModified: () => true, ingestSnapshot: async () => ({ ok: true }) }
+          : undefined,
+      }).gather({
+        block: scenario.name,
+        matureOnly: scenario.matureOnly ?? true,
+        collectDrops: false,
+        maxRadius: 3,
+        authorization: { edit: true },
+      });
+      assert.equal(result.status, scenario.mined.length ? "completed" : "blocked", result.summary);
+      assert.deepEqual(result.minedCells, scenario.mined);
+      for (const position of [first, second]) {
+        assert.equal(bot.getBlock(position)?.name, scenario.mined.some((target) => target === position) ? "air" : scenario.name);
+      }
+      if (scenario.immature !== undefined) {
+        assert.equal(result.stopReason, "no_observed_target");
+        assert.match(result.summary, /2 immature wheat blocks?.*matureOnly=true/);
+      }
+    });
+  }
+});
+
+test("block.gather reports only observed vacant cultivation supports", async (t) => {
+  const position = { x: 1, y: 64, z: 0 };
+  const support = { x: 1, y: 63, z: 0 };
+  for (const [crop, substrate, after, vacated] of [
+    ["wheat", "farmland", "air", true],
+    ["nether_wart", "soul_sand", "cave_air", true],
+    ["wheat", "dirt", "air", false],
+    ["wheat", "stone", "air", false],
+    ["wheat", "farmland", "water", false],
+    ["wheat", undefined, "air", false],
+  ] as const) {
+    await t.test(`${crop} over ${substrate ?? "unreadable support"}, leaving ${after}`, async (t) => {
+      const transport = createActionTransport({
+        blocks: [
+          block("air", { x: 0, y: 65, z: 0 }),
+          block("air", { x: 1, y: 65, z: 0 }),
+          block(crop, position, { boundingBox: "empty" }),
+          ...(substrate === undefined ? [] : [block(substrate, support)]),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.digResultBlock = after;
+      const result = await createMinecraftCapabilities({ body: adapter }).gather({
+        block: crop,
+        collectDrops: false,
+        maxRadius: 2,
+        authorization: { edit: true },
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.vacatedSupportCells, vacated ? [support] : []);
+      if (vacated) assert.match(result.summary, /; vacated support: \(1,63,0\)$/);
+    });
+  }
+});
+
+test("block.gather reads a large crop patch in bounded groups and abbreviates its support summary", async (t) => {
+  const axis = [-3, -2, -1, 0, 1, 2, 3];
+  const positions = axis.flatMap((x) => axis.map((z) => ({ x, y: 64, z })));
+  const mature = [
+    { x: 1, y: 64, z: -1 }, { x: 1, y: 64, z: 0 }, { x: 1, y: 64, z: 1 },
+    { x: 0, y: 64, z: -1 }, { x: 0, y: 64, z: 1 },
+    { x: -1, y: 64, z: -1 }, { x: -1, y: 64, z: 0 },
+  ];
+  const seedlings = positions.filter(({ x, z }) => !mature.some((cell) => cell.x === x && cell.z === z));
+  const transport = createActionTransport({
+    blocks: [
+      ...positions.flatMap((position) => [65, 66].map((y) => block("air", { ...position, y }))),
+      ...seedlings.map((position, index) => block("wheat", position, {
+        boundingBox: "empty", props: { age: index % 7 },
+      })),
+      ...mature.flatMap((position) => [
+        block("wheat", position, { boundingBox: "empty", props: { age: 7 } }),
+        block("farmland", { ...position, y: 63 }),
+      ]),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  const result = await createMinecraftCapabilities({ body: adapter }).gather({
+    block: "wheat", matureOnly: true, count: 8, collectDrops: false, maxRadius: 5,
+    authorization: { edit: true },
+  });
+  assert.equal(result.status, "partial", result.summary);
+  assert.equal(result.minedCount, 7, [result.summary, ...result.diagnostics].join("\n"));
+  assert.deepEqual(new Set(result.minedCells), new Set(mature));
+  assert.deepEqual(result.vacatedSupportCells, result.minedCells.map((cell) => ({ ...cell, y: 63 })));
+  assert.match(result.summary, /42 immature wheat block/);
+  assert.match(result.summary, /; vacated support: (?:\(-?\d+,63,-?\d+\), ){5}\(-?\d+,63,-?\d+\) \(\+1 more\)$/);
+  assert.ok(seedlings.every((position) => bot.getBlock(position)?.name === "wheat"));
+});
+
+test("block.gather support coordinates can feed a single use_item step through either entry point", async (t) => {
+  const supports = [{ x: 64, y: 64, z: -229 }, { x: 65, y: 64, z: -229 }];
+  const crops = supports.map(({ x, z }) => ({ x, y: 65, z }));
+  const seedling = { x: 63, y: 65, z: -229 };
+  for (const [entry, matureOnly] of [["capability", undefined], ["Base template", true]] as const) {
+    await t.test(entry, async (t) => {
+      const transport = createActionTransport({
+        position: { x: 63.5, y: 65, z: -228.5 },
+        blocks: [
+          ...[63, 64, 65].flatMap((x) => [66, 67].map((y) => block("air", { x, y, z: -229 }))),
+          ...crops.map((position) => block("wheat", position, { boundingBox: "empty", props: { age: 7 } })),
+          ...supports.map((position) => block("farmland", position)),
+          ...(matureOnly ? [block("wheat", seedling, { boundingBox: "empty", props: { age: 0 } })] : []),
+        ],
+        items: [{ name: "wheat_seeds", slot: 37, count: 2 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const sowed: typeof supports = [];
+      bot.activateBlock = async ({ name, position }) => {
+        assert.equal(name, "farmland");
+        assert.equal(bot.heldItem?.name, "wheat_seeds");
+        sowed.push(position);
+        bot.setBlock(block("wheat", { ...position, y: position.y + 1 }, {
+          boundingBox: "empty", props: { age: 0 },
+        }));
+        bot.heldItem!.count -= 1;
+      };
+      const capabilities = createMinecraftCapabilities({ body: adapter });
+      const templates = createCapabilityTemplates({
+        capabilities: () => capabilities,
+        environment: () => {
+          const environment = adapter.readEnvironmentIdentity();
+          return { ...environment, worldGeneration: "test-generation", ownerId: environment.ownerId! };
+        },
+      });
+      const gather = templates.find(({ bindingKey }) => bindingKey === "minecraft-mineflayer/base/gather")!;
+      const build = templates.find(({ bindingKey }) => bindingKey === "minecraft-mineflayer/base/build_apply_batch")!;
+      const gathered = await gather.invoke({
+        operationId: "harvest",
+        inputs: { block: "wheat", count: 2, matureOnly, collectDrops: false, maxRadius: 3 },
+        reservedEffects: [{ effectKey: "block:edit", amount: 2 }],
+      });
+      assert.equal(gathered.receipt.status, "completed", gathered.receipt.summary);
+      const output = gathered.output as Record<string, unknown>;
+      assert.deepEqual(output.vacatedSupportCells, supports);
+      if (matureOnly) assert.equal(bot.getBlock(seedling)?.props.age, 0);
+      assert.deepEqual(sowed, []);
+      assert.equal(bot.items.find(({ name }) => name === "wheat_seeds")?.count, 2);
+
+      const inputs = { steps: [{
+        kind: "use_item", item: "wheat_seeds", positions: output.vacatedSupportCells,
+      }] };
+      assert.equal(build.validateInputs?.(inputs).ok, true);
+      const effects = build.declareEffects?.(inputs);
+      assert.deepEqual(effects, [{ effectKey: "block:edit", amount: 2 }]);
+      if (entry === "capability") {
+        const built = await capabilities.applyBuildBatch(inputs as MinecraftBuildBatchRequest);
+        assert.equal(built.status, "completed", built.summary);
+        assert.equal(built.requestedSteps, 2);
+        assert.equal(built.completedCount, 2);
+      } else {
+        const built = await build.invoke({ operationId: "sow", inputs, reservedEffects: effects! });
+        assert.equal(built.receipt.status, "completed", built.receipt.summary);
+        const output = built.output as Record<string, unknown>;
+        assert.equal(output.requestedSteps, 2);
+        assert.equal(output.completedCount, 2);
+      }
+      assert.deepEqual(sowed, supports);
+      assert.deepEqual(crops.map((position) => bot.getBlock(position)?.props.age), [0, 0]);
+    });
+  }
+});
+
+test("build.apply_batch bounds and validates expanded targets before dispatch", async (t) => {
+  const position = { x: 64, y: 64, z: -229 };
+  const second = { x: 65, y: 64, z: -229 };
+  const sixteen = Array.from({ length: 16 }, (_, index) => ({ ...position, x: 64 + index }));
+  const mine = { kind: "mine", position };
+  const build = createCapabilityTemplates({}).find(
+    ({ bindingKey }) => bindingKey === "minecraft-mineflayer/base/build_apply_batch"
+  )!;
+  assert.deepEqual(build.declareEffects?.({ steps: [{ kind: "mine", positions: sixteen }] }), [
+    { effectKey: "block:edit", amount: 16 },
+  ]);
+  const adapter = createActionAdapter(createActionTransport());
+  const deps = { body: { ...adapter, captureSnapshot: () => assert.fail("invalid batch was dispatched") } };
+  const cases = [
+    ["non-object step", [null]],
+    ["both forms", [{ ...mine, positions: [second] }]],
+    ["neither form", [{ kind: "mine" }]],
+    ["empty positions", [{ kind: "mine", positions: [] }]],
+    ["oversized positions", [{ kind: "mine", positions: [...sixteen, second] }]],
+    ["fractional coordinate", [{ kind: "mine", positions: [{ ...position, y: 1.5 }] }]],
+    ["too many expanded steps", [mine, { kind: "mine", positions: sixteen }]],
+    ["specific support on a multi-cell place", [{
+      kind: "place", item: "stone", positions: [position, second], support: { ...position, y: 63 },
+    }]],
+  ] as const;
+  for (const [label, steps] of cases) {
+    await t.test(label, async () => {
+      const inputs = { steps };
+      assert.equal(build.validateInputs?.(inputs).ok, false);
+      assert.deepEqual(build.declareEffects?.(inputs), []);
+      const result = await applyBuildBatch(deps, inputs as unknown as MinecraftBuildBatchRequest);
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "invalid_input", result.summary);
+      assert.deepEqual(result.stepOutcomes, []);
+    });
+  }
+});
+
+test("multi-cell place resolves an attachment for each target in caller order", async (t) => {
+  const positions = [{ x: 2, y: 64, z: 1 }, { x: 1, y: 64, z: 0 }];
+  for (const face of ["up", undefined] as const) {
+    await t.test(face ?? "automatic face", async (t) => {
+      const transport = createActionTransport({
+        blocks: positions.flatMap((position) => [
+          block("air", position), block("stone", { ...position, y: 63 }),
+        ]),
+        items: [{ name: "oak_planks", slot: 36, count: 2 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const result = await applyBuildBatch({ body: adapter }, {
+        steps: [{ kind: "place", item: "oak_planks", positions, face }],
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.stepOutcomes.map((step) => step.position), positions);
+      assert.deepEqual(positions.map((position) => bot.getBlock(position)?.name), ["oak_planks", "oak_planks"]);
     });
   }
 });

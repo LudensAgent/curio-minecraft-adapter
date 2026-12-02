@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "block.gather",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Gather blocks of one exact name using tool (or held item; {item:\"empty\"} for bare hand), moving into reach and collecting drops. Non-matching swords cost 2 durability/block.",
+    "description": "Gather blocks of one exact name using tool (or held item; {item:\"empty\"} for bare hand), moving into reach and collecting drops. Non-matching swords cost 2 durability/block. Set matureOnly to skip immature crops. vacatedSupportCells reports bare farmland or soul sand coordinates after harvest.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.gather.input",
       "version": "1"

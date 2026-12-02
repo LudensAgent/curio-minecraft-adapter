@@ -24,6 +24,10 @@
         "maximum": 16,
         "description": "search radius for already-loaded matching blocks (default 10)"
       },
+      "matureOnly": {
+        "type": "boolean",
+        "description": "When true, skip immature crops: wheat/carrots/potatoes age 7, beetroots/nether_wart/sweet_berry_bush age 3, pitcher_crop age 4, cocoa age 2. Skips torchflower_crop, which matures into torchflower."
+      },
       "tool": {
         "type": "object",
         "fields": {
@@ -58,6 +62,7 @@
     "optional": [
       "count",
       "maxRadius",
+      "matureOnly",
       "tool",
       "collectDrops",
       "stopOnHostileDistance"

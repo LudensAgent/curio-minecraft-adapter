@@ -3112,6 +3112,8 @@ const GATHER_HARVESTABLE_CROPS: ReadonlySet<string> = new Set([
   "nether_wart",
   "sweet_berry_bush",
   "cocoa",
+  "pitcher_crop",
+  "torchflower",
   "sugar_cane",
   "bamboo",
   "cactus",
@@ -3131,6 +3133,24 @@ function naturalRockGatherHint(bareBlock: string): string {
   return "";
 }
 
+const MATURE_CROP_AGE = new Map([
+  ["wheat", 7],
+  ["carrots", 7],
+  ["potatoes", 7],
+  ["beetroots", 3],
+  ["nether_wart", 3],
+  ["sweet_berry_bush", 3],
+  ["cocoa", 2],
+  ["pitcher_crop", 4],
+]);
+
+function cropAge(fact: MinecraftBlockReadFact): number {
+  const age = fact.properties?.age;
+  return typeof age === "number" || (typeof age === "string" && age.trim() !== "")
+    ? Number(age)
+    : NaN;
+}
+
 export async function gather(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftGatherRequest
@@ -3142,6 +3162,8 @@ export async function gather(
   const actions: ReturnType<typeof actionRef>[] = [];
   const diagnostics: string[] = [];
   const minedCells: MinecraftBlockPosition[] = [];
+  const vacatedSupportCells: MinecraftBlockPosition[] = [];
+  const vacatedSupportKeys = new Set<string>();
   const heldItemsUsed = new Set<string>();
   const unmatchedToolsUsed = new Set<string>();
   let required: ReturnType<typeof toolRequirementFor> = null;
@@ -3205,6 +3227,13 @@ export async function gather(
       diagnostics.push(`${failedDropPickups} observed drop(s) could not be reached for pickup (${lastPickupStopReason})`);
       summary += `; ${failedDropPickups} nearby drop(s) not collected (${lastPickupStopReason})`;
     }
+    if (vacatedSupportCells.length > 0) {
+      summary += `; vacated support: ${vacatedSupportCells.slice(0, 6)
+        .map(({ x, y, z }) => `(${x},${y},${z})`).join(", ")}`;
+      if (vacatedSupportCells.length > 6) {
+        summary += ` (+${vacatedSupportCells.length - 6} more)`;
+      }
+    }
     return Object.freeze({
       ...capabilityResultBase(context, {
         status,
@@ -3219,6 +3248,7 @@ export async function gather(
       requestedCount: fields.requestedCount,
       minedCount: minedCells.length,
       minedCells: Object.freeze([...minedCells]),
+      vacatedSupportCells: Object.freeze(vacatedSupportCells),
       collectedItems,
     });
   }
@@ -3232,6 +3262,9 @@ export async function gather(
     const toolClass = required?.toolClass;
     const reportClassMismatch = toolClass === "axe" || toolClass === "shovel" || toolClass === "hoe";
     const maxRadius = boundedInteger(request.maxRadius, "maxRadius", 1, 16, 10);
+    const maxAge = request.matureOnly === true ? MATURE_CROP_AGE.get(bareBlock) : undefined;
+    // A fully grown torchflower is a different block without an age property.
+    const skipTorchflowerCrop = request.matureOnly === true && bareBlock === "torchflower_crop";
     const collectDrops = request.collectDrops !== false;
     if (!authorizationChecked(request.authorization)) {
       return finish(
@@ -3380,7 +3413,7 @@ export async function gather(
         z: Math.floor(feet.z),
       };
       const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
-      const candidates = findCandidates(center)
+      const observedCandidates = skipTorchflowerCrop ? [] : findCandidates(center)
         .filter((pos) => {
           const key = cellKeyOf(pos);
           if (skipped.has(key)) return false;
@@ -3392,7 +3425,21 @@ export async function gather(
             return false;
           }
           return true;
-        })
+        });
+      const matureCandidates: MinecraftBlockPosition[] = [];
+      let immatureCount = 0;
+      if (maxAge !== undefined) {
+        for (let i = 0; i < observedCandidates.length; i += MAX_BLOCK_READS) {
+          const { facts } = deps.body.readBlocks(observedCandidates.slice(i, i + MAX_BLOCK_READS));
+          for (const fact of facts) {
+            if (fact.status !== "observed" || fact.block !== block) continue;
+            const age = cropAge(fact);
+            if (age === maxAge) matureCandidates.push(fact.position);
+            else if (age < maxAge) immatureCount += 1;
+          }
+        }
+      }
+      const candidates = (maxAge === undefined ? observedCandidates : matureCandidates)
         .sort((left, right) => {
           const leftCenter = { x: left.x + 0.5, y: left.y + 0.5, z: left.z + 0.5 };
           const rightCenter = { x: right.x + 0.5, y: right.y + 0.5, z: right.z + 0.5 };
@@ -3481,16 +3528,15 @@ export async function gather(
           block === "short_grass"
             ? '; note: in Minecraft Java 1.20.1 this block is named "grass", not "short_grass"'
             : "";
-        return finish(
-          status,
-          lastBlockerReason ?? "no_observed_target",
-          minedCells.length > 0
-            ? `no more reachable ${block} in direct line of sight within ${maxRadius} blocks`
-            : lastBlockerMessage ??
-                `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${versionNameHint})${spatialHint}`,
-          { block, requestedCount: count },
-          lastSnap
-        );
+        const blocker = minedCells.length > 0
+          ? `no more reachable ${block} in direct line of sight within ${maxRadius} blocks`
+          : lastBlockerMessage ??
+              `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${versionNameHint})${spatialHint}`;
+        const maturityHint = immatureCount > 0
+          ? `; ${immatureCount} immature ${block} block(s) observed within radius were skipped by matureOnly=true`
+          : skipTorchflowerCrop ? "; matureOnly=true skips torchflower_crop, which matures into torchflower" : "";
+        return finish(status, lastBlockerReason ?? "no_observed_target",
+          blocker + maturityHint, { block, requestedCount: count }, lastSnap);
       }
 
       const target = candidates[0]!;
@@ -3561,9 +3607,10 @@ export async function gather(
         }
       }
 
-      // Verify block is still the requested block before mining.
+      // Recheck identity and any requested maturity constraint after approaching.
       const preFact = deps.body.readBlocks([target]).facts[0];
-      if (preFact === undefined || preFact.status !== "observed" || preFact.block !== block) {
+      if (preFact?.status !== "observed" || preFact.block !== block ||
+          (maxAge !== undefined && cropAge(preFact) !== maxAge)) {
         skipped.add(cellKeyOf(target));
         continue;
       }
@@ -3623,6 +3670,22 @@ export async function gather(
 
       minedCells.push(target);
       skipped.add(cellKeyOf(target));
+      if (capabilityScopeCurrent(context)) {
+        const support = { x: target.x, y: target.y - 1, z: target.z };
+        const [vacated, below] = deps.body.readBlocks([target, support]).facts;
+        if (
+          vacated?.status === "observed" &&
+          (AIR_BLOCKS.has(vacated.block ?? "") || vacated.block === "empty") &&
+          below?.status === "observed" &&
+          (below.block === "farmland" || below.block === "soul_sand")
+        ) {
+          const supportKey = cellKeyOf(support);
+          if (!vacatedSupportKeys.has(supportKey)) {
+            vacatedSupportKeys.add(supportKey);
+            vacatedSupportCells.push(support);
+          }
+        }
+      }
       if (deps.spatial !== undefined) {
         try {
           const sampled = deps.body.captureSnapshot({ sampleCells: [target] });
@@ -3768,6 +3831,27 @@ function observedBatchHand(snapshot: MinecraftObservationSnapshot) {
   return { stack, hotbarSlot };
 }
 
+/** Read either target form using the coordinate reader for the caller's boundary. */
+export function readBuildBatchStepPositions(
+  step: Readonly<Record<string, unknown>>,
+  field: string,
+  readPosition: (value: unknown, field: string) => MinecraftBlockPosition,
+  fail: (field: string, message: string) => never
+): readonly MinecraftBlockPosition[] {
+  const { position, positions } = step;
+  if ((position === undefined) === (positions === undefined)) {
+    fail(field, "must specify exactly one of position or positions");
+  }
+  if (positions === undefined) return [readPosition(position, `${field}.position`)];
+  if (!Array.isArray(positions) || positions.length < 1 || positions.length > 16) {
+    fail(`${field}.positions`, "must be an array of 1 to 16 block positions");
+  }
+  if (step.kind === "place" && positions.length > 1 && step.support !== undefined) {
+    fail(`${field}.support`, "is specific to a single-cell place step");
+  }
+  return Array.from(positions, (value, index) => readPosition(value, `${field}.positions[${index}]`));
+}
+
 export async function applyBuildBatch(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftBuildBatchRequest
@@ -3834,13 +3918,21 @@ export async function applyBuildBatch(
     };
 
     // Validate all steps before dispatching any side effect.
+    const expandedSteps = Array.from(request.steps, (raw: unknown, i) => {
+      const field = `steps[${i}]`;
+      if (!isRecord(raw)) throw new Error(`${field} must be an object`);
+      const positions = readBuildBatchStepPositions(raw, field, readPos, (field, message) => {
+        throw new Error(`${field} ${message}`);
+      });
+      return positions.map((position) => ({ raw, i, position }));
+    }).flat();
+    if (expandedSteps.length > 16) {
+      throw new Error("steps must expand to at most 16 caller-selected edits");
+    }
+    requestedSteps = expandedSteps.length;
+
     const validatedSteps: MinecraftBuildBatchStep[] = [];
-    for (let i = 0; i < request.steps.length; i += 1) {
-      const raw = request.steps[i] as Record<string, unknown> | undefined;
-      if (raw === undefined || raw === null || typeof raw !== "object") {
-        throw new Error(`steps[${i}] must be an object`);
-      }
-      const position = readPos(raw.position, `steps[${i}].position`);
+    for (const { raw, i, position } of expandedSteps) {
       const kind = raw.kind;
       if ((kind === "place" || kind === "use_item") && raw.tool !== undefined) {
         throw new Error(

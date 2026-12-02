@@ -10,6 +10,7 @@
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type { MinecraftBlockFace } from "../actions/types.ts";
+import { readBuildBatchStepPositions } from "../capabilities/editing.ts";
 import {
   formatInspectBoxSwapHint,
   MAX_INSPECT_BOX_CELLS,
@@ -1419,7 +1420,7 @@ function readBuildApplyBatchInput(
     ["steps"]
   );
   const rawSteps = readArray(raw.steps, "inputs.steps", 1, 16);
-  const steps: MinecraftBuildBatchStep[] = rawSteps.map((entry, idx) => {
+  const expandedSteps = Array.from(rawSteps, (entry, idx) => {
     const field = `inputs.steps[${idx}]`;
     const obj = readObject(
       entry,
@@ -1427,6 +1428,7 @@ function readBuildApplyBatchInput(
       [
         "kind",
         "position",
+        "positions",
         "item",
         "inventorySlot",
         "support",
@@ -1436,9 +1438,15 @@ function readBuildApplyBatchInput(
         "expectedBlock",
         "tool",
       ],
-      ["kind", "position"]
+      ["kind"]
     );
-    const position = readPosition(obj.position, `${field}.position`);
+    return readBuildBatchStepPositions(obj, field, readPosition, inputFail)
+      .map((position) => ({ field, obj, position }));
+  }).flat();
+  if (expandedSteps.length > 16) {
+    inputFail("inputs.steps", "must expand to at most 16 caller-selected edits");
+  }
+  const steps = expandedSteps.map(({ field, obj, position }): MinecraftBuildBatchStep => {
     const kind = obj.kind;
     if (kind === "place") {
       if (obj.tool !== undefined) {
@@ -1729,6 +1737,7 @@ interface GatherInput {
   readonly block: string;
   readonly count?: number;
   readonly maxRadius?: number;
+  readonly matureOnly?: boolean;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   readonly collectDrops?: boolean;
   readonly stopOnHostileDistance?: number;
@@ -1740,10 +1749,11 @@ function readGatherInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["block", "count", "maxRadius", "tool", "collectDrops", "stopOnHostileDistance"],
+    ["block", "count", "maxRadius", "matureOnly", "tool", "collectDrops", "stopOnHostileDistance"],
     ["block"]
   );
   const tool = readOptionalMiningTool(raw.tool);
+  const matureOnly = readOptionalBoolean(raw.matureOnly, "inputs.matureOnly");
   const collectDrops = readOptionalBoolean(
     raw.collectDrops,
     "inputs.collectDrops"
@@ -1756,6 +1766,7 @@ function readGatherInput(
     ...(raw.maxRadius === undefined
       ? {}
       : { maxRadius: readInteger(raw.maxRadius, "inputs.maxRadius", 1, 16) }),
+    ...(matureOnly === undefined ? {} : { matureOnly }),
     ...(tool === undefined ? {} : { tool }),
     ...(collectDrops === undefined ? {} : { collectDrops }),
     ...(raw.stopOnHostileDistance === undefined
@@ -2957,6 +2968,7 @@ export function createCapabilityTemplates(
         block: "exact Minecraft block name (e.g. oak_log, birch_log, stone, iron_ore)",
         count: "1–16 blocks (default 1)",
         maxRadius: "1–16 blocks (default 10)",
+        matureOnly: "optional boolean to skip immature age-staged crops",
         tool: 'optional { item, inventorySlot? } for an exact inventory item (slot 0–45), or { item: "empty", inventorySlot? } to dig bare-handed (empty hotbar slot 36–44 if supplied for the first dig); omission keeps self.held_item',
         collectDrops: "boolean (default true)",
         stopOnHostileDistance: "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
@@ -2969,6 +2981,7 @@ export function createCapabilityTemplates(
       ],
       evidence: [
         "per-block B05 mine_cell receipts and measured inventory deltas",
+        "vacatedSupportCells lists observed farmland or soul sand below freshly mined cells with an empty cell above",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readGatherInput,
@@ -2981,6 +2994,7 @@ export function createCapabilityTemplates(
           block: input.block,
           count,
           ...(input.maxRadius === undefined ? {} : { maxRadius: input.maxRadius }),
+          ...(input.matureOnly === undefined ? {} : { matureOnly: input.matureOnly }),
           ...(input.tool === undefined ? {} : { tool: input.tool }),
           ...(input.collectDrops === undefined
             ? {}
@@ -2997,6 +3011,7 @@ export function createCapabilityTemplates(
             block: result.block,
             requestedCount: result.requestedCount,
             minedCount: result.minedCount,
+            vacatedSupportCells: result.vacatedSupportCells.map(({ x, y, z }) => ({ x, y, z })),
             collected: Object.entries(result.collectedItems).map(
               ([item, count]) => ({ item, count })
             ),
@@ -3755,18 +3770,18 @@ export function createCapabilityTemplates(
       noun: "build batch",
       seam: "capabilities",
       preconditions: [
-        "1 to 16 explicit steps (place, mine, or use_item) are supplied in order by the caller",
+        "the caller supplies 1 to 16 explicit cell edits in order after expanding any positions arrays",
         "all target cells are expected to be within reach from the current standing position; never auto-navigates, gathers, or substitutes materials",
         "stops immediately on the first blocker, out-of-reach cell, missing item/tool, timeout, or cancellation",
       ],
       inputConstraints: {
-        steps: "1–16 ordered edits: { kind: place|mine|use_item, position: {x,y,z}, item?, inventorySlot?, support?, face?, expectedPlacedBlock?, sneak?, expectedBlock?, tool? } (pass tool:{item,inventorySlot?} on mine rather than top-level item/inventorySlot; omit support/face on place to auto-select any visible adjacent solid face; set sneak:true on place to ledge-bridge onto the side face of the block beneath your feet; omit expectedBlock on mine/use_item unless strict block-type guarding is required)",
+        steps: "1–16 ordered cell edits after expansion. Each step has kind place|mine|use_item and exactly one of position: {x,y,z} or positions: [{x,y,z}, ...]. Omit support on multi-cell place steps. Specify face to derive a support for each cell or omit face for automatic attachment. Pass tool:{item,inventorySlot?} on mine. Set sneak:true on place to ledge-bridge. Use expectedBlock on mine/use_item for strict block-type guarding.",
         maxDurationMs: "optional integer 500–60000 ms (default 20000)",
       },
       effects: [
         {
           effectKey: "block:edit",
-          description: "up to steps.length explicit cell edits executed in order",
+          description: "one block:edit declared per expanded cell edit",
         },
       ],
       evidence: [

@@ -9,6 +9,7 @@
       "steps": {
         "type": "array",
         "maxItems": 16,
+        "description": "Ordered steps must expand to 1 to 16 total cell edits.",
         "items": {
           "type": "object",
           "fields": {
@@ -22,6 +23,7 @@
             },
             "position": {
               "type": "object",
+              "description": "One exact target. Specify either position or positions.",
               "fields": {
                 "x": {
                   "type": "number",
@@ -39,6 +41,19 @@
                   "description": "integer block cell"
                 }
               }
+            },
+            "positions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "fields": {
+                  "x": { "type": "number", "integer": true },
+                  "y": { "type": "number", "integer": true },
+                  "z": { "type": "number", "integer": true }
+                }
+              },
+              "maxItems": 16,
+              "description": "1 to 16 exact targets expanded in order. Specify either position or positions. Omit support for a multi-cell place step."
             },
             "item": {
               "type": "string"
@@ -108,6 +123,8 @@
             }
           },
           "optional": [
+            "position",
+            "positions",
             "item",
             "inventorySlot",
             "support",

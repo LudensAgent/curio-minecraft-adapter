@@ -608,6 +608,8 @@ export interface MinecraftGatherRequest {
   readonly count?: number;
   /** Horizontal/3D search radius of already-loaded blocks around the player (1-16, default 10). */
   readonly maxRadius?: number;
+  /** Only target mature instances of age-staged crops. */
+  readonly matureOnly?: boolean;
   /** Exact tool to equip before mining; never auto-chosen or substituted. */
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   /** Whether to perform bounded pickup of drops near each mined block (default true). */
@@ -627,6 +629,8 @@ export interface MinecraftGatherResult extends MinecraftCapabilityResultBase {
   readonly requestedCount: number;
   readonly minedCount: number;
   readonly minedCells: readonly MinecraftBlockPosition[];
+  /** Farmland or soul sand observed below mined cells with an empty crop cell above. */
+  readonly vacatedSupportCells: readonly MinecraftBlockPosition[];
   readonly collectedItems: Readonly<Record<string, number>>;
 }
 
@@ -1006,10 +1010,9 @@ export interface MinecraftEngageEntityResult extends MinecraftCapabilityResultBa
 
 /* --------------------------------------------------------------- build batch */
 
-export type MinecraftBuildBatchStep =
+type MinecraftBuildBatchEdit =
   | {
       readonly kind: "place";
-      readonly position: MinecraftBlockPosition;
       readonly item: string;
       readonly inventorySlot?: number;
       readonly support?: MinecraftBlockPosition;
@@ -1019,7 +1022,6 @@ export type MinecraftBuildBatchStep =
     }
   | {
       readonly kind: "mine";
-      readonly position: MinecraftBlockPosition;
       readonly expectedBlock?: string;
       readonly tool?: {
         readonly item: string;
@@ -1028,16 +1030,24 @@ export type MinecraftBuildBatchStep =
     }
   | {
       readonly kind: "use_item";
-      readonly position: MinecraftBlockPosition;
       readonly item: string;
       readonly inventorySlot?: number;
       readonly expectedBlock?: string;
       readonly face?: "up" | "down" | "north" | "south" | "east" | "west";
     };
 
+export type MinecraftBuildBatchStep = MinecraftBuildBatchEdit & {
+  readonly position: MinecraftBlockPosition;
+};
+
+export type MinecraftBuildBatchStepInput = MinecraftBuildBatchEdit & (
+  | { readonly position: MinecraftBlockPosition; readonly positions?: never }
+  | { readonly position?: never; readonly positions: readonly MinecraftBlockPosition[] }
+);
+
 export interface MinecraftBuildBatchRequest {
-  /** Ordered caller-selected edits (1..16). Executed strictly in order with no auto-navigation or item substitution. */
-  readonly steps: readonly MinecraftBuildBatchStep[];
+  /** Caller-selected steps that expand to 1..16 edits, executed in order with no auto-navigation or item substitution. */
+  readonly steps: readonly MinecraftBuildBatchStepInput[];
   readonly maxDurationMs?: number;
   readonly signal?: AbortSignal;
 }

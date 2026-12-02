@@ -1085,7 +1085,7 @@
         {
           "path": "skills/base/gather.skill.json",
           "skillId": "block.gather",
-          "version": "1.0.2",
+          "version": "1.0.3",
           "bindingKey": "minecraft-mineflayer/base/gather",
           "implementationId": "minecraft.base.gather",
           "implementationVersion": "1.0.0"
@@ -1125,7 +1125,7 @@
         {
           "path": "skills/base/build-apply-batch.skill.json",
           "skillId": "build.apply_batch",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/build_apply_batch",
           "implementationId": "minecraft.base.build_apply_batch",
           "implementationVersion": "1.0.0"
@@ -1549,8 +1549,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json",
-        "sha256": "sha256:0287bb495078bfe992796498961a6bc36fe00b41e07564b778053e257559f503",
-        "bytes": 3369
+        "sha256": "sha256:f440c26d73b5e3e9623fe91b999358b14c2b44fa8a3bdf33ff30cba2be027145",
+        "bytes": 4149
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json",
@@ -1699,13 +1699,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/gather.input.contract.json",
-        "sha256": "sha256:983743377b11e60c338ba679b541ca3595753dd47ebda1857831267c2ab797d2",
-        "bytes": 2084
+        "sha256": "sha256:6ff5b18df1cfb63828616e138a515912307150ac078314ee20a3924a9e748eab",
+        "bytes": 2384
       },
       {
         "path": "contracts/minecraft-java-1.20.1/gather.output.contract.json",
-        "sha256": "sha256:2dadd3afaad868e7f7e02e42d7ae92600c2659ba28d352f46a436b9749153b70",
-        "bytes": 1339
+        "sha256": "sha256:f92512a761c18fa7aa7f82bbb1ae95093618102bec00023005d43b69784b3e28",
+        "bytes": 1792
       },
       {
         "path": "contracts/minecraft-java-1.20.1/glide.input.contract.json",
@@ -2219,8 +2219,8 @@
       },
       {
         "path": "skills/base/build-apply-batch.skill.json",
-        "sha256": "sha256:e368fabb950a007a1b4bb21fd409bd6c4c2ff6f6e8fb907ca4c6509e2a94b542",
-        "bytes": 1497
+        "sha256": "sha256:6349556834a61afe8483a39aa63fa693351ff8004d2bbfc6886a44672cddee69",
+        "bytes": 1453
       },
       {
         "path": "skills/base/chat-send.skill.json",
@@ -2294,8 +2294,8 @@
       },
       {
         "path": "skills/base/gather.skill.json",
-        "sha256": "sha256:282d72ab5b20070a66f5c80abb5290a44a528bdf6e7d8e4c1fd6c518a49e5496",
-        "bytes": 1060
+        "sha256": "sha256:8fd6378e30416e8b0b893233d1052a7ac402109f5e4005289bb91f1833a2397f",
+        "bytes": 1181
       },
       {
         "path": "skills/base/glide.skill.json",
