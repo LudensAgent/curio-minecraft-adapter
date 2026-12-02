@@ -128,17 +128,23 @@ function bucketCoordinates({ x, y, z }: MinecraftBlockPosition) {
   return { bx: Math.floor(x / BUCKET_SIZE), by: Math.floor(y / BUCKET_SIZE), bz: Math.floor(z / BUCKET_SIZE) };
 }
 
+function* neighboringBuckets<T>(
+  index: ReadonlyMap<string, T>,
+  { bx, by, bz }: ReturnType<typeof bucketCoordinates>,
+  radius = 1
+): IterableIterator<T> {
+  for (let dx = -radius; dx <= radius; dx += 1) {
+    for (let dy = -radius; dy <= radius; dy += 1) {
+      for (let dz = -radius; dz <= radius; dz += 1) {
+        const neighbor = index.get(`${bx + dx},${by + dy},${bz + dz}`);
+        if (neighbor !== undefined) yield neighbor;
+      }
+    }
+  }
+}
+
 function stanceDistance(a: MinecraftBlockPosition, b: MinecraftBlockPosition): number {
   return Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
-}
-
-function canStepToStance(from: IndexedBucket, to: MinecraftBlockPosition): boolean {
-  return stanceDistance(from.minFact.position, to) <= MAX_SHAFT_STEP_DISTANCE ||
-    stanceDistance(from.maxFact.position, to) <= MAX_SHAFT_STEP_DISTANCE;
-}
-
-function stepWithinShaft(a: IndexedBucket, b: IndexedBucket): boolean {
-  return canStepToStance(a, b.minFact.position) || canStepToStance(a, b.maxFact.position);
 }
 
 function isFoliageOrCanopySupport(block: string): boolean {
@@ -289,16 +295,7 @@ function indexShaftBuckets(
     return mouth;
   };
 
-  function* nearbyBuckets({ bx, by, bz }: ReturnType<typeof bucketCoordinates>) {
-    for (let dx = -1; dx <= 1; dx += 1) {
-      for (let dy = -1; dy <= 1; dy += 1) {
-        for (let dz = -1; dz <= 1; dz += 1) {
-          const neighbor = byBucket.get(`${bx + dx},${by + dy},${bz + dz}`);
-          if (neighbor !== undefined) yield neighbor;
-        }
-      }
-    }
-  }
+  const nearbyBuckets = (coords: ReturnType<typeof bucketCoordinates>) => neighboringBuckets(byBucket, coords);
   const blocksBody = ({ status, block }: ReturnType<BlockReadSeam>["facts"][number]) =>
     status === "observed" && block !== null && (FLUID_BLOCKS.has(block) || !BODY_PASSABLE.has(block));
   const isSameColumnShaftChute = ({ x, y, z }: MinecraftBlockPosition): boolean =>
@@ -312,6 +309,8 @@ function indexShaftBuckets(
       (FLUID_BLOCKS.has(floor.block) || (AIR_BLOCKS.has(floor.block) && !isSameColumnShaftChute(pos)));
   };
   const connectsStances = (a: MinecraftBlockPosition, b: MinecraftBlockPosition): boolean => {
+    // A sparsely sampled staircase can retain a single stance per vertical bucket.
+    if (Math.abs(a.y - b.y) > BUCKET_SIZE) return false;
     const distance = stanceDistance(a, b);
     if (distance > MAX_SHAFT_STEP_DISTANCE) return false;
     if (read === undefined) return true;
@@ -352,9 +351,9 @@ function indexShaftBuckets(
   };
   const connectsToStance = (from: IndexedBucket, to: MinecraftBlockPosition): boolean =>
     connectsStances(from.minFact.position, to) || connectsStances(from.maxFact.position, to);
+  // The closest boundary stances can be one step apart even when bucket minima differ by four blocks.
   const connectsBuckets = (a: IndexedBucket, b: IndexedBucket): boolean =>
-    read === undefined ? stepWithinShaft(a, b)
-      : connectsToStance(a, b.minFact.position) || connectsToStance(a, b.maxFact.position);
+    connectsToStance(a, b.minFact.position) || connectsToStance(a, b.maxFact.position);
 
   const walkShaft = (seeds: readonly IndexedBucket[], followCollar = false) => {
     const queue = [...seeds];
@@ -413,7 +412,8 @@ function indexShaftBuckets(
       if (aboveGroundMouth(mouth.fact)) return [];
       const alternate = followCollar ? readMouth(bucket)?.alternate : undefined;
       return alternate !== undefined && alternate !== mouth.fact && !aboveGroundMouth(alternate) &&
-        (mouth.from === null || connectsToStance(mouth.from, alternate.position))
+        (mouth.from === null || connectsToStance(mouth.from, alternate.position) ||
+          (alternate.position.y > mouth.fact.position.y && connectsStances(mouth.fact.position, alternate.position)))
         ? [mouth, { fact: alternate, from: mouth.from, hops: mouth.hops }]
         : [mouth];
     });
@@ -425,7 +425,8 @@ function indexShaftBuckets(
 /**
  * Resolves the nearest connected surface-level visited shaft mouth for deep
  * underground footprints (`y <= ref.y - 16`) in `O(B)` across 4x4x4 footprint
- * buckets. Adjacent buckets require a stance step of at most 7.0m in 3D.
+ * buckets. Adjacent buckets require a stance step of at most 7.0m in 3D
+ * and an observed vertical difference of at most one bucket (four blocks).
  * Surface evidence and neighboring elevations distinguish buried steps from
  * ground collars and isolated upper visits.
  */
@@ -1127,6 +1128,132 @@ function checkAdjacentUnknown(
     }
   }
   return results;
+}
+
+interface VisitedDeck {
+  readonly nearest: MinecraftFootprintFact;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly bucketCount: number;
+  readonly spanX: number;
+  readonly spanZ: number;
+  readonly access?: MinecraftBlockPosition;
+}
+
+const MAX_DECK_MERGE_STEP_Y = 3;
+const MIN_DECK_ELEVATION_SEPARATION = 8;
+
+/** Summarizes nearby visited elevation bands from measured stances. */
+export function summarizeVisitedDecks(
+  footprints: readonly MinecraftFootprintFact[],
+  options: {
+    readonly dimension: string;
+    readonly center?: MinecraftBlockPosition;
+    readonly readBlocks?: BlockReadSeam;
+  }
+): readonly VisitedDeck[] {
+  const visited = footprints.filter(({ dimension }) => dimension === options.dimension);
+  const latest = options.center === undefined
+    ? visited.reduce<MinecraftFootprintFact | undefined>((recent, fact) =>
+        recent === undefined || compareRecentVisits(fact, recent) < 0 ? fact : recent, undefined)
+    : undefined;
+  const center = options.center ?? latest?.position;
+  if (center === undefined) return [];
+
+  const local = visited.filter(({ position: { x, z } }) => Math.hypot(x - center.x, z - center.z) <= 160);
+  const states = classifySurfaceStates(
+    local.map(({ position }) => position),
+    options.readBlocks === undefined ? undefined : cachedBlockReads(options.readBlocks),
+  );
+  type DeckBucket = ReturnType<typeof bucketCoordinates> & { facts: MinecraftFootprintFact[] };
+  const buckets = new Map<string, DeckBucket>();
+  for (const [index, fact] of local.entries()) {
+    if (states[index] === "blocked" || states[index] === "flooded") continue;
+    const coords = bucketCoordinates(fact.position);
+    const key = `${coords.bx},${coords.by},${coords.bz}`;
+    const bucket = buckets.get(key);
+    if (bucket === undefined) buckets.set(key, { ...coords, facts: [fact] });
+    else bucket.facts.push(fact);
+  }
+
+  const grouped = new Set<DeckBucket>();
+  const components = [...buckets.values()].flatMap((seed) => {
+    if (grouped.has(seed)) return [];
+    const queue = [seed];
+    grouped.add(seed);
+    for (let head = 0; head < queue.length; head += 1) {
+      const bucket = queue[head]!;
+      for (const neighbor of neighboringBuckets(buckets, bucket)) {
+        if (grouped.has(neighbor) || !bucket.facts.some(({ position: a }) =>
+          neighbor.facts.some(({ position: b }) => Math.abs(a.y - b.y) <= MAX_DECK_MERGE_STEP_Y))) continue;
+        grouped.add(neighbor);
+        queue.push(neighbor);
+      }
+    }
+    if (queue.length < 4) return [];
+    const facts = queue.flatMap((bucket) => bucket.facts)
+      .sort((a, b) => stanceDistance(a.position, center) - stanceDistance(b.position, center) || compareRecentVisits(a, b));
+    const nearest = facts[0]!;
+    const ys = facts.map(({ position }) => position.y);
+    const xs = facts.map(({ position }) => position.x);
+    const zs = facts.map(({ position }) => position.z);
+    return [{
+      buckets: queue,
+      facts,
+      elevation: ys.reduce((sum, y) => sum + y, 0) / ys.length,
+      summary: {
+        nearest,
+        minY: Math.min(...ys),
+        maxY: Math.max(...ys),
+        bucketCount: queue.length,
+        spanX: Math.max(...xs) - Math.min(...xs),
+        spanZ: Math.max(...zs) - Math.min(...zs),
+      },
+    }];
+  });
+  if (components.length < 2) return [];
+  const elevations = components.map(({ elevation }) => elevation);
+  const lowest = Math.min(...elevations);
+  const highest = Math.max(...elevations);
+  if (highest - lowest < MIN_DECK_ELEVATION_SEPARATION) return [];
+  components.sort((a, b) =>
+    stanceDistance(a.summary.nearest.position, center) - stanceDistance(b.summary.nearest.position, center) ||
+    compareRecentVisits(a.summary.nearest, b.summary.nearest));
+  const decks: typeof components = [];
+  for (const deck of components) {
+    if (Math.max(deck.elevation - lowest, highest - deck.elevation) < MIN_DECK_ELEVATION_SEPARATION ||
+      decks.some((other) => Math.abs(other.elevation - deck.elevation) < MIN_DECK_ELEVATION_SEPARATION)) continue;
+    decks.push(deck);
+    if (decks.length === 3) break;
+  }
+
+  const deckBuckets = new Map(decks.flatMap((deck) => deck.buckets.map((bucket) => [
+    `${bucket.bx},${bucket.by},${bucket.bz}`, { deck, bucket },
+  ] as const)));
+  return decks.map((deck) => {
+    let access: MinecraftBlockPosition | undefined;
+    let bestGap = Infinity;
+    for (const { position } of deck.facts) {
+      for (const { deck: other, bucket } of neighboringBuckets(deckBuckets, bucketCoordinates(position), 2)) {
+        if (other === deck) continue;
+        for (const { position: peer } of bucket.facts) {
+          const dy = Math.abs(position.y - peer.y);
+          const horizontal = Math.hypot(position.x - peer.x, position.z - peer.z);
+          const gap = Math.hypot(horizontal, dy);
+          if (dy <= 6 && horizontal <= 6 && gap < bestGap) {
+            access = position;
+            bestGap = gap;
+          }
+        }
+      }
+    }
+    if (access === undefined && deck.summary.minY < deck.summary.maxY) {
+      const other = decks.find((candidate) => candidate !== deck)!;
+      const y = other.elevation > deck.elevation ? deck.summary.maxY : deck.summary.minY;
+      access = deck.facts.find(({ position }) => position.y === y)?.position;
+    }
+    return { ...deck.summary, ...(access === undefined ? {} : { access }) };
+  });
 }
 
 export interface DeepestFootprintMatch {

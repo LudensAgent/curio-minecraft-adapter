@@ -57,10 +57,15 @@ import { ResourcePatchIndex, type ResourceCellSyncInput } from "./resource-patch
 import {
   expandSpatialAnchorTokens,
   isContainerAnchorBlock,
+  isExplicitStructuralBulkQuery,
   isPlaceFixtureBlock,
   isResourceAnchorBlock,
+  matchesSpatialFortressQuery,
   matchesSpatialShaftQuery,
+  matchesSpatialStairLandmarkQuery,
+  matchesSpatialTopologyOrWaypointQuery,
   STATION_BLOCKS,
+  STRUCTURAL_BULK_RESOURCE_BLOCKS,
 } from "./semantics.ts";
 
 export type {
@@ -131,6 +136,7 @@ import type { MinecraftContainerFact } from "../inventory/types.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import {
   resolveConnectedShaftWaypoints,
+  summarizeVisitedDecks,
   summarizeVisitedExtent,
   type BlockReadSeam,
   type MinecraftFootprintFact,
@@ -2969,8 +2975,11 @@ export function createMinecraftSpatialMemory(
       context.signal?.throwIfAborted();
       const trimmedQuery = query.query?.trim();
       const hasQueryFilter = trimmedQuery !== undefined && trimmedQuery.length > 0;
+      const recallsWaypoints = hasQueryFilter && matchesSpatialTopologyOrWaypointQuery(trimmedQuery);
+      const recallsStairLandmarks = hasQueryFilter && matchesSpatialStairLandmarkQuery(trimmedQuery);
+      const recallsFortress = hasQueryFilter && matchesSpatialFortressQuery(trimmedQuery);
       const tokens = expandSpatialAnchorTokens(trimmedQuery);
-      if (hasQueryFilter && tokens.length === 0) {
+      if (hasQueryFilter && tokens.length === 0 && !recallsWaypoints) {
         return anchorSearchResult([], 0, []);
       }
       const dim = query.scope.spaceId;
@@ -2990,11 +2999,17 @@ export function createMinecraftSpatialMemory(
           : undefined;
       const matchesCategory = (category: SpatialAnchorFact["category"]) =>
         categoryFilter === undefined || categoryFilter === "all" || categoryFilter === category;
-      const matchesTokens = (label: string, category: string, origin: SpatialAnchorOrigin): boolean => {
+      const matchesTokens = (
+        label: string, category: SpatialAnchorFact["category"], origin: SpatialAnchorOrigin, isWaypoint = false,
+      ): boolean => {
         if (!hasQueryFilter) return true;
         const originWords = origin === "self_placed" ? "self_placed self placed" : "observed";
         const haystack = `${label} ${category} ${originWords}`.toLowerCase();
-        return tokens.some((token) => haystack.includes(token));
+        return tokens.some((token) => {
+          if (recallsFortress && token === "place") return isWaypoint;
+          if (recallsFortress && token === "container") return category === "container";
+          return haystack.includes(token);
+        });
       };
       const candidates: Array<{ readonly fact: MinecraftSpatialAnchorFact; readonly distSq: number }> = [];
       const addCandidate = (fact: MinecraftSpatialAnchorFact & { readonly coordinates: readonly [number, number, number] }): void => {
@@ -3045,7 +3060,9 @@ export function createMinecraftSpatialMemory(
           typeof place.hostData?.note === "string" && place.hostData.note.length > 0
             ? place.hostData.note
             : undefined;
-        if (!matchesTokens(note === undefined ? place.label : `${place.label} ${note}`, `${category} ${place.kind}`, origin)) continue;
+        const isWaypoint = placedByAgent && place.kind === "place" && place.hostData?.kind === "waypoint";
+        const searchLabel = `${place.label} ${place.kind}${isWaypoint ? " waypoint" : ""} ${note ?? ""}`;
+        if (!(recallsWaypoints && isWaypoint) && !matchesTokens(searchLabel, category, origin, isWaypoint)) continue;
         addCandidate({
           id: place.id,
           category,
@@ -3059,7 +3076,8 @@ export function createMinecraftSpatialMemory(
       }
       if (matchesCategory("resource")) {
         for (const resource of resourcePatches.projectDimension(dim, center)) {
-          if (!matchesTokens(resource.label, "resource", "observed")) continue;
+          const isStairLandmark = resource.label.endsWith("_stairs") || resource.label === "spawner";
+          if (!(recallsStairLandmarks && isStairLandmark) && !matchesTokens(resource.label, "resource", "observed")) continue;
           const fact = {
             id: resource.id,
             category: "resource" as const,
@@ -3082,13 +3100,16 @@ export function createMinecraftSpatialMemory(
           addCandidate(fact);
         }
       }
-      if (config.readFootprints !== undefined && matchesCategory("place") &&
-          (!hasQueryFilter || matchesSpatialShaftQuery(trimmedQuery))) {
-        const shaftProximity =
-          center === undefined
-            ? undefined
-            : { x: Math.floor(center[0]!), y: Math.floor(center[1]!), z: Math.floor(center[2]!) };
-        const extent = summarizeVisitedExtent(config.readFootprints(), {
+      const recallsShafts = !hasQueryFilter || matchesSpatialShaftQuery(trimmedQuery);
+      const recallsDecks = !hasQueryFilter || recallsWaypoints || recallsFortress;
+      const footprints = matchesCategory("place") && (recallsShafts || recallsDecks)
+        ? config.readFootprints?.()
+        : undefined;
+      const footprintCenter = center === undefined ? undefined : { x: center[0]!, y: center[1]!, z: center[2]! };
+      if (footprints !== undefined && recallsShafts) {
+        const shaftProximity = footprintCenter === undefined ? undefined
+          : { x: Math.floor(footprintCenter.x), y: Math.floor(footprintCenter.y), z: Math.floor(footprintCenter.z) };
+        const extent = summarizeVisitedExtent(footprints, {
           dimension: dim,
           ...(shaftProximity === undefined ? {} : { shaftProximity }),
           readBlocks: readFootprintBlocks(dim),
@@ -3131,6 +3152,27 @@ export function createMinecraftSpatialMemory(
           addLandmark("deepest", shaftDeepest.position, `deepest visited stance, entry @(${entry.x},${entry.y},${entry.z})`);
         }
       }
+      if (footprints !== undefined && recallsDecks) {
+        const decks = summarizeVisitedDecks(footprints, {
+          dimension: dim,
+          center: footprintCenter,
+          readBlocks: readFootprintBlocks(dim),
+        });
+        for (const [index, { nearest, minY, maxY, bucketCount, spanX, spanZ, access }] of decks.entries()) {
+          const { x, y, z } = nearest.position;
+          const band = minY === maxY ? String(minY) : `${minY}..${maxY}`;
+          const accessNote = access === undefined ? "" : `; observed access candidate @(${access.x},${access.y},${access.z})`;
+          addCandidate({
+            id: `footprint:deck:${dim}:${index}`,
+            category: "place",
+            label: "visited_deck",
+            coordinates: Object.freeze([x, y, z]),
+            observedAt: nearest.visitedAt,
+            stale: nearest.stale,
+            note: `visited elevation band y=${band}, ${bucketCount} visited buckets, span ${spanX}x${spanZ}m${accessNote}`,
+          });
+        }
+      }
       candidates.sort((left, right) => {
         if (left.distSq !== right.distSq) {
           return left.distSq - right.distSq;
@@ -3159,23 +3201,30 @@ export function createMinecraftSpatialMemory(
         group.second ??= fact;
         if ((fact.observedCount ?? 1) > (group.largest.observedCount ?? 1)) group.largest = fact;
       }
-      const first: MinecraftSpatialAnchorFact[] = [];
-      const largest: MinecraftSpatialAnchorFact[] = [];
-      const second: MinecraftSpatialAnchorFact[] = [];
-      const rest: MinecraftSpatialAnchorFact[] = [];
-      const tiers = new Map<MinecraftSpatialAnchorFact, MinecraftSpatialAnchorFact[]>();
+      const implicitMasonry = new Set([...STRUCTURAL_BULK_RESOURCE_BLOCKS].filter((label) =>
+        !isExplicitStructuralBulkQuery(trimmedQuery, label)
+      ));
+      const isImplicitMasonry = (fact: MinecraftSpatialAnchorFact) =>
+        fact.category === "resource" && implicitMasonry.has(fact.label);
+      // Each group ranks its nearest, largest, and second-nearest patches before the remainder.
+      // Implicit masonry comes after the main results and has no remainder.
+      const tiers = new Map<MinecraftSpatialAnchorFact, number>();
       for (const group of groups.values()) {
+        const masonry = isImplicitMasonry(group.nearest);
+        const first = masonry ? 4 : 0;
         tiers.set(group.nearest, first);
-        if (group.largest !== group.nearest) tiers.set(group.largest, largest);
-        if (allLabelCounts.length > 1 && group.second !== undefined && !tiers.has(group.second)) {
-          tiers.set(group.second, second);
+        if (group.largest !== group.nearest) tiers.set(group.largest, first + 1);
+        if ((masonry || allLabelCounts.length > 1) && group.second !== undefined && !tiers.has(group.second)) {
+          tiers.set(group.second, first + 2);
         }
       }
+      const ranked: MinecraftSpatialAnchorFact[][] = [[], [], [], [], [], [], []];
       for (const fact of anchors) {
-        const tier = tiers.get(fact) ?? rest;
-        tier.push(fact);
+        const tier = tiers.get(fact);
+        if (tier !== undefined) ranked[tier]!.push(fact);
+        else if (!isImplicitMasonry(fact)) ranked[3]!.push(fact);
       }
-      return anchorSearchResult([...first, ...largest, ...second, ...rest].slice(0, limit), totalMatched, labelCounts);
+      return anchorSearchResult(ranked.flat().slice(0, limit), totalMatched, labelCounts);
     },
 
     async markPlace(

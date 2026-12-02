@@ -295,7 +295,7 @@ export class ResourcePatchIndex {
       const relTag = offset === "" ? "" : `, ${offset}`;
       const description = count === 1
         ? `R=${radius}m area: only 1 observed cell (span 1x1x1m${relTag} — isolated single block observed so far, NOT a multi-block ${kind})`
-        : `R=${radius}m approximate ${kind} (~${count} observed cells, span ${span[0]}x${span[1]}x${span[2]}m${relTag})`;
+        : `R=${radius}m approximate ${kind} (y=${minY === maxY ? minY : `${minY}..${maxY}`}, ~${count} observed cells, span ${span[0]}x${span[1]}x${span[2]}m${relTag})`;
       return {
         ...base,
         coordinates: Object.freeze([closest.x, closest.y, closest.z] as const),

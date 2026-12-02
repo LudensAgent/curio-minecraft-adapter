@@ -115,13 +115,57 @@ const visit = (x: number, y: number, z: number, visitedAt = 2): MinecraftFootpri
 });
 const anchor = position(40, 72, 40);
 const ground = [visit(40, 72, 40, 1), visit(-4, 72, -4), visit(-4, 72, 0), visit(0, 72, -4)];
-const shaft = (bottom: number, topX = 0) =>
-  Array.from({ length: (68 - bottom) / 4 + 1 }, (_, index) => {
-    const y = bottom + index * 4;
-    return visit(y === 68 ? topX : 0, y, 0);
+const shaftRun = (bottom: number, top: number, x = 0, z = 0) =>
+  Array.from({ length: (top - bottom) / 2 + 1 }, (_, index) => visit(x, bottom + index * 2, z));
+const shaft = (bottom: number, topX = 0) => [
+  ...shaftRun(bottom, 66), visit(topX, 68, 0), visit(topX, 70, 0),
+];
+
+test("shaft landmarks require small vertical steps between observed bucket boundaries", (t) => {
+  const staircase = Array.from({ length: 35 }, (_, index) => visit(index - 34, index + 20, 0));
+  const column = staircase.map(({ position: { y } }) => visit(0, y, 0));
+  const cases = [
+    { name: "continuous diagonal staircase", stances: staircase, connected: true },
+    { name: "staircase sampled once per four-block bucket",
+      stances: Array.from({ length: 9 }, (_, index) => visit(index - 8, 20 + index * 4, 0)), connected: true },
+    ...[5, 6, 7].map((gap) => ({
+      name: `${gap}-block drop within the seven-meter step radius`,
+      stances: column.filter(({ position: { y } }) => y <= 40 || y >= 40 + gap),
+      connected: false,
+    })),
+    { name: "cliff plunge across empty vertical buckets",
+      stances: [visit(0, 20, 0), visit(0, 54, 0)], connected: false },
+  ];
+  for (const { name, stances, connected } of cases) {
+    for (const readBlocks of [undefined, (positions: Parameters<BlockReadSeam>[0]) => ({
+      facts: positions.map(() => ({ status: "unloaded", block: null })),
+    })]) {
+      const extent = summarizeVisitedExtent(stances, {
+        dimension: "overworld", anchor: position(0, 54, 0), readBlocks,
+      });
+      assert.equal(extent?.deepest.position.y, 20, name);
+      assert.equal(extent?.deepestEntry !== undefined || extent?.connectedShaft !== undefined, connected, name);
+    }
+  }
+});
+
+test("a continuous visited staircase keeps its deep endpoint in range through its nearby mouth", () => {
+  const stairs = Array.from({ length: 72 }, (_, index) => visit(index, 72 - index, 0));
+  const offRoute = visit(80, -10, 80);
+  const result = queryDeepestFootprints([...stairs, offRoute], {
+    dimension: "overworld",
+    center: position(0.5, 79, 0.5),
+    maxHorizontalDistance: 64,
+    limit: 3,
   });
+  assert.deepEqual(result.points[0]?.position, position(71, 1, 0));
+  assert.equal(result.points[0]?.horizontalDistance, 71);
+  assert.deepEqual(result.points[0]?.upperEntry?.position, position(0, 72, 0));
+  assert.ok(result.points.every(({ position }) => position.x !== 80));
+});
 
 test("reports connected ground collars beneath roofs and scattered canopies", async (t) => {
+  const reference = { ...anchor, y: 78 };
   const shaftVisits = shaft(48, 1);
   const canopy = [visit(4, 76, 0), visit(0, 84, 4), visit(-4, 92, 4)];
   const readLeaves: BlockReadSeam = (positions) => ({
@@ -162,13 +206,13 @@ test("reports connected ground collars beneath roofs and scattered canopies", as
     await t.test(label, () => {
       const entries = [...peers, ...shaftVisits, ...extra];
       assert.deepEqual(summarizeVisitedExtent(entries, {
-        dimension: "overworld", anchor, readBlocks,
+        dimension: "overworld", anchor: reference, readBlocks,
       })?.deepestEntry, {
         position: position(0, y, 0),
         horizontalDistance: 57,
       });
       assert.deepEqual(resolveConnectedSurfaceExit(entries, {
-        dimension: "overworld", currentPosition: position(0, 48, 0), anchor, readBlocks,
+        dimension: "overworld", currentPosition: position(0, 48, 0), anchor: reference, readBlocks,
       })?.position, position(0, y, 0));
     });
   }
@@ -185,10 +229,10 @@ test("retains buried-mouth rejection under a continuous higher plateau", () => {
 });
 
 test("requires a direct visited step to select the lower mouth within a bucket", async (t) => {
-  const origin = visit(40, 77, 40, 1);
+  const origin = visit(40, 79, 40, 1);
   const lower = visit(3, 72, 3);
   const higher = visit(0, 74, 0);
-  const climb = shaft(48).map(({ position: { y } }) => visit(-3, y === 68 ? 69 : y, 0));
+  const climb = [...shaftRun(48, 70, -4), visit(-4, 71, 0)];
   const entries = [origin, ...ground.slice(1), ...climb, lower, higher];
   for (const [label, extra, expected] of [
     ["only the higher stance is within seven blocks", [], higher.position],
@@ -202,7 +246,7 @@ test("requires a direct visited step to select the lower mouth within a bucket",
 });
 
 test("excludes fully observed unsuitable mouths and keeps probing bounded", async (t) => {
-  const reference = { ...anchor, y: 76 };
+  const reference = { ...anchor, y: 78 };
   const entries = [visit(reference.x, reference.y, reference.z, 1), ...shaft(48, 1), visit(0, 72, 0),
     ...Array.from({ length: 34 }, (_, index) => visit(100 + 4 * index, 77, 0)),
     visit(100, 78, 0)];
@@ -237,6 +281,7 @@ test("excludes fully observed unsuitable mouths and keeps probing bounded", asyn
 });
 
 test("reports descending intermediate visits from the selected shaft chain", async (t) => {
+  const reference = { ...anchor, y: 78 };
   const mouth = visit(0, 72, 0);
   for (const [label, bottom, expected] of [
     ["shallow", 48, undefined],
@@ -246,11 +291,11 @@ test("reports descending intermediate visits from the selected shaft chain", asy
   ] as const) {
     await t.test(label, () => {
       const entries = [...ground, ...shaft(bottom), mouth, visit(4, 48, 4, 100)];
-      const extent = summarizeVisitedExtent(entries, { dimension: "overworld" });
+      const extent = summarizeVisitedExtent(entries, { dimension: "overworld", anchor: reference });
       assert.ok(extent?.deepestEntry);
       assert.deepEqual(extent.deepestEntry.waypoints, expected);
       const res = queryDeepestFootprints(entries, {
-        dimension: "overworld", center: anchor, limit: 1, maxHorizontalDistance: 64,
+        dimension: "overworld", center: reference, limit: 1, maxHorizontalDistance: 64,
       });
       assert.deepEqual(res.points[0]?.upperEntry?.waypoints, expected);
       const summary = formatVisitedExtentSummary(extent);
@@ -274,7 +319,7 @@ test("observed separating walls disconnect parallel shafts", async (t) => {
       const entries = [
         mouth,
         ...shaft(40, 1),
-        ...Array.from({ length: 11 }, (_, i) => visit(gap, 24 + i * 4, 0)),
+        ...shaftRun(24, 64, gap),
       ];
       const compare = (check: (readBlocks?: BlockReadSeam) => void) => {
         const probed = new Set<string>();
@@ -291,7 +336,7 @@ test("observed separating walls disconnect parallel shafts", async (t) => {
         });
       };
       const options = { dimension: "overworld", anchor: mouth.position };
-      const expectedMouth = obstruction === "no reader" ? position(1, 68, 0) : mouth.position;
+      const expectedMouth = obstruction === "no reader" ? position(0, 66, 0) : mouth.position;
       compare((readBlocks) => {
         assert.deepEqual(summarizeVisitedExtent(entries, { ...options, readBlocks })?.deepestEntry?.position,
           connected ? expectedMouth : undefined);
@@ -312,7 +357,7 @@ test("observed separating walls disconnect parallel shafts", async (t) => {
 });
 
 test("a solid cap disconnects vertically aligned shaft stances", async (t) => {
-  const entries = [ground[0]!, ...[56, 52, 48, 44, 40, 36, 32].map((y) => visit(0, y, 0))];
+  const entries = [ground[0]!, ...shaftRun(32, 56)];
   const from = position(0.5, 56, 0.5);
   const to = position(0.5, 32, 0.5);
   for (const [cap, expected] of [
@@ -334,7 +379,7 @@ test("a solid cap disconnects vertically aligned shaft stances", async (t) => {
 
 test("shaft waypoints connect standing-height slab endpoints in both directions", async (t) => {
   const entries = [
-    ground[0]!, visit(0, 65, 0), ...[60, 56, 52, 48, 44].map((y) => visit(2, y, 0)), visit(0, 41, 0),
+    ground[0]!, visit(0, 65, 0), ...shaftRun(44, 62, 2), visit(0, 41, 0),
   ];
   const shallow = position(0.5, 64.5, 0.5);
   const deep = position(0.5, 40.5, 0.5);
@@ -343,7 +388,7 @@ test("shaft waypoints connect standing-height slab endpoints in both directions"
       status: "observed", block: x === 0 && (y === 64 || y === 40) ? "stone_slab" : "air",
     })),
   });
-  const upper = position(2.5, 56, 0.5);
+  const upper = position(2.5, 54, 0.5);
   const lower = position(2.5, 44, 0.5);
   for (const [label, from, to, expected] of [
     ["descend", shallow, deep, [upper, lower]],
@@ -432,9 +477,9 @@ test("connected shaft waypoints follow a turning stair in both directions", asyn
 });
 
 test("spatial.query deepest includes waypoints for a mouth verified by live reads", async () => {
-  const footprints = [...ground, ...shaft(-48), visit(0, 72, 0)];
+  const footprints = [...ground, ...shaft(-48, 1), visit(0, 72, 0)];
   const body = createCapabilityBody({
-    position: position(40.5, 72, 40.5),
+    position: position(40.5, 78, 40.5),
     blockAt: (x, y, z) => x === 0 && z === 0 && (y === 71 || y === -49) ? "stone" : "air",
   });
   const capabilities = createMinecraftCapabilities({
@@ -449,7 +494,7 @@ test("spatial.query deepest includes waypoints for a mouth verified by live read
 test("searchAnchors returns read-only shaft landmarks for English and CJK queries", async (t) => {
   const { contextFor, createSpatialHarness } = await import("./fixtures/spatial-fixtures.ts");
   const deepest = { ...visit(0, -48, 0, 17), stale: true, fromPriorSession: true };
-  const entries = [...ground, ...shaft(-44), deepest, visit(0, 72, 0)];
+  const entries = [visit(40, 78, 40, 1), ...ground.slice(1), ...shaft(-46), deepest, visit(0, 72, 0)];
   let footprintReads = 0;
   const overrides = {
     sessionId: "shaft-landmarks",
@@ -474,9 +519,10 @@ test("searchAnchors returns read-only shaft landmarks for English and CJK querie
           const [kind, index] = id.split(":");
           return `footprint:${kind}:overworld${index === undefined ? "" : `:${index}`}`;
         });
-        assert.deepEqual(result.anchors.map(({ id }) => id), expected);
+        assert.deepEqual(result.anchors.map(({ id }) => id).sort(), [...expected].sort());
         if (expected.length === 0) return;
-        assert.deepEqual(result.anchors.map(({ coordinates }) => coordinates), [
+        const landmarks = expected.map((id) => result.anchors.find((anchor) => anchor.id === id));
+        assert.deepEqual(landmarks.map((anchor) => anchor?.coordinates), [
           [0, 72, 0], [0, 48, 0], [0, 24, 0], [0, -48, 0],
         ]);
         for (const fact of result.anchors) {
@@ -484,7 +530,7 @@ test("searchAnchors returns read-only shaft landmarks for English and CJK querie
           assert.equal(fact.observedAt, 17, fact.id);
           assert.equal(fact.stale, true, fact.id);
         }
-        assert.match(result.anchors[0]?.note ?? "", /connected shaft mouth to deepest y=-48 via @\(0,48,0\)/);
+        assert.match(landmarks[0]?.note ?? "", /connected shaft mouth to deepest y=-48 via @\(0,48,0\)/);
       });
     }
     assert.equal(footprintReads, 3);
@@ -497,7 +543,7 @@ test("searchAnchors returns read-only shaft landmarks for English and CJK querie
 test("searchAnchors excludes unsuitable mouths from resident voxel evidence", async () => {
   const { blockObservation, contextFor, createSpatialHarness, snapshotOf } =
     await import("./fixtures/spatial-fixtures.ts");
-  const footprints = [ground[0]!, ...shaft(48), visit(0, 72, 0)];
+  const footprints = [visit(40, 78, 40, 1), ...shaft(48, 1), visit(0, 72, 0)];
   const overrides = {
     sessionId: "shaft-voxel-evidence",
     readFootprints: () => footprints,
@@ -537,8 +583,7 @@ test("spatial memory resolves underground shaft relays through namespaced voxel 
   const { blockStateObservation, NAVIGATION_NOW } = await import("./fixtures/navigation-fixtures.ts");
   const { createSpatialHarness, snapshotOf } = await import("./fixtures/spatial-fixtures.ts");
   const footprints = [
-    ground[0]!, visit(0, 56, 0), visit(0, 52, 0), visit(0, 48, 0),
-    visit(4, 44, 0), visit(4, 40, 0), visit(4, 36, 0), visit(4, 32, 0),
+    ground[0]!, ...shaftRun(48, 56), ...shaftRun(32, 46, 4),
   ];
   const overrides = { sessionId: "underground-shaft-voxels", readFootprints: () => footprints };
   const harness = await createSpatialHarness(overrides);
@@ -555,7 +600,7 @@ test("spatial memory resolves underground shaft relays through namespaced voxel 
     ["observed air in the reopened relay", "minecraft:air", "minecraft:air", waypoints],
   ] as const).entries()) {
     const observedAt = NAVIGATION_NOW + index;
-    const blocks = [45, 46, 47, 48].map((y) =>
+    const blocks = [45, 46, 47, 48, 49, 50].map((y) =>
       blockStateObservation(position(2, y, 0), wall, {}, { observedAt })
     );
     if (stance !== null) {
@@ -582,14 +627,8 @@ test("resolves surface collar and connected shaft fallback when oldest visit is 
     visit(56, 65, -240, 56),
     visit(60, 65, -244, 57),
   ];
-  const connectedShaft = [
-    visit(60, 61, -240, 60),
-    visit(60, 57, -240, 61),
-    visit(60, 53, -240, 62),
-    visit(60, 49, -240, 63),
-    visit(60, 45, -240, 64),
-    visit(60, 41, -240, 65),
-  ];
+  const connectedShaft = [...shaftRun(41, 61, 60, -240), visit(60, 62, -240)]
+    .map((fact) => ({ ...fact, visitedAt: 60 }));
   // Oldest retained visit is underground after rolling eviction, and global deepest is disconnected.
   const entries = [
     visit(-71, -54, 27, 1),
@@ -605,14 +644,14 @@ test("resolves surface collar and connected shaft fallback when oldest visit is 
   assert.deepEqual(extent.deepest.position, position(-125, -61, -180));
   assert.equal(extent.deepestEntry, undefined);
   assert.deepEqual(extent.connectedShaft?.deepest.position, position(60, 41, -240));
-  assert.deepEqual(extent.connectedShaft?.entry.position, position(64, 65, -242));
-  assert.equal(extent.connectedShaft?.entry.horizontalDistance, 12);
+  assert.deepEqual(extent.connectedShaft?.entry.position, position(60, 62, -240));
+  assert.equal(extent.connectedShaft?.entry.horizontalDistance, 16);
 
   const exit = resolveConnectedSurfaceExit(entries, {
     dimension: "overworld",
     currentPosition: position(60, 41, -240),
   });
-  assert.deepEqual(exit?.position, position(60, 65, -240));
+  assert.deepEqual(exit?.position, position(60, 62, -240));
 
   const relays = resolveConnectedShaftWaypoints(entries, {
     dimension: "overworld",
@@ -646,10 +685,15 @@ test("prefers fewest-hop real staircase mouth over horizontally closer surface-l
   // Diagonal staircase ascending east from (45,40,-244) to its real mouth at (63,63,-243).
   const stair = [
     visit(46, 40, -244, 10),
+    visit(48, 42, -244, 10),
     visit(50, 44, -244, 11),
+    visit(52, 46, -244, 11),
     visit(54, 48, -244, 12),
+    visit(56, 50, -244, 12),
     visit(58, 52, -244, 13),
+    visit(59, 54, -244, 13),
     visit(60, 56, -244, 14),
+    visit(61, 58, -244, 14),
     visit(62, 60, -244, 15),
     visit(63, 63, -243, 16),
   ];

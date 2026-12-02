@@ -9,7 +9,7 @@ import { createSpatialFactsBridge } from "@ludens/cognitive-resources/spatial";
 import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import { readSpatialVisionCell } from "../src/spatial/memory.ts";
 import { ResourcePatchIndex, packPatchOffsets, unpackPatchOffsets } from "../src/spatial/resource-patches.ts";
-import { isResourceAnchorBlock, resourceMergeRadius } from "../src/spatial/semantics.ts";
+import { isExplicitStructuralBulkQuery, isResourceAnchorBlock, resourceMergeRadius } from "../src/spatial/semantics.ts";
 
 import {
   actionResult,
@@ -150,8 +150,10 @@ test("bilingual search matches unspaced phrases and preserves the original lexic
     ["附近有没有甘蔗", ["sugar_cane"]],
     ["REEDS", ["sugar_cane"]],
     ["灵魂沙", ["soul_sand"]],
-    ["下界砖 要塞", ["nether_bricks", "nether_brick_stairs", "spawner"]],
-    ["fortress", ["nether_bricks", "nether_brick_stairs", "spawner"]],
+    ...["下界砖 要塞", "fortress"].map((query) => [query, [
+      "nether_bricks", "nether_brick_stairs", "spawner", "chest", "trapped_chest", "barrel",
+      "purple_shulker_box", "ender_chest", "furnace",
+    ]] as const),
     ["crops", ["carrots", "wheat", "sugar_cane"]],
     ["金块", ["gold_block"]],
     ["工作台", ["crafting_table"]],
@@ -319,8 +321,8 @@ test("category and rounded distance also constrain shaft landmarks", async (t) =
     fromPriorSession: false,
   });
   const visits = [
-    visit(40, 72, 40), visit(-4, 72, -4), visit(-4, 72, 0), visit(0, 72, -4),
-    ...Array.from({ length: 31 }, (_, index) => visit(0, 72 - index * 4, 0)),
+    { ...visit(40, 78, 40), visitedAt: BASE_TIME - 1 }, visit(-4, 72, -4), visit(-4, 72, 0), visit(0, 72, -4),
+    ...Array.from({ length: 61 }, (_, index) => visit(0, 72 - index * 2, 0)),
   ];
   let footprintReads = 0;
   const overrides = {
@@ -343,6 +345,7 @@ test("category and rounded distance also constrain shaft landmarks", async (t) =
 
   for (const query of [
     { query: "shaft", category: "resource" },
+    { query: "fortress", category: "resource" },
     { query: "fortress" },
     { query: "床" },
     { query: "牛" },
@@ -352,7 +355,7 @@ test("category and rounded distance also constrain shaft landmarks", async (t) =
     assert.equal(result.totalMatched, 0, query.query);
     assert.deepEqual(result.labelCounts, [], query.query);
   }
-  assert.equal(footprintReads, 1);
+  assert.equal(footprintReads, 2, "the shaft and unrestricted fortress queries each read footprints once");
 
   const whitespace = await memory.searchAnchors({ scope, query: "   " }, context);
   assert.ok(whitespace.anchors.some(({ label }) => label === "visited_shaft_entry"));
@@ -812,6 +815,70 @@ test("single-label searches promote the largest fortress patch and filter by obs
   const bridge = createSpatialFactsBridge({ port: memory, binding: memory.createWorldBinding() });
   const bridged = await bridge.searchAnchors!({ ...query, limit: 2 }, context);
   assert.deepEqual(bridged.anchors.map(({ note }) => note), anchors.slice(0, 2).map(({ note }) => note));
+});
+
+test("landmark searches rank high-signal matches first and cap only implicit masonry matches", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const samples = [
+    ...[0, 20, 40, 60, 80].map((x) => blockObservation({ x, y: 52, z: 0 }, "nether_bricks")),
+    blockObservation({ x: 80, y: 54, z: 0 }, "nether_bricks"),
+    blockObservation({ x: 1, y: 52, z: 0 }, "nether_brick_fence"),
+    blockObservation({ x: 2, y: 52, z: 0 }, "nether_brick_fence"),
+    blockObservation({ x: 120, y: 52, z: 0 }, "spawner"),
+    blockObservation({ x: 124, y: 52, z: 0 }, "nether_wart"),
+    blockObservation({ x: 128, y: 52, z: 0 }, "nether_brick_stairs"),
+    blockObservation({ x: 132, y: 52, z: 0 }, "chest"),
+    blockObservation({ x: 136, y: 52, z: 0 }, "brewing_stand"),
+  ];
+  assert.equal((await memory.ingestSnapshot(snapshotOf(samples))).accepted, samples.length);
+  const context = contextFor(memory);
+  await memory.markPlace({
+    action: "set", dim: context.spatialScope.spaceId, name: "opal",
+    position: { x: 140, y: 52, z: 0 },
+  });
+  const cases = [
+    { query: undefined, leading: ["spawner", "nether_wart", "nether_brick_stairs", "chest", "brewing_stand", "opal"], bricks: [0, 80, 20] },
+    ...["fortress", "要塞", "堡垒"].map((query) => ({
+      query, leading: ["spawner", "nether_wart", "nether_brick_stairs", "chest", "opal"], bricks: [0, 80, 20],
+    })),
+    ...["nether_bricks", "下界砖", "地狱砖"].map((query) => ({ query, leading: [], bricks: [0, 80, 20, 40, 60] })),
+    { query: "fortress nether_brick_fence", leading: undefined, bricks: [0, 80, 20] },
+  ];
+  for (const { query, leading, bricks } of cases) {
+    const options = { scope: context.spatialScope, query, center: [0.5, 52.5, 0.5], limit: 64 };
+    const result = await memory.searchAnchors(options, context);
+    if (leading !== undefined) {
+      assert.deepEqual(result.anchors.slice(0, leading.length).map(({ label }) => label), leading, String(query));
+    }
+    const masonry = result.anchors.filter(({ label }) => label === "nether_bricks");
+    assert.deepEqual(masonry.map(({ coordinates }) => coordinates[0]), bricks, String(query));
+    assert.match(masonry[1]?.note ?? "", /y=52\.\.54, ~2 observed cells, span 1x3x1m/, String(query));
+    const fence = result.anchors.find(({ label }) => label === "nether_brick_fence");
+    if (fence !== undefined) assert.match(fence.note ?? "", /y=52, ~2 observed cells, span 2x1x1m/, String(query));
+    assert.equal(result.labelCounts?.find(({ label }) => label === "nether_bricks")?.count, 5, String(query));
+    assert.equal(result.totalMatched, result.anchors.length + 5 - bricks.length, String(query));
+  }
+});
+
+test("explicit masonry queries identify the named material without using topology aliases", () => {
+  for (const [query, block, expected] of [
+    [undefined, "nether_bricks", false],
+    ["FORTRESS 要塞 堡垒 corridor 走廊 spawner", "nether_bricks", false],
+    ["minecraft:nether_brick_fence", "nether_brick_fence", true],
+    ["near nether brick fence", "nether_brick_fence", true],
+    ["near red nether bricks", "nether_bricks", false],
+    ["near red nether bricks", "red_nether_bricks", true],
+    ["附近的下界砖", "nether_bricks", true],
+    ["prismarine", "prismarine", true],
+    ["dark_prismarine", "prismarine", false],
+    ["prismarine_bricks", "prismarine", false],
+    ["purpur", "purpur_block", true],
+    ["purpur", "spawner", false],
+  ] as const) {
+    assert.equal(isExplicitStructuralBulkQuery(query, block), expected, `${String(query)} / ${block}`);
+  }
 });
 
 test("multi-label searches rank largest patches ahead of second-nearest representatives", async (t) => {

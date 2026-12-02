@@ -42,6 +42,16 @@ export const CONTAINER_BLOCKS: ReadonlySet<string> = new Set([
 
 export type ResourceMergeRadius = 0 | 6 | 16;
 
+const NETHER_BRICK_MASONRY = [
+  "nether_bricks", "red_nether_bricks", "cracked_nether_bricks", "chiseled_nether_bricks",
+  "nether_brick_fence", "nether_brick_slab", "nether_brick_wall",
+];
+
+export const STRUCTURAL_BULK_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
+  ...NETHER_BRICK_MASONRY,
+  "prismarine", "prismarine_bricks", "dark_prismarine", "end_stone_bricks", "purpur_block",
+]);
+
 const EXACT_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
   "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
   "ancient_debris", "spawner",
@@ -54,9 +64,7 @@ const BULK_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
   "crimson_stem", "warped_stem", "stripped_crimson_stem", "stripped_warped_stem",
   "bamboo", "sugar_cane", "cactus", "kelp", "kelp_plant", "sweet_berry_bush",
   "wheat", "carrots", "potatoes", "beetroots", "melon", "pumpkin", "nether_wart",
-  "soul_sand", "soul_soil", "nether_bricks", "red_nether_bricks", "cracked_nether_bricks",
-  "chiseled_nether_bricks", "nether_brick_fence", "nether_brick_stairs",
-  "nether_brick_slab", "nether_brick_wall",
+  "soul_sand", "soul_soil", ...NETHER_BRICK_MASONRY, "nether_brick_stairs",
 ]);
 
 const RESOURCE_DEPOSIT_BLOCKS: ReadonlySet<string> = new Set([
@@ -75,6 +83,7 @@ function isBulkResourceBlock(name: string): boolean {
 
 export function isResourceAnchorBlock(name: string): boolean {
   return EXACT_RESOURCE_BLOCKS.has(name) || name.endsWith("_ore") ||
+    name.endsWith("_stairs") || name.endsWith("_fence_gate") ||
     isBulkResourceBlock(name) || RESOURCE_DEPOSIT_BLOCKS.has(name);
 }
 
@@ -93,9 +102,12 @@ export function isPlaceFixtureBlock(name: string): boolean {
 }
 
 const CROPS = ["wheat", "carrots", "potatoes", "beetroots", "melon", "pumpkin", "hay_block", "sugar_cane"];
+const FORTRESS_CJK = /要塞|堡垒/u;
+const FORTRESS_WORD = /\bfortress\b/i;
+const NETHER_BRICKS_CJK = /(?:下界砖|地狱砖)/u;
 const FORTRESS = [
-  "nether_bricks", "red_nether_bricks", "cracked_nether_bricks", "chiseled_nether_bricks",
-  "nether_brick_fence", "nether_brick_stairs", "spawner", "nether_wart",
+  ...NETHER_BRICK_MASONRY, "nether_brick_stairs", "spawner", "nether_wart",
+  "chest", "container", "waypoint", "place",
 ];
 const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["ores", ["ore"]],
@@ -165,7 +177,8 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/菌光体/u, ["shroomlight"]],
   [/岩浆块/u, ["magma_block"]],
   [/镶金黑石/u, ["gilded_blackstone"]],
-  [/下界砖|地狱砖|要塞|堡垒/u, FORTRESS],
+  [NETHER_BRICKS_CJK, ["nether_bricks"]],
+  [FORTRESS_CJK, FORTRESS],
   [/刷怪笼/u, ["spawner"]],
   [/紫水晶/u, ["amethyst_cluster", "budding_amethyst"]],
   [/滴水石|钟乳石/u, ["pointed_dripstone", "dripstone_block"]],
@@ -217,15 +230,46 @@ const BLOCK_STEMS = new Set([
 
 const SHAFT_ANCHOR_WORDS = /^(?:shaft|entry|mouth|collar|deepest|mine|mining|tunnel|corridor|stairs|staircase|waypoint|underground|place)$/;
 const SHAFT_ANCHOR_CJK = /矿道|竖井|井口|入口|矿井|下矿|最深|深层|走廊|阶梯|通道/u;
+const TOPOLOGY_WORDS = /\b(?:bridges?|tunnels?|corridors?|passages?|halls?|hallways?|roads?|paths?|routes?|junctions?|crossings?|intersections?|forks?|safe|entry|entries|entrances?|breach(?:es)?|doors?|doorways?|gates?|stairs?|staircases?|decks?|floors?|levels?|platforms?|relays?|approach(?:es)?|waypoints?|landmarks?|shafts?)\b/i;
+const TOPOLOGY_CJK = /桥|隧道|走廊|通道|砖廊|大厅|岔路|岔口|路口|交叉口|路|安全|入口|门洞|楼梯|阶梯|平台|楼层|上层|下层|层|中继|落脚|锚点|竖井/u;
+const STAIR_LANDMARK_WORDS = /\b(?:stairs?|staircases?|corridors?|halls?|hallways?|fortress)\b/i;
+const STAIR_LANDMARK_CJK = /楼梯|阶梯|走廊|砖廊|大厅|要塞|堡垒/u;
+const GATE_LANDMARK_TERMS = /\b(?:doors?|doorways?|gates?)\b|门洞/u;
+const STRUCTURAL_BULK_NAMES = new RegExp(
+  `(?<![a-z0-9_])(?:${[...STRUCTURAL_BULK_RESOURCE_BLOCKS]
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.replaceAll("_", "[_\\s]+")).join("|")})(?![a-z0-9_])`,
+  "g",
+);
 
 function tokenize(text: string): string[] {
   return text.split(/[^\p{L}\p{N}_]+/u).filter((token) => token.length >= 2);
 }
 
+export function isExplicitStructuralBulkQuery(rawQuery: string | undefined, blockName: string): boolean {
+  if (rawQuery === undefined || !STRUCTURAL_BULK_RESOURCE_BLOCKS.has(blockName)) return false;
+  const text = rawQuery.toLowerCase();
+  return [...text.matchAll(STRUCTURAL_BULK_NAMES)].some(([name]) => name.replace(/[_\s]+/g, "_") === blockName) ||
+    (blockName === "nether_bricks" && NETHER_BRICKS_CJK.test(text)) ||
+    (blockName === "purpur_block" && /\bpurpur\b/.test(text));
+}
+
+export function matchesSpatialTopologyOrWaypointQuery(rawQuery: string): boolean {
+  return TOPOLOGY_WORDS.test(rawQuery) || TOPOLOGY_CJK.test(rawQuery);
+}
+
+export function matchesSpatialStairLandmarkQuery(rawQuery: string): boolean {
+  return STAIR_LANDMARK_WORDS.test(rawQuery) || STAIR_LANDMARK_CJK.test(rawQuery);
+}
+
+export function matchesSpatialFortressQuery(rawQuery: string): boolean {
+  return FORTRESS_WORD.test(rawQuery) || FORTRESS_CJK.test(rawQuery);
+}
+
 export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonly string[] {
   if (rawQuery === undefined) return [];
   const text = rawQuery.toLowerCase();
-  const rawTokens = tokenize(text);
+  const rawTokens = tokenize(text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_")));
   const ore = rawTokens.some((token) => /^(ore|ores|vein|veins)$/.test(token)) || /矿/u.test(text);
   const wood = rawTokens.some((token) => /^(log|logs|wood|woods|tree|trees)$/.test(token)) || /原木|木头|树木/u.test(text);
   const darkOak = wood && rawTokens.includes("dark") && rawTokens.includes("oak");
@@ -240,12 +284,17 @@ export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonl
       return [token, ...(ENGLISH_ALIASES.get(token) ?? [])];
     }),
     ...CJK_ALIASES.flatMap(([pattern, aliases]) => pattern.test(text) ? aliases : []),
+    ...(GATE_LANDMARK_TERMS.test(text) ? ["fence_gate"] : []),
     ...(text.replace(/矿床|河床|岩床|海床|机床|苗床/gu, "").includes("床") ? ["bed"] : []),
   ])];
   const meaningful = expanded.filter((token) => !QUERY_NOISE_TOKENS.has(token));
   if (meaningful.length === 0) return expanded;
   const hasSpecificTarget = meaningful.some((token) => /[a-z0-9]/i.test(token) && !BROAD_MODIFIER_TOKENS.has(token));
-  return hasSpecificTarget ? meaningful.filter((token) => !BROAD_MODIFIER_TOKENS.has(token)) : meaningful;
+  const fortress = matchesSpatialFortressQuery(text);
+  return hasSpecificTarget
+    ? meaningful.filter((token) => !BROAD_MODIFIER_TOKENS.has(token) ||
+        (fortress && (token === "container" || token === "place")))
+    : meaningful;
 }
 
 const COMPASS_DIRECTIONS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
