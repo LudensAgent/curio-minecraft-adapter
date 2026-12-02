@@ -1077,7 +1077,7 @@
         {
           "path": "skills/base/excavate.skill.json",
           "skillId": "block.excavate",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/excavate",
           "implementationId": "minecraft.base.excavate",
           "implementationVersion": "1.0.0"
@@ -1085,7 +1085,7 @@
         {
           "path": "skills/base/gather.skill.json",
           "skillId": "block.gather",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/gather",
           "implementationId": "minecraft.base.gather",
           "implementationVersion": "1.0.0"
@@ -1093,7 +1093,7 @@
         {
           "path": "skills/base/block-mine.skill.json",
           "skillId": "block.mine",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/dig_block",
           "implementationId": "minecraft.base.dig_block",
           "implementationVersion": "1.0.0"
@@ -1529,8 +1529,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/block-mine.input.contract.json",
-        "sha256": "sha256:9d416812e1880adae9cc1e37fce2ed1b54f6b7dccdb405ab839ce5198f4ebcf0",
-        "bytes": 1764
+        "sha256": "sha256:2138358eede4664ca17d59b7ed95878efa2fc2ecee57cec48bdd6e64c0edd499",
+        "bytes": 1894
       },
       {
         "path": "contracts/minecraft-java-1.20.1/block-mine.output.contract.json",
@@ -1649,8 +1649,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.input.contract.json",
-        "sha256": "sha256:2a9f250b4f4d2d66df8b25fc204b02eadd02b190eea56e09a8f61eaad60f0e2d",
-        "bytes": 2864
+        "sha256": "sha256:112ed117e01c34498e6debc036fbee3ddc127e477ae28d85152bd26fd271780f",
+        "bytes": 3230
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.output.contract.json",
@@ -1659,8 +1659,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:0ca00103e8c20a3b2e6aaffdef0b566ea9c239f23b0bf335c074c3c8de0e5537",
-        "bytes": 8019
+        "sha256": "sha256:dbc9fc603a5f535f799af7fe1d048aa011f48381a5bc7200b6bdc44e88860bb7",
+        "bytes": 8068
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
@@ -1699,8 +1699,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/gather.input.contract.json",
-        "sha256": "sha256:dbe119b19107e70519f458d6cf69b6463c0cc8f72f636c29b7f191e1a220bc44",
-        "bytes": 1972
+        "sha256": "sha256:983743377b11e60c338ba679b541ca3595753dd47ebda1857831267c2ab797d2",
+        "bytes": 2084
       },
       {
         "path": "contracts/minecraft-java-1.20.1/gather.output.contract.json",
@@ -1964,8 +1964,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:e7f190f71a5bbae14fcc32745a5f574b42bdcf7282c450f2f7a6e9487966fb5e",
-        "bytes": 7621
+        "sha256": "sha256:687a9d581a34c4404fe31967295bddeea8c85a6663340f189e69fd9b3bed032a",
+        "bytes": 7670
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",
@@ -2209,8 +2209,8 @@
       },
       {
         "path": "skills/base/block-mine.skill.json",
-        "sha256": "sha256:d101ffabee059097630aab95096989f5702b7c64f5c7f6927fc8eea968daf261",
-        "bytes": 1108
+        "sha256": "sha256:fdbfe87371fa4b6c6d6e31d2d48f3e551cd6f09d154104709de96991b33bf6cc",
+        "bytes": 1057
       },
       {
         "path": "skills/base/block-place.skill.json",
@@ -2269,8 +2269,8 @@
       },
       {
         "path": "skills/base/excavate.skill.json",
-        "sha256": "sha256:95e788a9f1b981ca26cdf3076ec4bac3f7bbaa2accc0c2632e94072105ba3edd",
-        "bytes": 1318
+        "sha256": "sha256:3b7f3bb93f36d31285dea84bc1ae3f615341b5d228c1e99b974a8914e62ba67d",
+        "bytes": 1234
       },
       {
         "path": "skills/base/explore-toward.skill.json",
@@ -2294,8 +2294,8 @@
       },
       {
         "path": "skills/base/gather.skill.json",
-        "sha256": "sha256:11d05a72f2c119638c22d891b8f5e7d6716ff9638f1b25a4dcb77aae3cc0c227",
-        "bytes": 1120
+        "sha256": "sha256:282d72ab5b20070a66f5c80abb5290a44a528bdf6e7d8e4c1fd6c518a49e5496",
+        "bytes": 1060
       },
       {
         "path": "skills/base/glide.skill.json",

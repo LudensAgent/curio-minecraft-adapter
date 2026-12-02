@@ -104,11 +104,11 @@
           },
           "tool": {
             "type": "object",
-            "description": "Equipped before each authorized dig (keeps digging with this tool after bridging). Pass { item: \"<pickaxe>\" } for stone/ores, or { item: \"empty\" } to dig bare-handed without drops.",
+            "description": "Equipped before each authorized dig (persists after bridging). Pass { item: \"<pickaxe>\" } for stone/ores, or { item: \"empty\" } for bare-handed digging (avoids 2-durability/block sword wear).",
             "fields": {
               "item": {
                 "type": "string",
-                "description": "exact inventory tool/item name, or \"empty\" to dig bare-handed"
+                "description": "exact inventory tool/item name, or \"empty\" to dig bare-handed (avoids 2-durability/block sword wear)"
               },
               "inventorySlot": {
                 "type": "number",

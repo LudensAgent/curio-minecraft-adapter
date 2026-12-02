@@ -58,7 +58,8 @@
         "type": "object",
         "fields": {
           "item": {
-            "type": "string"
+            "type": "string",
+            "description": "exact inventory item name, or \"empty\" to dig bare-handed (avoids 2-durability/block sword wear on soft blocks)"
           },
           "inventorySlot": {
             "type": "number",
@@ -69,7 +70,8 @@
         },
         "optional": [
           "inventorySlot"
-        ]
+        ],
+        "description": "omitting tool keeps self.held_item; non-matching swords cost 2 durability/block without speed gain. Pass { item: \"empty\" } for bare-handed soft-block digging (optional empty hotbar slot 36–44)"
       },
       "floorBlock": {
         "type": "object",

@@ -1635,30 +1635,7 @@ function readExcavateInput(
   if (raw.mode !== "tunnel" && direction.length !== 1) {
     inputFail("inputs.direction", "stairs_down and stairs_up require cardinal directions N, E, S, W");
   }
-  const tool =
-    raw.tool === undefined
-      ? undefined
-      : (() => {
-          const value = readObject(
-            raw.tool,
-            "inputs.tool",
-            ["item", "inventorySlot"],
-            ["item"]
-          );
-          return {
-            item: readRequiredString(value.item, "inputs.tool.item"),
-            ...(value.inventorySlot === undefined
-              ? {}
-              : {
-                  inventorySlot: readInteger(
-                    value.inventorySlot,
-                    "inputs.tool.inventorySlot",
-                    0,
-                    45
-                  ),
-                }),
-          };
-        })();
+  const tool = readOptionalMiningTool(raw.tool);
   const floorBlock =
     raw.floorBlock === undefined
       ? undefined
@@ -2829,14 +2806,15 @@ export function createCapabilityTemplates(
       preconditions: [
         "the direction, mode and length are caller-supplied",
         "the caller explicitly authorizes edits and a maximum action count",
-        "the exact tool, when supplied, exists",
+        "an explicitly named tool must be available in inventory",
+        'omit tool to keep self.held_item, or pass { item: "empty" } to dig bare-handed',
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
         mode: "tunnel (level) | stairs_down (down one, alias stairs) | stairs_up (up one). Stairs require N, E, S or W.",
         length: "1–32 cells",
         authorization: "edit=true with optional maxActions (1–256)",
-        tool: "item plus optional slot",
+        tool: 'optional { item, inventorySlot? } for an exact inventory item (slot 0–45), or { item: "empty", inventorySlot? } to dig bare-handed (empty hotbar slot 36–44 if supplied); omission keeps self.held_item',
         floorBlock: "optional caller-authorized block { item, inventorySlot? } placed under air/water gaps (never lava)",
         stopOnBlocks: "optional array of up to 16 block names or '*' wildcards (e.g. 'lava', 'water', '*_ore'); stops cleanly when any is physically exposed along the shaft",
         stopOnHostileDistance: "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",

@@ -40,7 +40,7 @@
         "fields": {
           "item": {
             "type": "string",
-            "description": "exact inventory item name or \"empty\" to dig bare-handed"
+            "description": "exact inventory item name, or \"empty\" to dig bare-handed (avoids 2-durability/block sword wear when no matching tool is available)"
           },
           "inventorySlot": {
             "type": "number",
@@ -52,7 +52,7 @@
         "optional": [
           "inventorySlot"
         ],
-        "description": "omitting tool keeps self.held_item (including shears); with item \"empty\", inventorySlot must be an unoccupied hotbar slot 36–44 if supplied"
+        "description": "omitting tool keeps self.held_item (including shears/swords); non-matching swords cost 2 durability/block without speed gain. With item \"empty\", optional inventorySlot must be empty hotbar 36–44"
       },
       "timeoutMs": {
         "type": "number",

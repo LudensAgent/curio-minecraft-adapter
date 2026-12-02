@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "block.gather",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Gather up to count observed blocks of one exact name within maxRadius, moving into reach and collecting nearby drops when enabled. Pass tool: { item: \"empty\" } to dig bare-handed. Omitting tool keeps self.held_item, including shears.",
+    "description": "Gather blocks of one exact name using tool (or held item; {item:\"empty\"} for bare hand), moving into reach and collecting drops. Non-matching swords cost 2 durability/block.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.gather.input",
       "version": "1"

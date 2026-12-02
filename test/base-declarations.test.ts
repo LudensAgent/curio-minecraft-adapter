@@ -17,7 +17,7 @@ import { createSkillDiscovery } from "@ludens/capabilities/discovery";
 import { createSkillRegistry, type RegistryContext } from "@ludens/capabilities/registry";
 import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import { readContractDefinition } from "@ludens/capabilities/validation/contracts";
+import { dataSchemaAtPath, readContractDefinition } from "@ludens/capabilities/validation/contracts";
 
 import {
   applyMinecraftBaseRegistrations,
@@ -109,8 +109,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     52
   );
   const upgradedTo101 = new Set([
-    "block.gather",
-    "block.mine",
+    "block.excavate",
     "interact",
     "item.equip",
     "move.travel_to",
@@ -122,7 +121,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     "vehicle.drive",
     "vehicle.mount",
   ]);
-  const upgradedTo102 = new Set(["move.explore_toward", "item.use"]);
+  const upgradedTo102 = new Set(["block.gather", "block.mine", "move.explore_toward", "item.use"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
@@ -202,6 +201,23 @@ test("entity.engage explains tool omission in the capability preview", async () 
   assert.ok(preview.includes("current main-hand item if tool is omitted"), preview);
 });
 
+test("mining skills explain tool omission and bare hands in the capability preview", async (t) => {
+  for (const [skillId, file] of [
+    ["block.mine", "block-mine"],
+    ["block.gather", "gather"],
+    ["block.excavate", "excavate"],
+  ] as const) {
+    await t.test(skillId, async () => {
+      const { definition } = await readJson<{ definition: { description: string } }>(
+        `assets/skills/base/${file}.skill.json`
+      );
+      const preview = definition.description.slice(0, 95);
+      assert.ok(preview.includes("held item"), preview);
+      assert.ok(preview.includes('{item:"empty"}'), preview);
+    });
+  }
+});
+
 test("Base skill discovery returns block activation and boat skills", async (t) => {
   const { declarations } = await readBaseAssets();
   const registry = createSkillRegistry({ store: createMemoryRegistryStore() });
@@ -264,6 +280,30 @@ test("committed contracts satisfy L6 readContractDefinition schema and descripti
     () => readContractDefinition(value, { id, version }),
     /must be a bounded non-empty string/
   );
+});
+
+test("mining tool descriptions explain sword wear within the L6 schema limits", async (t) => {
+  const manifest = await readJson<BaseAssetManifest>("assets/ludens.game.json");
+
+  for (const [file, authorization] of [
+    ["block-mine", undefined],
+    ["gather", undefined],
+    ["excavate", undefined],
+    ["travel-to", "editAuthorization"],
+    ["explore-toward", "editAuthorization"],
+  ] as const) {
+    await t.test(file, async () => {
+      const path = `contracts/minecraft-java-1.20.1/${file}.input.contract.json`;
+      const entry = manifest.assets.contracts.find((contract) => contract.path === path);
+      assert.ok(entry, path);
+      const { input } = readContractDefinition(await readJson(`assets/${path}`), entry);
+      const toolPath = authorization === undefined ? ["tool"] : [authorization, "tool"];
+      const description = dataSchemaAtPath(input, toolPath)?.description;
+      assert.ok(description, `missing tool description in ${path}`);
+      assert.match(description, /"empty"/);
+      assert.match(description, /2[- ]durability\/block/);
+    });
+  }
 });
 
 test("integrity covers every Base declaration and contract exactly", async () => {
@@ -979,9 +1019,28 @@ test("empty-hand Base inputs retain their contract and declare only operation ef
       assert.deepEqual(template.validateInputs?.(scenario.inputs), { ok: true });
       assert.equal(template.validateInputs?.(scenario.invalid).ok, false);
       assert.deepEqual(template.declareEffects?.(scenario.inputs), scenario.effects);
-      assert.equal(declaration.definition.version, "1.0.1");
+      assert.equal(declaration.definition.version, scenario.skillId === "item.equip" ? "1.0.1" : "1.0.2");
       assert.equal(declaration.definition.inputContract.version, "1");
       assert.equal(declaration.implementation.implementationVersion, "1.0.0");
+    });
+  }
+});
+
+test("excavate validates tool slots for bare-handed and inventory-item digging", async (t) => {
+  const template = createMinecraftBaseTemplates({ actions: {} as never })
+    .find(({ bindingKey }) => bindingKey === "minecraft-mineflayer/base/excavate");
+  const validateInputs = template?.validateInputs;
+  assert.ok(validateInputs);
+
+  for (const [label, tool, ok] of [
+    ["bare hand", { item: "empty" }, true],
+    ["bare hand with hotbar slot", { item: "empty", inventorySlot: 36 }, true],
+    ["inventory tool with non-hotbar slot", { item: "stone_pickaxe", inventorySlot: 12 }, true],
+    ["bare hand with non-hotbar slot", { item: "empty", inventorySlot: 12 }, false],
+  ] as const) {
+    await t.test(label, () => {
+      const result = validateInputs({ direction: "N", mode: "tunnel", length: 1, tool });
+      assert.equal(result.ok, ok, JSON.stringify(result));
     });
   }
 });
