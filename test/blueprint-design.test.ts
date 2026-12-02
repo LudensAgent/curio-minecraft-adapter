@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { compileBlueprintCultivationRules } from "@ludens/core/extensions";
+import {
+  compileBlueprintCultivationRules,
+  parseSpatialBlueprintRecord,
+  summarizeBlueprintCultivation,
+} from "@ludens/core/extensions";
 
 import type { SpatialBlueprintCell, SpatialCellCoord } from "../src/blueprint-codec.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";
 import { minecraftAdapterModule } from "../src/module.ts";
 
 const validateDesign = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!;
+const expectedPlantableItems = [
+  "wheat_seeds", "carrot", "potato", "beetroot_seeds", "nether_wart",
+  "pitcher_pod", "torchflower_seeds", "melon_seeds", "pumpkin_seeds",
+];
 
 test("the Minecraft blueprint domain declares Java 1.20.1 cultivation rules", () => {
   const { cultivationRules } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
@@ -16,22 +24,21 @@ test("the Minecraft blueprint domain declares Java 1.20.1 cultivation rules", ()
   const compiled = compileBlueprintCultivationRules(cultivationRules);
   assert.ok(compiled);
   assert.deepEqual(compiled.substrateLabels, new Set(["farmland", "soul_sand"]));
-  assert.deepEqual(
-    [...compiled.crops.values()].map(({ crop, property, matureValue }) => [crop, property, matureValue]),
-    [
-      ["wheat", "age", 7],
-      ["carrots", "age", 7],
-      ["potatoes", "age", 7],
-      ["beetroots", "age", 3],
-      ["nether_wart", "age", 3],
-      ["pitcher_crop", "age", 4],
-      ["torchflower", undefined, undefined],
-      ["melon_stem", "age", 7],
-      ["pumpkin_stem", "age", 7],
-      ["attached_melon_stem", undefined, undefined],
-      ["attached_pumpkin_stem", undefined, undefined],
-    ]
-  );
+  assert.deepEqual([...compiled.crops.values()], [
+    { crop: "wheat", property: "age", matureValue: 7, plantWith: "wheat_seeds" },
+    { crop: "carrots", property: "age", matureValue: 7, plantWith: "carrot" },
+    { crop: "potatoes", property: "age", matureValue: 7, plantWith: "potato" },
+    { crop: "beetroots", property: "age", matureValue: 3, plantWith: "beetroot_seeds" },
+    { crop: "nether_wart", property: "age", matureValue: 3, plantWith: "nether_wart" },
+    { crop: "pitcher_crop", property: "age", matureValue: 4, plantWith: "pitcher_pod" },
+    { crop: "torchflower", plantWith: "torchflower_seeds" },
+    { crop: "melon_stem", property: "age", matureValue: 7, plantWith: "melon_seeds" },
+    { crop: "pumpkin_stem", property: "age", matureValue: 7, plantWith: "pumpkin_seeds" },
+    { crop: "attached_melon_stem" },
+    { crop: "attached_pumpkin_stem" },
+  ]);
+  assert.deepEqual(compiled.plantableItems, expectedPlantableItems);
+  assert.ok(Object.isFrozen(compiled.plantableItems));
   assert.ok(Object.isFrozen(cultivationRules));
   assert.ok(Object.isFrozen(cultivationRules.substrateLabels));
   assert.ok(Object.isFrozen(cultivationRules.crops));
@@ -45,6 +52,26 @@ function terrainIssues(input: Parameters<typeof validateDesign>[0]) {
 function survey(cell: SpatialCellCoord, actual: string | null, status = "observed") {
   return { ...cell, status, actual, empty: actual === "air" };
 }
+
+test("completed farmland lists planting items while an observed cell is bare", () => {
+  const west = { x: 0, y: 64, z: 0 };
+  const east = { x: 1, y: 64, z: 0 };
+  const plot = parseSpatialBlueprintRecord({
+    blueprintId: "farm", revision: 1, title: "Farm", status: "completed", updatedAt: 1,
+    cells: [west, east].map((cell) => ({ ...cell, expect: "farmland" })),
+  });
+  const cultivationRules = compileBlueprintCultivationRules(MINECRAFT_BLUEPRINT_DESIGN_SPEC.cultivationRules);
+  const observed = [survey(west, "farmland"), survey(east, "farmland"), survey({ ...west, y: 65 }, "wheat")];
+  for (const [eastBlock, bareCount, items] of [
+    ["air", 1, expectedPlantableItems],
+    ["carrots", 0, []],
+  ] as const) {
+    const aboveEast = survey({ ...east, y: 65 }, eastBlock);
+    const summary = summarizeBlueprintCultivation(plot, [...observed, aboveEast], { cultivationRules });
+    assert.equal(summary.bareCount, bareCount, eastBlock);
+    assert.deepEqual(summary.plantableItems, items, eastBlock);
+  }
+});
 
 function farmPhase(phaseId: string, cells: readonly SpatialCellCoord[], dependsOn?: readonly string[]) {
   return { phaseId, title: phaseId, cells: cells.map(({ x, y, z }) => ({ x, y, z })), dependsOn };

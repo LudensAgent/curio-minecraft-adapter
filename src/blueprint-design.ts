@@ -52,6 +52,7 @@ export interface BlueprintCropMaturityRule {
   readonly crop: string;
   readonly property?: string;
   readonly matureValue?: string | number | boolean;
+  readonly plantWith?: string;
 }
 
 export interface BlueprintCultivationRules {
@@ -977,15 +978,15 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   cultivationRules: Object.freeze({
     substrateLabels: Object.freeze(["farmland", "soul_sand"]),
     crops: Object.freeze([
-      Object.freeze({ crop: "wheat", property: "age", matureValue: 7 }),
-      Object.freeze({ crop: "carrots", property: "age", matureValue: 7 }),
-      Object.freeze({ crop: "potatoes", property: "age", matureValue: 7 }),
-      Object.freeze({ crop: "beetroots", property: "age", matureValue: 3 }),
-      Object.freeze({ crop: "nether_wart", property: "age", matureValue: 3 }),
-      Object.freeze({ crop: "pitcher_crop", property: "age", matureValue: 4 }),
-      Object.freeze({ crop: "torchflower" }),
-      Object.freeze({ crop: "melon_stem", property: "age", matureValue: 7 }),
-      Object.freeze({ crop: "pumpkin_stem", property: "age", matureValue: 7 }),
+      Object.freeze({ crop: "wheat", property: "age", matureValue: 7, plantWith: "wheat_seeds" }),
+      Object.freeze({ crop: "carrots", property: "age", matureValue: 7, plantWith: "carrot" }),
+      Object.freeze({ crop: "potatoes", property: "age", matureValue: 7, plantWith: "potato" }),
+      Object.freeze({ crop: "beetroots", property: "age", matureValue: 3, plantWith: "beetroot_seeds" }),
+      Object.freeze({ crop: "nether_wart", property: "age", matureValue: 3, plantWith: "nether_wart" }),
+      Object.freeze({ crop: "pitcher_crop", property: "age", matureValue: 4, plantWith: "pitcher_pod" }),
+      Object.freeze({ crop: "torchflower", plantWith: "torchflower_seeds" }),
+      Object.freeze({ crop: "melon_stem", property: "age", matureValue: 7, plantWith: "melon_seeds" }),
+      Object.freeze({ crop: "pumpkin_stem", property: "age", matureValue: 7, plantWith: "pumpkin_seeds" }),
       Object.freeze({ crop: "attached_melon_stem" }),
       Object.freeze({ crop: "attached_pumpkin_stem" }),
     ]),
