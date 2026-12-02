@@ -162,7 +162,8 @@ test("mine_cell reports post-dig evidence without moving or switching tools", as
     {
       label: "unharvestable ore suppresses drop evidence and the reach note",
       cannotHarvest: true, spawned: [dropEntity(1482)],
-      note: " (broke with empty hand; no item drop — requires proper pickaxe/tool tier to harvest)",
+      headNote: " (broke with empty hand; no item drop)",
+      note: " — requires proper pickaxe/tool tier to harvest",
     },
   ];
   for (const scenario of cases) {
@@ -190,7 +191,7 @@ test("mine_cell reports post-dig evidence without moving or switching tools", as
       const result = await adapter.actions.mineCell({ position: ORE });
 
       assert.equal(result.status, "completed", result.summary);
-      assert.equal(result.summary, `mine_cell removed ${blockName} at 3,64,0 (now air)${scenario.note}`);
+      assert.equal(result.summary, `mine_cell removed ${blockName}${scenario.headNote ?? ""} at 3,64,0 (now air)${scenario.note}`);
       const evidence = result.observedEffects.filter(({ kind }) => kind === "block.nearby_drops");
       if (scenario.drops === undefined) {
         assert.deepEqual(evidence, []);
@@ -205,6 +206,44 @@ test("mine_cell reports post-dig evidence without moving or switching tools", as
       }
       assert.deepEqual(bot.getPosition(), feet);
       assert.ok(bot.calls.every(({ method }) => method !== "setControlState" && method !== "equip"));
+    });
+  }
+});
+
+test("mine_cell exposes sword wear and no-drop evidence within the sequence summary limit", async (t) => {
+  for (const scenario of [
+    { label: "vanilla wear", wear: 2, measured: null },
+    { label: "readback reports one durability", wear: 1, measured: 1 },
+  ]) {
+    await t.test(scenario.label, async (t) => {
+      const target = { ...block("nether_bricks", ORE), canHarvest: () => false };
+      const transport = createActionTransport({
+        blocks: [target],
+        items: [{ name: "iron_sword", count: 1, slot: 36, durabilityUsed: 20 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const sword = bot.inventory.slots[36]!;
+      bot.heldItem = sword;
+      const dig = bot.dig.bind(bot);
+      bot.dig = async (target) => {
+        await dig(target);
+        if (scenario.measured !== null) sword.durabilityUsed = 21;
+      };
+
+      const result = await adapter.actions.mineCell({ position: ORE });
+
+      assert.equal(result.status, "completed", result.summary);
+      assert.ok(result.summary.slice(0, 80).includes(`(broke with iron_sword; no item drop, -${scenario.wear} dur)`), result.summary);
+      assert.match(result.summary, /\(now air\) — requires proper pickaxe\/tool tier to harvest/);
+      assert.deepEqual(result.observedEffects.find(({ kind }) => kind === "block.harvest")?.observed, {
+        heldItem: "iron_sword",
+        canHarvest: false,
+        nonMatchingToolWear: scenario.wear,
+        ...(scenario.measured === null ? {} : { durabilitySpent: scenario.measured }),
+      });
+      assert.ok(bot.calls.every(({ method }) => !["equip", "unequip", "setQuickBarSlot"].includes(method)));
     });
   }
 });

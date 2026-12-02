@@ -460,7 +460,21 @@ const PICKAXE_BLOCKS: ReadonlySet<string> = new Set([
   "spawner",
   "magma_block",
   "nether_bricks",
+  "nether_brick_fence",
   "purpur_block",
+  "smoker",
+  "stonecutter",
+  "grindstone",
+  "chain",
+  "lantern",
+  "soul_lantern",
+  "hopper",
+  "dispenser",
+  "dropper",
+  "observer",
+  "piston",
+  "sticky_piston",
+  "bell",
 ]);
 
 const SHOVEL_BLOCKS: ReadonlySet<string> = new Set([
@@ -485,6 +499,23 @@ const SHOVEL_BLOCKS: ReadonlySet<string> = new Set([
 ]);
 
 const SHEARS_BLOCKS: ReadonlySet<string> = new Set(["cobweb"]);
+
+const HOE_BLOCKS: ReadonlySet<string> = new Set([
+  "sponge",
+  "wet_sponge",
+  "sculk",
+  "sculk_catalyst",
+  "sculk_shrieker",
+  "sculk_sensor",
+  "calibrated_sculk_sensor",
+  "hay_block",
+  "target",
+  "dried_kelp_block",
+  "nether_wart_block",
+  "warped_wart_block",
+  "shroomlight",
+  "moss_block",
+]);
 
 const DIAMOND_TIER_BLOCKS: ReadonlySet<string> = new Set([
   "obsidian",
@@ -564,7 +595,11 @@ export function toolRequirementFor(block: string): ToolRequirement | null {
   if (IRON_TIER_BLOCKS.has(bare)) {
     return { toolClass: "pickaxe", minimumTier: "iron" };
   }
-  if (STONE_TIER_BLOCKS.has(bare)) {
+  if (
+    STONE_TIER_BLOCKS.has(bare) ||
+    (bare.includes("copper") && (bare.endsWith("_stairs") || bare.endsWith("_slab") ||
+      bare.startsWith("cut_copper") || bare.endsWith("_cut_copper")))
+  ) {
     return { toolClass: "pickaxe", minimumTier: "stone" };
   }
   if (IRON_TIER_SUFFIXES.some((suffix) => bare === suffix || bare.endsWith(`_${suffix}`))) {
@@ -581,12 +616,15 @@ export function toolRequirementFor(block: string): ToolRequirement | null {
     bare.endsWith("_stone") ||
     bare.endsWith("_bricks") ||
     bare.endsWith("_terracotta") ||
+    bare.endsWith("_stairs") ||
+    bare.endsWith("_slab") ||
+    bare.endsWith("_wall") ||
     bare.startsWith("deepslate_") ||
     bare.startsWith("quartz_")
   ) {
     return { toolClass: "pickaxe", minimumTier: "wooden" };
   }
-  if (bare === "sponge" || bare === "wet_sponge" || bare === "sculk") {
+  if (HOE_BLOCKS.has(bare)) {
     return { toolClass: "hoe", minimumTier: "none" };
   }
   // Unclassified blocks stay unknown instead of being reported as "no tool".

@@ -794,6 +794,13 @@ test("mine_cell reports non-matching tool wear from readback or the vanilla rule
     { blockName: "stripped_acacia_log", item: "diamond_pickaxe", readback: "unchanged", wear: 1, explicit: true },
     { blockName: "warped_stem", item: "diamond_pickaxe", readback: "unchanged", wear: 1 },
     { blockName: "warped_stem", item: "stone_sword", readback: "unchanged", wear: 2 },
+    { blockName: "oak_log", item: "iron_sword", readback: "unchanged", wear: 2 },
+    { blockName: "hay_block", item: "iron_sword", readback: "unchanged", wear: 2, toolClass: "hoe" },
+    { blockName: "glass", item: "iron_sword", readback: "unchanged", wear: 2, toolClass: null },
+    { blockName: "glass", item: "trident", readback: "unchanged", wear: 2, toolClass: null },
+    { blockName: "cobweb", item: "iron_sword", readback: "harvestable" },
+    { blockName: "bamboo", item: "iron_sword", readback: "harvestable" },
+    { blockName: "stone", item: "stone_pickaxe", readback: "harvestable" },
     { blockName: "warped_hyphae", item: "stone_sword", readback: "broken", measured: 1, wear: 1 },
     { blockName: "acacia_log", item: "diamond_pickaxe", readback: "broken", preUsed: 98, wear: 1 },
     { blockName: "acacia_log", item: "diamond_pickaxe", readback: "empty hand, occupied slot", preUsed: 99, wear: 1 },
@@ -843,21 +850,30 @@ test("mine_cell reports non-matching tool wear from readback or the vanilla rule
       assert.deepEqual(methods(bot).filter((method) => ["equip", "unequip", "setQuickBarSlot"].includes(method)), []);
       const harvest = result.observedEffects.find(({ kind }) => kind === "block.harvest")?.observed;
       if (scenario.wear === undefined) {
-        assert.doesNotMatch(result.summary, /bare-hand speed/);
-        assert.deepEqual(harvest, { heldItem: scenario.item });
+        assert.doesNotMatch(result.summary, /non-matching|bare-hand speed/);
+        assert.ok(result.summary.slice(0, 80).includes(` with ${scenario.item}`), result.summary);
+        assert.deepEqual(harvest, {
+          heldItem: scenario.item,
+          ...(scenario.readback === "harvestable" ? { canHarvest: true } : {}),
+        });
         return;
       }
-      const toolClass = scenario.toolClass ?? "axe";
+      const toolClass = scenario.toolClass === undefined ? "axe" : scenario.toolClass;
       const expectedWear = scenario.measured === undefined ? "costs" : "spent";
+      assert.ok(result.summary.slice(0, 80).includes(`(non-matching ${scenario.item}, -${scenario.wear} dur)`), result.summary);
       assert.ok(result.summary.includes(
         `non-matching ${scenario.item} at bare-hand speed, ${expectedWear} ${scenario.wear} durability without speed benefit`
       ), result.summary);
-      assert.ok(result.summary.includes(`effective tool class: ${toolClass}; no ${toolClass} observed in inventory`), result.summary);
+      if (toolClass === null) {
+        assert.doesNotMatch(result.summary, /effective tool class:/);
+      } else {
+        assert.ok(result.summary.includes(`effective tool class: ${toolClass}; no ${toolClass} observed in inventory`), result.summary);
+      }
       assert.match(result.summary, /pass tool: \{ item: "empty" \} to avoid tool wear/);
       assert.deepEqual(harvest, {
         heldItem: scenario.item,
         canHarvest: true,
-        effectiveToolClass: toolClass,
+        ...(toolClass === null ? {} : { effectiveToolClass: toolClass }),
         toolClassMatched: false,
         nonMatchingToolWear: scenario.wear,
         ...(scenario.measured === undefined ? {} : { durabilitySpent: scenario.measured }),

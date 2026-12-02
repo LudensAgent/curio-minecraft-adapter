@@ -1150,7 +1150,7 @@ export async function excavate(
         if (entries.length === 0) return null;
         let effectiveToolName: string | null | undefined;
         if (activeTool !== undefined) {
-          effectiveToolName = activeTool.item;
+          effectiveToolName = activeTool.item === "empty" ? null : activeTool.item;
         } else if (displacedTool !== undefined) {
           effectiveToolName = displacedTool.name;
         } else {
@@ -1244,12 +1244,15 @@ export async function excavate(
         }
         if (mainInventoryToolMoved && activeTool !== undefined) {
           const heldCheck = heldItemOf(deps.body.captureSnapshot());
-          if (heldCheck.known && heldCheck.item?.name !== activeTool.item) {
+          const expectedItem = activeTool.item === "empty" ? null : activeTool.item;
+          if (heldCheck.known && (heldCheck.item?.name ?? null) !== expectedItem) {
             await flushSpatial();
             return finish(
               "partial",
               "tool_no_longer_held",
-              `excavate stopped at step ${step}: delegated tool ${activeTool.item} is no longer in the main hand`,
+              expectedItem === null
+                ? `excavate stopped at step ${step}: the main hand is no longer empty`
+                : `excavate stopped at step ${step}: delegated tool ${expectedItem} is no longer in the main hand`,
               { startCell, planned: length, lastBlock },
               deps.body.captureSnapshot()
             );
@@ -1361,6 +1364,9 @@ export async function excavate(
             activeTool = { item: activeTool.item };
           }
           mainInventoryToolMoved = true;
+        }
+        if (activeTool?.item === "empty" && activeTool.inventorySlot !== undefined) {
+          activeTool = { item: "empty" };
         }
         displacedTool = undefined;
         cells.push(target.position);
@@ -3136,26 +3142,29 @@ export async function gather(
         diagnostics.push(shearsNote);
         summary += `; ${shearsNote}`;
       }
-      if (required !== null && unmatchedCount > 0 && stopReason !== "tool_requirement_unmet") {
-        const candidates = after === null ? [] : Array.from({ length: 36 }, (_, index) => 9 + index)
+      if (unmatchedCount > 0 && stopReason !== "tool_requirement_unmet") {
+        const candidates = after === null || required === null ? [] : Array.from({ length: 36 }, (_, index) => 9 + index)
           .flatMap((slot) => {
             const { item } = inventorySlotOf(after, slot);
             return item === null ? [] : [{ name: item.name, slot }];
           });
-        const observedInventoryTools = matchingInventoryTools(candidates, required);
-        const toolClass = required.toolClass;
+        const observedInventoryTools = required === null ? [] : matchingInventoryTools(candidates, required);
+        const toolClass = required?.toolClass;
         if (totalNonMatchingWear > 0 || toolClass === "axe" || observedInventoryTools.length > 0) {
           const unmatchedLabels = [...unmatchedToolsUsed].join(", ");
           const speedNote = totalNonMatchingWear > 0
             ? `non-matching ${unmatchedLabels} mined at bare-hand speed and cost ${totalNonMatchingWear} durability across ${unmatchedCount} ${unmatchedCount === 1 ? "block" : "blocks"} without speed benefit (pass tool: { item: "empty" } to avoid tool wear)`
             : `mined with ${unmatchedLabels} at bare-hand speed`;
           const timingNote = unmatchedDigDurationMs >= 100
-            ? `avg ${(unmatchedDigDurationMs / unmatchedCount / 1_000).toFixed(1)}s/block; `
+            ? `; avg ${(unmatchedDigDurationMs / unmatchedCount / 1_000).toFixed(1)}s/block`
             : "";
-          const inventoryNote = observedInventoryTools.length > 0
-            ? `${toolClass} in inventory: ${observedInventoryTools.map(({ name, slot }) => `${name} slot ${slot}`).join(", ")} — omitting tool keeps self.held_item; pass tool: { item, inventorySlot } or call item.equip`
-            : `no ${toolClass} observed in inventory`;
-          const toolEfficiencyNote = `${speedNote}; ${timingNote}effective tool class: ${toolClass}; ${inventoryNote}`;
+          let toolEfficiencyNote = `${speedNote}${timingNote}`;
+          if (toolClass !== undefined) {
+            const inventoryNote = observedInventoryTools.length > 0
+              ? `${toolClass} in inventory: ${observedInventoryTools.map(({ name, slot }) => `${name} slot ${slot}`).join(", ")} — omitting tool keeps self.held_item; pass tool: { item, inventorySlot } or call item.equip`
+              : `no ${toolClass} observed in inventory`;
+            toolEfficiencyNote += `; effective tool class: ${toolClass}; ${inventoryNote}`;
+          }
           diagnostics.push(toolEfficiencyNote);
           summary += `; ${toolEfficiencyNote}`;
         }
@@ -3190,11 +3199,9 @@ export async function gather(
     const block = nonEmptyString(request.block, "block");
     const count = boundedInteger(request.count, "count", 1, 16, 1);
     requestedCount = count;
-    const requirement = toolRequirementFor(block);
-    if (requirement !== null &&
-        (requirement.toolClass === "axe" || requirement.toolClass === "shovel" || requirement.toolClass === "hoe")) {
-      required = requirement;
-    }
+    required = toolRequirementFor(block);
+    const toolClass = required?.toolClass;
+    const reportClassMismatch = toolClass === "axe" || toolClass === "shovel" || toolClass === "hoe";
     const maxRadius = boundedInteger(request.maxRadius, "maxRadius", 1, 16, 10);
     const collectDrops = request.collectDrops !== false;
     if (!authorizationChecked(request.authorization)) {
@@ -3572,18 +3579,23 @@ export async function gather(
         : held?.known ? held.item?.name ?? "empty" : null;
       const heldLabel = heldName === "empty" ? "empty hand" : heldName ?? "unknown held item";
       heldItemsUsed.add(heldLabel);
-      if (required !== null && heldName !== null && !heldMatchesToolClass(heldName, required.toolClass)) {
-        unmatchedCount += 1;
-        unmatchedDigDurationMs += finiteNumber(harvestEvidence?.digDurationMs) ?? mineElapsedMs;
-        totalNonMatchingWear += finiteNumber(harvestEvidence?.durabilitySpent) ??
+      if (heldName !== null) {
+        const wear = finiteNumber(harvestEvidence?.durabilitySpent) ??
           finiteNumber(harvestEvidence?.nonMatchingToolWear) ?? vanillaBlockMineDurabilityCost(heldName, block);
-        unmatchedToolsUsed.add(heldLabel);
+        if ((reportClassMismatch && !heldMatchesToolClass(heldName, toolClass)) ||
+            (required === null && block !== "cobweb" && block !== "bamboo" &&
+              (heldName.endsWith("_sword") || heldName === "trident") && wear > 0)) {
+          unmatchedCount += 1;
+          unmatchedDigDurationMs += finiteNumber(harvestEvidence?.digDurationMs) ?? mineElapsedMs;
+          totalNonMatchingWear += wear;
+          unmatchedToolsUsed.add(heldLabel);
+        }
       }
 
       // Stop on factual harvest-tier mismatch without choosing a replacement tool.
       const unsuitableTool = harvestEvidence?.canHarvest === false
         ? heldLabel
-        : /\(broke with ([^;]+); no item drop/i.exec(mineReceipt.summary ?? "")?.[1]?.trim() ?? null;
+        : /\(broke with ([^;,)]+); no item drop/i.exec(mineReceipt.summary ?? "")?.[1]?.trim() ?? null;
       if (unsuitableTool !== null) {
         const note = `broke ${block} at (${cellKeyOf(target)}) with ${unsuitableTool}; no item drop — requires proper pickaxe/tool tier to harvest`;
         diagnostics.push(note);

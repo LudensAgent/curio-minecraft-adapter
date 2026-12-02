@@ -604,6 +604,14 @@ test("toolRequirement covers the declared tool classes and unloaded targets", ()
     ["soul_campfire", "axe", "none"],
     ["oak_leaves", "shears", "none"],
     ["sculk", "hoe", "none"],
+    ["hay_block", "hoe", "none"],
+    ["nether_brick_fence", "pickaxe", "wooden"],
+    ["stone_brick_stairs", "pickaxe", "wooden"],
+    ["cobblestone_wall", "pickaxe", "wooden"],
+    ["cut_copper_stairs", "pickaxe", "stone"],
+    ["waxed_exposed_cut_copper_slab", "pickaxe", "stone"],
+    ["oak_stairs", "axe", "none"],
+    ["crimson_fence", "axe", "none"],
     ["stone", "pickaxe", "wooden"],
     ["coal_ore", "pickaxe", "wooden"],
     ["iron_ore", "pickaxe", "stone"],
@@ -1577,6 +1585,59 @@ test("excavate advances step-by-step down stairs when moveStep is available and 
   assert.match(bareResult.summary, /empty hand/);
 });
 
+test("excavate honors an explicit empty hand across dirt digs and at the harvest guard", async (t) => {
+  const cases = [
+    { nextBlock: "dirt", status: "completed", stopReason: null, mined: 4 },
+    { nextBlock: "stone", status: "partial", stopReason: "tool_required_for_harvest", mined: 2 },
+  ];
+  for (const scenario of cases) {
+    await t.test(`dirt followed by ${scenario.nextBlock}`, async (t) => {
+      const transport = createActionTransport({
+        blocks: [
+          block("dirt", { x: 1, y: 64, z: 0 }),
+          block("dirt", { x: 1, y: 65, z: 0 }),
+          block(scenario.nextBlock, { x: 2, y: 64, z: 0 }),
+          block(scenario.nextBlock, { x: 2, y: 65, z: 0 }),
+        ],
+        items: [{ name: "iron_sword", count: 1, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = bot.inventory.slots[36];
+      const blockAt = bot.blockAt.bind(bot);
+      bot.blockAt = (position, extraInfos) =>
+        blockAt(position, extraInfos) ?? block(position.y <= 63 ? "stone" : "air", position);
+      const handsAtDig: (string | null)[] = [];
+      const dig = bot.dig.bind(bot);
+      bot.dig = async (target) => {
+        handsAtDig.push(bot.heldItem?.name ?? null);
+        await dig(target);
+        if (handsAtDig.length === 1) {
+          // The first dirt drop fills the initially selected hotbar slot.
+          const pickup = { name: "dirt", count: 1, slot: 40 };
+          bot.items.push(pickup);
+          bot.inventory.slots[40] = pickup;
+          bot.heldItem = pickup;
+        }
+      };
+
+      const result = await createMinecraftCapabilities({ body: adapter }).excavate({
+        direction: "E", mode: "tunnel", length: 2, authorization: { edit: true },
+        tool: { item: "empty", inventorySlot: 40 },
+      });
+
+      assert.equal(result.status, scenario.status, result.summary);
+      assert.equal(result.stopReason, scenario.stopReason, result.summary);
+      assert.equal(result.cells.length, scenario.mined, result.summary);
+      assert.deepEqual(handsAtDig, Array(scenario.mined).fill(null));
+      assert.deepEqual(bot.calls.filter(({ method }) => method === "setQuickBarSlot").map(({ args }) => args[0]), [4, 1]);
+      assert.ok(bot.calls.every(({ method }) => method !== "equip"));
+      if (scenario.nextBlock === "stone") assert.match(result.summary, /before breaking stone .* with empty hand:/);
+    });
+  }
+});
+
 test("gather reports the hand used for flora and only clears it on request", async (t) => {
   const cases = [
     { label: "oak leaves with omitted tool", blockName: "oak_leaves", bareHand: false },
@@ -1639,6 +1700,12 @@ test("gather aggregates tool mismatch evidence without changing the held item", 
   const cases = [
     { block: "acacia_log", held: "diamond_pickaxe", toolClass: "axe",
       note: /non-matching diamond_pickaxe mined at bare-hand speed and cost 2 durability across 2 blocks without speed benefit.*pass tool: \{ item: "empty" \} to avoid tool wear.*no axe observed in inventory/ },
+    { block: "hay_block", held: "diamond_sword", toolClass: "hoe",
+      note: /non-matching diamond_sword mined at bare-hand speed and cost 4 durability across 2 blocks without speed benefit.*no hoe observed in inventory/ },
+    { block: "glass", held: "diamond_sword",
+      note: /^non-matching diamond_sword mined at bare-hand speed and cost 4 durability across 2 blocks without speed benefit \(pass tool: \{ item: "empty" \} to avoid tool wear\)/ },
+    { block: "cobweb", held: "diamond_sword" },
+    { block: "bamboo", held: "diamond_sword" },
     { block: "acacia_log", held: "dirt", toolClass: "axe",
       tools: [{ name: "iron_axe", slot: 9 }, { name: "stone_axe", slot: 37 }],
       note: /axe in inventory: stone_axe slot 37, iron_axe slot 9 — omitting tool keeps self\.held_item; pass tool: \{ item, inventorySlot \} or call item\.equip/ },
@@ -1703,14 +1770,18 @@ test("gather aggregates tool mismatch evidence without changing the held item", 
       assert.equal(result.minedCount, 2);
       assert.deepEqual(handsAtDig, [scenario.held, scenario.breaksOnFirstDig ? "empty" : scenario.held]);
       assert.equal(bot.calls.some(({ method }) => ["equip", "unequip", "setQuickBarSlot"].includes(method)), false);
-      const note = result.diagnostics.find((diagnostic) => diagnostic.includes("effective tool class:"));
+      const note = result.diagnostics.find((diagnostic) => diagnostic.includes("bare-hand speed"));
       if (scenario.note === undefined) {
         assert.equal(note, undefined);
         assert.doesNotMatch(result.summary, /effective tool class:/);
       } else {
         assert.ok(note, result.summary);
         assert.match(note, scenario.note);
-        assert.ok(note.includes(`effective tool class: ${scenario.toolClass}`), note);
+        if (scenario.toolClass === undefined) {
+          assert.doesNotMatch(result.summary, /effective tool class:/);
+        } else {
+          assert.ok(note.includes(`effective tool class: ${scenario.toolClass}`), note);
+        }
         assert.match(note, /avg 0\.3s\/block/);
         assert.ok(result.summary.includes(note), result.summary);
       }

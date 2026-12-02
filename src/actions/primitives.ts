@@ -4395,7 +4395,39 @@ export async function executeMineCell(
     : changed
       ? "target_postcondition_unmet"
       : interrupted ?? (sdkError === null ? "target_unchanged" : "sdk_error");
-  let noDropNote = "";
+  let measuredDurabilitySpent: number | null = null;
+  let effectiveWear = 0;
+  if (removed && digInvoked && heldUsedName !== null && heldUsedName !== "empty") {
+    const ruleWear = vanillaBlockMineDurabilityCost(heldUsedName, beforeName);
+    if (preItem !== null && preUsed !== null) {
+      const postHand = handReadback(bot);
+      let postItem: MinecraftActionBotItem | null | undefined;
+      if (postHand.known &&
+          (preSlot === null || (postHand.item !== null && itemSlotOf(postHand.item) === preSlot))) {
+        postItem = postHand.item;
+      } else if (preSlot !== null) {
+        postItem = findItemAtSlot(bot, preSlot) ?? undefined;
+        const slots = isRecord(bot.inventory) ? bot.inventory.slots : undefined;
+        if (postItem === undefined && (Array.isArray(slots)
+          ? slots[preSlot] === null
+          : postHand.known && postHand.item === null)) {
+          postItem = null;
+        }
+      }
+      const postUsed = postItem?.name === heldUsedName ? finiteNumber(postItem.durabilityUsed) : null;
+      if (postUsed !== null && postUsed > preUsed) {
+        measuredDurabilitySpent = postUsed - preUsed;
+      } else if (postItem === null && ruleWear > 0 && preMax !== null &&
+          preMax - preUsed > 0 && preMax - preUsed <= ruleWear) {
+        measuredDurabilitySpent = preMax - preUsed;
+      }
+    }
+    effectiveWear = measuredDurabilitySpent ?? ruleWear;
+  }
+
+  const toolLabel = heldUsedName === "empty" ? "empty hand" : heldUsedName;
+  let frontHeadNote = "";
+  let trailingNoDropNote = "";
   let canHarvest: boolean | undefined;
   const observedHarvestTools: Array<{ readonly name: string; readonly slot: number | null }> = [];
   if (removed && heldUsed.known && isRecord(before.block) && typeof before.block.canHarvest === "function") {
@@ -4407,8 +4439,8 @@ export async function executeMineCell(
         t: number | null
       ) => boolean;
       canHarvest = canHarvestFn.call(before.block, heldType);
-      if (!canHarvest) {
-        const toolLabel = heldUsedName === "empty" ? "empty hand" : heldUsedName;
+      if (canHarvest === false) {
+        frontHeadNote = ` (broke with ${toolLabel}; no item drop${effectiveWear > 0 ? `, -${effectiveWear} dur` : ""})`;
         const items = inventoryItems(bot);
         if (items !== null) {
           const seenKeys = new Set<string>();
@@ -4448,7 +4480,7 @@ export async function executeMineCell(
                 )
                 .join(", ")} — pass tool: { item, inventorySlot } to block.mine or call item.equip first`
             : "";
-        noDropNote = ` (broke with ${toolLabel}; no item drop — requires proper pickaxe/tool tier to harvest${toolHint})`;
+        trailingNoDropNote = ` — requires proper pickaxe/tool tier to harvest${toolHint}`;
       }
     } catch {
       // Ignore if transport block does not implement canHarvest cleanly.
@@ -4458,46 +4490,18 @@ export async function executeMineCell(
   const digDurationMs = digFinishedAt === null ? null : Math.max(0, digFinishedAt - digStartedAt);
   let toolMismatchNote = "";
   let toolMismatchEvidence = {};
-  if (removed && digInvoked && noDropNote === "" && heldUsedName !== null) {
+  if (removed && digInvoked && canHarvest !== false && heldUsedName !== null) {
     const required = toolRequirementFor(beforeName);
+    const wearClause = effectiveWear > 0
+      ? `, ${measuredDurabilitySpent !== null ? "spent" : "costs"} ${effectiveWear} durability without speed benefit`
+      : "";
     if (required !== null &&
         (required.toolClass === "axe" || required.toolClass === "shovel" ||
          required.toolClass === "hoe" || required.toolClass === "pickaxe") &&
         !heldMatchesToolClass(heldUsedName, required.toolClass)) {
-      const ruleWear = vanillaBlockMineDurabilityCost(heldUsedName, beforeName);
-      let measuredDurabilitySpent: number | null = null;
-      if (preItem !== null && preUsed !== null) {
-        const postHand = handReadback(bot);
-        let postItem: MinecraftActionBotItem | null | undefined;
-        if (postHand.known &&
-            (preSlot === null || (postHand.item !== null && itemSlotOf(postHand.item) === preSlot))) {
-          postItem = postHand.item;
-        } else if (preSlot !== null) {
-          postItem = findItemAtSlot(bot, preSlot) ?? undefined;
-          const slots = isRecord(bot.inventory) ? bot.inventory.slots : undefined;
-          if (postItem === undefined && (Array.isArray(slots)
-            ? slots[preSlot] === null
-            : postHand.known && postHand.item === null)) {
-            postItem = null;
-          }
-        }
-        const postUsed = postItem?.name === heldUsedName ? finiteNumber(postItem.durabilityUsed) : null;
-        if (postUsed !== null && postUsed > preUsed) {
-          measuredDurabilitySpent = postUsed - preUsed;
-        } else if (postItem === null && ruleWear > 0 && preMax !== null &&
-            preMax - preUsed > 0 && preMax - preUsed <= ruleWear) {
-          measuredDurabilitySpent = preMax - preUsed;
-        }
-      }
-
-      const effectiveWear = measuredDurabilitySpent ?? ruleWear;
       const observedTools = observeInventoryToolsForRequirement(bot, required);
       const toolClass = required.toolClass;
       if (effectiveWear > 0 || (required.minimumTier === "none" && (toolClass === "axe" || observedTools.length > 0))) {
-        const toolLabel = heldUsedName === "empty" ? "empty hand" : heldUsedName;
-        const wearClause = effectiveWear > 0
-          ? `, ${measuredDurabilitySpent !== null ? "spent" : "costs"} ${effectiveWear} durability without speed benefit`
-          : "";
         const inventoryClause = observedTools.length > 0
           ? `${toolClass} in inventory: ${observedTools.map(({ name, slot }) => slot === null ? name : `${name} slot ${slot}`).join(", ")} — pass tool: { item, inventorySlot } or call item.equip`
           : `no ${toolClass} observed in inventory${effectiveWear > 0 ? ' — pass tool: { item: "empty" } to avoid tool wear' : ""}`;
@@ -4505,14 +4509,20 @@ export async function executeMineCell(
         toolMismatchEvidence = {
           effectiveToolClass: toolClass,
           toolClassMatched: false,
-          ...(effectiveWear > 0 ? { nonMatchingToolWear: effectiveWear } : {}),
-          ...(measuredDurabilitySpent !== null ? { durabilitySpent: measuredDurabilitySpent } : {}),
-          ...(digDurationMs !== null ? { digDurationMs } : {}),
           ...(observedTools.length > 0
             ? { observedEffectiveTools: Object.freeze(observedTools.map((entry) => Object.freeze(entry))) }
             : {}),
         };
       }
+    } else if (required === null && beforeName !== "cobweb" && beforeName !== "bamboo" &&
+        (heldUsedName.endsWith("_sword") || heldUsedName === "trident") && effectiveWear > 0) {
+      toolMismatchNote = ` (mined with non-matching ${toolLabel} at bare-hand speed${wearClause} — pass tool: { item: "empty" } to avoid tool wear)`;
+      toolMismatchEvidence = { toolClassMatched: false };
+    }
+    if (toolMismatchNote !== "" && effectiveWear > 0) {
+      frontHeadNote = ` (non-matching ${toolLabel}, -${effectiveWear} dur)`;
+    } else if (heldUsedName !== "empty") {
+      frontHeadNote = ` with ${heldUsedName}`;
     }
   }
 
@@ -4526,13 +4536,18 @@ export async function executeMineCell(
         ? {}
         : { observedHarvestTools: Object.freeze(observedHarvestTools.map((entry) => Object.freeze(entry))) }),
       ...toolMismatchEvidence,
+      ...(canHarvest === false || toolMismatchNote !== "" ? {
+        ...(effectiveWear > 0 ? { nonMatchingToolWear: effectiveWear } : {}),
+        ...(measuredDurabilitySpent !== null ? { durabilitySpent: measuredDurabilitySpent } : {}),
+      } : {}),
+      ...(toolMismatchNote !== "" && digDurationMs !== null ? { digDurationMs } : {}),
     }),
     source: "readback" as const,
     observedAt: heldObservedAt,
   }) : null;
   let dropEffect: MinecraftActionOutcome["observedEffects"][number] | null = null;
   let dropNote = "";
-  const feetPos = removed && noDropNote === "" ? selfPosition(bot) : null;
+  const feetPos = removed && canHarvest !== false ? selfPosition(bot) : null;
   if (feetPos !== null) {
     const nearby = readNearbyDropEntities(bot, center).map((drop) => ({
       ...drop,
@@ -4617,7 +4632,9 @@ export async function executeMineCell(
     ...(harvestEffect === null ? [] : [harvestEffect]),
     ...(dropEffect === null ? [] : [dropEffect]),
   ]);
-  const shearsNote = removed && digInvoked && heldUsedName === "shears" ? shearsHarvestNote(beforeName) : null;
+  const shearsNote = removed && digInvoked && canHarvest !== false && heldUsedName === "shears"
+    ? shearsHarvestNote(beforeName)
+    : null;
   const attemptedWithNote = !removed && !changed && digInvoked && heldUsedName !== null
     ? ` (attempted with ${heldUsedName === "empty" ? "empty hand" : heldUsedName})`
     : "";
@@ -4640,7 +4657,7 @@ export async function executeMineCell(
       `readback:${execution.actionId}:target_after`,
     ]),
     summary: removed
-      ? `mine_cell removed ${beforeName} at ${cellKey(position)} (now ${afterName ?? "unknown"})${noDropNote}${exposedFluidNote}${dropNote}${toolMismatchNote}${shearsNote === null ? "" : ` (mined with shears: ${shearsNote})`}`
+      ? `mine_cell removed ${beforeName}${frontHeadNote} at ${cellKey(position)} (now ${afterName ?? "unknown"})${trailingNoDropNote}${exposedFluidNote}${dropNote}${toolMismatchNote}${shearsNote === null ? "" : ` (mined with shears: ${shearsNote})`}`
       : changed
         ? `mine_cell changed ${cellKey(position)} from ${beforeName} to ${afterName ?? "unknown"}, which is not the requested removal`
         : `mine_cell did not change ${cellKey(position)} (still ${afterName ?? "unknown"})${stopReason ? `; stop=${stopReason}` : ""}${attemptedWithNote}`,
