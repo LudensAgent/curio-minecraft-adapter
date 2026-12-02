@@ -10,7 +10,11 @@
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type { MinecraftBlockFace } from "../actions/types.ts";
-import { MAX_INSPECT_BOX_CELLS, MAX_INSPECT_BOX_DISTANCE } from "../capabilities/facts.ts";
+import {
+  formatInspectBoxSwapHint,
+  MAX_INSPECT_BOX_CELLS,
+  MAX_INSPECT_BOX_DISTANCE,
+} from "../capabilities/facts.ts";
 import { DEFAULT_DRIVE_MAX_DURATION_MS } from "../capabilities/vehicle.ts";
 import { OBSERVED_ENTITY_TYPES, type MinecraftObserveEntitiesRequest } from "../capabilities/types.ts";
 import type {
@@ -1835,7 +1839,10 @@ function readInspectBoxInput(
     .filter((axis) => min[axis] > max[axis])
     .map((axis) => `${axis}: min ${min[axis]} > max ${max[axis]}`);
   if (inverted.length > 0) {
-    inputFail("inputs.min", `inputs.min must be <= inputs.max on every axis (inverted: ${inverted.join(", ")})`);
+    inputFail(
+      "inputs.min",
+      `inputs.min must be <= inputs.max on every axis (inverted: ${inverted.join(", ")}); ${formatInspectBoxSwapHint(min, max)}`
+    );
   }
   const dx = max.x - min.x + 1;
   const dy = max.y - min.y + 1;
@@ -1844,7 +1851,8 @@ function readInspectBoxInput(
   if (volume > MAX_INSPECT_BOX_CELLS) {
     inputFail(
       "inputs",
-      `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells (e.g. max - min <= 7 per axis gives 8x8x8 = ${MAX_INSPECT_BOX_CELLS} cells)`
+      `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells ` +
+      `(e.g. max - min <= 7 per axis gives 8x8x8 = ${MAX_INSPECT_BOX_CELLS} cells, or narrow corridor slice 4x4x32 = ${MAX_INSPECT_BOX_CELLS})`
     );
   }
   const includeEmpty = readOptionalBoolean(raw.includeEmpty, "inputs.includeEmpty");

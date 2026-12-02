@@ -1475,6 +1475,12 @@ export async function querySpatial(
 
 export const MAX_INSPECT_BOX_CELLS = 512;
 export const MAX_INSPECT_BOX_DISTANCE = 24;
+
+export function formatInspectBoxSwapHint(min: MinecraftBlockPosition, max: MinecraftBlockPosition): string {
+  return `swap to min={x:${Math.min(min.x, max.x)},y:${Math.min(min.y, max.y)},z:${Math.min(min.z, max.z)}}` +
+    `, max={x:${Math.max(min.x, max.x)},y:${Math.max(min.y, max.y)},z:${Math.max(min.z, max.z)}}`;
+}
+
 const MAX_VERIFIED_VIEW_CELLS = 128;
 const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence)$|^(?:ancient_debris|obsidian|lava|water|spawner|chest|barrel|rail|powered_rail|cobweb)$/;
 const INSPECT_PROPERTY_KEYS: ReadonlySet<string> = new Set([
@@ -1549,22 +1555,22 @@ export function inspectBox(
   let snapshot: ReturnType<MinecraftCapabilityDependencies["body"]["captureSnapshot"]> | null = null;
   const fallbackCoord: MinecraftBlockPosition = Object.freeze({ x: 0, y: 0, z: 0 });
   try {
-    assertBlockPosition(request.min, "min");
-    assertBlockPosition(request.max, "max");
-    if (
-      request.min.x > request.max.x ||
-      request.min.y > request.max.y ||
-      request.min.z > request.max.z
-    ) {
-      throw new TypeError("min coordinates must be <= max coordinates on every axis");
+    const { min, max } = request;
+    assertBlockPosition(min, "min");
+    assertBlockPosition(max, "max");
+    if (min.x > max.x || min.y > max.y || min.z > max.z) {
+      throw new TypeError(
+        `min coordinates must be <= max coordinates on every axis; ${formatInspectBoxSwapHint(min, max)}`
+      );
     }
-    const dx = request.max.x - request.min.x + 1;
-    const dy = request.max.y - request.min.y + 1;
-    const dz = request.max.z - request.min.z + 1;
+    const dx = max.x - min.x + 1;
+    const dy = max.y - min.y + 1;
+    const dz = max.z - min.z + 1;
     const total = dx * dy * dz;
     if (total > MAX_INSPECT_BOX_CELLS) {
       throw new TypeError(
-        `inspect box volume ${total} (${dx}x${dy}x${dz}) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells`
+        `inspect box volume ${total} (${dx}x${dy}x${dz}) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells ` +
+        `(e.g. 8x8x8, or narrow corridor slice 4x4x32 = ${MAX_INSPECT_BOX_CELLS})`
       );
     }
     if (
@@ -1783,9 +1789,8 @@ export function inspectBox(
       .join("; ");
     let cavity = "";
     if (emptyCount >= 8) {
-      const floors = cells.filter(({ position, block }) => {
-        if (block === undefined || AIR_BLOCKS.has(block) || FLUID_BLOCKS.has(block) ||
-            !visibleAir.has(boxKey(position.x, position.y + 1, position.z))) return false;
+      const floorSupport = (position: MinecraftBlockPosition, block: string) => {
+        if (AIR_BLOCKS.has(block) || FLUID_BLOCKS.has(block)) return false;
         const properties = Object.fromEntries(
           Object.entries(cache.get(boxKey(position.x, position.y, position.z))?.properties ?? {})
             .map(([key, value]) => [key, String(value)])
@@ -1793,14 +1798,65 @@ export function inspectBox(
         const shape = minecraftCollisionShapeProvider.resolve({ name: block, properties }, position, {
           cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
         });
-        return shape.kind === "shape" && shape.shape.supportFaces.length > 0;
-      }).map(({ position }) => ({
+        return shape.kind === "shape" ? shape.shape.supportFaces.length > 0 : undefined;
+      };
+      const floors = cells.filter(({ position, block }) =>
+        block !== undefined &&
+        visibleAir.has(boxKey(position.x, position.y + 1, position.z)) &&
+        floorSupport(position, block) === true
+      ).map(({ position }) => ({
         position,
         distance: distance(eye, { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.5 }),
       })).sort((left, right) => left.distance - right.distance || left.position.y - right.position.y);
       cavity = ` air_y=${minEmptyY}..${maxEmptyY} floors=${floors.length}`;
       if (floors.length > 0) {
         cavity += `@${floors.slice(0, 3).map(({ position }) => coordinateLabel(position)).join(",")}`;
+        if (dx >= 2 || dz >= 2) {
+          // Each floor already has visible air immediately above it.
+          const openings = floors.flatMap(({ position: { x, y, z } }) => {
+            if (!visibleAir.has(boxKey(x, y + 2, z))) return [];
+            return [{
+              position: { x, y: y + 1, z },
+              distance: distance(eye, { x: x + 0.5, y: y + 1.5, z: z + 0.5 }),
+            }];
+          }).sort((left, right) => left.distance - right.distance);
+          const faces = [
+            ["N", "z", request.min.z],
+            ["E", "x", request.max.x],
+            ["S", "z", request.max.z],
+            ["W", "x", request.min.x],
+          ] as const;
+          const openSides = faces.flatMap(([side, axis, bound]) => {
+            const candidates = openings.filter(({ position }) => position[axis] === bound);
+            const [nearest] = candidates;
+            if (nearest === undefined) return [];
+            const count = candidates.length > 1 ? `(${candidates.length})` : "";
+            return [`${side}${count}@${coordinateLabel(nearest.position)}`];
+          });
+          if (openSides.length > 0) {
+            cavity += ` open_sides=${openSides.join(",")}`;
+          } else if (dx >= 3 && dy >= 3 && dz >= 3) {
+            const observed = new Set(verifiedViewCells.map(({ x, y, z }) => boxKey(x, y, z)));
+            const allBoundaryTripletsClosed = positions.every((position) => {
+              const { x, y, z } = position;
+              if (y > max.y - 2 || (x !== min.x && x !== max.x && z !== min.z && z !== max.z)) {
+                return true;
+              }
+              const feet = boxKey(x, y + 1, z);
+              const head = boxKey(x, y + 2, z);
+              if ((observed.has(feet) && !visibleAir.has(feet)) ||
+                  (observed.has(head) && !visibleAir.has(head))) {
+                return true;
+              }
+              const floor = boxKey(x, y, z);
+              const block = observed.has(floor) ? cache.get(floor)?.block : undefined;
+              return block != null && floorSupport(position, block) === false;
+            });
+            if (allBoundaryTripletsClosed) {
+              cavity += " open_sides=none";
+            }
+          }
+        }
       }
     }
     const summary =

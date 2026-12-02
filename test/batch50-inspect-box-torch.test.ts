@@ -56,6 +56,145 @@ test("world.inspect_box shows the span of a flat platform with visible headroom 
   assert.match(smallGroup.summary, /nether_bricksx2@\(0,63,0\),\(1,63,0\)/);
 });
 
+test("world.inspect_box reports visible supported openings on the cardinal faces", async (t) => {
+  const straight = ["##..#", "##..#", "##..#", "##..#", "##..#"];
+  for (const {
+    name, rows, expected, includeEmpty = true, maxY = 65, observerY = 64, evidence = [],
+  } of [
+    {
+      name: "north-south corridor reports counts and nearest cells even with air omitted",
+      rows: straight,
+      expected: "N(2)@(1,64,-2),S(2)@(1,64,2)",
+      includeEmpty: false,
+    },
+    {
+      name: "T-junction lists north, east and south in cardinal order",
+      rows: ["##..#", "##..#", "##...", "##..#", "##..#"],
+      expected: "N(2)@(1,64,-2),E@(2,64,0),S(2)@(1,64,2)",
+    },
+    {
+      name: "west opening uses the minimum x face",
+      rows: ["#####", "##..#", "....#", "##..#", "#####"],
+      expected: "W@(-2,64,0)",
+    },
+    {
+      name: "enclosed dead-end reports no observed openings",
+      rows: ["#####", "#...#", "#...#", "#...#", "#####"],
+      expected: "none",
+      observerY: 65,
+      evidence: [
+        { position: { x: 1, y: 63, z: -2 }, status: "occluded", block: undefined },
+        { position: { x: 1, y: 64, z: -2 }, status: "observed", block: "nether_bricks" },
+      ],
+    },
+    {
+      name: "a boundary triplet hidden by an interior pillar leaves enclosure unknown",
+      rows: ["###.#", "#..P#", "#...#", "#...#", "#####"],
+      expected: undefined,
+      observerY: 65,
+      evidence: [
+        { position: { x: 1, y: 63, z: -2 }, status: "occluded", block: undefined },
+        { position: { x: 1, y: 64, z: -2 }, status: "occluded", block: undefined },
+        { position: { x: 1, y: 65, z: -2 }, status: "occluded", block: undefined },
+      ],
+    },
+    {
+      name: "an unloaded boundary triplet leaves enclosure unknown",
+      rows: ["###?#", "#...#", "#...#", "#...#", "#####"],
+      expected: undefined,
+      observerY: 65,
+      evidence: [
+        { position: { x: 1, y: 63, z: -2 }, status: "not_loaded", block: undefined },
+        { position: { x: 1, y: 64, z: -2 }, status: "not_loaded", block: undefined },
+        { position: { x: 1, y: 65, z: -2 }, status: "not_loaded", block: undefined },
+      ],
+    },
+    {
+      name: "an observed water floor rules out the only clear boundary triplet",
+      rows: ["###w#", "#...#", "#...#", "#...#", "#####"],
+      expected: "none",
+      includeEmpty: false,
+      observerY: 65,
+      evidence: [
+        { position: { x: 1, y: 63, z: -2 }, status: "observed", block: "water" },
+      ],
+    },
+    {
+      name: "north exit behind an opaque wall stays hidden",
+      rows: ["##.##", "#####", "##..#", "##..#", "##..#"],
+      expected: "S(2)@(1,64,2)",
+      evidence: [
+        { position: { x: 0, y: 64, z: -2 }, status: "occluded", block: undefined },
+        { position: { x: 0, y: 65, z: -2 }, status: "occluded", block: undefined },
+      ],
+    },
+    {
+      name: "visible north headroom above an occluded floor does not count",
+      rows: ["##..#", "##bb#", "##..#", "##..#", "##..#"],
+      expected: "S(2)@(1,64,2)",
+      evidence: [
+        { position: { x: 1, y: 63, z: -2 }, status: "occluded", block: undefined },
+        { position: { x: 1, y: 64, z: -2 }, status: "observed", block: "air" },
+        { position: { x: 1, y: 65, z: -2 }, status: "observed", block: "air" },
+      ],
+    },
+    {
+      name: "water and lava beneath clear boundary cells provide no support",
+      rows: ["##wl#", "##..#", "##..#", "##..#", "##..#"],
+      expected: "S(2)@(1,64,2)",
+      evidence: [
+        { position: { x: 0, y: 63, z: -2 }, status: "observed", block: "water" },
+        { position: { x: 1, y: 63, z: -2 }, status: "observed", block: "lava" },
+      ],
+    },
+    {
+      name: "thin slice with clipped headroom omits the opening field",
+      rows: straight,
+      expected: undefined,
+      maxY: 64,
+    },
+  ]) {
+    await t.test(name, async () => {
+      const blocks = rows.flatMap((row, z) => [...row].flatMap((tile, x) => {
+        const column = { x: x - 2, z: z - 2 };
+        // Sight from above the walls can verify the corners of the enclosure.
+        const above = block(tile === "P" ? "nether_bricks" : "air", { ...column, y: 66 });
+        if (tile === "?") return [above];
+        const floor = tile === "w" ? "water" : tile === "l" ? "lava" : "nether_bricks";
+        const clearance = tile === "#" || tile === "P" ? "nether_bricks" : "air";
+        return [
+          block(floor, { ...column, y: 63 }),
+          block(tile === "b" ? "nether_bricks" : clearance, { ...column, y: 64 }),
+          block(clearance, { ...column, y: 65 }),
+          above,
+        ];
+      }));
+      const transport = createActionTransport({ blocks, position: { x: 1.25, y: observerY, z: 0.5 } });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      try {
+        const result = createMinecraftCapabilities({ body: adapter }).inspectBox({
+          min: { x: -2, y: 63, z: -2 },
+          max: { x: 2, y: maxY, z: 2 },
+          includeEmpty,
+        });
+        assert.equal(result.status, "completed");
+        assert.match(result.summary, /floors=[1-9]/);
+        for (const { position, status, block: name } of evidence) {
+          const cell = result.cells.find(({ position: { x, y, z } }) =>
+            x === position.x && y === position.y && z === position.z
+          );
+          assert.equal(cell?.status, status, JSON.stringify(position));
+          assert.equal(cell?.block, name, JSON.stringify(position));
+        }
+        assert.equal(result.summary?.split(" open_sides=")[1], expected, result.summary);
+      } finally {
+        await adapter.shutdown();
+      }
+    });
+  }
+});
+
 test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block properties, and validates bounds", async (t) => {
   const blocks = [
     // Visible floor + wheat crop with age=7 + farmland with moisture=7.
@@ -121,15 +260,31 @@ test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block
     assert.match(result.summary, /farmland\(moisture=7\/7\)x1@\(2,63,0\)/, result.summary);
   });
 
-  await t.test("rejects oversized volume and blocks out-of-range boxes", () => {
-    const oversized = capabilities.inspectBox({
-      min: { x: 0, y: 60, z: 0 },
-      max: { x: 18, y: 62, z: 8 },
-    });
-    assert.equal(oversized.status, "rejected");
-    assert.equal(oversized.stopReason, "invalid_input");
-    assert.match(oversized.summary, /513 .*maximum 512 cells/);
+  await t.test("rejects invalid bounds with a swap or corridor slice hint", async (boundsTest) => {
+    for (const { name, min, max, diagnostic } of [
+      {
+        name: "inverted negative coordinates",
+        min: { x: -123, y: 57, z: -218 },
+        max: { x: -120, y: 60, z: -224 },
+        diagnostic: "min coordinates must be <= max coordinates on every axis; swap to min={x:-123,y:57,z:-224}, max={x:-120,y:60,z:-218}",
+      },
+      {
+        name: "oversized inclusive volume",
+        min: { x: 0, y: 60, z: 0 },
+        max: { x: 18, y: 62, z: 8 },
+        diagnostic: "inspect box volume 513 (19x3x9) exceeds maximum 512 cells (e.g. 8x8x8, or narrow corridor slice 4x4x32 = 512)",
+      },
+    ]) {
+      await boundsTest.test(name, () => {
+        const result = capabilities.inspectBox({ min, max });
+        assert.equal(result.status, "rejected");
+        assert.equal(result.stopReason, "invalid_input");
+        assert.equal(result.summary, diagnostic);
+      });
+    }
+  });
 
+  await t.test("blocks out-of-range boxes", () => {
     const withinRange = capabilities.inspectBox({
       min: { x: 23, y: 65, z: 0 },
       max: { x: 23, y: 65, z: 0 },

@@ -818,14 +818,36 @@ test("inspect_box accepts an 8x8x8 box and explains inverted or oversized inclus
   assert.match(template.inputConstraints?.max ?? "", /inclusive.*<= 512.*8x8x8/i);
   const min = { x: 0, y: 0, z: -33 };
   assert.deepEqual(template.validateInputs?.({ min, max: { x: 7, y: 7, z: -26 } }), { ok: true });
-  for (const [max, field, detail] of [
-    [{ x: -1, y: 2, z: -42 }, "inputs.min", "inputs.min must be <= inputs.max on every axis (inverted: x: min 0 > max -1, z: min -33 > max -42)"],
-    [{ x: 18, y: 2, z: -25 }, "inputs", "inputs box volume 513 (19x3x9 inclusive: max - min + 1) exceeds maximum 512 cells (e.g. max - min <= 7 per axis gives 8x8x8 = 512 cells)"],
+  assert.deepEqual(template.validateInputs?.({
+    min: { x: -123, y: 57, z: -249 },
+    max: { x: -120, y: 60, z: -218 },
+  }), { ok: true });
+  const corridorMin = { x: -123, y: 57, z: -218 };
+  for (const [inputs, field, detail] of [
+    [
+      { min, max: { x: -1, y: 2, z: -42 } },
+      "inputs.min",
+      "inputs.min must be <= inputs.max on every axis (inverted: x: min 0 > max -1, z: min -33 > max -42); swap to min={x:-1,y:0,z:-42}, max={x:0,y:2,z:-33}",
+    ],
+    [
+      { min: corridorMin, max: { x: -120, y: 60, z: -224 } },
+      "inputs.min",
+      "inputs.min must be <= inputs.max on every axis (inverted: z: min -218 > max -224); swap to min={x:-123,y:57,z:-224}, max={x:-120,y:60,z:-218}",
+    ],
+    [
+      { min, max: { x: 18, y: 2, z: -25 } },
+      "inputs",
+      "inputs box volume 513 (19x3x9 inclusive: max - min + 1) exceeds maximum 512 cells (e.g. max - min <= 7 per axis gives 8x8x8 = 512 cells, or narrow corridor slice 4x4x32 = 512)",
+    ],
+    [
+      { min: corridorMin, max: { x: -112, y: 65, z: -208 } },
+      "inputs",
+      "inputs box volume 1188 (12x9x11 inclusive: max - min + 1) exceeds maximum 512 cells (e.g. max - min <= 7 per axis gives 8x8x8 = 512 cells, or narrow corridor slice 4x4x32 = 512)",
+    ],
   ] as const) {
-    const inputs = { min, max };
     assert.deepEqual(template.validateInputs?.(inputs), {
       ok: false, code: "invalid_input", field, message: `${field}: ${detail}`,
-    });
+    }, JSON.stringify(inputs));
     assert.deepEqual(template.declareEffects?.(inputs), []);
   }
 });
