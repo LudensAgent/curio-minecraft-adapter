@@ -22,7 +22,7 @@ import type {
   MinecraftNavigationBody,
   MinecraftNavigationEditAuthorization,
 } from "../src/navigation/types.ts";
-import type { MinecraftActionResult } from "../src/actions/types.ts";
+import type { MinecraftActionResult, MinecraftMineCellActionRequest } from "../src/actions/types.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
 import {
   createMinecraftFootprintLedger,
@@ -870,6 +870,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
     opts?: { mineFail?: boolean; placeFail?: boolean; omitReadBlocks?: boolean }
   ) => {
     const mined: { x: number; y: number; z: number }[] = [];
+    const mineTools: MinecraftMineCellActionRequest["tool"][] = [];
     const placed: { x: number; y: number; z: number; item: string }[] = [];
     const body = {
       ...(opts?.omitReadBlocks
@@ -885,12 +886,15 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
             }),
           }),
       actions: {
-        mineCell: async (req: { position: { x: number; y: number; z: number } }) => {
+        mineCell: async (req: MinecraftMineCellActionRequest) => {
           mined.push(req.position);
+          mineTools.push(req.tool);
           if (opts?.mineFail) return makeActionReceipt("mine_cell", "failed", "tool_broken");
           world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
           return makeActionReceipt("mine_cell", "completed", "mined");
         },
+        equip: () => assert.fail("local edit dispatched equip directly"),
+        unequip: () => assert.fail("local edit dispatched unequip directly"),
         placeCell: async (req: { position: { x: number; y: number; z: number }; item: string }) => {
           placed.push({ ...req.position, item: req.item });
           if (opts?.placeFail) return makeActionReceipt("place_cell", "failed", "no_support");
@@ -899,7 +903,7 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
         },
       },
     } as unknown as MinecraftNavigationBody;
-    return { body, mined, placed };
+    return { body, mined, mineTools, placed };
   };
 
   const bareDig = normalizeNavigationEditAuthorization({ dig: true, maxEdits: 4 });
@@ -933,6 +937,62 @@ test("attemptAuthorizedLocalEdit enforces hazards, protected blocks, reach, budg
       const expectedHeld = held === null ? "bare-handed" : `with ${held}`;
       assert.match(outcome.diagnostic ?? "", new RegExp(`${expectedHeld}.*pass editAuthorization\\.tool.*empty`), label);
     }
+  }
+
+  const wearCases = [
+    ...["iron_sword", "trident"].flatMap(held =>
+      ["dirt", "oak_log", "oak_leaves"].map(block => [held, block, undefined, "wear"] as const)
+    ),
+    ["minecraft:iron_sword", "minecraft:oak_log", undefined, "wear", "tall_grass"],
+    ["iron_sword", "stone", undefined, "pickaxe"],
+    ["iron_sword", "iron_ore", undefined, "pickaxe"],
+    ["iron_sword", "dirt", "empty"],
+    ["iron_sword", "oak_log", "empty"],
+    ["iron_sword", "dirt", "iron_sword"],
+    ["iron_sword", "oak_log", "iron_sword"],
+    ["iron_sword", "dirt", "iron_shovel"],
+    ...["iron_sword", "trident"].flatMap(held =>
+      ["minecraft:cobweb", "bamboo", "tall_grass", "torch", "oak_sapling"].map(block => [held, block] as const)
+    ),
+  ] as const;
+  for (const [held, block, item, refusal, leadingBlock] of wearCases) {
+    await t.test(`${block}, held=${held}, tool=${item ?? "omitted"}`, async () => {
+      const auth = normalizeNavigationEditAuthorization({
+        dig: true,
+        maxEdits: 4,
+        ...(item === undefined ? {} : { tool: { item } }),
+      });
+      assert.ok(auth !== null && typeof auth === "object");
+      const env = makeBody(new Map([
+        ["1,63,0", "stone"],
+        ["1,64,0", leadingBlock ?? "air"],
+        ["1,65,0", block],
+      ]));
+      const outcome = await attemptAuthorizedLocalEdit({
+        body: env.body,
+        snapshot: makeSnapshot(feet, [{ name: held, count: 1 }, { name: "iron_shovel", count: 1 }], "overworld", held),
+        feet,
+        boundary,
+        auth,
+        remainingEdits: 4,
+      });
+      const expectedDiagnostic = refusal === "wear"
+        ? `refused to mine ${block} at (1,65,0) with ${held} (costs 2 durability/block) — pass editAuthorization.tool: { item: "empty" } or { item: "<tool>" }`
+        : refusal === "pickaxe"
+          ? `refused to mine ${block} at (1,65,0) with ${held} — pass editAuthorization.tool: { item: "<pickaxe>" } or { item: "empty" } (no drop)`
+          : null;
+      assert.equal(outcome.diagnostic, expectedDiagnostic);
+      assert.equal(outcome.applied, refusal === undefined);
+      assert.equal(outcome.editsSpent, refusal === undefined ? 1 : 0);
+      assert.equal(outcome.budgetExhausted, false);
+      if (refusal === undefined) {
+        assert.deepEqual(env.mined, [{ x: 1, y: 65, z: 0 }]);
+        assert.deepEqual(env.mineTools, [item === undefined ? undefined : { item }]);
+      } else {
+        assert.deepEqual(env.mined, []);
+        assert.deepEqual(outcome.actions, []);
+      }
+    });
   }
 
   const jumpBoundary = { ...boundary, to: { x: 2.5, y: 64, z: 0.5 } };

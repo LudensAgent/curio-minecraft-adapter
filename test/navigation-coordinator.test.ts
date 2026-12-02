@@ -4424,6 +4424,61 @@ test("INC-063: land navigation detours around observed fire/magma_block hazards,
   });
 });
 
+test("navigation front-loads edit-assist refusal when a held sword would wear and no tool was authorized", async (t) => {
+  const blocks: ReturnType<typeof block>[] = [];
+  for (let x = -1; x <= 4; x += 1) {
+    for (let z = -1; z <= 1; z += 1) {
+      for (let y = 62; y <= 67; y += 1) {
+        const inCorridor = x >= 0 && x <= 3 && z === 0 && (y === 64 || y === 65);
+        blocks.push(block(inCorridor ? x === 1 ? "dirt" : "air" : "bedrock", { x, y, z }));
+      }
+    }
+  }
+
+  for (const mode of ["travel_to", "explore_toward"] as const) {
+    await t.test(mode, async (t) => {
+      const transport = createActionTransport({
+        blocks,
+        items: [{ name: "iron_sword", count: 1, slot: 36 }, { name: "iron_shovel", count: 1, slot: 12 }],
+      });
+      const adapter = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY, worldGeneration: GENERATION });
+      const bot = await startActionAdapter(adapter, transport);
+      bot.heldItem = bot.items[0];
+      t.after(() => adapter.shutdown());
+      const snapshot = adapter.captureSnapshot();
+      const harness = await createSpatialHarness({ sourceEpoch: snapshot.sourceEpoch });
+      t.after(() => harness.dispose());
+      await harness.memory.initialize();
+      const seeded = await harness.memory.ingestSnapshot({
+        ...snapshot,
+        observations: blocks.map((cell) => blockStateObservation(cell.position, cell.name, {}, { observedAt: snapshot.capturedAt })),
+      });
+      assert.ok(seeded.ok);
+      const navigation = createMinecraftNavigation({ body: adapter, spatial: harness.memory });
+      const request = {
+        delegationId: `sword-wear-${mode}`,
+        allowedModes: ["walk"] as const,
+        editAuthorization: { dig: true, maxEdits: 4 },
+      };
+      const result = mode === "travel_to"
+        ? await navigation.travelTo({
+            ...request,
+            target: { kind: "cell", position: { x: 3, y: 64, z: 0 } },
+            arrival: { kind: "exact" },
+          })
+        : await navigation.exploreToward({ ...request, direction: "E", distance: 3, maxLateral: 0 });
+
+      assert.match(
+        result.summary.slice(0, 240),
+        /edit_assist: refused to mine dirt at \(1,6[45],0\) with iron_sword \(costs 2 durability\/block\)/,
+        result.summary
+      );
+      assert.match(result.summary, /edit_assist: refused to mine dirt.*; BLOCKED:/, result.summary);
+      assert.deepEqual(bot.calls.filter(({ method }) => ["dig", "equip", "unequip"].includes(method)), []);
+    });
+  }
+});
+
 test("INC-066: travel_to surfaces edit-assist refusal diagnostics in summary detail when authorized digging is refused", async (t) => {
   const cases = [
     {

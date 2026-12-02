@@ -8,7 +8,7 @@
  */
 
 import type { MinecraftActionResult } from "../actions/types.ts";
-import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
+import { REPLACEABLE_BLOCKS, vanillaBlockMineDurabilityCost } from "../actions/targets.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftRouteBoundary } from "../spatial/navigation-types.ts";
 import { AIR_BLOCKS, FLUID_BLOCKS, heldItemOf, inventoryCounts } from "../capabilities/observe.ts";
@@ -654,6 +654,22 @@ export async function attemptAuthorizedLocalEdit(input: {
           actions: Object.freeze([]),
           budgetExhausted: false,
           diagnostic: `refused to mine ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z}) ${heldName === undefined ? "bare-handed" : `with ${heldName}`} — pass editAuthorization.tool: { item: "<pickaxe>" } or { item: "empty" } (no drop)`,
+        });
+      }
+    }
+    if (auth.tool === undefined && (heldBare.endsWith("_sword") || heldBare === "trident")) {
+      const target = digTargets.find(({ block }) => {
+        const bareBlock = block.replace(/^minecraft:/, "").toLowerCase();
+        return bareBlock !== "cobweb" && bareBlock !== "bamboo" &&
+          vanillaBlockMineDurabilityCost(heldBare, bareBlock) >= 2;
+      });
+      if (target !== undefined) {
+        return Object.freeze({
+          applied: false,
+          editsSpent: 0,
+          actions: Object.freeze([]),
+          budgetExhausted: false,
+          diagnostic: `refused to mine ${target.block} at (${target.pos.x},${target.pos.y},${target.pos.z}) with ${heldName} (costs 2 durability/block) — pass editAuthorization.tool: { item: "empty" } or { item: "<tool>" }`,
         });
       }
     }
