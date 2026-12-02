@@ -2891,6 +2891,32 @@ export async function executeWalkWaypoints(
   let stopReason: string | null = null;
   let edgeStopDetail = "";
   let hazardStopDetail = "";
+  let blockedStopObstruction = "";
+  const blockedObstructionNote = (
+    position: Point3D,
+    dirX: number,
+    dirZ: number,
+    lookahead: number,
+    remainingDistance: number,
+    stepDown: boolean,
+    stepUp: boolean,
+    departingFloor?: Point3D
+  ): string => {
+    const probed = probeStep(
+      bot,
+      position,
+      dirX,
+      dirZ,
+      Math.min(0.7, remainingDistance, lookahead),
+      remainingDistance,
+      stepDown,
+      stepUp,
+      departingFloor
+    );
+    return probed.obstruction !== null
+      ? ` obstructed by ${probed.obstruction.name} at (${cellKey(probed.obstruction.cell)})`
+      : "";
+  };
   let interrupted: string | null = null;
   let lastProgressAt = execution.now();
   let lastProgress = 0;
@@ -3334,6 +3360,17 @@ export async function executeWalkWaypoints(
             departingFloor,
             jumpSettleY
           );
+        } else if (safety === "blocked") {
+          blockedStopObstruction = blockedObstructionNote(
+            current,
+            ux,
+            uz,
+            stepLookahead,
+            remaining,
+            safetyAllowStepDown,
+            safetyAllowStepUp,
+            departingFloor
+          );
         }
         if (safety === "edge" || safety === "hazard") {
           holdForward(false);
@@ -3431,6 +3468,16 @@ export async function executeWalkWaypoints(
       if (execution.now() - lastProgressAt >= WAYPOINT_STALL_MS) {
         if (progress - lastProgress < 0.02) {
           stopReason = "blocked";
+          blockedStopObstruction = blockedObstructionNote(
+            current,
+            ux,
+            uz,
+            stepLookahead,
+            remaining,
+            safetyAllowStepDown,
+            safetyAllowStepUp,
+            departingFloor
+          );
           break;
         }
         lastProgress = progress;
@@ -3575,7 +3622,7 @@ export async function executeWalkWaypoints(
             const ahead = blockNameAt(bot, { x: Math.floor(t.x), y: Math.floor(t.y) - 1, z: Math.floor(t.z) });
             stepDetail = `${ceiling === null ? "" : ` ceil=${ceiling}`}${ahead === null ? "" : ` ahead=${ahead}`} recovery=${flushRecoveryAttempted ? "attempted" : "skipped"}`;
           }
-          return ` [start=(${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)}) end=${endStr} target=(${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}) ground=${String(endedOnGround)} collided=${String(collided)}${stepDetail}]`;
+          return ` [start=(${start.x.toFixed(2)},${start.y.toFixed(2)},${start.z.toFixed(2)}) end=${endStr} target=(${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}) ground=${String(endedOnGround)} collided=${String(collided)}${blockedStopObstruction}${stepDetail}]`;
         })()
       : "";
   return Object.freeze({

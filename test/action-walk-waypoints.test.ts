@@ -3163,3 +3163,88 @@ test("walk_waypoints allows post-step-down airborne settling onto flat follow-up
     });
   }
 });
+
+test("walk_waypoints mid-walk stop=blocked reports observed obstruction block and coordinates (INC-077)", async (t) => {
+  const cases = [
+    {
+      label: "mid-walk wall obstruction reports cobblestone block and coordinate",
+      start: { x: 79.5, y: 67, z: -237.5 },
+      blocks: [
+        ...floor({ x: 77, z: -238 }, { x: 80, z: -235 }, 66),
+        block("cobblestone", { x: 78, y: 67, z: -236 }),
+        block("cobblestone", { x: 78, y: 68, z: -236 }),
+      ],
+      waypoints: [
+        { x: 78.5, y: 67, z: -237.5 },
+        { x: 78.5, y: 67, z: -235.5 },
+      ],
+      stallAfterFirst: false,
+      expectObstruction: "obstructed by cobblestone at (78,67,-236)",
+    },
+    {
+      label: "mid-walk fence obstruction reports acacia_fence block and coordinate",
+      start: { x: 73.5, y: 66, z: -233.5 },
+      blocks: [
+        ...floor({ x: 72, z: -237 }, { x: 74, z: -233 }, 65),
+        block("acacia_fence", { x: 73, y: 66, z: -236 }),
+      ],
+      waypoints: [
+        { x: 73.5, y: 66, z: -234.5 },
+        { x: 73.5, y: 66, z: -236.5 },
+      ],
+      stallAfterFirst: false,
+      expectObstruction: "obstructed by acacia_fence at (73,66,-236)",
+    },
+    {
+      label: "negative: mid-walk stall in clear air does not fabricate an obstruction",
+      start: { x: 73.5, y: 66, z: -233.5 },
+      blocks: [
+        ...floor({ x: 72, z: -237 }, { x: 74, z: -233 }, 65),
+      ],
+      waypoints: [
+        { x: 73.5, y: 66, z: -234.5 },
+        { x: 73.5, y: 66, z: -236.5 },
+      ],
+      stallAfterFirst: true,
+      expectObstruction: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.2;
+      if (row.stallAfterFirst) {
+        const setPosition = bot.setPosition.bind(bot);
+        bot.setPosition = (x, y, z) => {
+          if (z <= -234.6) return;
+          setPosition(x, y, z);
+        };
+      }
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [...row.waypoints],
+        maxDurationMs: 2_500,
+      });
+      assert.equal(result.status, "partial", `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, "blocked", `${row.label}: ${result.summary}`);
+      assert.match(result.summary, /\[start=\(.*\) end=\(.*\) target=\(.*\) ground=true collided=false/, row.label);
+      if (row.expectObstruction !== null) {
+        assert.ok(
+          result.summary.includes(row.expectObstruction),
+          `${row.label}: expected "${row.expectObstruction}" in "${result.summary}"`
+        );
+      } else {
+        assert.ok(
+          !result.summary.includes("obstructed by"),
+          `${row.label}: unexpected fabricated obstruction in "${result.summary}"`
+        );
+      }
+      await adapter.shutdown();
+    });
+  }
+});
