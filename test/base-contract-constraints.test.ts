@@ -80,10 +80,6 @@ const EXCLUSIONS: Readonly<Record<string, string>> = {
     "an entity target requires an entityId",
   "minecraft-mineflayer/base/build_apply_batch:steps.0.kind:enum-member":
     "each build batch step kind validates its own required fields",
-  "minecraft-mineflayer/base/build_apply_batch:steps.0.tool.inventorySlot:minimum":
-    "place ignores tool; mine steps cover tool.inventorySlot validation",
-  "minecraft-mineflayer/base/build_apply_batch:steps.0.tool.inventorySlot:maximum":
-    "place ignores tool; mine steps cover tool.inventorySlot validation",
   "minecraft-mineflayer/base/explore_toward:distance:minimum":
     "distance must be greater than 0; the DSL has no exclusive bound",
   "minecraft-mineflayer/base/explore_toward:stop.maxDistance:minimum":
@@ -311,7 +307,7 @@ test("every committed contract parses under the constraint DSL", async () => {
   const manifest = await readJson<{
     assets: { contracts: Array<{ id: string; version: string; path: string }> };
   }>("assets/ludens.game.json");
-  assert.equal(manifest.assets.contracts.length, 106);
+  assert.equal(manifest.assets.contracts.length, 108);
   for (const asset of manifest.assets.contracts) {
     const value = await readJson(`assets/${asset.path}`);
     assert.doesNotThrow(
@@ -323,7 +319,7 @@ test("every committed contract parses under the constraint DSL", async () => {
       asset.path
     );
   }
-  assert.equal(assets.declarations.length, 53);
+  assert.equal(assets.declarations.length, 54);
 });
 
 test("every Base template enforces its contract constraints", async () => {
@@ -351,21 +347,26 @@ test("every Base template enforces its contract constraints", async () => {
       true,
       `${binding}: reader accepts the fixture`
     );
+    // Each build step kind owns different fields, including mutually exclusive coordinate forms.
+    const variants = binding === "minecraft-mineflayer/base/build_apply_batch" && Array.isArray(inputs.steps)
+      ? inputs.steps.map(step => ({ ...inputs, steps: [step] }))
+      : [inputs];
     assert.deepEqual(
       constrainedPaths(contract.input, []).filter(
-        (path) => !hasPath(inputs, path)
+        (path) => !variants.some(variant => hasPath(variant, path))
       ),
       [],
       `${binding}: the fixture covers every constrained field`
     );
-    for (const probe of probesFor(contract.input, inputs, [])) {
+    for (const { variant, probe } of variants.flatMap(variant =>
+      probesFor(contract.input, variant, []).map(probe => ({ variant, probe })))) {
       const key = `${binding}:${pathString(probe.path)}:${probe.kind}`;
       const reason = EXCLUSIONS[key];
       if (reason !== undefined) {
         seenExclusions.add(key);
         continue;
       }
-      const mutated = clone(inputs);
+      const mutated = clone(variant);
       setPath(mutated, probe.path, probe.value);
       const label = `${key} = ${JSON.stringify(probe.value)}`;
       assert.equal(

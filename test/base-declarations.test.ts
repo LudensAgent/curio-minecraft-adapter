@@ -101,12 +101,12 @@ const CONTEXT = {
 test("committed Base declarations parse and match the manifest summary", async () => {
   const { manifest, assets } = await readBaseAssets();
 
-  assert.equal(manifest.assets.contracts.length, 106);
-  assert.equal(manifest.assets.skills.base.length, 53);
+  assert.equal(manifest.assets.contracts.length, 108);
+  assert.equal(manifest.assets.skills.base.length, 54);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.equal(
     new Set(assets.map((asset) => asset.declaration.definition.skillId)).size,
-    53
+    54
   );
   const upgradedTo101 = new Set([
     "block.excavate",
@@ -346,6 +346,26 @@ test("gather support evidence is assignable to build batch positions", async () 
   validateDataValue(batch.input, {
     steps: [{ kind: "use_item", item: "wheat_seeds", positions: [{ x: 64, y: 64, z: -229 }] }],
   }, "inputs");
+});
+
+test("block.plant accepts harvest evidence and standalone crop or sapling requests", async () => {
+  const directory = "assets/contracts/minecraft-java-1.20.1";
+  const read = async (skill: string, kind: "input" | "output") => readContractDefinition(
+    await readJson(`${directory}/${skill}.${kind}.contract.json`),
+    { id: `ludens.minecraft.java.contract.block.${skill}.${kind}`, version: "1" }
+  );
+  const vacated = dataSchemaAtPath((await read("gather", "output")).output, ["vacatedSupportCells"]);
+  const input = (await read("plant", "input")).input;
+  const positions = dataSchemaAtPath(input, ["positions"]);
+  assert.ok(vacated && positions);
+  assertSchemaAssignable(vacated, positions, "inputs.positions");
+  for (const request of [
+    { item: "wheat_seeds", positions: [{ x: 68, y: 64, z: -234 }] },
+    { item: "wheat_seeds", count: 16, maxRadius: 16 },
+    { item: "oak_sapling", count: 6, maxRadius: 12, minSpacing: 4 },
+  ]) validateDataValue(input, request, "inputs");
+  const { definition } = await readJson<{ definition: { description: string } }>("assets/skills/base/plant.skill.json");
+  assert.ok(definition.description.length <= 200);
 });
 
 test("mining tool descriptions explain sword wear within the L6 schema limits", async (t) => {

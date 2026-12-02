@@ -756,6 +756,28 @@ B05 action receipts, and measured facts. A scope change, cancelled signal or
 unconfirmed effect stops the operation; nothing is retried or extended from
 memory.
 
+`block.plant@1.0.0` plants up to 16 of the caller's exact inventory item.
+Pass bare supports or adjacent empty plant cells in `positions`. A Base skill
+sequence can pass the support cells from `block.gather@1.0.3` directly:
+
+```json
+{ "item": "wheat_seeds", "positions": { "$from": "s1.output.vacatedSupportCells" } }
+```
+
+With `{ "item": "oak_sapling", "count": 6, "maxRadius": 12, "minSpacing": 4 }`,
+the adapter searches visible loaded substrates and keeps four blocks of horizontal
+spacing from measured growth of that family. Omitted `count` defaults to the
+number of supplied positions, or one when scanning. Crops, saplings, propagules,
+azaleas, bamboo, cane, cactus, berries, cocoa, nether wart, fungi and mushrooms
+use their respective substrates. Explicit mushroom sites on opaque solid blocks
+remain subject to the server's light check.
+
+`capabilities.plant` takes the same planting parameters plus `authorization: { edit: true }`
+and an optional abort signal. Results pair each verified `plantedCells` entry
+with its `usedSupportCells` entry. `consumedCount` measures the inventory decrease.
+A short supply returns `partial` with `insufficient_items` after planting the
+available items. Verified plant cells are sampled into the configured spatial owner.
+
 The capability entry does not own a map, pathfinder, operation ledger or
 skill registry. It refuses land approach without B09, refuses water movement
 without an observed target, never chooses a drop/shore/portal/route, never
@@ -808,10 +830,8 @@ Consumption and material checks use the exact B05 receipt readback
 (`resourceChanges`) plus the observed inventory; B10 does not open a second
 server-sync window transaction and does not bind a durable B06 `operationId`
 by itself. A formal L4 Base invoke with one operation id remains composition
-work. When `spatial` is supplied, only the portal exit capture is propagated
-to the same B08 owner; navigation already ingests its own movement snapshots,
-and other capabilities return their facts for composition rather than
-creating a second map. `activatePortal` is a separate explicit call; building
+work. The same B08 spatial owner receives portal exit captures, sampled edits
+and navigation snapshots. `activatePortal` is a separate explicit call; building
 or clearing a frame, gathering materials and choosing an entrance stay with
 the caller.
 

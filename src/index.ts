@@ -210,6 +210,8 @@ export type {
 } from "./events/source.ts";
 export { MINECRAFT_EVENT_TYPES } from "./events/source.ts";
 
+export type { MinecraftPlantRequest, MinecraftPlantResult } from "./capabilities/types.ts";
+
 export type {
   MinecraftBlockReadFact,
   MinecraftBlockReadResult,

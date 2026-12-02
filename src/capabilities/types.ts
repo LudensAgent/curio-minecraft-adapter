@@ -601,6 +601,31 @@ export interface MinecraftPillarResult extends MinecraftCapabilityResultBase {
   readonly consumed: number | null;
 }
 
+export interface MinecraftPlantRequest {
+  /** Exact planting item, optionally prefixed with minecraft:. */
+  readonly item: string;
+  readonly count?: number;
+  readonly maxRadius?: number;
+  /** Bare support cells or empty plant cells, in caller order. */
+  readonly positions?: readonly MinecraftBlockPosition[];
+  readonly minSpacing?: number;
+  /** Exact source slot for the first placement. */
+  readonly inventorySlot?: number;
+  readonly stopOnHostileDistance?: number;
+  readonly authorization: MinecraftEditAuthorization;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftPlantResult extends MinecraftCapabilityResultBase {
+  readonly item: string;
+  readonly requestedCount: number;
+  readonly plantedCount: number;
+  readonly plantedCells: readonly MinecraftBlockPosition[];
+  readonly usedSupportCells: readonly MinecraftBlockPosition[];
+  /** Observed decrease in the requested item across the operation. */
+  readonly consumedCount: number;
+}
+
 export interface MinecraftGatherRequest {
   /** Exact target block name (e.g. "birch_log", "stone", "iron_ore"); never auto-chosen. */
   readonly block: string;
@@ -1149,6 +1174,7 @@ export interface MinecraftCapabilities {
   readonly excavate: (request: MinecraftExcavateRequest) => Promise<MinecraftExcavateResult>;
   readonly pillar: (request: MinecraftPillarRequest) => Promise<MinecraftPillarResult>;
   readonly gather: (request: MinecraftGatherRequest) => Promise<MinecraftGatherResult>;
+  readonly plant: (request: MinecraftPlantRequest) => Promise<MinecraftPlantResult>;
   readonly placeBlock: (request: MinecraftPlaceBlockRequest) => Promise<MinecraftPlaceBlockResult>;
   readonly placeTorch: (request: MinecraftPlaceTorchRequest) => Promise<MinecraftPlaceTorchResult>;
   readonly toolRequirement: (

@@ -24,6 +24,7 @@ import {
 } from "./editing.ts";
 import { engageEntity, fishOnce, holdItem, observeEntities, pickup, playerStatus } from "./interaction.ts";
 import { shootEntity } from "./ranged.ts";
+import { plant } from "./plant.ts";
 import {
   findItem,
   inspectBox,
@@ -76,6 +77,8 @@ export type {
   MinecraftExcavationDirection,
   MinecraftGatherRequest,
   MinecraftGatherResult,
+  MinecraftPlantRequest,
+  MinecraftPlantResult,
   MinecraftPillarRequest,
   MinecraftPillarResult,
   MinecraftFindItemBackpackMatch,
@@ -177,6 +180,7 @@ export function createMinecraftCapabilities(
   // catch handler echoes a missing field.
   const asRequest = <T>(value: unknown): T =>
     (typeof value === "object" && value !== null ? value : {}) as T;
+  const planting = { ...deps, approach: deps.navigation?.travelTo?.bind(deps.navigation) };
   const capabilities: MinecraftCapabilities = {
     observeEntities: (request) => observeEntities(deps, asRequest(request)),
     playerStatus: () => playerStatus(deps),
@@ -194,6 +198,7 @@ export function createMinecraftCapabilities(
     excavate: (request) => excavate(deps, asRequest(request)),
     pillar: (request) => pillar(deps, asRequest(request)),
     gather: (request) => gather(deps, asRequest(request)),
+    plant: (request) => plant(planting, asRequest(request)),
     placeBlock: (request) => placeBlock(deps, asRequest(request)),
     placeTorch: (request) => placeTorch(deps, asRequest(request)),
     toolRequirement: (request) => toolRequirement(deps, asRequest(request)),

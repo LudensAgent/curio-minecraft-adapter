@@ -1,0 +1,83 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.block.plant.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "item": {
+        "type": "string",
+        "description": "Exact plantable inventory item, optionally prefixed with minecraft: (e.g. wheat_seeds, oak_sapling, sugar_cane, cocoa_beans)."
+      },
+      "positions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "x": {
+              "type": "number",
+              "integer": true
+            },
+            "y": {
+              "type": "number",
+              "integer": true
+            },
+            "z": {
+              "type": "number",
+              "integer": true
+            }
+          }
+        },
+        "maxItems": 16,
+        "description": "1–16 bare support cells or adjacent empty plant cells in caller order. Accepts block.gather output.vacatedSupportCells. Omit to scan visible loaded substrates."
+      },
+      "count": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16,
+        "description": "Maximum number to plant. Defaults to the number of supplied positions, otherwise 1. With positions, count cannot exceed their length."
+      },
+      "maxRadius": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16,
+        "description": "Horizontal scan radius in blocks. Defaults to 10."
+      },
+      "minSpacing": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 8,
+        "description": "Minimum horizontal Chebyshev distance between plants of the same family, including observed growth and this batch. Defaults to 0."
+      },
+      "inventorySlot": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45,
+        "description": "Exact source slot for the first planting. The held stack may move to the hotbar."
+      },
+      "stopOnHostileDistance": {
+        "type": "number",
+        "minimum": 2,
+        "maximum": 16,
+        "unit": "block",
+        "description": "Stop when an unobstructed hostile approaches within this distance."
+      }
+    },
+    "optional": [
+      "positions",
+      "count",
+      "maxRadius",
+      "minSpacing",
+      "inventorySlot",
+      "stopOnHostileDistance"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

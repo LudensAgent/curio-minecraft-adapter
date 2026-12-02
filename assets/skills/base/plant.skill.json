@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "block.plant",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Plant one exact inventory item on visible substrates or at supplied support or plant cells. Accepts gather's vacatedSupportCells and reports verified plants and inventory consumption.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.block.plant.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.block.plant.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.plant",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/plant",
+    "implementationId": "minecraft.base.plant",
+    "implementationVersion": "1.0.0"
+  }
+}

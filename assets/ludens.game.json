@@ -614,6 +614,16 @@
         "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.block.plant.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/plant.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.block.plant.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/plant.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.build.apply_batch.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json"
@@ -1130,6 +1140,14 @@
           "version": "1.0.0",
           "bindingKey": "minecraft-mineflayer/base/place_block",
           "implementationId": "minecraft.base.place_block",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/plant.skill.json",
+          "skillId": "block.plant",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/plant",
+          "implementationId": "minecraft.base.plant",
           "implementationVersion": "1.0.0"
         },
         {
@@ -1856,6 +1874,16 @@
         "bytes": 1010
       },
       {
+        "path": "contracts/minecraft-java-1.20.1/plant.input.contract.json",
+        "sha256": "sha256:9f0b210d2b364442034b9614a32443267e201f83d5795b0fcf83f8abee1b0cbd",
+        "bytes": 2426
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/plant.output.contract.json",
+        "sha256": "sha256:ad91110f6a8dd893059845f1bf222b3e0dfb9c278de55ec689952ba8702b9ded",
+        "bytes": 2445
+      },
+      {
         "path": "contracts/minecraft-java-1.20.1/player-death.event.schema.json",
         "sha256": "sha256:ee91837b3e2592fce24a962531c102541db49f5075ee7fc228d6425753555d26",
         "bytes": 232
@@ -2389,6 +2417,11 @@
         "path": "skills/base/place-torch.skill.json",
         "sha256": "sha256:b4f71b0d72950058a805cf2eaa7fc0fb42ee79a7cc0c0fb8fde5864de660497a",
         "bytes": 1265
+      },
+      {
+        "path": "skills/base/plant.skill.json",
+        "sha256": "sha256:a88dd152a121c1b8ac4a696aedb5735856cee3f72725839e3e9051c4b38d5e4b",
+        "bytes": 1062
       },
       {
         "path": "skills/base/player-status.skill.json",

@@ -1,0 +1,111 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.block.plant.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "item": {
+        "type": "string"
+      },
+      "requestedCount": {
+        "type": "number",
+        "integer": true
+      },
+      "plantedCount": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 16
+      },
+      "plantedCells": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "x": {
+              "type": "number",
+              "integer": true
+            },
+            "y": {
+              "type": "number",
+              "integer": true
+            },
+            "z": {
+              "type": "number",
+              "integer": true
+            }
+          }
+        },
+        "maxItems": 16,
+        "description": "Exact cells where the expected plant was observed after dispatch, in planting order."
+      },
+      "usedSupportCells": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "x": {
+              "type": "number",
+              "integer": true
+            },
+            "y": {
+              "type": "number",
+              "integer": true
+            },
+            "z": {
+              "type": "number",
+              "integer": true
+            }
+          }
+        },
+        "maxItems": 16,
+        "description": "Substrate cells corresponding to plantedCells, in the same order."
+      },
+      "consumedCount": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "description": "Measured net decrease in the requested item. An unknown result preserves the last measured decrease."
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "optional": [
+      "stopReason",
+      "summary"
+    ]
+  }
+}

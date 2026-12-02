@@ -299,6 +299,15 @@ export const BASE_VALID_INPUTS: Readonly<
     collectDrops: true,
     stopOnHostileDistance: 8,
   },
+  "minecraft-mineflayer/base/plant": {
+    item: "oak_sapling",
+    count: 2,
+    positions: Array.from({ length: 16 }, (_, x) => ({ x, y: 64, z: 0 })),
+    maxRadius: 12,
+    minSpacing: 4,
+    inventorySlot: 36,
+    stopOnHostileDistance: 8,
+  },
   "minecraft-mineflayer/base/traverse_portal": {
     entrance: CELL,
     expectedBlock: "nether_portal",
@@ -362,6 +371,7 @@ export const BASE_VALID_INPUTS: Readonly<
     mode: "anchors",
     category: "station",
     query: "crafting_table",
+    minCount: 1,
     maxDistance: 128,
     limit: 16,
     center: FEET,
@@ -423,12 +433,10 @@ export const BASE_VALID_INPUTS: Readonly<
         face: "up",
         expectedPlacedBlock: "cobblestone",
         sneak: true,
-        // place ignores tool; included here only so the shared step schema probe covers tool.inventorySlot.
-        tool: { item: "iron_shovel", inventorySlot: 37 },
       },
       {
         kind: "mine",
-        position: { x: 2, y: 64, z: 0 },
+        positions: [{ x: 2, y: 64, z: 0 }],
         expectedBlock: "dirt",
         tool: { item: "iron_shovel", inventorySlot: 37 },
       },

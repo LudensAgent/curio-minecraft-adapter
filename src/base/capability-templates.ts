@@ -1775,6 +1775,23 @@ function readGatherInput(
   };
 }
 
+function readPlantInput(inputs: Readonly<Record<string, unknown>>) {
+  const raw = readObject(inputs, "inputs",
+    ["item", "positions", "count", "maxRadius", "minSpacing", "inventorySlot", "stopOnHostileDistance"], ["item"]);
+  const positions = raw.positions === undefined ? undefined
+    : readArray(raw.positions, "inputs.positions", 1, 16).map((value, i) => readPosition(value, `inputs.positions[${i}]`));
+  const count = readOptionalInteger(raw.count, "inputs.count", 1, positions?.length ?? 16) ?? positions?.length ?? 1;
+  return {
+    item: readRequiredString(raw.item, "inputs.item"),
+    count,
+    positions,
+    maxRadius: readOptionalInteger(raw.maxRadius, "inputs.maxRadius", 1, 16),
+    minSpacing: readOptionalInteger(raw.minSpacing, "inputs.minSpacing", 0, 8),
+    inventorySlot: readOptionalInteger(raw.inventorySlot, "inputs.inventorySlot", 0, 45),
+    stopOnHostileDistance: readOptionalStopOnHostileDistance(raw.stopOnHostileDistance),
+  };
+}
+
 interface PlaceTorchInput {
   readonly position: MinecraftBasePosition;
   readonly support?: MinecraftBasePosition;
@@ -3022,6 +3039,36 @@ export function createCapabilityTemplates(
             result.status === "rejected" ||
             result.afterCaptureId !== null,
         };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/plant",
+      implementationId: "minecraft.base.plant",
+      operationName: "Plant one exact item",
+      noun: "planting",
+      seam: "capabilities",
+      preconditions: ["the requested item is in inventory", "the plant cell is empty and its substrate is suitable"],
+      inputConstraints: {
+        item: "exact Minecraft planting item",
+        positions: "optional 1–16 integer support or plant cells, including block.gather vacatedSupportCells",
+        count: "1–16, up to the number of supplied positions (defaults to their length or 1)",
+        maxRadius: "scan radius 1–16 blocks (default 10)",
+        minSpacing: "horizontal Chebyshev distance 0–8 blocks from same-family growth (default 0)",
+        inventorySlot: "optional exact source slot 0–45 for the first planting",
+        stopOnHostileDistance: "optional distance 2–16 blocks",
+      },
+      effects: [{ effectKey: "block:edit", description: "up to count plant cells" }],
+      evidence: ["target block readback and corresponding support coordinates", "measured inventory decrease for the selected item"],
+      read: readPlantInput,
+      declareEffects: ({ count }) => [{ effectKey: "block:edit", amount: count }],
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).plant({
+          ...input,
+          authorization: { edit: true, maxActions: Math.min(64, input.count * 4) },
+          signal: request.signal,
+        });
+        const { item, requestedCount, plantedCount, plantedCells, usedSupportCells, consumedCount } = result;
+        return { result, output: { item, requestedCount, plantedCount, plantedCells, usedSupportCells, consumedCount } };
       },
     }),
     capabilityTemplate(body, {

@@ -23,6 +23,33 @@ const ENVIRONMENT = {
   ownerId: "owner-1",
 };
 
+test("block.plant reserves the effective number of edits and delegates that count and all planting constraints", async () => {
+  const soil = { x: 68, y: 64, z: -234 };
+  const planted = { x: 68, y: 65, z: -234 };
+  const calls: unknown[] = [];
+  const [template] = createMinecraftBaseTemplates({
+    actions: {} as never,
+    capabilities: () => ({ async plant(request: unknown) {
+      calls.push(request);
+      return { ...capabilityResult(), item: "wheat_seeds", requestedCount: 1, plantedCount: 1,
+        plantedCells: [planted], usedSupportCells: [soil], consumedCount: 1 };
+    } }) as never,
+    environment: () => ENVIRONMENT,
+  }).filter(entry => entry.bindingKey === "minecraft-mineflayer/base/plant");
+  assert.ok(template);
+  for (const [inputs, amount] of [
+    [{ item: "carrot" }, 1],
+    [{ item: "oak_sapling", count: 6, maxRadius: 12, minSpacing: 4 }, 6],
+    [{ item: "carrot", positions: [soil, planted] }, 2],
+    [{ item: "carrot", positions: [soil, planted], count: 1 }, 1],
+  ] as const) assert.deepEqual(template.declareEffects?.(inputs), [{ effectKey: "block:edit", amount }]);
+  const inputs = { item: "wheat_seeds", positions: [soil], minSpacing: 2, maxRadius: 8, inventorySlot: 10, stopOnHostileDistance: 6 };
+  const signal = new AbortController().signal;
+  const result = await template.invoke({ operationId: "plant", inputs, signal, reservedEffects: [] });
+  assert.deepEqual(calls, [{ ...inputs, count: 1, authorization: { edit: true, maxActions: 4 }, signal }]);
+  assert.partialDeepStrictEqual(result, { output: { plantedCells: [planted], usedSupportCells: [soil], consumedCount: 1 } });
+});
+
 function capabilityResult(overrides: Record<string, unknown> = {}) {
   return {
     status: "completed",
@@ -1616,7 +1643,7 @@ test("only strictly read-only zero-effect observation templates expose readOnly:
       assert.deepEqual(entry.effects, [], `${entry.bindingKey} must declare zero effects`);
     }
   }
-  assert.equal(templates.length, 53);
+  assert.equal(templates.length, 54);
   const writableSpotChecks = [
     "minecraft-mineflayer/base/shield_guard",
     "minecraft-mineflayer/base/toss",
