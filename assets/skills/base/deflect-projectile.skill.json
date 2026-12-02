@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "projectile.deflect",
+    "version": "2.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Hold a Ghast-fireball guard while moving. It works from any firing distance. Set state to \"hold\" to arm for up to 120s or \"release\" to disarm. You can keep moving, building, or acting normally. The guard aims and strikes incoming large fireballs the tick they enter melee reach (~3.2 blocks) with a clear line of sight. Release reports attempts and confirmed deflections. An already dispatched strike may still take effect after cancellation.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.projectile.deflect.input",
+      "version": "2"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.projectile.deflect.output",
+      "version": "2"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.deflect_projectile",
+        "version": "2"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/deflect_projectile",
+    "implementationId": "minecraft.base.deflect_projectile",
+    "implementationVersion": "2.0.0"
+  }
+}

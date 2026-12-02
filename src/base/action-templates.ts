@@ -14,6 +14,7 @@ import type {
   MinecraftActionPort,
   MinecraftActionResult,
   MinecraftShieldGuardActionRequest,
+  MinecraftDeflectGuardActionRequest,
 } from "../actions/types.ts";
 import type {
   MinecraftBaseActionOutcome,
@@ -94,6 +95,7 @@ function standardStatusSemantics(noun: string): readonly StatusSemantic[] {
 interface ActionTemplateSpec<I> {
   readonly bindingKey: string;
   readonly implementationId: string;
+  readonly implementationVersion?: string;
   readonly operationName: string;
   readonly noun: string;
   readonly preconditions: readonly string[];
@@ -122,7 +124,7 @@ function actionTemplate<I>(
   return {
     bindingKey: spec.bindingKey,
     implementationId: spec.implementationId,
-    implementationVersion: "1.0.0",
+    implementationVersion: spec.implementationVersion ?? "1.0.0",
     operationName: spec.operationName,
     preconditions: spec.preconditions,
     effects: spec.effects ?? [],
@@ -1471,6 +1473,61 @@ export function createActionTemplates(
       invoke: (input, request) => actions.shieldGuard({ ...input, ...signalOf(request) }),
       output: (input, receipt) => {
         const facts = receipt.observedEffects.find((effect) => effect.kind === "self.shield_guard")?.observed;
+        return { state: input.state, ...(isRecord(facts) && facts) };
+      },
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/deflect_projectile",
+      implementationId: "minecraft.base.deflect_projectile",
+      implementationVersion: "2.0.0",
+      operationName: "Arm or release a bounded background Ghast-fireball deflection guard (state: \"hold\" | \"release\", up to 120s). While held, you can keep moving, building, or acting normally; incoming Ghast fireballs from ANY firing distance are struck back the tick they enter melee reach (~3.2 blocks).",
+      noun: "deflection guard posture",
+      preconditions: [
+        "A tracked incoming large fireball must enter the intercept distance with a clear line of sight",
+        "A return target guides aim only while tracked",
+      ],
+      inputConstraints: {
+        state: "Required \"hold\" arms immediately; \"release\" disarms and reports the last interval.",
+        maxDurationMs: "Optional integer 1000..120000 ms on hold. Default 60000.",
+        aimMode: "Optional \"return_to_sender\" (default) aims toward the observed return target or reverses incoming motion. \"away\" redirects upward at 30 degrees.",
+        returnTargetEntityId: "Optional non-negative integer or minecraft:entity:<id> used as the return aim while observed.",
+        maxDeflections: "Optional integer 1..16. Release once this many deflections are confirmed. Omit to run without a count limit.",
+        minHealth: "Optional number 0..19. Release when observed player health is at or below this floor.",
+        maxInterceptDistance: "Optional number 2..3.2 blocks. Default 3.2.",
+      },
+      evidence: [
+        "Hold confirms the guard is armed. Release reports held time, unique incoming fireballs, attacks, confirmed deflections, and release reason",
+        "Confirmation uses a trajectory change away from the player or tracking removal without an observed health drop",
+        "Cancel the hold signal or call release to stop further strikes. A strike already sent may still take effect",
+      ],
+      effects: [
+        { effectKey: "self.deflect_guard", description: "Arm or disarm the background guard" },
+        { effectKey: "self.pose", description: "Rotate to aim an incoming large fireball within melee reach" },
+        { effectKey: "entity.attack", description: "Strike that large fireball" },
+      ],
+      read: (inputs): MinecraftDeflectGuardActionRequest => {
+        const raw = readObject(inputs, "inputs",
+          ["state", "maxDurationMs", "aimMode", "returnTargetEntityId", "maxDeflections", "minHealth", "maxInterceptDistance"],
+          ["state"]);
+        return {
+          state: readEnumString(raw.state, "inputs.state", ["hold", "release"]) as MinecraftDeflectGuardActionRequest["state"],
+          maxDurationMs: readOptionalInteger(raw.maxDurationMs, "inputs.maxDurationMs", 1_000, 120_000),
+          aimMode: raw.aimMode === undefined ? undefined : readEnumString(raw.aimMode, "inputs.aimMode",
+            ["return_to_sender", "away"]) as MinecraftDeflectGuardActionRequest["aimMode"],
+          returnTargetEntityId: raw.returnTargetEntityId === undefined ? undefined :
+            readEntityId(raw.returnTargetEntityId, "inputs.returnTargetEntityId"),
+          maxDeflections: readOptionalInteger(raw.maxDeflections, "inputs.maxDeflections", 1, 16),
+          minHealth: raw.minHealth === undefined ? undefined : readFiniteNumber(raw.minHealth, "inputs.minHealth", 0, 19),
+          maxInterceptDistance: raw.maxInterceptDistance === undefined ? undefined :
+            readFiniteNumber(raw.maxInterceptDistance, "inputs.maxInterceptDistance", 2, 3.2),
+        };
+      },
+      invoke: (input, request) => {
+        if (!actions.deflectGuard) inputFail("inputs.state", "the action port does not support deflection guards");
+        return actions.deflectGuard({ ...input, ...signalOf(request) });
+      },
+      output: (input, receipt) => {
+        const facts = receipt.observedEffects.find((effect) => effect.kind === "self.deflect_guard")?.observed;
         return { state: input.state, ...(isRecord(facts) && facts) };
       },
     }),

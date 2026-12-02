@@ -1,0 +1,68 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.projectile.deflect.input",
+    "version": "2"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "state": {
+        "type": "string",
+        "enum": [
+          "hold",
+          "release"
+        ],
+        "description": "Required \"hold\" arms immediately; \"release\" disarms and reports the last interval."
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 120000,
+        "description": "Optional integer 1000..120000 ms on hold. Default 60000."
+      },
+      "maxDeflections": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16,
+        "description": "Optional integer 1..16. Release once this many deflections are confirmed. Omit to run without a count limit."
+      },
+      "aimMode": {
+        "type": "string",
+        "enum": [
+          "return_to_sender",
+          "away"
+        ],
+        "description": "Optional \"return_to_sender\" (default) aims toward the observed return target or reverses incoming motion. \"away\" redirects upward at 30 degrees."
+      },
+      "returnTargetEntityId": {
+        "type": "string",
+        "description": "Optional non-negative integer or minecraft:entity:<id> used as the return aim while observed."
+      },
+      "minHealth": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 19,
+        "description": "Optional number 0..19. Release when observed player health is at or below this floor."
+      },
+      "maxInterceptDistance": {
+        "type": "number",
+        "minimum": 2,
+        "maximum": 3.2,
+        "description": "Optional number 2..3.2 blocks. Default 3.2."
+      }
+    },
+    "optional": [
+      "maxDurationMs",
+      "maxDeflections",
+      "aimMode",
+      "returnTargetEntityId",
+      "minHealth",
+      "maxInterceptDistance"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

@@ -11,6 +11,7 @@ import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftRawEvent } from "../events/source.ts";
 import type { MinecraftActionBotView } from "./bot.ts";
 import { createShieldGuard } from "./shield-guard.ts";
+import { createDeflectGuard } from "./deflect-guard.ts";
 import { createFloatGuard } from "./float-guard.ts";
 import { executeSteerVehicle } from "./vehicle-drive.ts";
 import {
@@ -139,7 +140,7 @@ export interface MinecraftActionRuntime {
   abortActive(
     cause: MinecraftActionAbortCause,
     detail: string,
-    options?: { readonly dimensionChanged?: boolean }
+    options?: { readonly dimensionChanged?: boolean; readonly playerDied?: boolean }
   ): void;
   /** Rejects new actions and stops the current one. */
   stop(detail: string): void;
@@ -315,6 +316,10 @@ export function createMinecraftActionRuntime(
     kind: "control_release_unconfirmed", actionType: "float_guard", actionId,
     detail: truncateText(`Failed to release sustained jump: ${describeError(error)}`),
   }));
+  const deflect = createDeflectGuard((actionId, error) => recordDiagnostic({
+    kind: "deflect_guard_error", actionType: "deflect_guard", actionId,
+    detail: truncateText(`Deflection guard stopped on transport error: ${describeError(error)}`),
+  }));
   const idleWindowCloseMs =
     options.idleWindowCloseMs ?? DEFAULT_IDLE_WINDOW_CLOSE_MS;
   let active: ActiveAction | null = null;
@@ -486,6 +491,7 @@ export function createMinecraftActionRuntime(
 
     if (
       request.actionType !== "respawn" &&
+      !(request.actionType === "deflect_guard" && request.inputs.state === "release") &&
       (bot.isAlive === false ||
         (typeof bot.health === "number" &&
           Number.isFinite(bot.health) &&
@@ -830,10 +836,11 @@ export function createMinecraftActionRuntime(
   function abortActive(
     cause: MinecraftActionAbortCause,
     detail: string,
-    abortOptions?: { readonly dimensionChanged?: boolean }
+    abortOptions?: { readonly dimensionChanged?: boolean; readonly playerDied?: boolean }
   ): void {
     shield.cancel();
     float.cancel();
+    deflect.reset(abortOptions?.playerDied === true ? "dead" : "scope_changed");
     if (cause === "shutdown" || cause === "environment_changed") {
       clearIdleWindowTimer();
     }
@@ -907,6 +914,15 @@ export function createMinecraftActionRuntime(
 
   const portShape: MinecraftActionPort = {
     jumpTo,
+    get deflecting() { return deflect.deflecting; },
+    deflectGuard: (request) => run(
+      requestFor("deflect_guard", { kind: "self" }, {
+        state: request.state, maxDurationMs: request.maxDurationMs, aimMode: request.aimMode,
+        returnTargetEntityId: request.returnTargetEntityId, maxDeflections: request.maxDeflections,
+        minHealth: request.minHealth, maxInterceptDistance: request.maxInterceptDistance,
+      }, request),
+      (execution) => deflect.execute(execution, request)
+    ),
     get floating() { return float.floating; },
     floatGuard: (request) => run(
       requestFor("float_guard", { kind: "self" }, {
@@ -1051,7 +1067,11 @@ export function createMinecraftActionRuntime(
         requestFor(
           "hit_entity",
           { entityId: request.entityId },
-          { entityId: request.entityId, expectedName: request.expectedName },
+          {
+            entityId: request.entityId,
+            expectedName: request.expectedName,
+            ...(request.preserveLook === undefined ? {} : { preserveLook: request.preserveLook }),
+          },
           request
         ),
         (execution) => executeHitEntity(execution, request)

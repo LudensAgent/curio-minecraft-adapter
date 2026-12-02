@@ -234,7 +234,7 @@ export function defaultPlacedBlockForItem(item: string): string {
 
 const MINE_REACH = 4.5;
 const INTERACT_REACH = 4.5;
-const MELEE_REACH = 3.2;
+export const MELEE_REACH = 3.2;
 
 const NON_COLLIDING_PLACE_ITEMS: ReadonlySet<string> = new Set([
   "torch",
@@ -8889,7 +8889,7 @@ export async function executeHitEntity(
   const dx = aim.x - eye.x;
   const dy = aim.y - eye.y;
   const dz = aim.z - eye.z;
-  if (typeof bot.look === "function" && Math.hypot(dx, dy, dz) > 1e-6) {
+  if (request.preserveLook !== true && typeof bot.look === "function" && Math.hypot(dx, dy, dz) > 1e-6) {
     const aimYaw = normalizeYaw(Math.atan2(-dx, -dz));
     const aimPitch = Math.atan2(dy, Math.hypot(dx, dz));
     try {

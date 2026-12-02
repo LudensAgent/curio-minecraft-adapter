@@ -278,7 +278,7 @@ test("the exact binding map materializes five-field implementations", async () =
     registrations,
     templates,
   });
-  assert.equal(bindings.length, 52);
+  assert.equal(bindings.length, 53);
   const implementations = createMinecraftBaseImplementations(bindings);
   assert.deepEqual(
     implementations.map((entry) => entry.identity),

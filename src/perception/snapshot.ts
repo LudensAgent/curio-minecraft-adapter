@@ -252,6 +252,7 @@ export interface CaptureMinecraftSnapshotInput {
   readonly shieldBlocking?: boolean | null;
   /** Owner-tracked sustained jump posture; null means release was unconfirmed. */
   readonly floating?: boolean | null;
+  readonly deflecting?: boolean | null;
   /** Why a non-online capture has no world view; defaults to offline. */
   readonly unavailableReason?: "starting" | "closing" | "offline";
   readonly options?: MinecraftSnapshotOptions;
@@ -2911,6 +2912,19 @@ export function captureMinecraftSnapshot(
       ...(input.floating === null
         ? { status: "unknown", diagnostic: "sustained float release unconfirmed" }
         : { value: { type: "boolean", value: input.floating } }),
+    }, observedAt));
+  }
+  if (input.deflecting !== undefined) {
+    const key = "self.deflecting";
+    observations.push(observation({
+      key,
+      subject: { kind: "self" },
+      propertyName: key,
+      origin: "local_sensor",
+      method: "actions.deflecting",
+      ...(input.deflecting === null
+        ? { status: "unknown", diagnostic: "sustained deflection guard state unknown" }
+        : { value: { type: "boolean", value: input.deflecting } }),
     }, observedAt));
   }
 

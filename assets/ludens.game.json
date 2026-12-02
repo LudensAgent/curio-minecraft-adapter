@@ -964,6 +964,16 @@
         "path": "contracts/minecraft-java-1.20.1/press-keys.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.projectile.deflect.input",
+        "version": "2",
+        "path": "contracts/minecraft-java-1.20.1/deflect-projectile.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.projectile.deflect.output",
+        "version": "2",
+        "path": "contracts/minecraft-java-1.20.1/deflect-projectile.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.shield.guard.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/shield-guard.input.contract.json"
@@ -1403,6 +1413,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/deflect-projectile.skill.json",
+          "skillId": "projectile.deflect",
+          "version": "2.0.0",
+          "bindingKey": "minecraft-mineflayer/base/deflect_projectile",
+          "implementationId": "minecraft.base.deflect_projectile",
+          "implementationVersion": "2.0.0"
+        },
+        {
           "path": "skills/base/shield-guard.skill.json",
           "skillId": "shield.guard",
           "version": "1.0.1",
@@ -1576,6 +1594,16 @@
         "path": "contracts/minecraft-java-1.20.1/craft.output.contract.json",
         "sha256": "sha256:fb51041497532d48d39b436f1d485df0be1b211faf26964910c472de58340dc5",
         "bytes": 1126
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/deflect-projectile.input.contract.json",
+        "sha256": "sha256:9c8c2be352ecb2ee9b67114e3ede92c6f76129c26fe0e2ca9ed3d0fe7d718803",
+        "bytes": 1972
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/deflect-projectile.output.contract.json",
+        "sha256": "sha256:32a58fcb022f78cdb85bf40eba9b1d58ab7744f7f5870b6dfba4a2458b8d019a",
+        "bytes": 2918
       },
       {
         "path": "contracts/minecraft-java-1.20.1/descend.input.contract.json",
@@ -2231,6 +2259,11 @@
         "path": "skills/base/craft.skill.json",
         "sha256": "sha256:6ce7b4932f7edc2d9a51b96fa8e07e86cae35e8b34c12121bac7330d40b0d037",
         "bytes": 1137
+      },
+      {
+        "path": "skills/base/deflect-projectile.skill.json",
+        "sha256": "sha256:13ba517a5349b1214633e0cde7a89892917df3d4275b498d48a2dcccbc427863",
+        "bytes": 1385
       },
       {
         "path": "skills/base/descend.skill.json",

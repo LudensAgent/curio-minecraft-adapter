@@ -311,7 +311,7 @@ test("every committed contract parses under the constraint DSL", async () => {
   const manifest = await readJson<{
     assets: { contracts: Array<{ id: string; version: string; path: string }> };
   }>("assets/ludens.game.json");
-  assert.equal(manifest.assets.contracts.length, 104);
+  assert.equal(manifest.assets.contracts.length, 106);
   for (const asset of manifest.assets.contracts) {
     const value = await readJson(`assets/${asset.path}`);
     assert.doesNotThrow(
@@ -323,7 +323,7 @@ test("every committed contract parses under the constraint DSL", async () => {
       asset.path
     );
   }
-  assert.equal(assets.declarations.length, 52);
+  assert.equal(assets.declarations.length, 53);
 });
 
 test("every Base template enforces its contract constraints", async () => {
@@ -398,6 +398,29 @@ test("entity.shoot input bounds and weapon enum agree with the Base reader", asy
   const inputs = BASE_VALID_INPUTS[binding]!;
   assert.equal(contractAccepts(contract, inputs), true);
   assert.equal(template.validateInputs?.(inputs)?.ok, true);
+  for (const probe of probesFor(contract.input, inputs, [])) {
+    const mutated = clone(inputs);
+    setPath(mutated, probe.path, probe.value);
+    const label = `${pathString(probe.path)}: ${JSON.stringify(probe.value)}`;
+    assert.equal(contractAccepts(contract, mutated), probe.accepted, label);
+    assert.equal(template.validateInputs?.(mutated)?.ok, probe.accepted, label);
+  }
+});
+
+test("projectile.deflect contract bounds and aim modes agree with the Base reader", async () => {
+  const assets = await readBaseAssets();
+  const binding = "minecraft-mineflayer/base/deflect_projectile";
+  const contract = contractFor(assets, binding);
+  const template = templateFor(binding);
+  const inputs = BASE_VALID_INPUTS[binding]!;
+  assert.equal(contractAccepts(contract, {}), false);
+  assert.equal(template.validateInputs?.({})?.ok, false);
+  assert.equal(contractAccepts(contract, { state: "release" }), true);
+  assert.equal(template.validateInputs?.({ state: "release" })?.ok, true);
+  assert.equal(contractAccepts(contract, inputs), true);
+  assert.equal(template.validateInputs?.(inputs)?.ok, true);
+  assert.equal(template.validateInputs?.({ state: "hold", returnTargetEntityId: 42 })?.ok, true);
+  assert.equal(template.validateInputs?.({ state: "hold", returnTargetEntityId: "minecraft:entity:-1" })?.ok, false);
   for (const probe of probesFor(contract.input, inputs, [])) {
     const mutated = clone(inputs);
     setPath(mutated, probe.path, probe.value);

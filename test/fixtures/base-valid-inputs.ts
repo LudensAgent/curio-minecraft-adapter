@@ -403,6 +403,15 @@ export const BASE_VALID_INPUTS: Readonly<
     maxDurationMs: 6_000,
     minHealth: 8,
   },
+  "minecraft-mineflayer/base/deflect_projectile": {
+    state: "hold",
+    maxDurationMs: 1_000,
+    maxDeflections: 2,
+    aimMode: "return_to_sender",
+    returnTargetEntityId: "minecraft:entity:42",
+    minHealth: 5,
+    maxInterceptDistance: 3,
+  },
   "minecraft-mineflayer/base/build_apply_batch": {
     steps: [
       {

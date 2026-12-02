@@ -183,6 +183,7 @@ export type {
   MinecraftUseItemHoldActionRequest,
   MinecraftShieldGuardActionRequest,
   MinecraftFloatGuardActionRequest,
+  MinecraftDeflectGuardActionRequest,
   MinecraftSteerVehicleActionRequest,
   MinecraftUseItemTarget,
   MinecraftWalkWaypoint,
@@ -1683,7 +1684,8 @@ export function createMinecraftAdapter(
           if (state !== "ready") return;
           actionRuntime.abortActive(
             "environment_changed",
-            "player died during an action"
+            "player died during an action",
+            { playerDied: true }
           );
           ownerEventSource.record(buildDeathFacts());
         },
@@ -2159,7 +2161,7 @@ export function createMinecraftAdapter(
       configuredGameVersion: settings.version,
       selfEntityId: null,
       ...(bot === null ? {} : { shieldBlocking: actionRuntime.port.blocking }),
-      ...(bot === null ? {} : { floating: actionRuntime.port.floating }),
+      ...(bot === null ? {} : { floating: actionRuntime.port.floating, deflecting: actionRuntime.port.deflecting }),
       ...(bot === null ? {} : { leashHolders: leashTracker.snapshot() }),
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),

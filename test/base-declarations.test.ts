@@ -101,12 +101,12 @@ const CONTEXT = {
 test("committed Base declarations parse and match the manifest summary", async () => {
   const { manifest, assets } = await readBaseAssets();
 
-  assert.equal(manifest.assets.contracts.length, 104);
-  assert.equal(manifest.assets.skills.base.length, 52);
+  assert.equal(manifest.assets.contracts.length, 106);
+  assert.equal(manifest.assets.skills.base.length, 53);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.equal(
     new Set(assets.map((asset) => asset.declaration.definition.skillId)).size,
-    52
+    53
   );
   const upgradedTo101 = new Set([
     "block.excavate",
@@ -129,7 +129,8 @@ test("committed Base declarations parse and match the manifest summary", async (
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
-      asset.declaration.definition.skillId === "entity.engage" ? "1.0.4"
+      asset.declaration.definition.skillId === "projectile.deflect" ? "2.0.0"
+        : asset.declaration.definition.skillId === "entity.engage" ? "1.0.4"
         : asset.declaration.definition.skillId === "block.gather" ? "1.0.3"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"

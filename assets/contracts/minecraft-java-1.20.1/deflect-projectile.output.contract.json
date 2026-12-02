@@ -1,0 +1,138 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.projectile.deflect.output",
+    "version": "2"
+  },
+  "input": {
+    "type": "null"
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "status": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "started": {
+        "type": "boolean"
+      },
+      "observedOutcome": {
+        "type": "string"
+      },
+      "attribution": {
+        "type": "string"
+      },
+      "effectsKnown": {
+        "type": "boolean"
+      },
+      "evidenceRefs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64
+      },
+      "state": {
+        "type": "string",
+        "enum": [
+          "hold",
+          "release"
+        ]
+      },
+      "heldDurationMs": {
+        "type": "number"
+      },
+      "stopReason": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      },
+      "deflecting": {
+        "type": "boolean"
+      },
+      "wasDeflecting": {
+        "type": "boolean"
+      },
+      "attempts": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "description": "Observed SDK attack invocations."
+      },
+      "deflectionsConfirmed": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "description": "Trajectory changes away from the player or removals observed without a player health drop."
+      },
+      "projectilesObserved": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "description": "Distinct incoming large fireballs observed."
+      },
+      "maxDurationMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 120000
+      },
+      "maxDeflections": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 16
+      },
+      "minHealth": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 19
+      },
+      "aimMode": {
+        "type": "string",
+        "enum": [
+          "return_to_sender",
+          "away"
+        ]
+      },
+      "returnTargetEntityId": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0
+      },
+      "releaseReason": {
+        "type": "string",
+        "enum": [
+          "explicit",
+          "superseded",
+          "timeout",
+          "aborted",
+          "scope_changed",
+          "dead",
+          "min_health_reached",
+          "max_deflections",
+          "transport_error"
+        ]
+      }
+    },
+    "optional": [
+      "heldDurationMs",
+      "stopReason",
+      "summary",
+      "deflecting",
+      "wasDeflecting",
+      "attempts",
+      "deflectionsConfirmed",
+      "projectilesObserved",
+      "maxDurationMs",
+      "maxDeflections",
+      "minHealth",
+      "aimMode",
+      "returnTargetEntityId",
+      "releaseReason"
+    ]
+  }
+}

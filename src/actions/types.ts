@@ -31,6 +31,7 @@ export type MinecraftActionType =
   | "use_item_hold"
   | "shield_guard"
   | "float_guard"
+  | "deflect_guard"
   | "hit_entity"
   | "equip"
   | "steer_vehicle"
@@ -308,9 +309,22 @@ export interface MinecraftFloatGuardActionRequest {
   readonly signal?: AbortSignal;
 }
 
+export interface MinecraftDeflectGuardActionRequest {
+  readonly state: "hold" | "release";
+  readonly maxDurationMs?: number;
+  readonly aimMode?: "return_to_sender" | "away";
+  readonly returnTargetEntityId?: number;
+  readonly maxDeflections?: number;
+  readonly minHealth?: number;
+  readonly maxInterceptDistance?: number;
+  readonly signal?: AbortSignal;
+}
+
 export interface MinecraftHitEntityActionRequest extends MinecraftActionRequestBase {
   readonly entityId: number;
   readonly expectedName?: string;
+  /** Keep the current look vector when striking the entity. Defaults to false. */
+  readonly preserveLook?: boolean;
 }
 
 export interface MinecraftEquipActionRequest extends MinecraftActionRequestBase {
@@ -567,6 +581,7 @@ export type MinecraftActionDiagnosticKind =
   | "write_blocked_revoked_action"
   | "implicit_respawn_blocked"
   | "control_release_unconfirmed"
+  | "deflect_guard_error"
   | "concurrent_action_rejected"
   | "environment_changed_during_action";
 
@@ -591,6 +606,9 @@ export interface MinecraftActionPort {
   /** Current owner-tracked sustained shield posture, or null if release could not be confirmed. */
   readonly blocking?: boolean | null;
   shieldGuard(request: MinecraftShieldGuardActionRequest): Promise<MinecraftActionResult>;
+  /** Whether the background deflection guard is armed. */
+  readonly deflecting?: boolean | null;
+  deflectGuard?(request: MinecraftDeflectGuardActionRequest): Promise<MinecraftActionResult>;
   /** Current sustained jump posture, or null if release could not be confirmed. */
   readonly floating?: boolean | null;
   floatGuard?(request: MinecraftFloatGuardActionRequest): Promise<MinecraftActionResult>;

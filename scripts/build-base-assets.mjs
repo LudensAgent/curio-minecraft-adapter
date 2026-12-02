@@ -8,8 +8,8 @@
  * the committed contract set, then writes `assets.contracts`,
  * `assets.skills.base` and the integrity entries under `assets/contracts/`
  * and `assets/skills/`.
- * Add a new Base skill such as entity.shoot by placing its declaration and
- * both contracts in those directories. Discovery requires no per-skill list.
+ * Declaration text (including the projectile.deflect hold/release guard) lives
+ * beside the two contracts for each skill. Discovery requires no per-skill list.
  *
  * The TypeScript parser in `src/base/declaration.ts` is the runtime authority.
  * This script repeats only the structural checks needed to derive the manifest
