@@ -2678,10 +2678,32 @@ export async function executeWalkWaypoints(
       const standing = { ...point, y: support.y };
       return movementObstruction(bot, standing) === null ? standing : null;
     };
+    const intX = Math.abs(waypoint.x - Math.round(waypoint.x)) < MOVEMENT_EPSILON;
+    const intZ = Math.abs(waypoint.z - Math.round(waypoint.z)) < MOVEMENT_EPSILON;
     const standing = surfaceAt(waypoint, false);
+    if (intX || intZ) {
+      const baseY = standing?.y ?? waypoint.y;
+      let shiftedX = standing?.x ?? waypoint.x;
+      let shiftedZ = standing?.z ?? waypoint.z;
+      if (intX) {
+        const baseX = Math.round(waypoint.x);
+        const posSide = surfaceAt({ x: baseX + 0.5, y: baseY, z: shiftedZ }, true) !== null;
+        const negSide = surfaceAt({ x: baseX - 0.5, y: baseY, z: shiftedZ }, true) !== null;
+        if (posSide !== negSide) shiftedX = posSide ? baseX + 0.5 : baseX - 0.5;
+      }
+      if (intZ) {
+        const baseZ = Math.round(waypoint.z);
+        const posSide = surfaceAt({ x: shiftedX, y: baseY, z: baseZ + 0.5 }, true) !== null;
+        const negSide = surfaceAt({ x: shiftedX, y: baseY, z: baseZ - 0.5 }, true) !== null;
+        if (posSide !== negSide) shiftedZ = posSide ? baseZ + 0.5 : baseZ - 0.5;
+      }
+      if (shiftedX !== (standing?.x ?? waypoint.x) || shiftedZ !== (standing?.z ?? waypoint.z)) {
+        const centered = surfaceAt({ x: shiftedX, y: baseY, z: shiftedZ }, true);
+        if (centered !== null && validSegment(previous, centered)) return centered;
+      }
+    }
     if (standing !== null) return standing;
-    if (Math.abs(waypoint.x - Math.round(waypoint.x)) < MOVEMENT_EPSILON &&
-      Math.abs(waypoint.z - Math.round(waypoint.z)) < MOVEMENT_EPSILON) {
+    if (intX && intZ) {
       const center = surfaceAt({ x: Math.round(waypoint.x) + 0.5, y: waypoint.y, z: Math.round(waypoint.z) + 0.5 }, true);
       if (center !== null && validSegment(previous, center)) return center;
     }

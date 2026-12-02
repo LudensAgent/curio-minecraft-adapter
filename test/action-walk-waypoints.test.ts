@@ -3248,3 +3248,94 @@ test("walk_waypoints mid-walk stop=blocked reports observed obstruction block an
     });
   }
 });
+
+test("walk_waypoints centers integer coordinates on 1-block bridge knife-edges without shifting wide flat ground", async (t) => {
+  const buildBridge = (xs: readonly number[], zMin: number, zMax: number, y: number) => {
+    const cells = [];
+    for (let x = Math.min(...xs) - 1; x <= Math.max(...xs) + 1; x += 1) {
+      for (let z = zMin - 1; z <= zMax + 1; z += 1) {
+        const solid = xs.includes(x) && z >= zMin && z <= zMax;
+        cells.push(block(solid ? "cobblestone" : "air", { x, y, z }));
+        cells.push(block("air", { x, y: y + 1, z }));
+        cells.push(block("air", { x, y: y + 2, z }));
+      }
+    }
+    return cells;
+  };
+
+  const cases = [
+    {
+      label: "negative-X 1-block bridge centers integer x=-150 with fractional z onto x=-149.5",
+      start: { x: -149.5, y: 68, z: -185.5 },
+      blocks: buildBridge([-150], -189, -185, 67),
+      waypoints: [
+        { x: -150, y: 68, z: -186.5 },
+        { x: -150, y: 68, z: -188 },
+      ],
+      expectXMin: -149.8,
+      expectXMax: -149.2,
+    },
+    {
+      label: "positive-X 1-block bridge centers integer x=10 with fractional z onto x=10.5",
+      start: { x: 10.5, y: 68, z: 0.5 },
+      blocks: buildBridge([10], 0, 4, 67),
+      waypoints: [
+        { x: 10, y: 68, z: 1.5 },
+        { x: 10, y: 68, z: 3 },
+      ],
+      expectXMin: 10.2,
+      expectXMax: 10.8,
+    },
+    {
+      label: "negative-X 1-block bridge with side basalt wall at x=-151 still centers integer x=-150 with fractional z onto x=-149.5",
+      start: { x: -149.5, y: 68, z: -206.5 },
+      blocks: [
+        ...buildBridge([-150], -210, -206, 67).filter(
+          (b) => !(b.position.x === -151 && b.position.y === 69 && b.position.z === -209)
+        ),
+        block("basalt", { x: -151, y: 69, z: -209 }),
+      ],
+      waypoints: [
+        { x: -150, y: 68, z: -207.7 },
+        { x: -150, y: 68, z: -209.2 },
+      ],
+      expectXMin: -149.8,
+      expectXMax: -149.2,
+    },
+    {
+      label: "wide flat ground preserves exact integer x=-150 without unnecessary shifting",
+      start: { x: -150, y: 68, z: -185.5 },
+      blocks: buildBridge([-151, -150, -149], -189, -185, 67),
+      waypoints: [
+        { x: -150, y: 68, z: -186.5 },
+        { x: -150, y: 68, z: -188 },
+      ],
+      expectXMin: -150.25,
+      expectXMax: -149.75,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const transport = createActionTransport({
+        position: row.start,
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.2;
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [...row.waypoints],
+        allowStepDown: false,
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, "completed", `${row.label}: ${result.summary}`);
+      const endPos = bot.entity.position;
+      assert.ok(
+        endPos.x >= row.expectXMin && endPos.x <= row.expectXMax,
+        `${row.label}: expected end x in [${row.expectXMin}, ${row.expectXMax}], got ${endPos.x}`
+      );
+      await adapter.shutdown();
+    });
+  }
+});
