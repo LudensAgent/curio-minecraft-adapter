@@ -1387,7 +1387,19 @@ class Host implements MinecraftAdapterHost {
         continue;
       }
       const empty = AIR_BLOCKS.has(fact.block);
-      observed.push(Object.freeze({ ...pos, status: "observed" as const, actual: empty ? "empty" : fact.block, empty }));
+      const properties = !empty && fact.properties != null
+        ? Object.entries(fact.properties).filter((entry): entry is [string, string | number | boolean] => {
+          const [, value] = entry;
+          return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+        })
+        : [];
+      observed.push(Object.freeze({
+        ...pos,
+        status: "observed" as const,
+        actual: empty ? "empty" : fact.block,
+        empty,
+        ...(properties.length > 0 ? { properties: Object.freeze(Object.fromEntries(properties)) } : {}),
+      }));
       verifiedPositions.push(pos);
     }
 

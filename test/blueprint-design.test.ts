@@ -1,11 +1,42 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { compileBlueprintCultivationRules } from "@ludens/core/extensions";
+
 import type { SpatialBlueprintCell, SpatialCellCoord } from "../src/blueprint-codec.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";
 import { minecraftAdapterModule } from "../src/module.ts";
 
 const validateDesign = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!;
+
+test("the Minecraft blueprint domain declares Java 1.20.1 cultivation rules", () => {
+  const { cultivationRules } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
+  assert.ok(cultivationRules);
+  assert.equal(minecraftAdapterModule.blueprintDesign?.cultivationRules, cultivationRules);
+  const compiled = compileBlueprintCultivationRules(cultivationRules);
+  assert.ok(compiled);
+  assert.deepEqual(compiled.substrateLabels, new Set(["farmland", "soul_sand"]));
+  assert.deepEqual(
+    [...compiled.crops.values()].map(({ crop, property, matureValue }) => [crop, property, matureValue]),
+    [
+      ["wheat", "age", 7],
+      ["carrots", "age", 7],
+      ["potatoes", "age", 7],
+      ["beetroots", "age", 3],
+      ["nether_wart", "age", 3],
+      ["pitcher_crop", "age", 4],
+      ["torchflower", undefined, undefined],
+      ["melon_stem", "age", 7],
+      ["pumpkin_stem", "age", 7],
+      ["attached_melon_stem", undefined, undefined],
+      ["attached_pumpkin_stem", undefined, undefined],
+    ]
+  );
+  assert.ok(Object.isFrozen(cultivationRules));
+  assert.ok(Object.isFrozen(cultivationRules.substrateLabels));
+  assert.ok(Object.isFrozen(cultivationRules.crops));
+  assert.ok(cultivationRules.crops.every(Object.isFrozen));
+});
 
 function terrainIssues(input: Parameters<typeof validateDesign>[0]) {
   return validateDesign(input).filter(({ code }) => code === "unfilled_terrain_pit" || code === "adjacent_perimeter_pit");

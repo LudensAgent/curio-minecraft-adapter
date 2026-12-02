@@ -19,6 +19,7 @@ interface SpatialBlueprintObservedCell extends SpatialCellCoord {
   readonly status: string;
   readonly actual: string | null;
   readonly empty: boolean;
+  readonly properties?: Readonly<Record<string, string | number | boolean>>;
 }
 
 interface SpatialConstructionPhase {
@@ -47,6 +48,17 @@ export interface BlueprintEquivalentMaterialGroup {
   readonly placeWith?: string;
 }
 
+export interface BlueprintCropMaturityRule {
+  readonly crop: string;
+  readonly property?: string;
+  readonly matureValue?: string | number | boolean;
+}
+
+export interface BlueprintCultivationRules {
+  readonly substrateLabels: readonly string[];
+  readonly crops: readonly BlueprintCropMaturityRule[];
+}
+
 export interface BlueprintDesignDomainSpec {
   readonly domainId: string;
   readonly representation: string;
@@ -56,6 +68,7 @@ export interface BlueprintDesignDomainSpec {
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
   readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
+  readonly cultivationRules?: BlueprintCultivationRules;
   readonly validateDesign?: (input: {
     readonly title: string;
     readonly cells: readonly SpatialBlueprintCell[];
@@ -960,6 +973,22 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
       "sandstone", "red_sandstone", "end_stone",
     ]),
     placeWith: "dirt",
+  }),
+  cultivationRules: Object.freeze({
+    substrateLabels: Object.freeze(["farmland", "soul_sand"]),
+    crops: Object.freeze([
+      Object.freeze({ crop: "wheat", property: "age", matureValue: 7 }),
+      Object.freeze({ crop: "carrots", property: "age", matureValue: 7 }),
+      Object.freeze({ crop: "potatoes", property: "age", matureValue: 7 }),
+      Object.freeze({ crop: "beetroots", property: "age", matureValue: 3 }),
+      Object.freeze({ crop: "nether_wart", property: "age", matureValue: 3 }),
+      Object.freeze({ crop: "pitcher_crop", property: "age", matureValue: 4 }),
+      Object.freeze({ crop: "torchflower" }),
+      Object.freeze({ crop: "melon_stem", property: "age", matureValue: 7 }),
+      Object.freeze({ crop: "pumpkin_stem", property: "age", matureValue: 7 }),
+      Object.freeze({ crop: "attached_melon_stem" }),
+      Object.freeze({ crop: "attached_pumpkin_stem" }),
+    ]),
   }),
   validateDesign: validateMinecraftBlueprintDesign,
   codec: MINECRAFT_BLUEPRINT_CODEC,
