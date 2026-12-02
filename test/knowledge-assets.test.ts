@@ -23,6 +23,8 @@ import {
   type KnowledgeDomainDeclaration,
 } from "../src/knowledge/index.ts";
 
+import { loadKnowledgePlan } from "./fixtures/knowledge-package-plan.ts";
+
 const PACKAGE_ID = "ludens.minecraft.java";
 const SOURCE_PROVIDER = "minecraft-adapter.knowledge";
 const FETCHED_AT = 1_700_000_000_000;
@@ -159,6 +161,75 @@ test("plan maps package declarations to L5 inputs and trusted composition values
   assert.equal(entry.input.title, "Animal husbandry");
   assert.equal(entry.input.contentMediaType, "text/markdown");
   assert.equal(entry.input.content, "# Animal husbandry\n\nCows eat wheat.\n");
+});
+
+test("Java 1.20.1 knowledge describes piglin bartering and merchant trading boundaries", async () => {
+  const piglinAliases = [
+    "barter", "gold_ingot", "piglin_brute", "zombified_piglin", "幼年猪灵", "baby piglin",
+  ];
+  const piglinFacts = [
+    ["no trade window", /(?:没有|不开启)交易窗口/],
+    ["holding an ingot does not lure piglins", /手持 `gold_ingot` 不会[^。]*跟随/],
+    ["babies reject offered ingots", /幼年猪灵[^。]*不接受右键[^。]*`gold_ingot`[^。]*不消耗/],
+    ["babies keep ground ingots with no barter result", /捡起地面[^。]*保留[^。]*不返还/],
+    ["inspection ends in a dropped item", /6 秒（120 游戏刻）[^。]*战利品表[^。]*掉落物实体（`item`）/],
+  ] as const;
+  const cases = [
+    {
+      assetId: "ender-pearls-and-eyes",
+      sectionId: "piglin-bartering",
+      aliases: [...piglinAliases, "猪灵交换"],
+      facts: [
+        ...piglinFacts,
+        ["bartering alias is searchable in this section", /[（，]猪灵交换[，）]/],
+        ["no merchant offer list", /没有交易窗口[^。]*商品列表[^。]*`minecraft:merchant`/],
+        ["empty-handed interaction does not barter", /空手[^。]*不触发交换/],
+        ["direct use consumes one gold ingot into the off-hand", /成年[^。]*右键[^。]*消耗 1 个[^。]*副手/],
+        ["ground pickup also starts a barter", /可拾取[^。]*捡起地面[^。]*`gold_ingot`[^。]*触发交换/],
+      ] as const,
+    },
+    {
+      assetId: "nether-mobs",
+      sectionId: "piglin-other",
+      aliases: piglinAliases,
+      facts: [
+        ...piglinFacts,
+        ["anger or retreat alone does not block handoff", /激怒或逃离[^。]*右键交付仍按检视与冷却条件判定/],
+        ["a surviving piglin confiscates the ingot", /被玩家击伤但存活[^。]*没收金锭[^。]*中断交换/],
+        ["a lethal first hit drops the off-hand ingot", /一击致死[^。]*副手的金锭会掉落/],
+      ] as const,
+    },
+    {
+      assetId: "villagers-and-trading",
+      sectionId: "offers-and-version",
+      aliases: [],
+      facts: [
+        ["fixed merchant offers apply to villagers and wandering traders", /`merchant`[^。]*固定商品栏位[^。]*仅适用于 `villager` 和 `wandering_trader`/],
+        ["piglin barter has neither a window nor an offer list", /`piglin`[^。]*\[以物易物\]\(knowledge:ender-pearls-and-eyes#piglin-bartering\)[^。]*没有交易窗口或商品列表/],
+      ] as const,
+    },
+  ];
+
+  for (const { assetId, sectionId, aliases, facts } of cases) {
+    const plan = await loadKnowledgePlan({ onlyAssetId: assetId });
+    const entry = plan.entries[0];
+    assert.ok(entry, assetId);
+    assert.deepEqual(entry.input.applicability, { gameVersion: "1.20.1", edition: "java" }, assetId);
+
+    const sections = entry.input.content.split(/\n(?=## )/);
+    const section = sections.find((part) => part.startsWith(`## ${sectionId} |`));
+    assert.ok(section, `${assetId}#${sectionId}`);
+    for (const [label, pattern] of facts) {
+      assert.match(section, pattern, `${assetId}#${sectionId}: ${label}`);
+    }
+    assert.doesNotMatch(section, /建议|推荐|优先选择|最佳路线|攻略|战术|准备清单/, `${assetId}: strategy text`);
+
+    const searchTerms = sections.find((part) => part.startsWith("## Search terms\n"));
+    const terms = searchTerms?.split("\n")[1]?.split(" · ");
+    for (const alias of aliases) {
+      assert.ok(terms?.includes(alias), `${assetId}: missing search alias ${alias}`);
+    }
+  }
 });
 
 test("plan accepts optional declaration fields without inventing them", () => {

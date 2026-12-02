@@ -24,6 +24,8 @@
 
 职业决定可生成的交易池，交易升级后还会开放更多商品，但一位村民不会必然拥有该职业所有可能商品。交易界面显示该村民的具体商品和交换数量；工作站里放了物品也不会把它变成村民的商品库存。Java 1.20.1 不采用后续实验性“不同群系图书管理员出售不同附魔书”的规则，该实验在 1.20.2 才加入。[交易池](https://minecraft.wiki/w/Trading)、[工作站用途](https://minecraft.wiki/w/Workstation)、[1.20.2 实验说明](https://www.minecraft.net/en-us/article/minecraft-java-edition-1-20-2)。
 
+`merchant` 交易窗口和固定商品栏位仅适用于 `villager` 和 `wandering_trader`，`piglin` 的[以物易物](knowledge:ender-pearls-and-eyes#piglin-bartering)（`bartering`）没有交易窗口或商品列表。
+
 ## Version Notes
 采用 Java 1.20.1 的通常交易规则；排除 Bedrock 的床关联条件以及 1.20.2 才出现的实验性村民交易重平衡，不从当前完整交易表照搬概率或新增商品。未取得来源修订号。
 

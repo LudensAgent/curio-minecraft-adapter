@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "trade.offer",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Execute the caller-specified trade offer the requested number of times after checking the observed offer. No offer or price is chosen.",
+    "description": "Check the observed offer in a villager or wandering_trader's minecraft:merchant window, then execute the caller-specified offer the requested number of times. Piglin bartering has no merchant window or offer list and does not support trade.offer. No offer or price is chosen.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.trade.offer.input",
       "version": "1"

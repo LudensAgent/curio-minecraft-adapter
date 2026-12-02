@@ -110,18 +110,19 @@ test("committed Base declarations parse and match the manifest summary", async (
   );
   const upgradedTo101 = new Set([
     "block.excavate",
-    "interact",
     "item.equip",
+    "item.toss",
     "move.travel_to",
     "spatial.query",
     "shield.guard",
     "move.retreat",
     "item.use_hold",
     "player.status",
+    "trade.offer",
     "vehicle.drive",
     "vehicle.mount",
   ]);
-  const upgradedTo102 = new Set(["block.gather", "block.mine", "move.explore_toward", "item.use"]);
+  const upgradedTo102 = new Set(["block.gather", "block.mine", "move.explore_toward", "item.use", "interact"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
@@ -189,6 +190,47 @@ test("interact exposes its targets in the capability preview", async () => {
   }
   for (const token of ["activate", "held item", "empty hand"]) {
     assert.ok(description.includes(token), `description is missing ${token}`);
+  }
+});
+
+test("trade, interact and toss declarations expose their capability boundaries", async (t) => {
+  const { declarations } = await readBaseAssets();
+  const cases = [
+    {
+      skillId: "trade.offer",
+      version: "1.0.1",
+      boundaries: [
+        /check the observed offer.*execute the caller-specified offer.*requested number of times/i,
+        /villager or wandering_trader.*minecraft:merchant/i,
+        /piglin bartering has no merchant window or offer list.*does not support trade\.offer/i,
+        /no offer or price is chosen/i,
+      ],
+    },
+    {
+      skillId: "interact",
+      version: "1.0.2",
+      boundaries: [
+        /immediate window, leash, or inventory changes/i,
+        /opening and reading a villager or wandering_trader merchant window/i,
+        /consumption of 1 gold_ingot.*eligible adult piglin.*without opening a window or waiting for delayed ground drops/i,
+      ],
+    },
+    {
+      skillId: "item.toss",
+      version: "1.0.1",
+      boundaries: [
+        /exact item count from the caller-specified slot.*dropped item entity/i,
+        /no item or count is inferred/i,
+      ],
+    },
+  ];
+  for (const { skillId, version, boundaries } of cases) {
+    await t.test(skillId, () => {
+      const declaration = declarations.find(({ definition }) => definition.skillId === skillId);
+      assert.ok(declaration, skillId);
+      assert.equal(declaration.definition.version, version);
+      for (const boundary of boundaries) assert.match(declaration.definition.description, boundary);
+    });
   }
 });
 

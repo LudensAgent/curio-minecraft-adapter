@@ -10,13 +10,13 @@
 | Reviewed | 2026-11-12 |
 
 ## Search terms
-下界敌对生物：猪灵、疣猪兽、岩浆怪与凋灵骷髅 · 猪灵 · 猪布林 · piglin · hoglin · 疣猪兽 · zoglin · 僵尸疣猪兽 · 岩浆怪 · magma cube · magma_cube · 凋灵骷髅 · wither skeleton · wither_skeleton · 金盔甲 · 金甲 · 猪灵以物易物 · bartering · 下界生物 · 下界 · 界敌 · 敌对 · 对生 · 生物 · 疣猪 · 猪兽 · 岩浆 · 浆怪 · 怪与 · 与凋 · 凋灵 · 灵骷 · 骷髅 · 猪布 · 布林 · 僵尸 · 尸疣 · 金盔 · 盔甲 · 灵以 · 以物 · 物易 · 易物 · 界生
+下界敌对生物：猪灵、疣猪兽、岩浆怪与凋灵骷髅 · 猪灵 · 猪布林 · piglin · hoglin · 疣猪兽 · zoglin · 僵尸疣猪兽 · 岩浆怪 · magma cube · magma_cube · 凋灵骷髅 · wither skeleton · wither_skeleton · 金盔甲 · 金甲 · 猪灵以物易物 · bartering · 下界生物 · barter · gold_ingot · piglin_brute · zombified_piglin · 幼年猪灵 · baby piglin · 下界 · 界敌 · 敌对 · 对生 · 生物 · 疣猪 · 猪兽 · 岩浆 · 浆怪 · 怪与 · 与凋 · 凋灵 · 灵骷 · 骷髅 · 猪布 · 布林 · 僵尸 · 尸疣 · 金盔 · 盔甲 · 灵以 · 以物 · 物易 · 易物 · 界生 · 幼年 · 年猪
 
 ## piglin-neutrality | 猪灵的中立、激怒与金盔甲
 
 成年猪灵默认对玩家中立，但玩家未穿金盔甲靠近时会进入短距离的轻度激怒。玩家穿戴至少一件金盔甲时，这种靠近不会引发敌意；金盔甲也能结束轻度激怒，但不能抵消攻击猪灵或猪灵蛮兵、打开或破坏容器、破坏金块或金矿石等行为造成的激怒。Java 1.20.1 中是否算安全盔甲由具体金盔甲物品决定，金盔甲只看是否穿戴，资料未给出耐久度门槛。
 
-激怒分轻、中、重三级：未穿金甲靠近为短距离（约 15 格，需视线）轻度激怒；打开容器为短距离中度，破坏容器为中距离中度；攻击猪灵或蛮兵为长距离重度，并对受击个体和其他猪灵分别施加不同程度的激怒。中距离约为玩家脚部 16 格且不需要视线，长距离约为受击猪灵 16 格且不需要视线。敌意通常持续 30 秒。轻度激怒可通过穿上金盔甲、用金锭分散注意或断开视线结束；中度可用金锭分散；重度不能被金锭分散，且处于重度激怒的猪灵不能以物易物。
+激怒分轻、中、重三级：未穿金甲靠近为短距离（约 15 格，需视线）轻度激怒；打开容器为短距离中度，破坏容器为中距离中度；攻击猪灵或蛮兵为长距离重度，并对受击个体和其他猪灵分别施加不同程度的激怒。中距离约为玩家脚部 16 格且不需要视线，长距离约为受击猪灵 16 格且不需要视线。敌意通常持续 30 秒。轻度激怒可通过穿上金盔甲、用金锭分散注意或断开视线结束；中度可用金锭分散；被玩家击中的个体会暂时拒绝右键交付金锭，详见[以物易物](knowledge:ender-pearls-and-eyes#piglin-bartering)。
 
 容器包括箱子、陷阱箱、末影箱、潜影盒、木桶、带箱矿车和带箱船；打开或破坏漏斗、破坏钟不会激怒猪灵。隐身且未穿盔甲时，玩家打开或破坏容器、破坏金块可以不引发报复。
 
@@ -24,7 +24,7 @@
 
 ## piglin-other | 幼年猪灵、僵尸化与以物易物
 
-幼年猪灵被动，不长大，会拿走金锭但不返还物品；Java 版自然生成时约 20% 为幼年。成年猪灵收到金锭后会用约 6 秒检视，然后从战利品表随机给予一件物品；幼年猪灵只检视而不给予。以物易物是随机结果，具体产物和概率由战利品表决定；重度激怒中的猪灵不能以物易物。被捡起的金锭不会在死亡时掉落。
+Java 1.20.1 中，自然生成的猪灵（`piglin`）约 20% 为幼年（`baby`），性情被动且不会长大。以物易物（`barter` / `bartering`）不开启交易窗口。手持 `gold_ingot` 不会引猪灵跟随，地面可拾取的金制品掉落物会吸引它靠近。幼年猪灵不接受右键交付的 `gold_ingot`，金锭不消耗。捡起地面的金锭后会检视并保留，不返还物品。成年猪灵用副手检视收到的 `gold_ingot` 约 6 秒（120 游戏刻），随后从战利品表随机抽取一项，以掉落物实体（`item`）掷出。检视中或受玩家攻击后的冷却期内会拒绝右键交付。副手持有喜爱的物品或冷却期内仍有攻击目标时，不捡地上的金锭。激怒或逃离 `zombified_piglin`、`zoglin`、灵魂火时，右键交付仍按检视与冷却条件判定。检视中被玩家击伤但存活时，成年猪灵会没收金锭并中断交换，之后死亡也不会掉落这枚金锭。一击致死时，仍在副手的金锭会掉落。
 
 猪灵在非下界维度（主世界或末地）停留 15 秒（300 游戏刻）后会转化为僵尸猪灵，保留盔甲、名字和手持物品，其他背包物品消失，并受到 10 秒仅视觉的恶心效果。和平难度下猪灵会持续颤抖且无法完成转化，也不能以物易物；回到下界后恢复正常。`IsImmuneToZombification` 或 `NoAI` 可阻止转化。
 
@@ -76,5 +76,6 @@ Java 版成年猪灵生成时约 50% 持弩、50% 持金剑（两者概率相同
 - Minecraft Wiki: Magma Cube — https://minecraft.wiki/w/Magma_Cube
 - Minecraft Wiki: Wither Skeleton — https://minecraft.wiki/w/Wither_Skeleton
 - Minecraft Wiki: Nether Fortress — https://minecraft.wiki/w/Nether_fortress
+- Mojang Java 1.20.1 server: `Piglin`, `PiglinAi` and `gameplay/piglin_bartering` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.

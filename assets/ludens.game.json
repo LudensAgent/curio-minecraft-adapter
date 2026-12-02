@@ -1205,7 +1205,7 @@
         {
           "path": "skills/base/interact.skill.json",
           "skillId": "interact",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/interact",
           "implementationId": "minecraft.base.interact",
           "implementationVersion": "1.0.0"
@@ -1261,7 +1261,7 @@
         {
           "path": "skills/base/toss.skill.json",
           "skillId": "item.toss",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/toss",
           "implementationId": "minecraft.base.toss",
           "implementationVersion": "1.0.0"
@@ -1429,7 +1429,7 @@
         {
           "path": "skills/base/trade.skill.json",
           "skillId": "trade.offer",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/trade",
           "implementationId": "minecraft.base.trade",
           "implementationVersion": "1.0.0"
@@ -2089,8 +2089,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/ender-pearls-and-eyes.md",
-        "sha256": "sha256:354af6fd334d417b89792e10a23a78b0910b66047b7b9856b3ea9055dd6203bb",
-        "bytes": 5078
+        "sha256": "sha256:bcb3221cf6fa9f53ea7b6bd1be6fbe4e9b10bd87d346ebf05933ffd505a8a4f4",
+        "bytes": 6298
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/equipment-and-supplies.md",
@@ -2139,8 +2139,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/nether-mobs.md",
-        "sha256": "sha256:a6bc36ef0b88ab39733d06f5a1069a88aeae83b9e13798b084c1c2da08a763dc",
-        "bytes": 9624
+        "sha256": "sha256:fdc13909a7adddc4cde8bc5ec80059513e2301ec55ec499ecbb0c55fce0c57d1",
+        "bytes": 10577
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/obsidian-and-portal-building.md",
@@ -2184,8 +2184,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/villagers-and-trading.md",
-        "sha256": "sha256:88fa5a3b7712201046cf1911190a31ec243d7de0ccc65dd73db9639030e89902",
-        "bytes": 3343
+        "sha256": "sha256:c30bd195b70c730f6119563de9d6a9c557fb0ed899b226567e21ae9bb11aa17d",
+        "bytes": 3567
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/water-and-fluids.md",
@@ -2319,8 +2319,8 @@
       },
       {
         "path": "skills/base/interact.skill.json",
-        "sha256": "sha256:6ede31e6bc8e135757792cfc4246519b30a68378254aa070dc9b31d2c5de3e13",
-        "bytes": 1062
+        "sha256": "sha256:4874a95ffce1ed5c75afe06e1bd979a3629a8d047f011674f64bf794cd2721c2",
+        "bytes": 1322
       },
       {
         "path": "skills/base/look.skill.json",
@@ -2409,13 +2409,13 @@
       },
       {
         "path": "skills/base/toss.skill.json",
-        "sha256": "sha256:6ecdbd0e1c12523519d6840c80334ec3cf90b8237044873a8b123e6e9b7d0146",
-        "bytes": 956
+        "sha256": "sha256:91a9837ae91c4cb8e1d81089e9298f68aa0e0ba669282f3ff0471553c6251edd",
+        "bytes": 996
       },
       {
         "path": "skills/base/trade.skill.json",
-        "sha256": "sha256:7dd2b0ebd51d939b9e7720d08d0c60e0711c9cca4236406888cefb35545b10ac",
-        "bytes": 1013
+        "sha256": "sha256:8d928ff06530404f20f77547ad2476218cdd6c53d8a63ab2c7455bb5256fd016",
+        "bytes": 1154
       },
       {
         "path": "skills/base/transfer.skill.json",

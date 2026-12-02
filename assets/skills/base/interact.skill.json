@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "interact",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Right-click/use a placed block (bed/sleep, door, fence_gate, trapdoor, lever, button) or entity. Activate only the caller's target with the player's specified held item or empty hand.",
+    "description": "Right-click/use a placed block (bed/sleep, door, fence_gate, trapdoor, lever, button) or entity. Activate the caller's target with the specified held item or empty hand and verify immediate window, leash, or inventory changes. Examples include opening and reading a villager or wandering_trader merchant window and confirming consumption of 1 gold_ingot by an eligible adult piglin without opening a window or waiting for delayed ground drops.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.interact.input",
       "version": "1"

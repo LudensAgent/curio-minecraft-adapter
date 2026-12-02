@@ -1353,6 +1353,8 @@ export function createActionTemplates(
       evidence: [
         "the B05 action receipt bound to the exact target",
         "before/after target readback when observable",
+        "a single entity right-click with verification limited to immediate window, leash, or inventory readback",
+        "entity interaction does not wait for delayed world drops such as items dropped after piglin barter inspection",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readInteractInput,
@@ -1724,6 +1726,7 @@ export function createActionTemplates(
       },
       evidence: [
         "the B05 action receipt with inventory readback",
+        "the requested stack enters the world as a dropped item entity. Inventory readback confirms the decrease in the specified slot. The ground entity itself is unverified",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readTossInput,
@@ -1931,7 +1934,9 @@ export function createActionTemplates(
       operationName: "Execute one exact trade offer",
       noun: "trade",
       preconditions: [
-        "the exact villager or wandering_trader entity is loaded and its offers are readable",
+        "only villager and wandering_trader entities expose minecraft:merchant trade windows and offer slots",
+        "piglin bartering has no merchant GUI or offer list",
+        "the exact merchant entity is loaded and its offers are readable",
         "the live offer still matches the caller-supplied expectation",
       ],
       inputConstraints: {

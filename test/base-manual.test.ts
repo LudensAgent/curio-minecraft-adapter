@@ -156,6 +156,40 @@ test("manuals derive purpose, inputs, effects, evidence and identity from real s
   assert.match(mine.descriptorDigest, /^[0-9a-f]{64}$/);
 });
 
+test("generated trade, interact and toss manuals describe operation evidence boundaries", async (t) => {
+  const { bindings, contracts } = await setup();
+  const { manuals } = plan(bindings, contracts);
+  const cases = [
+    {
+      assetId: "manual-trade-offer",
+      boundaries: [
+        /^- only villager and wandering_trader entities expose minecraft:merchant trade windows and offer slots/im,
+        /^- piglin bartering has no merchant GUI or offer list/im,
+      ],
+    },
+    {
+      assetId: "manual-interact",
+      boundaries: [
+        /^- .*single entity right-click.*immediate window, leash, or inventory readback/im,
+        /^- .*does not wait for delayed world drops.*piglin barter/im,
+      ],
+    },
+    {
+      assetId: "manual-item-toss",
+      boundaries: [
+        /^- .*dropped item entity.*inventory readback confirms the decrease in the specified slot.*the ground entity itself is unverified/im,
+      ],
+    },
+  ];
+  for (const { assetId, boundaries } of cases) {
+    await t.test(assetId, () => {
+      const manual = manuals.find((entry) => entry.assetId === assetId);
+      assert.ok(manual, assetId);
+      for (const boundary of boundaries) assert.match(manual.markdown, boundary);
+    });
+  }
+});
+
 test("freshness covers identity and semantic edits, including version-less ones", async () => {
   const { bindings, contracts } = await setup();
   const result = plan(bindings, contracts);

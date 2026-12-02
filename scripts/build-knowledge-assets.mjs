@@ -132,6 +132,17 @@ const WATER_SOURCE_AND_FLOW = `独立水方块 water 的方块状态 level=0 表
 
 来源：[水](https://minecraft.wiki/w/Water)、[流体](https://minecraft.wiki/w/Fluid)、[22w44a 游戏规则](https://feedback.minecraft.net/hc/en-us/articles/10330191964941-Minecraft-Java-Edition-Snapshot-22w44a)。`;
 
+const PIGLIN_BARTER_ALIASES = [
+  "barter", "gold_ingot", "piglin_brute", "zombified_piglin", "幼年猪灵", "baby piglin",
+];
+const PIGLIN_BARTER_SOURCE = "- Mojang Java 1.20.1 server: `Piglin`, `PiglinAi` and `gameplay/piglin_bartering` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar";
+
+const PIGLIN_BARTERING = `Java 1.20.1 的猪灵（\`piglin\`）以物易物（猪灵交换，\`barter\` / \`bartering\`）没有交易窗口或商品列表，不开启 \`minecraft:merchant\` 界面。空手交互不开窗口，也不触发交换。成年猪灵接受右键交付时会消耗 1 个 \`gold_ingot\` 放入副手。可拾取时，捡起地面掉落的 \`gold_ingot\` 也会触发交换。手持 \`gold_ingot\` 不会引猪灵跟随，地面可拾取的金制品掉落物会吸引它靠近。金粒（\`gold_nugget\`）、金矿石等都不触发交换。幼年猪灵（\`baby\` \`piglin\`）不接受右键交付的 \`gold_ingot\`，金锭不消耗。捡起地面金锭后会检视并保留，不返还物品。\`piglin_brute\` 和 \`zombified_piglin\` 均不交换。
+
+成年猪灵正在检视物品，或受玩家攻击后处于约 400 游戏刻的冷却时，会拒绝右键交付。副手已有喜爱的物品，或冷却期内仍有攻击目标时，不捡地上的金锭。激怒或逃离 \`zombified_piglin\`、\`zoglin\`、灵魂火时，右键交付仍按检视与冷却条件判定。成年猪灵把金锭放在副手检视约 6 秒（120 游戏刻），随后从战利品表随机抽取一项，以掉落物实体（\`item\`）掷出，不直接存入玩家背包。固定次数内不保证出现 \`ender_pearl\`，其他产物也消耗金锭。至少穿一件金甲能避免普通猪灵因未穿金甲而主动攻击。攻击猪灵、打开受其看守的容器或破坏金相关方块仍可激怒它们，金甲不使猪灵蛮兵保持中立。[交换机制](https://minecraft.wiki/w/Barter)、[普通猪灵](https://minecraft.wiki/w/Piglin)、[蛮兵与金甲例外](https://minecraft.wiki/w/Tutorial%3ALooting_a_bastion_remnant)。`;
+
+const PIGLIN_OTHER = `Java 1.20.1 中，自然生成的猪灵（\`piglin\`）约 20% 为幼年（\`baby\`），性情被动且不会长大。以物易物（\`barter\` / \`bartering\`）不开启交易窗口。手持 \`gold_ingot\` 不会引猪灵跟随，地面可拾取的金制品掉落物会吸引它靠近。幼年猪灵不接受右键交付的 \`gold_ingot\`，金锭不消耗。捡起地面的金锭后会检视并保留，不返还物品。成年猪灵用副手检视收到的 \`gold_ingot\` 约 6 秒（120 游戏刻），随后从战利品表随机抽取一项，以掉落物实体（\`item\`）掷出。检视中或受玩家攻击后的冷却期内会拒绝右键交付。副手持有喜爱的物品或冷却期内仍有攻击目标时，不捡地上的金锭。激怒或逃离 \`zombified_piglin\`、\`zoglin\`、灵魂火时，右键交付仍按检视与冷却条件判定。检视中被玩家击伤但存活时，成年猪灵会没收金锭并中断交换，之后死亡也不会掉落这枚金锭。一击致死时，仍在副手的金锭会掉落。`;
+
 const GRASS_SEED_DROPS = `## seeds | 小麦种子的草丛掉落与剪刀规则
 
 在 Java 1.20.1 中，矮草（\`grass\`）是可长在泥土或草方块（\`grass_block\`）上的独立植物方块。徒手或用剪刀以外的物品破坏 \`grass\`、\`tall_grass\`、\`fern\` 或 \`large_fern\` 时，有 12.5%（1/8）的基础概率掉落 \`wheat_seeds\`（小麦种子），基础数量为 1 个。高草和大型蕨的掉落判定要求另一半仍存在。时运只提高 \`grass\` 和 \`fern\` 触发掉落时的种子数量上限。剪刀（\`shears\`）破坏这四种植物时，\`grass\` 和 \`fern\` 各掉落 1 个自身物品，\`tall_grass\` 掉落 2 个 \`grass\`，\`large_fern\` 掉落 2 个 \`fern\`，均不掉落小麦种子。`;
@@ -280,6 +291,39 @@ function renderAsset({ file, metadata, body }) {
   if (metadata.id === "water-and-fluids") {
     aliases.push("无限水", "孤立水源", "水渠", "水槽", "池塘", "河流", "infinite water");
     mechanism = overlaySection(mechanism, "## source-and-flow | 水源与流水", () => WATER_SOURCE_AND_FLOW);
+  }
+  if (metadata.id === "ender-pearls-and-eyes") {
+    aliases.push(...PIGLIN_BARTER_ALIASES, "猪灵交换");
+    mechanism = overlaySection(
+      mechanism,
+      "## piglin-bartering | 谁能交换、给什么以及金甲的边界",
+      () => PIGLIN_BARTERING
+    );
+    sourceLines.push(PIGLIN_BARTER_SOURCE);
+  }
+  if (metadata.id === "nether-mobs") {
+    aliases.push(...PIGLIN_BARTER_ALIASES);
+    mechanism = overlaySection(
+      mechanism,
+      "## piglin-neutrality | 猪灵的中立、激怒与金盔甲",
+      (section) => section.replace(
+        "重度不能被金锭分散，且处于重度激怒的猪灵不能以物易物。",
+        "被玩家击中的个体会暂时拒绝右键交付金锭，详见[以物易物](knowledge:ender-pearls-and-eyes#piglin-bartering)。"
+      )
+    );
+    mechanism = overlaySection(
+      mechanism,
+      "## piglin-other | 幼年猪灵、僵尸化与以物易物",
+      (section) => section.replace(/^[\s\S]+?(?=\n\n)/, PIGLIN_OTHER)
+    );
+    sourceLines.push(PIGLIN_BARTER_SOURCE);
+  }
+  if (metadata.id === "villagers-and-trading") {
+    mechanism = overlaySection(
+      mechanism,
+      "## offers-and-version | 商品、价格与版本差异",
+      (section) => `${section}\n\n\`merchant\` 交易窗口和固定商品栏位仅适用于 \`villager\` 和 \`wandering_trader\`，\`piglin\` 的[以物易物](knowledge:ender-pearls-and-eyes#piglin-bartering)（\`bartering\`）没有交易窗口或商品列表。`
+    );
   }
   if (metadata.id === "equipment-and-supplies") {
     aliases.push(

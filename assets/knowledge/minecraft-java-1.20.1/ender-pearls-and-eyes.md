@@ -10,7 +10,7 @@
 | Reviewed | 2026-10-28 |
 
 ## Search terms
-末影珍珠、末影之眼与定位消耗 · 末影珍珠 · 末影之眼 · 末影人 · 找要塞 · 猪灵交易 · 以物易物 · 金锭 · 牧师 · 烈焰粉 · ender pearl · eye of ender · ender_pearl · ender_eye · enderman · piglin · bartering · cleric · 末影 · 影珍 · 珍珠 · 影之 · 之眼 · 眼与 · 与定 · 定位 · 位消 · 消耗 · 影人 · 找要 · 要塞 · 猪灵 · 灵交 · 交易 · 以物 · 物易 · 易物 · 烈焰 · 焰粉
+末影珍珠、末影之眼与定位消耗 · 末影珍珠 · 末影之眼 · 末影人 · 找要塞 · 猪灵交易 · 以物易物 · 金锭 · 牧师 · 烈焰粉 · ender pearl · eye of ender · ender_pearl · ender_eye · enderman · piglin · bartering · cleric · barter · gold_ingot · piglin_brute · zombified_piglin · 幼年猪灵 · baby piglin · 猪灵交换 · 末影 · 影珍 · 珍珠 · 影之 · 之眼 · 眼与 · 与定 · 定位 · 位消 · 消耗 · 影人 · 找要 · 要塞 · 猪灵 · 灵交 · 交易 · 以物 · 物易 · 易物 · 烈焰 · 焰粉 · 幼年 · 年猪 · 交换
 
 ## pearl-sources | 末影珍珠的掉落与交易来源
 
@@ -18,7 +18,9 @@
 
 ## piglin-bartering | 谁能交换、给什么以及金甲的边界
 
-普通成年猪灵接收金锭后会进行以物易物。金锭可由玩家对其使用，也可在允许拾取物品的条件下被猪灵捡起。金粒、金矿石和其他金制品不触发同样的交换。幼年猪灵会拿金但不给交换产物，猪灵蛮兵和僵尸猪灵不参与该交易。交换结果随机，没有固定次数必有珍珠的保证；没有产出珍珠的交换同样消耗金锭。至少穿一件金甲能避免普通猪灵因未穿金甲而主动攻击，但攻击猪灵、开某些容器或破坏金相关方块仍可激怒它们；金甲不使猪灵蛮兵保持中立。[交换机制](https://minecraft.wiki/w/Barter)、[普通猪灵](https://minecraft.wiki/w/Piglin)、[蛮兵与金甲例外](https://minecraft.wiki/w/Tutorial%3ALooting_a_bastion_remnant)。
+Java 1.20.1 的猪灵（`piglin`）以物易物（猪灵交换，`barter` / `bartering`）没有交易窗口或商品列表，不开启 `minecraft:merchant` 界面。空手交互不开窗口，也不触发交换。成年猪灵接受右键交付时会消耗 1 个 `gold_ingot` 放入副手。可拾取时，捡起地面掉落的 `gold_ingot` 也会触发交换。手持 `gold_ingot` 不会引猪灵跟随，地面可拾取的金制品掉落物会吸引它靠近。金粒（`gold_nugget`）、金矿石等都不触发交换。幼年猪灵（`baby` `piglin`）不接受右键交付的 `gold_ingot`，金锭不消耗。捡起地面金锭后会检视并保留，不返还物品。`piglin_brute` 和 `zombified_piglin` 均不交换。
+
+成年猪灵正在检视物品，或受玩家攻击后处于约 400 游戏刻的冷却时，会拒绝右键交付。副手已有喜爱的物品，或冷却期内仍有攻击目标时，不捡地上的金锭。激怒或逃离 `zombified_piglin`、`zoglin`、灵魂火时，右键交付仍按检视与冷却条件判定。成年猪灵把金锭放在副手检视约 6 秒（120 游戏刻），随后从战利品表随机抽取一项，以掉落物实体（`item`）掷出，不直接存入玩家背包。固定次数内不保证出现 `ender_pearl`，其他产物也消耗金锭。至少穿一件金甲能避免普通猪灵因未穿金甲而主动攻击。攻击猪灵、打开受其看守的容器或破坏金相关方块仍可激怒它们，金甲不使猪灵蛮兵保持中立。[交换机制](https://minecraft.wiki/w/Barter)、[普通猪灵](https://minecraft.wiki/w/Piglin)、[蛮兵与金甲例外](https://minecraft.wiki/w/Tutorial%3ALooting_a_bastion_remnant)。
 
 ## eye-crafting-and-use | 末影之眼合成、烈焰粉与抛出定位
 
@@ -41,5 +43,6 @@
 - Minecraft Wiki: Blaze Powder — https://minecraft.wiki/w/Blaze_Powder
 - Minecraft Wiki: Eye of Ender — https://minecraft.wiki/w/Eye_of_ender
 - Minecraft.net: Stronghold — https://www.minecraft.net/tr-tr/article/stronghold
+- Mojang Java 1.20.1 server: `Piglin`, `PiglinAi` and `gameplay/piglin_bartering` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.
