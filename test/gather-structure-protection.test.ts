@@ -1,0 +1,262 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
+import { createCapabilityBody } from "./fixtures/capability-body.ts";
+import {
+  actionResult,
+  ADAPTER_WORLD_IDENTITY,
+  blockObservation,
+  createSpatialHarness,
+  GENERATION,
+  snapshotOf,
+  WORLD_ID,
+} from "./fixtures/spatial-fixtures.ts";
+
+test("block.gather refuses protected structure/utility blocks without digging", async () => {
+  let digCalls = 0;
+  const body = createCapabilityBody({
+    dimension: "overworld",
+    position: { x: 0.5, y: 64, z: 0.5 },
+    worldIdentity: ADAPTER_WORLD_IDENTITY,
+    actions: {
+      async digBlock() {
+        digCalls += 1;
+        assert.fail("block.gather must never dig protected structure/utility blocks");
+      },
+    },
+  });
+  const capability = createMinecraftCapabilities({
+    body,
+    worldGeneration: GENERATION,
+  });
+
+  const protectedBlocks = [
+    "acacia_planks",
+    "oak_door",
+    "acacia_fence",
+    "glass_pane",
+    "chest",
+    "obsidian",
+    "farmland",
+  ] as const;
+
+  for (const block of protectedBlocks) {
+    const res = await capability.gather({
+      block,
+      count: 4,
+      authorization: { edit: true, maxActions: 16 },
+    });
+    assert.equal(res.status, "blocked", block);
+    assert.equal(res.stopReason, "protected_block", block);
+    assert.equal(res.minedCount, 0, block);
+    assert.match(res.summary, /protected structure\/utility block/, block);
+  }
+  assert.equal(digCalls, 0);
+});
+
+test("block.gather uses exact placed-blocks ledger: protects self-placed walls across reopen, never blocks regrown trees after dig_cell, revokes on replacement, and allows crops", async (t) => {
+  const harness = await createSpatialHarness();
+  t.after(harness.dispose);
+  await harness.memory.initialize();
+
+  const houseWall = { x: 2, y: 65, z: 0 };
+  const naturalCobble = { x: 2, y: 65, z: 1 };
+  const regrownTree = { x: 2, y: 65, z: -1 };
+  const blownUpWall = { x: 3, y: 65, z: 0 };
+  const wheatCell = { x: 1, y: 65, z: 0 };
+  const observedAt = 1_700_000_000_000;
+
+  // 1. Agent places houseWall, blownUpWall, and plants wheatCell
+  for (const [id, pos, name] of [
+    ["place-house-wall", houseWall, "cobblestone"],
+    ["place-blown-wall", blownUpWall, "cobblestone"],
+    ["plant-wheat", wheatCell, "wheat"],
+  ] as const) {
+    await harness.memory.ingestActionResult(
+      actionResult({
+        actionId: id,
+        actionType: "place_cell",
+        target: { position: pos },
+        observedEffects: [
+          {
+            kind: "block.identity",
+            target: `${pos.x},${pos.y},${pos.z}`,
+            observed: { name },
+            source: "readback",
+            observedAt,
+          },
+        ],
+      })
+    );
+  }
+
+  // 2. Agent previously MINED a tree at regrownTree (mine_cell must NOT mark as self-placed!)
+  await harness.memory.ingestActionResult(
+    actionResult({
+      actionId: "dig-old-tree",
+      actionType: "mine_cell",
+      target: { position: regrownTree },
+      observedEffects: [
+        {
+          kind: "block.identity",
+          target: `${regrownTree.x},${regrownTree.y},${regrownTree.z}`,
+          observed: { name: "air" },
+          source: "readback",
+          observedAt,
+        },
+      ],
+    })
+  );
+
+  // 3. Subsequent vision scan:
+  //    - houseWall is still cobblestone -> stays protected
+  //    - blownUpWall became air (e.g. creeper explosion) -> automatically revoked!
+  //    - regrownTree now has a new oak_log -> NOT self-placed!
+  await harness.memory.ingestSnapshot(
+    snapshotOf(
+      [
+        blockObservation(houseWall, "cobblestone", { observedAt: observedAt + 500 }),
+        blockObservation(naturalCobble, "cobblestone", { observedAt: observedAt + 500 }),
+        blockObservation(blownUpWall, "air", { observedAt: observedAt + 500 }),
+        blockObservation(regrownTree, "oak_log", { observedAt: observedAt + 500 }),
+        blockObservation(wheatCell, "wheat", { observedAt: observedAt + 500 }),
+      ],
+      { dimension: "overworld", capturedAt: observedAt + 500 }
+    )
+  );
+
+  assert.equal(harness.memory.isCellAgentPlaced("overworld", houseWall, "cobblestone"), true);
+  assert.equal(harness.memory.isCellAgentPlaced("overworld", houseWall, "dirt"), false);
+  assert.equal(harness.memory.isCellAgentPlaced("overworld", naturalCobble, "cobblestone"), false);
+  assert.equal(harness.memory.isCellAgentPlaced("overworld", blownUpWall), false);
+  assert.equal(harness.memory.isCellAgentPlaced("overworld", regrownTree, "oak_log"), false);
+
+  // 4. Cold close & reopen verifies placed-blocks.json durability across restarts
+  await harness.memory.close();
+  const reopened = createMinecraftSpatialMemory({
+    databasePath: harness.databasePath,
+    world: {
+      worldId: WORLD_ID,
+      adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+      generation: GENERATION,
+    },
+    sourceEpoch: 2,
+    gameVersion: "1.20.1",
+  });
+  try {
+    await reopened.initialize();
+    assert.equal(reopened.isCellAgentPlaced("overworld", houseWall, "cobblestone"), true);
+    assert.equal(reopened.isCellAgentPlaced("overworld", blownUpWall), false);
+
+    // Case A: Only self-placed cobblestone visible -> blocked with self_built_blocks_skipped + stone hint
+    const onlyHouseBody = createCapabilityBody({
+      dimension: "overworld",
+      position: { x: 0.5, y: 64, z: 0.5 },
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+      inventory: [{ slot: 36, name: "stone_pickaxe", count: 1 }],
+      heldSlot: 36,
+    });
+    onlyHouseBody.setBlock(houseWall, "cobblestone");
+    const onlyHouseCap = createMinecraftCapabilities({
+      body: onlyHouseBody,
+      spatial: reopened,
+      worldGeneration: GENERATION,
+    });
+    const blockedRes = await onlyHouseCap.gather({
+      block: "cobblestone",
+      count: 2,
+      maxRadius: 4,
+      collectDrops: false,
+      tool: { item: "stone_pickaxe", inventorySlot: 36 },
+      authorization: { edit: true, maxActions: 16 },
+    });
+    assert.equal(blockedRes.status, "blocked");
+    assert.equal(blockedRes.stopReason, "self_built_blocks_skipped");
+    assert.equal(blockedRes.minedCount, 0);
+    assert.deepEqual(blockedRes.minedCells, []);
+    assert.match(blockedRes.summary, /self-placed cobblestone/);
+    assert.match(blockedRes.summary, /natural rock is "stone"/);
+
+    // Case B: Mixed self-placed + natural cobblestone -> mines ONLY natural cell
+    const mixedBody = createCapabilityBody({
+      dimension: "overworld",
+      position: { x: 0.5, y: 64, z: 0.5 },
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+      inventory: [{ slot: 36, name: "stone_pickaxe", count: 1 }],
+      heldSlot: 36,
+    });
+    mixedBody.setBlock(houseWall, "cobblestone");
+    mixedBody.setBlock(naturalCobble, "cobblestone");
+    const mixedCap = createMinecraftCapabilities({
+      body: mixedBody,
+      spatial: reopened,
+      worldGeneration: GENERATION,
+    });
+    const partialRes = await mixedCap.gather({
+      block: "cobblestone",
+      count: 2,
+      maxRadius: 4,
+      collectDrops: false,
+      tool: { item: "stone_pickaxe", inventorySlot: 36 },
+      authorization: { edit: true, maxActions: 16 },
+    });
+    assert.equal(partialRes.status, "partial");
+    assert.equal(partialRes.stopReason, "self_built_blocks_skipped");
+    assert.equal(partialRes.minedCount, 1);
+    assert.deepEqual(partialRes.minedCells, [naturalCobble]);
+
+    // Case C: Regrown tree at previously dug cell is gathered normally (zero .modified false positive!)
+    const treeBody = createCapabilityBody({
+      dimension: "overworld",
+      position: { x: 0.5, y: 64, z: 0.5 },
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+      inventory: [{ slot: 36, name: "iron_axe", count: 1 }],
+      heldSlot: 36,
+    });
+    treeBody.setBlock(regrownTree, "oak_log");
+    const treeCap = createMinecraftCapabilities({
+      body: treeBody,
+      spatial: reopened,
+      worldGeneration: GENERATION,
+    });
+    const treeRes = await treeCap.gather({
+      block: "oak_log",
+      count: 1,
+      maxRadius: 4,
+      collectDrops: false,
+      tool: { item: "iron_axe", inventorySlot: 36 },
+      authorization: { edit: true, maxActions: 8 },
+    });
+    assert.equal(treeRes.status, "completed", treeRes.summary);
+    assert.equal(treeRes.minedCount, 1);
+    assert.deepEqual(treeRes.minedCells, [regrownTree]);
+
+    // Case D: Harvestable crop (wheat) on agent-placed cell is still harvested normally
+    const cropBody = createCapabilityBody({
+      dimension: "overworld",
+      position: { x: 0.5, y: 64, z: 0.5 },
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+    });
+    cropBody.setBlock(wheatCell, "wheat");
+    const cropCap = createMinecraftCapabilities({
+      body: cropBody,
+      spatial: reopened,
+      worldGeneration: GENERATION,
+    });
+    const cropRes = await cropCap.gather({
+      block: "wheat",
+      count: 1,
+      maxRadius: 4,
+      collectDrops: false,
+      tool: { item: "empty" },
+      authorization: { edit: true, maxActions: 8 },
+    });
+    assert.equal(cropRes.status, "completed", cropRes.summary);
+    assert.equal(cropRes.minedCount, 1);
+    assert.deepEqual(cropRes.minedCells, [wheatCell]);
+  } finally {
+    await reopened.close();
+  }
+});

@@ -41,6 +41,7 @@ import {
   vanillaBlockMineDurabilityCost,
 } from "../actions/targets.ts";
 import { sameCell } from "../navigation/coordinates.ts";
+import { isProtectedEditBlock } from "../navigation/edit-assist.ts";
 import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import {
@@ -3103,6 +3104,33 @@ function diffPositiveInventory(
   return Object.freeze(gained);
 }
 
+const GATHER_HARVESTABLE_CROPS: ReadonlySet<string> = new Set([
+  "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
+  "nether_wart",
+  "sweet_berry_bush",
+  "cocoa",
+  "sugar_cane",
+  "bamboo",
+  "cactus",
+  "melon",
+  "pumpkin",
+  "kelp",
+  "kelp_plant",
+]);
+
+function naturalRockGatherHint(bareBlock: string): string {
+  if (bareBlock === "cobblestone") {
+    return '; note: natural rock is "stone" (mining stone drops cobblestone)';
+  }
+  if (bareBlock === "cobbled_deepslate") {
+    return '; note: natural rock is "deepslate" (mining deepslate drops cobbled_deepslate)';
+  }
+  return "";
+}
+
 export async function gather(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftGatherRequest
@@ -3197,6 +3225,7 @@ export async function gather(
 
   try {
     const block = nonEmptyString(request.block, "block");
+    const bareBlock = block.replace(/^minecraft:/, "").toLowerCase();
     const count = boundedInteger(request.count, "count", 1, 16, 1);
     requestedCount = count;
     required = toolRequirementFor(block);
@@ -3209,6 +3238,15 @@ export async function gather(
         "rejected",
         "edit_authorization_required",
         "gather requires authorization.edit === true",
+        { block, requestedCount: count },
+        null
+      );
+    }
+    if (isProtectedEditBlock(bareBlock)) {
+      return finish(
+        "blocked",
+        "protected_block",
+        `block.gather will not bulk-mine protected structure/utility block ${block}; use block.mine at an explicit coordinate if you intentionally want to remove a specific block`,
         { block, requestedCount: count },
         null
       );
@@ -3275,6 +3313,8 @@ export async function gather(
     };
 
     const skipped = new Set<string>();
+    const skippedAgentPlaced = new Set<string>();
+    const protectAgentPlaced = !GATHER_HARVESTABLE_CROPS.has(bareBlock);
     const cellKeyOf = (c: MinecraftBlockPosition): string => `${c.x},${c.y},${c.z}`;
     let lastSnap = before;
     let activeTool = request.tool;
@@ -3341,7 +3381,18 @@ export async function gather(
       };
       const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
       const candidates = findCandidates(center)
-        .filter((pos) => !skipped.has(cellKeyOf(pos)))
+        .filter((pos) => {
+          const key = cellKeyOf(pos);
+          if (skipped.has(key)) return false;
+          if (
+            protectAgentPlaced &&
+            deps.spatial?.isCellAgentPlaced?.(context.scope.dimension, pos, bareBlock) === true
+          ) {
+            skippedAgentPlaced.add(key);
+            return false;
+          }
+          return true;
+        })
         .sort((left, right) => {
           const leftCenter = { x: left.x + 0.5, y: left.y + 0.5, z: left.z + 0.5 };
           const rightCenter = { x: right.x + 0.5, y: right.y + 0.5, z: right.z + 0.5 };
@@ -3363,6 +3414,16 @@ export async function gather(
       if (candidates.length === 0) {
         const status: MinecraftCapabilityStatus =
           minedCells.length > 0 ? "partial" : "blocked";
+        if (skippedAgentPlaced.size > 0 && lastBlockerMessage === null) {
+          const rockHint = naturalRockGatherHint(bareBlock);
+          return finish(
+            status,
+            "self_built_blocks_skipped",
+            `skipped ${skippedAgentPlaced.size} self-placed ${block} block(s) within ${maxRadius} blocks (block.gather does not bulk-dismantle player-built structures; use block.mine at an explicit coordinate to remove a specific block${rockHint})`,
+            { block, requestedCount: count },
+            lastSnap
+          );
+        }
         let spatialHint = "";
         if (
           minedCells.length === 0 &&

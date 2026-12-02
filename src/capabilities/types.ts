@@ -168,6 +168,11 @@ export interface MinecraftCapabilitySpatialPort {
   markPlace?(
     request: MinecraftSpatialMarkPlaceWriteRequest
   ): Promise<MinecraftSpatialMarkPlaceWriteResult>;
+  isCellAgentPlaced?(
+    dim: string,
+    position: MinecraftBlockPosition,
+    expectedBlock?: string
+  ): boolean;
 }
 
 /** The narrow B09 surface approach may delegate to. */

@@ -8,6 +8,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import {
   blockToSection,
@@ -288,6 +290,12 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   markPlace(
     request: MinecraftSpatialMarkPlaceWriteRequest
   ): Promise<MinecraftSpatialMarkPlaceWriteResult>;
+  /** Read-only check of whether a cell currently holds an Agent-placed block. */
+  isCellAgentPlaced(
+    dim: string,
+    position: MinecraftBlockPosition,
+    expectedBlock?: string
+  ): boolean;
 }
 
 /** Package-internal readback for a cell's vision evidence (verification/diagnostics). */
@@ -1493,6 +1501,76 @@ export function createMinecraftSpatialMemory(
   const trackedPlaceCells = new Map<string, PlaceFact>();
   const resourcePatches = new ResourcePatchIndex(resolved.backendWorldId);
   const trackedContainerCells = new Map<string, ContainerAnchorFact>();
+  const MAX_PLACED_BLOCKS = 65_536;
+  const placedBlocks = new Map<string, string>();
+  const placedBlocksPath =
+    resolved.databasePath === ":memory:"
+      ? null
+      : join(dirname(resolved.databasePath), "placed-blocks.json");
+  let placedBlocksDirty = false;
+
+  function loadPlacedBlocks(): void {
+    placedBlocks.clear();
+    placedBlocksDirty = false;
+    if (placedBlocksPath === null) return;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(placedBlocksPath, "utf8"));
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        (parsed as { readonly worldId?: unknown }).worldId !== resolved.backendWorldId
+      ) {
+        return;
+      }
+      const entries = (parsed as { readonly blocks?: unknown }).blocks;
+      if (typeof entries !== "object" || entries === null || Array.isArray(entries)) {
+        return;
+      }
+      for (const [key, value] of Object.entries(entries)) {
+        if (typeof value === "string" && value.length > 0 && placedBlocks.size < MAX_PLACED_BLOCKS) {
+          placedBlocks.set(key, value);
+        }
+      }
+    } catch {
+      // Missing or unreadable sidecar starts empty without breaking spatial open.
+    }
+  }
+
+  function persistPlacedBlocks(): void {
+    if (placedBlocksPath === null || !placedBlocksDirty) return;
+    const tmpPath = `${placedBlocksPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      const payload = JSON.stringify({
+        version: 1,
+        worldId: resolved.backendWorldId,
+        blocks: Object.fromEntries(placedBlocks),
+      });
+      writeFileSync(tmpPath, payload, "utf8");
+      renameSync(tmpPath, placedBlocksPath);
+      placedBlocksDirty = false;
+    } catch {
+      // Best-effort atomic sidecar persistence; dirty flag stays set for next checkpoint.
+    }
+  }
+
+  function recordPlacedBlock(dim: string, pos: MinecraftBlockPosition, rawName: string): void {
+    const key = `${dim}:${coordinateKey(pos)}`;
+    const normalized = rawName.replace(/^minecraft:/, "").toLowerCase();
+    if (placedBlocks.get(key) === normalized) return;
+    if (!placedBlocks.has(key) && placedBlocks.size >= MAX_PLACED_BLOCKS) {
+      const oldest = placedBlocks.keys().next().value;
+      if (oldest !== undefined) placedBlocks.delete(oldest);
+    }
+    placedBlocks.set(key, normalized);
+    placedBlocksDirty = true;
+  }
+
+  function clearPlacedBlock(dim: string, pos: MinecraftBlockPosition): void {
+    const key = `${dim}:${coordinateKey(pos)}`;
+    if (placedBlocks.delete(key)) {
+      placedBlocksDirty = true;
+    }
+  }
 
   function isWaypointPlace(place: PlaceFact): boolean {
     return place.id.startsWith("waypoint:") || place.hostData?.kind === "waypoint";
@@ -1583,7 +1661,10 @@ export function createMinecraftSpatialMemory(
       const existingPlace = trackedPlaceCells.get(cellKey);
       const tracksResource = resourcePatches.hasTrackedCell(cellKey);
       const existingContainer = trackedContainerCells.get(cellKey);
-      if (existingPlace === undefined && !tracksResource &&
+      const recordedPlaced = placedBlocks.get(cellKey);
+      const placedChanged =
+        recordedPlaced !== undefined && recordedPlaced !== rawName.toLowerCase();
+      if (existingPlace === undefined && !tracksResource && !placedChanged &&
           (existingContainer === undefined || existingContainer.gone) &&
           !(mayIndexAnchor && (indexesPlace || isResource || isContainer))) continue;
 
@@ -1592,6 +1673,11 @@ export function createMinecraftSpatialMemory(
       if (!cell.observed ||
           cell.evidence.observation.observedAt !== obs.observedAt ||
           cell.evidence.observation.state.name !== obs.state.name) continue;
+
+      if (placedChanged) {
+        placedBlocks.delete(cellKey);
+        placedBlocksDirty = true;
+      }
 
       if (tracksResource || (isResource && mayIndexAnchor)) {
         resourceBatch.push({
@@ -1889,6 +1975,18 @@ export function createMinecraftSpatialMemory(
       const superseded = countSuperseded(mapped.observations);
       const applied = await applyObservations(mapped.observations, [], rejections);
       if (session !== null && applied.change !== null) {
+        if (result.actionType === "place_cell" || result.actionType === "pillar_step") {
+          for (const obs of mapped.observations) {
+            const rawName = obs.state.name.replace(/^minecraft:/, "").toLowerCase();
+            if (!isAirName(rawName)) {
+              recordPlacedBlock(obs.dim, obs.pos, rawName);
+            }
+          }
+        } else if (result.actionType === "mine_cell") {
+          for (const obs of mapped.observations) {
+            clearPlacedBlock(obs.dim, obs.pos);
+          }
+        }
         for (const modified of mapped.modified) {
           try {
             session.voxel.markModified(
@@ -2629,6 +2727,7 @@ export function createMinecraftSpatialMemory(
         session = opened;
         manager = workingSet;
         seedTrackedAnchors(opened);
+        loadPlacedBlocks();
         unsubscribeMap = opened.voxel.subscribeChanges(onMapChange, {
           onError: () => {
             changeDeliveryErrors += 1;
@@ -2674,7 +2773,9 @@ export function createMinecraftSpatialMemory(
           "spatial memory is not open"
         );
       }
-      return active.checkpoint();
+      const result = await active.checkpoint();
+      persistPlacedBlocks();
+      return result;
     })
       .then((result) => {
         if (session === active) {
@@ -2729,6 +2830,7 @@ export function createMinecraftSpatialMemory(
       }
       unsubscribeMap = null;
       try {
+        persistPlacedBlocks();
         return await active.close();
       } finally {
         lifecycle = "closed";
@@ -3362,6 +3464,26 @@ export function createMinecraftSpatialMemory(
         observedAt,
         persisted,
       });
+    },
+
+    isCellAgentPlaced(
+      dim: string,
+      position: MinecraftBlockPosition,
+      expectedBlock?: string
+    ): boolean {
+      if (lifecycle !== "open" || session === null) return false;
+      if (
+        !Number.isFinite(position.x) ||
+        !Number.isFinite(position.y) ||
+        !Number.isFinite(position.z)
+      ) {
+        return false;
+      }
+      const key = `${dim}:${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+      const recorded = placedBlocks.get(key);
+      if (recorded === undefined) return false;
+      if (expectedBlock === undefined) return true;
+      return recorded === expectedBlock.replace(/^minecraft:/, "").toLowerCase();
     },
   };
   visionSeams.set(memory, {
