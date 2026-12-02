@@ -74,14 +74,64 @@ const PROTECTED_EDIT_BLOCKS: ReadonlySet<string> = new Set([
   "brewing_stand",
   "beacon",
   "shulker_box",
+  "glass",
+  "tinted_glass",
+  "glass_pane",
+  "torch",
+  "wall_torch",
+  "soul_torch",
+  "soul_wall_torch",
+  "redstone_torch",
+  "redstone_wall_torch",
+  "lantern",
+  "soul_lantern",
+  "farmland",
+  "bookshelf",
+  "chiseled_bookshelf",
+  "jukebox",
+  "lectern",
+  "bell",
+  "campfire",
+  "soul_campfire",
+  "composter",
+  "cartography_table",
+  "fletching_table",
+  "grindstone",
+  "loom",
+  "smithing_table",
+  "stonecutter",
+  "cauldron",
+  "water_cauldron",
+  "lava_cauldron",
+  "powder_snow_cauldron",
+  "iron_bars",
+  "chain",
+  "ladder",
 ]);
+
+const PROTECTED_EDIT_BLOCK_SUFFIXES: readonly string[] = [
+  "_shulker_box",
+  "_bed",
+  "_planks",
+  "_door",
+  "_trapdoor",
+  "_fence",
+  "_fence_gate",
+  "_glass",
+  "_glass_pane",
+  "_stairs",
+  "_slab",
+  "_wall",
+  "_carpet",
+  "_sign",
+  "_banner",
+];
 
 export function isProtectedEditBlock(name: string): boolean {
   const bare = name.replace(/^minecraft:/, "").toLowerCase();
   return (
     PROTECTED_EDIT_BLOCKS.has(bare) ||
-    bare.endsWith("_shulker_box") ||
-    bare.endsWith("_bed")
+    PROTECTED_EDIT_BLOCK_SUFFIXES.some((suffix) => bare.endsWith(suffix))
   );
 }
 

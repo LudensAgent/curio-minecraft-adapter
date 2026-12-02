@@ -262,8 +262,66 @@ test("protected-block collisions report explicit block.mine guidance instead of 
       expectDigHint: false,
     },
     {
+      label: "obsidian portal frame is protected without suggesting block.mine",
+      block: "obsidian",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
+      label: "acacia_planks house wall is protected from auto-dig",
+      block: "acacia_planks",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
+      label: "acacia_door is protected and closed-door note suggests interact or route around without mine",
+      block: "acacia_door",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+      expectPattern: /closed door\/gate blocks walking; interact to open it or route around/,
+    },
+    {
+      label: "iron_door is protected and closed-door note suggests redstone or route around without mine",
+      block: "iron_door",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+      expectPattern: /closed iron_door blocks walking; requires redstone power to open, or route around/,
+    },
+    {
+      label: "acacia_fence is protected from auto-dig",
+      block: "acacia_fence",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
+      label: "glass_pane is protected from auto-dig",
+      block: "glass_pane",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
+      label: "farmland is protected from auto-dig",
+      block: "farmland",
+      authorized: true,
+      expectProtected: true,
+      expectDigHint: false,
+    },
+    {
       label: "regular stone without editAuthorization keeps dig hint",
       block: "stone",
+      authorized: false,
+      expectProtected: false,
+      expectDigHint: true,
+    },
+    {
+      label: "netherrack without editAuthorization stays diggable",
+      block: "netherrack",
       authorized: false,
       expectProtected: false,
       expectDigHint: true,
@@ -296,9 +354,13 @@ test("protected-block collisions report explicit block.mine guidance instead of 
       });
       assert.equal(result.status, "NO_PATH", result.summary);
       if (row.expectProtected) {
-        assert.match(result.summary, new RegExp(`${row.block} is a protected block.*block\\.mine`), result.summary);
+        assert.match(result.summary, new RegExp(`${row.block} is a protected structure/utility block.*route around`), result.summary);
+        assert.doesNotMatch(result.summary, /\bmine\b|block\.mine/, result.summary);
       } else {
-        assert.doesNotMatch(result.summary, /is a protected block/, result.summary);
+        assert.doesNotMatch(result.summary, /is a protected/, result.summary);
+      }
+      if ("expectPattern" in row && row.expectPattern !== undefined) {
+        assert.match(result.summary, row.expectPattern, result.summary);
       }
       assert.equal(result.summary.includes("editAuthorization not supplied"), row.expectDigHint, result.summary);
     });

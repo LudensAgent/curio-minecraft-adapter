@@ -200,7 +200,7 @@ function protectedBlockerName(detail: string): string | null {
 }
 
 function protectedBlockHint(block: string): string {
-  return `${block} is a protected block that navigation editAuthorization will not auto-dig (remove it explicitly with block.mine if you want to clear the passage)`;
+  return `${block} is a protected structure/utility block that navigation editAuthorization will not auto-dig (route around it or use an existing doorway/opening)`;
 }
 
 function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean): string {
@@ -464,8 +464,8 @@ function searchStopDetail(
         : primary.status === "BLOCKED" &&
             /_(?:door|fence_gate)\b/.test(primary.reason)
           ? primary.reason.includes("iron_door")
-            ? " (closed iron_door blocks walking; requires redstone power to open, or mine/route around)"
-            : " (closed door/gate blocks walking; interact to open it, or mine/route around)"
+            ? " (closed iron_door blocks walking; requires redstone power to open, or route around)"
+            : " (closed door/gate blocks walking; interact to open it or route around)"
           : "";
     const endpointGap =
       search.status === "INSUFFICIENT_EVIDENCE"
