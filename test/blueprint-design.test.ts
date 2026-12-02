@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { SpatialCellCoord } from "../src/blueprint-codec.ts";
+import type { SpatialBlueprintCell, SpatialCellCoord } from "../src/blueprint-codec.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";
 import { minecraftAdapterModule } from "../src/module.ts";
 
@@ -38,10 +38,17 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
     ]],
     ["site preparation", [/heightmap/i, /\*_leaves/, /fern/, /p1_clear_level/, /expect: "empty"/, /foundation gaps/]],
     ["terrain pits", [/depressions/i, /backfill.*observed solid ground/i, /walking space/i, /sill/i, /threshold/i]],
-    ["soil equivalence for grading and backfill", [
-      /grading and backfill.*dirt.*grass_block.*satisfy each other/,
-      /dirt.*placed in empty cells.*grass_block.*Silk Touch/,
+    ["natural equivalence and subgrade", [
+      /grass_block.*coarse_dirt.*podzol.*mycelium.*rooted_dirt.*placeWith: "dirt"/,
+      /stone.*andesite.*diorite.*granite.*tuff.*placeWith: "cobblestone"/,
+      /deepslate.*placeWith: "cobbled_deepslate"/,
+      /"role": "subgrade".*regions\[\].*cells\[\]/,
       /farmland.*dirt_path.*distinct functional blocks/,
+    ]],
+    ["existing frames and access", [
+      /Access Infrastructure & Existing-Frame Inclusion/,
+      /existing.*frame.*portal.*step.*siteBounds.*matched.*explosion patrol/i,
+      /perimeter ground.*1 block.*cardinal.*2 blocks.*y\+2/i,
     ]],
     ["perimeter drops", [/perimeter apron/i, /siteBounds/, /adjacent pit coordinates/i, /route\.warnings/]],
     ["structural materials", [/stone_bricks/, /\*_log.*properties.*axis/, /\*_wood.*axis/, /glass_pane/, /\*_fence/]],
@@ -86,17 +93,25 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
   }
 });
 
-test("minecraft blueprint material equivalence covers only dirt and grass blocks", () => {
-  const { equivalentMaterialGroups } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
+test("minecraft blueprint material equivalence uses canonical natural drops and reserves broader matches for subgrade", () => {
+  const { equivalentMaterialGroups, subgradeMaterialGroup, inPlaceTransformations } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
   assert.ok(equivalentMaterialGroups, "missing material equivalence groups");
-  const members = new Set(equivalentMaterialGroups.flatMap((group) => group.members));
-  const distinctBlocks = ["farmland", "dirt_path", "coarse_dirt", "podzol", "mycelium", "rooted_dirt", "mud"];
-  for (const block of distinctBlocks) {
-    assert.equal(members.has(block), false, `${block} must remain distinct`);
+  assert.ok(subgradeMaterialGroup, "missing subgrade group");
+  assert.equal(minecraftAdapterModule.blueprintDesign?.subgradeMaterialGroup, subgradeMaterialGroup);
+  const groups = [
+    { members: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], placeWith: "dirt" },
+    { members: ["cobblestone", "stone", "andesite", "diorite", "granite", "tuff"], placeWith: "cobblestone" },
+    { members: ["cobbled_deepslate", "deepslate"], placeWith: "cobbled_deepslate" },
+  ];
+  assert.deepEqual(equivalentMaterialGroups, groups);
+  assert.deepEqual(subgradeMaterialGroup, {
+    members: [...groups.flatMap(({ members }) => members), "netherrack", "blackstone", "basalt", "smooth_basalt",
+      "sandstone", "red_sandstone", "end_stone"],
+    placeWith: "dirt",
+  });
+  for (const block of ["sand", "red_sand", "gravel", ...(inPlaceTransformations ?? []).map(({ to }) => to)]) {
+    assert.equal(subgradeMaterialGroup.members.includes(block), false, `${block} must remain distinct`);
   }
-  assert.deepEqual(equivalentMaterialGroups, [
-    { members: ["dirt", "grass_block"], placeWith: "dirt" },
-  ]);
 });
 
 test("minecraftAdapterModule exposes the clearance labels for placed fixtures", () => {
@@ -131,6 +146,101 @@ test("minecraftAdapterModule exposes the clearance labels for placed fixtures", 
   ] as const;
   for (const [expected, examples] of cases) {
     for (const label of examples) assert.equal(labels.has(label), expected, label);
+  }
+});
+
+test("a raised portal needs a continuous approach with one-block steps and jump headroom", () => {
+  const portal = { x: 102, y: 70, z: -264 };
+  const siteBounds = { min: { x: 101, y: 66, z: -267 }, max: { x: 104, y: 73, z: -264 } };
+  const frame = Array.from({ length: 4 }, (_, i) => [
+    { x: 101 + i, y: 69, z: -264, expect: "obsidian" },
+    { x: 101 + i, y: 73, z: -264, expect: "obsidian" },
+  ]).flat().concat([70, 71, 72].flatMap((y) => [101, 104].map((x) => ({ x, y, z: -264, expect: "obsidian" }))));
+  const portalBlocks = [102, 103].map((x) => ({ ...portal, x, expect: "nether_portal" }));
+  const ground = [101, 102, 103, 104].flatMap((x) => [-267, -266, -265, -264]
+    .filter((z) => z !== -266 || x === 102)
+    .map((z) => survey({ x, y: 66, z }, "dirt")));
+  const steps = [
+    { x: 102, y: 67, z: -266, expect: "cobblestone" },
+    { x: 102, y: 68, z: -265, expect: "cobblestone" },
+  ];
+  const ceiling = { x: 102, y: 69, z: -267, expect: "cobblestone" };
+  const cases: readonly {
+    title: string;
+    approach: readonly SpatialBlueprintCell[];
+    observations?: ReturnType<typeof survey>[];
+    opening?: readonly SpatialBlueprintCell[];
+    expected?: RegExp;
+  }[] = [
+    { title: "sheer jump from the pit", approach: [], expected: /\|Δy\| <= 1/ },
+    { title: "planned low ceiling", approach: [...steps, ceiling], expected: /jump headroom.*y\+2/ },
+    { title: "observed low ceiling", approach: steps, observations: [survey(ceiling, "cobblestone")], expected: /jump headroom.*y\+2/ },
+    { title: "stepped cobblestone approach", approach: steps },
+    { title: "unlit frame with an inaccessible opening", approach: [], opening: [], expected: /\|Δy\| <= 1/ },
+    { title: "unlit frame with a stepped approach", approach: steps, opening: [] },
+    { title: "planned clearance overrides an observed ceiling", approach: [...steps, { ...ceiling, expect: "empty" }],
+      observations: [survey(ceiling, "cobblestone")] },
+    { title: "stale observations cannot prove a blocked jump", approach: steps, observations: [survey(ceiling, "cobblestone", "stale")] },
+    { title: "a stair under the lower stance needs no full-block jump", approach: [...steps, ceiling, { x: 102, y: 66, z: -267, expect: "stone_stairs" }] },
+    ...["white_carpet", "ladder", "oak_wall_hanging_sign", "oak_fence_gate", "water", "chest", "oak_trapdoor"].map((expect) => ({
+      title: `${expect} in the jump path`,
+      approach: [...steps, { ...ceiling, expect }],
+      expected: ["water", "chest", "oak_trapdoor"].includes(expect) ? /jump headroom.*y\+2/ : undefined,
+    })),
+    { title: "an open trapdoor clears the jump path", approach: [...steps, { ...ceiling, expect: "oak_trapdoor", properties: { open: true } }] },
+  ];
+  for (const { title, approach, observations = [], opening = portalBlocks, expected } of cases) {
+    const errors = validateDesign({ title, siteBounds, cells: [...frame, ...opening, ...approach],
+      observedCells: [...ground, ...observations] }).filter(({ severity }) => severity === "error");
+    if (expected) {
+      assert.deepEqual(errors.map(({ code, cell }) => [code, cell]), [["unreachable_access_threshold", portal]], title);
+      assert.match(errors[0].message, /\(102,70,-264\).*entry ground y=66/, title);
+      assert.match(errors[0].message, expected, title);
+    } else {
+      assert.deepEqual(errors, [], title);
+    }
+  }
+});
+
+test("each surviving observed portal needs a reachable base cell, with a surveyed approach allowed around the site edge", () => {
+  const siteBounds = { min: { x: 0, y: 65, z: 0 }, max: { x: 8, y: 73, z: 8 } };
+  const second = { x: 7, y: 70, z: 7 };
+  const firstOpening = [{ x: 0, y: 68, z: 0 }, { x: 0, y: 68, z: 1 }];
+  const observedCells = [
+    ...[...firstOpening, second].flatMap((cell) => [survey(cell, "nether_portal"), survey({ ...cell, y: cell.y - 1 }, "obsidian")]),
+    survey({ x: -1, y: 66, z: 0 }, "stone"),
+    survey({ x: -1, y: 65, z: -1 }, "stone"),
+  ];
+  for (const [title, cells, expected] of [
+    ["reach only the first opening", [], [second]],
+    ["the plan removes the second opening", [{ ...second, expect: "empty" }], []],
+  ] as const) {
+    const errors = validateDesign({ title, cells, siteBounds, observedCells }).filter(({ code }) => code === "unreachable_access_threshold");
+    assert.deepEqual(errors.map(({ cell }) => cell), expected, title);
+  }
+});
+
+test("one reachable exterior doorway suffices and only root phases contribute interior entry stances", () => {
+  const siteBounds = { min: { x: 0, y: 65, z: 0 }, max: { x: 8, y: 73, z: 8 } };
+  const vantage = { x: 3, y: 66, z: 4 };
+  const eastDoor = { x: 5, y: 68, z: 4 };
+  const southDoor = { x: 3, y: 68, z: 7 };
+  const doors = [
+    { ...eastDoor, expect: "oak_door", properties: { facing: "west", half: "lower" } },
+    { ...southDoor, expect: "oak_door", properties: { facing: "north", half: "lower" } },
+  ];
+  const floor = doors.map((door) => ({ x: door.x, y: door.y - 1, z: door.z, expect: "cobblestone" }));
+  const step = { x: 4, y: 66, z: 4, expect: "cobblestone" };
+  const observedCells = [survey({ ...vantage, y: 65 }, "dirt")];
+  for (const [title, dependsOn, approach, expected] of [
+    ["grounded root phase with no path", [], [], [eastDoor]],
+    ["later-phase vantage does not seed access", ["earlier"], [], []],
+    ["only the east doorway is reached", [], [step], []],
+  ] as const) {
+    const cells = [...floor, ...doors, ...approach];
+    const phases = [{ phaseId: "work", title, cells, dependsOn, suggestedVantage: vantage }];
+    const errors = validateDesign({ title, cells, phases, siteBounds, observedCells }).filter(({ code }) => code === "unreachable_access_threshold");
+    assert.deepEqual(errors.map(({ cell }) => cell), expected, title);
   }
 });
 

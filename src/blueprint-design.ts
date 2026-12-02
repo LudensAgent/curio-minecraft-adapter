@@ -10,6 +10,7 @@
 import {
   MINECRAFT_BLUEPRINT_CODEC,
   type BlueprintFormatCodec,
+  type SpatialBlueprintBounds,
   type SpatialBlueprintCell,
   type SpatialCellCoord,
 } from "./blueprint-codec.ts";
@@ -54,12 +55,13 @@ export interface BlueprintDesignDomainSpec {
   readonly toleratedEmptyLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
+  readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   readonly validateDesign?: (input: {
     readonly title: string;
     readonly cells: readonly SpatialBlueprintCell[];
     readonly phases?: readonly SpatialConstructionPhase[];
     readonly observedCells?: readonly SpatialBlueprintObservedCell[];
-    readonly siteBounds?: { readonly min: SpatialCellCoord; readonly max: SpatialCellCoord };
+    readonly siteBounds?: SpatialBlueprintBounds;
   }) => readonly BlueprintDesignValidationIssue[];
   readonly codec?: BlueprintFormatCodec;
 }
@@ -152,6 +154,14 @@ const TOLERATED_EMPTY_FIXTURE_BLOCKS: ReadonlySet<string> = new Set([
   "attached_melon_stem", "attached_pumpkin_stem", "torchflower_crop", "pitcher_crop",
 ]);
 
+const WALK_PASSABLE_BLOCKS: ReadonlySet<string> = new Set([
+  ...[...NON_SUPPORTING_BLOCKS].filter((label) => !FLUID_BLOCKS.has(label)),
+  "nether_portal",
+  ...[...TOLERATED_EMPTY_FIXTURE_BLOCKS].filter((label) =>
+    /(?:^|_)(carpet|pressure_plate|button|sign|banner|ladder|lever|torch|candle)$/.test(label)),
+]);
+const CARDINAL_DIRECTIONS = [[-1, 0], [1, 0], [0, -1], [0, 1]] as const;
+
 function keyOf(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
 }
@@ -181,6 +191,158 @@ function isLowerDoor({ expect, properties }: SpatialBlueprintCell) {
   return expect.endsWith("_door") && properties?.half !== "upper";
 }
 
+function isWalkPassable(block: SpatialBlueprintCell | undefined): boolean {
+  if (!block) return true;
+  const { expect, properties } = block;
+  return WALK_PASSABLE_BLOCKS.has(expect) || expect.endsWith("_door") || expect.endsWith("_fence_gate") ||
+    (expect.endsWith("_trapdoor") && (properties?.open === true || properties?.open === "true"));
+}
+
+function validateWalkableAccess(
+  { min, max }: SpatialBlueprintBounds,
+  plannedByKey: ReadonlyMap<string, SpatialBlueprintCell>,
+  observedByKey: ReadonlyMap<string, SpatialBlueprintObservedCell>,
+  lowerDoors: readonly SpatialBlueprintCell[],
+  phases: readonly SpatialConstructionPhase[],
+): BlueprintDesignValidationIssue[] {
+  const inside = ({ x, y, z }: SpatialCellCoord, margin = 0) =>
+    x >= min.x - margin && x <= max.x + margin && y >= min.y - margin && y <= max.y + margin &&
+    z >= min.z - margin && z <= max.z + margin;
+  const supportsWalking = (block: SpatialBlueprintCell) =>
+    !isWalkPassable(block) && !FLUID_BLOCKS.has(block.expect) && block.expect !== "bubble_column";
+  const occupancy = new Map<string, SpatialBlueprintCell>();
+  const observedFooting = new Set<string>();
+  for (const [key, { x, y, z, status, empty, actual }] of observedByKey) {
+    if (status !== "observed" || empty || actual === null) continue;
+    const block = { x, y, z, expect: actual };
+    occupancy.set(key, block);
+    if (supportsWalking(block)) observedFooting.add(key);
+  }
+  if (observedFooting.size === 0) return [];
+  for (const [key, block] of plannedByKey) occupancy.set(key, block);
+  const blockAt = (x: number, y: number, z: number) => occupancy.get(keyOf(x, y, z));
+  const obsidianAt = (x: number, y: number, z: number) => blockAt(x, y, z)?.expect === "obsidian";
+
+  // Enumerate only stances with known footing. Unread body cells cannot prove a blocker.
+  const stances = new Map<string, SpatialCellCoord>();
+  const portalBases = new Map<string, SpatialCellCoord>();
+  const addPortalBase = (x: number, y: number, z: number) => {
+    portalBases.set(keyOf(x, y, z), { x, y, z });
+  };
+  for (const [footKey, bottom] of occupancy) {
+    const { x, y: footY, z } = bottom;
+    const y = footY + 1;
+    const stance = { x, y, z };
+    if ((inside(stance) || (inside(stance, 1) && observedFooting.has(footKey))) && supportsWalking(bottom) &&
+        isWalkPassable(blockAt(x, y, z)) && isWalkPassable(blockAt(x, y + 1, z))) {
+      stances.set(keyOf(x, y, z), stance);
+    }
+    if (bottom.expect !== "obsidian") continue;
+    if (blockAt(x, y, z)?.expect === "nether_portal") addPortalBase(x, y, z);
+
+    // An unlit portal has a supported opening with two pillars and a lintel.
+    for (const [dx, dz] of [[1, 0], [0, 1]] as const) {
+      if (!obsidianAt(x - dx, y, z - dz)) continue;
+      const column = (offset: number, row: number) => blockAt(x + dx * offset, row, z + dz * offset);
+      const opening = [];
+      for (let offset = 0; column(offset, footY)?.expect === "obsidian" && isWalkPassable(column(offset, y)); offset++) {
+        opening.push(offset);
+      }
+      if (opening.length < 2) continue;
+      for (let row = y; column(-1, row)?.expect === "obsidian" && column(opening.length, row)?.expect === "obsidian"; row++) {
+        if (row >= y + 3 && opening.every((offset) => column(offset, row)?.expect === "obsidian")) {
+          for (const offset of opening) addPortalBase(x + dx * offset, y, z + dz * offset);
+          break;
+        }
+        if (!opening.every((offset) => isWalkPassable(column(offset, row)))) break;
+      }
+    }
+  }
+
+  // A wide opening has several base cells, any one of which can give access.
+  const targets: { kind: string; cell: SpatialCellCoord; keys: readonly string[] }[] = [];
+  const groupedPortalBases = new Set<string>();
+  for (const [key, base] of portalBases) {
+    if (groupedPortalBases.has(key)) continue;
+    const opening = [base];
+    groupedPortalBases.add(key);
+    for (const { x, y, z } of opening) {
+      for (const [dx, dz] of CARDINAL_DIRECTIONS) {
+        const neighborKey = keyOf(x + dx, y, z + dz);
+        const neighbor = portalBases.get(neighborKey);
+        if (!neighbor || groupedPortalBases.has(neighborKey)) continue;
+        groupedPortalBases.add(neighborKey);
+        opening.push(neighbor);
+      }
+    }
+    const basesInSite = opening.filter((stance) => inside(stance)).sort((a, b) => a.x - b.x || a.z - b.z);
+    if (basesInSite.length) targets.push({
+      kind: "Portal opening", cell: basesInSite[0], keys: basesInSite.map(({ x, y, z }) => keyOf(x, y, z)),
+    });
+  }
+
+  const doorKeys = new Set<string>();
+  const doorways = lowerDoors.filter((door) => inside(door));
+  for (const { x, y, z } of doorways) doorKeys.add(keyOf(x, y, z));
+  if (doorways.length) {
+    const keys = new Set(doorKeys);
+    for (const { x, y, z, properties } of doorways) {
+      const facing = properties?.facing;
+      for (const [dx, dz] of CARDINAL_DIRECTIONS) {
+        if ((facing === "north" || facing === "south") && dx !== 0) continue;
+        if ((facing === "east" || facing === "west") && dz !== 0) continue;
+        keys.add(keyOf(x + dx, y, z + dz));
+      }
+    }
+    const { x, y, z } = doorways[0];
+    targets.push({ kind: "Exterior doorway (one required)", cell: { x, y, z }, keys: [...keys] });
+  }
+  if (targets.length === 0) return [];
+
+  const rootVantages = new Set(phases.flatMap(({ dependsOn, suggestedVantage }) =>
+    !dependsOn?.length && suggestedVantage && inside(suggestedVantage)
+      ? [keyOf(suggestedVantage.x, suggestedVantage.y, suggestedVantage.z)] : []));
+  const entries = [...stances].filter(([key, { x, y, z }]) =>
+    !portalBases.has(key) && !doorKeys.has(key) && observedFooting.has(keyOf(x, y - 1, z)) &&
+    (Math.min(x - min.x, max.x - x, z - min.z, max.z - z) <= 1 || rootVantages.has(key)));
+  if (entries.length === 0) return [];
+
+  const reachableFromEntries = (checkJumpHeadroom: boolean) => {
+    const queue = entries.map(([, stance]) => stance);
+    const reached = new Set(entries.map(([key]) => key));
+    for (const { x, y, z } of queue) {
+      const foot = blockAt(x, y - 1, z)!;
+      const canJump = !checkJumpHeadroom || /_(stairs|slab)$/.test(foot.expect) || isWalkPassable(blockAt(x, y + 2, z));
+      for (const [dx, dz] of CARDINAL_DIRECTIONS) {
+        for (const dy of [-1, 0, 1]) {
+          if (dy === 1 && !canJump) continue;
+          const key = keyOf(x + dx, y + dy, z + dz);
+          const next = stances.get(key);
+          if (!next || reached.has(key)) continue;
+          reached.add(key);
+          queue.push(next);
+        }
+      }
+    }
+    return reached;
+  };
+  const reached = reachableFromEntries(true);
+  const unreachable = targets.filter(({ keys }) => !keys.some((key) => reached.has(key)));
+  if (unreachable.length === 0) return [];
+  // If the route appears when relaxing jump clearance alone, report the ceiling.
+  const reachedWithoutJumpCheck = reachableFromEntries(false);
+  const groundLevels = [...new Set(entries.map(([, { y }]) => y - 1))].sort((a, b) => a - b).join(", ");
+  return unreachable.map(({ kind, cell, keys }) => ({
+    code: "unreachable_access_threshold",
+    severity: "error",
+    cell,
+    message: `${kind} at (${cell.x},${cell.y},${cell.z}) is unreachable from entry ground y=${groundLevels}. ` +
+      (keys.some((key) => reachedWithoutJumpCheck.has(key))
+        ? "Clear jump headroom at y+2 above the lower stance on each blocked step-up."
+        : "Provide a continuous approach with solid footing, two blocks of body clearance and |Δy| <= 1 per cardinal step."),
+  }));
+}
+
 export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "Minecraft Java 1.20.1 Voxel Architecture & Terrain Rules (factual mechanics only):",
   "1. Block vocabulary: use exact lowercase Minecraft block ids (e.g., dirt, grass_block, farmland, water, lava, wheat, cobblestone, oak_planks, oak_log, oak_fence, oak_door, torch, glass, obsidian) or \"empty\" for required-empty air/clearance cells.",
@@ -195,7 +357,8 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Water/lava placement uses `item.use` with `water_bucket` / `lava_bucket` (after scooping a source block with an empty `bucket`). If `water_bucket` is not in availableMaterials and no natural water is observed at the chosen y level, list `water_bucket` (or `bucket` + water source) in `route.prerequisites` OR place the plot at observed natural water shoreline y.",
   "3. Terrain leveling and architectural components",
   "   - Inspect the footprint heightmap for depressions and check any reported perimeter apron drops. Canopy (`*_leaves`, logs), `grass`/`tall_grass` and `fern`/`large_fern` can obstruct placement sightlines. In `p1_clear_level`, clear obstructions (`expect: \"empty\"`) and backfill pits, holes and foundation gaps down to observed solid ground with blocks such as `dirt` or `cobblestone`. Never bridge a hollow wall ring, floor, `farmland` or `water` cell over an observed cavity or non-supporting vegetation.",
-  "   - For grading and backfill, `dirt` and `grass_block` satisfy each other, with `dirt` placed in empty cells (`grass_block` requires Silk Touch to harvest and grass cover can spread or decay naturally) and `farmland` and `dirt_path` remaining distinct functional blocks.",
+  "   - Equivalent natural materials satisfy the same target within each group. On empty targets, `grass_block`, `coarse_dirt`, `podzol`, `mycelium` and `rooted_dirt` use `placeWith: \"dirt\"`. `stone`, `andesite`, `diorite`, `granite` and `tuff` use `placeWith: \"cobblestone\"`. `deepslate` uses `placeWith: \"cobbled_deepslate\"`. `farmland` and `dirt_path` remain distinct functional blocks.",
+  "   - Use `\"role\": \"subgrade\"` on pit-backfill and rough footing in `regions[]` or `cells[]` to allow interchangeable solid fill with `dirt` as the default placement. Keep architectural walls, portal frames and farm blocks at their specified materials and roles.",
   "   - Keep continuous solid footing beneath interior ground-floor walking space (`expect: \"empty\"`), each `*_door` sill and both entry and exit thresholds (along `facing` and its opposite), and each phase's `suggestedVantage` when used.",
   "   - Grade bumps and fill pits within `siteBounds` around doorways and walkways. Where the observed perimeter apron drops just outside `siteBounds`, avoid an unguarded doorway or vantage leading into the pit and record the adjacent pit coordinates in `route.warnings`.",
   "   - Declare 1-2 blocks of \"empty\" clearance over ground, floors or crops where headroom or sunlight is needed so reconciliation identifies obstructions.",
@@ -204,6 +367,8 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Stepped, pitched or overhanging roofs can use `*_stairs` with `properties` for `facing`, `half` (\"bottom\"/\"top\") and `shape` (e.g. \"straight\"), or `*_slab` with `properties.type` (\"bottom\"/\"top\"/\"double\").",
   "   - `*_trapdoor`, `*_fence_gate`, `wall_torch` and `ladder` use horizontal `facing` (north/south/east/west). Other lighting options include `torch` and `lantern`.",
   "   - The standing player hitbox is 0.6 blocks wide by 1.8 high. Reserving >= 3 blocks of \"empty\" headroom over walking space prevents ceiling suffocation and camera clipping. Allow separate space for fixtures such as `crafting_table`, `furnace` or `chest`. A `*_bed` spans 2 horizontal blocks.",
+  "   - Access Infrastructure & Existing-Frame Inclusion: When building or repairing stairs, ramps, walkways, bridges or portal and doorway landings, include kept existing frame, portal and step blocks inside `siteBounds`. Initial reconciliation marks already-present blocks `matched` and keeps them in the blueprint for explosion patrol.",
+  "   - Provide continuous access from perimeter ground with <= 1 block of rise or drop per cardinal step, >= 2 blocks of body clearance, and a clear y+2 cell above the lower stance on each 1-block jump step-up.",
   "4. Resumable construction and placement access (`route.phases`)",
   "   - Assign every cell in `cells[]` to a phase. Order the chosen building components bottom-up from clearing, leveling and foundation through lower walls, upper walls, roof and interior fixtures. Each solid needs a face-connected path to existing terrain or earlier construction.",
   "   - For planned farm irrigation, excavate and contain the basin before pouring `water` in the water phase. Set `dependsOn` for the later tilling phase to include the water phase, and set `dependsOn` for the later planting phase to include the tilling phase. Never combine planned `water` with the `farmland` it irrigates, or planned `farmland` with its crops, in the same phase.",
@@ -221,7 +386,7 @@ function validateMinecraftBlueprintDesign(input: {
   readonly cells: readonly SpatialBlueprintCell[];
   readonly phases?: readonly SpatialConstructionPhase[];
   readonly observedCells?: readonly SpatialBlueprintObservedCell[];
-  readonly siteBounds?: { readonly min: SpatialCellCoord; readonly max: SpatialCellCoord };
+  readonly siteBounds?: SpatialBlueprintBounds;
 }): readonly BlueprintDesignValidationIssue[] {
   const issues: BlueprintDesignValidationIssue[] = [];
   const plannedByKey = new Map<string, SpatialBlueprintCell>();
@@ -763,6 +928,11 @@ function validateMinecraftBlueprintDesign(input: {
     }
   }
 
+  if (input.siteBounds && observedByKey.size) {
+    const doors = lowerDoors.filter(({ x, y, z }) => !upperDoorCells.has(keyOf(x, y, z)));
+    issues.push(...validateWalkableAccess(input.siteBounds, plannedByKey, observedByKey, doors, input.phases ?? []));
+  }
+
   return issues;
 }
 
@@ -777,8 +947,20 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
     { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path", placeWhenEmpty: "dirt" },
   ]),
   equivalentMaterialGroups: [
-    { members: ["dirt", "grass_block"], placeWith: "dirt" },
+    { members: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], placeWith: "dirt" },
+    { members: ["cobblestone", "stone", "andesite", "diorite", "granite", "tuff"], placeWith: "cobblestone" },
+    { members: ["cobbled_deepslate", "deepslate"], placeWith: "cobbled_deepslate" },
   ],
+  subgradeMaterialGroup: Object.freeze({
+    members: Object.freeze([
+      "dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt",
+      "cobblestone", "stone", "andesite", "diorite", "granite", "tuff",
+      "cobbled_deepslate", "deepslate",
+      "netherrack", "blackstone", "basalt", "smooth_basalt",
+      "sandstone", "red_sandstone", "end_stone",
+    ]),
+    placeWith: "dirt",
+  }),
   validateDesign: validateMinecraftBlueprintDesign,
   codec: MINECRAFT_BLUEPRINT_CODEC,
 });

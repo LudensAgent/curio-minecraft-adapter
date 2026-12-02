@@ -18,6 +18,7 @@ export interface SpatialCellCoord {
 export interface SpatialBlueprintCell extends SpatialCellCoord {
   readonly expect: string;
   readonly properties?: Readonly<Record<string, string | number | boolean>>;
+  readonly role?: "subgrade";
 }
 
 export interface SpatialBlueprintBounds {
@@ -42,6 +43,7 @@ export interface BlueprintFormatCodec {
 interface MinecraftPaletteEntry {
   readonly name: string;
   readonly properties?: Readonly<Record<string, string | number | boolean>>;
+  readonly role?: "subgrade";
 }
 
 interface MinecraftLayerRle {
@@ -75,16 +77,18 @@ function fromMinecraftBlockName(name: string): string {
 
 function paletteKeyOf(
   name: string,
-  properties?: Readonly<Record<string, string | number | boolean>>
+  properties: NonNullable<MinecraftPaletteEntry["properties"]> = {},
+  role?: MinecraftPaletteEntry["role"],
 ): string {
-  if (properties === undefined || Object.keys(properties).length === 0) {
-    return name;
+  const entries = Object.keys(properties).sort().map((key) => [key, properties[key]]);
+  return JSON.stringify([name, entries, role]);
+}
+
+function validatePaletteRole(name: string, role: unknown): void {
+  if (role === undefined) return;
+  if (role !== "subgrade" || name === UNSPECIFIED_NAME || fromMinecraftBlockName(name) === "empty") {
+    throw new Error(`invalid schematic role for ${name}. Expected "subgrade" on a non-empty block.`);
   }
-  const sorted = Object.keys(properties)
-    .sort()
-    .map((k) => `${k}=${String(properties[k])}`)
-    .join(",");
-  return `${name}[${sorted}]`;
 }
 
 export const MINECRAFT_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.freeze({
@@ -97,10 +101,11 @@ export const MINECRAFT_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.freeze({
     const sizeZ = max.z - min.z + 1;
 
     const palette: MinecraftPaletteEntry[] = [{ name: UNSPECIFIED_NAME }];
-    const paletteIndex = new Map<string, number>([[UNSPECIFIED_NAME, 0]]);
+    const paletteIndex = new Map<string, number>([[paletteKeyOf(UNSPECIFIED_NAME), 0]]);
     const getPaletteIndex = (cell: SpatialBlueprintCell): number => {
       const name = toMinecraftBlockName(cell.expect);
-      const key = paletteKeyOf(name, cell.properties);
+      validatePaletteRole(name, cell.role);
+      const key = paletteKeyOf(name, cell.properties, cell.role);
       const existing = paletteIndex.get(key);
       if (existing !== undefined) return existing;
       const idx = palette.length;
@@ -109,6 +114,7 @@ export const MINECRAFT_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.freeze({
         ...(cell.properties === undefined || Object.keys(cell.properties).length === 0
           ? {}
           : { properties: cell.properties }),
+        ...(cell.role === "subgrade" ? { role: cell.role } : {}),
       });
       paletteIndex.set(key, idx);
       return idx;
@@ -198,6 +204,13 @@ export const MINECRAFT_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.freeze({
       throw new Error("invalid minecraft.palette-rle.v1 origin/size");
     }
 
+    for (const entry of raw.palette) {
+      if (typeof entry?.name !== "string") {
+        throw new Error("corrupt palette entry in minecraft.palette-rle.v1");
+      }
+      validatePaletteRole(entry.name, entry.role);
+    }
+
     const layerArea = sizeX * sizeZ;
     const cells: SpatialBlueprintCell[] = [];
     for (const layer of raw.layers) {
@@ -246,6 +259,7 @@ export const MINECRAFT_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.freeze({
             Object.keys(entry.properties).length === 0
               ? {}
               : { properties: entry.properties }),
+            ...(entry.role === "subgrade" ? { role: entry.role } : {}),
           });
         }
         cursor += count;
