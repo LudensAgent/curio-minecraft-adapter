@@ -1738,6 +1738,77 @@ interface EntitySample {
   readonly distance: number;
 }
 
+interface EntityTraits {
+  readonly baby: boolean;
+  readonly offHand: string | null;
+  readonly mainHand: string | null;
+}
+
+// Boolean baby metadata slots in the Minecraft Java 1.20.1 protocol.
+const babyMetadataIndices: ReadonlyMap<string, number> = new Map([
+  ["piglin", 17],
+  ["axolotl", 16],
+  ["bee", 16],
+  ["camel", 16],
+  ["cat", 16],
+  ["chicken", 16],
+  ["cow", 16],
+  ["donkey", 16],
+  ["drowned", 16],
+  ["fox", 16],
+  ["frog", 16],
+  ["goat", 16],
+  ["hoglin", 16],
+  ["horse", 16],
+  ["husk", 16],
+  ["llama", 16],
+  ["mooshroom", 16],
+  ["mule", 16],
+  ["ocelot", 16],
+  ["panda", 16],
+  ["parrot", 16],
+  ["pig", 16],
+  ["polar_bear", 16],
+  ["rabbit", 16],
+  ["sheep", 16],
+  ["skeleton_horse", 16],
+  ["sniffer", 16],
+  ["strider", 16],
+  ["trader_llama", 16],
+  ["turtle", 16],
+  ["villager", 16],
+  ["wandering_trader", 16],
+  ["wolf", 16],
+  ["zoglin", 16],
+  ["zombie", 16],
+  ["zombie_horse", 16],
+  ["zombie_villager", 16],
+  ["zombified_piglin", 16],
+]);
+
+function normalizeEntityName(name: string): string {
+  return name.trim().toLowerCase().replace(/^minecraft:/, "");
+}
+
+function readProtocolSlot(value: unknown, index: number): unknown {
+  return Array.isArray(value) ? value[index] : recordOf(value)?.[index];
+}
+
+export function isEntityBaby({ name, metadata }: { name?: unknown; metadata?: unknown }): boolean {
+  if (typeof name !== "string" || metadata == null) return false;
+  const index = babyMetadataIndices.get(normalizeEntityName(name));
+  return index !== undefined && readProtocolSlot(metadata, index) === true;
+}
+
+export function readEntityHandItemName(
+  entity: { name?: unknown; equipment?: unknown; heldItem?: unknown },
+  hand: "main" | "off"
+): string | null {
+  const slotItem = recordOf(readProtocolSlot(entity.equipment, hand === "main" ? 0 : 1));
+  const name = nonEmptyStringOrNull(slotItem?.name);
+  return hand === "main" ? name ?? nonEmptyStringOrNull(recordOf(entity.heldItem)?.name) : name;
+}
+
 interface CollectedEntities {
   readonly samples: readonly EntitySample[];
   /** False when any entry could not be read as an id + position. */
@@ -1839,7 +1910,7 @@ function collectEntities(
 }
 
 function entityObservations(
-  sample: EntitySample,
+  sample: EntitySample & EntityTraits,
   observedAt: number,
   leashedTo: string | null,
   barrier: MinecraftEntityPathBarrier | null
@@ -1906,6 +1977,19 @@ function entityObservations(
       origin: leashedTo === "self" ? "touch_or_interaction" : "current_view",
       method: "protocol.attach_entity",
       value: { type: "string", value: leashedTo },
+    }, observedAt));
+  }
+  if (sample.baby) {
+    observations.push(observation({
+      key: `${keyPrefix}.baby`, subject, propertyName: "entity.baby",
+      origin: "reported", method: "entity.metadata", value: { type: "boolean", value: true },
+    }, observedAt));
+  }
+  for (const [hand, name] of [["off_hand", sample.offHand], ["main_hand", sample.mainHand]] as const) {
+    if (name === null) continue;
+    observations.push(observation({
+      key: `${keyPrefix}.${hand}`, subject, propertyName: `entity.${hand}`,
+      origin: "local_sensor", method: "entity.equipment", value: { type: "string", value: name },
     }, observedAt));
   }
   if (barrier !== null) {
@@ -2914,7 +2998,19 @@ export function captureMinecraftSnapshot(
   const MAX_NEARBY_SUMMARY = 6;
   const sampledEntities = (visibleShot
     ? [shotSample, ...samples.filter((sample) => sample !== shotSample)]
-    : samples).slice(0, Math.max(maxEntities, MAX_NEARBY_SUMMARY));
+    : samples).slice(0, Math.max(maxEntities, MAX_NEARBY_SUMMARY)).map((sample) => {
+      const { entity } = sample;
+      const type = normalizeEntityName(nonEmptyStringOrNull(entity.type) ?? "");
+      const name = normalizeEntityName(nonEmptyStringOrNull(entity.name) ?? "");
+      const hasMobTraits = type !== "player" && type !== "item" &&
+        name !== "player" && name !== "item" && name !== "item_stack";
+      return {
+        ...sample,
+        baby: hasMobTraits && isEntityBaby(entity),
+        offHand: hasMobTraits ? readEntityHandItemName(entity, "off") : null,
+        mainHand: hasMobTraits ? readEntityHandItemName(entity, "main") : null,
+      };
+    });
   const barriers = new Map<number, MinecraftEntityPathBarrier>();
   if (position !== null && snapshotBlockCache !== undefined) {
     const { readName, readRaw } = snapshotBlockCache;
@@ -2955,7 +3051,9 @@ export function captureMinecraftSnapshot(
       const barrierTag = barrier === undefined
         ? ""
         : ` [behind=${barrier.label}@(${barrier.position.x},${barrier.position.y},${barrier.position.z})]`;
-      return `${label} id=${sample.id}${leashTag} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m${rel.length > 0 ? ` ${rel}` : ""}${barrierTag}`;
+      const babyTag = sample.baby ? " [baby]" : "";
+      const offHandTag = sample.offHand === null ? "" : ` [offHand=${sample.offHand}]`;
+      return `${label} id=${sample.id}${leashTag} @(${Math.round(sample.position.x)},${Math.round(sample.position.y)},${Math.round(sample.position.z)}) ${sample.distance.toFixed(1)}m${rel.length > 0 ? ` ${rel}` : ""}${barrierTag}${babyTag}${offHandTag}`;
     });
     const nearbyText =
       nearbyParts.length === 0

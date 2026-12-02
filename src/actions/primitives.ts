@@ -29,7 +29,9 @@ import { summarizeContainerSlots, type MinecraftContainerFactSink } from "../inv
 import { formatBlockLabelWithState } from "../perception/blocks.ts";
 import {
   createSnapshotBlockCache,
+  isEntityBaby,
   isFluidVisuallyObserved,
+  readEntityHandItemName,
   readFluidLevel,
   type MinecraftBlockPosition,
 } from "../perception/snapshot.ts";
@@ -7113,6 +7115,9 @@ export async function executeInteract(
     });
   }
 
+  const isPiglin = currentName?.trim().toLowerCase().replace(/^minecraft:/, "") === "piglin";
+  const isPiglinBaby = isPiglin && isEntityBaby(currentEntity);
+  const piglinOffHandBefore = isPiglin ? readEntityHandItemName(currentEntity, "off") : null;
   const beforeWindow = bot.currentWindow ?? null;
   let interrupted: string | null = null;
   let sdkError: unknown = null;
@@ -7208,6 +7213,9 @@ export async function executeInteract(
   const leashChanged = leashChange !== null;
   const changed = inventoryChanged || windowOpened || leashChanged;
   const stillPresent = findEntity(bot, entityId);
+  const piglinOffHandAfter = isPiglin && stillPresent !== null
+    ? readEntityHandItemName(stillPresent, "off")
+    : null;
   const observedEffects = Object.freeze([
     observedBefore,
     ...(leashChange !== null
@@ -7286,6 +7294,25 @@ export async function executeInteract(
   const merchantSummary = windowOpened && (isMerchantWindow || isMerchantEntity)
     ? `; ${summarizeMerchantOffers(merchantOffers)}${tradeGuidance}`
     : "";
+  let piglinNote = "";
+  if (isPiglin) {
+    if (inventoryChanged && !windowOpened && !leashChanged && request.item === "gold_ingot") {
+      piglinNote = ` (no window opened${piglinOffHandAfter === null ? "" : `; piglin offHand=${piglinOffHandAfter}`})`;
+    } else if (!changed && interrupted === null && sdkError === null) {
+      const offHandObserved = piglinOffHandAfter ?? piglinOffHandBefore;
+      if (request.item === null) {
+        piglinNote = " (piglin does not open a merchant window; bartering has no GUI and uses gold_ingot)";
+      } else if (isPiglinBaby) {
+        piglinNote = ` (baby piglin does not accept right-clicked ${request.item} for bartering; no window opened)`;
+      } else if (offHandObserved !== null) {
+        piglinNote = ` (piglin already holds ${offHandObserved} in off-hand and did not accept ${request.item}; no window opened)`;
+      } else if (request.item !== "gold_ingot") {
+        piglinNote = " (piglin only accepts gold_ingot for right-click bartering; no window opened)";
+      } else {
+        piglinNote = " (piglin did not accept gold_ingot; adult piglins ignore right-clicked gold_ingot while admiring, on cooldown, aggravated, or fleeing, and bartering opens no window)";
+      }
+    }
+  }
   const normalizedName = name?.trim().toLowerCase().replace(/^minecraft:/, "");
   const noMerchantWindow = !changed && interrupted === null && sdkError === null && isMerchantEntity
     ? ` (${normalizedName} did not open a merchant window${normalizedName === "villager"
@@ -7333,8 +7360,8 @@ export async function executeInteract(
         : leashChange?.kind === "detached"
           ? `interact detached lead from ${currentName ?? "entity"} (entity ${entityId}; unleashed)`
           : inventoryChanged
-            ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}`
-            : `interact returned without an observed effect on entity ${entityId}${noMerchantWindow}`,
+            ? `interact used ${request.item ?? "an empty hand"} on entity ${entityId}${piglinNote}`
+            : `interact returned without an observed effect on entity ${entityId}${noMerchantWindow}${piglinNote}`,
   });
 }
 

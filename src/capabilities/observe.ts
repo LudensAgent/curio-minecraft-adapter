@@ -359,6 +359,9 @@ export interface MinecraftEntityView {
   readonly observedAt: number;
   readonly item: { readonly name: string; readonly count: number } | null;
   readonly barrier?: MinecraftEntityPathBarrier;
+  readonly baby?: boolean;
+  readonly offHandItem?: string;
+  readonly mainHandItem?: string;
 }
 
 export function entityViews(
@@ -375,6 +378,9 @@ export function entityViews(
       observedAt: number;
       item: { name: string; count: number } | null;
       barrier?: MinecraftEntityPathBarrier;
+      baby?: boolean;
+      offHandItem?: string;
+      mainHandItem?: string;
     }
   >();
   for (const observation of snapshot.observations) {
@@ -394,6 +400,9 @@ export function entityViews(
     if (field === "type" && observation.value?.type === "string") entry.type = observation.value.value;
     if (field === "category" && observation.value?.type === "string") entry.category = observation.value.value;
     if (field === "name" && observation.value?.type === "string") entry.name = observation.value.value;
+    if (field === "baby" && observation.value?.type === "boolean") entry.baby = observation.value.value;
+    if (field === "off_hand" && observation.value?.type === "string") entry.offHandItem = observation.value.value;
+    if (field === "main_hand" && observation.value?.type === "string") entry.mainHandItem = observation.value.value;
     if (field === "position") entry.position = finiteVec3(observation.value?.value);
     if (field === "distance" && observation.value?.type === "number") {
       entry.distance = observation.value.value;

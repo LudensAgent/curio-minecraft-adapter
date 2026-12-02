@@ -3566,7 +3566,8 @@ export function createCapabilityTemplates(
         const { playerPosition, dimension, totalObserved, truncated, entities } = result;
         return { result, output: result.status === "completed" ? {
           ...optional(playerPosition ?? undefined, "playerPosition"), ...optional(dimension ?? undefined, "dimension"),
-          totalObserved, truncated, entities: entities.map(({ barrier: _barrier, ...entity }) => entity),
+          totalObserved, truncated,
+          entities: entities.map(({ barrier: _barrier, baby: _baby, offHandItem: _off, mainHandItem: _main, ...entity }) => entity),
         } : {}, effectsKnown: true };
       },
     }),

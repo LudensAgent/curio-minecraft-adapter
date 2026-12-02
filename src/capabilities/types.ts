@@ -1086,6 +1086,9 @@ export interface MinecraftObserveEntitiesResult extends MinecraftCapabilityResul
     readonly distance: number;
     readonly itemName?: string;
     readonly barrier?: MinecraftEntityPathBarrier;
+    readonly baby?: boolean;
+    readonly offHandItem?: string;
+    readonly mainHandItem?: string;
   }[];
 }
 
