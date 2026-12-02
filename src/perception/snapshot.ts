@@ -1849,6 +1849,12 @@ function spectatorNamesOf(rawPlayers: unknown): ReadonlySet<string> {
 
 const LONG_RANGE_AERIAL_HOSTILE_NAMES = new Set(["ghast"]);
 const LONG_RANGE_AERIAL_HOSTILE_RADIUS = 64;
+const NEARBY_CLUTTER_NAMES = new Set([
+  "item", "item_stack", "experience_orb",
+  "arrow", "spectral_arrow", "small_fireball", "trident", "snowball", "egg",
+  "llama_spit", "shulker_bullet", "wither_skull", "dragon_fireball", "potion",
+  "ender_pearl", "fishing_bobber", "firework_rocket", "experience_bottle",
+]);
 
 function collectEntities(
   raw: unknown,
@@ -3009,27 +3015,46 @@ export function captureMinecraftSnapshot(
     ...(visibleShot && shotHeight !== null ? { height: shotHeight } : {}),
     ...(shotVelocity === null ? {} : { velocity: shotVelocity }),
   };
-  const MAX_NEARBY_SUMMARY = 6;
-  const sampledEntities = (visibleShot
+  const MAX_NEARBY_SUMMARY = 8;
+  const observedSamples = (visibleShot
     ? [shotSample, ...samples.filter((sample) => sample !== shotSample)]
-    : samples).slice(0, Math.max(maxEntities, MAX_NEARBY_SUMMARY)).map((sample) => {
+    : samples).slice(0, maxEntities);
+  const nearbySamples = samples.map((sample) => {
+    const { entity } = sample;
+    const name = normalizeEntityName(nonEmptyStringOrNull(entity.name) ?? "");
+    const type = normalizeEntityName(nonEmptyStringOrNull(entity.type) ?? "");
+    const dropped = droppedItemOf(entity);
+    const tier = type === "hostile" || entity.kind === "Hostile mobs" ||
+      name === "player" || type === "player" || name === "fireball"
+      ? 0
+      : dropped !== null || NEARBY_CLUTTER_NAMES.has(name) || NEARBY_CLUTTER_NAMES.has(type) ||
+          type === "projectile" || type === "object" || type === "orb"
+        ? 2
+        : 1;
+    return { sample, tier, dropped };
+  }).sort((left, right) =>
+    left.tier - right.tier || left.sample.distance - right.sample.distance || left.sample.id - right.sample.id
+  ).slice(0, MAX_NEARBY_SUMMARY);
+  const sampledEntities = new Map(
+    [...new Set([...observedSamples, ...nearbySamples.map(({ sample }) => sample)])].map((sample) => {
       const { entity } = sample;
       const type = normalizeEntityName(nonEmptyStringOrNull(entity.type) ?? "");
       const name = normalizeEntityName(nonEmptyStringOrNull(entity.name) ?? "");
       const hasMobTraits = type !== "player" && type !== "item" &&
         name !== "player" && name !== "item" && name !== "item_stack";
-      return {
+      return [sample.id, {
         ...sample,
         baby: hasMobTraits && isEntityBaby(entity),
         offHand: hasMobTraits ? readEntityHandItemName(entity, "off") : null,
         mainHand: hasMobTraits ? readEntityHandItemName(entity, "main") : null,
-      };
-    });
+      }] as const;
+    })
+  );
   const barriers = new Map<number, MinecraftEntityPathBarrier>();
   if (position !== null && snapshotBlockCache !== undefined) {
     const { readName, readRaw } = snapshotBlockCache;
     const readProperties = (x: number, y: number, z: number) => readBlockPropsSafe(readRaw(x, y, z));
-    for (const sample of sampledEntities) {
+    for (const sample of sampledEntities.values()) {
       if (sample.distance > 16 || sample.id === vehicleId) continue;
       const barrier = findDirectPathBarrier(readName, position, sample.position, readProperties);
       if (barrier !== null) barriers.set(sample.id, barrier);
@@ -3037,16 +3062,16 @@ export function captureMinecraftSnapshot(
   }
   let observedEntities = 0;
   let remainingEntityBudget = entityBudget;
-  for (const sample of sampledEntities.slice(0, maxEntities)) {
-    const facts = entityObservations(sample, observedAt, leashedToOf(sample.id), barriers.get(sample.id) ?? null);
+  for (const { id } of observedSamples) {
+    const facts = entityObservations(sampledEntities.get(id)!, observedAt, leashedToOf(id), barriers.get(id) ?? null);
     if (facts.length > remainingEntityBudget) break;
     observations.push(...facts);
     remainingEntityBudget -= facts.length;
     observedEntities++;
   }
   if (isRecord(bot.entities)) {
-    const nearbyParts = sampledEntities.slice(0, MAX_NEARBY_SUMMARY).map((sample) => {
-      const dropped = droppedItemOf(sample.entity);
+    const nearbyParts = nearbySamples.map(({ sample: { id }, dropped }) => {
+      const sample = sampledEntities.get(id)!;
       const baseLabel =
         dropped !== null
           ? `item:${dropped.name}x${dropped.count}`

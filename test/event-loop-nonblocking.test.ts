@@ -156,70 +156,103 @@ async function startHost(
   return { host, bot, chest, openLease, closeLease: () => shutdown?.() };
 }
 
-test("hurt signals are immediate and defer follow-up snapshots and new scans", async (t) => {
+test("hurt signals carry a fresh light snapshot and keep the first follow-up deadline", async (t) => {
   for (const signal of ["player.hurt", "player.health_changed"] as const) {
     await t.test(signal, async (t) => {
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
       const { host, bot } = await startHost(t, { scans: true });
       const events: string[] = [];
+      const positionsAtHurt: unknown[] = [];
+      let position: unknown;
       assert.ok(host.eventSource);
       await host.eventSource.source.subscribe((raw) => {
         events.push((raw as MinecraftRawEvent).facts.type);
+        if (events.at(-1) === signal) positionsAtHurt.push(position);
       });
       let batches = 0;
       assert.ok(host.subscribeObservations);
-      host.subscribeObservations(() => { batches += 1; });
+      host.subscribeObservations((batch) => {
+        batches += 1;
+        const fact = batch.observations.find((entry) => entry.property.name === "self.position");
+        if (fact && "value" in fact && fact.value.type === "json") position = fact.value.value;
+      });
       await nextTurn();
       const baselineBatches = batches;
       const visibility = host.readVisibilityDiagnostics().lastScan;
       const entities = host.readPerceptionDiagnostics().lastEntityScan;
       assert.ok(visibility);
       assert.ok(entities);
+      let blockReads = 0;
+      const readBlock = bot.blockAt.bind(bot);
+      bot.blockAt = (position) => {
+        blockReads += 1;
+        return readBlock(position);
+      };
 
       const hurt = () => {
         if (signal === "player.hurt") {
           bot.emit("entityHurt", bot.entity);
         } else {
-          bot.health -= 3;
+          bot.health -= 1;
           bot.emit("health");
         }
         assert.equal(events.at(-1), signal);
       };
-      bot.emit("chat", "tester", "a routine refresh is already pending");
-      hurt();
-      assert.deepEqual(events, ["chat.message", signal]);
-      assert.equal(batches, baselineBatches);
-
-      bot.setPosition(2.5, 64, 0.5);
+      const steps = [
+        { advance: 0, x: 1.5, publishedX: 1.5, refreshed: true },
+        { advance: 99, x: 2.5, publishedX: 1.5, refreshed: false },
+        { advance: 1, x: 3.5, publishedX: 3.5, refreshed: true },
+        { advance: 100, x: 4.5, publishedX: 4.5, refreshed: true },
+        { advance: 19, x: 5.5, publishedX: 4.5, refreshed: false },
+      ];
+      for (const step of steps) {
+        t.mock.timers.tick(step.advance);
+        bot.setPosition(step.x, 64, 0.5);
+        const beforeHurt = batches;
+        const readsBeforeHurt = blockReads;
+        hurt();
+        assert.deepEqual(positionsAtHurt.at(-1), { x: step.publishedX, y: 64, z: 0.5 }, `at x=${step.x}`);
+        assert.equal(batches > beforeHurt, step.refreshed, `at x=${step.x}`);
+        const hurtReads = blockReads - readsBeforeHurt;
+        assert.equal(hurtReads > 0, step.refreshed, `block reads at x=${step.x}`);
+        assert.ok(hurtReads < 150, `expected a light refresh, saw ${hurtReads} block reads`);
+        bot.emit("chat", "tester", "routine refresh during a hurt burst");
+      }
       bot.emit("move");
-      assert.deepEqual(events, ["chat.message", signal]);
-      t.mock.timers.tick(20);
       await nextTurn();
-      assert.equal(batches, baselineBatches, "no snapshot during the first physics tick");
       assert.strictEqual(host.readVisibilityDiagnostics().lastScan, visibility);
       assert.strictEqual(host.readPerceptionDiagnostics().lastEntityScan, entities);
 
-      t.mock.timers.tick(180);
-      assert.equal(batches, baselineBatches, "the pending routine refresh also waits for the hit");
-      hurt();
-      bot.emit("chat", "tester", "another routine refresh");
-      t.mock.timers.tick(20);
-      assert.equal(batches, baselineBatches, "a second hit extends the refresh delay");
-      t.mock.timers.tick(200);
-      assert.ok(batches > baselineBatches, "the hurt-triggered snapshot delivers after 220 ms");
+      assert.ok(batches > baselineBatches);
+      t.mock.timers.tick(1);
+      assert.deepEqual(position, { x: 5.5, y: 64, z: 0.5 }, "follow-up snapshot delivers at the first 220 ms deadline");
       const afterHurt = batches;
       bot.emit("death");
       assert.equal(events.at(-1), "player.death");
       t.mock.timers.tick(20);
       assert.ok(batches > afterHurt, "death retains its fast snapshot during grace");
 
-      t.mock.timers.tick(10);
-      bot.setPosition(4.5, 64, 0.5);
+      t.mock.timers.tick(250);
+      bot.setPosition(7.5, 64, 0.5);
       bot.emit("move");
       t.mock.timers.tick(1);
       await nextTurn();
       assert.notStrictEqual(host.readVisibilityDiagnostics().lastScan, visibility);
       assert.notStrictEqual(host.readPerceptionDiagnostics().lastEntityScan, entities);
+
+      const readableEntities = bot.entities;
+      bot.entities = new Proxy(readableEntities, {
+        ownKeys() {
+          throw new Error("entity data unavailable during capture");
+        },
+      });
+      const beforeFailedCapture = batches;
+      hurt();
+      assert.equal(batches, beforeFailedCapture, "a transient capture failure still forwards the event");
+      bot.entities = readableEntities;
+      bot.setPosition(8.5, 64, 0.5);
+      t.mock.timers.tick(220);
+      assert.deepEqual(position, { x: 8.5, y: 64, z: 0.5 }, "the follow-up recovers from a capture failure");
     });
   }
 });

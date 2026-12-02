@@ -732,12 +732,14 @@ test("hurt and health bursts schedule throttled light snapshots without microtas
       bot.emit("health");
     }
 
-    // Must not run synchronously or in a microtask before the event loop ticks.
     await Promise.resolve();
-    assert.equal(blockAtCalls, 0, "no synchronous/microtask 3D scan on hurt/health");
+    assert.ok(blockAtCalls > 0 && blockAtCalls < 50, `expected a synchronous light scan, saw ${blockAtCalls} blockAt calls`);
+    assert.ok(batches.length > batchesBefore, "the immediate light snapshot was published");
+    const batchesAfterHurt = batches.length;
+    blockAtCalls = 0;
 
     await waitFor(
-      () => batches.length > batchesBefore,
+      () => batches.length > batchesAfterHurt,
       "coalesced light snapshot after hurt burst"
     );
     // Light snapshots skip the 17x17x9 notable-block scan (thousands of blockAt calls).

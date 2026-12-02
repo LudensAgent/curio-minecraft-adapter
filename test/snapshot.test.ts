@@ -556,11 +556,66 @@ test("captureSnapshot emits bounded inventory.summary and nearby.summary aggrega
   assert.equal(nearbySummary?.status, "observed");
   assert.deepEqual(nearbySummary?.value, {
     type: "string",
-    value: "item:oak_planksx4 id=42 @(11,64,20) 1.0m E; player(chatGPT) id=3 @(12,64,20) 2.0m E; cow id=99 @(13,64,20) 3.0m E",
+    value: "player(chatGPT) id=3 @(12,64,20) 2.0m E; cow id=99 @(13,64,20) 3.0m E; item:oak_planksx4 id=42 @(11,64,20) 1.0m E",
   });
 
   const closing = adapter.shutdown();
   transport.bots[0].emit("end", "client");
+  await closing;
+});
+
+test("nearby.summary prioritizes threats and keeps enrichment beyond the nearest eight", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    blockAt: ({ x, y, z }: { x: number; y: number; z: number }) =>
+      block(y === 64 && x === 4 ? "oak_fence" : "air", x, y, z),
+  });
+  const rows = [
+    { id: 15, name: "unknown_drop", type: "other", x: 1, getDroppedItem: () => ({ name: "bone", count: 2 }) },
+    { id: 11, name: "item_stack", type: "other", x: 1.5 },
+    { id: 12, name: "arrow", type: "other", x: 2 },
+    { id: 13, name: "small_fireball", type: "object", x: 2.5 },
+    { id: 14, name: "experience_orb", type: "orb", x: 3 },
+    { id: 16, name: "unknown_projectile", type: "projectile", x: 3.5 },
+    { id: 17, name: "cow", type: "animal", x: 4 },
+    { id: 18, name: "boat", type: "other", kind: "Vehicles", x: 5 },
+    { id: 23, name: "wither_skeleton", type: "hostile", x: 6 },
+    { id: 20, name: "blaze", type: "mob", kind: "Hostile mobs", x: 6 },
+    { id: 22, name: "player", type: "player", x: 7 },
+    { id: 21, name: "minecraft:fireball", type: "object", x: 8 },
+    { id: 24, name: "zombie", type: "hostile", x: 9, metadata: { 16: true },
+      equipment: [{ name: "iron_sword" }, { name: "shield" }] },
+  ];
+  Object.assign(bot, {
+    entities: Object.fromEntries(rows.map(({ x, ...entity }) => [entity.id, {
+      ...entity, position: { x, y: 64, z: 0.5 }, height: 1.8,
+    }])),
+  });
+
+  for (const maxEntities of [2, 24]) {
+    const observed = byKey(adapter.captureSnapshot({ includeNotableBlocks: false, maxEntities }));
+    const nearby = observed.get("nearby.summary")?.value;
+    assert.ok(nearby?.type === "string");
+    const entries = nearby.value.split("; ");
+    assert.deepEqual(entries.map((entry) => entry.match(/id=(\d+)/)?.[1]),
+      ["20", "23", "22", "21", "24", "17", "18", "15"], `maxEntities=${maxEntities}`);
+    assert.match(entries[4]!, /\[behind=oak_fence@\(4,64,0\)\] \[baby\] \[offHand=shield\]/);
+    assert.match(entries[7]!, /^item:bonex2 .* \(\+5 more\)$/);
+    const entityNames = [...observed.keys()].filter((key) => /^entity\.\d+\.name$/.test(key));
+    const expectedIds = maxEntities === 2
+      ? [15, 11]
+      : [15, 11, 12, 13, 14, 16, 17, 18, 20, 23, 22, 21, 24];
+    assert.deepEqual(entityNames, expectedIds.map((id) => `entity.${id}.name`));
+    if (maxEntities === 24) {
+      assert.deepEqual(observed.get("entity.24.main_hand")?.value, { type: "string", value: "iron_sword" });
+    }
+  }
+  const closing = adapter.shutdown();
+  bot.emit("end", "client");
   await closing;
 });
 

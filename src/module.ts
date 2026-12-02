@@ -873,6 +873,7 @@ export interface MinecraftAdapterHost extends GameAdapterHost {
 type SnapshotMode = "light" | "full";
 const HURT_PHYSICS_GRACE_MS = 250;
 const HURT_SNAPSHOT_DELAY_MS = 220;
+const HURT_IMMEDIATE_SNAPSHOT_MIN_INTERVAL_MS = 100;
 const LIGHT_CONTAINER_REFRESH_MS = 2_000;
 
 const DEFAULT_SPATIAL_CHECKPOINT_INTERVAL_MS = 30_000;
@@ -1110,6 +1111,7 @@ class Host implements MinecraftAdapterHost {
   private lastFullSnapshotAt = 0;
   private lastContainerRefreshAt = -Infinity;
   private hurtPhysicsUntil = 0;
+  private lastImmediateHurtSnapshotAt = -Infinity;
   private currentEpoch = 0;
   private visibilityScheduler: MinecraftVisibilityScheduler | null = null;
   private entityScheduler: MinecraftVisibilityScheduler | null = null;
@@ -2073,9 +2075,6 @@ class Host implements MinecraftAdapterHost {
         }, 0).unref?.();
       }
       const forwarded = this.enrichDamageEvent(raw, type);
-      for (const listener of this.listeners) {
-        listener(forwarded);
-      }
       const isUrgentHealthDrop = (() => {
         if (type !== "player.health_changed" || typeof raw !== "object" || raw === null || !("facts" in raw)) {
           return false;
@@ -2100,9 +2099,25 @@ class Host implements MinecraftAdapterHost {
             (typeof facts.previousOxygen === "number" && facts.oxygen < facts.previousOxygen));
         return healthDropped || lowOxygenDropped;
       })();
-      if (type === "player.hurt" || isUrgentHealthDrop) {
-        this.hurtPhysicsUntil = Date.now() + HURT_PHYSICS_GRACE_MS;
-        this.scheduleSnapshot("light", HURT_SNAPSHOT_DELAY_MS, true);
+      const urgentHurt = type === "player.hurt" || isUrgentHealthDrop;
+      if (urgentHurt && !this.closed && this.connected && this.owner === owner) {
+        const now = Date.now();
+        this.hurtPhysicsUntil = now + HURT_PHYSICS_GRACE_MS;
+        if (now - this.lastImmediateHurtSnapshotAt >= HURT_IMMEDIATE_SNAPSHOT_MIN_INTERVAL_MS) {
+          this.lastImmediateHurtSnapshotAt = now;
+          try {
+            const snapshot = owner.captureSnapshot({ includeNotableBlocks: false });
+            this.publishSnapshot(snapshot, { skipSpatialIngest: true, fullBlockScan: false });
+          } catch {
+            // A failed refresh must still let the hurt event reach subscribers.
+          }
+        }
+      }
+      for (const listener of this.listeners) {
+        listener(forwarded);
+      }
+      if (urgentHurt) {
+        this.scheduleSnapshot("light", HURT_SNAPSHOT_DELAY_MS, false);
       } else if (
         type === "player.death" ||
         type === "entity.approached" ||
@@ -2133,6 +2148,7 @@ class Host implements MinecraftAdapterHost {
     this.snapshotWaitsForHurt = false;
     this.pendingSnapshotMode = null;
     this.hurtPhysicsUntil = 0;
+    this.lastImmediateHurtSnapshotAt = -Infinity;
     this.lastContainerRefreshAt = -Infinity;
   }
 
