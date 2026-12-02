@@ -274,16 +274,22 @@ export class ResourcePatchIndex {
       const target = center === undefined
         ? { x: (minX + maxX) / 2, y: (minY + maxY) / 2, z: (minZ + maxZ) / 2 }
         : { x: center[0]! - 0.5, y: center[1]! - 0.5, z: center[2]! - 0.5 };
-      let distance = squaredDistance(closest, target);
-      for (const member of members.values()) {
-        const nextDistance = squaredDistance(member, target);
-        const coordinateOrder = member.x - closest.x || member.y - closest.y || member.z - closest.z;
-        if (nextDistance < distance || (nextDistance === distance && coordinateOrder < 0)) {
-          closest = member;
-          distance = nextDistance;
-        }
-      }
+      const compareDistance = (a: Vec3Like, b: Vec3Like) => {
+        const distanceOrder = squaredDistance(a, target) - squaredDistance(b, target);
+        return distanceOrder === 0 ? a.x - b.x || a.y - b.y || a.z - b.z : distanceOrder;
+      };
       const count = members.size;
+      const slopedStairs = label.endsWith("_stairs") && count >= 2 && maxY - minY >= 2;
+      let bottom: Vec3Like | undefined;
+      let top: Vec3Like | undefined;
+      for (const member of members.values()) {
+        if (compareDistance(member, closest) < 0) closest = member;
+        if (!slopedStairs) continue;
+        if (member.y === minY && (bottom === undefined || compareDistance(member, bottom) < 0)) bottom = member;
+        if (member.y === maxY && (top === undefined || compareDistance(member, top) < 0)) top = member;
+      }
+      const stairEndpoints = bottom === undefined || top === undefined ? ""
+        : `stairEndpoints: bottom=(${bottom.x},${bottom.y},${bottom.z}) -> top=(${top.x},${top.y},${top.z}); `;
       const kind = radius === 16 ? "resource patch" : "vein/cluster";
       const offset = center !== undefined && center.length >= 3
         ? formatRelativeBlockOffset(
@@ -303,7 +309,7 @@ export class ResourcePatchIndex {
         observedCount: count,
         patchCount: count,
         span,
-        note: `${description}; area reference only — samplePosition=(${closest.x},${closest.y},${closest.z}) is the closest remembered member block (usable with move.travel_to reach-block or arrival.allowFrontier: true; verify live before block.mine)`,
+        note: `${description}; ${stairEndpoints}area reference only — samplePosition=(${closest.x},${closest.y},${closest.z}) is the closest remembered member block (usable with move.travel_to reach-block or arrival.allowFrontier: true; verify live before block.mine)`,
       };
     });
   }

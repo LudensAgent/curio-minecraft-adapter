@@ -21,6 +21,47 @@ import {
 
 const BASE_TIME = 1_700_000_000_000;
 
+test("stair patch notes expose the closest remembered blocks at both ends of a slope", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const context = contextFor(memory, "the_nether");
+  const label = "nether_brick_stairs";
+  await memory.ingestSnapshot(snapshotOf([
+    blockObservation({ x: -139, y: 70, z: -227 }, label),
+    blockObservation({ x: -139, y: 67, z: -227 }, label),
+    blockObservation({ x: -140, y: 67, z: -227 }, label),
+    blockObservation({ x: -139, y: 74, z: -226 }, label),
+    blockObservation({ x: -140, y: 74, z: -226 }, label),
+    blockObservation({ x: 1, y: 67, z: 0 }, label),
+    blockObservation({ x: 2, y: 67, z: 0 }, label),
+    blockObservation({ x: 21, y: 67, z: 0 }, label),
+    blockObservation({ x: 22, y: 68, z: 0 }, label),
+  ], { dimension: "the_nether" }));
+
+  const cases = [
+    { name: "equal distances break ties by coordinates", center: [-139, 67.5, -226.5],
+      expected: "stairEndpoints: bottom=(-140,67,-227) -> top=(-140,74,-226)" },
+    { name: "each endpoint uses the nearest block at its elevation", center: [-138.5, 67.5, -226.5],
+      expected: "stairEndpoints: bottom=(-139,67,-227) -> top=(-139,74,-226)" },
+    { name: "flat stairs", center: [1.5, 67.5, 0.5], expected: undefined },
+    { name: "one block of relief", center: [21.5, 67.5, 0.5], expected: undefined },
+  ];
+  for (const { name, center, expected } of cases) {
+    const result = await memory.searchAnchors({ scope: context.spatialScope, query: label, center }, context);
+    const note = result.anchors[0]?.note;
+    assert.ok(note, name);
+    assert.equal(
+      note.split("; ").find((part) => part.startsWith("stairEndpoints:")),
+      expected,
+      name,
+    );
+    if (expected !== undefined) {
+      assert.ok(note.includes(`; ${expected}; area reference only — samplePosition=`), name);
+    }
+  }
+});
+
 test("only visible and action-confirmed blocks create resource and station anchors", async (t) => {
   const { memory, dispose } = await createSpatialHarness();
   t.after(dispose);

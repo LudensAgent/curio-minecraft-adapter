@@ -842,6 +842,8 @@ function rawEventType(raw: unknown): string | null {
 }
 
 export interface MinecraftAdapterHost extends GameAdapterHost {
+  /** Synchronous remembered stance cells for a dimension with ready spatial memory. */
+  readVisitedSpatialCells(spaceId?: string): readonly (readonly [number, number, number])[];
   /** Bounded line-of-sight evidence for a live blueprint region. */
   observeSpatialRegion(
     bounds: SpatialBlueprintBounds,
@@ -1441,6 +1443,11 @@ class Host implements MinecraftAdapterHost {
       scope: this.spatial.createScope(spaceId),
       binding: this.spatial.createWorldBinding(),
     };
+  }
+
+  readVisitedSpatialCells(spaceId?: string): readonly (readonly [number, number, number])[] {
+    if (!this.spatialReady) return [];
+    return this.spatial?.readVisitedSpatialCells(spaceId) ?? [];
   }
 
   private createSpatial(

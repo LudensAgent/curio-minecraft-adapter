@@ -257,6 +257,8 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   readDiagnostics(): MinecraftSpatialDiagnostics;
   /** Lightweight synchronous summary of recorded spatial memory for one dimension. */
   readSummary(dim: string): MinecraftSpatialMemorySummary;
+  /** Reads up to 4096 distinct in-memory stance cells in one dimension, oldest to newest. */
+  readVisitedSpatialCells(spaceId?: string): readonly (readonly [number, number, number])[];
   /** B09: bounded candidate search on this owner's map; never executable. */
   searchRouteCandidate(
     request: MinecraftRouteSearchRequest
@@ -2937,6 +2939,28 @@ export function createMinecraftSpatialMemory(
     readContainerAnchors,
     readDiagnostics,
     readSummary,
+    readVisitedSpatialCells(spaceId) {
+      if (lifecycle !== "open" || spaceId === undefined || config.readFootprints === undefined) return [];
+      const normalize = (dimension: string) => dimension.trim().toLowerCase().replace(/^minecraft:/, "");
+      const dim = normalize(spaceId);
+      if (dim.length === 0 || dim.includes(":")) return [];
+
+      const visits = config.readFootprints()
+        .filter(({ dimension }) => normalize(dimension) === dim)
+        .map(({ position: { x, y, z }, visitedAt }) => ({
+          cell: [Math.floor(x), Math.floor(y), Math.floor(z)] as const,
+          visitedAt,
+        }))
+        .sort((a, b) => a.visitedAt - b.visitedAt ||
+          a.cell[0] - b.cell[0] || a.cell[1] - b.cell[1] || a.cell[2] - b.cell[2]);
+      const cells = new Map<string, readonly [number, number, number]>();
+      for (const { cell } of visits) {
+        const key = cell.join(",");
+        cells.delete(key);
+        cells.set(key, cell);
+      }
+      return [...cells.values()].slice(-4096);
+    },
     searchRouteCandidate: (request) => searchRouteCandidate(runtime(), request),
     resolveShaftWaypoints: ({ dim, from, to, maxVerticalStep, collarDescentStep }) =>
       resolveConnectedShaftWaypoints(config.readFootprints?.() ?? [], {

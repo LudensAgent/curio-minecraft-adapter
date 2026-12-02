@@ -1140,8 +1140,9 @@ interface VisitedDeck {
   readonly access?: MinecraftBlockPosition;
 }
 
-const MAX_DECK_MERGE_STEP_Y = 3;
-const MIN_DECK_ELEVATION_SEPARATION = 8;
+const MAX_DECK_MERGE_STEP_Y = 2;
+const MAX_DECK_FLOOR_OFFSET_Y = 2;
+const MIN_DECK_ELEVATION_SEPARATION = 6;
 
 /** Summarizes nearby visited elevation bands from measured stances. */
 export function summarizeVisitedDecks(
@@ -1165,46 +1166,74 @@ export function summarizeVisitedDecks(
     local.map(({ position }) => position),
     options.readBlocks === undefined ? undefined : cachedBlockReads(options.readBlocks),
   );
-  type DeckBucket = ReturnType<typeof bucketCoordinates> & { facts: MinecraftFootprintFact[] };
+  type DeckBucket = ReturnType<typeof bucketCoordinates> & {
+    facts: MinecraftFootprintFact[];
+    medianY: number;
+  };
   const buckets = new Map<string, DeckBucket>();
   for (const [index, fact] of local.entries()) {
     if (states[index] === "blocked" || states[index] === "flooded") continue;
     const coords = bucketCoordinates(fact.position);
     const key = `${coords.bx},${coords.by},${coords.bz}`;
     const bucket = buckets.get(key);
-    if (bucket === undefined) buckets.set(key, { ...coords, facts: [fact] });
+    if (bucket === undefined) buckets.set(key, { ...coords, facts: [fact], medianY: 0 });
     else bucket.facts.push(fact);
   }
 
+  function medianElevation(ys: number[]): number {
+    ys.sort((a, b) => a - b);
+    const middle = ys.length / 2;
+    return (ys[Math.floor(middle)]! + ys[Math.ceil(middle) - 1]!) / 2;
+  }
+  for (const bucket of buckets.values()) {
+    bucket.medianY = medianElevation(bucket.facts.map(({ position }) => position.y));
+  }
+  const seeds = Array.from(buckets.values(), (bucket) => {
+    let horizontalSupport = 0;
+    for (const neighbor of neighboringBuckets(buckets, bucket)) {
+      if ((neighbor.bx !== bucket.bx || neighbor.bz !== bucket.bz) && neighbor.medianY === bucket.medianY) {
+        horizontalSupport += 1;
+      }
+    }
+    const distance = Math.min(...bucket.facts.map(({ position }) => stanceDistance(position, center)));
+    return { bucket, horizontalSupport, distance };
+  }).sort((a, b) => b.horizontalSupport - a.horizontalSupport ||
+    b.bucket.facts.length - a.bucket.facts.length || a.distance - b.distance ||
+    a.bucket.bx - b.bucket.bx || a.bucket.by - b.bucket.by || a.bucket.bz - b.bucket.bz);
   const grouped = new Set<DeckBucket>();
-  const components = [...buckets.values()].flatMap((seed) => {
+  const components = seeds.flatMap(({ bucket: seed }) => {
     if (grouped.has(seed)) return [];
+    const seedY = seed.medianY;
     const queue = [seed];
     grouped.add(seed);
     for (let head = 0; head < queue.length; head += 1) {
       const bucket = queue[head]!;
       for (const neighbor of neighboringBuckets(buckets, bucket)) {
-        if (grouped.has(neighbor) || !bucket.facts.some(({ position: a }) =>
-          neighbor.facts.some(({ position: b }) => Math.abs(a.y - b.y) <= MAX_DECK_MERGE_STEP_Y))) continue;
+        if (grouped.has(neighbor) || Math.abs(neighbor.medianY - seedY) > MAX_DECK_FLOOR_OFFSET_Y ||
+          !bucket.facts.some(({ position: a }) =>
+            neighbor.facts.some(({ position: b }) => Math.abs(a.y - b.y) <= MAX_DECK_MERGE_STEP_Y))) continue;
         grouped.add(neighbor);
         queue.push(neighbor);
       }
     }
     if (queue.length < 4) return [];
     const facts = queue.flatMap((bucket) => bucket.facts)
+      .filter(({ position }) => Math.abs(position.y - seedY) <= MAX_DECK_FLOOR_OFFSET_Y)
       .sort((a, b) => stanceDistance(a.position, center) - stanceDistance(b.position, center) || compareRecentVisits(a, b));
     const nearest = facts[0]!;
     const ys = facts.map(({ position }) => position.y);
     const xs = facts.map(({ position }) => position.x);
     const zs = facts.map(({ position }) => position.z);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
     return [{
-      buckets: queue,
       facts,
-      elevation: ys.reduce((sum, y) => sum + y, 0) / ys.length,
+      // A few retained stair stances should not pull two six-meter floors together.
+      elevation: medianElevation(ys),
       summary: {
         nearest,
-        minY: Math.min(...ys),
-        maxY: Math.max(...ys),
+        minY,
+        maxY,
         bucketCount: queue.length,
         spanX: Math.max(...xs) - Math.min(...xs),
         spanZ: Math.max(...zs) - Math.min(...zs),
@@ -1227,26 +1256,66 @@ export function summarizeVisitedDecks(
     if (decks.length === 3) break;
   }
 
-  const deckBuckets = new Map(decks.flatMap((deck) => deck.buckets.map((bucket) => [
-    `${bucket.bx},${bucket.by},${bucket.bz}`, { deck, bucket },
-  ] as const)));
+  const selectedFacts = new Map(decks.flatMap((deck) => deck.facts.map((fact) => [fact, deck] as const)));
+  function* nearbyFacts(position: MinecraftBlockPosition, horizontalLimit: number, verticalLimit: number) {
+    const radius = Math.ceil(Math.max(horizontalLimit, verticalLimit) / BUCKET_SIZE);
+    for (const bucket of neighboringBuckets(buckets, bucketCoordinates(position), radius)) {
+      for (const fact of bucket.facts) {
+        const peer = fact.position;
+        const dy = Math.abs(position.y - peer.y);
+        if (dy > verticalLimit) continue;
+        const horizontal = Math.hypot(position.x - peer.x, position.z - peer.z);
+        if (horizontal <= horizontalLimit) yield { fact, horizontal, dy };
+      }
+    }
+  }
+
   return decks.map((deck) => {
-    let access: MinecraftBlockPosition | undefined;
-    let bestGap = Infinity;
-    for (const { position } of deck.facts) {
-      for (const { deck: other, bucket } of neighboringBuckets(deckBuckets, bucketCoordinates(position), 2)) {
-        if (other === deck) continue;
-        for (const { position: peer } of bucket.facts) {
-          const dy = Math.abs(position.y - peer.y);
-          const horizontal = Math.hypot(position.x - peer.x, position.z - peer.z);
-          const gap = Math.hypot(horizontal, dy);
-          if (dy <= 6 && horizontal <= 6 && gap < bestGap) {
-            access = position;
-            bestGap = gap;
-          }
+    const connectors = new Set<MinecraftFootprintFact>();
+    for (const other of decks) {
+      if (other === deck) continue;
+      const [lower, upper] = deck.elevation < other.elevation ? [deck, other] : [other, deck];
+      const between = ({ position: { y } }: MinecraftFootprintFact) =>
+        lower.summary.maxY < y && y < upper.summary.minY;
+      const reached = new Set<MinecraftFootprintFact>();
+      const queue: MinecraftFootprintFact[] = [];
+      // Walk back from the peer deck through the stances excluded from both bands.
+      for (const { position } of other.facts) {
+        for (const { fact } of nearbyFacts(position, 12, 4)) {
+          if (!between(fact) || reached.has(fact)) continue;
+          reached.add(fact);
+          queue.push(fact);
+        }
+      }
+      for (let head = 0; head < queue.length; head += 1) {
+        const connector = queue[head]!;
+        connectors.add(connector);
+        for (const { fact } of nearbyFacts(connector.position, 12, MAX_DECK_MERGE_STEP_Y)) {
+          if (!between(fact) || reached.has(fact)) continue;
+          reached.add(fact);
+          queue.push(fact);
         }
       }
     }
+    let connectorAccess: MinecraftBlockPosition | undefined;
+    let directAccess: MinecraftBlockPosition | undefined;
+    let bestConnectorGap = Infinity;
+    let bestDirectGap = Infinity;
+    for (const { position } of deck.facts) {
+      for (const { fact, horizontal, dy } of nearbyFacts(position, 12, 9)) {
+        const gap = Math.hypot(horizontal, dy);
+        if (dy <= 4 && horizontal <= 6 && connectors.has(fact) && gap < bestConnectorGap) {
+          connectorAccess = position;
+          bestConnectorGap = gap;
+        }
+        const other = selectedFacts.get(fact);
+        if (other !== undefined && other !== deck && gap < bestDirectGap) {
+          directAccess = position;
+          bestDirectGap = gap;
+        }
+      }
+    }
+    let access = connectorAccess ?? directAccess;
     if (access === undefined && deck.summary.minY < deck.summary.maxY) {
       const other = decks.find((candidate) => candidate !== deck)!;
       const y = other.elevation > deck.elevation ? deck.summary.maxY : deck.summary.minY;
