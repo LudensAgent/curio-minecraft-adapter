@@ -586,7 +586,7 @@ test("use_item on a consumable with observed effect omits use_hold hint and use_
     const transport = useTransport({ items: [{ name: "apple", count: 1, slot: 36 }] });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
-    bot.food = 20;
+    bot.food = 18;
     bot.useItemConsumes = false;
 
     const result = await adapter.actions.useItemHold({
@@ -600,7 +600,7 @@ test("use_item on a consumable with observed effect omits use_hold hint and use_
       result.observedEffects.some((effect) => effect.kind === "self.food"),
       false
     );
-    assert.equal(result.summary.includes("food 20->20"), false);
+    assert.equal(result.summary.includes("food 18->18"), false);
     assert.equal(result.summary.includes("not a directly edible"), false);
     await adapter.shutdown();
   });
@@ -1140,6 +1140,7 @@ test("use_item_hold closes a stale open window when cursor is empty and rejects 
     });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
+    bot.food = 18;
     await bot.openEntity(bot.entities[19]!);
     assert.notEqual(bot.currentWindow, null);
     const origEquip = bot.equip.bind(bot);
@@ -1182,6 +1183,7 @@ test("use_item_hold closes a stale open window when cursor is empty and rejects 
     });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
+    bot.food = 18;
     const win = await bot.openEntity(bot.entities[19]!);
     win.selectedItem = { name: "bread", count: 2, slot: -1 };
 
@@ -1258,6 +1260,7 @@ test("use_item rejects pickaxes/swords on blocks, hoes on non-tillable blocks, a
     });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
+    bot.food = 18;
     const result = await adapter.actions.useItem({
       item: "apple",
       inventorySlot: 36,
@@ -1268,6 +1271,66 @@ test("use_item rejects pickaxes/swords on blocks, hoes on non-tillable blocks, a
     assert.match(result.summary, /item\.use_hold/);
     assert.equal(methods(bot).includes("activateItem"), false);
     await adapter.shutdown();
+  });
+
+  await t.test("hunger-gated foods reject food_already_full at 20/20 while always-consumables and hungry eating proceed", async (t) => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly mode: "use" | "hold";
+      readonly item: string;
+      readonly food: number | undefined;
+      readonly expectedStatus: "rejected" | "completed";
+      readonly expectedStopReason?: string;
+    }> = [
+      { label: "use_hold bread at 20/20 rejects food_already_full", mode: "hold", item: "bread", food: 20, expectedStatus: "rejected", expectedStopReason: "food_already_full" },
+      { label: "use_hold namespaced cooked_beef at 20/20 rejects food_already_full", mode: "hold", item: "minecraft:cooked_beef", food: 20, expectedStatus: "rejected", expectedStopReason: "food_already_full" },
+      { label: "use_item bread on self at 20/20 rejects food_already_full", mode: "use", item: "bread", food: 20, expectedStatus: "rejected", expectedStopReason: "food_already_full" },
+      { label: "use_hold bread at 19/20 proceeds", mode: "hold", item: "bread", food: 19, expectedStatus: "completed" },
+      { label: "use_hold bread with unobserved food fails open", mode: "hold", item: "bread", food: undefined, expectedStatus: "completed" },
+      { label: "use_hold golden_apple at 20/20 proceeds", mode: "hold", item: "golden_apple", food: 20, expectedStatus: "completed" },
+      { label: "use_hold potion at 20/20 proceeds", mode: "hold", item: "potion", food: 20, expectedStatus: "completed" },
+      { label: "use_hold milk_bucket at 20/20 proceeds", mode: "hold", item: "milk_bucket", food: 20, expectedStatus: "completed" },
+      { label: "use_hold chorus_fruit at 20/20 proceeds", mode: "hold", item: "chorus_fruit", food: 20, expectedStatus: "completed" },
+      { label: "use_hold honey_bottle at 20/20 proceeds", mode: "hold", item: "honey_bottle", food: 20, expectedStatus: "completed" },
+      { label: "use_hold suspicious_stew at 20/20 proceeds", mode: "hold", item: "suspicious_stew", food: 20, expectedStatus: "completed" },
+    ];
+    for (const row of cases) {
+      await t.test(row.label, async () => {
+        const transport = useTransport({
+          items: [{ name: row.item, count: 2, slot: 36 }],
+        });
+        const adapter = createActionAdapter(transport);
+        const bot = await startActionAdapter(adapter, transport);
+        if (row.food === undefined) {
+          Reflect.deleteProperty(bot, "food");
+        } else {
+          bot.food = row.food;
+        }
+        bot.useItemConsumes = false;
+        const result =
+          row.mode === "use"
+            ? await adapter.actions.useItem({
+                item: row.item,
+                inventorySlot: 36,
+                target: { kind: "self" },
+              })
+            : await adapter.actions.useItemHold({
+                item: row.item,
+                inventorySlot: 36,
+                durationMs: 60,
+              });
+        assert.equal(result.status, row.expectedStatus, result.summary);
+        if (row.expectedStopReason !== undefined) {
+          assert.equal(result.stopReason, row.expectedStopReason);
+          assert.match(result.summary, /food is already full \(20\/20\)/);
+          assert.match(result.summary, /food >= 18/);
+          assert.equal(methods(bot).includes("activateItem"), false);
+        } else {
+          assert.equal(methods(bot).includes("activateItem"), true);
+        }
+        await adapter.shutdown();
+      });
+    }
   });
 
   await t.test("cobblestone on stone with no effect observed includes block.mine and block.place hint", async () => {

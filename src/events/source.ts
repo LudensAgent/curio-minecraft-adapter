@@ -470,6 +470,19 @@ function isMinorEnvironmentalChip(
   );
 }
 
+function isMinorFireTick(
+  damageType: string | null | undefined,
+  health: number | null
+): boolean {
+  return (
+    health !== null &&
+    Number.isFinite(health) &&
+    health >= 12 &&
+    damageType != null &&
+    damageType.replace(/^minecraft:/, "") === "on_fire"
+  );
+}
+
 function isHealthDecrease(
   facts: Extract<MinecraftEventFacts, { readonly type: "player.health_changed" }>
 ): boolean {
@@ -537,7 +550,8 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
       facts.sourceEntityId == null &&
       facts.sourceName == null &&
       facts.directSourceName == null &&
-      isMinorEnvironmentalChip(facts.damageType, facts.health)
+      (isMinorEnvironmentalChip(facts.damageType, facts.health) ||
+        isMinorFireTick(facts.damageType, facts.health))
     ) {
       return "normal";
     }
@@ -546,17 +560,13 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
     const { health, previousHealth, oxygen } = facts;
     if (health !== null && previousHealth !== null && health !== previousHealth) {
       if (health > previousHealth) return isLowOxygenDrop(facts) ? "high" : "low";
-      if (oxygen != null && oxygen <= 6) return "high";
-      if (
-        facts.damageSourceEntityId == null &&
-        facts.damageSourceName == null &&
-        facts.directSourceName == null &&
-        previousHealth - health <= 2 &&
-        isMinorEnvironmentalChip(facts.damageType, health)
-      ) {
-        return "normal";
+      if ((oxygen != null && oxygen <= 6) || health <= 6) {
+        return "high";
       }
-      return "high";
+      // player.hurt already carries high urgency for direct hits and lethal hazards;
+      // keep routine health_changed decreases above critical health at normal urgency
+      // to avoid duplicate high-urgency wakeups on every damage or burn tick.
+      return "normal";
     }
     if (isLowOxygenDrop(facts)) return "high";
   }

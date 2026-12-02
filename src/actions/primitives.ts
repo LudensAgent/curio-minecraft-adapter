@@ -7456,6 +7456,25 @@ const CONSUMABLE_FOOD_OR_DRINK_ITEMS: ReadonlySet<string> = new Set([
   "sweet_berries", "tropical_fish",
 ]);
 
+const ALWAYS_CONSUMABLE_ITEMS: ReadonlySet<string> = new Set([
+  "chorus_fruit",
+  "enchanted_golden_apple",
+  "golden_apple",
+  "honey_bottle",
+  "milk_bucket",
+  "ominous_bottle",
+  "potion",
+  "suspicious_stew",
+]);
+
+function isHungerGatedFood(bareItem: string): boolean {
+  return (
+    CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(bareItem) &&
+    !ALWAYS_CONSUMABLE_ITEMS.has(bareItem) &&
+    !bareItem.endsWith("_potion")
+  );
+}
+
 const NON_CONSUMABLE_HOLD_TOOLS: ReadonlySet<string> = new Set([
   "bow",
   "brush",
@@ -7506,7 +7525,15 @@ export async function executeUseItem(
   if (!isRecord(target) || (target.kind !== "self" && target.kind !== "block")) {
     reject("invalid_input", "target must be self or a block target");
   }
-  if (target.kind === "self" && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(request.item)) {
+  const bareItem = request.item.replace(/^minecraft:/, "");
+  if (target.kind === "self" && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(bareItem)) {
+    const currentFood = finiteNumber(execution.bot.food);
+    if (currentFood !== null && currentFood >= 20 && isHungerGatedFood(bareItem)) {
+      reject(
+        "food_already_full",
+        `food is already full (${currentFood}/20); ${request.item} cannot be eaten at full hunger (natural health regen is already active while food >= 18)`
+      );
+    }
     reject(
       "requires_continuous_hold",
       `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief item.use does not consume it (use item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
@@ -8307,6 +8334,13 @@ export async function executeUseItemHold(
   const deactivateItem = bot.deactivateItem?.bind(bot);
   if (typeof activateItem !== "function" || typeof deactivateItem !== "function") {
     reject("unsupported", "the transport does not support continuous item use");
+  }
+  const currentFood = finiteNumber(bot.food);
+  if (currentFood !== null && currentFood >= 20 && isHungerGatedFood(bareItem)) {
+    reject(
+      "food_already_full",
+      `food is already full (${currentFood}/20); ${request.item} cannot be eaten at full hunger (natural health regen is already active while food >= 18)`
+    );
   }
 
   const useOffHand =

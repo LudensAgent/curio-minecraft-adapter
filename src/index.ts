@@ -796,7 +796,7 @@ const ENTITY_APPROACH_EXIT_RADIUS = 8;
 const ENTITY_APPROACH_COOLDOWN_MS = 4_000;
 const HOSTILE_APPROACH_ENTER_RADIUS = 10;
 const HOSTILE_APPROACH_EXIT_RADIUS = 13;
-const HOSTILE_APPROACH_COOLDOWN_MS = 6_000;
+const HOSTILE_APPROACH_COOLDOWN_MS = 15_000;
 const GHAST_APPROACH_ENTER_RADIUS = 64;
 const GHAST_APPROACH_EXIT_RADIUS = 72;
 const GHAST_APPROACH_COOLDOWN_MS = 10_000;
@@ -1326,6 +1326,7 @@ export function createMinecraftAdapter(
     // ENTITY_EVENT_RADIUS or GHAST_APPROACH_EXIT_RADIUS.
     const fact = eventEntityFact(bot, entity, selfPos, Number.POSITIVE_INFINITY);
     if (fact === null || fact.position === null || fact.distance === null) return;
+    if (fact.type === "projectile") return;
     const prev = approachedEntities.get(fact.entityId);
     const isGhast = fact.name?.replace(/^minecraft:/, "") === "ghast";
     const isHostile = fact.type === "hostile";
@@ -1789,7 +1790,9 @@ export function createMinecraftAdapter(
         entitySpawn: (entity?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;
           const fact = eventEntityFact(bot, entity);
-          if (fact !== null) ownerEventSource.record({ type: "entity.spawned", entity: fact });
+          if (fact !== null && fact.type !== "projectile") {
+            ownerEventSource.record({ type: "entity.spawned", entity: fact });
+          }
           maybeRecordEntityApproached(bot, entity);
         },
         entityMoved: (entity?: unknown) => {
@@ -1818,7 +1821,9 @@ export function createMinecraftAdapter(
             lastCreeperSwellState.delete(key);
           }
           const fact = eventEntityFact(bot, entity);
-          if (fact !== null) ownerEventSource.record({ type: "entity.removed", entity: fact });
+          if (fact !== null && fact.type !== "projectile") {
+            ownerEventSource.record({ type: "entity.removed", entity: fact });
+          }
         },
         chat: (username?: unknown, message?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;

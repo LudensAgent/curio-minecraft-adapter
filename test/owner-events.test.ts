@@ -818,20 +818,38 @@ test("entity.approached emits for visible close-range mobs, suppresses occluded 
   assert.equal(signal.handlingHint, "fast_wakeup");
   assert.equal(signal.coalesceKey, "entity.approached:42");
 
-  // Within cooldown -> suppressed.
-  clockMs += 1_000;
+  // Within 15s hostile cooldown -> suppressed even after 10s.
+  clockMs += 10_000;
   bot.emit("entityMoved", creeper);
   assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 1);
+
+  // After 15s hostile cooldown expires -> re-emits.
+  clockMs += 5_000;
+  bot.emit("entityMoved", creeper);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 2);
 
   // Moves outside hostile exit radius (> 13m) then re-enters within 10m -> re-armed even before cooldown expires.
   bot.emit("entityMoved", { ...creeper, position: { x: 14.5, y: 64, z: 0.5 } });
   bot.emit("entityMoved", { ...creeper, position: { x: 9.5, y: 64, z: 0.5 } });
-  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 2);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 3);
 
   // Cleanup on entityGone removes tracker entry.
   bot.emit("entityGone", creeper);
   bot.emit("entityMoved", { ...creeper, position: { x: 3.5, y: 64, z: 0.5 } });
-  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 3);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 4);
+
+  // Projectiles (e.g. small_fireball, arrow) do not emit spawned/approached/removed flood events.
+  const fireball = {
+    id: 99,
+    name: "small_fireball",
+    type: "projectile",
+    position: { x: 3.5, y: 65, z: 0.5 },
+  };
+  const beforeProjectile = source.events.length;
+  bot.emit("entitySpawn", fireball);
+  bot.emit("entityMoved", fireball);
+  bot.emit("entityGone", fireball);
+  assert.equal(source.events.length, beforeProjectile);
 
   const closing = adapter.shutdown();
   bot.emit("end");
