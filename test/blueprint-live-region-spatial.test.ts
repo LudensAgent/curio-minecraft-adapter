@@ -127,7 +127,7 @@ test("inspectBox surveys 512 visible cells and remembers evidence beyond one sna
   assert.equal(result.status, "completed", result.summary);
   assert.deepEqual(result.counts, { total: 512, observed: 512, empty: 448, occluded: 0, notLoaded: 0 });
   assert.equal(result.cells.length, 64);
-  assert.match(result.summary, /air_y=64\.\.70 floors=62@\(0,63,0\),\(0,63,1\),\(1,63,0\)/);
+  assert.match(result.summary, /floors=62@\(0,63,0\),\(0,63,1\),\(1,63,0\) air_y=64\.\.70/);
   const bulkStart = result.summary.indexOf("stonex");
   assert.ok(bulkStart >= 0, result.summary);
   for (const name of notable) {
@@ -136,7 +136,7 @@ test("inspectBox surveys 512 visible cells and remembers evidence beyond one sna
   }
 
   const upperAir = caps.inspectBox({ min: { ...min, y: 70 }, max });
-  assert.match(upperAir.summary, /air_y=70\.\.70 floors=0/);
+  assert.match(upperAir.summary, /floors=0 air_y=70\.\.70/);
   await memory.ingestSnapshot(adapter.captureSnapshot({ includeNotableBlocks: false }));
   const context = contextFor(memory);
   assert.equal((await readCell(memory, context, { x: 7, y: 69, z: 7 })).coverage.observedEmpty, 1);

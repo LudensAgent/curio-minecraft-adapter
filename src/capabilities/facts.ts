@@ -1473,8 +1473,10 @@ export async function querySpatial(
   }
 }
 
-export const MAX_INSPECT_BOX_CELLS = 512;
+export const MAX_INSPECT_BOX_CELLS = 1024;
 export const MAX_INSPECT_BOX_DISTANCE = 24;
+export const INSPECT_BOX_VOLUME_EXAMPLES =
+  `10x10x10 = 1000, room 12x8x10 = 960, or narrow corridor slice 4x4x64 = ${MAX_INSPECT_BOX_CELLS}`;
 
 export function formatInspectBoxSwapHint(min: MinecraftBlockPosition, max: MinecraftBlockPosition): string {
   return `swap to min={x:${Math.min(min.x, max.x)},y:${Math.min(min.y, max.y)},z:${Math.min(min.z, max.z)}}` +
@@ -1482,7 +1484,7 @@ export function formatInspectBoxSwapHint(min: MinecraftBlockPosition, max: Minec
 }
 
 const MAX_VERIFIED_VIEW_CELLS = 128;
-const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence)$|^(?:ancient_debris|obsidian|lava|water|spawner|chest|barrel|rail|powered_rail|cobweb)$/;
+const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence|_fence_gate|_stairs)$|^(?:ancient_debris|obsidian|lava|water|spawner|chest|barrel|rail|powered_rail|cobweb|ladder|scaffolding|nether_wart)$/;
 const INSPECT_PROPERTY_KEYS: ReadonlySet<string> = new Set([
   "age",
   "moisture",
@@ -1570,7 +1572,7 @@ export function inspectBox(
     if (total > MAX_INSPECT_BOX_CELLS) {
       throw new TypeError(
         `inspect box volume ${total} (${dx}x${dy}x${dz}) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells ` +
-        `(e.g. 8x8x8, or narrow corridor slice 4x4x32 = ${MAX_INSPECT_BOX_CELLS})`
+        `(e.g. ${INSPECT_BOX_VOLUME_EXAMPLES})`
       );
     }
     if (
@@ -1694,6 +1696,7 @@ export function inspectBox(
     let occludedCount = 0;
     let notLoadedCount = 0;
     const solidCoordsByBlock = new Map<string, { notable: boolean; coords: MinecraftBlockPosition[] }>();
+    const stairCells: MinecraftBlockPosition[] = [];
 
     for (const pos of positions) {
       const key = boxKey(pos.x, pos.y, pos.z);
@@ -1724,6 +1727,7 @@ export function inspectBox(
         minEmptyY = Math.min(minEmptyY, pos.y);
         maxEmptyY = Math.max(maxEmptyY, pos.y);
       } else {
+        if (fact.block.endsWith("_stairs")) stairCells.push(pos);
         const blockLabel = formatBlockLabelWithState(fact.block, fact.properties);
         let group = solidCoordsByBlock.get(blockLabel);
         if (group === undefined) {
@@ -1787,7 +1791,25 @@ export function inspectBox(
         return `${name}x${coords.length}[${text}${clipped}]@${shown}${more}`;
       })
       .join("; ");
-    let cavity = "";
+    const distanceToCell = ({ x, y, z }: MinecraftBlockPosition) =>
+      distance(eye, { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
+    const stairs = stairCells.map((position) => ({ position, distance: distanceToCell(position) }))
+      .sort((left, right) =>
+        left.position.y - right.position.y ||
+        left.distance - right.distance ||
+        left.position.x - right.position.x ||
+        left.position.z - right.position.z
+      );
+    const lowStair = stairs[0]?.position;
+    const maxStairY = stairs.at(-1)?.position.y;
+    const highStair = stairs.find(({ position }) => position.y === maxStairY)?.position;
+    const stairsSummary = lowStair !== undefined && highStair !== undefined && lowStair.y < highStair.y
+      ? ` stairs=y${lowStair.y}..${highStair.y}@${coordinateLabel(lowStair)}->${coordinateLabel(highStair)}`
+      : "";
+
+    let openSidesSummary = "";
+    let floorsSummary = "";
+    let airSummary = "";
     if (emptyCount >= 8) {
       const floorSupport = (position: MinecraftBlockPosition, block: string) => {
         if (AIR_BLOCKS.has(block) || FLUID_BLOCKS.has(block)) return false;
@@ -1806,11 +1828,12 @@ export function inspectBox(
         floorSupport(position, block) === true
       ).map(({ position }) => ({
         position,
-        distance: distance(eye, { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.5 }),
+        distance: distanceToCell(position),
       })).sort((left, right) => left.distance - right.distance || left.position.y - right.position.y);
-      cavity = ` air_y=${minEmptyY}..${maxEmptyY} floors=${floors.length}`;
+      airSummary = ` air_y=${minEmptyY}..${maxEmptyY}`;
+      floorsSummary = ` floors=${floors.length}`;
       if (floors.length > 0) {
-        cavity += `@${floors.slice(0, 3).map(({ position }) => coordinateLabel(position)).join(",")}`;
+        floorsSummary += `@${floors.slice(0, 3).map(({ position }) => coordinateLabel(position)).join(",")}`;
         if (dx >= 2 || dz >= 2) {
           // Each floor already has visible air immediately above it.
           const openings = floors.flatMap(({ position: { x, y, z } }) => {
@@ -1834,7 +1857,7 @@ export function inspectBox(
             return [`${side}${count}@${coordinateLabel(nearest.position)}`];
           });
           if (openSides.length > 0) {
-            cavity += ` open_sides=${openSides.join(",")}`;
+            openSidesSummary = ` open_sides=${openSides.join(",")}`;
           } else if (dx >= 3 && dy >= 3 && dz >= 3) {
             const observed = new Set(verifiedViewCells.map(({ x, y, z }) => boxKey(x, y, z)));
             const allBoundaryTripletsClosed = positions.every((position) => {
@@ -1853,7 +1876,7 @@ export function inspectBox(
               return block != null && floorSupport(position, block) === false;
             });
             if (allBoundaryTripletsClosed) {
-              cavity += " open_sides=none";
+              openSidesSummary = " open_sides=none";
             }
           }
         }
@@ -1862,7 +1885,8 @@ export function inspectBox(
     const summary =
       `inspect_box (${request.min.x},${request.min.y},${request.min.z})..(${request.max.x},${request.max.y},${request.max.z}): ` +
       `${observedCount}/${total} visible (${emptyCount} empty, ${occludedCount} occluded, ${notLoadedCount} not_loaded)` +
-      (topSolids.length > 0 ? ` [${topSolids}]` : "") + cavity;
+      openSidesSummary + stairsSummary + floorsSummary + airSummary +
+      (topSolids.length > 0 ? ` [${topSolids}]` : "");
 
     return Object.freeze({
       ...capabilityResultBase(context, {

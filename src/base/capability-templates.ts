@@ -13,6 +13,7 @@ import type { MinecraftBlockFace } from "../actions/types.ts";
 import { readBuildBatchStepPositions } from "../capabilities/editing.ts";
 import {
   formatInspectBoxSwapHint,
+  INSPECT_BOX_VOLUME_EXAMPLES,
   MAX_INSPECT_BOX_CELLS,
   MAX_INSPECT_BOX_DISTANCE,
 } from "../capabilities/facts.ts";
@@ -1880,7 +1881,7 @@ function readInspectBoxInput(
     inputFail(
       "inputs",
       `inputs box volume ${volume} (${dx}x${dy}x${dz} inclusive: max - min + 1) exceeds maximum ${MAX_INSPECT_BOX_CELLS} cells ` +
-      `(e.g. max - min <= 7 per axis gives 8x8x8 = ${MAX_INSPECT_BOX_CELLS} cells, or narrow corridor slice 4x4x32 = ${MAX_INSPECT_BOX_CELLS})`
+      `(e.g. ${INSPECT_BOX_VOLUME_EXAMPLES})`
     );
   }
   const includeEmpty = readOptionalBoolean(raw.includeEmpty, "inputs.includeEmpty");
@@ -3662,13 +3663,13 @@ export function createCapabilityTemplates(
       seam: "capabilities",
       readOnly: true,
       preconditions: [
-        `min <= max on every axis and inclusive volume ((max.x-min.x+1)*(max.y-min.y+1)*(max.z-min.z+1)) is at most ${MAX_INSPECT_BOX_CELLS} cells (e.g. max-min <= 7 per axis gives 8x8x8 = ${MAX_INSPECT_BOX_CELLS})`,
+        `min <= max on every axis and inclusive volume ((max.x-min.x+1)*(max.y-min.y+1)*(max.z-min.z+1)) is at most ${MAX_INSPECT_BOX_CELLS} cells (e.g. ${INSPECT_BOX_VOLUME_EXAMPLES})`,
         `box center is within ${MAX_INSPECT_BOX_DISTANCE} blocks of the player's eyes`,
         "physical 3D line of sight is enforced; occluded cells never reveal block identity",
       ],
       inputConstraints: {
         min: "integer x/y/z lower corner (inclusive)",
-        max: `integer x/y/z upper corner (inclusive; (dx)*(dy)*(dz) <= ${MAX_INSPECT_BOX_CELLS}, e.g. max-min <= 7 per axis = 8x8x8)`,
+        max: `integer x/y/z upper corner (inclusive; (dx)*(dy)*(dz) <= ${MAX_INSPECT_BOX_CELLS}, e.g. room 12x8x10 = 960)`,
         includeEmpty: "optional boolean (default true)",
         includeProperties: "optional boolean for age/moisture/lit/open/etc. (default true)",
       },

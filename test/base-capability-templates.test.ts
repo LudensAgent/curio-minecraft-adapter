@@ -838,15 +838,15 @@ test("capability readers accept every optional field", async () => {
   assert.deepEqual(slot, { namespace: "player", slot: 9 });
 });
 
-test("inspect_box accepts an 8x8x8 box and explains inverted or oversized inclusive bounds", () => {
+test("inspect_box accepts room and corridor volumes up to 1024 cells and explains invalid bounds", () => {
   const template = createMinecraftBaseTemplates({ actions: {} as never })
     .find((entry) => entry.bindingKey === "minecraft-mineflayer/base/inspect_box")!;
-  assert.match(template.preconditions[0] ?? "", /inclusive volume.*512 cells.*max-min <= 7/i);
-  assert.match(template.inputConstraints?.max ?? "", /inclusive.*<= 512.*8x8x8/i);
+  assert.match(template.preconditions[0] ?? "", /inclusive volume.*1024 cells.*4x4x64 = 1024/i);
+  assert.match(template.inputConstraints?.max ?? "", /inclusive.*<= 1024.*12x8x10/i);
   const min = { x: 0, y: 0, z: -33 };
-  assert.deepEqual(template.validateInputs?.({ min, max: { x: 7, y: 7, z: -26 } }), { ok: true });
+  assert.deepEqual(template.validateInputs?.({ min, max: { x: 9, y: 7, z: -24 } }), { ok: true });
   assert.deepEqual(template.validateInputs?.({
-    min: { x: -123, y: 57, z: -249 },
+    min: { x: -123, y: 57, z: -281 },
     max: { x: -120, y: 60, z: -218 },
   }), { ok: true });
   const corridorMin = { x: -123, y: 57, z: -218 };
@@ -862,14 +862,14 @@ test("inspect_box accepts an 8x8x8 box and explains inverted or oversized inclus
       "inputs.min must be <= inputs.max on every axis (inverted: z: min -218 > max -224); swap to min={x:-123,y:57,z:-224}, max={x:-120,y:60,z:-218}",
     ],
     [
-      { min, max: { x: 18, y: 2, z: -25 } },
+      { min, max: { x: 10, y: 9, z: -24 } },
       "inputs",
-      "inputs box volume 513 (19x3x9 inclusive: max - min + 1) exceeds maximum 512 cells (e.g. max - min <= 7 per axis gives 8x8x8 = 512 cells, or narrow corridor slice 4x4x32 = 512)",
+      "inputs box volume 1100 (11x10x10 inclusive: max - min + 1) exceeds maximum 1024 cells (e.g. 10x10x10 = 1000, room 12x8x10 = 960, or narrow corridor slice 4x4x64 = 1024)",
     ],
     [
       { min: corridorMin, max: { x: -112, y: 65, z: -208 } },
       "inputs",
-      "inputs box volume 1188 (12x9x11 inclusive: max - min + 1) exceeds maximum 512 cells (e.g. max - min <= 7 per axis gives 8x8x8 = 512 cells, or narrow corridor slice 4x4x32 = 512)",
+      "inputs box volume 1188 (12x9x11 inclusive: max - min + 1) exceeds maximum 1024 cells (e.g. 10x10x10 = 1000, room 12x8x10 = 960, or narrow corridor slice 4x4x64 = 1024)",
     ],
   ] as const) {
     assert.deepEqual(template.validateInputs?.(inputs), {

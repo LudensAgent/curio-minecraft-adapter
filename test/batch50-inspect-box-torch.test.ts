@@ -56,6 +56,87 @@ test("world.inspect_box shows the span of a flat platform with visible headroom 
   assert.match(smallGroup.summary, /nether_bricksx2@\(0,63,0\),\(1,63,0\)/);
 });
 
+test("world.inspect_box fits the main topology facts from an 800-cell fortress room into 240 characters", async (t) => {
+  const min = { x: -142, y: 67, z: -231 };
+  const max = { x: -133, y: 74, z: -222 };
+  const landmarks = ["oak_fence_gate", "ladder", "scaffolding", "nether_wart"];
+  const blocks = Array.from({ length: 10 }, (_, column) => {
+    const x = min.x + column;
+    return Array.from({ length: 10 }, (_, row) => {
+      const z = min.z + row;
+      const boundary = x === min.x || x === max.x || z === min.z || z === max.z;
+      const opening = (z === min.z && x >= -140 && x <= -138) || (x === max.x && z === -227);
+      return Array.from({ length: 8 }, (_, level) => {
+        const y = min.y + level;
+        const position = { x, y, z };
+        if (level === 0 || (boundary && !(opening && level <= 2))) {
+          return block("nether_bricks", position);
+        }
+        if (z === -223 && y === 68) return block("nether_brick_fence", position);
+        if (z === -228 && ((x === -139 && y === 68) || (x === -138 && y === 70))) {
+          return block("nether_brick_stairs", position);
+        }
+        const landmark = landmarks[x + 141];
+        if (z === -229 && y === 68 && landmark !== undefined) return block(landmark, position);
+        return block("air", position);
+      });
+    }).flat();
+  }).flat();
+  const transport = createActionTransport({ blocks, position: { x: -137.5, y: 68, z: -226.5 } });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  await startActionAdapter(adapter, transport);
+
+  const result = createMinecraftCapabilities({ body: adapter }).inspectBox({ min, max, includeEmpty: false });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.counts.total, 800);
+  assert.ok(result.cells.filter(({ block: name }) => name === "nether_bricks").length >= 80);
+  assert.equal(result.cells.filter(({ block: name }) => name === "nether_brick_fence").length, 8);
+  const summary = result.summary ?? "";
+  assert.match(summary.slice(0, 240),
+    /open_sides=N\(3\)@\(-138,68,-231\),E@\(-133,68,-227\) stairs=y68\.\.70@\(-139,68,-228\)->\(-138,70,-228\) floors=\d+/);
+  assert.match(summary, /floors=.* air_y=68\.\.74 \[nether_brick_fencex8/);
+  const masonryIndex = summary.indexOf("nether_bricksx");
+  for (const name of ["nether_brick_stairs", ...landmarks]) {
+    const index = summary.indexOf(name);
+    assert.ok(index >= 0 && (masonryIndex < 0 || index < masonryIndex),
+      `${name} should outrank bulk masonry in ${summary}`);
+  }
+});
+
+test("world.inspect_box uses the nearest visible stair at each height even with little visible air", async (t) => {
+  const blocks = [
+    ...[-2, -1, 0, 1, 2].map((x) => block("air", { x, y: 65, z: 0 })),
+    block("nether_brick_stairs", { x: -1, y: 64, z: 0 }, { props: { half: "bottom" } }),
+    block("nether_brick_stairs", { x: 1, y: 64, z: 0 }, { props: { half: "bottom" } }),
+    block("air", { x: -1, y: 66, z: 0 }),
+    block("stone", { x: 0, y: 66, z: 0 }),
+    block("stone_brick_stairs", { x: -2, y: 66, z: 0 }, { props: { half: "top" } }),
+    block("stone_brick_stairs", { x: 1, y: 66, z: 0 }, { props: { half: "top" } }),
+    block("stone_brick_stairs", { x: 0, y: 67, z: 0 }),
+  ];
+  const transport = createActionTransport({ blocks });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  await startActionAdapter(adapter, transport);
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+  const min = { x: -2, y: 64, z: 0 };
+  const result = capabilities.inspectBox({ min, max: { x: 2, y: 67, z: 0 } });
+
+  assert.ok(result.counts.empty < 8, result.summary);
+  for (const [x, y] of [[-1, 64], [1, 64], [-2, 66], [1, 66]]) {
+    assert.equal(result.cells.find(({ position }) => position.x === x && position.y === y)?.status,
+      "observed", `stair at (${x},${y},0)`);
+  }
+  assert.deepEqual(result.cells.find(({ position }) => position.x === 0 && position.y === 67), {
+    position: { x: 0, y: 67, z: 0 }, status: "occluded",
+  });
+  assert.match(result.summary, / stairs=y64\.\.66@\(-1,64,0\)->\(1,66,0\) \[/);
+  const flat = capabilities.inspectBox({ min, max: { x: 2, y: 64, z: 0 } });
+  assert.match(flat.summary, /nether_brick_stairs\(bottom\)x2/);
+  assert.doesNotMatch(flat.summary, / stairs=/);
+});
+
 test("world.inspect_box reports visible supported openings on the cardinal faces", async (t) => {
   const straight = ["##..#", "##..#", "##..#", "##..#", "##..#"];
   for (const {
@@ -187,7 +268,7 @@ test("world.inspect_box reports visible supported openings on the cardinal faces
           assert.equal(cell?.status, status, JSON.stringify(position));
           assert.equal(cell?.block, name, JSON.stringify(position));
         }
-        assert.equal(result.summary?.split(" open_sides=")[1], expected, result.summary);
+        assert.equal(result.summary?.match(/ open_sides=(\S+)/)?.[1], expected, result.summary);
       } finally {
         await adapter.shutdown();
       }
@@ -271,8 +352,8 @@ test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block
       {
         name: "oversized inclusive volume",
         min: { x: 0, y: 60, z: 0 },
-        max: { x: 18, y: 62, z: 8 },
-        diagnostic: "inspect box volume 513 (19x3x9) exceeds maximum 512 cells (e.g. 8x8x8, or narrow corridor slice 4x4x32 = 512)",
+        max: { x: 10, y: 69, z: 9 },
+        diagnostic: "inspect box volume 1100 (11x10x10) exceeds maximum 1024 cells (e.g. 10x10x10 = 1000, room 12x8x10 = 960, or narrow corridor slice 4x4x64 = 1024)",
       },
     ]) {
       await boundsTest.test(name, () => {
@@ -282,6 +363,15 @@ test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block
         assert.equal(result.summary, diagnostic);
       });
     }
+  });
+
+  await t.test("accepts a box at the 1024-cell limit", () => {
+    const result = capabilities.inspectBox({
+      min: { x: 0, y: 60, z: -8 },
+      max: { x: 7, y: 67, z: 7 },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.counts.total, 1024);
   });
 
   await t.test("blocks out-of-range boxes", () => {
