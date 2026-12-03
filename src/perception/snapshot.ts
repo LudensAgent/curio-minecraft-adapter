@@ -2279,7 +2279,6 @@ function inventoryObservations(
       }, observedAt));
     }
   }
-  const MAX_SUMMARY_SLOTS = 36;
   const emptyHint =
     emptyUsable > 0
       ? `${emptyUsable} empty, e.g. ${emptyUsableSlots.map((slotIndex) => `s${slotIndex}`).join(",")}`
@@ -2287,11 +2286,7 @@ function inventoryObservations(
   const summaryText =
     summaryParts.length === 0
       ? `empty (${emptyHint})`
-      : `${summaryParts.slice(0, MAX_SUMMARY_SLOTS).join(", ")}${
-          summaryParts.length > MAX_SUMMARY_SLOTS
-            ? `, +${summaryParts.length - MAX_SUMMARY_SLOTS} more`
-            : ""
-        } (${emptyHint})`;
+      : `${summaryParts.join(", ")} (${emptyHint})`;
   observations.push(
     unreadable === 0
       ? observation(

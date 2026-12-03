@@ -734,6 +734,42 @@ test("inventory.summary reports 0 empty slots in 9..44 factually even if slots 0
   await closing;
 });
 
+test("inventory.summary lists all occupied player slots across armor, main+hotbar, and off-hand without +N more truncation", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const slots: unknown[] = Array.from({ length: 46 }, (_, slot) => {
+    if (slot >= 5 && slot <= 8) return { name: `armor_${slot}`, count: 1, slot };
+    if (slot >= 9 && slot <= 44) return { name: `item_${slot}`, count: 2, slot };
+    if (slot === 45) return { name: "shield", count: 1, slot };
+    return null;
+  });
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      eyeHeight: 1.62,
+    },
+    inventory: { slots },
+  });
+  const snapshot = adapter.captureSnapshot();
+  const invSummary = byKey(snapshot).get("inventory.summary");
+  assert.equal(invSummary?.status, "observed");
+  const summaryText = invSummary?.value?.type === "string" ? invSummary.value.value : "";
+  assert.doesNotMatch(summaryText, /\+\d+ more/);
+  assert.match(summaryText, /armor_5 x1 \[s5\]/);
+  assert.match(summaryText, /item_44 x2 \[s44\]/);
+  assert.match(summaryText, /shield x1 \[s45 off-hand\]/);
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
+});
+
 test("oxygenLevel raw Minecraft air ticks (>20..300) normalize cleanly to 0..20 scale", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
