@@ -891,6 +891,7 @@ export function readOwnOxygenLevel(bot: unknown): number | null {
 }
 
 const MINECRAFT_DAY_TICKS = 24_000;
+const STATUS_SUMMARY_TIME_TICK_BUCKET = 100;
 
 type ObservedDaylightPhase = "day" | "dusk" | "night" | "dawn";
 
@@ -943,7 +944,11 @@ function formatWorldDaylightSummary(
   }
   const summary: string[] = [];
   if (worldDaylight.daylight !== null) {
-    summary.push(`time=${worldDaylight.daylight}`);
+    const tickLabel =
+      worldDaylight.timeOfDayTicks === null
+        ? ""
+        : `(~${Math.floor(worldDaylight.timeOfDayTicks / STATUS_SUMMARY_TIME_TICK_BUCKET) * STATUS_SUMMARY_TIME_TICK_BUCKET}/${MINECRAFT_DAY_TICKS})`;
+    summary.push(`time=${worldDaylight.daylight}${tickLabel}`);
   }
   if (worldDaylight.weather === "rain" || worldDaylight.weather === "thunder") {
     summary.push(`weather=${worldDaylight.weather}`);

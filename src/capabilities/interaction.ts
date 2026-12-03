@@ -714,18 +714,9 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
   const dayTicks = numberValue(snapshot, "environment.time_of_day_ticks");
   let daylightNote = "";
   if (online === true && daylight !== null) {
-    if (daylight === "night" && dayTicks !== null && Number.isFinite(dayTicks)) {
+    if (dayTicks !== null && Number.isFinite(dayTicks)) {
       const t = ((Math.trunc(dayTicks) % 24_000) + 24_000) % 24_000;
-      if (t >= 13_000 && t < 23_000) {
-        const secondsLeft = Math.max(1, Math.round((23_000 - t) / 20));
-        const eta =
-          secondsLeft >= 60
-            ? `~${Math.round(secondsLeft / 60)} real min until dawn`
-            : `~${secondsLeft} real sec until dawn`;
-        daylightNote = ` (daylight=night, ${eta})`;
-      } else {
-        daylightNote = " (daylight=night)";
-      }
+      daylightNote = ` (daylight=${daylight}, tick=${t}/24000)`;
     } else {
       daylightNote = ` (daylight=${daylight})`;
     }

@@ -961,26 +961,30 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
     assert.deepEqual(body.calls, []);
   });
 
-  await t.test("player.status reports dawn ETA only during night without polluting default snapshots or adding daytime countdowns", async (t) => {
+  await t.test("player.status reports daylight phase and normalized tick/24000 across all phases without polluting default snapshots", async (t) => {
     const transport = createActionTransport({ blocks: openAirCorridor() });
     const adapter = createActionAdapter(transport);
     const bot = await startActionAdapter(adapter, transport);
     t.after(() => adapter.shutdown());
     const capabilities = createMinecraftCapabilities({ body: adapter });
 
-    for (const [label, timeOfDay, expected, expectCountdown] of [
-      ["early night", 15_000, "(daylight=night, ~7 real min until dawn)", true],
-      ["near 1 min", 21_800, "(daylight=night, ~1 real min until dawn)", true],
-      ["late night", 22_300, "(daylight=night, ~35 real sec until dawn)", true],
-      ["midday", 6_000, "(daylight=day)", false],
-      ["near dusk", 9_600, "(daylight=day)", false],
-      ["dusk", 12_400, "(daylight=dusk)", false],
-      ["dawn", 23_400, "(daylight=dawn)", false],
+    for (const [label, timeOfDay, expected] of [
+      ["early night", 15_000, "(daylight=night, tick=15000/24000)"],
+      ["late night exact tick", 22_345, "(daylight=night, tick=22345/24000)"],
+      ["midday", 6_000, "(daylight=day, tick=6000/24000)"],
+      ["near dusk", 9_650, "(daylight=day, tick=9650/24000)"],
+      ["dusk", 12_400, "(daylight=dusk, tick=12400/24000)"],
+      ["dawn", 23_400, "(daylight=dawn, tick=23400/24000)"],
+      ["multi-day wrapped tick", 30_000, "(daylight=day, tick=6000/24000)"],
+      ["isDay fallback without timeOfDay", undefined, "(daylight=night)"],
     ] as const) {
-      (bot as unknown as Record<string, unknown>).time = {
-        timeOfDay,
-        isDay: timeOfDay < 12_000 || timeOfDay >= 23_000,
-      };
+      (bot as unknown as Record<string, unknown>).time =
+        timeOfDay === undefined
+          ? { isDay: false }
+          : {
+              timeOfDay,
+              isDay: ((timeOfDay % 24_000) + 24_000) % 24_000 < 12_000 || ((timeOfDay % 24_000) + 24_000) % 24_000 >= 23_000,
+            };
       const defaultSnap = adapter.captureSnapshot({ includeNotableBlocks: false });
       assert.equal(
         defaultSnap.observations.some((obs) => obs.key === "environment.time_of_day_ticks"),
@@ -992,9 +996,12 @@ test("entity.engage closes distance, honors evidence and abort semantics, enforc
       assert.ok(status.summary.includes(expected), `${label}: got "${status.summary}"`);
       assert.equal(
         /until/i.test(status.summary),
-        expectCountdown,
-        `${label}: unexpected countdown in "${status.summary}"`
+        false,
+        `${label}: unexpected ETA countdown in "${status.summary}"`
       );
+      if (timeOfDay === undefined) {
+        assert.equal(/tick=/i.test(status.summary), false, `${label}: must not fabricate tick`);
+      }
     }
   });
 });
