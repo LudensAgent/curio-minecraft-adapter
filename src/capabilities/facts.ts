@@ -1499,10 +1499,11 @@ export async function querySpatial(
         anchors: Object.freeze([]),
       });
     }
-    const shown = anchors
-      .slice(0, 6)
+    const summaryLimit = request.limit === undefined ? 8 : limit;
+    const shownAnchors = anchors.slice(0, summaryLimit);
+    const shown = shownAnchors
       .map((anchor) => {
-        const { x, y, z } = anchor.position ?? anchor.approximateCenter!;
+        const { x, y, z } = anchor.position ?? anchor.samplePosition ?? anchor.approximateCenter!;
         const offset = anchorCenter === null || anchor.distance === null ? "" : formatRelativeBlockOffset(
           x + 0.5 - anchorCenter.x,
           z + 0.5 - anchorCenter.z,
@@ -1527,6 +1528,9 @@ export async function querySpatial(
         return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${distText}${frontierText}${originText}${staleText}`;
       })
       .join(", ");
+    const moreAnchors = anchors.length > shownAnchors.length
+      ? `, +${anchors.length - shownAnchors.length} more`
+      : "";
     const filterLabel = `${category}${query === null ? "" : `, "${query}"`}`;
     const shaftHint =
       anchors.length === 0 &&
@@ -1544,12 +1548,12 @@ export async function querySpatial(
         : "";
     const preview =
       anchors.length > 0
-        ? `${unmatchedPrefix}${anchors.length} observed anchor(s), ${matchesText} [${shown}]`
+        ? `${unmatchedPrefix}${anchors.length} observed anchor(s), ${matchesText} [${shown}${moreAnchors}]`
         : totalMatched > 0
           ? `${matchesText}, no anchors in preview`
           : `no observed anchors found in ${currentDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
     const approximateHint = anchors.some((anchor) => anchor.precision === "approximate")
-      ? "; note: ~near(x,y,z)±Rm entries only indicate resources near that area (NOT exact coordinates — do NOT pass approximateCenter to block.mine/container.open; samplePosition is the closest remembered member block. Target it with move.travel_to using reach-block or arrival.allowFrontier: true, then verify live; [single=1] = isolated single block, [patch=N]/[vein=N] = multi-block cluster)"
+      ? "; note: ~near(x,y,z)±Rm shows samplePosition=(x,y,z) (closest remembered member block in that area — do NOT pass approximateCenter to block.mine/container.open without live verification; target samplePosition with move.travel_to using reach-block or arrival.allowFrontier: true, then verify live; [single=1] = isolated single block, [patch=N]/[vein=N] = multi-block cluster)"
       : "";
     const summary = `spatial.query (${filterLabel}): ${preview}${countsText === "" ? "" : `, counts: ${countsText}`}${approximateHint}`;
 

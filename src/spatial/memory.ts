@@ -67,6 +67,7 @@ import {
   matchesSpatialStairLandmarkQuery,
   matchesSpatialTopologyOrWaypointQuery,
   STATION_BLOCKS,
+  stripSpatialCoordinateClauses,
   STRUCTURAL_BULK_RESOURCE_BLOCKS,
 } from "./semantics.ts";
 
@@ -3100,11 +3101,15 @@ export function createMinecraftSpatialMemory(
       const activeSession = assertContextMatches(query.scope, context);
       context.signal?.throwIfAborted();
       const trimmedQuery = query.query?.trim();
-      const hasQueryFilter = trimmedQuery !== undefined && trimmedQuery.length > 0;
-      const recallsWaypoints = hasQueryFilter && matchesSpatialTopologyOrWaypointQuery(trimmedQuery);
-      const recallsStairLandmarks = hasQueryFilter && matchesSpatialStairLandmarkQuery(trimmedQuery);
-      const recallsFortress = hasQueryFilter && matchesSpatialFortressQuery(trimmedQuery);
-      const tokens = expandSpatialAnchorTokens(trimmedQuery);
+      const strippedQuery =
+        trimmedQuery !== undefined && trimmedQuery.length > 0
+          ? stripSpatialCoordinateClauses(trimmedQuery)
+          : undefined;
+      const hasQueryFilter = strippedQuery !== undefined && strippedQuery.length > 0;
+      const recallsWaypoints = hasQueryFilter && matchesSpatialTopologyOrWaypointQuery(strippedQuery);
+      const recallsStairLandmarks = hasQueryFilter && matchesSpatialStairLandmarkQuery(strippedQuery);
+      const recallsFortress = hasQueryFilter && matchesSpatialFortressQuery(strippedQuery);
+      const tokens = expandSpatialAnchorTokens(strippedQuery);
       if (hasQueryFilter && tokens.length === 0 && !recallsWaypoints) {
         return anchorSearchResult([], 0, []);
       }
@@ -3127,11 +3132,12 @@ export function createMinecraftSpatialMemory(
         categoryFilter === undefined || categoryFilter === "all" || categoryFilter === category;
       const rawQueryTerms = hasQueryFilter
         ? [...new Set(
-            trimmedQuery.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((term) =>
+            strippedQuery.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((term) =>
               term.length >= 2 &&
               term !== "place" && term !== "container" && term !== "waypoint" &&
               term !== "all" && term !== "observed" && term !== "self_placed" &&
-              term !== "self" && term !== "placed"
+              term !== "self" && term !== "placed" && term !== "near" &&
+              term !== "around" && term !== "at" && term !== "between"
             )
           )]
         : [];
@@ -3183,7 +3189,7 @@ export function createMinecraftSpatialMemory(
         if (!matchesCategory("container")) continue;
         const label = containerBlockName(container) ?? "container";
         const origin = container.hostData?.placedByAgent === true ? "self_placed" : "observed";
-        if (!matchesTokens(`${label} ${container.externalRef}`, "container", origin)) continue;
+        if (!matchesTokens(label, "container", origin)) continue;
         addCandidate({
           id: container.id,
           category: "container",
@@ -3192,7 +3198,7 @@ export function createMinecraftSpatialMemory(
           observedAt: container.observedAt,
           stale: container.source.sessionId !== sessionId,
           origin,
-        }, scoreMatch(`${label} ${container.externalRef}`, "container", origin));
+        }, scoreMatch(label, "container", origin));
       }
       for (const { place, observedAt, stale, placedByAgent } of readPlaceAnchors(activeSession, dim)) {
         if (place.location.kind !== "exact") continue;
@@ -3249,7 +3255,7 @@ export function createMinecraftSpatialMemory(
           addCandidate(fact, scoreMatch(resource.label, "resource", "observed"));
         }
       }
-      const recallsShafts = !hasQueryFilter || matchesSpatialShaftQuery(trimmedQuery);
+      const recallsShafts = !hasQueryFilter || matchesSpatialShaftQuery(strippedQuery);
       const recallsDecks = !hasQueryFilter || recallsWaypoints || recallsFortress;
       const footprints = matchesCategory("place") && (recallsShafts || recallsDecks)
         ? config.readFootprints?.()
@@ -3357,7 +3363,7 @@ export function createMinecraftSpatialMemory(
         if ((fact.observedCount ?? 1) > (group.largest.observedCount ?? 1)) group.largest = fact;
       }
       const implicitMasonry = new Set([...STRUCTURAL_BULK_RESOURCE_BLOCKS].filter((label) =>
-        !isExplicitStructuralBulkQuery(trimmedQuery, label)
+        !isExplicitStructuralBulkQuery(strippedQuery, label)
       ));
       const isDeferred = (fact: MinecraftSpatialAnchorFact) =>
         (fact.category === "resource" && implicitMasonry.has(fact.label)) ||

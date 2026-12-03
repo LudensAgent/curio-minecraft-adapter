@@ -262,7 +262,8 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
 ];
 
 const QUERY_NOISE_TOKENS = new Set([
-  "nearest", "nearby", "closest", "location", "position", "anchor", "anchors", "vein", "veins",
+  "nearest", "nearby", "closest", "near", "around", "at", "between", "overworld",
+  "location", "position", "anchor", "anchors", "vein", "veins",
   "patch", "patches", "cluster", "clusters", "ores", "logs", "wood", "woods", "tree", "trees",
 ]);
 const BROAD_MODIFIER_TOKENS = new Set([
@@ -283,12 +284,31 @@ const TOPOLOGY_CJK = /桥|隧道|走廊|通道|砖廊|大厅|岔路|岔口|路�
 const STAIR_LANDMARK_WORDS = /\b(?:stairs?|staircases?|corridors?|halls?|hallways?|fortress)\b/i;
 const STAIR_LANDMARK_CJK = /楼梯|阶梯|走廊|砖廊|大厅|要塞|堡垒/u;
 const GATE_LANDMARK_TERMS = /\b(?:doors?|doorways?|gates?)\b|门洞/u;
+// Strip 3D coordinate triples and axis slice/range bounds while ignoring decimals, 4-tuples, and attached identifiers.
+const SPATIAL_COORDINATE_TRIPLE_CLAUSE = new RegExp(
+  `(?:(?<![\\w-])(?:near|around|at)\\s+)?(?:` +
+    `\\(\\s*-?\\d+\\s*,\\s*-?\\d+\\s*,\\s*-?\\d+\\s*\\)|` +
+    `(?<![\\w.,=:~+-]|,\\s*)-?\\d+\\s*,\\s*-?\\d+\\s*,\\s*-?\\d+(?![\\w.,=:~+-]|\\s*,)|` +
+    `(?<![\\w.=:~+-])(?<!\\b(?:[xyz]|elevation|slice)\\s*[:=]?\\s+)(?<!\\d\\s*(?:\\.\\.|~|-\\s)\\s*)-?\\d+\\s+-?\\d+\\s+-?\\d+(?![\\w.=:~+-]|\\s*(?:\\.\\.|~|-\\s)\\s*-?\\d)` +
+  `)`,
+  "gi",
+);
+const SPATIAL_AXIS_RANGE_CLAUSE =
+  /(?:(?<![\w-])(?:near|around|at|between)\s+)?\b(?:[xyz]|elevation(?:\s+slice)?|slice)\s*[:=]?\s*-?\d+(?:\s*(?:\.\.|[-~]|\bto\b|\band\b)\s*-?\d+)?(?![\w.,~+-]|\s*(?:\.\.|[-~]))/gi;
 const STRUCTURAL_BULK_NAMES = new RegExp(
   `(?<![a-z0-9_])(?:${[...STRUCTURAL_BULK_RESOURCE_BLOCKS]
     .sort((a, b) => b.length - a.length)
     .map((name) => name.replaceAll("_", "[_\\s]+")).join("|")})(?![a-z0-9_])`,
   "g",
 );
+
+export function stripSpatialCoordinateClauses(rawQuery: string): string {
+  return rawQuery
+    .replace(SPATIAL_COORDINATE_TRIPLE_CLAUSE, " ")
+    .replace(SPATIAL_AXIS_RANGE_CLAUSE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 function tokenize(text: string): string[] {
   return text.split(/[^\p{L}\p{N}_]+/u).filter((token) => token.length >= 2);
@@ -316,7 +336,8 @@ export function matchesSpatialFortressQuery(rawQuery: string): boolean {
 
 export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonly string[] {
   if (rawQuery === undefined) return [];
-  const text = rawQuery.toLowerCase();
+  const text = stripSpatialCoordinateClauses(rawQuery.toLowerCase());
+  if (text.length === 0) return [];
   const rawTokens = tokenize(text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_")));
   const ore = rawTokens.some((token) => /^(ore|ores|vein|veins)$/.test(token)) || /矿/u.test(text);
   const wood = rawTokens.some((token) => /^(log|logs|wood|woods|tree|trees)$/.test(token)) || /原木|木头|树木/u.test(text);
@@ -352,7 +373,7 @@ export function findUnmatchedExplicitQueryTargets(
   anchors: readonly { readonly label: string; readonly note?: string }[],
   labelCounts: readonly { readonly label: string; readonly count: number }[] = [],
 ): readonly string[] {
-  const text = rawQuery.toLowerCase();
+  const text = stripSpatialCoordinateClauses(rawQuery.toLowerCase());
   const rawTokens = tokenize(text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_")));
   const explicitTargets = new Set<string>();
   for (const token of rawTokens) {

@@ -164,7 +164,7 @@ test("spatial.query counts distant anchors and qualifies distance-filtered count
   assert.match(oak.note ?? "", /~3 observed cells.*area reference only/);
   assert.match(resources.summary, /oak_log~near\(1,64,0\)±16m\[patch=3, span 3x1x1m\]/);
   assert.match(resources.summary, /obsidian~near\(194,64,0\)±6m\[vein=2, span 1x1x2m\]/);
-  assert.match(resources.summary, /do NOT pass approximateCenter to block\.mine\/container\.open/);
+  assert.match(resources.summary, /samplePosition=\(x,y,z\).*do NOT pass approximateCenter to block\.mine\/container\.open/);
 
   const containers = await capability.querySpatial({ ...inputs, category: "container" });
   assert.equal(containers.anchors.length, 1);
@@ -225,6 +225,16 @@ test("spatial.query distinguishes isolated blocks from fortress patches and filt
   assert.match(all.summary, /66 matched/);
   assert.match(all.summary, /nether_bricks~near\(0,64,0\)±16m\[single=1, 1x1x1m\]/);
   assert.match(all.summary, /nether_bricks~near\(1400,64,0\)±16m\[patch=24, span 6x2x2m\]/);
+
+  const explicitTwelve = await capability.querySpatial({ category: "resource", query: "nether_bricks", limit: 12 });
+  assert.equal(explicitTwelve.anchors.length, 12);
+  assert.equal((explicitTwelve.summary.match(/nether_bricks~near\(/g) ?? []).length, 12);
+  assert.doesNotMatch(explicitTwelve.summary, /\+\d+ more\]/);
+
+  const defaultSixteen = await capability.querySpatial({ category: "resource", query: "nether_bricks" });
+  assert.equal(defaultSixteen.anchors.length, 16);
+  assert.equal((defaultSixteen.summary.match(/nether_bricks~near\(/g) ?? []).length, 8);
+  assert.match(defaultSixteen.summary, /\+8 more\]/);
 
   const minCount = 6;
   const filtered = await capability.querySpatial({ ...inputs, minCount });

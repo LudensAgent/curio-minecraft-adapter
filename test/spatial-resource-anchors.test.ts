@@ -1057,3 +1057,36 @@ test("indexes cobwebs, bookshelves, fungi, beehives, rails, wool, snow/ice, and 
     assert.deepEqual(res.anchors.map(({ label }) => label).sort(), [...expected].sort(), query);
   }
 });
+
+test("coordinate triples and axis-range clauses do not match container externalRefs or hijack resource anchor slots", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const observations = [
+    blockObservation({ x: 50, y: 45, z: -216 }, "iron_ore"),
+    blockObservation({ x: 45, y: 40, z: -260 }, "iron_ore"),
+    blockObservation({ x: 46, y: 40, z: -260 }, "iron_ore"),
+    blockObservation({ x: 77, y: -10, z: -244 }, "deepslate_iron_ore"),
+    blockObservation({ x: 91, y: 70, z: -251 }, "chest"),
+    blockObservation({ x: 93, y: 70, z: -253 }, "smoker"),
+    blockObservation({ x: -101, y: 50, z: -81 }, "furnace"),
+    blockObservation({ x: 70, y: 63, z: -343 }, "barrel"),
+    blockObservation({ x: 52, y: 35, z: -235 }, "crafting_table"),
+  ];
+  assert.equal((await memory.ingestSnapshot(snapshotOf(observations))).accepted, observations.length);
+  const context = contextFor(memory);
+  const center = [52.5, 35.5, -235.5] as const;
+
+  for (const [query, expected] of [
+    ["iron_ore near 52,35,-235", ["iron_ore", "deepslate_iron_ore", "iron_ore"]],
+    ["iron_ore cluster near y 30-50 around x 20..70 z -230..-190", ["iron_ore", "deepslate_iron_ore", "iron_ore"]],
+    ["iron_ore at (91, 70, -251)", ["iron_ore", "deepslate_iron_ore", "iron_ore"]],
+    ["iron_ore y 30..50", ["iron_ore", "deepslate_iron_ore", "iron_ore"]],
+    ["overworld iron_ore", ["iron_ore", "deepslate_iron_ore", "iron_ore"]],
+    ["near 52,35,-235", ["crafting_table", "iron_ore", "deepslate_iron_ore", "chest", "smoker", "barrel", "furnace", "iron_ore"]],
+    ["?", []],
+  ] as const) {
+    const res = await memory.searchAnchors({ scope: context.spatialScope, query, center, limit: 12 }, context);
+    assert.deepEqual(res.anchors.map(({ label }) => label), expected, query);
+  }
+});
