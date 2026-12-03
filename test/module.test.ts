@@ -1924,3 +1924,120 @@ test("persisted prior-session container-ledger facts with higher sourceEpoch can
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Host periodically refreshes self.status_summary while idle so daylight time advances without action events", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-idle-status-refresh-"));
+  let lease: ReturnType<ReturnType<typeof createLeaseManager>["acquire"]> | null = null;
+  let leaseManager: ReturnType<typeof createLeaseManager> | null = null;
+  try {
+    for (const invalid of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const badModule = createMinecraftAdapterModule({
+        createBot: createActionTransport().createBot,
+        idleStatusRefreshIntervalMs: invalid,
+      });
+      await assert.rejects(
+        async () => badModule.createHost(await moduleHostInput(directory, createActionTransport())),
+        /idleStatusRefreshIntervalMs/
+      );
+    }
+
+    const transport = createActionTransport({ dimension: "overworld" });
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatialCheckpointIntervalMs: 0,
+      idleStatusRefreshIntervalMs: 25,
+    });
+    const host = (await module.createHost(
+      await moduleHostInput(directory, transport)
+    )) as MinecraftAdapterHost;
+    leaseManager = createLeaseManager(host);
+    lease = leaseManager.acquire({ portId: "port", scopeId: "scope" });
+    const init = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "idle refresh bot");
+    const bot = transport.bots[0]! as typeof transport.bots[number] & {
+      time?: { timeOfDay: number; isDay: boolean; age: number };
+    };
+    bot.time = { timeOfDay: 11_400, isDay: true, age: 100 };
+    bot.emit("spawn");
+    await init;
+
+    const statusSummaries: string[] = [];
+    const unsubscribe = host.subscribeObservations?.((batch) => {
+      for (const obs of batch.observations) {
+        if (
+          obs.kind === "assertion" &&
+          obs.property.name === "self.status_summary" &&
+          obs.value.type === "string"
+        ) {
+          statusSummaries.push(obs.value.value);
+        }
+      }
+    });
+    assert.ok(unsubscribe);
+    assert.ok(
+      statusSummaries.some((s) => s.includes("time=day(~11400/24000)")),
+      `expected initial day summary, got: ${statusSummaries.join(" | ")}`
+    );
+
+    // Advance Minecraft clock while standing completely idle (no Mineflayer events emitted).
+    bot.time = { timeOfDay: 13_200, isDay: false, age: 1_900 };
+    await waitFor(
+      () => statusSummaries.some((s) => s.includes("time=night(~13200/24000)")),
+      "idle status refresh emitting updated night time"
+    );
+
+    const countBeforeShutdown = statusSummaries.length;
+    unsubscribe();
+    await lease.gameAdapterPort.shutdown?.();
+    await leaseManager.close();
+    lease = null;
+    leaseManager = null;
+
+    // Confirm disabled mode (0) does not schedule periodic idle refresh.
+    const disabledTransport = createActionTransport({ dimension: "overworld" });
+    const disabledModule = createMinecraftAdapterModule({
+      createBot: disabledTransport.createBot,
+      spatialCheckpointIntervalMs: 0,
+      idleStatusRefreshIntervalMs: 0,
+    });
+    const disabledHost = (await disabledModule.createHost(
+      await moduleHostInput(directory, disabledTransport)
+    )) as MinecraftAdapterHost;
+    leaseManager = createLeaseManager(disabledHost);
+    lease = leaseManager.acquire({ portId: "port-disabled", scopeId: "scope-disabled" });
+    const disabledInit = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => disabledTransport.bots.length === 1, "disabled idle refresh bot");
+    const disabledBot = disabledTransport.bots[0]! as typeof disabledTransport.bots[number] & {
+      time?: { timeOfDay: number; isDay: boolean; age: number };
+    };
+    disabledBot.time = { timeOfDay: 11_400, isDay: true, age: 100 };
+    disabledBot.emit("spawn");
+    await disabledInit;
+    const disabledSummaries: string[] = [];
+    const unsubDisabled = disabledHost.subscribeObservations?.((batch) => {
+      for (const obs of batch.observations) {
+        if (
+          obs.kind === "assertion" &&
+          obs.property.name === "self.status_summary" &&
+          obs.value.type === "string"
+        ) {
+          disabledSummaries.push(obs.value.value);
+        }
+      }
+    });
+    assert.ok(unsubDisabled);
+    disabledBot.time = { timeOfDay: 13_200, isDay: false, age: 1_900 };
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(
+      disabledSummaries.some((s) => s.includes("time=night(~13200/24000)")),
+      false,
+      "idleStatusRefreshIntervalMs=0 must not publish periodic idle refreshes"
+    );
+    assert.ok(countBeforeShutdown >= 2);
+    unsubDisabled();
+  } finally {
+    await lease?.gameAdapterPort.shutdown?.();
+    await leaseManager?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

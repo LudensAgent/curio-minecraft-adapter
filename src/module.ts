@@ -435,6 +435,13 @@ export interface MinecraftAdapterModuleOptions {
    * pass `0` to disable periodic checkpoints.
    */
   readonly spatialCheckpointIntervalMs?: number;
+  /**
+   * Periodic idle status snapshot interval in milliseconds so daylight/time
+   * and weather facts in `self.status_summary` stay fresh when the bot stands
+   * idle with no action or movement events. Defaults to 15_000 ms; pass `0`
+   * to disable periodic idle status refreshes.
+   */
+  readonly idleStatusRefreshIntervalMs?: number;
   /** Optional SQLite snapshot capacity overrides for the spatial backend. */
   readonly spatialSnapshotLimits?: SnapshotLimits;
   /** Optional spatial memory factory seam for tests; production uses createMinecraftSpatialMemory. */
@@ -877,6 +884,7 @@ const HURT_IMMEDIATE_SNAPSHOT_MIN_INTERVAL_MS = 100;
 const LIGHT_CONTAINER_REFRESH_MS = 2_000;
 
 const DEFAULT_SPATIAL_CHECKPOINT_INTERVAL_MS = 30_000;
+const DEFAULT_IDLE_STATUS_REFRESH_INTERVAL_MS = 15_000;
 
 const DEFAULT_MC_1_20_1_DAMAGE_TYPES: readonly string[] = Object.freeze([
   "arrow", "bad_respawn_point", "cactus", "cramming", "dragon_breath", "drown",
@@ -1080,10 +1088,13 @@ class Host implements MinecraftAdapterHost {
   private readonly soundOptions: ResolvedSoundOptions | undefined;
   private readonly spatialAnchors: Map<string, SpatialFeet>;
   private readonly spatialCheckpointIntervalMs: number;
+  private readonly idleStatusRefreshIntervalMs: number;
   private spatialFeet: SpatialFeet | null = null;
   private spatialKeys: string[] = [];
   private lastSpatialCorridorCell: string | null = null;
   private spatialCheckpointTimer: ReturnType<typeof setInterval> | null = null;
+  private idleStatusRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  private lastSnapshotPublishedAt = 0;
   private spatialCheckpointInFlight: Promise<void> | null = null;
   private readonly syncedSpatialContainerFacts = new Map<string, number>();
   private readonly syncedWorldContainerFacts = new Map<string, number>();
@@ -1196,6 +1207,18 @@ class Host implements MinecraftAdapterHost {
       );
     }
     this.spatialCheckpointIntervalMs = checkpointMs;
+    const idleRefreshMs =
+      options.idleStatusRefreshIntervalMs ?? DEFAULT_IDLE_STATUS_REFRESH_INTERVAL_MS;
+    if (
+      typeof idleRefreshMs !== "number" ||
+      !Number.isFinite(idleRefreshMs) ||
+      idleRefreshMs < 0
+    ) {
+      throw new TypeError(
+        "idleStatusRefreshIntervalMs must be a finite non-negative number"
+      );
+    }
+    this.idleStatusRefreshIntervalMs = idleRefreshMs;
     this.clock = input.clock ?? options.now ?? Date.now;
     this.health = { state: "connecting", since: this.clock() };
     const host = this;
@@ -2299,6 +2322,7 @@ class Host implements MinecraftAdapterHost {
         if (!this.closed) {
           this.visibilityScheduler?.start();
           this.entityScheduler?.start();
+          this.startIdleStatusRefreshTimer();
         }
       } catch (error) {
         this.connected = false;
@@ -2318,6 +2342,7 @@ class Host implements MinecraftAdapterHost {
 
   async reconnect(): Promise<void> {
     this.clearScheduledSnapshot();
+    this.stopIdleStatusRefreshTimer();
     this.stopSpatialCheckpointTimer();
     this.lastSpatialCorridorCell = null;
     this.publishedObservationSignatures.clear();
@@ -2356,6 +2381,7 @@ class Host implements MinecraftAdapterHost {
     if (this.closed) return;
     this.closed = true;
     this.clearScheduledSnapshot();
+    this.stopIdleStatusRefreshTimer();
     this.publishedObservationSignatures.clear();
     this.syncedSpatialContainerFacts.clear();
     this.syncedWorldContainerFacts.clear();
@@ -2605,6 +2631,36 @@ class Host implements MinecraftAdapterHost {
     if (this.spatialCheckpointTimer !== null) {
       clearInterval(this.spatialCheckpointTimer);
       this.spatialCheckpointTimer = null;
+    }
+  }
+
+  private startIdleStatusRefreshTimer(): void {
+    this.stopIdleStatusRefreshTimer();
+    if (this.closed || this.idleStatusRefreshIntervalMs <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (
+        this.closed ||
+        this.health.state !== "ready" ||
+        this.observationListeners.size === 0 ||
+        this.snapshotTimer !== null
+      ) {
+        return;
+      }
+      if (Date.now() - this.lastSnapshotPublishedAt < this.idleStatusRefreshIntervalMs) {
+        return;
+      }
+      this.scheduleSnapshot("full", 0, false);
+    }, this.idleStatusRefreshIntervalMs);
+    timer.unref?.();
+    this.idleStatusRefreshTimer = timer;
+  }
+
+  private stopIdleStatusRefreshTimer(): void {
+    if (this.idleStatusRefreshTimer !== null) {
+      clearInterval(this.idleStatusRefreshTimer);
+      this.idleStatusRefreshTimer = null;
     }
   }
 
@@ -3538,6 +3594,7 @@ class Host implements MinecraftAdapterHost {
     };
     const recordedAt = this.clock();
     const now = Date.now();
+    this.lastSnapshotPublishedAt = now;
     // The subscription baseline also refreshes the ledger for new listeners.
     const refreshContainers = options?.fullBlockScan !== false ||
       now - this.lastContainerRefreshAt >= LIGHT_CONTAINER_REFRESH_MS;
