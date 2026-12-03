@@ -694,7 +694,7 @@ test("nearby.summary still lists closest entities when a full inventory exhausts
   await closing;
 });
 
-test("inventory.summary reports INVENTORY FULL when usable slots 9..44 are full even if slots 0..8 and 45 are empty", async () => {
+test("inventory.summary reports 0 empty slots in 9..44 factually even if slots 0..8 and 45 are empty", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
   await start(adapter, transport);
@@ -721,9 +721,9 @@ test("inventory.summary reports INVENTORY FULL when usable slots 9..44 are full 
   const summaryText = invSummary?.value?.type === "string" ? invSummary.value.value : "";
   assert.match(
     summaryText,
-    /\(0 empty — INVENTORY FULL \(slots 9\.\.44; existing partial stacks up to 64\/16 still absorb matching drops, a new stackable item needs only 1 empty slot for up to 64, and mining\/tunneling works without empty slots when unwanted drops do not need to be picked up\)\)$/
+    /\(0 empty slots in 9\.\.44 \(existing partial stacks up to 64\/16 still absorb matching drops; 1 empty slot holds up to 64 of a new stackable item; mining\/tunneling works at 0 empty when unwanted drops do not need to be picked up\)\)$/
   );
-  assert.doesNotMatch(summaryText, /toss or store/i);
+  assert.doesNotMatch(summaryText, /INVENTORY FULL|toss or store/i);
   assert.deepEqual(map.get("inventory.empty_slots")?.value, {
     type: "number",
     value: 10,

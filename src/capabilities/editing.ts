@@ -3133,6 +3133,34 @@ function naturalRockGatherHint(bareBlock: string): string {
   return "";
 }
 
+const COMMON_MINED_BLOCK_DROPS: Readonly<Record<string, string>> = Object.freeze({
+  stone: "cobblestone",
+  deepslate: "cobbled_deepslate",
+  coal_ore: "coal",
+  deepslate_coal_ore: "coal",
+  iron_ore: "raw_iron",
+  deepslate_iron_ore: "raw_iron",
+  copper_ore: "raw_copper",
+  deepslate_copper_ore: "raw_copper",
+  gold_ore: "raw_gold",
+  deepslate_gold_ore: "raw_gold",
+  lapis_ore: "lapis_lazuli",
+  deepslate_lapis_ore: "lapis_lazuli",
+  redstone_ore: "redstone",
+  deepslate_redstone_ore: "redstone",
+  diamond_ore: "diamond",
+  deepslate_diamond_ore: "diamond",
+  emerald_ore: "emerald",
+  deepslate_emerald_ore: "emerald",
+  nether_quartz_ore: "quartz",
+  nether_gold_ore: "gold_nugget",
+});
+
+function expectedGatherDropItem(block: string): string {
+  const bare = block.replace(/^minecraft:/, "");
+  return COMMON_MINED_BLOCK_DROPS[bare] ?? bare;
+}
+
 const MATURE_CROP_AGE = new Map([
   ["wheat", 7],
   ["carrots", 7],
@@ -3780,8 +3808,8 @@ export async function gather(
       if (lastBlockerReason === "inventory_full" && lastBlockerMessage !== null) {
         inventoryFullNote = lastBlockerMessage;
       } else {
-        const cap = usableInventoryCapacityFor(lastSnap, block);
-        if (cap !== null && cap.emptyUsable === 0) {
+        const cap = usableInventoryCapacityFor(lastSnap, expectedGatherDropItem(block));
+        if (cap !== null && cap.emptyUsable === 0 && !cap.hasPartialStack) {
           inventoryFullNote =
             "note: player inventory (slots 9..44) has 0 empty slots — existing partial stacks up to 64/16 still absorb matching drops, while a new item type needs 1 empty slot";
         }

@@ -260,3 +260,45 @@ test("block.gather uses exact placed-blocks ledger: protects self-placed walls a
     await reopened.close();
   }
 });
+
+test("block.gather checks expected ore drop partial-stack headroom before emitting 0-empty-slots note", async () => {
+  const oreCell = { x: 2, y: 65, z: 0 };
+  const cases = [
+    { label: "partial raw_iron stack absorbs drop at 0 empty", slot10: { name: "raw_iron", count: 1 }, expectNote: false },
+    { label: "full raw_iron stack cannot absorb drop at 0 empty", slot10: { name: "raw_iron", count: 64 }, expectNote: true },
+    { label: "no raw_iron stack needs 1 empty slot", slot10: { name: "cobblestone", count: 64 }, expectNote: true },
+  ] as const;
+
+  for (const { label, slot10, expectNote } of cases) {
+    const slots = Array.from({ length: 36 }, (_, idx) => {
+      const slot = idx + 9;
+      if (slot === 36) return { slot, name: "stone_pickaxe", count: 1 };
+      if (slot === 10) return { slot, ...slot10 };
+      return { slot, name: "cobblestone", count: 64 };
+    });
+    const body = createCapabilityBody({
+      dimension: "overworld",
+      position: { x: 0.5, y: 64, z: 0.5 },
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+      slots,
+      heldSlot: 36,
+    });
+    body.setBlock(oreCell, "iron_ore");
+    const cap = createMinecraftCapabilities({ body, worldGeneration: GENERATION });
+    const res = await cap.gather({
+      block: "iron_ore",
+      count: 1,
+      maxRadius: 4,
+      collectDrops: false,
+      tool: { item: "stone_pickaxe", inventorySlot: 36 },
+      authorization: { edit: true, maxActions: 8 },
+    });
+    assert.equal(res.status, "completed", `${label}: ${res.summary}`);
+    assert.equal(res.minedCount, 1, label);
+    assert.equal(
+      /0 empty slots/.test(res.summary),
+      expectNote,
+      `${label}: unexpected summary "${res.summary}"`
+    );
+  }
+});
