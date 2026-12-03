@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { createMinecraftCapabilities, type MinecraftExcavateRequest, type MinecraftExcavateResult } from "../src/capabilities/index.ts";
 import { block, createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";
 import {
   createCapabilityBody,
@@ -927,7 +927,7 @@ test("tunnel floor placement stops before a third consecutive open-cavern step",
       stop: ["step 5/16", "0 block(s) mined, 2 floor block(s) placed", "drop=5 to netherrack at (3,58,3)", "position=(2.4,64.0,2.5)"],
     },
     {
-      name: "counts include the rock and roofed passage before the cavern", columns: [rock, roofed, cavern, cavern, cavern], steps: 4, floors: [2, 3, 4],
+      name: "counts include the rock and roofed passage before the cavern", columns: [{ ...rock, floorY: 66 }, roofed, cavern, cavern, cavern], steps: 4, floors: [2, 3, 4],
       mines: ["mine:1,65,0", "mine:1,64,0"],
       stop: ["step 5/5", "2 block(s) mined, 3 floor block(s) placed", "drop=5 to netherrack at (5,58,0)", "position=(4.4,64.0,0.5)"],
     },
@@ -1260,6 +1260,36 @@ test("excavate stops immediately with exposed_fluid before advancing when mining
   }
 });
 
+function excavationWithSpatialEvidence(body: CapabilityBody) {
+  const captureSnapshot = body.captureSnapshot;
+  const sampleKey = ({ x, y, z }: { x: number; y: number; z: number }) => `${x},${y},${z}`;
+  const samples = new WeakMap<
+    ReturnType<typeof captureSnapshot>,
+    ReturnType<typeof body.readBlocks>["facts"]
+  >();
+  body.captureSnapshot = (options) => {
+    const snapshot = captureSnapshot(options);
+    if (options?.sampleCells !== undefined) {
+      samples.set(snapshot, body.readBlocks(options.sampleCells).facts);
+    }
+    return snapshot;
+  };
+  const ingested = new Map<string, string | null>();
+  const service = createMinecraftCapabilities({
+    body,
+    worldGeneration: "generation-1",
+    spatial: {
+      async ingestSnapshot(snapshot) {
+        for (const fact of samples.get(snapshot) ?? []) {
+          if (fact.status === "observed") ingested.set(sampleKey(fact.position), fact.block);
+        }
+        return { ok: true };
+      },
+    },
+  });
+  return { service, ingested };
+}
+
 test("excavate centers a descending staircase entrance and ingests observed voxel evidence", async (t) => {
   const center = { x: 0.5, y: 64, z: 0.5 };
   const landing = { x: 0.5, y: 63, z: 1.5 };
@@ -1288,32 +1318,7 @@ test("excavate centers a descending staircase entrance and ingests observed voxe
         },
       });
       const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
-      const captureSnapshot = body.captureSnapshot;
-      const sampleKey = ({ x, y, z }: { x: number; y: number; z: number }) => `${x},${y},${z}`;
-      const samples = new WeakMap<
-        ReturnType<typeof captureSnapshot>,
-        ReturnType<typeof body.readBlocks>["facts"]
-      >();
-      body.captureSnapshot = (options) => {
-        const snapshot = captureSnapshot(options);
-        if (options?.sampleCells !== undefined) {
-          samples.set(snapshot, body.readBlocks(options.sampleCells).facts);
-        }
-        return snapshot;
-      };
-      const ingested = new Map<string, string | null>();
-      const service = createMinecraftCapabilities({
-        body,
-        worldGeneration: "generation-1",
-        spatial: {
-          async ingestSnapshot(snapshot) {
-            for (const fact of samples.get(snapshot) ?? []) {
-              if (fact.status === "observed") ingested.set(sampleKey(fact.position), fact.block);
-            }
-            return { ok: true };
-          },
-        },
-      });
+      const { service, ingested } = excavationWithSpatialEvidence(body);
       body.actions.walkWaypoints = async (request) => {
         const aligning = request.maxDurationMs === 1_500;
         const actionId = aligning ? "align" : "advance";
@@ -1365,174 +1370,189 @@ test("excavate centers a descending staircase entrance and ingests observed voxe
   }
 });
 
-test("excavate supports stairs_down, reports explicit elevation delta, and appends non-blocking undercut fact on same-column 180-degree reversal", async (t) => {
-  const reversalBlocks = (x: number, y: number, z: number) => {
-    if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
-    if (x === 0 && z === 1 && (y === 65 || y === 66 || y === 67)) return "air";
-    if (x === 0 && z === 2 && (y === 66 || y === 67)) return "air";
-    return "stone";
-  };
-  const reversalUndercut = {
-    expectUndercutNote: "note: step 1 mined stair support at (0,64,1), leaving a >=2-block drop from (0,66,2)",
-    expectedUndercutDiagnostics: ["stair_undercut: step 1 mined (0,64,1), >=2-block drop from (0,66,2)"],
-  };
-  const stepTwoUndercutBlocks = (x: number, y: number, z: number) => {
-    if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
-    if (x === 0 && z === -1 && y === 64) return "air";
-    if (x === 0 && z === -2 && (y === 66 || y === 67 || y === 68)) return "air";
-    if (x === 0 && z === -3 && (y === 67 || y === 68 || y === 69)) return "air";
-    return "stone";
-  };
-  const stepTwoSupport = { x: 0, y: 65, z: -2 };
-  for (const tc of [
+test("excavate preserves existing stair supports and reports elevation on clear routes", async (t) => {
+  const southStair = (x: number, y: number, z: number) =>
+    x === 0 && z >= 0 && z <= 3 && y >= 64 + z && y <= 66 + z ? "air" : "stone";
+  const northStair = (x: number, y: number, z: number) => southStair(x, y, -z);
+  const stairAtStepTwo = (x: number, y: number, z: number) =>
+    x === 0 && z === -1 ? (y === 64 ? "air" : "stone") : northStair(x, y, z);
+  const firstStep = {
+    expectedStop: "stair_undercut",
+    expectedStatus: "blocked",
+    expectedSteps: 0,
+    expectedResidual: 1,
+    expectedCells: [],
+    expectedCalls: [],
+  } as const;
+  const reversal = {
+    ...firstStep,
+    mode: "stairs_down", direction: "S", blocks: southStair,
+    intactSupport: { x: 0, y: 64, z: 1 },
+    expectedSnippet: "Mining stair support at (0,64,1) would leave a >=2-block drop from the upper stair cell at (0,66,2)",
+  } as const;
+  const tunnelAtFirstStep = {
+    ...firstStep,
+    mode: "tunnel", direction: "N", blocks: northStair,
+    intactSupport: { x: 0, y: 64, z: -1 },
+    expectedSnippet: "Mining stair support at (0,64,-1) would leave a >=2-block drop from the upper stair cell at (0,66,-2)",
+  } as const;
+  const secondStep = {
+    mode: "tunnel", direction: "N", length: 2, blocks: stairAtStepTwo,
+    intactSupport: { x: 0, y: 65, z: -2 },
+    expectedStop: "stair_undercut",
+    expectedStatus: "partial",
+    expectedSteps: 1,
+    expectedResidual: 1,
+    expectedCells: [{ x: 0, y: 65, z: -1 }],
+    expectedCalls: ["mine:0,65,-1", "walk:0.5,64,-0.5"],
+    expectedSnippet: "Mining stair support at (0,65,-2) would leave a >=2-block drop from the upper stair cell at (0,67,-3)",
+    expectedSpatial: ["0,65,-1", "air"],
+  } as const;
+  const cases: Array<Pick<MinecraftExcavateRequest, "mode" | "direction" | "floorBlock"> & {
+    name: string;
+    blocks: NonNullable<CapabilityBodyOptions["blockAt"]>;
+    mine?: CapabilityBodyOptions["mine"];
+    length?: number;
+    maxActions?: number;
+    startX?: number;
+    expectedSnippet: string;
+    expectedStatus?: MinecraftExcavateResult["status"];
+    expectedStop?: string;
+    expectedSteps?: number;
+    expectedResidual?: number;
+    expectedCells?: MinecraftExcavateResult["cells"];
+    intactSupport?: MinecraftExcavateResult["cells"][number];
+    expectedCalls?: readonly string[];
+    expectedSpatial?: readonly [string, string];
+  }> = [
     {
-      name: "stairs_down descends 1 Y/step without undercut note on normal hillside",
-      mode: "stairs_down" as const,
-      direction: "S" as const,
-      blocks: (_x: number, y: number, _z: number) => (y <= 63 ? "stone" : "air"),
+      name: "stairs_down descends one block on a normal hillside",
+      mode: "stairs_down", direction: "S",
+      blocks: (_x, y) => y <= 63 ? "stone" : "air",
       expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
     },
     {
-      name: "stairs_up ascends 1 Y/step with explicit ascending profile",
-      mode: "stairs_up" as const,
-      direction: "N" as const,
-      blocks: (_x: number, y: number, z: number) =>
-        z <= -1 && y <= 66 ? "stone" : y <= 63 ? "stone" : "air",
+      name: "stairs_up ascends one block",
+      mode: "stairs_up", direction: "N",
+      blocks: (_x, y, z) => (z <= -1 && y <= 66) || y <= 63 ? "stone" : "air",
       expectedSnippet: "ascending (+1 Y/step, y 64 -> 65)",
     },
+    { name: "stairs_down preserves the first tread on a same-column reversal", ...reversal },
+    { name: "the legacy stairs mode preserves the same return tread", ...reversal, mode: "stairs" },
+    { name: "stairs_down stops before a later step would exhaust the budget", ...reversal, length: 3, maxActions: 3, expectedResidual: 3 },
     {
-      name: "same-column 180-degree stairs_down reversal completes and notes cut upper stair support",
-      mode: "stairs_down" as const,
-      direction: "S" as const,
-      blocks: reversalBlocks,
-      expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
-      ...reversalUndercut,
-      length: 1,
+      name: "stairs_down stops before a later step would lack support", ...reversal, length: 3, expectedResidual: 3,
+      blocks: (x, y, z) =>
+        x === 0 && z === 2 && (y === 61 || y === 63) ? "air" : southStair(x, y, z),
     },
+    { name: "a one-step tunnel sees the upper stair beyond its requested length", ...tunnelAtFirstStep },
+    { name: "a longer tunnel stops at the first tread", ...tunnelAtFirstStep, length: 3, expectedResidual: 3 },
     {
-      name: "stairs_down retains the step-1 undercut after running out of actions in step 2",
-      mode: "stairs_down" as const,
-      direction: "S" as const,
-      blocks: reversalBlocks,
-      expectedSnippet: "action budget after 1/3 stairs_down step(s)",
-      ...reversalUndercut,
-      expectedStop: "action_budget",
-      length: 3,
-      maxActions: 3,
-      expectedCells: [{ x: 0, y: 64, z: 1 }, { x: 0, y: 63, z: 1 }, { x: 0, y: 64, z: 2 }],
-    },
-    {
-      name: "stairs_down retains the step-1 undercut when step 2 lacks floor support",
-      mode: "stairs_down" as const,
-      direction: "S" as const,
-      blocks: (x: number, y: number, z: number) =>
-        x === 0 && z === 2 && (y === 61 || y === 63) ? "air" : reversalBlocks(x, y, z),
-      expectedSnippet: "has no observed solid support at (0,61,2)",
-      ...reversalUndercut,
-      expectedStop: "support_missing",
-      length: 3,
-      expectedCells: [{ x: 0, y: 64, z: 1 }, { x: 0, y: 63, z: 1 }],
-    },
-    {
-      name: "tunnel into bottom of ascending staircase (length 1) notes 2-block stair undercut",
-      mode: "tunnel" as const,
-      direction: "N" as const,
-      blocks: (x: number, y: number, z: number) => {
-        if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
-        if (x === 0 && z === -1 && (y === 65 || y === 66 || y === 67)) return "air";
-        if (x === 0 && z === -2 && (y === 66 || y === 67 || y === 68)) return "air";
-        return "stone";
+      name: "a rock ledge rising onto a cavern roof also forms a return step",
+      ...firstStep, mode: "tunnel", direction: "E", length: 5, expectedResidual: 5,
+      blocks: (x, y, z) => {
+        if (x === 1 && z === 0) return y <= 65 ? "stone" : "air";
+        if (x === 2 && z === 0) return y <= 58 || y === 66 ? "stone" : "air";
+        return y <= 63 ? "stone" : "air";
       },
-      expectedSnippet: "tunnel step(s) N",
-      expectUndercutNote: "note: step 1 mined stair support at (0,64,-1), leaving a >=2-block drop from (0,66,-2)",
-      expectedUndercutDiagnostics: ["stair_undercut: step 1 mined (0,64,-1), >=2-block drop from (0,66,-2)"],
-      length: 1,
+      intactSupport: { x: 1, y: 65, z: 0 },
+      expectedSnippet: "Mining stair support at (1,65,0) would leave a >=2-block drop from the upper stair cell at (2,67,0)",
+    },
+    { name: "a tunnel reaches the second-step support after one safe dig", ...secondStep },
+    {
+      name: "a tunnel reports partial after placing only the first floor", ...secondStep,
+      blocks: (x, y, z) =>
+        x === 0 && z === -1 && y >= 63 && y <= 65 ? "air" : stairAtStepTwo(x, y, z),
+      floorBlock: { item: "cobblestone", inventorySlot: 37 },
+      expectedCells: [],
+      expectedCalls: ["place:0,63,-1", "walk:0.5,64,-0.5"],
+      expectedSpatial: ["0,63,-1", "cobblestone"],
     },
     {
-      name: "tunnel into bottom of ascending staircase (length 2) notes deeper step-2 stair undercut",
-      mode: "tunnel" as const,
-      direction: "N" as const,
-      blocks: (x: number, y: number, z: number) => {
-        if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return "air";
-        if (x === 0 && z === -1 && (y === 65 || y === 66 || y === 67)) return "air";
-        if (x === 0 && z === -2 && (y === 66 || y === 67 || y === 68)) return "air";
-        if (x === 0 && z === -3 && (y === 67 || y === 68 || y === 69)) return "air";
-        return "stone";
-      },
-      expectedSnippet: "tunnel step(s) N",
-      expectUndercutNote: "note: step 2 mined stair support at (0,65,-2), leaving a >=2-block drop from (0,67,-3)",
-      expectedUndercutDiagnostics: [
-        "stair_undercut: step 1 mined (0,64,-1), >=2-block drop from (0,66,-2)",
-        "stair_undercut: step 2 mined (0,65,-2), >=2-block drop from (0,67,-3)",
-      ],
-      length: 2,
+      name: "walking through a clear first step leaves the second-step stop blocked", ...secondStep,
+      blocks: (x, y, z) =>
+        x === 0 && z === -1 && y === 65 ? "air" : stairAtStepTwo(x, y, z),
+      expectedStatus: "blocked", expectedCells: [], expectedCalls: ["walk:0.5,64,-0.5"],
     },
     {
-      name: "tunnel spends its budget before breaking the step-2 stair support",
-      mode: "tunnel" as const,
-      direction: "N" as const,
-      blocks: stepTwoUndercutBlocks,
+      name: "a spent budget stops a tunnel before the next support dig", ...secondStep,
+      maxActions: 1, expectedStop: "action_budget",
       expectedSnippet: "action budget after 1/2 tunnel step(s)",
-      expectedStop: "action_budget",
-      length: 2,
-      maxActions: 1,
-      expectedCells: [{ x: 0, y: 65, z: -1 }],
-      intactSupport: stepTwoSupport,
     },
     {
-      name: "tunnel receives an incomplete mining receipt for the step-2 stair support",
-      mode: "tunnel" as const,
-      direction: "N" as const,
-      blocks: stepTwoUndercutBlocks,
-      mine: ({ z }: { z: number }) => z === -2 ? "partial" as const : "completed" as const,
-      expectedSnippet: "excavate stopped at step 2",
-      expectedStop: "partial",
-      length: 2,
-      expectedCells: [{ x: 0, y: 65, z: -1 }],
-      intactSupport: stepTwoSupport,
+      name: "an incomplete earlier dig stops the tunnel before the protected step", ...secondStep,
+      mine: () => "partial", expectedStop: "partial", expectedSteps: 0, expectedResidual: 2,
+      expectedSnippet: "excavate stopped at step 1",
+      expectedCells: [], expectedCalls: ["mine:0,65,-1"], expectedSpatial: undefined,
     },
     {
-      name: "normal solid-ceiling tunnel emits no stair undercut warning",
-      mode: "tunnel" as const,
-      direction: "N" as const,
-      blocks: (x: number, y: number, z: number) =>
+      name: "a normal solid-ceiling tunnel completes", mode: "tunnel", direction: "N",
+      blocks: (x, y, z) =>
         x === 0 && z === 0 && (y === 64 || y === 65) ? "air" : "stone",
-      expectedSnippet: "tunnel step(s) N",
-      length: 2,
+      expectedSnippet: "tunnel step(s) N", length: 2,
     },
-  ]) {
+    {
+      name: "a caller-selected 90-degree turn leaves the return stair intact",
+      mode: "stairs_down", direction: "E", blocks: southStair,
+      intactSupport: reversal.intactSupport, expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
+      expectedCalls: ["mine:1,65,0", "mine:1,64,0", "mine:1,63,0", "walk:1.5,63,0.5"],
+    },
+    {
+      name: "a caller-selected lateral offset leaves the return stair intact",
+      mode: "stairs_down", direction: "S", startX: 1.5,
+      blocks: (x, y, z) =>
+        x === 1 && z === 0 && y >= 64 && y <= 66 ? "air" : southStair(x, y, z),
+      intactSupport: reversal.intactSupport, expectedSnippet: "descending (-1 Y/step, y 64 -> 63)",
+      expectedCalls: ["mine:1,65,1", "mine:1,64,1", "mine:1,63,1", "walk:1.5,63,1.5"],
+    },
+  ];
+  for (const tc of cases) {
     await t.test(tc.name, async () => {
       const body = createCapabilityBody({
-        position: { x: 0.5, y: 64, z: 0.5 },
+        position: { x: tc.startX ?? 0.5, y: 64, z: 0.5 },
         heldItem: { name: "iron_pickaxe", count: 1 },
-        slots: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+        slots: [{ name: "iron_pickaxe", count: 1, slot: 36 }, { name: "cobblestone", count: 1, slot: 37 }],
         blockAt: tc.blocks,
-        ...(tc.mine === undefined ? {} : { mine: tc.mine }),
+        mine: tc.mine,
       });
-      const res = await capabilities(body).excavate({
-        direction: tc.direction,
-        mode: tc.mode,
-        length: tc.length ?? 1,
+      const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+      body.actions.walkWaypoints = async ({ waypoints }) => {
+        for (const point of waypoints) {
+          body.calls.push(`walk:${point.x},${point.y},${point.z}`);
+          body.setPosition(point);
+        }
+        return { ...movementReceipt, actionType: "walk_waypoints" };
+      };
+      const { service, ingested } = excavationWithSpatialEvidence(body);
+      const length = tc.length ?? 1;
+      const res = await service.excavate({
+        direction: tc.direction, mode: tc.mode, length,
         authorization: { edit: true, maxActions: tc.maxActions ?? 12 },
-        tool: { item: "iron_pickaxe", inventorySlot: 36 },
+        tool: { item: "iron_pickaxe", inventorySlot: 36 }, floorBlock: tc.floorBlock,
       });
-      assert.equal(res.status, tc.expectedStop ? "partial" : "completed", res.summary);
+      assert.equal(res.status, tc.expectedStatus ?? "completed", res.summary);
       assert.equal(res.stopReason, tc.expectedStop ?? null, res.summary);
       assert.equal(res.mode, tc.mode);
+      assert.equal(res.stepsCompleted, tc.expectedSteps ?? length, res.summary);
+      assert.equal(res.residual, tc.expectedResidual ?? 0, res.summary);
       assert.ok(res.summary.includes(tc.expectedSnippet), res.summary);
+      if (tc.expectedCalls !== undefined) assert.deepEqual(body.calls.slice(1), tc.expectedCalls);
       if (tc.expectedCells !== undefined) assert.deepEqual(res.cells, tc.expectedCells);
-      if (tc.intactSupport !== undefined) {
-        assert.equal(body.readBlocks([tc.intactSupport]).facts[0]?.block, "stone");
+      if (tc.intactSupport !== undefined) assert.equal(body.readBlocks([tc.intactSupport]).facts[0]?.block, "stone");
+      if (tc.expectedSpatial !== undefined) {
+        const [key, blockName] = tc.expectedSpatial;
+        assert.equal(ingested.get(key), blockName, `spatial evidence at ${key}`);
       }
-      if (tc.expectUndercutNote === undefined) {
-        assert.doesNotMatch(res.summary, /mined stair support/, res.summary);
+      const undercuts = res.diagnostics.filter((entry) => entry.startsWith("stair_undercut:"));
+      if (tc.expectedStop === "stair_undercut") {
+        assert.equal(undercuts.length, 1);
+        assert.ok(undercuts[0]!.includes(tc.expectedSnippet), undercuts[0]);
+        assert.match(res.summary, /90° turn/);
+        assert.match(res.summary, /1-block lateral offset/);
+        assert.match(res.summary, /block\.mine/);
       } else {
-        assert.equal(res.summary.split(tc.expectUndercutNote).length, 2, res.summary);
+        assert.deepEqual(undercuts, []);
       }
-      assert.deepEqual(
-        res.diagnostics.filter((entry) => entry.startsWith("stair_undercut:")),
-        tc.expectedUndercutDiagnostics ?? []
-      );
     });
   }
 });

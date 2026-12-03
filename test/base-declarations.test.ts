@@ -109,7 +109,6 @@ test("committed Base declarations parse and match the manifest summary", async (
     54
   );
   const upgradedTo101 = new Set([
-    "block.excavate",
     "item.equip",
     "item.toss",
     "move.travel_to",
@@ -123,7 +122,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     "vehicle.mount",
     "build.apply_batch",
   ]);
-  const upgradedTo102 = new Set(["block.mine", "move.explore_toward", "item.use", "interact"]);
+  const upgradedTo102 = new Set(["block.mine", "block.excavate", "move.explore_toward", "item.use", "interact"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
@@ -261,6 +260,15 @@ test("mining skills explain tool omission and bare hands in the capability previ
       assert.ok(preview.includes('{item:"empty"}'), preview);
     });
   }
+});
+
+test("block.excavate describes cardinal axis signs and the return stair support", async () => {
+  const { definition: { description } } = await readJson<Pick<ParsedMinecraftBaseDeclaration, "definition">>(
+    "assets/skills/base/excavate.skill.json"
+  );
+  assert.ok(description.includes("N(-z)/E(+x)/S(+z)/W(-x)"), description);
+  assert.match(description, /same-column stairs_down or tunnel.*stairs_up.*upper stair support/i);
+  assert.match(description, /90° turn or (?:a )?1-block lateral offset preserves the return stair/i);
 });
 
 test("Base skill discovery returns block activation and boat skills", async (t) => {

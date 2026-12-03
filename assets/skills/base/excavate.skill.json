@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "block.excavate",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Excavate up to 32 steps using tool (or held item; {item:\"empty\"} for bare hand): mode=\"tunnel\" (level 2-high), \"stairs_down\" (-1 Y/step, 3-high), or \"stairs_up\" (+1 Y/step, 3-high; cardinal N/E/S/W). Same-column 180-deg stairs_down turn cuts upper floor; floorBlock bridges air/water. Non-matching swords cost 2 durability/block.",
+    "description": "Excavate with tool or held item ({item:\"empty\"} for bare hand). N(-z)/E(+x)/S(+z)/W(-x). Up to 32 steps of level tunnel (2 high) or cardinal stairs_down/stairs_up (-1/+1 Y per step, 3 high). Same-column stairs_down or tunnel toward existing stairs_up stops before cutting the upper stair support. A 90° turn or 1-block lateral offset preserves the return stair. floorBlock bridges air/water. Non-matching swords cost 2 durability/block.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.excavate.input",
       "version": "1"

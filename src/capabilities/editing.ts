@@ -437,13 +437,6 @@ export async function excavate(
   const matchesStopBlock = (block: string): boolean =>
     stopOnExact.has(block) || stopOnPatterns.some((pattern) => matchesWildcardPattern(block, pattern));
 
-  interface PendingStairUndercut {
-    readonly step: number;
-    readonly supportCell: MinecraftBlockPosition;
-    readonly upperDropCell: MinecraftBlockPosition;
-  }
-
-  let confirmedUndercutNote = "";
   let stepsCleared = 0;
   let activeTool = request.tool;
   let displacedTool: (Record<string, unknown> & { name: string }) | undefined;
@@ -507,9 +500,6 @@ export async function excavate(
         .map((entry) => formatExposedBlock(entry, refFeet))
         .join(", ");
       fullSummary = `${summary}; exposed=[${shown}]`;
-    }
-    if (confirmedUndercutNote.length > 0 && !fullSummary.includes(confirmedUndercutNote)) {
-      fullSummary += confirmedUndercutNote;
     }
     const resultBase = capabilityResultBase(context, {
       status,
@@ -803,7 +793,10 @@ export async function excavate(
       }
       const footFact = columnFacts[request.mode === "stairs_up" ? columnFacts.length - 2 : columnFacts.length - 1]!;
       lastBlock = footFact.block;
-      let pendingUndercut: PendingStairUndercut | null = null;
+      let pendingUndercut: {
+        readonly supportCell: MinecraftBlockPosition;
+        readonly upperDropCell: MinecraftBlockPosition;
+      } | null = null;
       if (
         step === 1 &&
         isStairsDown &&
@@ -829,8 +822,7 @@ export async function excavate(
           isPassableBlock(upperFacts[2]!)
         ) {
           pendingUndercut = {
-            step,
-            supportCell: { ...cell, y: cell.y + 1 },
+            supportCell: columnCells[1]!,
             upperDropCell: { ...upperStepFloor, y: upperStepFloor.y + 1 },
           };
         }
@@ -857,8 +849,7 @@ export async function excavate(
             isPassableBlock(stairFacts[3]!)
           ) {
             pendingUndercut = {
-              step,
-              supportCell: { ...cell, y: cell.y + 1 },
+              supportCell: columnCells[0]!,
               upperDropCell: { ...upperFloor, y: upperFloor.y + 1 },
             };
           }
@@ -880,7 +871,6 @@ export async function excavate(
             isPassableBlock(stairFacts[2]!)
           ) {
             pendingUndercut = {
-              step,
               supportCell: cell,
               upperDropCell: { ...upperFloor, y: upperFloor.y + 1 },
             };
@@ -1308,6 +1298,18 @@ export async function excavate(
             };
           }
         }
+        if (pendingUndercut !== null && sameCell(target.position, pendingUndercut.supportCell)) {
+          const geometry = `Mining stair support at (${cellKey(target.position)}) would leave a >=2-block drop from the upper stair cell at (${cellKey(pendingUndercut.upperDropCell)}).`;
+          diagnostics.push(`stair_undercut: step ${step}. ${geometry}`);
+          await flushSpatial();
+          return finish(
+            cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked",
+            "stair_undercut",
+            `Excavation stopped at step ${step}/${length}. ${geometry} A 90° turn or a 1-block lateral offset preserves the return stair. Use block.mine if you intend to remove that single support block.`,
+            { startCell, planned: length, lastBlock },
+            deps.body.captureSnapshot()
+          );
+        }
         const receipt = await deps.body.actions.mineCell({
           position: target.position,
           ...(target.fact.block === null ? {} : { expectedBlock: target.fact.block }),
@@ -1375,19 +1377,6 @@ export async function excavate(
         // Queue each confirmed edit before a later dig, support check, or advance can stop the step.
         if (deps.spatial !== undefined) {
           spatialCells.push(target.position);
-        }
-        if (
-          pendingUndercut !== null &&
-          target.position.x === pendingUndercut.supportCell.x &&
-          target.position.y === pendingUndercut.supportCell.y &&
-          target.position.z === pendingUndercut.supportCell.z
-        ) {
-          const { step: undercutStep, supportCell, upperDropCell } = pendingUndercut;
-          const supportLabel = `(${supportCell.x},${supportCell.y},${supportCell.z})`;
-          const upperDropLabel = `(${upperDropCell.x},${upperDropCell.y},${upperDropCell.z})`;
-          confirmedUndercutNote = `; note: step ${undercutStep} mined stair support at ${supportLabel}, leaving a >=2-block drop from ${upperDropLabel}`;
-          diagnostics.push(`stair_undercut: step ${undercutStep} mined ${supportLabel}, >=2-block drop from ${upperDropLabel}`);
-          pendingUndercut = null;
         }
         if (
           !revealedLowerCell &&
