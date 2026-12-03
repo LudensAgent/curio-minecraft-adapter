@@ -770,6 +770,114 @@ test("inventory.summary lists all occupied player slots across armor, main+hotba
   await closing;
 });
 
+test("self.status_summary and inventory.carried_edible_items report food nutrition totals and separate adverse foods", async () => {
+  const foodsByName = {
+    cooked_beef: { foodPoints: 8, saturation: 12.8 },
+    bread: { foodPoints: 5, saturation: 6 },
+    melon_slice: { foodPoints: 2, saturation: 1.2 },
+    baked_potato: { foodPoints: 5, saturation: 6 },
+    apple: { foodPoints: 4, saturation: 2.4 },
+    carrot: { foodPoints: 3, saturation: 3.6 },
+    plain_ration: { foodPoints: 3 },
+    mystery_food: {},
+    rotten_flesh: { foodPoints: 4, saturation: 0.8 },
+    spider_eye: { foodPoints: 2, saturation: 3.2 },
+    poisonous_potato: { foodPoints: 2, saturation: 1.2 },
+    pufferfish: { foodPoints: 1, saturation: 0.2 },
+  };
+  const cases = [
+    {
+      label: "mixed safe foods ranked by effective quality + duplicate slots + off-hand + risky separated",
+      slots: [
+        [9, { name: "melon_slice", count: 2 }],
+        [13, { name: "melon_slice", count: 3 }],
+        [10, { name: "bread", count: 3 }],
+        [45, { name: "cooked_beef", count: 4 }],
+        [11, { name: "rotten_flesh", count: 6 }],
+        [12, { name: "cobblestone", count: 64 }],
+      ] as const,
+      expectedStatus: "carried_food=57 foodPts/75.2 sat [cooked_beef x4 (+8/+12.8), bread x3 (+5/+6), melon_slice x5 (+2/+1.2)] (risky: rotten_flesh x6 [hunger, +4/+0.8])",
+      expectedEdibleCount: 5,
+    },
+    {
+      label: "only adverse foods keeps safe total at 0 and bounds >3 risky foods",
+      slots: [
+        [9, { name: "spider_eye", count: 2 }],
+        [10, { name: "rotten_flesh", count: 3 }],
+        [11, { name: "poisonous_potato", count: 1 }],
+        [12, { name: "pufferfish", count: 1 }],
+      ] as const,
+      expectedStatus: "carried_food=0 foodPts/0 sat (risky: rotten_flesh x3 [hunger, +4/+0.8], spider_eye x2 [poison, +2/+3.2], poisonous_potato x1 [poison, +2/+1.2], +1 more)",
+      expectedEdibleCount: 4,
+    },
+    {
+      label: "more than 5 safe foods truncates display list while summing all nutrition and handles partial metadata",
+      slots: [
+        [9, { name: "cooked_beef", count: 1 }],
+        [10, { name: "bread", count: 1 }],
+        [11, { name: "baked_potato", count: 1 }],
+        [12, { name: "apple", count: 1 }],
+        [13, { name: "carrot", count: 1 }],
+        [14, { name: "plain_ration", count: 2 }],
+        [15, { name: "mystery_food", count: 1 }],
+      ] as const,
+      expectedStatus: "carried_food=31 foodPts/30.8 sat [cooked_beef x1 (+8/+12.8), baked_potato x1 (+5/+6), bread x1 (+5/+6), carrot x1 (+3/+3.6), apple x1 (+4/+2.4), +2 more]",
+      expectedEdibleCount: 7,
+    },
+    {
+      label: "no carried food reports 0 foodPts/0 sat",
+      slots: [[9, { name: "cobblestone", count: 16 }]] as const,
+      expectedStatus: "carried_food=0 foodPts/0 sat",
+      expectedEdibleCount: 0,
+    },
+  ] as const;
+
+  for (const c of cases) {
+    const transport = createTransport();
+    const adapter = createAdapter(transport, { now: () => NOW });
+    await start(adapter, transport);
+    const slots: unknown[] = Array.from({ length: 46 }, () => null);
+    for (const [idx, item] of c.slots) slots[idx] = { ...item, slot: idx };
+    Object.assign(transport.bots[0], {
+      health: 18,
+      food: 16,
+      foodSaturation: 0,
+      entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62, onGround: true },
+      inventory: { slots },
+      registry: { foodsByName },
+    });
+    const map = byKey(adapter.captureSnapshot({ includeNotableBlocks: false, includePlayerStatus: true }));
+    const status = map.get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", c.label);
+    assert.ok(status.value.includes(c.expectedStatus), `${c.label}: ${status.value}`);
+    const edible = map.get("inventory.carried_edible_items")?.value;
+    assert.ok(edible?.type === "json" && Array.isArray(edible.value), c.label);
+    assert.equal(edible.value.length, c.expectedEdibleCount, c.label);
+    if (c.label.startsWith("mixed")) {
+      const beef = edible.value.find((e: { name?: string }) => e.name === "cooked_beef");
+      assert.deepEqual(beef, {
+        slot: 45,
+        name: "cooked_beef",
+        count: 4,
+        foodPoints: 8,
+        saturation: 12.8,
+        totalFoodPoints: 32,
+        totalSaturation: 51.2,
+      });
+      const flesh = edible.value.find((e: { name?: string }) => e.name === "rotten_flesh");
+      assert.equal(flesh?.adverseEffect, "hunger");
+      const metrics = adapter.readResourceMetrics();
+      assert.equal(metrics.hunger?.perUnit.cooked_beef, 8);
+      assert.equal(metrics.saturation?.perUnit.cooked_beef, 12.8);
+      assert.equal(metrics.hunger?.perUnit.rotten_flesh, undefined);
+      assert.ok(metrics.hunger?.excludedItems?.includes("rotten_flesh"));
+    }
+    const closing = adapter.shutdown();
+    transport.bots[0].emit("end", "client");
+    await closing;
+  }
+});
+
 test("oxygenLevel raw Minecraft air ticks (>20..300) normalize cleanly to 0..20 scale", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });

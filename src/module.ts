@@ -3634,46 +3634,49 @@ class Host implements MinecraftAdapterHost {
         this.spatialAnchors.set(key, this.spatialFeet);
       }
     }
-    return {
-      world: { ...this.input.worldIdentity },
-      adapterId: MINECRAFT_ADAPTER_ID,
-      gameId: MINECRAFT_GAME_ID,
-      gameVersion: identity.gameVersion.value,
-      environmentRevision: identity.environmentRevision,
-      // The composition binds its spatial space to this dimension. Report it
-      // only when the connection actually observed one: "unknown" is missing
-      // evidence, not a dimension, and must not be fabricated as a space.
-      ...(identity.dimension === "unknown"
-        ? {}
-        : { dimension: identity.dimension }),
-      // The fencing token is the owner's compound source epoch (it includes
-      // the owner token), matching what the event source advertises.
-      sourceEpoch,
-      // The adapter's spatial store fences reads with the numeric owner epoch
-      // inside the compound event token; composition uses this only for P7.
-      // Without an observed space there is no scope to describe.
-      ...(this.spatial === undefined || identity.dimension === "unknown"
-        ? {}
-        : { spatialSourceEpoch: String(identity.sourceEpoch) }),
-      // P2: name the avatar subject and the observable world-fact properties
-      // for the generic snapshot slots. Composition forwards this declaration;
-      // Core renders only these slots and omits any missing fact.
-      stateSnapshot: {
-        selfSubject: { kind: "object", id: "minecraft:player" },
-        fields: Object.assign(
-          {
-            position: "self.position",
-            dimension: "environment.dimension",
-            health: "self.health",
-            food: "self.food",
-            held: "self.held_item_summary",
-            inventory: "inventory.summary",
-            nearby: "nearby.summary",
-          },
-          { status: "self.status_summary" }
-        ),
+    return Object.assign(
+      {
+        world: { ...this.input.worldIdentity },
+        adapterId: MINECRAFT_ADAPTER_ID,
+        gameId: MINECRAFT_GAME_ID,
+        gameVersion: identity.gameVersion.value,
+        environmentRevision: identity.environmentRevision,
+        // The composition binds its spatial space to this dimension. Report it
+        // only when the connection actually observed one: "unknown" is missing
+        // evidence, not a dimension, and must not be fabricated as a space.
+        ...(identity.dimension === "unknown"
+          ? {}
+          : { dimension: identity.dimension }),
+        // The fencing token is the owner's compound source epoch (it includes
+        // the owner token), matching what the event source advertises.
+        sourceEpoch,
+        // The adapter's spatial store fences reads with the numeric owner epoch
+        // inside the compound event token; composition uses this only for P7.
+        // Without an observed space there is no scope to describe.
+        ...(this.spatial === undefined || identity.dimension === "unknown"
+          ? {}
+          : { spatialSourceEpoch: String(identity.sourceEpoch) }),
+        // P2: name the avatar subject and the observable world-fact properties
+        // for the generic snapshot slots. Composition forwards this declaration;
+        // Core renders only these slots and omits any missing fact.
+        stateSnapshot: {
+          selfSubject: { kind: "object" as const, id: "minecraft:player" },
+          fields: Object.assign(
+            {
+              position: "self.position",
+              dimension: "environment.dimension",
+              health: "self.health",
+              food: "self.food",
+              held: "self.held_item_summary",
+              inventory: "inventory.summary",
+              nearby: "nearby.summary",
+            },
+            { status: "self.status_summary" }
+          ),
+        },
       },
-    };
+      { resourceMetrics: this.owner.readResourceMetrics() }
+    );
   }
 
   readHealth(): AdapterHealth {

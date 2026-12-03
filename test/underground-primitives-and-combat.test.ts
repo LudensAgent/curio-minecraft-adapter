@@ -237,7 +237,14 @@ test("player.status reads live attributes, food and durable equipment through a 
   assert.equal(output.saturation, 3);
   assert.equal(output.oxygen, 15);
   assert.equal(output.emptyInventorySlots, 34);
-  assert.deepEqual(output.carriedEdibleItems, [{ slot: 9, name: "bread", count: 3 }]);
+  assert.deepEqual(output.carriedEdibleItems, [{ slot: 9, name: "bread", count: 3, foodPoints: 5, totalFoodPoints: 15 }]);
+  assert.deepEqual(output.carriedFoodTotals, {
+    foodPoints: 15,
+    saturation: 0,
+    effectiveQuality: 15,
+    itemCount: 3,
+    excludedAdverseCount: 0,
+  });
   assert.deepEqual(output.position, { x: 0.5, y: 64, z: 0.5 });
   assert.equal(output.dimension, "overworld");
   assert.deepEqual(output.mainHand, { state: "equipped", name: "iron_pickaxe", count: 1, durabilityRemaining: 210, maxDurability: 250 });

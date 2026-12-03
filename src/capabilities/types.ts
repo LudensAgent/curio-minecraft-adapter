@@ -15,6 +15,10 @@ import type {
 } from "../actions/types.ts";
 import type { MinecraftContainerFact } from "../inventory/types.ts";
 import type {
+  MinecraftCarriedEdibleItem,
+  MinecraftCarriedFoodTotals,
+} from "../perception/food.ts";
+import type {
   MinecraftFootprintDirection,
   MinecraftFootprintFact,
   MinecraftFootprintSurfaceState,
@@ -1144,7 +1148,8 @@ export interface MinecraftPlayerStatusResult extends MinecraftCapabilityResultBa
   readonly saturation: number | null;
   readonly oxygen: number | null;
   readonly emptyInventorySlots: number | null;
-  readonly carriedEdibleItems: readonly { readonly slot: number; readonly name: string; readonly count: number }[] | null;
+  readonly carriedEdibleItems: readonly MinecraftCarriedEdibleItem[] | null;
+  readonly carriedFoodTotals?: MinecraftCarriedFoodTotals | null;
   readonly mainHand: MinecraftPlayerEquipment;
   readonly offHand: MinecraftPlayerEquipment;
   readonly armor: Readonly<Record<"head" | "torso" | "legs" | "feet", MinecraftPlayerEquipment>>;

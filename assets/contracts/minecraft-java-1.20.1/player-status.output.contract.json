@@ -89,7 +89,51 @@
             "count": {
               "type": "number",
               "integer": true
+            },
+            "foodPoints": {
+              "type": "number"
+            },
+            "saturation": {
+              "type": "number"
+            },
+            "totalFoodPoints": {
+              "type": "number"
+            },
+            "totalSaturation": {
+              "type": "number"
+            },
+            "adverseEffect": {
+              "type": "string"
             }
+          },
+          "optional": [
+            "foodPoints",
+            "saturation",
+            "totalFoodPoints",
+            "totalSaturation",
+            "adverseEffect"
+          ]
+        }
+      },
+      "carriedFoodTotals": {
+        "type": "object",
+        "fields": {
+          "foodPoints": {
+            "type": "number"
+          },
+          "saturation": {
+            "type": "number"
+          },
+          "effectiveQuality": {
+            "type": "number"
+          },
+          "itemCount": {
+            "type": "number",
+            "integer": true
+          },
+          "excludedAdverseCount": {
+            "type": "number",
+            "integer": true
           }
         }
       },
@@ -328,6 +372,7 @@
       "oxygen",
       "emptyInventorySlots",
       "carriedEdibleItems",
+      "carriedFoodTotals",
       "mainHand",
       "offHand",
       "armor",

@@ -8,6 +8,7 @@
  */
 
 import { finiteNumber, isRecord, normalizeYaw } from "../actions/targets.ts";
+import { isCarriedEdibleItem, summarizeCarriedEdibleItems } from "../perception/food.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import type { MinecraftTravelRequest } from "../navigation/types.ts";
 import type {
@@ -701,10 +702,10 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
     };
   };
   const foods = jsonValue(snapshot, "inventory.carried_edible_items", "minecraft.carried_edible_items.v1");
-  const carriedEdibleItems = Array.isArray(foods) && foods.every(
-    (food: unknown): food is { slot: number; name: string; count: number } =>
-      isRecord(food) && typeof food.slot === "number" && typeof food.name === "string" && typeof food.count === "number"
-  ) ? foods : null;
+  const carriedEdibleItems = Array.isArray(foods) && foods.every(isCarriedEdibleItem) ? foods : null;
+  const carriedFoodTotals = carriedEdibleItems !== null
+    ? summarizeCarriedEdibleItems(carriedEdibleItems).totals
+    : null;
   const daylightObs = observationOf(snapshot, "environment.daylight");
   const daylight =
     daylightObs?.status === "observed" && daylightObs.value?.type === "enum"
@@ -741,7 +742,7 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
     online, position: feetOf(snapshot), dimension: online && snapshot.dimension !== "unknown" ? snapshot.dimension : null,
     health: healthOf(snapshot), maxHealth: numberValue(snapshot, "self.max_health"), food: numberValue(snapshot, "self.food"),
     saturation: numberValue(snapshot, "self.food_saturation"), oxygen: numberValue(snapshot, "self.oxygen"),
-    emptyInventorySlots, carriedEdibleItems,
+    emptyInventorySlots, carriedEdibleItems, carriedFoodTotals,
     mainHand: equipment("self.held_item"), offHand: equipment("inventory.slot.45"),
     armor: { head: equipment("inventory.slot.5"), torso: equipment("inventory.slot.6"),
       legs: equipment("inventory.slot.7"), feet: equipment("inventory.slot.8") },

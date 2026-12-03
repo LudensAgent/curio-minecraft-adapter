@@ -25,6 +25,11 @@ import {
   type MinecraftEntityPathBarrier,
 } from "./blocks.ts";
 import { formatLeashHolderTarget } from "./leash.ts";
+import {
+  buildCarriedEdibleEntry,
+  summarizeCarriedEdibleItems,
+  type MinecraftCarriedEdibleItem,
+} from "./food.ts";
 import { isContainerAnchorBlock, STATION_BLOCKS } from "../spatial/semantics.ts";
 
 export interface MinecraftVec3 {
@@ -1100,6 +1105,32 @@ function selfStatusSummaryObservation(
     parts.push(`food=${foodVal}/20${satPart}`);
   }
   const slots = recordOf(bot.inventory)?.slots;
+  const foodsByName = recordOf(recordOf(bot.registry)?.foodsByName);
+  if (Array.isArray(slots) && foodsByName !== null) {
+    const sampleCount = Math.min(slots.length, MAX_INVENTORY_SLOTS);
+    const carriedEdible: MinecraftCarriedEdibleItem[] = [];
+    let unreadableFoodSlot = false;
+    for (let index = 9; index < sampleCount; index += 1) {
+      const rawSlot = slots[index];
+      if (rawSlot === null || rawSlot === undefined) continue;
+      if (!isRecord(rawSlot)) {
+        unreadableFoodSlot = true;
+        break;
+      }
+      const itemName = nonEmptyStringOrNull(rawSlot.name);
+      const itemCount = finiteNumberOrNull(rawSlot.count);
+      if (itemName === null || itemCount === null) {
+        unreadableFoodSlot = true;
+        break;
+      }
+      if (Object.hasOwn(foodsByName, itemName)) {
+        carriedEdible.push(buildCarriedEdibleEntry(index, itemName, itemCount, foodsByName));
+      }
+    }
+    if (!unreadableFoodSlot) {
+      parts.push(summarizeCarriedEdibleItems(carriedEdible).summaryFragment);
+    }
+  }
   const armor: string[] = [];
   let slotDefense = 0;
   let slotToughness = 0;
@@ -2149,7 +2180,7 @@ function inventoryObservations(
   const observations: MinecraftObservation[] = [];
   const summaryParts: string[] = [];
   const emptyUsableSlots: number[] = [];
-  const edibleItems: { slot: number; name: string; count: number }[] = [];
+  const edibleItems: MinecraftCarriedEdibleItem[] = [];
   let empty = 0;
   let emptyUsable = 0;
   let unreadable = 0;
@@ -2209,7 +2240,7 @@ function inventoryObservations(
         ? ` (${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
         : "";
     if (index >= 9 && status?.foods && Object.hasOwn(status.foods, name)) {
-      edibleItems.push({ slot: index, name, count });
+      edibleItems.push(buildCarriedEdibleEntry(index, name, count, status.foods));
     }
     const slotLabel = index === 45 ? `s${index} off-hand` : `s${index}`;
     summaryParts.push(`${name} x${count}${durabilityNote} [${slotLabel}]`);

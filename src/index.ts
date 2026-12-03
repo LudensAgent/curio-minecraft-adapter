@@ -27,6 +27,10 @@ import {
 import type { MinecraftOperationWorld } from "./operations/types.ts";
 
 import {
+  buildMinecraftResourceMetrics,
+  type AdapterResourceMetricCatalog,
+} from "./perception/food.ts";
+import {
   captureMinecraftSnapshot,
   readOwnOxygenLevel,
   type CaptureMinecraftSnapshotInput,
@@ -528,6 +532,8 @@ export interface MinecraftAdapter extends GameAdapterPort {
   shutdown(): Promise<void>;
   /** Adapter-specific environment facts; not an L4 public contract. */
   readEnvironmentIdentity(): MinecraftEnvironmentIdentity;
+  /** Game-agnostic scalar resource metrics (hunger/saturation) merged with live registry data when online. */
+  readResourceMetrics(): AdapterResourceMetricCatalog;
   /**
    * Stable owner event source. Composition should bind it per Session with a
    * normalizer created by `createEventNormalizer` and an environmentBindingId
@@ -2218,6 +2224,19 @@ export function createMinecraftAdapter(
     });
   }
 
+  function readResourceMetrics(): AdapterResourceMetricCatalog {
+    const registry = active?.bot?.registry;
+    const rawFoods =
+      typeof registry === "object" && registry !== null && "foodsByName" in registry
+        ? (registry as { readonly foodsByName?: unknown }).foodsByName
+        : undefined;
+    const foodsByName =
+      typeof rawFoods === "object" && rawFoods !== null && !Array.isArray(rawFoods)
+        ? (rawFoods as Readonly<Record<string, unknown>>)
+        : undefined;
+    return buildMinecraftResourceMetrics(foodsByName);
+  }
+
   function snapshotOnlineState(): MinecraftSnapshotOnlineState {
     if (state === "ready") return "online";
     if (state === "starting" || state === "closing") return "unknown";
@@ -2916,6 +2935,7 @@ export function createMinecraftAdapter(
     initialize,
     shutdown,
     readEnvironmentIdentity,
+    readResourceMetrics,
     captureSnapshot,
     readBlocks,
     findObservedBlocks,
