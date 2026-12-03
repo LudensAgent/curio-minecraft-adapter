@@ -161,7 +161,7 @@ test("footprint ledger persists observed biomes with legacy compatibility and fo
       worldGeneration: "g1",
     });
     const multi = formatVisitedBiomesSummary(reloaded.readAll(16_000), { dimension: "the_nether" });
-    assert.equal(multi, "observed biomes: nether_wastes (3), warped_forest (2 @(128,58,-208))");
+    assert.equal(multi, "observed biomes: nether_wastes (3), warped_forest (2 @(120,56,-200))");
     assert.equal(
       formatVisitedBiomesSummary(reloaded.readAll(16_000), { dimension: "overworld" }),
       "observed biomes: plains (1 visited)"
@@ -177,12 +177,71 @@ test("footprint ledger persists observed biomes with legacy compatibility and fo
         ],
         { dimension: "the_nether", maxBiomes: 3 }
       ),
-      "observed biomes: basalt_deltas (1), soul_sand_valley (1 @(30,60,0)), warped_forest (1 @(20,60,0)), +2 more"
+      "observed biomes: nether_wastes (1), crimson_forest (1 @(10,60,0)), warped_forest (1 @(20,60,0)), +2 more"
     );
     assert.doesNotMatch(multi ?? "", /\b(should|explore|go|try|avoid|target|recommend)\b/i);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("formatVisitedBiomesSummary uses coarse count buckets and earliest coordinates for cache stability", () => {
+  const makeVisits = (biome: string, count: number, startX = 0, startAt = 1_000) =>
+    Array.from({ length: count }, (_, idx) =>
+      footprint(startX + idx * 8, 64, 0, startAt + idx * 1_000, { dimension: "overworld", biome })
+    );
+
+  const cases: ReadonlyArray<{ readonly label: string; readonly count: number; readonly expected: string }> = [
+    { label: "exact single-digit upper bound", count: 9, expected: "observed biomes: savanna (9 visited)" },
+    { label: "10+ lower bound", count: 10, expected: "observed biomes: savanna (10+ visited)" },
+    { label: "10+ upper bound", count: 24, expected: "observed biomes: savanna (10+ visited)" },
+    { label: "25+ lower bound", count: 25, expected: "observed biomes: savanna (25+ visited)" },
+    { label: "50+ lower bound", count: 50, expected: "observed biomes: savanna (50+ visited)" },
+    { label: "100+ lower bound", count: 149, expected: "observed biomes: savanna (100+ visited)" },
+    { label: "100+ mid-bucket stability", count: 183, expected: "observed biomes: savanna (100+ visited)" },
+    { label: "250+ lower bound", count: 250, expected: "observed biomes: savanna (250+ visited)" },
+    { label: "500+ lower bound", count: 500, expected: "observed biomes: savanna (500+ visited)" },
+    { label: "1000+ lower bound", count: 1000, expected: "observed biomes: savanna (1000+ visited)" },
+  ];
+  for (const { label, count, expected } of cases) {
+    assert.equal(
+      formatVisitedBiomesSummary(makeVisits("savanna", count), { dimension: "overworld" }),
+      expected,
+      label
+    );
+  }
+
+  // Incremental exploration inside already-observed dominant and secondary biomes keeps the summary byte-identical.
+  const before = formatVisitedBiomesSummary(
+    [
+      ...makeVisits("savanna", 149, 0, 1_000),
+      ...makeVisits("beach", 19, 200, 200_000),
+    ],
+    { dimension: "overworld" }
+  );
+  const after = formatVisitedBiomesSummary(
+    [
+      ...makeVisits("savanna", 183, 0, 1_000),
+      ...makeVisits("beach", 21, 200, 200_000),
+    ],
+    { dimension: "overworld" }
+  );
+  assert.equal(before, "observed biomes: savanna (100+), beach (10+ @(200,64,0))");
+  assert.equal(after, before);
+
+  // Out-of-order input still selects the earliest retained visit coordinate deterministically.
+  assert.equal(
+    formatVisitedBiomesSummary(
+      [
+        footprint(0, 64, 0, 1_000, { dimension: "overworld", biome: "savanna" }),
+        footprint(20, 64, 0, 2_000, { dimension: "overworld", biome: "savanna" }),
+        footprint(300, 64, 0, 5_000, { dimension: "overworld", biome: "forest" }),
+        footprint(120, 64, -40, 3_000, { dimension: "overworld", biome: "forest" }),
+      ],
+      { dimension: "overworld" }
+    ),
+    "observed biomes: savanna (2), forest (2 @(120,64,-40))"
+  );
 });
 
 test("module spatial_memory summary surfaces coverage gaps and observed biomes from grounded snapshots", async () => {

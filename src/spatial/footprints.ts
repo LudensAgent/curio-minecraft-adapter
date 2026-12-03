@@ -110,6 +110,10 @@ function compareRecentVisits(a: MinecraftFootprintFact, b: MinecraftFootprintFac
   return b.visitedAt - a.visitedAt || compareCoordinates(a, b);
 }
 
+function compareEarliestVisits(a: MinecraftFootprintFact, b: MinecraftFootprintFact): number {
+  return a.visitedAt - b.visitedAt || compareCoordinates(a, b);
+}
+
 const MIN_SHAFT_DEPTH = 16;
 const MIN_CORRIDOR_EXIT_DEPTH = 12;
 const SHAFT_COLLAR_DROP = 8;
@@ -956,6 +960,15 @@ export function formatVisitedCoverageGaps(
   return `less-visited bearings: ${parts.join(", ")}`;
 }
 
+const BIOME_COUNT_TIERS = [1000, 500, 250, 100, 50, 25, 10] as const;
+
+function formatStableBiomeCount(count: number): string {
+  for (const tier of BIOME_COUNT_TIERS) {
+    if (count >= tier) return `${tier}+`;
+  }
+  return String(count);
+}
+
 export function formatVisitedBiomesSummary(
   footprints: readonly MinecraftFootprintFact[],
   options: {
@@ -963,34 +976,37 @@ export function formatVisitedBiomesSummary(
     readonly maxBiomes?: number;
   }
 ): string | null {
-  const counts = new Map<string, { count: number; latest: MinecraftFootprintFact }>();
+  const counts = new Map<string, { count: number; earliest: MinecraftFootprintFact }>();
   for (const entry of footprints) {
     if (entry.dimension !== options.dimension) continue;
     const biome = entry.biome?.trim();
     if (!biome) continue;
     const existing = counts.get(biome);
     if (existing === undefined) {
-      counts.set(biome, { count: 1, latest: entry });
+      counts.set(biome, { count: 1, earliest: entry });
     } else {
       existing.count += 1;
-      if (compareRecentVisits(entry, existing.latest) < 0) {
-        existing.latest = entry;
+      if (compareEarliestVisits(entry, existing.earliest) < 0) {
+        existing.earliest = entry;
       }
     }
   }
   if (counts.size === 0) return null;
+  // Use earliest retained visit and coarse counts (>=10) so incremental movement
+  // inside already-observed biomes does not bust the cached spatial_memory anchor.
   const ranked = [...counts.entries()]
     .map(([biome, info]) => ({ biome, ...info }))
-    .sort((a, b) => b.count - a.count || compareRecentVisits(a.latest, b.latest) || a.biome.localeCompare(b.biome));
+    .sort((a, b) => b.count - a.count || compareEarliestVisits(a.earliest, b.earliest) || a.biome.localeCompare(b.biome));
   if (ranked.length === 1) {
     const only = ranked[0]!;
-    return `observed biomes: ${only.biome} (${only.count} visited)`;
+    return `observed biomes: ${only.biome} (${formatStableBiomeCount(only.count)} visited)`;
   }
   const limit = Math.max(1, options.maxBiomes ?? DEFAULT_MAX_BIOMES);
-  const shown = ranked.slice(0, limit).map(({ biome, count, latest }, index) => {
-    if (index === 0) return `${biome} (${count})`;
-    const { x, y, z } = latest.position;
-    return `${biome} (${count} @(${x},${y},${z}))`;
+  const shown = ranked.slice(0, limit).map(({ biome, count, earliest }, index) => {
+    const label = formatStableBiomeCount(count);
+    if (index === 0) return `${biome} (${label})`;
+    const { x, y, z } = earliest.position;
+    return `${biome} (${label} @(${x},${y},${z}))`;
   });
   const extra = ranked.length - shown.length;
   return `observed biomes: ${shown.join(", ")}${extra > 0 ? `, +${extra} more` : ""}`;
