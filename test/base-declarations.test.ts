@@ -128,7 +128,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
-      asset.declaration.definition.skillId === "projectile.deflect" ? "2.0.0"
+      asset.declaration.definition.skillId === "projectile.deflect" ? "2.0.1"
         : asset.declaration.definition.skillId === "entity.engage" ? "1.0.4"
         : asset.declaration.definition.skillId === "block.gather" ? "1.0.3"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"

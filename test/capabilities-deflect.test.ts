@@ -43,7 +43,92 @@ const flight = (x: number, name = "fireball", id = 7) => ({
   id, name, type: "object", isValid: true, height: 1,
   position: { x, y: 65, z: 0.5 }, velocity: { x: -1, y: 0, z: 0 },
 });
-const airRay = [0, 1, 2, 3, 4].map((x) => block("air", { x, y: 65, z: 0 }));
+const airRay = [0, 1, 2, 3, 4, 5].map((x) => block("air", { x, y: 65, z: 0 }));
+
+test("spawn power carries a fireball into reach before the second position packet", async (t) => {
+  const transport = createActionTransport({ blocks: airRay });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  bot.attackHasNoEffect = true;
+  const fireball = flight(18.5);
+  fireball.position.y = 65.62;
+  fireball.velocity.x = -0.1;
+  bot.entities[7] = fireball;
+  await adapter.actions.deflectGuard!({ state: "hold" });
+  const strikes = () => bot.calls.filter(({ method }) => method === "look" || method === "attack");
+  bot.emit("physicsTick"); // Observe spawn before the first server simulation tick.
+  for (let tick = 1; tick <= 19; tick += 1) {
+    if (tick === 10) fireball.position.x = 14.748;
+    bot.emit("physicsTick");
+    if (tick < 19) assert.equal(strikes().length, 0, `tick ${tick}`);
+  }
+  // The server positions at ticks 19 and 20 are 5.56 and 4.38 blocks from the eye.
+  // The second position packet has yet to arrive when we send the strike.
+  assert.equal(fireball.position.x, 14.748);
+  assert.deepEqual(strikes().map(({ method }) => method), ["look", "attack"]);
+});
+
+test("server displacement replaces spawn power when the directions disagree", async (t) => {
+  const transport = createActionTransport({ blocks: airRay });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  bot.attackHasNoEffect = true;
+  const fireball = flight(8.5);
+  fireball.position.y = 65.62;
+  fireball.velocity.x = 0.1;
+  bot.entities[7] = fireball;
+  await adapter.actions.deflectGuard!({ state: "hold" });
+  const strikes = () => bot.calls.filter(({ method }) => method === "attack").length;
+  bot.emit("physicsTick");
+  bot.emit("physicsTick");
+  fireball.position.x = 6.5;
+  bot.emit("physicsTick");
+  assert.equal(strikes(), 0);
+  bot.emit("physicsTick");
+  assert.equal(strikes(), 1, "the measured trajectory puts the next tick within reach");
+});
+
+test("frozen full-velocity fireballs get three consecutive attempts and six-tick-late confirmation", async (t) => {
+  for (const evidence of ["position", "velocity", "too late"] as const) {
+    await t.test(evidence, async (t) => {
+      const transport = createActionTransport({ blocks: airRay });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.attackHasNoEffect = true;
+      const fireball = flight(12.5);
+      fireball.position.y = 65.62;
+      fireball.velocity.x = -1.5;
+      bot.entities[7] = fireball;
+      await adapter.actions.deflectGuard!({ state: "hold" });
+      const strikes = () => bot.calls.filter(({ method }) => method === "attack").length;
+      bot.emit("physicsTick");
+      for (let tick = 1; tick <= 9; tick += 1) {
+        bot.emit("physicsTick");
+        assert.equal(strikes(), Math.min(3, Math.max(0, tick - 3)), `tick ${tick}`);
+      }
+      assert.equal(fireball.position.x, 12.5);
+      if (evidence === "too late") {
+        for (let tick = 10; tick <= 19; tick += 1) bot.emit("physicsTick");
+      }
+      if (evidence === "position") fireball.position.x = 13.5;
+      else fireball.velocity.x = 1.5;
+      bot.emit("physicsTick");
+      // Even a later trajectory change or removal cannot count a second time.
+      fireball.position.x = 3;
+      fireball.velocity.x = -1.5;
+      bot.emit("physicsTick");
+      delete bot.entities[7];
+      bot.emit("physicsTick");
+      const release = await adapter.actions.deflectGuard!({ state: "release" });
+      const facts = release.observedEffects[0]?.observed as { attempts: number; deflectionsConfirmed: number };
+      assert.equal(facts.attempts, 3);
+      assert.equal(facts.deflectionsConfirmed, evidence === "too late" ? 0 : 1);
+    });
+  }
+});
 
 test("guard aims and strikes on the first clear tick within the selected reach", async (t) => {
   const cases = [
@@ -51,6 +136,7 @@ test("guard aims and strikes on the first clear tick within the selected reach",
     { label: "selected Ghast center", input: { returnTargetEntityId: 8 }, yaw: 0, pitch: Math.atan2(5, 10) },
     { label: "untracked target", input: { returnTargetEntityId: 88 }, yaw: -Math.PI / 2, pitch: 0 },
     { label: "away and custom reach", input: { aimMode: "away", maxInterceptDistance: 2 }, yaw: -Math.PI / 2, pitch: Math.PI / 6 },
+    { label: "extended reach", input: { maxInterceptDistance: 5.5 }, yaw: -Math.PI / 2, pitch: 0 },
     { label: "missing velocity", input: {}, fallback: "missing", yaw: -Math.PI / 2, pitch: 0 },
     { label: "zero velocity", input: {}, fallback: "zero", yaw: -Math.PI / 2, pitch: 0 },
   ] as const;
@@ -67,7 +153,10 @@ test("guard aims and strikes on the first clear tick within the selected reach",
         bot._client.write("use_entity", { target: entity.id, mouse: 1 });
         originalAttack(entity);
       });
-      const fireball = flight(80, "minecraft:fireball");
+      const limit = "maxInterceptDistance" in scenario.input ? scenario.input.maxInterceptDistance : 4.5;
+      const inside = limit + 0.4;
+      const fireball = flight(inside + 2, "minecraft:fireball");
+      fireball.position.y = 65.62;
       if ("fallback" in scenario) {
         if (scenario.fallback === "missing") Reflect.deleteProperty(fireball, "velocity");
         else fireball.velocity.x = 0;
@@ -86,25 +175,20 @@ test("guard aims and strikes on the first clear tick within the selected reach",
       assert.equal(hold.status, "completed", hold.summary);
       const callStart = bot.calls.length;
       const writeStart = bot._client.writes.length;
-      const limit = "maxInterceptDistance" in scenario.input ? scenario.input.maxInterceptDistance : 3.2;
-      const outside = limit + 0.7;
-      const inside = limit === 3.2 ? 3.7 : 2.5;
-      for (const x of [80, 38, outside]) {
+      for (const x of [inside + 2, inside + 1.6]) {
         fireball.position.x = x;
         bot.emit("physicsTick");
       }
       assert.deepEqual(bot.calls.slice(callStart).filter(({ method }) => method !== "blockAt"), []);
       assert.equal(bot._client.writes.length, writeStart);
 
-      // Test the hitbox at its horizontal limit. The feet are below the player's eye.
+      // An incoming fireball within a tick of reach still needs a clear ray.
       const wall = { x: 1, y: 65, z: 0 };
       bot.setBlock(block("stone", wall));
-      fireball.position.x = inside - 0.1;
+      fireball.position.x = inside + 0.65;
       bot.emit("physicsTick");
       assert.equal(bot.calls.some(({ method }) => method === "attack"), false);
       bot.setBlock(block("water", wall, { boundingBox: "empty" }));
-      fireball.position.x = outside;
-      bot.emit("physicsTick");
       fireball.position.x = inside;
       bot.emit("physicsTick");
       const calls = bot.calls.slice(callStart).filter(({ method }) => method !== "blockAt");
@@ -236,11 +320,15 @@ test("guard rejects invalid state and bounds without arming", async (t) => {
     highCount: { maxDeflections: 17 }, fractionalCount: { maxDeflections: 1.5 },
     badHealth: { minHealth: NaN }, negativeHealth: { minHealth: -1 }, highHealth: { minHealth: 20 },
     badDistance: { maxInterceptDistance: Infinity }, shortReach: { maxInterceptDistance: 1.9 },
-    longReach: { maxInterceptDistance: 3.3 },
+    longReach: { maxInterceptDistance: 5.5001 },
   })) {
     const result = await guard({ state: "hold", ...patch } as Parameters<typeof guard>[0]);
     assert.equal(result.stopReason, "invalid_input", label);
     assert.equal(bot.listenerCount("physicsTick"), 0, label);
+  }
+  for (const maxInterceptDistance of [2, 4.5, 5.5]) {
+    assert.equal((await guard({ state: "hold", maxInterceptDistance })).status, "completed");
+    await guard({ state: "release" });
   }
   const controller = new AbortController();
   const pendingHold = guard({ state: "hold", signal: controller.signal });
@@ -250,6 +338,26 @@ test("guard rejects invalid state and bounds without arming", async (t) => {
   Object.defineProperty(bot, "attack", { value: undefined });
   assert.equal((await guard({ state: "hold" })).stopReason, "unsupported");
   assert.equal(adapter.actions.deflecting, false);
+});
+
+test("default reach excludes a fireball that the maximum reach includes", async (t) => {
+  const transport = createActionTransport({ blocks: airRay });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  bot.attackHasNoEffect = true;
+  const fireball = flight(5.7);
+  fireball.position.y = 65.62;
+  fireball.velocity.x = -0.3;
+  bot.entities[7] = fireball;
+  const guard = adapter.actions.deflectGuard!;
+  const strikes = () => bot.calls.filter(({ method }) => method === "attack").length;
+  assert.equal((await guard({ state: "hold" })).status, "completed");
+  bot.emit("physicsTick");
+  assert.equal(strikes(), 0, "the next-tick distance is 4.9 blocks");
+  assert.equal((await guard({ state: "hold", maxInterceptDistance: 5.5 })).status, "completed");
+  bot.emit("physicsTick");
+  assert.equal(strikes(), 1);
 });
 
 test("guard disarms and reports a transport failure", async (t) => {
@@ -344,24 +452,19 @@ test("guard keeps observing across unloaded terrain and the verification window"
   bot.setBlock(block("air", cell));
   bot.emit("physicsTick");
   assert.equal(attacks(), 1);
-  bot.emit("physicsTick");
-  bot.emit("physicsTick");
-  assert.equal(attacks(), 1);
-  bot.emit("physicsTick");
-  assert.equal(attacks(), 2, "a fresh attempt is allowed after three inconclusive ticks");
   fireball.velocity.x = 1;
   bot.emit("physicsTick");
   assert.equal(adapter.actions.deflecting, true);
   fireball.velocity.x = -1;
   bot.emit("physicsTick");
-  assert.equal(attacks(), 2, "a confirmed fireball is not struck again while tracked");
+  assert.equal(attacks(), 1, "a confirmed fireball is not struck again while tracked");
   delete bot.entities[7];
   bot.emit("physicsTick");
   const release = await guard({ state: "release" });
   const facts = release.observedEffects[0]?.observed;
   assert.ok(facts && typeof facts === "object");
   assert.deepEqual({ ...facts, heldDurationMs: 0 }, {
-    deflecting: false, wasDeflecting: true, heldDurationMs: 0, projectilesObserved: 1, attempts: 2,
+    deflecting: false, wasDeflecting: true, heldDurationMs: 0, projectilesObserved: 1, attempts: 1,
     deflectionsConfirmed: 1, releaseReason: "explicit",
   });
 });

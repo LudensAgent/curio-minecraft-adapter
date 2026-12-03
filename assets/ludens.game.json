@@ -1433,10 +1433,10 @@
         {
           "path": "skills/base/deflect-projectile.skill.json",
           "skillId": "projectile.deflect",
-          "version": "2.0.0",
+          "version": "2.0.1",
           "bindingKey": "minecraft-mineflayer/base/deflect_projectile",
           "implementationId": "minecraft.base.deflect_projectile",
-          "implementationVersion": "2.0.0"
+          "implementationVersion": "2.0.1"
         },
         {
           "path": "skills/base/shield-guard.skill.json",
@@ -1615,8 +1615,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/deflect-projectile.input.contract.json",
-        "sha256": "sha256:9c8c2be352ecb2ee9b67114e3ede92c6f76129c26fe0e2ca9ed3d0fe7d718803",
-        "bytes": 1972
+        "sha256": "sha256:14da6a0da9b56fc81f4c823951a80457b029cfbbe206dc49ff36f52095102ce9",
+        "bytes": 1992
       },
       {
         "path": "contracts/minecraft-java-1.20.1/deflect-projectile.output.contract.json",
@@ -2290,8 +2290,8 @@
       },
       {
         "path": "skills/base/deflect-projectile.skill.json",
-        "sha256": "sha256:13ba517a5349b1214633e0cde7a89892917df3d4275b498d48a2dcccbc427863",
-        "bytes": 1385
+        "sha256": "sha256:4ff40852b72b9afbe152a429f3b9782eb89319b71ccabc64fc9bd50c25bc512a",
+        "bytes": 1375
       },
       {
         "path": "skills/base/descend.skill.json",

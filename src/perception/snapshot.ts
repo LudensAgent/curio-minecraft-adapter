@@ -1162,7 +1162,7 @@ function selfStatusSummaryObservation(
   entity: Record<string, unknown> | null,
   position: MinecraftVec3 | null,
   observedAt: number,
-  { selfEntityId, leashHolders }: Pick<CaptureMinecraftSnapshotInput, "selfEntityId" | "leashHolders">,
+  { selfEntityId, leashHolders, deflecting }: Pick<CaptureMinecraftSnapshotInput, "selfEntityId" | "leashHolders" | "deflecting">,
   targetBlock?: MinecraftObservation,
   includeNotableBlocks = true,
   observedNotables?: ObservedNotableBlock[],
@@ -1185,6 +1185,7 @@ function selfStatusSummaryObservation(
     parts.push("dead (auto-respawn disabled; call player.respawn to respawn)");
   }
   if (healthVal !== null) parts.push(`health=${healthVal}/20`);
+  if (deflecting === true) parts.push("deflecting=true");
   if (foodVal !== null) {
     const satPart = satVal !== null ? `, sat=${satVal.toFixed(1)}` : "";
     parts.push(`food=${foodVal}/20${satPart}`);
@@ -3066,7 +3067,7 @@ export function captureMinecraftSnapshot(
       entity,
       position,
       observedAt,
-      { selfEntityId, leashHolders },
+      { selfEntityId, leashHolders, deflecting: input.deflecting },
       targetBlockObs,
       includeNotableBlocks,
       observedNotables,

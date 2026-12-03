@@ -9,6 +9,7 @@
 
 import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
 
+import { DEFLECT_DEFAULT_INTERCEPT_DISTANCE, DEFLECT_MAX_INTERCEPT_DISTANCE } from "../actions/deflect-guard.ts";
 import { validateChatSendMessage } from "../actions/primitives.ts";
 import type {
   MinecraftActionPort,
@@ -1479,11 +1480,11 @@ export function createActionTemplates(
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/deflect_projectile",
       implementationId: "minecraft.base.deflect_projectile",
-      implementationVersion: "2.0.0",
-      operationName: "Arm or release a bounded background Ghast-fireball deflection guard (state: \"hold\" | \"release\", up to 120s). While held, you can keep moving, building, or acting normally; incoming Ghast fireballs from ANY firing distance are struck back the tick they enter melee reach (~3.2 blocks).",
+      implementationVersion: "2.0.1",
+      operationName: `Arm or release a background Ghast-fireball guard for up to 120 seconds. While armed, the guard predicts when an incoming large fireball is about to enter reach (${DEFLECT_DEFAULT_INTERCEPT_DISTANCE} blocks by default) and strikes if the line of sight is clear.`,
       noun: "deflection guard posture",
       preconditions: [
-        "A tracked incoming large fireball must enter the intercept distance with a clear line of sight",
+        "A tracked incoming large fireball must be within intercept distance or be predicted to enter it within a tick, with a clear line of sight",
         "A return target guides aim only while tracked",
       ],
       inputConstraints: {
@@ -1493,7 +1494,7 @@ export function createActionTemplates(
         returnTargetEntityId: "Optional non-negative integer or minecraft:entity:<id> used as the return aim while observed.",
         maxDeflections: "Optional integer 1..16. Release once this many deflections are confirmed. Omit to run without a count limit.",
         minHealth: "Optional number 0..19. Release when observed player health is at or below this floor.",
-        maxInterceptDistance: "Optional number 2..3.2 blocks. Default 3.2.",
+        maxInterceptDistance: `Optional number 2..${DEFLECT_MAX_INTERCEPT_DISTANCE} blocks for large fireballs. Default ${DEFLECT_DEFAULT_INTERCEPT_DISTANCE}.`,
       },
       evidence: [
         "Hold confirms the guard is armed. Release reports held time, unique incoming fireballs, attacks, confirmed deflections, and release reason",
@@ -1502,7 +1503,7 @@ export function createActionTemplates(
       ],
       effects: [
         { effectKey: "self.deflect_guard", description: "Arm or disarm the background guard" },
-        { effectKey: "self.pose", description: "Rotate to aim an incoming large fireball within melee reach" },
+        { effectKey: "self.pose", description: "Rotate to redirect an incoming large fireball within intercept reach" },
         { effectKey: "entity.attack", description: "Strike that large fireball" },
       ],
       read: (inputs): MinecraftDeflectGuardActionRequest => {
@@ -1519,7 +1520,7 @@ export function createActionTemplates(
           maxDeflections: readOptionalInteger(raw.maxDeflections, "inputs.maxDeflections", 1, 16),
           minHealth: raw.minHealth === undefined ? undefined : readFiniteNumber(raw.minHealth, "inputs.minHealth", 0, 19),
           maxInterceptDistance: raw.maxInterceptDistance === undefined ? undefined :
-            readFiniteNumber(raw.maxInterceptDistance, "inputs.maxInterceptDistance", 2, 3.2),
+            readFiniteNumber(raw.maxInterceptDistance, "inputs.maxInterceptDistance", 2, DEFLECT_MAX_INTERCEPT_DISTANCE),
         };
       },
       invoke: (input, request) => {

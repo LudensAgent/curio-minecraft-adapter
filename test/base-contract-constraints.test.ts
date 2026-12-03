@@ -422,6 +422,11 @@ test("projectile.deflect contract bounds and aim modes agree with the Base reade
   assert.equal(template.validateInputs?.(inputs)?.ok, true);
   assert.equal(template.validateInputs?.({ state: "hold", returnTargetEntityId: 42 })?.ok, true);
   assert.equal(template.validateInputs?.({ state: "hold", returnTargetEntityId: "minecraft:entity:-1" })?.ok, false);
+  for (const [reach, accepted] of [[1.9999, false], [2, true], [4.5, true], [5.5, true], [5.5001, false]] as const) {
+    const input = { state: "hold", maxInterceptDistance: reach };
+    assert.equal(contractAccepts(contract, input), accepted, `contract reach ${reach}`);
+    assert.equal(template.validateInputs?.(input)?.ok, accepted, `template reach ${reach}`);
+  }
   for (const probe of probesFor(contract.input, inputs, [])) {
     const mutated = clone(inputs);
     setPath(mutated, probe.path, probe.value);

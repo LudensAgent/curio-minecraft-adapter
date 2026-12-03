@@ -807,21 +807,24 @@ evidence from a hit. Cancellation requests stop later dispatches. The item
 hold primitive releases an active bow draw during cleanup, which can fire an
 arrow, and a crossbow can remain loaded if execution stops before firing.
 
-`projectile.deflect` arms or releases a bounded background Ghast-fireball deflection
+`projectile.deflect` (2.0.1) arms or releases a bounded background Ghast-fireball deflection
 guard. Set `state` to `"hold"` or `"release"`. While held, you can keep moving,
-building, or acting normally. Incoming Ghast fireballs from **any firing
-distance** are struck the tick they enter melee reach (about 3.2 blocks) with a
-clear line of sight.
+building, or acting normally. The guard predicts incoming Ghast fireball
+positions between server updates and strikes when they are within reach or are
+expected to enter reach within a tick, given a clear line of sight.
 
 On hold, `maxDurationMs` is an integer from 1000 to 120000 and defaults to
-60000. `maxInterceptDistance` is 2 to 3.2 blocks and defaults to 3.2.
+60000. `maxInterceptDistance` is 2 to 5.5 blocks and defaults to 4.5.
 `aimMode` defaults to `"return_to_sender"` and aims at the observed
 `returnTargetEntityId` (a non-negative integer or `minecraft:entity:<id>`) when
 provided, or against the incoming trajectory. `"away"` aims upward at 30
 degrees. Set `maxDeflections` (integer 1 to 16) or `minHealth` (0 to 19) to
 release after the confirmed count or at the health floor.
 
-The guard rotates and strikes incoming large fireballs. Release reports the
+While armed, `self.status_summary` includes `deflecting=true`. The guard can
+strike an incoming fireball up to three times on consecutive ticks. It allows
+12 ticks after the last attempt for server confirmation and counts each fireball
+at most once. Release reports the
 held duration, unique incoming fireballs observed, attack attempts, confirmed
 deflections, and the release reason. Cancellation stops future strikes.
 A strike already sent can still take effect.

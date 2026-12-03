@@ -8,8 +8,8 @@
  * the committed contract set, then writes `assets.contracts`,
  * `assets.skills.base` and the integrity entries under `assets/contracts/`
  * and `assets/skills/`.
- * Declaration text (including the projectile.deflect hold/release guard) lives
- * beside the two contracts for each skill. Discovery requires no per-skill list.
+ * The projectile.deflect reach range and documented 4.5-block default live in
+ * its input contract. Discovery requires no per-skill list.
  *
  * The TypeScript parser in `src/base/declaration.ts` is the runtime authority.
  * This script repeats only the structural checks needed to derive the manifest

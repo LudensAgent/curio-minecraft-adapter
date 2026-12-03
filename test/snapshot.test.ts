@@ -4,10 +4,25 @@ import test from "node:test";
 import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
 import { createSpatialHarness, snapshotOf } from "./fixtures/spatial-fixtures.ts";
 import type { MinecraftObservation } from "../src/index.ts";
+import { captureMinecraftSnapshot } from "../src/perception/snapshot.ts";
 
 const NOW = 1_700_000_000_000;
 const SERVER = "127.0.0.1:25565";
 const REVISION = `minecraft-env:1:ready:overworld:${SERVER}`;
+
+test("self.status_summary shows only an armed deflection guard", () => {
+  for (const deflecting of [true, false, undefined]) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: { health: 20 }, capturedAt: NOW, captureId: "deflect-status", snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer", sourceEpoch: 1, environmentRevision: REVISION,
+      worldIdentity: SERVER, onlineState: "online", dimension: "overworld",
+      observedGameVersion: "1.20.1", configuredGameVersion: "1.20.1", selfEntityId: null, deflecting,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string");
+    assert.equal(status.value.includes("deflecting=true"), deflecting === true, String(deflecting));
+  }
+});
 
 function slotItem(name: string, count: number) {
   return { name, count, maxDurability: null, durabilityUsed: null };
