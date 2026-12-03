@@ -137,6 +137,120 @@ test("successive stair treads each auto-step without jumping", async (t) => {
   }
 });
 
+test("multi-stair flights handle spanned 0.5m treads and airborne step-up frames while preserving ceiling and cliff stops", async (t) => {
+  const stairNorth = { facing: "north", half: "bottom", shape: "straight", waterlogged: false };
+  const buildStaircase = (extraBlocks: ReturnType<typeof block>[] = []) => {
+    const map = new Map<string, ReturnType<typeof block>>();
+    for (let z = -270; z <= -265; z += 1) {
+      for (let y = 58; y <= 66; y += 1) {
+        map.set(`${-151},${y},${z}`, block(y <= 59 ? "nether_bricks" : "air", { x: -151, y, z }));
+      }
+    }
+    const setBlock = (b: ReturnType<typeof block>) => map.set(`${b.position.x},${b.position.y},${b.position.z}`, b);
+    setBlock(block("nether_brick_stairs", { x: -151, y: 60, z: -267 }, { props: stairNorth }));
+    setBlock(block("nether_bricks", { x: -151, y: 60, z: -268 }));
+    setBlock(block("nether_brick_stairs", { x: -151, y: 61, z: -268 }, { props: stairNorth }));
+    setBlock(block("nether_bricks", { x: -151, y: 60, z: -269 }));
+    setBlock(block("nether_bricks", { x: -151, y: 61, z: -269 }));
+    setBlock(block("nether_brick_stairs", { x: -151, y: 62, z: -269 }, { props: stairNorth }));
+    setBlock(block("nether_bricks", { x: -151, y: 62, z: -270 }));
+    for (const b of extraBlocks) setBlock(b);
+    return [...map.values()];
+  };
+
+  const stairYAt = (z: number) =>
+    z <= -268.5 ? 63 : z <= -268.0 ? 62.5 : z <= -267.5 ? 62 : z <= -267.0 ? 61.5 : z <= -266.5 ? 61 : z <= -266.0 ? 60.5 : 60;
+
+  const moveCases = [
+    {
+      label: "move_step N climbs consecutive nether_brick_stairs treads (y=60 -> 63) without false blocked stop",
+      extra: [],
+      expectStatus: "completed",
+      expectStop: null,
+    },
+    {
+      label: "negative safety: move_step N stops with blocked when low ceiling blocks stair tread headroom",
+      extra: [block("nether_bricks", { x: -151, y: 63, z: -268 })],
+      expectStatus: "partial",
+      expectStop: "blocked",
+      expectSummary: /ceiling blocked at \(-151,63,-268\)=nether_bricks/,
+    },
+  ] as const;
+
+  for (const tc of moveCases) {
+    await t.test(tc.label, async (t) => {
+      const transport = createActionTransport({
+        position: { x: -150.45, y: 60.5, z: -266.15 },
+        blocks: buildStaircase([...tc.extra]),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.moveSpeed = 0.08;
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, _y, z) => setPosition(x, stairYAt(z), z);
+      const result = await adapter.actions.moveStep({
+        direction: "N",
+        distance: 2.5,
+        allowStepUp: true,
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, tc.expectStatus, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectStop, `${tc.label}: ${result.summary}`);
+      if ("expectSummary" in tc) assert.match(result.summary, tc.expectSummary, tc.label);
+    });
+  }
+
+  const walkCases = [
+    {
+      label: "walk_waypoints airborne step-up frame at y=60.75 over 60.5 stair lower tread completes without stop=edge",
+      extra: [],
+      expectStatus: "completed",
+      expectStop: null,
+    },
+    {
+      label: "negative safety: walk_waypoints airborne step-up frame at y=60.75 still stops with edge before an unauthorized drop to y=59",
+      extra: [
+        block("air", { x: -151, y: 60, z: -267 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: -151, y: 59, z: -267 }, { boundingBox: "empty", diggable: false }),
+        block("nether_bricks", { x: -151, y: 58, z: -267 }),
+      ],
+      expectStatus: "partial",
+      expectStop: "edge",
+    },
+  ] as const;
+
+  for (const tc of walkCases) {
+    await t.test(tc.label, async (t) => {
+      const transport = createActionTransport({
+        position: { x: -150.5, y: 60, z: -265.5 },
+        blocks: buildStaircase([...tc.extra]),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.moveSpeed = 0.08;
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, _y, z) => {
+        const airborneHop = z < -265.62 && z > -265.85;
+        bot.entity.onGround = !airborneHop;
+        setPosition(x, airborneHop ? 60.75 : stairYAt(z), z);
+      };
+      const result = await adapter.actions.walkWaypoints({
+        waypoints: [
+          { x: -150.5, y: 60, z: -265.6 },
+          { x: -150.5, y: 61, z: -266.8 },
+        ],
+        allowStepUp: true,
+        allowStepDown: false,
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, tc.expectStatus, `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectStop, `${tc.label}: ${result.summary}`);
+    });
+  }
+});
+
 test("movement stops when a required terrain cell is unobserved", async (t) => {
   for (const action of ["moveStep", "walkWaypoints"] as const) {
     const cases = [

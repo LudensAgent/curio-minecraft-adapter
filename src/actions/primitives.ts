@@ -1955,7 +1955,10 @@ function stepTerrain(
           z: current.z + (ahead.z - current.z) * inset,
         };
         const raisedCurrent = { ...current, y: contact.y };
-        if (movementObstruction(bot, raisedCurrent, contact) === null) {
+        if (
+          movementObstruction(bot, raisedCurrent, contact) === null &&
+          (!grounded || autoStepCeilingObstruction(bot, current, contact, contact.y) === null)
+        ) {
           return result(null, null, treadRise);
         }
       }
@@ -1988,10 +1991,33 @@ function stepTerrain(
         return result("terrain_unknown", null);
       }
     }
-    const raisedObstruction = movementObstruction(bot, { ...current, y: surface.y }, { ...ahead, y: surface.y });
+    let raisedObstruction = movementObstruction(bot, { ...current, y: surface.y }, { ...ahead, y: surface.y });
+    let autoStepTarget = ahead;
+    if (
+      raisedObstruction?.problem === "blocked" &&
+      (grounded || allowStepUp) &&
+      !gapJump &&
+      rise <= AUTO_STEP_HEIGHT &&
+      obstruction !== null &&
+      raisedObstruction.entry > obstruction.entry + MOVEMENT_EPSILON &&
+      raisedObstruction.top - surface.y <= AUTO_STEP_HEIGHT
+    ) {
+      // On consecutive 0.5m stair treads, the 0.7m lookahead sweeps past the
+      // immediate tread into the next riser; verify clearance onto the immediate tread.
+      const inset = Math.min(1, obstruction.entry + 0.001 / horizontalDistance(current, ahead));
+      const treadContact = {
+        x: current.x + (ahead.x - current.x) * inset,
+        y: surface.y,
+        z: current.z + (ahead.z - current.z) * inset,
+      };
+      if (movementObstruction(bot, { ...current, y: surface.y }, treadContact) === null) {
+        raisedObstruction = null;
+        autoStepTarget = treadContact;
+      }
+    }
     const autoStepCeiling =
       raisedObstruction === null && grounded && !gapJump && rise <= AUTO_STEP_HEIGHT
-        ? autoStepCeilingObstruction(bot, current, ahead, surface.y)
+        ? autoStepCeilingObstruction(bot, current, autoStepTarget, surface.y)
         : null;
     const apexY = current.y + VANILLA_JUMP_RISE;
     const jumpObstruction = raisedObstruction ?? autoStepCeiling ?? (gapJump
@@ -3356,9 +3382,15 @@ export async function executeWalkWaypoints(
         current.y <= (gapJumpApexY ?? plannedFloorY + JUMP_APEX_SETTLE_MARGIN)
           ? plannedFloorY
           : undefined;
-      // Keep checking the authorized descent from its departure height until landing.
-      const departingFloor = onStepDownSegment && !grounded && current.y < segmentStart.y ? segmentStart : undefined;
-      const safetyAllowStepDown = steppingDown || approachingStepDown || departingFloor !== undefined;
+      // Keep checking the authorized descent or stair climb from its departure floor until landing.
+      const stepDownDeparture = onStepDownSegment && !grounded && current.y < segmentStart.y;
+      const stepUpDeparture =
+        safetyAllowStepUp &&
+        !grounded &&
+        current.y > segmentStart.y + FEET_CELL_SURFACE_TOLERANCE &&
+        current.y <= target.y + JUMP_APEX_SETTLE_MARGIN;
+      const departingFloor = stepDownDeparture || stepUpDeparture ? segmentStart : undefined;
+      const safetyAllowStepDown = steppingDown || approachingStepDown || stepDownDeparture;
       const { problem: safety, ux, uz } = walkHeading(
         current,
         target,
