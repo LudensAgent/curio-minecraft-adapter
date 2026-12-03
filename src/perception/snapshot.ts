@@ -1338,6 +1338,17 @@ function selfStatusSummaryObservation(
     };
     const isSolidLike = (name: string | null): boolean =>
       name !== null && !isAirLike(name) && name !== "water" && name !== "lava";
+    const isClimbableStepBlock = (name: string | null): boolean =>
+      name !== null &&
+      isSolidLike(name) &&
+      !isTallBarrierBlock(name) &&
+      name !== "fire" &&
+      name !== "soul_fire" &&
+      name !== "flowing_lava" &&
+      (isOpaqueOcclusionBlock(name) ||
+        name === "glass" ||
+        name.endsWith("_glass") ||
+        name.endsWith("_leaves"));
     const horizDirs: ReadonlyArray<readonly [string, number, number]> = [
       ["N", 0, -1],
       ["E", 1, 0],
@@ -1360,8 +1371,24 @@ function selfStatusSummaryObservation(
         readProperties(x, by, z)?.type === "bottom" &&
         isAirLike(headName) && isAirLike(readName(x, by + 2, z));
       const countsAsWall = isSolidLike(feetName) && !atFloorLevel && !bottomSlabStep;
+      const isStepUp =
+        !atFloorLevel &&
+        isClimbableStepBlock(feetName) &&
+        isAirLike(headName) &&
+        isAirLike(readName(x, by + 2, z));
+      const upperTread = isStepUp ? readName(x + dx, by + 1, z + dz) : null;
+      const isStairUp =
+        isStepUp &&
+        isClimbableStepBlock(upperTread) &&
+        isAirLike(readName(x + dx, by + 2, z + dz)) &&
+        isAirLike(readName(x + dx, by + 3, z + dz));
+      const stepUpKind: "stair_up" | "step_up" | null = isStairUp
+        ? "stair_up"
+        : isStepUp
+          ? "step_up"
+          : null;
       return {
-        label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel, countsAsWall,
+        label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel, countsAsWall, stepUpKind,
       };
     });
     const solidWallCount = neighbors.filter(({ countsAsWall }) => countsAsWall).length;
@@ -1378,9 +1405,12 @@ function selfStatusSummaryObservation(
           `head_block=${readAnnotatedLabel(selfHeadName, bx, by + 1, bz)}`
         );
       }
-      const feetAround = neighbors.flatMap(({ label, x, z, feetName }) =>
-        feetName === null ? [] : [`${label}(${x},${by},${z}):${readAnnotatedLabel(feetName, x, by, z)}`]
-      );
+      const feetAround = neighbors.flatMap(({ label, x, z, feetName, stepUpKind }) => {
+        if (feetName === null) return [];
+        const display = readAnnotatedLabel(feetName, x, by, z);
+        const formatted = stepUpKind !== null ? `${stepUpKind}(${display})` : display;
+        return [`${label}(${x},${by},${z}):${formatted}`];
+      });
       if (feetAround.length > 0) {
         parts.push(`feet_around=[${feetAround.join(", ")}]`);
       }
@@ -1426,15 +1456,10 @@ function selfStatusSummaryObservation(
       }
     } else {
       const adjacent: string[] = [];
-      for (const { label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel } of neighbors) {
+      for (const { label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel, stepUpKind } of neighbors) {
         if (!atFloorLevel && feetName !== null && isSolidLike(feetName)) {
           const display = readAnnotatedLabel(feetName, x, by, z);
-          const stepUpTop = readName(x, by + 2, z);
-          if (!isTallBarrierBlock(feetName) && isAirLike(headName) && isAirLike(stepUpTop)) {
-            adjacent.push(`${label}(${x},${by},${z}):step_up(${display})`);
-          } else {
-            adjacent.push(`${label}(${x},${by},${z}):wall(${display})`);
-          }
+          adjacent.push(`${label}(${x},${by},${z}):${stepUpKind ?? "wall"}(${display})`);
         } else if (atFloorLevel) {
           if (openDoorOrGate && feetName !== null) {
             adjacent.push(`${label}(${x},${by},${z}):open_passage(${readAnnotatedLabel(feetName, x, by, z)})`);

@@ -2223,3 +2223,116 @@ test("notable block scan indexes visible stations, shulker boxes, and discrete r
   const containers = await memory.searchAnchors({ scope, category: "container", query: "shulker_box", limit: 8 }, ctx);
   assert.deepEqual(containers.anchors.map((a) => a.label), ["red_shulker_box"]);
 });
+
+test("self.status_summary distinguishes stair_up and step_up risers from solid walls in feet_around and adjacent", async (t) => {
+  const b = (name: string, x: number, y: number, z: number) => ({
+    name,
+    type: name === "air" ? 0 : 1,
+    position: { x, y, z },
+  });
+  // Confined 1-wide shaft at (0,53,0): solid N/S walls, open E with air below, customizable W column
+  const confinedShaft = (westOverride: (x: number, y: number, z: number) => string | null) =>
+    (x: number, y: number, z: number) => {
+      const custom = westOverride(x, y, z);
+      if (custom !== null) return b(custom, x, y, z);
+      if (x === 0 && z === 0 && y >= 53 && y <= 55) return b("air", x, y, z);
+      if (x === 1 && z === 0 && y >= 51 && y <= 55) return b("air", x, y, z);
+      return b("stone", x, y, z);
+    };
+
+  const cases = [
+    {
+      label: "confined stairs_down E shaft labels rear W riser as stair_up(stone) while keeping N/S walls plain",
+      blockAt: confinedShaft((x, y, z) => {
+        if (z !== 0) return null;
+        if (x === -1 && (y === 54 || y === 55)) return "air";
+        if (x === -2 && (y === 55 || y === 56)) return "air";
+        return null;
+      }),
+      expectIncludes: [
+        "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):stair_up(stone)]",
+      ],
+      expectExcludes: ["W(-1,53,0):step_up(", "W(-1,53,0):stone"],
+    },
+    {
+      label: "confined shaft with single-step ledge (no upper stair tread) labels W as step_up(stone)",
+      blockAt: confinedShaft((x, y, z) => {
+        if (z !== 0) return null;
+        if (x === -1 && (y === 54 || y === 55)) return "air";
+        if (x === -2 && y >= 54 && y <= 56) return "air";
+        return null;
+      }),
+      expectIncludes: [
+        "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):step_up(stone)]",
+      ],
+      expectExcludes: ["stair_up("],
+    },
+    {
+      label: "confined shaft with blocked headroom at y+2 keeps W as plain solid stone wall",
+      blockAt: confinedShaft((x, y, z) => {
+        if (z === 0 && x === -1 && y === 54) return "air";
+        return null;
+      }),
+      expectIncludes: [
+        "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):stone]",
+      ],
+      expectExcludes: ["step_up(", "stair_up("],
+    },
+    {
+      label: "confined shaft with tall barrier (oak_fence) does not label W as step_up or stair_up",
+      blockAt: confinedShaft((x, y, z) => {
+        if (z !== 0) return null;
+        if (x === -1 && y === 53) return "oak_fence";
+        if (x === -1 && (y === 54 || y === 55)) return "air";
+        if (x === -2 && (y === 55 || y === 56)) return "air";
+        return null;
+      }),
+      expectIncludes: [
+        "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):oak_fence]",
+      ],
+      expectExcludes: ["step_up(", "stair_up("],
+    },
+    {
+      label: "open terrain next to a 2-step ascending staircase labels N as stair_up(cobblestone)",
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && z === -1 && y === 53) return b("cobblestone", x, y, z);
+        if (x === 0 && z === -2 && y === 54) return b("cobblestone", x, y, z);
+        return y <= 52 ? b("grass_block", x, y, z) : b("air", x, y, z);
+      },
+      expectIncludes: ["N(0,53,-1):stair_up(cobblestone)"],
+      expectExcludes: ["feet_around=", "N(0,53,-1):step_up("],
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 53, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          eyeHeight: 1.62,
+        },
+        blockAt: (pos: { x: number; y: number; z: number }) =>
+          item.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
+      });
+      const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      for (const expected of item.expectIncludes) {
+        assert.equal(text.includes(expected), true, `expected ${expected} in ${text}`);
+      }
+      for (const excluded of item.expectExcludes) {
+        assert.equal(text.includes(excluded), false, `unexpected ${excluded} in ${text}`);
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});
