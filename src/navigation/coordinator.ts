@@ -1736,8 +1736,10 @@ export function createMinecraftNavigation(
       : undefined;
     const longTravel = intent.kind === "travel" && options?.ignoreTravelDescentLimit !== true &&
       distance3d(feet, target) > 48;
+    const verticalTravel = intent.kind === "travel" && options?.ignoreTravelDescentLimit !== true &&
+      Math.abs(target.y - feet.y) >= 8;
     const perSearchMs = Math.min(
-      options?.ignoreTravelDescentLimit === true ? 600 : longTravel ? 5_000 : 1_500,
+      options?.ignoreTravelDescentLimit === true ? 600 : longTravel ? 5_000 : verticalTravel ? 3_500 : 1_500,
       remaining
     );
     const searchStartedAt = now();
@@ -4405,7 +4407,7 @@ export function createMinecraftNavigation(
           }
           const planned = travelSearchTarget(state, intent, feet);
           const verticalDelta = planned.target.y - feet.y;
-          if (state.shaftWaypoints === null && Math.abs(verticalDelta) >= 20 &&
+          if (state.shaftWaypoints === null && Math.abs(verticalDelta) >= 12 &&
             typeof spatial.resolveShaftWaypoints === "function") {
             state.shaftWaypoints = spatial.resolveShaftWaypoints({
               dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
@@ -4989,8 +4991,10 @@ export function createMinecraftNavigation(
             }
             if (intent.kind === "travel" && intent.arrival.allowFrontier === true &&
                 !state.displacementUnknown && search.status !== "INVALIDATED" &&
-                (failure.status === "NO_PATH" || failure.status === "BUDGET_EXHAUSTED" ||
-                  failure.status === "BLOCKED" || failure.status === "INSUFFICIENT_EVIDENCE")) {
+                (failure.status === "NO_PATH" ||
+                  (failure.status === "BUDGET_EXHAUSTED" && state.segments.length > 0) ||
+                  failure.status === "BLOCKED" ||
+                  failure.status === "INSUFFICIENT_EVIDENCE")) {
               assertDispatchAllowed(state, signal);
               state.lastStopDetail ??= targetBlocker ?? null;
               throw new NavigationStop("arrived", "frontier_arrived");

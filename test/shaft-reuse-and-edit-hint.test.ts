@@ -243,3 +243,121 @@ test("travel_to suppresses long-distance dig-authorization bait while keeping lo
     });
   }
 });
+
+test("multi-level search budget, shaft waypoint threshold (>=12), and allowFrontier zero-segment BUDGET_EXHAUSTED truth", async (t) => {
+  const cases = [
+    {
+      name: "dy=-18 triggers resolveShaftWaypoints (>=12) and uses 3500ms vertical perSearchMs",
+      start: { x: 55.5, y: 57, z: -237.5 },
+      target: { x: 43, y: 39, z: -245 },
+      allowFrontier: true,
+      firstSearchPrefix: false,
+      expectShaftQueried: true,
+      expectMaxSearchMs: 3500,
+      expectStatus: "BUDGET_EXHAUSTED",
+      expectStopReason: "search_budget",
+    },
+    {
+      name: "dy=-18 with allowFrontier=true and >=1 executed segment before BUDGET_EXHAUSTED still completes as frontier_arrived",
+      start: { x: 55.5, y: 57, z: -237.5 },
+      target: { x: 43, y: 39, z: -245 },
+      allowFrontier: true,
+      firstSearchPrefix: true,
+      expectShaftQueried: true,
+      expectMaxSearchMs: 3500,
+      expectStatus: "ARRIVED",
+      expectStopReason: "frontier_arrived",
+    },
+    {
+      name: "flat short travel (dy=0, dist=10) keeps 1500ms perSearchMs and skips resolveShaftWaypoints",
+      start: { x: 0.5, y: 64, z: 0.5 },
+      target: { x: 10, y: 64, z: 0 },
+      allowFrontier: true,
+      firstSearchPrefix: false,
+      expectShaftQueried: false,
+      expectMaxSearchMs: 1500,
+      expectStatus: "BUDGET_EXHAUSTED",
+      expectStopReason: "search_budget",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.name, async (t) => {
+      const harness = await createNavigationHarness();
+      t.after(() => harness.dispose());
+      let shaftQueried = false;
+      let observedSearchMs: number | undefined;
+      let searchCount = 0;
+      const body = createFakeBody({
+        position: { ...row.start },
+        solid: (_x, y) => y < Math.min(row.start.y, row.target.y) || y === row.start.y - 1,
+      });
+      const navigation = createMinecraftNavigation({
+        body,
+        spatial: {
+          ...harness.memory,
+          resolveShaftWaypoints: () => {
+            shaftQueried = true;
+            return [];
+          },
+          async searchRouteCandidate(request) {
+            searchCount += 1;
+            observedSearchMs ??= request.budget?.maxSearchMs;
+            const from = request.body.feet;
+            const base = await harness.memory.searchRouteCandidate(request);
+            if (row.firstSearchPrefix && searchCount === 1) {
+              const stepTo = { x: from.x - 1, y: from.y, z: from.z };
+              return {
+                ...base,
+                status: "BUDGET_EXHAUSTED",
+                budget: "time",
+                reason: "search stopped within its original cancellation or work budget",
+                points: [from],
+                transitions: [],
+                boundaries: [],
+                prefix: {
+                  points: [from, stepTo],
+                  transitions: [{ kind: "walk", from, to: stepTo, cost: 1, hazards: [] }],
+                  endpoint: stepTo,
+                  distanceToTarget: Math.hypot(stepTo.x - row.target.x, stepTo.y - row.target.y, stepTo.z - row.target.z),
+                  atTarget: false,
+                  atStart: false,
+                },
+              };
+            }
+            return {
+              ...base,
+              status: "BUDGET_EXHAUSTED",
+              budget: "time",
+              reason: "search stopped within its original cancellation or work budget",
+              points: [from],
+              transitions: [],
+              boundaries: [],
+              prefix: null,
+            };
+          },
+          async verifyRouteTransition() {
+            return {
+              status: "OPEN" as const,
+              reasons: [],
+              checkedAt: NAVIGATION_NOW + 1,
+              evidenceMode: "current" as const,
+            };
+          },
+        },
+        now: () => NAVIGATION_NOW + 1,
+      });
+
+      const result = await navigation.travelTo({
+        delegationId: row.name,
+        target: { kind: "feet", position: { ...row.target } },
+        arrival: { kind: "near", radius: 2, allowFrontier: row.allowFrontier },
+      });
+
+      assert.equal(shaftQueried, row.expectShaftQueried, result.summary);
+      assert.equal(observedSearchMs, row.expectMaxSearchMs, result.summary);
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+    });
+  }
+});
