@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "fish.once",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Perform one bounded fishing-rod use at the caller-supplied surface cell, if any. It reports a use, not a bite: this adapter has no bite sensor and never fabricates a catch.",
+    "description": "Cast a fishing rod once at the optional water surface cell, wait up to maxWaitMs (default 25000ms) for an observed bite (bobber biting metadata, splash sound, or fishing particles), reel in, and report observed inventory gains without fabricating a catch.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.fish.once.input",
       "version": "1"

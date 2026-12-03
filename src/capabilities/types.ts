@@ -117,7 +117,7 @@ export type MinecraftCapabilityActions = Pick<
   | "floating"
   | "steerVehicle"
 > &
-  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep" | "shieldGuard" | "floatGuard">>;
+  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "pillarStep" | "shieldGuard" | "floatGuard" | "fishCast">>;
 
 export interface MinecraftCapabilityIdentity {
   readonly worldIdentity: string;
@@ -712,7 +712,7 @@ export interface MinecraftHoldItemResult extends MinecraftCapabilityResultBase {
 export interface MinecraftFishOnceRequest {
   /** Exact water surface cell to aim at; optional when the caller already aimed. */
   readonly aim?: MinecraftBlockPosition;
-  /** Maximum cast/hold time (1000-30000, default 10000). */
+  /** Maximum wait time for a bite before reeling in (1000-30000, default 25000). */
   readonly maxWaitMs?: number;
   /** Exact slot; required by B05 unless the rod is already held. */
   readonly inventorySlot?: number;
@@ -721,10 +721,14 @@ export interface MinecraftFishOnceRequest {
 
 export interface MinecraftFishOnceResult extends MinecraftCapabilityResultBase {
   readonly aim: MinecraftBlockPosition | null;
-  /** True when one bounded fishing-rod use completed; this is not a bite. */
+  /** True when one bounded fishing-rod cast completed. */
   readonly usePerformed: boolean;
-  /** Always null: this adapter has no bite sensor and never fabricates a catch. */
-  readonly biteObserved: null;
+  /** True when a bite was observed, false when no bite occurred, null when bite sensing is unsupported. */
+  readonly biteObserved: boolean | null;
+  /** Observed bite signal source when a bite occurred (`entity_metadata`, `sound_splash`, or `particles`). */
+  readonly biteSignal?: string | null;
+  /** Observed positive non-rod inventory gains after reeling in. */
+  readonly caughtItems?: readonly { readonly item: string; readonly count: number }[];
   readonly requestedWaitMs: number | null;
   readonly heldBefore: string | null;
   readonly heldAfter: string | null;

@@ -474,6 +474,9 @@ export async function fishOnce(
     summary: string,
     fields: {
       usePerformed: boolean;
+      biteObserved?: boolean | null;
+      biteSignal?: string | null;
+      caughtItems?: readonly { readonly item: string; readonly count: number }[];
       heldBefore: string | null;
       heldAfter: string | null;
       maxWaitMs: number | null;
@@ -491,7 +494,9 @@ export async function fishOnce(
       }),
       aim: request.aim ?? null,
       usePerformed: fields.usePerformed,
-      biteObserved: null,
+      biteObserved: fields.biteObserved ?? null,
+      ...(fields.biteSignal === undefined ? {} : { biteSignal: fields.biteSignal }),
+      ...(fields.caughtItems === undefined ? {} : { caughtItems: Object.freeze([...fields.caughtItems]) }),
       requestedWaitMs: fields.maxWaitMs,
       heldBefore: fields.heldBefore,
       heldAfter: fields.heldAfter,
@@ -500,7 +505,7 @@ export async function fishOnce(
 
   try {
     if (request.aim !== undefined) assertBlockPosition(request.aim, "aim");
-    const maxWaitMs = boundedInteger(request.maxWaitMs, "maxWaitMs", 1000, 30_000, 10_000);
+    const maxWaitMs = boundedInteger(request.maxWaitMs, "maxWaitMs", 1000, 30_000, 25_000);
     before = deps.body.captureSnapshot();
     const heldBefore = heldItemOf(before).item?.name ?? null;
     const inventory = inventoryCounts(before);
@@ -534,13 +539,17 @@ export async function fishOnce(
             usePerformed: false, heldBefore, heldAfter: heldBefore, maxWaitMs,
           }, before);
         }
+        const targetPoint = {
+          x: request.aim.x + 0.5,
+          y: request.aim.y + 0.85,
+          z: request.aim.z + 0.5,
+        };
+        const horiz = Math.hypot(targetPoint.x - feet.x, targetPoint.z - feet.z);
+        const rawPitch = Math.atan2(targetPoint.y - (feet.y + 1.62), Math.max(0.001, horiz));
+        const pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, rawPitch));
         const look = await deps.body.actions.look({
-          yaw: yawToward(feet, {
-            x: request.aim.x + 0.5,
-            y: request.aim.y + 0.5,
-            z: request.aim.z + 0.5,
-          }),
-          pitch: 0.35,
+          yaw: yawToward(feet, targetPoint),
+          pitch,
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         actions.push(actionRef(look));
@@ -558,9 +567,61 @@ export async function fishOnce(
     }
     const blockedBeforeCast = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
     if (blockedBeforeCast !== null) {
-      return finish(blockedBeforeCast.status, blockedBeforeCast.stopReason, "fishing stopped before the hold dispatch", {
+      return finish(blockedBeforeCast.status, blockedBeforeCast.stopReason, "fishing stopped before the cast dispatch", {
         usePerformed: false, heldBefore, heldAfter: heldBefore, maxWaitMs,
       }, before);
+    }
+    if (deps.body.actions.fishCast !== undefined) {
+      const receipt = await deps.body.actions.fishCast({
+        maxWaitMs,
+        timeoutMs: maxWaitMs + 6_000,
+        ...(request.inventorySlot === undefined ? {} : { inventorySlot: request.inventorySlot }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(receipt));
+      const after = deps.body.captureSnapshot();
+      const heldAfter = heldItemOf(after).item?.name ?? null;
+      const mapped = mapActionReceiptStatus(receipt);
+      const rawFish = receipt.observedEffects.find((e) => e.kind === "fishing.result")?.observed;
+      const fishRecord = isRecord(rawFish) ? rawFish : null;
+      const biteObserved = typeof fishRecord?.biteObserved === "boolean" ? fishRecord.biteObserved : null;
+      const biteSignal = typeof fishRecord?.biteSignal === "string" ? fishRecord.biteSignal : null;
+      const receiptCaught = Array.isArray(fishRecord?.caughtItems)
+        ? fishRecord.caughtItems.flatMap((entry) =>
+            isRecord(entry) && typeof entry.item === "string" && typeof entry.count === "number" && entry.count > 0
+              ? [Object.freeze({ item: entry.item, count: entry.count })]
+              : []
+          )
+        : [];
+      const afterInventory = inventoryCounts(after);
+      let caughtItems = receiptCaught;
+      if (caughtItems.length === 0 && biteObserved === true && afterInventory !== null) {
+        const snapshotCaught: Array<{ readonly item: string; readonly count: number }> = [];
+        for (const [name, afterCount] of afterInventory.entries()) {
+          if (name === "fishing_rod") continue;
+          const delta = afterCount - (inventory.get(name) ?? 0);
+          if (delta > 0) snapshotCaught.push(Object.freeze({ item: name, count: delta }));
+        }
+        caughtItems = snapshotCaught;
+      }
+      const usePerformed =
+        receipt.status === "completed" ||
+        (receipt.status === "partial" && (receipt.stopReason === "no_bite" || receipt.stopReason === "bobber_lost"));
+      return finish(
+        mapped.status,
+        mapped.stopReason,
+        receipt.summary,
+        {
+          usePerformed,
+          biteObserved,
+          biteSignal,
+          caughtItems,
+          heldBefore,
+          heldAfter,
+          maxWaitMs,
+        },
+        after
+      );
     }
     const receipt = await deps.body.actions.useItemHold({
       item: "fishing_rod",
@@ -578,12 +639,13 @@ export async function fishOnce(
         "partial",
         "bite_not_observable",
         "the bounded cast completed, but this adapter has no bite sensor; no catch is claimed",
-        { usePerformed: true, heldBefore, heldAfter, maxWaitMs },
+        { usePerformed: true, biteObserved: null, heldBefore, heldAfter, maxWaitMs },
         after
       );
     }
     return finish(mapped.status, mapped.stopReason, receipt.summary, {
       usePerformed: receipt.status === "completed",
+      biteObserved: null,
       heldBefore,
       heldAfter,
       maxWaitMs,

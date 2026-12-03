@@ -2793,21 +2793,21 @@ export function createCapabilityTemplates(
     capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/fish_once",
       implementationId: "minecraft.base.fish_once",
-      operationName: "Perform one bounded fishing use",
-      noun: "fishing use",
+      operationName: "Cast once, wait for an observed bite, and reel in",
+      noun: "fishing cast",
       seam: "capabilities",
       preconditions: [
-        "the aim cell is optional and caller-supplied",
+        "the aim cell is optional and caller-supplied (must be water when supplied)",
         "a fishing rod is equipped or supplied by slot",
       ],
       inputConstraints: {
         aim: "integer x/y/z",
-        maxWaitMs: "1000–30000 ms",
+        maxWaitMs: "1000–30000 ms (default 25000 ms)",
         inventorySlot: "0–45",
       },
       evidence: [
-        "the B05 receipt for one rod use",
-        "no bite sensor is claimed; biteObserved is always null",
+        "the B05 receipt for one cast, observed MC 1.20.1 bite signal (bobber biting metadata, splash sound, or fishing particles), and reel-in",
+        "observed positive inventory delta after reeling in; no catch is fabricated when none is observed",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readFishInput,

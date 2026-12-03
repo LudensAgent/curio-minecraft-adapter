@@ -29,6 +29,7 @@ export type MinecraftActionType =
   | "interact"
   | "use_item"
   | "use_item_hold"
+  | "fish_cast"
   | "shield_guard"
   | "float_guard"
   | "deflect_guard"
@@ -294,6 +295,13 @@ export interface MinecraftUseItemHoldActionRequest extends MinecraftActionReques
   readonly hand?: MinecraftUseHand;
   /** Continuous-use hold time in milliseconds, 50-30000. */
   readonly durationMs: number;
+}
+
+export interface MinecraftFishCastActionRequest extends MinecraftActionRequestBase {
+  /** Maximum time to wait for an observed bite before reeling in (1000-30000 ms). */
+  readonly maxWaitMs: number;
+  /** Exact inventory slot containing `fishing_rod`, when specified. */
+  readonly inventorySlot?: number;
 }
 
 export interface MinecraftShieldGuardActionRequest extends MinecraftActionRequestBase {
@@ -626,6 +634,8 @@ export interface MinecraftActionPort {
   useItem(request: MinecraftUseItemActionRequest): Promise<MinecraftActionResult>;
   /** One bounded continuous use (shield/bow/fishing cast), never a policy loop. */
   useItemHold(request: MinecraftUseItemHoldActionRequest): Promise<MinecraftActionResult>;
+  /** One bounded fishing cast with bite observation and reel-in, never a loop. */
+  fishCast?(request: MinecraftFishCastActionRequest): Promise<MinecraftActionResult>;
   hitEntity(request: MinecraftHitEntityActionRequest): Promise<MinecraftActionResult>;
   equip(request: MinecraftEquipActionRequest): Promise<MinecraftActionResult>;
   dismount(request: MinecraftDismountActionRequest): Promise<MinecraftActionResult>;

@@ -308,11 +308,11 @@ const BRAKING_TICKS = 4;
 const MAX_BRAKING_BLOCKS = 1.5;
 /** Conservative margin when the body speed is unreadable. */
 const UNREADABLE_SPEED_BRAKING_BLOCKS = 0.75;
-function reject(stopReason: string, message: string): never {
+export function reject(stopReason: string, message: string): never {
   throw new MinecraftActionRejection(stopReason, message);
 }
 
-function assertTimeoutBound(
+export function assertTimeoutBound(
   value: number | undefined,
   max: number,
   name: string
@@ -397,7 +397,7 @@ function blockNameAt(bot: MinecraftActionBotView, position: MinecraftBlockPositi
   return read.status === "observed" ? blockNameOf(read.block) : null;
 }
 
-function readbackEffect(
+export function readbackEffect(
   execution: MinecraftActionExecution,
   kind: string,
   target: string,
@@ -3936,7 +3936,7 @@ function isHotbarSlot(slot: number): boolean {
   return slot >= HOTBAR_START && slot < HOTBAR_END;
 }
 
-function validateInventorySlot(value: number | undefined): number | undefined {
+export function validateInventorySlot(value: number | undefined): number | undefined {
   if (value === undefined) return undefined;
   if (!Number.isInteger(value) || value < 0 || value > 45) {
     reject("invalid_input", "inventorySlot must be an integer between 0 and 45");
@@ -6455,7 +6455,7 @@ async function emptyMainHand(
   );
 }
 
-async function prepareHeldItem(
+export async function prepareHeldItem(
   execution: MinecraftActionExecution,
   itemName: string | null,
   inventorySlot: number | undefined,

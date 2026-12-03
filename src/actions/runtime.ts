@@ -13,6 +13,7 @@ import type { MinecraftActionBotView } from "./bot.ts";
 import { createShieldGuard } from "./shield-guard.ts";
 import { createDeflectGuard } from "./deflect-guard.ts";
 import { createFloatGuard } from "./float-guard.ts";
+import { executeFishCast } from "./fishing.ts";
 import { executeSteerVehicle } from "./vehicle-drive.ts";
 import {
   executeChatSend,
@@ -1068,6 +1069,19 @@ export function createMinecraftActionRuntime(
           request
         ),
         (execution) => executeUseItemHold(execution, request)
+      ),
+    fishCast: (request) =>
+      run(
+        requestFor(
+          "fish_cast",
+          null,
+          {
+            maxWaitMs: request.maxWaitMs,
+            inventorySlot: request.inventorySlot,
+          },
+          request
+        ),
+        (execution) => executeFishCast(execution, request)
       ),
     hitEntity: (request) =>
       run(

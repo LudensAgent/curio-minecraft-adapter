@@ -1217,7 +1217,7 @@
         {
           "path": "skills/base/fish-once.skill.json",
           "skillId": "fish.once",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/fish_once",
           "implementationId": "minecraft.base.fish_once",
           "implementationVersion": "1.0.0"
@@ -2345,8 +2345,8 @@
       },
       {
         "path": "skills/base/fish-once.skill.json",
-        "sha256": "sha256:09ccd0370786eaa446fef0ef1dea5fabe21047d2e56a7eff2104522b837d0802",
-        "bytes": 1057
+        "sha256": "sha256:7bb2aa1e0ae15200a07823d90c1eb8c135a45b4acf6bf94bd9cc17cb4927d829",
+        "bytes": 1140
       },
       {
         "path": "skills/base/furnace.skill.json",
