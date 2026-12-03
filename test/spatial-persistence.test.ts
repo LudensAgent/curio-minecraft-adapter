@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { rm } from "node:fs/promises";
+import fs, { rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
 import test from "node:test";
 
 import Database from "better-sqlite3";
@@ -27,6 +29,64 @@ import {
 } from "./fixtures/spatial-fixtures.ts";
 
 const BASE_TIME = 1_700_000_000_000;
+
+test("placed blocks are published before checkpoint returns and transient rename failures are retried", async (t) => {
+  const { memory, directory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const path = join(directory, "placed-blocks.json");
+  const { rename } = fs;
+  const attempts: string[] = [];
+  let diskFull = false;
+  const pos = { x: 1, y: 64, z: 0 };
+  t.mock.method(fs, "rename", async (from: string, to: string) => {
+    if (to === path) {
+      attempts.push(from);
+      const code = diskFull ? "ENOSPC" : ["EPERM", "EBUSY"][attempts.length - 1];
+      if (code) throw Object.assign(new Error(code), { code });
+      // An observation can supersede this snapshot while its rename is in flight.
+      const observedAt = BASE_TIME + 1;
+      await memory.ingestSnapshot(snapshotOf([blockObservation(pos, "air", { observedAt })], { capturedAt: observedAt }));
+    }
+    await rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  await memory.checkpoint();
+  assert.equal(attempts.length, 0, "a clean checkpoint leaves the sidecar alone");
+  const placed = await memory.ingestActionResult(actionResult({
+    actionType: "place_cell", target: { position: pos },
+    observedEffects: [{
+      kind: "block.identity", target: "1,64,0", observed: { name: "cobblestone" },
+      source: "readback", observedAt: BASE_TIME,
+    }],
+  }));
+  assert.equal(placed.accepted, 1);
+  await memory.checkpoint();
+  assert.equal(attempts.length, 3);
+  assert.equal(new Set(attempts).size, 1);
+  const expectBlocks = async (blocks: Record<string, string>) => {
+    assert.deepEqual(JSON.parse(await fs.readFile(path, "utf8")), {
+      version: 1, worldId: memory.readDiagnostics().backendWorldId, blocks,
+    });
+  };
+  const original = { "overworld:1,64,0": "cobblestone" };
+  await expectBlocks(original);
+  assert.equal(memory.isCellAgentPlaced("overworld", pos), false);
+
+  diskFull = true;
+  await memory.checkpoint();
+  await expectBlocks(original);
+  assert.equal(memory.readDiagnostics().pendingChanges, true, "the periodic timer must retry the failed sidecar");
+  assert.equal((await fs.readdir(directory)).filter((name) => name.endsWith(".tmp")).length, 0);
+  diskFull = false;
+  await memory.close();
+  await expectBlocks({});
+  assert.equal(attempts.length, 4, "close flushes the outstanding snapshot synchronously");
+});
 
 test("SQLite restores self-placed beds, stations and containers across observation sessions", async (t) => {
   const first = await createSpatialHarness({ staleRestoredEvidence: true });
@@ -448,6 +508,31 @@ test("concurrent checkpoint, route search, section preparation, and window reads
     });
   } finally {
     await first.dispose();
+  }
+});
+
+test("default checkpoints split a voxel burst above 8 MiB and retain the rest for the next checkpoint", async (t) => {
+  const { memory, databasePath, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  // Each of nine sections has a 1 MiB palette entry, so two batches suffice.
+  const properties = { note: "x".repeat(1024 * 1024) };
+  const samples = Array.from({ length: 9 }, (_, cx) => ({
+    ...blockObservation({ x: cx * 16, y: 64, z: 0 }, "stone"),
+    value: { type: "json", schemaId: "minecraft.block_state.v1", value: { name: "stone", properties } } as const,
+  }));
+  assert.equal((await memory.ingestSnapshot(snapshotOf(samples))).accepted, 9);
+  const db = new Database(databasePath, { readonly: true });
+  try {
+    const committed = () => db.prepare("SELECT cx FROM spatial_sections ORDER BY cx").pluck().all();
+    await memory.checkpoint();
+    assert.deepEqual(committed(), [0, 1, 2, 3, 4, 5, 6]);
+    assert.equal(memory.readDiagnostics().pendingChanges, true);
+    await memory.checkpoint();
+    assert.deepEqual(committed(), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.equal((await memory.close()).dirty, false);
+  } finally {
+    db.close();
   }
 });
 

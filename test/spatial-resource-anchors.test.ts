@@ -486,6 +486,100 @@ test("overlapping search radii use the nearest pivot and break ties by backing I
     [[[-5, 64, 0], 1]]);
 });
 
+test("patches throttle only timestamp writes and persist membership changes immediately", (t) => {
+  const worldId = "patch-refresh";
+  const dim = "overworld";
+  const facts = new PersistentFactStore({ worldId });
+  const writes = t.mock.method(facts, "upsertResource");
+  const index = new ResourcePatchIndex(worldId);
+  const sample = (x: number, offset: number, rawName = "iron_ore", sessionId = "first") => ({
+    dim, pos: { x, y: 64, z: 0 }, rawName, isResource: rawName === "iron_ore", mayIndexAnchor: true,
+    observedAt: BASE_TIME + offset, source: { source: "vision", sessionId },
+  });
+  const stored = () => facts.resources({ worldId, includeGone: true }).items[0]!;
+
+  index.syncBatch(facts, [sample(0, 0)]);
+  assert.equal(stored().hostData?.offsetsB64, "MEY=");
+  index.seed(facts);
+  index.syncBatch(facts, [sample(0, 14_999)]);
+  assert.equal(index.projectDimension(dim)[0]?.observedAt, BASE_TIME + 14_999);
+  assert.equal(stored().observedAt, BASE_TIME);
+  assert.equal(writes.mock.callCount(), 1);
+
+  index.syncBatch(facts, [sample(0, 15_000)]);
+  assert.equal(stored().observedAt, BASE_TIME + 15_000);
+  index.syncBatch(facts, [sample(1, 15_001)]);
+  assert.equal(stored().hostData?.offsetsB64, "MEZxSg==");
+  index.syncBatch(facts, [sample(1, 15_002, "iron_ore", "second")]);
+  assert.equal(stored().source.sessionId, "second");
+  index.syncBatch(facts, [sample(0, 15_003, "air")]);
+  assert.equal(stored().hostData?.offsetsB64, "cUo=");
+  assert.equal(writes.mock.callCount(), 5);
+  index.syncBatch(facts, [sample(1, 15_004, "air")]);
+  assert.equal(stored().revokedAt, BASE_TIME + 15_004);
+});
+
+test("a due patch refresh reuses packed offsets without visiting the other members", () => {
+  const worldId = "patch-offset-reuse";
+  const facts = new PersistentFactStore({ worldId });
+  const index = new ResourcePatchIndex(worldId);
+  const pivot = {
+    dim: "overworld", pos: { x: 0, y: 64, z: 0 }, rawName: "iron_ore", isResource: true,
+    mayIndexAnchor: true, observedAt: BASE_TIME, source: { source: "vision" },
+  };
+  let memberReads = 0;
+  const neighbor = { get x() { memberReads++; return 1; }, y: 64, z: 0 };
+  index.syncBatch(facts, [pivot, { ...pivot, pos: neighbor }]);
+  memberReads = 0;
+  index.syncBatch(facts, [{ ...pivot, observedAt: BASE_TIME + 15_000 }]);
+  const [record] = facts.resources({ worldId }).items;
+  assert.equal(record?.observedAt, BASE_TIME + 15_000);
+  assert.equal(record?.hostData?.offsetsB64, "MEZxSg==");
+  assert.equal(memberReads, 0);
+});
+
+test("depletion preserves the evidence time of completed batches across throttled refreshes", () => {
+  const worldId = "throttled-depletion";
+  const sample = (x: number, offset: number, rawName: string) => ({
+    dim: "overworld", pos: { x, y: 64, z: 0 }, rawName, isResource: rawName === "iron_ore",
+    mayIndexAnchor: true, observedAt: BASE_TIME + offset, source: { source: "vision" },
+  });
+  for (const [completedRefresh, revokedAt] of [[true, 100], [false, 10]] as const) {
+    const facts = new PersistentFactStore({ worldId });
+    const index = new ResourcePatchIndex(worldId);
+    index.syncBatch(facts, [sample(0, 0, "iron_ore"), sample(1, 0, "iron_ore")]);
+    const refresh = sample(1, 100, "iron_ore");
+    const removals = [sample(1, 101, "air"), sample(0, 10, "air")];
+    if (completedRefresh) index.syncBatch(facts, [refresh]);
+    index.syncBatch(facts, completedRefresh ? removals : [refresh, ...removals]);
+    assert.equal(facts.resources({ includeGone: true }).items[0]?.revokedAt, BASE_TIME + revokedAt);
+    index.seed(facts);
+    index.syncBatch(facts, [sample(0, 99, "iron_ore")]);
+    assert.equal(index.projectDimension("overworld").length, completedRefresh ? 0 : 1);
+  }
+});
+
+test("equal-time provenance conflicts keep the first stored source after a throttled refresh", () => {
+  const worldId = "patch-provenance";
+  const facts = new PersistentFactStore({ worldId });
+  const index = new ResourcePatchIndex(worldId);
+  const initial = {
+    dim: "overworld", pos: { x: 0, y: 64, z: 0 }, rawName: "iron_ore", isResource: true,
+    mayIndexAnchor: true, observedAt: BASE_TIME, source: { source: "vision", sessionId: "first" },
+  };
+  const refresh = { ...initial, observedAt: BASE_TIME + 1 };
+  const other = { ...refresh, source: { source: "agent_action", sessionId: "second" } };
+  index.syncBatch(facts, [initial]);
+  index.syncBatch(facts, [refresh]);
+  index.syncBatch(facts, [other]);
+  assert.equal(index.projectDimension(initial.dim)[0]?.sessionId, "second");
+  const stored = () => facts.resources({ worldId }).items[0]!;
+  assert.equal(stored().observedAt, refresh.observedAt);
+  assert.deepEqual(stored().source, initial.source);
+  index.syncBatch(facts, [{ ...other, observedAt: BASE_TIME + 2 }]);
+  assert.deepEqual(stored().source, other.source);
+});
+
 function denseResourceCells() {
   const pivot = { x: 0, y: 64, z: 0 };
   const candidates = Array.from({ length: 17 }, (_, x) =>

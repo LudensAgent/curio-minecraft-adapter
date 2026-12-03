@@ -229,7 +229,7 @@ export interface MinecraftSnapshotBotView {
   readonly isRaining?: unknown;
   readonly thunderState?: unknown;
   readonly world?: unknown;
-  blockAt?(position: MinecraftBlockPosition): unknown;
+  blockAt?(position: MinecraftBlockPosition, extraInfos?: boolean): unknown;
   blockAtCursor?(maxDistance?: number): unknown;
   entityAtCursor?(maxDistance?: number): unknown;
 }
@@ -762,7 +762,7 @@ export function createSnapshotBlockCache(
       if (cached !== BLOCK_CACHE_UNSET) return cached;
       let raw: unknown = null;
       try {
-        raw = bot.blockAt!(new Vec3(x, y, z));
+        raw = bot.blockAt!(new Vec3(x, y, z), false);
       } catch {
         raw = null;
       }
@@ -775,7 +775,7 @@ export function createSnapshotBlockCache(
     }
     let raw: unknown = null;
     try {
-      raw = bot.blockAt!(new Vec3(x, y, z));
+      raw = bot.blockAt!(new Vec3(x, y, z), false);
     } catch {
       raw = null;
     }
@@ -827,6 +827,28 @@ export function readFluidLevel(block: unknown): number | null {
   const raw = readBlockPropsSafe(block)?.level;
   const level = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
   return finiteNumberOrNull(level) ?? (isRecord(block) ? finiteNumberOrNull(block.metadata) : null);
+}
+
+/** A known opaque neighbor on every face rules out sight, except from inside the target. */
+export function createBlockEnclosureCheck(
+  readName: SnapshotBlockCache["readName"],
+  eye: MinecraftVec3,
+  readProperties?: (x: number, y: number, z: number) => Readonly<Record<string, unknown>> | null
+): (target: MinecraftBlockPosition) => boolean {
+  const eyeX = Math.floor(eye.x);
+  const eyeY = Math.floor(eye.y);
+  const eyeZ = Math.floor(eye.z);
+  const opaque = (x: number, y: number, z: number) => {
+    const name = readName(x, y, z);
+    return name !== null && isOpaqueOcclusionBlock(
+      name, readProperties === undefined ? undefined : () => readProperties(x, y, z)
+    );
+  };
+  return ({ x, y, z }) =>
+    (x !== eyeX || y !== eyeY || z !== eyeZ) &&
+    opaque(x + 1, y, z) && opaque(x - 1, y, z) &&
+    opaque(x, y + 1, z) && opaque(x, y - 1, z) &&
+    opaque(x, y, z + 1) && opaque(x, y, z - 1);
 }
 
 export function isFluidVisuallyObserved(
@@ -1538,6 +1560,7 @@ function selfStatusSummaryObservation(
           isSource: boolean;
         }> = [];
         const MAX_LOS_CHECKS_PER_TYPE = 8;
+        const isEnclosed = createBlockEnclosureCheck(readName, eye, readProperties);
         for (const [bName, candidates] of notableCandidates) {
           candidates.sort((left, right) => left.distSq - right.distSq);
           const isFluid = bName === "water" || bName === "lava";
@@ -1551,6 +1574,7 @@ function selfStatusSummaryObservation(
             const isSource = isFluid &&
               readFluidLevel(readRaw(candidate.x, candidate.y, candidate.z)) === 0;
             if (sawNonSource && !isSource) continue;
+            if (isFluid && isEnclosed(candidate)) continue;
             if (!isVisible(readName, eye, candidate, readProperties)) continue;
             notableNearest.push({ ...candidate, name: bName, isSource });
             if (!isFluid || isSource) break;

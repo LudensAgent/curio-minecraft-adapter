@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { isDeepStrictEqual } from "node:util";
 
 import type { FactGoneEvidence, FactStore, ResourceAnchorFact, Vec3Like } from "curio-minecraft-3d-memory";
 
@@ -8,6 +9,7 @@ const BUCKET_SIZE = 16;
 const MAX_OFFSET = 16;
 const OFFSET_AXIS_RADIX = 33;
 const MAX_PACKED_OFFSET = OFFSET_AXIS_RADIX ** 3 - 1;
+const RESOURCE_REFRESH_INTERVAL_MS = 15_000;
 
 // At most 10,924 Base64 characters, leaving room for the other hostData fields.
 export const MAX_PATCH_MEMBERS = 4096;
@@ -63,6 +65,10 @@ interface PatchEntry {
   readonly radius: ResourceMergeRadius;
   readonly members: Map<string, Vec3Like>;
   readonly legacySiblings: Set<string>;
+  offsetsB64: string;
+  offsetsDirty: boolean;
+  /** Unset until the current membership has reached the FactStore. */
+  lastPersistedAt?: number;
   observedAt: number;
   source: FactGoneEvidence["source"];
 }
@@ -93,7 +99,7 @@ function bucketKey(dim: string, label: string, x: number, y: number, z: number):
   return `${dim}|${label}|${x},${y},${z}`;
 }
 
-type StoredResource = Pick<ResourceAnchorFact, "observedAt" | "source" | "revoked" | "revokedAt">;
+type ResourceEvidence = Pick<ResourceAnchorFact, "observedAt" | "source" | "revoked" | "revokedAt">;
 
 /** Groups confirmed resource cells around durable, fixed FactStore pivots. */
 export class ResourcePatchIndex {
@@ -101,7 +107,7 @@ export class ResourcePatchIndex {
   private readonly buckets = new Map<string, Set<PatchEntry>>();
   private readonly cells = new Map<string, PatchEntry>();
   // An undefined value reserves the id until the first write at the end of the batch.
-  private readonly usedIds = new Map<string, StoredResource | undefined>();
+  private readonly usedIds = new Map<string, ResourceEvidence | undefined>();
   private readonly keyOwners = new Map<string, string>();
 
   private readonly worldId: string;
@@ -149,12 +155,13 @@ export class ResourcePatchIndex {
       } else {
         const entry = this.register(id, dim, label, pivot, radius, { observedAt, source });
         for (const pos of members ?? [pivot]) this.addMember(entry, pos);
+        if (members !== null || radius === 0) entry.lastPersistedAt = observedAt;
       }
     }
   }
 
   syncBatch(facts: FactStore, observations: readonly ResourceCellSyncInput[]): void {
-    const dirty = new Map<string, PatchEntry>();
+    const updates = new Map<string, PatchEntry>();
     const revocations = new Map<string, FactGoneEvidence>();
     for (const obs of observations) {
       const { dim, pos, rawName, observedAt, source } = obs;
@@ -163,11 +170,13 @@ export class ResourcePatchIndex {
       if (existing !== undefined && (!obs.isResource || existing.label !== rawName)) {
         this.cells.delete(key);
         existing.members.delete(key);
+        existing.offsetsDirty = true;
         if (existing.members.size > 0) {
-          dirty.set(existing.backingId, existing);
+          existing.lastPersistedAt = undefined;
+          updates.set(existing.backingId, existing);
         } else {
           this.unregister(existing);
-          dirty.delete(existing.backingId);
+          updates.delete(existing.backingId);
           revocations.set(existing.backingId, { observedAt, source });
           for (const id of existing.legacySiblings) revocations.set(id, { observedAt, source });
         }
@@ -195,22 +204,39 @@ export class ResourcePatchIndex {
       }
       if (!entry.members.has(key)) {
         this.addMember(entry, pos);
-        dirty.set(entry.backingId, entry);
+        updates.set(entry.backingId, entry);
       }
       if (observedAt >= entry.observedAt) {
         entry.observedAt = observedAt;
         entry.source = source;
-        dirty.set(entry.backingId, entry);
+        updates.set(entry.backingId, entry);
       }
     }
 
-    for (const entry of dirty.values()) {
+    for (const entry of updates.values()) {
+      const previous = this.usedIds.get(entry.backingId);
+      const { source, observedAt, lastPersistedAt } = entry;
+      if (
+        lastPersistedAt !== undefined && observedAt - lastPersistedAt < RESOURCE_REFRESH_INTERVAL_MS &&
+        previous !== undefined && source.source === previous.source.source &&
+        source.sessionId === previous.source.sessionId &&
+        (source.observationIds === previous.source.observationIds ||
+          isDeepStrictEqual(source.observationIds, previous.source.observationIds))
+      ) {
+        // Keep the completed batch's evidence time for a subsequent revocation, even between writes.
+        previous.observedAt = Math.max(previous.observedAt, observedAt);
+        continue;
+      }
       try {
+        if (entry.radius > 0 && entry.offsetsDirty) {
+          entry.offsetsB64 = packPatchOffsets(entry.pivot, entry.members.values());
+          entry.offsetsDirty = false;
+        }
         const hostData = entry.radius === 0 ? undefined : {
           patchVersion: 1,
           mergeRadius: entry.radius,
           count: entry.members.size,
-          offsetsB64: packPatchOffsets(entry.pivot, entry.members.values()),
+          offsetsB64: entry.offsetsB64,
         };
         const { outcome, record } = facts.upsertResource({
           id: entry.backingId,
@@ -218,8 +244,9 @@ export class ResourcePatchIndex {
           dim: entry.dim,
           label: entry.label,
           sourceCell: entry.pivot,
-          observedAt: entry.observedAt,
-          source: entry.source,
+          observedAt,
+          // The FactStore keeps the first provenance at a timestamp, including a deferred refresh.
+          source: previous?.observedAt === observedAt ? previous.source : source,
           revoked: false,
           ...(hostData === undefined ? {} : { hostData }),
         });
@@ -227,8 +254,10 @@ export class ResourcePatchIndex {
         if (hostData !== undefined && (outcome === "duplicate" || outcome === "conflict")) {
           facts.updateHostData("resource", entry.backingId, hostData);
         }
+        entry.lastPersistedAt = record.observedAt;
       } catch {
         // Semantic indexing must never break voxel ingestion.
+        entry.lastPersistedAt = undefined;
         continue;
       }
       for (const id of entry.legacySiblings) {
@@ -240,7 +269,7 @@ export class ResourcePatchIndex {
     }
     for (const [id, evidence] of revocations) {
       const stored = this.usedIds.get(id);
-      if (stored === undefined || dirty.has(id)) continue;
+      if (stored === undefined || updates.has(id)) continue;
       try {
         // A final removal can arrive after a newer removal at another member.
         const observedAt = Math.max(stored.observedAt, evidence.observedAt);
@@ -324,7 +353,7 @@ export class ResourcePatchIndex {
   ): PatchEntry {
     const entry: PatchEntry = {
       backingId, dim, label, pivot, radius, observedAt, source,
-      members: new Map(), legacySiblings: new Set(),
+      members: new Map(), legacySiblings: new Set(), offsetsB64: "", offsetsDirty: false,
     };
     let entries = this.entries.get(dim);
     if (entries === undefined) this.entries.set(dim, entries = new Set());
@@ -354,6 +383,8 @@ export class ResourcePatchIndex {
   private addMember(entry: PatchEntry, pos: Vec3Like): void {
     const key = cellKey(entry.dim, pos);
     entry.members.set(key, pos);
+    entry.offsetsDirty = true;
+    entry.lastPersistedAt = undefined;
     this.cells.set(key, entry);
   }
 

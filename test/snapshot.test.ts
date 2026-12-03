@@ -1489,6 +1489,51 @@ test("self.status_summary annotates crop maturity age and farmland moisture in f
   await closing;
 });
 
+test("findObservedBlocks stops checking sight at the nearest visible tie", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  t.after(() => {
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    return closing;
+  });
+  const center = { x: 0, y: 65, z: 0 };
+  for (const eyeZ of [0.5, -45.5]) {
+    let paintingReads = 0;
+    let readFarFace = false;
+    Object.assign(bot, {
+      entity: { position: { x: 0.5, y: 64, z: eyeZ }, eyeHeight: 1.62 },
+      blockAt: ({ x, y, z }: typeof center, extraInfos = true) => {
+        if (extraInfos) paintingReads++;
+        if (x === 0 && y === 65 && z === 17) readFarFace = true;
+        const ore = y === 65 && ((Math.abs(x) === 1 && z === 0) || (x === 0 && z === 16));
+        return block(ore ? "iron_ore" : "air", x, y, z);
+      },
+    });
+    assert.deepEqual(adapter.findObservedBlocks({ block: "iron_ore", center, maxRadius: 16, maxResults: 1 }),
+      [{ x: -1, y: 65, z: 0 }]);
+    assert.equal(readFarFace, false, "the far candidate's outer face is outside the scan sphere");
+    assert.equal(paintingReads, 0);
+  }
+  Object.assign(bot, {
+    entity: { position: { x: 4.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    blockAt: ({ x, y, z }: typeof center) => {
+      const ore = (x === 0 || x === 2) && y === 65 && z === 0;
+      const shell = Math.abs(x) + Math.abs(y - 65) + Math.abs(z) === 1;
+      return block(ore ? "iron_ore" : shell ? "stone" : "air", x, y, z);
+    },
+  });
+  assert.deepEqual(adapter.findObservedBlocks({ block: "iron_ore", center, maxRadius: 3, maxResults: 1 }),
+    [{ x: 2, y: 65, z: 0 }], "the nearer, buried ore does not consume the result limit");
+  Object.assign(bot, {
+    entity: { position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    blockAt: ({ x, y, z }: typeof center) => block("stone", x, y, z),
+  });
+  assert.deepEqual(adapter.findObservedBlocks({ block: "stone", center, maxRadius: 1, maxResults: 2 }), [center]);
+});
+
 test("nearby_blocks reports visible fluid sources even with closer flowing cells", async (t) => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
@@ -1555,6 +1600,43 @@ test("nearby_blocks reports visible fluid sources even with closer flowing cells
         for (const obs of notables) assert.deepEqual(obs.value, { type: "string", value: fluid });
       });
     }
+  }
+});
+
+test("fluid sight uses the slab state at the only exposed face and includes an enclosed eye cell", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  bot.entity = { position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 };
+  t.after(() => {
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    return closing;
+  });
+  for (const [aperture, sourceZ, visible] of [
+    ["bottom", 2, true], ["double", 2, false], ["unloaded", 2, false], ["stone", 0, true],
+  ] as const) {
+    let sourcePaintingReads = 0;
+    Object.assign(bot, {
+      blockAt: ({ x, y, z }: { x: number; y: number; z: number }, extraInfos = true) => {
+        if (x === 0 && y === 65) {
+          if (z === sourceZ) {
+            if (extraInfos) sourcePaintingReads++;
+            return { ...block("water", x, y, z), metadata: 0 };
+          }
+          if (z === 0) return block("air", x, y, z);
+          if (z === 1 && aperture !== "stone") {
+            return aperture === "unloaded" ? null :
+              { ...block("oak_slab", x, y, z), getProperties: () => ({ type: aperture }) };
+          }
+        }
+        return block("stone", x, y, z);
+      },
+    });
+    const snapshot = adapter.captureSnapshot({ includeNotableBlockObservations: true });
+    assert.equal(byKey(snapshot).has(`world.notable_block.0,65,${sourceZ}`), visible, aperture);
+    if (sourceZ === 2) assert.equal(sourcePaintingReads, 0, aperture);
   }
 });
 

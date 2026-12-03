@@ -8,8 +8,10 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   blockToSection,
@@ -135,6 +137,7 @@ export interface MinecraftSpatialMemorySummary {
 import { SPATIAL_FACTS_LIMITS } from "@ludens/cognitive-resources/spatial/contracts";
 
 import type { MinecraftActionResult } from "../actions/types.ts";
+import { createLedgerFileWriter } from "../inventory/ledger.ts";
 import type { MinecraftContainerFact } from "../inventory/types.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import {
@@ -607,7 +610,7 @@ export const DEFAULT_SPATIAL_SNAPSHOT_LIMITS: Required<SnapshotLimits> = Object.
   maxFactBytes: 128 * 1024 * 1024,
 });
 
-const DEFAULT_SPATIAL_VOXEL_BATCH_MAX_BYTES = 64 * 1024 * 1024;
+const DEFAULT_SPATIAL_VOXEL_BATCH_MAX_BYTES = 8 * 1024 * 1024;
 
 function resolveSpatialSnapshotLimits(
   overrides: SnapshotLimits | undefined
@@ -1539,20 +1542,35 @@ export function createMinecraftSpatialMemory(
     }
   }
 
-  function persistPlacedBlocks(): void {
+  function serializePlacedBlocks(): string {
+    return JSON.stringify({
+      version: 1,
+      worldId: resolved.backendWorldId,
+      blocks: Object.fromEntries(placedBlocks),
+    });
+  }
+
+  async function persistPlacedBlocks(): Promise<void> {
     if (placedBlocksPath === null || !placedBlocksDirty) return;
-    const tmpPath = `${placedBlocksPath}.${process.pid}.${Date.now()}.tmp`;
+    // Checkpoints share the persistence chain. A mutation during I/O dirties the next snapshot.
+    const tmpPath = `${placedBlocksPath}.${ownerToken}.tmp`;
+    placedBlocksDirty = false;
     try {
-      const payload = JSON.stringify({
-        version: 1,
-        worldId: resolved.backendWorldId,
-        blocks: Object.fromEntries(placedBlocks),
-      });
-      writeFileSync(tmpPath, payload, "utf8");
-      renameSync(tmpPath, placedBlocksPath);
-      placedBlocksDirty = false;
+      await writeFile(tmpPath, serializePlacedBlocks(), "utf8");
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await rename(tmpPath, placedBlocksPath);
+          return;
+        } catch (error) {
+          const retryable = error instanceof Error && "code" in error &&
+            (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES");
+          if (!retryable || attempt === 3) throw error;
+        }
+        await delay(10 * attempt);
+      }
     } catch {
-      // Best-effort atomic sidecar persistence; dirty flag stays set for next checkpoint.
+      placedBlocksDirty = true;
+      await rm(tmpPath, { force: true }).catch(() => {});
     }
   }
 
@@ -2777,7 +2795,7 @@ export function createMinecraftSpatialMemory(
         );
       }
       const result = await active.checkpoint();
-      persistPlacedBlocks();
+      await persistPlacedBlocks();
       return result;
     })
       .then((result) => {
@@ -2833,7 +2851,11 @@ export function createMinecraftSpatialMemory(
       }
       unsubscribeMap = null;
       try {
-        persistPlacedBlocks();
+        if (placedBlocksDirty && placedBlocksPath !== null) {
+          const writer = createLedgerFileWriter(placedBlocksPath, serializePlacedBlocks);
+          writer.markDirty(false);
+          writer.flush();
+        }
         return await active.close();
       } finally {
         lifecycle = "closed";
@@ -2871,7 +2893,7 @@ export function createMinecraftSpatialMemory(
       adapterOwnerId: resolved.adapterOwnerId ?? null,
       worldGeneration: resolved.world.generation,
       pendingChanges:
-        session === null ? false : session.voxel.hasPendingChanges(),
+        session !== null && (session.voxel.hasPendingChanges() || (placedBlocksPath !== null && placedBlocksDirty)),
       lastCheckpointId,
       changeSubscriptions: subscriptions.size,
       changeBatchesDelivered,

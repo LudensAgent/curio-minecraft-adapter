@@ -32,6 +32,7 @@ import {
 } from "./perception/food.ts";
 import {
   captureMinecraftSnapshot,
+  createBlockEnclosureCheck,
   readOwnOxygenLevel,
   type CaptureMinecraftSnapshotInput,
   type MinecraftBlockPosition,
@@ -2361,7 +2362,7 @@ export function createMinecraftAdapter(
           if (cached !== undefined) return cached;
           let name: string | null = null;
           try {
-            const block: unknown = bot.blockAt?.(new Vec3(x, y, z));
+            const block: unknown = bot.blockAt?.(new Vec3(x, y, z), false);
             if (
               typeof block === "object" &&
               block !== null &&
@@ -2383,7 +2384,7 @@ export function createMinecraftAdapter(
       }
       let name: string | null = null;
       try {
-        const block: unknown = bot.blockAt?.(new Vec3(x, y, z));
+        const block: unknown = bot.blockAt?.(new Vec3(x, y, z), false);
         if (
           typeof block === "object" &&
           block !== null &&
@@ -2398,7 +2399,7 @@ export function createMinecraftAdapter(
       overflowCache?.set(key, name);
       return name;
     };
-    const matches: { readonly pos: MinecraftBlockPosition; readonly distSq: number }[] = [];
+    const candidates: (MinecraftBlockPosition & { distSq: number })[] = [];
     for (let dy = -radius; dy <= radius; dy += 1) {
       const y = cy + dy;
       for (let dx = -radius; dx <= radius; dx += 1) {
@@ -2408,14 +2409,20 @@ export function createMinecraftAdapter(
           const tx = cx + dx;
           const tz = cz + dz;
           if (readCachedName(tx, y, tz) !== request.block) continue;
-          const pos = Object.freeze({ x: tx, y, z: tz });
-          if (!isBlockVisuallyObserved(readCachedName, eye, pos)) continue;
-          matches.push({ pos, distSq });
+          candidates.push({ x: tx, y, z: tz, distSq });
         }
       }
     }
-    matches.sort((left, right) => left.distSq - right.distSq);
-    return Object.freeze(matches.slice(0, maxResults).map((entry) => entry.pos));
+    // Stable sort preserves the scan order (y, x, z) for equidistant cells.
+    candidates.sort((left, right) => left.distSq - right.distSq);
+    const isEnclosed = createBlockEnclosureCheck(readCachedName, eye);
+    const matches: MinecraftBlockPosition[] = [];
+    for (let i = 0; i < candidates.length && matches.length < maxResults; i++) {
+      const candidate = candidates[i]!;
+      if (isEnclosed(candidate) || !isBlockVisuallyObserved(readCachedName, eye, candidate)) continue;
+      matches.push(Object.freeze({ x: candidate.x, y: candidate.y, z: candidate.z }));
+    }
+    return Object.freeze(matches);
   }
 
   function readWindow(): MinecraftWindowSnapshot {
