@@ -3561,6 +3561,11 @@ export function createMinecraftNavigation(
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
         let detail = formatStopDetail(status, stopReason, state, used, intent);
+        const isTargetCellBlocked = /TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail);
+        const isLocalEditCandidate =
+          isTargetCellBlocked ||
+          feet === null ||
+          ((remaining === null || remaining <= 16) && Math.abs(intent.target.position.y - feet.y) <= 6);
         if (
           (status === "NO_PATH" ||
             status === "BUDGET_EXHAUSTED" ||
@@ -3568,7 +3573,7 @@ export function createMinecraftNavigation(
             status === "INSUFFICIENT_EVIDENCE") &&
           (/BLOCKED:|TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail) || MISSING_SUPPORT_DETAIL.test(detail))
         ) {
-          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null);
+          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !isLocalEditCandidate);
         }
         const scopeNote = "; note: travel_to routes only within observed spatial memory and does not probe unobserved terrain (explore_toward probes unobserved terrain along a bearing)";
         const unknownTerrain =
@@ -3578,6 +3583,19 @@ export function createMinecraftNavigation(
               state.lastSearch?.boundaries.some(boundary => boundary.status === "UNKNOWN")));
         // Consumers match the trailing detail, including the authorization hint.
         const terrainNote = unknownTerrain && !detail.includes(scopeNote) ? scopeNote : "";
+        const shaftRelayNote =
+          status !== "ARRIVED" &&
+          status !== "CANCELLED" &&
+          feet !== null &&
+          Math.abs(intent.target.position.y - feet.y) >= 12 &&
+          state.shaftWaypoints !== null &&
+          state.shaftWaypoints.length > 0
+            ? (() => {
+                const index = Math.max(0, Math.min(state.shaftWaypointIndex, state.shaftWaypoints.length - 1));
+                const relay = state.shaftWaypoints[index]!;
+                return `; nearbyShaftRelay=(${Math.floor(relay.x)},${Math.floor(relay.y)},${Math.floor(relay.z)})`;
+              })()
+            : "";
         const deepestNote =
           status !== "ARRIVED" &&
           status !== "CANCELLED" &&
@@ -3590,7 +3608,7 @@ export function createMinecraftNavigation(
         const frontierNote = nearestFrontier === null || status === "CANCELLED" ? "" :
           `;${arrivedAt === "frontier" ? " arrivedAt=frontier;" : ""} nearestFrontier=(${nearestFrontier.position.x},${nearestFrontier.position.y},${nearestFrontier.position.z}) rem=${nearestFrontier.remainingDistance}m`;
         if (arrivedAt === "frontier" && state.lastStopDetail) detail = `; detail=${state.lastStopDetail}`;
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${deepestNote}`;
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${shaftRelayNote}${deepestNote}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
         }

@@ -584,6 +584,10 @@ export function resolveConnectedSurfaceExit(
   });
 }
 
+const FALLBACK_SHAFT_SEED_HORIZONTAL = 24;
+const FALLBACK_SHAFT_SEED_VERTICAL = 12;
+const MAX_FALLBACK_SHAFT_SEEDS = 6;
+
 /** Returns visited relay stances along a shaft component connecting the two elevations. */
 export function resolveConnectedShaftWaypoints(
   entries: readonly MinecraftFootprintFact[],
@@ -620,11 +624,27 @@ export function resolveConnectedShaftWaypoints(
   });
   const nearby = (point: MinecraftRouteVec3, bucket: IndexedBucket) =>
     [bucket.minFact, bucket.maxFact].filter(({ position }) => stanceDistance(center(position), point) <= MAX_SHAFT_STEP_DISTANCE);
-  const seeds = [...byBucket.values()].flatMap((bucket) => {
+  let usedFallbackSeed = false;
+  let seeds = [...byBucket.values()].flatMap((bucket) => {
     const stances = nearby(deep, bucket);
     if (stances.length === 0 || !connectsToStance(bucket, cell(deep))) return [];
     return [{ bucket, distance: Math.min(...stances.map(({ position }) => stanceDistance(center(position), deep))) }];
   }).sort((a, b) => a.distance - b.distance);
+  if (seeds.length === 0) {
+    // Allow reconnecting to a nearby open shaft when the deep endpoint is an
+    // observed ore/spawner offset from visited cells or a single fallen block
+    // blocks the immediate start cell.
+    seeds = [...byBucket.values()].flatMap((bucket) => {
+      const open = [bucket.minFact, bucket.maxFact].filter(({ position }) =>
+        Math.abs(position.y - deep.y) <= FALLBACK_SHAFT_SEED_VERTICAL &&
+        Math.hypot(position.x + 0.5 - deep.x, position.z + 0.5 - deep.z) <= FALLBACK_SHAFT_SEED_HORIZONTAL &&
+        !isUnsupportedRelayStance(position)
+      );
+      if (open.length === 0) return [];
+      return [{ bucket, distance: Math.min(...open.map(({ position }) => stanceDistance(center(position), deep))) }];
+    }).sort((a, b) => a.distance - b.distance).slice(0, MAX_FALLBACK_SHAFT_SEEDS);
+    usedFallbackSeed = seeds.length > 0;
+  }
   if (seeds.length === 0) return [];
   const exactSeeds = seeds.filter(({ distance }) => distance <= 1e-6);
   const crossesCollar = shallow.y > collarMaxY;
@@ -656,12 +676,20 @@ export function resolveConnectedShaftWaypoints(
     stances.push(mouth);
   }
   let lastY = Math.min(shallow.y, mouth.y);
+  let deepRelay: MinecraftRouteVec3 | undefined;
   for (let bucket = exit.from; bucket !== null; bucket = parents.get(bucket.key)!) {
     const { minFact, maxFact } = bucket;
+    const isSeedBucket = parents.get(bucket.key) === null;
     for (const fact of [maxFact, minFact]) {
       const point = center(fact.position);
-      if (point.y >= lastY || point.y <= deep.y || !awayFromEndpoints(point)) continue;
       if (isUnsupportedRelayStance(fact.position)) continue;
+      if (isSeedBucket && usedFallbackSeed && awayFromEndpoints(point) &&
+        point.y <= lastY &&
+        Math.abs(point.y - deep.y) <= FALLBACK_SHAFT_SEED_VERTICAL &&
+        (deepRelay === undefined || stanceDistance(point, deep) < stanceDistance(deepRelay, deep))) {
+        deepRelay = point;
+      }
+      if (point.y >= lastY || point.y <= deep.y || !awayFromEndpoints(point)) continue;
       stances.push(point);
       lastY = point.y;
     }
@@ -675,6 +703,14 @@ export function resolveConnectedShaftWaypoints(
     waypoints.push(Object.freeze(point));
     lastY = point.y;
     needThroatStep = false;
+  }
+  const relay = deepRelay;
+  if (
+    relay !== undefined &&
+    (waypoints.length === 0 || relay.y <= waypoints.at(-1)!.y) &&
+    !waypoints.some((w) => stanceDistance(w, relay) <= 2)
+  ) {
+    waypoints.push(Object.freeze(relay));
   }
   return Object.freeze(descending ? waypoints : waypoints.reverse());
 }
