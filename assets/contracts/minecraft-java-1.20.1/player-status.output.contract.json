@@ -54,6 +54,9 @@
       "dimension": {
         "type": "string"
       },
+      "biome": {
+        "type": "string"
+      },
       "health": {
         "type": "number"
       },
@@ -365,6 +368,7 @@
       "online",
       "position",
       "dimension",
+      "biome",
       "health",
       "maxHealth",
       "food",

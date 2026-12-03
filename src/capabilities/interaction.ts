@@ -740,6 +740,7 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
     ...(online && deps.body.actions.blocking !== undefined && { blocking: deps.body.actions.blocking }),
     ...(floating === undefined ? {} : { floating }),
     online, position: feetOf(snapshot), dimension: online && snapshot.dimension !== "unknown" ? snapshot.dimension : null,
+    biome: online ? stringValue(snapshot, "self.biome") : null,
     health: healthOf(snapshot), maxHealth: numberValue(snapshot, "self.max_health"), food: numberValue(snapshot, "self.food"),
     saturation: numberValue(snapshot, "self.food_saturation"), oxygen: numberValue(snapshot, "self.oxygen"),
     emptyInventorySlots, carriedEdibleItems, carriedFoodTotals,

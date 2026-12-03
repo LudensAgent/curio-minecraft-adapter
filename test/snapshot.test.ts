@@ -878,6 +878,81 @@ test("self.status_summary and inventory.carried_edible_items report food nutriti
   }
 });
 
+test("self.status_summary and self.biome report observed biome from block.biome or bot.world.getBiome without fabricating", async () => {
+  const cases = [
+    {
+      label: "direct block.biome.name",
+      setup: (bot: Record<string, unknown>) => {
+        bot.blockAt = () => ({ name: "air", biome: { id: 58, name: "warped_forest" } });
+      },
+      expectedBiome: "warped_forest",
+      expectedMethod: "bot.blockAt.biome",
+    },
+    {
+      label: "block.biome.id resolved via bot.registry.biomes stripping minecraft: prefix",
+      setup: (bot: Record<string, unknown>) => {
+        bot.registry = { biomes: { 34: { id: 34, name: " minecraft:nether_wastes " } } };
+        bot.blockAt = () => ({ name: "air", biome: { id: 34, name: "" } });
+      },
+      expectedBiome: "nether_wastes",
+      expectedMethod: "bot.blockAt.biome",
+    },
+    {
+      label: "fallback to synchronous bot.world.getBiome numeric id with array biomes registry",
+      setup: (bot: Record<string, unknown>) => {
+        const biomes: Array<{ id: number; name: string }> = [];
+        biomes[39] = { id: 39, name: "plains" };
+        bot.registry = { biomes };
+        bot.blockAt = () => ({ name: "air" });
+        bot.world = { getBiome: () => 39 };
+      },
+      expectedBiome: "plains",
+      expectedMethod: "bot.world.getBiome",
+    },
+    {
+      label: "async or unavailable biome is omitted rather than fabricated",
+      setup: (bot: Record<string, unknown>) => {
+        bot.blockAt = () => null;
+        bot.world = { getBiome: () => Promise.resolve(39) };
+      },
+      expectedBiome: null,
+      expectedMethod: null,
+    },
+  ] as const;
+
+  for (const c of cases) {
+    const transport = createTransport();
+    const adapter = createAdapter(transport, { now: () => NOW });
+    await start(adapter, transport);
+    const bot = transport.bots[0] as unknown as Record<string, unknown>;
+    Object.assign(bot, {
+      health: 20,
+      food: 20,
+      foodSaturation: 5,
+      entity: { id: 1, position: { x: 6.5, y: 62, z: -30.5 }, eyeHeight: 1.62, onGround: true },
+    });
+    c.setup(bot);
+    const map = byKey(adapter.captureSnapshot({ includeNotableBlocks: false }));
+    const status = map.get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", c.label);
+    const biomeObs = map.get("self.biome");
+    if (c.expectedBiome === null) {
+      assert.doesNotMatch(status.value, /\bbiome=/, c.label);
+      assert.equal(biomeObs, undefined, c.label);
+    } else {
+      assert.ok(
+        status.value.includes(`cell=(6,62,-31), biome=${c.expectedBiome}`),
+        `${c.label}: ${status.value}`,
+      );
+      assert.deepEqual(biomeObs?.value, { type: "string", value: c.expectedBiome }, c.label);
+      assert.equal(biomeObs?.method, c.expectedMethod, c.label);
+    }
+    const closing = adapter.shutdown();
+    transport.bots[0].emit("end", "client");
+    await closing;
+  }
+});
+
 test("oxygenLevel raw Minecraft air ticks (>20..300) normalize cleanly to 0..20 scale", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });

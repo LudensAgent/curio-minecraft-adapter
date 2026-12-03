@@ -3645,11 +3645,11 @@ export function createCapabilityTemplates(
       read: (inputs) => readObject(inputs, "inputs", [], []),
       run: async (surface) => {
         const result = (surface as MinecraftCapabilities).playerStatus();
-        const { online, position, dimension, health, maxHealth, food, saturation, oxygen, emptyInventorySlots,
+        const { online, position, dimension, biome, health, maxHealth, food, saturation, oxygen, emptyInventorySlots,
           carriedEdibleItems, carriedFoodTotals, mainHand, offHand, armor } = result;
         return {
           result: result as CapabilityResultView,
-          output: Object.fromEntries(Object.entries({ online, blocking: result.blocking ?? null, floating: result.floating ?? null, position, dimension, health, maxHealth, food, saturation,
+          output: Object.fromEntries(Object.entries({ online, blocking: result.blocking ?? null, floating: result.floating ?? null, position, dimension, biome: biome ?? null, health, maxHealth, food, saturation,
             oxygen, emptyInventorySlots, carriedEdibleItems, carriedFoodTotals: carriedFoodTotals ?? null, mainHand, offHand, armor }).filter(([, value]) => value !== null)),
           effectsKnown: true,
         };

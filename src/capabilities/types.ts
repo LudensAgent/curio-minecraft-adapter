@@ -1142,6 +1142,7 @@ export interface MinecraftPlayerStatusResult extends MinecraftCapabilityResultBa
   readonly online: boolean | null;
   readonly position: MinecraftCapabilityVec3 | null;
   readonly dimension: string | null;
+  readonly biome?: string | null;
   readonly health: number | null;
   readonly maxHealth: number | null;
   readonly food: number | null;

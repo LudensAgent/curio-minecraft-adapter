@@ -217,7 +217,11 @@ test("player.status reads live attributes, food and durable equipment through a 
   bot.foodSaturation = 3;
   bot.oxygenLevel = 15;
   bot.entity.attributes = { "minecraft:generic.max_health": { value: 20, modifiers: [{ operation: 0, amount: 4 }] } };
-  Object.assign(bot.registry, { foodsByName: { bread: { foodPoints: 5 } } });
+  Object.assign(bot.registry, {
+    foodsByName: { bread: { foodPoints: 5 } },
+    biomes: { 58: { id: 58, name: "warped_forest" } },
+  });
+  Object.assign(bot, { world: { getBiome: () => 58 } });
   const capabilities = createMinecraftCapabilities({ body: adapter });
   const skill = createMinecraftBaseTemplates({
     actions: adapter.actions, capabilities: () => capabilities,
@@ -247,6 +251,7 @@ test("player.status reads live attributes, food and durable equipment through a 
   });
   assert.deepEqual(output.position, { x: 0.5, y: 64, z: 0.5 });
   assert.equal(output.dimension, "overworld");
+  assert.equal(output.biome, "warped_forest");
   assert.deepEqual(output.mainHand, { state: "equipped", name: "iron_pickaxe", count: 1, durabilityRemaining: 210, maxDurability: 250 });
   assert.deepEqual(output.offHand, { state: "equipped", name: "shield", count: 1, durabilityRemaining: 330, maxDurability: 336 });
   assert.deepEqual(output.armor, { head: { state: "equipped", name: "iron_helmet", count: 1 },
@@ -259,6 +264,7 @@ test("player.status reads live attributes, food and durable equipment through a 
   assert.equal(offline.health, undefined);
   assert.equal(offline.oxygen, undefined);
   assert.equal(offline.carriedEdibleItems, undefined);
+  assert.equal(offline.biome, undefined);
   assert.deepEqual(offline.mainHand, { state: "unknown" });
 });
 

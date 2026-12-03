@@ -1073,6 +1073,63 @@ function isNotableSnapshotBlock(name: string): boolean {
   );
 }
 
+interface ObservedBiome {
+  readonly name: string;
+  readonly method: "bot.blockAt.biome" | "bot.world.getBiome";
+}
+
+function normalizeBiomeName(raw: unknown): string | null {
+  const text = nonEmptyStringOrNull(raw)?.trim() ?? null;
+  if (text === null || text.length === 0) return null;
+  const bare = (text.startsWith("minecraft:") ? text.slice("minecraft:".length) : text).trim();
+  if (bare.length === 0 || bare.toLowerCase() === "unknown") return null;
+  return bare;
+}
+
+function resolveBiomeFromRegistry(bot: MinecraftSnapshotBotView, id: number): string | null {
+  if (!Number.isInteger(id) || id < 0) return null;
+  const rawBiomes = recordOf(bot.registry)?.biomes;
+  const entry = Array.isArray(rawBiomes)
+    ? recordOf(rawBiomes[id])
+    : (() => {
+        const biomes = recordOf(rawBiomes);
+        return biomes === null ? null : recordOf(biomes[id] ?? biomes[String(id)]);
+      })();
+  return normalizeBiomeName(entry?.name);
+}
+
+function readBiomeFromValue(bot: MinecraftSnapshotBotView, raw: unknown): string | null {
+  if (typeof raw === "number") return resolveBiomeFromRegistry(bot, raw);
+  if (typeof raw === "string") return normalizeBiomeName(raw);
+  const record = recordOf(raw);
+  if (record === null) return null;
+  const direct = normalizeBiomeName(record.name);
+  if (direct !== null) return direct;
+  if (typeof record.id === "number") return resolveBiomeFromRegistry(bot, record.id);
+  return null;
+}
+
+function readObservedBiome(
+  bot: MinecraftSnapshotBotView,
+  feetBlock: unknown,
+  position: MinecraftVec3 | null,
+): ObservedBiome | null {
+  const fromBlock = readBiomeFromValue(bot, recordOf(feetBlock)?.biome);
+  if (fromBlock !== null) return { name: fromBlock, method: "bot.blockAt.biome" };
+  const world = recordOf(bot.world);
+  if (position === null || world === null || typeof world.getBiome !== "function") return null;
+  try {
+    const raw = (world.getBiome as (pos: Vec3) => unknown)(
+      new Vec3(Math.floor(position.x), Math.floor(position.y + 0.15), Math.floor(position.z)),
+    );
+    if (isRecord(raw) && typeof raw.then === "function") return null;
+    const fromWorld = readBiomeFromValue(bot, raw);
+    return fromWorld === null ? null : { name: fromWorld, method: "bot.world.getBiome" };
+  } catch {
+    return null;
+  }
+}
+
 function selfStatusSummaryObservation(
   bot: MinecraftSnapshotBotView,
   entity: Record<string, unknown> | null,
@@ -1083,7 +1140,8 @@ function selfStatusSummaryObservation(
   includeNotableBlocks = true,
   observedNotables?: ObservedNotableBlock[],
   blockCache?: SnapshotBlockCache,
-  dimension = "unknown"
+  dimension = "unknown",
+  observedBiomeName?: string | null
 ): MinecraftObservation {
   const base = {
     key: "self.status_summary",
@@ -1195,6 +1253,7 @@ function selfStatusSummaryObservation(
       return name;
     }
   };
+  let feetBlock: unknown = null;
   let feetBlockName: string | null = null;
   let feetBlockLabel: string | null = null;
   if (position !== null && typeof bot.blockAt === "function") {
@@ -1202,7 +1261,7 @@ function selfStatusSummaryObservation(
       const fbx = Math.floor(position.x);
       const fby = Math.floor(position.y + 0.15);
       const fbz = Math.floor(position.z);
-      const feetBlock =
+      feetBlock =
         blockCache !== undefined
           ? blockCache.readRaw(fbx, fby, fbz)
           : bot.blockAt(new Vec3(fbx, fby, fbz));
@@ -1213,10 +1272,15 @@ function selfStatusSummaryObservation(
           : feetBlockName;
       }
     } catch {
+      feetBlock = null;
       feetBlockName = null;
       feetBlockLabel = null;
     }
   }
+  const biomeName =
+    observedBiomeName !== undefined
+      ? observedBiomeName
+      : (readObservedBiome(bot, feetBlock, position)?.name ?? null);
   const inWaterObserved = inWater === true || feetBlockName === "water";
   const inLavaObserved = inLava === true || feetBlockName === "lava";
   if (position !== null) {
@@ -1224,6 +1288,7 @@ function selfStatusSummaryObservation(
     const y = Math.floor(position.y + 0.15);
     const z = Math.floor(position.z);
     parts.push(`cell=(${x},${y},${z})`);
+    if (biomeName !== null) parts.push(`biome=${biomeName}`);
     // Strict overlap matches placeCell: touching a block face occupies no volume.
     const footprint = (center: number, cell: number) => {
       if (center - 0.3 < cell) return [cell - 1, cell];
@@ -2929,6 +2994,18 @@ export function captureMinecraftSnapshot(
     const bz = Math.floor(position.z);
     snapshotBlockCache = createSnapshotBlockCache(bot, bx, by, bz);
   }
+  const observedBiome =
+    position !== null
+      ? readObservedBiome(
+          bot,
+          snapshotBlockCache?.readRaw(
+            Math.floor(position.x),
+            Math.floor(position.y + 0.15),
+            Math.floor(position.z),
+          ) ?? null,
+          position,
+        )
+      : null;
   observations.push(
     selfStatusSummaryObservation(
       bot,
@@ -2940,9 +3017,25 @@ export function captureMinecraftSnapshot(
       includeNotableBlocks,
       observedNotables,
       snapshotBlockCache,
-      dimension
+      dimension,
+      observedBiome?.name ?? null
     )
   );
+  if (observedBiome !== null) {
+    observations.push(
+      observation(
+        {
+          key: "self.biome",
+          subject: { kind: "self" },
+          propertyName: "self.biome",
+          origin: "reported",
+          method: observedBiome.method,
+          value: { type: "string", value: observedBiome.name },
+        },
+        observedAt
+      )
+    );
+  }
   if (observedNotables !== undefined) {
     for (const notable of observedNotables) {
       const key = `${notable.position.x},${notable.position.y},${notable.position.z}`;
