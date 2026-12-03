@@ -80,6 +80,8 @@ export interface BlueprintDesignDomainSpec {
   readonly codec?: BlueprintFormatCodec;
 }
 
+const CULTIVATION_SUBSTRATES: ReadonlySet<string> = new Set(["farmland", "soul_sand"]);
+
 const CROP_BLOCKS: ReadonlySet<string> = new Set([
   "wheat",
   "carrots",
@@ -175,6 +177,7 @@ const WALK_PASSABLE_BLOCKS: ReadonlySet<string> = new Set([
     /(?:^|_)(carpet|pressure_plate|button|sign|banner|ladder|lever|torch|candle)$/.test(label)),
 ]);
 const CARDINAL_DIRECTIONS = [[-1, 0], [1, 0], [0, -1], [0, 1]] as const;
+const STAIR_OR_SLAB = /_(stairs|slab)$/;
 
 function keyOf(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
@@ -213,15 +216,18 @@ function isWalkPassable(block: SpatialBlueprintCell | undefined): boolean {
 }
 
 function validateWalkableAccess(
-  { min, max }: SpatialBlueprintBounds,
+  siteBounds: SpatialBlueprintBounds | undefined,
   plannedByKey: ReadonlyMap<string, SpatialBlueprintCell>,
   observedByKey: ReadonlyMap<string, SpatialBlueprintObservedCell>,
   lowerDoors: readonly SpatialBlueprintCell[],
   phases: readonly SpatialConstructionPhase[],
 ): BlueprintDesignValidationIssue[] {
-  const inside = ({ x, y, z }: SpatialCellCoord, margin = 0) =>
-    x >= min.x - margin && x <= max.x + margin && y >= min.y - margin && y <= max.y + margin &&
-    z >= min.z - margin && z <= max.z + margin;
+  const inside = ({ x, y, z }: SpatialCellCoord, margin = 0) => {
+    if (!siteBounds) return true;
+    const { min, max } = siteBounds;
+    return x >= min.x - margin && x <= max.x + margin && y >= min.y - margin && y <= max.y + margin &&
+      z >= min.z - margin && z <= max.z + margin;
+  };
   const supportsWalking = (block: SpatialBlueprintCell) =>
     !isWalkPassable(block) && !FLUID_BLOCKS.has(block.expect) && block.expect !== "bubble_column";
   const occupancy = new Map<string, SpatialBlueprintCell>();
@@ -232,8 +238,14 @@ function validateWalkableAccess(
     occupancy.set(key, block);
     if (supportsWalking(block)) observedFooting.add(key);
   }
-  if (observedFooting.size === 0) return [];
-  for (const [key, block] of plannedByKey) occupancy.set(key, block);
+  const canCheckThresholds = siteBounds !== undefined && observedFooting.size > 0;
+  let lowestPlannedFootY = Infinity;
+  for (const [key, block] of plannedByKey) {
+    occupancy.set(key, block);
+    if (inside(block) && supportsWalking(block) && !CULTIVATION_SUBSTRATES.has(block.expect)) {
+      lowestPlannedFootY = Math.min(lowestPlannedFootY, block.y);
+    }
+  }
   const blockAt = (x: number, y: number, z: number) => occupancy.get(keyOf(x, y, z));
   const obsidianAt = (x: number, y: number, z: number) => blockAt(x, y, z)?.expect === "obsidian";
 
@@ -251,7 +263,7 @@ function validateWalkableAccess(
         isWalkPassable(blockAt(x, y, z)) && isWalkPassable(blockAt(x, y + 1, z))) {
       stances.set(keyOf(x, y, z), stance);
     }
-    if (bottom.expect !== "obsidian") continue;
+    if (bottom.expect !== "obsidian" || !canCheckThresholds) continue;
     if (blockAt(x, y, z)?.expect === "nether_portal") addPortalBase(x, y, z);
 
     // An unlit portal has a supported opening with two pillars and a lintel.
@@ -273,8 +285,36 @@ function validateWalkableAccess(
     }
   }
 
+  const issues: BlueprintDesignValidationIssue[] = [];
+  const maxY = siteBounds?.max.y ?? Infinity;
+  const hasAdjacentStance = (x: number, y: number, z: number) =>
+    CARDINAL_DIRECTIONS.some(([dx, dz]) => stances.has(keyOf(x + dx, y, z + dz)));
+  for (const [key, { x, y, z }] of stances) {
+    if (plannedByKey.get(key)?.expect !== "empty") continue;
+    const foot = plannedByKey.get(keyOf(x, y - 1, z));
+    if (!foot || CULTIVATION_SUBSTRATES.has(foot.expect)) continue;
+    const stepsUp = hasAdjacentStance(x, y + 1, z);
+    if (!stepsUp && !hasAdjacentStance(x, y - 1, z)) continue;
+    const topY = Math.min(maxY, stepsUp && !STAIR_OR_SLAB.test(foot.expect) ? foot.y + 3 : foot.y + 2);
+    for (let clearanceY = foot.y + 2; clearanceY <= topY; clearanceY++) {
+      const clearance = plannedByKey.get(keyOf(x, clearanceY, z));
+      if (clearance && isWalkPassable(clearance)) continue;
+      const purpose = clearanceY === foot.y + 2
+        ? "y+2 for two blocks of body clearance"
+        : "y+3 for jump headroom on a full-block Δy=+1 step-up";
+      issues.push({
+        code: "incomplete_step_clearance",
+        severity: "error",
+        cell: { x, y: clearanceY, z },
+        message: `The tread at (${x},${foot.y},${z}) declares "empty" at y+1. Reserve "empty" at ${purpose} so blueprint__plan can flag obstructions for clearing.`,
+      });
+    }
+  }
+
+  if (!canCheckThresholds) return issues;
+  const { min, max } = siteBounds;
   // A wide opening has several base cells, any one of which can give access.
-  const targets: { kind: string; cell: SpatialCellCoord; keys: readonly string[] }[] = [];
+  const targets: { isPortal: boolean; cell: SpatialCellCoord; keys: readonly string[] }[] = [];
   const groupedPortalBases = new Set<string>();
   for (const [key, base] of portalBases) {
     if (groupedPortalBases.has(key)) continue;
@@ -291,7 +331,7 @@ function validateWalkableAccess(
     }
     const basesInSite = opening.filter((stance) => inside(stance)).sort((a, b) => a.x - b.x || a.z - b.z);
     if (basesInSite.length) targets.push({
-      kind: "Portal opening", cell: basesInSite[0], keys: basesInSite.map(({ x, y, z }) => keyOf(x, y, z)),
+      isPortal: true, cell: basesInSite[0], keys: basesInSite.map(({ x, y, z }) => keyOf(x, y, z)),
     });
   }
 
@@ -309,9 +349,9 @@ function validateWalkableAccess(
       }
     }
     const { x, y, z } = doorways[0];
-    targets.push({ kind: "Exterior doorway (one required)", cell: { x, y, z }, keys: [...keys] });
+    targets.push({ isPortal: false, cell: { x, y, z }, keys: [...keys] });
   }
-  if (targets.length === 0) return [];
+  if (targets.length === 0) return issues;
 
   const rootVantages = new Set(phases.flatMap(({ dependsOn, suggestedVantage }) =>
     !dependsOn?.length && suggestedVantage && inside(suggestedVantage)
@@ -319,14 +359,14 @@ function validateWalkableAccess(
   const entries = [...stances].filter(([key, { x, y, z }]) =>
     !portalBases.has(key) && !doorKeys.has(key) && observedFooting.has(keyOf(x, y - 1, z)) &&
     (Math.min(x - min.x, max.x - x, z - min.z, max.z - z) <= 1 || rootVantages.has(key)));
-  if (entries.length === 0) return [];
+  if (entries.length === 0) return issues;
 
-  const reachableFromEntries = (checkJumpHeadroom: boolean) => {
-    const queue = entries.map(([, stance]) => stance);
-    const reached = new Set(entries.map(([key]) => key));
+  const reachableFromEntries = (starts: typeof entries, checkJumpHeadroom: boolean) => {
+    const queue = starts.map(([, stance]) => stance);
+    const reached = new Set(starts.map(([key]) => key));
     for (const { x, y, z } of queue) {
       const foot = blockAt(x, y - 1, z)!;
-      const canJump = !checkJumpHeadroom || /_(stairs|slab)$/.test(foot.expect) || isWalkPassable(blockAt(x, y + 2, z));
+      const canJump = !checkJumpHeadroom || STAIR_OR_SLAB.test(foot.expect) || isWalkPassable(blockAt(x, y + 2, z));
       for (const [dx, dz] of CARDINAL_DIRECTIONS) {
         for (const dy of [-1, 0, 1]) {
           if (dy === 1 && !canJump) continue;
@@ -340,21 +380,37 @@ function validateWalkableAccess(
     }
     return reached;
   };
-  const reached = reachableFromEntries(true);
-  const unreachable = targets.filter(({ keys }) => !keys.some((key) => reached.has(key)));
-  if (unreachable.length === 0) return [];
-  // If the route appears when relaxing jump clearance alone, report the ceiling.
-  const reachedWithoutJumpCheck = reachableFromEntries(false);
-  const groundLevels = [...new Set(entries.map(([, { y }]) => y - 1))].sort((a, b) => a - b).join(", ");
-  return unreachable.map(({ kind, cell, keys }) => ({
-    code: "unreachable_access_threshold",
-    severity: "error",
-    cell,
-    message: `${kind} at (${cell.x},${cell.y},${cell.z}) is unreachable from entry ground y=${groundLevels}. ` +
-      (keys.some((key) => reachedWithoutJumpCheck.has(key))
-        ? "Clear jump headroom at y+2 above the lower stance on each blocked step-up."
-        : "Provide a continuous approach with solid footing, two blocks of body clearance and |Δy| <= 1 per cardinal step."),
-  }));
+  const minEntryY = Math.min(...entries.map(([, stance]) => stance.y));
+  const lowerEntries = entries.filter(([, stance]) => stance.y <= minEntryY + 1);
+  // All base cells grouped into one portal opening share the same sill height.
+  const needsLowerGround = ({ isPortal, cell }: (typeof targets)[number]) =>
+    isPortal && lowerEntries.length < entries.length && minEntryY <= cell.y - 2 &&
+    (lowestPlannedFootY < cell.y - 1 || !entries.some(([, stance]) => Math.abs(stance.y - cell.y) <= 1));
+  for (const [starts, thresholds] of [
+    [entries, targets.filter((target) => !needsLowerGround(target))],
+    [lowerEntries, targets.filter(needsLowerGround)],
+  ] as const) {
+    if (thresholds.length === 0) continue;
+    const reached = reachableFromEntries(starts, true);
+    const unreachable = thresholds.filter(({ keys }) => !keys.some((key) => reached.has(key)));
+    if (unreachable.length === 0) continue;
+    // If relaxing jump clearance from the same ground restores the route, report the ceiling.
+    const reachedWithoutJumpCheck = reachableFromEntries(starts, false);
+    const groundLevels = [...new Set(starts.map(([, { y }]) => y - 1))].sort((a, b) => a - b).join(", ");
+    for (const { isPortal, cell, keys } of unreachable) {
+      const kind = isPortal ? "Portal opening" : "Exterior doorway (one required)";
+      issues.push({
+        code: "unreachable_access_threshold",
+        severity: "error",
+        cell,
+        message: `${kind} at (${cell.x},${cell.y},${cell.z}) is unreachable from entry ground y=${groundLevels}. ` +
+          (keys.some((key) => reachedWithoutJumpCheck.has(key))
+            ? "Clear jump headroom at y+2 above the lower stance on each blocked step-up."
+            : "Provide a continuous approach with solid footing, two blocks of body clearance and |Δy| <= 1 per cardinal step."),
+      });
+    }
+  }
+  return issues;
 }
 
 export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
@@ -382,7 +438,9 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - `*_trapdoor`, `*_fence_gate`, `wall_torch` and `ladder` use horizontal `facing` (north/south/east/west). Other lighting options include `torch` and `lantern`.",
   "   - The standing player hitbox is 0.6 blocks wide by 1.8 high. Reserving >= 3 blocks of \"empty\" headroom over walking space prevents ceiling suffocation and camera clipping. Allow separate space for fixtures such as `crafting_table`, `furnace` or `chest`. A `*_bed` spans 2 horizontal blocks.",
   "   - Access Infrastructure & Existing-Frame Inclusion: When building or repairing stairs, ramps, walkways, bridges or portal and doorway landings, include kept existing frame, portal and step blocks inside `siteBounds`. Initial reconciliation marks already-present blocks `matched` and keeps them in the blueprint for explosion patrol.",
-  "   - Provide continuous access from perimeter ground with <= 1 block of rise or drop per cardinal step, >= 2 blocks of body clearance, and a clear y+2 cell above the lower stance on each 1-block jump step-up.",
+  "   - Connect stairs and ramps to the lower perimeter ground inside `siteBounds` with <= 1 block of rise or drop per cardinal step (|Δy| <= 1), >= 2 blocks of body clearance, and a clear y+2 cell above the lower stance on a full-block jump.",
+  "     Backfill approach-side pits where the lowest tread would end >= 2 blocks above the ground, even with a higher ledge behind the frame.",
+  "   - Above each planned stair or ramp tread at block y, reserve `expect: \"empty\"` at y+1 and y+2, plus y+3 above the lower full block on a Δy=+1 step-up. `blueprint__plan` flags pillar and rubble obstructions in these cells as `misplaced` for clearing.",
   "4. Resumable construction and placement access (`route.phases`)",
   "   - Assign every cell in `cells[]` to a phase. Order the chosen building components bottom-up from clearing, leveling and foundation through lower walls, upper walls, roof and interior fixtures. Each solid needs a face-connected path to existing terrain or earlier construction.",
   "   - For planned farm irrigation, excavate and contain the basin before pouring `water` in the water phase. Set `dependsOn` for the later tilling phase to include the water phase, and set `dependsOn` for the later planting phase to include the tilling phase. Never combine planned `water` with the `farmland` it irrigates, or planned `farmland` with its crops, in the same phase.",
@@ -942,10 +1000,8 @@ function validateMinecraftBlueprintDesign(input: {
     }
   }
 
-  if (input.siteBounds && observedByKey.size) {
-    const doors = lowerDoors.filter(({ x, y, z }) => !upperDoorCells.has(keyOf(x, y, z)));
-    issues.push(...validateWalkableAccess(input.siteBounds, plannedByKey, observedByKey, doors, input.phases ?? []));
-  }
+  const doors = lowerDoors.filter(({ x, y, z }) => !upperDoorCells.has(keyOf(x, y, z)));
+  issues.push(...validateWalkableAccess(input.siteBounds, plannedByKey, observedByKey, doors, input.phases ?? []));
 
   return issues;
 }
@@ -976,7 +1032,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
     placeWith: "dirt",
   }),
   cultivationRules: Object.freeze({
-    substrateLabels: Object.freeze(["farmland", "soul_sand"]),
+    substrateLabels: Object.freeze([...CULTIVATION_SUBSTRATES]),
     crops: Object.freeze([
       Object.freeze({ crop: "wheat", property: "age", matureValue: 7, plantWith: "wheat_seeds" }),
       Object.freeze({ crop: "carrots", property: "age", matureValue: 7, plantWith: "carrot" }),

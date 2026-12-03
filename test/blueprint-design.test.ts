@@ -207,6 +207,14 @@ test("minecraftAdapterModule exposes the clearance labels for placed fixtures", 
   }
 });
 
+test("the access prompt connects the lower approach and reserves clearance measured from each tread", () => {
+  const { designPrompt } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
+  assert.match(designPrompt, /lower perimeter ground.*siteBounds.*\|Δy\| <= 1/i);
+  assert.match(designPrompt, /backfill.*approach-side pits.*>= 2 blocks.*higher ledge/i);
+  assert.match(designPrompt, /tread.*expect: "empty".*y\+1 and y\+2.*y\+3.*full.block.*Δy=\+1/i);
+  assert.match(designPrompt, /blueprint__plan.*pillar.*rubble.*misplaced.*clearing/i);
+});
+
 test("a raised portal needs a continuous approach with one-block steps and jump headroom", () => {
   const portal = { x: 102, y: 70, z: -264 };
   const siteBounds = { min: { x: 101, y: 66, z: -267 }, max: { x: 104, y: 73, z: -264 } };
@@ -257,6 +265,159 @@ test("a raised portal needs a continuous approach with one-block steps and jump 
     } else {
       assert.deepEqual(errors, [], title);
     }
+  }
+});
+
+test("a rear ledge reaches the doorway but cannot hide a broken lower portal approach", () => {
+  const siteBounds = { min: { x: 0, y: 65, z: 0 }, max: { x: 4, y: 73, z: 5 } };
+  const portal = { x: 2, y: 70, z: 4 };
+  const thresholds = [
+    { ...portal, y: 69, expect: "obsidian" }, { ...portal, expect: "nether_portal" },
+    { x: 3, y: 69, z: 5, expect: "oak_planks" }, { x: 3, y: 70, z: 5, expect: "oak_door", properties: { facing: "west" } },
+  ];
+  const observedCells = [
+    survey({ x: 0, y: 66, z: 0 }, "stone"),
+    survey({ x: 2, y: 65, z: 0 }, "dirt"), survey({ x: 2, y: 65, z: 1 }, "dirt"),
+    survey({ x: 2, y: 69, z: 5 }, "stone"),
+  ];
+  const lower = { x: 2, y: 66, z: 1, expect: "cobblestone" };
+  const middle = { x: 2, y: 67, z: 2, expect: "cobblestone" };
+  const upper = { x: 2, y: 68, z: 3, expect: "cobblestone" };
+  for (const [title, approach, reason] of [
+    ["ramp ends two blocks above the apron", [middle, upper], /\|Δy\| <= 1/],
+    ["middle tread is missing", [lower, upper], /\|Δy\| <= 1/],
+    ["rubble blocks the jump from the apron", [lower, middle, upper, { x: 2, y: 68, z: 0, expect: "stone" }], /jump headroom.*y\+2/],
+    ["continuous ramp from the apron", [lower, middle, upper], undefined],
+    ["rear access with no planned lower footing", [], undefined],
+    ["a solid outside the site does not declare a lower landing", [{ ...lower, x: -1 }], undefined],
+    ["water below the sill is not a landing", [{ ...lower, expect: "water" }], undefined],
+  ] as const) {
+    const errors = validateDesign({ title, cells: [...thresholds, ...approach], siteBounds, observedCells })
+      .filter(({ code }) => code === "unreachable_access_threshold");
+    assert.deepEqual(errors.map(({ severity, cell }) => [severity, cell]), reason ? [["error", portal]] : [], title);
+    if (reason) {
+      assert.match(errors[0].message, /Portal opening.*entry ground y=65, 66\./, title);
+      assert.match(errors[0].message, reason, title);
+    }
+  }
+});
+
+test("crop clearance beside a raised gate does not declare a portal approach tread", () => {
+  const siteBounds = { min: { x: 0, y: 65, z: 0 }, max: { x: 6, y: 73, z: 6 } };
+  const plot = { x: 2, y: 65, z: 2 };
+  const portal = { x: 4, y: 70, z: 5 };
+  const observedCells = [
+    survey({ x: 0, y: 65, z: 2 }, "dirt"), survey({ x: 2, y: 65, z: 3 }, "water"),
+    survey({ x: 3, y: 66, z: 2 }, "stone"), survey({ x: 4, y: 69, z: 6 }, "stone"),
+    survey({ ...portal, y: 69 }, "obsidian"), survey(portal, "nether_portal"),
+  ];
+  for (const [material, expected] of [
+    ["farmland", []],
+    ["soul_sand", []],
+    ["cobblestone", [
+      ["incomplete_step_clearance", { ...plot, y: 67 }], ["incomplete_step_clearance", { ...plot, y: 68 }],
+      ["unreachable_access_threshold", portal],
+    ]],
+  ] as const) {
+    const cells = [
+      { ...plot, expect: material }, { ...plot, y: 66, expect: "empty" },
+      { x: 3, y: 67, z: 2, expect: "oak_fence_gate", properties: { open: true } },
+    ];
+    const errors = validateDesign({ title: material, cells, siteBounds, observedCells }).filter(({ severity }) => severity === "error");
+    assert.deepEqual(errors.map(({ code, cell }) => [code, cell]), expected, material);
+  }
+});
+
+test("a natural portal approach can start one block above the lowest entry ground", () => {
+  const siteBounds = { min: { x: 0, y: 65, z: 0 }, max: { x: 8, y: 72, z: 7 } };
+  const portal = { x: 4, y: 70, z: 3 };
+  const observedCells = [
+    survey({ x: 0, y: 65, z: 6 }, "dirt"),
+    survey({ x: 4, y: 67, z: 1 }, "stone"), survey({ x: 4, y: 68, z: 2 }, "stone"),
+    survey({ ...portal, y: 69 }, "obsidian"), survey(portal, "nether_portal"),
+  ];
+  for (const [title, apron, expected] of [
+    ["only the intermediate ledge connects", [], [portal]],
+    ["the upper edge of the low band connects", [survey({ x: 4, y: 66, z: 0 }, "dirt")], []],
+  ] as const) {
+    const errors = validateDesign({ title, siteBounds, cells: [], observedCells: [...observedCells, ...apron] });
+    assert.deepEqual(errors.map(({ code, cell }) => [code, cell]), expected.map((cell) => ["unreachable_access_threshold", cell]), title);
+  }
+});
+
+test("a cliff descending to the portal cannot mask a disconnected lower entry", () => {
+  const siteBounds = { min: { x: 0, y: 65, z: 0 }, max: { x: 8, y: 74, z: 8 } };
+  const portal = { x: 4, y: 70, z: 4 };
+  const observedCells = [
+    survey({ x: 0, y: 65, z: 4 }, "dirt"), survey({ x: 4, y: 71, z: 1 }, "stone"),
+    survey({ x: 4, y: 70, z: 2 }, "stone"), survey({ x: 4, y: 69, z: 3 }, "stone"),
+    survey({ ...portal, y: 69 }, "obsidian"), survey(portal, "nether_portal"),
+  ];
+  for (const [title, approach, blocked] of [
+    ["the cliff entry stands two blocks above the opening", [], true],
+    ["an entry stands one block below the opening", [survey({ x: 3, y: 68, z: 1 }, "stone")], false],
+    ["an entry stands one block above the opening", [survey({ x: 3, y: 70, z: 1 }, "stone")], false],
+    ["the lower ground connects by its own steps", [
+      survey({ x: 1, y: 66, z: 4 }, "stone"), survey({ x: 2, y: 67, z: 4 }, "stone"), survey({ x: 3, y: 68, z: 4 }, "stone"),
+    ], false],
+  ] as const) {
+    const issues = validateDesign({ title, cells: [], siteBounds, observedCells: [...observedCells, ...approach] });
+    assert.deepEqual(issues.map(({ code, severity, cell }) => [code, severity, cell]),
+      blocked ? [["unreachable_access_threshold", "error", portal]] : [], title);
+    if (blocked) assert.match(issues[0].message, /entry ground y=65\..*\|Δy\| <= 1/, title);
+  }
+});
+
+test("partial tread declarations reserve standing clearance and full-block jump headroom", () => {
+  const foot = { x: 2, y: 66, z: -264 };
+  const upper = { x: 2, y: 67, z: -265 };
+  const ankle = { ...foot, y: 67, expect: "empty" };
+  const head = { ...foot, y: 68 };
+  const jump = { ...foot, y: 69 };
+  const upperHead = { ...upper, y: 69 };
+  const body = [{ ...head, expect: "empty" }, { ...upperHead, expect: "empty" }];
+  const siteBounds = { min: { x: 0, y: 65, z: -267 }, max: { x: 4, y: 72, z: -262 } };
+  const observedCells = [survey(foot, "cobblestone"), survey(head, "air"), survey(jump, "cobblestone")];
+  for (const [title, tread, clearance, expected] of [
+    ["one empty cell above each tread", "cobblestone", [], [head, jump, upperHead]],
+    ["declared standing room under surveyed rubble", "cobblestone", body, [jump]],
+    ["a planned solid in the jump cell", "cobblestone", [...body, { ...jump, expect: "stone" }], [jump]],
+    ["the rubble is reserved for clearing", "cobblestone", [...body, { ...jump, expect: "empty" }], []],
+    ["explicitly walk-passable head and jump cells", "cobblestone", [
+      { ...head, expect: "wall_torch" }, { ...jump, expect: "air" }, { ...upperHead, expect: "empty" },
+    ], []],
+    ["stair needs standing room only", "stone_stairs", body, []],
+    ["slab needs standing room only", "stone_slab", body, []],
+  ] as const) {
+    const cells = [{ ...foot, expect: tread }, ankle, { ...upper, expect: "cobblestone" },
+      { ...upper, y: 68, expect: "empty" }, ...clearance];
+    const errors = validateDesign({ title, siteBounds, cells, observedCells }).filter(({ code }) => code === "incomplete_step_clearance");
+    assert.deepEqual(errors.map(({ severity, cell }) => [severity, cell]), expected.map((cell) => ["error", cell]), title);
+    for (const error of errors) {
+      assert.match(error.message, /"empty".*y\+1/, title);
+      assert.match(error.message, error.cell?.z === jump.z && error.cell.y === jump.y ? /y\+3.*jump/i : /y\+2.*body/i, title);
+    }
+  }
+});
+
+test("step clearance applies to planned cardinal treads within the declared height", () => {
+  const foot = { x: 0, y: 66, z: 0, expect: "cobblestone" };
+  const ankle = { ...foot, y: 67, expect: "empty" };
+  const upper = { ...foot, x: 1, y: 67 };
+  const bounds = { min: { x: 0, y: 65, z: 0 }, max: { x: 2, y: 68, z: 1 } };
+  for (const [title, cells, observedCells, siteBounds, missingY] of [
+    ["plan alone defines the climb", [foot, ankle, upper], [], undefined, [68, 69]],
+    ["only the standing head cell fits inside the site", [foot, ankle, upper], [], bounds, [68]],
+    ["upper landing at the height limit", [foot, upper, { ...upper, y: 68, expect: "empty" }], [], bounds, []],
+    ["a surveyed step adjoins the tread", [foot, ankle], [survey(upper, "stone")], bounds, [68]],
+    ["empty space over survey-only ground", [ankle, upper], [survey(foot, "dirt")], bounds, []],
+    ["flat floor with a diagonal rise", [foot, ankle, { ...upper, y: 66 }, { ...upper, z: 1 }], [], bounds, []],
+    ["the tread has no standing headroom", [foot, ankle, upper, { ...foot, y: 68 }], [], bounds, []],
+    ["the neighboring step has no standing headroom", [foot, ankle, upper, { ...upper, y: 69 }], [], bounds, []],
+    ["geometry alone declares no empty corridor", [foot, upper], [], bounds, []],
+  ] as const) {
+    const errors = validateDesign({ title, cells, observedCells, siteBounds }).filter(({ code }) => code === "incomplete_step_clearance");
+    assert.deepEqual(errors.map(({ cell }) => cell), missingY.map((y) => ({ x: 0, y, z: 0 })), title);
   }
 });
 
