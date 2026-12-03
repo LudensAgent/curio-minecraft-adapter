@@ -192,6 +192,15 @@ const BRIDGE_AUTHORIZATION_HINT =
 const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
 const CLIFF_DROP_DEPTH = 4;
 const FRONTIER_RELAY_RADIUS = 32;
+const WALL_OPENING_PROBE_STEPS = 6;
+const WALL_OPENING_MIN_STEPS = 2;
+const WALL_OPENING_VERTICAL_MAX = 6;
+const WALL_OPENING_CARDINALS = [
+  ["N", 0, -1],
+  ["E", 1, 0],
+  ["S", 0, 1],
+  ["W", -1, 0],
+] as const;
 const INVALID_STANDING_TARGET = /\bTARGET_(?:OCCUPIED|NO_SUPPORT|HEADROOM_BLOCKED):/;
 const NON_EDITABLE_BLOCKER_DETAIL =
   /route enters (?:[a-z0-9_]+ hazard|water)|no standable support beneath start position|reachable: hazard\b|stop=(?:hazard|edge)\b/i;
@@ -3668,6 +3677,90 @@ export function createMinecraftNavigation(
     return note;
   }
 
+  async function nearbyWallOpenings(
+    state: RunState,
+    status: MinecraftExploreStatus,
+    stopReason: string,
+  ): Promise<string | undefined> {
+    const detail = state.lastStopDetail ?? "";
+    const feet = state.lastMeasure?.feet;
+    const solidStop =
+      (status === "BLOCKED" && (stopReason === "no_path_geometry" || stopReason === "blocked")) ||
+      (status === "BUDGET_EXHAUSTED" && stopReason === "edit_budget_exhausted");
+    if (!solidStop || footprintMemory === undefined || feet == null || state.scope === null ||
+        state.displacementUnknown || MISSING_SUPPORT_DETAIL.test(detail) ||
+        NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return;
+    const searchHitWall = state.lastSearch?.boundaries.some(
+      boundary => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason)
+    ) ?? false;
+    if (stopReason !== "edit_budget_exhausted" && !SOLID_OBSTRUCTION.test(detail) && !searchHitWall) return;
+
+    const { readSpatialVisionCell } = await import("../spatial/memory.ts");
+    if (scopeChanged(state.scope)) return;
+    const dim = state.scope.dimension;
+    // Only non-stale vision or agent_action cells disclose local openings; unobserved cells stay unknown.
+    const readObserved = (x: number, y: number, z: number): string | null => {
+      const cell = readSpatialVisionCell(footprintMemory, dim, { x, y, z });
+      return cell.observed && cell.freshness !== "STALE" &&
+        (cell.source === "vision" || cell.source === "agent_action")
+        ? cell.state.name
+        : null;
+    };
+    const isAir = (name: string | null) => name !== null && AIR_BLOCKS.has(name);
+    const isSupport = (name: string | null) =>
+      name !== null && !AIR_BLOCKS.has(name) && !NON_SUPPORT_BLOCKS.has(name) && !FLUID_BLOCKS.has(name);
+    const isStandable = (x: number, y: number, z: number) =>
+      isAir(readObserved(x, y, z)) && isAir(readObserved(x, y + 1, z)) && isSupport(readObserved(x, y - 1, z));
+
+    const bx = Math.floor(feet.x);
+    const by = Math.floor(feet.y);
+    const bz = Math.floor(feet.z);
+    const clues: string[] = [];
+    for (const [label, dx, dz] of WALL_OPENING_CARDINALS) {
+      let cx = bx;
+      let cy = by;
+      let cz = bz;
+      let steps = 0;
+      for (let step = 1; step <= WALL_OPENING_PROBE_STEPS; step += 1) {
+        const nx = cx + dx;
+        const nz = cz + dz;
+        let nextY: number | undefined;
+        if (isStandable(nx, cy, nz)) {
+          nextY = cy;
+        } else if (isAir(readObserved(cx, cy + 2, cz)) && isStandable(nx, cy + 1, nz)) {
+          nextY = cy + 1;
+        } else if (isAir(readObserved(nx, cy + 1, nz)) && isStandable(nx, cy - 1, nz)) {
+          nextY = cy - 1;
+        }
+        if (nextY === undefined) break;
+        cx = nx;
+        cy = nextY;
+        cz = nz;
+        steps = step;
+      }
+      if (steps >= WALL_OPENING_MIN_STEPS) {
+        clues.push(`${label} ${steps >= WALL_OPENING_PROBE_STEPS ? `>=${WALL_OPENING_PROBE_STEPS}m` : `${steps}m`}`);
+      }
+    }
+
+    const findVertical = (sign: 1 | -1) => {
+      for (let delta = 2; delta <= WALL_OPENING_VERTICAL_MAX; delta += 1) {
+        const y = by + sign * delta;
+        for (const [ox, oz] of [[0, 0], [0, -1], [1, 0], [0, 1], [-1, 0]] as const) {
+          if (isStandable(bx + ox, y, bz + oz)) {
+            return `${sign > 0 ? "above +" : "below -"}${delta}y @(${bx + ox},${y},${bz + oz})`;
+          }
+        }
+      }
+      return undefined;
+    };
+    const above = findVertical(1);
+    const below = findVertical(-1);
+    if (above !== undefined) clues.push(above);
+    if (below !== undefined) clues.push(below);
+    return clues.length > 0 ? clues.join(", ") : undefined;
+  }
+
   function buildTravel(
     intent: FrozenTravelIntent,
     state: RunState,
@@ -3864,6 +3957,7 @@ export function createMinecraftNavigation(
     stopReason: string,
     relay?: MinecraftNavigationVec3,
     cliff?: string,
+    openings?: string,
   ): MinecraftExploreResult {
     const measured = state.lastMeasure;
     const feet = measured?.feet ?? state.startPose;
@@ -3929,7 +4023,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${detail}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
     });
   }
 
@@ -6975,7 +7069,11 @@ export function createMinecraftNavigation(
           return undefined;
         })
       : undefined;
-    return buildExplore(resolvedIntent, state, status, stopReason, relay, await cliffDropNote(state, resolvedIntent, status));
+    const openings = await nearbyWallOpenings(state, status, stopReason).catch((error: unknown) => {
+      state.diagnostics.push(`wall openings evidence unavailable: ${String(error)}`);
+      return undefined;
+    });
+    return buildExplore(resolvedIntent, state, status, stopReason, relay, await cliffDropNote(state, resolvedIntent, status), openings);
   }
 
   return Object.freeze({

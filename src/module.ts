@@ -82,6 +82,8 @@ import {
 import { formatRememberedStorageObservation } from "./inventory/ledger.ts";
 import {
   formatSpatialMemoryFreshnessNote,
+  formatVisitedBiomesSummary,
+  formatVisitedCoverageGaps,
   formatVisitedExtentSummary,
   resolveConnectedSurfaceExit,
   summarizeVisitedExtent,
@@ -3242,6 +3244,13 @@ class Host implements MinecraftAdapterHost {
           }
           if (visitedExtent !== null) {
             parts.push(formatVisitedExtentSummary(visitedExtent));
+            const coverageGaps = formatVisitedCoverageGaps(footprints, {
+              dimension: dim,
+              reference: visitedExtent.reference,
+            });
+            if (coverageGaps !== null) parts.push(coverageGaps);
+            const observedBiomes = formatVisitedBiomesSummary(footprints, { dimension: dim });
+            if (observedBiomes !== null) parts.push(observedBiomes);
           }
           const freshnessNote = formatSpatialMemoryFreshnessNote(spatialSummary);
           observations.push(

@@ -20,6 +20,11 @@ const BUCKET_SIZE = 4;
 const MAX_FOOTPRINT_BUCKETS = 8192;
 const DEFAULT_PERSIST_THROTTLE_MS = 5_000;
 const CLUSTER_SPACING_HORIZONTAL = 8;
+const COMPASS_ORDER = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
+const MIN_COVERAGE_GAP_RADIUS = 32;
+const COVERAGE_GAP_RATIO = 0.4;
+const MIN_SHORT_BEARING_THRESHOLD = 24;
+const DEFAULT_MAX_BIOMES = 4;
 
 const COMPASS_VECTORS: Readonly<Record<string, { readonly x: number; readonly z: number }>> =
   Object.freeze({
@@ -56,6 +61,7 @@ export interface MinecraftFootprintFact {
   readonly visitedAt: number;
   readonly stale: boolean;
   readonly fromPriorSession: boolean;
+  readonly biome?: string;
 }
 
 export interface VisitedUpperEntry {
@@ -872,6 +878,124 @@ export function formatVisitedExtentSummary(summary: VisitedExtent): string {
   return prefix + labels.join(", ") + suffix;
 }
 
+export function formatVisitedCoverageGaps(
+  footprints: readonly MinecraftFootprintFact[],
+  options: {
+    readonly dimension: string;
+    readonly reference?: MinecraftBlockPosition;
+    readonly maxBearings?: number;
+  }
+): string | null {
+  const visited = footprints.filter((entry) => entry.dimension === options.dimension);
+  if (visited.length === 0) return null;
+  let reference = options.reference;
+  if (reference === undefined) {
+    let earliest = visited[0]!;
+    for (const entry of visited) {
+      if (
+        entry.visitedAt < earliest.visitedAt ||
+        (entry.visitedAt === earliest.visitedAt && compareCoordinates(entry, earliest) < 0)
+      ) {
+        earliest = entry;
+      }
+    }
+    reference = earliest.position;
+  }
+
+  let maxRadius = 0;
+  const byBearing = new Map<string, { distanceSquared: number; entry: MinecraftFootprintFact }>();
+  for (const entry of visited) {
+    const dx = entry.position.x - reference.x;
+    const dz = entry.position.z - reference.z;
+    maxRadius = Math.max(maxRadius, Math.hypot(dx, dz));
+    const distanceSquared = dx * dx + dz * dz;
+    if (distanceSquared < BUCKET_SIZE ** 2) continue;
+    const bearing = compassLabelFromBearing(Math.atan2(-dx, -dz))!;
+    const previous = byBearing.get(bearing);
+    if (
+      previous === undefined ||
+      distanceSquared > previous.distanceSquared ||
+      (distanceSquared === previous.distanceSquared && compareRecentVisits(entry, previous.entry) < 0)
+    ) {
+      byBearing.set(bearing, { distanceSquared, entry });
+    }
+  }
+
+  const roundedMax = Math.round(maxRadius);
+  if (roundedMax < MIN_COVERAGE_GAP_RADIUS) return null;
+  const shownFarthest = new Set(
+    [...byBearing]
+      .sort(([, a], [, b]) => b.distanceSquared - a.distanceSquared || compareRecentVisits(a.entry, b.entry))
+      .slice(0, Math.max(0, options.maxBearings ?? 4))
+      .map(([bearing]) => bearing)
+  );
+  const shortThreshold = Math.max(MIN_SHORT_BEARING_THRESHOLD, Math.floor(maxRadius * COVERAGE_GAP_RATIO));
+  const unvisited: string[] = [];
+  const short: Array<{ readonly bearing: string; readonly distance: number }> = [];
+  for (const bearing of COMPASS_ORDER) {
+    if (shownFarthest.has(bearing)) continue;
+    const reached = byBearing.get(bearing);
+    if (reached === undefined) {
+      unvisited.push(bearing);
+    } else {
+      const distance = Math.round(Math.sqrt(reached.distanceSquared));
+      if (distance <= shortThreshold) {
+        short.push({ bearing, distance });
+      }
+    }
+  }
+  if (unvisited.length === 0 && short.length === 0) return null;
+  short.sort((a, b) => a.distance - b.distance);
+  const parts: string[] = [];
+  if (unvisited.length > 0) {
+    parts.push(`${unvisited.join("/")} <${BUCKET_SIZE}m`);
+  }
+  for (const { bearing, distance } of short) {
+    parts.push(`${bearing} <=${distance}m`);
+  }
+  return `less-visited bearings: ${parts.join(", ")}`;
+}
+
+export function formatVisitedBiomesSummary(
+  footprints: readonly MinecraftFootprintFact[],
+  options: {
+    readonly dimension: string;
+    readonly maxBiomes?: number;
+  }
+): string | null {
+  const counts = new Map<string, { count: number; latest: MinecraftFootprintFact }>();
+  for (const entry of footprints) {
+    if (entry.dimension !== options.dimension) continue;
+    const biome = entry.biome?.trim();
+    if (!biome) continue;
+    const existing = counts.get(biome);
+    if (existing === undefined) {
+      counts.set(biome, { count: 1, latest: entry });
+    } else {
+      existing.count += 1;
+      if (compareRecentVisits(entry, existing.latest) < 0) {
+        existing.latest = entry;
+      }
+    }
+  }
+  if (counts.size === 0) return null;
+  const ranked = [...counts.entries()]
+    .map(([biome, info]) => ({ biome, ...info }))
+    .sort((a, b) => b.count - a.count || compareRecentVisits(a.latest, b.latest) || a.biome.localeCompare(b.biome));
+  if (ranked.length === 1) {
+    const only = ranked[0]!;
+    return `observed biomes: ${only.biome} (${only.count} visited)`;
+  }
+  const limit = Math.max(1, options.maxBiomes ?? DEFAULT_MAX_BIOMES);
+  const shown = ranked.slice(0, limit).map(({ biome, count, latest }, index) => {
+    if (index === 0) return `${biome} (${count})`;
+    const { x, y, z } = latest.position;
+    return `${biome} (${count} @(${x},${y},${z}))`;
+  });
+  const extra = ranked.length - shown.length;
+  return `observed biomes: ${shown.join(", ")}${extra > 0 ? `, +${extra} more` : ""}`;
+}
+
 export interface MinecraftFootprintLedgerConfig {
   readonly filePath?: string;
   readonly staleAfterMs: number;
@@ -881,7 +1005,7 @@ export interface MinecraftFootprintLedgerConfig {
 }
 
 export interface MinecraftFootprintLedger {
-  record(dimension: string, position: MinecraftBlockPosition, visitedAt: number): boolean;
+  record(dimension: string, position: MinecraftBlockPosition, visitedAt: number, biome?: string): boolean;
   readAll(nowMs: number): readonly MinecraftFootprintFact[];
   flush(): void;
 }
@@ -893,6 +1017,7 @@ interface StoredStance {
   readonly z: number;
   readonly visitedAt: number;
   readonly persistedFromPriorRun: boolean;
+  readonly biome?: string;
 }
 
 interface StoredBucket {
@@ -914,6 +1039,7 @@ interface PersistedFootprintsFile {
     readonly y: number;
     readonly z: number;
     readonly visitedAt: number;
+    readonly biome?: string;
   }[];
 }
 
@@ -967,6 +1093,10 @@ export function createMinecraftFootprintLedger(
           const key = bucketKey(item.dimension, item.x, item.y, item.z);
           const existing = buckets.get(key);
           if (existing === undefined && buckets.size >= MAX_FOOTPRINT_BUCKETS) continue;
+          const biome =
+            typeof item.biome === "string" && item.biome.trim().length > 0
+              ? item.biome.trim()
+              : undefined;
           const stance: StoredStance = {
             dimension: item.dimension,
             x: item.x,
@@ -974,6 +1104,7 @@ export function createMinecraftFootprintLedger(
             z: item.z,
             visitedAt: item.visitedAt,
             persistedFromPriorRun: true,
+            ...(biome === undefined ? {} : { biome }),
           };
           const min = existing === undefined || stance.y < existing.min.y ||
             (stance.y === existing.min.y && stance.visitedAt > existing.min.visitedAt)
@@ -998,7 +1129,14 @@ export function createMinecraftFootprintLedger(
         .flatMap(({ min, max }) =>
           sameStancePosition(min, max) && min.visitedAt === max.visitedAt ? [min] : [min, max]
         )
-        .map(({ dimension, x, y, z, visitedAt }) => ({ dimension, x, y, z, visitedAt })),
+        .map(({ dimension, x, y, z, visitedAt, biome }) => ({
+          dimension,
+          x,
+          y,
+          z,
+          visitedAt,
+          ...(biome === undefined ? {} : { biome }),
+        })),
     };
     return JSON.stringify(payload);
   });
@@ -1007,7 +1145,8 @@ export function createMinecraftFootprintLedger(
     record(
       dimension: string,
       position: MinecraftBlockPosition,
-      visitedAt: number
+      visitedAt: number,
+      biome?: string
     ): boolean {
       if (
         dimension.length === 0 ||
@@ -1022,18 +1161,33 @@ export function createMinecraftFootprintLedger(
       const x = Math.floor(position.x);
       const y = Math.floor(position.y);
       const z = Math.floor(position.z);
+      const normalizedBiome =
+        typeof biome === "string" && biome.trim().length > 0 ? biome.trim() : undefined;
       const key = bucketKey(dimension, x, y, z);
       const existing = buckets.get(key);
-      const stance: StoredStance = { dimension, x, y, z, visitedAt, persistedFromPriorRun: false };
+      const stance: StoredStance = {
+        dimension,
+        x,
+        y,
+        z,
+        visitedAt,
+        persistedFromPriorRun: false,
+        ...(normalizedBiome === undefined ? {} : { biome: normalizedBiome }),
+      };
       if (existing !== undefined) {
         const throttled = (previous: StoredStance) =>
           !previous.persistedFromPriorRun &&
           sameStancePosition(previous, stance) &&
+          (normalizedBiome === undefined || previous.biome === normalizedBiome) &&
           visitedAt - previous.visitedAt < persistThrottleMs;
+        const mergeBiome = (previous: StoredStance): StoredStance =>
+          sameStancePosition(previous, stance) && normalizedBiome === undefined && previous.biome !== undefined
+            ? { ...stance, biome: previous.biome }
+            : stance;
         const min = y < existing.min.y || (y === existing.min.y && !throttled(existing.min))
-          ? stance : existing.min;
+          ? mergeBiome(existing.min) : existing.min;
         const max = y > existing.max.y || (y === existing.max.y && !throttled(existing.max))
-          ? stance : existing.max;
+          ? mergeBiome(existing.max) : existing.max;
         if (min === existing.min && max === existing.max) return false;
         // Refresh insertion order so active bases and shafts are evicted last (LRU).
         buckets.delete(key);
@@ -1065,6 +1219,7 @@ export function createMinecraftFootprintLedger(
               visitedAt: entry.visitedAt,
               stale: entry.persistedFromPriorRun || nowMs - entry.visitedAt > staleAfterMs,
               fromPriorSession: entry.persistedFromPriorRun,
+              ...(entry.biome === undefined ? {} : { biome: entry.biome }),
             })
           )
       );

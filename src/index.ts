@@ -2291,10 +2291,13 @@ export function createMinecraftAdapter(
       );
       if (!loaded) return snapshot;
     }
+    const biomeObs = snapshot.observations.find((o) => o.key === "self.biome" && o.status === "observed")?.value;
+    const biome = biomeObs?.type === "string" && biomeObs.value.length > 0 ? biomeObs.value : undefined;
     footprintLedger.record(
       snapshot.dimension,
       { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
-      snapshot.capturedAt
+      snapshot.capturedAt,
+      biome
     );
     return snapshot;
   }
