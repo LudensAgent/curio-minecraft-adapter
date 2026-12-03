@@ -362,6 +362,14 @@ function windowSlots(window: unknown): readonly unknown[] | null {
   return raw.slots;
 }
 
+export function enchantmentNamesOf(enchants: unknown): readonly string[] | null {
+  if (!Array.isArray(enchants)) return null;
+  const names = enchants.map((entry: unknown) =>
+    typeof entry === "string" ? entry : isRecord(entry) ? entry.name : null
+  );
+  return Object.freeze(names.filter((name): name is string => typeof name === "string" && name.length > 0));
+}
+
 export function observedItemOf(value: unknown): MinecraftObservedItem | null {
   if (!isRecord(value)) return null;
   if (typeof value.name !== "string" || value.name.length === 0) return null;
@@ -372,17 +380,6 @@ export function observedItemOf(value: unknown): MinecraftObservedItem | null {
     typeof value.customName === "string" && value.customName.length > 0
       ? value.customName
       : null;
-  const enchants = Array.isArray(value.enchants)
-    ? value.enchants
-        .map((entry) =>
-          typeof entry === "string"
-            ? entry
-            : isRecord(entry) && typeof entry.name === "string"
-              ? entry.name
-              : null
-        )
-        .filter((entry): entry is string => entry !== null)
-    : null;
   return Object.freeze({
     name: value.name,
     count,
@@ -392,7 +389,7 @@ export function observedItemOf(value: unknown): MinecraftObservedItem | null {
     durabilityUsed: finite(value.durabilityUsed),
     maxDurability: finite(value.maxDurability),
     customName,
-    enchants: enchants === null ? null : Object.freeze(enchants),
+    enchants: enchantmentNamesOf(value.enchants),
     slot: finite(value.slot),
   });
 }

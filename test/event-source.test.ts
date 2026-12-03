@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  createInMemoryEventQueue,
   createSessionEventBinding,
+  normalizeGameSignal,
   type GameSignal,
   type PublishResult,
   type SessionEventDiagnostic,
@@ -236,6 +238,24 @@ const FACT_CASES: ReadonlyArray<{
     urgency: "high",
   },
   {
+    facts: {
+      type: "player.equipment_broken", slot: "chestplate", itemName: "iron_chestplate",
+      maxDurability: 240, lastObservedRemainingDurability: 12, enchants: ["protection", "unbreaking"],
+    },
+    summary: "equipped iron_chestplate in chestplate slot broke (max durability 240, last observed remaining durability 12, enchanted with protection, unbreaking)",
+    urgency: "normal",
+    coalesceKey: "player.equipment_broken:chestplate:iron_chestplate",
+  },
+  {
+    facts: {
+      type: "player.equipment_broken", slot: "boots", itemName: "iron_boots",
+      maxDurability: null, lastObservedRemainingDurability: null,
+    },
+    summary: "equipped iron_boots in boots slot broke",
+    urgency: "normal",
+    coalesceKey: "player.equipment_broken:boots:iron_boots",
+  },
+  {
     facts: { type: "player.death" },
     summary: "player died (automatic respawn is disabled; manual respawn is available via player.respawn)",
     urgency: "high",
@@ -406,7 +426,8 @@ test("the normalizer binds the trusted session and maps every fact type", async 
     gameId: GAME_ID,
     sessionId: SESSION_ID,
   });
-  FACT_CASES.forEach((entry, index) => {
+  const breakQueue = createInMemoryEventQueue({ coalesceUnkeyedByType: {} });
+  for (const [index, entry] of FACT_CASES.entries()) {
     const signal = normalizer.normalize(raws[index]);
     assert.ok(signal && !Array.isArray(signal));
     assert.equal(signal.sessionId, SESSION_ID);
@@ -416,6 +437,10 @@ test("the normalizer binds the trusted session and maps every fact type", async 
     assert.equal(signal.category, entry.facts.type.split(".")[0]);
     assert.equal(signal.summary, entry.summary);
     assert.equal(signal.urgency, entry.urgency);
+    if (entry.facts.type === "player.equipment_broken") {
+      assert.deepEqual(signal.payload, entry.facts);
+      await breakQueue.enqueue(normalizeGameSignal(signal));
+    }
     assert.equal(signal.timestamp, 5_000);
     assert.equal(signal.sourceEpoch, `${SOURCE_ID}:owner-1:epoch:1`);
     assert.equal(signal.sequence, index + 1);
@@ -430,7 +455,8 @@ test("the normalizer binds the trusted session and maps every fact type", async 
     );
     assert.equal(signal.evidence?.source, "game_event");
     assert.equal(signal.environmentBindingId, undefined);
-  });
+  }
+  assert.equal(await breakQueue.size(SESSION_ID), 2, "both pieces breaking in the same hit stay observable");
 
   const signal = normalizer.normalize(raws[0]);
   assert.ok(signal && !Array.isArray(signal));
@@ -458,6 +484,18 @@ test("the normalizer rejects malformed identity and unknown facts", () => {
     facts: { type: "player.death" },
   };
   assert.ok(normalizer.normalize(valid));
+  const broken = {
+    type: "player.equipment_broken", slot: "helmet", itemName: "iron_helmet",
+    maxDurability: 165, lastObservedRemainingDurability: 1,
+  };
+  for (const invalid of [
+    { slot: "hotbar" }, { itemName: "" }, { itemName: 7 },
+    { maxDurability: undefined }, { maxDurability: 0 }, { maxDurability: Infinity },
+    { lastObservedRemainingDurability: undefined }, { lastObservedRemainingDurability: -1 },
+    { lastObservedRemainingDurability: 166 }, { enchants: "protection" }, { enchants: [1] },
+  ]) {
+    assert.equal(normalizer.normalize({ ...valid, facts: { ...broken, ...invalid } }), null);
+  }
   for (const raw of [
     null,
     {},

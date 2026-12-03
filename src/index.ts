@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { createBot as createMineflayerBot } from "mineflayer";
+import { createBot as createMineflayerBot, type Bot } from "mineflayer";
 import { Vec3 } from "vec3";
 
 import type {
@@ -78,15 +78,17 @@ import {
   createMinecraftEventSource,
   createMinecraftEventSourceView,
   isAggressiveMobMetadata,
+  isDurability,
   isMinecraftRawEvent,
   minecraftEntityFact,
   MAX_CHAT_CHARS,
   MAX_EXPLOSION_BLOCKS,
   MINECRAFT_EVENT_TYPES,
   type MinecraftEntityFact,
+  type MinecraftEquipmentSlot,
   type MinecraftEventSourceView,
 } from "./events/source.ts";
-import { cellKey, readBlock } from "./actions/targets.ts";
+import { cellKey, distance, readBlock } from "./actions/targets.ts";
 import {
   createMinecraftActionRuntime,
   type MinecraftActionContext,
@@ -103,6 +105,7 @@ import type {
 import {
   captureWindow as captureWindowState,
   containerFactOf,
+  enchantmentNamesOf,
   type MinecraftWindowContext,
 } from "./inventory/window.ts";
 import {
@@ -204,6 +207,7 @@ export type {
 } from "./inventory/types.ts";
 
 export type {
+  MinecraftEquipmentSlot,
   MinecraftEventFacts,
   MinecraftEventType,
   MinecraftRawEvent,
@@ -364,7 +368,11 @@ export type MinecraftBotFactory = (options: MinecraftCreateBotOptions) => Minecr
 
 type MinecraftOwnedBot = MinecraftBot &
   MinecraftSnapshotBotView &
-  MinecraftActionBotView & { readonly time?: unknown; vehicle?: unknown };
+  MinecraftActionBotView & {
+    readonly time?: unknown;
+    vehicle?: unknown;
+    readonly inventory?: Partial<Pick<Bot["inventory"], "on" | "removeListener" | "selectedItem" | "slots">>;
+  };
 
 interface MinecraftClientWrite {
   write?: (name: string, params?: unknown) => unknown;
@@ -706,6 +714,7 @@ interface Connection {
   readonly token: object;
   readonly bot: MinecraftOwnedBot;
   readonly handlers: ConnectionHandlers;
+  detachEquipment?: () => void;
   dimensionPoseSettled: boolean;
 }
 
@@ -810,6 +819,9 @@ const CREEPER_FUSE_VISUAL_MAX_DISTANCE = 12;
 const CREEPER_FUSE_SOUND_MAX_DISTANCE = 10;
 const CREEPER_FUSE_COOLDOWN_MS = 1_500;
 const CREEPER_FUSE_METADATA_INDEX = 16;
+const FIXED_EQUIPMENT_SLOTS = new Map<number, MinecraftEquipmentSlot>([
+  [5, "helmet"], [6, "chestplate"], [7, "leggings"], [8, "boots"], [45, "off_hand"],
+]);
 const PLAYER_EYE_HEIGHT = 1.62;
 
 function quarterBlockKey({ x, y, z }: MinecraftVec3): string {
@@ -1229,9 +1241,12 @@ export function createMinecraftAdapter(
 
   function detachObservationListeners(connection: Connection | null): void {
     if (connection !== null) {
+      connection.detachEquipment?.();
       const client = (connection.bot as MinecraftBotWithClient)._client;
       connection.bot.removeListener?.("move", connection.handlers.move);
       connection.bot.removeListener?.("forcedMove", connection.handlers.forcedMove);
+      connection.bot.removeListener?.("soundEffectHeard", connection.handlers.soundEffect);
+      client?.removeListener?.("sound_effect", connection.handlers.soundEffectPacket);
       client?.removeListener?.("attach_entity", connection.handlers.attachEntityPacket);
       client?.removeListener?.("set_passengers", connection.handlers.passengersPacket);
       client?.removeListener?.("explosion", connection.handlers.explosionPacket);
@@ -1513,6 +1528,61 @@ export function createMinecraftAdapter(
 
   function createConnection(bot: MinecraftOwnedBot): Connection {
     const token = {};
+    let lastItemBreakSoundAt = -Infinity;
+    let previousLifeItems = new WeakSet<object>();
+    function resetEquipment(): void {
+      connection.detachEquipment?.();
+      // The SDK retains the same inventory across respawn until the server resynchronizes it.
+      const slots = bot.inventory?.slots;
+      previousLifeItems = new WeakSet(Array.isArray(slots) ? slots.filter((item) => item !== null && typeof item === "object") : []);
+    }
+
+    function observeEquipment(): void {
+      const inventory = bot.inventory;
+      if (!inventory?.on || !inventory.removeListener || connection.detachEquipment) return;
+      const canObserve = () =>
+        isActive(connection) && state === "ready" && !eventsClosing && connection.detachEquipment === detach &&
+        bot.isAlive !== false && (finiteOrNull(bot.health) ?? 1) > 0 &&
+        bot.currentWindow == null && inventory.selectedItem == null;
+      const onSlot = (index: number, oldItem: unknown, newItem: object | null) => {
+        if (newItem !== null) {
+          previousLifeItems.delete(newItem);
+          return;
+        }
+        // A slot changed by an SDK call (including nested equips) is a local inventory prediction.
+        if (!canObserve() || actionRuntime.writeContext() !== null) return;
+        const slot = index >= 36 && index <= 44 && bot.quickBarSlot === index - 36
+          ? "main_hand" : FIXED_EQUIPMENT_SLOTS.get(index);
+        if (slot === undefined) return;
+        const item = recordOrNull(oldItem);
+        if (!item || previousLifeItems.has(item) || !isNonEmptyString(item.name)) return;
+        const { name: itemName, maxDurability, durabilityUsed } = item;
+        if (!isDurability(maxDurability) || maxDurability === 0) return;
+        const remaining = isDurability(durabilityUsed) ? Math.max(0, maxDurability - durabilityUsed) : null;
+        const soundAge = now() - lastItemBreakSoundAt;
+        const heardBreak = soundAge >= 0 && soundAge <= 1_000;
+        const lowDurability = remaining !== null && remaining <= Math.max(20, Math.ceil(maxDurability * 0.15));
+        if (!heardBreak && (!lowDurability || actionRuntime.isInventoryActionInFlight())) return;
+        const epoch = sourceEpoch;
+        const enchants = enchantmentNamesOf(item.enchants);
+        // Prismarine's cursor swap and Mineflayer's window_items both set the cursor after updateSlot.
+        queueMicrotask(() => {
+          if (sourceEpoch !== epoch || !canObserve()) return;
+          ownerEventSource.record({
+            type: "player.equipment_broken", slot, itemName, maxDurability,
+            lastObservedRemainingDurability: remaining,
+            ...(enchants?.length ? { enchants } : {}),
+          });
+        });
+      };
+      const detach = () => {
+        inventory.removeListener?.("updateSlot", onSlot);
+        connection.detachEquipment = undefined;
+        lastItemBreakSoundAt = -Infinity;
+      };
+      connection.detachEquipment = detach;
+      inventory.on("updateSlot", onSlot);
+    }
     // Mineflayer 1.20.1 looks up 0-based `sound_effect` registry IDs directly
     // in `minecraft-data("1.20.1").sounds` (which is 1-based: sounds[0] is
     // undefined, sounds[1] is ID 0), shifting every numeric sound name by -1.
@@ -1550,6 +1620,12 @@ export function createMinecraftAdapter(
         pitch: finiteOrNull(pitch),
         receivedAt: now(),
       };
+      if (connection.detachEquipment && name.replace(/^minecraft:/, "") === "entity.item.break") {
+        const self = entityPositionOf(bot);
+        if (position == null || (self !== null && signal.position !== null && distance(self, signal.position) <= 3)) {
+          lastItemBreakSoundAt = signal.receivedAt;
+        }
+      }
       for (const listener of soundListeners) {
         try {
           listener(signal);
@@ -1571,6 +1647,7 @@ export function createMinecraftAdapter(
       handlers: {
         spawn: () => {
           if (!isActive(connection) || eventsClosing) return;
+          observeEquipment();
           if (state !== "starting") return settleDimensionPose();
           refreshObservedDimension(connection, false);
           if (isNonEmptyString(bot.version)) observedVersion = bot.version;
@@ -1600,6 +1677,7 @@ export function createMinecraftAdapter(
           ) {
             // Mineflayer keeps the old grounded pose until the destination position arrives.
             connection.dimensionPoseSettled = false;
+            lastItemBreakSoundAt = -Infinity;
             clearProximityTracking();
             actionRuntime.abortActive(
               "environment_changed",
@@ -1637,6 +1715,7 @@ export function createMinecraftAdapter(
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
           if (!isActive(connection) || eventsClosing) return;
+          resetEquipment();
           connection.dimensionPoseSettled = false;
           leashTracker.handleEntityGone(selfEntityIdOf(bot));
           const buildDeathFacts = () => {
@@ -1693,6 +1772,7 @@ export function createMinecraftAdapter(
         },
         respawn: () => {
           if (!isActive(connection)) return;
+          resetEquipment();
           resetRespawnOxygen(bot);
           if (state !== "ready") return;
           lastOxygen = normalizedOxygenOf(bot);

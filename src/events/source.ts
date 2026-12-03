@@ -35,12 +35,16 @@ export const MINECRAFT_EVENT_TYPES = Object.freeze([
   "world.explosion",
   "player.health_changed",
   "player.hurt",
+  "player.equipment_broken",
   "player.death",
   "player.respawned",
   "chat.message",
 ] as const);
 
 export type MinecraftEventType = (typeof MINECRAFT_EVENT_TYPES)[number];
+
+const EQUIPMENT_SLOTS = ["helmet", "chestplate", "leggings", "boots", "main_hand", "off_hand"] as const;
+export type MinecraftEquipmentSlot = (typeof EQUIPMENT_SLOTS)[number];
 
 export const MAX_CHAT_CHARS = 512;
 export const MAX_REASON_CHARS = 512;
@@ -91,6 +95,10 @@ function isNullableDamageDirectionSource(value: unknown): boolean {
 
 function isNullableNonNegativeFinite(value: unknown): boolean {
   return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
+export function isDurability(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 export type MinecraftEventFacts =
@@ -166,6 +174,14 @@ export type MinecraftEventFacts =
       readonly incomingVerticalDelta?: number | null;
       readonly sourceDistance?: number | null;
       readonly directionSource?: DamageDirectionSource | null;
+    }
+  | {
+      readonly type: "player.equipment_broken";
+      readonly slot: MinecraftEquipmentSlot;
+      readonly itemName: string;
+      readonly maxDurability: number | null;
+      readonly lastObservedRemainingDurability: number | null;
+      readonly enchants?: readonly string[];
     }
   | {
       readonly type: "player.death";
@@ -386,6 +402,16 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         (value.sourceDistance === undefined || isNullableNonNegativeFinite(value.sourceDistance)) &&
         (value.directionSource === undefined || isNullableDamageDirectionSource(value.directionSource))
       );
+    case "player.equipment_broken": {
+      const { slot, itemName, maxDurability, lastObservedRemainingDurability: remaining, enchants } = value;
+      return (
+        typeof slot === "string" && (EQUIPMENT_SLOTS as readonly string[]).includes(slot) &&
+        isNonEmptyString(itemName) &&
+        (maxDurability === null || (isDurability(maxDurability) && maxDurability > 0)) &&
+        (remaining === null || (isDurability(remaining) && (maxDurability === null || remaining <= maxDurability))) &&
+        (enchants === undefined || (Array.isArray(enchants) && enchants.every(isNonEmptyString)))
+      );
+    }
     case "player.death":
       return (
         (value.position === undefined || isNonEmptyString(value.position)) &&
@@ -444,6 +470,7 @@ const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object
   "world.explosion": "normal",
   "player.health_changed": "normal",
   "player.hurt": "high",
+  "player.equipment_broken": "normal",
   "player.death": "high",
   "player.respawned": "low",
   "chat.message": "normal",
@@ -577,6 +604,7 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
 }
 
 function coalesceKeyOf(facts: MinecraftEventFacts): string | undefined {
+  if (facts.type === "player.equipment_broken") return `${facts.type}:${facts.slot}:${facts.itemName}`;
   if (facts.type === "player.hurt") return "player.hurt";
   if (facts.type === "entity.approached") return `entity.approached:${facts.entityId}`;
   if (facts.type === "entity.fuse") {
@@ -792,6 +820,16 @@ function summaryOf(facts: MinecraftEventFacts): string {
       const health =
         facts.health === null ? "" : `; health is ${facts.health}`;
       return `player was hurt${cause}${health}`;
+    }
+    case "player.equipment_broken": {
+      const details: string[] = [];
+      if (facts.maxDurability !== null) details.push(`max durability ${facts.maxDurability}`);
+      if (facts.lastObservedRemainingDurability !== null) {
+        details.push(`last observed remaining durability ${facts.lastObservedRemainingDurability}`);
+      }
+      if (facts.enchants?.length) details.push(`enchanted with ${facts.enchants.join(", ")}`);
+      const suffix = details.length ? ` (${details.join(", ")})` : "";
+      return `equipped ${facts.itemName} in ${facts.slot} slot broke${suffix}`;
     }
     case "player.death": {
       const details: string[] = [];

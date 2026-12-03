@@ -145,6 +145,8 @@ export interface MinecraftActionRuntime {
   /** Rejects new actions and stops the current one. */
   stop(detail: string): void;
   diagnostics(): readonly MinecraftActionDiagnostic[];
+  /** Includes server readbacks that run outside the action's SDK continuation. */
+  isInventoryActionInFlight(): boolean;
   recordDiagnostic(diagnostic: Omit<MinecraftActionDiagnostic, "at">): void;
   /**
    * The write-permit context of the SDK continuation currently running, if
@@ -160,6 +162,11 @@ const DEFAULT_IDLE_WINDOW_CLOSE_MS = 4_000;
 const MAX_DIAGNOSTICS = 32;
 const MAX_EVENT_REFS = 32;
 const MAX_DIAGNOSTIC_TEXT = 512;
+
+const INVENTORY_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
+  "equip", "window_click", "inventory_transfer", "inventory_toss", "inventory_merge", "inventory_repair",
+  "craft_recipe", "furnace_operate", "trade_offer", "anvil_operate", "enchant_operate",
+]);
 
 const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
   "hit_entity", "use_item", "use_item_hold", "mine_cell", "place_cell", "pillar_step", "interact",
@@ -1277,6 +1284,7 @@ export function createMinecraftActionRuntime(
     abortActive,
     stop,
     diagnostics: () => Object.freeze([...diagnostics]),
+    isInventoryActionInFlight: () => active !== null && INVENTORY_ACTIONS.has(active.actionType),
     recordDiagnostic,
     writeContext: () => permitScope.current(),
   });

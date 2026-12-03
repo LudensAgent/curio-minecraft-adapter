@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
+import { createActionAdapter, createActionTransport, type FakeItem } from "./fixtures/action-owner.ts";
 import {
   createMinecraftEventSource,
   MINECRAFT_EVENT_TYPES,
@@ -28,6 +29,226 @@ function rawEvents(): {
     },
   };
 }
+
+async function equipmentOwner(t: TestContext, items: FakeItem[] = []) {
+  let time = NOW;
+  const transport = createActionTransport({ items, position: { x: 0, y: 64, z: 0 } });
+  const adapter = createActionAdapter(transport, { now: () => time });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  const initialized = adapter.initialize();
+  const bot = transport.bots[0];
+  // Mineflayer installs its inventory plugin after createBot returns.
+  const inventory = Object.assign(new EventEmitter(), bot.inventory);
+  Object.assign(bot, { inventory });
+  bot.emit("spawn");
+  await initialized;
+  t.after(() => adapter.shutdown());
+  return {
+    adapter, bot, inventory,
+    advance: (ms: number) => { time += ms; },
+    breaks: () => source.events.map((event) => event.facts).filter((fact) => fact.type === "player.equipment_broken"),
+  };
+}
+
+test("equipment breakage during hurt reports each worn piece and the currently equipped hands", async (t) => {
+  const { adapter, bot, inventory, breaks } = await equipmentOwner(t);
+  bot.entities[2] = { id: 2, name: "zombie", type: "hostile", isValid: true, position: { x: 1, y: 64, z: 0 } };
+  bot.blockAt = () => ({ name: "air", boundingBox: "empty" });
+  const attack = adapter.actions.hitEntity({ entityId: 2, preserveLook: true });
+  bot.emit("entityHurt", bot.entity);
+  bot.quickBarSlot = 3;
+  const pieces = [
+    [5, "helmet", "iron_helmet", 165, 164, 1],
+    [6, "chestplate", "iron_chestplate", 240, 204, 36],
+    [7, "leggings", "iron_leggings", 225, 223, 2],
+    [8, "boots", "iron_boots", 195, 192, 3],
+    [39, "main_hand", "iron_pickaxe", 250, 246, 4],
+    [45, "off_hand", "shield", 336, 331, 5],
+  ] as const;
+  for (const [index, , name, maxDurability, durabilityUsed] of pieces) {
+    inventory.emit("updateSlot", index, {
+      name, count: 1, maxDurability, durabilityUsed,
+      enchants: name === "iron_helmet" ? [{ name: "protection", lvl: 1 }] : [],
+    }, null);
+  }
+  assert.equal((await attack).sdkOutcome, "returned");
+  assert.deepEqual(breaks(), pieces.map(([, slot, itemName, maxDurability, , remaining]) => ({
+    type: "player.equipment_broken", slot, itemName, maxDurability, lastObservedRemainingDurability: remaining,
+    ...(slot === "helmet" ? { enchants: ["protection"] } : {}),
+  })));
+});
+
+test("a recent local item break sound corroborates a high-damage break or unknown prior wear", async (t) => {
+  const { bot, inventory, advance, breaks } = await equipmentOwner(t);
+  const chestplate = { name: "iron_chestplate", count: 1, maxDurability: 240, durabilityUsed: 5 };
+  const remove = () => inventory.emit("updateSlot", 6, chestplate, null);
+  remove();
+  bot.entity.position = null;
+  bot.emit("soundEffectHeard", "entity.item.break", { x: 0, y: 64, z: 0 });
+  remove();
+  bot.setPosition(0, 64, 0);
+  for (const [name, position] of [
+    ["entity.item.pickup", null],
+    ["entity.item.break", { x: 0, y: 68, z: 0 }],
+    ["entity.item.break", { x: NaN, y: 64, z: 0 }],
+  ] as const) {
+    bot.emit("soundEffectHeard", name, position, 1, 1);
+    remove();
+  }
+  bot.emit("soundEffectHeard", "minecraft:entity.item.break", { x: 3, y: 64, z: 0 }, 1, 1);
+  advance(1_000);
+  remove();
+  advance(1);
+  remove();
+  bot.emit("soundEffectHeard", "entity.item.break");
+  inventory.emit("updateSlot", 8, { name: "golden_boots", maxDurability: 91 }, null);
+  await Promise.resolve();
+  assert.deepEqual(breaks(), [
+    { type: "player.equipment_broken", slot: "chestplate", itemName: "iron_chestplate", maxDurability: 240,
+      lastObservedRemainingDurability: 235 },
+    { type: "player.equipment_broken", slot: "boots", itemName: "golden_boots", maxDurability: 91,
+      lastObservedRemainingDurability: null },
+  ]);
+});
+
+test("a dimension change discards pending removals and sounds from the previous world", async (t) => {
+  const { bot, inventory, breaks } = await equipmentOwner(t);
+  bot.emit("soundEffectHeard", "entity.item.break");
+  const shield = { name: "shield", maxDurability: 336, durabilityUsed: 10 };
+  inventory.emit("updateSlot", 45, shield, null);
+  bot.game.dimension = "the_nether";
+  bot.emit("game");
+  inventory.emit("updateSlot", 45, shield, null);
+  await Promise.resolve();
+  assert.deepEqual(breaks(), []);
+});
+
+test("inventory moves, dead players and ordinary consumption do not report broken equipment", async (t) => {
+  const { bot, inventory, breaks } = await equipmentOwner(t);
+  const helmet = { slot: 5, name: "iron_helmet", count: 1, maxDurability: 165, durabilityUsed: 164 };
+  bot.emit("soundEffectHeard", "entity.item.break");
+  for (const [label, change] of [
+    ["open chest", { currentWindow: { type: "minecraft:generic_9x3" } }],
+    ["zero health", { health: 0 }],
+    ["dead flag", { isAlive: false }],
+  ] as const) {
+    Object.assign(bot, change);
+    inventory.emit("updateSlot", 5, helmet, null);
+    Object.assign(bot, { currentWindow: null, health: 20, isAlive: true });
+    await Promise.resolve();
+    assert.deepEqual(breaks(), [], label);
+  }
+  inventory.selectedItem = helmet;
+  inventory.emit("updateSlot", 5, helmet, null);
+  inventory.selectedItem = null;
+  inventory.emit("updateSlot", 5, helmet, null);
+  // Window.swapSelectedItem assigns the cursor after emitting the empty slot.
+  inventory.selectedItem = helmet;
+  await Promise.resolve();
+  assert.deepEqual(breaks(), [], "cursor held before or after the synchronous slot callback");
+  inventory.selectedItem = null;
+  for (const [slot, before, after] of [
+    [5, helmet, helmet], [5, null, null], [5, helmet, undefined],
+    [9, helmet, null], [37, helmet, null],
+    [36, { name: "bread", count: 1 }, null],
+    [36, { name: "stone", count: 1, maxDurability: 0 }, null],
+  ] as const) {
+    inventory.emit("updateSlot", slot, before, after);
+  }
+  await Promise.resolve();
+  assert.deepEqual(breaks(), []);
+});
+
+test("death and respawn inventory resets discard old evidence and observe the next life once", async (t) => {
+  const { bot, inventory, breaks } = await equipmentOwner(t, [
+    { slot: 8, name: "iron_boots", count: 1, maxDurability: 195, durabilityUsed: 194 },
+  ]);
+  const boots = inventory.slots[8]!;
+  bot.emit("soundEffectHeard", "entity.item.break");
+  inventory.emit("updateSlot", 8, boots, null);
+  bot.emit("death");
+  inventory.emit("updateSlot", 8, boots, null);
+  bot.emit("respawn");
+  bot.emit("soundEffectHeard", "entity.item.break");
+  inventory.emit("updateSlot", 8, boots, null);
+  bot.emit("spawn");
+  bot.emit("spawn");
+  // The first inventory sync can clear a stack retained by Mineflayer from the previous life.
+  inventory.emit("updateSlot", 8, boots, null);
+  inventory.emit("updateSlot", 8, { ...boots, durabilityUsed: 0 }, null);
+  const newBoots = { ...boots };
+  inventory.emit("updateSlot", 8, null, newBoots);
+  inventory.emit("updateSlot", 8, newBoots, null);
+  await Promise.resolve();
+  assert.deepEqual(breaks(), [{
+    type: "player.equipment_broken", slot: "boots", itemName: "iron_boots",
+    maxDurability: 195, lastObservedRemainingDurability: 1,
+  }]);
+});
+
+test("wear alone cannot identify a break during an adapter inventory action", async (t) => {
+  for (const operation of ["equip", "toss", "transfer", "click"] as const) {
+    await t.test(operation, async (t) => {
+      const sword = { slot: 36, name: "iron_sword", count: 1, maxDurability: 250, durabilityUsed: 249 };
+      const { adapter, bot, inventory, breaks } = await equipmentOwner(t, [sword]);
+      const click = bot.clickWindow.bind(bot);
+      bot.clickWindow = async (...args) => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return click(...args);
+      };
+      const slot = { namespace: "player" as const, slot: 36 };
+      const actions = {
+        equip: () => adapter.actions.equip({ destination: "off-hand", item: "iron_sword" }),
+        toss: () => adapter.actions.toss({ slot, count: 1 }),
+        click: () => adapter.actions.windowClick({ slot, button: 1, mode: 4 }),
+        transfer: () => adapter.actions.transfer({ source: slot, destination: { namespace: "player", slot: 9 }, count: 1 }),
+      };
+      const pending = actions[operation]();
+      // Server updates run outside the SDK continuation that initiated the move.
+      inventory.emit("updateSlot", 36, sword, null);
+      assert.equal((await pending).status, "completed");
+      assert.deepEqual(breaks(), []);
+      inventory.emit("updateSlot", 36, sword, null);
+      await Promise.resolve();
+      assert.equal(breaks().length, 1, "the guard expires with the action");
+    });
+  }
+});
+
+test("a break sound corroborates a server removal during equip, while the SDK's own slot move stays silent", async (t) => {
+  const helmet = { slot: 5, name: "iron_helmet", count: 1, maxDurability: 165, durabilityUsed: 164 };
+  const { adapter, bot, inventory, breaks } = await equipmentOwner(t, [helmet]);
+  bot.unequip = async () => {
+    inventory.slots[5] = null;
+    inventory.emit("updateSlot", 5, helmet, null);
+  };
+  const unequip = adapter.actions.equip({ destination: "head", item: "empty" });
+  bot.emit("soundEffectHeard", "entity.item.break");
+  inventory.emit("updateSlot", 8, { name: "iron_boots", count: 1, maxDurability: 195, durabilityUsed: 10 }, null);
+  assert.equal((await unequip).status, "completed");
+  assert.deepEqual(breaks().map((fact) => fact.slot), ["boots"]);
+});
+
+test("ending the connection or shutting down releases its inventory subscription", async (t) => {
+  for (const method of ["end", "shutdown"] as const) {
+    await t.test(method, async (t) => {
+      const { adapter, bot, inventory, breaks } = await equipmentOwner(t);
+      assert.equal(inventory.listenerCount("updateSlot"), 1);
+      assert.equal(bot.listenerCount("soundEffectHeard"), 1);
+      const worn = { name: "shield", count: 1, maxDurability: 336, durabilityUsed: 335 };
+      inventory.emit("updateSlot", 45, worn, null);
+      if (method === "end") bot.emit("end");
+      else await adapter.shutdown();
+      assert.equal(inventory.listenerCount("updateSlot"), 0);
+      assert.equal(bot.listenerCount("soundEffectHeard"), 0);
+      bot.emit("spawn");
+      inventory.emit("updateSlot", 45, worn, null);
+      await Promise.resolve();
+      assert.deepEqual(breaks(), []);
+    });
+  }
+});
 
 test("the owner manifest declares the implemented event surface", async () => {
   const transport = createTransport();

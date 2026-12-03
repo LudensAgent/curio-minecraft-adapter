@@ -188,6 +188,7 @@ test("manifest matches the frozen schema and the Core view", async () => {
     "world.explosion",
     "player.health_changed",
     "player.hurt",
+    "player.equipment_broken",
     "player.death",
     "player.respawned",
     "chat.message",
@@ -272,6 +273,7 @@ test("knowledge assets are declared, present, hashed and reviewable", async () =
     "utf8"
   );
   const searchTerms = equipment.match(/^## Search terms\n(.+)$/m)?.[1].split(" · ") ?? [];
+  assert.match(equipment, /铁甲[^。]*铁锭[^。]*钻石甲[^。]*钻石[^。]*头盔 5 \/ 胸甲 8 \/ 护腿 7 \/ 靴子 4，合计 24/);
   for (const alias of ["钻石套", "护甲韧性", "diamond armor", "diamond_chestplate"]) {
     assert.ok(searchTerms.includes(alias), `missing equipment search term: ${alias}`);
   }
