@@ -112,13 +112,14 @@ export function isPlaceFixtureBlock(name: string): boolean {
 }
 
 const CROPS = ["wheat", "carrots", "potatoes", "beetroots", "melon", "pumpkin", "hay_block", "sugar_cane"];
-const FORTRESS_CJK = /要塞|堡垒/u;
+const FORTRESS_CJK = /(?<!末地)要塞|堡垒/u;
 const FORTRESS_WORD = /\bfortress\b/i;
 const NETHER_BRICKS_CJK = /(?:下界砖|地狱砖)/u;
 const FORTRESS = [
   ...NETHER_BRICK_MASONRY, "nether_brick_stairs", "spawner", "nether_wart",
   "chest", "container", "waypoint", "place",
 ];
+const STRONGHOLD = ["end_portal_frame", "end_portal", "bookshelf", "spawner"];
 const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["ores", ["ore"]],
   ["logs", ["log"]],
@@ -144,6 +145,8 @@ const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["glow_berries", ["cave_vines"]],
   ["crops", CROPS],
   ["fortress", FORTRESS],
+  ["stronghold", STRONGHOLD],
+  ["strongholds", STRONGHOLD],
 ]);
 
 const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
@@ -226,6 +229,7 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/镶金黑石/u, ["gilded_blackstone"]],
   [NETHER_BRICKS_CJK, ["nether_bricks"]],
   [FORTRESS_CJK, FORTRESS],
+  [/末地要塞/u, STRONGHOLD],
   [/刷怪笼/u, ["spawner"]],
   [/紫水晶/u, ["amethyst_cluster", "budding_amethyst"]],
   [/滴水石|钟乳石/u, ["pointed_dripstone", "dripstone_block"]],
@@ -281,8 +285,8 @@ const SHAFT_ANCHOR_WORDS = /^(?:shaft|entry|mouth|collar|deepest|mine|mining|tun
 const SHAFT_ANCHOR_CJK = /矿道|竖井|井口|入口|矿井|下矿|最深|深层|走廊|阶梯|通道/u;
 const TOPOLOGY_WORDS = /\b(?:bridges?|tunnels?|corridors?|passages?|halls?|hallways?|roads?|paths?|routes?|junctions?|crossings?|intersections?|forks?|safe|entry|entries|entrances?|breach(?:es)?|doors?|doorways?|gates?|stairs?|staircases?|decks?|floors?|levels?|platforms?|relays?|approach(?:es)?|waypoints?|landmarks?|shafts?)\b/i;
 const TOPOLOGY_CJK = /桥|隧道|走廊|通道|砖廊|大厅|岔路|岔口|路口|交叉口|路|安全|入口|门洞|楼梯|阶梯|平台|楼层|上层|下层|层|中继|落脚|锚点|竖井/u;
-const STAIR_LANDMARK_WORDS = /\b(?:stairs?|staircases?|corridors?|halls?|hallways?|fortress)\b/i;
-const STAIR_LANDMARK_CJK = /楼梯|阶梯|走廊|砖廊|大厅|要塞|堡垒/u;
+const STAIR_LANDMARK_WORDS = /\b(?:stairs?|staircases?|corridors?|halls?|hallways?)\b/i;
+const STAIR_LANDMARK_CJK = /楼梯|阶梯|走廊|砖廊|大厅/u;
 const GATE_LANDMARK_TERMS = /\b(?:doors?|doorways?|gates?)\b|门洞/u;
 // Strip 3D coordinate triples and axis slice/range bounds while ignoring decimals, 4-tuples, and attached identifiers.
 const SPATIAL_COORDINATE_TRIPLE_CLAUSE = new RegExp(
@@ -327,7 +331,8 @@ export function matchesSpatialTopologyOrWaypointQuery(rawQuery: string): boolean
 }
 
 export function matchesSpatialStairLandmarkQuery(rawQuery: string): boolean {
-  return STAIR_LANDMARK_WORDS.test(rawQuery) || STAIR_LANDMARK_CJK.test(rawQuery);
+  return STAIR_LANDMARK_WORDS.test(rawQuery) || STAIR_LANDMARK_CJK.test(rawQuery) ||
+    matchesSpatialFortressQuery(rawQuery);
 }
 
 export function matchesSpatialFortressQuery(rawQuery: string): boolean {
@@ -382,7 +387,8 @@ export function findUnmatchedExplicitQueryTargets(
     }
   }
   for (const [pattern, aliases] of CJK_ALIASES) {
-    if (pattern === FORTRESS_CJK || !pattern.test(text)) continue;
+    // A structure name can match any of its block observations.
+    if (aliases === FORTRESS || aliases === STRONGHOLD || !pattern.test(text)) continue;
     for (const alias of aliases) {
       if (EXACT_RESOURCE_BLOCKS.has(alias) || STATION_BLOCKS.has(alias) || CONTAINER_BLOCKS.has(alias)) {
         explicitTargets.add(alias);

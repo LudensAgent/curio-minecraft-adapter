@@ -1790,8 +1790,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/inspect-box.output.contract.json",
-        "sha256": "sha256:20bb868266129729068ea45dbc8a10b4556f2be60e65f58395780b3c0c2fc0a1",
-        "bytes": 3491
+        "sha256": "sha256:9483af6ee337c98b6d69b7b14adf25c74945af76747a5adf66dc680df3b8cb84",
+        "bytes": 3560
       },
       {
         "path": "contracts/minecraft-java-1.20.1/interact.input.contract.json",

@@ -41,7 +41,9 @@ test("bilingual topology queries recall waypoints and distinct nearby visited de
       "bridge tunnel shaft entrance 桥 隧道 竖井", "tunnel bridge path safe", "桥",
       "junction", "crossings", "intersections", "forks", "岔路", "岔口", "路口", "交叉口", "平台", "楼层", "层",
     ].map((query) => ({ query, waypoints: true, decks: true, resources: [] })),
-    ...["要塞", "fortress", "堡垒"].map((query) => ({ query, waypoints: true, decks: true, resources: observedLandmarks })),
+    ...["要塞", "fortress", "堡垒", "下界要塞"].map((query) =>
+      ({ query, waypoints: true, decks: true, resources: observedLandmarks })),
+    { query: "末地要塞", waypoints: false, decks: false, resources: ["spawner"] },
     ...["gate", "doorway", "门洞"].map((query) => ({ query, waypoints: true, decks: true, resources: [gate] })),
     { query: gate, waypoints: false, decks: false, resources: [gate] },
     { query: "corridor tunnel 隧道 走廊", waypoints: true, decks: true, resources: stairLandmarks },

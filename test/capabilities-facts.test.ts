@@ -6,6 +6,7 @@ import { readContractDefinition, validateDataValue } from "@ludens/capabilities/
 import { createMinecraftBaseTemplates } from "../src/base/index.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { readDropFacts } from "../src/capabilities/facts.ts";
+import { matchesSpatialFortressQuery } from "../src/spatial/semantics.ts";
 import {
   formatSpatialMemoryFreshnessNote,
   formatVisitedExtentSummary,
@@ -102,6 +103,35 @@ test("spatial.query reports bed origin in its anchors, summary and declared Base
   assert.deepEqual(output.anchors, result.anchors);
   assert.ok("summary" in output && typeof output.summary === "string");
   assert.match(output.summary, /2 matched.*counts: red_bed=1, white_bed=1/);
+});
+
+test("spatial.query distinguishes stronghold and Nether fortress aliases in recorded observations", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+  const stronghold = ["end_portal_frame", "end_portal", "bookshelf", "spawner"];
+  const masonry = ["nether_bricks", "nether_brick_stairs"];
+  const observed = [...stronghold, ...masonry];
+  await memory.ingestSnapshot(snapshotOf(observed.map((label, x) => blockObservation({ x, y: 64, z: 0 }, label))));
+  const body = createCapabilityBody({ worldIdentity: ADAPTER_WORLD_IDENTITY });
+  const capability = createMinecraftCapabilities({ body, spatial: memory, worldGeneration: GENERATION });
+
+  for (const { query, fortress, matches } of [
+    ...["stronghold", "strongholds", "末地要塞", "附近的末地要塞"].map((query) =>
+      ({ query, fortress: false, matches: stronghold })),
+    ...["fortress", "下界要塞", "要塞", "堡垒"].map((query) =>
+      ({ query, fortress: true, matches: [...masonry, "spawner"] })),
+    { query: "末地要塞和下界要塞", fortress: true, matches: observed },
+  ]) {
+    assert.equal(matchesSpatialFortressQuery(query), fortress, query);
+    const result = await capability.querySpatial({ query });
+    assert.equal(result.status, "completed", result.summary);
+    assert.deepEqual(new Set(result.anchors.map(({ label }) => label)), new Set(matches), query);
+  }
+
+  const resources = await capability.querySpatial({ query: "末地要塞", category: "resource" });
+  assert.deepEqual(new Set(resources.anchors.map(({ label }) => label)), new Set(["bookshelf", "spawner"]));
+  assert.doesNotMatch(resources.summary, /0 direct matches for:/);
 });
 
 test("spatial.query counts distant anchors and qualifies distance-filtered counts", async (t) => {

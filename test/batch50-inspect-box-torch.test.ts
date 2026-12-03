@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
+import { createMinecraftBaseTemplates } from "../src/base/index.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { isBlockVisuallyObserved } from "../src/perception/blocks.ts";
 import {
@@ -274,6 +277,48 @@ test("world.inspect_box reports visible supported openings on the cardinal faces
       }
     });
   }
+});
+
+test("inspectBox and its Base output contract preserve the native eye state of each visible end portal frame", async (t) => {
+  const frames = [
+    { x: -1, facing: "north", eye: true },
+    { x: 1, facing: "south", eye: false },
+  ];
+  const transport = createActionTransport({ blocks: [
+    block("air", { x: 0, y: 65, z: 0 }),
+    block("wall_torch", { x: 0, y: 65, z: 1 }, { props: { facing: "west" } }),
+    ...frames.map(({ x, facing, eye }) =>
+      block("end_portal_frame", { x, y: 65, z: 0 }, { props: { facing, eye } })
+    ),
+  ] });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  await startActionAdapter(adapter, transport);
+
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+  const inputs = { min: { x: -1, y: 65, z: 0 }, max: { x: 1, y: 65, z: 1 } };
+  const result = capabilities.inspectBox(inputs);
+  assert.equal(result.status, "completed", result.summary);
+  for (const { x, facing, eye } of frames) {
+    const cell = result.cells.find(({ position }) => position.x === x && position.z === 0);
+    assert.equal(cell?.block, "end_portal_frame", `frame at x=${x}`);
+    assert.deepEqual(cell.properties, { facing, eye }, `frame at x=${x}`);
+  }
+  assert.deepEqual(result.cells.find(({ block }) => block === "wall_torch")?.properties, { facing: "west" });
+
+  const template = createMinecraftBaseTemplates({
+    actions: adapter.actions,
+    capabilities: () => capabilities,
+    environment: () => ({ ...adapter.readEnvironmentIdentity(), worldGeneration: "test" }),
+  }).find(({ implementationId }) => implementationId === "minecraft.base.inspect_box");
+  assert.ok(template);
+  const { output } = await template.invoke({ operationId: "inspect-portal-frames", inputs, reservedEffects: [] });
+  assert.partialDeepStrictEqual(output, { cells: result.cells });
+  const asset: unknown = JSON.parse(await readFile(new URL(
+    "../assets/contracts/minecraft-java-1.20.1/inspect-box.output.contract.json", import.meta.url
+  ), "utf8"));
+  const contract = readContractDefinition(asset, { id: "ludens.minecraft.java.contract.world.inspect_box.output", version: "1" });
+  validateDataValue(contract.output, output, "inspect_box output");
 });
 
 test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block properties, and validates bounds", async (t) => {

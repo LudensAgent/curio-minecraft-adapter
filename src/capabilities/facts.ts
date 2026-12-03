@@ -1621,6 +1621,7 @@ const INSPECT_PROPERTY_KEYS: ReadonlySet<string> = new Set([
   "lit",
   "open",
   "facing",
+  "eye",
   "half",
   "axis",
   "level",
