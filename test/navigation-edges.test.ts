@@ -754,9 +754,10 @@ test("travel reports a blocked step once and keeps nearby blockers for distant e
   }
 });
 
-test("travel keeps a search authorization hint complete and reports it once", async (t) => {
+test("travel reports one complete edit hint for a route obstacle and none for an invalid target", async (t) => {
   const cases = [
-    ["complete hint", "TARGET_OCCUPIED: stone"],
+    ["invalid target", "TARGET_OCCUPIED: stone"],
+    ["complete hint", "BLOCKED: stone"],
     ["cut after the field name", `BLOCKED: ${"stone wall ".repeat(15)}blocked`],
     ["cut inside the field name", `BLOCKED: ${"stone wall ".repeat(18)}blocked`],
   ] as const;
@@ -770,40 +771,55 @@ test("travel keeps a search authorization hint complete and reports it once", as
         target: { kind: "cell", position: { x: 2, y: 64, z: 0 } },
       });
       assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
+      if (label === "invalid target") {
+        assert.match(result.summary, /TARGET_OCCUPIED: stone/);
+        assert.doesNotMatch(result.summary, /editAuthorization/);
+        return;
+      }
       assert.ok(result.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), result.summary);
       assert.equal(result.summary.split("editAuthorization not supplied").length - 1, 1, result.summary);
     });
   }
 });
 
-test("travel search budget stops retain the search evidence and report the sampled standing target once", async (t) => {
+test("travel reports proven target geometry after a search limit and preserves inconclusive budget stops", async (t) => {
   const lowCeiling = { solid: (x: number, y: number) => y === 63 || (x === 6 && y === 65) };
   const headroom = "TARGET_HEADROOM_BLOCKED: (6,65,0) is blocked by stone";
   const edgeLimit = "edge evaluation limit reached";
   const cases = [
     {
       label: "headroom blocked at an immediate search stop",
-      kind: "feet", searchReason: edgeLimit, body: lowCeiling, detail: headroom, editHint: true,
+      kind: "feet", searchReason: edgeLimit, body: lowCeiling, detail: headroom, stop: "no_path_geometry",
     },
     {
       label: "the search already reported the sampled headroom obstruction",
       searchReason: `${edgeLimit}; ${headroom}; standing feet at (6,64,0) require 2 air cells`,
-      kind: "cell", body: lowCeiling, detail: headroom, editHint: true,
+      kind: "cell", body: lowCeiling, detail: headroom, stop: "no_path_geometry",
     },
     {
       label: "unsupported cell after the edge budget is spent",
-      kind: "cell", searchReason: null, editHint: false,
+      kind: "cell", searchReason: null, stop: "no_path_geometry",
       body: { solid: (x: number, y: number) => x !== 6 && y === 63 },
       detail: "TARGET_NO_SUPPORT: (6,63,0) is air; no solid floor beneath target feet (6,64,0)",
     },
     {
+      label: "floor disappears during the first search",
+      kind: "feet", searchReason: edgeLimit, body: {}, losesFloor: true, stop: "no_path_geometry",
+      detail: "TARGET_NO_SUPPORT: (6,63,0) is air; no solid floor beneath target feet (6,64,0)",
+    },
+    {
+      label: "the only stance inside the near radius loses its floor",
+      kind: "cell", searchReason: edgeLimit, body: {}, losesFloor: true, near: true, stop: "no_path_geometry",
+      detail: "no standable cell within arrival radius 0.6",
+    },
+    {
       label: "unobserved feet after the edge budget is spent",
-      kind: "feet", searchReason: null, body: { ignoreSampleCells: true }, editHint: false,
+      kind: "feet", searchReason: null, body: { ignoreSampleCells: true }, stop: "maxSearchEdges",
       detail: "TARGET_UNOBSERVED: cell (6,64,0) required for standing at (6,64,0) was not observed",
     },
     {
       label: "fully observed standable cell",
-      kind: "cell", searchReason: edgeLimit, body: {}, detail: null, editHint: false,
+      kind: "cell", searchReason: edgeLimit, body: {}, detail: null, stop: "search_budget",
     },
   ] as const;
   for (const entry of cases) {
@@ -814,29 +830,32 @@ test("travel search budget stops retain the search evidence and report the sampl
           ? walkRoute(body.feet, 1, target)
           : { ...searchStatus("BUDGET_EXHAUSTED"), reason: entry.searchReason }
       );
-      const navigation = navigationFor(createFakeBody({ position: { x: -40.5, y: 64, z: 0.5 }, ...entry.body }), spatial);
+      const body = "losesFloor" in entry
+        ? createFakeBody({ solid: (x, y) => y === 63 && (x !== 6 || spatial.calls.search === 0) })
+        : createFakeBody({ position: { x: -40.5, y: 64, z: 0.5 }, ...entry.body });
+      const navigation = navigationFor(body, spatial);
       const result = await navigation.travelTo({
         delegationId: "target-at-search-limit",
         target: {
           kind: entry.kind,
           position: entry.kind === "cell" ? { x: 6, y: 64, z: 0 } : { x: 6.5, y: 64, z: 0.5 },
         },
-        arrival: { kind: "exact" },
+        arrival: "near" in entry ? { kind: "near", radius: 0.6 } : { kind: "exact" },
         budget: { maxSearchEdges: 1 },
       });
-      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
-      assert.equal(result.stopReason, entry.searchReason === null ? "maxSearchEdges" : "search_budget", result.summary);
-      assert.ok(result.summary.includes(entry.searchReason === null ? "searchEdges=1/1" : edgeLimit), result.summary);
+      assert.equal(result.status, entry.stop === "no_path_geometry" ? "NO_PATH" : "BUDGET_EXHAUSTED", result.summary);
+      assert.equal(result.stopReason, entry.stop, result.summary);
+      assert.equal(result.budget.used.searchRuns, 1, result.summary);
+      if (entry.searchReason === null) assert.equal(result.budget.used.searchEdges, 1, result.summary);
+      if (entry.stop !== "no_path_geometry") {
+        assert.ok(result.summary.includes(entry.searchReason === null ? "searchEdges=1/1" : edgeLimit), result.summary);
+      }
       if (entry.detail === null) {
         assert.doesNotMatch(result.summary, /TARGET_/);
       } else {
         assert.equal(result.summary.split(entry.detail).length - 1, 1, result.summary);
       }
-      if (entry.editHint) {
-        assert.match(result.summary, /editAuthorization: \{ dig: true, maxEdits: 4, tool: \{ item: "<pickaxe>" \} \}/);
-      } else {
-        assert.doesNotMatch(result.summary, /editAuthorization/, result.summary);
-      }
+      assert.doesNotMatch(result.summary, /editAuthorization/, result.summary);
     });
   }
 });
@@ -1661,8 +1680,7 @@ test("NO_PATH names the exact missing footing even when the destination also has
     assert.equal(result.status, "NO_PATH", result.summary);
     assert.match(result.summary, /\(-1,63,0\)/);
     assert.match(result.summary, /TARGET_OCCUPIED/);
-    assert.ok(result.summary.includes(`; detail=${BRIDGE_AUTHORIZATION_HINT}; `), result.summary);
-    assert.doesNotMatch(result.summary, /dig: true/);
+    assert.doesNotMatch(result.summary, /editAuthorization/);
   }
 });
 
@@ -4359,6 +4377,32 @@ test("travelTo rejects fully observed unstandable arrival volumes before spendin
       assert.equal(result.budget.used.searchNodes, 0);
       assert.equal(result.actions.length, 0);
       assert.match(result.summary, detail);
+    });
+  }
+});
+
+test("an observed invalid exact feet target stops travel without editing the destination", async (t) => {
+  for (const [label, solid, detail, allowFrontier, searches] of [
+    ["occupied feet", (x: number, y: number) => y === 63 || (x === 6 && y === 64), /TARGET_OCCUPIED:/, false, 0],
+    ["blocked head", (x: number, y: number) => y === 63 || (x === 6 && y === 65), /TARGET_HEADROOM_BLOCKED:/, false, 0],
+    ["missing floor", (x: number, y: number) => y === 63 && x !== 6, /TARGET_NO_SUPPORT:/, false, 0],
+    ["frontier allowed but no progress", (x: number, y: number) => y === 63 && x !== 6, /TARGET_NO_SUPPORT:/, true, 1],
+  ] as const) {
+    await t.test(label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() => searchStatus("BUDGET_EXHAUSTED"));
+      const target = { kind: "feet", position: { x: 6.5, y: 64, z: 0.5 } } as const;
+      const result = await navigationFor(createFakeBody({ solid }), spatial).travelTo({
+        delegationId: label, target, arrival: { kind: "exact", allowFrontier },
+        editAuthorization: { dig: true, place: true, bridgeItems: ["cobblestone"], maxEdits: 4 },
+      });
+      assert.equal(result.status, "NO_PATH", result.summary);
+      assert.equal(result.stopReason, "no_path_geometry", result.summary);
+      assert.match(result.summary, detail);
+      assert.doesNotMatch(result.summary, /editAuthorization/);
+      assert.equal(spatial.calls.search, searches);
+      assert.deepEqual(result.actions, []);
+      assert.deepEqual(result.originalTarget, target);
     });
   }
 });

@@ -113,7 +113,7 @@ test("resolveConnectedShaftWaypoints reconnects nearby shafts when deep endpoint
   }
 });
 
-test("travel_to suppresses long-distance dig-authorization bait while keeping local/target-cell hints and reporting nearbyShaftRelay", async (t) => {
+test("travel_to reports route edit hints and the nearest observed shaft relay on the current level", async (t) => {
   const cases = [
     {
       name: "local same-level stone wall keeps editAuthorization hint",
@@ -136,7 +136,29 @@ test("travel_to suppresses long-distance dig-authorization bait while keeping lo
       expectShaftRelay: null,
     },
     {
-      name: "multi-level underground failure suppresses dig hint and appends nearbyShaftRelay",
+      name: "underground failure prefers the nearest relay within eight vertical blocks",
+      start: { x: 66.5, y: 23, z: -241.5 },
+      target: { x: 64, y: 66, z: -214 },
+      block: "gravel",
+      shaftWaypoints: [
+        { x: 89.5, y: 23, z: -241.5 }, { x: 66.5, y: 31, z: -240.5 }, { x: 68.5, y: 56, z: -240.5 },
+      ],
+      expectDigHint: false,
+      expectProtected: false,
+      expectShaftRelay: "nearbyShaftRelay=(66,31,-241)",
+    },
+    {
+      name: "underground failure keeps the route relay when none are within eight vertical blocks",
+      start: { x: 66.5, y: 23, z: -241.5 },
+      target: { x: 64, y: 66, z: -214 },
+      block: "gravel",
+      shaftWaypoints: [{ x: 70.5, y: 32, z: -241.5 }, { x: 68.5, y: 56, z: -240.5 }],
+      expectDigHint: false,
+      expectProtected: false,
+      expectShaftRelay: "nearbyShaftRelay=(68,56,-241)",
+    },
+    {
+      name: "multi-level underground failure reports the relay near the player's elevation",
       start: { x: 66.5, y: 16, z: -214.5 },
       target: { x: 64, y: 62, z: -214 },
       block: "gravel",
@@ -144,7 +166,7 @@ test("travel_to suppresses long-distance dig-authorization bait while keeping lo
       shaftWaypoints: [{ x: 66.5, y: 22, z: -208.5 }, { x: 58.5, y: 36, z: -214.5 }],
       expectDigHint: false,
       expectProtected: false,
-      expectShaftRelay: "nearbyShaftRelay=(58,36,-215)",
+      expectShaftRelay: "nearbyShaftRelay=(66,22,-209)",
     },
     {
       name: "short horizontal but steep vertical (|dy|=9 > 6, < 12) suppresses dig hint and omits nearbyShaftRelay",
@@ -158,13 +180,13 @@ test("travel_to suppresses long-distance dig-authorization bait while keeping lo
       expectShaftRelay: null,
     },
     {
-      name: "long-distance TARGET_HEADROOM_BLOCKED preserves editAuthorization hint",
+      name: "long-distance TARGET_HEADROOM_BLOCKED omits the edit authorization hint",
       start: { x: 0.5, y: 64, z: 0.5 },
       target: { x: 25, y: 64, z: 0 },
       block: "stone",
       blockTargetHeadroom: true,
       shaftWaypoints: [] as readonly { x: number; y: number; z: number }[],
-      expectDigHint: true,
+      expectDigHint: false,
       expectProtected: false,
       expectShaftRelay: null,
     },

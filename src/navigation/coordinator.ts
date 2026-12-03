@@ -189,6 +189,7 @@ const DIG_AUTHORIZATION_HINT =
 const BRIDGE_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
 const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
+const INVALID_STANDING_TARGET = /\bTARGET_(?:OCCUPIED|NO_SUPPORT|HEADROOM_BLOCKED):/;
 const NON_EDITABLE_BLOCKER_DETAIL =
   /route enters (?:[a-z0-9_]+ hazard|water)|no standable support beneath start position|reachable: hazard\b|stop=(?:hazard|edge)\b/i;
 const BLOCKER_BLOCK_NAME = /(?:collision with|is occupied by|is blocked by)\s+([a-z0-9_:.]+)/i;
@@ -242,8 +243,7 @@ function appendStopDetail(state: RunState, detail: string): void {
   state.lastStopDetail = truncateDetail(`${existing}; ${detail}`);
 }
 
-function withMissingEditAuthorizationHint(detail: string): string {
-  const message = MISSING_SUPPORT_DETAIL.test(detail) ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT;
+function withoutEditAuthorizationHint(detail: string): string {
   const hints = [DIG_AUTHORIZATION_HINT, BRIDGE_AUTHORIZATION_HINT];
   let cleaned = detail;
   for (const existing of hints) {
@@ -258,6 +258,12 @@ function withMissingEditAuthorizationHint(detail: string): string {
   ) {
     cleaned = cleaned.slice(0, suffixStart);
   }
+  return cleaned;
+}
+
+function withMissingEditAuthorizationHint(detail: string): string {
+  const message = MISSING_SUPPORT_DETAIL.test(detail) ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT;
+  const cleaned = withoutEditAuthorizationHint(detail);
   if (cleaned.startsWith("; detail=")) {
     const body = cleaned.slice("; detail=".length).trim();
     return body.length > 0 ? `; detail=${message}; ${body}` : `; detail=${message}`;
@@ -765,6 +771,7 @@ interface RunState {
   lastMeasure: MinecraftNavigationMeasure | null;
   startPose: MinecraftNavigationVec3 | null;
   entryHeldDigTool: string | null;
+  mainInventoryToolMoved: boolean;
   changedCells: number;
   changedSections: number;
   lastSighting: MinecraftNavigationSighting | null;
@@ -3278,11 +3285,13 @@ export function createMinecraftNavigation(
     });
   }
 
-  function diagnoseTravelTargetFailure(
+  /** Stop on proven destination geometry; a blocked center alone does not rule out a near arrival. */
+  function checkStalledTravelTarget(
     state: RunState,
     intent: FrozenTravelIntent,
     feet: MinecraftNavigationVec3,
-    reportUnobserved: boolean
+    reportUnobserved: boolean,
+    prechecked?: string | null
   ): string | null {
     if (intent.target.kind === "reach-block") {
       const reachDiag = diagnoseReachBlockTarget(intent, feet, false);
@@ -3301,23 +3310,30 @@ export function createMinecraftNavigation(
       near.radius >= FEET_CELL_ALIGNMENT_RADIUS &&
       Number.isInteger(intent.target.position.x) &&
       Number.isInteger(intent.target.position.z);
-    const diag = diagnoseStandingTargetCell(
-      intent.target.position,
-      feet,
-      reportUnobserved,
-      intent.target.kind,
-      false,
-      cellAlignedFeet
-    );
+    const evidence = prechecked == null ? observeStandingTarget(intent.target.position, intent.target.kind, feet) : null;
+    const diag = prechecked ?? evidence?.diagnose(reportUnobserved, false, cellAlignedFeet) ?? null;
     if (diag === null) return null;
     if (
       suppressNearCenterBlocker &&
-      (diag.startsWith("TARGET_OCCUPIED:") ||
-        diag.startsWith("TARGET_NO_SUPPORT:") ||
-        diag.startsWith("TARGET_HEADROOM_BLOCKED:") ||
+      (INVALID_STANDING_TARGET.test(diag) ||
         diag.startsWith("TARGET_FEET_WALL_OVERLAP:"))
     ) {
       return null;
+    }
+    if (INVALID_STANDING_TARGET.test(diag) && (intent.arrival.allowFrontier !== true || state.segments.length === 0)) {
+      let blocker = prechecked;
+      if (blocker == null && near === null && evidence?.resolveSurface() === undefined) {
+        blocker = evidence?.diagnose(false, true);
+      } else if (blocker == null && near !== null && near.metric !== "horizontal" && near.radius <= 2.5) {
+        const volume = resolveStandableNearTarget(intent, feet, true);
+        if (volume !== null && "blocker" in volume) blocker = volume.blocker;
+      }
+      if (blocker != null) {
+        const boundary = state.lastStopDetail;
+        state.lastStopDetail = boundary?.startsWith("BLOCKED:") && !boundary.includes(blocker)
+          ? `${blocker}; ${boundary}` : blocker;
+        throw new NavigationStop("NO_PATH", "no_path_geometry");
+      }
     }
     if (near !== null && near.radius >= FEET_CELL_ALIGNMENT_RADIUS && near.radius < 1) {
       const tx = Math.floor(intent.target.position.x);
@@ -3459,11 +3475,7 @@ export function createMinecraftNavigation(
       state.standingTarget = resolved;
       return;
     }
-    const blocker = evidence?.diagnose(false, true);
-    if (blocker !== null && blocker !== undefined) {
-      state.lastStopDetail = blocker;
-    }
-    return blocker;
+    return evidence?.diagnose(false, true);
   }
 
   function buildTravel(
@@ -3562,18 +3574,19 @@ export function createMinecraftNavigation(
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
-        let detail = formatStopDetail(status, stopReason, state, used, intent);
-        const isTargetCellBlocked = /TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail);
+        let detail = arrivedAt === "frontier" && state.lastStopDetail
+          ? `; detail=${state.lastStopDetail}` : formatStopDetail(status, stopReason, state, used, intent);
         const isLocalEditCandidate =
-          isTargetCellBlocked ||
           feet === null ||
           ((remaining === null || remaining <= 16) && Math.abs(intent.target.position.y - feet.y) <= 6);
-        if (
+        if (INVALID_STANDING_TARGET.test(detail)) {
+          detail = withoutEditAuthorizationHint(detail);
+        } else if (
           (status === "NO_PATH" ||
             status === "BUDGET_EXHAUSTED" ||
             status === "BLOCKED" ||
             status === "INSUFFICIENT_EVIDENCE") &&
-          (/BLOCKED:|TARGET_OCCUPIED|TARGET_HEADROOM_BLOCKED/.test(detail) || MISSING_SUPPORT_DETAIL.test(detail))
+          (detail.includes("BLOCKED:") || MISSING_SUPPORT_DETAIL.test(detail))
         ) {
           detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !isLocalEditCandidate);
         }
@@ -3594,8 +3607,10 @@ export function createMinecraftNavigation(
           state.shaftWaypoints.length > 0
             ? (() => {
                 const index = Math.max(0, Math.min(state.shaftWaypointIndex, state.shaftWaypoints.length - 1));
-                const relay = state.shaftWaypoints[index]!;
-                return `; nearbyShaftRelay=(${Math.floor(relay.x)},${Math.floor(relay.y)},${Math.floor(relay.z)})`;
+                const relay = state.shaftWaypoints
+                  .filter(point => Math.abs(point.y - feet.y) <= 8)
+                  .sort((a, b) => distance3d(a, feet) - distance3d(b, feet))[0] ?? state.shaftWaypoints[index]!;
+                return `; nearbyShaftRelay=${formatCell(relay)}`;
               })()
             : "";
         const deepestNote =
@@ -3609,7 +3624,6 @@ export function createMinecraftNavigation(
             : "";
         const frontierNote = nearestFrontier === null || status === "CANCELLED" ? "" :
           `;${arrivedAt === "frontier" ? " arrivedAt=frontier;" : ""} nearestFrontier=(${nearestFrontier.position.x},${nearestFrontier.position.y},${nearestFrontier.position.z}) rem=${nearestFrontier.remainingDistance}m`;
-        if (arrivedAt === "frontier" && state.lastStopDetail) detail = `; detail=${state.lastStopDetail}`;
         const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${shaftRelayNote}${deepestNote}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
@@ -3914,6 +3928,7 @@ export function createMinecraftNavigation(
       lastMeasure: null,
       startPose: null,
       entryHeldDigTool: null,
+      mainInventoryToolMoved: false,
       changedCells: 0,
       changedSections: 0,
       lastSighting: null,
@@ -4265,12 +4280,14 @@ export function createMinecraftNavigation(
       // alignment step instead of a route search. The step is aimed at the
       // exact target and still covered by the live walk evidence gate.
       let alignmentPoint = intent.kind === "travel" ? exactAlignmentPoint(intent, feet) : null;
-      if (alignmentPoint !== null && intent.kind === "travel" && intent.editAuthorization === null &&
+      const exactFeet = intent.kind === "travel" && intent.target.kind === "feet" && intent.arrival.kind === "exact";
+      if (alignmentPoint !== null && intent.kind === "travel" &&
           state.shaftWaypoints?.[state.shaftWaypointIndex] === undefined) {
         const priorTarget = state.standingTarget;
         const blocker = checkExactTarget(state, intent, feet);
         if (priorTarget !== state.standingTarget) continue;
         if (blocker != null) {
+          state.lastStopDetail = blocker;
           if (intent.arrival.allowFrontier !== true) throw new NavigationStop("NO_PATH", "no_path_geometry");
           alignmentPoint = null;
         }
@@ -4490,8 +4507,8 @@ export function createMinecraftNavigation(
 
         assertDispatchAllowed(state, signal);
         let targetBlocker: string | null | undefined;
-        if (intent.kind === "travel" && shaftWaypoint === undefined &&
-            intent.editAuthorization === null &&
+        if (intent.kind === "travel" && (shaftWaypoint === undefined || exactFeet) &&
+            (intent.editAuthorization === null || exactFeet) &&
             distance3d(feet, intent.target.position) <= 32) {
           if (intent.target.kind === "reach-block") {
             const reachBlocker = diagnoseReachBlockTarget(intent, feet, true);
@@ -4522,12 +4539,14 @@ export function createMinecraftNavigation(
             }
           }
         }
+        // An exact cell may still yield a measured approach while there is budget to replan.
         if (targetBlocker != null && intent.kind === "travel" && intent.arrival.allowFrontier !== true &&
-            state.limits.maxSearchEdges - state.used.searchEdges < 32) {
+            (exactFeet || intent.arrival.kind === "near" || state.limits.maxSearchRuns - state.used.searchRuns <= 1 ||
+              state.limits.maxSearchEdges - state.used.searchEdges < 32)) {
           state.lastStopDetail = targetBlocker;
           throw new NavigationStop("NO_PATH", "no_path_geometry");
         }
-        if (intent.kind === "travel" && state.standingTarget !== null &&
+        if (intent.kind === "travel" && shaftWaypoint === undefined && state.standingTarget !== null &&
             intent.target.position !== state.standingTarget) {
           intent = withStandingTarget(intent, state.standingTarget);
           // Let the loop confirm completion with a fresh measurement.
@@ -4537,7 +4556,7 @@ export function createMinecraftNavigation(
         const searchField = exhaustedSearchField(state.limits, state.used);
         if (searchField !== null) {
           if (intent.kind === "travel") {
-            const targetDiag = diagnoseTravelTargetFailure(state, intent, feet, true);
+            const targetDiag = checkStalledTravelTarget(state, intent, feet, true, targetBlocker);
             state.lastStopDetail = travelSearchBudgetDetail(
               searchField, state.lastSearch, feet, intent.target.position, targetDiag, state.diagnostics
             );
@@ -4786,6 +4805,11 @@ export function createMinecraftNavigation(
             state.lastStopDetail = null;
             continue;
           }
+          if (shaftWaypoint === undefined && (targetBlocker != null || exactFeet) &&
+              (search.status === "BUDGET_EXHAUSTED" || search.status === "NO_PATH_IN_MEMORY" ||
+                (targetBlocker != null && search.status === "INSUFFICIENT_EVIDENCE"))) {
+            checkStalledTravelTarget(state, intent, feet, false, targetBlocker);
+          }
           if (
             search.status === "INSUFFICIENT_EVIDENCE" &&
             (await observeSearchBoundary(state, intent, search, signal))
@@ -4963,7 +4987,7 @@ export function createMinecraftNavigation(
               intent.kind === "travel"
             ) {
               const budgetExhausted = failure.status === "BUDGET_EXHAUSTED";
-              const targetDiag = targetBlocker ?? diagnoseTravelTargetFailure(state, intent, feet, budgetExhausted);
+              const targetDiag = checkStalledTravelTarget(state, intent, feet, budgetExhausted, targetBlocker);
               if (budgetExhausted) {
                 state.lastStopDetail = travelSearchBudgetDetail(
                   failure.reason, search, feet, intent.target.position, targetDiag, state.diagnostics
@@ -6067,8 +6091,17 @@ export function createMinecraftNavigation(
       }
       const effectiveEdits = Math.min(remainingEditCap, remainingActions);
       const entryTool = state.entryHeldDigTool;
+      const tool = editAuth.tool;
+      const mainInventoryTool = tool?.inventorySlot !== undefined &&
+        (tool.inventorySlot < 36 || tool.inventorySlot > 44);
       let restoresEntryTool = false;
-      if (
+      if (mainInventoryTool && state.mainInventoryToolMoved) {
+        // A bridge can select a different hotbar slot or swap the tool back into its original slot.
+        if (heldItemOf(activeSnapshot).item?.name === tool.item ||
+            inventorySlotOf(activeSnapshot, tool.inventorySlot).item?.name !== tool.item) {
+          editAuth = { ...editAuth, tool: { item: tool.item } };
+        }
+      } else if (
         editAuth.dig &&
         editAuth.tool === undefined &&
         entryTool !== null &&
@@ -6094,11 +6127,14 @@ export function createMinecraftNavigation(
         ascendingTarget,
         allowPillarStep: ascendingTarget && auth.place,
         auth: editAuth,
-        restoresEntryTool,
+        restoresEntryTool: restoresEntryTool || mainInventoryTool,
         remainingEdits: effectiveEdits,
         signal,
       });
 
+      if (mainInventoryTool && outcome.actions.some(action => action.actionType === "mine_cell" && action.status === "completed")) {
+        state.mainInventoryToolMoved = true;
+      }
       if (outcome.actions.length > 0) actionAttempts += 1;
       state.actions.push(...outcome.actions);
       charge(state, { actions: outcome.actions.length });

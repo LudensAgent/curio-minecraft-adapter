@@ -1793,9 +1793,12 @@ test("coordinator prefers pure-voxel corridor (0 edits), refuses unauthorized ed
   for (const [maxActions, expectedAttempts] of [[8, 2], [1, 1]] as const) {
     await t.test(`failed digs count as action attempts with maxActions=${maxActions}`, async (subtest) => {
       const walls = new Map(ledge);
+      // Support the destination and keep the adjacent dirt blocks from doubling as open stairs.
+      walls.set("0,67,0", "stone");
       for (const [x, z] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
         walls.set(`${x},64,${z}`, "stone");
         walls.set(`${x},65,${z}`, "dirt");
+        walls.set(`${x},67,${z}`, "stone");
       }
       const env = await makeWorldNav(walls);
       subtest.after(() => env.harness.dispose());

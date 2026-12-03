@@ -74,35 +74,45 @@ test("travel_to builds an authorized crossing between isolated platforms using p
   assert.equal(bot.getPosition().y, 64);
 });
 
-test("navigation re-equips the entry-held pickaxe after bridge placement", async (t) => {
+test("navigation uses the authorized pickaxe for both digs when bridging", async (t) => {
   for (const row of [
-    { kind: "travel", obstacle: "stone", status: "ARRIVED" },
-    { kind: "explore", obstacle: "nether_bricks", status: "STOPPED" },
+    { kind: "travel", obstacle: "stone", status: "ARRIVED", pickaxeSlot: 36, bridgeSlot: 12 },
+    { kind: "explore", obstacle: "nether_bricks", status: "STOPPED", pickaxeSlot: 36, bridgeSlot: 12 },
+    { kind: "travel", obstacle: "stone", status: "ARRIVED", pickaxeSlot: 12, bridgeSlot: 36 },
+    { kind: "explore", obstacle: "nether_bricks", status: "STOPPED", pickaxeSlot: 12, bridgeSlot: 36 },
+    { kind: "travel", obstacle: "stone", status: "ARRIVED", pickaxeSlot: 12, bridgeSlot: 37 },
   ] as const) {
-    await t.test(row.kind, async (t) => {
+    await t.test(`${row.kind}, pickaxe in slot ${row.pickaxeSlot}, bridge in slot ${row.bridgeSlot}`, async (t) => {
       const blocks = [];
+      const bridgeBetweenDigs = row.bridgeSlot === 37;
+      const bridgeX = bridgeBetweenDigs ? 2 : 1;
+      const footObstacleX = bridgeBetweenDigs ? 1 : 2;
+      const headObstacleX = row.kind === "travel" && row.pickaxeSlot === 12 ? 3 : 2;
       for (let x = -2; x <= 6; x++) {
         for (let z = -2; z <= 2; z++) {
           for (let y = 59; y <= 67; y++) {
             const name = y < 63 ? "air"
               : z !== 0 || y >= 66 || x < 0 || x > 4 ? "bedrock"
-              : y === 63 ? x === 1 ? "air" : "stone"
-              : x === 2 ? row.obstacle : "air";
+              : y === 63 ? x === bridgeX ? "air" : "stone"
+              : x === (y === 65 ? headObstacleX : footObstacleX) ? row.obstacle : "air";
             blocks.push(block(name, { x, y, z }));
           }
         }
       }
       const transport = createActionTransport({ blocks, items: [
-        { name: "diamond_pickaxe", count: 1, slot: 36 },
-        { name: "cobblestone", count: 4, slot: 12 },
+        { name: "diamond_pickaxe", count: 1, slot: row.pickaxeSlot },
+        { name: "cobblestone", count: 4, slot: row.bridgeSlot },
+        ...(bridgeBetweenDigs ? [{ name: "torch", count: 1, slot: 36 }]
+          : row.pickaxeSlot === 12 ? [{ name: "diamond_pickaxe", count: 1, slot: 13 }] : []),
       ] });
       const adapter = createActionAdapter(transport, { worldIdentity: ADAPTER_WORLD_IDENTITY, worldGeneration: GENERATION });
       const bot = await startActionAdapter(adapter, transport);
       t.after(() => adapter.shutdown());
       const [pickaxe, cobblestone] = bot.items;
-      bot.heldItem = pickaxe;
-      bot.inventory.slots[36] = pickaxe;
-      bot.inventory.slots[12] = cobblestone;
+      bot.inventory.slots[row.pickaxeSlot] = pickaxe;
+      bot.inventory.slots[row.bridgeSlot] = cobblestone;
+      if (bridgeBetweenDigs) bot.inventory.slots[36] = bot.items[2];
+      bot.heldItem = bot.inventory.slots[36];
       bot.afterEquip = () => {
         // Mineflayer moves backpack equipment to the selected hotbar slot.
         const held = bot.heldItem;
@@ -126,7 +136,10 @@ test("navigation re-equips the entry-held pickaxe after bridge placement", async
       const request = {
         delegationId: `bridge-then-dig-${row.kind}`,
         allowedModes: ["walk"] as const,
-        editAuthorization: { dig: true, place: true, bridgeItems: ["cobblestone"], maxEdits: 6 },
+        editAuthorization: {
+          dig: true, place: true, bridgeItems: ["cobblestone"], maxEdits: 6,
+          ...(row.pickaxeSlot === 12 ? { tool: { item: "diamond_pickaxe", inventorySlot: 12 } } : {}),
+        },
       };
       const result = row.kind === "travel"
         ? await navigation.travelTo({
@@ -135,18 +148,20 @@ test("navigation re-equips the entry-held pickaxe after bridge placement", async
         : await navigation.exploreToward({
           ...request, direction: "E", distance: 3, maxLateral: 0.5,
         });
-      assert.equal(bot.getBlock({ x: 1, y: 63, z: 0 })?.name, "cobblestone", result.summary);
+      assert.equal(bot.getBlock({ x: bridgeX, y: 63, z: 0 })?.name, "cobblestone", result.summary);
       assert.equal(cobblestone.count, 3);
-      assert.equal(result.status, row.status, result.summary);
+      assert.equal(result.status, row.status, `${result.summary} ${result.diagnostics.join(" ")}`);
       if (row.kind === "explore") assert.equal(result.stopReason, "distance_met", result.summary);
       const edits = result.actions.filter(a => a.actionType === "place_cell" || a.actionType === "mine_cell");
-      assert.deepEqual(edits.map(a => [a.actionType, a.status]), [
+      assert.deepEqual(edits.map(a => [a.actionType, a.status]), bridgeBetweenDigs ? [
+        ["mine_cell", "completed"], ["place_cell", "completed"], ["mine_cell", "completed"],
+      ] : [
         ["place_cell", "completed"], ["mine_cell", "completed"], ["mine_cell", "completed"],
       ]);
       assert.equal(bot.heldItem, pickaxe);
-      assert.equal(bot.inventory.slots[12], cobblestone);
-      assert.equal(bot.getBlock({ x: 2, y: 64, z: 0 })?.name, "air");
-      assert.equal(bot.getBlock({ x: 2, y: 65, z: 0 })?.name, "air");
+      assert.equal(bot.inventory.slots[12], bridgeBetweenDigs ? bot.items[2] : cobblestone);
+      assert.equal(bot.getBlock({ x: footObstacleX, y: 64, z: 0 })?.name, "air");
+      assert.equal(bot.getBlock({ x: headObstacleX, y: 65, z: 0 })?.name, "air");
     });
   }
 });
@@ -2357,7 +2372,7 @@ test("Batch 36: travelTo classifies failed+blocked walk receipts as blocked and 
   }
 });
 
-test("travelTo preserves target occupancy and reports edge exhaustion for the authorized edits", async (t) => {
+test("travelTo distinguishes invalid target geometry from exhaustion on a standable target", async (t) => {
   const harness = await createNavigationHarness();
   try {
     await harness.observe([
@@ -2371,10 +2386,11 @@ test("travelTo preserves target occupancy and reports edge exhaustion for the au
       }),
       blockStateObservation({ x: 36, y: 64, z: 0 }, "stone", {}, { observedAt: NAVIGATION_NOW + 1 }),
     ]);
-    for (const [label, editAuthorization] of [
-      ["no edits", undefined],
-      ["placement only", { dig: false, place: true, placeItem: "cobblestone", maxEdits: 1 }],
-      ["digging", { dig: true, maxEdits: 1 }],
+    for (const [label, targetX, editAuthorization] of [
+      ["occupied, no edits", 36, undefined],
+      ["occupied, placement only", 36, { dig: false, place: true, placeItem: "cobblestone", maxEdits: 1 }],
+      ["occupied, digging", 36, { dig: true, maxEdits: 1 }],
+      ["standable, digging", 35, { dig: true, maxEdits: 1 }],
     ] as const) {
       await t.test(label, async () => {
         const body = createFakeBody({
@@ -2384,22 +2400,23 @@ test("travelTo preserves target occupancy and reports edge exhaustion for the au
         const navigation = createMinecraftNavigation({ body, spatial: harness.memory, now: () => NAVIGATION_NOW });
         const result = await navigation.travelTo({
           delegationId: "travel-budget-target-diag",
-          target: { kind: "cell", position: { x: 36, y: 64, z: 0 } },
+          target: { kind: "cell", position: { x: targetX, y: 64, z: 0 } },
           arrival: { kind: "exact" },
           budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
           editAuthorization,
         });
-        assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
-        assert.equal(result.stopReason, "maxSearchEdges", result.summary);
-        assert.match(result.summary, /searchEdges=\d+\/24/);
-        assert.match(result.summary, /TARGET_OCCUPIED: target cell \(36,64,0\) is occupied by stone; to stand on top of \(36,64,0\), target \(36,65,0\)/);
-        if (editAuthorization === undefined) assert.ok(result.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), result.summary);
-        if (editAuthorization?.dig) {
+        if (targetX === 35) {
+          assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+          assert.equal(result.stopReason, "maxSearchEdges", result.summary);
+          assert.match(result.summary, /searchEdges=\d+\/24/);
           assert.match(result.summary, /dig: true.*3D.*branch.*rock/);
           assert.match(result.summary, /observed corridors without dig authorization/);
           assert.match(result.summary, /waypoints ~8-12 blocks apart/);
         } else {
-          assert.doesNotMatch(result.summary, /3D.*branch/);
+          assert.equal(result.status, "NO_PATH", result.summary);
+          assert.equal(result.stopReason, "no_path_geometry", result.summary);
+          assert.match(result.summary, /TARGET_OCCUPIED: target cell \(36,64,0\) is occupied by stone; to stand on top of \(36,64,0\), target \(36,65,0\)/);
+          assert.doesNotMatch(result.summary, /3D.*branch|editAuthorization/);
         }
       });
     }
@@ -2602,7 +2619,7 @@ test("travelTo surfaces nearby blocker when INSUFFICIENT_EVIDENCE comes from a d
   }
 });
 
-test("travelTo reports the bounded dig authorization for a blocked target without digging", async (t) => {
+test("travelTo reports occupied exact feet without digging or requesting edits", async (t) => {
   const harness = await createNavigationHarness();
   try {
     const obs: ReturnType<typeof blockStateObservation>[] = [];
@@ -2644,12 +2661,10 @@ test("travelTo reports the bounded dig authorization for a blocked target withou
       target: { kind: "feet", position: { x: 2.5, y: 64, z: 0.5 } },
       arrival: { kind: "exact" },
     });
-    assert.ok(
-      res.status === "NO_PATH" || res.status === "BUDGET_EXHAUSTED",
-      res.summary
-    );
+    assert.equal(res.status, "NO_PATH", res.summary);
+    assert.equal(res.budget.used.searchRuns, 0);
     assert.match(res.summary, /TARGET_OCCUPIED/, res.summary);
-    assert.ok(res.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), res.summary);
+    assert.doesNotMatch(res.summary, /editAuthorization/);
     assert.equal(mineCell.mock.callCount(), 0);
   } finally {
     await harness.dispose();
@@ -2929,7 +2944,6 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         ignoreSampleCells: false,
         target: { x: 6, y: 64, z: 0 },
         expectedDiag: /TARGET_OCCUPIED:/, expectedReason: "no_path_geometry",
-        expectEditHint: true,
       },
       {
         label: "TARGET_UNOBSERVED target cell",
@@ -2945,7 +2959,6 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         ignoreSampleCells: true,
         target: { x: 18, y: 64, z: 0 },
         expectedDiag: /TARGET_UNOBSERVED:/, expectedReason: "maxSearchEdges",
-        expectEditHint: false,
       },
     ] as const;
     for (const tc of targetCases) {
@@ -2978,12 +2991,10 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
         }
         assert.match(result.summary, tc.expectedDiag, `${tc.label}: ${result.summary}`);
         assert.doesNotMatch(result.summary, /no route found within/, `${tc.label}: ${result.summary}`);
-        if (tc.expectEditHint) {
-          assert.ok(result.summary.includes(`; detail=${DIG_AUTHORIZATION_HINT}; `), `${tc.label}: ${result.summary}`);
-        } else {
+        if (tc.ignoreSampleCells) {
           assert.match(result.summary, /routes only within observed spatial memory/, result.summary);
-          assert.doesNotMatch(result.summary, /editAuthorization/, `${tc.label}: ${result.summary}`);
         }
+        assert.doesNotMatch(result.summary, /editAuthorization/, `${tc.label}: ${result.summary}`);
       } finally {
         await harness.dispose();
       }
