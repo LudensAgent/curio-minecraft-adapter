@@ -20,10 +20,12 @@ import type {
 import {
   ADAPTER_OWNER_ID,
   ADAPTER_WORLD_IDENTITY,
+  createSpatialHarness,
   EPOCH,
   GENERATION,
+  snapshotOf,
 } from "./fixtures/spatial-fixtures.ts";
-import { NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
+import { blockStateObservation, NAVIGATION_NOW } from "./fixtures/navigation-fixtures.ts";
 import { createFakeBody } from "./fixtures/navigation-body.ts";
 import { createCapabilityBody } from "./fixtures/capability-body.ts";
 import { block, createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";
@@ -1277,6 +1279,168 @@ test("explore reports the full missing authorization hint once at the front of t
         assert.ok(result.summary.slice(0, 255).includes(expectedHint), `hint must fit inside bounded 255-char preview: ${result.summary}`);
       }
       assert.equal(result.summary.split("editAuthorization not supplied").length - 1, authorized ? 0 : 1);
+    });
+  }
+});
+
+test("missing support distinguishes cliff drops, lower travel targets and short gaps", async (t) => {
+  for (const row of [
+    { label: "explore above four observed air cells", mode: "explore", bottom: 59, targetY: 64, note: "cliffDrop>=4" },
+    { label: "an evidence stop includes its observed cliff", mode: "explore", search: "INSUFFICIENT_EVIDENCE", bottom: 59, targetY: 64, note: "cliffDrop>=4" },
+    { label: "travel above four observed air cells", mode: "travel", bottom: 59, targetY: 64, note: "cliffDrop>=4" },
+    { label: "lower target with unobserved depth", mode: "travel", bottom: null, targetY: 60, note: "targetDrop=4" },
+    { label: "lower target also lacks a floor", mode: "travel", bottom: null, unsupportedTarget: true, targetY: 60, note: "targetDrop=4" },
+    { label: "level travel above three air cells", mode: "travel", bottom: 60, targetY: 64, note: BRIDGE_AUTHORIZATION_HINT },
+    { label: "single-cell gap with a level bank", mode: "travel", bottom: 38, width: 1, targetY: 64, note: BRIDGE_AUTHORIZATION_HINT },
+    { label: "two-cell gap with an ascending bank", mode: "travel", bottom: 38, width: 2, targetY: 65, note: BRIDGE_AUTHORIZATION_HINT },
+    { label: "three-cell gap with a level bank", mode: "travel", bottom: 38, width: 3, targetY: 64, note: BRIDGE_AUTHORIZATION_HINT },
+    { label: "bank hidden behind a solid wall", mode: "travel", bottom: 38, width: 2, wallX: 2, targetY: 64, note: "cliffDrop>=4" },
+    { label: "lower target despite unavailable live reads", mode: "travel", bottom: null, readError: true, targetY: 60, note: "targetDrop=4" },
+    { label: "an unobserved cell interrupts the drop evidence", mode: "travel", bottom: 38, unknownY: 62, targetY: 64, note: BRIDGE_AUTHORIZATION_HINT },
+  ] as const) {
+    await t.test(row.label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body, target }) => ({
+        ...walkRoute(body.feet, 0, target), status: row.search ?? "NO_PATH_IN_MEMORY",
+        boundaries: [{ status: "BLOCKED", reason: "column_no_support", from: body.feet, to: { x: 1.5, y: 64, z: 0.5 } }],
+      }));
+      const width = row.width ?? 7;
+      const blockAt = (x: number, y: number) => {
+        if (x <= 0) return y < 64 ? "stone" : "air";
+        if (row.unsupportedTarget && x === 8) return y === 63 ? "stone" : "air";
+        if (x > width) return y < row.targetY ? "stone" : "air";
+        if (x === row.wallX && y >= 64) return "stone";
+        if (y > 63) return "air";
+        if (row.bottom === null || ("unknownY" in row && y === row.unknownY)) return null;
+        return y <= row.bottom ? "lava" : "air";
+      };
+      const body = createFakeBody({ solid: (x, y) => blockAt(x, y) === "stone" });
+      body.readBlocks = row.readError ? () => { throw new Error("block reader unavailable"); } : createCapabilityBody({ blockAt }).readBlocks;
+      const nav = navigationFor(body, spatial);
+      const req = { delegationId: "cliff-diagnostic", allowedModes: ["walk"] as const };
+      const result = row.mode === "explore"
+        ? await nav.exploreToward({ ...req, direction: "E", distance: 8, maxLateral: 1, unknownFrontierPolicy: "stop" })
+        : await nav.travelTo({ ...req, target: { kind: "cell", position: { x: 8, y: row.targetY, z: 0 } }, arrival: { kind: "exact" } });
+      assert.equal(result.status, row.search ?? (row.mode === "explore" ? "BLOCKED" : "NO_PATH"), result.summary);
+      assert.ok(result.summary.includes(row.note), result.summary);
+      assert.match(result.summary, /missing support at \(1,63,0\)/);
+      if (row.note !== BRIDGE_AUTHORIZATION_HINT) assert.doesNotMatch(result.summary, /bridgeItems|pass editAuthorization/);
+      if (row.note === BRIDGE_AUTHORIZATION_HINT) assert.doesNotMatch(result.summary, /cliffDrop|targetDrop/);
+      if (row.bottom === null) assert.doesNotMatch(result.summary, /cliffDrop/);
+      if (row.unsupportedTarget) assert.match(result.summary, /TARGET_NO_SUPPORT/);
+      if (row.readError) assert.ok(result.diagnostics.some(message => message.includes("block reader unavailable")));
+      if (row.mode === "explore") assert.match(result.summary, /maxLateral.*slope.*stairs_down/);
+      assert.deepEqual(result.actions, []);
+      assert.deepEqual(result.lastPosition, { x: 0.5, y: 64, z: 0.5 });
+    });
+  }
+});
+
+test("exploration can report a cliff from the observed map when live depth is incomplete", async (t) => {
+  const harness = await createSpatialHarness();
+  t.after(() => harness.dispose());
+  await harness.memory.initialize();
+  const solid = (x: number, y: number, z: number) => z !== 0 || x < 0 || (x === 0 ? y < 61 : y <= 38);
+  const observations = [-1, 0, 1, 2].flatMap(x => [-1, 0, 1].flatMap(z =>
+    [55, 56, 57, 58, 59, 60, 61, 62, 63, 64].map(y =>
+      blockStateObservation({ x, y, z }, solid(x, y, z) ? "netherrack" : "air"))));
+  assert.ok((await harness.memory.ingestSnapshot(snapshotOf(observations, { capturedAt: NAVIGATION_NOW }))).ok);
+  for (const [label, live, expected] of [
+    ["map only", undefined, "cliffDrop>=4 (mapped)"],
+    ["unloaded live column", null, "cliffDrop>=4 (mapped)"],
+    ["observed live floor supersedes the map", "stone", BRIDGE_AUTHORIZATION_HINT],
+  ] as const) {
+    await t.test(label, async () => {
+      const body = createFakeBody({ position: { x: 0.5, y: 61, z: 0.5 }, solid });
+      if (live !== undefined) body.readBlocks = createCapabilityBody({ blockAt: (_x, y) => y === 58 ? live : "air" }).readBlocks;
+      const nav = createMinecraftNavigation({ body, spatial: harness.memory, now: () => NAVIGATION_NOW });
+      const result = await nav.exploreToward({
+        delegationId: "observed-ridge", direction: "E", distance: 8, maxLateral: 0,
+        allowedModes: ["walk"], unknownFrontierPolicy: "stop",
+      });
+      assert.equal(result.status, "BLOCKED", result.summary);
+      assert.ok(result.summary.includes(expected), result.summary);
+      assert.doesNotMatch(result.summary, live === "stone" ? /cliffDrop/ : /bridgeItems/);
+      assert.deepEqual(result.actions, []);
+    });
+  }
+});
+
+test("stopped exploration reports only nearby visited relays along the bearing or at a mapped flank", async (t) => {
+  for (const row of [
+    { label: "blocked facing west", direction: "W", forward: true, flank: false, status: "BLOCKED", note: "(-6,64,0)" },
+    { label: "exhausted facing east", direction: "E", forward: true, flank: false, status: "BUDGET_EXHAUSTED", note: "(7,64,1)" },
+    { label: "visited lateral flank borders unknown space", direction: "E", forward: false, flank: true, status: "BLOCKED", note: "(0,64,5)" },
+    { label: "known neighbor and unvisited frontier cannot supply a relay", direction: "E", forward: false, flank: false, status: "BLOCKED", note: null },
+    { label: "cancelled with a visited point ahead", direction: "E", forward: true, flank: false, status: "CANCELLED", note: null },
+  ] as const) {
+    await t.test(row.label, async (t) => {
+      const footprint = (x: number, y: number, z: number, dimension = "overworld") => ({
+        dimension, position: { x, y, z }, visitedAt: NAVIGATION_NOW, stale: false, fromPriorSession: false,
+      });
+      const visits = [
+        footprint(0, 64, 0), footprint(0, 64, 5), footprint(0, 64, 9), footprint(-6, 64, 0),
+        footprint(12, 42, 0), footprint(10, 82, 0),
+        footprint(120, 64, 0), footprint(15, 64, 0, "the_nether"),
+        ...(row.forward ? [footprint(7, 64, 1)] : []),
+      ];
+      const options = { sessionId: "frontier-relay", readFootprints: () => visits };
+      const harness = await createSpatialHarness(options);
+      t.after(() => harness.dispose());
+      await harness.memory.initialize();
+      const cage = [-2, -1, 0, 1, 2].flatMap(x => [-2, -1, 0, 1, 2].flatMap(z =>
+        [62, 63, 64, 65, 66].map(y => blockStateObservation({ x, y, z },
+          x === 0 && z === 0 && (y === 64 || y === 65) ? "air" : "stone"))));
+      const seeded = await harness.memory.ingestSnapshot(snapshotOf([
+        ...cage,
+        blockStateObservation({ x: 0, y: 64, z: 5 }, "air"),
+        blockStateObservation({ x: 0, y: 64, z: 8 }, "air"),
+        ...(row.flank ? [] : [blockStateObservation({ x: 1, y: 64, z: 5 }, "air")]),
+      ], { capturedAt: NAVIGATION_NOW }));
+      assert.ok(seeded.ok);
+      const body = createFakeBody();
+      body.readBlocks = () => assert.fail("a footprint lookup sampled live blocks");
+      const nav = createMinecraftNavigation({ body, spatial: harness.memory, now: () => NAVIGATION_NOW });
+      const result = await nav.exploreToward({
+        delegationId: row.label, direction: row.direction, distance: 16, maxLateral: 1, allowedModes: ["walk"],
+        maxAscent: 2, maxDescent: 4, unknownFrontierPolicy: "stop",
+        ...(row.status === "BUDGET_EXHAUSTED" ? { budget: { maxSearchEdges: 1 } } : {}),
+        ...(row.status === "CANCELLED" ? { signal: AbortSignal.abort() } : {}),
+      });
+      assert.equal(result.status, row.status, result.summary);
+      if (row.note === null) assert.doesNotMatch(result.summary, /nearbyFrontierRelay/);
+      else assert.ok(result.summary.includes(`nearbyFrontierRelay=${row.note}`), result.summary);
+      assert.deepEqual(result.actions, []);
+      assert.equal(result.direction, row.direction);
+      assert.equal(result.progress.along, 0);
+      assert.equal(result.frontier.probes, 0);
+    });
+  }
+});
+
+test("explore relay progress is measured from the stopped position", async (t) => {
+  for (const [label, distance, visits, expected] of [
+    ["all visits behind the stop", 12, [[2, 64, 0]], null],
+    ["one visit beyond the stop", 12, [[2, 64, 0], [6, 64, 0]], "nearbyFrontierRelay=(6,64,0)"],
+    ["distance met", 4, [[6, 64, 0]], null],
+    ["footprint reader unavailable", 12, [], null],
+  ] as const) {
+    await t.test(label, async () => {
+      const route = createScriptedSpatial();
+      route.setSearch(({ body, target }) => body.feet.x < 1 ? walkRoute(body.feet, 4, target) : searchStatus("NO_PATH_IN_MEMORY"));
+      const spatial = { ...route, readVisitedSpatialCells: () => {
+        if (label === "footprint reader unavailable") throw new Error("footprint reader unavailable");
+        return visits;
+      } };
+      const nav = navigationFor(createFakeBody(), spatial);
+      const result = await nav.exploreToward({
+        delegationId: label, direction: "E", distance, maxLateral: 1, unknownFrontierPolicy: "stop",
+      });
+      assert.equal(result.status, distance === 4 ? "STOPPED" : "BLOCKED", result.summary);
+      assert.deepEqual(result.lastPosition, { x: 4.5, y: 64, z: 0.5 });
+      if (expected === null) assert.doesNotMatch(result.summary, /nearbyFrontierRelay/);
+      else assert.ok(result.summary.includes(expected), result.summary);
+      if (label === "footprint reader unavailable") assert.ok(result.diagnostics.some(message => message.includes(label)));
     });
   }
 });

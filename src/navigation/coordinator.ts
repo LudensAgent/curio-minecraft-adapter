@@ -18,12 +18,13 @@ import type {
   MinecraftWaypointProgress,
 } from "../actions/types.ts";
 import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
-import { AIR_BLOCKS, FLUID_BLOCKS, heldItemOf, inventorySlotOf } from "../capabilities/observe.ts";
+import { AIR_BLOCKS, FLUID_BLOCKS, NON_SUPPORT_BLOCKS, heldItemOf, inventorySlotOf } from "../capabilities/observe.ts";
 import { describeNetherPortalOpening } from "../capabilities/portal.ts";
 import type { CollisionShape } from "curio-minecraft-3d-memory";
 import { standingTargetSnapshotOptions, type MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import { createHostileApproachWatch, validateStopOnHostileDistance, type HostileApproachWatch } from "../perception/hostile-watch.ts";
 import { blockStateOfSample } from "../spatial/ingest.ts";
+import type { MinecraftSpatialMemory } from "../spatial/memory.ts";
 import type {
   MinecraftRouteBoundary,
   MinecraftRouteFrontierResult,
@@ -189,6 +190,8 @@ const DIG_AUTHORIZATION_HINT =
 const BRIDGE_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
 const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
+const CLIFF_DROP_DEPTH = 4;
+const FRONTIER_RELAY_RADIUS = 32;
 const INVALID_STANDING_TARGET = /\bTARGET_(?:OCCUPIED|NO_SUPPORT|HEADROOM_BLOCKED):/;
 const NON_EDITABLE_BLOCKER_DETAIL =
   /route enters (?:[a-z0-9_]+ hazard|water)|no standable support beneath start position|reachable: hazard\b|stop=(?:hazard|edge)\b/i;
@@ -205,14 +208,16 @@ function protectedBlockHint(block: string): string {
   return `${block} is a protected structure/utility block that navigation editAuthorization will not auto-dig (route around it or use an existing doorway/opening)`;
 }
 
-function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean): string {
+function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean, cliff?: string): string {
   if (NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return detail;
-  const protectedBlock = MISSING_SUPPORT_DETAIL.test(detail) ? null : protectedBlockerName(detail);
+  const missing = MISSING_SUPPORT_DETAIL.test(detail);
+  if (missing && cliff !== undefined) return withLeadingStopNote(detail, cliff);
+  const protectedBlock = missing ? null : protectedBlockerName(detail);
   if (protectedBlock !== null) {
     const hint = protectedBlockHint(protectedBlock);
     return detail.includes(hint) ? detail : `${detail}; ${hint}`;
   }
-  return editAuthorized ? detail : withMissingEditAuthorizationHint(detail);
+  return editAuthorized ? detail : withLeadingStopNote(detail, missing ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT);
 }
 
 function isHighSignalEditDiagnostic(diagnostic: string): boolean {
@@ -261,8 +266,7 @@ function withoutEditAuthorizationHint(detail: string): string {
   return cleaned;
 }
 
-function withMissingEditAuthorizationHint(detail: string): string {
-  const message = MISSING_SUPPORT_DETAIL.test(detail) ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT;
+function withLeadingStopNote(detail: string, message: string): string {
   const cleaned = withoutEditAuthorizationHint(detail);
   if (cleaned.startsWith("; detail=")) {
     const body = cleaned.slice("; detail=".length).trim();
@@ -273,6 +277,47 @@ function withMissingEditAuthorizationHint(detail: string): string {
 
 function formatCell(cell: MinecraftNavigationVec3): string {
   return `(${Math.floor(cell.x)},${Math.floor(cell.y)},${Math.floor(cell.z)})`;
+}
+
+function footprintMemoryOf(spatial: MinecraftNavigationDependencies["spatial"] | MinecraftSpatialMemory) {
+  return "readVisitedSpatialCells" in spatial && typeof spatial.readVisitedSpatialCells === "function" ? spatial : undefined;
+}
+
+async function rememberedBlockReader(spatial: MinecraftSpatialMemory, dim: string) {
+  const { readSpatialVisionCell } = await import("../spatial/memory.ts");
+  return (cell: MinecraftNavigationVec3) => {
+    const fact = readSpatialVisionCell(spatial, dim, cell);
+    return fact.observed ? fact.state.name : null;
+  };
+}
+
+async function nearbyFrontierRelay(
+  spatial: MinecraftSpatialMemory,
+  dimension: string,
+  intent: FrozenExploreIntent,
+  feet: MinecraftNavigationVec3,
+) {
+  const from = vec(Math.floor(feet.x) + 0.5, feet.y, Math.floor(feet.z) + 0.5);
+  const candidates = spatial.readVisitedSpatialCells(dimension).flatMap(([x, y, z]) => {
+    const center = vec(x + 0.5, y, z + 0.5);
+    const distance = distance3d(from, center);
+    const { along, lateral } = project(from, intent.bearing, center);
+    if (distance > FRONTIER_RELAY_RADIUS || along < 0 || (along === 0 && lateral === 0) ||
+        (intent.maxAscent !== null && y - intent.origin.y > intent.maxAscent) ||
+        (intent.maxDescent !== null && intent.origin.y - y > intent.maxDescent)) return [];
+    return [{ cell: { x, y, z }, along, lateral, distance }];
+  }).sort((a, b) => b.along - a.along || a.distance - b.distance);
+  const forward = candidates.find(({ along, lateral }) => along >= lateral);
+  if (forward !== undefined || candidates.length === 0) return forward?.cell;
+
+  // Flank evidence comes from resident map cells, including the gap in coverage ahead.
+  const read = await rememberedBlockReader(spatial, dimension);
+  const dx = Math.sign(intent.bearing.x);
+  const dz = Math.sign(intent.bearing.z);
+  return candidates.find(({ cell }) => {
+    const stance = read(cell);
+    return stance !== null && AIR_BLOCKS.has(stance) && read({ x: cell.x + dx, y: cell.y, z: cell.z + dz }) === null;
+  })?.cell;
 }
 
 function stanceCellKey({ x, y, z }: MinecraftNavigationVec3): string {
@@ -1201,6 +1246,7 @@ export function createMinecraftNavigation(
 ): MinecraftNavigation {
   const body = dependencies.body;
   const spatial = dependencies.spatial;
+  const footprintMemory = footprintMemoryOf(spatial);
   const now = dependencies.now ?? Date.now;
   const sleep = dependencies.sleep ?? ((ms: number) => defaultSleep(ms));
   const continuousElevation = dependencies.continuousElevation === true;
@@ -3478,11 +3524,76 @@ export function createMinecraftNavigation(
     return evidence?.diagnose(false, true);
   }
 
+  async function observedCliff(
+    gap: MinecraftNavigationVec3,
+    feet: MinecraftNavigationVec3,
+    dimension: string,
+    checkFarBank: boolean,
+  ) {
+    const { x, y, z } = gap;
+    const dx = x - Math.floor(feet.x);
+    const dz = z - Math.floor(feet.z);
+    const adjacent = Math.max(Math.abs(dx), Math.abs(dz)) === 1 && Math.abs(y - (Math.ceil(feet.y) - 1)) <= 1;
+    const live = adjacent ? body.readBlocks?.bind(body) : undefined;
+    const readLive = (cells: readonly MinecraftNavigationVec3[]) =>
+      live?.(cells).facts.map(fact => fact.status === "observed" ? fact.block : null) ?? [];
+    const air = (block: string | null | undefined) => block != null && AIR_BLOCKS.has(block);
+    const column = Array.from({ length: CLIFF_DROP_DEPTH }, (_, depth) => ({ x, y: y - depth, z }));
+    const current = readLive(column);
+    if (current.some(block => block !== null && !air(block))) return;
+    const mapped = current.length !== column.length || !current.every(air);
+    const stored = mapped && footprintMemory !== undefined ? await rememberedBlockReader(footprintMemory, dimension) : undefined;
+    if (mapped && (stored === undefined || !column.every(cell => air(stored(cell))))) return;
+    if (checkFarBank) {
+      // Only an observed level or raised bank across a continuous short gap preserves the bridge hint.
+      for (let width = 1; width <= 3; width += 1) {
+        const bank = [0, 1, 2, 3].map(rise => ({ x: x + Math.sign(dx) * width, y: y + rise, z: z + Math.sign(dz) * width }));
+        const [floor, foot, head, above] = stored === undefined ? readLive(bank) : bank.map(stored);
+        if ([floor, foot, head].every(air)) continue;
+        const support = air(foot) ? floor : foot;
+        const headroom = air(head) && (air(foot) || air(above));
+        if (headroom && support != null && !NON_SUPPORT_BLOCKS.has(support) && !FLUID_BLOCKS.has(support)) return;
+        break;
+      }
+    }
+    return `cliffDrop>=${CLIFF_DROP_DEPTH}${mapped ? " (mapped)" : ""}`;
+  }
+
+  async function cliffDropNote(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    status: MinecraftTravelStatus | MinecraftExploreStatus,
+  ) {
+    const detail = state.lastStopDetail ?? "";
+    const feet = state.lastMeasure?.feet;
+    if (!["BLOCKED", "NO_PATH", "BUDGET_EXHAUSTED", "INSUFFICIENT_EVIDENCE"].includes(status) ||
+        feet == null || state.scope === null || state.displacementUnknown || !MISSING_SUPPORT_DETAIL.test(detail) ||
+        NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return;
+    const targetDrop = intent.kind === "travel" ? feet.y - intent.target.position.y : 0;
+    const gap = /missing support at \(\s*(-?\d+),\s*(-?\d+),\s*(-?\d+)\s*\)/i.exec(detail);
+    const depth = gap === null ? undefined : await observedCliff(
+      vec(Number(gap[1]), Number(gap[2]), Number(gap[3])), feet, state.scope.dimension,
+      intent.kind === "travel" && targetDrop <= 0,
+    ).catch((error: unknown) => {
+      state.diagnostics.push(`cliff depth evidence unavailable: ${String(error)}`);
+      return undefined;
+    });
+    if (depth === undefined && targetDrop < CLIFF_DROP_DEPTH) return;
+    return [
+      ...(depth === undefined ? [] : [depth]),
+      ...(targetDrop >= CLIFF_DROP_DEPTH ? [`targetDrop=${round2(targetDrop)}`] : []),
+      intent.kind === "explore"
+        ? "wider maxLateral permits cliff detours; descent needs a gentler slope or stairs_down carved into an adjacent solid rock face"
+        : "horizontal bridging preserves elevation",
+    ].join("; ");
+  }
+
   function buildTravel(
     intent: FrozenTravelIntent,
     state: RunState,
     status: MinecraftTravelStatus,
-    stopReason: string
+    stopReason: string,
+    cliff?: string,
   ): MinecraftTravelResult {
     const measured = state.lastMeasure;
     const feet = measured?.feet ?? state.startPose;
@@ -3581,6 +3692,7 @@ export function createMinecraftNavigation(
           ((remaining === null || remaining <= 16) && Math.abs(intent.target.position.y - feet.y) <= 6);
         if (INVALID_STANDING_TARGET.test(detail)) {
           detail = withoutEditAuthorizationHint(detail);
+          if (cliff !== undefined) detail += `; ${cliff}`;
         } else if (
           (status === "NO_PATH" ||
             status === "BUDGET_EXHAUSTED" ||
@@ -3588,7 +3700,7 @@ export function createMinecraftNavigation(
             status === "INSUFFICIENT_EVIDENCE") &&
           (detail.includes("BLOCKED:") || MISSING_SUPPORT_DETAIL.test(detail))
         ) {
-          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !isLocalEditCandidate);
+          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !isLocalEditCandidate, cliff);
         }
         const scopeNote = "; note: travel_to routes only within observed spatial memory and does not probe unobserved terrain (explore_toward probes unobserved terrain along a bearing)";
         const unknownTerrain =
@@ -3667,7 +3779,9 @@ export function createMinecraftNavigation(
     intent: FrozenExploreIntent,
     state: RunState,
     status: MinecraftExploreStatus,
-    stopReason: string
+    stopReason: string,
+    relay?: MinecraftNavigationVec3,
+    cliff?: string,
   ): MinecraftExploreResult {
     const measured = state.lastMeasure;
     const feet = measured?.feet ?? state.startPose;
@@ -3682,11 +3796,9 @@ export function createMinecraftNavigation(
       completed
     );
     let detail = formatStopDetail(status, stopReason, state, used, intent);
-    if (
-      status === "BLOCKED" &&
-      (stopReason === "no_path_geometry" || stopReason === "blocked")
-    ) {
-      detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null);
+    const geometryStop = status === "BLOCKED" && (stopReason === "no_path_geometry" || stopReason === "blocked");
+    if (geometryStop || cliff !== undefined) {
+      detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !geometryStop, cliff);
     }
     return Object.freeze({
       status,
@@ -3735,7 +3847,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${detail}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${detail}`,
     });
   }
 
@@ -6543,7 +6655,7 @@ export function createMinecraftNavigation(
         retain(recordOf(intent, state, completed));
       }
     }
-    return buildTravel(intent, state, status, stopReason);
+    return buildTravel(intent, state, status, stopReason, await cliffDropNote(state, intent, status));
   }
 
   function travelBlockedStatus(reason: string): MinecraftTravelStatus {
@@ -6762,7 +6874,15 @@ export function createMinecraftNavigation(
         retain(recordOf(resolvedIntent, state, completed));
       }
     }
-    return buildExplore(resolvedIntent, state, status, stopReason);
+    const feet = state.lastMeasure?.feet;
+    const relay = (status === "BLOCKED" || status === "BUDGET_EXHAUSTED") && footprintMemory !== undefined &&
+      !state.displacementUnknown && feet != null && state.scope !== null
+      ? await nearbyFrontierRelay(footprintMemory, state.scope.dimension, resolvedIntent, feet).catch((error: unknown) => {
+          state.diagnostics.push(`frontier relay evidence unavailable: ${String(error)}`);
+          return undefined;
+        })
+      : undefined;
+    return buildExplore(resolvedIntent, state, status, stopReason, relay, await cliffDropNote(state, resolvedIntent, status));
   }
 
   return Object.freeze({
