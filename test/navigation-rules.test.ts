@@ -100,8 +100,11 @@ test("the collision provider resolves air, liquids, cubes and partial shapes", (
 test("unknown, portal and malformed states stay capability gaps", () => {
   const unknown = shape("not_a_real_block");
   assert.equal(unknown.kind, "unsupported_shape");
+  assert.match(unknown.detail, /cannot resolve a 1\.20\.1 collision shape for not_a_real_block/);
   const portal = shape("nether_portal", { axis: "x" });
   assert.equal(portal.kind, "unsupported_shape");
+  assert.match(portal.detail, /land movement does not enter portal block nether_portal/);
+  assert.doesNotMatch(portal.detail, /cannot resolve a 1\.20\.1 collision shape/);
   const malformed = minecraftCollisionShapeProvider.resolve(
     { name: "stone" } as never,
     { x: 0, y: 0, z: 0 },

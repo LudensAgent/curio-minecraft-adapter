@@ -41,6 +41,8 @@ import {
   TARGET_SURFACE_Y_RANGE,
 } from "../navigation/coordinates.ts";
 import {
+  PORTAL_BLOCKS,
+  PORTAL_UNSUPPORTED_DETAIL_PREFIX,
   protrudingBoxesOf,
   protrudingSupportFacesOf,
 } from "../navigation/rules.ts";
@@ -2801,6 +2803,38 @@ export async function searchRouteCandidate(
       }
     }
   }
+  // An adjacent portal block (e.g. standing right next to a Nether portal while
+  // exploring away from it) produces an UNSUPPORTED boundary by design so A*
+  // never walks into it. When the requested target is outside any portal and
+  // real BLOCKED geometry/hazards prevented finding a path, surface
+  // NO_PATH_IN_MEMORY rather than hijacking the result into unsupported_route.
+  if (
+    gatedStatus === "UNSUPPORTED" &&
+    movementBoundary === undefined &&
+    !result.stats.boundariesTruncated &&
+    gatedBoundaries.some((entry) => entry.status === "BLOCKED") &&
+    gatedBoundaries.some(isPortalUnsupportedBoundary) &&
+    gatedBoundaries.every(
+      (entry) =>
+        entry.status !== "UNSUPPORTED" || isPortalUnsupportedBoundary(entry)
+    ) &&
+    !targetOverlapsPortal(
+      target,
+      bodyHalfWidth,
+      body.height,
+      policyNeighborRead
+    )
+  ) {
+    gatedStatus = "NO_PATH_IN_MEMORY";
+    if (descentRejected) gatedReason = "descent_limit";
+    else if (ascentRejected) gatedReason = "ascent_limit";
+    else {
+      const blocked = gatedBoundaries.find((entry) => entry.status === "BLOCKED");
+      gatedReason =
+        blocked?.reason ??
+        "no candidate was found within the available geometry, requested movement kinds and requested corridor";
+    }
+  }
   const wasBudgetExhausted = gatedStatus === "BUDGET_EXHAUSTED";
   const candidateSequence =
     gatedStatus === "FOUND"
@@ -3917,11 +3951,40 @@ function missingDestinationSupportDetail(cell: MinecraftRouteVec3): string {
   return `missing support at (${cell.x}, ${cell.y}, ${cell.z}) in destination cell`;
 }
 
-const STANCE_PORTAL_BLOCKS = new Set(["nether_portal", "end_portal", "end_gateway"]);
 const EMPTY_PORTAL_SHAPE = Object.freeze({
   boxes: Object.freeze([]),
   supportFaces: Object.freeze([]),
 });
+
+function isPortalUnsupportedBoundary(boundary: RawRouteBoundary): boolean {
+  return (
+    boundary.status === "UNSUPPORTED" &&
+    boundary.reason.includes(PORTAL_UNSUPPORTED_DETAIL_PREFIX)
+  );
+}
+
+function targetOverlapsPortal(
+  target: MinecraftRouteVec3,
+  halfWidth: number,
+  height: number,
+  read: NeighborRead
+): boolean {
+  const cells =
+    halfWidth > 0 && height > 0
+      ? cellsInGateAabb(gateBodyAabb(target, halfWidth, height))
+      : [
+          { x: Math.floor(target.x), y: feetCellY(target.y), z: Math.floor(target.z) },
+          { x: Math.floor(target.x), y: feetCellY(target.y) + 1, z: Math.floor(target.z) },
+        ];
+  for (const cell of cells) {
+    const view = read.cell(cell.x, cell.y, cell.z);
+    if (view.kind !== "observed") continue;
+    if (PORTAL_BLOCKS.has(view.state.name.replace(/^minecraft:/, ""))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function bodyOverlapsCells(
   feet: MinecraftRouteVec3,
@@ -3962,7 +4025,7 @@ function rulesWithStancePortalExit(
     const view = read.cell(cell.x, cell.y, cell.z);
     if (view.kind !== "observed") continue;
     const normalized = view.state.name.replace(/^minecraft:/, "");
-    if (STANCE_PORTAL_BLOCKS.has(normalized)) {
+    if (PORTAL_BLOCKS.has(normalized)) {
       occupied.add(`${cell.x},${cell.y},${cell.z}`);
     }
   }
@@ -3986,7 +4049,7 @@ function rulesWithStancePortalExit(
             typeof state === "object" &&
             typeof state.name === "string" &&
             occupied.has(`${cell.x},${cell.y},${cell.z}`) &&
-            STANCE_PORTAL_BLOCKS.has(state.name.replace(/^minecraft:/, ""))
+            PORTAL_BLOCKS.has(state.name.replace(/^minecraft:/, ""))
           ) {
             return Object.freeze({ kind: "shape" as const, shape: EMPTY_PORTAL_SHAPE });
           }

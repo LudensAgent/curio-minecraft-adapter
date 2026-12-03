@@ -55,7 +55,13 @@ const FULL_CUBE: CollisionShape = Object.freeze({
 
 const AIR = new Set(["air", "cave_air", "void_air"]);
 const LIQUIDS = new Set(["water", "lava", "bubble_column"]);
-const PORTALS = new Set(["nether_portal", "end_portal", "end_gateway"]);
+export const PORTAL_BLOCKS: ReadonlySet<string> = new Set([
+  "nether_portal",
+  "end_portal",
+  "end_gateway",
+]);
+export const PORTAL_UNSUPPORTED_DETAIL_PREFIX =
+  "land movement does not enter portal block ";
 const CLIMBABLE = new Set(["ladder", "vine", "scaffolding"]);
 
 interface BlockLike {
@@ -95,7 +101,7 @@ function stateKey(name: string, properties: Record<string, string>): string {
 function shapeOf(name: string, properties: Record<string, string>): CollisionShape | null {
   const normalized = normalizedName(name);
   if (AIR.has(normalized) || LIQUIDS.has(normalized)) return EMPTY;
-  if (PORTALS.has(normalized)) return null;
+  if (PORTAL_BLOCKS.has(normalized)) return null;
   const key = stateKey(normalized, properties);
   const cached = shapeCache.get(key);
   if (cached !== undefined) return cached;
@@ -235,12 +241,15 @@ export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.fr
         detail: "block state is malformed",
       });
     }
+    const normalized = normalizedName(state.name);
     const shape = shapeOf(state.name, state.properties);
     if (shape === null) {
       return Object.freeze({
         kind: "unsupported_shape" as const,
         block: `${state.name}|${stateKey(state.name, state.properties)}`,
-        detail: `cannot resolve a 1.20.1 collision shape for ${state.name}`,
+        detail: PORTAL_BLOCKS.has(normalized)
+          ? `${PORTAL_UNSUPPORTED_DETAIL_PREFIX}${normalized} (use portal.traverse to cross a portal, or move.step/route around it)`
+          : `cannot resolve a 1.20.1 collision shape for ${state.name}`,
       });
     }
     if (!coversLowerHalf(shape)) {

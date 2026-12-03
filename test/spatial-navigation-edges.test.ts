@@ -730,3 +730,111 @@ test("cold-section nether_portal on a chunk and section boundary prepares body s
   }
 });
 
+test("adjacent nether_portal does not hijack blocked non-portal searches into UNSUPPORTED", async (t) => {
+  const cases = [
+    {
+      label: "outside portal with N/E/W walled off returns NO_PATH_IN_MEMORY rather than portal UNSUPPORTED",
+      start: { x: 1.5, y: 64, z: -0.5 },
+      target: { x: 1.5, y: 64, z: -5.5 },
+      extraBlocks: [
+        // Wall off N, E, W of (1, 64, -1); portal sits directly S at (1, 64, 0)
+        { x: 1, y: 64, z: -2, name: "netherrack" },
+        { x: 1, y: 65, z: -2, name: "netherrack" },
+        { x: 0, y: 64, z: -1, name: "netherrack" },
+        { x: 0, y: 65, z: -1, name: "netherrack" },
+        { x: 2, y: 64, z: -1, name: "netherrack" },
+        { x: 2, y: 65, z: -1, name: "netherrack" },
+      ],
+      expectedStatus: "NO_PATH_IN_MEMORY" as const,
+      expectedReasonPattern: /netherrack|collision/,
+    },
+    {
+      label: "inside portal with all non-portal exits walled off returns NO_PATH_IN_MEMORY",
+      start: { x: 1.5, y: 64, z: 0.5 },
+      target: { x: 1.5, y: 64, z: -5.5 },
+      extraBlocks: [
+        // Adjacent portal at x=2, walls on N/S/W of (1, 64, 0)
+        { x: 1, y: 64, z: -1, name: "netherrack" },
+        { x: 1, y: 65, z: -1, name: "netherrack" },
+        { x: 1, y: 64, z: 1, name: "netherrack" },
+        { x: 1, y: 65, z: 1, name: "netherrack" },
+        { x: 0, y: 64, z: 0, name: "netherrack" },
+        { x: 0, y: 65, z: 0, name: "netherrack" },
+      ],
+      expectedStatus: "NO_PATH_IN_MEMORY" as const,
+      expectedReasonPattern: /netherrack|collision/,
+    },
+    {
+      label: "negative: genuinely unknown block alongside walls stays UNSUPPORTED",
+      start: { x: 1.5, y: 64, z: -0.5 },
+      target: { x: 1.5, y: 64, z: -5.5 },
+      extraBlocks: [
+        { x: 1, y: 64, z: -2, name: "not_a_real_block" },
+        { x: 0, y: 64, z: -1, name: "netherrack" },
+        { x: 0, y: 65, z: -1, name: "netherrack" },
+        { x: 2, y: 64, z: -1, name: "netherrack" },
+        { x: 2, y: 65, z: -1, name: "netherrack" },
+      ],
+      expectedStatus: "UNSUPPORTED" as const,
+      expectedReasonPattern: /not_a_real_block|unsupported/i,
+    },
+    {
+      label: "negative: targeting a nether_portal cell stays UNSUPPORTED with explicit portal message",
+      start: { x: 1.5, y: 64, z: -0.5 },
+      target: { x: 1.5, y: 64, z: 0.5 },
+      extraBlocks: [
+        { x: 0, y: 64, z: -1, name: "netherrack" },
+        { x: 0, y: 65, z: -1, name: "netherrack" },
+        { x: 2, y: 64, z: -1, name: "netherrack" },
+        { x: 2, y: 65, z: -1, name: "netherrack" },
+        { x: 1, y: 64, z: -2, name: "netherrack" },
+        { x: 1, y: 65, z: -2, name: "netherrack" },
+      ],
+      expectedStatus: "UNSUPPORTED" as const,
+      expectedReasonPattern: /land movement does not enter portal block nether_portal/,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const h = await harness();
+      try {
+        await h.observe(
+          flatWorldObservations({
+            minX: -1,
+            maxX: 4,
+            minZ: -6,
+            maxZ: 2,
+            floorY: 63,
+            airTop: 66,
+          })
+        );
+        await h.observe([
+          blockStateObservation({ x: 1, y: 64, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+          blockStateObservation({ x: 1, y: 65, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+          blockStateObservation({ x: 2, y: 64, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+          blockStateObservation({ x: 2, y: 65, z: 0 }, "nether_portal", { axis: "x" }, { observedAt: NAVIGATION_NOW + 1 }),
+          ...row.extraBlocks.map((b) =>
+            blockStateObservation({ x: b.x, y: b.y, z: b.z }, b.name, {}, { observedAt: NAVIGATION_NOW + 2 })
+          ),
+        ]);
+        const res = await h.memory.searchRouteCandidate({
+          dim: NAVIGATION_DIM,
+          target: row.target,
+          body: { ...NAVIGATION_BODY, feet: row.start },
+          rules: h.rules,
+          allowed: ["walk", "step", "drop"],
+          arrival: { kind: "near", radius: 0.5 },
+          calibrate: true,
+          clock: () => NAVIGATION_NOW + 10,
+        });
+        assert.equal(res.status, row.expectedStatus, `${row.label}: status=${res.status}, reason=${res.reason}`);
+        const detail = `${res.reason} ${res.boundaries.map((b) => b.reason).join(" ")}`;
+        assert.match(detail, row.expectedReasonPattern, `${row.label}: ${detail}`);
+      } finally {
+        await h.dispose();
+      }
+    });
+  }
+});
+
