@@ -65,6 +65,7 @@ export interface BlueprintDesignDomainSpec {
   readonly representation: string;
   readonly designPrompt: string;
   readonly nonSupportingLabels?: readonly string[];
+  readonly fluidLabels?: readonly string[];
   readonly toleratedEmptyLabels?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
@@ -1011,6 +1012,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   representation: "voxel-3d",
   designPrompt: MINECRAFT_BLUEPRINT_DESIGN_PROMPT,
   nonSupportingLabels: Object.freeze([...NON_SUPPORTING_BLOCKS]),
+  fluidLabels: Object.freeze([...FLUID_BLOCKS]),
   toleratedEmptyLabels: Object.freeze([...TOLERATED_EMPTY_FIXTURE_BLOCKS]),
   inPlaceTransformations: Object.freeze([
     { from: ["dirt", "grass_block", "dirt_path"], to: "farmland", placeWhenEmpty: "dirt" },

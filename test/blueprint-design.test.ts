@@ -151,6 +151,18 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
   }
 });
 
+test("the Minecraft blueprint domain exposes only water and lava as fluid labels", () => {
+  const spec = minecraftAdapterModule.blueprintDesign;
+  assert.ok(spec && "fluidLabels" in spec, "missing Minecraft fluid labels");
+  const { fluidLabels } = spec;
+  assert.ok(Object.isFrozen(spec));
+  assert.deepEqual(fluidLabels, ["water", "lava"]);
+  assert.ok(Object.isFrozen(fluidLabels));
+  for (const label of ["air", "wheat", "carrots", "stone", "dirt"]) {
+    assert.equal(fluidLabels.includes(label), false, label);
+  }
+});
+
 test("minecraft blueprint material equivalence uses canonical natural drops and reserves broader matches for subgrade", () => {
   const { equivalentMaterialGroups, subgradeMaterialGroup, inPlaceTransformations } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
   assert.ok(equivalentMaterialGroups, "missing material equivalence groups");
