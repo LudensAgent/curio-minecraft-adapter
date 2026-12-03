@@ -15,6 +15,7 @@ export const STATION_BLOCKS: ReadonlySet<string> = new Set([
   "cartography_table",
   "nether_portal",
   "end_portal",
+  "end_portal_frame",
   "bell",
   "lectern",
   "composter",
@@ -55,20 +56,29 @@ export const STRUCTURAL_BULK_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
 const EXACT_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
   "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
   "ancient_debris", "spawner",
+  "bee_nest", "beehive", "tnt",
   "coal_block", "iron_block", "copper_block", "gold_block", "redstone_block",
   "lapis_block", "diamond_block", "emerald_block", "netherite_block",
   "raw_iron_block", "raw_copper_block", "raw_gold_block",
+  "dried_kelp_block", "slime_block", "honey_block",
 ]);
 
 const BULK_RESOURCE_BLOCKS: ReadonlySet<string> = new Set([
   "crimson_stem", "warped_stem", "stripped_crimson_stem", "stripped_warped_stem",
   "bamboo", "sugar_cane", "cactus", "kelp", "kelp_plant", "sweet_berry_bush",
+  "cave_vines", "cave_vines_plant",
+  "brown_mushroom_block", "red_mushroom_block",
+  "rail", "packed_ice", "blue_ice",
   "wheat", "carrots", "potatoes", "beetroots", "melon", "pumpkin", "nether_wart",
   "soul_sand", "soul_soil", ...NETHER_BRICK_MASONRY, "nether_brick_stairs",
 ]);
 
 const RESOURCE_DEPOSIT_BLOCKS: ReadonlySet<string> = new Set([
   "obsidian", "crying_obsidian", "glowstone", "magma_block", "clay", "gravel",
+  "cobweb", "bookshelf", "chiseled_bookshelf",
+  "powered_rail", "detector_rail", "activator_rail",
+  "brown_mushroom", "red_mushroom", "warped_fungus", "crimson_fungus",
+  "powder_snow",
   "amethyst_cluster", "budding_amethyst", "amethyst_block", "quartz_block", "pointed_dripstone",
   "bamboo_block", "cocoa", "carved_pumpkin", "hay_block", "chorus_plant", "chorus_flower",
   "shroomlight", "gilded_blackstone", "dripstone_block", "sponge", "wet_sponge", "moss_block",
@@ -83,7 +93,7 @@ function isBulkResourceBlock(name: string): boolean {
 
 export function isResourceAnchorBlock(name: string): boolean {
   return EXACT_RESOURCE_BLOCKS.has(name) || name.endsWith("_ore") ||
-    name.endsWith("_stairs") || name.endsWith("_fence_gate") ||
+    name.endsWith("_stairs") || name.endsWith("_fence_gate") || name.endsWith("_wool") ||
     isBulkResourceBlock(name) || RESOURCE_DEPOSIT_BLOCKS.has(name);
 }
 
@@ -117,6 +127,21 @@ const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["netherite", ["ancient_debris", "netherite_block"]],
   ["debris", ["ancient_debris"]],
   ["reeds", ["sugar_cane"]],
+  ["web", ["cobweb"]],
+  ["webs", ["cobweb"]],
+  ["cobwebs", ["cobweb"]],
+  ["book", ["bookshelf", "chiseled_bookshelf"]],
+  ["books", ["bookshelf", "chiseled_bookshelf"]],
+  ["bookshelves", ["bookshelf", "chiseled_bookshelf"]],
+  ["rails", ["rail"]],
+  ["mushrooms", ["mushroom"]],
+  ["fungi", ["fungus"]],
+  ["beehives", ["bee_nest", "beehive"]],
+  ["hive", ["bee_nest", "beehive"]],
+  ["hives", ["bee_nest", "beehive"]],
+  ["honeycomb", ["bee_nest", "beehive"]],
+  ["berries", ["sweet_berry_bush", "cave_vines"]],
+  ["glow_berries", ["cave_vines"]],
   ["crops", CROPS],
   ["fortress", FORTRESS],
 ]);
@@ -157,8 +182,30 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/甘蔗/u, ["sugar_cane"]],
   [/竹子/u, ["bamboo"]],
   [/仙人掌/u, ["cactus"]],
-  [/海带/u, ["kelp"]],
+  [/干海带块/u, ["dried_kelp_block"]],
+  [/(?<!干)海带(?!块)/u, ["kelp"]],
   [/甜浆果/u, ["sweet_berry_bush"]],
+  [/发光浆果|洞穴藤蔓/u, ["cave_vines"]],
+  [/蛛网|蜘蛛网/u, ["cobweb"]],
+  [/书架|雕纹书架|图书/u, ["bookshelf", "chiseled_bookshelf"]],
+  [/羊毛/u, ["_wool"]],
+  [/动力铁轨|充能铁轨/u, ["powered_rail"]],
+  [/探测铁轨/u, ["detector_rail"]],
+  [/激活铁轨/u, ["activator_rail"]],
+  [/(?<!动力|充能|探测|激活)铁轨|轨道/u, ["rail"]],
+  [/火药桶|炸药/u, ["tnt"]],
+  [/棕蘑菇|褐蘑菇/u, ["brown_mushroom", "brown_mushroom_block"]],
+  [/红蘑菇/u, ["red_mushroom", "red_mushroom_block"]],
+  [/(?<!棕|褐|红)蘑菇/u, ["mushroom"]],
+  [/诡异菌(?!柄)/u, ["warped_fungus"]],
+  [/绯红菌(?!柄)/u, ["crimson_fungus"]],
+  [/蜂巢|蜂箱|蜜脾|蜂蜜(?!块)/u, ["bee_nest", "beehive"]],
+  [/蜂蜜块/u, ["honey_block"]],
+  [/黏液块|史莱姆块/u, ["slime_block"]],
+  [/细雪/u, ["powder_snow"]],
+  [/蓝冰/u, ["blue_ice"]],
+  [/浮冰/u, ["packed_ice"]],
+  [/末地门|传送门框架/u, ["end_portal_frame", "end_portal"]],
   [/小麦/u, ["wheat"]],
   [/胡萝卜/u, ["carrots"]],
   [/马铃薯|土豆/u, ["potatoes"]],
@@ -226,6 +273,7 @@ const ORE_STEMS = new Set(["iron", "coal", "copper", "gold", "diamond", "emerald
 const LOG_SPECIES = new Set(["oak", "birch", "spruce", "jungle", "acacia", "cherry", "mangrove"]);
 const BLOCK_STEMS = new Set([
   "iron", "coal", "gold", "diamond", "emerald", "lapis", "redstone", "bone", "hay", "moss", "magma", "netherite",
+  "slime", "honey",
 ]);
 
 const SHAFT_ANCHOR_WORDS = /^(?:shaft|entry|mouth|collar|deepest|mine|mining|tunnel|corridor|stairs|staircase|waypoint|underground|place)$/;
@@ -274,11 +322,13 @@ export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonl
   const wood = rawTokens.some((token) => /^(log|logs|wood|woods|tree|trees)$/.test(token)) || /原木|木头|树木/u.test(text);
   const darkOak = wood && rawTokens.includes("dark") && rawTokens.includes("oak");
   const block = !ore && (rawTokens.includes("block") || rawTokens.includes("blocks"));
+  const driedKelp = block && rawTokens.includes("dried") && rawTokens.includes("kelp");
   const expanded = [...new Set([
     ...rawTokens.flatMap((token) => {
       if (ore && ORE_STEMS.has(token)) return [`${token}_ore`];
       if (ore && token === "quartz") return ["nether_quartz_ore"];
       if (darkOak && (token === "dark" || token === "oak")) return ["dark_oak_log"];
+      if (driedKelp && (token === "dried" || token === "kelp")) return ["dried_kelp_block"];
       if (wood && LOG_SPECIES.has(token)) return [`${token}_log`];
       if (block && BLOCK_STEMS.has(token)) return [`${token}_block`];
       return [token, ...(ENGLISH_ALIASES.get(token) ?? [])];

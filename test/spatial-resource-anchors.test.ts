@@ -947,3 +947,113 @@ test("multi-label searches rank largest patches ahead of second-nearest represen
   const prefix = await memory.searchAnchors({ ...query, limit: 4 }, context);
   assert.deepEqual(prefix.anchors, full.anchors.slice(0, 4));
 });
+
+test("indexes cobwebs, bookshelves, fungi, beehives, rails, wool, snow/ice, and end portal frames with tiered merge radii and bilingual aliases", async (t) => {
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+
+  const expectedTiers = [
+    ["end_portal_frame", "station", undefined],
+    ["bee_nest", "resource", undefined],
+    ["beehive", "resource", undefined],
+    ["tnt", "resource", undefined],
+    ["dried_kelp_block", "resource", undefined],
+    ["slime_block", "resource", undefined],
+    ["honey_block", "resource", undefined],
+    ["cobweb", "resource", 6],
+    ["bookshelf", "resource", 6],
+    ["chiseled_bookshelf", "resource", 6],
+    ["powered_rail", "resource", 6],
+    ["detector_rail", "resource", 6],
+    ["activator_rail", "resource", 6],
+    ["brown_mushroom", "resource", 6],
+    ["red_mushroom", "resource", 6],
+    ["warped_fungus", "resource", 6],
+    ["crimson_fungus", "resource", 6],
+    ["powder_snow", "resource", 6],
+    ["white_wool", "resource", 6],
+    ["black_wool", "resource", 6],
+    ["rail", "resource", 16],
+    ["cave_vines", "resource", 16],
+    ["cave_vines_plant", "resource", 16],
+    ["brown_mushroom_block", "resource", 16],
+    ["red_mushroom_block", "resource", 16],
+    ["packed_ice", "resource", 16],
+    ["blue_ice", "resource", 16],
+    ["kelp", "resource", 16],
+    ["beetroots", "resource", 16],
+    ["warped_stem", "resource", 16],
+  ] as const;
+
+  const noise = ["ice", "snow_block", "snow", "melon_stem", "mushroom_stem", "white_carpet"];
+  const observations = [
+    ...expectedTiers.map(([label], i) => blockObservation({ x: i * 24, y: 64, z: 0 }, label)),
+    ...noise.map((label, i) => blockObservation({ x: i * 24, y: 64, z: 40 }, label)),
+  ];
+  assert.equal((await memory.ingestSnapshot(snapshotOf(observations))).accepted, observations.length);
+
+  for (const label of noise) {
+    assert.equal(isResourceAnchorBlock(label), false, `${label} must remain excluded`);
+  }
+  for (const [label, category, radius] of expectedTiers) {
+    if (category === "resource") {
+      assert.equal(isResourceAnchorBlock(label), true, label);
+      assert.equal(resourceMergeRadius(label), radius ?? 0, label);
+    }
+  }
+
+  const context = contextFor(memory);
+  const all = await memory.searchAnchors({ scope: context.spatialScope, limit: 64 }, context);
+  assert.deepEqual(
+    all.anchors.map(({ label, category, approximateRadius }) => [label, category, approximateRadius]).sort(),
+    expectedTiers.map(([label, category, radius]) => [label, category, radius]).sort(),
+  );
+
+  const aliasCases = [
+    ["蛛网", ["cobweb"]],
+    ["废弃矿井 蜘蛛网", ["cobweb"]],
+    ["web", ["cobweb"]],
+    ["cobwebs", ["cobweb"]],
+    ["书架", ["bookshelf", "chiseled_bookshelf"]],
+    ["books", ["bookshelf", "chiseled_bookshelf"]],
+    ["末地门", ["end_portal_frame"]],
+    ["传送门框架", ["end_portal_frame"]],
+    ["羊毛", ["white_wool", "black_wool"]],
+    ["wool", ["white_wool", "black_wool"]],
+    ["动力铁轨", ["powered_rail"]],
+    ["探测铁轨", ["detector_rail"]],
+    ["激活铁轨", ["activator_rail"]],
+    ["铁轨", ["rail", "powered_rail", "detector_rail", "activator_rail"]],
+    ["rails", ["rail", "powered_rail", "detector_rail", "activator_rail"]],
+    ["炸药", ["tnt"]],
+    ["棕蘑菇", ["brown_mushroom", "brown_mushroom_block"]],
+    ["红蘑菇", ["red_mushroom", "red_mushroom_block"]],
+    ["蘑菇", ["brown_mushroom", "red_mushroom", "brown_mushroom_block", "red_mushroom_block"]],
+    ["mushrooms", ["brown_mushroom", "red_mushroom", "brown_mushroom_block", "red_mushroom_block"]],
+    ["诡异菌", ["warped_fungus"]],
+    ["诡异菌柄", ["warped_stem"]],
+    ["绯红菌", ["crimson_fungus"]],
+    ["fungi", ["warped_fungus", "crimson_fungus"]],
+    ["蜂巢", ["bee_nest", "beehive"]],
+    ["蜂蜜", ["bee_nest", "beehive"]],
+    ["hive", ["bee_nest", "beehive"]],
+    ["蜂蜜块", ["honey_block"]],
+    ["honey block", ["honey_block"]],
+    ["黏液块", ["slime_block"]],
+    ["slime block", ["slime_block"]],
+    ["干海带块", ["dried_kelp_block"]],
+    ["dried kelp block", ["dried_kelp_block"]],
+    ["海带", ["kelp", "dried_kelp_block"]],
+    ["发光浆果", ["cave_vines", "cave_vines_plant"]],
+    ["glow_berries", ["cave_vines", "cave_vines_plant"]],
+    ["细雪", ["powder_snow"]],
+    ["蓝冰", ["blue_ice"]],
+    ["浮冰", ["packed_ice"]],
+  ] as const;
+
+  for (const [query, expected] of aliasCases) {
+    const res = await memory.searchAnchors({ scope: context.spatialScope, query, limit: 64 }, context);
+    assert.deepEqual(res.anchors.map(({ label }) => label).sort(), [...expected].sort(), query);
+  }
+});
