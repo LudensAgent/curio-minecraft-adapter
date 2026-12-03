@@ -898,3 +898,59 @@ test("reconcileLoadedContainers prunes broken or replaced containers while prese
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("container ledger shortens verified staleness window for smelting stations with non-empty input slot", () => {
+  for (const tc of [
+    {
+      label: "furnace with raw_iron input expires after 10s",
+      blockName: "furnace",
+      slots: [windowSlot(0, "raw_iron", 3), windowSlot(1, "coal", 2)],
+      freshAt: 11_000,
+      staleAt: 11_001,
+    },
+    {
+      label: "lit_blast_furnace with raw_iron input expires after 5s",
+      blockName: "minecraft:lit_blast_furnace",
+      slots: [windowSlot(0, "raw_iron", 3)],
+      freshAt: 6_000,
+      staleAt: 6_001,
+    },
+    {
+      label: "smoker with porkchop input expires after 5s",
+      blockName: "smoker",
+      slots: [windowSlot(0, "porkchop", 2)],
+      freshAt: 6_000,
+      staleAt: 6_001,
+    },
+    {
+      label: "furnace with empty input slot keeps full 300s verified window",
+      blockName: "furnace",
+      slots: [windowSlot(1, "coal", 4), windowSlot(2, "iron_ingot", 2)],
+      freshAt: 300_999,
+      staleAt: 301_001,
+    },
+    {
+      label: "chest with slot 0 occupied keeps full 300s verified window",
+      blockName: "chest",
+      slots: [windowSlot(0, "raw_iron", 3)],
+      freshAt: 300_999,
+      staleAt: 301_001,
+    },
+  ] as const) {
+    const ledger = createMinecraftContainerLedger({
+      staleAfterMs: 300_000,
+      worldIdentity: "world-a",
+      worldGeneration: "gen-1",
+    });
+    ledger.record(
+      makeContainerFact({
+        blockName: tc.blockName,
+        position: { x: 2, y: 64, z: 0 },
+        observedAt: 1_000,
+        slots: [...tc.slots],
+      })
+    );
+    assert.equal(ledger.readAll(tc.freshAt)[0]?.stale, false, `${tc.label} fresh`);
+    assert.equal(ledger.readAll(tc.staleAt)[0]?.stale, true, `${tc.label} stale`);
+  }
+});

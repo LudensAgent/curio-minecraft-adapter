@@ -67,22 +67,42 @@ import {
   itemMatchesConstraint,
   type MinecraftWindowContext,
   observedItemOf,
+  type OpenContainerBinding,
   openContainer,
+  readOpenContainerBinding,
   requireEmptyCursor,
   requireWindowTransaction,
   sameItemState,
   stationMismatchHint,
   type WindowTransaction,
 } from "./window.ts";
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 
 export type MinecraftContainerFactSink = (
   input: {
     readonly snapshot: MinecraftWindowSnapshot;
     readonly target: MinecraftContainerTarget;
     readonly blockName: string;
+    readonly partnerPosition?: MinecraftBlockPosition;
     readonly context: MinecraftWindowContext;
   }
 ) => void;
+
+function recordBoundContainerFact(
+  recordFact: MinecraftContainerFactSink | undefined,
+  binding: OpenContainerBinding | null | undefined,
+  snapshot: MinecraftWindowSnapshot,
+  context: MinecraftWindowContext
+): void {
+  if (recordFact === undefined || binding == null || snapshot.inventoryStart <= 0) return;
+  recordFact({
+    snapshot,
+    target: binding.target,
+    blockName: binding.blockName,
+    ...(binding.partnerPosition === undefined ? {} : { partnerPosition: binding.partnerPosition }),
+    context,
+  });
+}
 
 const MAX_TRANSFER_COUNT = 64;
 const DEFAULT_FURNACE_WAIT_MS = 30_000;
@@ -563,7 +583,8 @@ export function summarizeContainerSlots(
 export async function executeWindowClick(
   execution: MinecraftActionExecution,
   request: MinecraftWindowClickActionRequest,
-  context: MinecraftWindowContext
+  context: MinecraftWindowContext,
+  recordFact?: MinecraftContainerFactSink
 ): Promise<MinecraftActionOutcome> {
   if (request.mode === 3) {
     reject(
@@ -608,6 +629,14 @@ export async function executeWindowClick(
   const after = transaction.itemAt(index);
   const cursor = transaction.cursor();
   const known = synced && after !== undefined && cursor !== undefined;
+  if (known) {
+    recordBoundContainerFact(
+      recordFact,
+      readOpenContainerBinding(transaction.window),
+      transaction.observe(),
+      context
+    );
+  }
   const cursorSummary =
     request.mode === 4 && cursor !== undefined && cursor !== null
       ? `mode 4 drop does not act while cursor is occupied. ${cursorOccupiedMessage(execution.bot, cursor, "after the click")}`
@@ -705,12 +734,7 @@ export async function executeTransfer(
       throw error;
     }
     openedSnapshot = opened.transaction.observe();
-    recordFact?.({
-      snapshot: openedSnapshot,
-      target: request.container,
-      blockName: request.container.expectedBlock,
-      context,
-    });
+    recordBoundContainerFact(recordFact, opened.binding, openedSnapshot, context);
   }
   const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
   const isContainerWindow =
@@ -873,13 +897,13 @@ export async function executeTransfer(
     transformed: Object.freeze([]),
     residual: Object.freeze([]),
   });
-  if (opened !== null && request.container !== undefined && recordFact !== undefined) {
-    recordFact({
-      snapshot: after,
-      target: request.container,
-      blockName: request.container.expectedBlock,
-      context,
-    });
+  if (!interrupted && synced) {
+    recordBoundContainerFact(
+      recordFact,
+      opened?.binding ?? readOpenContainerBinding(transaction.window),
+      after,
+      context
+    );
   }
   // Capture the evidence before closing; closing replaces the active window
   // and would otherwise turn the transaction evidence into the player window.
@@ -1273,12 +1297,7 @@ export async function executeMerge(
       }
       throw error;
     }
-    recordFact?.({
-      snapshot: opened.transaction.observe(),
-      target: request.container,
-      blockName: request.container.expectedBlock,
-      context,
-    });
+    recordBoundContainerFact(recordFact, opened.binding, opened.transaction.observe(), context);
   }
   const { count: _ignoredMergeCount, ...mergeIdentity } = request.item;
   const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
@@ -1376,6 +1395,14 @@ export async function executeMerge(
   }
   const synced = interrupted ? false : await transaction.sync().catch(() => false);
   const after = transaction.observe();
+  if (!interrupted && synced) {
+    recordBoundContainerFact(
+      recordFact,
+      opened?.binding ?? readOpenContainerBinding(transaction.window),
+      after,
+      context
+    );
+  }
   const afterDestination = transaction.itemAt(destinationIndex);
   const movedTotal = moves.reduce((sum, entry) => sum + entry.moved, 0);
   const confirmed =
@@ -2710,18 +2737,13 @@ export async function executeFurnace(
   );
   const transaction = opened.transaction;
   const initial = transaction.observe();
-  recordFact?.({
-    snapshot: initial,
-    target: { position: request.position, expectedBlock },
-    blockName: expectedBlock,
-    context,
-  });
   if (initial.inventoryStart < 3) {
     if (request.closeContainer !== false && transaction.cursor() === null) {
       await closeIfActive(execution, transaction.window).catch(() => false);
     }
     reject("unexpected_window", "the opened window does not look like a furnace");
   }
+  recordBoundContainerFact(recordFact, opened.binding, initial, context);
   const inputRef: MinecraftWindowSlotRef = { namespace: "window", slot: 0 };
   const fuelRef: MinecraftWindowSlotRef = { namespace: "window", slot: 1 };
   const outputRef: MinecraftWindowSlotRef = { namespace: "window", slot: 2 };
@@ -3092,6 +3114,9 @@ export async function executeFurnace(
     isRecord(transaction.window) ? finiteNumber((transaction.window as { progress?: unknown }).progress) : null;
   const slotsReadable =
     inputAfter !== undefined && fuelAfter !== undefined && outputAfter !== undefined;
+  if (!interrupted && synced && slotsReadable) {
+    recordBoundContainerFact(recordFact, opened.binding, after, context);
+  }
   const completed = !interrupted && failedStep === null && slotsReadable && cursorAfter === null;
   const stateKnown =
     !interrupted && slotsReadable && failedStep !== "furnace_transfer_unconfirmed";

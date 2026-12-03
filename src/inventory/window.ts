@@ -71,7 +71,18 @@ interface WindowSession {
   revision: number;
 }
 
+export interface OpenContainerBinding {
+  readonly target: MinecraftContainerTarget;
+  readonly blockName: string;
+  readonly partnerPosition?: MinecraftBlockPosition;
+}
+
 const sessions = new WeakMap<object, WindowSession>();
+const openContainerBindings = new WeakMap<object, OpenContainerBinding>();
+
+export function readOpenContainerBinding(window: unknown): OpenContainerBinding | null {
+  return isRecord(window) ? (openContainerBindings.get(window) ?? null) : null;
+}
 
 export const CONTAINER_WINDOW_TYPES: ReadonlySet<string> = new Set([
   "minecraft:generic_9x1",
@@ -97,6 +108,7 @@ export const CRAFTING_WINDOW_TYPES: ReadonlySet<string> = new Set([
   "minecraft:inventory",
 ]);
 
+export const DOUBLE_CHEST_SLOT_COUNT = 54;
 const MAX_CLICKS = 128;
 const MAX_CONTAINER_REACH = 4.5;
 
@@ -185,6 +197,32 @@ function doubleChestPartnerOffset(
   return { dx: base[0] * sign, dz: base[1] * sign };
 }
 
+export function findDoubleChestPartnerPosition(
+  bot: MinecraftActionBotView,
+  position: MinecraftBlockPosition,
+  chestBlock: unknown,
+  chestName: string | null = blockNameOf(chestBlock)
+): MinecraftBlockPosition | undefined {
+  if (chestName !== "chest" && chestName !== "trapped_chest") return undefined;
+  const props = blockPropertiesOf(chestBlock);
+  const offset = doubleChestPartnerOffset(props?.facing, props?.type);
+  if (offset === null) return undefined;
+  const partnerPos: MinecraftBlockPosition = Object.freeze({
+    x: position.x + offset.dx,
+    y: position.y,
+    z: position.z + offset.dz,
+  });
+  const partner = readBlock(bot, partnerPos);
+  const partnerProps = partner.status === "observed" ? blockPropertiesOf(partner.block) : null;
+  const oppositeType = props?.type === "left" ? "right" : "left";
+  return partner.status === "observed" &&
+    blockNameOf(partner.block) === chestName &&
+    partnerProps?.facing === props?.facing &&
+    partnerProps?.type === oppositeType
+    ? partnerPos
+    : undefined;
+}
+
 export function chestLidBlocker(
   bot: MinecraftActionBotView,
   position: MinecraftBlockPosition,
@@ -229,29 +267,8 @@ function findChestLidBlocker(
 
   const blocker = blockerAbove(position, false);
   if (blocker !== null) return blocker;
-  if (chestName === "chest" || chestName === "trapped_chest") {
-    const props = blockPropertiesOf(chestBlock);
-    const offset = doubleChestPartnerOffset(props?.facing, props?.type);
-    if (offset !== null) {
-      const partnerPos: MinecraftBlockPosition = {
-        x: position.x + offset.dx,
-        y: position.y,
-        z: position.z + offset.dz,
-      };
-      const partner = readBlock(bot, partnerPos);
-      const partnerProps = partner.status === "observed" ? blockPropertiesOf(partner.block) : null;
-      const oppositeType = props?.type === "left" ? "right" : "left";
-      if (
-        partner.status === "observed" &&
-        blockNameOf(partner.block) === chestName &&
-        partnerProps?.facing === props?.facing &&
-        partnerProps?.type === oppositeType
-      ) {
-        return blockerAbove(partnerPos, true);
-      }
-    }
-  }
-  return null;
+  const partnerPos = findDoubleChestPartnerPosition(bot, position, chestBlock, chestName);
+  return partnerPos === undefined ? null : blockerAbove(partnerPos, true);
 }
 
 export type ContainerOpenBlocker =
@@ -868,6 +885,7 @@ async function wrapperWithSignal(
 
 export interface OpenContainerResult {
   readonly transaction: WindowTransaction;
+  readonly binding: OpenContainerBinding;
 }
 
 export interface ObservedStationMatch extends MinecraftBlockPosition {
@@ -1034,7 +1052,17 @@ export async function openContainer(
     );
   }
   const transaction = requireWindowTransaction(execution, context);
-  return { transaction };
+  const partnerPosition =
+    transaction.initial.inventoryStart === DOUBLE_CHEST_SLOT_COUNT
+      ? findDoubleChestPartnerPosition(bot, target.position, read.block, name)
+      : undefined;
+  const binding: OpenContainerBinding = Object.freeze({
+    target: Object.freeze({ position: target.position, expectedBlock: name }),
+    blockName: name,
+    ...(partnerPosition === undefined ? {} : { partnerPosition }),
+  });
+  openContainerBindings.set(transaction.window, binding);
+  return { transaction, binding };
 }
 
 export function containerFactOf(

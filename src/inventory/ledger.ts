@@ -257,6 +257,22 @@ function parseContainerFact(raw: unknown): MinecraftContainerFact | null {
   });
 }
 
+const FURNACE_SMELT_STALE_MS = 10_000;
+const FAST_FURNACE_SMELT_STALE_MS = 5_000;
+
+function effectiveStaleAfterMs(fact: MinecraftContainerFact, defaultStaleAfterMs: number): number {
+  const bare = fact.blockName.replace(/^minecraft:/, "").toLowerCase().replace(/^lit_/, "");
+  if (bare !== "furnace" && bare !== "blast_furnace" && bare !== "smoker") {
+    return defaultStaleAfterMs;
+  }
+  const hasInput = fact.slots.some(
+    (slot) => slot.namespace === "window" && slot.slot === 0 && slot.item !== null && slot.item.count > 0
+  );
+  if (!hasInput) return defaultStaleAfterMs;
+  const smeltWindowMs = bare === "furnace" ? FURNACE_SMELT_STALE_MS : FAST_FURNACE_SMELT_STALE_MS;
+  return Math.min(defaultStaleAfterMs, smeltWindowMs);
+}
+
 export function createMinecraftContainerLedger(
   config: MinecraftContainerLedgerConfig
 ): MinecraftContainerLedger {
@@ -319,7 +335,9 @@ export function createMinecraftContainerLedger(
         [...entries.values()].map(({ fact, persistedFromPriorRun }) =>
           Object.freeze({
             ...fact,
-            stale: persistedFromPriorRun || nowMs - fact.observedAt > staleAfterMs,
+            stale:
+              persistedFromPriorRun ||
+              nowMs - fact.observedAt > effectiveStaleAfterMs(fact, staleAfterMs),
             fromPriorSession: persistedFromPriorRun,
           })
         )

@@ -4042,3 +4042,132 @@ test("interact observes persistent container windows without moving items", asyn
     });
   }
 });
+
+test("container ledger updates post-operation state for furnace.operate, item.merge, open-window click/transfer, and deduplicates 54-slot double chests", async (t) => {
+  await t.test("furnace.operate take_output, put_input, and follow-up window.click sync the container ledger", async (sub) => {
+    const furnaceSlots: (FakeItem | null)[] = [
+      null,
+      item("coal", 4, 1, 263),
+      item("iron_ingot", 5, 2, 265),
+    ];
+    const { adapter, bot } = await setup({
+      blocks: [block("furnace", FURNACE)],
+      items: [item("raw_iron", 3, 20, 769)],
+    });
+    sub.after(() => adapter.shutdown());
+    bot.openFurnace = async (target) => {
+      const win = await bot.openBlock(target);
+      for (let i = 0; i < 3; i += 1) win.slots[i] = furnaceSlots[i] ? { ...furnaceSlots[i]!, slot: i } : null;
+      const origClose = win.close;
+      win.close = () => {
+        for (let i = 0; i < 3; i += 1) furnaceSlots[i] = win.slots[i] ? { ...win.slots[i]!, slot: i } : null;
+        origClose?.();
+      };
+      return win;
+    };
+
+    // 1. take_output clears w2 in ledger instead of leaving pre-open iron_ingot x5.
+    const took = await adapter.actions.furnace({
+      position: FURNACE,
+      steps: [{ kind: "take_output" }],
+    });
+    assert.equal(took.status, "completed", took.summary);
+    assert.equal(adapter.readContainerFacts()[0]?.slots[2]?.item, null);
+    assert.equal(adapter.readContainerFacts()[0]?.slots[1]?.item?.count, 4);
+
+    // 2. put_input with closeContainer: false records w0: raw_iron x3, and follow-up window.click (mode 1) clears w0 in ledger.
+    const loaded = await adapter.actions.furnace({
+      position: FURNACE,
+      closeContainer: false,
+      steps: [{ kind: "put_input", item: { name: "raw_iron" }, count: 3 }],
+    });
+    assert.equal(loaded.status, "completed", loaded.summary);
+    assert.deepEqual(
+      { name: adapter.readContainerFacts()[0]?.slots[0]?.item?.name, count: adapter.readContainerFacts()[0]?.slots[0]?.item?.count },
+      { name: "raw_iron", count: 3 }
+    );
+
+    const cleared = await adapter.actions.windowClick({
+      slot: { namespace: "window", slot: 0 },
+      button: 0,
+      mode: 1,
+    });
+    assert.equal(cleared.status, "completed", cleared.summary);
+    assert.equal(adapter.readContainerFacts()[0]?.slots[0]?.item, null);
+
+    // 3. When syncWindow fails (click_sync_unconfirmed), unconfirmed click state is NOT promoted to verified ledger fact.
+    bot.syncWindow = async () => { throw new Error("sync failed"); };
+    const unconfirmed = await adapter.actions.windowClick({
+      slot: { namespace: "window", slot: 1 },
+      button: 0,
+      mode: 1,
+    });
+    assert.equal(unconfirmed.status, "unknown");
+    assert.equal(unconfirmed.stopReason, "click_sync_unconfirmed");
+    assert.equal(adapter.readContainerFacts()[0]?.slots[1]?.item?.count, 4);
+  });
+
+  await t.test("item.merge with container and follow-up container-less item.transfer sync the ledger", async (sub) => {
+    const chestSlots: (FakeItem | null)[] = Array(27).fill(null);
+    chestSlots[0] = item("cobblestone", 10, 0, 4);
+    chestSlots[1] = item("torch", 6, 1, 50);
+    const { adapter } = await setup({
+      blocks: [block("chest", CHEST)],
+      containers: { "2,64,0": chestSlots },
+      items: [item("cobblestone", 12, 36, 4)],
+    });
+    sub.after(() => adapter.shutdown());
+
+    const merged = await adapter.actions.merge({
+      container: { position: CHEST, expectedBlock: "chest" },
+      closeContainer: false,
+      sources: [{ namespace: "window", slot: 0 }],
+      destination: { namespace: "player", slot: 36 },
+      item: { name: "cobblestone" },
+    });
+    assert.equal(merged.status, "completed", merged.summary);
+    assert.equal(adapter.readContainerFacts()[0]?.slots[0]?.item, null);
+    assert.equal(adapter.readContainerFacts()[0]?.slots[1]?.item?.count, 6);
+
+    const transferred = await adapter.actions.transfer({
+      source: { namespace: "window", slot: 1 },
+      destination: { namespace: "player", slot: 37 },
+      count: 4,
+      closeContainer: true,
+    });
+    assert.equal(transferred.status, "completed", transferred.summary);
+    assert.equal(adapter.readContainerFacts()[0]?.slots[1]?.item?.count, 2);
+  });
+
+  await t.test("opening both halves of a 54-slot double chest deduplicates the partner half in the ledger", async (sub) => {
+    const leftPos = { x: 2, y: 64, z: 0 };
+    const rightPos = { x: 3, y: 64, z: 0 };
+    const doubleSlots: (FakeItem | null)[] = Array(54).fill(null);
+    doubleSlots[8] = item("gold_block", 6, 8, 41);
+    doubleSlots[42] = item("gold_block", 10, 42, 41);
+    const { adapter, bot } = await setup({
+      blocks: [
+        block("chest", leftPos, { props: { facing: "north", type: "left" } }),
+        block("chest", rightPos, { props: { facing: "north", type: "right" } }),
+      ],
+      containers: {
+        "2,64,0": doubleSlots,
+        "3,64,0": doubleSlots,
+      },
+    });
+    sub.after(() => adapter.shutdown());
+    bot.activateBlock = async (target) => { await bot.openBlock(target); };
+
+    await adapter.actions.interact({
+      target: { kind: "block", position: leftPos, expectedBlock: "chest" },
+      item: null,
+    });
+    assert.deepEqual(adapter.readContainerFacts().map((f) => f.position), [leftPos]);
+
+    await adapter.actions.interact({
+      target: { kind: "block", position: rightPos, expectedBlock: "chest" },
+      item: null,
+    });
+    assert.deepEqual(adapter.readContainerFacts().map((f) => f.position), [rightPos]);
+  });
+});

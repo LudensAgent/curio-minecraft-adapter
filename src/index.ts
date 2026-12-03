@@ -1096,6 +1096,9 @@ export function createMinecraftAdapter(
         if (isMinecraftRawEvent(raw, ADAPTER_ID)) listener(raw);
       }),
     recordContainerFact: (input) => {
+      if (input.partnerPosition !== undefined) {
+        containerLedger.removeAt(input.context.dimension, input.partnerPosition);
+      }
       const fact = containerFactOf(
         input.snapshot,
         input.target,
@@ -2716,6 +2719,7 @@ export function createMinecraftAdapter(
   }
 
   function shutdown(): Promise<void> {
+    containerLedger.flush();
     footprintLedger.flush();
     if (shutdownAttempt) return shutdownAttempt;
     eventsClosing = true;

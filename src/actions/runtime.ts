@@ -1129,7 +1129,7 @@ export function createMinecraftActionRuntime(
           { slot: request.slot, button: request.button, mode: request.mode },
           request
         ),
-        (execution) => executeWindowClick(execution, request, windowContext())
+        (execution) => executeWindowClick(execution, request, windowContext(), recordFact)
       ),
     transfer: (request: MinecraftTransferActionRequest) =>
       run(

@@ -20,6 +20,8 @@ import {
   captureWindow,
   CONTAINER_WINDOW_TYPES,
   containerOpenBlocker,
+  DOUBLE_CHEST_SLOT_COUNT,
+  findDoubleChestPartnerPosition,
   formatContainerBlockedMessage,
   requireEmptyCursor,
   windowTypeOf,
@@ -6956,7 +6958,17 @@ export async function executeInteract(
       if (synced && botWindowView.currentWindow === openedWindow && !execution.signal.aborted) {
         const snapshot = captureWindow(bot, windowContext, execution.now());
         if (snapshot.inventoryStart > 0) {
-          recordFact?.({ snapshot, target: { position, expectedBlock: name }, blockName: name, context: windowContext });
+          const partnerPosition =
+            snapshot.inventoryStart === DOUBLE_CHEST_SLOT_COUNT
+              ? findDoubleChestPartnerPosition(bot, position, currentBlock.block, name)
+              : undefined;
+          recordFact?.({
+            snapshot,
+            target: { position, expectedBlock: name },
+            blockName: name,
+            ...(partnerPosition === undefined ? {} : { partnerPosition }),
+            context: windowContext,
+          });
           containerSlotSummary = summarizeContainerSlots(snapshot);
         }
       }
