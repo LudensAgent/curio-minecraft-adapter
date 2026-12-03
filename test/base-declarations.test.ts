@@ -122,7 +122,8 @@ test("committed Base declarations parse and match the manifest summary", async (
     "vehicle.mount",
     "build.apply_batch",
   ]);
-  const upgradedTo102 = new Set(["block.mine", "block.excavate", "move.explore_toward", "item.use", "interact"]);
+  const upgradedTo102 = new Set(["block.mine", "item.use", "interact"]);
+  const upgradedTo103 = new Set(["block.excavate", "block.gather", "move.explore_toward"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
@@ -130,9 +131,10 @@ test("committed Base declarations parse and match the manifest summary", async (
       asset.declaration.definition.version,
       asset.declaration.definition.skillId === "projectile.deflect" ? "2.0.1"
         : asset.declaration.definition.skillId === "entity.engage" ? "1.0.4"
-        : asset.declaration.definition.skillId === "block.gather" ? "1.0.3"
+        : upgradedTo103.has(asset.declaration.definition.skillId) ? "1.0.3"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
-        : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0"
+        : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0",
+      asset.declaration.definition.skillId
     );
     assert.equal(asset.declaration.definition.lineage, null);
     assert.deepEqual(asset.declaration.definition.dependencyRefs, []);

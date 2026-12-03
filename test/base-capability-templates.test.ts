@@ -265,13 +265,17 @@ test("navigation templates delegate the exact target and project progress", asyn
   for (const [label, inputs, expected] of [
     ["unrestricted descent", { descend: true }, { descend: true }],
     ["descent cap alone", { maxDescent: 6 }, { maxDescent: 6 }],
-    ["explicit descent cap", { descend: false, maxDescent: 3 }, { descend: false, maxDescent: 3 }],
+    ["explicit cap takes precedence over unrestricted descent", { descend: true, maxDescent: 6 }, { maxDescent: 6 }],
+    ["zero descent cap takes precedence", { descend: true, maxDescent: 0 }, { maxDescent: 0 }],
+    ["descent cap with descend false", { descend: false, maxDescent: 3 }, { descend: false, maxDescent: 3 }],
     ["explicit ascent cap", { maxAscent: 0 }, { maxAscent: 0 }],
   ] as const) {
     await t.test(label, async () => {
+      const requestInputs = { direction: "E", distance: 8, maxLateral: 2, ...inputs };
+      assert.deepEqual(explore.validateInputs?.(requestInputs), { ok: true });
       await explore.invoke({
         operationId: "op-explore-elevation",
-        inputs: { direction: "E", distance: 8, maxLateral: 2, ...inputs },
+        inputs: requestInputs,
         reservedEffects: [],
       });
       assert.deepEqual(explores.at(-1), {
@@ -285,16 +289,19 @@ test("navigation templates delegate the exact target and project progress", asyn
   }
 
   for (const [label, inputs, message] of [
-    ["conflicting descent controls", { descend: true, maxDescent: 0 }, "inputs.descend: cannot be true when inputs.maxDescent is specified (pass descend=true alone for unrestricted descent, or omit descend when setting maxDescent)"],
+    ["descent cap below zero", { maxDescent: -1 }, "inputs.maxDescent: must be a number between 0 and 128"],
+    ["descent cap above 128 with descend true", { descend: true, maxDescent: 129 }, "inputs.maxDescent: must be a number between 0 and 128"],
     ["non-boolean descend", { descend: "true" }, "inputs.descend: must be a boolean"],
     ["ascent cap below zero", { maxAscent: -1 }, "inputs.maxAscent: must be a number between 0 and 128"],
     ["ascent cap above 128", { maxAscent: 129 }, "inputs.maxAscent: must be a number between 0 and 128"],
   ] as const) {
     await t.test(label, async () => {
       const before = explores.length;
+      const requestInputs = { direction: "E", distance: 8, maxLateral: 2, ...inputs };
+      assert.equal(explore.validateInputs?.(requestInputs).ok, false);
       await assert.rejects(explore.invoke({
         operationId: "op-explore-invalid-elevation",
-        inputs: { direction: "E", distance: 8, maxLateral: 2, ...inputs },
+        inputs: requestInputs,
         reservedEffects: [],
       }), { message });
       assert.equal(explores.length, before);

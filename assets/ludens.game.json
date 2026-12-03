@@ -1097,7 +1097,7 @@
         {
           "path": "skills/base/excavate.skill.json",
           "skillId": "block.excavate",
-          "version": "1.0.2",
+          "version": "1.0.3",
           "bindingKey": "minecraft-mineflayer/base/excavate",
           "implementationId": "minecraft.base.excavate",
           "implementationVersion": "1.0.0"
@@ -1345,7 +1345,7 @@
         {
           "path": "skills/base/explore-toward.skill.json",
           "skillId": "move.explore_toward",
-          "version": "1.0.2",
+          "version": "1.0.3",
           "bindingKey": "minecraft-mineflayer/base/explore_toward",
           "implementationId": "minecraft.base.explore_toward",
           "implementationVersion": "1.0.0"
@@ -2330,13 +2330,13 @@
       },
       {
         "path": "skills/base/excavate.skill.json",
-        "sha256": "sha256:a58d3c11689250c66f4c61683a88c1fd75a7a4f2fb0165abfa661848f65203ac",
-        "bytes": 1336
+        "sha256": "sha256:6f5dc50154806111324ec277f949f91687f6c5a213927ef2b261e4b36dc252b3",
+        "bytes": 1496
       },
       {
         "path": "skills/base/explore-toward.skill.json",
-        "sha256": "sha256:021cbc1a7654bbfeaaa90d66689ced6d45a871eaedcf46b32f85accfff337030",
-        "bytes": 1600
+        "sha256": "sha256:e877c0de4e66e0f9a2b823b7172c8e32dd8cb6f92314a021f9a9d4bed3fae383",
+        "bytes": 1691
       },
       {
         "path": "skills/base/find-item.skill.json",

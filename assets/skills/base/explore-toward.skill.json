@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "move.explore_toward",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Explore along a caller-chosen bearing (N..NW) for a bounded distance and lateral tolerance, reporting measured progress, changed cells, and any current-view sighting. Defaults to maxDescent=8 below start Y to stay on the surface/current level; pass descend=true (or a larger maxDescent) to explore down into caves, and optional maxAscent to cap upward climbing (e.g. staying underground). Pure-voxel A* runs first with zero edits; optional editAuthorization ({ dig?, place?, maxEdits, bridgeItems?, tool?, avoidHazards? }) permits bounded local obstacle digging or bridging only at a BLOCKED boundary. Never chooses the direction or turns an exploration into a new goal.",
+    "description": "Explore along a caller-chosen bearing (N..NW) for a bounded distance, reporting measured progress, changed cells, and current-view sightings. Larger maxLateral permits wider detours around cliffs and ravines. spatial.query(mode=\"farthest\") returns the farthest visited points along a bearing and flags frontiers beside unknown cells. Descent below start Y defaults to 8 blocks. descend=true allows unrestricted descent unless an explicit maxDescent sets the limit. maxAscent caps climbing above start Y. Pure-voxel A* runs first without edits. Optional editAuthorization ({ dig?, place?, maxEdits, bridgeItems?, tool?, avoidHazards? }) permits bounded local digging or bridging only at a BLOCKED boundary. The caller retains control of the direction and goal.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.move.explore_toward.input",
       "version": "1"

@@ -678,12 +678,6 @@ function readExploreInput(
     inputFail("inputs.distance", "must be greater than 0 and at most 2048");
   }
   const descend = readOptionalBoolean(raw.descend, "inputs.descend");
-  if (descend === true && raw.maxDescent !== undefined) {
-    inputFail(
-      "inputs.descend",
-      "cannot be true when inputs.maxDescent is specified (pass descend=true alone for unrestricted descent, or omit descend when setting maxDescent)"
-    );
-  }
   const maxAscent = raw.maxAscent === undefined
     ? undefined
     : readFiniteNumber(raw.maxAscent, "inputs.maxAscent", 0, 128);
@@ -757,7 +751,10 @@ function readExploreInput(
             128
           ),
         }),
-    ...(descend === undefined ? {} : { descend }),
+    // Navigation uses descend=true only for unrestricted descent.
+    ...(descend === undefined || (descend && raw.maxDescent !== undefined)
+      ? {}
+      : { descend }),
     ...(maxAscent === undefined ? {} : { maxAscent }),
     ...(stop === undefined ? {} : { stop }),
     ...(raw.allowedModes === undefined
@@ -2431,8 +2428,8 @@ export function createCapabilityTemplates(
         direction: "N/NE/E/SE/S/SW/W/NW",
         distance: "(0, 2048] blocks",
         maxLateral: "[0, 128] blocks",
-        maxDescent: "[0, 128] blocks (default 8; mutually exclusive with descend=true)",
-        descend: "optional boolean (true removes maxDescent cap)",
+        maxDescent: "[0, 128] blocks below start Y (default 8, explicit cap takes precedence over descend)",
+        descend: "optional boolean (true allows unrestricted descent when maxDescent is omitted)",
         maxAscent: "[0, 128] blocks",
         stop: "distance | until-visible(target 1–64 chars, maxDistance (0, 128])",
         unknownFrontierPolicy: "probe | stop",
