@@ -62,6 +62,45 @@ const PORTAL_POLL_MS = 200;
 const PORTAL_EXIT_MEASURE_SETTLE_MS = 2_500;
 const PORTAL_REACH = 4;
 
+export function describeNetherPortalOpening(
+  readBlocks: (positions: readonly MinecraftBlockPosition[]) => {
+    readonly facts: readonly {
+      readonly status: string;
+      readonly block: string | null;
+      readonly properties?: Readonly<Record<string, unknown>> | null;
+    }[];
+  },
+  pos: MinecraftBlockPosition
+): string | null {
+  const { facts } = readBlocks([
+    pos,
+    { x: pos.x, y: pos.y - 1, z: pos.z },
+    { x: pos.x, y: pos.y - 2, z: pos.z },
+    { x: pos.x, y: pos.y - 3, z: pos.z },
+  ]);
+  const root = facts[0];
+  if (root === undefined || root.status !== "observed" || root.block !== "nether_portal") {
+    return null;
+  }
+  let floorY = pos.y;
+  for (let i = 1; i < facts.length; i += 1) {
+    const below = facts[i];
+    if (below !== undefined && below.status === "observed" && below.block === "nether_portal") {
+      floorY = pos.y - i;
+    } else {
+      break;
+    }
+  }
+  const axis = root.properties?.axis;
+  if (axis === "x") {
+    return `nether_portal axis=x opens on N/S at floor y=${floorY}: (${pos.x},${floorY},${pos.z - 1}) or (${pos.x},${floorY},${pos.z + 1}) (E/W are frame pillars)`;
+  }
+  if (axis === "z") {
+    return `nether_portal axis=z opens on E/W at floor y=${floorY}: (${pos.x - 1},${floorY},${pos.z}) or (${pos.x + 1},${floorY},${pos.z}) (N/S are frame pillars)`;
+  }
+  return floorY !== pos.y ? `nether_portal floor is at y=${floorY}` : null;
+}
+
 export function observePortal(
   deps: MinecraftCapabilityDependencies,
   positions: readonly MinecraftBlockPosition[]
@@ -504,6 +543,11 @@ export async function traversePortal(
         before
       );
     }
+    const openingNote =
+      expected === "nether_portal"
+        ? describeNetherPortalOpening((cells) => deps.body.readBlocks(cells), entrance)
+        : null;
+    const openingSuffix = openingNote === null ? "" : `; ${openingNote}`;
     const entranceCenter: MinecraftCapabilityVec3 = {
       x: entrance.x + 0.5,
       y: entrance.y + 0.5,
@@ -513,7 +557,7 @@ export async function traversePortal(
       return finish(
         "blocked",
         "portal_out_of_reach",
-        `the entrance is ${distance(start, entranceCenter).toFixed(2)} blocks away; approach it first`,
+        `the entrance is ${distance(start, entranceCenter).toFixed(2)} blocks away; approach it first${openingSuffix}`,
         {
           entered: false, transition: null, position: start, onGround: onGroundOf(before),
           supportBlock: supportBlockOf(before), exitFeetBlock: null, bodyInPortal: null,
@@ -644,7 +688,7 @@ export async function traversePortal(
       return finish(
         "blocked",
         "portal_entry_not_reached",
-        `the body did not enter the portal block (${entrance.x},${entrance.y},${entrance.z}) within the bounded entry window${geometryDetail}`,
+        `the body did not enter the portal block (${entrance.x},${entrance.y},${entrance.z}) within the bounded entry window${geometryDetail}${openingSuffix}`,
         {
           entered: false, transition: null, position: finalPos, onGround: onGroundOf(last),
           supportBlock: supportBlockOf(last), exitFeetBlock: null,

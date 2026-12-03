@@ -19,6 +19,7 @@ import type {
 } from "../actions/types.ts";
 import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
 import { AIR_BLOCKS, FLUID_BLOCKS, heldItemOf, inventorySlotOf } from "../capabilities/observe.ts";
+import { describeNetherPortalOpening } from "../capabilities/portal.ts";
 import type { CollisionShape } from "curio-minecraft-3d-memory";
 import { standingTargetSnapshotOptions, type MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import { createHostileApproachWatch, validateStopOnHostileDistance, type HostileApproachWatch } from "../perception/hostile-watch.ts";
@@ -362,6 +363,9 @@ function travelPrefixRelief(
   if (allowDeepRelay && progress >= 12 && horizontalProgress >= 12) {
     return Math.min(24, Math.max(12, progress * 0.5));
   }
+  if (allowDeepRelay && target.y < feet.y - 12 && progress >= 10) {
+    return Math.min(12, Math.max(6, progress * 0.5));
+  }
   return progress > 1 && horizontalProgress > 2
     ? Math.min(10, Math.max(4.5, progress * 0.25))
     : 0;
@@ -386,7 +390,8 @@ function travelSearchTransitions(
       )
     : 0;
   const maxY = Math.max(feet.y, target.y);
-  if (prefix.endpoint.y > maxY + Math.max(relief, 1.5)) {
+  const maxAllowedY = maxY + Math.max(relief, 1.5);
+  if (prefix.endpoint.y > maxAllowedY) {
     diagnostics.push(
       `skipped upward partial prefix to y=${round2(prefix.endpoint.y)} above max(current,target) y=${round2(maxY)}`
     );
@@ -394,7 +399,18 @@ function travelSearchTransitions(
   }
   const descendingDip = target.y < feet.y - 2 &&
     prefixRemainingDistance(prefix, target) < distance3d(feet, target) - 2;
-  if (prefix.endpoint.y < Math.min(feet.y, target.y) - Math.max(relief, descendingDip ? 4.5 : 0.5)) {
+  const minAllowedY = Math.min(feet.y, target.y) - Math.max(relief, descendingDip ? 4.5 : 0.5);
+  if (prefix.endpoint.y < minAllowedY) {
+    const startDist = distance3d(feet, target);
+    for (let i = prefix.transitions.length - 1; i >= 0; i -= 1) {
+      const stepEnd = prefix.transitions[i]!.to;
+      if (stepEnd.y >= minAllowedY && stepEnd.y <= maxAllowedY && distance3d(stepEnd, target) < startDist - 1) {
+        diagnostics.push(
+          `truncated downward partial prefix from y=${round2(prefix.endpoint.y)} to y=${round2(stepEnd.y)} (minAllowedY=${round2(minAllowedY)})`
+        );
+        return prefix.transitions.slice(0, i + 1);
+      }
+    }
     const reasonDetail =
       target.y >= feet.y - 0.05
         ? `while target y=${round2(target.y)} >= current y=${round2(feet.y)}`
@@ -3249,6 +3265,17 @@ export function createMinecraftNavigation(
     ) ?? null;
   }
 
+  function portalTargetOpeningNote(intent: FrozenTravelIntent): string | null {
+    if (intent.target.kind !== "reach-block" || typeof body.readBlocks !== "function") {
+      return null;
+    }
+    return describeNetherPortalOpening((cells) => body.readBlocks!(cells), {
+      x: Math.floor(intent.target.position.x),
+      y: Math.floor(intent.target.position.y),
+      z: Math.floor(intent.target.position.z),
+    });
+  }
+
   function diagnoseTravelTargetFailure(
     state: RunState,
     intent: FrozenTravelIntent,
@@ -3256,7 +3283,10 @@ export function createMinecraftNavigation(
     reportUnobserved: boolean
   ): string | null {
     if (intent.target.kind === "reach-block") {
-      return diagnoseReachBlockTarget(intent, feet, false);
+      const reachDiag = diagnoseReachBlockTarget(intent, feet, false);
+      const portalNote = portalTargetOpeningNote(intent);
+      if (reachDiag === null) return portalNote;
+      return portalNote === null ? reachDiag : `${reachDiag}; ${portalNote}`;
     }
     const near = intent.arrival.kind === "near" ? intent.arrival : null;
     const suppressNearCenterBlocker =
@@ -3997,7 +4027,8 @@ export function createMinecraftNavigation(
     search: MinecraftRouteSearchResult | null,
     feet: MinecraftNavigationVec3,
     target: MinecraftNavigationVec3,
-    targetDiag: string | null
+    targetDiag: string | null,
+    diagnostics?: readonly string[]
   ): string | null {
     const prefix = search?.prefix;
     const endpoint = prefix && !prefix.atStart ? prefix.endpoint : feet;
@@ -4031,6 +4062,15 @@ export function createMinecraftNavigation(
         details.push(
           `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`
         );
+      }
+    }
+    if (diagnostics !== undefined) {
+      for (let i = diagnostics.length - 1; i >= 0; i -= 1) {
+        const entry = diagnostics[i]!;
+        if (entry.startsWith("skipped downward partial prefix") || entry.startsWith("skipped upward partial prefix")) {
+          details.push(entry);
+          break;
+        }
       }
     }
     if (stopReason !== "maxSearchEdges" && !targetDiag?.startsWith("TARGET_REACH_UNREACHABLE:")) {
@@ -4479,7 +4519,7 @@ export function createMinecraftNavigation(
           if (intent.kind === "travel") {
             const targetDiag = diagnoseTravelTargetFailure(state, intent, feet, true);
             state.lastStopDetail = travelSearchBudgetDetail(
-              searchField, state.lastSearch, feet, intent.target.position, targetDiag
+              searchField, state.lastSearch, feet, intent.target.position, targetDiag, state.diagnostics
             );
           }
           throw new NavigationStop("budget", searchField);
@@ -4906,7 +4946,7 @@ export function createMinecraftNavigation(
               const targetDiag = targetBlocker ?? diagnoseTravelTargetFailure(state, intent, feet, budgetExhausted);
               if (budgetExhausted) {
                 state.lastStopDetail = travelSearchBudgetDetail(
-                  failure.reason, search, feet, intent.target.position, targetDiag
+                  failure.reason, search, feet, intent.target.position, targetDiag, state.diagnostics
                 );
               } else if (targetDiag !== null && !state.lastStopDetail?.includes(targetDiag)) {
                 const diagParts = [targetDiag];
@@ -4920,6 +4960,13 @@ export function createMinecraftNavigation(
                   diagParts.push(state.lastStopDetail);
                 }
                 state.lastStopDetail = truncateDetail(diagParts.join("; "));
+              }
+            } else if (failure.status === "INSUFFICIENT_EVIDENCE" && intent.kind === "travel") {
+              const portalNote = portalTargetOpeningNote(intent);
+              if (portalNote !== null && !state.lastStopDetail?.includes(portalNote)) {
+                state.lastStopDetail = truncateDetail(
+                  state.lastStopDetail ? `${state.lastStopDetail}; ${portalNote}` : portalNote
+                );
               }
             }
             if (intent.kind === "travel" && intent.arrival.allowFrontier === true &&
