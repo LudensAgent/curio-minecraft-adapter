@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
+import { createSpatialHarness, snapshotOf } from "./fixtures/spatial-fixtures.ts";
 import type { MinecraftObservation } from "../src/index.ts";
 
 const NOW = 1_700_000_000_000;
@@ -1913,4 +1914,91 @@ test("default snapshot includes unoccluded aerial ghasts up to 64 blocks while r
       await closing;
     });
   }
+});
+
+test("notable block scan indexes visible stations, shulker boxes, and discrete resources beyond 12 crowded types while excluding occluded stations", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  bot.entity = { position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 };
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(async () => {
+    await dispose();
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    await closing;
+  });
+  await memory.initialize();
+
+  // Place 14 visible notable block types within 8m plus 1 stone-occluded damaged_anvil behind z=3 wall.
+  const visibleFixtures: ReadonlyArray<readonly [string, number, number, number]> = [
+    ["short_grass", 1, 64, 0],
+    ["tall_grass", -1, 64, 0],
+    ["lantern", 0, 66, 1],
+    ["chain", 0, 67, 1],
+    ["crafting_table", 2, 64, -1],
+    ["furnace", 2, 64, 1],
+    ["chest", -2, 64, -1],
+    ["barrel", -2, 64, 1],
+    ["bookshelf", 3, 64, -2],
+    ["chiseled_bookshelf", 3, 65, -2],
+    ["enchanting_table", 4, 64, -1],
+    ["brewing_stand", 4, 64, 1],
+    ["red_shulker_box", -4, 64, 0],
+    ["chipped_anvil", 5, 64, 0],
+    ["bee_nest", -5, 65, 0],
+    ["end_portal_frame", 6, 64, 0],
+  ];
+  const cells = new Map<string, ReturnType<typeof block>>(
+    visibleFixtures.map(([name, x, y, z]) => [`${x},${y},${z}`, block(name, x, y, z)])
+  );
+  // Occluded station behind opaque stone wall at z=3 (y=64..66)
+  cells.set("0,64,5", block("damaged_anvil", 0, 64, 5));
+
+  Object.assign(bot, {
+    blockAt: ({ x, y, z }: { x: number; y: number; z: number }) => {
+      if (z === 3 && Math.abs(x) <= 1 && y >= 64 && y <= 66) return block("stone", x, y, z);
+      return cells.get(`${x},${y},${z}`) ?? block("air", x, y, z);
+    },
+  });
+
+  const snapshot = adapter.captureSnapshot({ includeNotableBlockObservations: true });
+  const summary = byKey(snapshot).get("self.status_summary")?.value;
+  assert.ok(summary?.type === "string");
+  const nearby = /nearby_blocks=\[([^\]]*)\]/.exec(summary.value)?.[1] ?? "";
+  assert.equal(nearby.match(/@\(/g)?.length, 8, "nearby_blocks text summary stays capped at 8");
+  assert.doesNotMatch(nearby, /damaged_anvil/);
+
+  const notableNames = snapshot.observations
+    .filter((obs) => obs.key.startsWith("world.notable_block."))
+    .map((obs) => (obs.value?.type === "string" ? obs.value.value : ""));
+  for (const expectedName of [
+    "chipped_anvil",
+    "enchanting_table",
+    "brewing_stand",
+    "red_shulker_box",
+    "bookshelf",
+    "chiseled_bookshelf",
+    "bee_nest",
+    "end_portal_frame",
+  ]) {
+    assert.ok(notableNames.includes(expectedName), `expected ${expectedName} in ${notableNames.join(",")}`);
+  }
+  assert.ok(!notableNames.includes("damaged_anvil"), "wall-occluded damaged_anvil must not be emitted");
+
+  // Verify spatial memory indexes the visually observed stations, shulker box, and discrete resources.
+  const ingested = await memory.ingestSnapshot(snapshotOf(snapshot.observations));
+  assert.ok(ingested.accepted >= 16);
+  const scope = memory.createScope("overworld");
+  const ctx = { scope: { type: "agent" as const, agentId: "test" }, spatialScope: scope };
+  const stations = await memory.searchAnchors({ scope, category: "station", limit: 16 }, ctx);
+  const stationLabels = stations.anchors.map((a) => a.label);
+  for (const label of ["chipped_anvil", "enchanting_table", "brewing_stand", "end_portal_frame"]) {
+    assert.ok(stationLabels.includes(label), `expected station ${label} in ${stationLabels.join(",")}`);
+  }
+  assert.ok(!stationLabels.includes("damaged_anvil"));
+
+  const containers = await memory.searchAnchors({ scope, category: "container", query: "shulker_box", limit: 8 }, ctx);
+  assert.deepEqual(containers.anchors.map((a) => a.label), ["red_shulker_box"]);
 });

@@ -25,6 +25,7 @@ import {
   type MinecraftEntityPathBarrier,
 } from "./blocks.ts";
 import { formatLeashHolderTarget } from "./leash.ts";
+import { isContainerAnchorBlock, STATION_BLOCKS } from "../spatial/semantics.ts";
 
 export interface MinecraftVec3 {
   readonly x: number;
@@ -981,6 +982,92 @@ const ARMOR_SLOTS = [
   ])],
 ] as const;
 
+const NOTABLE_OBSERVATION_BUDGET = 20;
+const NEARBY_SUMMARY_BUDGET = 8;
+
+const NOTABLE_EXACT_BLOCKS: ReadonlySet<string> = new Set([
+  ...STATION_BLOCKS,
+  "respawn_anchor",
+  "lava",
+  "water",
+  "grass",
+  "short_grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "farmland",
+  "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
+  "sugar_cane",
+  "pumpkin",
+  "melon",
+  "hay_block",
+  "nether_wart",
+  "sweet_berry_bush",
+  "cave_vines",
+  "cave_vines_plant",
+  "bamboo",
+  "cactus",
+  "brown_mushroom",
+  "red_mushroom",
+  "warped_fungus",
+  "crimson_fungus",
+  "ancient_debris",
+  "obsidian",
+  "crying_obsidian",
+  "glowstone",
+  "rail",
+  "powered_rail",
+  "detector_rail",
+  "activator_rail",
+  "cobweb",
+  "bookshelf",
+  "chiseled_bookshelf",
+  "bee_nest",
+  "beehive",
+  "tnt",
+  "powder_snow",
+  "amethyst_cluster",
+  "budding_amethyst",
+  "pointed_dripstone",
+  "sponge",
+  "wet_sponge",
+  "slime_block",
+  "honey_block",
+  "dried_kelp_block",
+  "coal_block",
+  "iron_block",
+  "copper_block",
+  "gold_block",
+  "redstone_block",
+  "lapis_block",
+  "diamond_block",
+  "emerald_block",
+  "netherite_block",
+  "raw_iron_block",
+  "raw_copper_block",
+  "raw_gold_block",
+  "chain",
+  "lantern",
+  "mossy_cobblestone",
+  "spawner",
+]);
+
+function isNotableSnapshotBlock(name: string): boolean {
+  return (
+    NOTABLE_EXACT_BLOCKS.has(name) ||
+    isContainerAnchorBlock(name) ||
+    name.endsWith("_log") ||
+    name.endsWith("_stem") ||
+    name.endsWith("_ore") ||
+    name.endsWith("_bed") ||
+    name.endsWith("_fence_gate") ||
+    name.endsWith("_door")
+  );
+}
+
 function selfStatusSummaryObservation(
   bot: MinecraftSnapshotBotView,
   entity: Record<string, unknown> | null,
@@ -1294,48 +1381,6 @@ function selfStatusSummaryObservation(
         string,
         Array<{ readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }>
       >();
-      const isNotableBlock = (name: string): boolean =>
-        name.endsWith("_log") ||
-        name.endsWith("_stem") ||
-        name.endsWith("_ore") ||
-        name.endsWith("_bed") ||
-        name.endsWith("_fence_gate") ||
-        name.endsWith("_door") ||
-        name === "respawn_anchor" ||
-        name === "crafting_table" ||
-        name === "furnace" ||
-        name === "blast_furnace" ||
-        name === "smoker" ||
-        name === "chest" ||
-        name === "barrel" ||
-        name === "lava" ||
-        name === "water" ||
-        name === "grass" ||
-        name === "short_grass" ||
-        name === "tall_grass" ||
-        name === "fern" ||
-        name === "large_fern" ||
-        name === "farmland" ||
-        name === "wheat" ||
-        name === "carrots" ||
-        name === "potatoes" ||
-        name === "beetroots" ||
-        name === "sugar_cane" ||
-        name === "pumpkin" ||
-        name === "melon" ||
-        name === "hay_block" ||
-        name === "ancient_debris" ||
-        name === "obsidian" ||
-        name === "nether_portal" ||
-        name === "rail" ||
-        name === "powered_rail" ||
-        name === "detector_rail" ||
-        name === "activator_rail" ||
-        name === "cobweb" ||
-        name === "chain" ||
-        name === "lantern" ||
-        name === "mossy_cobblestone" ||
-        name === "spawner";
       const distinctSampledNames = new Set<string>();
       for (let dy = -6; dy <= 5; dy += 1) {
         const y = by + dy;
@@ -1348,7 +1393,7 @@ function selfStatusSummaryObservation(
             const bName = readName(tx, y, tz);
             if (bName === null) continue;
             if (distinctSampledNames.size < 3) distinctSampledNames.add(bName);
-            if (!isNotableBlock(bName)) continue;
+            if (!isNotableSnapshotBlock(bName)) continue;
             let list = notableCandidates.get(bName);
             if (list === undefined) {
               list = [];
@@ -1392,14 +1437,14 @@ function selfStatusSummaryObservation(
           const nearestWithinBudget = (limit: number) =>
             notableNearest.slice(0, limit).sort((a, b) => a.distSq - b.distSq);
           if (observedNotables !== undefined) {
-            for (const { name, x, y, z } of nearestWithinBudget(12)) {
+            for (const { name, x, y, z } of nearestWithinBudget(NOTABLE_OBSERVATION_BUDGET)) {
               observedNotables.push({
                 name,
                 position: Object.freeze({ x, y, z }),
               });
             }
           }
-          const entries = nearestWithinBudget(8).map(({ name, x, y, z, distSq }) => {
+          const entries = nearestWithinBudget(NEARBY_SUMMARY_BUDGET).map(({ name, x, y, z, distSq }) => {
             const rel = relativeBearingTag(position, { x: x + 0.5, y, z: z + 0.5 });
             const display = readAnnotatedLabel(name, x, y, z);
             return `${display}@(${x},${y},${z}) ${Math.sqrt(distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;

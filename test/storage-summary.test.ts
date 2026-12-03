@@ -685,6 +685,94 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
     assert.equal(res.knownContainerTotal, 0, res.summary);
     assert.match(res.summary, /\(0 in 4 remembered container\(s\); ledger only, does not live-scan unopened containers\)/);
   });
+
+  await t.test("findItem surfaces remembered placed stations and filters broken or replaced loaded blocks", async () => {
+    const stationAnchors = [
+      { category: "station", label: "chipped_anvil", coordinates: [3, 64, 0], stale: true, observedAt: 12_000 },
+      { category: "station", label: "anvil", coordinates: [12, 64, 0], stale: true, observedAt: 11_000 },
+      { category: "station", label: "damaged_anvil", coordinates: [5, 64, 0], stale: false, observedAt: 13_000 },
+      { category: "station", label: "anvil", coordinates: [6, 64, 0], stale: false, observedAt: 13_000 },
+      { category: "station", label: "water_cauldron", coordinates: [0, 64, 4], stale: false, observedAt: 14_000 },
+    ] as const;
+    const loadedStationMap = new Map<string, { status: "observed" | "not_loaded"; block: string | null }>([
+      ["3,64,0", { status: "observed", block: "minecraft:damaged_anvil" }],
+      ["12,64,0", { status: "not_loaded", block: null }],
+      ["5,64,0", { status: "observed", block: "air" }],
+      ["6,64,0", { status: "observed", block: "crafting_table" }],
+      ["0,64,4", { status: "observed", block: "water_cauldron" }],
+    ]);
+    const makeStationDeps = (opts?: { unreadableFeet?: boolean; throwSpatial?: boolean }) => ({
+      ...fixture,
+      body: {
+        ...fixture.body,
+        captureSnapshot: () => {
+          const snap = fixture.body.captureSnapshot();
+          return opts?.unreadableFeet
+            ? { ...snap, observations: snap.observations.filter((o) => o.key !== "self.position") }
+            : snap;
+        },
+        readContainerFacts: () => [],
+        readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+          facts: positions.map((p) => loadedStationMap.get(`${p.x},${p.y},${p.z}`) ?? { status: "not_loaded" as const, block: null }),
+        }),
+      },
+      spatial: {
+        createScope: (dim: string) => ({ dimension: dim }),
+        searchAnchors: async ({ category, query }: { category?: string; query?: string }) => {
+          if (opts?.throwSpatial) throw new Error("spatial unavailable");
+          if (category !== "station") return { anchors: [] };
+          return {
+            anchors: stationAnchors.filter((a) => query === undefined || a.label.includes(query)),
+          };
+        },
+      },
+    }) as never;
+
+    for (const tc of [
+      {
+        label: "anvil query resolves live degraded damaged_anvil + unloaded stale anvil while dropping air and crafting_table",
+        item: "anvil",
+        expected:
+          'placed_stations=2 [damaged_anvil@(3,64,0) 3.6m, anvil@(12,64,0) 12.5m (stale)] (note: find_item searches carried/stored items; use spatial.query(category="station", query="anvil") for placed station blocks)',
+      },
+      {
+        label: "prefixed damaged_anvil query normalizes station family to anvil",
+        item: "minecraft:damaged_anvil",
+        expected:
+          'placed_stations=2 [damaged_anvil@(3,64,0) 3.6m, anvil@(12,64,0) 12.5m (stale)] (note: find_item searches carried/stored items; use spatial.query(category="station", query="anvil") for placed station blocks)',
+      },
+      {
+        label: "powder_snow_cauldron query matches placed water_cauldron via cauldron family",
+        item: "powder_snow_cauldron",
+        expected:
+          'placed_stations=1 [water_cauldron@(0,64,4) 4.6m] (note: find_item searches carried/stored items; use spatial.query(category="station", query="cauldron") for placed station blocks)',
+      },
+      {
+        label: "enchanting_table with zero remembered anchors emits placed_stations=0 station guidance",
+        item: "enchanting_table",
+        expected:
+          'placed_stations=0 (note: find_item searches carried/stored items; use spatial.query(category="station") to locate placed station blocks)',
+      },
+      {
+        label: "furnace stays on container guidance without placed_stations",
+        item: "furnace",
+        expected:
+          'note: find_item searches carried/stored items; use spatial.query(category="container") to locate placed container blocks',
+      },
+    ] as const) {
+      const res = await findItem(makeStationDeps(), { item: tc.item });
+      assert.equal(res.status, "completed", `${tc.label}: ${res.summary}`);
+      assert.ok(res.summary.includes(tc.expected), `${tc.label}: ${res.summary}`);
+      if (tc.item === "furnace") assert.doesNotMatch(res.summary, /placed_stations=/);
+    }
+
+    const noFeet = await findItem(makeStationDeps({ unreadableFeet: true }), { item: "anvil" });
+    assert.match(noFeet.summary, /placed_stations=2 \[damaged_anvil@\(3,64,0\), anvil@\(12,64,0\) \(stale\)\]/);
+
+    const fallback = await findItem(makeStationDeps({ throwSpatial: true }), { item: "anvil" });
+    assert.equal(fallback.status, "completed");
+    assert.match(fallback.summary, /placed_stations=0/);
+  });
 });
 
 test("mapContainerFactsToBatches ignores player slots and records fromPriorSession", () => {

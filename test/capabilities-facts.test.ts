@@ -970,3 +970,40 @@ test("formatSpatialMemoryFreshnessNote distinguishes routable restored voxel cor
     assert.equal(formatSpatialMemoryFreshnessNote(tc.input), tc.expected, tc.label);
   }
 });
+
+test("inspectBox keeps single-cell stations, shulker boxes, beds, and bookshelves in topSolids ahead of bulk terrain", () => {
+  const bulkTypes = [
+    "stone",
+    "cobblestone",
+    "dirt",
+    "granite",
+    "diorite",
+    "andesite",
+    "deepslate",
+  ] as const;
+  const blocks = new Map<string, string>();
+  bulkTypes.forEach((name, row) => {
+    for (let dx = 0; dx < 3; dx += 1) {
+      blocks.set(`${2 + dx},63,${row - 3}`, name);
+    }
+  });
+  blocks.set("2,64,-2", "anvil");
+  blocks.set("2,64,-1", "enchanting_table");
+  blocks.set("2,64,0", "blue_shulker_box");
+  blocks.set("2,64,1", "bookshelf");
+  blocks.set("2,64,2", "red_bed");
+
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => blocks.get(`${x},${y},${z}`) ?? "air",
+  });
+  const result = capabilities(body).inspectBox({
+    min: { x: 2, y: 63, z: -3 },
+    max: { x: 4, y: 64, z: 3 },
+    includeProperties: false,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  for (const notable of ["anvilx1@(2,64,-2)", "enchanting_tablex1@(2,64,-1)", "blue_shulker_boxx1@(2,64,0)", "bookshelfx1@(2,64,1)", "red_bedx1@(2,64,2)"]) {
+    assert.ok(result.summary.includes(notable), `expected ${notable} in ${result.summary}`);
+  }
+});

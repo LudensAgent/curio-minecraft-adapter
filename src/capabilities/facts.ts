@@ -48,7 +48,12 @@ import {
   type MinecraftBlockReadFact,
 } from "../perception/blocks.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
-import { formatRelativeBlockOffset } from "../spatial/semantics.ts";
+import {
+  formatRelativeBlockOffset,
+  isContainerAnchorBlock,
+  isPlaceFixtureBlock,
+  STATION_BLOCKS,
+} from "../spatial/semantics.ts";
 import type { MinecraftSpatialMarkPlaceWriteResult } from "../spatial/memory.ts";
 import { isRememberedContainerStillPresent } from "../inventory/ledger.ts";
 import {
@@ -531,6 +536,89 @@ export async function findItem(
     const isContainerBlockQuery =
       CONTAINER_BLOCK_QUERY_NAMES.has(bareQuery) ||
       bareQuery.endsWith("_shulker_box");
+    const isStationBlockQuery = !isContainerBlockQuery && STATION_BLOCKS.has(bareQuery);
+    const stationQuery = bareQuery.endsWith("_anvil")
+      ? "anvil"
+      : bareQuery.endsWith("_cauldron")
+        ? "cauldron"
+        : bareQuery;
+    const placedStations: Array<{
+      readonly label: string;
+      readonly position: MinecraftBlockPosition;
+      readonly distance: number | null;
+      readonly stale: boolean;
+    }> = [];
+    if (
+      isStationBlockQuery &&
+      deps.spatial?.createScope !== undefined &&
+      deps.spatial?.searchAnchors !== undefined
+    ) {
+      const matchesStation = (blockName: string): boolean =>
+        stationQuery === "anvil"
+          ? blockName === "anvil" || blockName.endsWith("_anvil")
+          : stationQuery === "cauldron"
+            ? blockName === "cauldron" || blockName.endsWith("_cauldron")
+            : blockName === stationQuery;
+      try {
+        const scope = deps.spatial.createScope(currentDim);
+        const search = await deps.spatial.searchAnchors(
+          {
+            scope,
+            category: "station",
+            query: stationQuery,
+            ...(feet === null ? {} : { center: [feet.x, feet.y, feet.z] }),
+            limit: 8,
+          },
+          {
+            scope: {
+              type: "agent",
+              agentId: context.scope.ownerId ?? "minecraft-adapter",
+            },
+            spatialScope: scope,
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          }
+        );
+        const candidates = search.anchors.flatMap((anchor) => {
+          if (anchor.category !== "station" || anchor.coordinates.length < 3) return [];
+          const pos = Object.freeze({
+            x: Math.floor(anchor.coordinates[0]!),
+            y: Math.floor(anchor.coordinates[1]!),
+            z: Math.floor(anchor.coordinates[2]!),
+          });
+          return [{ anchor, pos }];
+        });
+        const liveLoadedBlocks =
+          candidates.length > 0 && deps.body.readBlocks !== undefined
+            ? deps.body.readBlocks(candidates.map(({ pos }) => pos)).facts
+            : [];
+        for (let i = 0; i < candidates.length; i += 1) {
+          const { anchor, pos } = candidates[i]!;
+          const liveFact = liveLoadedBlocks[i];
+          const liveBlock =
+            liveFact?.status === "observed" && typeof liveFact.block === "string"
+              ? liveFact.block.toLowerCase().replace(/^minecraft:/, "")
+              : null;
+          const resolvedLabel = liveBlock ?? anchor.label.toLowerCase().replace(/^minecraft:/, "");
+          if (!matchesStation(resolvedLabel)) continue;
+          const dist =
+            feet === null
+              ? null
+              : roundDistance(
+                  distance(feet, { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 })
+                );
+          placedStations.push(
+            Object.freeze({
+              label: resolvedLabel,
+              position: pos,
+              distance: dist,
+              stale: liveBlock === null && anchor.stale === true,
+            })
+          );
+        }
+      } catch {
+        // Best-effort placed station lookup; inventory/ledger results remain authoritative.
+      }
+    }
 
     let backpackText = backpack.readable ? `${backpack.total}` : "unknown";
     if (!isWildcard && backpack.readable && backpack.matches.some((match) => match.item !== normalizedQuery)) {
@@ -656,6 +744,25 @@ export async function findItem(
       summaryParts.push(
         'note: find_item searches carried/stored items; use spatial.query(category="container") to locate placed container blocks'
       );
+    }
+    if (isStationBlockQuery) {
+      if (placedStations.length > 0) {
+        const stationList = placedStations
+          .slice(0, 4)
+          .map((entry) => {
+            const distText = entry.distance === null ? "" : ` ${entry.distance}m`;
+            const staleText = entry.stale ? " (stale)" : "";
+            return `${entry.label}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText}${staleText}`;
+          })
+          .join(", ");
+        summaryParts.push(
+          `placed_stations=${placedStations.length} [${stationList}] (note: find_item searches carried/stored items; use spatial.query(category="station", query="${stationQuery}") for placed station blocks)`
+        );
+      } else {
+        summaryParts.push(
+          'placed_stations=0 (note: find_item searches carried/stored items; use spatial.query(category="station") to locate placed station blocks)'
+        );
+      }
     }
 
     return Object.freeze({
@@ -1484,7 +1591,17 @@ export function formatInspectBoxSwapHint(min: MinecraftBlockPosition, max: Minec
 }
 
 const MAX_VERIFIED_VIEW_CELLS = 128;
-const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence|_fence_gate|_stairs)$|^(?:ancient_debris|obsidian|lava|water|spawner|chest|barrel|rail|powered_rail|cobweb|ladder|scaffolding|nether_wart)$/;
+const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence|_fence_gate|_stairs|_door)$|^(?:ancient_debris|obsidian|crying_obsidian|lava|water|spawner|rail|powered_rail|detector_rail|activator_rail|cobweb|ladder|scaffolding|nether_wart|bookshelf|chiseled_bookshelf|bee_nest|beehive|tnt|powder_snow)$/;
+
+function isInspectNotableBlock(rawName: string): boolean {
+  const name = rawName.toLowerCase().replace(/^minecraft:/, "");
+  return (
+    INSPECT_NOTABLE_BLOCKS.test(name) ||
+    STATION_BLOCKS.has(name) ||
+    isContainerAnchorBlock(name) ||
+    isPlaceFixtureBlock(name)
+  );
+}
 const INSPECT_PROPERTY_KEYS: ReadonlySet<string> = new Set([
   "age",
   "moisture",
@@ -1731,7 +1848,7 @@ export function inspectBox(
         const blockLabel = formatBlockLabelWithState(fact.block, fact.properties);
         let group = solidCoordsByBlock.get(blockLabel);
         if (group === undefined) {
-          group = { notable: INSPECT_NOTABLE_BLOCKS.test(fact.block), coords: [] };
+          group = { notable: isInspectNotableBlock(fact.block), coords: [] };
           solidCoordsByBlock.set(blockLabel, group);
         }
         group.coords.push(pos);
