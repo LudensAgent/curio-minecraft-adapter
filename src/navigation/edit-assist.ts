@@ -21,7 +21,7 @@ import type {
   MinecraftNavigationMode,
 } from "./types.ts";
 
-export const MAX_NAVIGATION_EDIT_CAP = 24;
+export const MAX_NAVIGATION_EDIT_CAP = 128;
 export const MAX_SAFE_DROP_EDIT_DEPTH = 3;
 const MAX_EDIT_REACH_BLOCKS = 4.2;
 const DROP_ENTRY_HAZARD_BLOCKS: ReadonlySet<string> = new Set([

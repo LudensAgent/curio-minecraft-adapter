@@ -1705,8 +1705,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:dbc9fc603a5f535f799af7fe1d048aa011f48381a5bc7200b6bdc44e88860bb7",
-        "bytes": 8068
+        "sha256": "sha256:e8caae3232d98960087598655cc72dac58f51bd496e2944851d99b5897ff0d20",
+        "bytes": 8069
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
@@ -2020,8 +2020,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:687a9d581a34c4404fe31967295bddeea8c85a6663340f189e69fd9b3bed032a",
-        "bytes": 7670
+        "sha256": "sha256:e76450c50cb9a42c5eaf1cdcbd5d8dd2bcf7ba72a5fc29e60377350c08c54ea3",
+        "bytes": 7671
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",
@@ -2190,8 +2190,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/nether-exploration.md",
-        "sha256": "sha256:b2ed205e40eb015f305281c6d6436cf1e70022cd844ff6ed801faf320c055da7",
-        "bytes": 3907
+        "sha256": "sha256:3733aace4a6d1d0c10f03d2615fb599ef0fdb670ebbb494d375d05c395deede3",
+        "bytes": 5125
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/nether-mobs.md",

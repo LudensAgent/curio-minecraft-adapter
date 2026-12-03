@@ -10,11 +10,19 @@
 | Reviewed | 2026-10-28 |
 
 ## Search terms
-下界群系、环境规则与传送门连接 · 下界探索 · 下界生存 · 下界群系 · 下界地形 · 回程 · 回主世界 · 诡异森林 · 绯红森林 · 灵魂沙峡谷 · 玄武岩三角洲 · nether · nether wastes · warped forest · crimson forest · soul sand valley · basalt deltas · 下界 · 界群 · 群系 · 环境 · 境规 · 规则 · 则与 · 与传 · 传送 · 送门 · 门连 · 连接 · 界探 · 探索 · 界生 · 生存 · 界地 · 地形 · 回主 · 主世 · 世界 · 诡异 · 异森 · 森林 · 绯红 · 红森 · 灵魂 · 魂沙 · 沙峡 · 峡谷 · 玄武 · 武岩 · 岩三 · 三角 · 角洲
+下界群系、环境规则与传送门连接 · 下界探索 · 下界生存 · 下界群系 · 下界地形 · 生物群系 · 群系分布 · 群系尺度 · 回程 · 回主世界 · 诡异森林 · 绯红森林 · 灵魂沙峡谷 · 玄武岩三角洲 · nether · biome · nether_wastes · nether wastes · warped_forest · warped forest · warped_nylium · warped_stem · crimson_forest · crimson forest · soul_sand_valley · soul sand valley · basalt_deltas · basalt deltas · 下界 · 界群 · 群系 · 环境 · 境规 · 规则 · 则与 · 与传 · 传送 · 送门 · 门连 · 连接 · 界探 · 探索 · 界生 · 生存 · 界地 · 地形 · 回主 · 主世 · 世界 · 诡异 · 异森 · 森林 · 绯红 · 红森 · 灵魂 · 魂沙 · 沙峡 · 峡谷 · 玄武 · 武岩 · 岩三 · 三角 · 角洲
 
-## terrain-and-biomes | 下界群系与地形特征
+## terrain-and-biomes | 下界群系、空间尺度与地形特征
 
-Java 1.20.1 的下界有下界荒地、绯红森林、诡异森林、灵魂沙峡谷与玄武岩三角洲，各自具有不同的地表材料、生物分布和环境特征。荒地常有裸露下界岩和熔岩海；森林的巨大菌类可能遮挡视线；玄武岩三角洲地势破碎，黑石、玄武岩、岩浆块与小熔岩池交错。灵魂沙峡谷同时存在灵魂沙与灵魂土，灵魂土没有灵魂沙的减速效果。地形可能被熔岩或落差隔开，群系与[下界要塞](knowledge:blazes-and-fortresses)属于不同的生成概念。[官方群系介绍](https://www.minecraft.net/en-us/article/around-block--nether-wastes)、[玄武岩三角洲](https://minecraft.wiki/w/Basalt_delta)、[灵魂土](https://minecraft.wiki/w/Soul_soil)。
+Java 1.20.1 的下界由多噪声参数（温度、湿度等）在水平面上连续划分出 5 种群系，没有固定方位或围绕传送门原点必出的分布保证：
+
+- **下界荒地（`nether_wastes`）**：大片 `netherrack`、熔岩海与裸露的下界石英/下界金矿。
+- **诡异森林（`warped_forest`）**：青蓝色地表 `warped_nylium`、巨大诡异菌（`warped_stem`、`warped_wart_block`、`shroomlight`），大型菌类可能遮挡视线；其敌对生物生成池中仅含末影人（权重详见[末影珍珠与末影人生成](knowledge:ender-pearls-and-eyes)）。
+- **绯红森林（`crimson_forest`）**：暗红色地表 `crimson_nylium`、巨大绯红菌（`crimson_stem`、`nether_wart_block`、`shroomlight`）。
+- **灵魂沙峡谷（`soul_sand_valley`）**：同时存在 `soul_sand` 与 `soul_soil`、玄武岩柱与化石骨块；`soul_soil` 没有 `soul_sand` 的减速效果。
+- **玄武岩三角洲（`basalt_deltas`）**：地势破碎，`basalt`、`blackstone`、`magma_block` 与密集小熔岩池交错。
+
+**群系空间尺度与边界**：在 Java 1.20.1 默认多噪声参数下，单个下界生物群系的典型水平跨度通常在**约 100 至数百格**量级（部分连续区域可达数百格以上），因此沿单一方向行进数十格仍处于同一群系内属于正常分布。地形常被熔岩海、深谷或陡峭落差隔断；生物群系与[下界要塞](knowledge:blazes-and-fortresses)、堡垒遗迹属于彼此独立的生成机制。[官方群系介绍](https://www.minecraft.net/en-us/article/around-block--nether-wastes)、[下界群系分布](https://minecraft.wiki/w/The_Nether#Biomes)、[玄武岩三角洲](https://minecraft.wiki/w/Basalt_delta)、[灵魂土](https://minecraft.wiki/w/Soul_soil)。
 
 ## dimension-rules | 下界水桶放水蒸发、床爆炸与重生条件
 

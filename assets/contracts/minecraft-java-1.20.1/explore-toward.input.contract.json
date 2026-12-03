@@ -45,7 +45,7 @@
             "type": "number",
             "integer": true,
             "minimum": 1,
-            "maximum": 24
+            "maximum": 128
           },
           "dig": {
             "type": "boolean",

@@ -2338,7 +2338,7 @@ export function createCapabilityTemplates(
         allowedModes: "walk/step/drop/jump subset",
         budget: "optional bounded counters (omit for defaults; maxSearchRuns always uses default 128)",
         editAuthorization:
-          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
+          "optional { dig?, place?, maxEdits (1-128), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
         stopOnHostileDistance:
           "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
@@ -2438,7 +2438,7 @@ export function createCapabilityTemplates(
         unknownFrontierPolicy: "probe | stop",
         budget: "bounded counters",
         editAuthorization:
-          "optional { dig?, place?, maxEdits (1-24), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
+          "optional { dig?, place?, maxEdits (1-128), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
         stopOnHostileDistance:
           "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
