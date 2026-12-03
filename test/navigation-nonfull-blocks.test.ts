@@ -19,7 +19,8 @@ async function terrain(
   start: MinecraftNavigationVec3,
   blocks: readonly ReturnType<typeof blockStateObservation>[],
   bounds = { minX: -2, maxX: 5, minZ: -2, maxZ: 2, floorY: 64 },
-  afterSearch?: (body: ReturnType<typeof createFakeBody>, target: MinecraftNavigationVec3) => void
+  afterSearch?: (body: ReturnType<typeof createFakeBody>, target: MinecraftNavigationVec3) => void,
+  now = () => NAVIGATION_NOW
 ) {
   const harness = await createNavigationHarness();
   t.after(() => harness.dispose());
@@ -53,15 +54,15 @@ async function terrain(
         };
       },
     },
-    spatial: {
+    spatial: afterSearch === undefined ? harness.memory : {
       ...harness.memory,
       async searchRouteCandidate(request) {
         const result = await harness.memory.searchRouteCandidate(request);
-        afterSearch?.(body, request.target);
+        afterSearch(body, request.target);
         return result;
       },
     },
-    now: () => NAVIGATION_NOW,
+    now,
     continuousElevation: true,
   });
   return { body, harness, navigation };
@@ -105,6 +106,74 @@ test("travel resolves exact and near targets to observed partial-block surfaces"
         assert.equal(off.lastPosition?.y, requestedY);
       });
     }
+  }
+});
+
+test("travel from the measured house chest crosses the adjacent surface and steps down to the floor", async (t) => {
+  for (const [surface, height] of [["chest", 67.875], ["farmland", 67.9375]] as const) {
+    await t.test(surface, async (t) => {
+      const { navigation } = await terrain(t, point(74.24, height, -236.47), [
+        blockStateObservation(point(74, 67, -237), surface),
+        blockStateObservation(point(75, 67, -237), surface),
+      ], { minX: 72, maxX: 79, minZ: -237, maxZ: -237, floorY: 66 });
+      for (const [x, y] of [[75, height], [76, 67]] as const) {
+        const result = await navigation.travelTo({
+          delegationId: `${surface}-${x}`, target: { kind: "cell", position: point(x, y === height ? 68 : 67, -237) },
+          arrival: { kind: "exact" }, allowedModes: ["walk", "drop"],
+        });
+        assert.equal(result.status, "ARRIVED", result.summary);
+        assert.equal(Math.floor(result.lastPosition!.x), x);
+        assert.equal(result.lastPosition!.y, y);
+        assert.equal(Math.floor(result.lastPosition!.z), -237);
+      }
+    });
+  }
+});
+
+test("house travel can enter and exit through an offset doorway and locates it when closed", async (t) => {
+  for (const open of ["true", "false"]) {
+    await t.test(`door open=${open}`, async (t) => {
+      const walls = [
+        { ...blockStateObservation(point(-2, 64, 0), "spruce_fence_gate", { open: "true" }),
+          origin: "local_sensor" as const, key: "world.nav_block.hidden_gate" },
+        blockStateObservation(point(-2, 64, 1), "oak_trapdoor", { open: "false" }),
+      ];
+      for (let x = -1; x <= 4; x++) {
+        for (let z = -1; z <= 12; z++) {
+          if (x !== -1 && x !== 1 && x !== 4 && z !== -1 && z !== 12) continue;
+          for (const y of [64, 65, 66]) {
+            walls.push(x === 1 && z === 10 && y < 66
+              ? blockStateObservation(point(x, y, z), "oak_door", { open, facing: "east", hinge: "left", half: y === 64 ? "lower" : "upper" })
+              : blockStateObservation(point(x, y, z), "cobblestone"));
+          }
+        }
+      }
+      // Charge deterministic time for search work so the first slice expires
+      // against the wall, independent of the speed of the test machine.
+      let ticks = 0;
+      const clock = open === "true" ? () => NAVIGATION_NOW + Math.floor(++ticks / 2) : () => NAVIGATION_NOW;
+      const { navigation } = await terrain(t, point(0.5, 64, 0.5), walls,
+        { minX: -2, maxX: 5, minZ: -2, maxZ: 13, floorY: 63 }, undefined, clock);
+      for (const x of open === "true" ? [3, 0] : [3]) {
+        const target = { kind: "cell", position: point(x, 64, 0) } as const;
+        const result = await navigation.travelTo({
+          delegationId: `house-${x}`, target, arrival: { kind: "exact" }, allowedModes: ["walk"],
+        });
+        assert.deepEqual(result.originalTarget, target);
+        const actions = result.actions.map(action => action.actionType);
+        assert.ok(actions.every(action => ["walk_waypoints", "move_step", "look"].includes(action)), actions.join(", "));
+        if (open === "true") {
+          assert.equal(result.status, "ARRIVED", result.summary);
+          assert.deepEqual(result.lastPosition, point(x + 0.5, 64, 0.5));
+          assert.ok(result.budget.used.distance >= 20, result.summary);
+          if (x === 3) assert.deepEqual(result.evidence.spatialSearchRuns.map(run => run.status), ["BUDGET_EXHAUSTED", "FOUND"]);
+        } else {
+          assert.equal(result.status, "NO_PATH", result.summary);
+          assert.match(result.summary, /nearbyDoorway=oak_door@\(1,64,10\) \[closed\]/);
+          assert.doesNotMatch(result.summary, /pass editAuthorization/);
+        }
+      }
+    });
   }
 });
 

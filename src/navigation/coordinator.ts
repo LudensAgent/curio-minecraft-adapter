@@ -196,6 +196,8 @@ const INVALID_STANDING_TARGET = /\bTARGET_(?:OCCUPIED|NO_SUPPORT|HEADROOM_BLOCKE
 const NON_EDITABLE_BLOCKER_DETAIL =
   /route enters (?:[a-z0-9_]+ hazard|water)|no standable support beneath start position|reachable: hazard\b|stop=(?:hazard|edge)\b/i;
 const BLOCKER_BLOCK_NAME = /(?:collision with|is occupied by|is blocked by)\s+([a-z0-9_:.]+)/i;
+const SOLID_OBSTRUCTION = /\bcollision\b|\b(?:obstructed|occupied|blocked) by\b|\b(?:wall|fence)\b|TARGET_FEET_WALL_OVERLAP|\bclosed (?:door|gate)\b/i;
+const DOOR_OR_GATE = /_(?:door|fence_gate)$/;
 
 function protectedBlockerName(detail: string): string | null {
   const match = BLOCKER_BLOCK_NAME.exec(detail);
@@ -208,16 +210,22 @@ function protectedBlockHint(block: string): string {
   return `${block} is a protected structure/utility block that navigation editAuthorization will not auto-dig (route around it or use an existing doorway/opening)`;
 }
 
-function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean, cliff?: string): string {
+function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean, cliff?: string, doorway?: string): string {
+  if (doorway !== undefined) detail = withoutEditAuthorizationHint(detail);
   if (NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return detail;
   const missing = MISSING_SUPPORT_DETAIL.test(detail);
   if (missing && cliff !== undefined) return withLeadingStopNote(detail, cliff);
   const protectedBlock = missing ? null : protectedBlockerName(detail);
   if (protectedBlock !== null) {
     const hint = protectedBlockHint(protectedBlock);
-    return detail.includes(hint) ? detail : `${detail}; ${hint}`;
+    const doorHelp = doorway === undefined && DOOR_OR_GATE.test(protectedBlock)
+      ? protectedBlock.endsWith("iron_door")
+        ? " (closed iron_door blocks walking; requires redstone power to open, or route around)"
+        : " (closed door/gate blocks walking; interact to open it or route around)"
+      : "";
+    return detail.includes(hint) ? detail : `${detail}${doorHelp}; ${hint}`;
   }
-  return editAuthorized ? detail : withLeadingStopNote(detail, missing ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT);
+  return editAuthorized || doorway !== undefined ? detail : withLeadingStopNote(detail, missing ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT);
 }
 
 function isHighSignalEditDiagnostic(diagnostic: string): boolean {
@@ -277,6 +285,13 @@ function withLeadingStopNote(detail: string, message: string): string {
 
 function formatCell(cell: MinecraftNavigationVec3): string {
   return `(${Math.floor(cell.x)},${Math.floor(cell.y)},${Math.floor(cell.z)})`;
+}
+
+function formatStep({ from, to, reason }: MinecraftRouteBoundary): string {
+  const stance = SOLID_OBSTRUCTION.test(reason)
+    ? ({ x, y, z }: MinecraftNavigationVec3) => `(${Math.floor(x)},${Number(y.toFixed(4))},${Math.floor(z)})`
+    : formatCell;
+  return `(${stance(from)}->${stance(to)})`;
 }
 
 function footprintMemoryOf(spatial: MinecraftNavigationDependencies["spatial"] | MinecraftSpatialMemory) {
@@ -516,7 +531,7 @@ function searchStopDetail(
         }
       }
       const unseenCells = uniqueCells.filter((label) => !baseDetail.includes(label));
-      const stepNote = ` (${formatCell(primary.from)}->${formatCell(primary.to)})`;
+      const stepNote = ` ${formatStep(primary)}`;
       cellNote =
         unseenCells.length > 0
           ? ` at ${unseenCells.join(",")}${stepNote}`
@@ -528,12 +543,7 @@ function searchStopDetail(
       primary.status === "UNSUPPORTED" &&
       primary.reason.includes("outside the requested movement kinds")
         ? " (omit allowedModes to allow walk/step/drop/jump by default)"
-        : primary.status === "BLOCKED" &&
-            /_(?:door|fence_gate)\b/.test(primary.reason)
-          ? primary.reason.includes("iron_door")
-            ? " (closed iron_door blocks walking; requires redstone power to open, or route around)"
-            : " (closed door/gate blocks walking; interact to open it or route around)"
-          : "";
+        : "";
     const endpointGap =
       search.status === "INSUFFICIENT_EVIDENCE"
         ? selectBoundaryForObservation(search, feet)
@@ -545,7 +555,7 @@ function searchStopDetail(
         ? (() => {
             const blocked = selectBlockedBoundary(search, feet);
             if (blocked === undefined) return "";
-            return `; nearby blocker: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`;
+            return `; nearby blocker: ${blocked.reason}${missingSupportNote(blocked)} ${formatStep(blocked)}`;
           })()
         : "";
     return truncateDetail(
@@ -1487,10 +1497,11 @@ export function createMinecraftNavigation(
     return { snapshot, measure };
   }
 
-  function refreshLastMeasure(state: RunState): void {
+  function refreshLastMeasure(state: RunState): MinecraftObservationSnapshot | undefined {
     try {
       const final = measureNow();
       if (final !== null) state.lastMeasure = final.measure;
+      return final?.snapshot;
     } catch (error) {
       state.diagnostics.push(`final position read failed: ${String(error)}`);
     }
@@ -1517,8 +1528,8 @@ export function createMinecraftNavigation(
     }
   }
 
-  function scheduleRemaining(state: RunState): number {
-    const projected = state.used.wallTimeMs + Math.max(0, now() - state.runStartedAt);
+  function scheduleRemaining(state: RunState, at = now()): number {
+    const projected = state.used.wallTimeMs + Math.max(0, at - state.runStartedAt);
     return Math.max(0, state.limits.maxWallTimeMs - projected);
   }
 
@@ -1729,9 +1740,9 @@ export function createMinecraftNavigation(
       readonly maxNodesCap?: number;
       readonly maxYCap?: number;
       readonly useLocalBox?: boolean;
+      readonly wallDetour?: boolean;
     }
   ): Promise<MinecraftRouteSearchResult> {
-    const remaining = Math.max(1, scheduleRemaining(state));
     const feet = options?.feetOverride ?? state.lastMeasure?.feet ?? target;
     const searchCorridor =
       corridor === undefined
@@ -1791,11 +1802,13 @@ export function createMinecraftNavigation(
       distance3d(feet, target) > 48;
     const verticalTravel = intent.kind === "travel" && options?.ignoreTravelDescentLimit !== true &&
       Math.abs(target.y - feet.y) >= 8;
+    const searchStartedAt = now();
+    const remaining = scheduleRemaining(state, searchStartedAt);
+    if (remaining <= 0) throw new NavigationStop("timeout", "maxWallTimeMs");
     const perSearchMs = Math.min(
-      options?.ignoreTravelDescentLimit === true ? 600 : longTravel ? 5_000 : verticalTravel ? 3_500 : 1_500,
+      options?.ignoreTravelDescentLimit === true ? 600 : longTravel || options?.wallDetour ? 5_000 : verticalTravel ? 3_500 : 1_500,
       remaining
     );
-    const searchStartedAt = now();
     const result = await spatial.searchRouteCandidate({
       dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
       target,
@@ -1875,11 +1888,18 @@ export function createMinecraftNavigation(
     ) {
       state.deepestReachable = copyVec(candidateDeepest);
     }
+    // A short straight-line trip can need a longer search around a wall. Retry only
+    // a timed-out local search with collision evidence and no prefix to execute.
+    const wallDetour = localBox !== undefined && intent.kind === "travel" &&
+      result.status === "BUDGET_EXHAUSTED" && result.budget === "time" &&
+      distance3d(feet, travelSearchTarget(state, intent, feet).target) <= 16 &&
+      (result.prefix === null || result.prefix.atStart || result.prefix.transitions.length === 0) &&
+      result.boundaries.some(boundary => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason));
     // An elevation rejection matters here only when the box tightened that cap.
     if (
       localBox !== undefined &&
       (result.status === "NO_PATH_IN_MEMORY" || result.status === "BUDGET_EXHAUSTED") &&
-      (result.corridorLimited || result.stats.corridorSkipped > 0 ||
+      (wallDetour || result.corridorLimited || result.stats.corridorSkipped > 0 ||
         (localBox.minY !== minY && (result.elevationRejected?.descent || result.reason === "descent_limit")) ||
         (localBox.maxY !== maxY && (result.elevationRejected?.ascent || result.reason === "ascent_limit")) ||
         result.boundaries.some(({ reason }) =>
@@ -1892,6 +1912,7 @@ export function createMinecraftNavigation(
       return searchRoute(state, intent, target, arrival, goalMetric, corridor, signal, {
         ...options,
         useLocalBox: false,
+        wallDetour,
       });
     }
     return result;
@@ -3588,12 +3609,72 @@ export function createMinecraftNavigation(
     ].join("; ");
   }
 
+  async function nearbyDoorway(
+    state: RunState, intent: FrozenTravelIntent, status: MinecraftTravelStatus,
+    snapshot: MinecraftObservationSnapshot | undefined,
+  ) {
+    const feet = state.lastMeasure?.feet;
+    const target = intent.target.position;
+    const detail = state.lastStopDetail ?? "";
+    if ((status !== "NO_PATH" && status !== "BUDGET_EXHAUSTED" && status !== "BLOCKED") ||
+        feet == null || state.scope === null || state.displacementUnknown ||
+        distance3d(feet, travelSearchTarget(state, intent, feet).target) > 20 ||
+        MISSING_SUPPORT_DETAIL.test(detail) || NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return;
+    const searchHitWall = state.lastSearch?.status === "BUDGET_EXHAUSTED" &&
+      state.lastSearch.boundaries.some(boundary => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason));
+    if (!SOLID_OBSTRUCTION.test(detail) && !searchHitWall) return;
+    const readMapped = footprintMemory === undefined ? undefined :
+      (await import("../spatial/memory.ts")).readSpatialVisionCell.bind(undefined, footprintMemory, state.scope.dimension);
+    if (scopeChanged(state.scope)) return;
+
+    // Navigation's collision samples can see through walls. Only vision,
+    // direct body contact and an observed action may disclose a block name.
+    const visible = new Map<string, NonNullable<ReturnType<typeof blockStateOfSample>>>();
+    for (const sample of snapshot?.observations ?? []) {
+      if (sample.subject.kind !== "block" || sample.status !== "observed" ||
+          !(sample.origin === "current_view" || (sample.origin === "local_sensor" &&
+            (sample.key === "world.support_block" || sample.key === "world.body_cell_block")))) continue;
+      const block = blockStateOfSample(sample, sample.subject.position);
+      const key = formatCell(sample.subject.position);
+      if (block !== null && (block.stateComplete || !visible.has(key))) visible.set(key, block);
+    }
+    const span = (a: number, b: number, pad: number) => [Math.floor(Math.min(a, b)) - pad, Math.floor(Math.max(a, b)) + pad] as const;
+    const [minX, maxX] = span(feet.x, target.x, 16);
+    const [minZ, maxZ] = span(feet.z, target.z, 16);
+    const [minY, maxY] = span(feet.y, target.y, 2);
+    let nearest = Infinity;
+    let note: string | undefined;
+    for (let x = minX; x <= maxX; x++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        for (let y = minY; y <= maxY; y++) {
+          const distance = Math.hypot(x + 0.5 - feet.x, y + 0.5 - feet.y, z + 0.5 - feet.z);
+          if (distance >= nearest) continue;
+          const position = { x, y, z };
+          const key = formatCell(position);
+          const local = visible.get(key)?.state;
+          const cell = readMapped?.(position);
+          const mapped = cell?.observed && cell.freshness !== "STALE" &&
+            (cell.source === "vision" || cell.source === "agent_action") ? cell : undefined;
+          const name = local?.name ?? mapped?.state.name;
+          if (name === undefined || !DOOR_OR_GATE.test(name)) continue;
+          const remembered = mapped?.state.name === name ? mapped : undefined;
+          const open = local?.properties.open ?? remembered?.state.properties.open;
+          const previous = remembered?.sessionCurrent === false && local?.properties.open === undefined;
+          note = `${name}@${key} [${open === "true" ? "open" : open === "false" ? "closed" : "unknown"}]${previous ? " (previous session)" : ""}`;
+          nearest = distance;
+        }
+      }
+    }
+    return note;
+  }
+
   function buildTravel(
     intent: FrozenTravelIntent,
     state: RunState,
     status: MinecraftTravelStatus,
     stopReason: string,
     cliff?: string,
+    doorway?: string,
   ): MinecraftTravelResult {
     const measured = state.lastMeasure;
     const feet = measured?.feet ?? state.startPose;
@@ -3700,7 +3781,7 @@ export function createMinecraftNavigation(
             status === "INSUFFICIENT_EVIDENCE") &&
           (detail.includes("BLOCKED:") || MISSING_SUPPORT_DETAIL.test(detail))
         ) {
-          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !isLocalEditCandidate, cliff);
+          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !isLocalEditCandidate, cliff, doorway);
         }
         const scopeNote = "; note: travel_to routes only within observed spatial memory and does not probe unobserved terrain (explore_toward probes unobserved terrain along a bearing)";
         const unknownTerrain =
@@ -3736,7 +3817,8 @@ export function createMinecraftNavigation(
             : "";
         const frontierNote = nearestFrontier === null || status === "CANCELLED" ? "" :
           `;${arrivedAt === "frontier" ? " arrivedAt=frontier;" : ""} nearestFrontier=(${nearestFrontier.position.x},${nearestFrontier.position.y},${nearestFrontier.position.z}) rem=${nearestFrontier.remainingDistance}m`;
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${shaftRelayNote}${deepestNote}`;
+        const doorwayNote = doorway === undefined ? "" : `; nearbyDoorway=${doorway}`;
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${doorwayNote}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${shaftRelayNote}${deepestNote}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
         }
@@ -4207,7 +4289,7 @@ export function createMinecraftNavigation(
         Math.abs(Math.floor(blocked.from.z) - Math.floor(endpoint.z)) <= 1
       ) {
         details.push(
-          `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} (${formatCell(blocked.from)}->${formatCell(blocked.to)})`
+          `BLOCKED: ${blocked.reason}${missingSupportNote(blocked)} ${formatStep(blocked)}`
         );
       }
     }
@@ -5536,7 +5618,7 @@ export function createMinecraftNavigation(
       if (horizontalDistance(boundary.from, boundary.to) <= MIN_SUBCELL_CENTERING_STEP) {
         continue;
       }
-      const key = `${Math.floor(boundary.to.x)},${Math.floor(boundary.to.y)},${Math.floor(boundary.to.z)}`;
+      const key = `${Math.floor(boundary.to.x)},${boundary.to.y},${Math.floor(boundary.to.z)}`;
       if (seen.has(key)) continue;
       seen.add(key);
       matches.push(boundary);
@@ -5682,7 +5764,7 @@ export function createMinecraftNavigation(
         tz: number,
         confirmedBlockedFromFeet: boolean
       ): void => {
-        const key = `${tx},${Math.floor(ty)},${tz}`;
+        const key = `${tx},${ty},${tz}`;
         if (seenTargets.has(key)) return;
         seenTargets.add(key);
         const dy = ty - feet.y;
@@ -5711,15 +5793,21 @@ export function createMinecraftNavigation(
       // transitions were not expanded from `floor(feet)`, append 1-block
       // orthogonal walk/step/drop neighbours and verify below that each
       // fallback neighbour was actually BLOCKED from `feet`.
-      if (!isPrimaryCell || search.status === "NO_PATH_IN_MEMORY") {
+      const neighborHeights = !isPrimaryCell || search.status === "NO_PATH_IN_MEMORY" ? [cellY, cellY + 1, cellY - 1] : [];
+      // The top of a chest or farmland and the floor beside it can share a block Y.
+      // Verify the measured walking height independently of a rejected drop into that cell.
+      if (feet.y - Math.floor(feet.y) >= 0.75 && (neighborHeights.length > 0 || overhangCandidates.length > 0)) {
+        neighborHeights.unshift(feet.y);
+      }
+      if (neighborHeights.length > 0) {
         for (const [dx, dz] of [
           [1, 0],
           [-1, 0],
           [0, 1],
           [0, -1],
         ] as const) {
-          for (const dy of [0, 1, -1] as const) {
-            addCandidate(cellX + dx, cellY + dy, cellZ + dz, false);
+          for (const y of neighborHeights) {
+            addCandidate(cellX + dx, y, cellZ + dz, false);
           }
         }
       }
@@ -6582,6 +6670,7 @@ export function createMinecraftNavigation(
     state.feetTargetOffsetChecked = request.continuation !== undefined;
     let status: MinecraftTravelStatus = "FAILED";
     let stopReason = "failed";
+    let finalSnapshot: MinecraftObservationSnapshot | undefined;
     let continuationScopeMismatch = false;
     try {
       try {
@@ -6644,7 +6733,7 @@ export function createMinecraftNavigation(
         }
       }
       if (status !== "ARRIVED" && status !== "UNAVAILABLE" && status !== "BUSY") {
-        refreshLastMeasure(state);
+        finalSnapshot = refreshLastMeasure(state);
       }
     } finally {
       request.signal?.removeEventListener("abort", externalAbort);
@@ -6655,7 +6744,11 @@ export function createMinecraftNavigation(
         retain(recordOf(intent, state, completed));
       }
     }
-    return buildTravel(intent, state, status, stopReason, await cliffDropNote(state, intent, status));
+    const doorway = await nearbyDoorway(state, intent, status, finalSnapshot).catch((error: unknown) => {
+      state.diagnostics.push(`doorway evidence unavailable: ${String(error)}`);
+      return undefined;
+    });
+    return buildTravel(intent, state, status, stopReason, await cliffDropNote(state, intent, status), doorway);
   }
 
   function travelBlockedStatus(reason: string): MinecraftTravelStatus {

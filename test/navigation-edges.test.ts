@@ -718,6 +718,156 @@ test("search terminal states map to explicit travel statuses", async () => {
   }
 });
 
+test("centering after a blocked search preserves the elevated walking surface beside a lower floor", async (t) => {
+  for (const [block, height, blockedHeights] of [
+    ["chest", 67.875, [67, 67.875]],
+    ["farmland", 67.9375, [67]],
+  ] as const) {
+    await t.test(block, async () => {
+      const start = { x: 74.24, y: height, z: -236.47 };
+      const target = { kind: "feet", position: { x: 76.5, y: height, z: -236.5 } } as const;
+      const body = createFakeBody({ position: start, grounded: true, ignoreSampleCells: true });
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body: { feet }, target }) => feet.x === start.x ? {
+        ...walkRoute(feet, 0, target), status: "BUDGET_EXHAUSTED", budget: "time", reason: "search time slice exhausted",
+        boundaries: blockedHeights.map(y => ({
+          from: feet, to: { x: 75.24, y, z: -236.47 }, status: "BLOCKED", reason: `collision with ${block}`,
+        })),
+      } : walkRoute(feet, 2, target));
+      spatial.setVerify(({ from, to }) => openVerdict(
+        Math.floor(to.x) === 75 && (to.y !== height || from.x === start.x) ? "BLOCKED" : "OPEN"
+      ));
+      const result = await navigationFor(body, spatial).travelTo({
+        delegationId: block, target, arrival: { kind: "exact" }, allowedModes: ["walk", "drop"],
+      });
+      assert.equal(result.status, "ARRIVED", result.summary);
+      assert.deepEqual(result.segments[0]?.measuredTo, { x: 74.5, y: height, z: -236.5 });
+      assert.deepEqual(result.lastPosition, target.position);
+    });
+  }
+});
+
+test("blocked travel distinguishes the block cell from the fractional height of the attempted step", async (t) => {
+  for (const status of ["NO_PATH_IN_MEMORY", "BUDGET_EXHAUSTED"] as const) {
+    await t.test(status, async () => {
+      const spatial = createScriptedSpatial();
+      const start = { x: 74.5, y: 67.875, z: -236.5 };
+      const target = { kind: "feet", position: { x: 77.5, y: 67, z: -236.5 } } as const;
+      spatial.setSearch(request => ({
+        ...walkRoute(request.body.feet, 0, request.target), status, budget: status === "BUDGET_EXHAUSTED" ? "edges" : null,
+        reason: "collision with chest at (75,67,-237)",
+        boundaries: [{ from: start, to: { x: 75.5, y: 67.875, z: -236.5 },
+          status: "BLOCKED", reason: "collision with chest at (75,67,-237)" }],
+      }));
+      const body = createFakeBody({ position: start, grounded: true, solid: (_x, y) => y === 66 });
+      const result = await navigationFor(body, spatial).travelTo({ delegationId: status, target, arrival: { kind: "exact" } });
+      assert.match(result.summary, /collision with chest at \(75,67,-237\)/);
+      assert.match(result.summary, /\(74,67\.875,-237\)->\(75,67\.875,-237\)/);
+    });
+  }
+});
+
+test("short travel reports only observed doorway identities and open states at a solid obstruction", async (t) => {
+  for (const row of [
+    { label: "nearest visible open gate at a search limit", block: "oak_fence_gate", open: "true", budget: true,
+      expected: "nearbyDoorway=oak_fence_gate@(2,64,3) [open]" },
+    { label: "closed door at twenty blocks", block: "birch_door", open: "false", distance: 20,
+      expected: "nearbyDoorway=birch_door@(2,64,3) [closed]" },
+    { label: "cell twenty blocks west", block: "birch_door", open: "false", cellX: -20,
+      expected: "nearbyDoorway=birch_door@(2,64,3) [closed]" },
+    { label: "door with unknown state", block: "iron_door", expected: "nearbyDoorway=iron_door@(2,64,3) [unknown]" },
+    { label: "collision at an open door panel", block: "oak_door", open: "true",
+      reason: "collision with oak_door at (2,64,3)", expected: "nearbyDoorway=oak_door@(2,64,3) [open]" },
+    { label: "collision-only sample", hidden: true, block: "oak_door", expected: null, digHint: true },
+    { label: "outside the local window", block: "oak_door", z: 80, expected: null, digHint: true },
+    { label: "beyond twenty blocks", block: "oak_door", distance: 20.1, expected: null },
+    { label: "hazard stop", block: "oak_door", reason: "route enters fire hazard at (1,64,0)", expected: null },
+  ]) {
+    await t.test(row.label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body, target }) => ({
+        ...walkRoute(body.feet, 0, target), status: row.budget ? "BUDGET_EXHAUSTED" : "NO_PATH_IN_MEMORY",
+        budget: row.budget ? "edges" : null, reason: row.budget ? "edges" : "blocked",
+        boundaries: [{ from: body.feet, to: { x: 1.5, y: 64, z: 0.5 }, status: "BLOCKED",
+          reason: row.reason ?? "collision with cobblestone" }],
+      }));
+      const fake = createFakeBody();
+      const door = blockStateObservation({ x: 2, y: 64, z: row.z ?? 3 }, row.block, row.open ? { open: row.open } : {});
+      const nav = createMinecraftNavigation({
+        spatial, now: () => NAVIGATION_NOW,
+        body: {
+          ...fake,
+          readBlocks: () => assert.fail("a doorway lookup sampled live blocks"),
+          captureSnapshot(options) {
+            const snapshot = fake.captureSnapshot(options);
+            return { ...snapshot, observations: [...snapshot.observations,
+              row.hidden ? { ...door, origin: "local_sensor" as const, key: "world.nav_block.1" } : door,
+              blockStateObservation({ x: 0, y: 64, z: 1 }, "oak_trapdoor", { open: "true" }),
+              ...(row.budget ? [blockStateObservation({ x: 3, y: 64, z: 7 }, "oak_door", { open: "false" })] : []),
+            ] };
+          },
+        },
+      });
+      const target = row.cellX === undefined
+        ? { kind: "feet", position: { x: 0.5 + (row.distance ?? 4), y: 64, z: 0.5 } } as const
+        : { kind: "cell", position: { x: row.cellX, y: 64, z: 0 } } as const;
+      const result = await nav.travelTo({ delegationId: row.label, target, arrival: { kind: "exact" } });
+      assert.equal(result.status, row.budget ? "BUDGET_EXHAUSTED" : "NO_PATH", result.summary);
+      if (row.expected === null) assert.doesNotMatch(result.summary, /nearbyDoorway/);
+      else assert.ok(result.summary.includes(row.expected), result.summary);
+      if (row.reason?.includes("oak_door")) {
+        assert.doesNotMatch(result.summary, /closed door\/gate blocks walking/);
+        assert.match(result.summary, /oak_door is a protected structure/);
+      }
+      assert.equal(result.summary.includes(DIG_AUTHORIZATION_HINT), row.digHint === true, result.summary);
+      assert.deepEqual(result.originalTarget, target);
+      assert.deepEqual(result.actions, []);
+    });
+  }
+});
+
+test("short wall detours get one longer search within the remaining travel budget", async (t) => {
+  for (const row of [
+    { label: "wall at sixteen blocks", distance: 16, budget: "time", slices: [1500, 5000] },
+    { label: "cell sixteen blocks west", distance: -16, cell: true, budget: "time", slices: [1500, 5000] },
+    { label: "remaining wall time", distance: 4, budget: "time", wallTime: 3500, slices: [1500, 2000] },
+    { label: "last search run", distance: 4, budget: "time", runs: 1, slices: [1500] },
+    { label: "outside detour range", distance: 17, budget: "time", slices: [1500] },
+    { label: "edge cap", distance: 4, budget: "edges", slices: [1500] },
+    { label: "no wall evidence", distance: 4, budget: "time", reason: "column_no_support", slices: [1500] },
+  ]) {
+    await t.test(row.label, async () => {
+      const spatial = createScriptedSpatial();
+      const slices: number[] = [];
+      let clock = 10_000;
+      const searchTarget = { x: row.distance + 0.5, y: 64, z: 0.5 };
+      const target = row.cell
+        ? { kind: "cell", position: { x: row.distance, y: 64, z: 0 } } as const
+        : { kind: "feet", position: searchTarget } as const;
+      spatial.setSearch(request => {
+        const slice = request.budget!.maxSearchMs!;
+        slices.push(slice);
+        assert.deepEqual(request.target, searchTarget);
+        assert.equal(request.budget!.deadlineMs, clock + slice);
+        clock += slice;
+        return {
+          ...walkRoute(request.body.feet, 0, request.target), status: "BUDGET_EXHAUSTED", budget: row.budget,
+          boundaries: [{ from: request.body.feet, to: { x: 1.5, y: 64, z: 0.5 }, status: "BLOCKED",
+            reason: row.reason ?? "collision with cobblestone" }],
+        };
+      });
+      const result = await navigationFor(undefined, spatial, () => clock).travelTo({
+        delegationId: row.label, target, arrival: { kind: "exact" }, allowedModes: ["walk"],
+        budget: { maxWallTimeMs: row.wallTime ?? 30_000, maxSearchRuns: row.runs ?? 4 },
+      });
+      assert.deepEqual(slices, row.slices, result.summary);
+      assert.equal(result.budget.used.searchRuns, row.slices.length);
+      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+      assert.deepEqual(result.actions, []);
+    });
+  }
+});
+
 test("travel reports a blocked step once and keeps nearby blockers for distant evidence gaps", async (t) => {
   const blocked = {
     status: "BLOCKED", reason: "collision with andesite",
