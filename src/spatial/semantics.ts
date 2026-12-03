@@ -347,6 +347,40 @@ export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonl
     : meaningful;
 }
 
+export function findUnmatchedExplicitQueryTargets(
+  rawQuery: string,
+  anchors: readonly { readonly label: string; readonly note?: string }[],
+  labelCounts: readonly { readonly label: string; readonly count: number }[] = [],
+): readonly string[] {
+  const text = rawQuery.toLowerCase();
+  const rawTokens = tokenize(text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_")));
+  const explicitTargets = new Set<string>();
+  for (const token of rawTokens) {
+    if (EXACT_RESOURCE_BLOCKS.has(token) || STATION_BLOCKS.has(token) || CONTAINER_BLOCKS.has(token)) {
+      explicitTargets.add(token);
+    }
+  }
+  for (const [pattern, aliases] of CJK_ALIASES) {
+    if (pattern === FORTRESS_CJK || !pattern.test(text)) continue;
+    for (const alias of aliases) {
+      if (EXACT_RESOURCE_BLOCKS.has(alias) || STATION_BLOCKS.has(alias) || CONTAINER_BLOCKS.has(alias)) {
+        explicitTargets.add(alias);
+      }
+    }
+  }
+  if (explicitTargets.size === 0) return [];
+  const presentLabels = new Set<string>(labelCounts.filter((entry) => entry.count > 0).map((entry) => entry.label.toLowerCase()));
+  const haystacks = anchors.map((anchor) => `${anchor.label} ${anchor.note ?? ""}`.toLowerCase());
+  const unmatched: string[] = [];
+  for (const target of explicitTargets) {
+    if (presentLabels.has(target)) continue;
+    if (haystacks.some((haystack) => haystack.includes(target))) continue;
+    unmatched.push(target);
+    if (unmatched.length >= 3) break;
+  }
+  return unmatched;
+}
+
 const COMPASS_DIRECTIONS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
 
 export function formatRelativeBlockOffset(dx: number, dz: number, dy: number): string {

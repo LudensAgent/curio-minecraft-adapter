@@ -352,3 +352,57 @@ test("spatial.query passes the caller's cancellation signal to anchor search", a
   assert.equal(receivedSignal, controller.signal);
   assert.equal(observedAbort, true);
 });
+
+test("spatial.query summary flags explicit target terms with zero direct matches", async (t) => {
+  const cases = [
+    {
+      label: "English explicit target missing from matched fortress anchors",
+      query: "fortress blaze spawner corridor",
+      anchors: [
+        { id: "p1", category: "place" as const, label: "blaze_kill_station", coordinates: [10, 67, 10] as const, observedAt: 10 },
+      ],
+      expectedPrefix: "(0 direct matches for: spawner)",
+    },
+    {
+      label: "Chinese explicit target missing from matched fortress anchors",
+      query: "fortress 刷怪笼 走廊",
+      anchors: [
+        { id: "p1", category: "place" as const, label: "fortress_north", coordinates: [10, 67, 10] as const, observedAt: 10 },
+      ],
+      expectedPrefix: "(0 direct matches for: spawner)",
+    },
+    {
+      label: "explicit target present in anchors omits missing prefix",
+      query: "fortress spawner",
+      anchors: [
+        { id: "r1", category: "resource" as const, label: "spawner", coordinates: [10, 67, 10] as const, observedAt: 10 },
+      ],
+      expectedPrefix: null,
+    },
+    {
+      label: "broad fortress query without explicit block target omits missing prefix",
+      query: "fortress corridor",
+      anchors: [
+        { id: "p1", category: "place" as const, label: "fortress_north", coordinates: [10, 67, 10] as const, observedAt: 10 },
+      ],
+      expectedPrefix: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const { capabilities } = spatialQueryHarness(async () => ({
+        scope: { worldId: "minecraft:test", spaceId: "the_nether", representation: "voxel-3d" },
+        anchors: row.anchors,
+        truncated: false,
+      }));
+      const out = await capabilities.querySpatial({ query: row.query });
+      assert.equal(out.status, "completed");
+      if (row.expectedPrefix === null) {
+        assert.doesNotMatch(out.summary, /0 direct matches for:/);
+      } else {
+        assert.ok(out.summary.includes(row.expectedPrefix), out.summary);
+      }
+    });
+  }
+});

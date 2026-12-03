@@ -125,3 +125,47 @@ test("visited deck summaries keep distinct components and exclude currently obst
   }
   assert.deepEqual(summarizeVisitedDecks([], { dimension: "the_nether" }), []);
 });
+
+test("multi-term anchor queries rank direct term matches ahead of nearer unrelated waypoints and synthetic decks", async (t) => {
+  const visit = (x: number, y: number) => ({
+    dimension: "the_nether", position: { x, y, z: 0 }, visitedAt: y, stale: false, fromPriorSession: false,
+  });
+  const footprints = [
+    ...[0, 4, 8, 12].map((x) => visit(x, 62)),
+    ...[0, 4, 8, 12].map((x) => visit(x, 70)),
+  ];
+  const { memory, dispose } = await createSpatialHarness({
+    readFootprints: () => footprints,
+    sessionId: "relevance-ranking",
+  });
+  t.after(dispose);
+  await memory.initialize();
+  const context = contextFor(memory, "the_nether");
+  const scope = context.spatialScope;
+
+  await memory.markPlace({
+    action: "set", dim: "the_nether", name: "portal_landing",
+    position: { x: 1, y: 62, z: 0 }, note: "bridgehead arrival pad",
+  });
+  await memory.markPlace({
+    action: "set", dim: "the_nether", name: "blaze_kill_station",
+    position: { x: 120, y: 67, z: 0 }, note: "brick hallway",
+  });
+  await memory.markPlace({
+    action: "set", dim: "the_nether", name: "fortress_corridor_north",
+    position: { x: 140, y: 67, z: 0 }, note: "north brick corridor",
+  });
+
+  const result = await memory.searchAnchors({
+    scope,
+    center: [0.5, 62, 0.5],
+    query: "fortress blaze spawner corridor",
+    category: "all",
+  }, context);
+
+  const labels = result.anchors.map(({ label }) => label);
+  assert.equal(labels[0], "fortress_corridor_north", `expected 2-term match first, got ${labels.join(", ")}`);
+  assert.equal(labels[1], "blaze_kill_station", `expected 1-term match second, got ${labels.join(", ")}`);
+  assert.ok(labels.indexOf("portal_landing") > labels.indexOf("blaze_kill_station"), labels.join(", "));
+  assert.ok(labels.indexOf("visited_deck") > labels.indexOf("portal_landing"), labels.join(", "));
+});

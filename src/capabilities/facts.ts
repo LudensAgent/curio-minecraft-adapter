@@ -49,6 +49,7 @@ import {
 } from "../perception/blocks.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
 import {
+  findUnmatchedExplicitQueryTargets,
   formatRelativeBlockOffset,
   isContainerAnchorBlock,
   isPlaceFixtureBlock,
@@ -1533,9 +1534,17 @@ export async function querySpatial(
       /shaft|stair|tunnel|mine|cave|pit|deep|underground|corridor/i.test(query)
         ? ' (anchors index observed stations/beds/containers/ores only; use mode: "deepest" for lowest visited shaft/cave points or mode: "farthest" with direction for tunnel endpoints)'
         : "";
+    const unmatchedTargets =
+      anchors.length > 0 && query !== null
+        ? findUnmatchedExplicitQueryTargets(query, anchors, labelCounts)
+        : [];
+    const unmatchedPrefix =
+      unmatchedTargets.length > 0
+        ? `(0 direct matches for: ${unmatchedTargets.join(", ")}) `
+        : "";
     const preview =
       anchors.length > 0
-        ? `${anchors.length} observed anchor(s), ${matchesText} [${shown}]`
+        ? `${unmatchedPrefix}${anchors.length} observed anchor(s), ${matchesText} [${shown}]`
         : totalMatched > 0
           ? `${matchesText}, no anchors in preview`
           : `no observed anchors found in ${currentDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
