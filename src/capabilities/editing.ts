@@ -3783,7 +3783,7 @@ export async function gather(
         const cap = usableInventoryCapacityFor(lastSnap, block);
         if (cap !== null && cap.emptyUsable === 0) {
           inventoryFullNote =
-            "note: player inventory (slots 9..44) has 0 empty slots — toss or store an unwanted stack if the drop cannot stack";
+            "note: player inventory (slots 9..44) has 0 empty slots — existing partial stacks up to 64/16 still absorb matching drops, while a new item type needs 1 empty slot";
         }
       }
     }

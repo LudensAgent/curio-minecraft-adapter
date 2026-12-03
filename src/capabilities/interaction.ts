@@ -165,7 +165,7 @@ export async function pickup(
       return finish(
         "blocked",
         "inventory_full",
-        `cannot pick up ${item}: player inventory (slots 9..44) is full (0 empty slots and no partial ${item} stack) — toss or store an unwanted stack first`,
+        `cannot pick up ${item}: player inventory (slots 9..44) has 0 empty slots and no partial ${item} stack (a new stackable item needs 1 empty slot for up to 64/16)`,
         { item, collected: 0, pickupObserved: false, position: entity.position },
         before
       );
@@ -345,7 +345,7 @@ export async function pickup(
       return finish(
         "blocked",
         "inventory_full",
-        `cannot pick up ${item}: player inventory (slots 9..44) is full (0 empty slots and no partial ${item} stack) — toss or store an unwanted stack first`,
+        `cannot pick up ${item}: player inventory (slots 9..44) has 0 empty slots and no partial ${item} stack (a new stackable item needs 1 empty slot for up to 64/16)`,
         { item, collected: 0, pickupObserved: false, position: lastPositionVec },
         last
       );

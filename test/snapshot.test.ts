@@ -718,10 +718,12 @@ test("inventory.summary reports INVENTORY FULL when usable slots 9..44 are full 
   const invSummary = map.get("inventory.summary");
   assert.equal(invSummary?.status, "observed");
   assert.equal(invSummary?.value?.type, "string");
+  const summaryText = invSummary?.value?.type === "string" ? invSummary.value.value : "";
   assert.match(
-    invSummary?.value?.type === "string" ? invSummary.value.value : "",
-    /\(0 empty — INVENTORY FULL \(slots 9\.\.44\)/
+    summaryText,
+    /\(0 empty — INVENTORY FULL \(slots 9\.\.44; existing partial stacks up to 64\/16 still absorb matching drops, a new stackable item needs only 1 empty slot for up to 64, and mining\/tunneling works without empty slots when unwanted drops do not need to be picked up\)\)$/
   );
+  assert.doesNotMatch(summaryText, /toss or store/i);
   assert.deepEqual(map.get("inventory.empty_slots")?.value, {
     type: "number",
     value: 10,

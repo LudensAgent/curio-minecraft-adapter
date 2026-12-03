@@ -2283,7 +2283,7 @@ function inventoryObservations(
   const emptyHint =
     emptyUsable > 0
       ? `${emptyUsable} empty, e.g. ${emptyUsableSlots.map((slotIndex) => `s${slotIndex}`).join(",")}`
-      : "0 empty — INVENTORY FULL (slots 9..44); toss or store an unwanted stack before picking up drops or crafting";
+      : "0 empty — INVENTORY FULL (slots 9..44; existing partial stacks up to 64/16 still absorb matching drops, a new stackable item needs only 1 empty slot for up to 64, and mining/tunneling works without empty slots when unwanted drops do not need to be picked up)";
   const summaryText =
     summaryParts.length === 0
       ? `empty (${emptyHint})`
