@@ -7690,6 +7690,94 @@ function readBoatEntities(bot: MinecraftActionBotView): readonly BoatEntitySumma
   return boats;
 }
 
+async function observeEnderEyeFlight(
+  execution: MinecraftActionExecution,
+  throwOrigin: MinecraftActionVec3,
+  existingIds: Set<number>
+) {
+  const { bot } = execution;
+  let until = Math.min(execution.deadline, execution.now() + 4_500);
+  let flight: {
+    entityId: number;
+    firstPosition: MinecraftActionVec3;
+    lastPosition: MinecraftActionVec3;
+    sampleCount: number;
+  } | null = null;
+  let disappeared = false;
+  let drop: ReturnType<typeof readNearbyDropEntities>[number] | undefined;
+  try {
+    while (!execution.signal.aborted && execution.now() <= until) {
+      execution.checkContext();
+      if (!isRecord(bot.entities)) break;
+      if (flight === null) {
+        let nearest = 12;
+        for (const entity of Object.values(bot.entities)) {
+          if (!isRecord(entity) || entity.name !== "eye_of_ender" || entity.isValid === false) continue;
+          const id = finiteNumber(entity.id);
+          if (id === null || existingIds.has(id)) continue;
+          const position = vec3Of(entity.position);
+          if (position === null) continue;
+          // An eye first seen outside the throw radius cannot become a match by flying closer.
+          existingIds.add(id);
+          const range = distance(throwOrigin, position);
+          if (range > nearest) continue;
+          nearest = range;
+          flight = { entityId: id, firstPosition: position, lastPosition: position, sampleCount: 1 };
+        }
+      } else if (!disappeared) {
+        const entity = findEntity(bot, flight.entityId);
+        if (entity?.name === "eye_of_ender" && entity.isValid !== false) {
+          const position = vec3Of(entity.position);
+          if (position !== null) {
+            flight.lastPosition = position;
+            flight.sampleCount++;
+          }
+        } else {
+          disappeared = true;
+          until = Math.min(until, execution.now() + 300);
+        }
+      }
+      if (flight !== null && disappeared) {
+        drop = readNearbyDropEntities(bot, flight.lastPosition).find(({ entityId, stack }) => {
+          if (existingIds.has(entityId) || stack?.name !== "ender_eye") return false;
+          const entity = findEntity(bot, entityId);
+          return entity?.name === "item" && entity.isValid !== false;
+        });
+        if (drop !== undefined) break;
+      }
+      const remaining = until - execution.now();
+      if (remaining <= 0) break;
+      await execution.sleep(Math.min(50, remaining));
+    }
+  } catch (error) {
+    // Keep samples recorded before an abort. The caller records the interruption in the receipt.
+    if (!(error instanceof MinecraftActionInterruption)) throw error;
+  }
+  if (flight === null) return null;
+  const start = flight.sampleCount >= 2 ? flight.firstPosition : throwOrigin;
+  const dx = flight.lastPosition.x - start.x;
+  const dy = flight.lastPosition.y - start.y;
+  const dz = flight.lastPosition.z - start.z;
+  const horizontalDistance = Math.hypot(dx, dz);
+  const bearingDegrees = horizontalDistance < 0.1 ? null : (Math.atan2(dx, -dz) * 180 / Math.PI + 360) % 360;
+  const directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
+  // A cancelled drop search cannot establish a terminal outcome.
+  const outcome = !disappeared ? "in_flight"
+    : drop !== undefined ? "dropped"
+    : execution.now() >= until ? "shattered_or_despawned" : "unknown";
+  return {
+    ...flight,
+    throwOrigin,
+    displacement: { dx, dy, dz },
+    horizontalDistance,
+    bearingDegrees,
+    cardinal: bearingDegrees === null ? null : directions[Math.round(bearingDegrees / 45) % 8]!,
+    verticalTrend: dy > 0.5 ? "rising" : dy < -0.5 ? "descending" : "level",
+    outcome,
+    ...(drop === undefined ? {} : { dropEntityId: drop.entityId, dropPosition: drop.position }),
+  };
+}
+
 export async function executeUseItem(
   execution: MinecraftActionExecution,
   request: MinecraftUseItemActionRequest
@@ -7704,6 +7792,8 @@ export async function executeUseItem(
     reject("invalid_input", "target must be self or a block target");
   }
   const bareItem = request.item.replace(/^minecraft:/, "");
+  const throwingEnderEye = bareItem === "ender_eye" && target.kind === "self";
+  const inventoryItemName = throwingEnderEye ? bareItem : request.item;
   if (target.kind === "self" && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(bareItem)) {
     const currentFood = finiteNumber(execution.bot.food);
     if (currentFood !== null && currentFood >= 20 && isHungerGatedFood(bareItem)) {
@@ -8008,7 +8098,7 @@ export async function executeUseItem(
   execution.checkContext();
   const initialHand = handReadback(bot);
   const beforeHeldName = initialHand.known ? (initialHand.item?.name ?? null) : undefined;
-  const prepared = await prepareHeldItem(execution, request.item, request.inventorySlot, undefined, undefined, missingItemHint);
+  const prepared = await prepareHeldItem(execution, inventoryItemName, request.inventorySlot, undefined, undefined, missingItemHint);
   if (prepared.kind === "outcome") return prepared.outcome;
   const heldDurabilityBefore = readHeldDurability(bot);
 
@@ -8089,6 +8179,11 @@ export async function executeUseItem(
     return nearest;
   };
   const rayAimPoint = fluidInteraction?.aimPoint ?? boatPlacement?.aimPoint ?? null;
+  const throwOrigin = throwingEnderEye ? selfEyePosition(bot) ?? selfPosition(bot) : null;
+  // Mineflayer indexes both projectiles and dropped items by their server entity ID.
+  const entityIdsBefore = throwingEnderEye && isRecord(bot.entities)
+    ? new Set(Object.keys(bot.entities).map(Number))
+    : null;
 
   let interrupted: string | null = null;
   let sdkError: unknown = null;
@@ -8165,6 +8260,12 @@ export async function executeUseItem(
   }
 
   const useTargetPosition = block === null ? null : observePosition;
+  // Inventory packets settle during flight observation, under the same action deadline.
+  const inventorySettleUntil = throwingEnderEye ? Math.min(execution.deadline, execution.now() + 500) : null;
+  const eyeTrajectory = useInvoked && throwOrigin !== null && entityIdsBefore !== null
+    ? await observeEnderEyeFlight(execution, throwOrigin, entityIdsBefore)
+    : null;
+  if (throwingEnderEye && execution.signal.aborted) interrupted ??= interruptionCause(execution);
   let targetChanged = false;
   if (boatPlacement !== null) {
     try {
@@ -8243,7 +8344,7 @@ export async function executeUseItem(
         () =>
           inventorySignature(countSignature(bot)) !== beforeEntries ||
           (heldDurabilityBefore !== null && readHeldDurability(bot) !== heldDurabilityBefore),
-        500
+        inventorySettleUntil === null ? 500 : Math.max(0, inventorySettleUntil - execution.now())
       );
     } catch (error) {
       if (!(error instanceof MinecraftActionInterruption)) throw error;
@@ -8258,17 +8359,12 @@ export async function executeUseItem(
   const blockReadbackKnown = finalBlockRead === null || finalBlockRead.status === "observed";
   const inventoryKnown =
     prepared.resourceBefore !== null && afterItems !== null && inventoryFresh;
-  const effectsKnown =
-    boatPlacement !== null
-      ? spawnedBoat !== null || inventoryKnown
-      : block === null
-        ? spawnedBoat !== null || inventoryKnown
-        : blockReadbackKnown && inventoryKnown;
+  const verifiesBlock = block !== null && boatPlacement === null;
+  const spawnObserved = spawnedBoat !== null || eyeTrajectory !== null;
+  const effectsKnown = verifiesBlock ? blockReadbackKnown && inventoryKnown : spawnObserved || inventoryKnown;
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
-  // Self-use is confirmed only when the requested item itself was consumed.
-  // An unrelated inventory change (a pickup, another stack) is not evidence
-  // for this operation and belongs to whatever caused it.
-  const requestedDelta = resourceChanges.find((change) => change.item === request.item);
+  // An unrelated inventory change does not confirm use of the requested item.
+  const requestedDelta = resourceChanges.find((change) => change.item === inventoryItemName);
   const itemConsumed = requestedDelta !== undefined && (requestedDelta.delta ?? 0) < 0;
   const fluidContainerSwapped =
     fluidInteraction !== null &&
@@ -8276,14 +8372,7 @@ export async function executeUseItem(
     resourceChanges.some(
       (change) => change.item === fluidInteraction.expectedItem && (change.delta ?? 0) > 0
     );
-  const changed =
-    boatPlacement !== null
-      ? spawnedBoat !== null || itemConsumed
-      : block === null
-        ? itemConsumed || spawnedBoat !== null
-        : fluidInteraction !== null
-          ? fluidContainerSwapped || targetChanged
-          : targetChanged;
+  const changed = verifiesBlock ? targetChanged || fluidContainerSwapped : spawnObserved || itemConsumed;
   const observedEffects = Object.freeze([
     observedBefore,
     ...(finalBlockRead === null || finalBlockRead.status !== "observed"
@@ -8308,6 +8397,9 @@ export async function executeUseItem(
             observedAt: execution.now(),
           }),
         ]),
+    ...(eyeTrajectory === null ? [] : [
+      readbackEffect(execution, "entity.trajectory", String(eyeTrajectory.entityId), eyeTrajectory),
+    ]),
     ...(resourceChanges.length > 0
       ? [
           Object.freeze({
@@ -8320,12 +8412,8 @@ export async function executeUseItem(
         ]
       : []),
   ]);
-  const targetKnown =
-    boatPlacement !== null
-      ? spawnedBoat !== null || (prepared.resourceBefore !== null && afterItems !== null)
-      : block === null
-        ? spawnedBoat !== null || (prepared.resourceBefore !== null && afterItems !== null)
-        : blockReadbackKnown;
+  const targetKnown = verifiesBlock ? blockReadbackKnown
+    : spawnObserved || (prepared.resourceBefore !== null && afterItems !== null);
   const status = changed
     ? "completed"
     : !targetKnown
@@ -8390,24 +8478,26 @@ export async function executeUseItem(
     sdkError === null
       ? "item.use performs right-click activation on an existing block; to break a block use block.mine, and to place a block use block.place"
       : null;
-  if (consumableHoldHint !== null) {
-    diagnostics.push(consumableHoldHint);
-  } else if (fluidScoopHint !== null) {
-    diagnostics.push(fluidScoopHint);
-  } else if (boatPlacementHint !== null) {
-    diagnostics.push(boatPlacementHint);
-  } else if (blockActivationHint !== null) {
-    diagnostics.push(blockActivationHint);
+  const noEffectHint = !changed && throwingEnderEye
+    ? "no ender_eye consumption or eye_of_ender spawn was observed, and ender_eye only locates strongholds in the Overworld"
+    : consumableHoldHint ?? fluidScoopHint ?? boatPlacementHint ?? blockActivationHint;
+  if (noEffectHint !== null) diagnostics.push(noEffectHint);
+  let summary: string;
+  if (eyeTrajectory !== null) {
+    const { entityId, firstPosition, lastPosition, horizontalDistance, bearingDegrees, cardinal,
+      displacement, verticalTrend, outcome, dropEntityId, dropPosition } = eyeTrajectory;
+    const start = eyeTrajectory.sampleCount >= 2 ? firstPosition : eyeTrajectory.throwOrigin;
+    const coords = (p: MinecraftActionVec3) => `(${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)})`;
+    const bearing = bearingDegrees === null ? "undetermined" : `${Number(bearingDegrees.toFixed(1)) % 360}° ${cardinal}`;
+    summary = `use_item ${request.item} observed eye_of_ender entityId=${entityId} from ${coords(start)} to ${coords(lastPosition)}` +
+      `, horizontal=${horizontalDistance.toFixed(2)}, bearing=${bearing}, dy=${displacement.dy.toFixed(2)} (${verticalTrend}), outcome=${outcome}` +
+      (dropPosition === undefined ? "" : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)})`);
+  } else if (spawnedBoat !== null) {
+    summary = `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`;
+  } else {
+    summary = changed ? `use_item ${request.item} had an observed effect on ${targetKey}`
+      : `use_item ${request.item} returned without an observed effect on ${targetKey}${noEffectHint === null ? "" : ` (${noEffectHint})`}`;
   }
-  const noEffectHint =
-    consumableHoldHint ?? fluidScoopHint ?? boatPlacementHint ?? blockActivationHint;
-  const summary = changed
-    ? spawnedBoat !== null
-      ? `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`
-      : `use_item ${request.item} had an observed effect on ${targetKey}`
-    : noEffectHint !== null
-      ? `use_item ${request.item} returned without an observed effect on ${targetKey} (${noEffectHint})`
-      : `use_item ${request.item} returned without an observed effect on ${targetKey}`;
   return Object.freeze({
     status,
     sdkOutcome: useInvoked
@@ -8417,15 +8507,7 @@ export async function executeUseItem(
           ? "returned"
           : "unknown"
       : "not_invoked",
-    observedOutcome: changed
-      ? "confirmed"
-      : block === null || boatPlacement !== null
-        ? targetKnown
-          ? "not_observed"
-          : "unknown"
-        : blockReadbackKnown
-          ? "not_observed"
-          : "unknown",
+    observedOutcome: changed ? "confirmed" : targetKnown ? "not_observed" : "unknown",
     stopReason: changed
       ? null
       : !targetKnown
