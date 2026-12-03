@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { createMinecraftAdapterModule, MINECRAFT_ADAPTER_ID, type MinecraftAdapterHost } from "../src/module.ts";
 import { isEntityOccludedByTerrain } from "../src/perception/blocks.ts";
@@ -198,6 +199,63 @@ test("Spatial memory stays stable as the current corridor exit changes with the 
       if (exit !== undefined) assert.equal(corridor?.source, MINECRAFT_ADAPTER_ID, label);
     }
     assert.equal(bot.calls.filter(({ method }) => method === "blockAt").length, readsBefore);
+  } finally {
+    await host.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Spatial memory keeps its entrance across two shaft mouths while the corridor exit follows the player", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "two-shaft-mouths-"));
+  // Each shaft has alternating stone ledges and a surface mouth at y=68.
+  const ledges = Array.from({ length: 13 }, (_, i) => ({ y: 20 + 4 * i, z: i % 2 }));
+  const stances = [
+    { x: -2, y: 72, z: 0 },
+    ...ledges.map((ledge) => ({ x: 0, ...ledge })).reverse(),
+    { x: 4, y: 20, z: 0 }, { x: 8, y: 19, z: 0 }, { x: 13, y: 21, z: 0 },
+    ...ledges.map((ledge) => ({ x: 16, ...ledge })),
+  ];
+  const transport = createActionTransport({
+    dimension: "overworld", onGround: false,
+    blocks: stances.map(({ x, y, z }) => block("stone", { x, y: y - 1, z })),
+  });
+  let now = 1_700_000_000_000;
+  const module = createMinecraftAdapterModule({ createBot: transport.createBot, spatial: true });
+  const host = await module.createHost({ ...(await moduleHostInput(directory, transport)), clock: () => now });
+  try {
+    const lease = host.openLease({ portId: "port", scopeId: "scope" });
+    const initialized = lease.gameAdapterPort.initialize?.();
+    await waitFor(() => transport.bots.length === 1, "the bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+    bot.entity.onGround = true;
+    for (const { x, y, z } of stances) {
+      now += 1_000;
+      bot.setPosition(x + 0.5, y, z + 0.5);
+      host.subscribeObservations?.(() => {})?.();
+      await setImmediate();
+    }
+
+    // Keep the recorded visits fixed while sampling live poses.
+    bot.entity.onGround = false;
+    bot.setPosition(-1.5, 72, 0.5);
+    const memoryId = "minecraft:spatial_memory:overworld";
+    const memory = host.readRunObservations?.().find(({ id }) => id === memoryId);
+    assert.ok(memory);
+    assert.ok(memory.summary.includes("deepest y=19 @(8,19,0), entry @(0,68,0) 2m via @(0,44,0)"), memory.summary);
+    for (const [x, y, exit] of [
+      [8, 68, undefined],
+      [15, 68, undefined],
+      [4, 20, "current corridor exit @(0,68,0) 4m W +48y"],
+      [13, 21, "current corridor exit @(16,68,0) 3m E +47y"],
+    ] as const) {
+      bot.setPosition(x + 0.5, y, 0.5);
+      const observations = host.readRunObservations?.() ?? [];
+      const position = `at (${x},${y},0)`;
+      assert.equal(observations.find(({ id }) => id === memoryId)?.summary, memory.summary, position);
+      assert.equal(observations.find(({ id }) => id === "minecraft:corridor_exit:overworld")?.summary, exit, position);
+    }
   } finally {
     await host.shutdown();
     await rm(directory, { recursive: true, force: true });

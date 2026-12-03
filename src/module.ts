@@ -3211,13 +3211,10 @@ class Host implements MinecraftAdapterHost {
                 y: Math.floor(pose.eye.y - 1.62 + 0.15),
                 z: Math.floor(pose.eye.z),
               };
-        // The earliest retained visit in this dimension keeps bearings independent of live feet;
-        // shaftProximity ranks connected shaft entrances and reports distance from live feet.
-        const visitedExtent = summarizeVisitedExtent(footprints, {
-          dimension: dim,
-          ...(livePosition === undefined ? {} : { shaftProximity: livePosition }),
-          readBlocks,
-        });
+        // Omit shaftProximity to keep minecraft:spatial_memory:${dim} stable for prompt caching as the player moves.
+        // Bearings, shaft entrance ranking and distances use the earliest retained visit.
+        // minecraft:corridor_exit:${dim} below uses livePosition for underground exit guidance.
+        const visitedExtent = summarizeVisitedExtent(footprints, { dimension: dim, readBlocks });
         const hasRecordedMemory =
           visitedExtent !== null ||
           spatialSummary.restoredVoxelBaseline ||
