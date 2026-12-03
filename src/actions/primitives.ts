@@ -6487,16 +6487,22 @@ async function prepareHeldItem(
   }
 
   const matchingHint = (reason: string) => {
-    const matchingSlots = items
-      .filter((item) => item.name === itemName)
-      .map(itemSlotOf)
-      .filter((slot) => slot !== null);
+    const matching = items.filter((item) => item.name === itemName);
     const slotMismatchOrEmpty = reason === "inventory_slot_mismatch" || reason === "inventory_slot_empty";
-    if (matchingSlots.length === 0) return slotMismatchOrEmpty ? missingItemHint : "";
-    const omitSlot = slotMismatchOrEmpty
-      ? `; omit inventorySlot to use any matching ${itemName} if one is held or the match is unambiguous`
+    if (matching.length === 0) {
+      return slotMismatchOrEmpty ? ` (no matching stacks in inventory)${missingItemHint}` : "";
+    }
+    const matchingSlots = matching.map(itemSlotOf).filter((slot) => slot !== null);
+    if (matchingSlots.length === 0) return " (matching stacks have no readable inventory slots)";
+    const slotList = ` (matching stacks in slots: ${matchingSlots.join(", ")})`;
+    if (!slotMismatchOrEmpty) return slotList;
+    if (matching.length === 1) {
+      return ` (pass inventorySlot ${matchingSlots[0]} or omit inventorySlot because only that slot matches)`;
+    }
+    const heldHint = heldItemName(bot) === itemName
+      ? " or omit inventorySlot to use the matching stack already held in the main hand"
       : "";
-    return ` (matching stacks in slots: ${matchingSlots.join(", ")}${omitSlot})`;
+    return `${slotList}. Pass one as inventorySlot${heldHint}.`;
   };
 
   let target: MinecraftActionBotItem | null = null;

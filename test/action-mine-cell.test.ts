@@ -178,7 +178,7 @@ test("mine_cell uses only an explicitly requested tool and never auto-selects on
     });
     assert.equal(result.status, "rejected");
     assert.equal(result.stopReason, "inventory_slot_mismatch");
-    assert.doesNotMatch(result.summary, /matching stacks|omit inventorySlot/);
+    assert.equal(result.summary, "cannot use iron_pickaxe: inventory_slot_mismatch (no matching stacks in inventory)");
     assert.equal(methods(bot).includes("dig"), false);
     await adapter.shutdown();
   });
@@ -203,44 +203,83 @@ test("mine_cell uses only an explicitly requested tool and never auto-selects on
 });
 
 test("mine_cell reports matching tool slots and honors the caller's slot choice", async (t) => {
-  for (const [label, inventorySlot, reason] of [
-    ["pinned slot holds another item", 38, "inventory_slot_mismatch"],
-    ["pinned slot is empty", 37, "inventory_slot_empty"],
-    ["distinct unpinned tools", undefined, "inventory_slot_required"],
-  ] as const) {
-    await t.test(label, async () => {
-      const firstPick = { name: "iron_pickaxe", count: 1, slot: 36, durabilityUsed: 0 };
+  const fresh = { name: "iron_pickaxe", count: 1, slot: 36, durabilityUsed: 0 };
+  const worn = { ...fresh, slot: 39, durabilityUsed: 12 };
+  const unlocated = { ...worn, slot: Number.NaN };
+  const chooseSlot = " (matching stacks in slots: 36, 39). Pass one as inventorySlot";
+  const required = "switching to iron_pickaxe requires an explicit inventorySlot";
+  const cases = [
+    {
+      label: "no matching stack", picks: [], handSlot: 38, hint: " (no matching stacks in inventory)",
+      omittedReason: "missing_item", omittedSummary: "the inventory does not contain iron_pickaxe", finalSlot: null,
+    },
+    {
+      label: "one matching stack", picks: [fresh], handSlot: 38,
+      hint: " (pass inventorySlot 36 or omit inventorySlot because only that slot matches)",
+      omittedReason: null, finalSlot: 36,
+    },
+    {
+      label: "distinct stacks with another item held", picks: [fresh, worn], handSlot: 38, hint: `${chooseSlot}.`,
+      omittedReason: "inventory_slot_required",
+      omittedSummary: `${required} (matching stacks in slots: 36, 39)`,
+      finalSlot: 39,
+    },
+    {
+      label: "distinct stacks with the worn pick held", picks: [fresh, worn], handSlot: 39,
+      hint: `${chooseSlot} or omit inventorySlot to use the matching stack already held in the main hand.`,
+      omittedReason: null, finalSlot: 39,
+    },
+    {
+      label: "identical copies with another item held", picks: [fresh, { ...fresh, slot: 39 }], handSlot: 38,
+      hint: `${chooseSlot}.`, omittedReason: null, finalSlot: 36,
+    },
+    {
+      label: "matching stack with no readable slot", picks: [unlocated], handSlot: 38,
+      hint: " (matching stacks have no readable inventory slots)", omittedReason: "inventory_slot_required",
+      omittedSummary: `${required} (matching stacks have no readable inventory slots)`, finalSlot: null,
+    },
+    {
+      label: "distinct stacks with only one readable slot", picks: [fresh, unlocated], handSlot: 38,
+      hint: " (matching stacks in slots: 36). Pass one as inventorySlot.", omittedReason: "inventory_slot_required",
+      omittedSummary: `${required} (matching stacks in slots: 36)`, finalSlot: 36,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
       const transport = mineTransport({
-        items: [
-          firstPick,
-          { name: "stone", count: 4, slot: 38 },
-          { ...firstPick, slot: 39, durabilityUsed: inventorySlot === undefined ? 12 : 0 },
-        ],
+        items: [...row.picks, { name: "stone", count: 4, slot: 38 }],
       });
       const adapter = createActionAdapter(transport);
       const bot = await startActionAdapter(adapter, transport);
-      try {
-        const result = await adapter.actions.mineCell({
-          position: TARGET, tool: { item: "iron_pickaxe", inventorySlot },
-        });
+      t.after(() => adapter.shutdown());
+      bot.quickBarSlot = row.handSlot - 36;
+      bot.heldItem = bot.inventory.slots[row.handSlot] ?? null;
+
+      const tool = { item: "iron_pickaxe" };
+      for (const [inventorySlot, reason] of [[38, "inventory_slot_mismatch"], [37, "inventory_slot_empty"]] as const) {
+        const result = await adapter.actions.mineCell({ position: TARGET, tool: { ...tool, inventorySlot } });
         assert.equal(result.status, "rejected", result.summary);
         assert.equal(result.stopReason, reason);
+        assert.equal(result.summary, `cannot use iron_pickaxe: ${reason}${row.hint}`);
         assert.equal(result.sdkOutcome, "not_invoked");
-        assert.deepEqual(methods(bot).filter(method => ["equip", "setQuickBarSlot", "dig"].includes(method)), []);
-        assert.equal(bot.getBlock(TARGET)?.name, "stone");
-        if (inventorySlot === undefined) {
-          assert.match(result.summary, /matching stacks in slots: 36, 39/);
-          assert.doesNotMatch(result.summary, /omit inventorySlot/);
-        } else {
-          assert.match(result.summary, /matching stacks in slots: 36, 39; omit inventorySlot to use any matching iron_pickaxe/);
-          const unpinned = await adapter.actions.mineCell({
-            position: TARGET, tool: { item: "iron_pickaxe" },
-          });
-          assert.equal(unpinned.status, "completed", unpinned.summary);
-        }
-      } finally {
-        await adapter.shutdown();
       }
+      if (row.omittedReason !== null) {
+        const result = await adapter.actions.mineCell({ position: TARGET, tool });
+        assert.equal(result.status, "rejected", result.summary);
+        assert.equal(result.stopReason, row.omittedReason);
+        assert.equal(result.summary, row.omittedSummary);
+        assert.equal(result.sdkOutcome, "not_invoked");
+      }
+      assert.deepEqual(methods(bot).filter(method => ["equip", "setQuickBarSlot", "dig"].includes(method)), []);
+      assert.equal(bot.getBlock(TARGET)?.name, "stone");
+
+      if (row.finalSlot === null) return;
+      const retry = await adapter.actions.mineCell({
+        position: TARGET, tool: row.omittedReason === null ? tool : { ...tool, inventorySlot: row.finalSlot },
+      });
+      assert.equal(retry.status, "completed", retry.summary);
+      assert.equal(bot.heldItem?.slot, row.finalSlot);
     });
   }
 });
