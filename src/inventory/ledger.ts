@@ -505,8 +505,12 @@ export function formatRememberedStorageObservation(
       : "";
 
   if (verifiedTotals.size === 0 && unverifiedTotals.size === 0) {
+    const scopeNote =
+      otherDimCount > 0
+        ? ` in ${dimension} (${freshnessNote}${otherDimCount} remembered container(s) in other dimensions are omitted here — use inventory.find_item("<name>") or workspace.needs to check cross-dimension stock; inventory.find_item queries only this ledger + backpack, not unopened containers)`
+        : ` (${freshnessNote}inventory.find_item queries only this ledger + backpack, not unopened containers)`;
     return Object.freeze({
-      summary: `${header}: no stored items recorded (${freshnessNote}inventory.find_item queries only this ledger + backpack, not unopened containers)`,
+      summary: `${header}: no stored items recorded${scopeNote}`,
       observedAt: latestObservedAt,
     });
   }
@@ -528,9 +532,14 @@ export function formatRememberedStorageObservation(
   const isTruncated =
     verifiedTotals.size > MAX_STORAGE_SUMMARY_ITEMS ||
     unverifiedTotals.size > MAX_STORAGE_SUMMARY_ITEMS;
-  const completenessNote = isTruncated
-    ? ""
-    : "complete across remembered containers; unlisted items are 0 in remembered storage; ";
+  const completenessNote =
+    otherDimCount > 0
+      ? isTruncated
+        ? `${otherDimCount} remembered container(s) in other dimensions are omitted here; `
+        : `complete for ${dimension} only; ${otherDimCount} remembered container(s) in other dimensions are omitted here — unlisted items may exist in other dimensions (use inventory.find_item("<name>") or workspace.needs for cross-dimension stock); `
+      : isTruncated
+        ? ""
+        : "complete across remembered containers; unlisted items are 0 in remembered storage; ";
 
   return Object.freeze({
     summary: `${header}: ${itemText} (${freshnessNote}${completenessNote}inventory.find_item queries this same ledger + backpack, not a live scan — call with "<name>" for coordinates or "*" for per-container breakdown)`,

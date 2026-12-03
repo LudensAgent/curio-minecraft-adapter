@@ -170,28 +170,47 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   assert.match(obs.summary, /overworld, 3 containers: 2 non-empty, 1 empty/);
   assert.match(obs.summary, /2 from prior session/);
   assert.match(obs.summary, /\+1 other-dim/);
+  const sameDimOnly = facts.slice(0, 3);
   const storageCases = [
-    { label: "verified only", facts: [facts[1]!], items: "cobblestone x64, raw_iron x1" },
     {
-      label: "mixed provenance",
+      label: "verified only (single dim)",
+      facts: [facts[1]!],
+      items: "cobblestone x64, raw_iron x1",
+      scope: "complete across remembered containers; unlisted items are 0 in remembered storage; ",
+    },
+    {
+      label: "mixed provenance (single dim)",
+      facts: sameDimOnly,
+      items: "verified: cobblestone x64, raw_iron x1; unverified (prior_session/stale, re-open to confirm): raw_iron x3",
+      scope: "complete across remembered containers; unlisted items are 0 in remembered storage; ",
+    },
+    {
+      label: "mixed provenance with other-dim containers",
       facts,
       items: "verified: cobblestone x64, raw_iron x1; unverified (prior_session/stale, re-open to confirm): raw_iron x3",
+      scope: 'complete for overworld only; 1 remembered container(s) in other dimensions are omitted here — unlisted items may exist in other dimensions (use inventory.find_item("<name>") or workspace.needs for cross-dimension stock); ',
     },
     {
-      label: "prior session only",
+      label: "prior session only (single dim)",
       facts: [facts[0]!],
       items: "verified: none; unverified (prior_session/stale, re-open to confirm): raw_iron x3",
+      scope: "complete across remembered containers; unlisted items are 0 in remembered storage; ",
     },
     {
-      label: "stale current session",
+      label: "stale current session (single dim)",
       facts: [{ ...facts[1]!, stale: true }],
       items: "verified: none; unverified (prior_session/stale, re-open to confirm): cobblestone x64, raw_iron x1",
+      scope: "complete across remembered containers; unlisted items are 0 in remembered storage; ",
     },
   ];
   for (const entry of storageCases) {
     const summary = formatRememberedStorageObservation(entry.facts, "overworld")?.summary;
-    assert.ok(summary?.includes(`): ${entry.items} (complete across remembered containers; unlisted items are 0 in remembered storage; inventory.find_item queries this same ledger + backpack, not a live scan`), `${entry.label}: ${summary}`);
+    assert.ok(
+      summary?.includes(`): ${entry.items} (${entry.scope}inventory.find_item queries this same ledger + backpack, not a live scan`),
+      `${entry.label}: ${summary}`
+    );
   }
+  assert.doesNotMatch(obs.summary, /unlisted items are 0 in remembered storage/);
   assert.doesNotMatch(obs.summary, /diamond/);
   assert.match(obs.summary, /call with "<name>" for coordinates or "\*" for per-container breakdown/);
 
@@ -200,8 +219,13 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
   assert.ok(emptyObs !== null);
   assert.match(emptyObs.summary, /1 containers: 0 non-empty, 1 empty/);
   assert.match(emptyObs.summary, /1 from prior session/);
-  assert.match(emptyObs.summary, /no stored items recorded/);
+  assert.match(emptyObs.summary, /no stored items recorded \(/);
   assert.match(emptyObs.summary, /inventory\.find_item queries only this ledger \+ backpack, not unopened containers/);
+
+  const emptyWithOtherDim = formatRememberedStorageObservation([facts[2]!, facts[3]!], "overworld");
+  assert.ok(emptyWithOtherDim !== null);
+  assert.match(emptyWithOtherDim.summary, /no stored items recorded in overworld \(/);
+  assert.match(emptyWithOtherDim.summary, /1 remembered container\(s\) in other dimensions are omitted here/);
 
   // >16 distinct items truncate cleanly.
   const manySlots = Array.from({ length: 18 }, (_, i) =>
@@ -218,6 +242,13 @@ test("formatRememberedStorageObservation summarizes window items honestly and ca
     assert.doesNotMatch(cappedObs.summary, /complete across remembered containers|unlisted items are 0/, label);
     assert.match(cappedObs.summary, /inventory\.find_item queries this same ledger \+ backpack, not a live scan/, label);
   }
+  const cappedWithOtherDim = formatRememberedStorageObservation(
+    [makeContainerFact({ position: { x: 0, y: 64, z: 0 }, slots: manySlots }), facts[3]!],
+    "overworld"
+  );
+  assert.ok(cappedWithOtherDim !== null);
+  assert.match(cappedWithOtherDim.summary, /1 remembered container\(s\) in other dimensions are omitted here;/);
+  assert.doesNotMatch(cappedWithOtherDim.summary, /complete for overworld only|unlisted items are 0/);
 });
 
 test("remembered storage reports full containers by freshness and observed storage slots", () => {
