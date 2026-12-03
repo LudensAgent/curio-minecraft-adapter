@@ -3272,8 +3272,9 @@ export async function executeWalkWaypoints(
         }
         if (rollingExhausted && !rollingPending) {
           // The provider can confirm the final waypoint on the tick that reaches it.
+          // Only clamp with sneak for >1-block drops or hazards; 1-block curbs are safe.
           if (grounded && !jumpHeld && !sneakHeld) {
-            holdSneak(hasExposedRim(segmentStart, -Math.sin(lastLookYaw), -Math.cos(lastLookYaw), false));
+            holdSneak(hasExposedRim(segmentStart, -Math.sin(lastLookYaw), -Math.cos(lastLookYaw), true));
           }
           break;
         }
@@ -3412,8 +3413,10 @@ export async function executeWalkWaypoints(
       if (grounded) gapJumpApexY = undefined;
       const gapJump = grounded && safetyAllowStepUp && target.y > current.y + MOVEMENT_EPSILON && !steppingUp &&
         probeStep(bot, current, ux, uz, Math.min(0.7, stepLookahead, remaining), remaining, false, true).gapJump;
+      // Hold sneak near exposed (>1-block drop or hazard) stops/turns to prevent
+      // high-elevation overshoot without slowing down at ordinary 1-block curbs.
       holdSneak(grounded && !jumpHeld && !steppingUp && !gapJump && !steppingDown &&
-        remaining <= 0.85 && stopsOrTurns && hasExposedRim(target, ux, uz, approachingStepDown, nextTarget));
+        remaining <= 0.6 && stopsOrTurns && hasExposedRim(target, ux, uz, true, nextTarget));
       const progress = signedProgress(segmentStart, current, { x: segUx, z: segUz });
       const desiredYaw = Math.atan2(-ux, -uz);
       if (Math.abs(normalizeYaw(desiredYaw - lastLookYaw)) > 0.08) {

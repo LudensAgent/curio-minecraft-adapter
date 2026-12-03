@@ -3339,3 +3339,64 @@ test("walk_waypoints centers integer coordinates on 1-block bridge knife-edges w
     });
   }
 });
+
+test("walk_waypoints skips approach sneak before 1-block curbs while preserving sneak before >=2-block drops and hazards", async (t) => {
+  const cases = [
+    {
+      label: "1-block curb ahead does not trigger approach sneak",
+      aheadBlocks: [
+        block("air", { x: 0, y: 65, z: 2 }),
+        block("air", { x: 0, y: 64, z: 2 }),
+        block("air", { x: 0, y: 63, z: 2 }),
+        block("stone", { x: 0, y: 62, z: 2 }),
+      ],
+      expectSneak: false,
+    },
+    {
+      label: "2-block drop ahead still triggers approach sneak and prevents overshoot",
+      aheadBlocks: [
+        block("air", { x: 0, y: 65, z: 2 }),
+        block("air", { x: 0, y: 64, z: 2 }),
+        block("air", { x: 0, y: 63, z: 2 }),
+        block("air", { x: 0, y: 62, z: 2 }),
+        block("stone", { x: 0, y: 61, z: 2 }),
+      ],
+      expectSneak: true,
+    },
+    {
+      label: "lava hazard ahead still triggers approach sneak",
+      aheadBlocks: [
+        block("air", { x: 0, y: 65, z: 2 }),
+        block("lava", { x: 0, y: 64, z: 2 }, { boundingBox: "empty" }),
+        block("stone", { x: 0, y: 63, z: 2 }),
+      ],
+      expectSneak: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = createActionTransport({
+        blocks: [...floor({ x: 0, z: 0 }, { x: 0, z: 1 }), ...row.aheadBlocks],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.2;
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: [{ x: 0.5, y: 64, z: 1.5 }],
+        allowStepDown: false,
+        maxDurationMs: 3_000,
+      });
+      assert.equal(result.status, "completed", `${row.label}: ${result.summary}`);
+      const sneaks = controlCalls(bot, "sneak", true);
+      if (row.expectSneak) {
+        assert.ok(sneaks >= 1, `${row.label}: expected sneak >= 1, got ${sneaks}`);
+        assert.ok(bot.entity.position.z + 0.3 < 2, `${row.label}: overshot into z=2 (${bot.entity.position.z})`);
+      } else {
+        assert.equal(sneaks, 0, `${row.label}: expected 0 sneaks on 1-block curb, got ${sneaks}`);
+      }
+      assert.equal(bot.controls.sneak, false);
+    });
+  }
+});
