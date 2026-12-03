@@ -395,6 +395,7 @@ test("walk_waypoints stops on a malformed next window", async () => {
       name: "height change",
       nextWindow: async () => [{ x: 0.5, y: 65, z: 6.5 }],
     },
+    { name: "first waypoint beyond two blocks", nextWindow: async () => [{ x: 0.5, y: 64, z: 6.6 }] },
     { name: "empty window", nextWindow: async () => [] },
   ];
   for (const entry of cases) {
@@ -1830,6 +1831,92 @@ test("walk_waypoints traverses recessed farmland (0.9375) and soul_sand (0.875) 
   }
 });
 
+test("walk_waypoints follows rounded feet waypoints from a recessed surface to the observed floor", async (t) => {
+  const cases = [
+    ["chest", 67.875, 3],
+    ["trapped_chest", 67.875, 3],
+    ["ender_chest", 67.875, 3],
+    ["soul_sand", 67.875, 3],
+    ["farmland", 67.9375, 3],
+    ["chest", 67.875, 4],
+    ["chest", 67.875, 4, true],
+  ] as const;
+  for (const [name, standingY, count, rolling] of cases) {
+    await t.test(`${name}, ${count} waypoints${rolling ? " across two windows" : ""}`, async (t) => {
+      const transport = createActionTransport({
+        position: { x: 74.24, y: standingY, z: -236.47 },
+        blocks: [
+          ...floor({ x: 73, z: -238 }, { x: 78, z: -235 }, 66),
+          block(name, { x: 74, y: 67, z: -237 }),
+          block(name, { x: 75, y: 67, z: -237 }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = 0.1;
+      const setPosition = bot.setPosition.bind(bot);
+      bot.setPosition = (x, y, z) => setPosition(x, x >= 76.3 ? 67 : y, z);
+      const waypoints = [75, 76, 77, 78].slice(0, count).map((x) => ({ x, y: 68, z: -237 }));
+      const windows = [waypoints.slice(3)];
+      const result = await walkContinuation(adapter.actions, {
+        waypoints: rolling ? waypoints.slice(0, 3) : waypoints,
+        ...(rolling ? { nextWindow: async () => windows.shift() ?? null } : {}),
+        allowStepDown: true,
+        allowStepUp: false,
+        maxDurationMs: 5_000,
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.deepEqual(result.waypointProgress, { reached: count, total: count });
+      assert.equal(bot.getPosition().y, 67);
+    });
+  }
+});
+
+test("walk_waypoints refuses unsafe landings below rounded feet waypoints", async (t) => {
+  const cases = [
+    { label: "descent disabled", enabled: false, floorY: 66, support: "stone", feet: "air", stop: "edge" },
+    { label: "2.9375-block drop", enabled: true, floorY: 64, support: "stone", feet: "air", stop: "edge" },
+    { label: "a safe floor beyond a two-block pit", enabled: true, floorY: 64, support: "stone",
+      feet: "air", stop: "edge", beyondPit: true },
+    { label: "1.0625-block drop", enabled: true, floorY: 66, support: "soul_sand", feet: "air", stop: "edge" },
+    { label: "water on the floor", enabled: true, floorY: 66, support: "stone", feet: "water", stop: "edge" },
+    { label: "lava on the floor", enabled: true, floorY: 66, support: "stone", feet: "lava", stop: "hazard" },
+    { label: "fire on the floor", enabled: true, floorY: 66, support: "stone", feet: "fire", stop: "hazard" },
+  ] as const;
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const beyondPit = "beyondPit" in row;
+      const transport = createActionTransport({
+        position: { x: beyondPit ? 75.5 : 75.65, y: 67.9375, z: -236.5 },
+        blocks: [
+          ...floor({ x: 75, z: -237 }, { x: 75, z: -237 }, 66),
+          block("farmland", { x: 75, y: 67, z: -237 }),
+          ...floor({ x: 76, z: -237 }, { x: 76, z: -237 }, row.floorY),
+          block(row.support, { x: 76, y: row.floorY, z: -237 }),
+          block(row.feet, { x: 76, y: 67, z: -237 }, { boundingBox: "empty" }),
+          ...(beyondPit ? floor({ x: 77, z: -237 }, { x: 77, z: -237 }, 66) : []),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      const result = await adapter.actions.walkWaypoints({
+        waypoints: [{ x: beyondPit ? 77.5 : 76.55, y: 68, z: -236.5 }],
+        allowStepDown: row.enabled,
+      });
+      assert.equal(result.stopReason, row.stop, result.summary);
+      if (beyondPit) {
+        assert.equal(controlCalls(bot, "forward", true), 1, result.summary);
+        assert.ok(bot.getPosition().x < 76, result.summary);
+        assert.ok(controlCalls(bot, "sneak", true) > 0, result.summary);
+      } else {
+        assert.equal(controlCalls(bot, "forward", true), 0, result.summary);
+      }
+    });
+  }
+});
+
 test("walk_waypoints end-support readback handles grounded recessed farmland, ledge-departure ticks, and airborne observed vs unloaded floors", async (t) => {
   const cases = [
     {
@@ -2588,6 +2675,64 @@ test("INC-043: walk_waypoints holds jump continuously to climb out of shallow wa
         assert.equal(jumpReleasedWhileAirborne, true, `${row.label}: dry jump should release mid-air`);
       }
       await adapter.shutdown();
+    });
+  }
+});
+
+test("walk_waypoints can leave a starting wall scrape without crossing a wall", async (t) => {
+  const cases = [
+    { label: "clears a corner at rounded x=71.70 to the west", x: 71.704, toX: 70.7, toZ: -241.97, stop: null },
+    { label: "clears the same corner to the south", x: 71.704, toX: 71.704, toZ: -240.97, stop: null },
+    { label: "slides out along the grazed face", x: 72.55, toX: 73.55, toZ: -241.65, stop: null },
+    { label: "slides parallel until the footprint clears", x: 72.55, toX: 73.55, toZ: -241.97, stop: null },
+    { label: "slides out while supported by the adjacent ledge", x: 72.1, toX: 73.55, toZ: -241.97,
+      overhang: true, stop: null },
+    { label: "finishes clearing the scrape across a waypoint handoff", x: 72.55, viaZ: -241.695,
+      toX: 72.55, toZ: -240.95, stop: null },
+    { label: "turning back into the same wall is blocked", x: 72.55, viaZ: -241.55,
+      toX: 72.55, toZ: -243.5, stop: "blocked" },
+    { label: "moves away from the east face", x: 73.28, z: -242.5, toX: 73.45, toZ: -241.55, stop: null },
+    { label: "moves away from the north face", x: 72.5, z: -243.29, toX: 73.05, toZ: -243.48, stop: null },
+    { label: "stays against the wall at the destination", x: 72.55, toX: 72.85, toZ: -241.97, stop: "blocked" },
+    { label: "crosses the wall to a clear destination", x: 72.55, toX: 72.55, toZ: -243.5, stop: "blocked" },
+    { label: "center already inside a solid wall", x: 72.55, z: -242.5, toX: 72.55, toZ: -241.5, stop: "blocked" },
+    { label: "cuts deeper into a corner before clearing it", x: 71.704, toX: 72.5, toZ: -241.5, stop: "blocked" },
+    { label: "a second wall blocks the exit", x: 72.55, toX: 73.55, toZ: -241.65,
+      extra: "stone_bricks", stop: "blocked" },
+    { label: "fire blocks the exit", x: 72.55, toX: 73.55, toZ: -241.65, extra: "fire", stop: "hazard" },
+  ] as const;
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = createActionTransport({
+        position: { x: row.x, y: 66, z: "z" in row ? row.z : -241.97 },
+        blocks: [
+          ...floor({ x: 70, z: -244 }, { x: 74, z: -240 }, 65),
+          block("cobblestone", { x: 72, y: 66, z: -243 }),
+          ...("overhang" in row ? [block("air", { x: 72, y: 65, z: -242 })] : []),
+          ...("extra" in row ? [block(row.extra, { x: 73, y: 66, z: -242 })] : []),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      t.after(() => adapter.shutdown());
+      const bot = await startActionAdapter(adapter, transport);
+      bot.moveSpeed = "viaZ" in row ? 0.085 : 0.1;
+      const result = await adapter.actions.walkWaypoints({
+        waypoints: [
+          ...("viaZ" in row ? [{ x: row.x, y: 66, z: row.viaZ }] : []),
+          { x: row.toX, y: 66, z: row.toZ },
+        ],
+      });
+      assert.equal(result.stopReason, row.stop, result.summary);
+      if (row.stop === null) {
+        assert.equal(result.status, "completed", result.summary);
+        assert.equal(result.waypointProgress?.reached, "viaZ" in row ? 2 : 1, result.summary);
+      } else if ("viaZ" in row) {
+        assert.deepEqual(result.waypointProgress, { reached: 1, total: 2 }, result.summary);
+        assert.ok(bot.getPosition().z >= -241.7, result.summary);
+      } else {
+        if ("extra" in row) assert.ok(result.summary.includes(`${row.extra} at (73,66,-242)`), result.summary);
+        assert.equal(controlCalls(bot, "forward", true), 0, result.summary);
+      }
     });
   }
 });
