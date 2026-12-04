@@ -1675,8 +1675,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/entity-observe.input.contract.json",
-        "sha256": "sha256:89c1187be6ba5feb93471c9e6a0241965e04e4e962a956363976a8334255ed86",
-        "bytes": 1110
+        "sha256": "sha256:f74b0af4f4bd66f42ed71043a2ccdfb61ca8a0f7563db4b59a70fbb8b8ae6824",
+        "bytes": 1162
       },
       {
         "path": "contracts/minecraft-java-1.20.1/entity-observe.output.contract.json",

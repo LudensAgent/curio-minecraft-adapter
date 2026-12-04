@@ -112,7 +112,7 @@ function finiteTime(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function isKnownDimension(dim: unknown): dim is string {
+export function isKnownDimension(dim: unknown): dim is string {
   return typeof dim === "string" && dim.length > 0 && dim !== "unknown";
 }
 

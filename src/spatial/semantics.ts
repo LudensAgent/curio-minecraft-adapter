@@ -362,6 +362,9 @@ export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonl
     ...CJK_ALIASES.flatMap(([pattern, aliases]) => pattern.test(text) ? aliases : []),
     ...(GATE_LANDMARK_TERMS.test(text) ? ["fence_gate"] : []),
     ...(text.replace(/矿床|河床|岩床|海床|机床|苗床/gu, "").includes("床") ? ["bed"] : []),
+    ...(/(?:^|[^a-z0-9_])(?:end_?crystal|ender_crystal|crystal)(?![a-z0-9_])/i.test(text) ||
+        /末地水晶|水晶/u.test(text)
+      ? ["end_crystal"] : []),
   ])];
   const meaningful = expanded.filter((token) => !QUERY_NOISE_TOKENS.has(token));
   if (meaningful.length === 0) return expanded;

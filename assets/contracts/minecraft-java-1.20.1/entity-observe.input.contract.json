@@ -25,9 +25,9 @@
       "maxDistance": {
         "type": "number",
         "minimum": 1,
-        "maximum": 64,
+        "maximum": 96,
         "unit": "block",
-        "description": "Within the current snapshot range (default 32)"
+        "description": "Within the current snapshot range (default 32; long-range aerial objectives stay visible up to 96)"
       },
       "limit": {
         "type": "number",

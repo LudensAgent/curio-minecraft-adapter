@@ -15,6 +15,7 @@ export {
   type MinecraftSpatialMarkPlaceWriteRequest,
   type MinecraftSpatialMarkPlaceWriteResult,
   type MinecraftSpatialMemory,
+  type MinecraftRememberedEndCrystal,
 } from "./memory.ts";
 export type {
   MinecraftNavigationSpatialPort,

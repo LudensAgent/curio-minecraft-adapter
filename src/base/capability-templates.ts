@@ -3565,7 +3565,7 @@ export function createCapabilityTemplates(
       inputConstraints: {
         filterType: "all (default), hostile, passive, player, item or other",
         nameContains: "case-insensitive name substring, up to 128 characters",
-        maxDistance: "1–64 blocks (default 32), within the snapshot's perception range",
+        maxDistance: "1–96 blocks (default 32), within the snapshot's perception range",
         limit: "1–32 entities (default 16)",
       },
       evidence: ["current snapshot entities sorted by distance then id; totalObserved counts all observed entities before filtering"],
@@ -3578,7 +3578,7 @@ export function createCapabilityTemplates(
         return {
           filterType: raw.filterType === undefined ? undefined :
             readEnumString(raw.filterType, "inputs.filterType", OBSERVED_ENTITY_TYPES) as MinecraftObserveEntitiesRequest["filterType"],
-          nameContains, maxDistance: raw.maxDistance === undefined ? undefined : readFiniteNumber(raw.maxDistance, "inputs.maxDistance", 1, 64),
+          nameContains, maxDistance: raw.maxDistance === undefined ? undefined : readFiniteNumber(raw.maxDistance, "inputs.maxDistance", 1, 96),
           limit: readOptionalInteger(raw.limit, "inputs.limit", 1, 32),
         };
       },

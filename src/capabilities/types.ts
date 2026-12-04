@@ -24,6 +24,7 @@ import type {
   MinecraftFootprintSurfaceState,
 } from "../spatial/footprints.ts";
 import type {
+  MinecraftRememberedEndCrystal,
   MinecraftSpatialAnchorSearchResult,
   MinecraftSpatialMarkPlaceAction,
   MinecraftSpatialMarkPlaceWriteRequest,
@@ -178,6 +179,14 @@ export interface MinecraftCapabilitySpatialPort {
     position: MinecraftBlockPosition,
     expectedBlock?: string
   ): boolean;
+  /** Remembered (active) `end_crystal` anchors in one dimension. */
+  listRememberedEndCrystals?(dim: string): readonly MinecraftRememberedEndCrystal[];
+  /** Mark remembered `end_crystal` anchors near a destroyed crystal as gone. */
+  markEndCrystalGone?(
+    dim: string,
+    position: MinecraftBlockPosition,
+    observedAt?: number
+  ): Promise<boolean>;
 }
 
 /** The narrow B09 surface approach may delegate to. */

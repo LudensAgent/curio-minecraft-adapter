@@ -98,6 +98,8 @@ export async function shootEntity(
   let ammoBefore: number | null = null;
   let ammoNow: number | null = null;
   let targetRemoved = false;
+  let lastTargetName: string | null = null;
+  let lastTargetPosition: MinecraftCapabilityVec3 | null = null;
 
   const finish = (
     status: MinecraftCapabilityStatus,
@@ -233,6 +235,22 @@ export async function shootEntity(
     if (snapshot.checkedEntityTracked === false) {
       if (shotsFired === 0) return blocked("target_not_observed");
       targetRemoved = true;
+      // A destroyed crystal is retained by the game as a remembered entity
+      // anchor until spatial memory is told it is gone. Cleanup never changes
+      // the shoot result.
+      if ((lastTargetName === "end_crystal" || lastTargetName === "ender_crystal") &&
+          lastTargetPosition !== null) {
+        const cleanup = deps.spatial?.markEndCrystalGone?.(
+          snapshot.dimension,
+          {
+            x: Math.floor(lastTargetPosition.x),
+            y: Math.floor(lastTargetPosition.y),
+            z: Math.floor(lastTargetPosition.z),
+          },
+          snapshot.capturedAt
+        );
+        if (cleanup !== undefined) void cleanup.catch(() => {});
+      }
       return finish("completed", "target_removed");
     }
     const health = healthOf(snapshot);
@@ -249,6 +267,8 @@ export async function shootEntity(
     const entity = entityById(snapshot, request.entityId);
     if (entity?.position != null) {
       const normalizedTargetName = (entity.name ?? entity.type)?.toLowerCase().replace(/^minecraft:/, "");
+      lastTargetName = normalizedTargetName ?? null;
+      lastTargetPosition = { ...entity.position };
       if (expectedName !== undefined && normalizedTargetName !== expectedName) {
         return blocked("target_mismatch");
       }

@@ -60,7 +60,7 @@ test("entity.observe filters only currently observed entities and preserves dist
   await starting;
   Object.assign(bot.entities[20], { getDroppedItem: () => ({ name: "flint", count: 1 }) });
   const capabilities = createMinecraftCapabilities({ body: adapter });
-  for (const invalid of [{ filterType: "allies" }, { maxDistance: 65 }, { limit: 1.5 }, { nameContains: "x".repeat(129) }]) {
+  for (const invalid of [{ filterType: "allies" }, { maxDistance: 97 }, { limit: 1.5 }, { nameContains: "x".repeat(129) }]) {
     assert.equal(observe.validateInputs?.(invalid).ok, false);
     assert.equal(capabilities.observeEntities(invalid as never).stopReason, "invalid_input");
   }

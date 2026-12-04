@@ -99,6 +99,16 @@ export interface MinecraftSpatialAnchorSearchResult extends SpatialAnchorSearchR
   readonly preFiltered?: boolean;
 }
 
+/**
+ * One observed `end_crystal` entity remembered as a place anchor. The crystal
+ * is an entity, not a block; only its observed position and time are facts.
+ */
+export interface MinecraftRememberedEndCrystal {
+  readonly position: MinecraftBlockPosition;
+  readonly observedAt: number;
+  readonly note?: string;
+}
+
 export type MinecraftSpatialMarkPlaceAction = "set" | "remove";
 
 export interface MinecraftSpatialMarkPlaceWriteRequest {
@@ -151,6 +161,7 @@ import {
   actionEnvelopeProblem,
   blockStateOfSample,
   containerEnvelopeProblem,
+  isKnownDimension,
   mapActionResult,
   mapContainerFact,
   integerPosition,
@@ -296,6 +307,17 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   markPlace(
     request: MinecraftSpatialMarkPlaceWriteRequest
   ): Promise<MinecraftSpatialMarkPlaceWriteResult>;
+  /** Synchronous read of remembered (active) `end_crystal` anchors in one dimension. */
+  listRememberedEndCrystals(dim: string): readonly MinecraftRememberedEndCrystal[];
+  /**
+   * Mark remembered `end_crystal` anchors near a destroyed crystal as gone.
+   * Returns true when at least one record was marked gone.
+   */
+  markEndCrystalGone(
+    dim: string,
+    position: MinecraftBlockPosition,
+    observedAt?: number
+  ): Promise<boolean>;
   /** Read-only check of whether a cell currently holds an Agent-placed block. */
   isCellAgentPlaced(
     dim: string,
@@ -433,6 +455,65 @@ function clampi(value: number, min: number, max: number): number {
 
 function coordinateKey({ x, y, z }: MinecraftBlockPosition): string {
   return `${x},${y},${z}`;
+}
+
+interface ObservedEndCrystalFact {
+  readonly position: MinecraftBlockPosition;
+  readonly barrier: { readonly label: string; readonly position: MinecraftBlockPosition } | null;
+}
+
+function blockPositionOf(value: unknown): MinecraftBlockPosition | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { x, y, z } = value as Record<string, unknown>;
+  if (
+    typeof x !== "number" || !Number.isFinite(x) ||
+    typeof y !== "number" || !Number.isFinite(y) ||
+    typeof z !== "number" || !Number.isFinite(z)
+  ) {
+    return null;
+  }
+  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+}
+
+function barrierOf(value: unknown): ObservedEndCrystalFact["barrier"] {
+  if (typeof value !== "object" || value === null) return null;
+  const { label, position } = value as Record<string, unknown>;
+  if (typeof label !== "string" || label.length === 0) return null;
+  const pos = blockPositionOf(position);
+  return pos === null ? null : { label, position: pos };
+}
+
+/** Pairs observed `entity.<id>.name` / `.position` / `.barrier` samples into crystals. */
+function observedEndCrystals(snapshot: MinecraftObservationSnapshot): readonly ObservedEndCrystalFact[] {
+  const names = new Map<string, string>();
+  for (const sample of snapshot.observations) {
+    if (sample.status !== "observed" || sample.property.name !== "entity.name") continue;
+    if (sample.subject.kind !== "entity" || sample.value?.type !== "string") continue;
+    names.set(
+      sample.subject.entityId,
+      sample.value.value.toLowerCase().replace(/^minecraft:/, "")
+    );
+  }
+  const positions = new Map<string, MinecraftBlockPosition>();
+  const barriers = new Map<string, NonNullable<ObservedEndCrystalFact["barrier"]>>();
+  for (const sample of snapshot.observations) {
+    if (sample.subject.kind !== "entity" || sample.status !== "observed") continue;
+    const name = names.get(sample.subject.entityId);
+    if (name !== "end_crystal" && name !== "ender_crystal") continue;
+    const value = sample.value;
+    if (value === undefined || value.type !== "json") continue;
+    if (sample.property.name === "entity.position" && value.schemaId === "minecraft.vec3.v1") {
+      const position = blockPositionOf(value.value);
+      if (position !== null) positions.set(sample.subject.entityId, position);
+    } else if (sample.property.name === "entity.barrier" && value.schemaId === "minecraft.entity_barrier.v1") {
+      const barrier = barrierOf(value.value);
+      if (barrier !== null) barriers.set(sample.subject.entityId, barrier);
+    }
+  }
+  return [...positions].map(([entityId, position]) => ({
+    position,
+    barrier: barriers.get(entityId) ?? null,
+  }));
 }
 
 function* factPages<T>(readPage: (after: string | undefined) => FactPage<T>) {
@@ -1597,6 +1678,91 @@ export function createMinecraftSpatialMemory(
     return place.id.startsWith("waypoint:") || place.hostData?.kind === "waypoint";
   }
 
+  function isEndCrystalPlace(place: PlaceFact): boolean {
+    return place.hostData?.kind === "end_crystal" || place.label === "end_crystal";
+  }
+
+  async function persistFactChanges(active: SpatialSession): Promise<boolean> {
+    try {
+      await checkpoint();
+      if (
+        lifecycle === "open" &&
+        session === active &&
+        active.facts.hasPendingChanges()
+      ) {
+        await checkpoint();
+      }
+      return !active.facts.hasPendingChanges();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Persists observed `end_crystal` entities as place anchors, refreshing the
+   * cage note when the surrounding barrier changes. Ingestion itself must not
+   * fail because semantic entity indexing did.
+   */
+  async function recordObservedEndCrystals(
+    snapshot: MinecraftObservationSnapshot
+  ): Promise<void> {
+    if (snapshot.onlineState !== "online" || !isKnownDimension(snapshot.dimension)) {
+      return;
+    }
+    const active = session;
+    if (active === null) return;
+    const crystals = observedEndCrystals(snapshot);
+    if (crystals.length === 0) return;
+    try {
+      const existing = new Map<string, PlaceFact>();
+      for (const place of factPages((after) =>
+        active.facts.places({ dim: snapshot.dimension, after })
+      )) {
+        existing.set(place.id, place);
+      }
+      const provenance = { source: "vision", sessionId };
+      let changed = false;
+      for (const crystal of crystals) {
+        const { x, y, z } = crystal.position;
+        const id = `end_crystal:${snapshot.dimension}:${x},${y},${z}`;
+        const note = crystal.barrier === null
+          ? undefined
+          : `behind=${crystal.barrier.label}@(${crystal.barrier.position.x},${crystal.barrier.position.y},${crystal.barrier.position.z})`;
+        const hostData = {
+          kind: "end_crystal",
+          ...(note === undefined ? {} : { note }),
+        };
+        const previous = existing.get(id);
+        const previousNote =
+          typeof previous?.hostData?.note === "string"
+            ? previous.hostData.note
+            : undefined;
+        const result = active.facts.upsertPlace({
+          id,
+          kind: "place",
+          label: "end_crystal",
+          worldId: resolved.backendWorldId,
+          dim: snapshot.dimension,
+          location: { kind: "exact", pos: { ...crystal.position } },
+          observedAt: snapshot.capturedAt,
+          source: provenance,
+          gone: false,
+          hostData,
+        });
+        if (result.outcome === "inserted" || result.outcome === "updated") {
+          changed = true;
+        }
+        if (previousNote !== note) {
+          const updated = active.facts.updateHostData("place", id, hostData);
+          if (updated.outcome === "updated") changed = true;
+        }
+      }
+      if (changed) await persistFactChanges(active);
+    } catch {
+      // Spatial-entity indexing must never break voxel ingestion.
+    }
+  }
+
   function waypointPlaceId(dim: string, name: string): string {
     const normalized = name.trim().toLowerCase().replace(/\s+/g, "_");
     return `waypoint:${dim}:${normalized}`;
@@ -1937,6 +2103,7 @@ export function createMinecraftSpatialMemory(
         rejections,
         sensorContacts
       );
+      await recordObservedEndCrystals(snapshot);
       return ingestReport(
         mapped.observations.length + mapped.gaps.length,
         rejections,
@@ -3446,21 +3613,7 @@ export function createMinecraftSpatialMemory(
       const observedAt = Math.max(baseNow, existingMax + 1);
       const provenance = { source: "agent_action", sessionId };
 
-      const persistFacts = async (): Promise<boolean> => {
-        try {
-          await checkpoint();
-          if (
-            lifecycle === "open" &&
-            session === active &&
-            active.facts.hasPendingChanges()
-          ) {
-            await checkpoint();
-          }
-          return !active.facts.hasPendingChanges();
-        } catch {
-          return false;
-        }
-      };
+      const persistFacts = (): Promise<boolean> => persistFactChanges(active);
 
       if (request.action === "remove") {
         if (existing === undefined || existing.gone) {
@@ -3545,6 +3698,66 @@ export function createMinecraftSpatialMemory(
         note: note ?? null,
         observedAt,
         persisted,
+      });
+    },
+
+    listRememberedEndCrystals(dim: string): readonly MinecraftRememberedEndCrystal[] {
+      if (lifecycle !== "open" || session === null) return [];
+      const active = session;
+      return [...factPages((after) => active.facts.places({ dim, after }))]
+        .flatMap<MinecraftRememberedEndCrystal>((place) => {
+          if (!isEndCrystalPlace(place) || place.location.kind !== "exact") return [];
+          const note =
+            typeof place.hostData?.note === "string" && place.hostData.note.length > 0
+              ? place.hostData.note
+              : undefined;
+          return [{
+            position: { ...place.location.pos },
+            observedAt: place.observedAt,
+            ...(note === undefined ? {} : { note }),
+          }];
+        });
+    },
+
+    async markEndCrystalGone(
+      dim: string,
+      position: MinecraftBlockPosition,
+      observedAt?: number
+    ): Promise<boolean> {
+      if (lifecycle !== "open" || session === null) return false;
+      return enqueue(async () => {
+        const active = session;
+        if (active === null) return false;
+        const target = {
+          x: Math.floor(position.x),
+          y: Math.floor(position.y),
+          z: Math.floor(position.z),
+        };
+        const matches = [...factPages((after) =>
+          active.facts.places({ dim, after })
+        )].filter((place) => {
+          if (!isEndCrystalPlace(place) || place.location.kind !== "exact") return false;
+          const { x, y, z } = place.location.pos;
+          return Math.max(
+            Math.abs(x - target.x),
+            Math.abs(y - target.y),
+            Math.abs(z - target.z)
+          ) <= 2;
+        });
+        if (matches.length === 0) return false;
+        const at =
+          observedAt !== undefined && Number.isFinite(observedAt)
+            ? Math.floor(observedAt)
+            : Date.now();
+        const evidence = {
+          observedAt: at,
+          source: { source: "agent_action", sessionId },
+        };
+        for (const place of matches) {
+          active.facts.markPlaceGone(place.id, evidence);
+        }
+        await persistFactChanges(active);
+        return true;
       });
     },
 

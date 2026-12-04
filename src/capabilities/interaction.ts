@@ -669,7 +669,7 @@ export function observeEntities(
   const context = createCapabilityContext(deps.body, deps);
   const empty = { playerPosition: null, dimension: null, totalObserved: null, truncated: null, entities: [] };
   if (!OBSERVED_ENTITY_TYPES.includes(filterType) || typeof nameContains !== "string" || nameContains.length > 128 ||
-      !Number.isFinite(maxDistance) || maxDistance < 1 || maxDistance > 64 ||
+      !Number.isFinite(maxDistance) || maxDistance < 1 || maxDistance > 96 ||
       !Number.isInteger(limit) || limit < 1 || limit > 32) {
     return { ...empty, ...capabilityResultBase(context, { status: "rejected", stopReason: "invalid_input",
       summary: "Invalid entity observation filter, distance or limit", beforeCaptureId: null, afterCaptureId: null, actions: [] }) };
@@ -713,6 +713,35 @@ export function observeEntities(
     }];
   });
   const entities = matches.slice(0, limit);
+  const playerPosition = feetOf(snapshot);
+  const dimension = snapshot.dimension === "unknown" ? null : snapshot.dimension;
+  // Remembered end crystals are entity anchors, not live entity samples. They
+  // add evidence to the summary only; `entities[]` stays live-observed.
+  let rememberedTag = "";
+  if (playerPosition !== null && dimension !== null &&
+      (filterType === "all" || filterType === "other") &&
+      "end_crystal".includes(needle)) {
+    const remembered = (deps.spatial?.listRememberedEndCrystals?.(dimension) ?? [])
+      .flatMap((crystal) => {
+        const distanceToCrystal = distance(playerPosition, crystal.position);
+        if (distanceToCrystal > Math.max(maxDistance, 96)) return [];
+        const representedLive = matches.some((entity) =>
+          (entity.name === "end_crystal" || entity.name === "ender_crystal") &&
+          distance(entity.position, crystal.position) <= 2.5
+        );
+        return representedLive ? [] : [{ crystal, distanceToCrystal }];
+      })
+      .sort((left, right) => left.distanceToCrystal - right.distanceToCrystal)
+      .slice(0, 10);
+    if (remembered.length > 0) {
+      rememberedTag = "; remembered_end_crystals (spatial memory, not currently in live sight, <=96m): [" +
+        remembered.map(({ crystal, distanceToCrystal }) => {
+          const noteTag = crystal.note === undefined ? "" : ` [${crystal.note}]`;
+          const { x, y, z } = crystal.position;
+          return `end_crystal@(${x},${y},${z}) ${distanceToCrystal.toFixed(1)}m${noteTag}`;
+        }).join(", ") + "]";
+    }
+  }
   let samplingNote = "";
   if (entityCapReached) {
     samplingNote = observed.length >= entityCap
@@ -734,10 +763,10 @@ export function observeEntities(
   });
   if (entities.length > preview.length) preview.push(`+${entities.length - preview.length} more`);
   const summary = `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` +
-    ` (loaded entities within ${snapshotRadius}m, line-of-sight filter excludes observed terrain occlusion)${samplingNote}`;
+    ` (loaded entities within ${snapshotRadius}m, line-of-sight filter excludes observed terrain occlusion)${samplingNote}${rememberedTag}`;
   return { ...capabilityResultBase(context, { ...capture, status: "completed", stopReason: null,
     summary: preview.length === 0 ? summary : `${summary}: [${preview.join(", ")}]` }),
-    playerPosition: feetOf(snapshot), dimension: snapshot.dimension === "unknown" ? null : snapshot.dimension,
+    playerPosition, dimension,
     totalObserved: observed.length, truncated: matches.length > entities.length, entities };
 }
 
