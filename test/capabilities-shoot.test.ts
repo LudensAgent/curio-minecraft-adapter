@@ -238,6 +238,8 @@ test("entity.shoot checks owner terrain without revealing the occluded target po
   const result = await createMinecraftCapabilities({ body: adapter }).shootEntity(bowRequest);
   assert.equal(result.status, "blocked");
   assert.equal(result.stopReason, "line_of_sight_blocked");
+  assert.match(result.summary, /blocked by stone at \(2,\d+,0\)/);
+  assert.ok(result.diagnostics.some((entry) => /blocked by stone at \(2,\d+,0\)/.test(entry)));
   assert.deepEqual(result.actions, []);
   const waived = await createMinecraftCapabilities({ body: adapter }).shootEntity({
     ...bowRequest, requireLineOfSight: false,
@@ -342,7 +344,7 @@ test("entity.shoot allows long-range end_crystal shots up to 96 blocks and rejec
     assert.equal(result.stopReason, "target_removed");
     assert.equal(result.shotsFired, 1);
     assert.equal(result.targetRemoved, true);
-    assert.ok(bot.entity.pitch > 0.5, `expected upward pitch for elevated crystal, got ${bot.entity.pitch}`);
+    assert.ok(Number(bot.entity.pitch) > 0.5, `expected upward pitch for elevated crystal, got ${String(bot.entity.pitch)}`);
   });
 
   await t.test("end_crystal beyond 96 blocks (100 blocks) is blocked out_of_range", async (sub) => {
@@ -365,4 +367,51 @@ test("entity.shoot allows long-range end_crystal shots up to 96 blocks and rejec
     assert.equal(result.stopReason, "out_of_range");
     assert.deepEqual(result.actions, []);
   });
+});
+
+test("entity.shoot stops at a distant caged end_crystal without dispatching an arrow", async (t) => {
+  const crystal = {
+    id: 77,
+    type: "other",
+    name: "end_crystal",
+    position: { x: 60.5, y: 102, z: 0.5 },
+    isValid: true,
+  };
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 60, z: 0.5 },
+    entities: [crystal],
+    // The viewer-facing wall (x=59) of the 3x3x3 iron_bars cage around cell (60,102,0).
+    blocks: [
+      block("iron_bars", { x: 59, y: 102, z: 0 }),
+      block("iron_bars", { x: 59, y: 103, z: 0 }),
+    ],
+    items: [{ slot: 36, name: "bow", count: 1, durabilityUsed: 0 }, { slot: 9, name: "arrow", count: 4 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+
+  const snapshot = adapter.captureSnapshot({ radius: 64, shootTargetId: 77 });
+  assert.equal(snapshot.shotTarget?.occluded, true);
+  // The transparent cage keeps the crystal visually observable.
+  assert.ok(snapshot.observations.some(({ key }) => key === "entity.77.position"));
+  const nearby = snapshot.observations.find(({ key }) => key === "nearby.summary")?.value;
+  assert.match(nearby?.type === "string" ? nearby.value : "", /\[behind=iron_bars@\(59,102,0\)\]/);
+
+  const result = await createMinecraftCapabilities({ body: adapter }).shootEntity({
+    delegationId: "caged-crystal",
+    entityId: 77,
+    expectedName: "end_crystal",
+    weapon: { item: "bow", inventorySlot: 36 },
+  });
+  assert.equal(result.status, "blocked", result.summary);
+  assert.equal(result.stopReason, "line_of_sight_blocked", result.summary);
+  assert.match(result.summary, /blocked by iron_bars at \(59,102,0\)/);
+  assert.ok(result.diagnostics.includes("blocked by iron_bars at (59,102,0)"));
+  assert.equal(result.shotsFired, 0);
+  assert.deepEqual(result.actions, []);
+  assert.equal(
+    methods(bot).some((method) => ["equip", "look", "activateItem", "deactivateItem"].includes(method)),
+    false
+  );
 });

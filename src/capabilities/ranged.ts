@@ -99,12 +99,18 @@ export async function shootEntity(
   let ammoNow: number | null = null;
   let targetRemoved = false;
 
-  const finish = (status: MinecraftCapabilityStatus, stopReason: string): MinecraftShootEntityResult => {
+  const finish = (
+    status: MinecraftCapabilityStatus,
+    stopReason: string,
+    detail?: string
+  ): MinecraftShootEntityResult => {
     const measured = current !== null && current.onlineState === "online" &&
       capabilityScopeCurrent(context) ? current : null;
     const feet = measured === null ? null : feetOf(measured);
     const target = measured === null || targetRemoved ? null : entityById(measured, request.entityId)?.position;
-    const summary = `entity.shoot stopped (${stopReason}) after ${shotsFired} confirmed discharge(s)`;
+    const summary = detail === undefined
+      ? `entity.shoot stopped (${stopReason}) after ${shotsFired} confirmed discharge(s)`
+      : `entity.shoot stopped (${stopReason}: ${detail}) after ${shotsFired} confirmed discharge(s)`;
     return Object.freeze({
       ...capabilityResultBase(context, {
         status, stopReason, summary, actions, diagnostics,
@@ -158,8 +164,8 @@ export async function shootEntity(
   const deadline = context.startedAt + maxDurationMs;
   const remaining = () => Math.floor(deadline - context.now());
   const signal = request.signal;
-  const blocked = (reason: string) => finish(shotsFired > 0 || (ammoBefore !== null && ammoNow !== null && ammoNow < ammoBefore)
-    ? "partial" : "blocked", reason);
+  const blocked = (reason: string, detail?: string) => finish(shotsFired > 0 || (ammoBefore !== null && ammoNow !== null && ammoNow < ammoBefore)
+    ? "partial" : "blocked", reason, detail);
   const interrupted = (effectUnconfirmed = false) => {
     const blocker = dispatchBlocker(context, signal, deadline, effectUnconfirmed);
     if (blocker === null) return null;
@@ -195,7 +201,14 @@ export async function shootEntity(
     const health = healthOf(snapshot);
     if (minHealth !== undefined && health !== null && health <= minHealth) return blocked("min_health_reached");
     if (snapshot.shotTarget?.outOfRange) return blocked("out_of_range");
-    if (requireLineOfSight && snapshot.shotTarget?.occluded) return blocked("line_of_sight_blocked");
+    if (requireLineOfSight && snapshot.shotTarget?.occluded) {
+      const blocker = snapshot.shotTarget.occludedBy;
+      const detail = blocker === undefined
+        ? undefined
+        : `blocked by ${blocker.label} at (${blocker.position.x},${blocker.position.y},${blocker.position.z})`;
+      if (detail !== undefined) diagnostics.push(detail);
+      return blocked("line_of_sight_blocked", detail);
+    }
     const entity = entityById(snapshot, request.entityId);
     if (entity?.position != null) {
       const normalizedTargetName = (entity.name ?? entity.type)?.toLowerCase().replace(/^minecraft:/, "");

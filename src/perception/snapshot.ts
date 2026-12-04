@@ -14,7 +14,9 @@
 import { Vec3 } from "vec3";
 
 import {
+  findCrystalEnclosureBarrier,
   findDirectPathBarrier,
+  findEntityTerrainOccluder,
   formatBlockLabelWithState,
   hasStateLabelAnnotation,
   isBlockVisuallyObserved,
@@ -151,6 +153,7 @@ export interface MinecraftObservationSnapshot {
   readonly shotTarget?: {
     readonly outOfRange: boolean;
     readonly occluded: boolean;
+    readonly occludedBy?: MinecraftEntityPathBarrier;
     readonly height?: number;
     /** Mineflayer reports velocity in blocks per server tick. */
     readonly velocity?: MinecraftVec3;
@@ -3283,6 +3286,8 @@ export function captureMinecraftSnapshot(
     : finiteNumberOrNull(shotSample.entity.height) ??
       AERIAL_ENTITY_DEFAULT_HEIGHT.get(shotName) ?? null;
   let shotOccluded = false;
+  let shotTerrainOccluded = false;
+  let shotOccludedBy: MinecraftEntityPathBarrier | null = null;
   const samples =
     position !== null && typeof bot.blockAt === "function" && snapshotBlockCache !== undefined
       ? (() => {
@@ -3293,7 +3298,15 @@ export function captureMinecraftSnapshot(
           };
           const readBlockName = snapshotBlockCache.readName;
           if (shotSample !== undefined) {
-            shotOccluded = isEntityOccludedByTerrain(readBlockName, eye, shotSample.position, shotHeight);
+            const terrainOccluder = findEntityTerrainOccluder(readBlockName, eye, shotSample.position, shotHeight);
+            shotTerrainOccluded = terrainOccluder !== null;
+            // A caged crystal stays visually visible but an arrow cannot reach it.
+            const cageBarrier =
+              shotName === "end_crystal" || shotName === "ender_crystal"
+                ? findCrystalEnclosureBarrier(readBlockName, eye, shotSample.position)
+                : null;
+            shotOccludedBy = terrainOccluder ?? cageBarrier;
+            shotOccluded = shotOccludedBy !== null;
           }
           const eyeBlockName = readBlockName(
             Math.floor(eye.x),
@@ -3307,7 +3320,8 @@ export function captureMinecraftSnapshot(
             if (vehicleId !== null && sample.id === vehicleId) return true;
             // A lead held by the player establishes direct contact through occlusion.
             if (selfEntityId !== null && leashHolders?.get(sample.id) === selfEntityId) return true;
-            if (sample === shotSample) return !shotOccluded;
+            // Visibility ignores a transparent cage: only opaque terrain hides it.
+            if (sample === shotSample) return !shotTerrainOccluded;
             const height = finiteNumberOrNull(sample.entity.height);
             return !isEntityOccludedByTerrain(
               readBlockName,
@@ -3330,6 +3344,7 @@ export function captureMinecraftSnapshot(
     outOfRange: position !== null && rawShotPosition !== null &&
       Math.hypot(rawShotPosition.x - position.x, rawShotPosition.y - position.y, rawShotPosition.z - position.z) > shotRangeBound,
     occluded: shotOccluded,
+    ...(shotOccludedBy === null ? {} : { occludedBy: shotOccludedBy }),
     ...(visibleShot && shotHeight !== null ? { height: shotHeight } : {}),
     ...(shotVelocity === null ? {} : { velocity: shotVelocity }),
   };
@@ -3377,9 +3392,21 @@ export function captureMinecraftSnapshot(
     const { readName, readRaw } = snapshotBlockCache;
     const readProperties = (x: number, y: number, z: number) => readBlockPropsSafe(readRaw(x, y, z));
     for (const sample of sampledEntities.values()) {
-      if (sample.distance > 16 || sample.id === vehicleId) continue;
-      const barrier = findDirectPathBarrier(readName, position, sample.position, readProperties);
-      if (barrier !== null) barriers.set(sample.id, barrier);
+      if (sample.id === vehicleId) continue;
+      if (sample.distance <= 16) {
+        const barrier = findDirectPathBarrier(readName, position, sample.position, readProperties);
+        if (barrier !== null) barriers.set(sample.id, barrier);
+        continue;
+      }
+      // Distant caged crystals: the transparent cage is invisible to the walk
+      // barrier sampler, so report the viewer-facing cage wall as the barrier.
+      if (sample.distance <= 96) {
+        const name = normalizeEntityName(nonEmptyStringOrNull(sample.entity.name) ?? "");
+        if (name === "end_crystal" || name === "ender_crystal") {
+          const barrier = findCrystalEnclosureBarrier(readName, position, sample.position);
+          if (barrier !== null) barriers.set(sample.id, barrier);
+        }
+      }
     }
   }
   let observedEntities = 0;

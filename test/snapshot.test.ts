@@ -2567,3 +2567,84 @@ test("self.status_summary distinguishes stair_up and step_up risers from solid w
     });
   }
 });
+
+test("a distant caged end_crystal stays visible and reports its iron_bars enclosure", () => {
+  const player = { x: 0.5, y: 64, z: 0.5 };
+  const crystal = {
+    id: 70,
+    name: "end_crystal",
+    type: "other",
+    position: { x: 55.5, y: 64, z: 0.5 },
+  };
+  // The cage is the shell of the 3x3x3 cells around the crystal.
+  const shellName =
+    (cage: boolean, openFacing: boolean) =>
+    (x: number, y: number, z: number): string => {
+      if (!cage) return "air";
+      const inCage = x >= 54 && x <= 56 && y >= 63 && y <= 65 && z >= -1 && z <= 1;
+      const onShell =
+        x === 54 || x === 56 || y === 63 || y === 65 || z === -1 || z === 1;
+      // The player stands west of the crystal, so x=54 is the facing wall.
+      return inCage && onShell && !(openFacing && x === 54) ? "iron_bars" : "air";
+    };
+  const capture = (cage: boolean, openFacing = false, viewerPos = player) =>
+    captureMinecraftSnapshot({
+      bot: {
+        entity: { position: viewerPos },
+        entities: { [crystal.id]: crystal },
+        blockAt: (position: { x: number; y: number; z: number }) => {
+          const x = Math.floor(position.x);
+          const y = Math.floor(position.y);
+          const z = Math.floor(position.z);
+          return block(shellName(cage, openFacing)(x, y, z), x, y, z);
+        },
+      },
+      onlineState: "online",
+      capturedAt: NOW,
+      captureId: "caged-crystal",
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      dimension: "the_end",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+      options: { includeNotableBlocks: false },
+    });
+  const nearbyText = (snapshot: ReturnType<typeof capture>): string => {
+    const nearby = byKey(snapshot).get("nearby.summary")?.value;
+    return nearby?.type === "string" ? nearby.value : "";
+  };
+
+  const caged = capture(true);
+  assert.match(nearbyText(caged), /end_crystal/);
+  assert.match(nearbyText(caged), /\[behind=iron_bars@\(54,64,0\)\]/);
+  assert.ok(caged.observations.some(({ key }) => key === "entity.70.position"));
+  assert.deepEqual(
+    byKey(caged).get("entity.70.barrier")?.value,
+    {
+      type: "json",
+      schemaId: "minecraft.entity_barrier.v1",
+      value: { block: "iron_bars", label: "iron_bars", position: { x: 54, y: 64, z: 0 } },
+    }
+  );
+
+  const opened = capture(true, true);
+  assert.match(nearbyText(opened), /end_crystal/);
+  assert.doesNotMatch(nearbyText(opened), /\[behind=/);
+  assert.equal(byKey(opened).get("entity.70.barrier"), undefined);
+
+  // Slightly off-axis viewer (dx=-55, dz=2): opening the facing west wall clears
+  // the barrier even though the perpendicular south wall (z=1) remains iron_bars.
+  const openedOffAxis = capture(true, true, { x: 0.5, y: 64, z: 2.5 });
+  assert.match(nearbyText(openedOffAxis), /end_crystal/);
+  assert.doesNotMatch(nearbyText(openedOffAxis), /\[behind=/);
+  assert.equal(byKey(openedOffAxis).get("entity.70.barrier"), undefined);
+
+  const uncaged = capture(false);
+  assert.match(nearbyText(uncaged), /end_crystal/);
+  assert.doesNotMatch(nearbyText(uncaged), /\[behind=/);
+  assert.equal(byKey(uncaged).get("entity.70.barrier"), undefined);
+});

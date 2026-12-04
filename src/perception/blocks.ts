@@ -369,6 +369,59 @@ export function findDirectPathBarrier(
   return null;
 }
 
+/** Blocks a fired projectile while still letting light and sight through. */
+function isProjectileBarrierBlock(block: string | null): block is string {
+  return block !== null && (
+    block === "iron_bars" ||
+    block === "glass" ||
+    block === "tinted_glass" ||
+    block === "glass_pane" ||
+    block.endsWith("_glass") ||
+    block.endsWith("_glass_pane") ||
+    isOpaqueOcclusionBlock(block)
+  );
+}
+
+/**
+ * Reports the viewer-facing wall of a 3x3x3 crystal enclosure.
+ *
+ * End crystals rest inside transparent `iron_bars` cages, so terrain sight
+ * still sees the crystal while a fired arrow cannot reach it. Only the
+ * viewer-facing wall (and the top when the viewer is above) is sampled:
+ * breaking the facing wall leaves `air` there and yields null, telling the
+ * caller that this side of the cage is open.
+ */
+export function findCrystalEnclosureBarrier(
+  readName: (x: number, y: number, z: number) => string | null,
+  viewerPos: { readonly x: number; readonly y: number; readonly z: number },
+  crystalPos: { readonly x: number; readonly y: number; readonly z: number }
+): MinecraftEntityPathBarrier | null {
+  const cx = Math.floor(crystalPos.x);
+  const cy = Math.floor(crystalPos.y);
+  const cz = Math.floor(crystalPos.z);
+  const dx = viewerPos.x - crystalPos.x;
+  const dy = viewerPos.y - crystalPos.y;
+  const dz = viewerPos.z - crystalPos.z;
+  const maxAbs = Math.max(Math.abs(dx), Math.abs(dz));
+  const cells: Array<readonly [number, number, number]> = [];
+  if (maxAbs >= 0.5) {
+    // Project the crystal-to-viewer direction onto the 3x3x3 cage boundary so
+    // an off-axis viewer (e.g. dx=-50, dz=1) only checks the wall its ray
+    // actually crosses, not perpendicular walls that remain closed.
+    const stepX = Math.abs(dx) / maxAbs >= 0.5 ? Math.sign(dx) : 0;
+    const stepZ = Math.abs(dz) / maxAbs >= 0.5 ? Math.sign(dz) : 0;
+    cells.push([cx + stepX, cy, cz + stepZ], [cx + stepX, cy + 1, cz + stepZ]);
+  }
+  if (dy > 1.5) cells.push([cx, cy + 2, cz]);
+  for (const [x, y, z] of cells) {
+    const block = readName(x, y, z);
+    if (isProjectileBarrierBlock(block)) {
+      return { block, label: block, position: { x, y, z } };
+    }
+  }
+  return null;
+}
+
 function rayClearToBlock(
   isOccludedAt: (x: number, y: number, z: number) => boolean,
   eye: { readonly x: number; readonly y: number; readonly z: number },
@@ -495,11 +548,11 @@ export function isBlockVisuallyObserved(
   return false;
 }
 
-function rayBlockedByObservedOpaqueBlock(
+function findObservedOpaqueRayBlocker(
   readName: (x: number, y: number, z: number) => string | null,
   eye: { readonly x: number; readonly y: number; readonly z: number },
   targetPoint: { readonly x: number; readonly y: number; readonly z: number }
-): boolean {
+): MinecraftEntityPathBarrier | null {
   const dx = targetPoint.x - eye.x;
   const dy = targetPoint.y - eye.y;
   const dz = targetPoint.z - eye.z;
@@ -552,15 +605,15 @@ function rayBlockedByObservedOpaqueBlock(
         isOpaqueOcclusionBlock(name) &&
         !/_(?:stairs|wall|trapdoor|door|bed)$/.test(name)
       ) {
-        return true;
+        return { block: name, label: name, position: { x: vx, y: vy, z: vz } };
       }
     }
     // An edge sample may end inside a solid voxel next to the entity.
     if (vx === targetX && vy === targetY && vz === targetZ) {
-      return false;
+      return null;
     }
     const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
-    if (nextT > 1) return false;
+    if (nextT > 1) return null;
     if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
       vx += stepX;
       tMaxX += tDeltaX;
@@ -572,22 +625,21 @@ function rayBlockedByObservedOpaqueBlock(
       tMaxZ += tDeltaZ;
     }
   }
-  return false;
+  return null;
 }
 
 /**
- * Returns true only when every line-of-sight ray from the player's eye to the
- * entity's body (feet, torso, head, and torso/head horizontal edges) hits an
- * observed opaque block (solid rock, dirt, walls, ceilings). Unloaded cells
- * (`null`) do not count as confirmed occlusion so partial/mocked worlds stay
- * non-destructive while solid cave ceilings and walls prevent entity x-ray.
+ * Returns the first observed opaque terrain blocker when every line-of-sight
+ * ray from the player's eye to the entity's body (feet, torso, head, and
+ * torso/head horizontal edges) hits an observed opaque block, or null if any
+ * ray is clear. Unloaded cells (`null`) do not count as confirmed occlusion.
  */
-export function isEntityOccludedByTerrain(
+export function findEntityTerrainOccluder(
   readName: (x: number, y: number, z: number) => string | null,
   eye: { readonly x: number; readonly y: number; readonly z: number },
   entityPosition: { readonly x: number; readonly y: number; readonly z: number },
   entityHeight: number | null
-): boolean {
+): MinecraftEntityPathBarrier | null {
   const height =
     entityHeight !== null && Number.isFinite(entityHeight) && entityHeight > 0.1
       ? Math.min(entityHeight, 4)
@@ -628,9 +680,26 @@ export function isEntityOccludedByTerrain(
       z: clampToCell(z, cellZ),
     }));
   }
-  return samplePoints.every((point) =>
-    rayBlockedByObservedOpaqueBlock(readName, eye, point)
-  );
+  let firstBlocker: MinecraftEntityPathBarrier | null = null;
+  for (const point of samplePoints) {
+    const blocker = findObservedOpaqueRayBlocker(readName, eye, point);
+    if (blocker === null) return null;
+    firstBlocker ??= blocker;
+  }
+  return firstBlocker;
+}
+
+/**
+ * Returns true only when every line-of-sight ray from the player's eye to the
+ * entity's body hits an observed opaque block.
+ */
+export function isEntityOccludedByTerrain(
+  readName: (x: number, y: number, z: number) => string | null,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  entityPosition: { readonly x: number; readonly y: number; readonly z: number },
+  entityHeight: number | null
+): boolean {
+  return findEntityTerrainOccluder(readName, eye, entityPosition, entityHeight) !== null;
 }
 
 export type MinecraftBlockReadStatus = "observed" | "not_loaded" | "unknown";
