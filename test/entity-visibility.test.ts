@@ -220,7 +220,7 @@ test("a large entity visible only above a low wall is still seen", async () => {
 test("distance and FOV are independent bounds", async () => {
   const world = new World();
   const far = await scan(world, [
-    candidate(1, "cow", { x: 0.5, y: 64, z: -82 }),
+    candidate(1, "cow", { x: 0.5, y: 64, z: -100 }),
   ]);
   assert.equal(far.seen.length, 0);
   assert.equal(far.coverage.distance > 0, true);
@@ -543,6 +543,39 @@ test("48 and 64 block entities are seen across the independent range", async () 
   const at64 = await scan(world, [candidate(2, "cow", { x: 0.5, y: 64, z: -63.5 })]);
   assert.equal(at48.seen.length, 1);
   assert.equal(at64.seen.length, 1);
+});
+
+test("aerial objectives survive the candidate cap ahead of closer mobs", async () => {
+  assert.equal(DEFAULT_ENTITY_VISIBILITY_CONFIG.maxDistance, 96);
+  const endermen = Array.from({ length: 6 }, (_, index) =>
+    candidate(
+      10 + index,
+      "enderman",
+      { x: 0.5 + (index - 2.5) * 0.2, y: 64, z: -(20 + index) },
+      { type: "hostile", height: 2.9 }
+    )
+  );
+  const result = await scan(
+    new World(),
+    [
+      ...endermen,
+      candidate(3, "end_crystal", { x: 0.5, y: 96, z: -85 }, { type: "other", height: 2 }),
+      candidate(4, "ender_dragon", { x: 0.5, y: 64, z: -90 }, { type: "mob", height: 8 }),
+    ],
+    { maxCandidates: 4 },
+    {
+      castRay: () => ({
+        status: "clear",
+        distance: null,
+        ddaSteps: 1,
+        blockReads: 1,
+        surface: null,
+      }),
+    }
+  );
+  const seenIds = result.seen.map((entity) => entity.entityId).sort((left, right) => left - right);
+  assert.deepEqual(seenIds, [3, 4, 10, 11]);
+  assert.equal(result.coverage.truncated, 4, "the six Endermen plus objectives still exceed four slots");
 });
 
 test("the horizontal and vertical FOV edges are exact", async () => {

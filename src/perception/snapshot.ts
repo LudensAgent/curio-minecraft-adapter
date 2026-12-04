@@ -2068,14 +2068,77 @@ function spectatorNamesOf(rawPlayers: unknown): ReadonlySet<string> {
   return names;
 }
 
-const LONG_RANGE_AERIAL_HOSTILE_NAMES = new Set(["ghast"]);
-const LONG_RANGE_AERIAL_HOSTILE_RADIUS = 64;
+/**
+ * Long-range perception radius for aerial, boss, and objective entities that
+ * would otherwise stay outside the default ground-level snapshot radius.
+ */
+const LONG_RANGE_AERIAL_ENTITY_RADIUS: ReadonlyMap<string, number> = new Map([
+  ["ghast", 64], // keep 64 to preserve the existing ghast boundary behaviour
+  ["ender_dragon", 96],
+  ["end_crystal", 96],
+  ["ender_crystal", 96],
+  ["wither", 96],
+]);
+
+/** Body-height fallback when the SDK does not expose an entity height. */
+const AERIAL_ENTITY_DEFAULT_HEIGHT: ReadonlyMap<string, number> = new Map([
+  ["ghast", 4],
+  ["end_crystal", 2],
+  ["ender_crystal", 2],
+  ["ender_dragon", 8],
+]);
+
+/**
+ * Entities whose presence changes the immediate decision context even when a
+ * closer mob exists: boss objectives, aerial threats, and their projectiles.
+ */
+const HIGH_PRIORITY_THREAT_NAMES = new Set([
+  "ender_dragon", "wither", "end_crystal", "ender_crystal", "ghast",
+  "fireball", "dragon_fireball", "wither_skull",
+]);
+
 const NEARBY_CLUTTER_NAMES = new Set([
   "item", "item_stack", "experience_orb",
   "arrow", "spectral_arrow", "small_fireball", "trident", "snowball", "egg",
   "llama_spit", "shulker_bullet", "wither_skull", "dragon_fireball", "potion",
   "ender_pearl", "fishing_bobber", "firework_rocket", "experience_bottle",
 ]);
+
+/**
+ * Orders nearby entities for bounded summaries and observation budgets:
+ * 0 = immediate threat or objective, 1 = hostile, 2 = neutral/passive,
+ * 3 = dropped items, projectiles, and other clutter. High-priority projectile
+ * names are checked before the clutter lookup so a dragon fireball or wither
+ * skull is never ranked below drops.
+ */
+function entityThreatTier(
+  name: string,
+  type: string,
+  kind: unknown,
+  distance: number,
+  isDropped: boolean
+): number {
+  if (
+    HIGH_PRIORITY_THREAT_NAMES.has(name) ||
+    name === "player" ||
+    type === "player" ||
+    ((type === "hostile" || kind === "Hostile mobs") && distance <= 12)
+  ) {
+    return 0;
+  }
+  if (type === "hostile" || kind === "Hostile mobs") return 1;
+  if (
+    isDropped ||
+    NEARBY_CLUTTER_NAMES.has(name) ||
+    NEARBY_CLUTTER_NAMES.has(type) ||
+    type === "projectile" ||
+    type === "object" ||
+    type === "orb"
+  ) {
+    return 3;
+  }
+  return 2;
+}
 
 function collectEntities(
   raw: unknown,
@@ -2124,11 +2187,12 @@ function collectEntities(
       (position.y - selfPosition.y) ** 2 +
       (position.z - selfPosition.z) ** 2
     );
-    const rawEntityName = nonEmptyStringOrNull(value.name)?.replace(/^minecraft:/, "");
+    const rawEntityName = normalizeEntityName(nonEmptyStringOrNull(value.name) ?? "");
+    const aerialRadius = rawEntityName.length > 0
+      ? LONG_RANGE_AERIAL_ENTITY_RADIUS.get(rawEntityName)
+      : undefined;
     const effectiveRadius =
-      radius > 0 && rawEntityName !== undefined && LONG_RANGE_AERIAL_HOSTILE_NAMES.has(rawEntityName)
-        ? Math.max(radius, LONG_RANGE_AERIAL_HOSTILE_RADIUS)
-        : radius;
+      radius > 0 && aerialRadius !== undefined ? Math.max(radius, aerialRadius) : radius;
     if (distance > effectiveRadius) continue;
     seen.add(id);
     samples.push({ id, entity: value, position, distance });
@@ -3211,10 +3275,13 @@ export function captureMinecraftSnapshot(
       : null;
   const shootTargetId = input.options?.shootTargetId;
   const shotSample = entities.samples.find((sample) => sample.id === shootTargetId);
+  const shotName = shotSample === undefined
+    ? ""
+    : normalizeEntityName(nonEmptyStringOrNull(shotSample.entity.name) ?? "");
   const shotHeight = shotSample === undefined
     ? null
     : finiteNumberOrNull(shotSample.entity.height) ??
-      (shotSample.entity.name === "ghast" || shotSample.entity.name === "minecraft:ghast" ? 4 : null);
+      AERIAL_ENTITY_DEFAULT_HEIGHT.get(shotName) ?? null;
   let shotOccluded = false;
   const samples =
     position !== null && typeof bot.blockAt === "function" && snapshotBlockCache !== undefined
@@ -3255,33 +3322,41 @@ export function captureMinecraftSnapshot(
   const shotVelocity = visibleShot ? vec3OrNull(shotSample.entity.velocity) : null;
   const rawShot = shootTargetId === undefined ? null : recordOf(recordOf(bot.entities)?.[shootTargetId]);
   const rawShotPosition = rawShot?.isValid === false ? null : vec3OrNull(rawShot?.position);
+  const rawShotName = normalizeEntityName(nonEmptyStringOrNull(rawShot?.name) ?? "");
+  // Long-range aerial objectives remain in range for the same distance the
+  // snapshot collected them at, instead of being falsely flagged at 64 blocks.
+  const shotRangeBound = Math.max(64, LONG_RANGE_AERIAL_ENTITY_RADIUS.get(rawShotName) ?? 64);
   const shotTarget = shootTargetId === undefined ? undefined : {
     outOfRange: position !== null && rawShotPosition !== null &&
-      Math.hypot(rawShotPosition.x - position.x, rawShotPosition.y - position.y, rawShotPosition.z - position.z) > 64,
+      Math.hypot(rawShotPosition.x - position.x, rawShotPosition.y - position.y, rawShotPosition.z - position.z) > shotRangeBound,
     occluded: shotOccluded,
     ...(visibleShot && shotHeight !== null ? { height: shotHeight } : {}),
     ...(shotVelocity === null ? {} : { velocity: shotVelocity }),
   };
-  const MAX_NEARBY_SUMMARY = 8;
-  const observedSamples = (visibleShot
-    ? [shotSample, ...samples.filter((sample) => sample !== shotSample)]
-    : samples).slice(0, maxEntities);
-  const nearbySamples = samples.map((sample) => {
+  // Rank every visible sample once by threat, then distance, so a distant
+  // boss/objective is never crowded out by nearer mobs or drops. Both the
+  // per-entity observation budget and the nearby summary consume this order.
+  const rankedSamples = samples.map((sample) => {
     const { entity } = sample;
     const name = normalizeEntityName(nonEmptyStringOrNull(entity.name) ?? "");
     const type = normalizeEntityName(nonEmptyStringOrNull(entity.type) ?? "");
     const dropped = droppedItemOf(entity);
-    const tier = type === "hostile" || entity.kind === "Hostile mobs" ||
-      name === "player" || type === "player" || name === "fireball"
-      ? 0
-      : dropped !== null || NEARBY_CLUTTER_NAMES.has(name) || NEARBY_CLUTTER_NAMES.has(type) ||
-          type === "projectile" || type === "object" || type === "orb"
-        ? 2
-        : 1;
-    return { sample, tier, dropped };
+    return {
+      sample,
+      dropped,
+      tier: entityThreatTier(name, type, entity.kind, sample.distance, dropped !== null),
+    };
   }).sort((left, right) =>
-    left.tier - right.tier || left.sample.distance - right.sample.distance || left.sample.id - right.sample.id
-  ).slice(0, MAX_NEARBY_SUMMARY);
+    left.tier - right.tier ||
+    left.sample.distance - right.sample.distance ||
+    left.sample.id - right.sample.id
+  );
+  const orderedSamples = rankedSamples.map(({ sample }) => sample);
+  const observedSamples = (visibleShot
+    ? [shotSample, ...orderedSamples.filter((sample) => sample !== shotSample)]
+    : orderedSamples).slice(0, maxEntities);
+  const MAX_NEARBY_SUMMARY = 16;
+  const nearbySamples = rankedSamples.slice(0, MAX_NEARBY_SUMMARY);
   const sampledEntities = new Map(
     [...new Set([...observedSamples, ...nearbySamples.map(({ sample }) => sample)])].map((sample) => {
       const { entity } = sample;

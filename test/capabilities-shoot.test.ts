@@ -310,3 +310,59 @@ test("entity.shoot Base binding loads an arrow and discharges the selected cross
   const writes = methods(bot).filter((method) => ["equip", "look", "activateItem", "deactivateItem", "attack", "setControlState"].includes(method));
   assert.deepEqual(writes, ["equip", "activateItem", "deactivateItem", "look", "activateItem", "deactivateItem"]);
 });
+
+test("entity.shoot allows long-range end_crystal shots up to 96 blocks and rejects beyond 96", async (t) => {
+  await t.test("unoccluded high end_crystal at ~73 blocks is aimed and destroyed", async (sub) => {
+    const crystal = { id: 77, type: "other", name: "end_crystal", position: { x: 60.5, y: 102, z: 0.5 }, isValid: true };
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 60, z: 0.5 },
+      entities: [crystal],
+      items: [{ slot: 36, name: "bow", count: 1, durabilityUsed: 0 }, { slot: 9, name: "arrow", count: 4 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    sub.after(() => adapter.shutdown());
+    bot.useItemConsumes = false;
+    const deactivate = bot.deactivateItem.bind(bot);
+    bot.deactivateItem = () => {
+      deactivate();
+      const arrows = bot.inventory.slots[9]!;
+      arrows.count -= 1;
+      delete bot.entities[77];
+    };
+    const result = await createMinecraftCapabilities({ body: adapter }).shootEntity({
+      delegationId: "crystal-73m",
+      entityId: 77,
+      expectedName: "end_crystal",
+      weapon: { item: "bow", inventorySlot: 36 },
+      maxShots: 1,
+      chargeMs: 1_050,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.stopReason, "target_removed");
+    assert.equal(result.shotsFired, 1);
+    assert.equal(result.targetRemoved, true);
+    assert.ok(bot.entity.pitch > 0.5, `expected upward pitch for elevated crystal, got ${bot.entity.pitch}`);
+  });
+
+  await t.test("end_crystal beyond 96 blocks (100 blocks) is blocked out_of_range", async (sub) => {
+    const farCrystal = { id: 78, type: "other", name: "end_crystal", position: { x: 100.5, y: 60, z: 0.5 }, isValid: true };
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 60, z: 0.5 },
+      entities: [farCrystal],
+      items: [{ slot: 36, name: "bow", count: 1 }, { slot: 9, name: "arrow", count: 4 }],
+    });
+    const adapter = createActionAdapter(transport);
+    await startActionAdapter(adapter, transport);
+    sub.after(() => adapter.shutdown());
+    const result = await createMinecraftCapabilities({ body: adapter }).shootEntity({
+      delegationId: "crystal-100m",
+      entityId: 78,
+      expectedName: "end_crystal",
+      weapon: { item: "bow", inventorySlot: 36 },
+    });
+    assert.equal(result.status, "blocked");
+    assert.equal(result.stopReason, "out_of_range");
+    assert.deepEqual(result.actions, []);
+  });
+});

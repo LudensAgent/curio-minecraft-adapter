@@ -45,7 +45,7 @@ export interface MinecraftEntityVisibilityConfig {
 
 export const DEFAULT_ENTITY_VISIBILITY_CONFIG: MinecraftEntityVisibilityConfig =
   Object.freeze({
-    maxDistance: 80,
+    maxDistance: 96,
     horizontalFovDegrees: 105,
     verticalFovDegrees: 70,
     maxCandidates: 16,
@@ -201,6 +201,53 @@ export function resolveEntityVisibilityConfig(
   });
 }
 
+/**
+ * Boss objectives, aerial threats, and their projectiles stay ahead of closer
+ * mobs in the bounded raycast queue so a distant End crystal or dragon is seen.
+ */
+const HIGH_PRIORITY_ENTITY_NAMES: ReadonlySet<string> = new Set([
+  "ender_dragon", "wither", "end_crystal", "ender_crystal", "ghast",
+  "fireball", "dragon_fireball", "wither_skull",
+]);
+
+const ENTITY_CLUTTER_NAMES: ReadonlySet<string> = new Set([
+  "item", "item_stack", "experience_orb", "arrow", "spectral_arrow",
+  "projectile", "orb", "object",
+]);
+
+function normalizedEntityName(value: string | null): string {
+  return (value ?? "").trim().toLowerCase().replace(/^minecraft:/, "");
+}
+
+/**
+ * 0 = immediate threat or objective, 1 = hostile, 2 = neutral/passive,
+ * 3 = drops and other clutter. High-priority projectile names are checked
+ * before the clutter lookup so a dragon fireball or wither skull stays tier 0.
+ */
+function entityThreatTier(candidate: MinecraftEntityCandidate, distance: number): number {
+  const name = normalizedEntityName(candidate.name);
+  const type = normalizedEntityName(candidate.type);
+  if (
+    HIGH_PRIORITY_ENTITY_NAMES.has(name) ||
+    name === "player" ||
+    type === "player" ||
+    (type === "hostile" && distance <= 12)
+  ) {
+    return 0;
+  }
+  if (type === "hostile") return 1;
+  if (
+    ENTITY_CLUTTER_NAMES.has(name) ||
+    ENTITY_CLUTTER_NAMES.has(type) ||
+    type === "projectile" ||
+    type === "orb" ||
+    type === "object"
+  ) {
+    return 3;
+  }
+  return 2;
+}
+
 function isAborted(signal: AbortSignal | undefined): boolean {
   return signal !== undefined && signal.aborted;
 }
@@ -301,10 +348,10 @@ export async function scanMinecraftEntities(
     }
   }
   const sorted = [...unique.values()]
-    .map((candidate) => ({
-      candidate,
-      distance: distanceBetween(pose.eye, candidate.position),
-    }))
+    .map((candidate) => {
+      const distance = distanceBetween(pose.eye, candidate.position);
+      return { candidate, distance, tier: entityThreatTier(candidate, distance) };
+    })
     .filter(
       (entry) =>
         Number.isFinite(entry.distance) &&
@@ -314,6 +361,7 @@ export async function scanMinecraftEntities(
     )
     .sort(
       (left, right) =>
+        left.tier - right.tier ||
         left.distance - right.distance ||
         left.candidate.entityId - right.candidate.entityId
     );

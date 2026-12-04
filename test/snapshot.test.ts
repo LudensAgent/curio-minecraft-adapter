@@ -617,14 +617,19 @@ test("nearby.summary prioritizes threats and keeps enrichment beyond the nearest
     const nearby = observed.get("nearby.summary")?.value;
     assert.ok(nearby?.type === "string");
     const entries = nearby.value.split("; ");
+    // Threat-first, then distance: hostiles/player/fireball, then neutral mobs,
+    // then clutter (all 13 fit inside the 16-entry summary cap).
     assert.deepEqual(entries.map((entry) => entry.match(/id=(\d+)/)?.[1]),
-      ["20", "23", "22", "21", "24", "17", "18", "15"], `maxEntities=${maxEntities}`);
+      ["20", "23", "22", "21", "24", "17", "18", "15", "11", "12", "13", "14", "16"],
+      `maxEntities=${maxEntities}`);
     assert.match(entries[4]!, /\[behind=oak_fence@\(4,64,0\)\] \[baby\] \[offHand=shield\]/);
-    assert.match(entries[7]!, /^item:bonex2 .* \(\+5 more\)$/);
+    assert.match(entries[7]!, /^item:bonex2 /);
     const entityNames = [...observed.keys()].filter((key) => /^entity\.\d+\.name$/.test(key));
+    // The observation budget follows the same threat-first order, so the two
+    // per-entity slots go to the nearest hostiles, not the nearest items.
     const expectedIds = maxEntities === 2
-      ? [15, 11]
-      : [15, 11, 12, 13, 14, 16, 17, 18, 20, 23, 22, 21, 24];
+      ? [20, 23]
+      : [20, 23, 22, 21, 24, 17, 18, 15, 11, 12, 13, 14, 16];
     assert.deepEqual(entityNames, expectedIds.map((id) => `entity.${id}.name`));
     if (maxEntities === 24) {
       assert.deepEqual(observed.get("entity.24.main_hand")?.value, { type: "string", value: "iron_sword" });
@@ -2232,6 +2237,135 @@ test("default snapshot includes unoccluded aerial ghasts up to 64 blocks while r
       await closing;
     });
   }
+});
+
+test("default snapshot sees long-range End crystals and the Ender Dragon without widening ground range", async (t) => {
+  for (const tc of [
+    {
+      label: "unoccluded end crystal at 80 blocks overhead is included",
+      entity: { id: 91, name: "end_crystal", type: "other", kind: "Immobile", position: { x: 80.5, y: 103, z: 0.5 } },
+      occluded: false,
+      expectPresent: true,
+    },
+    {
+      label: "unoccluded ender dragon at 85 blocks is included",
+      entity: { id: 92, name: "ender_dragon", type: "mob", kind: "Mobs", position: { x: 85.5, y: 64, z: 0.5 } },
+      occluded: false,
+      expectPresent: true,
+    },
+    {
+      label: "end crystal beyond 96 blocks (100 blocks) is excluded",
+      entity: { id: 93, name: "end_crystal", type: "other", kind: "Immobile", position: { x: 100.5, y: 103, z: 0.5 } },
+      occluded: false,
+      expectPresent: false,
+    },
+    {
+      label: "ender dragon beyond 96 blocks (100 blocks) is excluded",
+      entity: { id: 94, name: "ender_dragon", type: "mob", kind: "Mobs", position: { x: 100.5, y: 64, z: 0.5 } },
+      occluded: false,
+      expectPresent: false,
+    },
+    {
+      label: "end crystal at 80 blocks behind solid terrain is excluded",
+      entity: { id: 95, name: "end_crystal", type: "other", kind: "Immobile", position: { x: 80.5, y: 103, z: 0.5 } },
+      occluded: true,
+      expectPresent: false,
+    },
+    {
+      label: "ghast at 68 blocks stays excluded by the 64-block ghast bound",
+      entity: { id: 96, name: "ghast", type: "hostile", kind: "Hostile mobs", position: { x: 68.5, y: 64, z: 0.5 }, height: 4 },
+      occluded: false,
+      expectPresent: false,
+    },
+  ] as const) {
+    await t.test(tc.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 64, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          height: 1.8,
+          eyeHeight: 1.62,
+        },
+        entities: { [tc.entity.id]: tc.entity },
+        blockAt: (pos: { x: number; y: number; z: number }) => {
+          const x = Math.floor(pos.x);
+          if (tc.occluded && x === 40) return { name: "stone", type: 1, position: { x, y: pos.y, z: pos.z } };
+          return { name: "air", type: 0, position: { x, y: pos.y, z: pos.z } };
+        },
+      });
+      const map = byKey(adapter.captureSnapshot());
+      assert.equal(map.has(`entity.${tc.entity.id}.name`), tc.expectPresent, tc.label);
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});
+
+test("nearby and observed entities are capped at sixteen in threat-then-distance order", async () => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const zombieA = { id: 200, name: "zombie", type: "hostile", position: { x: 4.5, y: 64, z: 0.5 }, height: 1.95 };
+  const zombieB = { id: 201, name: "zombie", type: "hostile", position: { x: 6.5, y: 64, z: 0.5 }, height: 1.95 };
+  const dragon = { id: 400, name: "ender_dragon", type: "mob", position: { x: 75.5, y: 64, z: 0.5 } };
+  const crystals = [60.5, 66.5, 72.5, 78.5, 85.5].map((x, index) => ({
+    id: 300 + index, name: "end_crystal", type: "other", kind: "Immobile",
+    position: { x, y: 100, z: 0.5 },
+  }));
+  const endermen = Array.from({ length: 20 }, (_, index) => ({
+    id: 1_000 + index, name: "enderman", type: "hostile",
+    position: { x: 15.5 + index, y: 64, z: 0.5 }, height: 2.9,
+  }));
+  const drops = Array.from({ length: 10 }, (_, index) => ({
+    id: 2_000 + index, name: "item", type: "object",
+    position: { x: 3.5, y: 64, z: 0.5 + index * 0.1 },
+    getDroppedItem: () => ({ name: "ender_pearl", count: 1 }),
+  }));
+  Object.assign(transport.bots[0], {
+    entity: {
+      id: 1,
+      position: { x: 0.5, y: 64, z: 0.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      onGround: true,
+      height: 1.8,
+      eyeHeight: 1.62,
+    },
+    entities: Object.fromEntries(
+      [zombieA, zombieB, dragon, ...crystals, ...endermen, ...drops].map((entity) => [entity.id, entity])
+    ),
+  });
+  const observed = byKey(adapter.captureSnapshot({ radius: 64, includeNotableBlocks: false }));
+  const nearby = observed.get("nearby.summary")?.value;
+  assert.ok(nearby?.type === "string");
+  const entries = nearby.value.split("; ");
+  assert.equal(entries.length, 16, "the nearby summary stays capped at sixteen");
+  assert.deepEqual(entries.map((entry) => entry.match(/id=(\d+)/)?.[1]), [
+    "200", "201",
+    "300", "400", "301", "302", "303", "304",
+    "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007",
+  ]);
+  assert.doesNotMatch(nearby.value, /item:/, "dropped items are crowded out by threats and closer mobs");
+  assert.doesNotMatch(nearby.value, /id=10(?:08|09|1[0-9])/, "only the eight nearest Endermen fill the cap");
+  const entityNames = [...observed.keys()].filter((key) => /^entity\.\d+\.name$/.test(key));
+  assert.equal(entityNames.length, 24, "the per-entity observation budget keeps its own cap");
+  assert.ok(entityNames.includes("entity.400.name"), "the dragon receives per-entity facts");
+  assert.ok(entityNames.includes("entity.300.name"), "the End crystals receive per-entity facts");
+  assert.equal(entityNames.filter((key) => /^entity\.10\d\d\.name$/.test(key)).length, 16);
+  assert.equal(entityNames.some((key) => /^entity\.20\d\d\.name$/.test(key)), false, "dropped items get no per-entity facts");
+
+  const closing = adapter.shutdown();
+  transport.bots[0].emit("end", "client");
+  await closing;
 });
 
 test("notable block scan indexes visible stations, shulker boxes, and discrete resources beyond 12 crowded types while excluding occluded stations", async (t) => {

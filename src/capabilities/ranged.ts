@@ -25,6 +25,20 @@ import type {
 } from "./types.ts";
 
 const ARROWS = ["arrow", "spectral_arrow", "tipped_arrow"];
+const DEFAULT_SHOOT_RANGE = 64;
+const LONG_RANGE_SHOOT_RANGE = 96;
+const LONG_RANGE_SHOOT_TARGETS: ReadonlySet<string> = new Set([
+  "ender_dragon",
+  "end_crystal",
+  "ender_crystal",
+  "wither",
+]);
+const DEFAULT_SHOOT_HEIGHT: Readonly<Record<string, number>> = {
+  ghast: 4,
+  end_crystal: 2,
+  ender_crystal: 2,
+  ender_dragon: 8,
+};
 const PROJECTILES = {
   bow: { speed: 3, gravity: 0.05, chargeMs: 1_050 },
   crossbow: { speed: 3.15, gravity: 0.05, chargeMs: 1_300 },
@@ -184,10 +198,14 @@ export async function shootEntity(
     if (requireLineOfSight && snapshot.shotTarget?.occluded) return blocked("line_of_sight_blocked");
     const entity = entityById(snapshot, request.entityId);
     if (entity?.position != null) {
-      if (expectedName !== undefined && (entity.name ?? entity.type)?.toLowerCase().replace(/^minecraft:/, "") !== expectedName) {
+      const normalizedTargetName = (entity.name ?? entity.type)?.toLowerCase().replace(/^minecraft:/, "");
+      if (expectedName !== undefined && normalizedTargetName !== expectedName) {
         return blocked("target_mismatch");
       }
-      if (distance(feet, entity.position) > 64) return blocked("out_of_range");
+      const maxRange = normalizedTargetName !== undefined && LONG_RANGE_SHOOT_TARGETS.has(normalizedTargetName)
+        ? LONG_RANGE_SHOOT_RANGE
+        : DEFAULT_SHOOT_RANGE;
+      if (distance(feet, entity.position) > maxRange) return blocked("out_of_range");
     }
     return null;
   };
@@ -258,8 +276,10 @@ export async function shootEntity(
       { ...feet, y: feet.y + 1.62 };
     const origin = { ...eye, y: eye.y - 0.1 };
     const height = snapshot.shotTarget?.height;
+    const normalizedName = target.name?.toLowerCase().replace(/^minecraft:/, "") ?? "";
+    const fallbackHeight = DEFAULT_SHOOT_HEIGHT[normalizedName] ?? 1.6;
     const center = { ...target.position, y: target.position.y + (height !== undefined && height > 0
-      ? height : (target.name?.replace(/^minecraft:/, "") === "ghast" ? 4 : 1.6)) * 0.5 };
+      ? height : fallbackHeight) * 0.5 };
     const sampleTicks = (snapshot.capturedAt - previous.at) / 50;
     const sampledVelocity = sampleTicks >= 1 && sampleTicks <= 30
       ? {
