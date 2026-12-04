@@ -641,19 +641,25 @@ export function findEntityTerrainOccluder(
   readName: (x: number, y: number, z: number) => string | null,
   eye: { readonly x: number; readonly y: number; readonly z: number },
   entityPosition: { readonly x: number; readonly y: number; readonly z: number },
-  entityHeight: number | null
+  entityHeight: number | null,
+  entityWidth: number | null = null
 ): MinecraftEntityPathBarrier | null {
   const height =
     entityHeight !== null && Number.isFinite(entityHeight) && entityHeight > 0.1
-      ? Math.min(entityHeight, 4)
+      ? Math.min(entityHeight, 8)
       : 1.6;
-  const headY = entityPosition.y + height * 0.85;
+  const wideEntity =
+    entityWidth !== null && Number.isFinite(entityWidth) && entityWidth > 1;
+  const headY = entityPosition.y + height * (wideEntity ? 0.95 : 0.85);
   const midY = entityPosition.y + height * 0.5;
   const feetY = entityPosition.y + Math.min(0.25, height * 0.25);
   const dx = entityPosition.x - eye.x;
   const dz = entityPosition.z - eye.z;
   const horiz = Math.hypot(dx, dz);
-  const sideOffset = 0.28;
+  const sideOffset =
+    entityWidth !== null && Number.isFinite(entityWidth) && entityWidth > 0.6
+      ? Math.min(entityWidth * 0.42, 1.5)
+      : 0.28;
   const perpX = horiz > 1e-4 ? (-dz / horiz) * sideOffset : sideOffset;
   const perpZ = horiz > 1e-4 ? (dx / horiz) * sideOffset : 0;
   let samplePoints = [
@@ -665,6 +671,14 @@ export function findEntityTerrainOccluder(
     { x: entityPosition.x + perpX, y: midY, z: entityPosition.z + perpZ },
     { x: entityPosition.x - perpX, y: midY, z: entityPosition.z - perpZ },
   ];
+  if (wideEntity && horiz > 1e-4) {
+    // Also sample the viewer-facing upper edge of wide entities (e.g. 2x2x2
+    // end crystals on 5x5 obsidian pillars) so steep upward sightlines do not
+    // falsely hide an exposed crystal behind the pillar rim.
+    const frontX = entityPosition.x - (dx / horiz) * sideOffset;
+    const frontZ = entityPosition.z - (dz / horiz) * sideOffset;
+    samplePoints.push({ x: frontX, y: headY, z: frontZ });
+  }
   if (entityHeight !== null && Number.isFinite(entityHeight) && entityHeight > 0 && entityHeight <= 0.5) {
     const cellX = Math.floor(entityPosition.x);
     const cellY = Math.floor(entityPosition.y);
@@ -700,9 +714,10 @@ export function isEntityOccludedByTerrain(
   readName: (x: number, y: number, z: number) => string | null,
   eye: { readonly x: number; readonly y: number; readonly z: number },
   entityPosition: { readonly x: number; readonly y: number; readonly z: number },
-  entityHeight: number | null
+  entityHeight: number | null,
+  entityWidth: number | null = null
 ): boolean {
-  return findEntityTerrainOccluder(readName, eye, entityPosition, entityHeight) !== null;
+  return findEntityTerrainOccluder(readName, eye, entityPosition, entityHeight, entityWidth) !== null;
 }
 
 export type MinecraftBlockReadStatus = "observed" | "not_loaded" | "unknown";

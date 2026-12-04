@@ -2692,3 +2692,46 @@ test("a distant caged end_crystal stays visible and reports its iron_bars enclos
   assert.doesNotMatch(nearbyText(vanillaOpenedOffAxis), /\[behind=/);
   assert.equal(byKey(vanillaOpenedOffAxis).get("entity.70.barrier"), undefined);
 });
+
+test("high end_crystal on a 5x5 obsidian pillar stays visible from bow-range upward angles", () => {
+  const crystal = { id: 71, name: "end_crystal", type: "other", position: { x: 40.5, y: 95, z: 0.5 } };
+  const captureFrom = (viewerX: number) =>
+    captureMinecraftSnapshot({
+      bot: {
+        entity: { position: { x: viewerX, y: 60, z: 0.5 } },
+        entities: { [crystal.id]: crystal },
+        blockAt: (position: { x: number; y: number; z: number }) => {
+          const x = Math.floor(position.x);
+          const y = Math.floor(position.y);
+          const z = Math.floor(position.z);
+          const inPillar = x >= 38 && x <= 42 && z >= -2 && z <= 2 && y >= 60 && y <= 94;
+          return block(inPillar ? "obsidian" : "air", x, y, z);
+        },
+      },
+      onlineState: "online",
+      capturedAt: NOW,
+      captureId: "high-pillar-crystal",
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      dimension: "the_end",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+      options: { includeNotableBlocks: false },
+    });
+
+  // At 32 blocks horizontal (35 blocks below), the 2x2x2 crystal's upper-front
+  // edge clears the 5x5 obsidian pillar rim (old narrow 0.28 sampling hid it).
+  const visible = captureFrom(8.5);
+  const nearbyVisible = byKey(visible).get("nearby.summary")?.value;
+  assert.match(nearbyVisible?.type === "string" ? nearbyVisible.value : "", /end_crystal/);
+  assert.ok(visible.observations.some(({ key }) => key === "entity.71.position"));
+
+  // At 20 blocks horizontal directly beneath the 35-block-tall 5x5 pillar,
+  // the obsidian rim genuinely blocks every ray to the crystal.
+  const occluded = captureFrom(20.5);
+  assert.equal(occluded.observations.some(({ key }) => key === "entity.71.position"), false);
+});

@@ -2091,6 +2091,14 @@ const AERIAL_ENTITY_DEFAULT_HEIGHT: ReadonlyMap<string, number> = new Map([
   ["ender_dragon", 8],
 ]);
 
+/** Body-width fallback when the SDK does not expose an entity width. */
+const AERIAL_ENTITY_DEFAULT_WIDTH: ReadonlyMap<string, number> = new Map([
+  ["ghast", 4],
+  ["end_crystal", 2],
+  ["ender_crystal", 2],
+  ["ender_dragon", 16],
+]);
+
 /**
  * Entities whose presence changes the immediate decision context even when a
  * closer mob exists: boss objectives, aerial threats, and their projectiles.
@@ -3298,7 +3306,11 @@ export function captureMinecraftSnapshot(
           };
           const readBlockName = snapshotBlockCache.readName;
           if (shotSample !== undefined) {
-            const terrainOccluder = findEntityTerrainOccluder(readBlockName, eye, shotSample.position, shotHeight);
+            const shotWidth =
+              finiteNumberOrNull(shotSample.entity.width) ??
+              AERIAL_ENTITY_DEFAULT_WIDTH.get(shotName) ??
+              null;
+            const terrainOccluder = findEntityTerrainOccluder(readBlockName, eye, shotSample.position, shotHeight, shotWidth);
             shotTerrainOccluded = terrainOccluder !== null;
             // A caged crystal stays visually visible but an arrow cannot reach it.
             const cageBarrier =
@@ -3322,12 +3334,21 @@ export function captureMinecraftSnapshot(
             if (selfEntityId !== null && leashHolders?.get(sample.id) === selfEntityId) return true;
             // Visibility ignores a transparent cage: only opaque terrain hides it.
             if (sample === shotSample) return !shotTerrainOccluded;
-            const height = finiteNumberOrNull(sample.entity.height);
+            const sampleName = normalizeEntityName(nonEmptyStringOrNull(sample.entity.name) ?? "");
+            const height =
+              finiteNumberOrNull(sample.entity.height) ??
+              AERIAL_ENTITY_DEFAULT_HEIGHT.get(sampleName) ??
+              null;
+            const width =
+              finiteNumberOrNull(sample.entity.width) ??
+              AERIAL_ENTITY_DEFAULT_WIDTH.get(sampleName) ??
+              null;
             return !isEntityOccludedByTerrain(
               readBlockName,
               eye,
               sample.position,
-              height
+              height,
+              width
             );
           });
         })()
