@@ -6492,3 +6492,271 @@ test("INC-067: re-anchored step/drop verification omits mismatched plannedFrom a
 });
 
 
+
+/* ==== exhausted-search prefix resume regression tests ==== */
+
+/**
+ * A budget-exhausted search result carrying a progressing walkable prefix.
+ * `edgesEvaluated` is charged by the coordinator, so `maxEdges` is chosen to
+ * exhaust `maxSearchEdges` after this single search.
+ */
+function budgetPrefixRoute(
+  feet: MinecraftNavigationVec3,
+  cells: number,
+  target: MinecraftNavigationVec3,
+  maxEdges: number
+): MinecraftRouteSearchResult {
+  const route = walkRoute(feet, cells, target);
+  const endpoint = route.transitions.at(-1)?.to ?? feet;
+  return Object.freeze({
+    ...route,
+    status: "BUDGET_EXHAUSTED",
+    budget: "edges",
+    reason: "edges",
+    transitions: Object.freeze([]),
+    prefix: Object.freeze({
+      endpoint,
+      points: route.points,
+      transitions: route.transitions,
+      distanceToTarget: Math.hypot(target.x - endpoint.x, target.z - endpoint.z),
+      atTarget: false,
+      atStart: false,
+    }),
+    stats: Object.freeze({ ...route.stats, edgesEvaluated: maxEdges }),
+  });
+}
+
+/**
+ * A body whose walk windows land where the scenario says and report an
+ * explicit checkpoint count. A first window that lands at its endpoint while
+ * reporting one checkpoint reproduces the live shortfall where the retained
+ * cursor falls behind the measured stance.
+ */
+function bodyWithScriptedWalks(
+  start: MinecraftNavigationVec3,
+  script: (
+    walk: number,
+    waypoints: readonly MinecraftNavigationVec3[]
+  ) => { readonly landing: MinecraftNavigationVec3; readonly reached: number }
+): ReturnType<typeof createFakeBody> {
+  let body: ReturnType<typeof createFakeBody>;
+  let walks = 0;
+  body = createFakeBody({
+    position: start,
+    walk: async (request) => {
+      const index = walks;
+      walks += 1;
+      const waypoints = request.waypoints;
+      const chosen = script(index, waypoints);
+      body.setPosition(chosen.landing);
+      return receipt("completed", null, "walk_waypoints", {
+        reached: chosen.reached,
+        total: waypoints.length,
+      });
+    },
+  });
+  return body;
+}
+
+const PREFIX_START = { x: 0.5, y: 64, z: 0.5 } as const;
+const PREFIX_TARGET = { x: 60.5, y: 64, z: 0.5 } as const;
+const PREFIX_CELLS = 24;
+
+function prefixSearch(maxEdges: number) {
+  return (request: MinecraftRouteSearchRequest) =>
+    budgetPrefixRoute(request.body.feet, PREFIX_CELLS, request.target, maxEdges);
+}
+
+test("an exhausted search budget resumes a verified prefix across several segments", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(prefixSearch(8));
+  const body = bodyWithScriptedWalks(PREFIX_START, (walk, waypoints) => ({
+    landing: waypoints.at(-1)!,
+    reached: walk === 0 ? 1 : waypoints.length,
+  }));
+  const result = await navigationFor(body, spatial).travelTo({
+    delegationId: "resume-prefix",
+    target: { kind: "feet", position: PREFIX_TARGET },
+    arrival: { kind: "near", radius: 0.75 },
+    budget: { maxSearchEdges: 8, maxSegments: 12, maxDistance: 120, maxWallTimeMs: 30_000 },
+  });
+  assert.equal(spatial.calls.search, 1, result.summary);
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxSearchEdges", result.summary);
+  // The live bug stopped after the first segment and discarded the rest of the
+  // mine-shaft prefix. Resuming must walk the cached prefix to its endpoint.
+  assert.ok(
+    result.segments.length > 1,
+    `expected the prefix to resume across segments, got ${result.segments.length}: ${result.summary}`
+  );
+  assert.deepEqual(result.lastPosition, { x: 24.5, y: 64, z: 0.5 });
+  assert.match(result.summary, /closestReachable=\(24\.5,64,0\.5\)/, result.summary);
+  assert.ok(
+    result.diagnostics.some((entry) => entry.startsWith("resuming verified search prefix")),
+    result.diagnostics.join(" | ")
+  );
+});
+
+test("resuming skips a partially crossed transition instead of replaying it", async () => {
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(prefixSearch(8));
+  const body = bodyWithScriptedWalks(PREFIX_START, (walk, waypoints) => {
+    const last = waypoints.at(-1)!;
+    return {
+      landing: walk === 0 ? { x: last.x - 0.4, y: last.y, z: last.z } : last,
+      reached: walk === 0 ? 1 : waypoints.length,
+    };
+  });
+  const result = await navigationFor(body, spatial).travelTo({
+    delegationId: "resume-partial-transition",
+    target: { kind: "feet", position: PREFIX_TARGET },
+    arrival: { kind: "near", radius: 0.75 },
+    budget: { maxSearchEdges: 8, maxSegments: 12, maxDistance: 120, maxWallTimeMs: 30_000 },
+  });
+  assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+  assert.equal(result.stopReason, "maxSearchEdges", result.summary);
+  assert.ok(result.segments.length > 1, result.summary);
+  // Re-anchored windows step from the measured 0.4m offset, so the resumed
+  // endpoint lands one re-anchored window away from the absolute prefix end.
+  assert.ok(
+    Math.abs((result.lastPosition?.x ?? Number.NaN) - 24.1) <= 0.01,
+    result.summary
+  );
+  assert.ok(
+    result.diagnostics.some((entry) => entry.startsWith("resuming verified search prefix")),
+    result.diagnostics.join(" | ")
+  );
+});
+
+test("resuming an exhausted-budget prefix still respects budgets, cancellation, and geometry", async (t) => {
+  const hooks: { cancel: (() => void) | null } = { cancel: null };
+  const rows = [
+    {
+      name: "segment budget stops at the limit",
+      budget: { maxSearchEdges: 8, maxSegments: 2, maxDistance: 120, maxWallTimeMs: 30_000 },
+      script: (walk: number, waypoints: readonly MinecraftNavigationVec3[]) => ({
+        landing: waypoints.at(-1)!,
+        reached: walk === 0 ? 1 : waypoints.length,
+      }),
+      expectStatus: "BUDGET_EXHAUSTED",
+      expectReason: "maxSegments",
+      expectSegments: 2,
+      expectLastX: 16.5,
+    },
+    {
+      name: "distance budget stops before the prefix endpoint",
+      budget: { maxSearchEdges: 8, maxSegments: 12, maxDistance: 10, maxWallTimeMs: 30_000 },
+      script: (walk: number, waypoints: readonly MinecraftNavigationVec3[]) => ({
+        landing: waypoints.at(-1)!,
+        reached: walk === 0 ? 1 : waypoints.length,
+      }),
+      expectStatus: "BUDGET_EXHAUSTED",
+      expectReason: "maxDistance",
+      expectSegments: 2,
+      expectLastX: 10.5,
+    },
+    {
+      name: "cancellation during a resumed segment",
+      budget: { maxSearchEdges: 8, maxSegments: 12, maxDistance: 120, maxWallTimeMs: 30_000 },
+      script: (walk: number, waypoints: readonly MinecraftNavigationVec3[]) => {
+        if (walk >= 1) hooks.cancel?.();
+        return { landing: waypoints.at(-1)!, reached: walk === 0 ? 1 : waypoints.length };
+      },
+      expectStatus: "CANCELLED",
+      expectReason: "cancelled",
+      expectSegments: 2,
+      expectLastX: 16.5,
+    },
+    {
+      name: "an off-prefix deviation is not resumed",
+      budget: { maxSearchEdges: 8, maxSegments: 12, maxDistance: 120, maxWallTimeMs: 30_000 },
+      script: (walk: number, waypoints: readonly MinecraftNavigationVec3[]) => {
+        const last = waypoints.at(-1)!;
+        return {
+          landing: walk === 0 ? { x: last.x, y: last.y, z: last.z + 2 } : last,
+          reached: waypoints.length,
+        };
+      },
+      expectStatus: "BUDGET_EXHAUSTED",
+      expectReason: "maxSearchEdges",
+      expectSegments: 1,
+      expectLastX: 8.5,
+    },
+  ] as const;
+
+  for (const row of rows) {
+    await t.test(row.name, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(prefixSearch(8));
+      const body = bodyWithScriptedWalks(PREFIX_START, row.script);
+      const navigation = navigationFor(body, spatial);
+      hooks.cancel = () => navigation.cancel();
+      const result = await navigation.travelTo({
+        delegationId: row.name,
+        target: { kind: "feet", position: PREFIX_TARGET },
+        arrival: { kind: "near", radius: 0.75 },
+        budget: row.budget,
+      });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectReason, result.summary);
+      assert.equal(result.segments.length, row.expectSegments, result.summary);
+      assert.equal(result.lastPosition?.x, row.expectLastX, result.summary);
+    });
+  }
+});
+
+test("an exhausted search budget without a walkable prefix still stops immediately", async (t) => {
+  const rows = [
+    {
+      name: "no prefix",
+      search: (request: MinecraftRouteSearchRequest): MinecraftRouteSearchResult => ({
+        ...walkRoute(request.body.feet, 0, request.target),
+        status: "BUDGET_EXHAUSTED",
+        budget: "edges",
+        reason: "edges",
+        stats: Object.freeze({
+          ...walkRoute(request.body.feet, 0, request.target).stats,
+          edgesEvaluated: 8,
+        }),
+      }),
+    },
+    {
+      name: "prefix at the start",
+      search: (request: MinecraftRouteSearchRequest): MinecraftRouteSearchResult => ({
+        ...budgetPrefixRoute(request.body.feet, 0, request.target, 8),
+        prefix: Object.freeze({
+          endpoint: { ...request.body.feet },
+          points: Object.freeze([{ ...request.body.feet }]),
+          transitions: Object.freeze([]),
+          distanceToTarget: Math.hypot(
+            request.target.x - request.body.feet.x,
+            request.target.z - request.body.feet.z
+          ),
+          atTarget: false,
+          atStart: true,
+        }),
+      }),
+    },
+  ] as const;
+
+  for (const row of rows) {
+    await t.test(row.name, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(row.search);
+      const body = bodyWithScriptedWalks(PREFIX_START, (_walk, waypoints) => ({
+        landing: waypoints.at(-1)!,
+        reached: waypoints.length,
+      }));
+      const result = await navigationFor(body, spatial).travelTo({
+        delegationId: row.name,
+        target: { kind: "feet", position: PREFIX_TARGET },
+        arrival: { kind: "near", radius: 0.75 },
+        budget: { maxSearchEdges: 8, maxWallTimeMs: 30_000 },
+      });
+      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+      assert.equal(result.stopReason, "maxSearchEdges", result.summary);
+      assert.equal(result.segments.length, 0, result.summary);
+    });
+  }
+});
+

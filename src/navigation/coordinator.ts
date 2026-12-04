@@ -823,6 +823,12 @@ interface RunState {
   used: MinecraftNavigationUsage;
   /** Candidate to consume before searching again; null means search next. */
   route: RetainedRoute | null;
+  /**
+   * Executable transitions of the most recent search result. Unlike `route`
+   * this cache survives `discardRoute`, so an exhausted search budget can
+   * still finish a prefix the search already computed and verified.
+   */
+  prefixTransitions: readonly MinecraftRouteTransition[] | null;
   shaftWaypoints: readonly MinecraftNavigationVec3[] | null;
   shaftWaypointIndex: number;
   readonly runStartedAt: number;
@@ -1588,6 +1594,66 @@ export function createMinecraftNavigation(
       return null;
     }
     return route.transitions.slice(route.nextIndex);
+  }
+
+  /**
+   * Resumes the remaining suffix of the last verified search prefix when the
+   * search budget is already exhausted. The search budget gates new searches,
+   * not the execution of a candidate that was already computed; every resumed
+   * segment still passes through the normal live verification, safety,
+   * cancellation, hostile-watch, segment, action, distance and wall-time gates.
+   *
+   * Only a travel intent whose last search returned a `FOUND` route or a
+   * `BUDGET_EXHAUSTED` prefix is resumed, and only from a transition whose
+   * `from` cell reconnects to the current measured stance. Returns null when
+   * nothing executable remains from this stance, so the normal budget stop is
+   * still reported. A transition already reached from its `to` side is skipped
+   * so a consumed prefix endpoint cannot loop.
+   */
+  function resumeExhaustedSearchPrefix(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    feet: MinecraftNavigationVec3
+  ): readonly MinecraftRouteTransition[] | null {
+    if (intent.kind !== "travel") return null;
+    if (exhaustedSearchField(state.limits, state.used) === null) return null;
+    const search = state.lastSearch;
+    if (search === null) return null;
+    if (search.status !== "BUDGET_EXHAUSTED" && search.status !== "FOUND") {
+      return null;
+    }
+    const cached = state.prefixTransitions;
+    if (cached === null || cached.length === 0) return null;
+    let bestIndex = -1;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < cached.length; index += 1) {
+      const transition = cached[index]!;
+      const failedKey = `${stanceCellKey(transition.from)}->${stanceCellKey(transition.to)}|${transition.kind}`;
+      if (state.failedTransitions.has(failedKey)) continue;
+      const horizontal = horizontalDistance(feet, transition.from);
+      if (horizontal > ROUTE_REANCHOR_HORIZONTAL) continue;
+      if (Math.abs(feet.y - transition.from.y) > ROUTE_REANCHOR_VERTICAL) continue;
+      // Skip a transition the body already stands past (its destination is
+      // closer than its origin), so the consumed tail of a prefix cannot be
+      // replayed indefinitely.
+      if (
+        horizontalDistance(feet, transition.to) <= ROUTE_REANCHOR_HORIZONTAL &&
+        Math.abs(feet.y - transition.to.y) <= ROUTE_REANCHOR_VERTICAL &&
+        horizontalDistance(feet, transition.to) < horizontal
+      ) {
+        continue;
+      }
+      if (horizontal < bestDistance) {
+        bestDistance = horizontal;
+        bestIndex = index;
+      }
+    }
+    if (bestIndex < 0) return null;
+    state.route = { transitions: cached, nextIndex: bestIndex };
+    state.diagnostics.push(
+      `resuming verified search prefix at transition ${bestIndex + 1}/${cached.length} after the search budget was exhausted`
+    );
+    return cached.slice(bestIndex);
   }
 
   /** Advances by the checkpoints a walk window reported as measured. */
@@ -4204,6 +4270,7 @@ export function createMinecraftNavigation(
       limits,
       used,
       route: null,
+      prefixTransitions: null,
       shaftWaypoints: null,
       shaftWaypointIndex: 0,
       runStartedAt: now(),
@@ -4671,6 +4738,13 @@ export function createMinecraftNavigation(
       }
 
       let executableTransitions = takeRetainedTransitions(state, feet);
+      if (executableTransitions === null) {
+        // The search budget gates new searches, not the execution of a prefix
+        // that an earlier search already computed and verified. Resuming it
+        // here keeps a long walkable prefix usable after `maxSearchEdges` (or
+        // another search resource) runs out mid-route.
+        executableTransitions = resumeExhaustedSearchPrefix(state, intent, feet);
+      }
       let searchReturnedPrefix = false;
       let chargedStaleRetry = false;
       if (executableTransitions === null) {
@@ -5323,6 +5397,7 @@ export function createMinecraftNavigation(
         if (shaftWaypoint !== undefined) unreachableShaftWaypoints = 0;
         state.lastEditDiagnostic = null;
         state.route = { transitions: executableTransitions, nextIndex: 0 };
+        state.prefixTransitions = executableTransitions;
       }
 
       const remainingDistance = Math.max(
@@ -5343,6 +5418,7 @@ export function createMinecraftNavigation(
         );
         if (synthesized !== null) {
           state.route = synthesized.route;
+          state.prefixTransitions = synthesized.route.transitions;
           executableTransitions = synthesized.transitions;
           preVerified = synthesized.check;
         }
