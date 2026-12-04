@@ -295,6 +295,12 @@ export interface MinecraftUseItemHoldActionRequest extends MinecraftActionReques
   readonly hand?: MinecraftUseHand;
   /** Continuous-use hold time in milliseconds, 50-30000. */
   readonly durationMs: number;
+  /**
+   * Adapter-internal re-aim hook invoked immediately before releasing a held
+   * item (e.g. bow draw tracking). Internal to in-repo capabilities; never
+   * exposed through public JSON schemas or base action templates.
+   */
+  readonly aimBeforeRelease?: () => { readonly yaw: number; readonly pitch: number } | null;
 }
 
 export interface MinecraftFishCastActionRequest extends MinecraftActionRequestBase {

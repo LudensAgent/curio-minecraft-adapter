@@ -8830,6 +8830,19 @@ export async function executeUseItemHold(
     activated = true;
     await execution.sleep(request.durationMs);
     execution.checkContext();
+    const finalAim = request.aimBeforeRelease?.();
+    if (
+      finalAim != null &&
+      Number.isFinite(finalAim.yaw) &&
+      Number.isFinite(finalAim.pitch) &&
+      typeof bot.look === "function"
+    ) {
+      const clampedPitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, finalAim.pitch));
+      await execution.runSdk(() => Promise.resolve(bot.look?.(finalAim.yaw, clampedPitch, true)));
+      // Wait one server physics tick so the updated look packet is sent before release.
+      await execution.sleep(50);
+      execution.checkContext();
+    }
     execution.runSdk(deactivateItem);
     activated = false;
   } catch (error) {

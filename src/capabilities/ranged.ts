@@ -62,7 +62,7 @@ function solveAim(
     // Each tick advances by the current velocity before applying drag and gravity.
     const travel = (1 - drag ** whole) / (1 - drag) + fraction * drag ** whole;
     const drop = gravity * (ticks - travel) / (1 - drag);
-    const leadTicks = velocityMagnitude === 0 ? 0 : Math.min(delayTicks + ticks, 12 / velocityMagnitude);
+    const leadTicks = velocityMagnitude === 0 ? 0 : Math.min(delayTicks + ticks, 48 / velocityMagnitude);
     const x = center.x - origin.x + (velocity?.x ?? 0) * leadTicks;
     const y = center.y - origin.y + (velocity?.y ?? 0) * leadTicks + drop;
     const z = center.z - origin.z + (velocity?.z ?? 0) * leadTicks;
@@ -159,6 +159,43 @@ export async function shootEntity(
   }
 
   const { item, projectile, inventorySlot, expectedName, maxShots, maxDurationMs, chargeMs, minHealth, requireLineOfSight } = options;
+  const draw = Math.min(1, Math.floor(chargeMs / 50) / 20);
+  const shotSpeed = projectile.speed * (item === "bow" ? (draw * draw + 2 * draw) / 3 : 1);
+  // Shared aim math for the pre-shot look and the pre-release re-aim, so both
+  // paths use the same center, two-frame velocity sample and ballistic solve.
+  const aimTarget = (
+    from: MinecraftObservationSnapshot,
+    prior: { position: MinecraftCapabilityVec3; at: number },
+    delayTicks: number,
+  ): { aim: ReturnType<typeof solveAim>; position: MinecraftCapabilityVec3; at: number } | null => {
+    const liveTarget = entityById(from, request.entityId);
+    if (liveTarget?.position == null) return null;
+    const feet = feetOf(from);
+    if (feet === null) return null;
+    const eye = finiteVec3(jsonValue(from, "self.eye_position", "minecraft.vec3.v1")) ??
+      { ...feet, y: feet.y + 1.62 };
+    const origin = { ...eye, y: eye.y - 0.1 };
+    const height = from.shotTarget?.height;
+    const normalizedName = liveTarget.name?.toLowerCase().replace(/^minecraft:/, "") ?? "";
+    const fallbackHeight = DEFAULT_SHOOT_HEIGHT[normalizedName] ?? 1.6;
+    const center = { ...liveTarget.position, y: liveTarget.position.y + (height !== undefined && height > 0
+      ? height : fallbackHeight) * 0.5 };
+    const sampleTicks = (from.capturedAt - prior.at) / 50;
+    const sampledVelocity = sampleTicks >= 1 && sampleTicks <= 30
+      ? {
+          x: (liveTarget.position.x - prior.position.x) / sampleTicks,
+          y: (liveTarget.position.y - prior.position.y) / sampleTicks,
+          z: (liveTarget.position.z - prior.position.z) / sampleTicks,
+        } : null;
+    const velocity = from.shotTarget?.velocity;
+    const lead = velocity !== undefined && Math.hypot(velocity.x, velocity.y, velocity.z) > 0
+      ? velocity : sampledVelocity;
+    return {
+      aim: solveAim(origin, center, lead, delayTicks, shotSpeed, projectile.gravity),
+      position: liveTarget.position,
+      at: from.capturedAt,
+    };
+  };
   const throwable = item === "snowball" || item === "egg";
   const ammo = throwable ? [item] : ARROWS;
   const deadline = context.startedAt + maxDurationMs;
@@ -284,30 +321,10 @@ export async function shootEntity(
     }
     if (item === "bow" && remaining() <= chargeMs) return blocked("timeout");
 
-    const feet = feetOf(snapshot)!;
-    const eye = finiteVec3(jsonValue(snapshot, "self.eye_position", "minecraft.vec3.v1")) ??
-      { ...feet, y: feet.y + 1.62 };
-    const origin = { ...eye, y: eye.y - 0.1 };
-    const height = snapshot.shotTarget?.height;
-    const normalizedName = target.name?.toLowerCase().replace(/^minecraft:/, "") ?? "";
-    const fallbackHeight = DEFAULT_SHOOT_HEIGHT[normalizedName] ?? 1.6;
-    const center = { ...target.position, y: target.position.y + (height !== undefined && height > 0
-      ? height : fallbackHeight) * 0.5 };
-    const sampleTicks = (snapshot.capturedAt - previous.at) / 50;
-    const sampledVelocity = sampleTicks >= 1 && sampleTicks <= 30
-      ? {
-          x: (target.position.x - previous.position.x) / sampleTicks,
-          y: (target.position.y - previous.position.y) / sampleTicks,
-          z: (target.position.z - previous.position.z) / sampleTicks,
-        } : null;
-    previous = { position: target.position, at: snapshot.capturedAt };
-    const velocity = snapshot.shotTarget?.velocity;
-    const lead = velocity !== undefined && Math.hypot(velocity.x, velocity.y, velocity.z) > 0
-      ? velocity : sampledVelocity;
-    const draw = Math.min(1, Math.floor(chargeMs / 50) / 20);
-    const speed = projectile.speed * (item === "bow" ? (draw * draw + 2 * draw) / 3 : 1);
-    const aim = solveAim(origin, center, lead, item === "bow" ? 1 + chargeMs / 50 : 1, speed, projectile.gravity);
-    if (aim === null) return blocked("ballistic_unreachable");
+    const aimed = aimTarget(snapshot, previous, item === "bow" ? 1 + chargeMs / 50 : 1);
+    if (aimed?.aim == null) return blocked("ballistic_unreachable");
+    const aim = aimed.aim;
+    previous = { position: aimed.position, at: aimed.at };
 
     const beforeAim = interrupted();
     if (beforeAim !== null) return beforeAim;
@@ -352,7 +369,27 @@ export async function shootEntity(
     const firingStack = heldStack(snapshot);
     const wear = finiteNumber(firingStack?.durabilityUsed);
     const receipt = item === "bow"
-      ? await body.actions.useItemHold({ item, hand: "main", durationMs: chargeMs, ...actionOptions(35_000) })
+      ? await body.actions.useItemHold({
+          item,
+          hand: "main",
+          durationMs: chargeMs,
+          aimBeforeRelease: () => {
+            if (!capabilityScopeCurrent(context) || snapshot.onlineState !== "online") return null;
+            const fresh = body.captureSnapshot({
+              radius: 64,
+              includeNotableBlocks: false,
+              checkEntityTrackedId: request.entityId,
+              shootTargetId: request.entityId,
+            });
+            if (fresh.onlineState !== "online" || feetOf(fresh) === null) return null;
+            if (entityById(fresh, request.entityId)?.position == null) return null;
+            const updated = aimTarget(fresh, previous, 1);
+            if (updated === null) return null;
+            previous = { position: updated.position, at: updated.at };
+            return updated.aim === null ? null : { yaw: updated.aim.yaw, pitch: updated.aim.pitch };
+          },
+          ...actionOptions(35_000),
+        })
       : await body.actions.useItem({ item, target: { kind: "self" }, ...actionOptions(10_000) });
     actions.push(actionRef(receipt));
     snapshot = capture();

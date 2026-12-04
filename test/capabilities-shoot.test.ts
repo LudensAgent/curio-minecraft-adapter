@@ -369,6 +369,126 @@ test("entity.shoot allows long-range end_crystal shots up to 96 blocks and rejec
   });
 });
 
+test("entity.shoot re-aims a bow shot at a fast ender_dragon just before release", async (t) => {
+  const dragon = {
+    id: 77,
+    type: "mob",
+    name: "ender_dragon",
+    position: { x: 50.5, y: 64, z: 0.5 },
+    isValid: true,
+  };
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [dragon],
+    items: [{ slot: 36, name: "bow", count: 1, durabilityUsed: 0 }, { slot: 9, name: "arrow", count: 4 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  bot.useItemConsumes = false;
+  // The SDK reports a stationary entity velocity even while the dragon moves.
+  Object.assign(bot.entities[77]!, { velocity: { x: 0, y: 0, z: 0 } });
+  const activate = bot.activateItem.bind(bot);
+  const deactivate = bot.deactivateItem.bind(bot);
+  let activationYaw: number | null = null;
+  let releaseYaw: number | null = null;
+  bot.activateItem = () => {
+    activationYaw = Number(bot.entity.yaw);
+    activate();
+    // The dragon crosses ~21 blocks sideways during the ~1050 ms full draw.
+    bot.entities[77]!.position = { x: 50.5, y: 64, z: 21.5 };
+  };
+  bot.deactivateItem = () => {
+    releaseYaw = Number(bot.entity.yaw);
+    deactivate();
+    bot.inventory.slots[9]!.count -= 1;
+    delete bot.entities[77];
+  };
+
+  const result = await createMinecraftCapabilities({ body: adapter }).shootEntity({
+    delegationId: "dragon-reaim",
+    entityId: 77,
+    expectedName: "ender_dragon",
+    weapon: { item: "bow", inventorySlot: 36 },
+    maxShots: 1,
+    chargeMs: 1_050,
+  });
+
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.shotsFired, 1);
+  assert.equal(result.targetRemoved, true);
+  assert.ok(activationYaw !== null && releaseYaw !== null);
+
+  // The measured draw velocity is re-aimed after the hold and before release,
+  // turning the shot further toward the direction the dragon is moving.
+  assert.ok(releaseYaw! < activationYaw! - 0.3,
+    `expected the release yaw ${String(releaseYaw)} to lead past the initial yaw ${String(activationYaw)}`);
+  const sequence = bot.calls.map((call) => call.method);
+  assert.ok(sequence.lastIndexOf("activateItem") < sequence.lastIndexOf("look"));
+  assert.ok(sequence.lastIndexOf("look") < sequence.lastIndexOf("deactivateItem"));
+
+  // Intersect the released ray with the dragon's plane and compare the
+  // horizontal lead to the old 12-block clamp.
+  const eye = { x: 0.5, y: 65.52, z: 0.5 };
+  const pitch = Number(bot.entity.pitch);
+  const dx = -Math.sin(releaseYaw!) * Math.cos(pitch);
+  const dz = -Math.cos(releaseYaw!) * Math.cos(pitch);
+  const lateralLead = eye.z + dz * ((50.5 - eye.x) / dx) - 21.5;
+  assert.ok(Number.isFinite(lateralLead) && lateralLead > 12,
+    `expected a lead beyond the old 12-block clamp, got ${lateralLead}`);
+});
+
+test("entity.shoot still releases the bow when the target is lost during the draw", async (t) => {
+  const dragon = {
+    id: 77,
+    type: "mob",
+    name: "ender_dragon",
+    position: { x: 30.5, y: 64, z: 0.5 },
+    isValid: true,
+  };
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [dragon],
+    items: [{ slot: 36, name: "bow", count: 1, durabilityUsed: 0 }, { slot: 9, name: "arrow", count: 4 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  bot.useItemConsumes = false;
+  const activate = bot.activateItem.bind(bot);
+  const deactivate = bot.deactivateItem.bind(bot);
+  let deactivations = 0;
+  bot.activateItem = () => {
+    activate();
+    // The dragon disappears mid-draw, so the pre-release re-aim returns null.
+    delete bot.entities[77];
+  };
+  bot.deactivateItem = () => {
+    deactivations += 1;
+    deactivate();
+    bot.inventory.slots[9]!.count -= 1;
+  };
+
+  const result = await createMinecraftCapabilities({ body: adapter }).shootEntity({
+    delegationId: "dragon-lost",
+    entityId: 77,
+    expectedName: "ender_dragon",
+    weapon: { item: "bow", inventorySlot: 36 },
+    maxShots: 1,
+    chargeMs: 1_050,
+  });
+
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.shotsFired, 1);
+  assert.equal(deactivations, 1);
+  const sequence = bot.calls.map((call) => call.method);
+  const activatedAt = sequence.lastIndexOf("activateItem");
+  const deactivatedAt = sequence.lastIndexOf("deactivateItem");
+  assert.ok(activatedAt >= 0 && deactivatedAt > activatedAt);
+  // A null re-aim performs no extra look before the release.
+  assert.equal(sequence.slice(activatedAt + 1, deactivatedAt).includes("look"), false);
+});
+
 test("entity.shoot stops at a distant caged end_crystal without dispatching an arrow", async (t) => {
   const crystal = {
     id: 77,
