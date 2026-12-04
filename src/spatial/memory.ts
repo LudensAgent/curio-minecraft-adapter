@@ -1901,7 +1901,9 @@ export function createMinecraftSpatialMemory(
           let { record } = active.facts.upsertPlace({
             id: placeId,
             kind: isPlaceFixture ? "place"
-              : rawName === "nether_portal" || rawName === "end_portal" ? "portal" : "station",
+              : rawName === "nether_portal" || rawName === "end_portal" || rawName === "end_gateway"
+                ? "portal"
+                : "station",
             label: rawName,
             worldId: resolved.backendWorldId,
             dim: obs.dim,

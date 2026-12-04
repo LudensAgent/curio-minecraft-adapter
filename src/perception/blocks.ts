@@ -97,6 +97,7 @@ const NON_OPAQUE_OCCLUSION_BLOCKS: ReadonlySet<string> = new Set([
   "nether_wart",
   "nether_portal",
   "end_portal",
+  "end_gateway",
   "redstone_wire",
 ]);
 
