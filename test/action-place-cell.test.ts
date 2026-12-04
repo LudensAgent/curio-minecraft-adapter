@@ -481,6 +481,43 @@ test("occupied crop placements report only observed replaceable cells above the 
   }
 });
 
+test("place_cell replaces vanilla underwater plants but not kelp", async (t) => {
+  for (const [blockName, expectedStatus, expectedReason] of [
+    ["seagrass", "completed", null],
+    ["tall_seagrass", "completed", null],
+    ["kelp", "rejected", "target_not_replaceable"],
+  ] as const) {
+    await t.test(blockName, async () => {
+      const transport = placeTransport({
+        blocks: [
+          block("stone", SUPPORT),
+          block(blockName, TARGET, { boundingBox: "empty" }),
+        ],
+        items: [{ name: "cobblestone", count: 4, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const result = await adapter.actions.placeCell({
+        position: TARGET,
+        item: "cobblestone",
+        support: SUPPORT,
+        face: "east",
+      });
+      assert.equal(result.status, expectedStatus, `${blockName}: ${result.summary}`);
+      assert.notEqual(result.stopReason, "target_occupied", blockName);
+      if (expectedReason !== null) {
+        assert.equal(result.stopReason, expectedReason, `${blockName}: ${result.summary}`);
+        assert.equal(methods(bot).includes("placeBlock"), false, blockName);
+        assert.equal(bot.getBlock(TARGET)?.name, blockName, blockName);
+      } else {
+        assert.equal(methods(bot).includes("placeBlock"), true, blockName);
+        assert.equal(bot.getBlock(TARGET)?.name, "cobblestone", blockName);
+      }
+    });
+  }
+});
+
 test("place_cell requires the exact item and never chooses an alternative", async (t) => {
   await t.test("missing item", async () => {
     const transport = placeTransport({

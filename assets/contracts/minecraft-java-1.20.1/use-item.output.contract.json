@@ -51,6 +51,9 @@
           }
         }
       },
+      "spawnedEntityId": {
+        "type": "number"
+      },
       "stopReason": {
         "type": "string"
       },
@@ -62,7 +65,8 @@
       "stopReason",
       "summary",
       "item",
-      "position"
+      "position",
+      "spawnedEntityId"
     ]
   }
 }

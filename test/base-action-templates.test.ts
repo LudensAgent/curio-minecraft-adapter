@@ -6,8 +6,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import {
+  readContractDefinition,
+  validateDataValue,
+} from "@ludens/capabilities/validation/contracts";
+
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 import type { MinecraftActionResult } from "../src/actions/types.ts";
+import { readJson } from "./fixtures/base-assets.ts";
 
 const NOW = 1_700_000_000_000;
 
@@ -675,4 +681,76 @@ test("self position accepts direct x/y/z observations", async () => {
     reservedEffects: [],
   })) as { output: Record<string, unknown> };
   assert.deepEqual(outcome.output.position, { x: 3, y: 65, z: 4 });
+});
+
+test("item.use projects a spawned entity id and satisfies the output contract", async () => {
+  const contract = readContractDefinition(
+    await readJson(
+      "assets/contracts/minecraft-java-1.20.1/use-item.output.contract.json"
+    ),
+    { id: "ludens.minecraft.java.contract.item.use.output", version: "1" }
+  );
+  const spawnedEffect = (observed: unknown) => ({
+    kind: "entity.spawned",
+    target: "42",
+    observed,
+    source: "readback" as const,
+    observedAt: NOW,
+  });
+  const cases = [
+    {
+      label: "boat placement exposes the observed id",
+      effects: [
+        spawnedEffect({
+          id: 42,
+          name: "oak_boat",
+          type: "object",
+          position: { x: 2.5, y: 64, z: 0.5 },
+        }),
+      ],
+      expected: 42,
+    },
+    { label: "non-spawning use omits the id", effects: [], expected: undefined },
+    {
+      label: "non-integer id is not projected",
+      effects: [spawnedEffect({ id: 4.5 })],
+      expected: undefined,
+    },
+    {
+      label: "missing id is not projected",
+      effects: [spawnedEffect({ name: "oak_boat" })],
+      expected: undefined,
+    },
+  ] as const;
+
+  for (const scenario of cases) {
+    const templates = createMinecraftBaseTemplates({
+      actions: {
+        useItem: async () => ({
+          ...receipt("use_item"),
+          observedEffects: scenario.effects,
+        }),
+      } as never,
+    });
+    const template = templates.find(
+      (entry) => entry.bindingKey === "minecraft-mineflayer/base/use_item"
+    )!;
+    const outcome = (await template.invoke({
+      operationId: `op-use-item-${scenario.label}`,
+      inputs: {
+        item: "oak_boat",
+        target: { kind: "block", position: { x: 2, y: 64, z: 0 } },
+      },
+      reservedEffects: [],
+    })) as { output: Record<string, unknown> };
+    assert.equal(
+      Object.hasOwn(outcome.output, "spawnedEntityId"),
+      scenario.expected !== undefined,
+      scenario.label
+    );
+    if (scenario.expected !== undefined) {
+      assert.equal(outcome.output.spawnedEntityId, scenario.expected, scenario.label);
+    }
+    validateDataValue(contract.output, outcome.output, scenario.label);
+  }
 });

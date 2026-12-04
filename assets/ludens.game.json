@@ -2055,8 +2055,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/use-item.output.contract.json",
-        "sha256": "sha256:096dd01e973fd86288eb338217a3c87523bcb708c7cfab42c55a189e2a757bd4",
-        "bytes": 1186
+        "sha256": "sha256:5658e911957fa01f00bcd82474aa976eba8841a68f5e16e6d358a178ba80c9f1",
+        "bytes": 1272
       },
       {
         "path": "contracts/minecraft-java-1.20.1/walk-waypoints.input.contract.json",
@@ -2245,8 +2245,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/water-and-fluids.md",
-        "sha256": "sha256:e9a0d55487cea4306b7a6a16f4e4b1887340c318a2712a3092d74437b63fa402",
-        "bytes": 5582
+        "sha256": "sha256:ee721f04b1dbf96719aa971dd0e6bb9a11702349015a0e5b34fa87300e4c3851",
+        "bytes": 7473
       },
       {
         "path": "skills/base/activate-portal.skill.json",

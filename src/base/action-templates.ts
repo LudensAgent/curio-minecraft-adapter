@@ -1410,10 +1410,22 @@ export function createActionTemplates(
           ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
           ...signalOf(request),
         }),
-      output: (input, receipt) => ({
-        item: input.item,
-        ...POSITION_OF_SELF(receipt),
-      }),
+      output: (input, receipt) => {
+        const spawned = receipt.observedEffects.find(
+          (entry) => entry.kind === "entity.spawned"
+        )?.observed;
+        const spawnedEntityId =
+          isRecord(spawned) &&
+          typeof spawned.id === "number" &&
+          Number.isInteger(spawned.id)
+            ? spawned.id
+            : undefined;
+        return {
+          item: input.item,
+          ...POSITION_OF_SELF(receipt),
+          ...(spawnedEntityId === undefined ? {} : { spawnedEntityId }),
+        };
+      },
     }),
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/use_item_hold",

@@ -39,6 +39,9 @@ export const REPLACEABLE_BLOCKS: ReadonlySet<string> = new Set([
   "snow",
   "fire",
   "soul_fire",
+  // Vanilla Java 1.20.1 plants that placement replaces; kelp is not replaceable.
+  "seagrass",
+  "tall_seagrass",
 ]);
 
 /** Blocks a melee swing can pass through for a simple occlusion precheck. */

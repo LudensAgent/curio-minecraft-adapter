@@ -10,7 +10,7 @@
 | Reviewed | 2026-11-04 |
 
 ## Search terms
-水源、流水、桶与摔落伤害 · 水 · 水源 · 流水 · 水桶 · 桶 · 摔落伤害 · 坠落 · 落地水 · water · water bucket · fall damage · source block · flowing water · lava · 无限水 · 孤立水源 · 水渠 · 水槽 · 池塘 · 河流 · infinite water · 桶与 · 与摔 · 摔落 · 落伤 · 伤害 · 落地 · 地水 · 无限 · 限水 · 孤立 · 立水
+水源、流水、桶与摔落伤害 · 水 · 水源 · 流水 · 水桶 · 桶 · 摔落伤害 · 坠落 · 落地水 · water · water bucket · fall damage · source block · flowing water · lava · 无限水 · 孤立水源 · 水渠 · 水槽 · 池塘 · 河流 · infinite water · 桶与 · 与摔 · 摔落 · 落伤 · 伤害 · 落地 · 地水 · 无限 · 限水 · 孤立 · 立水 · 水下 · 氧气 · 溺水 · 水下挖掘 · 气囊 · 木门 · 气泡柱 · underwater · drowning · air pocket · bubble_column · aqua affinity
 
 ## source-and-flow | 水源与流水
 
@@ -31,6 +31,18 @@
 满水桶对普通实心方块使用时，在命中面的相邻可放置格生成水源，水桶变为空桶；目标被不可替换方块占据时不能按这种方式放置。含水方块另有机制：对可含水方块使用水桶可使其含水，空桶取出其中的水后保留原方块。放置的水源与自然水源一样参与后续流动与反应；桶放置的熔岩源同样参与液体反应。
 
 来源：[水桶](https://minecraft.wiki/w/Water_Bucket)、[桶](https://minecraft.wiki/w/Bucket)、[水源生成](knowledge:water-and-fluids#source-and-flow)。
+
+## underwater-mechanics | 水下呼吸、挖掘惩罚与非含水方块
+
+玩家头部浸没在水中时会持续消耗氧气，氧气上限为 20 单位（约 15 秒）；氧气耗尽后生命值会持续下降，直到重新获得空气或离开水体。浮出水面、进入气泡柱或头部处于非含水空间都会恢复氧气。
+
+头部浸没且没有水下速掘（Aqua Affinity）附魔时，挖掘速度降至正常值的 1/5；如果此时玩家还没有站在实心方块上，还会再乘以 1/5，合计降至 1/25。水下速掘只取消头部浸没带来的 1/5 惩罚，不改变未着地的额外惩罚。
+
+Java 版 1.20.1 中，门（如 oak_door）不能被含水化。对水下的实心方块表面放置门时，门占据的 1×2 空间会替换原来的水方块，形成不含水的空间；玩家头部位于该空间内时可以恢复氧气，也不受水下挖掘惩罚影响。
+
+沙、沙砾等受重力影响的方块落入水中会下沉，并在落地时替换所在位置的水方块。灵魂沙在其上方生成向上升的气泡柱，岩浆块在其上方生成向下沉的气泡柱；玩家处于气泡柱内时会恢复氧气。
+
+来源：[水](https://minecraft.wiki/w/Water)、[伤害](https://minecraft.wiki/w/Damage)、[水下速掘](https://minecraft.wiki/w/Aqua_Affinity)、[气泡柱](https://minecraft.wiki/w/Bubble_Column)、[门](https://minecraft.wiki/w/Door)。
 
 ## water-and-fall-damage | 水与摔落伤害
 
@@ -60,6 +72,11 @@
 - Minecraft Wiki: Damage — https://minecraft.wiki/w/Damage
 - Minecraft Wiki: Fluid — https://minecraft.wiki/w/Fluid
 - Minecraft Wiki: Lava — https://minecraft.wiki/w/Lava
+- Minecraft Wiki: Aqua Affinity — https://minecraft.wiki/w/Aqua_Affinity
+- Minecraft Wiki: Bubble Column — https://minecraft.wiki/w/Bubble_Column
+- Minecraft Wiki: Door — https://minecraft.wiki/w/Door
+- Minecraft Wiki: Sand — https://minecraft.wiki/w/Sand
+- Minecraft Wiki: Gravel — https://minecraft.wiki/w/Gravel
 - Minecraft Java Edition Snapshot 22w44a: game rules — https://feedback.minecraft.net/hc/en-us/articles/10330191964941-Minecraft-Java-Edition-Snapshot-22w44a
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.
