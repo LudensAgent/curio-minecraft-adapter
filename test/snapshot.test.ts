@@ -2647,4 +2647,48 @@ test("a distant caged end_crystal stays visible and reports its iron_bars enclos
   assert.match(nearbyText(uncaged), /end_crystal/);
   assert.doesNotMatch(nearbyText(uncaged), /\[behind=/);
   assert.equal(byKey(uncaged).get("entity.70.barrier"), undefined);
+
+  // Vanilla Java 1.20.1 End Pillar 5x5x4 cage has iron_bars at radius 2
+  // (x=53/57, z=-2/2) with an air ring at radius 1 around the crystal at (55,64,0).
+  const captureVanillaCage = (openFacing: boolean, viewerPos = player) =>
+    captureMinecraftSnapshot({
+      bot: {
+        entity: { position: viewerPos },
+        entities: { [crystal.id]: crystal },
+        blockAt: (position: { x: number; y: number; z: number }) => {
+          const x = Math.floor(position.x);
+          const y = Math.floor(position.y);
+          const z = Math.floor(position.z);
+          const inCage = x >= 53 && x <= 57 && y >= 63 && y <= 66 && z >= -2 && z <= 2;
+          const onShell = x === 53 || x === 57 || y === 66 || z === -2 || z === 2;
+          const name = inCage && onShell && !(openFacing && x === 53) ? "iron_bars" : "air";
+          return block(name, x, y, z);
+        },
+      },
+      onlineState: "online",
+      capturedAt: NOW,
+      captureId: "vanilla-5x5-cage",
+      snapshotSeq: 2,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      dimension: "the_end",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+      options: { includeNotableBlocks: false },
+    });
+
+  const vanillaCaged = captureVanillaCage(false);
+  assert.match(nearbyText(vanillaCaged), /\[behind=iron_bars@\(53,64,0\)\]/);
+  assert.deepEqual(byKey(vanillaCaged).get("entity.70.barrier")?.value, {
+    type: "json",
+    schemaId: "minecraft.entity_barrier.v1",
+    value: { block: "iron_bars", label: "iron_bars", position: { x: 53, y: 64, z: 0 } },
+  });
+
+  const vanillaOpenedOffAxis = captureVanillaCage(true, { x: 0.5, y: 64, z: 2.5 });
+  assert.doesNotMatch(nearbyText(vanillaOpenedOffAxis), /\[behind=/);
+  assert.equal(byKey(vanillaOpenedOffAxis).get("entity.70.barrier"), undefined);
 });

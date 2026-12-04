@@ -383,13 +383,14 @@ function isProjectileBarrierBlock(block: string | null): block is string {
 }
 
 /**
- * Reports the viewer-facing wall of a 3x3x3 crystal enclosure.
+ * Reports the viewer-facing wall of a crystal enclosure (3x3x3 at radius 1 or
+ * vanilla Java 1.20.1 End Pillar 5x5x4 `iron_bars` cage at radius 2).
  *
  * End crystals rest inside transparent `iron_bars` cages, so terrain sight
  * still sees the crystal while a fired arrow cannot reach it. Only the
- * viewer-facing wall (and the top when the viewer is above) is sampled:
- * breaking the facing wall leaves `air` there and yields null, telling the
- * caller that this side of the cage is open.
+ * viewer-facing wall cells along the ray (and the roof when the viewer is
+ * above) are sampled: breaking the facing wall leaves `air` there and yields
+ * null, telling the caller that this side of the cage is open.
  */
 export function findCrystalEnclosureBarrier(
   readName: (x: number, y: number, z: number) => string | null,
@@ -405,14 +406,16 @@ export function findCrystalEnclosureBarrier(
   const maxAbs = Math.max(Math.abs(dx), Math.abs(dz));
   const cells: Array<readonly [number, number, number]> = [];
   if (maxAbs >= 0.5) {
-    // Project the crystal-to-viewer direction onto the 3x3x3 cage boundary so
-    // an off-axis viewer (e.g. dx=-50, dz=1) only checks the wall its ray
-    // actually crosses, not perpendicular walls that remain closed.
-    const stepX = Math.abs(dx) / maxAbs >= 0.5 ? Math.sign(dx) : 0;
-    const stepZ = Math.abs(dz) / maxAbs >= 0.5 ? Math.sign(dz) : 0;
-    cells.push([cx + stepX, cy, cz + stepZ], [cx + stepX, cy + 1, cz + stepZ]);
+    // Project the crystal-to-viewer direction onto both radius-1 (3x3) and
+    // radius-2 (vanilla 5x5x4 End Pillar) cage shells so an off-axis viewer
+    // only checks the wall its ray actually crosses.
+    for (const radius of [1, 2] as const) {
+      const ox = Math.round((dx / maxAbs) * radius);
+      const oz = Math.round((dz / maxAbs) * radius);
+      cells.push([cx + ox, cy, cz + oz], [cx + ox, cy + 1, cz + oz]);
+    }
   }
-  if (dy > 1.5) cells.push([cx, cy + 2, cz]);
+  if (dy > 1.5) cells.push([cx, cy + 2, cz], [cx, cy + 3, cz]);
   for (const [x, y, z] of cells) {
     const block = readName(x, y, z);
     if (isProjectileBarrierBlock(block)) {
