@@ -2897,7 +2897,7 @@ export async function executeWalkWaypoints(
       (isRecord(bot.entity) && bot.entity.isInWater === true) ||
       isWaterAt(bot, movementCell(start));
     const waterNote = inWater
-      ? '; body is in water (land movement requires dry footing — use move.swim with mode "surface", "water_point", or "dry_shore", or cross by boat via item.use + vehicle.mount/vehicle.drive)'
+      ? '; body is in water (needs dry footing — move.swim, boat: item.use + vehicle.mount + vehicle.drive, or bridging)'
       : "";
     const edgeNote = preflightProblem === "edge"
       ? edgeStopNote(start, ux, uz, preflightLookahead)
@@ -3866,7 +3866,7 @@ function waterStopHint(
 ): string {
   const inWaterEntity = isRecord(bot.entity) && bot.entity.isInWater === true;
   return inWaterEntity || (position !== null && isWaterAt(bot, feetPositionOf(position)))
-    ? "; body is in water (land movement requires dry footing — use move.swim, cross by boat via item.use + vehicle.mount/vehicle.drive, or place a solid block to block/bridge water)"
+    ? "; body is in water (needs dry footing — move.swim, boat: item.use + vehicle.mount + vehicle.drive, or bridging)"
     : "";
 }
 

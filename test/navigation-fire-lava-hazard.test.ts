@@ -190,7 +190,7 @@ test("water-blocked corridor reports swimming and boat crossing options", async 
   assert.equal(route.status, "NO_PATH_IN_MEMORY", route.reason);
   assert.match(route.reason ?? "", /route enters water at \(2,64,0\)/);
   assert.match(route.reason ?? "", /move\.swim/);
-  assert.match(route.reason ?? "", /item\.use \+ vehicle\.mount\/vehicle\.drive/);
+  assert.match(route.reason ?? "", /item\.use \+ vehicle\.mount \+ vehicle\.drive/);
 });
 
 test("drop search prefers a supported runout and retains a ledge route", async (t) => {

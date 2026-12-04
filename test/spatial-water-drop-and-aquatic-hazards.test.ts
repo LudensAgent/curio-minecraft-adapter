@@ -58,6 +58,10 @@ test("a bridge-tip route reports surface water and the horizontal missing suppor
       ({ kind }) => kind !== "drop",
     ), JSON.stringify(route.prefix));
     assert.match(route.reason, /^route enters water at \(8,62,0\)/, JSON.stringify({ feet, reason: route.reason }));
+    assert.match(route.reason, /move\.swim/);
+    assert.match(route.reason, /boat: item\.use \+ vehicle\.mount \+ vehicle\.drive/);
+    assert.match(route.reason, /bridging/);
+    assert.ok(route.reason.indexOf("vehicle.drive") < 120, route.reason);
     if (feet === bridgeStart) {
       assert.deepEqual(route.prefix?.endpoint, bridgeTip);
       assert.match(route.prefix.knownBlockerAhead?.reason ?? "", /^route enters water at \(8,62,0\)/);

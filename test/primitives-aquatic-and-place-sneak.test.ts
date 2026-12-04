@@ -247,3 +247,47 @@ test("land movement reports water at the feet when the SDK flag is false", async
     });
   }
 });
+
+test("water-blocked land hint is concise and names move.swim, boat and bridging up front", async (t) => {
+  const waterCell = { x: 0, y: 63, z: 0 };
+  const transport = createActionTransport({
+    position: { x: 0.75, y: 63, z: 0.5 },
+    onGround: false,
+    blocks: [
+      ...column(0, 0, 62),
+      ...column(1, 0, 59),
+      block("flowing_water", waterCell, { boundingBox: "empty" }),
+    ],
+  });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  const bot = await startActionAdapter(adapter, transport);
+  bot.entity.isInWater = false;
+  bot.entity.velocity = { x: 0, y: -0.2, z: 0 };
+
+  const step = await adapter.actions.moveStep({ direction: "E", distance: 0.8 });
+  assert.equal(step.stopReason, "not_grounded", step.summary);
+  for (const summary of [step.summary]) {
+    assert.match(summary, /body is in water/);
+    assert.match(summary, /move\.swim/);
+    assert.match(summary, /boat: item\.use \+ vehicle\.mount \+ vehicle\.drive/);
+    assert.match(summary, /bridging/);
+    const hintStart = summary.indexOf("body is in water");
+    const driveIndex = summary.indexOf("vehicle.drive");
+    assert.ok(hintStart >= 0 && driveIndex >= 0 && driveIndex - hintStart < 120, summary);
+  }
+
+  bot.entity.onGround = true;
+  const walk = await adapter.actions.walkWaypoints({
+    waypoints: [{ x: 1.55, y: 63, z: 0.5 }],
+    allowStepDown: true,
+  });
+  assert.equal(walk.stopReason, "edge", walk.summary);
+  assert.match(walk.summary, /body is in water/);
+  assert.match(walk.summary, /move\.swim/);
+  assert.match(walk.summary, /boat: item\.use \+ vehicle\.mount \+ vehicle\.drive/);
+  assert.match(walk.summary, /bridging/);
+  const hintStart = walk.summary.indexOf("body is in water");
+  const driveIndex = walk.summary.indexOf("vehicle.drive");
+  assert.ok(hintStart >= 0 && driveIndex >= 0 && driveIndex - hintStart < 120, walk.summary);
+});

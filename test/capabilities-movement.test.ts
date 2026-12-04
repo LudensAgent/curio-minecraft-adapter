@@ -1038,6 +1038,45 @@ test("approach water hint reads self.in_water and swim detects y+1 ceiling & hin
   assert.match(missingTarget.summary, /observed nearby dry_shore/);
 });
 
+test("swim dry_shore adds a wide-water diagnostic for a distant shore with no observed footing", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    inWater: true,
+    blockAt: (x, y) => {
+      if (x === 10 && y === 61) return "water";
+      if (x === 10 && (y === 62 || y === 63)) return "air";
+      return y <= 61 ? "stone" : "air";
+    },
+  });
+  const result = await capabilities(body).swim({
+    mode: "dry_shore",
+    target: { x: 10.5, y: 62, z: 0.5 },
+  });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.stopReason, "shore_support_missing");
+  assert.match(result.summary, /no observed solid footing/);
+  assert.match(result.summary, /move\.swim/);
+  assert.match(result.summary, /water_point/);
+  assert.match(result.summary, /item\.use/);
+  assert.match(result.summary, /vehicle\.mount/);
+  assert.match(result.summary, /vehicle\.drive/);
+  assert.match(result.summary, /observed nearby dry_shore/);
+});
+
+test("swim dry_shore keeps a nearby invalid shore free of wide-water claims", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 },
+    blockAt: (x, y) => (x === 2 && y === 61 ? "water" : y <= 61 ? "stone" : "air"),
+  });
+  const result = await capabilities(body).swim({
+    mode: "dry_shore",
+    target: { x: 2.5, y: 62, z: 0.5 },
+  });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.stopReason, "shore_support_missing");
+  assert.doesNotMatch(result.summary, /distant shore|no observed solid footing|vehicle\.mount|vehicle\.drive/);
+});
+
 test("descend reports exact blocking cells on landing_body_blocked and exits early when stationary on ground", async () => {
   const blockedBody = createCapabilityBody({
     position: { x: 0.5, y: 64, z: 0.5 },

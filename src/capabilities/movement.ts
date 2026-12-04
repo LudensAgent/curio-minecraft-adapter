@@ -2074,7 +2074,11 @@ export async function swim(
         const surfaceY = standingSurfaceY(support, steerTarget!.x, steerTarget!.z);
         if (surfaceY === null) {
           const nearbyHint = scanNearbySwimTargets(deps.body, start, "dry_shore");
-          return finish("blocked", "shore_support_missing", `the shore target has no observed solid support${nearbyHint}`, {
+          const wideWaterNote =
+            targetDistance !== null && targetDistance > 8
+              ? `; the distant shore (${targetDistance.toFixed(1)} blocks away) has no observed solid footing — move.swim with mode "water_point" moves step-by-step through water, or cross by boat via item.use + vehicle.mount + vehicle.drive`
+              : "";
+          return finish("blocked", "shore_support_missing", `the shore target has no observed solid support${wideWaterNote}${nearbyHint}`, {
             position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
             dryFooting: null, oxygen: oxygenOf(before), enteredWater: false,
             distanceToTarget: targetDistance,
