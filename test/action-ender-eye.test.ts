@@ -6,6 +6,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 import { isRecord } from "../src/base/input.ts";
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import {
   block, createActionAdapter, createActionTransport, methods, startActionAdapter, type FakeEntity,
 } from "./fixtures/action-owner.ts";
@@ -271,4 +272,49 @@ test("a single flight sample measures displacement from the pre-throw position",
   assert.equal(facts.cardinal, "W");
   assert.equal(facts.verticalTrend, "rising");
   assert.match(result.summary, /from \(0\.50,64\.00,0\.50\) to \(-3\.50,65\.00,0\.50\)/);
+});
+
+test("item.use_hold rejects ender_eye before any SDK use so the eye is thrown with item.use instead", async (t) => {
+  const scenes = [
+    { label: "bare ender_eye hold", item: "ender_eye", durationMs: 300 },
+    { label: "namespaced ender_eye hold", item: "minecraft:ender_eye", durationMs: 150 },
+  ] as const;
+
+  for (const scene of scenes) {
+    await t.test(scene.label, async () => {
+      const transport = createActionTransport({ items: [{ name: "ender_eye", count: 2, slot: 36 }] });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      try {
+        const result = await adapter.actions.useItemHold({
+          item: scene.item,
+          durationMs: scene.durationMs,
+        });
+        assert.equal(result.status, "rejected", result.summary);
+        assert.equal(result.stopReason, "requires_brief_use");
+        assert.equal(result.sdkOutcome, "not_invoked");
+        assert.equal(methods(bot).includes("activateItem"), false);
+        assert.deepEqual(result.resourceChanges, []);
+        assert.match(result.summary, /item\.use/);
+      } finally {
+        await adapter.shutdown();
+      }
+    });
+  }
+
+  await t.test("item.hold capability seam", async () => {
+    const transport = createActionTransport({ items: [{ name: "ender_eye", count: 2, slot: 36 }] });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    try {
+      const capabilities = createMinecraftCapabilities({ body: adapter });
+      const result = await capabilities.holdItem({ item: "ender_eye", durationMs: 300 });
+      assert.equal(result.status, "rejected", result.summary);
+      assert.equal(result.stopReason, "requires_brief_use");
+      assert.equal(methods(bot).includes("activateItem"), false);
+      assert.match(result.summary, /item\.use/);
+    } finally {
+      await adapter.shutdown();
+    }
+  });
 });

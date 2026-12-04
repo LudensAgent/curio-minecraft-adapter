@@ -8625,6 +8625,12 @@ export async function executeUseItemHold(
       `${request.item} is a tool or melee weapon, not a hold-use item; use item.equip to hold it and entity.hit or entity.engage to attack entities (or block.mine / block.excavate for blocks)`
     );
   }
+  if (bareItem === "ender_eye") {
+    reject(
+      "requires_brief_use",
+      `${request.item} is a brief-throw item, not a continuous hold; use item.use({ item: "ender_eye", target: { kind: "self" } }) to throw it and observe its flight trajectory and drop`
+    );
+  }
   if (
     request.hand !== undefined &&
     request.hand !== "main" &&
