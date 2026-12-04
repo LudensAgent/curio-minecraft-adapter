@@ -100,6 +100,7 @@ import {
   type MinecraftActionRuntime,
 } from "./actions/runtime.ts";
 import { MAX_CHAT_SEND_CHARS } from "./actions/primitives.ts";
+import { installSprintSwimPhysics } from "./actions/swim-physics.ts";
 import type { MinecraftActionBotView } from "./actions/bot.ts";
 import type {
   MinecraftActionDiagnostic,
@@ -2638,6 +2639,7 @@ export function createMinecraftAdapter(
         sdkInternals.physics.yawSpeed = 10;
         sdkInternals.physics.pitchSpeed = 8;
       }
+      installSprintSwimPhysics(created);
       if (
         sdkInternals.syncWindow === undefined &&
         typeof sdkInternals._syncWindow === "function"

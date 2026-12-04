@@ -497,9 +497,11 @@ test("swim reports the observed end state when a budget expires", async (t) => {
   await t.test("the final post-action observation still reports in_lava, distance_budget, and confirmed completion", async () => {
     const lavaBody = createCapabilityBody({
       position: { x: 0.5, y: 62, z: 0.5 }, yaw: -Math.PI / 2, inWater: true,
-      blockAt: (x) => (x === 1 ? "lava" : "water"),
+      // Keep the lava beyond the one-block `lava_ahead` lookahead so the
+      // post-action observation still exercises the in_lava readback.
+      blockAt: (x) => (x === 3 ? "lava" : "water"),
       press: (_keys, _duration, state) => {
-        state.position = { x: 1.5, y: 62, z: 0.5 };
+        state.position = { x: 3.5, y: 62, z: 0.5 };
         state.inWater = false;
       },
     });
@@ -805,6 +807,171 @@ test("water-point swim enforces oxygen and distance budgets", async () => {
   assert.equal(farResult.stopReason, "distance_budget");
 });
 
+test("swim stops before the stroke when lava is directly ahead", async (t) => {
+  const cases = [
+    {
+      label: "lava at the ahead feet cell",
+      blockAt: (x: number, y: number) =>
+        x === 1 && y === 62 ? "lava" : y < 62 ? "stone" : y === 62 ? "water" : "air",
+      lavaAt: "(1,62,0)",
+    },
+    {
+      label: "lava pooled below an open ahead cell",
+      blockAt: (x: number, y: number) =>
+        x === 1 && y === 61 ? "lava"
+          : x === 1 && y === 62 ? "air"
+            : y < 62 ? "stone" : y === 62 ? "water" : "air",
+      lavaAt: "(1,61,0)",
+    },
+  ] as const;
+  for (const { label, blockAt, lavaAt } of cases) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 62, z: 0.5 },
+        yaw: -Math.PI / 2,
+        inWater: true,
+        blockAt,
+      });
+      const result = await capabilities(body, { now: () => 0 }).swim({
+        mode: "water_point",
+        target: { x: 5.5, y: 62, z: 0.5 },
+        maxActions: 4,
+      });
+      assert.equal(result.status, "blocked", result.summary);
+      assert.equal(result.stopReason, "lava_ahead", result.summary);
+      assert.deepEqual(result.actions, [], "lava_ahead must stop before dispatching any action");
+      assert.ok(
+        result.summary.includes(`lava directly ahead at ${lavaAt}`),
+        `${label}: ${result.summary}`
+      );
+      assert.equal(
+        body.calls.some((call) => call.startsWith("press:")),
+        false,
+        `${label}: no movement stroke may be dispatched`
+      );
+    });
+  }
+});
+
+test("swim uses a longer continuous stroke toward a distant water target", async (t) => {
+  const durations: number[] = [];
+  const swimOnce = async (
+    target: { x: number; y: number; z: number },
+    options: { readonly maxActions?: number; readonly maxDurationMs?: number; readonly now?: () => number } = {}
+  ) => {
+    durations.length = 0;
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 62, z: 0.5 },
+      yaw: -Math.PI / 2,
+      inWater: true,
+      blockAt: (_x, y) => (y < 62 ? "stone" : y === 62 ? "water" : "air"),
+      press: (_keys, duration) => {
+        durations.push(duration);
+      },
+    });
+    await capabilities(body, { now: options.now ?? (() => 0) }).swim({
+      mode: "water_point",
+      target,
+      maxActions: options.maxActions ?? 1,
+      ...(options.maxDurationMs === undefined ? {} : { maxDurationMs: options.maxDurationMs }),
+    });
+    return durations[0];
+  };
+
+  await t.test("a target beyond 1.5 blocks uses the 900ms stroke", async () => {
+    assert.equal(await swimOnce({ x: 5.5, y: 62, z: 0.5 }), 900);
+  });
+
+  await t.test("a target within 1.5 blocks keeps the 450ms stroke", async () => {
+    assert.equal(await swimOnce({ x: 2, y: 62, z: 0.5 }), 450);
+  });
+
+  await t.test("the long stroke is capped by the remaining time budget", async () => {
+    let now = 0;
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 62, z: 0.5 },
+      yaw: -Math.PI / 2,
+      inWater: true,
+      blockAt: (_x, y) => (y < 62 ? "stone" : y === 62 ? "water" : "air"),
+      onCapture: (seq) => {
+        if (seq === 2) now = 300;
+      },
+      press: (_keys, duration) => {
+        durations.push(duration);
+      },
+    });
+    durations.length = 0;
+    await capabilities(body, { now: () => now }).swim({
+      mode: "water_point",
+      target: { x: 5.5, y: 62, z: 0.5 },
+      maxActions: 1,
+      maxDurationMs: 1000,
+    });
+    assert.equal(durations[0], 700, `expected the 900ms stroke capped to 700ms, got ${durations[0]}`);
+  });
+
+  await t.test("a rise-first stroke stays at 450ms", async () => {
+    durations.length = 0;
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 62, z: 0.5 },
+      yaw: -Math.PI / 2,
+      inWater: true,
+      blockAt: (x, y) => {
+        if (x === 1 && (y === 62 || y === 63)) return "stone";
+        if (y < 62) return "stone";
+        return y <= 65 ? "water" : "air";
+      },
+      press: (_keys, duration) => {
+        durations.push(duration);
+      },
+    });
+    await capabilities(body, { now: () => 0 }).swim({
+      mode: "water_point",
+      target: { x: 5.5, y: 65, z: 0.5 },
+      maxActions: 1,
+    });
+    assert.equal(durations[0], 450, `expected a rise-first stroke of 450ms, got ${durations[0]}`);
+  });
+});
+
+test("swim stops early after five stagnant strokes against a water ledge", async () => {
+  const start = { x: 0.5, y: 62, z: 0.5 };
+  const pressedKeys: string[] = [];
+  const body = createCapabilityBody({
+    position: start,
+    yaw: -Math.PI / 2,
+    inWater: true,
+    blockAt: (x, y) => {
+      if (x === 1 && (y === 62 || y === 63)) return "stone";
+      if (y < 62) return "stone";
+      return y === 62 ? "water" : "air";
+    },
+    press: (keys) => {
+      pressedKeys.push(
+        Object.entries(keys)
+          .filter(([, value]) => value === true)
+          .map(([key]) => key)
+          .sort()
+          .join("+")
+      );
+    },
+  });
+  const result = await capabilities(body, { now: () => 0 }).swim({
+    mode: "water_point",
+    target: { x: 5.5, y: 62, z: 0.5 },
+    maxActions: 12,
+    maxDurationMs: 15000,
+  });
+  assert.equal(result.status, "partial", result.summary);
+  assert.equal(result.stopReason, "swim_stalled", result.summary);
+  assert.match(result.summary, /swim made no progress for 5 consecutive strokes/);
+  assert.match(result.summary, /solid ahead=stone at \(1,62,0\)/);
+  assert.match(result.summary, /distanceToTarget=5\.0/);
+  assert.equal(pressedKeys.length, 5, `expected exactly five strokes before the stall stop, got ${pressedKeys.length}`);
+  assert.deepEqual(result.position, start);
+});
+
+
 test("surface recovers breath despite a low or unknown oxygen floor and holds jump beyond the call", async (t) => {
   for (const oxygen of [8, null, 20]) {
     await t.test(`starting oxygen ${oxygen}`, async (t) => {
@@ -864,6 +1031,19 @@ test("water-point swimming holds jump at the same height and dives with sprint",
       }
     });
   }
+});
+
+test("water-point strokes sprint while submerged slightly below the target without rising", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 62.2, z: 0.5 }, yaw: -Math.PI / 2, inWater: true, onGround: false,
+    blockAt: (_x, y) => (y < 62 ? "stone" : "water"),
+    press: () => undefined,
+  });
+  const result = await capabilities(body).swim({
+    mode: "water_point", target: { x: 5.5, y: 62, z: 0.5 }, maxActions: 1,
+  });
+  assert.equal(result.stopReason, "not_arrived:action_budget", result.summary);
+  assert.deepEqual(body.calls, ["press:forward,sprint"]);
 });
 
 test("swim pitches by target height using Mineflayer's sign (positive up, negative down)", async (t) => {

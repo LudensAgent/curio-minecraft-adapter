@@ -1691,6 +1691,7 @@ export async function retreat(
 /* ---------------------------------------------------------------------- swim */
 
 const SWIM_BLOCK_MS = 450;
+const SWIM_LONG_STROKE_MS = 900;
 const MAX_SWIM_DURATION = 45_000;
 
 function isSolidSwimBlock(fact: MinecraftBlockReadFact): boolean {
@@ -1759,6 +1760,42 @@ function wallAheadInWater(
     { x: aheadX, y: feetCell.y, z: aheadZ },
     { x: aheadX, y: feetCell.y + 1, z: aheadZ },
   ]).facts.find(isSolidSwimBlock);
+}
+
+/**
+ * Fact-only short lookahead one horizontal block along the heading. Reports
+ * lava directly in the next feet-level cell or pooling directly below an open
+ * next cell so `swim` can stop before steering into it. Never chooses a route.
+ */
+function lavaAheadInWater(
+  body: MinecraftCapabilityDependencies["body"],
+  position: MinecraftCapabilityVec3,
+  feetCell: MinecraftBlockPosition,
+  target: MinecraftCapabilityVec3
+): MinecraftBlockReadFact | undefined {
+  const dx = target.x - position.x;
+  const dz = target.z - position.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.05) return undefined;
+  const ax = Math.floor(position.x + dx / dist);
+  const az = Math.floor(position.z + dz / dist);
+  if (ax === feetCell.x && az === feetCell.z) return undefined;
+  const facts = body.readBlocks([
+    { x: ax, y: feetCell.y, z: az },
+    { x: ax, y: feetCell.y - 1, z: az },
+  ]).facts;
+  const aheadFeet = facts[0];
+  const aheadBelow = facts[1];
+  if (aheadFeet !== undefined && isLavaBlock(aheadFeet)) return aheadFeet;
+  if (
+    aheadFeet !== undefined &&
+    aheadBelow !== undefined &&
+    isPassableBlock(aheadFeet) &&
+    isLavaBlock(aheadBelow)
+  ) {
+    return aheadBelow;
+  }
+  return undefined;
 }
 
 /**
@@ -2113,6 +2150,11 @@ export async function swim(
     // A dive look is dispatched at most once per dive when the observation
     // does not expose self.pitch, so a pitch-blind harness cannot spam looks.
     let divePitchLooked = false;
+    // Flowing-water and ledge stalls can reset the body between strokes; track
+    // the position each stroke started from so a run of zero-progress strokes
+    // is reported instead of silently looping until the budget expires.
+    let lastStrokePosition: MinecraftCapabilityVec3 | null = null;
+    let stagnantStrokes = 0;
 
     while (true) {
       // Take one final observation after the last authorized action.
@@ -2243,6 +2285,50 @@ export async function swim(
           reached = observedY !== null && Math.abs(lastPosition.y - observedY) <= LANDING_HEIGHT_TOLERANCE;
         }
       }
+      if (request.mode !== "surface" && lastStrokePosition !== null) {
+        if (reached) {
+          stagnantStrokes = 0;
+        } else {
+          const stallDx = lastPosition.x - lastStrokePosition.x;
+          const stallDy = lastPosition.y - lastStrokePosition.y;
+          const stallDz = lastPosition.z - lastStrokePosition.z;
+          if (Math.hypot(stallDx, stallDy, stallDz) < 0.15) {
+            stagnantStrokes += 1;
+          } else {
+            stagnantStrokes = 0;
+          }
+          if (stagnantStrokes >= 5) {
+            const stallDetails = [
+              `position=(${lastPosition.x.toFixed(1)},${lastPosition.y.toFixed(1)},${lastPosition.z.toFixed(1)})`,
+              ...(targetDistance === null ? [] : [`distanceToTarget=${targetDistance.toFixed(1)}`]),
+              `inWater=${inWater ?? "unknown"}`,
+              `dryFooting=${dryFooting}`,
+            ];
+            const stallAhead = steerTarget === null
+              ? undefined
+              : wallAheadInWater(deps.body, lastPosition, feetCell, steerTarget);
+            const stallOverhead = waterFeet ? solidCeilingAbove(deps.body, feetCell) : undefined;
+            for (const [direction, block] of [["ahead", stallAhead], ["overhead", stallOverhead]] as const) {
+              if (block !== undefined) {
+                const { x, y, z } = block.position;
+                stallDetails.push(`solid ${direction}=${block.block} at (${x},${y},${z})`);
+              }
+            }
+            const stallEvidence = `. ${stallDetails.join(", ")}`;
+            return finish(
+              "partial",
+              "swim_stalled",
+              `swim made no progress for ${stagnantStrokes} consecutive strokes${stallEvidence}`,
+              {
+                position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+                dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+              },
+              last
+            );
+          }
+        }
+      }
+
       if (reached) {
         stableSince ??= context.now();
         const elapsed = context.now() - stableSince;
@@ -2506,6 +2592,45 @@ export async function swim(
           distanceToTarget: targetDistance,
         }, last);
       }
+      // Submerged water-point strokes keep the vanilla 1.13+ sprint-swim
+      // speed instead of the slow walk-speed stroke. Sprint stays mutually
+      // exclusive with the rise/jump stroke.
+      const submergedStrokeSprint =
+        request.mode === "water_point" &&
+        waterFeet &&
+        lastSubmerged === true &&
+        !riseFirst &&
+        !wantRise &&
+        targetDistance !== null &&
+        targetDistance > 1.5;
+      if (steerTarget !== null && !riseFirst) {
+        const lavaAhead = lavaAheadInWater(deps.body, lastPosition, feetCell, steerTarget);
+        if (lavaAhead !== undefined) {
+          return finish(
+            actions.length > 0 ? "partial" : "blocked",
+            "lava_ahead",
+            `lava directly ahead at (${lavaAhead.position.x},${lavaAhead.position.y},${lavaAhead.position.z}); no further swim control is dispatched`,
+            {
+              position: lastPosition, onGround: lastOnGround, inWater: waterFeet, surfaced,
+              dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
+            },
+            last
+          );
+        }
+      }
+      // A long target needs a continuous stroke; releasing every block length
+      // lets flowing water push the body backward between bursts. Cap the
+      // longer stroke by the remaining authorized budget.
+      const strokeMs =
+        steerTarget !== null &&
+        !riseFirst &&
+        targetDistance !== null &&
+        targetDistance > 1.5
+          ? Math.min(
+              SWIM_LONG_STROKE_MS,
+              Math.max(SWIM_BLOCK_MS, Math.floor(deadline - context.now()))
+            )
+          : SWIM_BLOCK_MS;
       const press = await deps.body.actions.pressKeys({
         keys:
           steerTarget === null || riseFirst
@@ -2513,9 +2638,9 @@ export async function swim(
             : {
                 forward: true,
                 ...(wantRise ? { jump: true } : {}),
-                ...(wantDive ? { sprint: true } : {}),
+                ...(wantDive || submergedStrokeSprint ? { sprint: true } : {}),
               },
-        durationMs: SWIM_BLOCK_MS,
+        durationMs: strokeMs,
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
       actions.push(actionRef(press));
@@ -2545,6 +2670,7 @@ export async function swim(
           last
         );
       }
+      lastStrokePosition = lastPosition;
     }
 
     const exhausted = actions.length >= maxActions ? "action_budget" : "time_limit";
