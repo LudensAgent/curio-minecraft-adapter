@@ -4209,12 +4209,18 @@ export function checkPlaceFaceVisibility(
     : { visible: false, reason: "occluded", occluder: firstOccluder };
 }
 
-function readNearbyDropEntities(bot: MinecraftActionBotView, center: MinecraftActionVec3) {
+type DropProximity = (drop: MinecraftActionVec3, anchor: MinecraftActionVec3) => boolean;
+
+function readNearbyDropEntities(
+  bot: MinecraftActionBotView,
+  center: MinecraftActionVec3,
+  within: DropProximity = (drop, anchor) => distance(drop, anchor) <= 3
+) {
   const entities = isRecord(bot.entities) ? Object.values(bot.entities) : [];
   return entities.flatMap((entity) => {
     if (!isRecord(entity) || typeof entity.id !== "number" || !Number.isInteger(entity.id)) return [];
     const position = vec3Of(entity.position);
-    if (position === null || distance(position, center) > 3) return [];
+    if (position === null || !within(position, center)) return [];
 
     let stack: { name: string; count: number } | null = null;
     if (typeof entity.getDroppedItem === "function") {
@@ -7742,6 +7748,22 @@ function readBoatEntities(bot: MinecraftActionBotView): readonly BoatEntitySumma
   return boats;
 }
 
+const ENDER_EYE_DROP_WINDOW_MS = 1_200;
+
+/**
+ * An Eye of Ender can despawn well above the ground and drop its collectible
+ * item several blocks lower. A 3-block sphere around the last flight position
+ * misses that fall, so match a vertical column: a small horizontal radius with
+ * a downward reach that reaches the ground below the despawn point.
+ */
+function withinEnderEyeDropColumn(drop: MinecraftActionVec3, anchor: MinecraftActionVec3): boolean {
+  return (
+    Math.hypot(drop.x - anchor.x, drop.z - anchor.z) <= 6 &&
+    drop.y <= anchor.y + 3 &&
+    drop.y >= anchor.y - 24
+  );
+}
+
 async function observeEnderEyeFlight(
   execution: MinecraftActionExecution,
   throwOrigin: MinecraftActionVec3,
@@ -7786,15 +7808,21 @@ async function observeEnderEyeFlight(
           }
         } else {
           disappeared = true;
-          until = Math.min(until, execution.now() + 300);
+          // Mineflayer can spawn the dropped item entity well after the eye
+          // entity disappears, and the item can fall several blocks before its
+          // metadata becomes readable.
+          until = Math.min(until, execution.now() + ENDER_EYE_DROP_WINDOW_MS);
         }
       }
       if (flight !== null && disappeared) {
-        drop = readNearbyDropEntities(bot, flight.lastPosition).find(({ entityId, stack }) => {
-          if (existingIds.has(entityId) || stack?.name !== "ender_eye") return false;
-          const entity = findEntity(bot, entityId);
-          return entity?.name === "item" && entity.isValid !== false;
-        });
+        const anchor = flight.lastPosition;
+        drop = readNearbyDropEntities(bot, anchor, withinEnderEyeDropColumn)
+          .filter(({ entityId, stack }) => {
+            if (existingIds.has(entityId) || stack?.name !== "ender_eye") return false;
+            const entity = findEntity(bot, entityId);
+            return entity?.name === "item" && entity.isValid !== false;
+          })
+          .sort((left, right) => distance(left.position, anchor) - distance(right.position, anchor))[0];
         if (drop !== undefined) break;
       }
       const remaining = until - execution.now();
@@ -8543,7 +8571,9 @@ export async function executeUseItem(
     const bearing = bearingDegrees === null ? "undetermined" : `${Number(bearingDegrees.toFixed(1)) % 360}° ${cardinal}`;
     summary = `use_item ${request.item} observed eye_of_ender entityId=${entityId} from ${coords(start)} to ${coords(lastPosition)}` +
       `, horizontal=${horizontalDistance.toFixed(2)}, bearing=${bearing}, dy=${displacement.dy.toFixed(2)} (${verticalTrend}), outcome=${outcome}` +
-      (dropPosition === undefined ? "" : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)})`);
+      (dropPosition === undefined
+        ? ""
+        : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)}, collectible via item.pickup)`);
   } else if (spawnedBoat !== null) {
     summary = `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`;
   } else {

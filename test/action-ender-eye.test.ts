@@ -58,7 +58,7 @@ test("item.use returns the observed flight of one newly spawned Eye of Ender", a
       label: "invalidated descending eye with only old, distant, invalid or unrelated drops",
       end: { x: -2, y: 63, z: -2 }, displacement: { dx: -3, dy: -3, dz: -3 },
       horizontal: Math.sqrt(18), bearing: 315, cardinal: "NW", trend: "descending",
-      outcome: "shattered_or_despawned", stop: "invalidate", consume: true, maxMs: 1_200,
+      outcome: "shattered_or_despawned", stop: "invalidate", consume: true, maxMs: 2_200,
     },
     {
       label: "rising eye with negligible horizontal travel still present at the flight cap",
@@ -180,13 +180,148 @@ test("item.use returns the observed flight of one newly spawned Eye of Ender", a
       if (scene.stop === "abort" || scene.stop === "abort_drop") assert.match(receipt.diagnostics.join(" "), /aborted/);
       if (scene.stop === "window") assert.ok(observedAt >= 5_500);
       if (scene.stop === "late_removal") assert.equal(observedAt, 5_700);
-      if (scene.stop === "invalidate") assert.ok(observedAt >= 1_940, "allow 300 ms for a matching drop");
+      if (scene.stop === "invalidate") assert.ok(observedAt >= 2_800, "allow 1 200 ms for a matching drop");
       assert.deepEqual(receipt.resourceChanges, scene.consume ? [{ item: "ender_eye", before: 2, after: 1, delta: -1 }] : []);
       validateDataValue(contract.output, output, "output");
       assert.ok(isRecord(output));
       assert.equal(output.summary, receipt.summary);
       assert.deepEqual(methods(bot).filter((method) => method !== "setQuickBarSlot" && method !== "blockAt"),
         ["activateItem", "deactivateItem"]);
+    });
+  }
+});
+
+interface EnderEyeDropScene {
+  readonly label: string;
+  readonly despawnMs: number;
+  readonly drops: readonly {
+    readonly id: number;
+    readonly delayMs: number;
+    readonly position: { readonly x: number; readonly y: number; readonly z: number };
+  }[];
+  readonly preexisting: readonly {
+    readonly id: number;
+    readonly position: { readonly x: number; readonly y: number; readonly z: number };
+  }[];
+  readonly outcome: "dropped" | "shattered_or_despawned";
+  readonly dropEntityId?: number;
+  readonly dropPosition?: { readonly x: number; readonly y: number; readonly z: number };
+}
+
+test("item.use detects a collectible drop from an Eye of Ender that despawns high above the ground", async (t) => {
+  const eyeEnd = { x: 1, y: 72, z: 1 };
+  const fallenDrop = { x: 1.25, y: 64, z: 1 };
+  const scenes: readonly EnderEyeDropScene[] = [
+    {
+      label: "high despawn with a new ender_eye drop 600 ms later, eight blocks below",
+      despawnMs: 600,
+      drops: [{ id: 20, delayMs: 1_200, position: fallenDrop }],
+      preexisting: [],
+      outcome: "dropped",
+      dropEntityId: 20,
+      dropPosition: fallenDrop,
+    },
+    {
+      label: "the closest new ender_eye drop wins when two land in the same column",
+      despawnMs: 600,
+      drops: [
+        { id: 21, delayMs: 1_200, position: { x: 5, y: 64, z: 1 } },
+        { id: 20, delayMs: 1_200, position: fallenDrop },
+      ],
+      preexisting: [],
+      outcome: "dropped",
+      dropEntityId: 20,
+      dropPosition: fallenDrop,
+    },
+    {
+      label: "a pre-existing ender_eye drop is not attributed to the new throw",
+      despawnMs: 600,
+      drops: [],
+      preexisting: [{ id: 19, position: fallenDrop }],
+      outcome: "shattered_or_despawned",
+    },
+    {
+      label: "a new ender_eye drop nine blocks to the side is outside the column",
+      despawnMs: 600,
+      drops: [{ id: 20, delayMs: 1_200, position: { x: 10, y: 64, z: 1 } }],
+      preexisting: [],
+      outcome: "shattered_or_despawned",
+    },
+    {
+      label: "a new ender_eye drop above the despawn point is outside the column",
+      despawnMs: 600,
+      drops: [{ id: 20, delayMs: 1_200, position: { x: 1, y: 76, z: 1 } }],
+      preexisting: [],
+      outcome: "shattered_or_despawned",
+    },
+    {
+      label: "a new ender_eye drop more than twenty-four blocks below is outside the column",
+      despawnMs: 600,
+      drops: [{ id: 20, delayMs: 1_200, position: { x: 1, y: 40, z: 1 } }],
+      preexisting: [],
+      outcome: "shattered_or_despawned",
+    },
+    {
+      label: "a true shatter without a new ender_eye drop resolves at the drop-window cap",
+      despawnMs: 600,
+      drops: [],
+      preexisting: [],
+      outcome: "shattered_or_despawned",
+    },
+  ];
+
+  for (const scene of scenes) {
+    await t.test(scene.label, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+      const transport = createActionTransport({ items: [{ name: "ender_eye", count: 2, slot: 36 }] });
+      const adapter = createActionAdapter(transport, { now: () => Date.now() });
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      for (const existing of scene.preexisting) {
+        bot.entities[existing.id] = drop(existing.id, existing.position, "ender_eye");
+      }
+      const controller = new AbortController();
+      const activate = bot.activateItem.bind(bot);
+      bot.activateItem = () => {
+        activate();
+        bot.entities[10] = eye(10, eyeEnd);
+        setTimeout(() => { delete bot.entities[10]; }, scene.despawnMs);
+        for (const spec of scene.drops) {
+          setTimeout(() => {
+            bot.entities[spec.id] = drop(spec.id, spec.position, "ender_eye");
+          }, spec.delayMs);
+        }
+      };
+      const template = createMinecraftBaseTemplates({ actions: adapter.actions })
+        .find(({ bindingKey }) => bindingKey === "minecraft-mineflayer/base/use_item");
+      assert.ok(template);
+      const { receipt, output } = await within(t, template.invoke({
+        operationId: "test-eye-drop", reservedEffects: [], signal: controller.signal,
+        inputs: { item: "ender_eye", target: { kind: "self" }, timeoutMs: 8_000 },
+      }), 2_600);
+
+      assert.equal(receipt.status, "completed", receipt.summary);
+      assert.equal(receipt.effectsKnown, true);
+      const effects = receipt.observedEffects.filter(({ kind }) => kind === "entity.trajectory");
+      assert.equal(effects.length, 1);
+      const observed = effects[0]!.observed;
+      assert.ok(isRecord(observed));
+      assert.equal(observed.entityId, 10);
+      assert.deepEqual(observed.lastPosition, eyeEnd);
+      assert.equal(observed.outcome, scene.outcome);
+      assert.match(receipt.summary, new RegExp(`outcome=${scene.outcome}`));
+      if (scene.outcome === "dropped") {
+        assert.equal(observed.dropEntityId, scene.dropEntityId);
+        assert.deepEqual(observed.dropPosition, scene.dropPosition);
+        assert.match(receipt.summary, new RegExp(`dropEntityId=${scene.dropEntityId}`));
+        assert.match(receipt.summary, /collectible via item\.pickup/);
+      } else {
+        assert.equal(Object.hasOwn(observed, "dropEntityId"), false);
+        assert.equal(Object.hasOwn(observed, "dropPosition"), false);
+      }
+      assert.ok(isRecord(output));
+      assert.equal(output.summary, receipt.summary);
     });
   }
 });
@@ -261,7 +396,7 @@ test("a single flight sample measures displacement from the pre-throw position",
     bot.setPosition(8, 68, 8);
     setTimeout(() => { delete bot.entities[8]; }, 210);
   };
-  const result = await within(t, adapter.actions.useItem({ item: "ender_eye", target: { kind: "self" } }), 800);
+  const result = await within(t, adapter.actions.useItem({ item: "ender_eye", target: { kind: "self" } }), 2_200);
   const facts = result.observedEffects.find(({ kind }) => kind === "entity.trajectory")?.observed;
   assert.ok(isRecord(facts), result.summary);
   assert.equal(facts.sampleCount, 1);
