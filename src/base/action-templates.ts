@@ -1241,7 +1241,7 @@ export function createActionTemplates(
       noun: "view angles",
       preconditions: ["the body is connected and its view is readable"],
       inputConstraints: {
-        yaw: "finite radians",
+        yaw: "finite radians (Mineflayer convention: 0=North(-Z), +PI/2=West(-X), +-PI=South(+Z), -PI/2=East(+X); atan2(-dx, -dz))",
         pitch: "radians in [-PI/2, PI/2] (negative looks down, positive looks up)",
         timeoutMs: TIMEOUT(8_000),
       },

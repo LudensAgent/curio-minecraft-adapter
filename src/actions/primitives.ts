@@ -8258,7 +8258,12 @@ export async function executeUseItem(
     }
     return nearest;
   };
-  const rayAimPoint = fluidInteraction?.aimPoint ?? boatPlacement?.aimPoint ?? null;
+  const throwTargetAimPoint =
+    bareItem === "ender_pearl" && target.kind === "block"
+      ? blockCenter(target.position)
+      : null;
+  const rayAimPoint =
+    fluidInteraction?.aimPoint ?? boatPlacement?.aimPoint ?? throwTargetAimPoint;
   const throwOrigin = throwingEnderEye ? selfEyePosition(bot) ?? selfPosition(bot) : null;
   // Mineflayer indexes both projectiles and dropped items by their server entity ID.
   const entityIdsBefore = throwingEnderEye && isRecord(bot.entities)
@@ -8403,6 +8408,11 @@ export async function executeUseItem(
               return true;
             }
           }
+          if (throwTargetAimPoint !== null && prepared.resourceBefore !== null) {
+            const delta = countDelta(prepared.resourceBefore, countSignature(bot));
+            const consumed = delta.find((c) => c.item === request.item && (c.delta ?? 0) < 0);
+            if (consumed !== undefined) return true;
+          }
           return false;
         },
         700
@@ -8439,7 +8449,8 @@ export async function executeUseItem(
   const blockReadbackKnown = finalBlockRead === null || finalBlockRead.status === "observed";
   const inventoryKnown =
     prepared.resourceBefore !== null && afterItems !== null && inventoryFresh;
-  const verifiesBlock = block !== null && boatPlacement === null;
+  const verifiesBlock =
+    block !== null && boatPlacement === null && throwTargetAimPoint === null;
   const spawnObserved = spawnedBoat !== null || eyeTrajectory !== null;
   const effectsKnown = verifiesBlock ? blockReadbackKnown && inventoryKnown : spawnObserved || inventoryKnown;
   const resourceChanges = countDelta(prepared.resourceBefore, afterItems);

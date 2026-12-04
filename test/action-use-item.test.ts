@@ -1936,3 +1936,32 @@ test("INC-042: boat and raft placement via item.use aims, invokes activateItem, 
     await adapter.shutdown();
   });
 });
+
+test("useItem with ender_pearl targeting a block aims at its center and throws via activateItem", async () => {
+  const transport = createActionTransport({
+    position: { x: 0.5, y: 65, z: 0.5 },
+    blocks: [block("end_gateway", { x: 0, y: 64, z: -2 }, { boundingBox: "empty" })],
+    items: [{ name: "ender_pearl", count: 2, slot: 36 }],
+  });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  const origActivate = bot.activateItem.bind(bot);
+  bot.activateItem = () => {
+    origActivate();
+    const pearl = bot.inventory.slots[36];
+    if (pearl) pearl.count -= 1;
+  };
+  const result = await adapter.actions.useItem({
+    item: "ender_pearl",
+    target: { kind: "block", position: { x: 0, y: 64, z: -2 } },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  const called = methods(bot);
+  assert.equal(called.includes("look"), true, `expected look in ${called.join(",")}`);
+  assert.equal(called.includes("activateItem"), true, `expected activateItem in ${called.join(",")}`);
+  assert.equal(called.includes("activateBlock"), false, `unexpected activateBlock in ${called.join(",")}`);
+  // Target is due North (-Z) and lower than eye (y=66.62 -> 64.5): Mineflayer yaw ≈ 0, pitch < 0.
+  assert.ok(Math.abs(Number(bot.entity.yaw)) < 0.05, `expected North yaw ≈ 0, got ${String(bot.entity.yaw)}`);
+  assert.ok(Number(bot.entity.pitch) < -0.5, `expected downward pitch < -0.5, got ${String(bot.entity.pitch)}`);
+  await adapter.shutdown();
+});

@@ -10,13 +10,15 @@
         "type": "number",
         "minimum": -12.566370614359172,
         "maximum": 12.566370614359172,
-        "unit": "rad"
+        "unit": "rad",
+        "description": "Mineflayer yaw in radians: 0=North(-Z), +PI/2=West(-X), +-PI=South(+Z), -PI/2=East(+X) (atan2(-dx, -dz))"
       },
       "pitch": {
         "type": "number",
         "minimum": -1.5707963267948966,
         "maximum": 1.5707963267948966,
-        "unit": "rad"
+        "unit": "rad",
+        "description": "Mineflayer pitch in radians: negative looks down, positive looks up"
       },
       "timeoutMs": {
         "type": "number",

@@ -1805,8 +1805,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/look.input.contract.json",
-        "sha256": "sha256:b20bdcaadf5e2bb97d973cf1d4139737685b39644f8b0864ea7f07b309cb3611",
-        "bytes": 688
+        "sha256": "sha256:e93fd45a889deb8a9dc936143b4bc5a3577f5d13e7aa3a45d190de92bba409ad",
+        "bytes": 913
       },
       {
         "path": "contracts/minecraft-java-1.20.1/look.output.contract.json",
